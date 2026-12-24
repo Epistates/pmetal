@@ -1,8 +1,8 @@
 use super::*;
 use pmetal_models::architectures::llama::{LlamaConfig, LlamaForCausalLM};
 use pmetal_models::architectures::nemotron_h::{NemotronHConfig, NemotronHForCausalLM};
-use tokenizers::models::wordlevel::WordLevel;
-use tokenizers::pre_tokenizers::whitespace::Whitespace;
+use tokenizers_legacy::models::wordlevel::WordLevel;
+use tokenizers_legacy::pre_tokenizers::whitespace::Whitespace;
 
 /// A single-file model (a GGUF) has no sibling configuration to read, and
 /// serving it is not a warning about a directory it is not.
@@ -11,7 +11,7 @@ fn a_single_file_model_has_the_default_embedding_settings() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("model.gguf");
     std::fs::write(&file, b"GGUF").unwrap();
-    let defaults = EmbeddingDefaults::read(&file);
+    let defaults = retrieval::EmbeddingProfile::read(&file, "model.gguf").defaults;
     assert!(defaults.normalize);
     assert_eq!(defaults.max_input_tokens, None);
     assert!(matches!(
@@ -564,7 +564,7 @@ fn test_tokenizer() -> pmetal_data::Tokenizer {
         .unk_token("<unk>".to_string())
         .build()
         .expect("wordlevel");
-    let mut tokenizer = tokenizers::Tokenizer::new(model);
+    let mut tokenizer = tokenizers_legacy::Tokenizer::new(model);
     tokenizer.with_pre_tokenizer(Some(Whitespace));
     let json = tokenizer.to_string(false).expect("serialize tokenizer");
     pmetal_data::Tokenizer::from_bytes(json.as_bytes()).expect("wrapper tokenizer")
@@ -575,9 +575,10 @@ fn detect_stop_sequence_suffix_matches_multi_token_tail() {
     let tokenizer = test_tokenizer();
     let generated = vec![1, 2, 3];
 
-    let stripped = detect_stop_sequence_suffix(&tokenizer, &generated, &["beta gamma".to_string()]);
+    let stops = ["beta gamma".to_string()];
+    let matched = detect_stop_sequence_suffix(&tokenizer, &generated, &stops);
 
-    assert_eq!(stripped, Some(2));
+    assert_eq!(matched, Some("beta gamma"));
 }
 
 /// A tokenizer whose tokens are pieces of words and whose decoding
@@ -599,8 +600,8 @@ fn subword_tokenizer() -> pmetal_data::Tokenizer {
         .unk_token("<unk>".to_string())
         .build()
         .expect("wordlevel");
-    let mut tokenizer = tokenizers::Tokenizer::new(model);
-    tokenizer.with_decoder(Some(tokenizers::decoders::fuse::Fuse::new()));
+    let mut tokenizer = tokenizers_legacy::Tokenizer::new(model);
+    tokenizer.with_decoder(Some(tokenizers_legacy::decoders::fuse::Fuse::new()));
     let json = tokenizer.to_string(false).expect("serialize tokenizer");
     pmetal_data::Tokenizer::from_bytes(json.as_bytes()).expect("wrapper tokenizer")
 }
@@ -614,12 +615,12 @@ fn detect_stop_sequence_suffix_matches_a_sequence_that_starts_mid_token() {
     let stop = ["END".to_string()];
     assert_eq!(
         detect_stop_sequence_suffix(&tokenizer, &[1, 2, 3], &stop),
-        Some(2)
+        Some("END")
     );
     // A token that holds the whole of it, space included.
     assert_eq!(
         detect_stop_sequence_suffix(&tokenizer, &[1, 5, 4], &stop),
-        Some(1)
+        Some("END")
     );
     // Not there yet, or already past.
     assert_eq!(
@@ -641,7 +642,7 @@ fn detect_stop_sequence_suffix_finds_a_match_at_the_end_of_a_long_generation() {
     generated.extend([2, 3]);
     assert_eq!(
         detect_stop_sequence_suffix(&tokenizer, &generated, &["END".to_string()]),
-        Some(2)
+        Some("END")
     );
 }
 
@@ -650,13 +651,25 @@ fn detect_stop_sequence_suffix_prefers_longest_match() {
     let tokenizer = test_tokenizer();
     let generated = vec![1, 2, 3];
 
-    let stripped = detect_stop_sequence_suffix(
-        &tokenizer,
-        &generated,
-        &["gamma".to_string(), "beta gamma".to_string()],
-    );
+    let stops = ["gamma".to_string(), "beta gamma".to_string()];
+    let matched = detect_stop_sequence_suffix(&tokenizer, &generated, &stops);
+    assert_eq!(matched, Some("beta gamma"));
+}
 
-    assert_eq!(stripped, Some(2));
+#[test]
+fn engine_waits_for_overlapping_stop_sequences() {
+    let tokenizer = subword_tokenizer();
+    for longer in ["ENDne", "so ENDne"] {
+        let stops = ["END".to_string(), longer.to_string()];
+        assert_eq!(
+            detect_stop_sequence_suffix(&tokenizer, &[1, 2, 3], &stops),
+            None
+        );
+        assert_eq!(
+            detect_stop_sequence_suffix(&tokenizer, &[1, 2, 3, 5], &stops),
+            Some(longer)
+        );
+    }
 }
 
 #[test]

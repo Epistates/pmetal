@@ -148,6 +148,22 @@ impl<'a> Qwen3NextMtpDrafter<'a> {
         }
     }
 
+    // Populate every predictor layer without projecting unused vocabulary
+    // logits during prefill and replay. The caches retain the computed KV.
+    fn populate(&mut self, tokens: &[u32], mut hidden: Array) -> Result<Array, Exception> {
+        let input = prompt_tokens_to_input(tokens);
+        for layer_idx in 0..self.mtp.model.layers.len() {
+            hidden = self.mtp.model.forward_hidden(
+                &input,
+                &hidden,
+                None,
+                Some(self.cache),
+                layer_idx,
+            )?;
+        }
+        Ok(hidden)
+    }
+
     /// Run `tokens` paired with `hidden` (`[1, T, H]`) into the cache.
     fn append(
         &mut self,
@@ -167,14 +183,42 @@ impl<T: MtpTarget> MtpDrafter<T> for Qwen3NextMtpDrafter<'_> {
         let n = prompt.len();
         if n > 1 {
             let head = slice_axis(hidden, 1, 0, n as i32 - 1);
-            let num_layers = self.mtp.model.layers.len().max(1);
-            let mut cur_hidden = head;
-            for layer_idx in 0..num_layers {
-                let (next_hidden, _) = self.append(&prompt[1..], &cur_hidden, layer_idx)?;
-                cur_hidden = next_hidden;
-            }
+            self.populate(&prompt[1..], head)?;
         }
         Ok(())
+    }
+
+    fn prepare_prompt(
+        &mut self,
+        target: &mut T,
+        prompt: &[u32],
+        step: usize,
+    ) -> Result<(Array, Array), Exception> {
+        if !target.supports_chunked_prefill()
+            || step == 0
+            || prompt.len() <= crate::generation::prefill_chunk_len(step, 0)
+        {
+            let (hidden, logits) = target.prefill(prompt)?;
+            self.prefill(target, prompt, &hidden)?;
+            return Ok((hidden, logits));
+        }
+        self.cache.reset();
+        let mut start = 0;
+        loop {
+            let end = (start + crate::generation::prefill_chunk_len(step, start)).min(prompt.len());
+            let (hidden, logits) = target.prefill(&prompt[start..end])?;
+            // Every non-final chunk also predicts the next chunk's first token.
+            let next = &prompt[start + 1..(end + 1).min(prompt.len())];
+            if !next.is_empty() {
+                let head = slice_axis(&hidden, 1, 0, next.len() as i32);
+                self.populate(next, head)?.eval();
+            }
+            if end == prompt.len() {
+                return Ok((last_token_hidden(&hidden), logits));
+            }
+            pmetal_runtime::inline_array::clear_cache();
+            start = end;
+        }
     }
 
     fn step(
@@ -218,13 +262,7 @@ impl<T: MtpTarget> MtpDrafter<T> for Qwen3NextMtpDrafter<'_> {
                 1,
             )
         };
-        let num_layers = self.mtp.model.layers.len().max(1);
-        let mut cur_hidden = hidden;
-        for layer_idx in 0..num_layers {
-            let (next_hidden, _) = self.append(&tokens, &cur_hidden, layer_idx)?;
-            cur_hidden = next_hidden;
-        }
-        Ok(())
+        self.populate(&tokens, hidden).map(|_| ())
     }
 }
 
@@ -391,10 +429,27 @@ impl<'a> Qwen4ExpMtpVerifier<'a> {
 }
 
 impl MtpTarget for Qwen4ExpMtpVerifier<'_> {
+    fn supports_chunked_prefill(&self) -> bool {
+        true
+    }
+
     fn reset(&mut self) -> Result<(), Exception> {
         self.cache.reset();
         self.mamba.reset();
         Ok(())
+    }
+
+    fn prefill(&mut self, tokens: &[u32]) -> Result<(Array, Array), Exception> {
+        // Qwen4 has a 248k vocabulary. Project only the position used to
+        // sample the pending token instead of allocating [1, prompt, vocab].
+        let hidden = self.model.model.forward_with_cache(
+            &prompt_tokens_to_input(tokens),
+            None,
+            Some(self.cache),
+            Some(self.mamba),
+        )?;
+        let logits = self.model.lm_head_forward(&last_token_hidden(&hidden));
+        Ok((hidden, logits))
     }
 
     fn forward(&mut self, tokens: &[u32]) -> Result<(Array, Array), Exception> {

@@ -50,7 +50,7 @@ pub struct UniPCMultistepConfig {
     /// Solver kernel variant (`"bh1"` or `"bh2"`).
     #[serde(default = "default_solver_type")]
     pub solver_type: String,
-    /// Network output parameterization (`"flow_prediction"`).
+    /// Network output parameterization (`"flow_prediction"`, `"epsilon"`, `"sample"` or `"v_prediction"`).
     #[serde(default = "default_prediction_type")]
     pub prediction_type: String,
     /// Lower solver order at final steps (`true`).
@@ -59,10 +59,10 @@ pub struct UniPCMultistepConfig {
     /// Terminal sigma behavior (`"zero"` or `"sigma_min"`).
     #[serde(default = "default_final_sigmas_type")]
     pub final_sigmas_type: String,
-    /// Use rectified flow sigmas (`true` for Wan).
+    /// Wan requires rectified flow sigmas. Beta schedules are unsupported.
     #[serde(default = "default_true")]
     pub use_flow_sigmas: bool,
-    /// Optional dynamic shifting (`false` for standard Wan).
+    /// Optional dynamic shifting via [`UniPCMultistepScheduler::set_timesteps_with_mu`].
     #[serde(default)]
     pub use_dynamic_shifting: bool,
     /// Indices where corrector update is skipped.
@@ -95,7 +95,6 @@ pub struct UniPCMultistepScheduler {
     sigmas: Vec<f32>,
     timesteps: Vec<f32>,
     model_outputs: Vec<Option<Array>>,
-    timestep_list: Vec<f32>,
     last_sample: Option<Array>,
     lower_order_nums: usize,
     this_order: usize,
@@ -105,13 +104,11 @@ pub struct UniPCMultistepScheduler {
 impl UniPCMultistepScheduler {
     /// Construct a new scheduler from config.
     pub fn new(config: UniPCMultistepConfig) -> Self {
-        let order = config.solver_order.max(1);
         Self {
             config,
             sigmas: Vec::new(),
             timesteps: Vec::new(),
-            model_outputs: vec![None; order],
-            timestep_list: vec![0.0; order],
+            model_outputs: Vec::new(),
             last_sample: None,
             lower_order_nums: 0,
             this_order: 1,
@@ -121,21 +118,58 @@ impl UniPCMultistepScheduler {
 
     /// Initialize sigma/timestep schedules for `num_inference_steps`.
     pub fn set_timesteps(&mut self, num_inference_steps: usize) -> Result<()> {
+        self.set_timesteps_with_mu(num_inference_steps, None)
+    }
+
+    /// Configure an exponential time shift with the caller's resolution-dependent
+    /// log shift `mu` when `use_dynamic_shifting` is enabled.
+    pub fn set_timesteps_with_mu(
+        &mut self,
+        num_inference_steps: usize,
+        mu: Option<f32>,
+    ) -> Result<()> {
+        if !self.config.use_flow_sigmas {
+            return Err(VideoError::InvalidConfig(
+                "Wan UniPC requires use_flow_sigmas=true (beta schedules are unsupported)".into(),
+            ));
+        }
+        let shift = if self.config.use_dynamic_shifting {
+            mu.ok_or_else(|| {
+                VideoError::InvalidInput(
+                    "dynamic UniPC shifting requires mu via set_timesteps_with_mu".into(),
+                )
+            })?
+            .exp()
+        } else {
+            self.config.flow_shift
+        };
         if num_inference_steps == 0 {
             return Err(VideoError::InvalidInput(
                 "num_inference_steps must be >= 1".into(),
             ));
         }
+        if self.config.num_train_timesteps < 2
+            || !shift.is_finite()
+            || shift <= 0.0
+            || self.config.solver_order == 0
+        {
+            return Err(VideoError::InvalidConfig(
+                "UniPC requires at least two training timesteps, a finite positive flow_shift and positive solver_order".into(),
+            ));
+        }
         let n = num_inference_steps;
-        let t_max = self.config.num_train_timesteps.max(1) as f32;
+        let t_max = self.config.num_train_timesteps as f32;
         let start = 1.0f32;
         let end = 1.0f32 / t_max;
 
-        let mut sigmas = Vec::with_capacity(n + 1);
+        let mut sigmas = Vec::new();
+        sigmas.try_reserve_exact(n.saturating_add(1)).map_err(|e| {
+            VideoError::InvalidInput(format!("cannot allocate {n} UniPC steps: {e}"))
+        })?;
         for i in 0..n {
             // Matches np.linspace(1, 1/T, n + 1)[:-1]
             let s = start + (end - start) * (i as f32) / (n as f32);
-            let shifted = self.config.flow_shift * s / (1.0 + (self.config.flow_shift - 1.0) * s);
+            let shifted = shift * s / ((1.0 - s) + shift * s);
             sigmas.push(shifted);
         }
         if let Some(first) = sigmas.first_mut()
@@ -144,18 +178,31 @@ impl UniPCMultistepScheduler {
             *first -= 1e-6;
         }
         let timesteps: Vec<f32> = sigmas.iter().map(|&s| (s * t_max).round()).collect();
-        let sigma_last = if self.config.final_sigmas_type == "sigma_min" {
-            *sigmas.last().unwrap_or(&0.0)
-        } else {
-            0.0
+        // Diffusers repeats the last inference sigma for sigma_min. The
+        // predictor handles that zero-width interval as the identity.
+        let sigma_last = match self.config.final_sigmas_type.as_str() {
+            "sigma_min" => sigmas[n - 1],
+            "zero" => 0.0,
+            other => {
+                return Err(VideoError::InvalidConfig(format!(
+                    "unsupported final_sigmas_type '{other}'"
+                )));
+            }
         };
+        if sigmas.iter().any(|&s| !(0.0 < s && s < 1.0)) || sigmas.windows(2).any(|s| s[0] <= s[1])
+        {
+            return Err(VideoError::InvalidConfig(
+                "UniPC requires strictly decreasing finite sigmas below one".into(),
+            ));
+        }
+
         sigmas.push(sigma_last);
 
-        let order = self.config.solver_order.max(1);
+        // There can never be more history than inference steps.
+        let order = self.config.solver_order.min(n);
         self.sigmas = sigmas;
         self.timesteps = timesteps;
         self.model_outputs = vec![None; order];
-        self.timestep_list = vec![0.0; order];
         self.last_sample = None;
         self.lower_order_nums = 0;
         self.this_order = 1;
@@ -242,19 +289,31 @@ impl UniPCMultistepScheduler {
         let out = model_output.as_dtype(Dtype::Float32.as_i32());
         let sigma_t = self.sigmas[self.step_index];
         let (alpha_t, _) = Self::alpha_sigma(f64::from(sigma_t));
+        let alpha = || Array::from_f32(alpha_t as f32);
+        let sigma = || Array::from_f32(sigma_t);
+        // For rectified flow, x = alpha*x0 + sigma*epsilon and
+        // v = epsilon - x0. Either solver can consume a flow velocity.
+        match (self.config.predict_x0, self.config.prediction_type.as_str()) {
+            (true, "flow_prediction") => Ok(s.subtract(&out.multiply(&sigma()))),
+            (false, "flow_prediction") => Ok(s.add(&out.multiply(&alpha()))),
+            (true, "epsilon") => Ok(s.subtract(&out.multiply(&sigma())).divide(&alpha())),
+            (false, "sample") => Ok(s.subtract(&out.multiply(&alpha())).divide(&sigma())),
+            (true, "sample") | (false, "epsilon") => Ok(out),
+            (true, "v_prediction") => Ok(s.multiply(&alpha()).subtract(&out.multiply(&sigma()))),
+            (false, "v_prediction") => Ok(out.multiply(&alpha()).add(&s.multiply(&sigma()))),
+            (_, other) => Err(VideoError::InvalidConfig(format!(
+                "unsupported UniPC prediction_type '{other}'"
+            ))),
+        }
+    }
+
+    // Diffusers' UniP and UniC updates share these coefficients. The
+    // epsilon solver swaps alpha and sigma in both the base and residual.
+    fn coefficients(&self, source: f64, target: f64) -> (f64, f64) {
         if self.config.predict_x0 {
-            match self.config.prediction_type.as_str() {
-                "flow_prediction" => Ok(s.subtract(&out.multiply(&Array::from_f32(sigma_t)))),
-                "epsilon" => Ok(s
-                    .subtract(&out.multiply(&Array::from_f32(sigma_t)))
-                    .divide(&Array::from_f32(alpha_t as f32))),
-                "sample" => Ok(out),
-                other => Err(VideoError::InvalidConfig(format!(
-                    "unsupported UniPC prediction_type '{other}'"
-                ))),
-            }
+            (target / source, 1.0 - target)
         } else {
-            Ok(out)
+            ((1.0 - target) / (1.0 - source), target)
         }
     }
 
@@ -272,10 +331,7 @@ impl UniPCMultistepScheduler {
             .ok_or_else(|| VideoError::InvalidInput("missing m0 in UniC".into()))?;
         let sigma_t = f64::from(self.sigmas[self.step_index]);
         let sigma_s0 = f64::from(self.sigmas[self.step_index - 1]);
-        if sigma_t <= 0.0 && self.config.predict_x0 {
-            return Ok(m0.clone());
-        }
-        let (alpha_t, sigma_t) = Self::alpha_sigma(sigma_t);
+        let (sample_scale, model_scale) = self.coefficients(sigma_s0, sigma_t);
         let lambda_t = Self::lambda_of(sigma_t);
         let lambda_s0 = Self::lambda_of(sigma_s0);
         let h = lambda_t - lambda_s0;
@@ -315,15 +371,15 @@ impl UniPCMultistepScheduler {
 
         let x = last_sample.as_dtype(Dtype::Float32.as_i32());
         let x_t_ = x
-            .multiply(&Array::from_f32((sigma_t / sigma_s0) as f32))
-            .subtract(&m0.multiply(&Array::from_f32((alpha_t * h_phi_1) as f32)));
+            .multiply(&Array::from_f32(sample_scale as f32))
+            .subtract(&m0.multiply(&Array::from_f32((model_scale * h_phi_1) as f32)));
         let mut corr_res = this_model_output
             .subtract(m0)
             .multiply(&Array::from_f32(rhos_c[order - 1] as f32));
         for (k, d1) in d1s.iter().enumerate() {
             corr_res = corr_res.add(&d1.multiply(&Array::from_f32(rhos_c[k] as f32)));
         }
-        let res = x_t_.subtract(&corr_res.multiply(&Array::from_f32((alpha_t * b_h) as f32)));
+        let res = x_t_.subtract(&corr_res.multiply(&Array::from_f32((model_scale * b_h) as f32)));
         Ok(res.as_dtype(this_sample.dtype().as_i32()))
     }
 
@@ -336,14 +392,24 @@ impl UniPCMultistepScheduler {
         let sigma_t_raw = f64::from(self.sigmas[self.step_index + 1]);
         let sigma_s0_raw = f64::from(self.sigmas[self.step_index]);
 
-        // Final step reaches sigma_t = 0.0: in flow-matching x0-prediction, the exact
-        // analytical limit (h -> +inf, hh -> -inf, expm1(hh) -> -1, sigma_t / sigma_s0 -> 0)
-        // is `m0` (clean prediction).
-        if sigma_t_raw <= 0.0 && self.config.predict_x0 {
-            return Ok(m0.as_dtype(sample.dtype().as_i32()));
+        if sigma_t_raw == sigma_s0_raw {
+            return Ok(sample.clone());
         }
-
-        let (alpha_t, sigma_t) = Self::alpha_sigma(sigma_t_raw);
+        if sigma_t_raw == 0.0 {
+            // At zero sigma, h diverges. Return the clean sample directly
+            // to avoid the indeterminate product sigma_t * expm1(h).
+            let clean = if self.config.predict_x0 {
+                m0.clone()
+            } else {
+                sample
+                    .as_dtype(Dtype::Float32.as_i32())
+                    .subtract(&m0.multiply(&Array::from_f32(sigma_s0_raw as f32)))
+                    .divide(&Array::from_f32((1.0 - sigma_s0_raw) as f32))
+            };
+            return Ok(clean.as_dtype(sample.dtype().as_i32()));
+        }
+        let sigma_t = sigma_t_raw;
+        let (sample_scale, model_scale) = self.coefficients(sigma_s0_raw, sigma_t);
         let lambda_t = Self::lambda_of(sigma_t);
         let lambda_s0 = Self::lambda_of(sigma_s0_raw);
         let h = lambda_t - lambda_s0;
@@ -390,8 +456,8 @@ impl UniPCMultistepScheduler {
 
         let x = sample.as_dtype(Dtype::Float32.as_i32());
         let x_t_ = x
-            .multiply(&Array::from_f32((sigma_t / sigma_s0_raw) as f32))
-            .subtract(&m0.multiply(&Array::from_f32((alpha_t * h_phi_1) as f32)));
+            .multiply(&Array::from_f32(sample_scale as f32))
+            .subtract(&m0.multiply(&Array::from_f32((model_scale * h_phi_1) as f32)));
         let out = if d1s.is_empty() {
             x_t_
         } else {
@@ -399,7 +465,7 @@ impl UniPCMultistepScheduler {
             for (k, d1) in d1s.iter().enumerate().skip(1) {
                 pred_res = pred_res.add(&d1.multiply(&Array::from_f32(rhos_p[k] as f32)));
             }
-            x_t_.subtract(&pred_res.multiply(&Array::from_f32((alpha_t * b_h) as f32)))
+            x_t_.subtract(&pred_res.multiply(&Array::from_f32((model_scale * b_h) as f32)))
         };
         Ok(out.as_dtype(sample.dtype().as_i32()))
     }
@@ -433,12 +499,10 @@ impl UniPCMultistepScheduler {
         let len = self.model_outputs.len();
         for i in 0..len - 1 {
             self.model_outputs[i] = self.model_outputs[i + 1].take();
-            self.timestep_list[i] = self.timestep_list[i + 1];
         }
         self.model_outputs[len - 1] = Some(model_output_convert);
-        self.timestep_list[len - 1] = self.timesteps[self.step_index];
 
-        let max_order = self.config.solver_order.max(1);
+        let max_order = len;
         let this_order = if self.config.lower_order_final {
             max_order.min(self.timesteps.len() - self.step_index)
         } else {
@@ -491,8 +555,7 @@ impl WanScheduler {
 
         if use_euler {
             let mut cfg = if let Some(val) = scheduler_json {
-                serde_json::from_value::<FlowMatchEulerDiscreteConfig>(val.clone())
-                    .unwrap_or_default()
+                serde_json::from_value::<FlowMatchEulerDiscreteConfig>(val.clone())?
             } else {
                 FlowMatchEulerDiscreteConfig::default()
             };
@@ -503,29 +566,85 @@ impl WanScheduler {
                     .map(|s| s as f32)
                     .unwrap_or(5.0)
             });
+            if flow_shift_override.is_some() {
+                cfg.use_dynamic_shifting = false;
+            }
             Ok(Self::Euler {
                 inner: FlowMatchEulerDiscreteScheduler::new(cfg),
                 step_index: 0,
             })
         } else {
             let mut cfg = if let Some(val) = scheduler_json {
-                serde_json::from_value::<UniPCMultistepConfig>(val.clone()).unwrap_or_default()
+                serde_json::from_value::<UniPCMultistepConfig>(val.clone())?
             } else {
                 UniPCMultistepConfig::default()
             };
             if let Some(shift) = flow_shift_override {
                 cfg.flow_shift = shift;
+                cfg.use_dynamic_shifting = false;
             }
             Ok(Self::UniPc(Box::new(UniPCMultistepScheduler::new(cfg))))
         }
     }
 
+    /// Build the schedule for a Wan latent patch sequence. A dynamic
+    /// checkpoint must specify both reference lengths and their log shifts.
+    /// Image defaults would extrapolate far beyond the video training grid.
+    pub fn for_sequence(
+        kind: crate::config::WanSchedulerKind,
+        flow_shift_override: Option<f32>,
+        scheduler_json: Option<&serde_json::Value>,
+        steps: usize,
+        patches: usize,
+    ) -> Result<Self> {
+        let mut scheduler = Self::from_config(kind, flow_shift_override, scheduler_json)?;
+        let dynamic = match &scheduler {
+            Self::UniPc(u) => u.config.use_dynamic_shifting,
+            Self::Euler { inner, .. } => inner.config().use_dynamic_shifting,
+        };
+        let mu = if dynamic {
+            let json = scheduler_json.ok_or_else(|| {
+                VideoError::InvalidConfig("missing dynamic shift parameters".into())
+            })?;
+            let cfg: FlowMatchEulerDiscreteConfig = serde_json::from_value(json.clone())?;
+            if [
+                "base_image_seq_len",
+                "max_image_seq_len",
+                "base_shift",
+                "max_shift",
+            ]
+            .iter()
+            .any(|key| json.get(key).is_none())
+                || cfg.base_image_seq_len == 0
+                || cfg.max_image_seq_len <= cfg.base_image_seq_len
+                || patches == 0
+                || json
+                    .get("time_shift_type")
+                    .is_some_and(|v| v != "exponential")
+            {
+                return Err(VideoError::InvalidConfig(
+                    "dynamic Wan shifting needs exponential base_shift and max_shift with increasing base_image_seq_len and max_image_seq_len, or an explicit flow_shift override".into(),
+                ));
+            }
+            Some(pmetal_image::calculate_dynamic_shift(patches, &cfg))
+        } else {
+            None
+        };
+        scheduler.set_timesteps_with_mu(steps, mu)?;
+        Ok(scheduler)
+    }
+
     /// Initialize discrete timesteps (`0..=1000` scale).
     pub fn set_timesteps(&mut self, steps: usize) -> Result<()> {
+        self.set_timesteps_with_mu(steps, None)
+    }
+
+    /// Configure the inference grid with a resolution-dependent log shift.
+    pub fn set_timesteps_with_mu(&mut self, steps: usize, mu: Option<f32>) -> Result<()> {
         match self {
-            Self::UniPc(u) => u.set_timesteps(steps),
+            Self::UniPc(u) => u.set_timesteps_with_mu(steps, mu),
             Self::Euler { inner, step_index } => {
-                inner.set_timesteps(steps, None)?;
+                inner.set_timesteps(steps, mu)?;
                 *step_index = 0;
                 Ok(())
             }
@@ -569,6 +688,124 @@ impl WanScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimum_sigma_repeats_the_last_step_and_history_is_bounded() {
+        let mut sched = UniPCMultistepScheduler::new(UniPCMultistepConfig {
+            final_sigmas_type: "sigma_min".into(),
+            solver_order: usize::MAX,
+            ..Default::default()
+        });
+        sched.set_timesteps(3).unwrap();
+        assert_eq!(sched.model_outputs.len(), 3);
+        assert!(sched.sigmas()[..3].windows(2).all(|s| s[0] > s[1]));
+        assert_eq!(sched.sigmas()[3], sched.sigmas()[2]);
+        assert!(sched.set_timesteps(usize::MAX).is_err());
+        assert_eq!(sched.timesteps().len(), 3);
+    }
+
+    #[test]
+    fn wan_sequence_grid_uses_video_anchors_or_an_explicit_override() {
+        use crate::config::WanSchedulerKind::{Euler, UniPc};
+        for kind in [Euler, UniPc] {
+            let mut config = serde_json::json!({
+                "use_dynamic_shifting":true,
+                "base_image_seq_len":1024, "max_image_seq_len":3072,
+                "base_shift":0.0, "max_shift":2.0
+            });
+            let grid = |cfg: &serde_json::Value, shift| {
+                WanScheduler::for_sequence(kind, shift, Some(cfg), 5, 2048)
+            };
+            let dynamic = grid(&config, None).unwrap();
+            let fixed = grid(&config, Some(1_f32.exp())).unwrap();
+            assert_eq!(dynamic.sigmas(), fixed.sigmas());
+            config["max_image_seq_len"] = 1024.into();
+            assert!(grid(&config, None).is_err());
+            assert_eq!(
+                grid(&config, Some(1_f32.exp())).unwrap().sigmas(),
+                fixed.sigmas()
+            );
+            assert!(grid(&serde_json::json!({"use_dynamic_shifting": true}), None).is_err());
+        }
+    }
+
+    #[test]
+    fn dynamic_shift_matches_the_equivalent_static_grid() {
+        let mut sched = UniPCMultistepScheduler::new(UniPCMultistepConfig {
+            use_dynamic_shifting: true,
+            ..Default::default()
+        });
+        assert!(sched.set_timesteps(5).is_err());
+        sched.set_timesteps_with_mu(5, Some(2.0_f32.ln())).unwrap();
+        let mut fixed = UniPCMultistepScheduler::new(UniPCMultistepConfig {
+            flow_shift: 2.0,
+            ..Default::default()
+        });
+        fixed.set_timesteps(5).unwrap();
+        assert_eq!(sched.sigmas(), fixed.sigmas());
+        let mut non_flow = UniPCMultistepScheduler::new(UniPCMultistepConfig {
+            use_flow_sigmas: false,
+            ..Default::default()
+        });
+        assert!(non_flow.set_timesteps(5).is_err());
+    }
+
+    #[test]
+    fn noise_and_data_updates_use_dual_coefficients() {
+        // sigma_s=3/4, sigma_t=1/2 gives exp(h)=3. For bh2 the
+        // model and correction multipliers both equal scale * expm1(±h).
+        for (predict_x0, ratio, weight) in [(false, 2.0, 1.0), (true, 2.0 / 3.0, -1.0 / 3.0)] {
+            let sched = UniPCMultistepScheduler::new(UniPCMultistepConfig {
+                predict_x0,
+                ..Default::default()
+            });
+            let (sample_scale, model_scale) = sched.coefficients(0.75, 0.5);
+            let h =
+                UniPCMultistepScheduler::lambda_of(0.5) - UniPCMultistepScheduler::lambda_of(0.75);
+            let bh = sched.bh_factor(if predict_x0 { -h } else { h }).unwrap();
+            assert!((sample_scale - ratio).abs() < 1e-12);
+            assert!((model_scale * bh - weight).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn noise_solver_tracks_a_known_flow_through_both_endpoints() {
+        // x0 = 1 and epsilon = 0 give x(sigma) = 1 - sigma, velocity -1.
+        for terminal in ["zero", "sigma_min"] {
+            for (prediction, value) in
+                [("epsilon", 0.0), ("sample", 1.0), ("flow_prediction", -1.0)]
+            {
+                let mut sched = UniPCMultistepScheduler::new(UniPCMultistepConfig {
+                    predict_x0: false,
+                    prediction_type: prediction.into(),
+                    final_sigmas_type: terminal.into(),
+                    ..Default::default()
+                });
+                sched.set_timesteps(6).unwrap();
+                let mut x = Array::from_f32_slice(&[1.0 - sched.sigmas()[0]], &[1]);
+                let output = Array::from_f32_slice(&[value], &[1]);
+                for i in 1..=6 {
+                    x = sched.step(&output, &x).unwrap();
+                    x.eval();
+                    let actual = x.as_slice::<f32>()[0];
+                    let expected = 1.0 - sched.sigmas()[i];
+                    assert!(
+                        (actual - expected).abs() < 1e-5,
+                        "{terminal} {prediction} step {i}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_scheduler_json_is_not_silently_defaulted() {
+        let cfg = serde_json::json!({"num_train_timesteps": "bad"});
+        use crate::config::WanSchedulerKind;
+        for kind in [WanSchedulerKind::Euler, WanSchedulerKind::UniPc] {
+            assert!(WanScheduler::from_config(kind, None, Some(&cfg)).is_err());
+        }
+    }
 
     #[test]
     fn unipc_schedule_and_linear_flow_ode_converges() {

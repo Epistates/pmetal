@@ -2,7 +2,7 @@
 //!
 //! A `model_type` maps to one [`ModelArchitecture`] or to none. There is no
 //! "close enough": a name that merely contains `qwen`, `mistral` or `deepseek`
-//! used to run as that family, so a Qwen3-VL, a Mistral3 wrapper or a DeepSeek
+//! used to run as that family, so a Qwen Omni, a Mistral3 wrapper or a DeepSeek
 //! V4 loaded into a decoder that is not theirs, and either failed the weight
 //! audit with a count of tensors nothing consumed, or loaded and computed
 //! something else. A family pmetal does not implement is now declined by name
@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use crate::dispatcher::ModelArchitecture;
 use pmetal_core::model_type::{
     architecture_spec_for_class, architecture_spec_for_model_type, canonical_model_type,
-    config_architectures, effective_model_type, unsupported_family,
+    config_architectures, effective_model_type, resolve_architecture,
 };
 use pmetal_runtime::compat::Exception;
 
@@ -124,34 +124,20 @@ impl ModelArchitecture {
     /// declares `DeepseekV3ForCausalLM`). Only a type pmetal has never heard of
     /// falls back to the class names, which are matched whole.
     ///
-    /// This sees no `index_topk`, so it cannot tell a DeepSeek-V3.2 that reuses
-    /// the `deepseek_v3` type; [`resolve_config`](Self::resolve_config) can.
     pub fn resolve(model_type: &str, architectures: &[String]) -> Result<Self, UnsupportedModel> {
-        let canonical = canonical_model_type(model_type);
-        if let Some(arch) = Self::from_model_type(&canonical) {
+        let resolution = resolve_architecture(model_type, architectures);
+        if let Ok(Some(spec)) = resolution
+            && let Some(arch) = Self::from_spec_id(spec.id)
+        {
             return Ok(arch);
         }
-        let refused = |family: pmetal_core::model_type::UnsupportedFamily| UnsupportedModel {
-            model_type: canonical.clone(),
+        let refusal = resolution.err();
+        Err(UnsupportedModel {
+            model_type: canonical_model_type(model_type),
             architectures: architectures.to_vec(),
-            family: Some(family.family),
-            reason: Some(family.reason),
-        };
-        if let Some(family) = unsupported_family(&canonical, &[]) {
-            return Err(refused(family));
-        }
-        if let Some(arch) = Self::from_architectures(architectures) {
-            return Ok(arch);
-        }
-        match unsupported_family("", architectures) {
-            Some(family) => Err(refused(family)),
-            None => Err(UnsupportedModel {
-                model_type: canonical,
-                architectures: architectures.to_vec(),
-                family: None,
-                reason: None,
-            }),
-        }
+            family: refusal.map(|r| r.family),
+            reason: refusal.map(|r| r.reason),
+        })
     }
 
     /// [`resolve`](Self::resolve) a parsed `config.json`: its effective

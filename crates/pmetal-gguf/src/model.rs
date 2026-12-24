@@ -91,14 +91,26 @@ fn split_keys(content: &GgufContent) -> Result<Option<(u64, u64, Option<i64>)>, 
             ))),
         }
     };
-    let (Some(no), Some(count)) = (as_u(SPLIT_NO)?, as_u(SPLIT_COUNT)?) else {
-        return Ok(None);
+    let (no, count) = match (as_u(SPLIT_NO)?, as_u(SPLIT_COUNT)?) {
+        (None, None) if content.get_metadata(SPLIT_TENSORS_COUNT).is_none() => return Ok(None),
+        (Some(no), Some(count)) if no < count => (no, count),
+        (Some(no), Some(count)) => {
+            return Err(GgufReadError::Split(format!(
+                "split.no {no} must be less than split.count {count}"
+            )));
+        }
+        _ => {
+            return Err(GgufReadError::Split(
+                "split.no and split.count must both be present".into(),
+            ));
+        }
     };
     let total = match content.get_metadata(SPLIT_TENSORS_COUNT) {
-        Some(MetadataValue::Int32(v)) => Some(i64::from(*v)),
-        Some(MetadataValue::Uint32(v)) => Some(i64::from(*v)),
-        Some(MetadataValue::Int64(v)) => Some(*v),
-        _ => None,
+        Some(MetadataValue::Int64(v)) if *v >= 0 => Some(*v),
+        _ => as_u(SPLIT_TENSORS_COUNT)?
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| GgufReadError::Split("split.tensors.count exceeds i64".into()))?,
     };
     Ok(Some((no, count, total)))
 }
@@ -215,19 +227,13 @@ impl GgufModel {
         let Some((no, count, _)) = split_keys(&first.content)? else {
             return Self::from_shards(vec![first]);
         };
-        if count <= 1 {
+        if count == 1 {
             return Self::from_shards(vec![first]);
         }
         const MAX_GGUF_SHARDS: u64 = 4096;
         if count > MAX_GGUF_SHARDS {
             return Err(GgufReadError::Split(format!(
                 "{} declares {count} shards (exceeds limit {MAX_GGUF_SHARDS})",
-                path.display()
-            )));
-        }
-        if no >= count {
-            return Err(GgufReadError::Split(format!(
-                "{} is shard {no} of {count}",
                 path.display()
             )));
         }
@@ -262,9 +268,9 @@ impl GgufModel {
 
     /// Check a set of shards for consistency and index their tensors.
     fn from_shards(mut shards: Vec<Shard>) -> Result<Self, GgufReadError> {
-        if shards.len() > 1 {
+        if shards.len() > 1 || shards[0].content.get_metadata(SPLIT_COUNT).is_some() {
             let count = shards.len() as u64;
-            let mut declared_total = None;
+            let actual: usize = shards.iter().map(|s| s.content.num_tensors()).sum();
             for (i, shard) in shards.iter().enumerate() {
                 let (no, shard_count, total) = split_keys(&shard.content)?.ok_or_else(|| {
                     GgufReadError::Split(format!(
@@ -278,13 +284,12 @@ impl GgufModel {
                         shard.path.display()
                     )));
                 }
-                declared_total = declared_total.or(total);
-            }
-            if let Some(total) = declared_total {
-                let actual: usize = shards.iter().map(|s| s.content.num_tensors()).sum();
-                if i64::try_from(actual).ok() != Some(total) {
+                if let Some(total) = total
+                    && i64::try_from(actual).ok() != Some(total)
+                {
                     return Err(GgufReadError::Split(format!(
-                        "the shards hold {actual} tensors but split.tensors.count says {total}"
+                        "the shards hold {actual} tensors but {} says split.tensors.count is {total}",
+                        shard.path.display()
                     )));
                 }
             }
@@ -491,6 +496,36 @@ mod tests {
             GgufModel::open(&first),
             Err(GgufReadError::Split(msg)) if msg.contains("split.tensors.count")
         ));
+    }
+
+    #[test]
+    fn split_metadata_must_be_complete_and_consistent_on_every_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("incomplete.gguf");
+        let mut builder = GgufBuilder::with_model("llama", "m");
+        builder.add_metadata(SPLIT_COUNT, MetadataValue::Uint16(2));
+        std::fs::write(&path, builder.build_to_bytes().unwrap()).unwrap();
+        assert!(matches!(
+            GgufModel::open(path),
+            Err(GgufReadError::Split(_))
+        ));
+
+        for split in [(1, 1, 0), (0, 0, 0), (0, 1, 2)] {
+            let file = write_shard(dir.path(), "invalid.gguf", Some(split), &[]);
+            assert!(matches!(
+                GgufModel::open(file),
+                Err(GgufReadError::Split(_))
+            ));
+        }
+
+        let first = write_shard(dir.path(), "m-1-of-2.gguf", Some((0, 2, 1)), &[]);
+        let second = write_shard(dir.path(), "m-2-of-2.gguf", Some((1, 2, 2)), &[("a", 1.0)]);
+        for file in [first, second] {
+            assert!(matches!(
+                GgufModel::open(file),
+                Err(GgufReadError::Split(msg)) if msg.contains("split.tensors.count")
+            ));
+        }
     }
 
     #[test]

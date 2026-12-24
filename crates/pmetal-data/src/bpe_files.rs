@@ -18,7 +18,7 @@ use pmetal_core::{PMetalError, Result};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use tokenizers::{AddedToken, Tokenizer as HfTokenizer, models::bpe::Vocab};
+use tokenizers_legacy::{AddedToken, Tokenizer as HfTokenizer, models::bpe::Vocab};
 
 /// Whether `dir` holds a tokenizer in this form.
 pub(crate) fn present(dir: &Path) -> bool {

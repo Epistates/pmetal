@@ -16,15 +16,6 @@ pub(crate) async fn run_tokenize(
     text_column: &str,
     docs_per_shard: usize,
 ) -> anyhow::Result<()> {
-    // --- Tokenizer loading ---------------------------------------------------
-    // The Rust `tokenizers` crate (0.22.x) only supports local files — it does
-    // not include the HuggingFace Hub HTTP client that the Python bindings bundle.
-    // Accepted forms for --tokenizer:
-    //   - /path/to/tokenizer.json          (direct file)
-    //   - /path/to/model-dir               (directory containing tokenizer.json)
-    //   - Qwen/Qwen3-0.6B                  (HF model id — must already be downloaded
-    //                                        via `pmetal download`; we resolve the
-    //                                        local cache path automatically)
     let tokenizer = load_tokenizer(tokenizer_id, &pmetal_hub::DownloadOptions::default()).await?;
 
     let bar = ProgressBar::new_spinner();
@@ -70,7 +61,7 @@ pub(crate) async fn run_tokenize(
 async fn load_tokenizer(
     spec: &str,
     options: &pmetal_hub::DownloadOptions,
-) -> anyhow::Result<tokenizers::Tokenizer> {
+) -> anyhow::Result<pmetal_data::TokenizerEngine> {
     let p = Path::new(spec);
     let file = if p.is_file() {
         p.to_path_buf()
@@ -96,7 +87,7 @@ async fn load_tokenizer(
              the path of a tokenizer.json or of a model directory"
         );
     };
-    tokenizers::Tokenizer::from_file(&file)
+    pmetal_data::TokenizerEngine::from_file(&file)
         .map_err(|e| anyhow::anyhow!("failed to load tokenizer from '{}': {e}", file.display()))
 }
 

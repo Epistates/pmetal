@@ -39,7 +39,9 @@ use crate::inline_array::RawBuf;
 use crate::{RuntimeError, RuntimeResult};
 
 use super::attention::plan_blocks;
-use super::config::{TurboQuantConfig, TurboQuantTensorConfig, eviction_chunk};
+use super::config::{
+    ENCODE_PIECE_TOKENS, FRAME_MIN_TOKENS, TurboQuantConfig, TurboQuantTensorConfig,
+};
 use super::kernels::param;
 use super::state::TurboQuantState;
 use super::store::{ColdStore, DenseStore, KeyFrame};
@@ -47,12 +49,6 @@ use super::store::{ColdStore, DenseStore, KeyFrame};
 /// Tokens the channel ranking needs to be a spread and not one token's
 /// values.
 const RANKING_MIN_TOKENS: usize = 16;
-
-/// Tokens quantized per piece when compressing a long run into the cold stores.
-const ENCODE_PIECE_TOKENS: usize = 4096;
-
-/// Fewest tokens required to calibrate a real [`KeyFrame`].
-const FRAME_MIN_TOKENS: usize = 16;
 
 /// Metal threadgroup memory budget (32 KiB on Apple Silicon).
 const THREADGROUP_MEMORY: usize = 32 * 1024;
@@ -874,11 +870,7 @@ impl MixedQuantizedKvCache {
             };
             let key_channels = Channels::rank(keys, plan.keys.outliers, self.config.center_keys)?;
             let value_channels = Channels::rank(values, plan.values.outliers, false)?;
-            let conditioned = self.config.center_keys || self.config.scale_key_channels;
-            let ring_capacity = self.config.recent_window.map_or_else(
-                || if conditioned { FRAME_MIN_TOKENS } else { 0 },
-                |w| w + eviction_chunk(w),
-            );
+            let ring_capacity = self.config.ring_capacity()?;
             self.dense = Some(DenseStore::new(
                 layout.kv_rows(),
                 layout.dim,
@@ -951,7 +943,7 @@ impl MixedQuantizedKvCache {
             let rest_v = slice_tokens_3d(&values_split, kv_rows, to_sink, seq, layout.value_dim);
             match window {
                 None => {
-                    let conditioned = self.config.center_keys || self.config.scale_key_channels;
+                    let conditioned = self.config.conditions_keys();
                     let need_frame = conditioned
                         && self
                             .cold_regular
@@ -1057,7 +1049,7 @@ impl MixedQuantizedKvCache {
         cold_out.reserve(&state.outlier.keys, &state.outlier.values, n);
         cold_reg.reserve(&state.regular.keys, &state.regular.values, n);
 
-        let conditioned = self.config.center_keys || self.config.scale_key_channels;
+        let conditioned = self.config.conditions_keys();
         if conditioned && (cold_out.frame.is_none() || cold_reg.frame.is_none()) {
             if n < FRAME_MIN_TOKENS {
                 if cold_out.frame.is_none() {

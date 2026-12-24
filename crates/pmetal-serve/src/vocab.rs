@@ -9,16 +9,7 @@
 //! which tokens may come next.
 
 use pmetal_data::Tokenizer;
-use tokenizers::DecoderWrapper;
-
-/// How a vocabulary spells bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Alphabet {
-    /// GPT-2's byte-to-character table.
-    ByteLevel,
-    /// SentencePiece: `▁` for a space, `<0xNN>` for a raw byte.
-    ByteFallback { space: char },
-}
+use pmetal_data::tokenizer::{ByteAlphabet as Alphabet, byte_level_chars};
 
 /// The byte string of every token id of a tokenizer, and which ids are
 /// special (they add no text of their own).
@@ -28,68 +19,13 @@ pub struct ByteVocab {
     special: Vec<bool>,
 }
 
-fn is_self_mapped(c: char) -> bool {
-    matches!(c, '!'..='~' | '\u{00A1}'..='\u{00AC}' | '\u{00AE}'..='\u{00FF}')
-}
-
-/// GPT-2's table from a stand-in character to the byte it stands for.
-fn byte_level_chars() -> std::collections::HashMap<char, u8> {
-    let mut map = std::collections::HashMap::new();
-    let mut next = 0x100u32;
-    for byte in 0..=255u8 {
-        let c = byte as char;
-        if is_self_mapped(c) {
-            map.insert(c, byte);
-        } else {
-            map.insert(char::from_u32(next).expect("a scalar value"), byte);
-            next += 1;
-        }
-    }
-    map
-}
-
-fn alphabet_of(decoder: Option<&DecoderWrapper>) -> Option<Alphabet> {
-    fn scan(decoder: &DecoderWrapper, found: &mut Option<Alphabet>, space: &mut char) {
-        match decoder {
-            DecoderWrapper::ByteLevel(_) => *found = Some(Alphabet::ByteLevel),
-            DecoderWrapper::ByteFallback(_) => {
-                *found = Some(Alphabet::ByteFallback { space: '\u{2581}' });
-            }
-            DecoderWrapper::Replace(replace) if replace.content == " " => {
-                // The pattern has no accessor; its serialization names it.
-                if let Ok(value) = serde_json::to_value(replace) {
-                    if let Some(pattern) = value["pattern"]["String"].as_str() {
-                        let mut chars = pattern.chars();
-                        if let (Some(c), None) = (chars.next(), chars.next()) {
-                            *space = c;
-                        }
-                    }
-                }
-            }
-            DecoderWrapper::Sequence(sequence) => {
-                for inner in sequence.get_decoders() {
-                    scan(inner, found, space);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut found = None;
-    let mut space = '\u{2581}';
-    scan(decoder?, &mut found, &mut space);
-    match found {
-        Some(Alphabet::ByteFallback { .. }) => Some(Alphabet::ByteFallback { space }),
-        other => other,
-    }
-}
-
 impl ByteVocab {
     /// The byte table of `tokenizer`, `None` when its decoder is neither
     /// byte-level nor SentencePiece-style (a word-level vocabulary has no
     /// byte spelling to recover).
     pub fn from_tokenizer(tokenizer: &Tokenizer) -> Option<Self> {
         let inner = tokenizer.inner();
-        let alphabet = alphabet_of(inner.get_decoder())?;
+        let alphabet = inner.byte_alphabet()?;
         let size = inner.get_vocab_size(true);
         let mut bytes = vec![Vec::new(); size];
         let mut special = vec![false; size];
@@ -109,7 +45,7 @@ impl ByteVocab {
             }
         }
         for id in 0..size {
-            if special[id] {
+            if special[id] || !bytes[id].is_empty() {
                 continue;
             }
             let Some(name) = inner.id_to_token(id as u32) else {
@@ -122,8 +58,6 @@ impl ByteVocab {
                         name.chars().map(|c| chars.get(&c).copied()).collect();
                     match spelled {
                         Some(spelled) => spelled,
-                        // An added token the loop above already spelled.
-                        None if !bytes[id].is_empty() => continue,
                         None => {
                             special[id] = true;
                             continue;

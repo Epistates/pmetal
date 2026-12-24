@@ -52,6 +52,65 @@ pub fn effective_model_type(config: &Value) -> Option<String> {
     stated(config).or_else(|| config.get("text_config").and_then(stated))
 }
 
+/// Resolve the text tower's token window for inference and memory planning.
+/// Architecture-specific aliases take precedence over wrapper defaults.
+/// A static YaRN extension is measured from its original context so a
+/// checkpoint which already declares the stretched length is not scaled twice.
+pub fn context_window_from_config(config: &Value) -> Option<u32> {
+    fn positive(value: &Value) -> Option<u32> {
+        u32::try_from(value.as_u64()?).ok().filter(|&n| n > 0)
+    }
+    let text = ["text_config", "language_config", "llm_config"]
+        .into_iter()
+        .find_map(|key| config.get(key).filter(|v| v.is_object()));
+    let sources = text.into_iter().chain(std::iter::once(config));
+    let declared = sources.clone().find_map(|c| {
+        [
+            "max_position_embeddings",
+            "max_sequence_length",
+            "max_seq_len",
+            "max_seq_length",
+            "seq_length",
+            "n_positions",
+            "n_ctx",
+            "context_length",
+        ]
+        .into_iter()
+        .find_map(|key| positive(c.get(key)?))
+    });
+    let rope = sources.clone().find_map(|c| {
+        ["rope_parameters", "rope_scaling"]
+            .into_iter()
+            .find_map(|key| {
+                let params = c.get(key)?;
+                let rope = params.get("full_attention").unwrap_or(params);
+                let kind = rope
+                    .get("rope_type")
+                    .and_then(Value::as_str)
+                    .or_else(|| rope.get("type")?.as_str())?;
+                Some((kind, rope))
+            })
+    });
+    let stretched = rope.and_then(|(kind, rope)| {
+        if kind != "yarn" {
+            return None;
+        }
+        let original = rope
+            .get("original_max_position_embeddings")
+            .and_then(positive)
+            .or_else(|| {
+                sources
+                    .clone()
+                    .find_map(|c| positive(c.get("original_max_position_embeddings")?))
+            })
+            .or(declared)?;
+        let factor = rope.get("factor")?.as_f64()?;
+        let size = f64::from(original) * factor;
+        (factor >= 1.0 && size <= f64::from(u32::MAX)).then_some(size as u32)
+    });
+    declared.max(stretched)
+}
+
 /// The class names in the config's `architectures` array, as written.
 pub fn config_architectures(config: &Value) -> Vec<String> {
     config
@@ -105,7 +164,7 @@ const VISION_WRAPPER: &str =
 const AUDIO_MODEL: &str = "it is a speech or audio model, not a text decoder";
 
 /// Every family declined by name. Where a refused type is spelled like a
-/// supported one (`qwen3_vl` beside `qwen3`, `deepseek_v4` beside
+/// supported one (`qwen2_moe` beside `qwen2`, `deepseek_v4` beside
 /// `deepseek_v3`) it stays here so a rename of either side cannot quietly
 /// route it to the neighbour: the tests hold the two tables disjoint.
 const REFUSALS: &[Refusal] = &[
@@ -601,20 +660,36 @@ pub fn unsupported_family(model_type: &str, architectures: &[String]) -> Option<
     })
 }
 
-/// The family a config is declined as, for a caller that cannot see which
-/// types pmetal supports (the Hub estimate): by `model_type`, by class name only
-/// when the config states no type, and a `deepseek_v3` carrying an
-/// `index_topk` as the DeepSeek V3.2 it is.
-///
-/// The loader (`ModelArchitecture::resolve_config` in `pmetal-models`) is the
-/// authority; this agrees with it wherever it answers, and says nothing for a
-/// type it has never heard of, which the loader may still resolve by class.
-pub fn declined_family(config: &Value) -> Option<UnsupportedFamily> {
-    let model_type = effective_model_type(config);
-    match model_type.as_deref() {
-        None => unsupported_family("", &config_architectures(config)),
-        Some(t) => unsupported_family(t, &[]).or_else(|| sparse_deepseek_v3(t, config)),
+/// Resolve the checkpoint identity shared by capability discovery, the Hub
+/// and the loader. A known type (supported or refused) always wins. For
+/// unknown types use the first supported class, then a named refusal. An
+/// unknown identity is distinct from a family explicitly declined.
+pub fn resolve_architecture(
+    model_type: &str,
+    architectures: &[String],
+) -> Result<Option<&'static ArchitectureSpec>, UnsupportedFamily> {
+    if let Some(spec) = architecture_spec_for_model_type(model_type) {
+        return Ok(Some(spec));
     }
+    if let Some(reason) = unsupported_family(model_type, &[]) {
+        return Err(reason);
+    }
+    if let Some(spec) = architectures
+        .iter()
+        .find_map(|class| architecture_spec_for_class(class))
+    {
+        return Ok(Some(spec));
+    }
+    match unsupported_family("", architectures) {
+        Some(reason) => Err(reason),
+        None => Ok(None),
+    }
+}
+
+/// The named refusal from the same decision as the model loader.
+pub fn declined_family(config: &Value) -> Option<UnsupportedFamily> {
+    let model_type = effective_model_type(config).unwrap_or_default();
+    resolve_architecture(&model_type, &config_architectures(config)).err()
 }
 
 /// DeepSeek V3.2 under the `deepseek_v3` type (`index_topk`) is supported by
@@ -1488,6 +1563,23 @@ mod tests {
                 .family,
             "Kimi K2 / K3"
         );
+    }
+
+    #[test]
+    fn hub_refusals_follow_type_then_class_resolution() {
+        for (model_type, classes, refused) in [
+            ("vendor", vec!["LlavaForConditionalGeneration"], true),
+            ("qwen3", vec!["LlavaForConditionalGeneration"], false),
+            ("llava", vec!["Qwen3ForCausalLM"], true),
+            (
+                "vendor",
+                vec!["LlavaForConditionalGeneration", "Qwen3ForCausalLM"],
+                false,
+            ),
+        ] {
+            let cfg = json!({"model_type": model_type, "architectures": classes});
+            assert_eq!(declined_family(&cfg).is_some(), refused, "{cfg}");
+        }
     }
 
     #[test]

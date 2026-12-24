@@ -104,8 +104,8 @@ fn model_dir() -> tempfile::TempDir {
 /// Word-level, one id per fixture vocab entry; the media tokens at the ids
 /// the fixture's config names.
 fn tokenizer() -> pmetal_data::Tokenizer {
-    use tokenizers::models::wordlevel::WordLevel;
-    use tokenizers::pre_tokenizers::whitespace::Whitespace;
+    use tokenizers_legacy::models::wordlevel::WordLevel;
+    use tokenizers_legacy::pre_tokenizers::whitespace::Whitespace;
 
     let named = [
         ("<unk>", 0),
@@ -133,12 +133,12 @@ fn tokenizer() -> pmetal_data::Tokenizer {
         .unk_token("<unk>".to_string())
         .build()
         .unwrap();
-    let mut tokenizer = tokenizers::Tokenizer::new(model);
+    let mut tokenizer = tokenizers_legacy::Tokenizer::new(model);
     tokenizer.with_pre_tokenizer(Some(Whitespace));
-    let specials: Vec<tokenizers::AddedToken> = named
+    let specials: Vec<tokenizers_legacy::AddedToken> = named
         .iter()
         .filter(|(word, _)| word.starts_with('<') && *word != "<unk>")
-        .map(|(word, _)| tokenizers::AddedToken::from(word.to_string(), true))
+        .map(|(word, _)| tokenizers_legacy::AddedToken::from(word.to_string(), true))
         .collect();
     tokenizer.add_special_tokens(specials).unwrap();
     pmetal_data::Tokenizer::from_bytes(tokenizer.to_string(false).unwrap().as_bytes()).unwrap()

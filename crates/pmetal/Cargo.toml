@@ -68,7 +68,7 @@ cli = [
     "dep:clap", "dep:clap_complete", "dep:tokio",
     "dep:serde", "dep:serde-saphyr", "dep:indicatif", "dep:anyhow",
     "dep:safetensors", "dep:dirs",
-    "dep:rand", "dep:regex", "dep:tempfile", "dep:tokenizers",
+    "dep:rand", "dep:regex", "dep:tempfile", "dep:tokenizers-legacy",
     "dep:walkdir", "dep:flate2", "dep:libc", "dep:sha2",
 ]
 
@@ -128,7 +128,7 @@ dirs = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
-tokenizers = { workspace = true, optional = true }
+tokenizers-legacy = { workspace = true, optional = true }
 walkdir = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }

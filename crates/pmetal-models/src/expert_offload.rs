@@ -229,7 +229,10 @@ pub struct ExpertReadStats {
 impl ExpertReadStats {
     /// Read throughput in bytes per second, if anything was read.
     pub fn bytes_per_second(&self) -> Option<f64> {
-        (self.read_us > 0).then(|| self.bytes as f64 / (self.read_us as f64 / 1e6))
+        if self.read_us == 0 {
+            return None;
+        }
+        Some(self.bytes as f64 / (self.read_us as f64 / 1e6))
     }
 
     /// Fraction of expert lookups served from the in-memory LRU cache.

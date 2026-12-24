@@ -659,6 +659,24 @@ pub struct CorpusStats {
     pub skipped: u64,
 }
 
+/// Batch encoding without special tokens for pretraining shards.
+pub trait CorpusTokenizer {
+    /// Return token IDs for each input document in order.
+    fn encode_documents(&self, texts: Vec<&str>) -> pmetal_core::Result<Vec<Vec<u32>>>;
+}
+
+impl CorpusTokenizer for crate::TokenizerEngine {
+    fn encode_documents(&self, texts: Vec<&str>) -> pmetal_core::Result<Vec<Vec<u32>>> {
+        self.batch(texts, false)
+    }
+}
+
+impl CorpusTokenizer for tokenizers_legacy::Tokenizer {
+    fn encode_documents(&self, texts: Vec<&str>) -> pmetal_core::Result<Vec<Vec<u32>>> {
+        crate::tokenizer::engine::legacy_batch(self, texts, false)
+    }
+}
+
 /// Tokenize the text column of a dataset into shards a
 /// [`StreamingShardReader`] reads.
 ///
@@ -680,7 +698,7 @@ pub struct CorpusStats {
 pub fn tokenize_corpus(
     input: impl AsRef<std::path::Path>,
     output_dir: &std::path::Path,
-    tokenizer: &tokenizers::Tokenizer,
+    tokenizer: &impl CorpusTokenizer,
     text_column: &str,
     docs_per_shard: usize,
     mut progress: impl FnMut(u64),
@@ -730,18 +748,14 @@ pub fn tokenize_corpus(
         }
         rows_read += chunk_rows as u64;
 
-        let encodings = tokenizer
-            .encode_batch(texts, false)
-            .map_err(|e| PMetalError::Tokenizer(e.to_string()))?;
-        for encoding in encodings {
-            let ids = encoding.get_ids();
+        for ids in tokenizer.encode_documents(texts.iter().map(String::as_str).collect())? {
             if ids.is_empty() {
                 stats.skipped += 1;
                 continue;
             }
             stats.tokens += ids.len() as u64;
             stats.documents += 1;
-            shard.push(ids.to_vec());
+            shard.push(ids);
             if shard.len() >= docs_per_shard {
                 flush(&mut shard, stats.shards)?;
                 stats.shards += 1;

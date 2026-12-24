@@ -7,10 +7,10 @@
 //!
 //! ```toml
 //! [dependencies]
-//! pmetal = "0.8"
-//! pmetal = { version = "0.8", features = ["full"] }  # all library sub-crates
+//! pmetal = "0.9"
+//! pmetal = { version = "0.9", features = ["full"] }  # all library sub-crates
 //! # Slim library dependency without CLI, TUI, or libp2p:
-//! pmetal = { version = "0.8", default-features = false, features = ["hub", "data", "models"] }
+//! pmetal = { version = "0.9", default-features = false, features = ["hub", "data", "models"] }
 //! ```
 //!
 //! ## Feature Flags
@@ -58,12 +58,12 @@
 //! ```rust,no_run
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! use pmetal::hub::resolve_model_path;
-//! use pmetal::data::{Tokenizer, chat_templates::{detect_chat_template, Message}};
+//! use pmetal::data::{Tokenizer, chat_templates::Message};
 //! use pmetal::models::{DynamicModel, GenerationConfig, generate_cached_async};
 //!
 //! let model_path = resolve_model_path("Qwen/Qwen3-0.6B", None, None).await?;
 //! let tokenizer = Tokenizer::from_model_dir(&model_path)?;
-//! let template = detect_chat_template(&model_path, "Qwen/Qwen3-0.6B");
+//! let template = tokenizer.chat_template(&model_path, "Qwen/Qwen3-0.6B");
 //! let formatted = template.apply(&[Message::user("What is 2+2?")]).text;
 //! let input_ids = tokenizer.encode(&formatted)?; // the template wrote the BOS
 //!

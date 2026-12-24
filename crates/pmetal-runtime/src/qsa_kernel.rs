@@ -49,14 +49,10 @@ const RADIX_SELECT_SOURCE: &str = r#"
     threadgroup uint sg_totals[8];
     threadgroup uint prefix;
     threadgroup uint remaining;
-    threadgroup uint gt_written;
-    threadgroup uint eq_written;
 
     if (tid == 0u) {
         prefix = 0u;
         remaining = K;
-        gt_written = 0u;
-        eq_written = 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -110,75 +106,42 @@ const RADIX_SELECT_SOURCE: &str = r#"
     uint threshold = prefix;
     ulong out_row_off = ulong(row) * ulong(K);
 
-    // Emit pass 1: all keys strictly greater than `threshold`, in index order.
+    // Remaining is the number of threshold ties needed after all larger
+    // keys. Their two output ranges are known before this single scan.
+    uint gt_written = 0u;
+    uint eq_written = K - remaining;
     for (uint base = 0u; base < N; base += 256u) {
         uint idx = base + tid;
-        uint is_match = 0u;
+        // Pack two independent counts. Each chunk has at most 256 hits,
+        // so even a full threadgroup sum cannot carry into the high half.
+        uint hit = 0u;
         if (idx < N) {
             uint key = qsa_float_to_order_key(scores[row_off + ulong(idx)]);
-            is_match = (key > threshold) ? 1u : 0u;
+            hit = key > threshold ? 1u : (key == threshold ? 0x10000u : 0u);
         }
-        uint lane_off = simd_prefix_exclusive_sum(is_match);
-        uint sg_sum = simd_sum(is_match);
+        uint lane_off = simd_prefix_exclusive_sum(hit);
+        uint sg_sum = simd_sum(hit);
         if (lane == 0u) {
             sg_totals[sg] = sg_sum;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        uint sg_base = 0u;
-        for (uint s = 0u; s < sg; ++s) {
-            sg_base += sg_totals[s];
-        }
-        uint write_idx = gt_written + sg_base + lane_off;
-        if (is_match != 0u && write_idx < K) {
-            indices[out_row_off + ulong(write_idx)] = int(idx);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-            uint chunk_total = 0u;
-            for (uint s = 0u; s < 8u; ++s) {
-                chunk_total += sg_totals[s];
+        uint total = 0u;
+        for (uint s = 0u; s < 8u; ++s) {
+            uint count = sg_totals[s];
+            if (s < sg) {
+                lane_off += count;
             }
-            gt_written += chunk_total;
+            total += count;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    // Emit pass 2: tie-breaking on `key == threshold` until `K` slots filled.
-    for (uint base = 0u; base < N; base += 256u) {
-        if (gt_written + eq_written >= K) {
-            break;
+        uint dest = hit == 1u ? gt_written + (lane_off & 0xffffu)
+                              : eq_written + (lane_off >> 16u);
+        if (hit != 0u && dest < K) {
+            indices[out_row_off + ulong(dest)] = int(idx);
         }
-        uint idx = base + tid;
-        uint is_match = 0u;
-        if (idx < N) {
-            uint key = qsa_float_to_order_key(scores[row_off + ulong(idx)]);
-            is_match = (key == threshold) ? 1u : 0u;
-        }
-        uint lane_off = simd_prefix_exclusive_sum(is_match);
-        uint sg_sum = simd_sum(is_match);
-        if (lane == 0u) {
-            sg_totals[sg] = sg_sum;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint sg_base = 0u;
-        for (uint s = 0u; s < sg; ++s) {
-            sg_base += sg_totals[s];
-        }
-        uint write_idx = gt_written + eq_written + sg_base + lane_off;
-        if (is_match != 0u && write_idx < K) {
-            indices[out_row_off + ulong(write_idx)] = int(idx);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-            uint chunk_total = 0u;
-            for (uint s = 0u; s < 8u; ++s) {
-                chunk_total += sg_totals[s];
-            }
-            eq_written += chunk_total;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        gt_written += total & 0xffffu;
+        eq_written += total >> 16u;
     }
 "#;
 
@@ -1094,6 +1057,27 @@ pub fn qsa_two_segment_sparse_sdpa(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radix_preserves_index_order_across_chunks_and_long_tie_runs() {
+        for (n, k) in [(257, 257), (8193, 512), (262144, 512)] {
+            let mut data = vec![1.0f32; n];
+            // Put strict winners after ties, including the last partial chunk.
+            for i in (0..n).rev().step_by(701) {
+                data[i] = 2.0;
+            }
+            let expected: Vec<i32> = (0..n)
+                .filter(|&i| data[i] > 1.0)
+                .chain((0..n).filter(|&i| data[i] == 1.0))
+                .take(k)
+                .map(|i| i as i32)
+                .collect();
+            let scores = InlineArray::from_slice(&data, &[1, n as i32]);
+            let selected = qsa_radix_select(&scores, k as i32).unwrap();
+            selected.eval();
+            assert_eq!(selected.as_slice::<i32>(), expected);
+        }
+    }
 
     #[test]
     fn qsa_radix_select_matches_exact_topk_with_ties_negatives_and_neginf() {

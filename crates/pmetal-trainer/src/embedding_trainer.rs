@@ -41,8 +41,13 @@ use pmetal_core::{ConfigValidator, EvalMetrics, TrainingCallback, TrainingConfig
 use pmetal_data::{EmbeddingDataset, Tokenizer};
 use pmetal_lora::AdaptedModel;
 use pmetal_models::architectures::encoder::EncoderModel;
-use pmetal_models::pooling::{PoolingMode, normalize_embeddings, pool};
-use pmetal_runtime::compat::{Array, Dtype, Exception, ModuleParameters, nn};
+use pmetal_models::pooling::{
+    PoolingMode, PreparedSentenceTransformerPipeline, SentenceTransformerPipeline,
+    normalize_embeddings, pool,
+};
+use pmetal_runtime::compat::{
+    Array, Dtype, Exception, ModuleParamMut, ModuleParamRef, ModuleParameters, NestedValue, nn,
+};
 
 use crate::contrastive_loss;
 
@@ -107,6 +112,10 @@ pub struct EmbeddingTrainerConfig {
     /// raw dot products.
     #[serde(default = "default_true")]
     pub normalize: bool,
+    /// Optimize the checkpoint's Dense projections jointly with the encoder
+    /// or its adapters. Requires a pipeline containing at least one Dense layer.
+    #[serde(default)]
+    pub train_projections: bool,
     /// Maximum input sequence length, special tokens included.
     #[serde(default = "default_max_seq_len")]
     pub max_seq_len: usize,
@@ -149,6 +158,7 @@ impl Default for EmbeddingTrainerConfig {
             margin: default_margin(),
             pooling_mode: PoolingMode::Mean,
             normalize: true,
+            train_projections: false,
             max_seq_len: default_max_seq_len(),
             log_every: default_log_every(),
             shuffle: true,
@@ -243,11 +253,20 @@ pub trait EmbeddingModel: ModuleParameters {
         attention_mask: &Array,
     ) -> Result<Array, Exception>;
 
+    /// Optional position-table and vocabulary bounds for token validation.
+    fn input_limits(&self) -> (usize, usize) {
+        (usize::MAX, usize::MAX)
+    }
+
     /// Toggle training/eval mode (e.g. LoRA dropout) across the model.
     fn set_training(&mut self, _training: bool) {}
 }
 
 impl EmbeddingModel for EncoderModel {
+    fn input_limits(&self) -> (usize, usize) {
+        (self.max_sequence_length(), self.vocab_size())
+    }
+
     fn token_states(
         &mut self,
         input_ids: &Array,
@@ -263,12 +282,23 @@ impl EmbeddingModel for EncoderModel {
 }
 
 impl EmbeddingModel for AdaptedModel {
+    fn input_limits(&self) -> (usize, usize) {
+        match self.model() {
+            pmetal_models::DynamicModel::Bert(encoder) => encoder.input_limits(),
+            model => (usize::MAX, model.vocab_size() as usize),
+        }
+    }
+
     fn token_states(
         &mut self,
         input_ids: &Array,
         attention_mask: &Array,
     ) -> Result<Array, Exception> {
-        self.forward(input_ids, Some(attention_mask))
+        // Causal adapters return vocabulary logits from forward(). Pool
+        // their trunk like serving does. Only bidirectional encoders take
+        // the 2-D padding mask, as causal rows are right-padded.
+        let mask = self.model().takes_padding_mask().then_some(attention_mask);
+        self.forward_hidden(input_ids, mask)
             .map_err(|e| Exception::custom(e.to_string()))
     }
 
@@ -287,35 +317,10 @@ impl EmbeddingModel for AdaptedModel {
 ///
 /// A tokenizer failure is an error, not an empty row.
 pub fn encode_text(tokenizer: &Tokenizer, text: &str, max_len: usize) -> EmbeddingResult<Vec<i32>> {
-    let fail = |e: pmetal_core::PMetalError| {
-        EmbeddingTrainerError::Tokenizer(format!("Failed to tokenize {text:?}: {e}"))
-    };
-    let framed = tokenizer.encode_with_special_tokens(text).map_err(fail)?;
-    if framed.len() <= max_len {
-        return Ok(framed.into_iter().map(|id| id as i32).collect());
-    }
-    // Truncation path: encode without special tokens so prefix/suffix framing
-    // stays intact around the truncated body.
-    let plain = tokenizer.encode(text).map_err(fail)?;
-    // The post-processor adds a fixed prefix and suffix around the text's own
-    // tokens; find where those sit.
-    let start = if plain.is_empty() {
-        0
-    } else {
-        framed
-            .windows(plain.len())
-            .position(|window| window == plain.as_slice())
-            .unwrap_or(0)
-    };
-    let end = (start + plain.len()).min(framed.len());
-    let (prefix, suffix) = (&framed[..start], &framed[end..]);
-    let room = max_len.saturating_sub(prefix.len() + suffix.len());
-    Ok(prefix
-        .iter()
-        .chain(plain.iter().take(room))
-        .chain(suffix)
-        .map(|&id| id as i32)
-        .collect())
+    tokenizer
+        .encode_with_special_tokens_bounded(text, max_len)
+        .map(|ids| ids.into_iter().map(|id| id as i32).collect())
+        .map_err(|e| EmbeddingTrainerError::Tokenizer(e.to_string()))
 }
 
 /// Right-padded `(input_ids, attention_mask)` for `texts`.
@@ -323,13 +328,30 @@ fn tokenize_batch(
     tokenizer: &Tokenizer,
     texts: &[&str],
     max_len: usize,
+    vocab_size: usize,
 ) -> EmbeddingResult<(Array, Array)> {
+    if texts.is_empty() {
+        return Err(EmbeddingTrainerError::Config(
+            "empty embedding batch".into(),
+        ));
+    }
     let pad_id = tokenizer.pad_token_id().unwrap_or(0) as i32;
     let rows = texts
         .iter()
         .map(|text| encode_text(tokenizer, text, max_len))
         .collect::<EmbeddingResult<Vec<_>>>()?;
-    let seq = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    if rows.iter().any(Vec::is_empty)
+        || rows
+            .iter()
+            .flatten()
+            .chain([&pad_id])
+            .any(|&id| id < 0 || id as usize >= vocab_size)
+    {
+        return Err(EmbeddingTrainerError::Tokenizer(
+            "empty encoded input or token ID outside the model vocabulary".into(),
+        ));
+    }
+    let seq = rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut ids = vec![pad_id; rows.len() * seq];
     let mut mask = vec![0i32; rows.len() * seq];
     for (i, row) in rows.iter().enumerate() {
@@ -349,12 +371,73 @@ fn tokenize_batch(
 // Trainer
 // ---------------------------------------------------------------------------
 
+/// Keep the backbone's trainable filter (notably the LoRA adapter scope)
+/// and differentiate the projection and backbone together. Separate namespaces
+/// prevent a custom encoder's parameter names from aliasing head weights.
+struct TrainingTarget<'a, M> {
+    backbone: &'a mut M,
+    pipeline: Option<&'a mut PreparedSentenceTransformerPipeline>,
+    train_projections: bool,
+}
+
+impl<M: ModuleParameters> ModuleParameters for TrainingTarget<'_, M> {
+    fn num_parameters(&self) -> usize {
+        self.backbone.num_parameters()
+            + self
+                .pipeline
+                .as_deref()
+                .map_or(0, ModuleParameters::num_parameters)
+    }
+
+    fn parameters(&self) -> ModuleParamRef<'_> {
+        let mut tree = ModuleParamRef::new();
+        tree.insert(
+            "backbone".into(),
+            NestedValue::Map(self.backbone.parameters()),
+        );
+        if let Some(pipeline) = self.pipeline.as_deref() {
+            tree.insert("head".into(), NestedValue::Map(pipeline.parameters()));
+        }
+        tree
+    }
+
+    fn trainable_parameters(&self) -> ModuleParamRef<'_> {
+        let mut tree = ModuleParamRef::new();
+        tree.insert(
+            "backbone".into(),
+            NestedValue::Map(self.backbone.trainable_parameters()),
+        );
+        if self.train_projections
+            && let Some(pipeline) = self.pipeline.as_deref()
+        {
+            tree.insert(
+                "head".into(),
+                NestedValue::Map(pipeline.trainable_parameters()),
+            );
+        }
+        tree
+    }
+
+    fn parameters_mut(&mut self) -> ModuleParamMut<'_> {
+        let mut tree = ModuleParamMut::new();
+        tree.insert(
+            "backbone".into(),
+            NestedValue::Map(self.backbone.parameters_mut()),
+        );
+        if let Some(pipeline) = self.pipeline.as_deref_mut() {
+            tree.insert("head".into(), NestedValue::Map(pipeline.parameters_mut()));
+        }
+        tree
+    }
+}
+
 /// Embedding / sentence-transformer trainer.
 pub struct EmbeddingTrainer {
     /// Configuration.
     pub config: EmbeddingTrainerConfig,
     /// Current global step count.
     pub step: usize,
+    pipeline: Option<PreparedSentenceTransformerPipeline>,
     /// Training callbacks.
     callbacks: Vec<Box<dyn TrainingCallback>>,
 }
@@ -372,8 +455,45 @@ impl EmbeddingTrainer {
         Ok(Self {
             config,
             step: 0,
+            pipeline: None,
             callbacks: Vec::new(),
         })
+    }
+
+    /// Prepare the checkpoint's pooling branches and projections once.
+    /// Projections stay fixed unless `train_projections` is enabled.
+    pub fn with_pipeline(
+        mut self,
+        mut pipeline: SentenceTransformerPipeline,
+    ) -> EmbeddingResult<Self> {
+        pipeline.set_pooling(self.config.pooling_mode)?;
+        if let Some(limit) = pipeline.config().max_seq_length {
+            self.config.max_seq_len = self.config.max_seq_len.min(limit);
+            self.config.validate()?;
+        }
+        self.pipeline = Some(pipeline.prepare()?);
+        self.validate_projections()?;
+        Ok(self)
+    }
+
+    fn validate_projections(&self) -> EmbeddingResult<()> {
+        if self.config.train_projections
+            && !self
+                .pipeline
+                .as_ref()
+                .is_some_and(|head| head.has_projections())
+        {
+            return Err(EmbeddingTrainerError::Config(
+                "train_projections requires a sentence-transformers pipeline with a Dense layer"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The effective pooling and projection pipeline for export.
+    pub fn pipeline(&self) -> Option<&PreparedSentenceTransformerPipeline> {
+        self.pipeline.as_ref()
     }
 
     /// Register a training callback.
@@ -394,12 +514,32 @@ impl EmbeddingTrainer {
         tokenizer: &Tokenizer,
         dataset: &EmbeddingDataset,
     ) -> EmbeddingResult<Vec<f32>> {
+        self.config.validate()?;
+        self.validate_projections()?;
+        let (positions, vocab_size) = model.input_limits();
+        let max_len = self.config.max_seq_len.min(positions);
         let examples: Vec<Example<'_>> = match dataset {
             EmbeddingDataset::Pairs(pairs) => {
                 if self.config.loss_type == EmbeddingLossType::Triplet {
                     return Err(EmbeddingTrainerError::Config(
                         "triplet loss requires triplet data with anchor/positive/negative fields"
                             .into(),
+                    ));
+                }
+                if pairs
+                    .iter()
+                    .any(|pair| pair.label.is_some_and(|value| !value.is_finite()))
+                {
+                    return Err(EmbeddingTrainerError::Config(
+                        "pair labels must be finite".into(),
+                    ));
+                }
+                if self.config.loss_type == EmbeddingLossType::CoSent
+                    && (pairs.iter().any(|pair| pair.label.is_none())
+                        || pairs.windows(2).all(|p| p[0].label == p[1].label))
+                {
+                    return Err(EmbeddingTrainerError::Config(
+                        "cosent needs labeled pairs with at least two distinct scores".into(),
                     ));
                 }
                 pairs
@@ -435,7 +575,14 @@ impl EmbeddingTrainer {
 
         let batch_size = self.config.training.batch_size;
         let epochs = self.config.training.num_epochs.max(1);
-        let batches = examples.len().div_ceil(batch_size);
+        let in_batch = !triplets && self.config.loss_type != EmbeddingLossType::CosineSimilarity;
+        let drop_singleton = in_batch && examples.len() % batch_size == 1;
+        let batches = examples.len().div_ceil(batch_size) - usize::from(drop_singleton);
+        if batches == 0 {
+            return Err(EmbeddingTrainerError::Config(
+                "in-batch ranking requires at least two examples".into(),
+            ));
+        }
         let total_steps =
             pmetal_core::total_training_steps(&self.config.training, batches, 1, true);
         let scheduler =
@@ -454,7 +601,7 @@ impl EmbeddingTrainer {
             self.config.training.lr_scheduler,
         );
 
-        let mut losses = Vec::with_capacity(total_steps);
+        let mut losses = Vec::with_capacity(total_steps.min(batches));
         let mut order: Vec<usize> = (0..examples.len()).collect();
         'epochs: for epoch in 0..epochs {
             if self.config.shuffle {
@@ -468,21 +615,9 @@ impl EmbeddingTrainer {
             let mut epoch_loss = 0.0f64;
             let mut epoch_steps = 0usize;
 
-            for chunk in order.chunks(batch_size) {
+            for chunk in order.chunks(batch_size).take(batches) {
                 if self.step >= total_steps {
                     break 'epochs;
-                }
-                // In-batch contrastive losses require at least 2 examples per
-                // batch to form negatives; drop a trailing 1-sample remainder.
-                if matches!(
-                    self.config.loss_type,
-                    EmbeddingLossType::InfoNce
-                        | EmbeddingLossType::Mnrl
-                        | EmbeddingLossType::CoSent
-                ) && examples.len() > 1
-                    && chunk.len() < 2
-                {
-                    continue;
                 }
                 let started = std::time::Instant::now();
                 let batch: Vec<&Example<'_>> = chunk.iter().map(|&i| &examples[i]).collect();
@@ -490,7 +625,7 @@ impl EmbeddingTrainer {
                 let groups = (0..batch[0].texts.len())
                     .map(|k| {
                         let texts: Vec<&str> = batch.iter().map(|e| e.texts[k]).collect();
-                        tokenize_batch(tokenizer, &texts, self.config.max_seq_len)
+                        tokenize_batch(tokenizer, &texts, max_len, vocab_size)
                     })
                     .collect::<EmbeddingResult<Vec<_>>>()?;
                 let labels = Array::from_slice(
@@ -504,17 +639,31 @@ impl EmbeddingTrainer {
                     self.config.margin,
                 );
                 let (pooling_mode, normalize) = (self.config.pooling_mode, self.config.normalize);
-                let loss_fn = |model: &mut M,
+                let mut target = TrainingTarget {
+                    backbone: model,
+                    pipeline: self.pipeline.as_mut(),
+                    train_projections: self.config.train_projections,
+                };
+                let loss_fn = |target: &mut TrainingTarget<'_, M>,
                                (groups, labels): (&Vec<(Array, Array)>, &Array)|
                  -> Result<Array, Exception> {
                     let embeddings = groups
                         .iter()
-                        .map(|(ids, mask)| encode_inner(model, ids, mask, pooling_mode, normalize))
+                        .map(|(ids, mask)| {
+                            encode_inner(
+                                target.backbone,
+                                ids,
+                                mask,
+                                pooling_mode,
+                                normalize,
+                                target.pipeline.as_deref(),
+                            )
+                        })
                         .collect::<Result<Vec<_>, _>>()?;
                     compute_loss(&embeddings, labels, loss_type, temperature, margin)
                 };
                 let mut loss_and_grad = nn::value_and_grad(loss_fn);
-                let (loss, mut grads) = loss_and_grad(model, (&groups, &labels))?;
+                let (loss, mut grads) = loss_and_grad(&mut target, (&groups, &labels))?;
 
                 let (loss_val, grad_norm) = crate::step_check::clip_and_check_step(
                     self.step + 1,
@@ -526,7 +675,7 @@ impl EmbeddingTrainer {
 
                 let lr = scheduler.get_lr(self.step) as f32;
                 optimizer.set_lr(lr);
-                crate::step_check::apply_and_materialize(model, &mut optimizer, grads)?;
+                crate::step_check::apply_and_materialize(&mut target, &mut optimizer, grads)?;
                 losses.push(loss_val);
                 epoch_loss += loss_val as f64;
                 epoch_steps += 1;
@@ -568,7 +717,11 @@ impl EmbeddingTrainer {
 
         // Expose averaged x weights for ScheduleFreeAdamW before returning.
         model.set_training(false);
-        optimizer.eval_weights(model);
+        optimizer.eval_weights(&mut TrainingTarget {
+            backbone: model,
+            pipeline: self.pipeline.as_mut(),
+            train_projections: self.config.train_projections,
+        });
         self.fire_train_end();
         Ok(losses)
     }
@@ -588,13 +741,20 @@ impl EmbeddingTrainer {
         texts: &[&str],
     ) -> EmbeddingResult<Array> {
         model.set_training(false);
-        let (ids, mask) = tokenize_batch(tokenizer, texts, self.config.max_seq_len)?;
+        let (positions, vocab_size) = model.input_limits();
+        let (ids, mask) = tokenize_batch(
+            tokenizer,
+            texts,
+            self.config.max_seq_len.min(positions),
+            vocab_size,
+        )?;
         Ok(encode_inner(
             model,
             &ids,
             &mask,
             self.config.pooling_mode,
             self.config.normalize,
+            self.pipeline.as_ref(),
         )?)
     }
 
@@ -644,9 +804,14 @@ fn encode_inner<M: EmbeddingModel>(
     attention_mask: &Array,
     pooling_mode: PoolingMode,
     normalize: bool,
+    pipeline: Option<&PreparedSentenceTransformerPipeline>,
 ) -> Result<Array, Exception> {
     let hidden = model.token_states(input_ids, attention_mask)?;
-    let emb = pool(&hidden, attention_mask, pooling_mode)?.as_dtype(Dtype::Float32.as_i32());
+    let emb = match pipeline {
+        Some(pipeline) => pipeline.project(&hidden, attention_mask)?,
+        None => pool(&hidden, attention_mask, pooling_mode)?,
+    }
+    .as_dtype(Dtype::Float32.as_i32());
     if normalize {
         normalize_embeddings(&emb)
     } else {
@@ -750,6 +915,8 @@ mod tests {
             vec![2, 4, 5, 6, 3]
         );
         assert_eq!(encode_text(&tokenizer, "", 8).unwrap(), vec![2, 3]);
+        assert_eq!(encode_text(&tokenizer, "one", 2).unwrap(), vec![2, 3]);
+        assert!(encode_text(&tokenizer, "one", 1).is_err());
     }
 
     const BERT: &str = r#"{
@@ -798,6 +965,132 @@ mod tests {
             )
             .max_seq_len(8)
             .build()
+    }
+
+    fn projected_fixture() -> tempfile::TempDir {
+        use safetensors::tensor::{Dtype as Storage, TensorView, serialize_to_file};
+        let dir = tempfile::tempdir().unwrap();
+        let dense = dir.path().join("2_Dense");
+        std::fs::create_dir(&dense).unwrap();
+        std::fs::create_dir(dir.path().join("1_Pooling")).unwrap();
+        std::fs::write(dir.path().join("modules.json"),r#"[{"path":"","type":"Transformer"},{"path":"1_Pooling","type":"Pooling"},{"path":"2_Dense","type":"Dense"}]"#).unwrap();
+        std::fs::write(
+            dir.path().join("1_Pooling/config.json"),
+            r#"{"pooling_mode":["mean","cls"],"embedding_dimension":32}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dense.join("config.json"),
+            r#"{"in_features":64,"out_features":16,"bias":false,"activation_function":null}"#,
+        )
+        .unwrap();
+        let bytes: Vec<_> = (0..16 * 64)
+            .flat_map(|i| if i % 32 == i / 64 { 1f32 } else { 0f32 }.to_le_bytes())
+            .collect();
+        let view = TensorView::new(Storage::F32, vec![16, 64], &bytes).unwrap();
+        serialize_to_file(
+            [("linear.weight", view)],
+            None,
+            &dense.join("model.safetensors"),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn projection_weights(trainer: &EmbeddingTrainer) -> Vec<f32> {
+        use pmetal_runtime::compat::ModuleParametersExt;
+        let mut tensors = trainer.pipeline().unwrap().flatten_params();
+        assert_eq!(tensors.len(), 1);
+        tensors
+            .values_mut()
+            .next()
+            .unwrap()
+            .to_f32_vec(16 * 64)
+            .unwrap()
+    }
+
+    #[test]
+    fn training_uses_the_projected_width_and_backpropagates_through_a_frozen_head() {
+        let dir = projected_fixture();
+        let pipeline = SentenceTransformerPipeline::from_dir(dir.path())
+            .unwrap()
+            .unwrap();
+        let mut trainer = EmbeddingTrainer::new(config(2))
+            .unwrap()
+            .with_pipeline(pipeline)
+            .unwrap();
+        pmetal_runtime::compat::random::seed(31);
+        let mut model = EncoderModel::from_config_str(BERT).unwrap();
+        let tokenizer = bert_tokenizer();
+        let measure = |trainer: &EmbeddingTrainer, model: &mut EncoderModel| {
+            let mut result = trainer.encode(model, &tokenizer, &["a", "b"]).unwrap();
+            assert_eq!(result.shape(), &[2, 16]);
+            result.to_f32_vec(32).unwrap()
+        };
+        let frozen = projection_weights(&trainer);
+        let before = measure(&trainer, &mut model);
+        let losses = trainer.run(&mut model, &tokenizer, &pairs()).unwrap();
+        assert_eq!(losses.len(), 4);
+        assert!(losses.iter().all(|loss| loss.is_finite()));
+        let after = measure(&trainer, &mut model);
+        assert_eq!(projection_weights(&trainer), frozen);
+        assert!(before.iter().zip(after).any(|(a, b)| (a - b).abs() > 1e-5));
+    }
+
+    #[test]
+    fn joint_training_updates_and_exports_dense_weights_with_both_backbones() {
+        fn check<M: EmbeddingModel>(model: &mut M) {
+            let dir = projected_fixture();
+            let mut cfg = config(1);
+            cfg.train_projections = true;
+            let load = |dir: &std::path::Path| {
+                EmbeddingTrainer::new(cfg.clone())
+                    .unwrap()
+                    .with_pipeline(SentenceTransformerPipeline::from_dir(dir).unwrap().unwrap())
+                    .unwrap()
+            };
+            let tokenizer = bert_tokenizer();
+            let mut trainer = load(dir.path());
+            let before = projection_weights(&trainer);
+            trainer.run(model, &tokenizer, &pairs()).unwrap();
+            let after = projection_weights(&trainer);
+            assert!(after.iter().all(|w| w.is_finite()));
+            assert!(before.iter().zip(&after).any(|(a, b)| (a - b).abs() > 1e-6));
+
+            let output = tempfile::tempdir().unwrap();
+            trainer
+                .pipeline()
+                .unwrap()
+                .write_head(output.path(), 32, true)
+                .unwrap();
+            assert_eq!(projection_weights(&load(output.path())), after);
+            assert_eq!(projection_weights(&load(dir.path())), before);
+        }
+        pmetal_runtime::compat::random::seed(31);
+        check(&mut EncoderModel::from_config_str(BERT).unwrap());
+        let mut adapted = AdaptedModel::attach(
+            pmetal_models::DynamicModel::from_config(BERT).unwrap(),
+            pmetal_core::LoraConfig::builder()
+                .r(8)
+                .alpha(16.0)
+                .dropout(0.0)
+                .build(),
+        )
+        .unwrap();
+        check(&mut adapted);
+    }
+
+    #[test]
+    fn projection_training_requires_a_dense_head_before_the_first_step() {
+        let mut cfg = config(1);
+        cfg.train_projections = true;
+        let mut trainer = EmbeddingTrainer::new(cfg).unwrap();
+        let mut model = EncoderModel::from_config_str(BERT).unwrap();
+        let err = trainer
+            .run(&mut model, &bert_tokenizer(), &pairs())
+            .unwrap_err();
+        assert!(err.to_string().contains("Dense"));
+        assert_eq!(trainer.step, 0);
     }
 
     /// Training lowers the InfoNCE loss of both backbones: the whole encoder
@@ -912,6 +1205,51 @@ mod tests {
             .unwrap();
         assert_eq!(losses.len(), 2, "stopped after the second step of 3 epochs");
         assert_eq!(steps.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn encoding_obeys_position_table_and_rejects_invalid_rows() {
+        let mut cfg = config(1);
+        cfg.max_seq_len = 128;
+        let trainer = EmbeddingTrainer::new(cfg).unwrap();
+        let mut encoder = EncoderModel::from_config_str(BERT).unwrap();
+        let tokenizer = bert_tokenizer();
+        let long = "one ".repeat(80);
+        let truncated = "one ".repeat(30);
+        let rows = trainer
+            .encode(&mut encoder, &tokenizer, &[&long, &truncated])
+            .unwrap();
+        let values = rows.as_slice::<f32>();
+        assert_eq!(&values[..32], &values[32..]);
+        assert!(trainer.encode(&mut encoder, &tokenizer, &[]).is_err());
+        assert!(tokenize_batch(&tokenizer, &["one"], 10, 4).is_err());
+    }
+
+    #[test]
+    fn ranking_rejects_batches_without_training_signal() {
+        let mut encoder = EncoderModel::from_config_str(BERT).unwrap();
+        let mut cfg = config(1);
+        let EmbeddingDataset::Pairs(mut data) = pairs() else {
+            unreachable!()
+        };
+        data.truncate(1);
+        let mut trainer = EmbeddingTrainer::new(cfg.clone()).unwrap();
+        assert!(
+            trainer
+                .run(
+                    &mut encoder,
+                    &bert_tokenizer(),
+                    &EmbeddingDataset::Pairs(data)
+                )
+                .is_err()
+        );
+        cfg.loss_type = EmbeddingLossType::CoSent;
+        let mut trainer = EmbeddingTrainer::new(cfg).unwrap();
+        assert!(
+            trainer
+                .run(&mut encoder, &bert_tokenizer(), &pairs())
+                .is_err()
+        );
     }
 
     #[test]

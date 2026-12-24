@@ -101,7 +101,7 @@ pub(crate) async fn measure_imatrix(
     batch_size: usize,
 ) -> anyhow::Result<ImatrixRun> {
     let tokenizer = Tokenizer::from_model_dir(model_path)?;
-    let template = pmetal_data::chat_templates::detect_chat_template(model_path, model_name);
+    let template = tokenizer.chat_template(model_path, model_name);
     let data_path = resolve_calibration_path(dataset).await?;
     let CalibrationSet {
         chunks,

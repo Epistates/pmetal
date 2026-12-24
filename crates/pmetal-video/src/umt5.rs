@@ -10,7 +10,7 @@ use std::path::Path;
 use pmetal_image::weights::{cast_if_needed, load_component_tensors};
 use pmetal_image::{QuantizationMode, T5Config, T5EncoderModel, clean_t5_prompt};
 use pmetal_runtime::compat::{Array, Dtype};
-use tokenizers::{PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
+use tokenizers::Tokenizer;
 
 use crate::config::Umt5Config;
 use crate::error::{Result, VideoError};
@@ -42,8 +42,6 @@ fn to_shared_t5_config(cfg: &Umt5Config) -> T5Config {
 
 /// Loaded `UMT5EncoderModel` + `tokenizer.json`.
 pub struct Umt5Encoder {
-    config: Umt5Config,
-    tokenizer: Option<Tokenizer>,
     inner: T5EncoderModel,
     dtype: Dtype,
 }
@@ -58,27 +56,13 @@ impl Umt5Encoder {
         let cfg: Umt5Config = crate::config::read_json(&text_encoder_dir.join("config.json"))?;
         let dtype = Dtype::Bfloat16;
         let mut tensors = load_component_tensors(text_encoder_dir, dtype)?;
-        let tokenizer = if let Some(tok_path) = tokenizer_json {
-            let mut tok = Tokenizer::from_file(tok_path).map_err(|e| {
-                VideoError::Tokenizer(format!("failed to load {}: {e}", tok_path.display()))
-            })?;
-            tok.with_padding(Some(PaddingParams {
-                strategy: PaddingStrategy::Fixed(512),
-                direction: PaddingDirection::Right,
-                pad_to_multiple_of: None,
-                pad_id: cfg.pad_token_id,
-                pad_type_id: 0,
-                pad_token: "<pad>".to_string(),
-            }));
-            tok.with_truncation(Some(TruncationParams {
-                max_length: 512,
-                ..Default::default()
-            }))
-            .map_err(|e| VideoError::Tokenizer(format!("failed configuring truncation: {e}")))?;
-            Some(tok)
-        } else {
-            None
-        };
+        let tokenizer = tokenizer_json
+            .map(|path| {
+                tokenizers::from_file(path).map_err(|e| {
+                    VideoError::Tokenizer(format!("failed to load {}: {e}", path.display()))
+                })
+            })
+            .transpose()?;
         Self::from_tensors(cfg, &mut tensors, tokenizer, dtype, quant)
     }
 
@@ -90,13 +74,8 @@ impl Umt5Encoder {
         quant: QuantizationMode,
     ) -> Result<Self> {
         let t5_cfg = to_shared_t5_config(&cfg);
-        let inner = T5EncoderModel::from_tensors(t5_cfg, tensors, None, dtype, quant)?;
-        Ok(Self {
-            config: cfg,
-            tokenizer,
-            inner,
-            dtype,
-        })
+        let inner = T5EncoderModel::from_tensors(t5_cfg, tensors, tokenizer, dtype, quant)?;
+        Ok(Self { inner, dtype })
     }
 
     /// Run UMT5 encoder forward pass on token IDs `[B, S]` and attention mask `[B, S]` (`1` valid, `0` pad).
@@ -108,45 +87,17 @@ impl Umt5Encoder {
     /// Encode a text prompt into Wan-formatted fixed-length embeddings `[1, max_seq_len, d_model]`,
     /// slicing valid tokens and zero-padding the tail to `max_seq_len`.
     pub fn encode_prompt(&self, prompt: &str, max_sequence_length: usize) -> Result<Array> {
-        let tok = self.tokenizer.as_ref().ok_or_else(|| {
-            VideoError::Tokenizer("Umt5Encoder initialized without tokenizer.json".into())
-        })?;
-        let cleaned = clean_prompt(prompt);
-        let mut tok_cloned = tok.clone();
-        tok_cloned.with_padding(Some(PaddingParams {
-            strategy: PaddingStrategy::Fixed(max_sequence_length),
-            direction: PaddingDirection::Right,
-            pad_to_multiple_of: None,
-            pad_id: self.config.pad_token_id,
-            pad_type_id: 0,
-            pad_token: "<pad>".to_string(),
-        }));
-        tok_cloned
-            .with_truncation(Some(TruncationParams {
-                max_length: max_sequence_length,
-                ..Default::default()
-            }))
-            .map_err(|e| VideoError::Tokenizer(e.to_string()))?;
-
-        let enc = tok_cloned
-            .encode(cleaned, true)
-            .map_err(|e| VideoError::Tokenizer(e.to_string()))?;
-        let ids: Vec<i32> = enc.get_ids().iter().map(|&id| id as i32).collect();
-        let mask_u32 = enc.get_attention_mask();
-        let valid_len = mask_u32
-            .iter()
-            .filter(|&&v| v > 0)
-            .count()
-            .min(max_sequence_length);
-        let mask_i32: Vec<i32> = mask_u32.iter().map(|&v| v as i32).collect();
-
-        let ids_arr = Array::from_slice(&ids, &[1, max_sequence_length as i32]);
-        let mask_arr = Array::from_slice(&mask_i32, &[1, max_sequence_length as i32]);
-        let hidden = self.forward_ids(&ids_arr, Some(&mask_arr))?;
-
-        let mut keep = vec![1.0f32; valid_len];
-        keep.resize(max_sequence_length, 0.0);
-        let keep_mask = Array::from_slice(&keep, &[1, max_sequence_length as i32, 1]);
+        let (hidden, mask) = self
+            .inner
+            .encode_prompt_with_length(prompt, max_sequence_length)
+            .map_err(|error| match error {
+                pmetal_image::ImageError::Tokenizer(message) => VideoError::Tokenizer(message),
+                other => VideoError::from(other),
+            })?;
+        // Reuse the device attention mask to zero the Wan padding tail.
+        let keep_mask =
+            mask.as_dtype(Dtype::Float32.as_i32())
+                .reshape(&[1, max_sequence_length as i32, 1]);
         let out = cast_if_needed(hidden, Dtype::Float32)
             .multiply(&keep_mask)
             .as_dtype(self.dtype.as_i32());

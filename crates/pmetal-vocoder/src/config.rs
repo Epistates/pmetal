@@ -374,7 +374,7 @@ impl BigVGANConfig {
                 ));
             }
         }
-        if self.upsample_initial_channel < 1 << stages {
+        if stages >= i32::BITS as usize - 1 || self.upsample_initial_channel < 1 << stages {
             return bad(format!(
                 "upsample_initial_channel {} cannot be halved {stages} times",
                 self.upsample_initial_channel
@@ -403,11 +403,16 @@ impl BigVGANConfig {
         {
             return bad("resblock dilations must be non-empty and positive".into());
         }
-        if self.upsample_factor() != self.hop_size {
+        let factor = self
+            .upsample_rates
+            .iter()
+            .copied()
+            .try_fold(1_i32, i32::checked_mul)
+            .ok_or_else(|| VocoderError::Config("upsample rates overflow the hop size".into()))?;
+        if factor != self.hop_size {
             return bad(format!(
                 "the upsample rates multiply to {} but hop_size is {}",
-                self.upsample_factor(),
-                self.hop_size
+                factor, self.hop_size
             ));
         }
         if self.num_mels < 1 || self.n_fft < 2 || self.win_size < 1 || self.win_size > self.n_fft {
@@ -415,6 +420,11 @@ impl BigVGANConfig {
                 "invalid mel front end (num_mels {}, n_fft {}, win_size {})",
                 self.num_mels, self.n_fft, self.win_size
             ));
+        }
+        if self.sampling_rate <= 0 || self.fmin < 0 || self.effective_fmax() <= self.fmin as f32 {
+            return bad(
+                "mel frequencies require a positive sampling rate and 0 <= fmin < fmax".into(),
+            );
         }
         if self.effective_fmax() > self.sampling_rate as f32 / 2.0 {
             return bad(format!(
@@ -468,6 +478,19 @@ mod tests {
     fn rejects_a_hop_size_the_upsampling_cannot_produce() {
         let mut config = BigVGANConfig::v2_24khz_100band();
         config.hop_size = 300;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_upsampling_and_empty_frequency_bands() {
+        let mut config = BigVGANConfig::v2_24khz_100band();
+        for rates in [vec![1; 31], vec![1; 32], vec![65536, 65536]] {
+            config.upsample_kernel_sizes = rates.clone();
+            config.upsample_rates = rates;
+            assert!(config.validate().is_err());
+        }
+        let mut config = BigVGANConfig::v2_24khz_100band();
+        config.fmax = Some(config.fmin);
         assert!(config.validate().is_err());
     }
 

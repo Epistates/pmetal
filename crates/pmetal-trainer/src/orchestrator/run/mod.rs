@@ -331,8 +331,7 @@ pub async fn run_training(
         );
     };
 
-    let chat_template =
-        pmetal_data::chat_templates::detect_chat_template(&model_path, &full_config.model.model_id);
+    let chat_template = tokenizer.chat_template(&model_path, &full_config.model.model_id);
 
     // -----------------------------------------------------------------------
     // Phase 6: Resolve + tokenize dataset (async for HF download, then sync)

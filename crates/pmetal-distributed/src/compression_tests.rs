@@ -106,6 +106,31 @@ fn fp16_saturates_instead_of_overflowing_to_infinity() {
 }
 
 #[test]
+fn non_finite_inputs_remain_visible_for_every_method() {
+    for strategy in all_strategies() {
+        for invalid in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut compressor = GradientCompressor::with_seed(strategy.clone(), false, 42);
+            let mut values = vec![0.5; 100];
+            values[77] = invalid;
+            assert!(
+                !compressor.compress(&values).to_dense()[77].is_finite(),
+                "{strategy:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn one_bit_scale_is_finite_for_large_finite_gradients() {
+    let mut compressor = GradientCompressor::new(
+        CompressionStrategy::Quantize(QuantizationType::OneBit),
+        false,
+    );
+    let values = [f32::MAX, -f32::MAX];
+    assert_eq!(compressor.compress(&values).to_dense(), values);
+}
+
+#[test]
 fn test_int8_quantization() {
     let mut compressor =
         GradientCompressor::new(CompressionStrategy::Quantize(QuantizationType::INT8), false);

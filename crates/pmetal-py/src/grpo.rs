@@ -302,6 +302,7 @@ impl PyGrpoTrainer {
         let (callbacks, bridge) = build_callbacks(py, &self.callbacks, state.clone())?;
         let spec = self.spec.clone();
         let rt = runtime()?;
+        crate::system::init_device(py)?;
         let outcome = py.detach(move || {
             rt.block_on(run_grpo_job(
                 spec,

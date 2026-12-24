@@ -91,60 +91,38 @@ _VALID_ISQ_MODES: frozenset[str] = frozenset(
 )
 
 # Built-in chat template presets matching Unsloth's get_chat_template ergonomics.
+_CHATML = (
+    "{% for message in messages %}"
+    "{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n'}}"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}{{'<|im_start|>assistant\n'}}{% endif %}"
+)
+_LLAMA3 = (
+    "{{ bos_token }}{% for message in messages %}"
+    "{{ '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] + '<|eot_id|>' }}"
+    "{% endfor %}{% if add_generation_prompt %}{{ '<|start_header_id|>assistant<|end_header_id|>\n\n' }}{% endif %}"
+)
+_GEMMA = (
+    "{{ bos_token }}{% for message in messages %}"
+    "{{ '<start_of_turn>' + ('model' if message['role'] == 'assistant' else message['role'])"
+    " + '\n' + message['content'] + '<end_of_turn>\n' }}"
+    "{% endfor %}{% if add_generation_prompt %}{{ '<start_of_turn>model\n' }}{% endif %}"
+)
 _CHAT_TEMPLATES: dict[str, str] = {
-    "chatml": (
-        "{% for message in messages %}"
-        "{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n'}}"
-        "{% endfor %}"
-        "{% if add_generation_prompt %}{{'<|im_start|>assistant\n'}}{% endif %}"
-    ),
-    "qwen-2.5": (
-        "{% for message in messages %}"
-        "{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n'}}"
-        "{% endfor %}"
-        "{% if add_generation_prompt %}{{'<|im_start|>assistant\n'}}{% endif %}"
-    ),
-    "qwen3": (
-        "{% for message in messages %}"
-        "{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n'}}"
-        "{% endfor %}"
-        "{% if add_generation_prompt %}{{'<|im_start|>assistant\n'}}{% endif %}"
-    ),
-    "llama-3": (
-        "{{ bos_token }}{% for message in messages %}"
-        "{{ '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] + '<|eot_id|>' }}"
-        "{% endfor %}{% if add_generation_prompt %}{{ '<|start_header_id|>assistant<|end_header_id|>\n\n' }}{% endif %}"
-    ),
-    "llama3": (
-        "{{ bos_token }}{% for message in messages %}"
-        "{{ '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] + '<|eot_id|>' }}"
-        "{% endfor %}{% if add_generation_prompt %}{{ '<|start_header_id|>assistant<|end_header_id|>\n\n' }}{% endif %}"
-    ),
-    "llama-3.1": (
-        "{{ bos_token }}{% for message in messages %}"
-        "{{ '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n' + message['content'] + '<|eot_id|>' }}"
-        "{% endfor %}{% if add_generation_prompt %}{{ '<|start_header_id|>assistant<|end_header_id|>\n\n' }}{% endif %}"
-    ),
+    "chatml": _CHATML,
+    "qwen-2.5": _CHATML,
+    "qwen3": _CHATML,
+    "llama-3": _LLAMA3,
+    "llama3": _LLAMA3,
+    "llama-3.1": _LLAMA3,
     "mistral": (
         "{{ bos_token }}{% for message in messages %}"
         "{% if message['role'] == 'user' %}{{ '[INST] ' + message['content'] + ' [/INST]' }}"
         "{% elif message['role'] == 'assistant' %}{{ message['content'] + eos_token }}{% endif %}{% endfor %}"
     ),
-    "gemma": (
-        "{{ bos_token }}{% for message in messages %}"
-        "{{ '<start_of_turn>' + ('model' if message['role'] == 'assistant' else message['role']) + '\n' + message['content'] + '<end_of_turn>\n' }}"
-        "{% endfor %}{% if add_generation_prompt %}{{ '<start_of_turn>model\n' }}{% endif %}"
-    ),
-    "gemma-2": (
-        "{{ bos_token }}{% for message in messages %}"
-        "{{ '<start_of_turn>' + ('model' if message['role'] == 'assistant' else message['role']) + '\n' + message['content'] + '<end_of_turn>\n' }}"
-        "{% endfor %}{% if add_generation_prompt %}{{ '<start_of_turn>model\n' }}{% endif %}"
-    ),
-    "gemma-3": (
-        "{{ bos_token }}{% for message in messages %}"
-        "{{ '<start_of_turn>' + ('model' if message['role'] == 'assistant' else message['role']) + '\n' + message['content'] + '<end_of_turn>\n' }}"
-        "{% endfor %}{% if add_generation_prompt %}{{ '<start_of_turn>model\n' }}{% endif %}"
-    ),
+    "gemma": _GEMMA,
+    "gemma-2": _GEMMA,
+    "gemma-3": _GEMMA,
     "phi-3": (
         "{% for message in messages %}"
         "{{ '<|' + message['role'] + '|>\n' + message['content'] + '<|end|>\n' }}"
@@ -203,6 +181,8 @@ def get_chat_template(
 ) -> Any:
     """Attach a chat template and optional role mapping to ``tokenizer``.
 
+    For immutable PMetal tokenizers, use the returned copy. Mapping keys
+    are source role names and values are the roles expected by the template.
     Mirrors ``unsloth.chat_templates.get_chat_template`` while tolerating
     lightweight, read-only, or mock tokenizer objects without raising.
     """
@@ -218,12 +198,15 @@ def get_chat_template(
     else:
         resolved = _CHAT_TEMPLATES.get(key, requested)
 
+    if isinstance(tokenizer, Tokenizer):
+        return tokenizer.with_chat_template(resolved, dict(mapping or {}), map_eos_token)
+
     with contextlib.suppress(AttributeError, TypeError):
-        setattr(tokenizer, "chat_template", resolved)
+        tokenizer.chat_template = resolved
 
     if mapping is not None:
         with contextlib.suppress(AttributeError, TypeError):
-            setattr(tokenizer, "pmetal_chat_template_mapping", dict(mapping))
+            tokenizer.pmetal_chat_template_mapping = dict(mapping)
 
     if map_eos_token:
         eos = getattr(tokenizer, "eos_token", None)
@@ -231,7 +214,7 @@ def get_chat_template(
             eos = mapping.get("eos_token")
         if eos is not None:
             with contextlib.suppress(AttributeError, TypeError):
-                setattr(tokenizer, "pmetal_eos_token", eos)
+                tokenizer.pmetal_eos_token = eos
 
     return tokenizer
 

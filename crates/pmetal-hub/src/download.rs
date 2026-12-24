@@ -586,15 +586,21 @@ pub async fn download_file_with(
     .map_err(|e| repo.error(&e))
 }
 
-/// The files a tokenizer and its chat template are read from, at the top level
-/// of a model repository. Only `tokenizer.json` has to exist.
-pub const TOKENIZER_FILES: [&str; 5] = [
+/// Tokenizer and chat template paths relative to a model repository.
+/// These paths are also recognized under `tokenizer-compat/`.
+/// Only `tokenizer.json` has to exist in either location.
+pub const TOKENIZER_FILES: [&str; 6] = [
     "tokenizer.json",
     "tokenizer_config.json",
     "special_tokens_map.json",
     "chat_template.jinja",
+    "chat_templates/tool_use.jinja",
     "chat_template.json",
 ];
+
+fn tokenizer_path(path: &str) -> &str {
+    path.strip_prefix("tokenizer-compat/").unwrap_or(path)
+}
 
 /// Download a model's tokenizer and chat template, and nothing else: the files
 /// of [`TOKENIZER_FILES`] the repository has, a few megabytes where the model
@@ -615,7 +621,10 @@ pub async fn download_tokenizer_with(model_id: &str, options: &DownloadOptions) 
             crate::cache::RepoKind::Model,
             model_id,
             revision,
-            |snapshot| snapshot.join("tokenizer.json").is_file(),
+            |snapshot| {
+                snapshot.join("tokenizer.json").is_file()
+                    || snapshot.join("tokenizer-compat/tokenizer.json").is_file()
+            },
         )
     };
 
@@ -657,9 +666,12 @@ pub async fn download_tokenizer_with(model_id: &str, options: &DownloadOptions) 
     };
     let wanted: Vec<RepoFile> = files
         .into_iter()
-        .filter(|f| TOKENIZER_FILES.contains(&f.path.as_str()))
+        .filter(|f| TOKENIZER_FILES.contains(&tokenizer_path(&f.path)))
         .collect();
-    if !wanted.iter().any(|f| f.path == "tokenizer.json") {
+    if !wanted
+        .iter()
+        .any(|f| tokenizer_path(&f.path) == "tokenizer.json")
+    {
         return Err(PMetalError::Hub(format!(
             "{model_id} has no tokenizer.json"
         )));

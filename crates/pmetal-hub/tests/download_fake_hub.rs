@@ -268,6 +268,9 @@ async fn a_tokenizer_download_fetches_the_tokenizer_files_and_no_weights() {
             ("model.safetensors", &safetensors_file("w", 4000)),
             ("tokenizer.json", b"{}"),
             ("tokenizer_config.json", br#"{"chat_template": "x"}"#),
+            ("chat_templates/tool_use.jinja", b"tools"),
+            ("tokenizer-compat/tokenizer.json", b"legacy"),
+            ("tokenizer-compat/model.safetensors", b"unwanted"),
             ("generation_config.json", b"{}"),
         ]),
     );
@@ -276,6 +279,9 @@ async fn a_tokenizer_download_fetches_the_tokenizer_files_and_no_weights() {
         .await
         .unwrap();
 
+    assert_eq!(read(&dir, "chat_templates/tool_use.jinja"), b"tools");
+    assert_eq!(read(&dir, "tokenizer-compat/tokenizer.json"), b"legacy");
+    assert!(!dir.join("tokenizer-compat/model.safetensors").exists());
     assert_eq!(read(&dir, "tokenizer.json"), b"{}");
     assert_eq!(
         read(&dir, "tokenizer_config.json"),

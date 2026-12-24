@@ -20,6 +20,24 @@ pub struct StopFilter {
     matched: Option<String>,
 }
 
+/// First suffix that could grow into a stop at or before the best match.
+/// Both the engine and the wire decoder must allow this lookahead.
+pub(crate) fn pending_start(
+    text: &str,
+    stops: &[String],
+    longest: usize,
+    until: usize,
+) -> Option<usize> {
+    let from = text.len().saturating_sub(longest.saturating_sub(1));
+    (from..until).find(|&i| {
+        text.get(i..).is_some_and(|tail| {
+            stops
+                .iter()
+                .any(|s| s.len() > tail.len() && s.starts_with(tail))
+        })
+    })
+}
+
 impl StopFilter {
     /// A filter for `stops`; empty strings are ignored.
     pub fn new(stops: &[String]) -> Self {
@@ -54,40 +72,39 @@ impl StopFilter {
             return text.to_owned();
         }
         self.held.push_str(text);
-        if let Some((at, stop)) = self
+        self.release(false)
+    }
+
+    fn release(&mut self, eof: bool) -> String {
+        let complete = self
             .stops
             .iter()
             .filter_map(|stop| self.held.find(stop.as_str()).map(|at| (at, stop)))
-            .min_by_key(|(at, stop)| (*at, std::cmp::Reverse(stop.len())))
-        {
+            .min_by_key(|(at, stop)| (*at, std::cmp::Reverse(stop.len())));
+
+        // A complete match can still lose to an earlier partial one, or a
+        // longer one at the same byte. At EOF only complete matches compete.
+        let until = complete.map_or(self.held.len(), |(at, _)| at + 1);
+        if !eof && let Some(i) = pending_start(&self.held, &self.stops, self.longest, until) {
+            if i == 0 {
+                return String::new();
+            }
+            let kept = self.held.split_off(i);
+            return std::mem::replace(&mut self.held, kept);
+        }
+        if let Some((at, stop)) = complete {
             self.matched = Some(stop.clone());
             self.held.truncate(at);
-            return std::mem::take(&mut self.held);
-        }
-        // Hold back the longest tail that is the beginning of a stop
-        // sequence; a tail at most `longest - 1` bytes long can be.
-        let from = self
-            .held
-            .len()
-            .saturating_sub(self.longest.saturating_sub(1));
-        let keep_from = (from..self.held.len())
-            .filter(|&i| self.held.is_char_boundary(i))
-            .find(|&i| {
-                let tail = &self.held[i..];
-                self.stops.iter().any(|stop| stop.starts_with(tail))
-            })
-            .unwrap_or(self.held.len());
-        let kept = self.held.split_off(keep_from);
-        std::mem::replace(&mut self.held, kept)
-    }
-
-    /// The reply ended without completing a stop sequence: release what was
-    /// held.
-    pub fn finish(&mut self) -> String {
-        if self.stopped() {
-            return String::new();
         }
         std::mem::take(&mut self.held)
+    }
+
+    /// Resolve ambiguous matches and release any remaining pre-stop text.
+    pub fn finish(&mut self) -> String {
+        if self.held.is_empty() {
+            return String::new();
+        }
+        self.release(true)
     }
 }
 

@@ -14,8 +14,7 @@ use crate::common::{
     BatchedGqaAttnCfg, GqaAttnParams, PreNormDecoderLayer, RopeMode, SwiGluMlp,
     batched_prenorm_layer, build_gqa_projections, build_lm_head, build_rms_norm, create_kv_cache,
     forward_batched_prenorm_lm, gqa_sdpa_forward, layers_have_scalar_rope, project_lm_head,
-    resolve_causal_mask, run_decoder_layers, shard_gqa_projections, standard_rotary_embedding,
-    validate_gqa_projections,
+    run_decoder_layers, shard_gqa_projections, standard_rotary_embedding, validate_gqa_projections,
 };
 use crate::{
     impl_attention_module, impl_causal_lm_forwards, impl_causal_lm_model, impl_model_config,
@@ -310,13 +309,12 @@ impl LlamaModel {
         capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
     ) -> Result<Array, Exception> {
         let hidden_states = Module::forward(&mut self.embed_tokens, input_ids)?;
-        let causal_mask =
-            resolve_causal_mask(mask.is_some(), cache.is_some(), true, input_ids.dim(1))?;
-        let effective_mask = causal_mask.as_ref().or(mask);
+        // With no custom mask, gqa_sdpa_forward selects MLX causal SDPA.
+        // Materializing a square f32 mask here costs 4 GiB at 32K tokens.
         let hidden_states = run_decoder_layers(
             &mut self.layers,
             hidden_states,
-            effective_mask,
+            mask,
             cache,
             positions,
             self.grad_checkpoint,
@@ -518,6 +516,36 @@ mod tests {
             dyn_layer.forward(&x, None).unwrap()
         };
         assert_eq!(via_trait.shape(), &[1, 4, 64]);
+    }
+
+    #[test]
+    #[serial]
+    fn implicit_causal_attention_matches_explicit_mask_and_honors_custom_masks() {
+        let mut model = LlamaForCausalLM::new(small_config()).unwrap();
+        let ids = Array::from_slice(&[1_i32, 2, 3, 4, 5], &[1, 5]);
+        let causal = crate::architectures::utils::create_causal_mask(5).unwrap();
+        let implicit = model.forward(&ids, None).unwrap();
+        let explicit = model.forward(&ids, Some(&causal)).unwrap();
+        implicit.eval().unwrap();
+        explicit.eval().unwrap();
+        for (a, b) in implicit
+            .as_slice::<f32>()
+            .iter()
+            .zip(explicit.as_slice::<f32>())
+        {
+            assert!((a - b).abs() <= 1e-4 + 1e-4 * b.abs());
+        }
+
+        // An all-zero additive mask allows the first token to see the future.
+        let full = Array::from_slice(&[0.0_f32; 25], &[5, 5]);
+        let unmasked = model.forward(&ids, Some(&full)).unwrap();
+        unmasked.eval().unwrap();
+        assert!(
+            implicit.as_slice::<f32>()[..1000]
+                .iter()
+                .zip(&unmasked.as_slice::<f32>()[..1000])
+                .any(|(a, b)| (a - b).abs() > 1e-4)
+        );
     }
 
     #[test]

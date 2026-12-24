@@ -311,7 +311,7 @@ impl AceMusicDit {
         }
 
         let tokenizer_path = dit_dir.join("tokenizer").join("tokenizer.json");
-        let tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| {
+        let tokenizer = tokenizers::from_file(&tokenizer_path).map_err(|e| {
             MusicError::Tokenizer(format!("load {}: {e}", tokenizer_path.display()))
         })?;
 
@@ -993,10 +993,8 @@ pub fn apply_apg(
 }
 
 fn encode_truncated(tokenizer: &Tokenizer, text: &str, max_len: usize) -> Result<Vec<i32>> {
-    let enc = tokenizer
-        .encode(text, false)
-        .map_err(|e| MusicError::Tokenizer(format!("DiT tokenize failed: {e}")))?;
-    let mut ids: Vec<i32> = enc.get_ids().iter().map(|&id| id as i32).collect();
+    let enc = crate::contract::encode_ids(tokenizer, text)?;
+    let mut ids: Vec<i32> = enc.iter().map(|&id| id as i32).collect();
     if ids.len() > max_len {
         ids.truncate(max_len);
     }

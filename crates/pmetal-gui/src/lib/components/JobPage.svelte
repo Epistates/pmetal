@@ -62,7 +62,7 @@
       const defaultCached = modelsStore.byReference(defaultModel);
       const allowsDefault = defaultCached
         ? modelMatchesAccepts(defaultCached, accepts)
-        : !accepts || accepts === 'causal' || accepts === 'causal_or_vlm' || accepts === 'any_chat' || accepts === 'eval' || accepts === 'quantizable';
+        : !accepts || accepts === 'causal' || accepts === 'causal_or_vlm' || accepts === 'any_chat' || accepts === 'serve' || accepts === 'eval' || accepts === 'quantizable';
       if (allowsDefault) next.model = defaultModel;
     }
     if (primaryModelField && accepts && !next.model?.trim()) {
@@ -89,7 +89,7 @@
       const defaultCached = modelsStore.byReference(defaultModel);
       const allowsDefault = defaultCached
         ? modelMatchesAccepts(defaultCached, accepts)
-        : !accepts || accepts === 'causal' || accepts === 'causal_or_vlm' || accepts === 'any_chat' || accepts === 'eval' || accepts === 'quantizable';
+        : !accepts || accepts === 'causal' || accepts === 'causal_or_vlm' || accepts === 'any_chat' || accepts === 'serve' || accepts === 'eval' || accepts === 'quantizable';
       if (allowsDefault) {
         appliedDefaultForKind = form.key;
         values.model = defaultModel;
@@ -190,7 +190,7 @@
                   1-Click Recipes
                 </span>
                 {#if activeRecipeId}
-                  {@const activeRecipe = recipes.find((r) => r.id === activeRecipeId)}
+                  {const activeRecipe = $derived(recipes.find((r) => r.id === activeRecipeId))}
                   {#if activeRecipe}
                     <span class="text-xs text-surface-500 dark:text-surface-400 truncate">
                       {activeRecipe.summary}

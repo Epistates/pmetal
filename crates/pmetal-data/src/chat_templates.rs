@@ -543,6 +543,17 @@ impl FormattedChat {
 }
 
 /// Chat template configuration and application.
+///
+/// Prefer the constructors when creating templates. For existing struct
+/// literals, use struct update syntax to inherit optional checkpoint fields.
+///
+/// ```
+/// use pmetal_data::chat_templates::ChatTemplate;
+/// let template = ChatTemplate {
+///     bos_token: Some("<bos>".into()),
+///     ..ChatTemplate::chatml()
+/// };
+/// ```
 #[derive(Debug, Clone)]
 pub struct ChatTemplate {
     /// The template type.
@@ -562,6 +573,10 @@ pub struct ChatTemplate {
     /// format of [`template_type`](Self::template_type) is rendered instead,
     /// from the built-in Jinja templates.
     pub jinja_source: Option<String>,
+    /// Alternate HF `tool_use` template selected when tools are supplied.
+    pub tool_use_jinja_source: Option<String>,
+    /// Named tokenizer globals beyond BOS and EOS, e.g. `image_token`.
+    pub special_tokens: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ChatTemplate {
@@ -573,6 +588,8 @@ impl ChatTemplate {
             bos_token: template_type.bos_token().map(String::from),
             eos_token: template_type.eos_token().to_string(),
             jinja_source: None,
+            tool_use_jinja_source: None,
+            special_tokens: Default::default(),
         }
     }
 
@@ -686,6 +703,17 @@ impl ChatTemplate {
         }
         template.jinja_source = Some(source);
         template
+    }
+
+    /// Select the checkpoint source as Transformers does: even an explicit
+    /// empty list of tools requests the `tool_use` template when available.
+    pub fn jinja_source_for_tools(&self, has_tools: bool) -> Option<&str> {
+        let default = self.jinja_source.as_deref()?;
+        Some(if has_tools {
+            self.tool_use_jinja_source.as_deref().unwrap_or(default)
+        } else {
+            default
+        })
     }
 
     /// Set the default system message.
@@ -828,22 +856,26 @@ impl ChatTemplate {
             .as_deref()
             .is_some_and(|r| !r.is_empty())
             || last.content.contains("</think>");
-        let variants: Vec<ChatTemplateKwargs> =
-            if kwargs.get(ChatTemplateKwargs::ENABLE_THINKING).is_none()
-                && self.reads_kwarg(ChatTemplateKwargs::ENABLE_THINKING)
-            {
-                let order = if thinks { [true, false] } else { [false, true] };
-                order
-                    .into_iter()
-                    .map(|thinking| {
-                        let mut k = kwargs.clone();
-                        k.set(ChatTemplateKwargs::ENABLE_THINKING, thinking);
-                        k
-                    })
-                    .collect()
-            } else {
-                vec![kwargs.clone()]
-            };
+        let variants: Vec<ChatTemplateKwargs> = if kwargs
+            .get(ChatTemplateKwargs::ENABLE_THINKING)
+            .is_none()
+            && self
+                .jinja_source_for_tools(tools.is_some())
+                .is_some_and(|src| {
+                    Self::source_reads_kwarg(src, ChatTemplateKwargs::ENABLE_THINKING)
+                }) {
+            let order = if thinks { [true, false] } else { [false, true] };
+            order
+                .into_iter()
+                .map(|thinking| {
+                    let mut k = kwargs.clone();
+                    k.set(ChatTemplateKwargs::ENABLE_THINKING, thinking);
+                    k
+                })
+                .collect()
+        } else {
+            vec![kwargs.clone()]
+        };
 
         // The turn as the template renders it, for each variant.
         let mut renders = Vec::with_capacity(variants.len());
@@ -1034,6 +1066,10 @@ impl ChatTemplate {
         let Some(src) = self.jinja_source.as_deref() else {
             return false;
         };
+        Self::source_reads_kwarg(src, name)
+    }
+
+    fn source_reads_kwarg(src: &str, name: &str) -> bool {
         let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
         src.match_indices(name).any(|(at, _)| {
             let before = src[..at].chars().next_back();
@@ -1188,8 +1224,7 @@ impl ChatTemplate {
     ) -> Result<String, ChatTemplateError> {
         kwargs.check_reserved()?;
         let src = self
-            .jinja_source
-            .as_deref()
+            .jinja_source_for_tools(tools.is_some())
             .ok_or_else(|| ChatTemplateError::Render("the model ships no chat template".into()))?;
         self.render_jinja(src, messages, true, tools, kwargs)
     }
@@ -1214,7 +1249,7 @@ impl ChatTemplate {
         add_generation_prompt: bool,
     ) -> Result<String, ChatTemplateError> {
         kwargs.check_reserved()?;
-        match self.jinja_source.as_deref() {
+        match self.jinja_source_for_tools(tools.is_some()) {
             Some(src) => self.render_jinja(src, messages, add_generation_prompt, tools, kwargs),
             None => {
                 if messages.iter().any(Message::has_media) {
@@ -1253,7 +1288,8 @@ impl ChatTemplate {
         // a `<think>` block. Gemma 4's reads the field too, but writes its
         // thinking as a thought channel, so a `<think>` in the content is
         // just content there.
-        let split_thinking = self.reads_kwarg("reasoning_content") && src.contains("</think>");
+        let split_thinking =
+            Self::source_reads_kwarg(src, "reasoning_content") && src.contains("</think>");
 
         // Map pmetal's internal Message into the shape HF Jinja templates
         // expect. We carry tool_calls / tool_call_id through verbatim.
@@ -1308,13 +1344,15 @@ impl ChatTemplate {
                 .collect()
         });
 
+        let mut template_kwargs = self.special_tokens.clone();
+        template_kwargs.extend(kwargs.as_map().clone());
         let options = crate::jinja_chat::JinjaRenderOptions {
             add_generation_prompt,
             enable_thinking: None,
             tools: tools_json,
             bos_token: self.bos_token.clone(),
             eos_token: Some(self.eos_token.clone()),
-            template_kwargs: kwargs.as_map().clone(),
+            template_kwargs,
             frozen_date: None,
         };
 
@@ -1391,37 +1429,50 @@ fn plain_conversation(messages: &[Message], template_type: ChatTemplateType) -> 
 /// Detect the appropriate chat template by inspecting the model's `tokenizer_config.json` Jinja
 /// string first, then falling back to model-name heuristics.
 ///
-/// This is the preferred entry point — it gives consistent results across training, inference,
-/// and distillation because the same Jinja patterns are checked everywhere.
+/// Use [`crate::Tokenizer::chat_template`] when a tokenizer is already loaded
+/// to include named tokens embedded in a canonical tokenizer.json.
 pub fn detect_chat_template(model_path: &std::path::Path, model_name: &str) -> ChatTemplate {
+    detect_with_roles(model_path, model_name, None)
+}
+
+impl crate::Tokenizer {
+    /// Read the model's chat templates and named special tokens. Explicit
+    /// sidecar declarations override the tokenizer's embedded role map.
+    /// The vocabulary is never reparsed for template detection.
+    pub fn chat_template(&self, model_path: &std::path::Path, model_name: &str) -> ChatTemplate {
+        detect_with_roles(model_path, model_name, self.inner().canonical())
+    }
+}
+
+fn detect_with_roles(
+    model_path: &std::path::Path,
+    model_name: &str,
+    tokenizer: Option<&tokenizers::Tokenizer>,
+) -> ChatTemplate {
     // 1. The Jinja template: a standalone `chat_template.jinja`, which
     //    transformers writes since v4.43 and reads ahead of the config (the
     //    gpt-oss release ships its template only there), else the
     //    `chat_template` in tokenizer_config.json.
     let json = read_tokenizer_config(model_path);
-    if let Some(jinja) = read_jinja_template(model_path, &json) {
-        // Pull bos / eos token strings from the tokenizer config (else the
-        // special-tokens map) so the Jinja renderer can substitute
-        // `{{ bos_token }}` and `{{ eos_token }}` exactly like HF does.
-        let special_tokens_map =
-            std::fs::read_to_string(model_path.join("special_tokens_map.json"))
-                .ok()
-                .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-                .unwrap_or(serde_json::Value::Null);
-        let token_string = |key| {
-            extract_token_string_field(&json, key)
-                .or_else(|| extract_token_string_field(&special_tokens_map, key))
+    if let Some((jinja, tool_use)) = read_jinja_templates(model_path, &json) {
+        let mut tokens = named_special_tokens(model_path, &json, tokenizer);
+        let mut token_string = |key: &str| {
+            tokens
+                .remove(key)
+                .and_then(|v| v.as_str().map(String::from))
         };
         let model_type = json
             .get("model_type")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        let template = ChatTemplate::from_jinja(
+        let mut template = ChatTemplate::from_jinja(
             jinja,
             token_string("bos_token"),
             token_string("eos_token"),
             &format!("{model_name} {model_type}"),
         );
+        template.tool_use_jinja_source = tool_use;
+        template.special_tokens = tokens;
         tracing::info!(
             "Chat template: {:?} (jinja attached)",
             template.template_type
@@ -1441,7 +1492,11 @@ pub fn detect_chat_template(model_path: &std::path::Path, model_name: &str) -> C
     }
 
     // 2. Fall back to model-name heuristics
-    let template = detect_template_from_model(model_name);
+    let mut template = detect_template_from_model(model_name);
+    // The Python API may attach its own Jinja source to a base tokenizer.
+    template.special_tokens = named_special_tokens(model_path, &json, tokenizer);
+    template.special_tokens.remove("bos_token");
+    template.special_tokens.remove("eos_token");
     tracing::info!(
         "Chat template: {:?} (from model name, no jinja)",
         template.template_type
@@ -1465,22 +1520,78 @@ pub(crate) fn read_tokenizer_config(model_dir: &std::path::Path) -> serde_json::
         .unwrap_or(serde_json::Value::Null)
 }
 
-/// The Jinja chat template a model directory ships: a standalone
-/// `chat_template.jinja` (root or `tokenizer-compat/chat_template.jinja`),
-/// else the `chat_template` in `tokenizer_config.json` (`config`) or
-/// `tokenizer-compat/tokenizer_config.json`.
-fn read_jinja_template(model_dir: &std::path::Path, config: &serde_json::Value) -> Option<String> {
+fn read_json(path: &std::path::Path) -> Option<serde_json::Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Transformers saves a default and an optional tool-specific Jinja source.
+/// Standalone templates take precedence over the legacy embedded templates.
+fn read_jinja_templates(
+    model_dir: &std::path::Path,
+    config: &serde_json::Value,
+) -> Option<(String, Option<String>)> {
     let compat = model_dir.join("tokenizer-compat");
-    std::fs::read_to_string(model_dir.join("chat_template.jinja"))
-        .ok()
-        .or_else(|| std::fs::read_to_string(compat.join("chat_template.jinja")).ok())
-        .or_else(|| extract_jinja_template(config))
-        .or_else(|| {
-            let compat_cfg = std::fs::read_to_string(compat.join("tokenizer_config.json"))
+    let roots = [model_dir, compat.as_path()];
+    let read = |name: &str| {
+        roots.iter().find_map(|root| {
+            std::fs::read_to_string(root.join(name))
                 .ok()
-                .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())?;
-            extract_jinja_template(&compat_cfg)
+                .filter(|src| !src.trim().is_empty())
         })
+    };
+    let tool_use = read("chat_templates/tool_use.jinja");
+    if let Some(default) = read("chat_template.jinja") {
+        return Some((default, tool_use));
+    }
+    let (default, embedded_tool_use) = extract_jinja_templates(config)
+        .or_else(|| extract_jinja_templates(&read_json(&compat.join("tokenizer_config.json"))?))?;
+    Some((default, tool_use.or(embedded_tool_use)))
+}
+
+/// Read named special tokens, including AddedToken objects and model-specific
+/// multimodal markers. Anonymous lists are not named Jinja globals.
+fn named_special_tokens(
+    model_dir: &std::path::Path,
+    config: &serde_json::Value,
+    tokenizer: Option<&tokenizers::Tokenizer>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let compat = model_dir.join("tokenizer-compat");
+    let mut tokens = serde_json::Map::new();
+    if let Some(tokenizer) = tokenizer {
+        for (name, token) in tokenizer.get_role_to_token() {
+            if name.ends_with("_token") {
+                tokens.insert(name.to_owned(), token.into());
+            }
+        }
+    }
+    let mut merge = |json: &serde_json::Value| {
+        for fields in [
+            json,
+            &json["extra_special_tokens"],
+            &json["model_specific_special_tokens"],
+        ] {
+            if let Some(map) = fields.as_object() {
+                for key in map.keys().filter(|key| key.ends_with("_token")) {
+                    if let Some(token) = extract_token_string_field(fields, key) {
+                        tokens.insert(key.clone(), token.into());
+                    }
+                }
+            }
+        }
+    };
+    // Keep tokenizer_config.json authoritative for explicitly supplied
+    // values, and fill gaps from the same checkpoint's compatibility files.
+    for path in [
+        compat.join("special_tokens_map.json"),
+        model_dir.join("special_tokens_map.json"),
+        compat.join("tokenizer_config.json"),
+    ] {
+        if let Some(json) = read_json(&path) {
+            merge(&json);
+        }
+    }
+    merge(config);
+    tokens
 }
 
 /// Whether the model's own chat template opens a conversation with the BOS
@@ -1494,10 +1605,14 @@ pub(crate) fn template_opens_with_bos(
     eos: Option<&str>,
 ) -> bool {
     let config = read_tokenizer_config(model_dir);
-    let Some(src) = read_jinja_template(model_dir, &config) else {
+    let Some((src, _)) = read_jinja_templates(model_dir, &config) else {
         return false;
     };
+    let mut template_kwargs = named_special_tokens(model_dir, &config, None);
+    template_kwargs.remove("bos_token");
+    template_kwargs.remove("eos_token");
     let options = crate::jinja_chat::JinjaRenderOptions {
+        template_kwargs,
         add_generation_prompt: true,
         bos_token: Some(bos.to_owned()),
         eos_token: eos.map(str::to_owned),
@@ -1526,36 +1641,41 @@ fn extract_token_string_field(json: &serde_json::Value, key: &str) -> Option<Str
     None
 }
 
-/// Extract the Jinja template string from the `chat_template` field in tokenizer_config.json.
-///
-/// Handles two formats:
-/// - **String**: `"chat_template": "<jinja string>"` — returned directly.
-/// - **Array**: `"chat_template": [{"name": "default", "template": "..."}, ...]` —
-///   returns the `"default"` entry if present, otherwise the first entry.
-fn extract_jinja_template(json: &serde_json::Value) -> Option<String> {
+/// Legacy single string, name-to-template dictionary, or list of
+/// `{name, template}` records. Keep the historical first-entry fallback for
+/// checkpoints without a named default.
+fn extract_jinja_templates(json: &serde_json::Value) -> Option<(String, Option<String>)> {
     let field = json.get("chat_template")?;
-
-    // Simple string
-    if let Some(s) = field.as_str() {
-        return Some(s.to_string());
+    if let Some(src) = field.as_str() {
+        return Some((src.to_owned(), None));
     }
-
-    // Array of {name, template} objects (HuggingFace Transformers ≥ v4.39)
-    if let Some(arr) = field.as_array() {
-        // Prefer "default", fall back to first entry
-        let default = arr.iter().find(|obj| {
-            obj.get("name")
-                .and_then(|n| n.as_str())
-                .is_some_and(|n| n == "default")
-        });
-        let chosen = default.or_else(|| arr.first())?;
-        return chosen
-            .get("template")
-            .and_then(|t| t.as_str())
-            .map(String::from);
+    let mut first = None;
+    let mut default = None;
+    let mut tool_use = None;
+    let mut add = |name: &str, source: &str| {
+        if first.is_none() {
+            first = Some(source.to_owned());
+        }
+        match name {
+            "default" => default = Some(source.to_owned()),
+            "tool_use" => tool_use = Some(source.to_owned()),
+            _ => {}
+        }
+    };
+    if let Some(entries) = field.as_array() {
+        for entry in entries {
+            if let Some(src) = entry["template"].as_str() {
+                add(entry["name"].as_str().unwrap_or_default(), src);
+            }
+        }
+    } else if let Some(entries) = field.as_object() {
+        for (name, entry) in entries {
+            if let Some(src) = entry.as_str() {
+                add(name, src);
+            }
+        }
     }
-
-    None
+    Some((default.or(first)?, tool_use))
 }
 
 /// Detect a chat template from a Jinja template string found in `tokenizer_config.json`.
@@ -1811,6 +1931,114 @@ impl TrainingSampleBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_tokenizer_roles_fill_gaps_but_do_not_override_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            "{{ bos_token }}{{ image_token }}{{ pad_token }}{{ eos_token }}",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"image_token":"<override>"}"#,
+        )
+        .unwrap();
+        let legacy =
+            crate::tokenizer::testing::word_level(&["<unk>", "<s>", "</s>", "<img>", "<pad>"], &[]);
+        let text = legacy.inner().legacy().unwrap().to_string(false).unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_str(&tokenizers::canonicalize_str(&text).unwrap()).unwrap();
+        json["role_to_token"] = serde_json::json!({
+            "bos_token":"<s>", "eos_token":"</s>", "image_token":"<img>", "pad_token":"<pad>"
+        });
+        let tokenizer = crate::Tokenizer::from_bytes(json.to_string().as_bytes()).unwrap();
+        let template = tokenizer.chat_template(dir.path(), "example");
+        assert_eq!(
+            template
+                .render(&[], None, &ChatTemplateKwargs::new(), false)
+                .unwrap(),
+            "<s><override><pad></s>"
+        );
+    }
+
+    #[test]
+    fn checkpoint_selects_tool_source_for_training_and_inference() {
+        let dir = tempfile::tempdir().unwrap();
+        let default = "plain";
+        let tool_use = "{{ bos_token }}{{ image_token }}{{ tools | length }}:{% for m in messages %}{{ m.content }}{% endfor %}";
+        let kwargs = ChatTemplateKwargs::new();
+        let messages = [Message::user("hi"), Message::assistant("ok")];
+        for templates in [
+            serde_json::json!({"default": default, "tool_use": tool_use}),
+            serde_json::json!([
+                {"name":"tool_use", "template":tool_use},
+                {"name":"default", "template":default}
+            ]),
+        ] {
+            let config = serde_json::json!({
+                "bos_token":"<s>",
+                "extra_special_tokens":{"image_token":{"content":"<img>"}},
+                "chat_template":templates,
+            });
+            std::fs::write(dir.path().join("tokenizer_config.json"), config.to_string()).unwrap();
+            let template = detect_chat_template(dir.path(), "example");
+            assert_eq!(
+                template.render(&messages, None, &kwargs, true).unwrap(),
+                "plain"
+            );
+            assert_eq!(
+                template
+                    .render_inference_jinja_with_kwargs(&messages[..1], Some(&[]), &kwargs)
+                    .unwrap(),
+                "<s><img>0:hi"
+            );
+            let training = template.try_apply(&messages, Some(&[]), &kwargs).unwrap();
+            assert_eq!(training.prompt(), "<s><img>0:hi");
+            assert_eq!(training.response(), "ok");
+        }
+    }
+
+    #[test]
+    fn standalone_tool_source_and_compat_tokens_respect_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let compat = dir.path().join("tokenizer-compat");
+        std::fs::create_dir(&compat).unwrap();
+        std::fs::write(
+            compat.join("special_tokens_map.json"),
+            r#"{"bos_token":{"content":"<s>"},"pad_token":"<pad>"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            compat.join("tokenizer_config.json"),
+            r#"{"eos_token":"</s>","audio_token":"<a>"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"model_specific_special_tokens":{"image_token":"<img>"},"pad_token":"<p>"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("chat_template.jinja"), "{% if image_token is defined %}{{ bos_token }}{% endif %}{{ pad_token }}{{ audio_token }}{{ eos_token }}").unwrap();
+        std::fs::create_dir(dir.path().join("chat_templates")).unwrap();
+        std::fs::write(
+            dir.path().join("chat_templates/tool_use.jinja"),
+            "{{ image_token }}:tools",
+        )
+        .unwrap();
+        let template = detect_chat_template(dir.path(), "example");
+        assert!(template_opens_with_bos(dir.path(), "<s>", Some("</s>")));
+        let kwargs = ChatTemplateKwargs::new().with("image_token", "<override>");
+        assert_eq!(
+            template.render(&[], None, &kwargs, false).unwrap(),
+            "<s><p><a></s>"
+        );
+        assert_eq!(
+            template.render(&[], Some(&[]), &kwargs, false).unwrap(),
+            "<override>:tools"
+        );
+    }
 
     /// The gpt-oss release keeps its template in a standalone
     /// `chat_template.jinja` (tokenizer_config.json has none), which

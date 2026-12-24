@@ -29,7 +29,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -39,30 +39,30 @@ categories = ["science", "algorithms"]
 
 [workspace.dependencies]
 # Internal crates
-pmetal-runtime = { path = "crates/pmetal-runtime", version = "0.9.0" }
-pmetal-core = { path = "crates/pmetal-core", version = "0.9.0", default-features = false }
-pmetal-core-derive = { path = "crates/pmetal-core-derive", version = "0.9.0" }
-pmetal-metal = { path = "crates/pmetal-metal", version = "0.9.0", default-features = false }
-pmetal-cache = { path = "crates/pmetal-cache", version = "0.9.0" }
-pmetal-models = { path = "crates/pmetal-models", version = "0.9.0" }
-pmetal-lora = { path = "crates/pmetal-lora", version = "0.9.0" }
-pmetal-data = { path = "crates/pmetal-data", version = "0.9.0" }
-pmetal-trainer = { path = "crates/pmetal-trainer", version = "0.9.0" }
-pmetal-hub = { path = "crates/pmetal-hub", version = "0.9.0" }
-pmetal-gguf = { path = "crates/pmetal-gguf", version = "0.9.0" }
-pmetal-vocoder = { path = "crates/pmetal-vocoder", version = "0.9.0" }
-pmetal-speech = { path = "crates/pmetal-speech", version = "0.9.0" }
-pmetal-music = { path = "crates/pmetal-music", version = "0.9.0" }
-pmetal-image = { path = "crates/pmetal-image", version = "0.9.0" }
-pmetal-video = { path = "crates/pmetal-video", version = "0.9.0" }
-pmetal-merge = { path = "crates/pmetal-merge", version = "0.9.0" }
-pmetal-distill = { path = "crates/pmetal-distill", version = "0.9.0" }
-pmetal-distributed = { path = "crates/pmetal-distributed", version = "0.9.0" }
-pmetal-serve = { path = "crates/pmetal-serve", version = "0.9.0" }
-pmetal-mcp = { path = "crates/pmetal-mcp", version = "0.9.0" }
-pmetal-supervisor = { path = "crates/pmetal-supervisor", version = "0.9.0" }
+pmetal-runtime = { path = "crates/pmetal-runtime", version = "0.9.1" }
+pmetal-core = { path = "crates/pmetal-core", version = "0.9.1", default-features = false }
+pmetal-core-derive = { path = "crates/pmetal-core-derive", version = "0.9.1" }
+pmetal-metal = { path = "crates/pmetal-metal", version = "0.9.1", default-features = false }
+pmetal-cache = { path = "crates/pmetal-cache", version = "0.9.1" }
+pmetal-models = { path = "crates/pmetal-models", version = "0.9.1" }
+pmetal-lora = { path = "crates/pmetal-lora", version = "0.9.1" }
+pmetal-data = { path = "crates/pmetal-data", version = "0.9.1" }
+pmetal-trainer = { path = "crates/pmetal-trainer", version = "0.9.1" }
+pmetal-hub = { path = "crates/pmetal-hub", version = "0.9.1" }
+pmetal-gguf = { path = "crates/pmetal-gguf", version = "0.9.1" }
+pmetal-vocoder = { path = "crates/pmetal-vocoder", version = "0.9.1" }
+pmetal-speech = { path = "crates/pmetal-speech", version = "0.9.1" }
+pmetal-music = { path = "crates/pmetal-music", version = "0.9.1" }
+pmetal-image = { path = "crates/pmetal-image", version = "0.9.1" }
+pmetal-video = { path = "crates/pmetal-video", version = "0.9.1" }
+pmetal-merge = { path = "crates/pmetal-merge", version = "0.9.1" }
+pmetal-distill = { path = "crates/pmetal-distill", version = "0.9.1" }
+pmetal-distributed = { path = "crates/pmetal-distributed", version = "0.9.1" }
+pmetal-serve = { path = "crates/pmetal-serve", version = "0.9.1" }
+pmetal-mcp = { path = "crates/pmetal-mcp", version = "0.9.1" }
+pmetal-supervisor = { path = "crates/pmetal-supervisor", version = "0.9.1" }
 # The CLI crate, as a library. Renamed because pmetal-py's own lib is `pmetal`.
-pmetal-lib = { package = "pmetal", path = "crates/pmetal", version = "0.9.0", default-features = false }
+pmetal-lib = { package = "pmetal", path = "crates/pmetal", version = "0.9.1", default-features = false }
 
 # Every external dependency of every member is declared here, once, and
 # members take it with `dep = { workspace = true }` (adding features locally
@@ -72,7 +72,7 @@ pmetal-lib = { package = "pmetal", path = "crates/pmetal", version = "0.9.0", de
 # repeat these strings verbatim.
 
 # Async runtime
-tokio = "1.54"
+tokio = "1.55"
 tokio-util = "0.7"
 futures = "0.3.34"
 async-trait = "0.1"
@@ -86,12 +86,12 @@ tower-http = "0.7"
 prometheus-client = "0.26"
 # Grammar-constrained decoding (pmetal-serve): JSON-schema and Lark grammars
 # compiled to token masks.
-llguidance = "1.9"
+llguidance = "1.11"
 # Drives the server's router in-process in tests (`ServiceExt::oneshot`).
 tower = { version = "0.5", features = ["util"] }
 
 # MCP server (pmetal-mcp)
-turbomcp = "4.0.0-beta.4"
+turbomcp = "4.0.0"
 schemars = { version = "1.2", features = ["derive"] }
 
 # Peer discovery and networking (pmetal-distributed)
@@ -109,7 +109,7 @@ crossterm = "0.29"
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-serde-saphyr = "3.0"
+serde-saphyr = "3.1"
 # Names the key a deserialization error came from.
 serde_path_to_error = "0.1"
 json5 = "1.3.8"
@@ -136,10 +136,10 @@ parquet = "60"
 
 # HuggingFace integration
 hf-hub = "1.0"
-# Oniguruma regexes (the pre-tokenizer patterns the reference implementation
-# runs), without the defaults that only training a tokenizer uses: a progress
-# bar and the C++ suffix array of the Unigram trainer.
-tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+# Tokenizers 1.0 reads canonical 2.0 files. The compatibility engine
+# supplies original-text offsets, GGUF construction and forced alignment.
+tokenizers = { version = "1.0.1", features = ["regex"] }
+tokenizers-legacy = { package = "tokenizers", version = "0.23.2", default-features = false, features = ["onig"] }
 reqwest = { version = "0.13", features = ["json", "multipart", "stream", "rustls"] }
 sha2 = "0.11"
 base64 = "0.23"
@@ -155,13 +155,13 @@ secrecy = "0.10"
 # the messages, tools and template kwargs into template values.
 minijinja = { version = "3", features = ["builtins", "fuel", "macros", "preserve_order", "loop_controls", "serde"] }
 minijinja-contrib = { version = "3", features = ["datetime", "pycompat"] }
-# Held on 0.2 to share one jiff version with minijinja-contrib 3.1.
-jiff = "0.2.46"
+jiff = "1.1.1"
 
 # Serialization (binary)
 bitcode = { version = "0.6", features = ["serde"] }
 
 # Metal bindings (modern objc2 ecosystem)
+block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSData", "NSError", "NSProcessInfo", "NSString"] }
 objc2-metal = { version = "0.3", features = [
@@ -196,18 +196,18 @@ image = { version = "0.25.10", default-features = false, features = [
     "rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp",
 ] }
 flate2 = "1"
-libc = "0.2.191"
+libc = "0.2.192"
 # Signals a child's process group without `unsafe` (pmetal-supervisor). The
 # floor is past RUSTSEC-2026-0486, like rand's and memmap2's above.
-rustix = { version = "1.1.6", features = ["process"] }
+rustix = { version = "1.1.7", features = ["process"] }
 # Strips terminal escape sequences from a child's output (pmetal-supervisor)
 anstream = "1.0"
 regex = "1.13"
-uuid = "1.29"
+uuid = "1.30"
 # Splits a user's command line into arguments without a shell (pmetal-trainer rewards)
 shlex = "2.0"
 # JSON Schema validation (pmetal-trainer's schema reward); no HTTP: a schema never fetches
-jsonschema = { version = "0.66", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 # Japanese and Korean word splitting for the forced aligner (pmetal-speech's
 # `japanese-word-timings` and `korean-word-timings`, which embed a dictionary)
 lindera = { version = "7.4", default-features = false }
@@ -218,7 +218,7 @@ quote = "1.0"
 syn = "3.0"
 
 # Native build helpers
-cc = "1.14"
+cc = "1.15"
 cmake = "0.1"
 
 # Python bindings
@@ -259,6 +259,13 @@ strip = true
 # Build scripts / proc macros don't need fat LTO or single codegen unit
 [profile.release.build-override]
 opt-level = 2
+codegen-units = 16
+
+# Local inference sweeps keep optimized kernels and avoid whole-program LTO.
+# A separate output directory keeps the shipping CLI intact.
+[profile.sweep]
+inherits = "release"
+lto = "off"
 codegen-units = 16
 
 # CI: fast compilation & linking for workspace clippy/doc/test (~96 test

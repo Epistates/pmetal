@@ -27,6 +27,11 @@ pub struct EmbedTrainArgs {
     #[arg(long = "pooling", default_value = "auto")]
     pub pooling: String,
 
+    /// Train the checkpoint's Dense layers jointly with the encoder or LoRA
+    /// adapters. With --lora, also export the updated head beside the adapter.
+    #[arg(long = "train-projections")]
+    pub train_projections: bool,
+
     /// Temperature for InfoNCE, and 1/scale for CoSENT (0.05 is CoSENT's
     /// reference scale of 20).
     #[arg(long = "temperature", default_value = "0.05")]
@@ -91,6 +96,7 @@ impl From<EmbedTrainArgs> for pmetal_core::jobs::EmbedTrainSpec {
             output_dir: a.output,
             loss: a.loss,
             pooling: a.pooling,
+            train_projections: a.train_projections,
             temperature: a.temperature,
             margin: a.margin,
             learning_rate: a.learning_rate,

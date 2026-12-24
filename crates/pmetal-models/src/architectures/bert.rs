@@ -16,12 +16,11 @@
 //! Unlike causal LM architectures this model:
 //! - uses **bidirectional** self-attention, hiding only padding;
 //! - has **no KV cache** (full context every forward pass);
-//! - returns **hidden states** `[batch, seq, hidden_dim]`, not logits.
+//! - returns **hidden states** `[batch, seq, hidden_dim]` for sentence pooling.
 //!
-//! The output is intended for a pooling layer (`pmetal_models::pooling::pool`)
-//! to produce fixed-size sentence embeddings. The pooler head of
-//! `BertModel` and every language-model, classification or QA head are not
-//! part of this model; the loader names them as skipped.
+//! A sequence-classification checkpoint also loads its trained projections,
+//! available through [`BertModel::classify`]. The loader skips masked-language
+//! modeling and QA heads.
 
 use pmetal_runtime::compat::ops::arange;
 use pmetal_runtime::compat::{Array, Dtype, Exception, nn, ops};
@@ -108,8 +107,7 @@ pub struct BertConfig {
     /// Model type string (used for architecture detection).
     #[serde(default)]
     pub model_type: Option<String>,
-    /// DistilBERT's fixed sinusoidal positions in place of a learned table;
-    /// not implemented.
+    /// DistilBERT's fixed sinusoidal positions in place of a learned table.
     #[serde(default)]
     pub sinusoidal_pos_embds: bool,
     /// `"absolute"` (the only kind implemented) or one of the relative
@@ -179,7 +177,7 @@ impl BertConfig {
         match self.family() {
             Ok(EncoderFamily::Roberta) => self
                 .max_position_embeddings
-                .saturating_sub(self.padding_idx() + 1),
+                .saturating_sub(self.padding_idx().saturating_add(1)),
             _ => self.max_position_embeddings,
         }
     }
@@ -539,19 +537,39 @@ impl BertLayer {
 // Full encoder
 // ---------------------------------------------------------------------------
 
-/// A BERT, RoBERTa or DistilBERT encoder.
-///
-/// Returns the sequence of hidden states `[batch, seq_len, hidden_size]`.
-/// No pooler or task head is included; use `pmetal_models::pooling` to
-/// extract sentence embeddings.
+/// Task-specific layers after the first token of a sequence pair.
+/// BERT's first dense layer is its pooler, RoBERTa's belongs to its
+/// classifier, and DistilBERT calls it the pre-classifier.
+#[derive(Debug)]
+pub struct SequenceClassifier {
+    dense: nn::Linear,
+    out_proj: nn::Linear,
+    pub metadata: super::encoder::ClassifierMetadata,
+}
+impl_module_params!(SequenceClassifier; dense, out_proj);
+
+impl SequenceClassifier {
+    fn from_config(config: &serde_json::Value, hidden: i32) -> Result<Self, Exception> {
+        let metadata = super::encoder::ClassifierMetadata::from_config(config)?;
+        Ok(Self {
+            dense: nn::LinearBuilder::new(hidden, hidden).build()?,
+            out_proj: nn::LinearBuilder::new(hidden, metadata.num_labels as i32).build()?,
+            metadata,
+        })
+    }
+}
+
+/// A BERT, RoBERTa or DistilBERT encoder. The regular forward pass returns
+/// sequence states. Sequence classification uses the optional task head.
 #[derive(Debug)]
 pub struct BertModel {
     pub embeddings: BertEmbeddings,
     pub layers: Vec<BertLayer>,
+    pub classifier: Option<Box<SequenceClassifier>>,
     /// Model configuration (non-trainable metadata).
     pub config: BertConfig,
 }
-impl_module_params!(BertModel; embeddings, layers);
+impl_module_params!(BertModel; embeddings, layers, classifier);
 
 impl BertModel {
     pub fn new(config: BertConfig) -> Result<Self, Exception> {
@@ -562,15 +580,66 @@ impl BertModel {
         Ok(Self {
             embeddings,
             layers,
+            classifier: None,
             config,
         })
     }
 
     /// Build from a `config.json` string.
     pub fn from_config_str(config_str: &str) -> Result<Self, Exception> {
-        let config: BertConfig =
+        let config =
             serde_json::from_str(config_str).map_err(|e| Exception::custom(e.to_string()))?;
-        Self::new(config)
+        Self::from_config_value(config)
+    }
+
+    pub(super) fn from_config_value(value: serde_json::Value) -> Result<Self, Exception> {
+        let config: BertConfig =
+            serde_json::from_value(value.clone()).map_err(|e| Exception::custom(e.to_string()))?;
+        let mut model = Self::new(config)?;
+        if super::encoder::is_sequence_classifier(&value) {
+            model.classifier = Some(Box::new(SequenceClassifier::from_config(
+                &value,
+                model.config.hidden_size as i32,
+            )?));
+        }
+        Ok(model)
+    }
+
+    /// Raw sequence-classification logits `[batch, num_labels]` at inference.
+    /// Segment IDs distinguish query and document for BERT. Other families
+    /// use their tokenizer's separators without segment embeddings.
+    pub fn classify(
+        &mut self,
+        input_ids: &Array,
+        attention_mask: Option<&Array>,
+        token_type_ids: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        if input_ids.ndim() != 2
+            || input_ids.shape().iter().any(|&d| d <= 0)
+            || token_type_ids.is_some_and(|types| types.shape() != input_ids.shape())
+        {
+            return Err(Exception::custom(
+                "classification needs nonempty [batch, sequence] token IDs and matching segment IDs",
+            ));
+        }
+        let family = self.config.family()?;
+        let segments = if family == EncoderFamily::Bert && self.config.token_types() > 1 {
+            token_type_ids
+        } else {
+            None
+        };
+        let hidden = self.forward_with_token_types(input_ids, attention_mask, segments)?;
+        let cls = ops::slice_axis(&hidden, 1, 0, 1).squeeze_axes(&[1]);
+        let head = self
+            .classifier
+            .as_mut()
+            .ok_or_else(|| Exception::custom("encoder has no sequence classification head"))?;
+        let projected = head.dense.forward(&cls);
+        let activated = match family {
+            EncoderFamily::Bert | EncoderFamily::Roberta => ops::tanh(&projected),
+            EncoderFamily::DistilBert => nn::relu(&projected),
+        };
+        Ok(head.out_proj.forward(&activated))
     }
 
     /// Forward pass through the full encoder.

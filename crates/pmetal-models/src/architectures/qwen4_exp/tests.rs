@@ -1251,6 +1251,9 @@ fn qwen4_exp_mtp_and_dflash_match_plain_greedy_output() {
     )
     .unwrap();
 
+    // Split the speculative prefill across a token boundary and compare
+    // against the unchunked greedy target above.
+    let gen_cfg = gen_cfg.with_prefill_step_size(2);
     // 1. Qwen4Exp MTP parity (with random MTP head -> frequent rejections, testing rollback).
     let mtp_head =
         crate::architectures::Qwen3NextMtpForCausalLM::new(config.qwen3_next_view()).unwrap();
@@ -1301,21 +1304,65 @@ fn qwen4_exp_mtp_and_dflash_match_plain_greedy_output() {
             ..Default::default()
         },
     };
-    let draft = crate::architectures::dflash_draft::DFlashDraftModel::new(draft_cfg).unwrap();
-    let mut decoder = crate::dflash_decoder::DFlashDecoder::new(&mut target_dyn, draft);
-    let dflash_cfg =
-        crate::dflash_decoder::DFlashConfig::new(gen_cfg.clone()).with_adaptive_draft_width(true);
-    let mut dflash_tokens = Vec::new();
-    decoder
-        .generate_with(&prompt, &dflash_cfg, gen_cfg.sampler(&prompt), &mut |tok| {
-            dflash_tokens.push(tok);
-            true
-        })
-        .unwrap();
-    assert_eq!(
-        dflash_tokens, plain_tokens,
-        "Qwen4Exp DFlash adaptive greedy mismatch"
-    );
+    use crate::architectures::{dflash_draft::DFlashDraftModel, dflash2_draft::DFlash2DraftModel};
+    use crate::dflash_drafts::DFlashDraft;
+    let v1 = DFlashDraftModel::new(draft_cfg.clone()).unwrap();
+    let mut v2_cfg = draft_cfg;
+    v2_cfg.architectures = vec!["DFlash2DraftModel".into()];
+    v2_cfg.layer_types = Some(vec!["sliding_attention".into()]);
+    v2_cfg.sliding_window = Some(6);
+    v2_cfg.is_causal = Some(true);
+    v2_cfg.dflash_config.conv_kernel_size = Some(2);
+    v2_cfg.dflash_config.conv_group_size = Some(16);
+    v2_cfg.dflash_config.selector_rank = Some(8);
+    v2_cfg.dflash_config.selector_top_k = Some(4);
+    let v2 = DFlash2DraftModel::new(v2_cfg).unwrap();
+    for draft in [DFlashDraft::from(v1), DFlashDraft::from(v2)] {
+        let is_v2 = draft.is_dflash2();
+        let mut decoder = crate::dflash_decoder::DFlashDecoder::new(&mut target_dyn, draft);
+        assert!(decoder.verifies_tokenwise());
+        let dflash_cfg = crate::dflash_decoder::DFlashConfig::new(gen_cfg.clone())
+            .with_adaptive_draft_width(true);
+        let mut dflash_tokens = Vec::new();
+        decoder
+            .generate_with(&prompt, &dflash_cfg, gen_cfg.sampler(&prompt), &mut |tok| {
+                dflash_tokens.push(tok);
+                true
+            })
+            .unwrap();
+        assert_eq!(
+            dflash_tokens, plain_tokens,
+            "Qwen4Exp DFlash adaptive greedy mismatch (v2={is_v2})"
+        );
+
+        // Reuse both models across requests, including the final partial
+        // block and a seeded sampler whose history must advance only once.
+        use crate::dflash_decoder::DFlashConfig;
+        use crate::generation::GenerationConfig;
+        for generation in [
+            GenerationConfig::greedy(2),
+            GenerationConfig::greedy(16),
+            GenerationConfig::sampling(16, 0.8)
+                .with_seed(42)
+                .with_repetition_penalty(1.2),
+        ] {
+            let cfg = DFlashConfig::new(generation);
+            let expected = decoder.generate_plain(&prompt, &cfg).unwrap();
+            let verified = decoder.generate(&prompt, &cfg).unwrap();
+            assert_eq!(verified.tokens, expected.tokens);
+            assert!(verified.metrics.total_drafted > 0);
+            assert_eq!(
+                verified.metrics.acceptance_lengths.iter().sum::<usize>() + 1,
+                verified.metrics.num_generated
+            );
+            assert!(verified.metrics.total_accepted < verified.metrics.num_generated);
+        }
+
+        let mut decoder = decoder.with_block_verification(true);
+        assert!(!decoder.verifies_tokenwise());
+        let block = decoder.generate(&prompt, &dflash_cfg).unwrap();
+        assert_eq!(&block.tokens[prompt.len()..], plain_tokens);
+    }
 }
 
 #[test]
@@ -1461,4 +1508,62 @@ fn qwen4_exp_two_segment_qsa_matches_contiguous_prefix_and_avoids_cow() {
         "decode mismatch: {}",
         diff_dec.item::<f32>()
     );
+}
+
+#[test]
+fn qsa_decode_rows_match_masked_attention_across_block_boundaries() {
+    let mut config = tiny_loop_test_config();
+    config.head_dim = 256;
+    config.num_attention_heads = 4;
+    config.num_key_value_heads = 2;
+    let mut attn = Qwen3NextAttention::new(&config.qwen3_next_view()).unwrap();
+    let x = Array::from_slice(&[0.25f32; 32], &[1, 1, 32]);
+    // Two selected complete blocks (out of order), followed by the tail.
+    let indices = Array::from_i32_slice_shaped(&[2, 0, 4], &[1, 1, 1, 3]);
+    for length in 16..20 {
+        let rows = decode_rows(&indices, 4, length);
+        rows.eval();
+        let expected: Vec<i32> = (8..12).chain(0..4).chain(16..length).collect();
+        assert_eq!(rows.as_slice::<i32>(), expected);
+        let prefix = length - 1;
+        let data: Vec<f32> = (0..2 * prefix * 256)
+            .map(|i| (i as f32 * 0.013).sin())
+            .collect();
+        let keys = Array::from_slice(&data, &[1, 2, prefix, 256]);
+        let values = keys.multiply(&keys);
+        let new_cache = || {
+            let mut kv = KVCache::new(KVCacheConfig::new(1, 64, 2, 256));
+            kv.update_and_fetch(0, &keys, &values).unwrap();
+            kv
+        };
+        let mut cache = new_cache();
+        let selected = attn
+            .forward_selected_rows(&x, &rows, (&mut cache, 0), None)
+            .unwrap();
+        assert_eq!(cache.rope_offset_for(0), length);
+        let mask: Vec<f32> = (0..length)
+            .map(|t| {
+                if expected.contains(&t) {
+                    0.0
+                } else {
+                    f32::NEG_INFINITY
+                }
+            })
+            .collect();
+        let mask = Array::from_slice(&mask, &[1, 1, 1, length]);
+        let reference = attn
+            .forward(&x, Some(&mask), Some((&mut new_cache(), 0)), None)
+            .unwrap();
+        let error = selected
+            .subtract(&reference)
+            .abs()
+            .reshape(&[-1])
+            .max_axis(0, false);
+        error.eval();
+        assert!(
+            error.item::<f32>() < 1e-4,
+            "length {length}: {}",
+            error.item::<f32>()
+        );
+    }
 }

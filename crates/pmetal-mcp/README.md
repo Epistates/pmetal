@@ -22,6 +22,10 @@ The user-facing tool list, limits and environment variables are in the
 [MCP guide](https://github.com/epistates/pmetal/blob/main/docs/cli/mcp.md).
 This file covers setup and how the server is put together.
 
+If Metal is unavailable, `device_info` and `model_fit` report
+`metal_available: false`. You can still estimate memory requirements.
+Capacity, fit and throughput estimates that require device data are `null`.
+
 ## Installation
 
 ```bash

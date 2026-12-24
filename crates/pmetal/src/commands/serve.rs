@@ -1,5 +1,19 @@
 use pmetal_core::jobs::ServeSpec;
 
+#[cfg(feature = "serve")]
+fn serve_tokenizer(
+    root: &std::path::Path,
+    trunk: &std::path::Path,
+) -> pmetal_core::Result<pmetal_data::Tokenizer> {
+    if root != trunk
+        && !root.join("tokenizer.json").is_file()
+        && !root.join("tokenizer-compat/tokenizer.json").is_file()
+    {
+        return pmetal_data::Tokenizer::from_model_path(trunk);
+    }
+    pmetal_data::Tokenizer::from_model_path(root)
+}
+
 /// The server configuration a spec's access options make: its host, port,
 /// CORS origins and request limit, with `api_keys` (`--api-key`) and the keys of
 /// `PMETAL_API_KEY` (comma-separated) as the keys clients must send.
@@ -651,9 +665,10 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
                 .await
                 .map_err(|_| pmetal_serve::error::ServeError::ModelNotFound(req_id.clone()))?;
             tokio::task::spawn_blocking(move || {
-                let tokenizer = pmetal_data::Tokenizer::from_model_path(&model_path)
+                let encoder_dir = pmetal_core::transformer_dir(&model_path);
+                let tokenizer = serve_tokenizer(&model_path, &encoder_dir)
                     .map_err(|e| pmetal_serve::error::ServeError::Internal(e.to_string()))?;
-                let load_path = model_path.clone();
+                let load_path = encoder_dir.clone();
                 let load = move || -> anyhow::Result<pmetal_models::dispatcher::DynamicModel> {
                     pmetal_models::dispatcher::DynamicModel::load_with_options(
                         &load_path,
@@ -665,7 +680,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
                     .map_err(|e| anyhow::anyhow!("{e}"))
                 };
                 let seq_len = dynamic_max_seq.unwrap_or_else(|| {
-                    pmetal::inference_runner::default_serve_context_len(&model_path, 1).tokens
+                    pmetal::inference_runner::default_serve_context_len(&encoder_dir, 1).tokens
                 });
                 let engine = pmetal_serve::InferenceEngine::new_with_backend(
                     load,
@@ -792,7 +807,8 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     // Resolve model path
     tracing::info!("Resolving model: {}", model_id);
     let model_path = pmetal_hub::resolve_model_path(&model_id, None, None).await?;
-    let _ = crate::commands::preflight_model_dir(&model_path, Some("eval"), &model_id)?;
+    let _ = crate::commands::preflight_model_dir(&model_path, Some("serve"), &model_id)?;
+    let encoder_dir = pmetal_core::transformer_dir(&model_path);
     if let Some(ref recall_path) = runtime_opts.recall_path {
         let (effective_path, recall_store) =
             init_recall_store_for_model(recall_path, &model_path, runtime_opts.router_worker)?;
@@ -831,7 +847,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
                 1
             };
             let default =
-                pmetal::inference_runner::default_serve_context_len(&model_path, sequences);
+                pmetal::inference_runner::default_serve_context_len(&encoder_dir, sequences);
             tracing::info!(
                 tokens = default.tokens,
                 context_window = ?default.context_window,
@@ -953,7 +969,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     tracing::info!("Loading model from {:?}...", model_path);
     #[cfg(feature = "lora")]
     let lora_namespace_path = lora_adapter.as_ref().map(|(p, _)| p.clone());
-    let load_path = model_path.clone();
+    let load_path = encoder_dir.clone();
     let load = move || -> anyhow::Result<DynamicModel> {
         let mut model = DynamicModel::load_with_options(
             &load_path,
@@ -1054,7 +1070,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         // pmetal_data::Tokenizer resolves the special tokens from the model's
         // configs (collect_all_stop_tokens needs them); a GGUF file carries
         // its tokenizer in its metadata.
-        let tokenizer = pmetal_data::Tokenizer::from_model_path(&model_path)
+        let tokenizer = serve_tokenizer(&model_path, &encoder_dir)
             .map_err(|e| anyhow::anyhow!("failed to load tokenizer: {e}"))?;
         let engine = InferenceEngine::new_with_backend(
             load,
@@ -1069,9 +1085,12 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         // `pmetal infer` uses, from the model's own cache layout.
         let engine = engine.with_cache_request(cache_mode_request);
         #[cfg(feature = "lora")]
-        if let Some(ref lora_path) = lora_namespace_path {
+        let engine = if let Some(ref lora_path) = lora_namespace_path {
             engine.set_prefix_cache_lora_namespace(Some(lora_path));
-        }
+            engine.with_startup_adapter_head(lora_path)?
+        } else {
+            engine
+        };
         if prefix_cache_entries.is_some() || prefix_cache_mb.is_some() {
             let max_entries = prefix_cache_entries.unwrap_or(64);
             let max_bytes = prefix_cache_mb

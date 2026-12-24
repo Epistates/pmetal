@@ -106,7 +106,7 @@ pub(crate) async fn run_rlkd(spec: RlkdSpec, ctx: RunContext) -> anyhow::Result<
     tracing::info!("Loading tokenizer...");
     let tokenizer = Tokenizer::from_model_dir(&model_path)?;
 
-    let chat_template = pmetal_data::chat_templates::detect_chat_template(&model_path, model_id);
+    let chat_template = tokenizer.chat_template(&model_path, model_id);
 
     // 4. Load the prompts: each row's conversation up to where the model
     // writes, with its answer kept aside as the accuracy reward's reference.

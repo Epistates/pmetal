@@ -226,7 +226,8 @@ fn check_native(variant: &str) {
         ids.eval();
         ids.as_slice::<i32>().iter().map(|&t| t as u32).collect()
     };
-    for chunk in [4, 5, usize::MAX] {
+    // The six-token chunk fixture exercises aligned and partial chunks.
+    for chunk in [3, 4, 5, 6, usize::MAX] {
         let mut cache = NativeCache::new_empty(&weights);
         let last = pmetal_runtime::decode::prefill_last_logits(
             &weights,

@@ -10,41 +10,66 @@ pub fn redact_secrets(text: &str) -> Cow<'_, str> {
     if !text.contains("hf_") && !text.contains("Bearer ") && !text.contains("bearer ") {
         return Cow::Borrowed(text);
     }
+    let mut filter = Redactor::default();
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while !rest.is_empty() {
-        let hf = rest.find("hf_");
-        let bearer = [rest.find("Bearer "), rest.find("bearer ")]
-            .into_iter()
-            .flatten()
-            .min();
-        let (at, prefix_len) = match (hf, bearer) {
-            (Some(h), Some(b)) if b < h => (b, 7),
-            (Some(h), _) => (h, 3),
-            (None, Some(b)) => (b, 7),
-            (None, None) => break,
-        };
-        let token_len = rest[at + prefix_len..]
-            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '=')))
-            .unwrap_or(rest.len() - at - prefix_len);
-        // `hf_` inside a word (`shelf_life`) is not a token, and a short tail is
-        // not a credential.
-        let preceded_by_word = rest[..at]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_ascii_alphanumeric());
-        let is_token = token_len >= 8 && !(prefix_len == 3 && preceded_by_word);
-        out.push_str(&rest[..at]);
-        if is_token {
-            out.push_str(&rest[at..at + prefix_len]);
-            out.push_str("[REDACTED]");
-        } else {
-            out.push_str(&rest[at..at + prefix_len + token_len]);
-        }
-        rest = &rest[at + prefix_len + token_len..];
-    }
-    out.push_str(rest);
+    filter.push(text, &mut out);
+    out.push_str(&filter.pending);
     Cow::Owned(out)
+}
+
+/// Prefixes can be shown immediately. Only the first seven characters
+/// following a prefix have to wait for the credential length decision.
+#[derive(Default)]
+struct Redactor {
+    prefix: &'static str,
+    seen: usize,
+    word: bool,
+    pending: String,
+    hiding: bool,
+}
+
+impl Redactor {
+    fn push(&mut self, text: &str, out: &mut String) {
+        for c in text.chars() {
+            if !self.prefix.is_empty() && self.seen == self.prefix.len() {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '=') {
+                    if !self.hiding {
+                        self.pending.push(c);
+                        if self.pending.len() == 8 {
+                            out.push_str("[REDACTED]");
+                            self.hiding = true;
+                            self.pending.clear();
+                        }
+                    }
+                    continue;
+                }
+                out.push_str(&self.pending);
+                self.pending.clear();
+                self.hiding = false;
+                self.prefix = "";
+                self.seen = 0;
+            }
+
+            out.push(c);
+            if self
+                .prefix
+                .as_bytes()
+                .get(self.seen)
+                .is_some_and(|&b| c == char::from(b))
+            {
+                self.seen += 1;
+            } else {
+                self.prefix = match c {
+                    'h' if !self.word => "hf_",
+                    'B' => "Bearer ",
+                    'b' => "bearer ",
+                    _ => "",
+                };
+                self.seen = usize::from(!self.prefix.is_empty());
+            }
+            self.word = c.is_ascii_alphanumeric();
+        }
+    }
 }
 
 /// Words in a flag's name that say its value is a credential.
@@ -116,30 +141,30 @@ pub fn sanitize_line(line: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Make a streaming stdout delta safe to show in a terminal or UI while
-/// preserving line breaks (`\n`, `\r`) and tabs (`\t`) needed by streaming
-/// model output. Strips ANSI escape sequences, bidirectional override
-/// characters, and other non-whitespace control characters.
-pub fn sanitize_delta(delta: &str) -> Cow<'_, str> {
-    let clean = delta.chars().all(|c| {
-        (!c.is_control() || matches!(c, '\n' | '\r' | '\t'))
-            && c != '\u{7f}'
-            && !is_bidi_override(c)
-    });
-    if clean {
-        return Cow::Borrowed(delta);
-    }
-    let mut out = String::with_capacity(delta.len());
-    for piece in anstream::adapter::strip_str(delta) {
-        for c in piece.chars() {
-            if matches!(c, '\n' | '\r' | '\t')
-                || (!c.is_control() && c != '\u{7f}' && !is_bidi_override(c))
-            {
-                out.push(c);
-            }
+/// Keep both ANSI and redaction state across arbitrary pipe read boundaries.
+#[derive(Default)]
+pub(crate) struct DeltaFilter {
+    ansi: anstream::adapter::StripBytes,
+    secrets: Redactor,
+}
+
+impl DeltaFilter {
+    pub(crate) fn push(&mut self, delta: &str) -> String {
+        let mut clean = String::with_capacity(delta.len());
+        for piece in self.ansi.strip_next(delta.as_bytes()) {
+            let piece = String::from_utf8_lossy(piece);
+            clean.extend(piece.chars().filter(|&c| {
+                matches!(c, '\n' | '\r' | '\t') || (!c.is_control() && !is_bidi_override(c))
+            }));
         }
+        let mut out = String::with_capacity(clean.len());
+        self.secrets.push(&clean, &mut out);
+        out
     }
-    Cow::Owned(out)
+
+    pub(crate) fn finish(self) -> String {
+        self.secrets.pending
+    }
 }
 
 /// Characters that reorder text on screen: a line of output that uses them can
@@ -151,6 +176,26 @@ fn is_bidi_override(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redaction_survives_split_prefixes_tokens_and_escape_sequences() {
+        let text = "é hf_abc\x1b[31mdefghijkl\x1b[0m! Bearer xyz.123456\nhf_short";
+        let expected = "é hf_[REDACTED]! Bearer [REDACTED]\nhf_short";
+        for (i, _) in text.char_indices() {
+            let mut filter = DeltaFilter::default();
+            let mut out = filter.push(&text[..i]);
+            out += &filter.push(&text[i..]);
+            out += &filter.finish();
+            assert_eq!(out, expected, "split at {i}");
+        }
+        let mut filter = DeltaFilter::default();
+        let mut out = String::new();
+        for c in text.chars() {
+            out += &filter.push(&c.to_string());
+        }
+        out += &filter.finish();
+        assert_eq!(out, expected);
+    }
 
     #[test]
     fn hugging_face_tokens_and_bearer_tokens_are_hidden() {
@@ -230,11 +275,12 @@ mod tests {
 
     #[test]
     fn sanitize_delta_strips_ansi_and_bidi_while_preserving_newlines() {
-        assert_eq!(sanitize_delta("plain\nnext"), "plain\nnext");
+        assert_eq!(DeltaFilter::default().push("plain\nnext"), "plain\nnext");
         assert_eq!(
-            sanitize_delta("\u{1b}[31mred\u{1b}[0m\u{1b}]0;title\u{7}\u{202e}\tline\r\n"),
+            DeltaFilter::default()
+                .push("\u{1b}[31mred\u{1b}[0m\u{1b}]0;title\u{7}\u{202e}\tline\r\n"),
             "red\tline\r\n"
         );
-        assert_eq!(sanitize_delta("bel\u{7}\u{8}ok"), "belok");
+        assert_eq!(DeltaFilter::default().push("bel\u{7}\u{8}ok"), "belok");
     }
 }

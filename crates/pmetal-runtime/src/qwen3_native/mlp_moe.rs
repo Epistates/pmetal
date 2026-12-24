@@ -183,15 +183,10 @@ pub(super) fn gdn_forward_recording(
     let b = normed.dim(0);
     let s = normed.dim(1);
 
+    let fused_gdn = dk > 0 && dk % 32 == 0 && dk <= 256 && crate::inline_array::metal_available();
     // For decode-time T=1 (dense or quantized), replay the fixed-shape compiled
     // GDN tape instead of rebuilding the full op graph every step.
-    if s == 1
-        && replays.is_none()
-        && dk > 0
-        && dk % 32 == 0
-        && dk <= 256
-        && crate::decode::compiled_decode_enabled()
-    {
+    if s == 1 && replays.is_none() && fused_gdn && crate::decode::compiled_decode_enabled() {
         if let (Some(qkv_w), Some(z_w), Some(b_w), Some(a_w), Some(out_w)) = (
             &lw.gdn_qkv_w,
             &lw.gdn_z_w,
@@ -345,7 +340,12 @@ pub(super) fn gdn_forward_recording(
         .ssm_state
         .take()
         .unwrap_or_else(|| InlineArray::zeros(&[b, nv, dv, dk], 10));
-    let (out, new_state) = InlineArray::gdn_metal_step(&q, &k, &v, &g, &beta, &ssm_state, s);
+    let (out, new_state) = if fused_gdn {
+        InlineArray::gdn_metal_step(&q, &k, &v, &g, &beta, &ssm_state, s)
+    } else {
+        crate::nn::gated_delta::gated_delta_with_gates(&q, &k, &v, &g, &beta, &ssm_state, None)
+            .expect("validated native GDN tensors must satisfy the recurrence")
+    };
     if let Some(replays) = replays {
         replays.push(GdnReplay {
             keys: k,

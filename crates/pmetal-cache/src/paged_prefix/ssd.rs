@@ -132,10 +132,18 @@ impl SsdTier {
                 .flatten()
                 .map(|e| e.path())
             {
-                if p.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.contains(".tmp.") || n.ends_with(".tmp"))
-                {
+                if p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                    if dir == &blocks_dir {
+                        n.strip_suffix(".tmp.safetensors")
+                            .is_some_and(is_valid_sha256_hex)
+                    } else {
+                        n.strip_prefix("manifest.json.tmp.")
+                            .and_then(|s| s.split_once('.'))
+                            .is_some_and(|(pid, seq)| {
+                                pid.parse::<u32>().is_ok() && seq.parse::<u64>().is_ok()
+                            })
+                    }
+                }) {
                     let _ = fs::remove_file(p);
                 }
             }
@@ -178,7 +186,11 @@ impl SsdTier {
         {
             for mut e in m.entries {
                 if let Some(hash) = decode_hex(&e.hash_hex)
-                    && block_path(&tier.blocks_dir, &e.hash_hex).is_some_and(|p| p.is_file())
+                    && !tier.index.contains_key(&hash)
+                    && block_path(&tier.blocks_dir, &e.hash_hex).is_some_and(|p| {
+                        p.symlink_metadata()
+                            .is_ok_and(|m| m.is_file() && m.len() == e.bytes as u64)
+                    })
                     && e.populated_layers.iter().all(|&l| l < kv_fp.num_layers)
                 {
                     e.last_used = e.last_used.max(1);

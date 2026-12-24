@@ -80,36 +80,36 @@ impl DFlashDrafter {
             })?;
         let cfg = draft.config();
         let dim = cfg.hidden_size as usize;
-        let get = |key: &str| target[key].as_u64().unwrap_or(0) as usize;
-        let (target_dim, target_vocab) = (get("hidden_size"), get("vocab_size"));
-        let target_layers = get("num_hidden_layers");
+        cfg.validate_target(&target)?;
         let taps = cfg.target_layer_ids();
-        if target_dim != dim || target_vocab != cfg.vocab_size as usize {
-            return Err(Exception::custom(format!(
-                "DFlash draft {} is for a model {dim} wide with {} tokens; the target is \
-                 {target_dim} wide with {target_vocab}",
-                draft_dir.display(),
-                cfg.vocab_size,
-            )));
-        }
-        if taps.iter().any(|&t| t >= target_layers) {
-            return Err(Exception::custom(format!(
-                "DFlash draft reads target layers {taps:?}, past the target's {target_layers}"
-            )));
-        }
-
-        let tied = target["tie_word_embeddings"].as_bool().unwrap_or(true);
+        let tied = target["text_config"]["tie_word_embeddings"]
+            .as_bool()
+            .or_else(|| target["tie_word_embeddings"].as_bool())
+            .unwrap_or(true);
+        // Keep the original namespace until the loader has resolved the
+        // checkpoint's per-projection quantization overrides and sidecars.
         let mut weights = crate::loader::load_weights_filtered(target_dir, |key| {
-            key == "model.embed_tokens.weight" || (!tied && key == "lm_head.weight")
+            let name = key.strip_prefix("language_model.").unwrap_or(key);
+            name == "model.embed_tokens.weight" || (!tied && name == "lm_head.weight")
         })
         .map_err(|e| Exception::custom(format!("DFlash target embedding: {e}")))?;
         let mut take = |key: &str| {
-            weights.remove(key).ok_or_else(|| {
-                Exception::custom(format!(
-                    "DFlash target {} has no {key}",
-                    target_dir.display()
-                ))
-            })
+            let value = weights
+                .remove(key)
+                .or_else(|| weights.remove(&format!("language_model.{key}")))
+                .ok_or_else(|| {
+                    Exception::custom(format!(
+                        "DFlash target {} has no {key}",
+                        target_dir.display()
+                    ))
+                })?;
+            if value.shape() != [cfg.vocab_size, cfg.hidden_size] {
+                return Err(Exception::custom(format!(
+                    "DFlash target {key} has incompatible shape {:?}",
+                    value.shape()
+                )));
+            }
+            Ok(value)
         };
         let embed = take("model.embed_tokens.weight")?;
         let lm_head = if tied {

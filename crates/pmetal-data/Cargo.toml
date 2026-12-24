@@ -29,6 +29,7 @@ tracing = { workspace = true }
 arrow = { workspace = true }
 parquet = { workspace = true }
 tokenizers = { workspace = true }
+tokenizers-legacy = { workspace = true }
 minijinja = { workspace = true }
 minijinja-contrib = { workspace = true }
 # Already in the tree through minijinja-contrib's dates; formats "now" for the

@@ -13,7 +13,7 @@ extern "C" {
 // GDN Metal kernel step with pre-computed g and beta.
 // q, k: [B, T, Hk, Dk], v: [B, T, Hv, Dv], g: [B, T, Hv], beta: [B, T, Hv]
 // state_in: [B, Hv, Dv, Dk], T: sequence length (usually 1 for decode)
-// Returns y → dst_y, new_state → dst_state. Falls back to ops if Metal unavailable.
+// Returns y → dst_y, new_state → dst_state. The Rust dispatcher handles fallback.
 void mlx_inline_gdn_metal_step(
     mlx_inline_array* dst_y,
     mlx_inline_array* dst_state,

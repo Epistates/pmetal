@@ -11,6 +11,12 @@ use super::RawBuf;
 use super::ffi::*;
 use super::{ARRAY_BUF_ALIGN, ARRAY_BUF_SIZE};
 
+/// Whether MLX has a Metal backend and is currently targeting the GPU.
+pub fn metal_available() -> bool {
+    // SAFETY: reads MLX device state without borrowing any arrays.
+    unsafe { mlx_inline_metal_available() }
+}
+
 // ── Graph / compile helpers ───────────────────────────────────────────────
 
 /// Count the number of unique nodes in the computation graph rooted at this

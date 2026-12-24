@@ -254,3 +254,41 @@ def test_fast_vision_model_and_in_memory_dataset_staging(tmp_path: Path) -> None
     staged_lines = Path(sft_spec.dataset).read_text(encoding="utf-8").splitlines()
     assert len(staged_lines) == 2
     assert json.loads(staged_lines[0]) == {"text": "hello world"}
+
+
+def test_native_chat_template_is_immutable_and_maps_roles(tiny_model: Path) -> None:
+    original = pmetal.Tokenizer.from_pretrained(tiny_model)
+    before = original.chat_template
+    configured = pmetal.get_chat_template(original, "qwen3", mapping={"human": "user"})
+    assert original.chat_template == before
+    assert configured is not original
+    messages = [{"role": "human", "content": "hello"}]
+    text = configured.apply_chat_template(messages, add_generation_prompt=True)
+    assert text == "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n"
+    assert messages[0]["role"] == "human"
+    assert configured.encode("hello") == original.encode("hello")
+
+
+def test_native_chat_template_prefers_checkpoint(tiny_model: Path, tmp_path: Path) -> None:
+    (tmp_path / "tokenizer.json").write_bytes((tiny_model / "tokenizer.json").read_bytes())
+    source = "{{ messages[0].content }}{% if enable_thinking %} think{% endif %}"
+    (tmp_path / "chat_template.jinja").write_text(source)
+    tokenizer = pmetal.get_chat_template(pmetal.Tokenizer.from_pretrained(tmp_path))
+    assert tokenizer.chat_template == source
+    assert tokenizer.apply_chat_template([{"role": "user", "content": "hi"}], enable_thinking=True) == "hi think"
+    with pytest.raises(pmetal.TokenizerError):
+        tokenizer.apply_chat_template([{"content": "missing role"}])
+
+
+def test_checkpoint_tool_template_and_named_tokens(tiny_model: Path, tmp_path: Path) -> None:
+    (tmp_path / "tokenizer.json").write_bytes((tiny_model / "tokenizer.json").read_bytes())
+    (tmp_path / "tokenizer_config.json").write_text('{"extra_special_tokens":{"image_token":"<img>"}}')
+    (tmp_path / "chat_template.jinja").write_text("default{{ image_token }}")
+    (tmp_path / "chat_templates").mkdir()
+    (tmp_path / "chat_templates/tool_use.jinja").write_text("tools={{ tools|length }}{{ image_token }}")
+    tokenizer = pmetal.get_chat_template(pmetal.Tokenizer.from_pretrained(tmp_path))
+    messages = [{"role": "user", "content": "hi"}]
+    assert tokenizer.apply_chat_template(messages) == "default<img>"
+    assert tokenizer.apply_chat_template(messages, tools=[]) == "tools=0<img>"
+    assert tokenizer.apply_chat_template(messages, tools=[{}], image_token="<pic>") == "tools=1<pic>"
+    assert tokenizer.with_chat_template("custom").apply_chat_template(messages, tools=[]) == "custom"

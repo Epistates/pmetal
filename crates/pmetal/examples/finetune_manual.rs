@@ -38,10 +38,7 @@ fn main() -> BoxResult<()> {
     let tokenizer = Tokenizer::from_model_dir(&model_path)?;
 
     // 2. Detect chat template
-    let chat_template = pmetal::data::chat_templates::detect_chat_template(
-        &model_path,
-        &model_path.to_string_lossy(),
-    );
+    let chat_template = tokenizer.chat_template(&model_path, &model_path.to_string_lossy());
 
     // 3. Load and tokenize dataset
     println!("Loading dataset...");

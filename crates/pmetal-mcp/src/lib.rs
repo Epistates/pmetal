@@ -613,7 +613,7 @@ impl McpServerCore for PmetalMcpServer {
         Some(INSTRUCTIONS.to_string())
     }
 
-    fn register(router: turbomcp::MethodRouter<Self>) -> turbomcp::MethodRouter<Self> {
+    fn register(&self, router: turbomcp::MethodRouter<Self>) -> turbomcp::MethodRouter<Self> {
         router
             .with_tools()
             .with_resources()

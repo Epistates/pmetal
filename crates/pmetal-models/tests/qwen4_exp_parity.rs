@@ -426,3 +426,47 @@ fn qwen4_exp_batch_rows_are_independent() {
         assert_all_pass("batched cached decode", &[report]);
     }
 }
+
+/// MLX conversion changes the wrapper and convolution layout, and strips
+/// the MTP tower. None of those transformations should change the logits.
+#[test]
+#[serial]
+fn qwen4_mlx_convolution_layout_preserves_reference_logits() {
+    let dense = load_shard(&fixture_path("qwen4_exp_synth_weights.safetensors"));
+    let mut converted = Vec::new();
+    for (key, weight) in &dense {
+        if key.starts_with("mtp.") {
+            continue;
+        }
+        let key = key.replacen("model.language_model.", "language_model.model.", 1);
+        let weight = if key.ends_with("conv1d.weight") {
+            weight.swap_axes(1, 2)
+        } else {
+            weight.clone()
+        };
+        converted.push((key, weight));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let entries: Vec<_> = converted.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    Array::save_safetensors(
+        dir.path().join("model.safetensors").to_str().unwrap(),
+        &entries,
+    )
+    .unwrap();
+    std::fs::copy(
+        fixture_path("qwen4_exp_synth_config.json"),
+        dir.path().join("config.json"),
+    )
+    .unwrap();
+    let mut model = DynamicModel::load(dir.path()).unwrap();
+    let reference = load_shard(&fixture_path("qwen4_exp_synth_reference.safetensors"));
+    let cached = cached_logits(&mut model, ref_tensor(&reference, "input_ids"));
+    assert_all_pass(
+        "MLX layout",
+        &[compare(
+            "cached_logits",
+            &cached,
+            ref_tensor(&reference, "cached_logits"),
+        )],
+    );
+}

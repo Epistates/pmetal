@@ -511,31 +511,37 @@ async fn model_fit(policy: &PathPolicy, args: Value) -> McpResult<neutral::CallT
         spec.quantization = q.clone();
         spec.weight_bytes = None;
     }
-    let device = util::build_device_spec()?;
-    let fit = pmetal_hub::estimate_fit(&spec, &device);
+    // A headless client can still plan memory. Leave capacity, fit and
+    // throughput unknown until Metal reports a working set and bandwidth.
+    let (memory, fit) = pmetal_hub::fit::plan_fit(&spec, util::build_device_spec().ok().as_ref());
+    let notes = match &fit {
+        Some(f) => &f.notes,
+        None => &memory.notes,
+    };
     structured(&json!({
         "model": args.model,
         "source": source,
+        "metal_available": fit.is_some(),
         "params_b": spec.params_b,
         "quantization": spec.quantization,
         "context_length": context,
         "inference": {
-            "fit_level": fit.fit_level.label(),
-            "total_required_gb": fit.total_required_gb,
-            "weights_gb": fit.weights_gb,
-            "weights_measured": fit.weights_measured,
-            "kv_cache_gb": fit.kv_cache_gb,
-            "overhead_gb": fit.overhead_gb,
-            "available_gb": fit.available_gb,
-            "utilization_pct": fit.utilization_pct,
-            "estimated_tps": fit.estimated_tps,
+            "fit_level": fit.as_ref().map(|f| f.fit_level.label()),
+            "total_required_gb": memory.total_required_gb,
+            "weights_gb": memory.weights_gb,
+            "weights_measured": memory.weights_measured,
+            "kv_cache_gb": memory.kv_cache_gb,
+            "overhead_gb": memory.overhead_gb,
+            "available_gb": fit.as_ref().map(|f| f.available_gb),
+            "utilization_pct": fit.as_ref().map(|f| f.utilization_pct),
+            "estimated_tps": fit.as_ref().map(|f| f.estimated_tps),
         },
         "training": {
-            "fit_level": fit.training_fit.label(),
-            "memory_gb": fit.training_memory_gb,
-            "recommended_batch_size": fit.recommended_batch_size,
+            "fit_level": fit.as_ref().map(|f| f.training_fit.label()),
+            "memory_gb": memory.training_memory_gb,
+            "recommended_batch_size": fit.as_ref().map(|f| f.recommended_batch_size),
         },
-        "notes": fit.notes,
+        "notes": notes,
     }))
 }
 
@@ -1331,7 +1337,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(dev.structured_content.is_some());
+        let device = dev.structured_content.unwrap();
+        assert!(device["metal_available"].is_boolean());
 
         let info = call(
             &core,
@@ -1367,7 +1374,18 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(fit.structured_content.unwrap()["source"], "local");
+        let fit = fit.structured_content.unwrap();
+        assert_eq!(fit["source"], "local");
+        assert!(fit["inference"]["total_required_gb"].as_f64().unwrap() > 0.0);
+        assert_eq!(fit["metal_available"], device["metal_available"]);
+        assert_eq!(
+            fit["inference"]["estimated_tps"].is_number(),
+            device["metal_available"]
+        );
+        assert_eq!(
+            fit["training"]["fit_level"].is_string(),
+            device["metal_available"]
+        );
 
         assert!(
             call(

@@ -73,10 +73,16 @@ pub const DEFAULT_SINK_TOKENS: usize = 4;
 /// Default size of the recent-token window kept uncompressed.
 pub const DEFAULT_RECENT_WINDOW: usize = 8192;
 
+/// Minimum sample for key-frame calibration.
+pub(super) const FRAME_MIN_TOKENS: usize = 16;
+
+/// Bound the temporary rotation buffer when compressing long prompts.
+pub(super) const ENCODE_PIECE_TOKENS: usize = 4096;
+
 /// How many of the oldest tokens leave the recent ring together once it is
 /// full: a batch big enough to quantize efficiently and to amortise growing
 /// the cold store, small enough not to bloat a small window.
-pub(super) fn eviction_chunk(window: usize) -> usize {
+fn eviction_chunk(window: usize) -> usize {
     window.clamp(16, 1024)
 }
 
@@ -109,6 +115,25 @@ pub struct TurboQuantConfig {
 }
 
 impl TurboQuantConfig {
+    pub(super) fn conditions_keys(&self) -> bool {
+        self.center_keys || self.scale_key_channels
+    }
+
+    /// DenseStore uses a single i32 MLX dimension for the sink and ring.
+    pub(super) fn ring_capacity(&self) -> RuntimeResult<usize> {
+        let ring = match self.recent_window {
+            Some(window) => window.saturating_add(eviction_chunk(window)),
+            None if self.conditions_keys() => FRAME_MIN_TOKENS,
+            None => 0,
+        };
+        if self.sink_tokens.saturating_add(ring) > i32::MAX as usize {
+            return Err(RuntimeError::Config(
+                "TurboQuant sink and recent window exceed the MLX dimension limit".into(),
+            ));
+        }
+        Ok(ring)
+    }
+
     /// Uniform keys and values at independent bit widths, with the default
     /// sinks and recent window.
     pub const fn uniform(key_bits: u8, value_bits: u8) -> Self {
@@ -160,6 +185,7 @@ impl TurboQuantConfig {
     /// Whether a [`QuantizedKvCache`](super::QuantizedKvCache) can be built
     /// from this configuration.
     pub fn validate(&self) -> RuntimeResult<()> {
+        self.ring_capacity()?;
         for (label, tensor) in [("keys", self.keys), ("values", self.values)] {
             match tensor {
                 TurboQuantTensorConfig::Uniform { bits } if (1..=8).contains(&bits) => {}
@@ -224,5 +250,41 @@ fn recommended_outlier_count(total_dim: usize) -> usize {
         0
     } else {
         total_dim.div_ceil(4).min(total_dim - 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capacity_includes_eviction_and_calibration_space() {
+        let config = TurboQuantConfig::uniform(4, 4);
+        assert_eq!(
+            config.with_recent_window(Some(1)).ring_capacity().unwrap(),
+            17
+        );
+        assert!(
+            config
+                .with_recent_window(Some(usize::MAX))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            config
+                .with_sink_tokens(i32::MAX as usize)
+                .validate()
+                .is_err()
+        );
+        let no_window = config.with_recent_window(None).with_center_keys(true);
+        assert_eq!(no_window.ring_capacity().unwrap(), FRAME_MIN_TOKENS);
+        assert_eq!(
+            no_window
+                .with_center_keys(false)
+                .with_scale_key_channels(false)
+                .ring_capacity()
+                .unwrap(),
+            0
+        );
     }
 }

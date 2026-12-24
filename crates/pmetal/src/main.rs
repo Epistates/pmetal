@@ -99,15 +99,6 @@ fn ensure_metallib() {
     }
 }
 
-/// Synchronous entry point.
-///
-/// `ensure_metallib` runs here rather than in `tokio_main` because its
-/// download fallback blocks on a runtime of its own, which can't start inside
-/// `#[tokio::main]`. Logging is set up first so its messages are recorded, and
-/// argument parsing before that, so `--help` and usage errors exit without
-/// searching for (or downloading) a metallib. MLX's Metal device is then built
-/// before any command that uses MLX, which measured no slower than not doing
-/// it; the others (`Commands::uses_mlx`) skip both steps.
 /// A run stopped by Ctrl-C after finishing what it was doing: the exit status
 /// is 130 (128 + SIGINT), as for any process the interrupt ends.
 #[derive(Debug)]
@@ -201,15 +192,16 @@ fn run() -> anyhow::Result<()> {
     let is_tui = false;
     init_logging(if is_tui { "tui" } else { "cli" }, is_tui);
 
-    if cli.command.uses_mlx() {
+    // Info reports the selected metallib even on hosts with no usable GPU.
+    let needs_device = cli.command.uses_mlx();
+    if needs_device || matches!(cli.command, Commands::Info { .. }) {
         ensure_metallib();
+    }
+    if needs_device {
         // Load the library now: if MLX can't, the command would otherwise fail
         // later, possibly by aborting from a runtime call with no error guard.
         pmetal_runtime::inline_array::init_device().map_err(|e| {
-            anyhow::anyhow!(
-                "MLX could not load its Metal library: {e}\n\
-                 Remove that file, or set PMETAL_METALLIB_PATH to a working mlx.metallib."
-            )
+            anyhow::anyhow!("MLX device initialization failed: {e}\nRun `pmetal doctor` to check the device and metallib.")
         })?;
         #[cfg(feature = "metal")]
         let _ = pmetal_metal::context::MetalContext::device_available();
@@ -428,6 +420,7 @@ async fn tokio_main(
                 spec.json,
                 spec.no_chat,
                 spec.tree_budget,
+                spec.block_verify,
                 spec.compare_greedy,
             )
             .await?;
@@ -846,50 +839,12 @@ async fn tokio_main(
         #[cfg(feature = "trainer")]
         Commands::EmbedTrain(args) => {
             use pmetal_core::jobs::EmbedTrainSpec;
-            let mut spec = EmbedTrainSpec::from(args.clone());
+            let mut spec = EmbedTrainSpec::from(args);
             spec.normalize()
                 .map_err(|errors| commands::invalid_spec::<EmbedTrainSpec>(&errors))?;
-            let crate::cli::embed_train::EmbedTrainArgs {
-                model,
-                dataset,
-                output,
-                loss,
-                pooling,
-                temperature,
-                margin,
-                learning_rate,
-                batch_size,
-                epochs,
-                max_seq_len,
-                weight_decay,
-                no_normalize,
-                lora,
-                lora_r,
-                lora_alpha,
-                log_every,
-                seed,
-            } = args;
-            let job_id = format!("embed-train:{model}");
+            let job_id = format!("embed-train:{}", spec.model);
             commands::with_run_context(log_events_path.as_deref(), &job_id, |ctx| {
-                commands::embed_train::run_embed_train(
-                    &model,
-                    &dataset,
-                    &output,
-                    &loss,
-                    &pooling,
-                    temperature,
-                    margin,
-                    learning_rate,
-                    batch_size,
-                    epochs,
-                    max_seq_len,
-                    weight_decay,
-                    !no_normalize,
-                    log_every,
-                    seed,
-                    lora.then_some((lora_r, lora_alpha)),
-                    ctx,
-                )
+                commands::embed_train::run_embed_train(spec, ctx)
             })
             .await?;
         }

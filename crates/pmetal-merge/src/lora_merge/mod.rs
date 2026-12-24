@@ -1504,6 +1504,40 @@ fn reconstruction_error(target: &[f32], approx: &[f32]) -> (f64, f64) {
     (rms, max_abs)
 }
 
+/// Fit a group while preserving its code orientation. MLX affine scales
+/// can be negative when zero is represented at the high end of the codes.
+fn refit_group(target: &[f32], decoded: &[f32], scale: f32, bias: f32, max_q: f64) -> (f32, f32) {
+    if !scale.is_finite() || scale == 0.0 {
+        return (scale, bias);
+    }
+    let (mut sum_q, mut sum_y, mut sum_qq, mut sum_qy) = (0.0, 0.0, 0.0, 0.0);
+    for (&x, &y) in decoded.iter().zip(target) {
+        let q = ((f64::from(x) - f64::from(bias)) / f64::from(scale))
+            .round()
+            .clamp(0.0, max_q);
+        let y = f64::from(y);
+        sum_q += q;
+        sum_y += y;
+        sum_qq += q * q;
+        sum_qy += q * y;
+    }
+    let n = target.len() as f64;
+    let denom = n * sum_qq - sum_q * sum_q;
+    if denom > 0.0 {
+        let slope = (n * sum_qy - sum_q * sum_y) / denom;
+        let intercept = ((sum_y - slope * sum_q) / n) as f32;
+        let slope = slope as f32;
+        if slope.is_finite()
+            && slope != 0.0
+            && slope.signum() == scale.signum()
+            && intercept.is_finite()
+        {
+            return (slope, intercept);
+        }
+    }
+    (scale, bias)
+}
+
 /// Two-pass MLX affine quantization refit with an RMS reconstruction error gate.
 ///
 /// Pass 1 runs standard MLX affine quantization (`quantize_weights`). Pass 2
@@ -1556,43 +1590,24 @@ pub fn quantize_refit_with_rms_gate(
 
     // Pass 2: closed-form per-group OLS refit of (scale, bias) over fixed codes.
     let max_q = f64::from((1u32 << bits) - 1);
-    let mut s2_f32 = s1_f32.clone();
-    let mut b2_f32 = b1_f32.clone();
-    if gs > 0 && num_groups * gs == total {
+    let mut s2_f32 = s1_f32;
+    let mut b2_f32 = b1_f32;
+    if num_groups.checked_mul(gs) == Some(total) {
         for g in 0..num_groups {
-            let s0 = f64::from(s1_f32[g]);
-            let b0 = f64::from(b1_f32[g]);
-            if s0 <= 1e-12 {
-                continue;
-            }
-            let start = g * gs;
-            let end = start + gs;
-            let mut sum_q = 0.0f64;
-            let mut sum_y = 0.0f64;
-            let mut sum_qq = 0.0f64;
-            let mut sum_qy = 0.0f64;
-            for i in start..end {
-                let q = ((f64::from(dq1_f32[i]) - b0) / s0)
-                    .round()
-                    .clamp(0.0, max_q);
-                let y = f64::from(target_f32[i]);
-                sum_q += q;
-                sum_y += y;
-                sum_qq += q * q;
-                sum_qy += q * y;
-            }
-            let n = gs as f64;
-            let denom = n * sum_qq - sum_q * sum_q;
-            if denom > 1e-12 {
-                let s_new = (n * sum_qy - sum_q * sum_y) / denom;
-                let b_new = (sum_y - s_new * sum_q) / n;
-                if s_new.is_finite() && s_new > 0.0 && b_new.is_finite() {
-                    s2_f32[g] = s_new as f32;
-                    b2_f32[g] = b_new as f32;
-                }
-            }
+            let range = g * gs..(g + 1) * gs;
+            let (scale, bias) = refit_group(
+                &target_f32[range.clone()],
+                &dq1_f32[range],
+                s2_f32[g],
+                b2_f32[g],
+                max_q,
+            );
+            s2_f32[g] = scale;
+            b2_f32[g] = bias;
         }
     }
+    drop(dq1_f32);
+    drop(dq1_arr);
 
     let s2 = Array::from_f32_slice(&s2_f32, &scale_shape);
     let b2 = Array::from_f32_slice(&b2_f32, &scale_shape);

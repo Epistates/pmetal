@@ -10,7 +10,7 @@ use std::path::Path;
 
 use pmetal_models::loader::load_weights;
 use pmetal_runtime::compat::{Array, Dtype, ops};
-use tokenizers::Tokenizer;
+use tokenizers_legacy::Tokenizer;
 
 use super::WordTiming;
 use super::features::{LogMel, SAMPLE_RATE};

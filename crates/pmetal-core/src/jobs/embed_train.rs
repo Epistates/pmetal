@@ -52,6 +52,17 @@ pub struct EmbedTrainSpec {
     pub pooling: String,
 
     #[job(
+        label = "Train Dense Projections",
+        group = "Model",
+        argv = "--train-projections",
+        flag,
+        default_bool = false,
+        help = "Train the checkpoint's Dense layers jointly with the encoder or LoRA adapters"
+    )]
+    #[serde(default)]
+    pub train_projections: bool,
+
+    #[job(
         label = "Temperature",
         group = "Loss",
         argv = "--temperature",
@@ -194,6 +205,7 @@ impl Default for EmbedTrainSpec {
             output_dir: default_output(),
             loss: default_loss(),
             pooling: default_pooling(),
+            train_projections: false,
             temperature: default_temperature(),
             margin: default_margin(),
             learning_rate: default_lr(),

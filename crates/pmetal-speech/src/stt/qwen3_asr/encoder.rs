@@ -8,7 +8,7 @@
 //! encoding therefore depends only on its own audio. The output is projected
 //! to the language model's width.
 
-use super::config::{AudioEncoderConfig, audio_tokens};
+use super::config::AudioEncoderConfig;
 use crate::error::Result;
 use pmetal_runtime::compat::{Array, fast, nn, ops};
 use pmetal_runtime::impl_module_params;
@@ -146,10 +146,10 @@ impl AudioEncoder {
         let tail = frames - (chunks - 1) * chunk;
         let full = ops::slice_axis(&x, 0, 0, chunks - 1).reshape(&[-1, c.d_model]);
         let last = ops::slice_axis(&x, 0, chunks - 1, chunks).reshape(&[steps, c.d_model]);
-        let last = ops::slice_axis(&last, 0, 0, audio_tokens(tail));
+        let last = ops::slice_axis(&last, 0, 0, c.audio_tokens(tail));
         let tokens = ops::concatenate_axis(&[&full, &last], 0);
         let n = tokens.dim(0);
-        debug_assert_eq!(n, audio_tokens(frames));
+        debug_assert_eq!(n, c.audio_tokens(frames));
 
         // Windows as a batch: [windows, window, d_model], the last padded.
         // The windows are the model's: the reference's vLLM backend attends

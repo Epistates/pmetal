@@ -189,6 +189,23 @@ tokens, metrics = gen.generate(prompt_ids, max_new_tokens=128, temperature=0.7, 
 the `pmetal` executable that `run()` / `start()` invoke. Sampling starts from the model's own `generation_config.json`; what you pass
 overrides it. Temperature 0 or less is greedy.
 
+## Chat templates
+
+Use the checkpoint's template to render a conversation before encoding it.
+Configuring a template returns a new tokenizer that shares the vocabulary.
+
+```python
+import pmetal
+
+tokenizer = pmetal.get_chat_template(pmetal.Tokenizer.from_pretrained("./model"))
+prompt = tokenizer.apply_chat_template([{"role": "user", "content": "Hello"}], add_generation_prompt=True)
+ids = tokenizer.encode(prompt)
+```
+
+Tokenization works without a GPU. If MLX cannot initialize a device,
+`pmetal.system_info()` reports `metal_available=False` and an `error` message.
+Loading a model raises `pmetal.BackendError` in that case.
+
 ## The Hub
 
 `download_model` (revision, token, GGUF quantization, verification, offline mode,

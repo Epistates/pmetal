@@ -802,6 +802,12 @@ impl AdapterRuntime {
             let Some((module, side)) = parse_lora_tensor_name(&tensor_name) else {
                 continue;
             };
+            let module = match model {
+                DynamicModel::Bert(encoder) => {
+                    pmetal_models::loader::EncoderModuleNames::new(encoder).native(&module)
+                }
+                _ => module,
+            };
             let entry = pairs.entry(module).or_default();
             match side {
                 LoraSide::A => entry.0 = Some(array),

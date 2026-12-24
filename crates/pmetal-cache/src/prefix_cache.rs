@@ -1754,6 +1754,27 @@ mod tests {
     }
 
     #[test]
+    fn opening_disk_cache_preserves_unrelated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            "model.safetensors",
+            "config.json",
+            "manifest.json",
+            "download.partial",
+            "other.tmp.json",
+        ];
+        for name in files {
+            std::fs::write(dir.path().join(name), b"keep").unwrap();
+        }
+        let mut pc = PrefixCache::new(1, 0);
+        pc.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
+        assert_eq!(pc.disk_len(), 0);
+        for name in files {
+            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
     fn corrupt_disk_entry_is_evicted_and_preserves_marks_across_retry() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = config();
@@ -1772,18 +1793,17 @@ mod tests {
             s
         };
 
-        // Create leftover temp/orphan artifacts to verify cleanup on open.
-        std::fs::write(dir.path().join("stale.tmp.safetensors"), b"junk").unwrap();
-        std::fs::write(dir.path().join("stale.partial"), b"junk").unwrap();
-        std::fs::write(dir.path().join("orphan.safetensors"), b"junk").unwrap();
-        std::fs::write(dir.path().join("bad.json"), b"{not json").unwrap();
+        // Clean up only artifacts matching the cache's filename convention.
+        let digest = "a".repeat(64);
+        let artifacts = ["tmp.safetensors", "partial", "safetensors", "json"]
+            .map(|ext| dir.path().join(format!("{digest}.{ext}")));
+        for path in &artifacts {
+            std::fs::write(path, b"junk").unwrap();
+        }
 
         let mut pc = PrefixCache::new(1, 0);
         pc.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
-        assert!(!dir.path().join("stale.tmp.safetensors").exists());
-        assert!(!dir.path().join("stale.partial").exists());
-        assert!(!dir.path().join("orphan.safetensors").exists());
-        assert!(!dir.path().join("bad.json").exists());
+        assert!(artifacts.iter().all(|path| !path.exists()));
 
         // Hybrid mark preservation on retry (insert with partial mark list doesn't lose older marks).
         let prompt: Vec<u32> = (1..=32).collect();

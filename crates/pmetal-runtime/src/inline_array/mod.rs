@@ -16,7 +16,7 @@ pub use diagnostics::{
     DeviceInfo, GenerationStream, ThreadStreams, WiredLimit, cache_limit, clear_cache,
     default_cache_limit, device_info, disable_compile, enable_compile, eval_and_detach_many,
     get_active_memory, get_cache_memory, get_max_recommended_size, get_memory_limit,
-    get_peak_memory, graph_desc_count, graph_dump, graph_node_count, init_device,
+    get_peak_memory, graph_desc_count, graph_dump, graph_node_count, init_device, metal_available,
     metal_start_capture, metal_stop_capture, metallib_path, new_generation_stream,
     release_thread_streams, reset_default_stream, reset_peak_memory, set_cache_limit,
     set_generation_stream, set_memory_limit, set_metallib_path, set_wired_limit,

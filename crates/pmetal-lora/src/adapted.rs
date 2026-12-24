@@ -16,6 +16,7 @@ use std::rc::Rc;
 
 use pmetal_core::{LoraConfig, LoraInit};
 use pmetal_models::dispatcher::DynamicModel;
+use pmetal_models::loader::EncoderModuleNames;
 use pmetal_runtime::compat::{
     Array, FlattenedModuleParam, ModuleParameters, ModuleParametersExt, NestedValue, VisitLinears,
 };
@@ -28,6 +29,13 @@ use crate::peft::{
 use crate::{
     LoraError, PackedBase, QLoraConfig, load_safetensors_map, quantize_base, save_safetensors_map,
 };
+
+fn encoder_names(model: &DynamicModel) -> Option<EncoderModuleNames> {
+    match model {
+        DynamicModel::Bert(m) => Some(EncoderModuleNames::new(m)),
+        _ => None,
+    }
+}
 
 /// Prefix the dispatcher's parameter tree puts in front of the decoder stack.
 ///
@@ -202,10 +210,14 @@ impl AdaptedModel {
         let use_rslora = config.use_rslora;
         let init = config.init_lora_weights;
 
+        let names = encoder_names(&model);
         model.visit_linears_mut("", &mut |path, linear| {
             if failure.is_some()
                 || !is_scope_targeted(path, &config)
-                || !is_targeted(path, targets, output.as_deref())
+                || !(is_targeted(path, targets, output.as_deref())
+                    || names.is_some_and(|n| {
+                        !targets.is_empty() && is_targeted(&n.checkpoint(path), targets, None)
+                    }))
             {
                 return;
             }
@@ -567,6 +579,11 @@ impl AdaptedModel {
             .sum()
     }
 
+    fn checkpoint_module(&self, path: &str) -> String {
+        encoder_names(&self.model)
+            .map_or_else(|| hf_module_name(path), |names| names.checkpoint(path))
+    }
+
     /// The adapted modules by full name in the Hugging Face model, sorted: how
     /// PEFT's own `adapter_config.json` lists what `all-linear` matched. A name
     /// is exact where a bare projection name would also match the modules a
@@ -575,7 +592,7 @@ impl AdaptedModel {
         let names: std::collections::BTreeSet<String> = self
             .adapted
             .iter()
-            .map(|path| hf_module_name(path))
+            .map(|path| self.checkpoint_module(path))
             .collect();
         names.into_iter().collect()
     }
@@ -606,13 +623,14 @@ impl AdaptedModel {
                 out.insert(peft_tensor_name(module, "lora_expert_B"), b.clone());
                 continue;
             }
-            out.insert(peft_tensor_name(module, "lora_A.weight"), a.clone());
-            out.insert(peft_tensor_name(module, "lora_B.weight"), b.clone());
+            let name = self.checkpoint_module(module);
+            out.insert(peft_tensor_name(&name, "lora_A.weight"), a.clone());
+            out.insert(peft_tensor_name(&name, "lora_B.weight"), b.clone());
             if let Some(magnitude) = part("lora_magnitude") {
                 // PEFT holds the DoRA magnitude as one value per output row.
                 let rows = magnitude.shape().iter().product::<i32>();
                 out.insert(
-                    peft_tensor_name(module, "lora_magnitude_vector"),
+                    peft_tensor_name(&name, "lora_magnitude_vector"),
                     magnitude.reshape(&[rows]),
                 );
             }
@@ -631,12 +649,17 @@ impl AdaptedModel {
         std::fs::create_dir_all(dir)
             .map_err(|e| LoraError::Io(format!("{}: {e}", dir.display())))?;
         self.save_lora_weights(dir.join(ADAPTER_WEIGHTS))?;
-        write_adapter_config(
-            dir,
-            &self.config,
-            &self.adapter_target_modules(),
-            base_model,
-        )
+        let targets = self.adapter_target_modules();
+        if let DynamicModel::Bert(encoder) = &self.model {
+            let task = if encoder.classifier_metadata().is_some() {
+                "SEQ_CLS"
+            } else {
+                "FEATURE_EXTRACTION"
+            };
+            crate::peft::write_task_config(dir, &self.config, &targets, base_model, task)
+        } else {
+            write_adapter_config(dir, &self.config, &targets, base_model)
+        }
     }
 
     /// Read adapters back: a PEFT adapter directory or weights file, or one in
@@ -743,7 +766,11 @@ impl AdaptedModel {
     fn module_index(&self) -> HashMap<String, String> {
         self.adapted
             .iter()
-            .map(|path| (canonical_module(&hf_module_name(path)), adapter_key(path)))
+            .flat_map(|path| {
+                // Accept the native names saved by earlier PMetal releases.
+                [self.checkpoint_module(path), hf_module_name(path)]
+                    .map(|name| (canonical_module(&name), adapter_key(path)))
+            })
             .collect()
     }
 
@@ -1185,6 +1212,44 @@ impl ModuleParameters for AdaptedModel {
 #[cfg(test)]
 mod tests {
     use super::is_targeted;
+
+    #[test]
+    fn encoder_peft_export_names_the_checkpoint_projections_and_round_trips() {
+        use super::*;
+        let make = || {
+            DynamicModel::from_config(
+                r#"{
+            "model_type":"bert","vocab_size":32,"hidden_size":32,
+            "num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":64,
+            "max_position_embeddings":32
+        }"#,
+            )
+            .unwrap()
+        };
+        let target = "encoder.layer.0.attention.self.query";
+        let model = AdaptedModel::attach(
+            make(),
+            LoraConfig::builder()
+                .r(4)
+                .target_modules(vec![target.into()])
+                .build(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        model.save_adapter(dir.path(), None).unwrap();
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("adapter_config.json")).unwrap())
+                .unwrap();
+        assert_eq!(config["task_type"], "FEATURE_EXTRACTION");
+        assert_eq!(config["target_modules"], serde_json::json!([target]));
+        let tensors = load_safetensors_map(dir.path().join(ADAPTER_WEIGHTS)).unwrap();
+        assert!(tensors.contains_key(&format!("base_model.model.{target}.lora_A.weight")));
+        let mut loaded =
+            AdaptedModel::attach(make(), crate::peft::lora_config_from_peft(&config).unwrap())
+                .unwrap();
+        loaded.load_lora_weights(dir.path()).unwrap();
+        assert_eq!(loaded.num_trainable_params(), model.num_trainable_params());
+    }
 
     /// The output layer is left out by identity, not by name: a model whose
     /// head is `embed_out` loses that, and keeps an adapter on a projection

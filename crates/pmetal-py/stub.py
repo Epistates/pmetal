@@ -197,7 +197,12 @@ def generate() -> str:
     specs += call_options("GrpoCallOptions", native.GrpoSpec, ("model", "dataset"), "grpo")
     unsupported = tuple(native.INFER_COMMAND_LINE_ONLY)
     infer = infer_stub(native.InferSpec, unsupported)
-    text = TEMPLATE.read_text()
+    architectures = "".join(
+        f"    {name}: ClassVar[ModelArchitecture]\n"
+        for name, value in vars(native.ModelArchitecture).items()
+        if isinstance(value, native.ModelArchitecture)
+    )
+    text = TEMPLATE.read_text().replace("    # @@ARCHITECTURES@@\n", architectures)
     text = text.replace("# @@SPECS@@\n", specs)
     text = text.replace("# @@INFER@@\n", infer)
     return text

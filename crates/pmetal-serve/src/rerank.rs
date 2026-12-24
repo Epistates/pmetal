@@ -1,20 +1,20 @@
-//! Cross-encoder and generative reranker engine with Cohere/Jina/vLLM/oMLX-compatible
+//! Cross-encoder, embedding and generative reranker engine with Cohere/Jina/vLLM/oMLX-compatible
 //! `POST /v1/rerank` and `POST /rerank` endpoints.
 //!
-//! Two scoring paths share the same validated request/response contract and
+//! Three scoring paths share the same validated request/response contract and
 //! existing [`InferenceEngine`] plumbing:
 //!
+//! - **Cross-encoder**: classify the jointly tokenized query and document.
 //! - **Embedding (cosine) path**: used automatically for encoder-only embedding
 //!   checkpoints that expose hidden states without a generative LM head.
 //! - **Generative `yes`/`no` logprob path**: used for causal LLM rerankers such
 //!   as Qwen3-Reranker. Formats each `(query, document)` pair with the fixed
 //!   instruction and query prefix ahead of the document (maximizing KV prefix
-//!   cache reuse across documents for the same query), runs a single greedy
-//!   decode step with `logprobs_top_n`, and maps the `yes`/`no` logprob delta
-//!   through a numerically stable sigmoid.
+//!   cache reuse across documents for the same query), then gathers the exact
+//!   answer logits from prefill. No vocabulary sort or token generation is needed.
 
 use crate::auth_scope::MaybeAuth;
-use crate::engine::{InferenceEngine, PreparedPrompt, SamplingParams, TokenLogprobEntry};
+use crate::engine::{InferenceEngine, PreparedPrompt};
 use crate::error::ServeError;
 use crate::extract::ApiJson;
 use crate::routes::AppState;
@@ -37,12 +37,6 @@ pub const DEFAULT_MAX_TOKENS_PER_DOC: usize = 512;
 
 /// Hard upper bound on `max_tokens_per_doc` to prevent oversized single-pair prefills.
 pub const HARD_MAX_TOKENS_PER_DOC: usize = 4_096;
-
-/// Top-N logprobs requested during single-step generative `yes`/`no` scoring.
-const RERANK_LOGPROB_TOP_N: usize = 256;
-
-const YES_LABELS: &[&str] = &["yes", "Yes", "YES"];
-const NO_LABELS: &[&str] = &["no", "No", "NO"];
 
 /// A single candidate document accepted by `/v1/rerank` and `/rerank`.
 ///
@@ -77,6 +71,55 @@ impl RerankDocument {
     }
 }
 
+/// Select a classifier output by zero-based column or by checkpoint name.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum PositiveLabel {
+    Index(usize),
+    Name(String),
+}
+
+fn resolve_positive_label(
+    metadata: &pmetal_models::architectures::encoder::ClassifierMetadata,
+    selected: Option<&PositiveLabel>,
+) -> Result<usize, ServeError> {
+    let index = match selected {
+        Some(PositiveLabel::Index(id)) => *id,
+        Some(PositiveLabel::Name(label)) => {
+            let mut matching = metadata
+                .id2label
+                .iter()
+                .filter(|(_, name)| name.eq_ignore_ascii_case(label.trim()));
+            let Some((&id, _)) = matching.next() else {
+                return Err(ServeError::invalid(
+                    "positive_label",
+                    "unknown label name; see capabilities.classifier.id2label or use a numeric index",
+                ));
+            };
+            if matching.next().is_some() {
+                return Err(ServeError::invalid(
+                    "positive_label",
+                    "ambiguous label name; use a numeric index",
+                ));
+            }
+            id
+        }
+        None => metadata.default_positive_label.ok_or_else(|| {
+            ServeError::invalid(
+                "positive_label",
+                "select a label index or name for a multi-output head",
+            )
+        })?,
+    };
+    if index >= metadata.num_labels {
+        return Err(ServeError::invalid(
+            "positive_label",
+            format!("expected a label index below {}", metadata.num_labels),
+        ));
+    }
+    Ok(index)
+}
+
 /// Request body for `POST /v1/rerank` and `POST /rerank`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RerankRequest {
@@ -97,6 +140,10 @@ pub struct RerankRequest {
     /// Optional per-document token limit (clamped to [`HARD_MAX_TOKENS_PER_DOC`]).
     #[serde(default)]
     pub max_tokens_per_doc: Option<usize>,
+    /// Required for multiclass, multi-label or multi-output regression heads. A JSON
+    /// integer selects an output column and a string selects a label name.
+    #[serde(default)]
+    pub positive_label: Option<PositiveLabel>,
 }
 
 /// One ranked document entry in a [`RerankResponse`].
@@ -138,6 +185,12 @@ pub struct RerankResponse {
 /// [`MAX_RERANK_TOTAL_CHARS`], `top_n == Some(0)`, and
 /// `max_tokens_per_doc == Some(0)`.
 pub fn validate_rerank_request(req: &RerankRequest) -> Result<(), ServeError> {
+    if matches!(&req.positive_label, Some(PositiveLabel::Name(name)) if name.trim().is_empty()) {
+        return Err(ServeError::invalid(
+            "positive_label",
+            "label name must not be empty",
+        ));
+    }
     if req.query.trim().is_empty() {
         return Err(ServeError::BadRequest("`query` must not be empty".into()));
     }
@@ -238,6 +291,18 @@ pub fn cosine_relevance(query: &[f32], doc: &[f32]) -> f64 {
     }
 }
 
+const QWEN_PREFIX: &str = "<|im_start|>system\n\
+    Judge whether the Document meets the requirements based on the Query and the Instruct provided. \
+    Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n\
+    <|im_start|>user\n";
+const QWEN_SUFFIX: &str = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
+fn qwen_header(query: &str) -> String {
+    format!(
+        "<Instruct>: Given a web search query, retrieve relevant passages that answer the query\n<Query>: {query}\n<Document>:"
+    )
+}
+
 /// Format a `(query, document)` pair into a reranking prompt.
 ///
 /// When `qwen3_template` is `true`, emits the Qwen3-Reranker ChatML prompt
@@ -246,17 +311,7 @@ pub fn cosine_relevance(query: &[f32], doc: &[f32]) -> f64 {
 /// ahead of the document to maximize KV prefix-cache reuse across candidates.
 pub fn format_rerank_prompt(query: &str, doc: &str, qwen3_template: bool) -> String {
     if qwen3_template {
-        format!(
-            "<|im_start|>system\n\
-             Judge whether the Document meets the requirements based on the Query and the Instruct provided. \
-             Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n\
-             <|im_start|>user\n\
-             <Instruct>: Given a web search query, retrieve relevant passages that answer the query\n\
-             <Query>: {query}\n\
-             <Document>: {doc}<|im_end|>\n\
-             <|im_start|>assistant\n\
-             <think>\n\n</think>\n\n"
-        )
+        format!("{QWEN_PREFIX}{} {doc}{QWEN_SUFFIX}", qwen_header(query))
     } else {
         format!(
             "Determine whether the document is relevant to the query. Answer only \"yes\" or \"no\".\n\n\
@@ -301,46 +356,6 @@ pub fn sort_and_truncate_results(
     results
 }
 
-fn is_encoder_embedding_model(engine: &InferenceEngine) -> bool {
-    let meta = engine.model_metadata();
-    let family = meta.family.to_ascii_lowercase();
-    let arch = meta.architecture.to_ascii_lowercase();
-    let model_id = engine.model_id().to_ascii_lowercase();
-    const ENCODER_FAMILIES: &[&str] = &[
-        "bert",
-        "modernbert",
-        "roberta",
-        "xlm-roberta",
-        "deberta",
-        "deberta-v2",
-        "albert",
-        "electra",
-        "mpnet",
-        "distilbert",
-        "nomic_bert",
-        "qwen3_embedding",
-        "bge",
-    ];
-    if ENCODER_FAMILIES.contains(&family.as_str())
-        || arch.ends_with("forsequenceclassification")
-        || arch.ends_with("formaskedlm")
-        || [
-            "bertmodel",
-            "robertamodel",
-            "debertamodel",
-            "albertmodel",
-            "mpnetmodel",
-        ]
-        .iter()
-        .any(|s| arch.contains(s))
-    {
-        return true;
-    }
-    !arch.contains("causallm")
-        && !model_id.contains("rerank")
-        && (model_id.contains("embedding") || model_id.contains("bge-"))
-}
-
 fn is_qwen3_reranker_model(engine: &InferenceEngine) -> bool {
     let meta = engine.model_metadata();
     let model_id = engine.model_id().to_ascii_lowercase();
@@ -350,62 +365,82 @@ fn is_qwen3_reranker_model(engine: &InferenceEngine) -> bool {
         && model_id.contains("rerank")
 }
 
-fn collect_label_token_ids(engine: &InferenceEngine, labels: &[&str]) -> Vec<u32> {
-    let mut ids = Vec::new();
-    for &label in labels {
-        if let Some(id) = engine.token_id(label)
-            && !ids.contains(&id)
-        {
-            ids.push(id);
-        }
-        if let Ok(encoded) = engine.tokenize(label)
-            && encoded.len() == 1
-            && !ids.contains(&encoded[0])
-        {
-            ids.push(encoded[0]);
-        }
-    }
-    ids
+// The Qwen3 card specifies exactly the two lowercase vocabulary ids.
+// Generic models can also give probability mass to other capitalizations.
+struct Labels {
+    ids: Vec<u32>,
+    yes_count: usize,
+    short: bool,
 }
 
-fn log_sum_exp(values: &[f64]) -> Option<f64> {
-    let max_val = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if !max_val.is_finite() {
-        return None;
+impl Labels {
+    fn resolve(engine: &InferenceEngine, qwen: bool) -> Result<Self, ServeError> {
+        let pairs: &[(&[&str], &[&str])] = if qwen {
+            &[(&["yes"], &["no"])]
+        } else {
+            &[
+                (
+                    &["yes", "Yes", "YES", " yes", " Yes", " YES"],
+                    &["no", "No", "NO", " no", " No", " NO"],
+                ),
+                (&["y", "Y"], &["n", "N"]),
+            ]
+        };
+        for (i, &(positive, negative)) in pairs.iter().enumerate() {
+            let collect = |words: &[&str]| {
+                let mut ids = Vec::new();
+                for &word in words {
+                    let id = if qwen {
+                        engine.token_id(word)
+                    } else {
+                        engine.tokenize(word).ok().and_then(|v| match v.as_slice() {
+                            [id] => Some(*id),
+                            _ => None,
+                        })
+                    };
+                    if let Some(id) = id
+                        && !ids.contains(&id)
+                    {
+                        ids.push(id);
+                    }
+                }
+                ids
+            };
+            let mut yes = collect(positive);
+            let no = collect(negative);
+            // Tokenizers with [UNK] can map both strings to the same id.
+            if !yes.is_empty() && !no.is_empty() && !yes.iter().any(|id| no.contains(id)) {
+                let yes_count = yes.len();
+                yes.extend(no);
+                return Ok(Self {
+                    ids: yes,
+                    yes_count,
+                    short: i > 0,
+                });
+            }
+        }
+        Err(ServeError::unsupported(
+            "model",
+            "reranking requires distinct single-token answer labels",
+        ))
     }
-    let sum: f64 = values.iter().map(|v| (v - max_val).exp()).sum();
-    (sum > 0.0 && sum.is_finite()).then(|| max_val + sum.ln())
-}
 
-fn score_from_logprobs(entry: &TokenLogprobEntry, yes_ids: &[u32], no_ids: &[u32]) -> f64 {
-    let mut yes_lps = Vec::new();
-    let mut no_lps = Vec::new();
-    let mut min_lp = f64::INFINITY;
-    let candidates =
-        std::iter::once((entry.token, entry.logprob)).chain(entry.top_logprobs.iter().copied());
-    for (tok, lp) in candidates {
-        let lp = f64::from(lp);
-        if !lp.is_finite() {
-            continue;
+    fn score(&self, logits: &[f32]) -> Result<f64, ServeError> {
+        if logits.len() != self.ids.len() || logits.iter().any(|v| !v.is_finite()) {
+            return Err(ServeError::Internal(
+                "missing or non-finite reranking logits".into(),
+            ));
         }
-        min_lp = min_lp.min(lp);
-        if yes_ids.contains(&tok) {
-            yes_lps.push(lp);
-        }
-        if no_ids.contains(&tok) {
-            no_lps.push(lp);
-        }
-    }
-    let floor = if min_lp.is_finite() {
-        min_lp - 1.0
-    } else {
-        -20.0
-    };
-    match (log_sum_exp(&yes_lps), log_sum_exp(&no_lps)) {
-        (Some(lp_yes), Some(lp_no)) => sigmoid_yes_no(lp_yes, lp_no),
-        (Some(lp_yes), None) => sigmoid_yes_no(lp_yes, floor),
-        (None, Some(lp_no)) => sigmoid_yes_no(floor, lp_no),
-        (None, None) => 0.0,
+        let (yes, no) = logits.split_at(self.yes_count);
+        let log_mass = |values: &[f32]| {
+            let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            max + values
+                .iter()
+                .map(|&v| (f64::from(v) - max).exp())
+                .sum::<f64>()
+                .ln()
+        };
+        Ok(sigmoid_yes_no(log_mass(yes), log_mass(no)))
     }
 }
 
@@ -478,8 +513,7 @@ async fn score_with_embeddings(
         .min(engine.room_after(0).unwrap_or(usize::MAX));
     let doc_cap = max_tokens_per_doc.min(max_input);
 
-    let mut query_ids = engine.tokenize_for_embedding(&req.query)?;
-    query_ids.truncate(max_input);
+    let query_ids = engine.tokenize_retrieval("query", &req.query, max_input)?;
     let mut total_tokens = query_ids.len();
 
     let mut inputs = Vec::with_capacity(req.documents.len() + 1);
@@ -490,20 +524,21 @@ async fn score_with_embeddings(
             slots.push(None);
             continue;
         }
-        let mut ids = engine.tokenize_for_embedding(doc.as_text())?;
+        let ids = engine.tokenize_retrieval("document", doc.as_text(), doc_cap)?;
         if ids.is_empty() {
             slots.push(None);
             continue;
         }
-        ids.truncate(doc_cap);
         total_tokens = total_tokens.saturating_add(ids.len());
         slots.push(Some(inputs.len()));
         inputs.push(ids);
     }
 
+    let mut exclusions = vec![engine.prompt_exclusion("document")?; inputs.len()];
+    exclusions[0] = engine.prompt_exclusion("query")?;
     let vectors = with_timeout(
         state,
-        engine.embed_for_adapter(&inputs, defaults.pooling, adapter),
+        engine.embed_with_prompts(&inputs, defaults.pooling, adapter, &exclusions),
     )
     .await?;
     let query_vec = vectors
@@ -521,14 +556,63 @@ async fn score_with_embeddings(
                 .flatten()
                 .and_then(|slot| vectors.get(slot))
                 .map_or(0.0, |doc_vec| cosine_relevance(query_vec, doc_vec)),
-            document: Some(doc.clone()),
+            document: req.return_documents.unwrap_or(true).then(|| doc.clone()),
         })
         .collect();
     Ok((results, total_tokens))
 }
 
+// Qwen's reference pipeline truncates token IDs before adding the
+// assistant suffix. Decoding a cut byte sequence would insert U+FFFD.
+struct QwenPrompt {
+    prefix: Vec<u32>,
+    header: String,
+    suffix: Vec<u32>,
+    body_limit: usize,
+}
+
+impl QwenPrompt {
+    fn new(
+        query: &str,
+        cap: usize,
+        context: usize,
+        encode: impl Fn(&str) -> Result<Vec<u32>, ServeError>,
+    ) -> Result<Self, ServeError> {
+        let header = qwen_header(query);
+        let prefix = encode(QWEN_PREFIX)?;
+        let suffix = encode(QWEN_SUFFIX)?;
+        let header_len = encode(&header)?.len();
+        // The prefill request reserves one position for the answer.
+        let available = context.saturating_sub(prefix.len() + suffix.len() + 1);
+        if available <= header_len {
+            return Err(ServeError::ContextLength(
+                "reranking query leaves no room for the document".into(),
+            ));
+        }
+        Ok(Self {
+            prefix,
+            header,
+            suffix,
+            body_limit: available.min(header_len.saturating_add(cap)),
+        })
+    }
+
+    fn tokens(
+        &self,
+        doc: &str,
+        encode: impl Fn(&str) -> Result<Vec<u32>, ServeError>,
+    ) -> Result<Vec<u32>, ServeError> {
+        let mut body = encode(&format!("{} {doc}", self.header))?;
+        body.truncate(self.body_limit);
+        let mut ids = Vec::with_capacity(self.prefix.len() + body.len() + self.suffix.len());
+        ids.extend_from_slice(&self.prefix);
+        ids.extend_from_slice(&body);
+        ids.extend_from_slice(&self.suffix);
+        Ok(ids)
+    }
+}
+
 async fn score_with_generative(
-    state: &AppState,
     engine: &Arc<InferenceEngine>,
     adapter: Option<String>,
     cache_salt: u64,
@@ -536,44 +620,37 @@ async fn score_with_generative(
     max_tokens_per_doc: usize,
 ) -> Result<(Vec<RerankResult>, usize), ServeError> {
     let qwen3_template = is_qwen3_reranker_model(engine);
-    let yes_ids = collect_label_token_ids(engine, YES_LABELS);
-    let no_ids = collect_label_token_ids(engine, NO_LABELS);
-    let params = SamplingParams {
-        max_tokens: 1,
-        temperature: 0.0,
-        logprobs_top_n: Some(RERANK_LOGPROB_TOP_N),
-        adapter,
-        ..SamplingParams::default()
-    };
-
+    let labels = Labels::resolve(engine, qwen3_template)?;
+    let qwen = qwen3_template
+        .then(|| {
+            QwenPrompt::new(&req.query, max_tokens_per_doc, engine.room_after(0)?, |s| {
+                engine.tokenize(s)
+            })
+        })
+        .transpose()?;
     let mut total_tokens = 0usize;
     let mut results = Vec::with_capacity(req.documents.len());
     for (index, doc) in req.documents.iter().enumerate() {
-        let truncated = truncate_doc_text(engine, doc.as_text(), max_tokens_per_doc)?;
-        let prompt_text = format_rerank_prompt(&req.query, &truncated, qwen3_template);
-        let prompt_ids = if qwen3_template {
-            engine.tokenize_with_special_tokens(&prompt_text)?
+        let prompt_ids = if let Some(qwen) = &qwen {
+            qwen.tokens(doc.as_text(), |s| engine.tokenize(s))?
         } else {
-            engine.tokenize(&prompt_text)?
+            let truncated = truncate_doc_text(engine, doc.as_text(), max_tokens_per_doc)?;
+            let mut prompt = format_rerank_prompt(&req.query, &truncated, false);
+            if labels.short {
+                prompt = prompt.replacen(r#""yes" or "no""#, r#""y" or "n""#, 1);
+            }
+            engine.tokenize(&prompt)?
         };
-        engine.room_after(prompt_ids.len())?;
-        let mut prepared = PreparedPrompt::from_tokens(prompt_ids);
-        prepared.set_cache_salt(cache_salt);
-
-        let (_tokens, logprobs, _finish, metrics) =
-            with_timeout(state, engine.generate_prompt(&prepared, params.clone())).await?;
-        total_tokens = total_tokens
-            .saturating_add(metrics.prompt_tokens)
-            .saturating_add(metrics.completion_tokens);
-
-        let relevance_score = logprobs
-            .as_deref()
-            .and_then(|entries| entries.first())
-            .map_or(0.0, |entry| score_from_logprobs(entry, &yes_ids, &no_ids));
+        total_tokens = total_tokens.saturating_add(prompt_ids.len());
+        let prepared = PreparedPrompt::from_tokens(prompt_ids).with_cache_salt(cache_salt);
+        let logits = engine
+            .rerank_logits(&prepared, &labels.ids, adapter.clone())
+            .await?;
+        let relevance_score = labels.score(&logits)?;
         results.push(RerankResult {
             index,
             relevance_score,
-            document: Some(doc.clone()),
+            document: req.return_documents.unwrap_or(true).then(|| doc.clone()),
         });
     }
     Ok((results, total_tokens))
@@ -582,8 +659,8 @@ async fn score_with_generative(
 /// `POST /v1/rerank` and `POST /rerank` — Cohere/Jina/vLLM/oMLX-compatible reranking.
 ///
 /// Validates request bounds before acquiring a concurrency permit or resolving
-/// the target engine. Dispatches to cosine similarity for encoder-only
-/// embedding models and to single-step `yes`/`no` logprob scoring for
+/// the target engine. Dispatches to the trained sequence classifier for
+/// cross-encoders, cosine similarity for embedding models and answer logits for
 /// generative LLMs, propagating the caller's multi-tenant prefix-cache salt.
 pub async fn rerank(
     State(state): State<Arc<AppState>>,
@@ -602,25 +679,139 @@ pub async fn rerank(
     let return_documents = req.return_documents.unwrap_or(true);
     let cache_salt = state.derive_cache_salt(&headers, auth.as_ref());
 
-    let (raw_results, total_tokens) = if is_encoder_embedding_model(&engine) {
+    if req.positive_label.is_some() && !engine.is_cross_encoder() {
+        return Err(ServeError::invalid(
+            "positive_label",
+            "positive_label requires a sequence classifier",
+        ));
+    }
+    let cross_encoder = engine.is_cross_encoder();
+    let (raw_results, total_tokens) = if cross_encoder {
+        let metadata = engine.model_metadata().classifier.as_ref().ok_or_else(|| {
+            ServeError::unsupported(
+                "model",
+                "sequence classifier unavailable for this architecture",
+            )
+        })?;
+        let positive = resolve_positive_label(metadata, req.positive_label.as_ref())?;
+        let docs = req
+            .documents
+            .iter()
+            .map(|d| d.as_text().to_owned())
+            .collect();
+        let (scores, count) = with_timeout(
+            &state,
+            engine.classify_pairs(
+                req.query,
+                docs,
+                max_tokens_per_doc,
+                resolved.adapter,
+                positive,
+            ),
+        )
+        .await?;
+        let results = scores
+            .into_iter()
+            .zip(req.documents)
+            .enumerate()
+            .map(|(index, (relevance_score, document))| RerankResult {
+                index,
+                relevance_score,
+                document: return_documents.then_some(document),
+            })
+            .collect();
+        (results, count)
+    } else if engine.is_embedding_model() {
         score_with_embeddings(&state, &engine, resolved.adapter, &req, max_tokens_per_doc).await?
     } else {
-        score_with_generative(
+        // One timeout covers the entire candidate set, not each document.
+        with_timeout(
             &state,
-            &engine,
-            resolved.adapter,
-            cache_salt,
-            &req,
-            max_tokens_per_doc,
+            score_with_generative(
+                &engine,
+                resolved.adapter,
+                cache_salt,
+                &req,
+                max_tokens_per_doc,
+            ),
         )
         .await?
     };
 
-    let results = sort_and_truncate_results(raw_results, req.top_n, return_documents);
+    let mut results = sort_and_truncate_results(raw_results, req.top_n, return_documents);
+    if cross_encoder {
+        for row in &mut results {
+            row.relevance_score = sigmoid_yes_no(row.relevance_score, 0.);
+        }
+    }
     Ok(Json(RerankResponse {
         id: format!("rerank-{}", uuid::Uuid::new_v4()),
         model: resolved.model_id,
         results,
         usage: RerankUsage { total_tokens },
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positive_label_rejects_ambiguity_and_requires_regression_column() {
+        use pmetal_models::architectures::encoder::{ClassificationProblem, ClassifierMetadata};
+        let mut head = ClassifierMetadata {
+            num_labels: 2,
+            id2label: [(0, "Yes".into()), (1, "YES".into())].into(),
+            problem_type: ClassificationProblem::MultiLabelClassification,
+            default_positive_label: None,
+        };
+        assert!(resolve_positive_label(&head, Some(&PositiveLabel::Name("yes".into()))).is_err());
+        assert_eq!(
+            resolve_positive_label(&head, Some(&PositiveLabel::Index(1))).unwrap(),
+            1
+        );
+        head.problem_type = ClassificationProblem::Regression;
+        assert!(resolve_positive_label(&head, None).is_err());
+        assert_eq!(
+            resolve_positive_label(&head, Some(&PositiveLabel::Index(1))).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn qwen_keeps_suffix_and_exact_bytes_when_context_cuts_a_scalar() {
+        let bytes = |s: &str| Ok(s.bytes().map(u32::from).collect::<Vec<_>>());
+        let full = format_rerank_prompt("q", "🌙", true);
+        let prompt = QwenPrompt::new("q", usize::MAX, full.len() + 1, bytes).unwrap();
+        assert_eq!(prompt.tokens("🌙", bytes).unwrap(), bytes(&full).unwrap());
+        let short = QwenPrompt::new("q", usize::MAX, full.len() - 2, bytes).unwrap();
+        let ids = short.tokens("🌙", bytes).unwrap();
+        assert_eq!(ids.len(), full.len() - 3);
+        assert!(ids.ends_with(&bytes(QWEN_SUFFIX).unwrap()));
+        assert_eq!(ids[ids.len() - QWEN_SUFFIX.len() - 1], 0xf0);
+        assert!(QwenPrompt::new("q", 10, 2, bytes).is_err());
+    }
+
+    #[test]
+    fn pair_probability_uses_both_logits_even_when_neither_would_be_in_top_k() {
+        let labels = Labels {
+            ids: vec![42, 7],
+            yes_count: 1,
+            short: false,
+        };
+        let score = labels.score(&[-1010.0, -1012.0]).unwrap();
+        assert!((score - sigmoid_yes_no(2.0, 0.0)).abs() < 1e-12);
+        assert!(labels.score(&[0.0]).is_err());
+        assert!(labels.score(&[f32::NAN, 1.0]).is_err());
+    }
+
+    #[test]
+    fn generic_score_combines_variant_mass_once_per_token() {
+        let labels = Labels {
+            ids: vec![1, 3, 2],
+            yes_count: 2,
+            short: false,
+        };
+        assert!((labels.score(&[0.0; 3]).unwrap() - 2.0 / 3.0).abs() < 1e-12);
+    }
 }

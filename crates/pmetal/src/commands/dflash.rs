@@ -10,14 +10,14 @@ use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use pmetal_data::chat_templates::{Message, detect_chat_template};
+use pmetal_data::chat_templates::Message;
 use pmetal_models::DynamicModel;
 use pmetal_models::GenerationConfig;
 use pmetal_models::dflash_decoder::{DFlashConfig, DFlashDecoder, DFlashOutput, DFlashTarget};
 use pmetal_models::dflash_drafts::{DFlashDraftQuant, load_dflash_draft};
 use pmetal_models::dflash_native_target::NativeQwen3Target;
 
-/// Run DFlash speculative decoding against a Qwen3 target.
+/// Run speculative decoding using a matching DFlash or DFlash 2 checkpoint.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_dflash(
     target_model: &str,
@@ -30,8 +30,17 @@ pub async fn run_dflash(
     json: bool,
     no_chat: bool,
     tree_budget: usize,
+    block_verify: bool,
     compare_greedy: bool,
 ) -> Result<()> {
+    anyhow::ensure!(
+        temperature.is_finite() && temperature >= 0.0,
+        "temperature must be finite and nonnegative"
+    );
+    anyhow::ensure!(
+        speculative_tokens != Some(0),
+        "speculative-tokens includes the anchor and must be positive"
+    );
     let target_path = resolve_model_path(target_model, /*need_tokenizer*/ true).await?;
     let draft_path = resolve_model_path(draft_model, /*need_tokenizer*/ false).await?;
 
@@ -64,6 +73,12 @@ pub async fn run_dflash(
         draft.block_size(),
         draft.mask_token_id(),
     );
+    let target_config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(target_path.join("config.json"))?)?;
+    draft
+        .config()
+        .validate_target(&target_config)
+        .context("incompatible DFlash target and draft")?;
     let tokenizer = pmetal_data::Tokenizer::from_model_dir(&target_path)
         .context("loading tokenizer from target model dir")?;
 
@@ -73,13 +88,13 @@ pub async fn run_dflash(
     // acceptance to ~0. Always
     // apply the model's chat template unless the caller explicitly
     // opts out with --no-chat.
+    let template = tokenizer.chat_template(&target_path, target_model);
     let prompt_ids: Vec<u32> = if no_chat {
         // Nothing wrote a BOS: the tokenizer's post-processor does.
         tokenizer
             .encode_with_special_tokens(prompt)
             .context("encoding prompt")?
     } else {
-        let template = detect_chat_template(&target_path, &target_path.to_string_lossy());
         let messages = [Message::user(prompt)];
         // `enable_thinking=false` / `no_thinking=true`, so the rendered
         // conversation ends at the assistant prompt with no internal
@@ -102,12 +117,14 @@ pub async fn run_dflash(
         if no_chat { "raw" } else { "chat-templated" }
     );
 
-    let stop_tokens: Vec<u32> = tokenizer.eos_token_id().into_iter().collect();
+    let stop_tokens = pmetal_data::inference_config::collect_all_stop_tokens(
+        &target_path,
+        &tokenizer,
+        Some(template.template_type),
+    );
 
-    // The draft decides how fast the tokens come, never which: they are the
-    // target's own, greedy or drawn at `temperature`. A comparison against
-    // plain decoding draws both runs from one seed, so a sampled run can be
-    // told apart from plain decoding's only by its speed.
+    // Use the same sampler and seed in both runs so the comparison
+    // measures any differences introduced by verification.
     let mut generation = if temperature > 0.0 {
         GenerationConfig::sampling(max_new_tokens, temperature)
             .with_top_k(0)
@@ -151,7 +168,20 @@ pub async fn run_dflash(
         prompt: &prompt_ids,
         config: &config,
         tree_budget,
+        block_verify,
         compare_greedy,
+    };
+    // Match greedy inference. The general loader defaults to dense weights
+    // for training, which can expand a 4-bit MoE target severalfold.
+    let load_target = || {
+        DynamicModel::load_with_options(
+            &target_path,
+            pmetal_models::dispatcher::DynamicModelLoadOptions {
+                keep_quantized: true,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("load {}: {e}", target_path.display()))
     };
     let decoded = if wants_native {
         // Fused native-bridge target: the parallel-replay verify forward
@@ -167,17 +197,16 @@ pub async fn run_dflash(
                 eprintln!(
                     "[dflash] native bridge load failed ({native_err}); falling back to dynamic path"
                 );
-                let target = DynamicModel::load(&target_path)
-                    .map_err(|e| anyhow::anyhow!("load {}: {e}", target_path.display()))?;
+                let target = load_target()?;
                 run.decode(DFlashDecoder::new(target, draft))?
             }
         }
     } else {
         eprintln!("[dflash] target path: dynamic (pmetal-models)");
-        let target = DynamicModel::load(&target_path)
-            .map_err(|e| anyhow::anyhow!("load {}: {e}", target_path.display()))?;
+        let target = load_target()?;
         run.decode(DFlashDecoder::new(target, draft))?
     };
+    pmetal_runtime::check_unobserved_error()?;
     let (output, elapsed) = (&decoded.dflash.0, decoded.dflash.1);
 
     let prompt_len = prompt_ids.len();
@@ -196,6 +225,8 @@ pub async fn run_dflash(
     if json {
         let mut obj = serde_json::json!({
             "prompt": prompt,
+            "verification": decoded.verification,
+            "generated_token_ids": &output.tokens[prompt_len..],
             "output": text,
             "num_generated": output.metrics.num_generated,
             "total_drafted": output.metrics.total_drafted,
@@ -211,11 +242,14 @@ pub async fn run_dflash(
                 "tok_per_sec": greedy.tok_per_sec,
                 "speedup": greedy.speedup(tok_per_sec),
                 "identical": greedy.identical,
+                "generated_token_ids": decoded.greedy.as_ref().map(|(out, _)| &out.tokens[prompt_len..]),
                 "first_difference": greedy.divergence.map(|d| serde_json::json!({
                     "at": d.at,
                     "dflash_token": d.dflash_token,
                     "greedy_token": d.greedy_token,
                     "top_two": d.top_two,
+                    "top_two_source": "full_prefix_prefill",
+                    "cached_greedy_top_two": d.cached_greedy_top_two,
                 })),
             });
         }
@@ -234,14 +268,14 @@ pub async fn run_dflash(
                 _ if greedy.identical => "identical tokens".to_string(),
                 Some(d) => format!(
                     "first differs at generated token {} ({} vs greedy's {}), where the \
-                     target's top two are {} at {:.4} and {} at {:.4}",
+                     cached greedy replay ranks {} at {:.4} and {} at {:.4}",
                     d.at,
                     d.dflash_token,
                     d.greedy_token,
-                    d.top_two[0].0,
-                    d.top_two[0].1,
-                    d.top_two[1].0,
-                    d.top_two[1].1
+                    d.cached_greedy_top_two[0].0,
+                    d.cached_greedy_top_two[0].1,
+                    d.cached_greedy_top_two[1].0,
+                    d.cached_greedy_top_two[1].1
                 ),
                 None => "same tokens, different length".to_string(),
             };
@@ -281,9 +315,10 @@ struct Divergence {
     dflash_token: u32,
     greedy_token: u32,
     /// The target's two likeliest tokens there and their logits, from one
-    /// forward over the shared prefix: a near tie means the two runs'
-    /// differently shaped forwards rounded it differently.
+    /// forward over the shared prefix. This probe can itself round
+    /// differently from both cached paths.
     top_two: [(u32, f32); 2],
+    cached_greedy_top_two: [(u32, f32); 2],
 }
 
 impl Comparison {
@@ -301,19 +336,28 @@ struct Run<'a> {
     prompt: &'a [u32],
     config: &'a DFlashConfig,
     tree_budget: usize,
+    block_verify: bool,
     compare_greedy: bool,
 }
 
 /// The DFlash run, and plain greedy decoding's when compared, each with its
 /// wall time.
 struct Decoded {
+    verification: &'static str,
     dflash: (DFlashOutput, Duration),
     greedy: Option<(DFlashOutput, Duration)>,
     divergence: Option<Divergence>,
 }
 
 impl Run<'_> {
-    fn decode<T: DFlashTarget>(&self, mut decoder: DFlashDecoder<T>) -> Result<Decoded> {
+    fn decode<T: DFlashTarget>(&self, decoder: DFlashDecoder<T>) -> Result<Decoded> {
+        let mut decoder = decoder.with_block_verification(self.block_verify);
+        let verification = if decoder.verifies_tokenwise() {
+            "tokenwise"
+        } else {
+            "block"
+        };
+        eprintln!("[dflash] verification: {verification}");
         let dflash = |decoder: &mut DFlashDecoder<T>, config: &DFlashConfig| {
             if self.tree_budget > 0 {
                 decoder.generate_ddtree(self.prompt, config, self.tree_budget)
@@ -331,7 +375,7 @@ impl Run<'_> {
             // Both build kernels on first use; warm them so neither timed
             // run pays for that.
             let mut warm = self.config.clone();
-            warm.generation.max_new_tokens = 16;
+            warm.generation.max_new_tokens = warm.generation.max_new_tokens.min(16);
             warm.generation.stop_tokens.clear();
             dflash(&mut decoder, &warm)?;
             greedy(&mut decoder, &warm)?;
@@ -351,6 +395,7 @@ impl Run<'_> {
             None => None,
         };
         Ok(Decoded {
+            verification,
             dflash,
             greedy,
             divergence,
@@ -375,7 +420,11 @@ impl Run<'_> {
         let top_two = decoder
             .next_token_top_two(&greedy.tokens[..end])
             .map_err(|e| anyhow::anyhow!("top two: {e}"))?;
+        let cached_greedy_top_two = decoder
+            .replay_plain_top_two(self.prompt, self.config, &greedy.tokens[prompt_len..=end])
+            .map_err(|e| anyhow::anyhow!("cached greedy replay: {e}"))?;
         Ok(Some(Divergence {
+            cached_greedy_top_two,
             at,
             dflash_token: dflash.tokens[end],
             greedy_token: greedy.tokens[end],

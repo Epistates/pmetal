@@ -246,9 +246,74 @@ impl DFlashDraftConfig {
         logits
     }
 
+    /// Check that the target can supply this draft's projections and taps.
+    /// Multimodal Qwen checkpoints keep the decoder dimensions in text_config.
+    pub fn validate_target(&self, target: &serde_json::Value) -> Result<(), Exception> {
+        self.validate()?;
+        let dimension = |key: &str| {
+            target["text_config"][key]
+                .as_u64()
+                .or_else(|| target[key].as_u64())
+        };
+        for (name, expected) in [
+            ("hidden_size", self.hidden_size),
+            ("vocab_size", self.vocab_size),
+        ] {
+            if let Some(actual) = dimension(name)
+                && actual != expected as u64
+            {
+                return Err(Exception::custom(format!(
+                    "DFlash draft requires {name}={expected}, target has {actual}"
+                )));
+            }
+        }
+        if let Some(depth) = dimension("num_hidden_layers")
+            && self
+                .dflash_config
+                .target_layer_ids
+                .iter()
+                .any(|&layer| layer as u64 >= depth)
+        {
+            return Err(Exception::custom(format!(
+                "DFlash draft reads layers {:?} outside target depth {depth}",
+                self.dflash_config.target_layer_ids
+            )));
+        }
+        Ok(())
+    }
+
     /// Reject what the reference rejects: a layer type it doesn't know, a
     /// `layer_types` of the wrong length, or sliding layers with no window.
     pub fn validate(&self) -> Result<(), Exception> {
+        if self.hidden_size <= 0
+            || self.intermediate_size <= 0
+            || self.vocab_size <= 0
+            || self.num_hidden_layers <= 0
+            || self.num_attention_heads <= 0
+            || self.num_key_value_heads <= 0
+            || self.num_attention_heads % self.num_key_value_heads != 0
+            || self.head_dim <= 0
+            || self
+                .num_attention_heads
+                .checked_mul(self.head_dim)
+                .is_none()
+        {
+            return Err(Exception::custom(
+                "DFlash draft: invalid model dimensions or attention head grouping",
+            ));
+        }
+        if !(0..self.vocab_size).contains(&self.dflash_config.mask_token_id) {
+            return Err(Exception::custom(
+                "DFlash draft: mask_token_id outside the vocabulary",
+            ));
+        }
+        let taps = &self.dflash_config.target_layer_ids;
+        if taps.is_empty()
+            || taps.iter().any(|&id| id < 0)
+            || taps.len() > (i32::MAX / self.hidden_size) as usize
+        {
+            return Err(Exception::custom("DFlash draft: invalid target_layer_ids"));
+        }
         if let Some(types) = &self.layer_types {
             if types.len() != self.num_hidden_layers as usize {
                 return Err(Exception::custom(format!(
@@ -852,6 +917,30 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn dflash2_qwen4_nested_target_compatibility() {
+        let mut draft = tiny_config();
+        draft.hidden_size = 2048;
+        draft.vocab_size = 248320;
+        draft.dflash_config.mask_token_id = 248077;
+        draft.dflash_config.target_layer_ids = vec![19, 23, 27, 31, 35];
+        let target = serde_json::json!({"model_type":"qwen4_moe", "text_config":{
+            "model_type":"qwen4_moe_text", "hidden_size":2048, "vocab_size":248320, "num_hidden_layers":40
+        }});
+        draft.validate_target(&target).unwrap();
+        draft.validate_target(&target["text_config"]).unwrap();
+        for key in ["hidden_size", "vocab_size", "num_hidden_layers"] {
+            let mut wrong = target.clone();
+            wrong["text_config"][key] = 35.into();
+            assert!(draft.validate_target(&wrong).is_err(), "{key}");
+        }
+        draft.dflash_config.mask_token_id = draft.vocab_size;
+        assert!(draft.validate().is_err());
+        draft.dflash_config.mask_token_id = 1;
+        draft.dflash_config.target_layer_ids[0] = -1;
+        assert!(draft.validate().is_err());
     }
 
     #[test]

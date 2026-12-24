@@ -10,10 +10,8 @@ use super::weights::NativeWeights;
 /// Per-layer KV cache using pre-allocated buffers with O(1) slice_set updates.
 ///
 /// iRoPE invariant: this cache stores the *full* KV history regardless of
-/// `lw.use_rope`. Chunked attention is enforced as a *mask* during prefill
-/// (see `super::attention::build_chunk_mask`), not as a cache eviction
-/// policy — so global (NoPE) layers still see every prior token, which is
-/// the intended Llama 4 behaviour.
+/// `lw.use_rope`. Local layers read a chunk slice or apply a chunk
+/// mask during prefill. Global (NoPE) layers see every prior token.
 #[derive(Clone)]
 pub struct KvLayerCache {
     pub keys: Option<InlineArray>,   // [B, H, MAX_T, D]

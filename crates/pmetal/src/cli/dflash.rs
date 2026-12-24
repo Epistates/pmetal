@@ -6,11 +6,11 @@ use pmetal_core::jobs::DflashSpec;
 /// Thin clap argument struct for `pmetal dflash`.
 #[derive(Args, Debug)]
 pub struct DflashArgs {
-    /// Target Qwen3 model (HF id or local path).
+    /// Target model, including Qwen4 MoE MLX checkpoints (HF id or local path).
     #[arg(long = "target")]
     pub target: String,
 
-    /// DFlash draft model (HF id or local path, e.g. `z-lab/Qwen3-4B-DFlash-b16`).
+    /// Matching DFlash or DFlash 2 model, e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`.
     #[arg(long = "draft")]
     pub draft: String,
 
@@ -27,7 +27,7 @@ pub struct DflashArgs {
     #[arg(long = "temperature", default_value = "0.0")]
     pub temperature: f32,
 
-    /// Override the draft block size (defaults to the draft checkpoint's `block_size`).
+    /// Block size including the anchor. Defaults to the checkpoint width.
     #[arg(long = "speculative-tokens")]
     pub speculative_tokens: Option<usize>,
 
@@ -46,6 +46,10 @@ pub struct DflashArgs {
     /// Tree-verify budget.
     #[arg(long = "tree-budget", default_value = "0")]
     pub tree_budget: usize,
+
+    /// Force batched verification on Qwen4. May diverge from greedy decoding.
+    #[arg(long)]
+    pub block_verify: bool,
 
     /// Also decode the prompt greedily, one token per forward with the same
     /// target, and report its speed and whether DFlash's tokens match it.
@@ -66,6 +70,7 @@ impl From<DflashArgs> for DflashSpec {
             json: a.json,
             no_chat: a.no_chat,
             tree_budget: a.tree_budget,
+            block_verify: a.block_verify,
             compare_greedy: a.compare_greedy,
         }
     }

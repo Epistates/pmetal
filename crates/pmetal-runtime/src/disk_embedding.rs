@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+#[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -23,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use serde::Deserialize;
+use safetensors::tensor::{Metadata, TensorInfo};
 
 use crate::compat::Dtype;
 use crate::native_weight::{MlxQuantization, QuantParams};
@@ -38,7 +39,6 @@ pub const DEFAULT_PLE_OFFLOAD_LIMIT_BYTES: u64 = 2 << 30;
 /// scoped worker threads.
 const PARALLEL_GATHER_MIN_ROWS: usize = 64;
 const PARALLEL_GATHER_THREADS: usize = 4;
-const MAX_SAFETENSORS_HEADER_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Policy controlling whether large PLE / n-gram embedding tables are loaded
 /// resident in memory or streamed on demand from SSD/NVMe.
@@ -189,13 +189,6 @@ impl std::fmt::Debug for DiskEmbeddingTable {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct StTensorHeader {
-    dtype: String,
-    shape: Vec<u64>,
-    data_offsets: (u64, u64),
-}
-
 impl DiskEmbeddingTable {
     /// Construct a new [`DiskEmbeddingTable`] over ordered row ranges.
     pub fn new(
@@ -283,7 +276,7 @@ impl DiskEmbeddingTable {
                         .saturating_add(a_hdr.data_offsets.1.saturating_sub(a_hdr.data_offsets.0));
                 }
             }
-            return Ok(Some(total));
+            return Ok(Some(total as u64));
         }
         Ok(None)
     }
@@ -321,7 +314,13 @@ impl DiskEmbeddingTable {
                 w_hdr.shape
             )));
         }
-        let rows = w_hdr.shape[0];
+        let rows = w_hdr.shape[0] as u64;
+        if rows == 0 || w_hdr.shape[1] == 0 || w_hdr.shape[1] > i32::MAX as usize {
+            return Err(RuntimeError::Weights(format!(
+                "{weight_key}: invalid embedding shape {:?}",
+                w_hdr.shape
+            )));
+        }
         let mut opened: HashMap<std::path::PathBuf, Arc<File>> = HashMap::new();
         let mut open_file = |path: &Path| -> RuntimeResult<Arc<File>> {
             if let Some(f) = opened.get(path) {
@@ -349,13 +348,13 @@ impl DiskEmbeddingTable {
                     ))
                 })?
                 .for_tensors(&weight_key, has_biases)?;
-            if w_hdr.dtype != "U32" {
+            if w_hdr.dtype != safetensors::Dtype::U32 {
                 return Err(RuntimeError::Weights(format!(
                     "{weight_key}: expected U32 packed MLX weights, got {}",
                     w_hdr.dtype
                 )));
             }
-            let packed_cols = w_hdr.shape[1];
+            let packed_cols = w_hdr.shape[1] as u64;
             let bit_width = u64::try_from(params.bits).unwrap_or(0);
             if bit_width == 0 || (packed_cols * 32) % bit_width != 0 {
                 return Err(RuntimeError::Weights(format!(
@@ -365,18 +364,23 @@ impl DiskEmbeddingTable {
             }
             let dim = ((packed_cols * 32) / bit_width) as usize;
             let (s_path, s_start, s_hdr) = files.locate(&scales_key)?;
-            if s_hdr.shape.len() != 2 || s_hdr.shape[0] != rows {
+            let group = params.group_size as usize;
+            if dim > i32::MAX as usize
+                || group == 0
+                || !dim.is_multiple_of(group)
+                || s_hdr.shape != [rows as usize, dim / group]
+            {
                 return Err(RuntimeError::Weights(format!(
-                    "{scales_key}: expected [{rows}, cols], got {:?}",
+                    "{scales_key}: invalid scales shape for {rows} rows, width {dim} and group size {group}: {:?}",
                     s_hdr.shape
                 )));
             }
-            let _ = dtype_byte_width(&s_hdr.dtype)?;
+            let _ = dtype_byte_width(&s_hdr.dtype.to_string())?;
             let scales_src = Some(AuxRowSource {
                 file: open_file(&s_path)?,
                 start: s_start,
-                cols: s_hdr.shape[1] as usize,
-                dtype: s_hdr.dtype,
+                cols: s_hdr.shape[1],
+                dtype: s_hdr.dtype.to_string(),
             });
             let biases_src = if has_biases {
                 let (b_path, b_start, b_hdr) = files.locate(&biases_key)?;
@@ -386,12 +390,12 @@ impl DiskEmbeddingTable {
                         s_hdr.shape, b_hdr.shape
                     )));
                 }
-                let _ = dtype_byte_width(&b_hdr.dtype)?;
+                let _ = dtype_byte_width(&b_hdr.dtype.to_string())?;
                 Some(AuxRowSource {
                     file: open_file(&b_path)?,
                     start: b_start,
-                    cols: b_hdr.shape[1] as usize,
-                    dtype: b_hdr.dtype,
+                    cols: b_hdr.shape[1],
+                    dtype: b_hdr.dtype.to_string(),
                 })
             } else {
                 None
@@ -415,8 +419,8 @@ impl DiskEmbeddingTable {
             )));
         }
 
-        let dim = w_hdr.shape[1] as usize;
-        let encoding = match w_hdr.dtype.as_str() {
+        let dim = w_hdr.shape[1];
+        let encoding = match w_hdr.dtype.to_string().as_str() {
             "BF16" => RowEncoding::Bf16,
             "F16" => RowEncoding::F16,
             "F32" => RowEncoding::F32,
@@ -571,7 +575,12 @@ impl DiskEmbeddingTable {
                 let (range_idx, local) = self.locate_row(id)?;
                 let range = &self.ranges[range_idx];
                 let (file, base) = source_for(range)?;
-                let offset = base + local * width as u64;
+                let offset = local
+                    .checked_mul(width as u64)
+                    .and_then(|delta| base.checked_add(delta))
+                    .ok_or_else(|| {
+                        RuntimeError::Weights(format!("disk embedding row {id} offset overflow"))
+                    })?;
                 let dst_slice = &mut chunk_dst[slot * width..(slot + 1) * width];
                 read_exact_at_compat(file, dst_slice, offset).map_err(|e| {
                     RuntimeError::Weights(format!("disk embedding pread row {id}: {e}"))
@@ -590,20 +599,8 @@ impl DiskEmbeddingTable {
                     .chunks(chunk_rows)
                     .zip(dst.chunks_mut(chunk_bytes))
                 {
-                    let source_for_ref = &source_for;
-                    handles.push(scope.spawn(move || -> RuntimeResult<()> {
-                        for (slot, &id) in ids_chunk.iter().enumerate() {
-                            let (range_idx, local) = self.locate_row(id)?;
-                            let range = &self.ranges[range_idx];
-                            let (file, base) = source_for_ref(range)?;
-                            let offset = base + local * width as u64;
-                            let dst_slice = &mut dst_chunk[slot * width..(slot + 1) * width];
-                            read_exact_at_compat(file, dst_slice, offset).map_err(|e| {
-                                RuntimeError::Weights(format!("disk embedding pread row {id}: {e}"))
-                            })?;
-                        }
-                        Ok(())
-                    }));
+                    let read = &read_chunk;
+                    handles.push(scope.spawn(move || read(ids_chunk, dst_chunk)));
                 }
                 for h in handles {
                     h.join().map_err(|_| {
@@ -841,7 +838,7 @@ fn read_exact_at_compat(file: &File, buf: &mut [u8], offset: u64) -> std::io::Re
     }
 }
 
-fn is_safe_relative_path(path: &str) -> bool {
+pub(crate) fn is_safe_relative_path(path: &str) -> bool {
     !path.is_empty()
         && !path.contains(['\\', '\0'])
         && path
@@ -901,13 +898,28 @@ fn resolve_quant_params(
 struct SafetensorsIndexView {
     dir: std::path::PathBuf,
     key_to_file: HashMap<String, String>,
-    headers: HashMap<String, (u64, HashMap<String, StTensorHeader>)>,
+    headers: HashMap<String, (u64, Metadata)>,
 }
 
 impl SafetensorsIndexView {
     fn open(dir: &Path) -> RuntimeResult<Option<Self>> {
         let single_path = dir.join("model.safetensors");
         let index_path = dir.join("model.safetensors.index.json");
+        if single_path.exists() {
+            let (data_start, tensors) = read_safetensors_header(&single_path)?;
+            let key_to_file = tensors
+                .tensors()
+                .into_keys()
+                .map(|k| (k, "model.safetensors".to_string()))
+                .collect();
+            let mut headers = HashMap::new();
+            headers.insert("model.safetensors".to_string(), (data_start, tensors));
+            return Ok(Some(Self {
+                dir: dir.to_path_buf(),
+                key_to_file,
+                headers,
+            }));
+        }
         if index_path.exists() {
             let content = std::fs::read_to_string(&index_path).map_err(|e| {
                 RuntimeError::Weights(format!("failed to read {}: {e}", index_path.display()))
@@ -937,20 +949,6 @@ impl SafetensorsIndexView {
                 headers: HashMap::new(),
             }));
         }
-        if single_path.exists() {
-            let (data_start, tensors) = read_safetensors_header(&single_path)?;
-            let key_to_file = tensors
-                .keys()
-                .map(|k| (k.clone(), "model.safetensors".to_string()))
-                .collect();
-            let mut headers = HashMap::new();
-            headers.insert("model.safetensors".to_string(), (data_start, tensors));
-            return Ok(Some(Self {
-                dir: dir.to_path_buf(),
-                key_to_file,
-                headers,
-            }));
-        }
         Ok(None)
     }
 
@@ -958,17 +956,12 @@ impl SafetensorsIndexView {
         self.key_to_file.contains_key(key)
     }
 
-    fn locate(&mut self, key: &str) -> RuntimeResult<(std::path::PathBuf, u64, StTensorHeader)> {
+    fn locate(&mut self, key: &str) -> RuntimeResult<(std::path::PathBuf, u64, TensorInfo)> {
         let file = self
             .key_to_file
             .get(key)
             .ok_or_else(|| RuntimeError::Weights(format!("missing tensor `{key}`")))?
             .clone();
-        if !is_safe_relative_path(&file) {
-            return Err(RuntimeError::Weights(format!(
-                "shard filename contains path traversal: {file}"
-            )));
-        }
         let path = self.dir.join(&file);
         if !self.headers.contains_key(&file) {
             let hdr = read_safetensors_header(&path)?;
@@ -976,22 +969,31 @@ impl SafetensorsIndexView {
         }
         let (data_start, tensors) = &self.headers[&file];
         let hdr = tensors
-            .get(key)
+            .info(key)
             .ok_or_else(|| RuntimeError::Weights(format!("tensor `{key}` missing from {file}")))?
             .clone();
-        Ok((path, *data_start + hdr.data_offsets.0, hdr))
+        Ok((path, *data_start + hdr.data_offsets.0 as u64, hdr))
     }
 
     fn read_scalar_f32(&mut self, key: &str) -> RuntimeResult<f32> {
         let (path, start, hdr) = self.locate(key)?;
-        let len = (hdr.data_offsets.1.saturating_sub(hdr.data_offsets.0)) as usize;
-        let mut bytes = vec![0u8; len];
+        if hdr.shape.iter().any(|&d| d != 1) {
+            return Err(RuntimeError::Weights(format!(
+                "{key}: expected a scalar scale, got {:?}",
+                hdr.shape
+            )));
+        }
+        let len = hdr.data_offsets.1 - hdr.data_offsets.0;
+        let mut storage = [0u8; 4];
+        let bytes = storage.get_mut(..len).ok_or_else(|| {
+            RuntimeError::Weights(format!("{key}: unsupported scalar dtype {}", hdr.dtype))
+        })?;
         let f = File::open(&path).map_err(|e| {
             RuntimeError::Weights(format!("failed to open {}: {e}", path.display()))
         })?;
-        read_exact_at_compat(&f, &mut bytes, start)
+        read_exact_at_compat(&f, bytes, start)
             .map_err(|e| RuntimeError::Weights(format!("failed to read `{key}`: {e}")))?;
-        match hdr.dtype.as_str() {
+        match hdr.dtype.to_string().as_str() {
             "BF16" if bytes.len() >= 2 => Ok(f32::from_bits(
                 u32::from(u16::from_le_bytes([bytes[0], bytes[1]])) << 16,
             )),
@@ -1009,42 +1011,12 @@ impl SafetensorsIndexView {
     }
 }
 
-fn read_safetensors_header(path: &Path) -> RuntimeResult<(u64, HashMap<String, StTensorHeader>)> {
-    let mut file = File::open(path)
-        .map_err(|e| RuntimeError::Weights(format!("failed to open {}: {e}", path.display())))?;
-    let mut len_bytes = [0u8; 8];
-    file.read_exact(&mut len_bytes).map_err(|e| {
-        RuntimeError::Weights(format!(
-            "failed to read header length in {}: {e}",
-            path.display()
-        ))
-    })?;
-    let header_len = u64::from_le_bytes(len_bytes);
-    if header_len > MAX_SAFETENSORS_HEADER_BYTES {
-        return Err(RuntimeError::Weights(format!(
-            "safetensors header in {} is {header_len} bytes (limit {MAX_SAFETENSORS_HEADER_BYTES})",
-            path.display()
-        )));
-    }
-    let mut json = vec![0u8; header_len as usize];
-    file.seek(SeekFrom::Start(8))
-        .map_err(|e| RuntimeError::Weights(format!("failed to seek {}: {e}", path.display())))?;
-    file.read_exact(&mut json).map_err(|e| {
-        RuntimeError::Weights(format!("failed to read header in {}: {e}", path.display()))
-    })?;
-    let raw: HashMap<String, serde_json::Value> = serde_json::from_slice(&json).map_err(|e| {
-        RuntimeError::Weights(format!("failed to parse header in {}: {e}", path.display()))
-    })?;
-    let mut tensors = HashMap::new();
-    for (name, value) in raw {
-        if name == "__metadata__" {
-            continue;
-        }
-        let hdr: StTensorHeader = serde_json::from_value(value)
-            .map_err(|e| RuntimeError::Weights(format!("invalid tensor header `{name}`: {e}")))?;
-        tensors.insert(name, hdr);
-    }
-    Ok((8 + header_len, tensors))
+fn read_safetensors_header(path: &Path) -> RuntimeResult<(u64, Metadata)> {
+    File::open(path)
+        .and_then(|mut f| crate::safetensors_header::read(&mut f))
+        .map_err(|e| {
+            RuntimeError::Weights(format!("failed to read header in {}: {e}", path.display()))
+        })
 }
 
 #[cfg(test)]
@@ -1064,6 +1036,26 @@ mod tests {
             .zip(bv.iter())
             .map(|(x, y)| (x - y).abs())
             .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn reject_per_channel_scales_for_scalar_fp8_embeddings() {
+        let dir = tempfile::tempdir().unwrap();
+        let weight = TensorView::new(StDtype::F8_E4M3, vec![2, 2], &[0; 4]).unwrap();
+        let scale = TensorView::new(StDtype::F32, vec![2], &[0; 8]).unwrap();
+        std::fs::write(
+            dir.path().join("model.safetensors"),
+            serialize([("e.weight", weight), ("e.weight_scale", scale)], None).unwrap(),
+        )
+        .unwrap();
+        let err = DiskEmbeddingTable::open_safetensors_single(
+            dir.path(),
+            &["e".into()],
+            Dtype::Float32,
+            |_| None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("scalar scale"));
     }
 
     #[test]

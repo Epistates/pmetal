@@ -402,6 +402,18 @@ fn sliding_attention_mask_respects_offset_window() {
     );
 }
 
+#[test]
+fn sliding_prefill_reuses_one_mask_per_pass() {
+    let pass = PrefillAttention::new(4);
+    let first = pass.sliding_mask(3, 3);
+    assert!(std::ptr::eq(first, pass.sliding_mask(3, 3)));
+    assert_eq!(first.shape(), &[1, 1, 3, 5]);
+    assert_eq!(
+        mask_rows(first.clone(), 15),
+        mask_rows(sliding_window_mask(4, 3, 2, 5, 3), 15)
+    );
+}
+
 /// Attention over a pass of `s` tokens after `prev` cached ones, against
 /// softmax over the allowed keys worked out on the host: for a full layer,
 /// for a sliding layer whose window does and does not reach back to the
@@ -450,7 +462,7 @@ fn prefill_attention_matches_a_host_softmax() {
             &InlineArray::from_f32_slice(&q, &[1, heads as i32, s as i32, head_dim as i32]),
             &InlineArray::from_f32_slice(&from(&k), &[1, kv_heads as i32, len, head_dim as i32]),
             &InlineArray::from_f32_slice(&from(&v), &[1, kv_heads as i32, len, head_dim as i32]),
-            prev as i32,
+            &PrefillAttention::new(prev as i32),
             key_start as i32,
             window.map(|w| w as i32),
         );

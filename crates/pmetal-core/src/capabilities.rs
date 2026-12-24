@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model_type::{
-    ENCODER_CLASS_PREFIXES, architecture_spec_for_model_type, canonical_model_type,
-    config_architectures, declined_family, effective_model_type,
+    canonical_model_type, config_architectures, declined_family, effective_model_type,
+    resolve_architecture,
 };
 
 /// High-level modality / task category of a model directory.
@@ -333,12 +333,24 @@ fn build_llm_profile(
         });
     }
 
-    let matched_spec = architecture_spec_for_model_type(canon_type);
+    let matched_spec = match resolve_architecture(canon_type, archs) {
+        Ok(spec) => spec,
+        Err(refused) => {
+            return Some(ModelProfile {
+                category: ModelCategory::Refused,
+                family: refused.family.to_string(),
+                architecture: (!canon_type.is_empty()).then(|| canon_type.to_string()),
+                weights: weights.map(str::to_string),
+                quantized,
+                supported_jobs: Vec::new(),
+                capabilities: ModelCapabilities::default(),
+                unsupported_reason: Some(format!("{} — {}", refused.family, refused.reason)),
+            });
+        }
+    };
 
     // DiffusionGemma discrete block diffusion LM.
-    if matched_spec.is_some_and(|s| s.capabilities.diffusion_lm)
-        || has_class("diffusiongemmaforblockdiffusion")
-    {
+    if matched_spec.is_some_and(|s| s.capabilities.diffusion_lm) {
         caps.chat = false;
         caps.serve = false;
         caps.sft = false;
@@ -359,11 +371,7 @@ fn build_llm_profile(
     }
 
     // Bidirectional encoder family.
-    if matched_spec.is_some_and(|s| s.capabilities.embedding)
-        || arch_lower
-            .iter()
-            .any(|c| ENCODER_CLASS_PREFIXES.iter().any(|p| c.starts_with(p)))
-    {
+    if matched_spec.is_some_and(|s| s.capabilities.embedding) {
         caps.chat = false;
         caps.sft = false;
         caps.full_finetune = false;
@@ -385,20 +393,18 @@ fn build_llm_profile(
         });
     }
 
-    // Declined families must be caught before fuzzy matches.
-    if let Some(refused) = declined_family(config) {
-        return Some(ModelProfile {
-            category: ModelCategory::Refused,
-            family: refused.family.to_string(),
-            architecture: (!canon_type.is_empty()).then(|| canon_type.to_string()),
-            weights: weights.map(str::to_string),
-            quantized,
-            supported_jobs: Vec::new(),
-            capabilities: ModelCapabilities::default(),
-            unsupported_reason: Some(format!("{} — {}", refused.family, refused.reason)),
-        });
-    }
-
+    // A class-only Qwen VL config resolves to the same registry row as
+    // its text-only sibling. Use the exact class that selected that row.
+    let qwen_vl = matched_spec.is_some_and(|spec| {
+        if spec.model_types.contains(&canon_type) {
+            canon_type.contains("_vl")
+        } else {
+            arch_lower
+                .iter()
+                .find(|name| spec.classes.contains(&name.as_str()))
+                .is_some_and(|name| name.ends_with("forconditionalgeneration"))
+        }
+    });
     let is_gguf = weights == Some("GGUF");
     let num_experts = config
         .get("num_local_experts")
@@ -440,14 +446,14 @@ fn build_llm_profile(
                 caps.chat_vision = false; // serve only until infer supports mllama
                 spec.profile_family
             }
-            "Qwen2" if canon_type.contains("_vl") => {
+            "Qwen2" if qwen_vl => {
                 caps.ane = false;
                 caps.vision = true;
                 caps.video_input = true;
                 caps.chat_vision = false; // pmetal serve VLM only currently
                 "Qwen 2/2.5 VL"
             }
-            "Qwen3" if canon_type.contains("_vl") => {
+            "Qwen3" if qwen_vl => {
                 caps.ane = false;
                 caps.dflash = false;
                 caps.vision = true;
@@ -455,7 +461,7 @@ fn build_llm_profile(
                 caps.chat_vision = false;
                 "Qwen 3 VL"
             }
-            "Qwen3MoE" if canon_type.contains("_vl") => {
+            "Qwen3MoE" if qwen_vl => {
                 caps.vision = true;
                 caps.video_input = true;
                 caps.chat_vision = false;
@@ -569,6 +575,26 @@ fn build_llm_profile(
     })
 }
 
+/// Locate the transformer trunk of a sentence-transformers directory.
+/// Other checkpoints, including a standalone GGUF, keep their original path.
+/// The pipeline loader validates all modules before projection.
+pub fn transformer_dir(dir: &Path) -> std::path::PathBuf {
+    let nested = || {
+        let bytes = std::fs::read(dir.join("modules.json")).ok()?;
+        let modules: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let first = modules.as_array()?.first()?;
+        let path = first["path"].as_str()?;
+        if first["type"].as_str()?.rsplit('.').next()? != "Transformer"
+            || path.is_empty()
+            || !crate::safetensors_index::is_safe_relative_path(path)
+        {
+            return None;
+        }
+        Some(dir.join(path))
+    };
+    nested().unwrap_or_else(|| dir.to_path_buf())
+}
+
 /// Inspect a checkpoint directory and resolve its exact [`ModelProfile`].
 pub fn inspect_model_dir(
     dir: &Path,
@@ -590,6 +616,8 @@ pub fn inspect_model_dir(
         };
     }
 
+    let trunk = transformer_dir(dir);
+    let dir = trunk.as_path();
     // 1. Check ACE-Music bundle (`dit/` + `lm/` or `lm-mlx-*` or `audio_decoder/`).
     if dir.join("dit").is_dir()
         && (dir.join("lm").is_dir()
@@ -1529,6 +1557,13 @@ pub fn profile_matches_accepts(profile: &ModelProfile, accepts: Option<&str>) ->
         "ple_donor" => matches!(cat, ModelCategory::Llm | ModelCategory::Vlm) && caps.ple,
         "dflash_target" => matches!(cat, ModelCategory::Llm | ModelCategory::Vlm) && caps.dflash,
         "mtp_target" => matches!(cat, ModelCategory::Llm | ModelCategory::Vlm) && caps.mtp,
+        "serve" => matches!(
+            cat,
+            ModelCategory::Llm
+                | ModelCategory::Vlm
+                | ModelCategory::Decision
+                | ModelCategory::Embedding
+        ),
         "eval" => matches!(
             cat,
             ModelCategory::Llm | ModelCategory::Vlm | ModelCategory::Decision
@@ -1860,6 +1895,68 @@ mod tests {
         assert_eq!(profile.category, ModelCategory::Refused);
         assert!(profile.unsupported_reason.is_some());
         assert!(profile.supported_jobs.is_empty());
+    }
+
+    #[test]
+    fn serving_accepts_nested_encoders_without_enabling_text_evaluation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let trunk = dir.join("0_Transformer");
+        std::fs::create_dir(&trunk).unwrap();
+        std::fs::write(
+            trunk.join("config.json"),
+            r#"{"model_type":"bert","architectures":["BertForSequenceClassification"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("modules.json"),
+            r#"[{"path":"0_Transformer","type":"sentence_transformers.models.Transformer"}]"#,
+        )
+        .unwrap();
+        assert_eq!(transformer_dir(dir), trunk);
+        let profile = inspect_model_dir(dir, false, None, false, None);
+        assert_eq!(profile.category, ModelCategory::Embedding);
+        assert!(profile_matches_accepts(&profile, Some("serve")));
+        assert!(!profile_matches_accepts(&profile, Some("eval")));
+        std::fs::write(
+            dir.join("modules.json"),
+            r#"[{"path":"../other","type":"Transformer"}]"#,
+        )
+        .unwrap();
+        assert_eq!(transformer_dir(dir), dir);
+    }
+
+    #[test]
+    fn profile_matches_dispatch_for_classes_and_refusals() {
+        for (mt, class, category) in [
+            (
+                "custom",
+                "Qwen3VLForConditionalGeneration",
+                ModelCategory::Vlm,
+            ),
+            ("", "Qwen3ForCausalLM", ModelCategory::Llm),
+            (
+                "custom",
+                "LlavaForConditionalGeneration",
+                ModelCategory::Refused,
+            ),
+            ("llava", "BertModel", ModelCategory::Refused),
+            ("llama", "BertModel", ModelCategory::Llm),
+        ] {
+            let cfg = serde_json::json!({"model_type": mt, "architectures": [class]});
+            let profile = build_llm_profile(mt, &[class.to_string()], &cfg, None, false).unwrap();
+            assert_eq!(profile.category, category, "{cfg}");
+        }
+        assert!(
+            build_llm_profile(
+                "",
+                &["BertUnrelated".into()],
+                &serde_json::json!({}),
+                None,
+                false
+            )
+            .is_none()
+        );
     }
 
     #[test]

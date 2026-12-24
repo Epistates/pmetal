@@ -5,7 +5,7 @@ use crate::error::{ServeError, ServeResult};
 use crate::types::ChatMessage;
 use pmetal_cache::kv_cache::{KVCache, KVCacheConfig, MambaCache};
 use pmetal_cache::prefix_cache::PrefixCache;
-use pmetal_data::chat_templates::{ChatTemplate, ChatTemplateType, detect_chat_template};
+use pmetal_data::chat_templates::{ChatTemplate, ChatTemplateType};
 use pmetal_data::image_processing::{
     Gemma4ImageProcessor, MllamaImageProcessor, MllamaImageProcessorConfig,
     expand_gemma4_image_placeholders, mllama_cross_attention_mask,
@@ -251,21 +251,14 @@ fn build_generation_config_from_parts(
     config
 }
 
-/// How many of the newest generated tokens a stop sequence ends in, when the
-/// generated text now ends with one of `stop_sequences` (the longest, if
-/// several): those tokens are stripped from the output.
-///
-/// A stop sequence need not start where a token does (`END` can arrive as
-/// ` E` and `ND`), so the tokens counted are all those that overlap it; the
-/// text before it in the first of them goes with the token. Only the tail of
-/// the generation is decoded, as many tokens as the longest stop sequence
-/// has bytes (every token decodes to at least one), because this runs after
-/// every token and decoding all of it would make a long generation quadratic.
-pub(crate) fn detect_stop_sequence_suffix(
+/// Return the longest unambiguous stop ending the decoded tail. The
+/// assembler cuts text within tokens, so the engine only needs the match,
+/// never a second pass decoding progressively longer token suffixes.
+pub(crate) fn detect_stop_sequence_suffix<'a>(
     tokenizer: &pmetal_data::Tokenizer,
     generated: &[u32],
-    stop_sequences: &[String],
-) -> Option<usize> {
+    stop_sequences: &'a [String],
+) -> Option<&'a str> {
     let longest = stop_sequences.iter().map(String::len).max().unwrap_or(0);
     if generated.is_empty() || longest == 0 {
         return None;
@@ -278,11 +271,10 @@ pub(crate) fn detect_stop_sequence_suffix(
         .filter(|seq| !seq.is_empty() && decoded.ends_with(seq.as_str()))
         .max_by_key(|seq| seq.len())?;
 
-    (1..=tail.len()).find(|&strip_tokens| {
-        tokenizer
-            .decode(&tail[tail.len() - strip_tokens..])
-            .is_ok_and(|suffix| suffix.ends_with(matched.as_str()))
-    })
+    let until = decoded.len() - matched.len() + 1;
+    crate::stop::pending_start(&decoded, stop_sequences, longest, until)
+        .is_none()
+        .then_some(matched.as_str())
 }
 
 /// The `vocab_size` of the checkpoint's config (the width of its logits), 0
@@ -368,8 +360,10 @@ pub struct InferenceEngine {
     grammar: Arc<std::sync::OnceLock<Result<Arc<crate::structured::GrammarFactory>, String>>>,
     /// How many logits the model emits per step (its `vocab_size`).
     model_vocab: usize,
+    /// The loaded trunk is bidirectional and cannot autoregress.
+    encoder_only: bool,
     /// How the model embeds text.
-    embedding: EmbeddingDefaults,
+    embedding: retrieval::EmbeddingProfile,
     /// How the model reads images and videos, if it can.
     vision: Vision,
     /// Model name/ID for API responses.
@@ -429,6 +423,8 @@ pub struct InferenceEngine {
 /// Model metadata surfaced by Ollama-compatible discovery endpoints.
 #[derive(Debug, Clone)]
 pub struct ModelMetadata {
+    /// Output labels from the loaded sequence-classification head.
+    pub classifier: Option<pmetal_models::architectures::encoder::ClassifierMetadata>,
     pub family: String,
     pub architecture: String,
     pub parameter_size: String,
@@ -475,6 +471,7 @@ impl ModelMetadata {
         model_id: &str,
         model_path: &Path,
         num_parameters: usize,
+        classifier: Option<pmetal_models::architectures::encoder::ClassifierMetadata>,
         has_vision: bool,
         has_thinking: bool,
         load_duration_ns: u64,
@@ -535,6 +532,7 @@ impl ModelMetadata {
         let model_size_bytes =
             estimate_model_size_bytes(model_path, num_parameters, &quantization_level);
         Self {
+            classifier,
             family,
             architecture,
             parameter_size,
@@ -612,6 +610,12 @@ impl PagedPrefixCounters {
 
 /// What lives on the model thread.
 struct EngineState {
+    // MLX arrays stay on this thread, including per-adapter embedding heads.
+    embedding_head: Option<pmetal_models::pooling::PreparedSentenceTransformerPipeline>,
+    adapter_heads: std::collections::HashMap<
+        String,
+        pmetal_models::pooling::PreparedSentenceTransformerPipeline,
+    >,
     model: DynamicModel,
     /// The continuous-batching pump, while enabled. The thread runs one of its
     /// steps whenever no request is queued.
@@ -973,33 +977,7 @@ pub struct EmbeddingDefaults {
     pub max_input_tokens: Option<usize>,
 }
 
-impl EmbeddingDefaults {
-    fn read(model_path: &Path) -> Self {
-        let defaults = Self {
-            pooling: pmetal_models::pooling::PoolingMode::Mean,
-            normalize: true,
-            max_input_tokens: None,
-        };
-        // A single-file model (a GGUF) has no sibling configuration to read.
-        if model_path.is_file() {
-            return defaults;
-        }
-        match pmetal_models::pooling::SentenceTransformerConfig::from_dir(model_path) {
-            Ok(Some(config)) => Self {
-                pooling: config.pooling,
-                normalize: config.normalize,
-                max_input_tokens: config.max_seq_length,
-            },
-            Ok(None) => defaults,
-            Err(e) => {
-                tracing::warn!(
-                    "the sentence-transformers configuration is not usable ({e}); embedding with mean pooling"
-                );
-                defaults
-            }
-        }
-    }
-}
+mod retrieval;
 
 /// Push an event into a per-client channel without letting a stalled TCP
 /// reader deadlock the shared `ModelThread` (Slowloris DoS).

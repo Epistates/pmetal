@@ -396,33 +396,7 @@ class GenerationConfig:
 class ModelArchitecture:
     """A model architecture pmetal implements."""
 
-    Llama: ClassVar[ModelArchitecture]
-    Llama4: ClassVar[ModelArchitecture]
-    Qwen2: ClassVar[ModelArchitecture]
-    Qwen3: ClassVar[ModelArchitecture]
-    Qwen3MoE: ClassVar[ModelArchitecture]
-    Gemma: ClassVar[ModelArchitecture]
-    Mistral: ClassVar[ModelArchitecture]
-    Phi: ClassVar[ModelArchitecture]
-    Phi4: ClassVar[ModelArchitecture]
-    DeepSeek: ClassVar[ModelArchitecture]
-    Cohere: ClassVar[ModelArchitecture]
-    Granite: ClassVar[ModelArchitecture]
-    NemotronH: ClassVar[ModelArchitecture]
-    Qwen3Next: ClassVar[ModelArchitecture]
-    GptOss: ClassVar[ModelArchitecture]
-    Gemma4: ClassVar[ModelArchitecture]
-    Bert: ClassVar[ModelArchitecture]
-    DiffusionGemma: ClassVar[ModelArchitecture]
-    Mllama: ClassVar[ModelArchitecture]
-    Qwen4Exp: ClassVar[ModelArchitecture]
-    Inkling2: ClassVar[ModelArchitecture]
-    Nanbeige: ClassVar[ModelArchitecture]
-    Lfm3: ClassVar[ModelArchitecture]
-    MiniCpm5MoE: ClassVar[ModelArchitecture]
-    Mixtral: ClassVar[ModelArchitecture]
-    Olmoe: ClassVar[ModelArchitecture]
-    Glm4Moe: ClassVar[ModelArchitecture]
+    # @@ARCHITECTURES@@
 
 @final
 class Tokenizer:
@@ -443,6 +417,24 @@ class Tokenizer:
         The files of a Hub id are downloaded (Ctrl-C interrupts the download).
         Special tokens are read from the model's own configuration, not guessed.
         """
+    @property
+    def name_or_path(self) -> str:
+        """Local tokenizer source."""
+    @property
+    def chat_template(self) -> str | None:
+        """Jinja source used to render conversations."""
+    @property
+    def eos_token(self) -> str | None:
+        """End-of-sequence text available to the chat template."""
+    def with_chat_template(
+        self, template: str, mapping: dict[str, str] | None = None, map_eos_token: bool = True
+    ) -> Tokenizer:
+        """Share the vocabulary and configure rendering on a new tokenizer."""
+    def apply_chat_template(
+        self, messages: Sequence[dict[str, Any]], *, add_generation_prompt: bool = False,
+        enable_thinking: bool | None = None, tools: Sequence[dict[str, Any]] | None = None, **kwargs: Any
+    ) -> str:
+        """Render text. Pass the result to encode for token IDs."""
     def encode(self, text: str) -> list[int]:
         """Token ids for ``text``."""
     def decode(self, ids: Sequence[int]) -> str:

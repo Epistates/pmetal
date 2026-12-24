@@ -17,7 +17,7 @@ pub struct DeviceInfo {
     pub metal_available: bool,
     /// Total system memory in GB.
     pub memory_total_gb: f64,
-    /// Available (free) memory in GB.
+    /// Installed memory less this process’s active usage in GB, or zero if unknown.
     pub memory_available_gb: f64,
 }
 
@@ -56,7 +56,7 @@ pub fn device_info() -> DeviceInfo {
     #[cfg(feature = "metal")]
     let metal_available = pmetal_metal::MetalContext::device_available();
     #[cfg(not(feature = "metal"))]
-    let metal_available = cfg!(target_os = "macos") && std::env::consts::ARCH == "aarch64";
+    let metal_available = false;
 
     DeviceInfo {
         pmetal_version: VERSION.to_string(),
@@ -71,26 +71,25 @@ pub fn device_info() -> DeviceInfo {
 /// Get total and available memory in GB.
 fn get_memory_info() -> (f64, f64) {
     #[cfg(feature = "runtime")]
-    {
+    if pmetal_runtime::inline_array::init_device().is_ok() {
         let stats = pmetal_runtime::memory::get_memory_stats();
         let total_gb = stats.total_gb();
-        let available_gb = total_gb - stats.used_gb();
-        (total_gb, available_gb.max(0.0))
+        return (total_gb, (total_gb - stats.used_gb()).max(0.0));
     }
 
-    #[cfg(not(feature = "runtime"))]
-    {
-        let total = get_system_memory_bytes().unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0);
-        (total, 0.0) // Without the runtime, we can't determine available memory
-    }
+    #[cfg(feature = "metal")]
+    let bytes = pmetal_metal::context::system_memory_bytes();
+    #[cfg(not(feature = "metal"))]
+    let bytes = get_system_memory_bytes().unwrap_or(0);
+    (bytes as f64 / (1024.0 * 1024.0 * 1024.0), 0.0)
 }
 
-/// Fallback system memory query (used when the runtime feature is disabled).
-#[cfg(not(feature = "runtime"))]
+/// Fallback when the native device bindings are disabled.
+#[cfg(not(feature = "metal"))]
 fn get_system_memory_bytes() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("sysctl")
+        let output = std::process::Command::new("/usr/sbin/sysctl")
             .args(["-n", "hw.memsize"])
             .output()
             .ok()?;
@@ -108,7 +107,7 @@ fn get_system_memory_bytes() -> Option<u64> {
 fn get_os_version() -> String {
     #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("sw_vers")
+        let output = std::process::Command::new("/usr/bin/sw_vers")
             .arg("-productVersion")
             .output();
         match output {

@@ -138,6 +138,10 @@ pub fn tokenizer_hash_from_model_dir(model_dir: &Path) -> std::io::Result<[u8; 3
         "merges.txt",
         "tokenizer_config.json",
         "special_tokens_map.json",
+        "tokenizer-compat/tokenizer_config.json",
+        "tokenizer-compat/special_tokens_map.json",
+        "tokenizer-compat/vocab.json",
+        "tokenizer-compat/merges.txt",
     ];
     let mut hasher = Sha256::new();
     hasher.update(TOKENIZER_FILES_DOMAIN);

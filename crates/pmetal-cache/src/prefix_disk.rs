@@ -900,18 +900,24 @@ impl PrefixDiskTier {
             let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if fname.ends_with(".tmp.safetensors")
-                || fname.ends_with(".tmp.json")
-                || fname.ends_with(".partial")
+            // This may be a shared directory. Only manage files with cache
+            // names, and never follow a sidecar or shard symlink.
+            let Some((digest, ext)) = fname.split_once('.') else {
+                continue;
+            };
+            if !crate::paged_prefix::is_valid_sha256_hex(digest)
+                || !item.file_type().is_ok_and(|ty| ty.is_file())
             {
-                let _ = fs::remove_file(&path);
                 continue;
             }
-            match path.extension().and_then(|s| s.to_str()) {
-                Some("safetensors") => {
+            match ext {
+                "tmp.safetensors" | "tmp.json" | "partial" => {
+                    let _ = fs::remove_file(&path);
+                }
+                "safetensors" => {
                     safetensors_files.push(path);
                 }
-                Some("json") => {
+                "json" => {
                     let raw = match fs::read(&path) {
                         Ok(r) => r,
                         Err(e) => {
@@ -926,13 +932,20 @@ impl PrefixDiskTier {
                         }
                     };
                     let sidecar = match serde_json::from_slice::<DiskSidecar>(&raw) {
-                        Ok(s) if s.version == SIDECAR_VERSION && !s.tokens.is_empty() => s,
+                        Ok(s)
+                            if s.version == SIDECAR_VERSION
+                                && !s.tokens.is_empty()
+                                && s.digest == digest
+                                && Self::entry_digest(&s.tokens, &s.kv_config) == digest =>
+                        {
+                            s
+                        }
                         Ok(s) => {
                             tracing::debug!(
                                 target: "pmetal_cache::prefix_disk",
                                 path = %path.display(),
                                 version = s.version,
-                                "removing obsolete/empty prefix sidecar"
+                                "removing obsolete or inconsistent prefix sidecar"
                             );
                             let _ = fs::remove_file(&path);
                             continue;
@@ -948,12 +961,15 @@ impl PrefixDiskTier {
                             continue;
                         }
                     };
-                    let weights_path = self.dir.join(format!("{}.safetensors", sidecar.digest));
-                    if !weights_path.is_file() {
+                    let weights_path = path.with_extension("safetensors");
+                    if !weights_path
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() == sidecar.bytes as u64)
+                    {
                         tracing::warn!(
                             target: "pmetal_cache::prefix_disk",
                             path = %path.display(),
-                            "removing orphan prefix sidecar without .safetensors shard"
+                            "removing prefix sidecar with missing or inconsistent shard"
                         );
                         let _ = fs::remove_file(&path);
                         continue;

@@ -35,7 +35,7 @@ use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
 
 /// Phi model configuration.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(remote = "Self", default)]
 pub struct PhiConfig {
     /// Model type identifier.
     pub model_type: String,
@@ -75,6 +75,74 @@ pub struct PhiConfig {
     pub rope_scaling: Option<serde_json::Value>,
     /// Tie word embeddings.
     pub tie_word_embeddings: bool,
+}
+
+// Keep the derived field mapping and normalize checkpoint dialects once,
+// including direct SDK and training deserialization outside the dispatcher.
+impl serde::Serialize for PhiConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PhiConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        use serde_json::Value;
+        let mut obj: serde_json::Map<String, Value> =
+            serde::Deserialize::deserialize(deserializer)?;
+        if obj.get("num_key_value_heads").is_none_or(Value::is_null) {
+            obj.remove("num_key_value_heads");
+            if let Some(heads) = obj.get("num_attention_heads").cloned() {
+                obj.insert("num_key_value_heads".into(), heads);
+            }
+        }
+        // Phi3Config gives a non-empty legacy rope_scaling priority over
+        // rope_parameters and takes theta and the rotary fraction from the
+        // chosen dictionary before falling back to top-level values.
+        let scaling = obj
+            .remove("rope_scaling")
+            .filter(|v| !v.is_null() && !v.as_object().is_some_and(|o| o.is_empty()));
+        if let Some(mut rope) = scaling
+            .or_else(|| obj.remove("rope_parameters"))
+            .filter(|v| !v.is_null())
+        {
+            let params = rope
+                .as_object_mut()
+                .ok_or_else(|| D::Error::custom("Phi rotary parameters must be an object"))?;
+            for key in ["rope_theta", "partial_rotary_factor"] {
+                if let Some(value) = params.get(key).filter(|v| !v.is_null()) {
+                    obj.insert(key.into(), value.clone());
+                }
+            }
+            // Older Phi releases called LongRoPE "su" or "yarn".
+            if matches!(
+                params
+                    .get("rope_type")
+                    .or_else(|| params.get("type"))
+                    .and_then(Value::as_str),
+                Some("su" | "yarn")
+            ) {
+                params.insert("rope_type".into(), Value::from("longrope"));
+            }
+            obj.insert("rope_scaling".into(), rope);
+        }
+        if obj.get("partial_rotary_factor").is_some_and(Value::is_null) {
+            obj.remove("partial_rotary_factor");
+        }
+        let config = Self::deserialize(Value::Object(obj)).map_err(D::Error::custom)?;
+        if config.num_attention_heads <= 0
+            || config.num_key_value_heads <= 0
+            || config.hidden_size <= 0
+            || config.hidden_size % config.num_attention_heads != 0
+            || config.num_attention_heads % config.num_key_value_heads != 0
+        {
+            return Err(D::Error::custom(
+                "Phi requires positive, divisible hidden_size, num_attention_heads and num_key_value_heads",
+            ));
+        }
+        Ok(config)
+    }
 }
 
 /// Activation function type for Phi models.
@@ -148,8 +216,8 @@ impl PhiConfig {
     /// Also the `Default`, and therefore the value every field a Phi config
     /// omits falls back to — `PhiConfig` is `#[serde(default)]`.
     /// `partial_rotary_factor` is the one that matters: Phi-3 is *full* rotary
-    /// and `microsoft/Phi-3-mini-4k-instruct` ships `"partial_rotary_factor":
-    /// null`, so this default is what gets used. `transformers` reads the same
+    /// and `microsoft/Phi-3-mini-4k-instruct` omits `partial_rotary_factor`,
+    /// so this default is what gets used. `transformers` reads the same
     /// absent field as `1.0` (`configuration_phi3.py` setdefault), and 0.5 here
     /// rotated half of every 96-wide head. Configs that state a value still
     /// win: Phi-4-mini says 0.75, Phi-2 says 0.4.
@@ -686,13 +754,51 @@ mod tests {
     }
 
     #[test]
+    fn phi_config_resolves_head_defaults_and_modern_rope_parameters() {
+        let json = serde_json::json!({
+            "model_type": "phi3", "hidden_size": 3072, "num_attention_heads": 24,
+            "num_key_value_heads": null, "partial_rotary_factor": null,
+            "rope_parameters": {"rope_type": "default", "partial_rotary_factor": 0.75, "rope_theta": 250000}
+        });
+        let config: PhiConfig = json5::from_str(&json.to_string()).unwrap();
+        assert_eq!(config.num_key_value_heads, 24);
+        assert_eq!(config.rope_dim(), 96);
+        assert_eq!(config.rotary().unwrap().dims(), 96);
+        assert_eq!(config.rope_theta, 250000.0);
+        let round_trip: PhiConfig =
+            serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+        assert_eq!(round_trip.rope_dim(), 96);
+        let config: PhiConfig =
+            serde_json::from_str(r#"{"num_attention_heads":24,"partial_rotary_factor":null}"#)
+                .unwrap();
+        assert_eq!((config.num_key_value_heads, config.rope_dim()), (24, 128));
+        assert!(serde_json::from_str::<PhiConfig>(r#"{"num_attention_heads":0}"#).is_err());
+    }
+
+    #[test]
+    fn phi_legacy_scaling_wins_and_yarn_uses_longrope_tables() {
+        let config: PhiConfig = serde_json::from_value(serde_json::json!({
+            "hidden_size": 16, "num_attention_heads": 2, "num_key_value_heads": 1,
+            "original_max_position_embeddings": 4096, "max_position_embeddings": 131072,
+            "rope_parameters":{"partial_rotary_factor":0.5},
+            "rope_scaling":{"type":"yarn","short_factor":[1,1,1,1],"long_factor":[2,2,2,2]}
+        }))
+        .unwrap();
+        assert_eq!(config.rope_dim(), 8);
+        assert!(matches!(
+            config.rotary().unwrap().rotary().scaling,
+            pmetal_runtime::rope::RopeScaling::LongRope(_)
+        ));
+    }
+
+    #[test]
     fn test_phi3_mini_config_is_full_rotary() {
         let mini = PhiConfig::phi3_mini();
         assert_eq!(mini.hidden_size, 3072);
         assert_eq!(mini.num_hidden_layers, 32);
         assert_eq!(mini.head_dim(), 96);
-        // Full rotary. `microsoft/Phi-3-mini-4k-instruct` ships
-        // `"partial_rotary_factor": null` and `transformers` reads that as
+        // Full rotary. `microsoft/Phi-3-mini-4k-instruct` omits
+        // `partial_rotary_factor` and `transformers` reads that as
         // 1.0, so the whole 96-wide head rotates. This asserted 48 while the
         // preset claimed 0.5, which is what halved RoPE on every real Phi-3
         // checkpoint pmetal loaded.

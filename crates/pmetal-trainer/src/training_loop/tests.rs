@@ -949,6 +949,36 @@ fn resume_config(kind: OptimizerType, steps: usize) -> TrainingLoopConfig {
     config
 }
 
+#[test]
+fn resuming_at_the_step_limit_preserves_the_checkpoint() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let manager = CheckpointManager::new(dir.path()).unwrap();
+    let config = || resume_config(OptimizerType::AdamW, 3);
+    let mut model = seeded_model(33);
+    TrainingLoop::new(config())
+        .unwrap()
+        .run(
+            &mut model,
+            create_dummy_dataset(5, 12),
+            None,
+            Some(&manager),
+        )
+        .unwrap();
+    let mut resumed = TrainingLoop::new(config()).unwrap();
+    assert!(resumed.resume_from(&mut model, &manager).unwrap());
+    let before = model.lora_parameters();
+    resumed
+        .run(
+            &mut model,
+            create_dummy_dataset(5, 12),
+            None,
+            Some(&manager),
+        )
+        .unwrap();
+    assert_eq!(resumed.current_step(), 3);
+    assert_eq!(lora_diff(&model.lora_parameters(), &before), 0.0);
+}
+
 /// Train `steps` straight, versus `3`, a checkpoint, a new process (a new
 /// model, loop and optimizer) resuming from it, and the rest: the same
 /// weights to the bit (or as far as the GPU's own run-to-run noise). The data position is mid-epoch (3 of 5 batches), and
@@ -1301,6 +1331,8 @@ fn leftover_micro_batches_take_a_last_optimizer_step() {
         .run(&mut model, create_dummy_dataset(5, 8), None, None)
         .unwrap();
     assert_eq!(training_loop.current_step(), 5);
+    assert_eq!(training_loop.schedule_total_steps, Some(3));
+    assert_eq!(training_loop.optimizer_steps_taken(), 3);
     assert_eq!(
         training_loop.accumulator.micro_batches(),
         0,

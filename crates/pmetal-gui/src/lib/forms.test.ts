@@ -193,6 +193,9 @@ describe('model capability filtering and visibility', () => {
     expect(modelMatchesAccepts(kokoro, 'tts')).toBe(true);
     expect(modelMatchesAccepts(kokoro, 'any_chat')).toBe(false);
     expect(modelMatchesAccepts(kokoro, 'causal_or_vlm')).toBe(false);
+    expect(modelMatchesAccepts(profileOf('embedding'), 'serve')).toBe(true);
+    expect(modelMatchesAccepts(profileOf('embedding'), 'eval')).toBe(false);
+    expect(modelMatchesAccepts(kokoro, 'serve')).toBe(false);
     expect(modelMatchesAccepts(llm, 'tts')).toBe(false);
     expect(modelMatchesAccepts(llm, 'moe')).toBe(true);
     expect(modelMatchesAccepts(llm, 'quantizable')).toBe(true);

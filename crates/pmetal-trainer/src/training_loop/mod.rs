@@ -285,6 +285,8 @@ pub struct TrainingLoop {
     pub(crate) schedule_total_steps: Option<usize>,
     /// Micro-batches (calls that advance `step`) per optimizer step.
     pub(crate) micro_steps_per_update: usize,
+    /// Last real micro-batch, including a possible short final accumulation.
+    planned_micro_batches: Option<usize>,
     /// Set once the run has said why cut cross-entropy is not in effect, so
     /// the reason is given once rather than every step.
     pub(crate) cce_unavailable_reported: std::cell::Cell<bool>,
@@ -328,6 +330,7 @@ impl TrainingLoop {
             zero: None,
             schedule_total_steps: None,
             micro_steps_per_update: 1,
+            planned_micro_batches: None,
             cce_unavailable_reported: std::cell::Cell::new(false),
             pending_resume: None,
         })
@@ -631,7 +634,12 @@ impl TrainingLoop {
 
     /// Optimizer steps taken so far.
     pub fn optimizer_steps_taken(&self) -> usize {
-        self.step / self.micro_steps_per_update.max(1)
+        let per_update = self.micro_steps_per_update.max(1);
+        if self.planned_micro_batches == Some(self.step) {
+            self.step.div_ceil(per_update)
+        } else {
+            self.step / per_update
+        }
     }
 
     /// Whether `max_steps` optimizer steps have been taken.
@@ -644,7 +652,7 @@ impl TrainingLoop {
 
     /// Micro-batches the dataloader yields from `dataset` in one epoch.
     pub(crate) fn micro_batches_per_epoch(&self, dataset: &TrainingDataset) -> usize {
-        DataLoader::new(dataset.clone(), self.config.dataloader.clone(), None).num_batches()
+        self.config.dataloader.num_batches(dataset.len())
     }
 
     /// Size the learning-rate schedule for a run of `micro_batches_per_epoch`
@@ -677,12 +685,16 @@ impl TrainingLoop {
         );
         self.schedule_total_steps = Some(total);
         self.micro_steps_per_update = per_update;
+        let micro_batches = micro_batches_per_epoch
+            .saturating_mul(cfg.num_epochs)
+            .min(total.saturating_mul(per_update));
+        self.planned_micro_batches = Some(micro_batches);
         if let Some(ref mut ctrl) = self.adaptive_lr {
             // The controller is fed once per micro-batch.
-            ctrl.set_total_steps(total * per_update);
+            ctrl.set_total_steps(micro_batches);
             ctrl.set_warmup_steps(warmup * per_update);
         }
-        total * per_update
+        micro_batches
     }
 
     /// Feed loss to the adaptive LR controller and update the override.

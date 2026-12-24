@@ -104,9 +104,26 @@ impl FlowMatchEulerDiscreteScheduler {
             ));
         }
 
-        let max_t = self.config.num_train_timesteps.max(1) as f32;
+        let max_t = self.config.num_train_timesteps as f32;
         let min_sigma = 1.0 / max_t;
-        let mut sigmas = Vec::with_capacity(num_inference_steps + 1);
+        let shift = if self.config.use_dynamic_shifting {
+            mu.unwrap_or(self.config.base_shift).exp()
+        } else {
+            self.config.shift
+        };
+        if max_t == 0.0 || !shift.is_finite() || shift <= 0.0 {
+            return Err(ImageError::InvalidInput(
+                "training timestep count and effective shift must be finite and positive".into(),
+            ));
+        }
+        let mut sigmas = Vec::new();
+        sigmas
+            .try_reserve_exact(num_inference_steps.saturating_add(1))
+            .map_err(|e| {
+                ImageError::InvalidInput(format!(
+                    "cannot allocate {num_inference_steps} Euler steps: {e}"
+                ))
+            })?;
         for i in 0..num_inference_steps {
             let frac = if num_inference_steps == 1 {
                 0.0
@@ -114,16 +131,17 @@ impl FlowMatchEulerDiscreteScheduler {
                 i as f32 / (num_inference_steps - 1) as f32
             };
             let t_norm = 1.0 - frac * (1.0 - min_sigma);
-            let shifted = if self.config.use_dynamic_shifting {
-                let mu_val = mu.unwrap_or(self.config.base_shift);
-                let emu = mu_val.exp();
-                emu / (emu + (1.0 / t_norm - 1.0))
-            } else if (self.config.shift - 1.0).abs() > 1e-6 {
-                let s = self.config.shift;
-                (s * t_norm) / (1.0 + (s - 1.0) * t_norm)
-            } else {
-                t_norm
-            };
+            // Static and exponential shifting have the same rational form.
+            let numerator = shift * t_norm;
+            let shifted = numerator / ((1.0 - t_norm) + numerator);
+            if !shifted.is_finite()
+                || shifted <= 0.0
+                || sigmas.last().is_some_and(|&prev| prev <= shifted)
+            {
+                return Err(ImageError::InvalidInput(
+                    "Euler sigmas must decrease strictly to zero".into(),
+                ));
+            }
             sigmas.push(shifted);
         }
         sigmas.push(0.0);
@@ -161,7 +179,7 @@ impl FlowMatchEulerDiscreteScheduler {
 
     /// Advance one Euler flow step: `sample + (sigmas[step + 1] - sigmas[step]) * model_output`.
     pub fn step(&self, model_output: &Array, step_index: usize, sample: &Array) -> Result<Array> {
-        if step_index + 1 >= self.sigmas.len() {
+        if step_index >= self.timesteps.len() {
             return Err(ImageError::InvalidInput(format!(
                 "step_index {step_index} out of bounds for sigmas len {}",
                 self.sigmas.len()
@@ -198,6 +216,21 @@ mod tests {
         let mut d_sched = FlowMatchEulerDiscreteScheduler::new(dyn_cfg);
         d_sched.set_timesteps(10, Some(mu)).unwrap();
         assert!(d_sched.sigmas().windows(2).all(|w| w[0] > w[1]));
+    }
+
+    #[test]
+    fn invalid_schedule_does_not_replace_a_working_one() {
+        let mut sched = FlowMatchEulerDiscreteScheduler::new(FlowMatchEulerDiscreteConfig {
+            use_dynamic_shifting: true,
+            ..Default::default()
+        });
+        sched.set_timesteps(4, None).unwrap();
+        let initial = sched.sigmas().to_vec();
+        for mu in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(sched.set_timesteps(4, Some(mu)).is_err());
+        }
+        assert!(sched.set_timesteps(usize::MAX, None).is_err());
+        assert_eq!(sched.sigmas(), initial);
     }
 
     #[test]

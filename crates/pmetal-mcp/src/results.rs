@@ -93,36 +93,40 @@ pub fn with_structured(
 
 /// A tool failure for the model to read, with the error's kind in `_meta`.
 pub fn failure(error: &McpError) -> neutral::CallToolResult {
-    neutral::CallToolResult::error(error.to_string()).with_meta_entry(
-        "io.turbomcp/errorKind",
-        Value::String(error_kind(error).into()),
-    )
-}
-
-fn error_kind(error: &McpError) -> &'static str {
-    match error {
-        McpError::Internal(_) => "internal",
-        McpError::InvalidParams(_) => "invalid_params",
-        McpError::MethodNotFound(_) => "method_not_found",
-        McpError::ToolNotFound(_) => "tool_not_found",
-        McpError::ToolExecutionFailed { .. } => "tool_execution_failed",
-        McpError::ResourceNotFound(_) => "resource_not_found",
-        McpError::Authentication(_) => "authentication",
-        McpError::PermissionDenied(_) => "permission_denied",
-        McpError::InsufficientScope(_) => "insufficient_scope",
-        McpError::Timeout(_) => "timeout",
-        McpError::Transport(_) => "transport",
-        McpError::UnsupportedProtocolVersion { .. } => "unsupported_protocol_version",
-        McpError::InvalidRequest(_) => "invalid_request",
-        McpError::MissingRequiredCapability(_) => "missing_required_capability",
-        McpError::HeaderMismatch(_) => "header_mismatch",
-        McpError::Rpc { code, .. } if *code == turbomcp::codes::TASK_CANCELLED => "cancelled",
-        McpError::Rpc { .. } => "rpc",
-        _ => "internal",
-    }
+    // Keep PMetal's cancellation marker distinct from other JSON-RPC
+    // errors. Tool diagnostics include the handler's actionable detail.
+    let kind = match error.kind() {
+        McpErrorKind::Rpc {
+            code: turbomcp::codes::TASK_CANCELLED,
+        } => "cancelled",
+        kind => kind.name(),
+    };
+    neutral::CallToolResult::error(error.to_string())
+        .with_meta_entry(turbomcp::meta::keys::ERROR_KIND, Value::from(kind))
 }
 
 /// Cancellation error (mapped to `TASK_CANCELLED` / `"cancelled"`).
 pub(crate) fn cancelled_error(message: impl Into<String>) -> McpError {
     McpError::rpc(turbomcp::codes::TASK_CANCELLED, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failures_preserve_tool_diagnostics_and_distinguish_cancellation() {
+        for (error, kind) in [
+            (McpError::invalid_params("missing model"), "invalid_params"),
+            (McpError::internal("serve stopped replying"), "internal"),
+            (McpError::unavailable("feature disabled"), "unavailable"),
+            (McpError::rpc(-32001, "other failure"), "rpc"),
+            (cancelled_error("request cancelled"), "cancelled"),
+        ] {
+            let result = failure(&error);
+            assert!(result.is_error);
+            assert_eq!(result.meta["io.turbomcp/errorKind"], kind);
+            assert_eq!(result.text_content(), Some(error.to_string()));
+        }
+    }
 }

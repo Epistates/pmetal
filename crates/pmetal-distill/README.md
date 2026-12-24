@@ -12,7 +12,7 @@ This crate provides knowledge distillation utilities for training smaller studen
 
 ```toml
 [dependencies]
-pmetal-distill = "0.8"
+pmetal-distill = "0.9"
 ```
 
 ## Loss Functions

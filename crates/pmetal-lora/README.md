@@ -24,7 +24,7 @@ This crate provides Low-Rank Adaptation (LoRA) and Quantized LoRA (QLoRA) traini
 
 ```toml
 [dependencies]
-pmetal-lora = "0.8"
+pmetal-lora = "0.9"
 ```
 
 ## Usage

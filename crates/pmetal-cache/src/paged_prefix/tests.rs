@@ -143,8 +143,20 @@ fn ram_eviction_spills_to_ssd_and_survives_restart_with_promotion() {
         assert_eq!((st.ram_blocks_resident, st.ssd_blocks_indexed), (2, 3));
         assert!(st.pool.evictions >= 1 && dir.path().join("manifest.json").is_file());
     }
+    // Repeated records must not double-count bytes or leave stale LRU keys.
+    let path = dir.path().join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = manifest["entries"].as_array_mut().unwrap();
+    let expected_bytes: u64 = entries.iter().map(|e| e["bytes"].as_u64().unwrap()).sum();
+    entries.push(entries[0].clone());
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let unrelated = dir.path().join("download.tmp");
+    std::fs::write(&unrelated, b"keep").unwrap();
     let cfg = PagedPrefixConfig::new(test_cfg(), 4).with_ssd_dir(dir.path().to_path_buf());
     let mut reopened = PagedPrefixStore::open(cfg).unwrap();
+    assert!(unrelated.exists());
+    assert_eq!(reopened.stats().ssd_bytes as u64, expected_bytes);
     assert_eq!(
         (
             reopened.stats().ram_blocks_resident,

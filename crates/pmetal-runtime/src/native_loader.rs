@@ -16,6 +16,7 @@
 
 use crate::InlineArray;
 use crate::compat::Dtype;
+use crate::disk_embedding::is_safe_relative_path;
 use crate::error::{check_last_error, check_unobserved_error};
 use crate::inline_array as bridge;
 use crate::native_weight::MlxQuantization;
@@ -346,19 +347,6 @@ pub fn discover_safetensors_shards(model_dir: &Path) -> RuntimeResult<Vec<PathBu
         }
     }
     Ok(paths)
-}
-
-/// Whether `path` is a relative, `/`-separated path with no empty, `.` or
-/// `..` component and no backslash or NUL: one that cannot leave the directory
-/// it is joined onto. The rule of `pmetal_core::safetensors_index`, which this
-/// crate (it depends on no other pmetal crate) cannot call; a test holds the
-/// two to the same verdicts.
-fn is_safe_relative_path(path: &str) -> bool {
-    !path.is_empty()
-        && !path.contains(['\\', '\0'])
-        && path
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 /// Load every tensor from each shard in `shard_paths`, merging into one

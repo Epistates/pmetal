@@ -1,33 +1,33 @@
 # Rust SDK Overview
 
-How PMetal's 22 workspace crates fit together, how to pick a minimal dependency footprint, and how to work with v0.8.0's API stability guarantees.
+How PMetal's 24 workspace crates fit together, how to pick a minimal dependency footprint, and how to work with the public Rust APIs.
 
 ## Umbrella Crate vs. Sub-Crates
 
-You can consume PMetal either through the umbrella crate (`pmetal`) or by depending on individual `pmetal-*` crates directly. Every crate is published at the same version (`0.8`).
+You can consume PMetal either through the umbrella crate (`pmetal`) or by depending on individual `pmetal-*` crates directly. The Rust crates share the `0.9` release series. The Python extension ships separately on PyPI.
 
 **Important for library authors:** `pmetal`'s default features are tailored for `cargo install pmetal` and include the CLI (`clap`, `indicatif`), the TUI (`ratatui`, `crossterm`), and `pmetal-distributed` (`libp2p`). For library code, set `default-features = false` and opt in to the modules you actually use:
 
 ```toml
 [dependencies]
 # Inference-only SDK (no CLI, TUI, trainer, or libp2p)
-pmetal = { version = "0.8", default-features = false, features = ["hub", "data", "models"] }
+pmetal = { version = "0.9", default-features = false, features = ["hub", "data", "models"] }
 
 # Training + LoRA + distillation (no CLI, TUI, or libp2p)
-pmetal = { version = "0.8", default-features = false, features = ["hub", "trainer", "ane"] }
+pmetal = { version = "0.9", default-features = false, features = ["hub", "trainer", "ane"] }
 
 # Embedded HTTP server with multi-LoRA & Ollama API
-pmetal-serve = { version = "0.8", default-features = false }
+pmetal-serve = { version = "0.9", default-features = false }
 
 # Speech synthesis & transcription only
-pmetal-speech = "0.8"
+pmetal-speech = "0.9"
 
 # Image, GIF & video super-resolution + FLUX diffusion primitives
-pmetal-image = "0.8"
+pmetal-image = "0.9"
 
 # Job specs & supervised subprocess runner only (zero MLX/Metal dependency!)
-pmetal-core = "0.8"
-pmetal-supervisor = "0.8"
+pmetal-core = "0.9"
+pmetal-supervisor = "0.9"
 ```
 
 ### Recommended Feature Profiles
@@ -55,29 +55,31 @@ Layer 0 (Pure Rust / Metal FFI — no MLX):
 
 Layer 1 (Tensor Runtime & Caching):
   pmetal-runtime (MLX bridge, autodiff, native engines, custom Metal kernels)
-  ├── pmetal-cache (KV caches, TurboQuant, prefix cache, speculative state)
-  ├── pmetal-data  (tokenizers, chat templates, datasets, image/video preprocessing)
-  └── pmetal-vocoder (BigVGAN vocoder, Qwen3-TTS 12 Hz codec, AudioToolbox decoding)
+  pmetal-cache (KV caches, TurboQuant, prefix cache, speculative state)
+  pmetal-data  (tokenizers, chat templates, datasets, image/video preprocessing)
+  pmetal-vocoder (BigVGAN vocoder, Qwen3-TTS 12 Hz codec, AudioToolbox decoding)
 
 Layer 2 (Models, Adaptation & Engines):
   pmetal-models (DynamicModel, EncoderModel, PretrainModel, speculators, ANE, SSD layer streaming)
-  ├── pmetal-lora    (DynamicLoraModel, AdaptedModel, QLoRA, DoRA, rsLoRA, PiSSA/OLoRA/LoftQ)
-  ├── pmetal-distill (Distiller, TaidDistiller, offline logit caches)
-  ├── pmetal-merge   (18 merge strategies, LoRA fusion, memory-mapped streaming)
-  ├── pmetal-speech  (Qwen3Tts, Qwen3Asr, Qwen3ForcedAligner, TTS/ASR fine-tuning)
-  └── pmetal-image   (Kandinsky ImageSR 2.0, GIF/ffmpeg video SR, FluxTransformer2D, FluxPipeline)
+  pmetal-lora    (DynamicLoraModel, AdaptedModel, QLoRA, DoRA, rsLoRA, PiSSA/OLoRA/LoftQ)
+  pmetal-distill (Distiller, TaidDistiller, offline logit caches)
+  pmetal-merge   (18 merge strategies, LoRA fusion, memory-mapped streaming)
+  pmetal-speech  (Qwen3Tts, Qwen3Asr, Qwen3ForcedAligner, TTS/ASR fine-tuning)
+  pmetal-image   (Kandinsky ImageSR 2.0, GIF/ffmpeg video SR, FluxTransformer2D, FluxPipeline)
+  pmetal-music (ACE-Music pipeline)
+  pmetal-video (Wan pipelines and schedulers)
 
 Layer 3 (Training, Serving & Surfaces):
   pmetal-trainer (orchestrator, TrainingLoop, GRPO, Preference, KTO, RLKD, MTP/DFlash, Diffusion)
   pmetal-serve   (InferenceEngine, AdapterRegistry, SpeechEngine, ImageUpscaleEngine, Axum router)
-  pmetal-mcp     (62-tool MCP stdio server via turbomcp)
+  pmetal-mcp     (MCP stdio server via turbomcp)
   pmetal-py      (PyO3 / abi3 Python extension module)
-  pmetal         (Umbrella facade, inference_runner / native_inference, CLI binary, 34-tab TUI)
+  pmetal         (Umbrella facade, inference_runner / native_inference, CLI binary, TUI)
 ```
 
 ## Single Source of Truth: `pmetal-core` Job Specs
 
-Every PMetal workflow (`train`, `grpo`, `serve`, `infer`, `merge`, `quantize`, `speak`, `transcribe`, `upscale`, `train-tts`, `train-asr`, etc.) has a strongly typed spec struct in `pmetal_core::jobs` (28 specs total). Every spec implements `pmetal_core::jobs::Spec` and `pmetal_core::JobFields`:
+Every PMetal workflow (`train`, `grpo`, `serve`, `infer`, `merge`, `quantize`, `speak`, `transcribe`, `upscale`, `train-tts`, `train-asr`, etc.) has a strongly typed spec struct in `pmetal_core::jobs`. Every spec implements `pmetal_core::jobs::Spec` and `pmetal_core::JobFields`:
 
 ```rust,no_run
 use pmetal_core::jobs::{Spec, TrainSpec};

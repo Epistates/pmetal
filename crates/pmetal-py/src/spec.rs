@@ -318,8 +318,8 @@ fn literal(options: &[&str]) -> String {
 /// default (`None` is optional, an array a list).
 fn annotation(default: &Value, descriptor: Option<&FieldDescriptor>) -> String {
     let kind = descriptor.map(|d| &d.kind);
-    let shape = descriptor.map_or_else(
-        || match default {
+    let shape = descriptor.map_or(
+        match default {
             Value::Null => FieldShape::Optional,
             Value::Array(_) => FieldShape::List,
             _ => FieldShape::Scalar,
@@ -365,6 +365,32 @@ pub fn field_infos<S: SpecType>(py: Python<'_>) -> PyResult<Vec<PyFieldInfo>> {
             Some(FieldKind::Integer { min, max }) => (None, Some(*min as f64), Some(*max as f64)),
             _ => (None, None, None),
         };
+        // Form choices are strings even when serde stores a number. Probe
+        // numeric choices through the spec so a string enum stays a string
+        // and an optional integer enum retains its actual Python type.
+        let mut annotation = annotation(default, descriptor);
+        if let Some(FieldDescriptor {
+            kind: FieldKind::Enum { options },
+            shape,
+            ..
+        }) = descriptor
+            && *shape != FieldShape::List
+            && let Some(first) = options.first()
+            && options
+                .iter()
+                .all(|s| s.parse::<i64>().is_ok_and(|n| n.to_string() == *s))
+        {
+            let mut probe = defaults.clone();
+            probe.insert(name.clone(), Value::from(*first));
+            if let Ok(spec) = from_object::<S>(probe)
+                && object_of(&spec)?.get(name).is_some_and(Value::is_number)
+            {
+                annotation = format!("Literal[{}]", options.join(", "));
+                if *shape == FieldShape::Optional {
+                    annotation.push_str(" | None");
+                }
+            }
+        }
         infos.push(PyFieldInfo {
             name: name.clone(),
             label: descriptor.map_or_else(|| name.clone(), |d| d.label.to_string()),
@@ -373,7 +399,7 @@ pub fn field_infos<S: SpecType>(py: Python<'_>) -> PyResult<Vec<PyFieldInfo>> {
             kind: descriptor
                 .map_or("text", |d| kind_name(&d.kind))
                 .to_string(),
-            annotation: annotation(default, descriptor),
+            annotation,
             default: to_py(py, default)?.unbind(),
             required: descriptor.is_some_and(|d| d.required),
             flag: descriptor.and_then(|d| d.argv).map(str::to_string),

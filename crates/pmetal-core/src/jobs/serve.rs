@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 #[spec(kind = "Serve", subcommand = "serve")]
 #[serde(rename_all = "snake_case")]
 pub struct ServeSpec {
-    /// The language model (chat, completions, messages, embeddings). Empty
+    /// The language model, embedding model, reranker or decision model. Empty
     /// for a server of speech models only ([`tts_model`](Self::tts_model),
     /// [`stt_model`](Self::stt_model)).
     #[job(
@@ -17,8 +17,8 @@ pub struct ServeSpec {
         group = "Model",
         argv = "--model",
         kind = "model_picker",
-        accepts = "causal_or_vlm",
-        help = "The language model; may be left out when a media model, --dynamic, --lan, or --peer is given"
+        accepts = "serve",
+        help = "Language model, encoder, reranker or decision model. Optional with a media model, --dynamic, --lan or --peer"
     )]
     #[serde(default)]
     pub model: String,

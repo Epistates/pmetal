@@ -58,7 +58,7 @@ fn thread_gone() -> PyErr {
 #[pyclass(name = "Model", module = "pmetal", frozen)]
 pub struct PyModel {
     thread: ModelThread<DynamicModel>,
-    tokenizer: Arc<Tokenizer>,
+    tokenizer: Py<PyTokenizer>,
     model_path: PathBuf,
     architecture: PyModelArchitecture,
     /// The model's own sampling defaults (its `generation_config.json`).
@@ -72,7 +72,12 @@ impl PyModel {
         prompt: &str,
         config: Option<&PyGenerationConfig>,
     ) -> PyResult<(Vec<u32>, GenerationConfig)> {
-        let ids = self.tokenizer.encode(prompt).map_err(tokenizer_err)?;
+        let ids = self
+            .tokenizer
+            .get()
+            .inner
+            .encode(prompt)
+            .map_err(tokenizer_err)?;
         if ids.is_empty() {
             return Err(PyValueError::new_err("the prompt has no tokens"));
         }
@@ -80,7 +85,7 @@ impl PyModel {
             || self.defaults.clone(),
             |c| c.resolve(self.defaults.clone()),
         );
-        if let Some(eos) = self.tokenizer.eos_token_id() {
+        if let Some(eos) = self.tokenizer.get().inner.eos_token_id() {
             if !resolved.stop_tokens.contains(&eos) {
                 resolved.stop_tokens.push(eos);
             }
@@ -162,9 +167,14 @@ impl PyModel {
             ..HubArgs::default()
         };
         let model_path = resolve_model(py, &path_or_id.to_string_lossy(), &hub)?;
-        let tokenizer = Arc::new(crate::tokenizer::load_from_dir(&model_path)?);
+        let tokenizer = py.detach(|| {
+            let inner = crate::tokenizer::load_from_dir(&model_path)?;
+            Ok::<_, PyErr>(PyTokenizer::new(Arc::new(inner), &model_path))
+        })?;
+        let tokenizer = Py::new(py, tokenizer)?;
         let defaults = GenerationConfig::from_model_dir(&model_path);
 
+        crate::system::init_device(py)?;
         let path = model_path.clone();
         let thread = py.detach(move || {
             ModelThread::spawn("pmetal-model", move || {
@@ -255,7 +265,7 @@ impl PyModel {
 
         match recv_interruptible(py, &rx, &cancel)? {
             Some(Event::Done(Ok(generated))) => {
-                let tokenizer = &self.tokenizer;
+                let tokenizer = &self.tokenizer.get().inner;
                 py.detach(|| tokenizer.decode(&generated))
                     .map_err(tokenizer_err)
             }
@@ -305,7 +315,7 @@ impl PyModel {
         let cancel = Arc::new(AtomicBool::new(false));
         let rx = self.start(ids, resolved, cancel.clone(), true)?;
         Ok(PyTextStream {
-            tokenizer: self.tokenizer.clone(),
+            tokenizer: self.tokenizer.get().inner.clone(),
             cancel,
             state: Mutex::new(StreamState {
                 rx: Some(rx),
@@ -317,10 +327,8 @@ impl PyModel {
 
     /// The model's tokenizer.
     #[getter]
-    fn tokenizer(&self) -> PyTokenizer {
-        PyTokenizer {
-            inner: self.tokenizer.clone(),
-        }
+    fn tokenizer(&self, py: Python<'_>) -> Py<PyTokenizer> {
+        self.tokenizer.clone_ref(py)
     }
 
     /// The model's architecture.

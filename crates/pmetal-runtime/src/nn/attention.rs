@@ -3,8 +3,8 @@
 //! Plain attention, with any mask, is MLX's fused kernel, which also serves
 //! attention under autograd, so one path covers inference and training
 //! (`pmetal-runtime`'s `sdpa`). Attention sinks (gpt-oss) are the runtime's
-//! `sdpa_with_sinks`. Logit softcapping (Gemma 2) has no fused kernel and is
-//! computed from ops, with the scores held in f32.
+//! `sdpa_with_sinks`. Gemma 2 logit softcapping uses specialized Metal kernels
+//! on supported inputs and otherwise computes the scores in f32 with MLX ops.
 //!
 //! A hand-written Metal attention kernel used to sit in front of MLX's; it was
 //! slower than MLX at every prefill length measured (2.4x to 2.6x at 512 to
@@ -145,8 +145,8 @@ impl Masking {
 /// Uses MLX's optimized Metal kernels for maximum performance. A custom mask
 /// replaces the configuration's mask type. With
 /// [`logit_softcapping`](FusedAttentionConfig::logit_softcapping) the scores
-/// are `cap · tanh(scores / cap)` before the mask and the softmax, which no
-/// fused kernel does; that path forms the `[query, key]` scores in f32.
+/// are `cap · tanh(scores / cap)` before masking and softmax. The fallback
+/// forms the `[query, key]` scores in f32.
 ///
 /// # Arguments
 /// * `queries` - Query tensor [batch, n_heads, seq_len, head_dim]
@@ -166,6 +166,7 @@ pub fn fused_sdpa(
 ) -> Result<Array, Exception> {
     if custom_mask.is_none()
         && let Some(cap) = config.logit_softcapping
+        && crate::inline_array::metal_available()
     {
         let q_len = queries.dim(2);
         if q_len == 1

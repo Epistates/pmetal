@@ -6,7 +6,7 @@ PMetal uses Cargo feature flags to control which crates and capabilities are com
 
 ## Feature Matrix
 
-The default set is `cli`, `dashboard`, `trainer`, `lora`, `merge`, `vocoder`, `speech`, `image`, `ane` and `distributed`.
+The default set is `cli`, `dashboard`, `trainer`, `lora`, `merge`, `vocoder`, `speech`, `image`, `music`, `video`, `ane` and `distributed`.
 Entries marked `Yes*` are not listed in `default` but arrive through one of those.
 
 | Feature | Default | Crate | Description |
@@ -68,19 +68,19 @@ cargo build --release --no-default-features --features dashboard
 
 ```toml
 [dependencies]
-pmetal = "0.8"                                    # default features
-pmetal = { version = "0.8", features = ["full"] } # every sub-crate
+pmetal = "0.9"                                    # default features
+pmetal = { version = "0.9", features = ["full"] } # every sub-crate
 
 # Minimal library usage without CLI, TUI, or libp2p:
-pmetal = { version = "0.8", default-features = false, features = ["hub", "data", "models"] }
+pmetal = { version = "0.9", default-features = false, features = ["hub", "data", "models"] }
 
 # Native-only inference through pmetal-runtime without pmetal-cache or pmetal-models:
-pmetal = { version = "0.8", default-features = false, features = ["native-only"] }
+pmetal = { version = "0.9", default-features = false, features = ["native-only"] }
 
 # Or depend on the crates you need directly
-pmetal-models = "0.8"
-pmetal-trainer = "0.8"
-pmetal-lora = "0.8"
+pmetal-models = "0.9"
+pmetal-trainer = "0.9"
+pmetal-lora = "0.9"
 ```
 
 ## See Also

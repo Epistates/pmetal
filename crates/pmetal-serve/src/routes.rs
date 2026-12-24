@@ -520,6 +520,9 @@ fn model_info(id: &str, created: i64) -> ModelInfo {
 /// Capabilities payload attached to `/v1/models` entries.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ModelCapabilities {
+    /// Present for checkpoints with a trained sequence classifier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classifier: Option<pmetal_models::architectures::encoder::ClassifierMetadata>,
     pub limits: crate::request::RequestLimits,
 }
 
@@ -540,6 +543,7 @@ pub struct ModelListPayload {
 }
 
 fn engine_capabilities(engine: &InferenceEngine) -> ModelCapabilities {
+    let generates = engine.supports_generation();
     let ctx = engine.room_after(0).unwrap_or(4096);
     let max_images = if engine.model_metadata().has_vision {
         crate::media::MAX_MEDIA_ITEMS
@@ -547,12 +551,13 @@ fn engine_capabilities(engine: &InferenceEngine) -> ModelCapabilities {
         0
     };
     ModelCapabilities {
+        classifier: engine.model_metadata().classifier.clone(),
         limits: crate::request::RequestLimits {
             max_context_tokens: ctx,
-            max_output_tokens: ctx,
+            max_output_tokens: if generates { ctx } else { 0 },
             max_images,
-            supports_tools: true,
-            supports_structured_output: engine.supports_constraints(),
+            supports_tools: generates,
+            supports_structured_output: generates && engine.supports_constraints(),
         },
     }
 }
@@ -2067,8 +2072,10 @@ fn l2_normalize(vector: &mut [f32]) {
         .sum::<f64>()
         .sqrt();
     if norm > 0.0 {
-        let scale = (1.0 / norm) as f32;
-        vector.iter_mut().for_each(|v| *v *= scale);
+        let scale = norm.recip();
+        vector
+            .iter_mut()
+            .for_each(|v| *v = (f64::from(*v) * scale) as f32);
     }
 }
 
@@ -2082,6 +2089,14 @@ fn embedding_vector(vector: Vec<f32>, base64: bool) -> EmbeddingVector {
     } else {
         EmbeddingVector::Float(vector)
     }
+}
+
+#[derive(Default)]
+pub(crate) struct EmbeddingOptions<'a> {
+    pub dimensions: Option<usize>,
+    pub pooling: Option<&'a str>,
+    pub prompt_name: Option<&'a str>,
+    pub truncate: bool,
 }
 
 /// `POST /v1/embeddings` — OpenAI-compatible embeddings.
@@ -2104,11 +2119,35 @@ pub(crate) async fn compute_embeddings(
     engine: &Arc<InferenceEngine>,
     adapter: Option<String>,
     inputs: Vec<EmbeddingItem>,
-    dimensions: Option<usize>,
-    pooling: Option<&str>,
-    truncate: bool,
+    options: EmbeddingOptions<'_>,
 ) -> Result<(Vec<Vec<f32>>, usize), ServeError> {
+    let EmbeddingOptions {
+        dimensions,
+        pooling,
+        prompt_name,
+        truncate,
+    } = options;
+    let prompt = prompt_name.or_else(|| engine.default_embedding_prompt());
+    let prefix = prompt
+        .map(|name| {
+            engine.embedding_prompt(name).ok_or_else(|| {
+                ServeError::invalid("prompt_name", format!("model has no prompt named {name:?}"))
+            })
+        })
+        .transpose()?
+        .unwrap_or("");
+    let excluded = prompt
+        .map(|name| engine.prompt_exclusion(name))
+        .transpose()?
+        .unwrap_or(0);
     let defaults = engine.embedding_defaults();
+    if dimensions == Some(0) {
+        return Err(ServeError::invalid_with_code(
+            "dimensions",
+            "invalid_value",
+            "`dimensions` must be at least 1",
+        ));
+    }
     let mode = crate::types::parse_pooling_mode(pooling)
         .ok_or_else(|| ServeError::invalid("pooling", "unknown pooling mode"))?
         .unwrap_or(defaults.pooling);
@@ -2124,19 +2163,35 @@ pub(crate) async fn compute_embeddings(
         .max_input_tokens
         .unwrap_or(usize::MAX)
         .min(engine.room_after(0).unwrap_or(usize::MAX));
+    let mut prompt_tokens = 0usize;
     let mut tokenized = Vec::with_capacity(inputs.len());
+    let mut exclusions = Vec::with_capacity(inputs.len());
     for (i, item) in inputs.into_iter().enumerate() {
         let mut ids = match item {
-            EmbeddingItem::Text(text) => {
+            EmbeddingItem::Text(mut text) => {
                 if text.is_empty() {
                     return Err(ServeError::invalid(
                         format!("input.{i}"),
                         "an input must not be empty",
                     ));
                 }
-                engine.tokenize_for_embedding(&text)?
+                text.insert_str(0, prefix);
+                exclusions.push(excluded);
+                engine.tokenize_embedding_bounded(
+                    &text,
+                    if truncate { max_input } else { usize::MAX },
+                )?
             }
-            EmbeddingItem::Tokens(ids) => ids,
+            EmbeddingItem::Tokens(ids) => {
+                if prompt_name.is_some() {
+                    return Err(ServeError::invalid(
+                        "prompt_name",
+                        "prompt_name requires text input",
+                    ));
+                }
+                exclusions.push(0);
+                ids
+            }
         };
         if ids.is_empty() {
             return Err(ServeError::invalid(
@@ -2158,17 +2213,17 @@ pub(crate) async fn compute_embeddings(
                 ));
             }
         }
+        prompt_tokens = prompt_tokens.saturating_add(ids.len());
+        if prompt_tokens > MAX_EMBEDDING_TOKENS {
+            return Err(ServeError::invalid(
+                "input",
+                format!("`input` holds at most {MAX_EMBEDDING_TOKENS} tokens in all"),
+            ));
+        }
         tokenized.push(ids);
     }
-    let prompt_tokens: usize = tokenized.iter().map(Vec::len).sum();
-    if prompt_tokens > MAX_EMBEDDING_TOKENS {
-        return Err(ServeError::invalid(
-            "input",
-            format!("`input` holds {prompt_tokens} tokens in all; at most {MAX_EMBEDDING_TOKENS}"),
-        ));
-    }
 
-    let embed_fut = engine.embed_for_adapter(&tokenized, mode, adapter);
+    let embed_fut = engine.embed_with_prompts(&tokenized, mode, adapter, &exclusions);
     let mut vectors = match state.request_timeout {
         Some(limit) => tokio::time::timeout(limit, embed_fut)
             .await
@@ -2302,21 +2357,18 @@ pub async fn embeddings(
             ));
         }
     };
-    if req.dimensions == Some(0) {
-        return Err(ServeError::invalid_with_code(
-            "dimensions",
-            "invalid_value",
-            "`dimensions` must be at least 1",
-        ));
-    }
+    let inputs = req.input.into_batch();
     let (vectors, prompt_tokens) = compute_embeddings(
         &state,
         &engine,
         resolved.adapter,
-        req.input.into_batch(),
-        req.dimensions,
-        req.pooling.as_deref(),
-        false,
+        inputs,
+        EmbeddingOptions {
+            dimensions: req.dimensions,
+            pooling: req.pooling.as_deref(),
+            prompt_name: req.prompt_name.as_deref(),
+            truncate: req.truncate,
+        },
     )
     .await?;
 
@@ -2479,6 +2531,7 @@ mod tests {
         let entry = model_entry(
             model_info("qwen3", 123),
             Some(ModelCapabilities {
+                classifier: None,
                 limits: crate::request::RequestLimits {
                     max_context_tokens: 8192,
                     max_output_tokens: 4096,
@@ -2490,6 +2543,7 @@ mod tests {
         );
         let json = serde_json::to_value(&entry).unwrap();
         assert_eq!(json["id"], "qwen3");
+        assert!(json["capabilities"].get("classifier").is_none());
         assert_eq!(json["capabilities"]["limits"]["max_context_tokens"], 8192);
         assert_eq!(json["capabilities"]["limits"]["max_output_tokens"], 4096);
         assert_eq!(json["capabilities"]["limits"]["max_images"], 16);

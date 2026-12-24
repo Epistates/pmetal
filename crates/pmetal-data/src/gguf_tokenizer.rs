@@ -1,9 +1,9 @@
-//! Reconstruct a runnable `tokenizers::Tokenizer` from GGUF metadata.
+//! Reconstruct a runnable `tokenizers_legacy::Tokenizer` from GGUF metadata.
 //!
 //! GGUF-only checkpoints (no sibling `tokenizer.json`) embed their tokenizer as
 //! `tokenizer.ggml.*` metadata. [`pmetal_gguf`] reads that into a neutral
 //! [`GgufTokenizerData`]; this module turns it into a HuggingFace
-//! `tokenizers::Tokenizer` that splits, merges and numbers text the way the
+//! `tokenizers_legacy::Tokenizer` that splits, merges and numbers text the way the
 //! format defines. `tokenizer.ggml.model` picks the algorithm:
 //!
 //! - **`gpt2`** (Llama 3, Qwen, GLM, gpt-oss, DeepSeek, …) and **`gemma4`**:
@@ -36,8 +36,8 @@ mod pre_table;
 use pmetal_core::{PMetalError, Result};
 use pmetal_gguf::tokenizer::{GgufTokenizerData, token_type};
 use std::collections::HashMap;
-use tokenizers::SplitDelimiterBehavior;
-use tokenizers::{
+use tokenizers_legacy::SplitDelimiterBehavior;
+use tokenizers_legacy::{
     AddedToken, Tokenizer as HfTokenizer,
     decoders::{
         byte_fallback::ByteFallback, fuse::Fuse, sequence::Sequence as DecoderSequence,
@@ -65,7 +65,7 @@ enum Algorithm {
     Spm,
 }
 
-/// Build a `tokenizers::Tokenizer` from GGUF tokenizer metadata.
+/// Build a `tokenizers_legacy::Tokenizer` from GGUF tokenizer metadata.
 pub fn build_tokenizer(data: &GgufTokenizerData) -> Result<HfTokenizer> {
     if !data.is_usable() {
         return Err(PMetalError::Tokenizer(

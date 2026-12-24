@@ -164,32 +164,123 @@ impl Qwen3NextMtpForCausalLM {
     }
 }
 
+/// Check the checkpoint inventory for the Qwen predictor's fusion matrix.
+/// An MLX conversion may retain `mtp_num_hidden_layers` after removing the
+/// predictor. For safetensors this reads only the header or the shard index.
+/// Full tensor validation happens in [load_qwen3_next_mtp_from_dir].
+pub fn has_qwen3_next_mtp_weights(model_dir: impl AsRef<Path>) -> Result<bool, Exception> {
+    let dir = model_dir.as_ref();
+    let is_predictor = |key: &str| {
+        matches!(
+            canonical_checkpoint_key(key).as_str(),
+            "mtp.fc.weight" | "model.mtp.fc.weight"
+        )
+    };
+    let inspect = || -> std::io::Result<bool> {
+        use std::io::Error;
+        let single = dir.join("model.safetensors");
+        if single.try_exists()? {
+            let (_, metadata) =
+                pmetal_runtime::safetensors_header::read(&mut std::fs::File::open(single)?)?;
+            return Ok(metadata.tensors().keys().any(|k| is_predictor(k)));
+        }
+        let mut index = dir.join("model.safetensors.index.json");
+        if !index.try_exists()? {
+            let torch = dir.join("pytorch_model.bin");
+            if torch.try_exists()? {
+                let archive =
+                    pmetal_hub::torch::TorchArchive::open(&torch).map_err(Error::other)?;
+                return Ok(archive
+                    .tensors(None)
+                    .map_err(Error::other)?
+                    .iter()
+                    .any(|t| is_predictor(&t.name)));
+            }
+            index = dir.join("pytorch_model.bin.index.json");
+            if !index.try_exists()? {
+                return Ok(false);
+            }
+        }
+        let index = crate::loader::WeightIndex::read(&index).map_err(Error::other)?;
+        Ok(index.weight_map.keys().any(|k| is_predictor(k)))
+    };
+    inspect().map_err(|e| {
+        Exception::custom(format!(
+            "checking Qwen MTP weights in {}: {e}",
+            dir.display()
+        ))
+    })
+}
+
 pub fn load_qwen3_next_mtp_from_dir(
     model_dir: impl AsRef<Path>,
     target_config: &Qwen3NextConfig,
 ) -> Result<Qwen3NextMtpForCausalLM, Exception> {
     let model_dir = model_dir.as_ref();
+    if !has_qwen3_next_mtp_weights(model_dir)? {
+        return Err(Exception::custom(format!(
+            "{} contains no Qwen MTP predictor (missing mtp.fc.weight). Use a checkpoint with bundled MTP weights, supply a compatible --mtp-model, or disable --mtp.",
+            model_dir.display()
+        )));
+    }
     let mut config = target_config.clone();
     if config.mtp_num_hidden_layers() == 0 {
         config.mtp_num_hidden_layers = Some(1);
     }
-    // A predictor exported on its own (`--mtp-model`) says in its own
-    // config whether it carries its own embedding table.
-    if let Ok(text) = std::fs::read_to_string(model_dir.join("config.json"))
-        && let Ok(own) = serde_json::from_str::<serde_json::Value>(&text)
-        && let Some(dedicated) = own
-            .get("text_config")
-            .unwrap_or(&own)
-            .get("mtp_use_dedicated_embeddings")
-            .and_then(serde_json::Value::as_bool)
-    {
-        config.mtp_use_dedicated_embeddings = Some(dedicated);
+    // A separately trained head can differ in depth from the predictor
+    // advertised by its target. It also stores actual RMSNorm multipliers
+    // instead of the deltas in original Hugging Face checkpoints.
+    let mut norm_deltas = None;
+    let path = model_dir.join("config.json");
+    if path.exists() {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| Exception::custom(format!("{}: {e}", path.display())))?;
+        let own = crate::dispatcher::config_value(&raw)
+            .map_err(|e| Exception::custom(format!("{}: {e}", path.display())))?;
+        let own = own.get("text_config").unwrap_or(&own);
+        if let Some(dedicated) = own["mtp_use_dedicated_embeddings"].as_bool() {
+            config.mtp_use_dedicated_embeddings = Some(dedicated);
+        }
+        if let Some(depth) = own["mtp_num_hidden_layers"]
+            .as_u64()
+            .or_else(|| own["num_nextn_predict_layers"].as_u64())
+            .filter(|&n| n > 0)
+        {
+            config.mtp_num_hidden_layers = Some(
+                i32::try_from(depth).map_err(|_| Exception::custom("invalid Qwen MTP depth"))?,
+            );
+        }
+        norm_deltas = own["mtp_norm_deltas"].as_bool();
     }
+    let should_shift_norms = norm_deltas.unwrap_or_else(|| {
+        // Older PMetal exports identify their format only in metadata.json.
+        !std::fs::read(model_dir.join("metadata.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|meta| meta["checkpoint_type"] == "qwen3_next_mtp")
+    });
 
-    let mut model = Qwen3NextMtpForCausalLM::new(config.clone())?;
     let mut weights = crate::loader::load_weights_filtered(model_dir, keep_qwen3_next_mtp_weight)
         .map_err(|e| Exception::custom(format!("{e:?}")))?;
-    sanitize_qwen3_next_mtp_weights(&mut weights, &config)?;
+    // Check the advertised depth before it controls layer allocation.
+    let layers: HashSet<_> = weights
+        .keys()
+        .filter_map(|key| {
+            let key = canonical_checkpoint_key(key);
+            let suffix = key
+                .strip_prefix("model.mtp.layers.")
+                .or_else(|| key.strip_prefix("mtp.layers."))?;
+            suffix.split_once('.')?.0.parse::<usize>().ok()
+        })
+        .collect();
+    if layers.len() != config.mtp_num_hidden_layers() || layers.iter().any(|&n| n >= layers.len()) {
+        return Err(Exception::custom(format!(
+            "Qwen MTP expected {} consecutive predictor layers starting at 0, found {layers:?}",
+            config.mtp_num_hidden_layers()
+        )));
+    }
+    sanitize_qwen3_next_mtp_weights(&mut weights, &config, should_shift_norms)?;
+    let mut model = Qwen3NextMtpForCausalLM::new(config)?;
     load_qwen3_next_mtp_weights(&mut model, &weights)?;
     eval_mtp_parameters(&model)?;
     Ok(model)
@@ -210,11 +301,8 @@ fn keep_qwen3_next_mtp_weight(key: &str) -> bool {
 fn sanitize_qwen3_next_mtp_weights(
     weights: &mut HashMap<String, Array>,
     config: &Qwen3NextConfig,
+    should_shift_norms: bool,
 ) -> Result<(), Exception> {
-    let should_shift_norms = weights.keys().any(|key| {
-        key.contains("mtp.") || key.contains("conv1d.weight") && weights[key].ndim() == 3
-    });
-
     // Canonicalize, then decide which embedding table the predictor reads.
     let mut canonical: HashMap<String, Array> = weights
         .drain()
@@ -272,7 +360,10 @@ fn sanitize_qwen3_next_mtp_weights(
                 && let Some(value) = weights.get(&key)
                 && value.ndim() == 1
             {
-                weights.insert(key, value.add(&Array::from_f32(1.0)));
+                weights.insert(
+                    key,
+                    value.add(&Array::from_f32(1.0)).as_dtype(value.dtype()),
+                );
             }
         }
     }
@@ -337,6 +428,14 @@ fn load_qwen3_next_mtp_weights(
 
     for (key, value) in weights {
         if let Some(param) = params.get_mut(&**key) {
+            if param.shape() != value.shape() || !value.dtype().is_float() {
+                return Err(Exception::custom(format!(
+                    "Qwen MTP {key} expected floating {:?}, found {:?} {:?}",
+                    param.shape(),
+                    value.dtype(),
+                    value.shape()
+                )));
+            }
             **param = value.clone();
             loaded.insert(key.clone());
         } else {
@@ -396,6 +495,41 @@ mod tests {
     }
 
     #[test]
+    fn mtp_inventory_uses_tensor_names_instead_of_advertised_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"model_type":"qwen4_moe","text_config":{"mtp_num_hidden_layers":1}}"#,
+        )
+        .unwrap();
+        let index = dir.join("model.safetensors.index.json");
+        std::fs::write(&index,r#"{"weight_map":{"language_model.model.embed_tokens.weight":"not-opened.safetensors","language_model.lm_head.weight":"not-opened.safetensors"}}"#).unwrap();
+        assert!(!has_qwen3_next_mtp_weights(dir).unwrap());
+        let err = load_qwen3_next_mtp_from_dir(dir, &tiny_config()).unwrap_err();
+        assert!(err.to_string().contains("--mtp-model"), "{err}");
+        for key in [
+            "mtp.fc.weight",
+            "language_model.mtp.fc.weight",
+            "model.language_model.mtp.fc.weight",
+        ] {
+            let data = serde_json::json!({"weight_map":{(key):"not-opened.safetensors"}});
+            std::fs::write(&index, data.to_string()).unwrap();
+            assert!(has_qwen3_next_mtp_weights(dir).unwrap());
+        }
+        // A single-file checkpoint has precedence over a stale shard index.
+        use safetensors::tensor::{Dtype, TensorView, serialize_to_file};
+        let tensor = TensorView::new(Dtype::F32, vec![1], &[0; 4]).unwrap();
+        serialize_to_file(
+            [("lm_head.weight", tensor)],
+            None,
+            &dir.join("model.safetensors"),
+        )
+        .unwrap();
+        assert!(!has_qwen3_next_mtp_weights(dir).unwrap());
+    }
+
+    #[test]
     fn qwen_mtp_sanitize_remaps_and_shifts_norms() {
         let config = tiny_config();
         let mut weights = HashMap::from([
@@ -409,7 +543,7 @@ mod tests {
             ),
         ]);
 
-        sanitize_qwen3_next_mtp_weights(&mut weights, &config).unwrap();
+        sanitize_qwen3_next_mtp_weights(&mut weights, &config, true).unwrap();
         assert!(weights.contains_key("model.pre_fc_norm_hidden.weight"));
         assert!(weights.contains_key("model.layers.0.self_attn.q_norm.weight"));
         let shifted = weights

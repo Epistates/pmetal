@@ -6,6 +6,7 @@
 #             lockfile entries behind a compatible release, per workspace
 #   bun       the GUI's JS dependencies and the pinned bun itself
 #   MLX       the bridge's pin against the latest release and upstream main
+#   Metal-cpp Apple header release used by the MLX build
 #   Rust      rust-toolchain.toml against the latest stable
 #   maturin   the pyproject floor against the latest release
 #   actions   each pinned `uses:` in .github/workflows against the newest release
@@ -36,9 +37,13 @@ fi
 
 section "cargo: lockfile entries behind a compatible release"
 for dir in "${CARGO_DIRS[@]}"; do
-    out=$(cargo update --manifest-path "$dir/Cargo.toml" --dry-run --verbose 2>&1 |
-        grep -E '^ *(Updating|Unchanged) [a-z]' | grep -v 'crates.io index' || true)
-    updatable=$(grep -c 'Updating' <<<"$out" || true)
+    if ! report=$(cargo update --manifest-path "$dir/Cargo.toml" --dry-run --verbose 2>&1); then
+        printf '%s\n' "-- $dir: update check failed" "$report" >&2
+        continue
+    fi
+    out=$(grep -E '^ *(Updating|Unchanged|Adding|Removing|Downgrading) [a-z]' <<<"$report" |
+        grep -v 'crates.io index' || true)
+    updatable=$(grep -Ec '^ *(Updating|Adding|Removing|Downgrading) ' <<<"$out" || true)
     held=$(grep 'Unchanged' <<<"$out" || true)
     echo "-- $dir: $updatable updatable by \`cargo update\`"
     if [[ -n $held ]]; then
@@ -67,10 +72,30 @@ latest_tag_sha=$(awk -v t="refs/tags/$latest_tag^{}" -v l="refs/tags/$latest_tag
 echo "pinned:         $pin"
 echo "latest release: $latest_tag ($latest_tag_sha)"
 echo "main:           $main_sha"
-if [[ $pin == "$main_sha" || $pin == "$latest_tag" || $pin == "$latest_tag_sha" ]]; then
+if [[ -z "$pin" || -z "$latest_tag_sha" ]]; then
+    echo "could not resolve MLX revisions"
+elif [[ $pin == "$main_sha" || $pin == "$latest_tag" || $pin == "$latest_tag_sha" ]]; then
     echo "up to date"
 else
     echo "behind: compare https://github.com/ml-explore/mlx/compare/$pin...main"
+fi
+
+section "Metal-cpp"
+pin=$(sed -nE 's|.*apple/metal-cpp/tar.gz/([0-9a-f]{40})$|\1|p' crates/pmetal-runtime/cmake/CMakeLists.txt)
+refs=$(git ls-remote --tags https://github.com/apple/metal-cpp.git 'refs/tags/release/metal-cpp_macOS*')
+latest=$(awk '$2 !~ /\^\{\}$/ { print $2 }' <<<"$refs" |
+    sed -nE 's|^refs/tags/release/metal-cpp_macOS([0-9.]+)_iOS[0-9.]+$|\1|p' | sort -V | tail -1)
+sha=$(awk -v tag="refs/tags/release/metal-cpp_macOS${latest}_iOS" '
+    index($2, tag) == 1 { if ($2 ~ /\^\{\}$/) peeled=$1; else plain=$1 }
+    END { print peeled ? peeled : plain }' <<<"$refs")
+echo "pinned:         $pin"
+echo "latest release: $latest ($sha)"
+if [[ -z "$sha" || -z "$pin" ]]; then
+    echo "could not resolve Metal-cpp revisions"
+elif [[ $pin == "$sha" ]]; then
+    echo "up to date"
+else
+    echo "behind: compare https://github.com/apple/metal-cpp/compare/$pin...$sha"
 fi
 
 section "Rust toolchain"
@@ -112,8 +137,12 @@ done
 # platform's, none of which is compiled here.
 section "duplicate crate versions (distinct versions per crate name, macOS build graph)"
 for dir in "${CARGO_DIRS[@]}"; do
-    cargo tree --manifest-path "$dir/Cargo.toml" --duplicates --all-features \
-        --target aarch64-apple-darwin -e normal,build,dev --prefix none 2>/dev/null |
+    if ! tree=$(cargo tree --locked --manifest-path "$dir/Cargo.toml" --duplicates --all-features \
+        --target aarch64-apple-darwin -e normal,build,dev --prefix none); then
+        echo "-- $dir: dependency tree unavailable" >&2
+        continue
+    fi
+    printf '%s\n' "$tree" |
         awk '/^[A-Za-z0-9_-]+ v[0-9]/ { print $1, $2 }' | sort -u |
         awk -v d="$dir" '{ c[$1]++ } END {
             for (k in c) if (c[k] > 1) { crates++; extra += c[k] - 1 }

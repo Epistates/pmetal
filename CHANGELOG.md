@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-24
+
+### Added
+
+- Added local inference sweeps with deterministic retrieval checks, token comparisons and separate prefill and decode timings.
+- Added reranking, server administration, SSD prefix caching, heterogeneous cluster planning and Metal 4 kernels.
+
+### Fixed
+
+- Corrected Qwen4 normalization for wrapped MLX checkpoints and sparse attention at long context lengths. Qwen4 DFlash2 now verifies one token at a time by default. Experimental block verification can diverge from greedy output.
+- Corrected benchmark decode rates to exclude the first token already timed in prefill. Earlier rates for 64 tokens included one extra token.
+- Hardened tokenizer loading, cache validation, training and distributed execution. Updated Python job types and chat template support.
+
+### Changed
+
+- Updated the bundled MLX runtime to 0.33.0 and refreshed Rust, Python and desktop dependencies.
+
 ## [0.9.0] - 2026-12-15
 
 ### Added

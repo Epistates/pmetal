@@ -26,17 +26,9 @@ use crate::InlineArray;
 use crate::compat::Dtype;
 
 use super::attention::{DecodeShape, Visibility, decode_attention};
-use super::config::{TurboQuantConfig, eviction_chunk};
+use super::config::{ENCODE_PIECE_TOKENS, FRAME_MIN_TOKENS, TurboQuantConfig};
 use super::state::TurboQuantState;
 use super::store::{ColdStore, DenseStore, KeyFrame};
-
-/// Tokens quantized per piece when a long run of them is (a prompt, a large
-/// eviction): 4096 tokens of 8 KV heads at head dimension 128 rotate through
-/// 17 MB of f32.
-const ENCODE_PIECE_TOKENS: usize = 4096;
-
-/// The fewest tokens the key frame is calibrated from.
-const FRAME_MIN_TOKENS: usize = 16;
 
 /// Shape of what the cache holds, fixed by the first append.
 #[derive(Debug, Clone, Copy)]
@@ -270,11 +262,7 @@ impl QuantizedKvCache {
                 layout.value_dim
             )));
         }
-        let conditioned = self.config.center_keys || self.config.scale_key_channels;
-        let ring_capacity = self.config.recent_window.map_or_else(
-            || if conditioned { FRAME_MIN_TOKENS } else { 0 },
-            |w| w + eviction_chunk(w),
-        );
+        let ring_capacity = self.config.ring_capacity()?;
         self.dense = Some(DenseStore::new(
             layout.kv_rows(),
             layout.dim,
@@ -340,7 +328,7 @@ impl QuantizedKvCache {
             let rest_v = slice_tokens(&values, layout, to_sink, seq, false);
             match window {
                 None => {
-                    let conditioned = self.config.center_keys || self.config.scale_key_channels;
+                    let conditioned = self.config.conditions_keys();
                     let need_frame =
                         conditioned && self.cold.as_ref().is_some_and(|c| c.frame.is_none());
                     if need_frame && ring_len + rest < FRAME_MIN_TOKENS {
@@ -421,7 +409,7 @@ impl QuantizedKvCache {
         // rotated into f32 and packed, and its temporaries are released
         // before the next, so a long prompt never holds more than a piece's.
         cold.reserve(&state.keys, &state.values, n);
-        let conditioned = self.config.center_keys || self.config.scale_key_channels;
+        let conditioned = self.config.conditions_keys();
         if conditioned && cold.frame.is_none() {
             // Calibrated on the first tokens that go cold. Any frame gives
             // exact attention; this one removes the component the keys share

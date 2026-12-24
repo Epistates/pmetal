@@ -31,7 +31,7 @@ use pmetal_lora::TrainableModel;
 use pmetal_models::dispatcher::CceLoss;
 use pmetal_runtime::compat::{
     Array, Dtype, Exception, nn, ops,
-    optimizers::{Optimizer, Updatable},
+    optimizers::{Optimizer, StatefulOptimizer, Updatable},
 };
 use pmetal_runtime::nn::with_training_mode;
 
@@ -352,8 +352,20 @@ impl DistillationTrainer {
         self.loop_state.add_callback(callback);
     }
 
-    /// Resume at micro-batch `step` of epoch `epoch`.
+    /// Restore weights, optimizer state and loader position from the latest
+    /// checkpoint. Use the same dataset, seed, model and training configuration.
+    /// Older weight-only checkpoints resume with fresh optimizer moments.
+    pub fn resume_from<S: TrainableModel>(
+        &mut self,
+        student: &mut S,
+        manager: &CheckpointManager,
+    ) -> Result<bool> {
+        self.loop_state.resume_from(student, manager)
+    }
+
+    /// Resume after `step` global micro-batches, last trained in zero-based `epoch`.
     pub fn set_progress(&mut self, step: usize, epoch: usize) {
+        self.loop_state.pending_resume = None;
         self.loop_state.set_step(step);
         self.loop_state.set_epoch(epoch);
     }
@@ -385,7 +397,12 @@ impl DistillationTrainer {
             .max(1);
         let total_micro = self.loop_state.plan_schedule(micro_batches, accum);
         optimizer.set_learning_rate(self.loop_state.get_learning_rate());
-        (total_micro, total_micro / accum)
+        (
+            total_micro,
+            self.loop_state
+                .schedule_total_steps
+                .expect("schedule planned"),
+        )
     }
 
     /// The distillation loss of `student_logits` against `signal`.
@@ -953,6 +970,20 @@ impl DistillationTrainer {
         let mut best_loss = f64::MAX;
 
         let (total_micro, total_steps) = self.plan_schedule(&train_dataset, &mut optimizer);
+        if self.loop_state.reached_max_steps() || self.loop_state.epoch >= num_epochs {
+            student.set_training(false);
+            return Ok(());
+        }
+        let mut saved_loader = None;
+        if let Some(state) = self.loop_state.pending_resume.take() {
+            if let Some(moments) = state.optimizer {
+                optimizer.import_state(&moments).map_err(SftError::Mlx)?;
+                optimizer.train_weights(student);
+            }
+            saved_loader = state.loader;
+        } else if self.loop_state.step > 0 {
+            tracing::warn!("Resuming distillation without saved optimizer moments");
+        }
         let on_policy = self
             .on_policy
             .clone()
@@ -965,13 +996,14 @@ impl DistillationTrainer {
 
         let max_steps = self.loop_state.config.training.max_steps;
         let start_epoch = self.loop_state.epoch;
-        let batches_per_epoch = total_micro / num_epochs.max(1);
-        let resume_in_epoch = if batches_per_epoch > 0 {
-            self.loop_state.step % batches_per_epoch
-        } else {
-            self.loop_state.step
-        };
-        let mut skipped_micro = 0usize;
+        // Checkpoints count global micro-batches. A schedule capped by max_steps
+        // can be shorter than one epoch, and an end-of-epoch checkpoint must
+        // skip every batch of that epoch.
+        let batches_per_epoch = self.loop_state.micro_batches_per_epoch(&train_dataset);
+        let resume_in_epoch = self
+            .loop_state
+            .step
+            .saturating_sub(start_epoch.saturating_mul(batches_per_epoch));
 
         student.set_training(true);
 
@@ -986,20 +1018,35 @@ impl DistillationTrainer {
         );
 
         'epochs: for epoch in start_epoch..num_epochs {
+            if self.loop_state.reached_max_steps() {
+                break;
+            }
             self.loop_state.epoch = epoch;
 
             if epoch > 0 {
-                dataloader.reset(Some(seed + epoch as u64));
+                dataloader.reset(Some(seed.wrapping_add(epoch as u64)));
             }
 
+            if let Some(state) = saved_loader.take() {
+                dataloader
+                    .restore(state)
+                    .map_err(|e| config_error(e.to_string()))?;
+            } else if epoch == start_epoch && resume_in_epoch > 0 {
+                let mut state = dataloader.state();
+                let config = &self.loop_state.config.dataloader;
+                state.position = resume_in_epoch.saturating_mul(config.batch_size.max(1));
+                if resume_in_epoch == batches_per_epoch {
+                    // A short final batch does not occupy batch_size samples.
+                    continue;
+                }
+                dataloader
+                    .restore(state)
+                    .map_err(|e| config_error(e.to_string()))?;
+            }
             while let Some(corpus_batch) = dataloader
                 .try_next_batch()
                 .map_err(|e| config_error(e.to_string()))?
             {
-                if epoch == start_epoch && skipped_micro < resume_in_epoch {
-                    skipped_micro += 1;
-                    continue;
-                }
                 let step_start = std::time::Instant::now();
 
                 // The student's own samples for a share of the batches.
@@ -1144,7 +1191,16 @@ impl DistillationTrainer {
                         if let Some(loss) = eval_loss {
                             metadata = metadata.with_best_val_loss(loss);
                         }
-                        let save_res = manager.save_checkpoint(&lora_params, &metadata, is_best);
+                        let state = crate::checkpoint::TrainState {
+                            optimizer: Some(optimizer.export_state()),
+                            loader: Some(dataloader.state()),
+                        };
+                        let save_res = manager.save_checkpoint_with_state(
+                            &lora_params,
+                            &metadata,
+                            is_best,
+                            &state,
+                        );
                         optimizer.train_weights(student);
                         save_res?;
                     }
@@ -1584,6 +1640,78 @@ mod tests {
                 .build(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn distillation_flushes_a_short_final_accumulation() {
+        let mut trainer = distill_config(Default::default());
+        trainer
+            .loop_state
+            .config
+            .training
+            .gradient_accumulation_steps = 3;
+        trainer.loop_state.config.training.num_epochs = 1;
+        let mut teacher = pmetal_models::DynamicModel::from_config(CONFIG).unwrap();
+        let mut student = student_model();
+        let before = adapter_values(&student);
+        trainer
+            .run(&mut student, &mut teacher, corpus(), None, None)
+            .unwrap();
+        assert_eq!(trainer.loop_state.current_step(), 2);
+        assert_eq!(trainer.loop_state.optimizer_steps_taken(), 1);
+        assert_ne!(before, adapter_values(&student));
+    }
+
+    #[test]
+    fn distillation_checkpoint_replays_optimizer_and_shuffled_loader() {
+        let make_trainer = |limit| {
+            let mut trainer = distill_config(Default::default());
+            trainer.loop_state.config.training.max_steps = Some(limit);
+            trainer.loop_state.config.dataloader.shuffle = true;
+            trainer.loop_state.config.checkpoint_every = 3;
+            trainer
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CheckpointManager::new(dir.path()).unwrap();
+        let mut teacher = pmetal_models::DynamicModel::from_config(CONFIG).unwrap();
+        let mut student = student_model();
+        // Keep the identical frozen backbone and reload step 3 after training
+        // through step 5. Only the third step is a checkpoint boundary.
+        make_trainer(5)
+            .run(&mut student, &mut teacher, corpus(), None, Some(&manager))
+            .unwrap();
+        let expected = adapter_values(&student);
+        let mut resumed = make_trainer(5);
+        assert!(resumed.resume_from(&mut student, &manager).unwrap());
+        assert_eq!(resumed.loop_state.step, 3);
+        assert_ne!(adapter_values(&student), expected);
+        resumed
+            .run(&mut student, &mut teacher, corpus(), None, None)
+            .unwrap();
+        assert_eq!(adapter_values(&student), expected);
+    }
+
+    #[test]
+    fn distillation_resume_skips_the_completed_epoch_even_with_a_step_cap() {
+        let mut trainer = distill_config(Default::default());
+        trainer.loop_state.config.training.num_epochs = 3;
+        trainer.loop_state.config.training.max_steps = Some(5);
+        // Two batches per epoch, both completed. The capped schedule spans
+        // fewer batches than the complete dataset across all epochs.
+        trainer.set_progress(2, 0);
+        let mut teacher = pmetal_models::DynamicModel::from_config(CONFIG).unwrap();
+        let mut student = student_model();
+        trainer
+            .run(&mut student, &mut teacher, corpus(), None, None)
+            .unwrap();
+        assert_eq!(trainer.loop_state.current_step(), 5);
+        assert_eq!(trainer.loop_state.epoch, 2);
+        let before = adapter_values(&student);
+        trainer
+            .run(&mut student, &mut teacher, corpus(), None, None)
+            .unwrap();
+        assert_eq!(trainer.loop_state.current_step(), 5);
+        assert_eq!(before, adapter_values(&student));
     }
 
     /// The student's distillation loss on the corpus, against the live

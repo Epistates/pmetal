@@ -5,6 +5,7 @@
 //! This module provides typed GPU buffers that work with Metal's unified memory,
 //! enabling zero-copy interop with MLX and CPU code.
 
+use block2::RcBlock;
 use half::f16;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -85,26 +86,16 @@ impl BufferUsage {
 pub struct MetalBuffer<T: Copy + FromBytes + IntoBytes> {
     /// Keeps `buffer` pinned in `MetalContext`'s residency set until all handles drop.
     ///
-    /// MUST stay declared BEFORE `buffer` and `backing`: Rust drops struct fields
-    /// in declaration order, ensuring the buffer is unregistered from
-    /// `MTLResidencySet` before the `MTLBuffer` and any zero-copy backing owner
-    /// are released.
+    /// Drop the residency ticket before releasing the Metal allocation.
     residency: Option<Arc<ResidencyTicket>>,
-    /// The underlying Metal buffer.
-    ///
-    /// MUST stay declared BEFORE `backing`: Rust drops struct fields in
-    /// declaration order, ensuring Metal releases any zero-copy reference before
-    /// the backing owner is dropped.
+    /// Metal holds the backing owner of a zero-copy buffer via its deallocator.
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     /// Number of elements in the buffer.
     len: usize,
     /// Buffer usage mode.
     usage: BufferUsage,
-    /// Reference-counted backing owner shared across `Clone` and `reinterpret`
-    /// handles so zero-copy external memory stays alive and safe mutable slice
-    /// accessors (`as_mut_slice`, `copy_from_slice`) can enforce unique CPU
-    /// ownership at runtime to prevent `&mut` aliasing UB.
-    backing: Arc<dyn std::any::Any + Send + Sync>,
+    /// Shared by clones and reinterpretations for unique CPU access checks.
+    handles: Arc<()>,
     /// Whether CPU mutable views are disallowed (e.g. read-only mmap zero-copy).
     read_only: bool,
     /// Phantom data for type safety.
@@ -125,7 +116,7 @@ impl<T: Copy + FromBytes + IntoBytes> Clone for MetalBuffer<T> {
             buffer: self.buffer.clone(),
             len: self.len,
             usage: self.usage,
-            backing: Arc::clone(&self.backing),
+            handles: Arc::clone(&self.handles),
             read_only: self.read_only,
             _phantom: PhantomData,
         }
@@ -148,7 +139,6 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
         buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
         len: usize,
         usage: BufferUsage,
-        backing: Arc<dyn std::any::Any + Send + Sync>,
         read_only: bool,
     ) -> Self {
         let residency = if buffer.length() >= RESIDENCY_THRESHOLD_BYTES {
@@ -161,7 +151,7 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
             buffer,
             len,
             usage,
-            backing,
+            handles: Arc::new(()),
             read_only,
             _phantom: PhantomData,
         }
@@ -200,14 +190,7 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
                 reason: "Device returned null".to_string(),
             })?;
 
-        Ok(Self::wrap_buffer(
-            ctx,
-            buffer,
-            len,
-            usage,
-            Arc::new(()),
-            false,
-        ))
+        Ok(Self::wrap_buffer(ctx, buffer, len, usage, false))
     }
 
     /// Create a new buffer initialized with zeros.
@@ -287,14 +270,7 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
             reason: "Device returned null".to_string(),
         })?;
 
-        Ok(Self::wrap_buffer(
-            ctx,
-            buffer,
-            data.len(),
-            usage,
-            Arc::new(()),
-            false,
-        ))
+        Ok(Self::wrap_buffer(ctx, buffer, data.len(), usage, false))
     }
 
     /// Wrap an existing page-aligned unified-memory allocation as a zero-copy
@@ -302,8 +278,9 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
     ///
     /// Both `ptr` and `len * size_of::<T>()` must be non-zero multiples of
     /// [`APPLE_PAGE_SIZE`] (16 KiB) on Apple Silicon. `backing` is retained by
-    /// the returned `MetalBuffer` and dropped strictly after the `MTLBuffer`
-    /// handle is released.
+    /// Metal until the last native reference is released, even when a command
+    /// buffer outlives the Rust wrapper. Writable buffers require an exclusive
+    /// owner (no other strong or weak references at construction).
     ///
     /// # Safety
     /// - `ptr` must point to at least `len * size_of::<T>()` valid initialized
@@ -315,7 +292,7 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
         ctx: &MetalContext,
         ptr: NonNull<T>,
         len: usize,
-        backing: Arc<B>,
+        mut backing: Arc<B>,
         read_only: bool,
     ) -> Result<Self> {
         if len == 0 {
@@ -357,16 +334,26 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
         };
         let options = usage.to_metal_options();
 
-        // SAFETY: Caller guarantees `ptr` is valid for `size_bytes` bytes over
-        // the lifetime of `backing` (dropped after `buffer`), and both address
-        // and length are verified 16 KiB page-aligned for Metal UMA.
+        if !read_only && Arc::get_mut(&mut backing).is_none() {
+            return Err(MetalError::InvalidConfig(
+                "Writable zero-copy Metal buffers require exclusive backing ownership".into(),
+            ));
+        }
+
+        // A retained MTLBuffer or in-flight command may outlive every Rust
+        // handle. Metal copies the block and releases it after the final use.
+        let release = RcBlock::new(move |_: NonNull<std::ffi::c_void>, _: usize| {
+            let _keep_alive = &backing;
+        });
+        // SAFETY: the caller guarantees initialized storage for the lifetime
+        // of the captured owner. Address and length are page-aligned above.
         let buffer = unsafe {
             ctx.device()
                 .newBufferWithBytesNoCopy_length_options_deallocator(
                     ptr.cast(),
                     size_bytes,
                     options,
-                    None,
+                    Some(&release),
                 )
         }
         .ok_or_else(|| MetalError::BufferCreation {
@@ -374,9 +361,7 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
             reason: "Device returned null for newBufferWithBytesNoCopy".to_string(),
         })?;
 
-        Ok(Self::wrap_buffer(
-            ctx, buffer, len, usage, backing, read_only,
-        ))
+        Ok(Self::wrap_buffer(ctx, buffer, len, usage, read_only))
     }
 
     /// Get the number of elements in the buffer.
@@ -456,7 +441,7 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
             buffer: self.buffer.clone(),
             len: self.len,
             usage: self.usage,
-            backing: Arc::clone(&self.backing),
+            handles: Arc::clone(&self.handles),
             read_only: self.read_only,
             _phantom: PhantomData,
         }
@@ -524,7 +509,7 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
             "Cannot get mutable slice of read-only MetalBuffer"
         );
         assert!(
-            Arc::get_mut(&mut self.backing).is_some(),
+            Arc::get_mut(&mut self.handles).is_some(),
             "Cannot get mutable slice of aliased MetalBuffer (drop cloned/reinterpreted handles first)"
         );
         // SAFETY: `self.usage != Private`, `!self.read_only`, and `Arc::get_mut`
@@ -591,7 +576,7 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
             ));
         }
 
-        if Arc::get_mut(&mut self.backing).is_none() {
+        if Arc::get_mut(&mut self.handles).is_none() {
             return Err(MetalError::InvalidConfig(
                 "Cannot copy into aliased MetalBuffer".to_string(),
             ));
@@ -857,6 +842,40 @@ mod tests {
         cmd.commit();
         cmd.waitUntilCompleted();
         assert_eq!(gpu_copy.as_slice(), no_copy.as_slice());
+    }
+
+    #[test]
+    fn retained_native_buffer_keeps_zero_copy_storage_alive() {
+        let ctx = MetalContext::new().unwrap();
+        let elems = APPLE_PAGE_SIZE / mem::size_of::<f32>();
+        let (backing, ptr) = PageAlignedBacking::new_f32(elems, |_| 1.0);
+        let weak = Arc::downgrade(&backing);
+        // SAFETY: the owner keeps this page of initialized floats alive.
+        let buffer =
+            unsafe { MetalBuffer::from_ptr_no_copy(&ctx, ptr, elems, backing, true) }.unwrap();
+        let retained = buffer.as_retained();
+        drop(buffer);
+        assert!(weak.upgrade().is_some());
+        drop(retained);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn writable_zero_copy_buffers_require_unique_access() {
+        let ctx = MetalContext::new().unwrap();
+        let elems = APPLE_PAGE_SIZE / mem::size_of::<f32>();
+        let (backing, ptr) = PageAlignedBacking::new_f32(elems, |_| 1.0);
+        // SAFETY: no external reads or writes to this initialized page.
+        let aliased =
+            unsafe { MetalBuffer::from_ptr_no_copy(&ctx, ptr, elems, backing.clone(), false) };
+        assert!(aliased.is_err());
+        let mut buffer =
+            unsafe { MetalBuffer::from_ptr_no_copy(&ctx, ptr, elems, backing, false) }.unwrap();
+        let clone = buffer.clone();
+        assert!(buffer.copy_from_slice(&vec![2.0; elems]).is_err());
+        drop(clone);
+        buffer.as_mut_slice()[0] = 3.0;
+        assert_eq!(buffer.as_slice()[0], 3.0);
     }
 
     #[test]

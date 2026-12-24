@@ -75,6 +75,11 @@ check:
 build-cli:
     PMETAL_MLX_STATIC=1 cargo build --release -p pmetal --features serve,mcp
 
+# Check local checkpoints serially on Metal, with per-model logs.
+[positional-arguments]
+inference-sweep *args:
+    python3 scripts/inference_sweep.py --build "$@"
+
 # Typecheck and build the GUI frontend.
 #
 # The Rust side needs this first: `tauri::generate_context!` embeds
@@ -174,7 +179,7 @@ _python-stub mode:
     set -euo pipefail
     venv=$PWD/target/py-stub-venv
     [ -x $venv/bin/python ] || uv venv -q -p 3.12 $venv
-    [ -x $venv/bin/maturin ] || uv pip install -q -p $venv/bin/python "maturin>=1.16,<2.0"
+    [ -x $venv/bin/maturin ] || uv pip install -q -p $venv/bin/python "maturin>=1.17,<2.0"
     cd crates/pmetal-py
     VIRTUAL_ENV=$venv $venv/bin/maturin develop -q --profile dev
     $venv/bin/python stub.py {{mode}}

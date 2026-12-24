@@ -68,6 +68,12 @@ fn bad(path: &Path, what: impl std::fmt::Display) -> PMetalError {
 /// well formed and that the file is exactly as long as it declares. A file cut
 /// short by an interrupted transfer fails this, whatever its tail holds.
 pub fn summarize_safetensors(path: &Path) -> Result<SafetensorsSummary> {
+    summarize_shard(path, &[])
+}
+
+/// Check the index against the same header we read for the summary. Other
+/// tensors in the shard may be unreferenced (e.g. a tied weight).
+pub(crate) fn summarize_shard(path: &Path, required: &[&str]) -> Result<SafetensorsSummary> {
     let mut file = std::fs::File::open(path)?;
     let file_bytes = file.metadata()?.len();
     let mut len = [0u8; 8];
@@ -82,68 +88,13 @@ pub fn summarize_safetensors(path: &Path) -> Result<SafetensorsSummary> {
     }
     let mut header = vec![0u8; header_len as usize];
     file.read_exact(&mut header)?;
-    summarize_header(&header, file_bytes, path)
-}
-
-fn summarize_header(header: &[u8], file_bytes: u64, path: &Path) -> Result<SafetensorsSummary> {
-    let value: serde_json::Value = serde_json::from_slice(header)
-        .map_err(|e| bad(path, format!("header is not JSON: {e}")))?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| bad(path, "header is not a JSON object"))?;
-    let data_len = file_bytes - 8 - header.len() as u64;
-
-    let mut summary = SafetensorsSummary {
-        file_bytes,
-        ..Default::default()
-    };
-    let mut end_of_data = 0u64;
-    for (name, tensor) in object {
-        if name == "__metadata__" {
-            continue;
-        }
-        let dtype = tensor
-            .get("dtype")
-            .and_then(|d| d.as_str())
-            .ok_or_else(|| bad(path, format!("tensor `{name}` has no dtype")))?;
-        let bits = dtype_bits(dtype).ok_or_else(|| {
-            bad(
-                path,
-                format!("tensor `{name}` has the unknown dtype {dtype}"),
-            )
-        })?;
-        let elements = tensor
-            .get("shape")
-            .and_then(|s| s.as_array())
-            .ok_or_else(|| bad(path, format!("tensor `{name}` has no shape")))?
-            .iter()
-            .try_fold(1u64, |acc, d| d.as_u64().and_then(|d| acc.checked_mul(d)))
-            .ok_or_else(|| bad(path, format!("tensor `{name}` has an invalid shape")))?;
-        let offsets = tensor
-            .get("data_offsets")
-            .and_then(|o| o.as_array())
-            .filter(|o| o.len() == 2)
-            .and_then(|o| Some((o[0].as_u64()?, o[1].as_u64()?)))
-            .ok_or_else(|| bad(path, format!("tensor `{name}` has invalid data_offsets")))?;
-        let bytes = elements
-            .checked_mul(bits)
-            .map(|b| b.div_ceil(8))
-            .ok_or_else(|| bad(path, format!("tensor `{name}` has an invalid shape")))?;
-        if offsets.1 < offsets.0 || offsets.1 - offsets.0 != bytes {
-            return Err(bad(
-                path,
-                format!(
-                    "tensor `{name}` declares {bytes} bytes but its offsets span {}",
-                    offsets.1.saturating_sub(offsets.0)
-                ),
-            ));
-        }
-        end_of_data = end_of_data.max(offsets.1);
-        let slot = summary.by_dtype.entry(dtype.to_owned()).or_default();
-        slot.elements += elements;
-        slot.bytes += bytes;
-        summary.tensors += 1;
-    }
+    // Metadata deserialization checks shape products, packed dtypes and
+    // contiguous, non-overlapping ranges in offset order. No weight data
+    // needs to be mapped or read.
+    let metadata: safetensors::tensor::Metadata = serde_json::from_slice(&header)
+        .map_err(|e| bad(path, format!("invalid safetensors header: {e}")))?;
+    let data_len = file_bytes - 8 - header_len;
+    let end_of_data = metadata.data_len() as u64;
     if end_of_data != data_len {
         return Err(bad(
             path,
@@ -152,6 +103,22 @@ fn summarize_header(header: &[u8], file_bytes: u64, path: &Path) -> Result<Safet
                  the transfer was cut short or the file is damaged"
             ),
         ));
+    }
+    for name in required {
+        if metadata.info(name).is_none() {
+            return Err(bad(path, format!("missing indexed tensor `{name}`")));
+        }
+    }
+    let tensors = metadata.tensors();
+    let mut summary = SafetensorsSummary {
+        file_bytes,
+        tensors: tensors.len(),
+        ..Default::default()
+    };
+    for info in tensors.values() {
+        let slot = summary.by_dtype.entry(info.dtype.to_string()).or_default();
+        slot.elements += info.shape.iter().product::<usize>() as u64;
+        slot.bytes += (info.data_offsets.1 - info.data_offsets.0) as u64;
     }
     Ok(summary)
 }
@@ -222,6 +189,53 @@ mod tests {
         std::fs::write(&path, &full[..full.len() - 10]).unwrap();
         let err = summarize_safetensors(&path).unwrap_err().to_string();
         assert!(err.contains("cut short"), "{err}");
+    }
+
+    #[test]
+    fn reference_packed_scalar_and_zero_length_layouts_are_valid() {
+        use safetensors::tensor::{Dtype, TensorView};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("packed.safetensors");
+        let tensors = [
+            (
+                "packed",
+                TensorView::new(Dtype::F4, vec![4], &[0; 2]).unwrap(),
+            ),
+            (
+                "scale",
+                TensorView::new(Dtype::F32, vec![], &[0; 4]).unwrap(),
+            ),
+            (
+                "empty",
+                TensorView::new(Dtype::U8, vec![4, 0], &[]).unwrap(),
+            ),
+        ];
+        let bytes = safetensors::serialize(tensors, None).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let summary = summarize_safetensors(&path).unwrap();
+        assert_eq!(summary.tensors, 3);
+        assert_eq!(summary.elements(), 5);
+        assert_eq!(summary.data_bytes(), 6);
+        assert_eq!(summary.by_dtype["F4"].bytes, 2);
+    }
+
+    #[test]
+    fn file_length_alone_does_not_validate_a_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.safetensors");
+        for (start, end) in [(1, 3), (3, 5)] {
+            let header = serde_json::to_vec(&serde_json::json!({
+                "a": {"dtype":"U8", "shape":[2], "data_offsets":[0,2]},
+                "b": {"dtype":"U8", "shape":[2], "data_offsets":[start,end]}
+            }))
+            .unwrap();
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(header);
+            bytes.extend(vec![0u8; end]);
+            std::fs::write(&path, bytes).unwrap();
+            assert!(summarize_safetensors(&path).is_err());
+        }
     }
 
     #[test]

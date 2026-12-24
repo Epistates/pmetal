@@ -15,7 +15,7 @@ use pmetal_runtime::compat::nn::Linear;
 use pmetal_runtime::compat::{Array, Dtype, ops};
 use pmetal_runtime::inline_array::clear_cache;
 use serde::{Deserialize, Serialize};
-use tokenizers::{PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
+use tokenizers::{EncodeOptions, Encoding, PaddingParams, Tokenizer, TruncationParams};
 
 use crate::error::{ImageError, Result};
 use crate::kandinsky_dit::QuantizationMode;
@@ -23,6 +23,64 @@ use crate::weights::{
     cast_if_needed, ensure_all_consumed, expect_shape, load_component_tensors,
     load_linear_maybe_quantized, maybe_quantize_linear, take_opt_tensor, take_tensor,
 };
+
+fn load_tokenizer(path: Option<&Path>) -> Result<Option<Tokenizer>> {
+    path.map(|path| {
+        tokenizers::from_file(path)
+            .map_err(|e| ImageError::Tokenizer(format!("failed to load {}: {e}", path.display())))
+    })
+    .transpose()
+}
+
+/// Override tokenizer.json's defaults for this call only. The tokenizer
+/// reserves room for post-processor tokens before truncating (CLIP BOS/EOS,
+/// T5 EOS), then pads on the right. Raw from_tensors callers may instead
+/// choose to inherit the tokenizer's own options.
+fn prompt_encoding(
+    tokenizer: &Tokenizer,
+    prompt: impl Into<tokenizers::Inputs>,
+    length: Option<usize>,
+    pad_id: u32,
+    pad_token: &str,
+) -> Result<Encoding> {
+    let mut options = EncodeOptions::default();
+    if let Some(n) = length {
+        if !(1..=i32::MAX as usize).contains(&n) {
+            return Err(ImageError::Tokenizer(format!("invalid prompt length {n}")));
+        }
+        options = options
+            .with_truncation(TruncationParams::new(n))
+            .with_padding(
+                PaddingParams::fixed(n)
+                    .with_pad_id(pad_id)
+                    .with_pad_token(pad_token),
+            );
+    }
+    let encoding = tokenizer
+        .encode(prompt, &options)
+        .wait()
+        .map_err(|e| ImageError::Tokenizer(e.to_string()))?
+        .pop()
+        .ok_or_else(|| ImageError::Tokenizer("missing prompt encoding".into()))?;
+    if let Some(n) = length
+        && encoding.len() != n
+    {
+        return Err(ImageError::Tokenizer(format!(
+            "prompt requires {} tokens after post-processing, expected {n}",
+            encoding.len()
+        )));
+    }
+    Ok(encoding)
+}
+
+/// Tokenizers 1.0 elides the mask when every token is valid. Never derive
+/// this mask by comparing token IDs: a padding ID may also be a real EOS.
+fn prompt_mask(encoding: &Encoding) -> Vec<i32> {
+    match encoding.attention_mask() {
+        Some(mask) => mask.iter().copied().map(i32::from).collect(),
+        None => vec![1; encoding.len()],
+    }
+}
 
 fn default_clip_vocab_size() -> usize {
     49408
@@ -293,6 +351,7 @@ impl ClipEncoderLayer {
 pub struct ClipTextModel {
     config: ClipTextConfig,
     tokenizer: Option<Tokenizer>,
+    prompt_length: Option<usize>,
     token_embedding: Array,
     position_embedding: Array,
     layers: Vec<ClipEncoderLayer>,
@@ -322,28 +381,11 @@ impl ClipTextModel {
         )?)?;
         let dtype = Dtype::Bfloat16;
         let mut tensors = load_component_tensors(text_encoder_dir, dtype)?;
-        let tokenizer = if let Some(tok_path) = tokenizer_json {
-            let mut tok = Tokenizer::from_file(tok_path).map_err(|e| {
-                ImageError::Tokenizer(format!("failed to load {}: {e}", tok_path.display()))
-            })?;
-            tok.with_padding(Some(PaddingParams {
-                strategy: PaddingStrategy::Fixed(cfg.max_position_embeddings),
-                direction: PaddingDirection::Right,
-                pad_to_multiple_of: None,
-                pad_id: cfg.pad_token_id,
-                pad_type_id: 0,
-                pad_token: "<|endoftext|>".to_string(),
-            }));
-            tok.with_truncation(Some(TruncationParams {
-                max_length: cfg.max_position_embeddings,
-                ..Default::default()
-            }))
-            .map_err(|e| ImageError::Tokenizer(format!("CLIP truncation config: {e}")))?;
-            Some(tok)
-        } else {
-            None
-        };
-        Self::from_tensors(cfg, &mut tensors, tokenizer, dtype, quant)
+        let tokenizer = load_tokenizer(tokenizer_json)?;
+        let prompt_length = cfg.max_position_embeddings;
+        let mut model = Self::from_tensors(cfg, &mut tensors, tokenizer, dtype, quant)?;
+        model.prompt_length = Some(prompt_length);
+        Ok(model)
     }
 
     /// Construct from pre-loaded weight tensors.
@@ -396,6 +438,7 @@ impl ClipTextModel {
         Ok(Self {
             config: cfg,
             tokenizer,
+            prompt_length: None,
             token_embedding,
             position_embedding,
             layers,
@@ -454,10 +497,14 @@ impl ClipTextModel {
         let tok = self.tokenizer.as_ref().ok_or_else(|| {
             ImageError::Tokenizer("ClipTextModel loaded without tokenizer.json".to_string())
         })?;
-        let encoding = tok
-            .encode(prompt, true)
-            .map_err(|e| ImageError::Tokenizer(format!("CLIP tokenize failed: {e}")))?;
-        let ids: Vec<i32> = encoding.get_ids().iter().map(|&id| id as i32).collect();
+        let encoding = prompt_encoding(
+            tok,
+            prompt,
+            self.prompt_length,
+            self.config.pad_token_id,
+            "<|endoftext|>",
+        )?;
+        let ids: Vec<i32> = encoding.ids().iter().map(|&id| id as i32).collect();
         let len = ids.len() as i32;
         let ids_arr = Array::from_slice(&ids, &[1, len]);
         self.forward_ids(&ids_arr)
@@ -882,6 +929,7 @@ impl T5Block {
 pub struct T5EncoderModel {
     config: T5Config,
     tokenizer: Option<Tokenizer>,
+    prompt_length: Option<usize>,
     shared: Array,
     blocks: Vec<T5Block>,
     final_layer_norm: Array,
@@ -910,28 +958,11 @@ impl T5EncoderModel {
         )?)?;
         let dtype = Dtype::Bfloat16;
         let mut tensors = load_component_tensors(text_encoder_dir, dtype)?;
-        let tokenizer = if let Some(tok_path) = tokenizer_json {
-            let mut tok = Tokenizer::from_file(tok_path).map_err(|e| {
-                ImageError::Tokenizer(format!("failed to load {}: {e}", tok_path.display()))
-            })?;
-            tok.with_padding(Some(PaddingParams {
-                strategy: PaddingStrategy::Fixed(max_length),
-                direction: PaddingDirection::Right,
-                pad_to_multiple_of: None,
-                pad_id: cfg.pad_token_id,
-                pad_type_id: 0,
-                pad_token: "<pad>".to_string(),
-            }));
-            tok.with_truncation(Some(TruncationParams {
-                max_length,
-                ..Default::default()
-            }))
-            .map_err(|e| ImageError::Tokenizer(format!("T5 truncation config: {e}")))?;
-            Some(tok)
-        } else {
-            None
-        };
-        Self::from_tensors(cfg, &mut tensors, tokenizer, dtype, quant)
+        let tokenizer = load_tokenizer(tokenizer_json)?;
+        let prompt_length = max_length;
+        let mut model = Self::from_tensors(cfg, &mut tensors, tokenizer, dtype, quant)?;
+        model.prompt_length = Some(prompt_length);
+        Ok(model)
     }
 
     /// Construct from pre-loaded weight tensors.
@@ -974,6 +1005,7 @@ impl T5EncoderModel {
         Ok(Self {
             config: cfg,
             tokenizer,
+            prompt_length: None,
             shared,
             blocks,
             final_layer_norm,
@@ -1028,19 +1060,28 @@ impl T5EncoderModel {
 
     /// Tokenize and encode `prompt` -> `(hidden_states [1, L, d_model], attention_mask [1, L])`.
     pub fn encode_prompt(&self, prompt: &str) -> Result<(Array, Array)> {
+        self.encode_prompt_inner(prompt, self.prompt_length)
+    }
+
+    /// Encode a prompt at a request-specific length, including EOS and
+    /// right padding. The stored tokenizer and default length are unchanged.
+    pub fn encode_prompt_with_length(&self, prompt: &str, length: usize) -> Result<(Array, Array)> {
+        self.encode_prompt_inner(prompt, Some(length))
+    }
+
+    fn encode_prompt_inner(&self, prompt: &str, length: Option<usize>) -> Result<(Array, Array)> {
         let tok = self.tokenizer.as_ref().ok_or_else(|| {
             ImageError::Tokenizer("T5EncoderModel loaded without tokenizer.json".to_string())
         })?;
-        let cleaned = clean_t5_prompt(prompt);
-        let encoding = tok
-            .encode(cleaned, true)
-            .map_err(|e| ImageError::Tokenizer(format!("T5 tokenize failed: {e}")))?;
-        let ids: Vec<i32> = encoding.get_ids().iter().map(|&id| id as i32).collect();
-        let mask: Vec<i32> = encoding
-            .get_attention_mask()
-            .iter()
-            .map(|&m| m as i32)
-            .collect();
+        let encoding = prompt_encoding(
+            tok,
+            clean_t5_prompt(prompt),
+            length,
+            self.config.pad_token_id,
+            "<pad>",
+        )?;
+        let ids: Vec<i32> = encoding.ids().iter().map(|&id| id as i32).collect();
+        let mask = prompt_mask(&encoding);
         let len = ids.len() as i32;
         let ids_arr = Array::from_slice(&ids, &[1, len]);
         let mask_arr = Array::from_slice(&mask, &[1, len]);
@@ -1052,6 +1093,37 @@ impl T5EncoderModel {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_lengths_are_per_call_and_keep_real_eos_visible() {
+        // A small tokenizer with a T5-style EOS postprocessor. The CLIP
+        // case reuses EOS for padding, while T5 uses the separate pad ID.
+        let tok = tokenizers::from_str(r#"{
+            "version":"1.0","truncation":null,"padding":null,"added_tokens":[],
+            "normalizer":null,"pre_tokenizer":{"type":"WhitespaceSplit"},
+            "post_processor":{
+                "type":"TemplateProcessing",
+                "single":[{"Sequence":{"id":"A","type_id":0}},{"SpecialToken":{"id":"</s>","type_id":0}}],
+                "pair":[{"Sequence":{"id":"A","type_id":0}},{"Sequence":{"id":"B","type_id":1}}],
+                "special_tokens":{"</s>":{"id":"</s>","ids":[1],"tokens":["</s>"]}}
+            },
+            "decoder":null,
+            "model":{"type":"WordLevel","vocab":{"<pad>":0,"</s>":1,"a":2,"b":3,"<unk>":4},"unk_token":"<unk>"}
+        }"#).unwrap();
+        let padded = prompt_encoding(&tok, "a", Some(4), 1, "</s>").unwrap();
+        assert_eq!(padded.ids(), &[2, 1, 1, 1]);
+        assert_eq!(prompt_mask(&padded), [1, 1, 0, 0]);
+        let truncated = prompt_encoding(&tok, "a b a b", Some(3), 0, "<pad>").unwrap();
+        assert_eq!(truncated.ids(), &[2, 3, 1]);
+        assert_eq!(prompt_mask(&truncated), [1, 1, 1]);
+        let empty = prompt_encoding(&tok, "", Some(3), 0, "<pad>").unwrap();
+        assert_eq!(empty.ids(), &[1, 0, 0]);
+        assert_eq!(prompt_mask(&empty), [1, 0, 0]);
+        let original = prompt_encoding(&tok, "b", None, 0, "<pad>").unwrap();
+        assert_eq!(original.ids(), &[3, 1]);
+        assert!(prompt_encoding(&tok, "a", Some(0), 0, "<pad>").is_err());
+        assert!(prompt_encoding(&tok, "a", Some(usize::MAX), 0, "<pad>").is_err());
+    }
 
     fn seeded_tensor(shape: &[i32], scale: f32, offset: usize) -> Array {
         let n: usize = shape.iter().map(|&d| d as usize).product();

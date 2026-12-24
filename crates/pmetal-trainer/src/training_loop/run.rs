@@ -76,6 +76,13 @@ impl TrainingLoop {
         let source = self.build_source(model, Arc::new(train_dataset))?;
         let total_micro_batches = self.plan_schedule(source.num_batches(), accum);
 
+        // A checkpoint at the step limit already holds evaluation weights.
+        // Returning before importing optimizer state preserves those weights.
+        if self.reached_max_steps() {
+            model.set_training(false);
+            return Ok(());
+        }
+
         tracing::info!(
             "Starting training: {} trainable params, batch_size={}, grad_accum={}, {} micro-batches per epoch",
             model.num_trainable_params(),
@@ -172,7 +179,7 @@ impl TrainingLoop {
             if mid_epoch {
                 mid_epoch = false;
             } else {
-                run.source.reset(base_seed + epoch as u64);
+                run.source.reset(base_seed.wrapping_add(epoch as u64));
             }
 
             while let Some(micro) = run.source.next()? {
@@ -197,18 +204,6 @@ impl TrainingLoop {
                     break 'epochs;
                 }
             }
-        }
-
-        // Micro-batches left over from the last epoch's accumulation are one
-        // more, smaller, optimizer step rather than lost.
-        if self.accumulator.micro_batches() > 0 && !self.reached_max_steps() {
-            tracing::info!(
-                "Taking the last optimizer step on the {} micro-batch(es) left over",
-                self.accumulator.micro_batches()
-            );
-            run.optimizer.set_learning_rate(self.get_learning_rate());
-            let stats = self.flush_step(run.model, &mut run.optimizer)?;
-            self.after_update(&mut run, stats, total_micro_batches)?;
         }
 
         // Hand back the weights to evaluate and save, with dropout disabled.
@@ -358,8 +353,7 @@ impl TrainingLoop {
             .divide(&out.count.maximum(&Array::from_f32(1.0)));
         self.accumulator.add(out);
 
-        let accum = self.config.training.gradient_accumulation_steps.max(1);
-        let updated = self.accumulator.micro_batches() >= accum;
+        let updated = self.should_apply_gradients();
         let (loss, grad_norm) = if updated {
             self.apply_step(model, optimizer)?
         } else {
@@ -486,25 +480,6 @@ impl TrainingLoop {
         Ok((loss, norm))
     }
 
-    /// The step [`Self::apply_step`] takes, as a [`StepStats`], for the
-    /// leftover micro-batches at the end of a run.
-    fn flush_step<M, O>(&mut self, model: &mut M, optimizer: &mut O) -> Result<StepStats>
-    where
-        M: TrainableModel,
-        O: Optimizer + Updatable,
-    {
-        let start = Instant::now();
-        let (loss, grad_norm) = self.apply_step(model, optimizer)?;
-        Ok(StepStats {
-            step: self.step,
-            loss,
-            learning_rate: self.get_learning_rate(),
-            tokens: 0,
-            grad_norm,
-            step_time_ms: start.elapsed().as_millis() as u64,
-        })
-    }
-
     /// Fold in the gradients of a micro-batch whose mean loss the caller
     /// computed itself (distillation), at equal weight with the others of its
     /// optimizer step; the loop's own steps weight by tokens instead.
@@ -524,9 +499,12 @@ impl TrainingLoop {
         self.accumulator.eval_held(also)
     }
 
-    /// Whether `gradient_accumulation_steps` micro-batches are held.
+    /// Apply a full accumulation, or the short one at the end of the run.
     pub(crate) fn should_apply_gradients(&self) -> bool {
         self.accumulator.micro_batches() >= self.config.training.gradient_accumulation_steps.max(1)
+            || self
+                .planned_micro_batches
+                .is_some_and(|n| n == self.step + 1)
     }
 
     /// The mean of the micro-batches' gradients held by

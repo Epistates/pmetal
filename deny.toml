@@ -17,6 +17,7 @@ all-features = true
 
 [advisories]
 ignore = [
+    { id = "RUSTSEC-2025-0057", reason = "Tokenizers 1.0.1 requires tk-encode → ptr_hash 2.1.5 → fxhash 0.2.1, including with default features disabled. This is an unmaintained advisory. Remove when ptr_hash replaces fxhash." },
     { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained, not vulnerable. It is a build-time proc macro reached only through tokenizers; the fix has to come from that crate." },
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable. pmetal-core, pmetal-supervisor, pmetal-trainer, pmetal-serve and the GUI use it for timestamps, and it is also reached through arrow and parquet, hf-hub (the xet crates) and turbomcp (with schemars); it stays until those crates move off it." },
 ]

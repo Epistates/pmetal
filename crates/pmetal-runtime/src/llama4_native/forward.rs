@@ -11,6 +11,17 @@ use super::moe::{mlp_forward, moe_forward};
 use super::weights::Ffn;
 use super::weights::NativeWeights;
 
+/// Start of the local KV slice for causal attention, or full masked KV
+/// when the queries span chunks or require compressed prefill.
+fn local_kv_start(offset: i32, s: i32, chunk_size: i32, compressed: bool) -> Option<i32> {
+    let chunk = offset / chunk_size;
+    if s == 1 || (!compressed && s > 1 && (offset + s - 1) / chunk_size == chunk) {
+        Some(chunk * chunk_size)
+    } else {
+        None
+    }
+}
+
 /// The decoder layers over `token_ids` (`[B, T]` int32), advancing `cache`:
 /// the final hidden states `[B, T, hidden]`, before the final norm. Works for
 /// both T=1 decode and T=N prefill.
@@ -30,31 +41,20 @@ fn decoder_trunk(
     // Embedding lookup: [B, T, hidden]
     let mut hidden = weights.embed_w.lookup(token_ids);
 
-    // Build chunk mask for local layers (chunked attention).
-    // Python computes this once per forward:
-    //   linds = mx.arange(start, end)     ← positions of cached tokens
-    //   rinds = mx.arange(offset, end)[:, None]  ← positions of query tokens
-    //   block_pos = |linds // chunk_size - rinds // chunk_size|
-    //   token_pos = linds <= rinds
-    //   chunk_mask = (block_pos == 0) & token_pos
-    // For decode (T=1) this collapses to: only positions in the same chunk as
-    // the current query are attended to.
-    let chunk_size = weights.attention_chunk_size;
-    // offset = number of tokens already in the cache (all layers share same sequence position).
+    // A local layer needs no explicit mask when all queries share a
+    // chunk. MLX aligns the causal diagonal to the last key in the slice.
+    // Compressed prefill retains its existing masked dequantization path.
     let offset = cache.rope_offset;
-    let end = offset + s;
-    // We build the chunk mask eagerly only for prefill (T > 1). A decoded
-    // token (T=1) needs no mask: the attention reads the keys from the start
-    // of its chunk (`attn_forward`'s `kv_start`).
-    let chunk_mask: Option<InlineArray> = if s > 1 {
-        // Bool mask shape [1, 1, s, offset + s]. We start key positions at zero
-        // because the native path never trims the cache front (the reference
-        // ChunkedKVCache eviction is replaced here by a mask-only constraint
-        // — see KvLayerCache doc-comment).
-        Some(build_chunk_mask(offset, s, end, chunk_size))
-    } else {
-        None // decode: use "causal" SDPA mode for local layers (no mask needed)
-    };
+    let chunk_size = weights.attention_chunk_size;
+    let compressed = s > 1
+        && cache
+            .kv_caches
+            .iter()
+            .any(|c| c.turboquant.is_some() || c.quant_config.is_some());
+    let local_start = local_kv_start(offset, s, chunk_size, compressed);
+    let chunk_mask = local_start
+        .is_none()
+        .then(|| build_chunk_mask(offset, s, offset + s, chunk_size));
 
     for (li, lw) in weights.layers.iter().enumerate() {
         // Input LayerNorm
@@ -69,7 +69,7 @@ fn decoder_trunk(
             &mut cache.kv_caches[li],
             cache.rope_offset,
             chunk_mask.as_ref(),
-            chunk_size,
+            local_start.unwrap_or(0),
         );
 
         // Residual add
@@ -209,4 +209,35 @@ pub fn generate(
         forward_step,
         on_token,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_kv_start;
+
+    #[test]
+    fn local_kv_slice_matches_chunked_causality() {
+        for chunk in [1, 2, 6, 8] {
+            for offset in 0..=3 * chunk {
+                for s in 1..=chunk + 1 {
+                    let start = local_kv_start(offset, s, chunk, false);
+                    assert_eq!(start.is_some(), offset % chunk + s <= chunk);
+                    if let Some(start) = start {
+                        for query in offset..offset + s {
+                            for key in 0..offset + s {
+                                assert_eq!(
+                                    key >= start && key <= query,
+                                    key / chunk == query / chunk && key <= query
+                                );
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        local_kv_start(offset, s, chunk, true),
+                        if s == 1 { start } else { None }
+                    );
+                }
+            }
+        }
+    }
 }

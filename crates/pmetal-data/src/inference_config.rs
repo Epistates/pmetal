@@ -732,53 +732,42 @@ pub fn default_max_tokens(model_path: &Path, thinking: bool) -> MaxTokensDefault
     }
 }
 
-/// The model's context window: `max_position_embeddings` from
-/// `config.json` (its `text_config` first, for multimodal wrappers), or the
-/// stretched length a static YaRN `rope_parameters` (or `rope_scaling`)
-/// gives, `original_max_position_embeddings * factor`, when longer; else the
-/// tokenizer's `model_max_length` when that is a real bound.
+/// Resolve the configured context of a Hugging Face checkpoint or GGUF.
+/// A tokenizer limit is a fallback only. Transformers uses huge sentinel
+/// integers for a tokenizer without a fixed limit.
 pub fn context_window(model_path: &Path) -> Option<usize> {
-    let config = read_json(&model_path.join("config.json"));
-    let from_config = config.as_ref().and_then(|c| {
-        let text = c.get("text_config").filter(|t| t.is_object()).unwrap_or(c);
-        let max_pos = text
-            .get("max_position_embeddings")
-            .or_else(|| c.get("max_position_embeddings"))
-            .and_then(|v| v.as_u64());
-        let rope = text
-            .get("rope_parameters")
-            .filter(|r| r.is_object())
-            .or_else(|| text.get("rope_scaling").filter(|r| r.is_object()));
-        let yarn = rope
-            .filter(|r| {
-                r.get("rope_type")
-                    .or_else(|| r.get("type"))
-                    .and_then(|t| t.as_str())
-                    == Some("yarn")
-            })
-            .and_then(|r| {
-                let factor = r.get("factor")?.as_f64()?;
-                let original = r
-                    .get("original_max_position_embeddings")
-                    .and_then(|v| v.as_f64())
-                    .or(max_pos.map(|m| m as f64))?;
-                Some((original * factor) as u64)
-            });
-        match (max_pos, yarn) {
-            (Some(m), Some(y)) => Some(m.max(y)),
-            (m, y) => m.or(y),
-        }
-    });
-    let from_tokenizer = || {
-        read_json(&model_path.join("tokenizer_config.json"))
-            .and_then(|t| t.get("model_max_length").and_then(|v| v.as_u64()))
-            // transformers writes a huge sentinel when there is no bound.
-            .filter(|&v| v < 1 << 40)
+    let configured = read_json(&model_path.join("config.json"))
+        .as_ref()
+        .and_then(pmetal_core::model_type::context_window_from_config);
+    let gguf = || {
+        let pmetal_gguf::GgufPathResolution::Found(path) =
+            pmetal_gguf::resolve_gguf_path(model_path).ok()?
+        else {
+            return None;
+        };
+        let content = pmetal_gguf::GgufContent::from_file(path).ok()?;
+        let key = format!("{}.context_length", content.architecture()?);
+        u32::try_from(content.get_u64(&key)?)
+            .ok()
+            .filter(|&n| n > 0)
     };
-    from_config
-        .or_else(from_tokenizer)
-        .filter(|&v| v > 0)
-        .map(|v| v as usize)
+    let tokenizer = || {
+        [
+            "tokenizer_config.json",
+            "tokenizer-compat/tokenizer_config.json",
+        ]
+        .into_iter()
+        .find_map(|file| {
+            let config = read_json(&model_path.join(file))?;
+            u32::try_from(config.get("model_max_length")?.as_u64()?)
+                .ok()
+                .filter(|&n| n > 0)
+        })
+    };
+    configured
+        .or_else(gguf)
+        .or_else(tokenizer)
+        .map(|n| n as usize)
 }
 
 fn read_json(path: &Path) -> Option<serde_json::Value> {
@@ -923,6 +912,54 @@ mod tests {
             default_max_tokens(dir.path(), false).tokens,
             FALLBACK_MAX_TOKENS
         );
+    }
+
+    #[test]
+    fn context_prefers_valid_tower_limits_and_falls_back_to_compat() {
+        for (text, expected) in [
+            (r#"{"max_position_embeddings":1048576}"#, 1_048_576),
+            (r#"{"n_positions":2048}"#, 2048),
+            (r#"{"max_seq_len":4096}"#, 4096),
+            (r#"{"max_position_embeddings":null}"#, 512),
+            (
+                r#"{"seq_length":8192,"rope_scaling":{"type":"yarn","factor":4,"original_max_position_embeddings":2048}}"#,
+                8192,
+            ),
+            (
+                r#"{"max_position_embeddings":8192,"rope_parameters":{"full_attention":{"rope_type":"yarn","factor":4,"original_max_position_embeddings":8192}}}"#,
+                32768,
+            ),
+        ] {
+            let config = format!(r#"{{"text_config":{text},"max_position_embeddings":512}}"#);
+            let dir = model_dir(&[("config.json", &config)]);
+            assert_eq!(context_window(dir.path()), Some(expected), "{text}");
+        }
+        let dir = model_dir(&[
+            ("config.json", r#"{"max_position_embeddings":0}"#),
+            (
+                "tokenizer_config.json",
+                r#"{"model_max_length":1000000000000000019884624838656}"#,
+            ),
+        ]);
+        let compat = dir.path().join("tokenizer-compat");
+        std::fs::create_dir(&compat).unwrap();
+        std::fs::write(
+            compat.join("tokenizer_config.json"),
+            r#"{"model_max_length":16384}"#,
+        )
+        .unwrap();
+        assert_eq!(context_window(dir.path()), Some(16_384));
+    }
+
+    #[test]
+    fn gguf_context_uses_architecture_specific_metadata() {
+        let mut builder = pmetal_gguf::GgufBuilder::with_model("llama", "window");
+        builder.add_u32("llama.context_length", 131072);
+        let dir = model_dir(&[]);
+        let path = dir.path().join("model.gguf");
+        std::fs::write(&path, builder.build_to_bytes().unwrap()).unwrap();
+        assert_eq!(context_window(&path), Some(131_072));
+        assert_eq!(context_window(dir.path()), Some(131_072));
     }
 
     #[test]

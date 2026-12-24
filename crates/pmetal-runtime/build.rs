@@ -7,9 +7,9 @@ use std::{
 
 /// The MLX revision this crate builds against, tag or commit.
 ///
-/// Currently the commit of upstream's v0.32.5 release: see
+/// Currently the commit of upstream's v0.33.0 release: see
 /// `cmake/CMakeLists.txt`.
-const BUNDLED_MLX_GIT_TAG: &str = "cfc675e9e59cb6ee29a647cf8fe87ef844eff879";
+const BUNDLED_MLX_GIT_TAG: &str = "e3bfb83227c593f289824ee011d1e13e1f44ceb7";
 
 // ── Deployment target ──────────────────────────────────────────────────────
 
@@ -197,8 +197,10 @@ fn mlx_fingerprint() -> String {
     // libmlx.dylib), so it has to be part of the key or a cached prefix from
     // the other mode gets reused.
     let static_mlx = mlx_static_requested() as u8;
+    // The CMake recipe also pins Metal-cpp independently of MLX.
+    let recipe = sha256_hex(include_bytes!("cmake/CMakeLists.txt"));
     format!(
-        "{tag};target={target};macos_deployment={deployment};metal={metal};accelerate={accelerate};static={static_mlx};os={os}",
+        "{tag};target={target};macos_deployment={deployment};metal={metal};accelerate={accelerate};static={static_mlx};os={os};recipe={recipe}",
         tag = BUNDLED_MLX_GIT_TAG
     )
 }
@@ -310,28 +312,56 @@ fn resolve_metal_toolchain_id() -> Option<String> {
     // Xcode 26/27 ships Metal as a cryptex-mounted MobileAsset (`MetalToolchain`);
     // passing its identifier in `TOOLCHAINS` makes MLX's own `xcrun -sdk macosx metal`
     // invocations resolve cleanly with no patches to MLX.
-    let output = Command::new("xcodebuild")
+    let works = |id: &String| {
+        !id.is_empty()
+            && Command::new("xcrun")
+                .env("TOOLCHAINS", id)
+                .args(["-sdk", "macosx", "metal", "--version"])
+                .output()
+                .is_ok_and(|o| o.status.success())
+    };
+    if let Ok(output) = Command::new("xcodebuild")
         .args(["-showComponent", "MetalToolchain"])
         .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let id = stdout.lines().find_map(|line| {
-        let raw = line.strip_prefix("Toolchain Identifier:")?.trim();
-        (!raw.is_empty()).then(|| raw.to_string())
-    })?;
-
-    if Command::new("xcrun")
-        .env("TOOLCHAINS", &id)
-        .args(["-sdk", "macosx", "metal", "--version"])
-        .output()
-        .is_ok_and(|o| o.status.success())
+        && output.status.success()
+        && let Some(id) = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("Toolchain Identifier:"))
+            .map(|id| id.trim().to_owned())
+            .filter(works)
     {
         return Some(id);
     }
-    None
+
+    // Sandboxed Xcode builds can see the installed compiler even when the
+    // MobileAsset service is unreachable. MLX invokes xcrun internally, so
+    // give it the verified identifier, not just the path to the compiler.
+    let mut mounts: Vec<_> = std::fs::read_dir("/private/var/run/com.apple.security.cryptexd/mnt")
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("com.apple.MobileAsset.MetalToolchain-")
+        })
+        .map(|e| e.path())
+        .collect();
+    mounts.sort();
+    mounts
+        .into_iter()
+        .rev()
+        .filter_map(|root| {
+            let output = Command::new("/usr/bin/plutil")
+                .args(["-extract", "Identifier", "raw", "-o", "-"])
+                .arg(root.join("Metal.xctoolchain/ToolchainInfo.plist"))
+                .output()
+                .ok()?;
+            output
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        })
+        .find(works)
 }
 
 fn run_cmake_build() -> PathBuf {
@@ -344,7 +374,9 @@ fn run_cmake_build() -> PathBuf {
     config.define("CMAKE_CXX_COMPILER", "/usr/bin/c++");
 
     #[cfg(target_os = "macos")]
-    if let Some(toolchain_id) = resolve_metal_toolchain_id() {
+    if cfg!(feature = "metal")
+        && let Some(toolchain_id) = resolve_metal_toolchain_id()
+    {
         config.env("TOOLCHAINS", &toolchain_id);
     }
 
@@ -785,6 +817,7 @@ fn build_and_link() {
     println!("cargo:rerun-if-changed=cpp/bridge.h");
     println!("cargo:rerun-if-changed=cpp/bridge_internal.h");
     println!("cargo:rerun-if-changed=cmake/CMakeLists.txt");
+    println!("cargo:rerun-if-env-changed=TOOLCHAINS");
     println!("cargo:rerun-if-env-changed=PMETAL_MLX_PREFIX");
     println!("cargo:rerun-if-env-changed=PMETAL_MLX_LIB_DIR");
     println!("cargo:rerun-if-env-changed=PMETAL_MLX_STATIC");

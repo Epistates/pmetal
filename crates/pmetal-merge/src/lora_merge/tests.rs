@@ -826,6 +826,22 @@ fn end_to_end_bias_merge() {
 }
 
 #[test]
+fn affine_refit_handles_both_code_orientations_and_constant_groups() {
+    for sign in [-1.0, 1.0] {
+        let decoded = [5.0, 5.0 + sign, 5.0 + 2.0 * sign];
+        let target = [4.0, 4.0 + 1.5 * sign, 4.0 + 3.0 * sign];
+        assert_eq!(
+            refit_group(&target, &decoded, sign, 5.0, 15.0),
+            (1.5 * sign, 4.0)
+        );
+        assert_eq!(
+            refit_group(&target, &[5.0; 3], sign, 5.0, 15.0),
+            (sign, 5.0)
+        );
+    }
+}
+
+#[test]
 fn two_pass_4bit_refit_improves_or_matches_rms_and_enforces_gate() {
     let cols = 64usize;
     let rows = 4usize;

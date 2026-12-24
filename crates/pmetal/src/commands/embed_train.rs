@@ -19,69 +19,48 @@ fn parse_pooling(
     pooling: &str,
     model: Option<pmetal_models::pooling::PoolingMode>,
 ) -> anyhow::Result<pmetal_models::pooling::PoolingMode> {
-    use pmetal_models::pooling::PoolingMode;
-    Ok(match pooling {
-        "auto" => model.unwrap_or(PoolingMode::Mean),
-        "mean" => PoolingMode::Mean,
-        "cls" => PoolingMode::Cls,
-        "max" => PoolingMode::Max,
-        "last_token" | "last" => PoolingMode::LastToken,
-        "weighted_mean" | "weighted" => PoolingMode::WeightedMean,
-        "mean_sqrt_len_tokens" => PoolingMode::MeanSqrtLenTokens,
-        other => anyhow::bail!(
-            "Unknown pooling mode '{other}'. Choose one of: auto, mean, cls, max, last_token, weighted_mean, mean_sqrt_len_tokens"
-        ),
-    })
-}
-
-/// Copy `from` into `to`, a file or a directory with everything under it.
-fn copy_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
-    if from.is_dir() {
-        std::fs::create_dir_all(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            copy_recursive(&entry.path(), &to.join(entry.file_name()))?;
-        }
-        Ok(())
-    } else {
-        if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::copy(from, to).map(|_| ())
+    if pooling.trim().eq_ignore_ascii_case("auto") {
+        return Ok(model.unwrap_or_default());
     }
+    pooling.parse().map_err(anyhow::Error::msg)
 }
 
-/// Run embedding / sentence-transformer training: the whole encoder, or LoRA
-/// adapters on it with `lora = Some((rank, alpha))`.
-///
-/// A sentence-transformers directory sets the defaults: the encoder is where
-/// its `modules.json` says, the pooling is the one it was trained with
-/// (`--pooling auto`) and the sequence length is capped at its
-/// `max_seq_length`; a full fine-tune writes the whole pipeline back out.
-#[allow(clippy::too_many_arguments)]
+/// Fine-tune an encoder or its LoRA adapters and optionally the Dense head.
 pub(crate) async fn run_embed_train(
-    model_id: &str,
-    dataset_path: &str,
-    output_dir: &str,
-    loss_str: &str,
-    pooling_str: &str,
-    temperature: f32,
-    margin: f32,
-    learning_rate: f64,
-    batch_size: usize,
-    epochs: usize,
-    max_seq_len: usize,
-    weight_decay: f64,
-    normalize: bool,
-    log_every: usize,
-    seed: u64,
-    lora: Option<(usize, f32)>,
+    spec: pmetal_core::jobs::EmbedTrainSpec,
     ctx: super::RunContext,
 ) -> anyhow::Result<()> {
     use pmetal_data::EmbeddingDataset;
     use pmetal_models::architectures::encoder::EncoderModel;
-    use pmetal_models::pooling::SentenceTransformerConfig;
+    use pmetal_models::pooling::{SentenceTransformerConfig, SentenceTransformerPipeline};
     use pmetal_trainer::embedding_trainer::{EmbeddingTrainer, EmbeddingTrainerConfig};
+
+    let pmetal_core::jobs::EmbedTrainSpec {
+        model,
+        dataset,
+        output_dir,
+        loss,
+        pooling,
+        train_projections,
+        temperature,
+        margin,
+        learning_rate,
+        batch_size,
+        epochs,
+        max_seq_len,
+        weight_decay,
+        no_normalize,
+        log_every,
+        seed,
+        lora,
+        lora_r,
+        lora_alpha,
+    } = spec;
+    let model_id = model.as_str();
+    let dataset_path = dataset.as_str();
+    let output_dir = output_dir.as_str();
+    let normalize = !no_normalize;
+    let lora = lora.then_some((lora_r, lora_alpha));
 
     // `seed` also orders the batches; this covers MLX's own key (the LoRA
     // initialisation).
@@ -95,16 +74,17 @@ pub(crate) async fn run_embed_train(
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("Non-UTF-8 model path: {}", resolved.display()))?;
 
-    let loss_type = parse_loss(loss_str)?;
+    let loss_type = parse_loss(&loss)?;
     let model_dir = Path::new(model_path);
-    let st = SentenceTransformerConfig::from_dir(model_dir)
+    let pipeline = SentenceTransformerPipeline::from_dir(model_dir)
         .map_err(|e| anyhow::anyhow!("Failed to read the sentence-transformers config: {e}"))?;
-    let pooling_mode = parse_pooling(pooling_str, st.as_ref().map(|c| c.pooling))?;
-    let encoder_dir: PathBuf = match &st {
+    let st = pipeline.as_ref().map(SentenceTransformerPipeline::config);
+    let pooling_mode = parse_pooling(&pooling, st.map(|c| c.pooling))?;
+    let encoder_dir: PathBuf = match st {
         Some(c) if !c.transformer_path.is_empty() => model_dir.join(&c.transformer_path),
         _ => model_dir.to_path_buf(),
     };
-    let max_seq_len = match st.as_ref().and_then(|c| c.max_seq_length) {
+    let max_seq_len = match st.and_then(|c| c.max_seq_length) {
         Some(model_max) if model_max < max_seq_len => {
             tracing::info!(
                 "Capping --max-seq-len {max_seq_len} at the model's max_seq_length {model_max}"
@@ -115,9 +95,18 @@ pub(crate) async fn run_embed_train(
     };
 
     tracing::info!("Loading tokenizer from '{}'", model_path);
-    let tokenizer = pmetal_data::Tokenizer::from_model_dir(model_path)
-        .or_else(|_| pmetal_data::Tokenizer::from_model_dir(&encoder_dir))
-        .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {}", e))?;
+    let (tokenizer, tokenizer_dir) = match pmetal_data::Tokenizer::from_model_dir(model_dir) {
+        Ok(tokenizer) => (tokenizer, model_dir),
+        Err(root_error) if encoder_dir != model_dir => (
+            pmetal_data::Tokenizer::from_model_dir(&encoder_dir).map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to load tokenizer at root ({root_error}) or in encoder ({e})"
+                )
+            })?,
+            encoder_dir.as_path(),
+        ),
+        Err(e) => anyhow::bail!("Failed to load tokenizer: {e}"),
+    };
 
     tracing::info!("Loading dataset from '{}'", dataset_path);
     let dataset = EmbeddingDataset::from_jsonl(dataset_path)
@@ -146,13 +135,22 @@ pub(crate) async fn run_embed_train(
         .temperature(temperature)
         .margin(margin)
         .pooling_mode(pooling_mode)
+        .train_projections(train_projections)
         .normalize(normalize)
         .max_seq_len(max_seq_len)
         .log_every(log_every)
         .seed(seed)
         .shuffle(true)
         .build();
-    let mut trainer = EmbeddingTrainer::new(config)?;
+    let pipeline = pipeline.unwrap_or_else(|| {
+        SentenceTransformerPipeline::new(SentenceTransformerConfig {
+            transformer_path: String::new(),
+            pooling: pooling_mode,
+            normalize,
+            max_seq_length: Some(max_seq_len),
+        })
+    });
+    let mut trainer = EmbeddingTrainer::new(config)?.with_pipeline(pipeline)?;
     // The run's callbacks carry its events out and include the request to stop
     // (Ctrl-C, SIGTERM), which ends it after the step in flight; what is
     // trained so far is saved below, and the command exits as interrupted.
@@ -160,7 +158,7 @@ pub(crate) async fn run_embed_train(
         trainer.add_callback(callback);
     }
     tracing::info!(
-        "Starting embedding training: loss={loss_str}, pooling={pooling_mode:?}, T={temperature}, \
+        "Starting embedding training: loss={loss}, train_projections={train_projections}, pooling={pooling_mode:?}, T={temperature}, \
          batch={batch_size}, epochs={epochs}, {}",
         if lora.is_some() {
             "LoRA"
@@ -169,9 +167,18 @@ pub(crate) async fn run_embed_train(
         }
     );
 
-    let output = Path::new(output_dir);
+    let destination = crate::validate_output_path(output_dir, "embedding training output")?;
+    let output = destination.as_path();
     std::fs::create_dir_all(output)
         .map_err(|e| anyhow::anyhow!("Failed to create output dir: {}", e))?;
+    {
+        let destination = output.canonicalize()?;
+        anyhow::ensure!(
+            destination != model_dir.canonicalize()?
+                && destination != encoder_dir.canonicalize()?,
+            "choose an output directory distinct from the source model"
+        );
+    }
     super::record_training(
         output,
         model_id,
@@ -180,6 +187,37 @@ pub(crate) async fn run_embed_train(
         if lora.is_some() { "lora" } else { "full" },
     );
 
+    let export_head = |trainer: &EmbeddingTrainer,
+                       hidden_size: usize,
+                       max_seq_len: usize|
+     -> anyhow::Result<()> {
+        // Export the actual trained pipeline even for a bare BERT checkpoint.
+        // Copying the original files would silently discard --pooling overrides.
+        trainer
+            .pipeline()
+            .expect("configured above")
+            .write_head(output, hidden_size, normalize)?;
+        let limits = [
+            encoder_dir.join("sentence_bert_config.json"),
+            model_dir.join("sentence_bert_config.json"),
+        ]
+        .into_iter()
+        .find(|path| path.is_file());
+        let mut limits = match limits {
+            Some(path) => serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(
+                &std::fs::read(path)?,
+            )?,
+            None => serde_json::Map::new(),
+        };
+        limits.insert("max_seq_length".into(), max_seq_len.into());
+        std::fs::write(
+            output.join("sentence_bert_config.json"),
+            serde_json::to_vec_pretty(&limits)?,
+        )?;
+
+        Ok(())
+    };
+
     if let Some((rank, alpha)) = lora {
         let lora_config = pmetal_core::LoraConfig::builder()
             .r(rank)
@@ -187,10 +225,22 @@ pub(crate) async fn run_embed_train(
             .build();
         let base = pmetal_models::DynamicModel::load(&encoder_dir)
             .map_err(|e| anyhow::anyhow!("Failed to load the encoder: {}", e))?;
-        let mut model = pmetal_lora::AdaptedModel::attach(base, lora_config.clone())?;
+        let mut model = pmetal_lora::AdaptedModel::attach(base, lora_config)?;
         trainer.run(&mut model, &tokenizer, &dataset)?;
         tracing::info!("Saving the trained adapters to '{}'", output_dir);
-        pmetal_trainer::orchestrator::save_adapter(&model, output, &lora_config, Some(model_id))?;
+        model.save_adapter(output, Some(model_id))?;
+        if train_projections {
+            let (positions, _) =
+                pmetal_trainer::embedding_trainer::EmbeddingModel::input_limits(&model);
+            export_head(
+                &trainer,
+                usize::try_from(model.model().hidden_size())?,
+                max_seq_len.min(positions),
+            )?;
+            tracing::info!(
+                "Saved the trained sentence-transformers head beside the adapter. Apply both to the base model."
+            );
+        }
         return Ok(());
     }
 
@@ -209,13 +259,9 @@ pub(crate) async fn run_embed_train(
     // The encoder under the checkpoint's own tensor names, so
     // sentence-transformers and `pmetal` load what this writes.
     tracing::info!("Saving trained model to '{}'", output_dir);
-    let encoder_out = match &st {
-        Some(c) if !c.transformer_path.is_empty() => output.join(&c.transformer_path),
-        _ => output.to_path_buf(),
-    };
-    std::fs::create_dir_all(&encoder_out)
-        .map_err(|e| anyhow::anyhow!("Failed to create output dir: {}", e))?;
-    let weights_path = encoder_out.join("model.safetensors");
+    // Keep config and weights at the root so the same directory can be
+    // loaded as a standalone encoder or a sentence-transformers pipeline.
+    let weights_path = output.join("model.safetensors");
     let weights_str = weights_path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("Non-UTF-8 output path: {}", weights_path.display()))?;
@@ -226,56 +272,79 @@ pub(crate) async fn run_embed_train(
         .collect();
     pmetal_runtime::compat::Array::save_safetensors(weights_str, &entries)?;
 
-    // Everything else a loader needs to read the model back: the encoder's
-    // configuration and tokenizer, and, for a sentence-transformers model,
-    // the pipeline that pools it (`modules.json`, the pooling and normalize
-    // modules, `sentence_bert_config.json`).
-    for file in [
-        "config.json",
-        "tokenizer.json",
-        "tokenizer_config.json",
-        "special_tokens_map.json",
-    ] {
-        for (from_dir, to_dir) in [
-            (&encoder_dir, &encoder_out),
-            (&model_dir.to_path_buf(), &output.to_path_buf()),
-        ] {
-            let src = from_dir.join(file);
-            if src.exists() {
-                copy_recursive(&src, &to_dir.join(file))?;
-            }
-        }
+    std::fs::copy(encoder_dir.join("config.json"), output.join("config.json"))?;
+    let st_config = "config_sentence_transformers.json";
+    if let Some(src) = [model_dir, encoder_dir.as_path()]
+        .into_iter()
+        .map(|dir| dir.join(st_config))
+        .find(|file| file.is_file())
+    {
+        std::fs::copy(src, output.join(st_config))?;
     }
-    if st.is_some() {
-        for name in [
-            "modules.json",
-            "sentence_bert_config.json",
-            "config_sentence_transformers.json",
-        ] {
-            let src = model_dir.join(name);
-            if src.exists() {
-                copy_recursive(&src, &output.join(name))?;
-            }
-        }
-        let modules: serde_json::Value = std::fs::read_to_string(model_dir.join("modules.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        for module in modules.as_array().into_iter().flatten() {
-            let path = module["path"].as_str().unwrap_or_default();
-            let transformer = st
-                .as_ref()
-                .map(|c| c.transformer_path.as_str())
-                .unwrap_or_default();
-            if !path.is_empty() && path != transformer && model_dir.join(path).exists() {
-                copy_recursive(&model_dir.join(path), &output.join(path))?;
-            }
-        }
-    }
+    export_tokenizer(tokenizer_dir, output)?;
+    export_head(
+        &trainer,
+        model.hidden_size(),
+        max_seq_len.min(model.max_sequence_length()),
+    )?;
 
     tracing::info!(
         "Embedding training complete. Model saved to '{}'",
         output_dir
     );
     Ok(())
+}
+
+/// Keep the exact tokenizer used for training, including its optional offset
+/// companion. Restrict the copy to known files in the selected directory.
+fn export_tokenizer(source: &Path, output: &Path) -> std::io::Result<()> {
+    for subdir in ["", "tokenizer-compat"] {
+        for file in pmetal_hub::TOKENIZER_FILES.into_iter().chain([
+            "vocab.txt",
+            "vocab.json",
+            "merges.txt",
+            "added_tokens.json",
+            "tokenizer.model",
+            "sentencepiece.bpe.model",
+        ]) {
+            let src = source.join(subdir).join(file);
+            if src.is_file() {
+                let dest = output.join(subdir).join(file);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(src, dest)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_preserves_compat_only_tokenizers_and_named_templates() {
+        let source = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let compat = source.path().join("tokenizer-compat");
+        std::fs::create_dir_all(compat.join("chat_templates")).unwrap();
+        let tokenizer = pmetal_data::tokenizer::testing::word_level(&["[UNK]", "query"], &[]);
+        tokenizer
+            .inner()
+            .save(compat.join("tokenizer.json"), false)
+            .unwrap();
+        std::fs::write(compat.join("chat_templates/tool_use.jinja"), "tool").unwrap();
+        std::fs::write(compat.join("unrelated"), "skip").unwrap();
+        export_tokenizer(source.path(), output.path()).unwrap();
+        let loaded = pmetal_data::Tokenizer::from_model_dir(output.path()).unwrap();
+        assert_eq!(loaded.encode("query").unwrap(), [1]);
+        let compat = output.path().join("tokenizer-compat");
+        assert_eq!(
+            std::fs::read_to_string(compat.join("chat_templates/tool_use.jinja")).unwrap(),
+            "tool"
+        );
+        assert!(!compat.join("unrelated").exists());
+    }
 }

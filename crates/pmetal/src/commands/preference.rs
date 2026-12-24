@@ -122,7 +122,7 @@ pub(crate) async fn run_preference(spec: PreferenceSpec, ctx: RunContext) -> any
     }
 
     let tokenizer = Tokenizer::from_model_dir(&model_path)?;
-    let template = pmetal_data::chat_templates::detect_chat_template(&model_path, &spec.model);
+    let template = tokenizer.chat_template(&model_path, &spec.model);
 
     let lora_config = LoraConfig::builder()
         .r(spec.lora_r)

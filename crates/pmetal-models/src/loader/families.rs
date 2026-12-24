@@ -628,7 +628,7 @@ pub fn unread_gemma_weights(weights: &HashMap<String, Array>) -> Vec<String> {
 /// generic loader drops it silently, and all three projections run on random
 /// init — a whole model's attention, gone, behind finite plausible logits.
 ///
-/// A no-op on checkpoints that already ship the three tensors (Phi-4-mini),
+/// A no-op on converted checkpoints that already store the three tensors,
 /// which is why it can run unconditionally on the Phi path.
 pub fn split_phi_fused_qkv(weights: &mut HashMap<String, Array>, config: &PhiConfig) {
     let head_dim = config.head_dim();

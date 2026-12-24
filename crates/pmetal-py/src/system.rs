@@ -3,6 +3,14 @@
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+/// Probe through the bridge's guarded entry point before an MLX allocation
+/// can abort the interpreter. Keep imports, tokenization and Hub jobs usable
+/// without a device. Failed probes can be retried after configuring MLX.
+pub(crate) fn init_device(py: Python<'_>) -> PyResult<()> {
+    py.detach(pmetal_runtime::inline_array::init_device)
+        .map_err(crate::error::backend_err)
+}
+
 /// Return a dictionary describing the Apple Silicon GPU, ANE, Metal 4 / NAX
 /// capabilities, and live MLX memory counters.
 #[pyfunction]
@@ -12,6 +20,25 @@ pub(crate) fn system_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
     dict.set_item("platform", std::env::consts::OS)?;
     dict.set_item("arch", std::env::consts::ARCH)?;
     dict.set_item("has_metal4", false)?;
+    dict.set_item(
+        "total_memory_bytes",
+        pmetal_metal::context::system_memory_bytes(),
+    )?;
+    if let Err(error) = init_device(py) {
+        dict.set_item("metal_available", false)?;
+        dict.set_item("error", error.to_string())?;
+        // No MLX device was initialized, so there are no MLX allocations.
+        for key in [
+            "memory_active_bytes",
+            "memory_peak_bytes",
+            "memory_cache_bytes",
+        ] {
+            dict.set_item(key, 0)?;
+        }
+        return Ok(dict.unbind());
+    }
+    let context = pmetal_metal::MetalContext::global();
+    dict.set_item("metal_available", context.is_ok())?;
     dict.set_item(
         "memory_active_bytes",
         pmetal_runtime::inline_array::get_active_memory(),
@@ -25,7 +52,7 @@ pub(crate) fn system_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
         pmetal_runtime::inline_array::get_cache_memory(),
     )?;
 
-    if let Ok(ctx) = pmetal_metal::MetalContext::global() {
+    if let Ok(ctx) = context {
         let props = ctx.properties();
         dict.set_item("gpu_name", &props.name)?;
         dict.set_item("gpu_family", format!("{:?}", props.gpu_family))?;
@@ -49,9 +76,6 @@ pub(crate) fn system_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
             "recommended_working_set_bytes",
             props.recommended_working_set_size,
         )?;
-        if let Some(total_mem) = pmetal_runtime::memory::get_system_memory() {
-            dict.set_item("total_memory_bytes", total_mem)?;
-        }
     }
 
     Ok(dict.unbind())

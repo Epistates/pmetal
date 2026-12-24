@@ -450,3 +450,16 @@ fn repetition_detector_does_not_fire_on_different_tail() {
         assert!(!det.push_and_check(tok));
     }
 }
+
+#[test]
+fn benchmark_reserves_output_inside_the_qwen4_window() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"text_config":{"max_position_embeddings":1048576}}"#,
+    )
+    .unwrap();
+    assert!(check_benchmark_context(dir.path(), 1_048_512, 64).is_ok());
+    assert!(check_benchmark_context(dir.path(), 1_048_513, 64).is_err());
+    assert!(check_benchmark_context(dir.path(), usize::MAX, 1).is_err());
+}

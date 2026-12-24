@@ -252,10 +252,13 @@ impl GradientCompressor {
         // Fold in what earlier steps left behind. A residual for a different
         // tensor length belongs to another buffer; mixing it in would add one
         // parameter's leftovers to another's gradient.
-        let mut working = gradients.to_vec();
-        if feedback && let Some(error) = self.error_feedback.take() {
+        let mut working = std::borrow::Cow::Borrowed(gradients);
+        if feedback && let Some(mut error) = self.error_feedback.take() {
             if error.len() == working.len() {
-                working.iter_mut().zip(&error).for_each(|(w, e)| *w += e);
+                // Reuse the previous residual as the next one. Without feedback
+                // the compressor reads gradients directly, with no dense copy.
+                error.iter_mut().zip(gradients).for_each(|(e, g)| *e += g);
+                working = std::borrow::Cow::Owned(error);
             } else {
                 warn!(
                     "gradient length changed from {} to {}: discarding the error-feedback residual",
@@ -266,7 +269,7 @@ impl GradientCompressor {
         }
 
         let data = match &self.strategy {
-            CompressionStrategy::None => CompressedData::Full(working.clone()),
+            CompressionStrategy::None => CompressedData::Full(gradients.to_vec()),
             CompressionStrategy::TopK { ratio } => Self::compress_topk(&working, *ratio),
             CompressionStrategy::Random { probability } => {
                 self.compress_random(&working, *probability, !feedback)
@@ -282,7 +285,7 @@ impl GradientCompressor {
         if feedback {
             // What the receiver will reconstruct, subtracted from what we
             // meant to send: the same rule for every method.
-            let mut residual = working;
+            let mut residual = working.into_owned();
             let sent = result.to_dense();
             residual.iter_mut().zip(&sent).for_each(|(r, s)| *r -= s);
             self.error_feedback = Some(residual);
@@ -344,7 +347,7 @@ impl GradientCompressor {
         let mut indices = Vec::new();
         let mut values = Vec::new();
         for (i, &val) in gradients.iter().enumerate() {
-            if self.rng.next_unit() < p {
+            if self.rng.next_unit() < p || !val.is_finite() {
                 indices.push(i as u32);
                 values.push(val * factor);
             }
@@ -361,7 +364,10 @@ impl GradientCompressor {
                 CompressedData::FP16(
                     gradients
                         .iter()
-                        .map(|&x| f16::from_f32(x.clamp(-max, max)).to_bits())
+                        .map(|&x| {
+                            f16::from_f32(if x.is_finite() { x.clamp(-max, max) } else { x })
+                                .to_bits()
+                        })
                         .collect(),
                 )
             }
@@ -390,8 +396,10 @@ impl GradientCompressor {
                 CompressedData::INT8 { data, scale }
             }
             QuantizationType::OneBit => {
-                let mean_abs =
-                    gradients.iter().map(|x| x.abs()).sum::<f32>() / gradients.len().max(1) as f32;
+                // A finite mean can have a sum larger than f32::MAX. Accumulate
+                // in f64 to avoid overflow and stagnation on large gradients.
+                let mean_abs = (gradients.iter().map(|x| f64::from(x.abs())).sum::<f64>()
+                    / gradients.len().max(1) as f64) as f32;
                 let mut signs = vec![0u8; gradients.len().div_ceil(8)];
                 for (i, &val) in gradients.iter().enumerate() {
                     if val > 0.0 {

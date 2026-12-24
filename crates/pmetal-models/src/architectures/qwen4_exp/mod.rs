@@ -41,8 +41,8 @@
 //! - `num_layers + 2k + 1`: PLE layer `k`'s last `ngram_size - 1` token ids.
 //!
 //! Reference: `transformers.models.qwen4_exp` (the definition the released
-//! weights are trained against). The vision tower and the bundled MTP head are
-//! not ported; the loader skips them by name.
+//! weights are trained against). This loader handles the text tower only.
+//! The vision tower and MTP head are loaded separately.
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::FileExt;
@@ -910,19 +910,37 @@ impl Qwen4ExpIndexer {
             .sum_axis(1, false)
             .div_scalar((d as f32).sqrt());
 
+        let sparse =
+            prefer_sparse && !scores.is_tracer() && pmetal_runtime::inline_array::metal_available();
+        // A single newest query sees all compressed keys. Avoid building
+        // and applying a context-length validity mask for every decode step.
+        if sparse && b == 1 && l == 1 {
+            let top = pmetal_runtime::qsa_kernel::qsa_radix_select(&scores, keep_blocks)?;
+            let tail = Array::from_i32_slice_shaped(&[nb], &[1, 1, 1]);
+            return Ok(IndexerSelection::SparseBlocks {
+                block_indices: ops::concatenate_axis(&[&top, &tail], -1).reshape(&[
+                    1,
+                    1,
+                    1,
+                    keep_blocks + 1,
+                ]),
+                block_size: c,
+            });
+        }
+
         // Per-query geometry: query `i` sits at `offset + i` and sees
         // `(offset + i + 1) / c` complete blocks; the rest of its prefix is tail.
         let positions: Vec<i32> = (0..l).map(|i| offset + i).collect();
         let visible: Vec<i32> = positions.iter().map(|p| (p + 1) / c).collect();
         let tail_start: Vec<i32> = visible.iter().map(|v| v * c).collect();
         let visible_arr = Array::from_i32_slice_shaped(&visible, &[l, 1]);
-        let block_ids = Array::from_i32_slice_shaped(&(0..nb).collect::<Vec<_>>(), &[1, nb]);
+        let block_ids = ops::arange_n(nb).reshape(&[1, nb]);
         let valid = block_ids.less(&visible_arr);
 
         let neg_inf = Array::scalar_with_dtype(f32::NEG_INFINITY, Dtype::Float32.as_i32());
         let masked = ops::r#where(&valid, &scores, &neg_inf);
 
-        if prefer_sparse && !masked.is_tracer() {
+        if sparse {
             let top = pmetal_runtime::qsa_kernel::qsa_radix_select(&masked, keep_blocks)?;
             // Queries with `visible < keep_blocks` receive `-inf` tie indices
             // >= `visible` from radix select, which would collide with `tail_blocks`.
@@ -965,7 +983,7 @@ impl Qwen4ExpIndexer {
             let rest = Array::ones(&[b, l, total - nb * c], Dtype::Bool.as_i32());
             tokens = ops::concatenate_axis(&[&tokens, &rest], -1);
         }
-        let token_ids = Array::from_i32_slice_shaped(&(0..total).collect::<Vec<_>>(), &[1, total]);
+        let token_ids = ops::arange_n(total).reshape(&[1, total]);
         let in_tail = token_ids.greater_equal(&Array::from_i32_slice_shaped(&tail_start, &[l, 1]));
         let causal = token_ids.less_equal(&Array::from_i32_slice_shaped(&positions, &[l, 1]));
         let keep = ops::logical_and(&ops::logical_or(&tokens, &in_tail), &causal);
@@ -973,6 +991,25 @@ impl Qwen4ExpIndexer {
         Ok(IndexerSelection::DenseMask(
             ops::r#where(&keep, &zero, &neg_inf).reshape(&[b, 1, l, total]),
         ))
+    }
+}
+
+/// At the newest query every complete block is visible. The indexer
+/// returns exactly K complete blocks followed by a tail sentinel. Expand
+/// only those K blocks and append the actual remaining tokens, which can
+/// be empty at a compression boundary.
+fn decode_rows(indices: &Array, block_size: i32, length: i32) -> Array {
+    let count = indices.dim(3) - 1;
+    let full = slice_axis(indices, 3, 0, count)
+        .reshape(&[count, 1])
+        .multiply(&Array::from_i32(block_size))
+        .add(&ops::arange_n(block_size))
+        .reshape(&[-1]);
+    let tail = length % block_size;
+    if tail == 0 {
+        full
+    } else {
+        ops::concatenate_axis(&[&full, &ops::arange_from(length - tail, length)], 0)
     }
 }
 
@@ -1661,14 +1698,34 @@ impl Qwen4ExpDecoderLayer {
                         IndexerSelection::SparseBlocks {
                             block_indices,
                             block_size,
-                        } => attention.attn.forward_sparse_qsa_with_positions(
-                            &mixed,
-                            &block_indices,
-                            block_size,
-                            offset,
-                            kv,
-                            positions,
-                        )?,
+                        } => {
+                            // The prefill kernel has one SIMD group per query/head.
+                            // With just one query, use MLX's parallel decode SDPA
+                            // over compact K/V instead of scanning all rows serially.
+                            match kv {
+                                Some((cache, slot))
+                                    if mixed.dim(0) == 1
+                                        && mixed.dim(1) == 1
+                                        && !cache.is_two_segment(slot) =>
+                                {
+                                    let rows = decode_rows(&block_indices, block_size, offset + 1);
+                                    attention.attn.forward_selected_rows(
+                                        &mixed,
+                                        &rows,
+                                        (cache, slot),
+                                        positions,
+                                    )?
+                                }
+                                kv => attention.attn.forward_sparse_qsa_with_positions(
+                                    &mixed,
+                                    &block_indices,
+                                    block_size,
+                                    offset,
+                                    kv,
+                                    positions,
+                                )?,
+                            }
+                        }
                     }
                 }
                 Qwen4AttentionBackend::SparseOffload { store, history_id } => {

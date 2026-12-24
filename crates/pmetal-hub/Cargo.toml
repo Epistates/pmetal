@@ -18,6 +18,7 @@ pmetal-gguf = { workspace = true }
 hf-hub = { workspace = true }
 futures = { workspace = true }
 memmap2 = { workspace = true }
+safetensors = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time", "net"] }
 tracing = { workspace = true }
@@ -40,7 +41,6 @@ testing = []
 pmetal-hub = { path = ".", features = ["testing"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util"] }
 base64 = { workspace = true }
-safetensors = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]

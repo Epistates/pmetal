@@ -137,7 +137,7 @@ async fn run_task(spec: EvalSpec, task: Task) -> anyhow::Result<()> {
 
     let model_path = pmetal_hub::resolve_model_path(model_id, None, None).await?;
     let tokenizer = Tokenizer::from_model_dir(&model_path)?;
-    let chat_template = pmetal_data::chat_templates::detect_chat_template(&model_path, model_id);
+    let chat_template = tokenizer.chat_template(&model_path, model_id);
 
     // The task's data: the user's file, or the standard dataset's files.
     let data = if dataset.is_empty() {
@@ -293,7 +293,7 @@ async fn run_perplexity(spec: EvalSpec) -> anyhow::Result<()> {
     let tokenizer = Tokenizer::from_model_path(&model_path)?;
 
     // Load dataset
-    let chat_template = pmetal_data::chat_templates::detect_chat_template(&model_path, model_id);
+    let chat_template = tokenizer.chat_template(&model_path, model_id);
     let dataset_file = pmetal_trainer::resolve_dataset_path(dataset_path).await?;
     let dataset = TrainingDataset::from_jsonl_tokenized(
         &dataset_file,

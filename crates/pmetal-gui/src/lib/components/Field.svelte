@@ -159,8 +159,7 @@
       <textarea
         {id}
         rows="4"
-        class="input font-sans"
-        class:border-red-500={!!error}
+        class={['input font-sans', error && 'border-red-500']}
         placeholder={field.optional && !field.default ? 'Optional' : undefined}
         {value}
         aria-describedby={describedBy}
@@ -172,8 +171,7 @@
       <div class="flex gap-2">
         <input
           {id}
-          class="input"
-          class:border-red-500={!!error}
+          class={['input', error && 'border-red-500']}
           type={input.type === 'number' || input.type === 'integer' ? 'number' : 'text'}
           step={input.type === 'integer' ? 1 : input.type === 'number' ? 'any' : undefined}
           min={input.type === 'number' || input.type === 'integer' ? (input.min ?? undefined) : undefined}

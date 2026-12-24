@@ -4,6 +4,11 @@
 //! `tokenizer.json` to resolve special token IDs authoritatively, falling
 //! back to heuristic name-based lookup when config files are absent.
 
+mod alphabet;
+pub use alphabet::{ByteAlphabet, byte_level_chars};
+pub(crate) mod engine;
+pub use engine::TokenizerEngine;
+
 use pmetal_core::{PMetalError, Result};
 use pmetal_gguf::GgufContent;
 use std::path::{Path, PathBuf};
@@ -63,7 +68,7 @@ pub struct TokenizedText {
 }
 
 impl TokenizedText {
-    fn from_encoding(encoding: &tokenizers::Encoding) -> Self {
+    fn from_encoding(encoding: &tokenizers_legacy::Encoding) -> Self {
         Self {
             ids: encoding.get_ids().to_vec(),
             tokens: encoding.get_tokens().to_vec(),
@@ -174,7 +179,7 @@ pub(crate) fn gguf_stop_token_ids(path: &Path) -> Vec<u32> {
 
 /// Wrapper around the tokenizers library.
 pub struct Tokenizer {
-    inner: tokenizers::Tokenizer,
+    inner: TokenizerEngine,
     special: SpecialTokenIds,
 }
 
@@ -191,18 +196,16 @@ impl Tokenizer {
     pub fn from_model_dir<P: AsRef<Path>>(model_dir: P) -> Result<Self> {
         let dir = model_dir.as_ref();
         let inner = if let Some(tokenizer_path) = resolve_tokenizer_json(dir) {
-            tokenizers::Tokenizer::from_file(&tokenizer_path)
-                .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))?
+            TokenizerEngine::from_file(&tokenizer_path)?
         } else if crate::bpe_files::present(dir) {
-            crate::bpe_files::build(dir)?
+            crate::bpe_files::build(dir)?.into()
         } else if let Some(compat) = compat_tokenizer_dir(dir)
             && crate::bpe_files::present(&compat)
         {
-            crate::bpe_files::build(&compat)?
+            crate::bpe_files::build(&compat)?.into()
         } else {
             let tokenizer_path = dir.join("tokenizer.json");
-            tokenizers::Tokenizer::from_file(&tokenizer_path)
-                .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))?
+            TokenizerEngine::from_file(&tokenizer_path)?
         };
 
         let special = Self::load_special_tokens(&inner, dir);
@@ -250,14 +253,16 @@ impl Tokenizer {
             pad: data.pad_id,
             unk: data.unk_id,
         };
-        Ok(Self { inner, special })
+        Ok(Self {
+            inner: inner.into(),
+            special,
+        })
     }
 
     /// Load a tokenizer from a local file (no config-aware resolution).
     pub fn from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-        let inner = tokenizers::Tokenizer::from_file(path)
-            .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))?;
+        let inner = TokenizerEngine::from_file(path)?;
 
         // If the file lives inside a model directory, try to load configs
         let dir = path.parent();
@@ -296,7 +301,7 @@ impl Tokenizer {
         let Some(bos) = self.inner.id_to_token(bos_id) else {
             return self;
         };
-        if self.post_processor_adds(bos_id) {
+        if self.inner.adds_bos(bos_id) {
             return self;
         }
         let expects = crate::chat_templates::read_tokenizer_config(model_dir)
@@ -311,44 +316,18 @@ impl Tokenizer {
         if !expects {
             return self;
         }
-        let processor =
-            match crate::gguf_tokenizer::special_tokens_processor(Some((bos, bos_id)), None) {
-                Ok(processor) => processor,
-                Err(e) => {
-                    tracing::warn!("not adding the BOS the model expects: {e}");
-                    return self;
-                }
-            };
-        // Whatever the post-processor does already (trimming offsets, an
-        // EOS) stays, and the BOS goes in front of its result.
-        let combined: tokenizers::processors::PostProcessorWrapper =
-            match self.inner.get_post_processor() {
-                Some(existing) => tokenizers::processors::sequence::Sequence::new(vec![
-                    existing.clone(),
-                    processor.into(),
-                ])
-                .into(),
-                None => processor.into(),
-            };
-        self.inner.with_post_processor(Some(combined));
+        if let Err(e) = self.inner.prepend_bos(bos, bos_id) {
+            tracing::warn!("not adding the BOS the model expects: {e}");
+        }
         self
-    }
-
-    /// Whether encoding with special tokens puts the BOS `bos_id` at the
-    /// front of a text.
-    fn post_processor_adds(&self, bos_id: u32) -> bool {
-        self.inner
-            .encode_fast("a", true)
-            .is_ok_and(|encoding| encoding.get_ids().first() == Some(&bos_id))
     }
 
     /// Load a tokenizer from bytes (no config-aware resolution).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let inner = tokenizers::Tokenizer::from_bytes(bytes)
-            .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))?;
+        let inner = TokenizerEngine::from_bytes(bytes)?;
         Ok(Self {
+            special: Self::embedded_roles(&inner),
             inner,
-            special: SpecialTokenIds::default(),
         })
     }
 
@@ -361,11 +340,7 @@ impl Tokenizer {
     /// and `transformers` tokenizes a rendered chat with
     /// `add_special_tokens=False` for that reason.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        let encoding = self
-            .inner
-            .encode_fast(text, false)
-            .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))?;
-        Ok(encoding.get_ids().to_vec())
+        self.inner.encode(text, false)
     }
 
     /// Encode text the way `tokenizer(text)` does: the tokenizer's
@@ -376,12 +351,19 @@ impl Tokenizer {
     /// [`encode`](Self::encode); text that opens with the BOS token anyway is
     /// not given a second one, as a model trained on one BOS never saw two.
     pub fn encode_with_special_tokens(&self, text: &str) -> Result<Vec<u32>> {
+        self.encode_with_special_tokens_bounded(text, usize::MAX)
+    }
+
+    /// Encode a single sequence with the tokenizer's framing, clipping the
+    /// payload before its closing tokens. Reuse the post-processor mask to
+    /// avoid re-tokenizing long texts and guessing where the body starts.
+    pub fn encode_with_special_tokens_bounded(
+        &self,
+        text: &str,
+        max_len: usize,
+    ) -> Result<Vec<u32>> {
         let add = !self.opens_with_bos(text);
-        let encoding = self
-            .inner
-            .encode_fast(text, add)
-            .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))?;
-        Ok(encoding.get_ids().to_vec())
+        self.inner.bounded(text, add, max_len)
     }
 
     /// Encode text and keep the span of `text` each token covers.
@@ -397,11 +379,10 @@ impl Tokenizer {
         add_special_tokens: bool,
     ) -> Result<TokenizedText> {
         let add = add_special_tokens && !self.opens_with_bos(text);
-        let encoding = self
-            .inner
-            .encode(text, add)
-            .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))?;
-        Ok(TokenizedText::from_encoding(&encoding))
+        self.inner
+            .offsets(vec![text], add)?
+            .pop()
+            .ok_or_else(|| PMetalError::Tokenizer("missing tokenizer result".into()))
     }
 
     /// Encode many texts at once, in parallel, with the offsets of each.
@@ -413,25 +394,7 @@ impl Tokenizer {
         texts: &[S],
         add_special_tokens: bool,
     ) -> Result<Vec<TokenizedText>> {
-        let inputs: Vec<tokenizers::EncodeInput<'_>> = texts
-            .iter()
-            .map(|t| tokenizers::EncodeInput::Single(t.as_ref().into()))
-            .collect();
-        let mut encodings = self
-            .inner
-            .encode_batch(inputs, add_special_tokens)
-            .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))?;
-        if add_special_tokens {
-            for (encoding, text) in encodings.iter_mut().zip(texts) {
-                if self.opens_with_bos(text.as_ref()) {
-                    *encoding = self
-                        .inner
-                        .encode(text.as_ref(), false)
-                        .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))?;
-                }
-            }
-        }
-        Ok(encodings.iter().map(TokenizedText::from_encoding).collect())
+        self.batch(texts, add_special_tokens, TokenizerEngine::offsets)
     }
 
     /// Encode many texts at once, in parallel; the ids of
@@ -441,25 +404,51 @@ impl Tokenizer {
         texts: &[S],
         add_special_tokens: bool,
     ) -> Result<Vec<Vec<u32>>> {
-        let inputs: Vec<tokenizers::EncodeInput<'_>> = texts
+        self.batch(texts, add_special_tokens, TokenizerEngine::batch)
+    }
+
+    fn batch<S: AsRef<str>, T>(
+        &self,
+        texts: &[S],
+        add: bool,
+        encode: fn(&TokenizerEngine, Vec<&str>, bool) -> Result<Vec<T>>,
+    ) -> Result<Vec<T>> {
+        let inputs: Vec<_> = texts.iter().map(AsRef::as_ref).collect();
+        let Some(bos) = add
+            .then(|| {
+                self.bos_token_id()
+                    .and_then(|id| self.inner.id_to_token(id))
+            })
+            .flatten()
+        else {
+            return encode(&self.inner, inputs, add);
+        };
+        // Run each policy once, preserving input order for interleaved plain
+        // and rendered prompts. Never submit a rendered prompt twice.
+        let (rendered, plain): (Vec<_>, Vec<_>) = inputs
             .iter()
-            .map(|t| tokenizers::EncodeInput::Single(t.as_ref().into()))
-            .collect();
-        let mut encodings = self
-            .inner
-            .encode_batch_fast(inputs, add_special_tokens)
-            .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))?;
-        if add_special_tokens {
-            for (encoding, text) in encodings.iter_mut().zip(texts) {
-                if self.opens_with_bos(text.as_ref()) {
-                    *encoding = self
-                        .inner
-                        .encode_fast(text.as_ref(), false)
-                        .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))?;
-                }
-            }
+            .copied()
+            .partition(|text| text.starts_with(&bos));
+        if rendered.is_empty() {
+            return encode(&self.inner, plain, true);
         }
-        Ok(encodings.iter().map(|e| e.get_ids().to_vec()).collect())
+        if plain.is_empty() {
+            return encode(&self.inner, rendered, false);
+        }
+        let mut rendered = encode(&self.inner, rendered, false)?.into_iter();
+        let mut plain = encode(&self.inner, plain, true)?.into_iter();
+        inputs
+            .into_iter()
+            .map(|text| {
+                let iter = if text.starts_with(&bos) {
+                    &mut rendered
+                } else {
+                    &mut plain
+                };
+                iter.next()
+                    .ok_or_else(|| PMetalError::Tokenizer("incomplete tokenizer batch".into()))
+            })
+            .collect()
     }
 
     /// Whether `text` starts with the BOS token's own string, which a
@@ -472,16 +461,12 @@ impl Tokenizer {
 
     /// Decode token IDs to text.
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
-        self.inner
-            .decode(ids, true)
-            .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))
+        self.inner.decode(ids, true)
     }
 
     /// Decode token IDs to text without skipping special tokens.
     pub fn decode_with_special_tokens(&self, ids: &[u32]) -> Result<String> {
-        self.inner
-            .decode(ids, false)
-            .map_err(|e| pmetal_core::PMetalError::Tokenizer(e.to_string()))
+        self.inner.decode(ids, false)
     }
 
     /// Get vocabulary size.
@@ -490,7 +475,7 @@ impl Tokenizer {
     }
 
     /// Get the underlying tokenizer.
-    pub fn inner(&self) -> &tokenizers::Tokenizer {
+    pub fn inner(&self) -> &TokenizerEngine {
         &self.inner
     }
 
@@ -568,15 +553,30 @@ impl Tokenizer {
     }
 
     /// Resolve a token string to its ID via the tokenizer vocabulary.
-    fn resolve_token(inner: &tokenizers::Tokenizer, token_str: &str) -> Option<u32> {
+    fn resolve_token(inner: &TokenizerEngine, token_str: &str) -> Option<u32> {
         inner.token_to_id(token_str)
+    }
+
+    fn embedded_roles(inner: &TokenizerEngine) -> SpecialTokenIds {
+        let role = |name| {
+            inner
+                .canonical()?
+                .get_token_for_role(name)
+                .and_then(|text| inner.token_to_id(text))
+        };
+        SpecialTokenIds {
+            bos: role("bos_token"),
+            eos: role("eos_token"),
+            pad: role("pad_token"),
+            unk: role("unk_token"),
+        }
     }
 
     /// Load special token mappings from model config files.
     ///
     /// Reads `special_tokens_map.json` first (authoritative), then
     /// fills in any missing values from `tokenizer_config.json`.
-    fn load_special_tokens(inner: &tokenizers::Tokenizer, model_dir: &Path) -> SpecialTokenIds {
+    fn load_special_tokens(inner: &TokenizerEngine, model_dir: &Path) -> SpecialTokenIds {
         let mut ids = SpecialTokenIds::default();
 
         let search_dirs: Vec<PathBuf> = std::iter::once(model_dir.to_path_buf())
@@ -657,6 +657,11 @@ impl Tokenizer {
             }
         }
 
+        let embedded = Self::embedded_roles(inner);
+        ids.bos = ids.bos.or(embedded.bos);
+        ids.eos = ids.eos.or(embedded.eos);
+        ids.pad = ids.pad.or(embedded.pad);
+        ids.unk = ids.unk.or(embedded.unk);
         ids
     }
 }
@@ -701,20 +706,9 @@ pub mod testing {
 
     /// GPT-2's byte-to-character table: the printable stand-in of each byte.
     fn byte_chars() -> [char; 256] {
-        let printable: Vec<u32> = (0x21..=0x7e)
-            .chain(0xa1..=0xac)
-            .chain(0xae..=0xff)
-            .collect();
         let mut table = ['\0'; 256];
-        let mut next = 0;
-        for byte in 0..256u32 {
-            let c = if printable.contains(&byte) {
-                byte
-            } else {
-                next += 1;
-                255 + next
-            };
-            table[byte as usize] = char::from_u32(c).expect("a scalar value");
+        for (&ch, &byte) in super::byte_level_chars() {
+            table[byte as usize] = ch;
         }
         table
     }

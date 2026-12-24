@@ -35,7 +35,24 @@ These are the `ModelArchitecture` variants. Each is detected from `config.json` 
 | `Granite` | `granite`, `granitemoe`, `granitemoeshared`, `granitemoehybrid` | Granite 3.x dense and MoE, 4.0 / 4.0-H (Mamba-2 hybrid), 4.1, 4.2 |
 | `NemotronH` | `nemotron_h`, `nemotronh`, `nemotron-h` | Nemotron-H (hybrid Mamba and attention) |
 | `GptOss` | `gpt_oss`, `gptoss`, `gpt-oss` | GPT-OSS 20B, 120B (MoE) |
-| `Bert` | `bert`, `roberta`, `xlm-roberta`, `xlm_roberta`, `camembert`, `distilbert`, `modernbert` | BERT, RoBERTa, XLM-RoBERTa, CamemBERT, DistilBERT, ModernBERT (encoders; hidden states for pooling) |
+| `Bert` | `bert`, `roberta`, `xlm-roberta`, `xlm_roberta`, `camembert`, `distilbert`, `modernbert` | BERT, RoBERTa, XLM-RoBERTa, CamemBERT, DistilBERT, ModernBERT (encoder states and sequence classification) |
+
+## Sentence embeddings and cross-encoders
+
+Use `pooling::SentenceTransformerPipeline::from_dir` for a checkpoint with
+`modules.json`. Load the transformer from the directory given by
+`pipeline.config().transformer_path`. Pass its final hidden states and a
+pooling mask to `pipeline.forward`. If `include_prompt()` is false, mask prompt
+tokens only for pooling so the transformer can still attend to them.
+
+The pipeline concatenates branches in the checkpoint's order, applies Dense
+layers and then optional L2 normalization. `project` stops before normalization
+for callers doing dimensional truncation. `SentenceTransformerConfig::from_dir`
+remains a single-pooling API and reports an error for more complex heads.
+
+Use `EncoderModel::classify` for a sequence-classification checkpoint. It
+returns raw logits for a batch of jointly tokenized pairs. The regular encoder
+forward pass continues to return token states.
 
 ## Features
 
@@ -54,7 +71,7 @@ These are the `ModelArchitecture` variants. Each is detected from `config.json` 
 
 ```toml
 [dependencies]
-pmetal-models = "0.8"
+pmetal-models = "0.9"
 ```
 
 ## Usage

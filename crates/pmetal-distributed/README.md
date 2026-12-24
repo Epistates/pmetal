@@ -72,7 +72,7 @@ member.
 
 ```toml
 [dependencies]
-pmetal-distributed = "0.8"
+pmetal-distributed = "0.9"
 ```
 
 ## Usage

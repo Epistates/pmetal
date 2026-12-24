@@ -125,6 +125,7 @@ pub(crate) fn run_job(
     let state = RunState::new();
     let (callbacks, bridge) = build_callbacks(py, objects, state.clone())?;
     let rt = runtime()?;
+    crate::system::init_device(py)?;
     let outcome = py.detach(move || rt.block_on(orchestrator::run_training(job, None, callbacks)));
     bridge.train_end();
     if let Some(err) = state.take_error() {

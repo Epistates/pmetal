@@ -331,7 +331,7 @@ fn the_pre_tokenizer_hash_is_taken_with_the_special_tokens_added() {
     );
     let path = dir.path().join("tokenizer.json");
     std::fs::write(&path, tokenizer).unwrap();
-    let tokenizer = tokenizers::Tokenizer::from_file(&path).unwrap();
+    let tokenizer = tokenizers_legacy::Tokenizer::from_file(&path).unwrap();
     let hashed = super::tokenizer::pre_tokenizer_hash(&tokenizer).unwrap();
     assert_ne!(
         hashed,

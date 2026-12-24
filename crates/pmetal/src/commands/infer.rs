@@ -588,10 +588,21 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     runner_config.qwen_mtp_path = qwen_mtp_path.clone();
     runner_config.ple_model_path = ple_model_path;
 
+    let benchmark_workload = benchmark_prompt_tokens.map(|prompt| {
+        (
+            prompt,
+            max_tokens.unwrap_or(pmetal_data::inference_config::FALLBACK_MAX_TOKENS),
+        )
+    });
     let mut runner = {
         let _prefetch_guard =
             pmetal_models::expert_offload::scoped_expert_prefetch_override(expert_prefetch_mode);
-        InferenceRunner::prepare(runner_config)?
+        match benchmark_workload {
+            Some((prompt, output)) => {
+                InferenceRunner::prepare_benchmark(runner_config, prompt, output)?
+            }
+            None => InferenceRunner::prepare(runner_config)?,
+        }
     };
     let isq_report = if isq_mode.is_active() {
         match runner.state.dynamic_model_mut() {
@@ -635,9 +646,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         return run_qwen3_next_layer_profile(&mut runner, model_id, profile_output);
     }
 
-    if let Some(prompt_tokens) = benchmark_prompt_tokens {
-        // A benchmark times a fixed generation length, not the model's budget.
-        let max_tokens = max_tokens.unwrap_or(pmetal_data::inference_config::FALLBACK_MAX_TOKENS);
+    if let Some((prompt_tokens, max_tokens)) = benchmark_workload {
         say!("Running warmup..");
         say!(
             "Timing with prompt_tokens={prompt_tokens}, generation_tokens={max_tokens}, batch_size=1."
@@ -649,6 +658,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             seed.unwrap_or(0),
         )?;
 
+        pmetal_runtime::check_unobserved_error()?;
         for (i, trial) in trials.iter().enumerate() {
             say!(
                 "Trial {}:  prompt_tps={:.3}, generation_tps={:.3}, peak_memory={:.3}",
@@ -679,6 +689,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
                 "model": model_id,
                 "prompt_tokens": prompt_tokens,
                 "generation_tokens": max_tokens,
+                "decode_steps": max_tokens.saturating_sub(1),
                 "trials": trials.iter().enumerate().map(|(i, t)| serde_json::json!({
                     "trial": i + 1,
                     "prompt_tps": t.prompt_tps,
@@ -926,6 +937,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         },
     );
     let mut output = output?;
+    pmetal_runtime::check_unobserved_error()?;
     let first_step_logits: Option<Vec<FirstStepLogit>> = if top_logits.is_some() {
         let pairs = output
             .first_step_logits
@@ -1011,7 +1023,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     }
 
     if json {
-        let report = inference_report(&InferenceFacts {
+        let mut report = inference_report(&InferenceFacts {
             model: model_id,
             text: &collected.borrow(),
             prompt_tokens: input_ids.len(),
@@ -1025,6 +1037,11 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
                 .map(|m| f64::from(m.acceptance_rate())),
             first_step_logits: first_step_logits.as_deref(),
         });
+        // Token-level parity checks must distinguish IDs that decode to
+        // the same text. Never include the prompt in this field.
+        if output.token_ids.len() == input_ids.len() + output.num_generated {
+            report["generated_token_ids"] = serde_json::json!(&output.token_ids[input_ids.len()..]);
+        }
         println!("{}", serde_json::to_string_pretty(&report)?);
     }
 

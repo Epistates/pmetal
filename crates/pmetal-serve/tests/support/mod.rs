@@ -260,3 +260,26 @@ pub async fn get_with_headers(router: &Router, path: &str, headers: &[(&str, &st
 pub fn assert_no_unobserved_error() {
     pmetal_runtime::check_unobserved_error().expect("an op threw and nobody saw");
 }
+
+/// Load a local checkpoint through the production tokenizer and model paths.
+pub async fn released_encoder_router(variable: &str, model: &str) -> Router {
+    let dir = std::path::PathBuf::from(std::env::var_os(variable).unwrap());
+    let path = dir.clone();
+    let engine = pmetal_serve::InferenceEngine::new_with_backend(
+        move || Ok(pmetal_models::DynamicModel::load(&path)?),
+        pmetal_data::Tokenizer::from_model_dir(&dir).unwrap(),
+        model.into(),
+        &dir,
+        512,
+        false,
+        512,
+    )
+    .unwrap();
+    let engine = tokio::task::spawn_blocking(move || {
+        engine.warm_up().unwrap();
+        engine
+    })
+    .await
+    .unwrap();
+    pmetal_serve::server::build_router_with(engine, &ServeConfig::default())
+}

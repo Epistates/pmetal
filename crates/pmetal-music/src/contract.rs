@@ -11,6 +11,23 @@ use tokenizers::Tokenizer;
 
 use crate::error::{MusicError, Result};
 
+pub(crate) fn encode_ids(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>> {
+    let mut tokens = Vec::new();
+    tokenizer
+        .encode_into(
+            text,
+            &tokenizers::EncodeOptions::no_specials()
+                .without_padding()
+                .without_truncation(),
+            &mut tokens,
+        )
+        .map_err(|e| MusicError::Tokenizer(e.to_string()))?;
+    Ok(tokens.into_iter().map(u32::from).collect())
+}
+
+/// Maximum Unicode scalar count in the formatted user message.
+pub(crate) const MAX_PROMPT_CHARS: usize = 4096;
+
 /// System prompt for the ACE-Music LM.
 pub const SYSTEM_PROMPT: &str =
     "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n";
@@ -96,7 +113,7 @@ pub fn prepare_user_prompt(caption: &str, lyrics: &str) -> Result<String> {
         normalized
     };
     let full = format!("# Caption\n{caption}\n\n# Lyric\n{lyric_body}\n");
-    Ok(full.chars().take(4096).collect())
+    Ok(full.chars().take(MAX_PROMPT_CHARS).collect())
 }
 
 /// Wrap `user_prompt` in the Qwen3.5 ChatML prompt without an empty `<think>` block.
@@ -155,13 +172,11 @@ impl MusicTokenizerContract {
         let endoftext_id = lookup("<|endoftext|>")?;
         let im_end_id = lookup("<|im_end|>")?;
         let think_end_id = lookup("</think>")?;
-        let enc = tokenizer
-            .encode("</think>", false)
-            .map_err(|e| MusicError::Tokenizer(format!("encode </think>: {e}")))?;
-        if enc.get_ids() != [think_end_id as u32] {
+        let enc = encode_ids(tokenizer, "</think>")?;
+        if enc != [think_end_id as u32] {
             return Err(MusicError::Tokenizer(format!(
                 "</think> did not encode to single special token {think_end_id}: {:?}",
-                enc.get_ids()
+                enc
             )));
         }
 

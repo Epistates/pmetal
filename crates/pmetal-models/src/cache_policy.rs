@@ -242,12 +242,32 @@ pub fn select_cache_mode_for_model(
         .map(|ctx| ctx.properties().recommended_working_set_size);
     let estimated_weight_bytes = estimate_weight_bytes(model_path, param_count, request.fp8);
 
-    select_cache_mode_with_working_set(
-        base_cache_config,
-        estimated_weight_bytes,
-        request,
-        working_set_bytes,
-    )
+    let config = std::fs::read(model_path.join("config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let sizing = cache_sizing_config(base_cache_config, config.as_ref());
+    select_cache_mode_with_working_set(&sizing, estimated_weight_bytes, request, working_set_bytes)
+}
+
+// Hybrid models index cache slots by transformer layer, but recurrent
+// layers never append K/V. Keep the runtime layout intact and size only
+// the active layers. A different runtime geometry (e.g. looped depth)
+// takes precedence over the on-disk config.
+fn cache_sizing_config(base: &KVCacheConfig, config: Option<&serde_json::Value>) -> KVCacheConfig {
+    let mut sizing = base.clone();
+    let Some(config) = config else { return sizing };
+    let spec = pmetal_hub::fit::model_spec_from_config(config, None);
+    if let Some(kv) = spec.kv
+        && spec.num_layers == Some(base.num_layers as u64)
+        && kv.window_layers == 0
+        && kv.full_layers > 0
+        && kv.full_layers < base.num_layers as u64
+        && kv.elements_per_token
+            == (base.num_kv_heads * (base.head_dim + base.value_head_dim)) as u64
+    {
+        sizing.num_layers = kv.full_layers as usize;
+    }
+    sizing
 }
 
 pub fn select_cache_mode_with_working_set(
@@ -510,6 +530,20 @@ mod tests {
 
     fn qwen3_cache_config(max_seq_len: usize) -> KVCacheConfig {
         KVCacheConfig::new(28, max_seq_len, 8, 128)
+    }
+
+    #[test]
+    fn qwen4_million_token_cache_counts_only_attention_layers() {
+        let config = serde_json::json!({"text_config": {
+            "model_type":"qwen4_moe", "num_hidden_layers":40, "full_attention_interval":4,
+            "hidden_size":2048, "num_attention_heads":16, "num_key_value_heads":2, "head_dim":256
+        }});
+        let base = KVCacheConfig::new(40, 1 << 20, 2, 256);
+        let sizing = cache_sizing_config(&base, Some(&config));
+        assert_eq!(estimate_fp16_kv_cache_bytes(&sizing), 20u64 << 30);
+        assert_eq!(base.num_layers, 40);
+        let looped = KVCacheConfig::new(48, 1 << 20, 2, 256);
+        assert_eq!(cache_sizing_config(&looped, Some(&config)).num_layers, 48);
     }
 
     #[test]

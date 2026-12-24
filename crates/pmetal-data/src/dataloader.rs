@@ -92,7 +92,7 @@ pub(crate) fn group_by_length(
     megabatch_batches: usize,
     seed: u64,
 ) {
-    let megabatch_len = batch_size * megabatch_batches.max(1);
+    let megabatch_len = batch_size.saturating_mul(megabatch_batches.max(1));
     let mut grouped: Vec<usize> = Vec::with_capacity(indices.len());
     let mut remainder: Vec<usize> = Vec::new();
     // The batch (start offset in `grouped`) holding the longest item so far.
@@ -125,6 +125,10 @@ pub(crate) fn group_by_length(
     *indices = grouped;
 }
 
+fn shard_len(n: usize, world_size: usize) -> usize {
+    (n / world_size.max(1)).max(usize::from(n != 0))
+}
+
 /// The items one rank serves in an epoch, in order.
 ///
 /// The epoch is `0..n` (shuffled by `seed` when `shuffle`), and rank `rank` of
@@ -141,25 +145,18 @@ pub(crate) fn epoch_order(
     rank: usize,
     world_size: usize,
 ) -> Vec<usize> {
-    let order = if shuffle {
-        shuffled_indices(n, seed)
-    } else {
-        (0..n).collect()
-    };
-    if world_size <= 1 {
+    let world_size = world_size.max(1);
+    let rank = rank % world_size;
+    let share = shard_len(n, world_size);
+    let positions = (0..n).skip(rank % n.max(1)).step_by(world_size).take(share);
+    if !shuffle {
+        return positions.collect();
+    }
+    let order = shuffled_indices(n, seed);
+    if world_size == 1 {
         return order;
     }
-    let rank = rank % world_size;
-    let share = n / world_size;
-    if share == 0 {
-        return order.get(rank % n.max(1)).copied().into_iter().collect();
-    }
-    order
-        .into_iter()
-        .take(share * world_size)
-        .skip(rank)
-        .step_by(world_size)
-        .collect()
+    positions.map(|i| order[i]).collect()
 }
 
 /// A batch of training data ready for the model.
@@ -203,6 +200,19 @@ pub struct DataLoaderConfig {
     pub rank: usize,
     /// Distributed data sharding: total number of nodes.
     pub world_size: usize,
+}
+
+impl DataLoaderConfig {
+    /// Number of padded batches one rank serves, without materializing the epoch.
+    pub fn num_batches(&self, dataset_len: usize) -> usize {
+        let n = shard_len(dataset_len, self.world_size);
+        let batch_size = self.batch_size.max(1);
+        if self.drop_last {
+            n / batch_size
+        } else {
+            n.div_ceil(batch_size)
+        }
+    }
 }
 
 impl Default for DataLoaderConfig {
@@ -400,14 +410,18 @@ impl DataLoader {
     /// boundary of this loader's batch size, which means the dataset or the
     /// configuration is not the one the state was taken from.
     pub fn restore(&mut self, state: LoaderState) -> Result<(), DataLoaderError> {
-        self.start_epoch(state.epoch_seed);
         let batch_size = self.config.batch_size.max(1);
-        if state.position > self.indices.len() || state.position % batch_size != 0 {
+        // A final partial batch also ends at a valid checkpoint boundary.
+        let at_end = !self.config.drop_last && state.position == self.indices.len();
+        if state.position > self.indices.len() || (!at_end && state.position % batch_size != 0) {
             return Err(DataLoaderError::BadState {
                 position: state.position,
                 epoch_len: self.indices.len(),
                 batch_size,
             });
+        }
+        if self.epoch_seed != state.epoch_seed {
+            self.start_epoch(state.epoch_seed);
         }
         self.position = state.position;
         Ok(())
@@ -416,13 +430,7 @@ impl DataLoader {
     /// Number of batches this loader serves per epoch: this rank's share of
     /// the dataset, in batches.
     pub fn num_batches(&self) -> usize {
-        let n = self.indices.len();
-        let batch_size = self.config.batch_size.max(1);
-        if self.config.drop_last {
-            n / batch_size
-        } else {
-            n.div_ceil(batch_size)
-        }
+        self.config.num_batches(self.dataset.len())
     }
 
     /// Get the total number of samples.
@@ -873,6 +881,44 @@ mod tests {
         // The state survives a checkpoint round trip.
         let json = serde_json::to_string(&state).unwrap();
         assert_eq!(serde_json::from_str::<LoaderState>(&json).unwrap(), state);
+    }
+
+    #[test]
+    fn batch_count_matches_actual_shards_and_partial_batches_resume() {
+        for n in 0..10 {
+            for world_size in 1..=4 {
+                for rank in 0..world_size {
+                    for drop_last in [true, false] {
+                        let config = DataLoaderConfig {
+                            batch_size: 3,
+                            world_size,
+                            rank,
+                            drop_last,
+                            ..Default::default()
+                        };
+                        let mut l = loader(n, config);
+                        l.reset(Some(12));
+                        let mut count = 0;
+                        while l.try_next_prepared_batch().unwrap().is_some() {
+                            count += 1;
+                        }
+                        assert_eq!(count, l.num_batches());
+                        let state = l.state();
+                        l.reset(None);
+                        l.restore(state).unwrap();
+                        assert!(l.try_next_prepared_batch().unwrap().is_none());
+                        assert!(
+                            l.restore(LoaderState {
+                                epoch_seed: 18,
+                                position: n + 1
+                            })
+                            .is_err()
+                        );
+                        assert_eq!(l.state(), state);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

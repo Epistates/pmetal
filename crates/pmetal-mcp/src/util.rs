@@ -1,27 +1,27 @@
 use turbomcp::prelude::*;
 
-/// Query total system memory via sysctl (macOS).
+/// Query installed RAM without starting a subprocess or initializing Metal.
 pub fn get_system_memory() -> Option<u64> {
-    let output = std::process::Command::new("sysctl")
-        .args(["-n", "hw.memsize"])
-        .output()
-        .ok()?;
-    let mem_str = String::from_utf8(output.stdout).ok()?;
-    mem_str.trim().parse().ok()
+    Some(pmetal_metal::context::system_memory_bytes()).filter(|&bytes| bytes > 0)
 }
 
 pub use pmetal_supervisor::{redact_secrets, resolve_pmetal_binary};
 
 /// Build device info JSON by calling MetalContext directly.
 pub fn build_device_info_json() -> McpResult<serde_json::Value> {
-    let ctx = pmetal_metal::context::MetalContext::global()
-        .map_err(|e| McpError::internal(format!("Metal not available: {e}")))?;
-
-    let props = ctx.properties();
-    let system_memory = get_system_memory();
-
     const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
-
+    let system_memory = get_system_memory();
+    let ctx = match pmetal_metal::context::MetalContext::global() {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            return Ok(serde_json::json!({
+                "metal_available": false,
+                "error": e.to_string(),
+                "memory_total_gb": system_memory.map(|b| b as f64 / BYTES_PER_GB),
+            }));
+        }
+    };
+    let props = ctx.properties();
     Ok(serde_json::json!({
         "device_name": props.name,
         "gpu_family": format!("{:?}", props.gpu_family),

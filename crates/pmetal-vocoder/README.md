@@ -31,7 +31,7 @@ It computes on `pmetal-runtime` arrays and resolves Hugging Face ids through
 
 ```toml
 [dependencies]
-pmetal-vocoder = "0.8"
+pmetal-vocoder = "0.9"
 ```
 
 ## Usage
@@ -132,7 +132,7 @@ fn decode_codec(codes: &[Array]) -> pmetal_vocoder::Result<()> {
 
 ### Fine-tuning
 
-Requires the `train` feature (`pmetal-vocoder = { version = "0.8", features = ["train"] }`).
+Requires the `train` feature (`pmetal-vocoder = { version = "0.9", features = ["train"] }`).
 
 ```rust,no_run
 use pmetal_runtime::compat::Array;

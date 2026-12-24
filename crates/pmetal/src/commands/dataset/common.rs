@@ -8,7 +8,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use pmetal_data::chat_templates::{ChatTemplate, detect_chat_template};
+use pmetal_data::chat_templates::ChatTemplate;
 use pmetal_data::rows::{Row, RowReader};
 use pmetal_data::{DatasetFormat, DatasetSource, Tokenizer, resolve_dataset_source};
 
@@ -163,7 +163,7 @@ impl ModelText {
     pub(super) fn from_dir(dir: &Path, name: &str) -> anyhow::Result<Self> {
         let tokenizer = Tokenizer::from_model_dir(dir)
             .with_context(|| format!("could not load the tokenizer in '{}'", dir.display()))?;
-        let template = detect_chat_template(dir, name);
+        let template = tokenizer.chat_template(dir, name);
         let adds_bos = tokenizer.bos_token_id().is_some_and(|bos| {
             tokenizer
                 .encode_with_special_tokens("x")

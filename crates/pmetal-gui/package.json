@@ -1,6 +1,6 @@
 {
   "name": "pmetal-gui",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "PMetal - Apple Silicon ML Training Suite",
   "type": "module",
   "scripts": {
@@ -8,30 +8,30 @@
     "build": "vite build",
     "preview": "vite preview",
     "test": "bun test",
-    "check": "rm -rf .svelte-kit/.svelte-check && svelte-kit sync && svelte-check --tsgo --tsconfig ./tsconfig.json",
+    "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
     "tauri": "tauri"
   },
   "license": "MIT OR Apache-2.0",
-  "packageManager": "bun@1.4.5",
+  "packageManager": "bun@1.5.0",
   "trustedDependencies": [],
   "dependencies": {
     "@tauri-apps/api": "2.13.0"
   },
   "devDependencies": {
-    "@sveltejs/adapter-static": "4.0.1",
-    "@sveltejs/kit": "3.4.1",
-    "@sveltejs/vite-plugin-svelte": "7.3.3",
+    "@sveltejs/adapter-static": "4.0.2",
+    "@sveltejs/kit": "3.7.0",
+    "@sveltejs/ts-content-mapper": "0.2.2",
+    "@sveltejs/vite-plugin-svelte": "7.4.0",
     "@tailwindcss/vite": "4.3.5",
-    "@tauri-apps/cli": "2.13.0",
-    "@types/bun": "1.4.5",
-    "@types/node": "26.6.11",
-    "@typescript/native": "npm:typescript@7.0.2",
+    "@tauri-apps/cli": "2.13.1",
+    "@types/bun": "1.5.0",
+    "@types/node": "26.6.12",
     "bun-plugin-svelte": "0.0.6",
-    "svelte": "5.59.2",
-    "svelte-check": "4.7.8",
+    "svelte": "5.63.0",
+    "svelte-check": "4.8.2",
     "tailwindcss": "4.3.5",
-    "typescript": "6.0.3",
-    "vite": "8.4.0"
+    "typescript": "7.1.2",
+    "vite": "8.4.6"
   },
   "imports": {
     "#lib/*": "./src/lib/*"

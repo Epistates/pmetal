@@ -375,7 +375,7 @@ mod blocking {
             Implementation::new("progress-runner", "0.1.0")
         }
 
-        fn register(router: turbomcp::MethodRouter<Self>) -> turbomcp::MethodRouter<Self> {
+        fn register(&self, router: turbomcp::MethodRouter<Self>) -> turbomcp::MethodRouter<Self> {
             router.with_tools()
         }
     }

@@ -79,14 +79,31 @@ impl PyDFlashGenerator {
         let target_path = resolve_model(py, &target_model.to_string_lossy(), &hub)?;
         let draft_path = resolve_model(py, &draft_model.to_string_lossy(), &hub)?;
 
+        crate::system::init_device(py)?;
         let (target, draft) = (target_path.clone(), draft_path.clone());
         let started = py.detach(move || {
             ModelThread::spawn("pmetal-dflash", move || {
                 // `DFlashTarget` is implemented for the dispatcher, so any
                 // architecture with a hidden-state tap works as a target.
-                let target = DynamicModel::load(&target).map_err(|e| e.to_string())?;
                 let draft =
                     load_dflash_draft(&draft, DFlashDraftQuant::None).map_err(|e| e.to_string())?;
+                let config_path = target.join("config.json");
+                if config_path.is_file() {
+                    let config = std::fs::read(config_path).map_err(|e| e.to_string())?;
+                    let config = serde_json::from_slice(&config).map_err(|e| e.to_string())?;
+                    draft
+                        .config()
+                        .validate_target(&config)
+                        .map_err(|e| format!("target does not match the draft: {e}"))?;
+                }
+                let target = DynamicModel::load_with_options(
+                    &target,
+                    pmetal_models::dispatcher::DynamicModelLoadOptions {
+                        keep_quantized: true,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| e.to_string())?;
                 if target.vocab_size() != draft.config().vocab_size {
                     return Err(format!(
                         "the target's vocab_size {} does not match the draft's {}",

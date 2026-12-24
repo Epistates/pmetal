@@ -102,6 +102,31 @@ fn c3_stop_sequence_stripping_across_arbitrary_splits() {
         assert_eq!(filter.matched(), Some("STOP_HERE"));
     }
 
+    // Every partition, including EOF while the longer stop is undecided.
+    for (text, patterns, expected, matched) in [
+        ("xabc!", ["abc", "b"], "x", "abc"),
+        ("xab", ["abc", "b"], "xa", "b"),
+        ("xab!", ["abc", "b"], "xa", "b"),
+        ("x💡yz", ["💡", "💡y"], "x", "💡y"),
+        ("x💡", ["💡", "💡y"], "x", "💡"),
+    ] {
+        for mask in 0..(1 << text.chars().count()) {
+            let mut filter = StopFilter::new(&patterns.map(String::from));
+            let mut out = String::new();
+            let mut start = 0;
+            for (bit, (at, _)) in text.char_indices().enumerate() {
+                if mask & (1 << bit) != 0 {
+                    out.push_str(&filter.push(&text[start..at]));
+                    start = at;
+                }
+            }
+            out.push_str(&filter.push(&text[start..]));
+            out.push_str(&filter.finish());
+            assert_eq!(out, expected);
+            assert_eq!(filter.matched(), Some(matched));
+        }
+    }
+
     // False-positive partial prefix held across chunks must be flushed intact on finish().
     let mut filter = StopFilter::new(&["</end>".to_string()]);
     assert_eq!(filter.push("hello </e"), "hello ");

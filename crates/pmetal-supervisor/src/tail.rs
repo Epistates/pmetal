@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-/// Most bytes read from the file in one poll.
+/// Maximum bytes per read.
 const CHUNK: u64 = 256 * 1024;
 /// A "line" longer than this has no newline coming and is not a record.
 const MAX_PENDING: usize = crate::log::MAX_LINE_BYTES * 4;
@@ -20,6 +20,7 @@ pub struct Tail {
     path: PathBuf,
     offset: u64,
     pending: Vec<u8>,
+    skipping: bool,
 }
 
 impl Tail {
@@ -29,6 +30,7 @@ impl Tail {
             path: path.into(),
             offset: 0,
             pending: Vec::new(),
+            skipping: false,
         }
     }
 
@@ -40,45 +42,62 @@ impl Tail {
     /// Start over from the beginning of the file, forgetting a half-read line.
     pub fn rewind(&mut self) {
         self.offset = 0;
+        self.skipping = false;
         self.pending.clear();
     }
 
-    /// The complete lines appended since the last call. With `last`, a final
-    /// line the writer never ended with a newline is returned too.
+    /// Read one chunk of records. After the writer exits, call with `last`
+    /// until the result is empty. Only EOF terminates an unterminated record.
+    /// Records over 64 KiB are discarded through their next newline.
     pub async fn poll(&mut self, last: bool) -> Vec<String> {
         let mut lines = Vec::new();
-        // The file may not exist yet, or briefly; that is not an error.
-        if let Ok(bytes) = self.read_new().await {
-            self.pending.extend_from_slice(&bytes);
-            while let Some(end) = self.pending.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = self.pending.drain(..=end).collect();
-                lines.push(String::from_utf8_lossy(&line[..line.len() - 1]).into_owned());
+        while let Ok((bytes, eof)) = self.read_new().await {
+            // Walk each byte once. Draining each line from the front moves
+            // the rest of a full chunk once per record.
+            for part in bytes.split_inclusive(|&b| b == b'\n') {
+                let line = part.strip_suffix(b"\n");
+                let data = line.unwrap_or(part);
+                if !self.skipping {
+                    if self.pending.len() + data.len() > MAX_PENDING {
+                        self.skipping = true;
+                        self.pending.clear();
+                    } else {
+                        self.pending.extend_from_slice(data);
+                    }
+                }
+                if line.is_some() {
+                    if !self.skipping {
+                        lines.push(String::from_utf8_lossy(&self.pending).into_owned());
+                        self.pending.clear();
+                    }
+                    self.skipping = false;
+                }
             }
-            if last && !self.pending.is_empty() {
+            if last && eof && !self.pending.is_empty() {
                 lines.push(String::from_utf8_lossy(&self.pending).into_owned());
                 self.pending.clear();
             }
-            if self.pending.len() > MAX_PENDING {
-                self.pending.clear();
+            if !last || eof || !lines.is_empty() {
+                break;
             }
         }
         lines
     }
 
-    async fn read_new(&mut self) -> std::io::Result<Vec<u8>> {
+    async fn read_new(&mut self) -> std::io::Result<(Vec<u8>, bool)> {
         let mut file = tokio::fs::File::open(&self.path).await?;
         let len = file.metadata().await?.len();
         if len < self.offset {
             self.rewind();
         }
         if len == self.offset {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         }
         file.seek(std::io::SeekFrom::Start(self.offset)).await?;
         let mut buf = Vec::new();
         let read = file.take(CHUNK).read_to_end(&mut buf).await?;
         self.offset += read as u64;
-        Ok(buf)
+        Ok((buf, read == 0 || self.offset >= len))
     }
 }
 
@@ -86,6 +105,30 @@ impl Tail {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[tokio::test]
+    async fn final_drain_preserves_a_record_split_inside_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.jsonl");
+        let mut bytes = b"ok!\n".repeat(CHUNK as usize / 4 - 1);
+        bytes.extend_from_slice("abc🦀\nlast".as_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let mut tail = Tail::new(path);
+        let lines = tail.poll(true).await;
+        assert_eq!(lines.len(), CHUNK as usize / 4 - 1);
+        assert_eq!(tail.poll(true).await, ["abc🦀", "last"]);
+        assert!(tail.poll(true).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn skips_an_oversized_record_without_returning_its_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.jsonl");
+        let mut bytes = vec![b'x'; CHUNK as usize];
+        bytes.extend_from_slice(b"suffix\nvalid\n");
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(Tail::new(path).poll(true).await, ["valid"]);
+    }
 
     #[tokio::test]
     async fn complete_lines_are_returned_once_and_a_partial_one_waits() {

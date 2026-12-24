@@ -114,6 +114,16 @@ pub struct DflashSpec {
     pub tree_budget: usize,
 
     #[job(
+        label = "Experimental Block Verification",
+        group = "Compute",
+        argv = "--block-verify",
+        flag,
+        default_bool = false
+    )]
+    #[serde(default)]
+    pub block_verify: bool,
+
+    #[job(
         label = "Compare With Greedy",
         group = "Output",
         argv = "--compare-greedy",
@@ -137,6 +147,7 @@ impl Default for DflashSpec {
             json: false,
             no_chat: false,
             tree_budget: 0,
+            block_verify: false,
             compare_greedy: false,
         }
     }

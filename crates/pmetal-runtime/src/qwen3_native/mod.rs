@@ -950,15 +950,14 @@ mod tests {
         assert_eq!(switch_in.shape(), &[3, 1, 1, 4]);
     }
 
-    #[test]
-    fn reserve_decode_inputs_grows_dense_kv_to_exact_target() {
+    fn dense_test_cache(offset: i32, capacity: i32) -> super::NativeCache {
         let dt = Dtype::Bfloat16.as_i32();
-        let mut cache = super::NativeCache {
+        super::NativeCache {
             gdn_caches: Vec::new(),
             kv_caches: vec![super::KvLayerCache {
-                keys: Some(InlineArray::zeros(&[1, 2, 16, 8], dt)),
-                values: Some(InlineArray::zeros(&[1, 2, 16, 8], dt)),
-                offset: 12,
+                keys: Some(InlineArray::ones(&[1, 2, capacity, 8], dt)),
+                values: Some(InlineArray::ones(&[1, 2, capacity, 8], dt)),
+                offset,
                 turboquant: None,
                 quantized_keys: None,
                 quantized_values: None,
@@ -968,14 +967,62 @@ mod tests {
                 qjl_signs: None,
                 qjl_residual_norms: None,
             }],
-            rope_offset: 0,
+            rope_offset: offset,
             turboquant_state: None,
-        };
+        }
+    }
 
+    #[test]
+    fn reserve_decode_inputs_grows_dense_kv_to_exact_target() {
+        let dt = Dtype::Bfloat16.as_i32();
+        let mut cache = dense_test_cache(12, 16);
         cache.reserve_decode_inputs(5, dt);
 
         assert_eq!(cache.kv_caches[0].keys.as_ref().unwrap().dim(2), 17);
         assert_eq!(cache.kv_caches[0].values.as_ref().unwrap().dim(2), 17);
+    }
+
+    #[test]
+    fn large_generation_budget_defers_dense_kv_growth_and_preserves_prefix() {
+        use crate::native_common::kv_cache::{CHUNK_TOKENS, GrowthPolicy, alloc_or_grow_kv};
+
+        let dt = Dtype::Bfloat16.as_i32();
+        for offset in [12, 2 * CHUNK_TOKENS] {
+            let capacity = offset.max(CHUNK_TOKENS);
+            let mut cache = dense_test_cache(offset, capacity);
+            let mut baseline = dense_test_cache(offset, capacity);
+            baseline.reserve_with_growth_policy(32768, dt, false);
+            assert_eq!(
+                baseline.kv_caches[0].keys.as_ref().unwrap().dim(2),
+                offset + 32768
+            );
+            cache.reserve_with_growth_policy(32768, dt, true);
+            let layer = &mut cache.kv_caches[0];
+            assert_eq!(layer.offset, offset);
+            assert_eq!(layer.keys.as_ref().unwrap().dim(2), capacity);
+            assert_eq!(layer.values.as_ref().unwrap().dim(2), capacity);
+
+            // Fill the existing allocation, then request one more decode step.
+            layer.offset = capacity;
+            alloc_or_grow_kv(
+                GrowthPolicy::AmortizedChunked,
+                &mut layer.keys,
+                &mut layer.values,
+                1,
+                2,
+                layer.offset + 1,
+                8,
+                dt,
+            );
+            for buffer in [&layer.keys, &layer.values] {
+                let buffer = buffer.as_ref().unwrap();
+                assert_eq!(buffer.dim(2), 2 * capacity);
+                let prefix = buffer.slice(&[0, 0, 0, 0], &[1, 2, capacity, 8]);
+                let prefix = prefix.as_dtype(Dtype::Float32);
+                prefix.eval();
+                assert!(prefix.as_slice::<f32>().iter().all(|&x| x == 1.0));
+            }
+        }
     }
 
     fn quant_layer_weight(

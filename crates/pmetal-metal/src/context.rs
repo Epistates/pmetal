@@ -882,7 +882,7 @@ pub struct MetalContext {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum AppleGPUFamily {
-    /// Unknown family (ordered first so Unknown < Apple7 < ... < Apple10).
+    /// Unknown family (ordered first so Unknown < Apple7 < ... < Apple11).
     Unknown,
     /// Apple7: M1 series
     Apple7,
@@ -892,6 +892,8 @@ pub enum AppleGPUFamily {
     Apple9,
     /// Apple10: M5 series (Neural Accelerators in GPU cores)
     Apple10,
+    /// Apple11, as reported by the device on the 27 SDK.
+    Apple11,
 }
 
 /// Device performance tier for optimization selection.
@@ -941,7 +943,7 @@ pub struct DeviceProperties {
     /// Maximum buffer length in bytes.
     pub max_buffer_length: u64,
 
-    /// GPU family (Apple7-Apple10), from `supportsFamily`.
+    /// GPU family (Apple7-Apple11), from `supportsFamily`.
     pub gpu_family: AppleGPUFamily,
 
     /// Device performance tier.
@@ -1000,6 +1002,12 @@ impl DeviceProperties {
         self.gpu_family >= AppleGPUFamily::Apple10
     }
 
+    /// Check if this device supports Apple Family 11 features.
+    #[inline]
+    pub fn is_apple11_or_newer(&self) -> bool {
+        self.gpu_family >= AppleGPUFamily::Apple11
+    }
+
     /// Check if this device supports NAX (Neural Accelerators in GPU — M5+).
     #[inline]
     pub fn has_nax(&self) -> bool {
@@ -1041,9 +1049,13 @@ impl CommandQueueExt for ProtocolObject<dyn MTLCommandQueue> {
     }
 }
 
+// MTLDevice.h defines MTLGPUFamilyApple11. objc2-metal 0.3.2 ends at Apple10.
+const APPLE_11: MTLGPUFamily = MTLGPUFamily(1011);
+
 /// The GPU family the device reports supporting, highest first.
 fn gpu_family_of(device: &ProtocolObject<dyn MTLDevice>) -> AppleGPUFamily {
     [
+        (APPLE_11, AppleGPUFamily::Apple11),
         (MTLGPUFamily::Apple10, AppleGPUFamily::Apple10),
         (MTLGPUFamily::Apple9, AppleGPUFamily::Apple9),
         (MTLGPUFamily::Apple8, AppleGPUFamily::Apple8),
@@ -1052,6 +1064,11 @@ fn gpu_family_of(device: &ProtocolObject<dyn MTLDevice>) -> AppleGPUFamily {
     .into_iter()
     .find(|&(family, _)| device.supportsFamily(family))
     .map_or(AppleGPUFamily::Unknown, |(_, ours)| ours)
+}
+
+/// Installed physical memory, independent of Metal device availability.
+pub fn system_memory_bytes() -> u64 {
+    NSProcessInfo::processInfo().physicalMemory()
 }
 
 /// Whether the OS is at least macOS `major.minor`.
@@ -1870,6 +1887,7 @@ mod tests {
         // Known families are ordered correctly
         assert!(AppleGPUFamily::Apple7 < AppleGPUFamily::Apple8);
         assert!(AppleGPUFamily::Apple9 < AppleGPUFamily::Apple10);
+        assert!(AppleGPUFamily::Apple10 < AppleGPUFamily::Apple11);
     }
 
     /// Every figure on a live context is the device's own answer, and agrees
@@ -1881,7 +1899,9 @@ mod tests {
         let device = ctx.device();
 
         // The family is what `supportsFamily` says, not a guess from the name.
-        let expected = if device.supportsFamily(MTLGPUFamily::Apple10) {
+        let expected = if device.supportsFamily(APPLE_11) {
+            AppleGPUFamily::Apple11
+        } else if device.supportsFamily(MTLGPUFamily::Apple10) {
             AppleGPUFamily::Apple10
         } else if device.supportsFamily(MTLGPUFamily::Apple9) {
             AppleGPUFamily::Apple9
@@ -1906,13 +1926,15 @@ mod tests {
             chip::architecture_gen(&architecture)
         );
         assert!(props.architecture_gen >= 13, "{architecture}");
-        let family_for_gen = match props.architecture_gen {
-            13 => AppleGPUFamily::Apple7,
-            14 => AppleGPUFamily::Apple8,
-            15 | 16 => AppleGPUFamily::Apple9,
-            _ => AppleGPUFamily::Apple10,
-        };
-        assert_eq!(props.gpu_family, family_for_gen, "{architecture}");
+        match props.architecture_gen {
+            13 => assert_eq!(expected, AppleGPUFamily::Apple7),
+            14 => assert_eq!(expected, AppleGPUFamily::Apple8),
+            15 | 16 => assert_eq!(expected, AppleGPUFamily::Apple9),
+            17 => assert_eq!(expected, AppleGPUFamily::Apple10),
+            // Future architectures can share a family.
+            _ => assert!(props.is_apple10_or_newer(), "{architecture}"),
+        }
+        assert_eq!(props.is_apple11_or_newer(), device.supportsFamily(APPLE_11));
 
         // NAX only where the generation has the accelerators.
         if props.architecture_gen < 17 {

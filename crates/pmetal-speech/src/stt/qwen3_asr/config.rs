@@ -141,11 +141,23 @@ impl Qwen3AsrConfig {
             || a.d_model <= 0
             || a.d_model % a.encoder_attention_heads != 0
             || a.n_window < 1
-            || a.n_window_infer < 2 * a.n_window
+            || a.n_window_infer / 2 < a.n_window
         {
             return Err(SpeechError::Config(
                 "audio encoder: d_model must divide by its heads, and a window must hold a chunk"
                     .into(),
+            ));
+        }
+        if a.num_mel_bins <= 0
+            || a.downsample_hidden_size <= 0
+            || a.downsample_hidden_size
+                .checked_mul(a.conv_bins())
+                .is_none()
+            || a.max_source_positions < a.audio_tokens(a.chunk_frames())
+            || a.output_dim != config.thinker_config.text_config.hidden_size
+        {
+            return Err(SpeechError::Config(
+                "incompatible mel, convolution, position or decoder dimensions".into(),
             ));
         }
         Ok(config)
@@ -177,13 +189,17 @@ impl AudioEncoderConfig {
 
     /// Mel bins after the three stride-2 convolutions.
     pub(crate) fn conv_bins(&self) -> i32 {
-        let halve = |n: i32| (n + 1) / 2;
-        halve(halve(halve(self.num_mel_bins)))
+        conv_steps(self.num_mel_bins)
+    }
+
+    /// Embeddings produced by this checkpoint's configured chunk size.
+    pub fn audio_tokens(&self, frames: i32) -> i32 {
+        chunked_tokens(frames, self.chunk_frames())
     }
 
     /// Audio embeddings in an attention window.
     pub(crate) fn window_tokens(&self) -> i32 {
-        audio_tokens(self.chunk_frames()) * (self.n_window_infer / self.chunk_frames())
+        self.audio_tokens(self.chunk_frames()) * (self.n_window_infer / self.chunk_frames())
     }
 }
 
@@ -191,8 +207,29 @@ impl AudioEncoderConfig {
 /// chunk of 100, plus the tail's, as the reference's
 /// `_get_feat_extract_output_lengths` counts them.
 pub fn audio_tokens(frames: i32) -> i32 {
-    let tail = frames % 100;
-    let after_first = (tail - 1).div_euclid(2) + 1;
-    let tail_tokens = ((after_first - 1).div_euclid(2) + 1 - 1).div_euclid(2) + 1;
-    tail_tokens + (frames / 100) * 13
+    chunked_tokens(frames, 100)
+}
+
+// Three stride-two, kernel-three convolutions with one cell of padding
+// each take the ceiling of half their input, independently per chunk.
+fn conv_steps(length: i32) -> i32 {
+    length / 8 + i32::from(length % 8 != 0)
+}
+
+fn chunked_tokens(frames: i32, chunk: i32) -> i32 {
+    (frames / chunk) * conv_steps(chunk) + conv_steps(frames % chunk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_boundaries_reset_convolution_rounding() {
+        assert_eq!(chunked_tokens(373, 100), 49);
+        assert_eq!(chunked_tokens(373, 80), 47);
+        assert_eq!(chunked_tokens(202, 202), 26);
+        assert_eq!(chunked_tokens(201, 100), 27);
+        assert_eq!(chunked_tokens(0, 80), 0);
+    }
 }

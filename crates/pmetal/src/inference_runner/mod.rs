@@ -503,7 +503,8 @@ impl InferenceGenState {
         let mut mamba_cache = self.model.create_mamba_cache();
         let started = Instant::now();
         let mut first_token_at = None;
-        let bench_cfg = GenerationConfig::greedy(generation_tokens);
+        let bench_cfg = GenerationConfig::greedy(generation_tokens)
+            .with_prefill_step_size(self.gen_config.prefill_step_size);
         let bench_sampler = bench_cfg.sampler(prompt_ids);
         generate_on_shared_model(
             &mut self.model,
@@ -548,7 +549,28 @@ impl InferenceRunner {
     ///
     /// Everything but the prompt's own preparation is timed as the model's
     /// load ([`load_time`](Self::load_time)).
-    pub fn prepare(mut config: InferenceRunnerConfig) -> Result<Self, Exception> {
+    pub fn prepare(config: InferenceRunnerConfig) -> Result<Self, Exception> {
+        Self::prepare_for_workload(config, None)
+    }
+
+    /// A benchmark generates synthetic IDs later. Size its cache and select
+    /// its precision for that workload before loading the engine.
+    pub fn prepare_benchmark(
+        config: InferenceRunnerConfig,
+        prompt_tokens: usize,
+        generation_tokens: usize,
+    ) -> Result<Self, Exception> {
+        Self::prepare_for_workload(config, Some((prompt_tokens, generation_tokens)))
+    }
+
+    fn prepare_for_workload(
+        mut config: InferenceRunnerConfig,
+        benchmark: Option<(usize, usize)>,
+    ) -> Result<Self, Exception> {
+        if let Some((prompt, output)) = benchmark {
+            check_benchmark_context(&config.model_path, prompt, output)?;
+            config.max_tokens = Some(output);
+        }
         let started = Instant::now();
         let images = std::mem::take(&mut config.images);
         let videos = std::mem::take(&mut config.videos);
@@ -604,6 +626,19 @@ impl InferenceRunner {
         // 3. Sampling defaults are loaded after template detection (step 6b)
         //    because mode presets depend on the detected model family.
         let detected_arch = ModelArchitecture::detect(model_path).ok();
+        if config.qwen_mtp
+            && config.qwen_mtp_path.is_none()
+            && matches!(
+                detected_arch,
+                Some(ModelArchitecture::Qwen4Exp | ModelArchitecture::Qwen3Next)
+            )
+            && model_path.is_dir()
+            && !pmetal_models::architectures::has_qwen3_next_mtp_weights(model_path)?
+        {
+            return Err(Exception::custom(
+                "No bundled Qwen MTP weights found. Supply a compatible --mtp-model checkpoint or omit --mtp.",
+            ));
+        }
         let engine_request = crate::native_inference::EngineRequest {
             lora: config.lora_path.is_some(),
             fp8: config.fp8,
@@ -772,10 +807,7 @@ impl InferenceRunner {
         // 6. Apply chat template + tokenize
         let prompt_started = Instant::now();
         let (input_ids, template_type, thinks) = if use_chat {
-            let detected = pmetal_data::chat_templates::detect_chat_template(
-                model_path,
-                &model_path.to_string_lossy(),
-            );
+            let detected = tokenizer.chat_template(model_path, &model_path.to_string_lossy());
 
             let mut messages = build_chat_messages(
                 config.chat_messages.as_ref(),
@@ -923,7 +955,7 @@ impl InferenceRunner {
         };
 
         // 9. Load model (standard or LoRA-merged)
-        let max_seq_len = kv_capacity(input_ids.len(), max_tokens);
+        let max_seq_len = kv_capacity(benchmark.map_or(input_ids.len(), |(n, _)| n), max_tokens);
 
         let mut cache_request = cache_mode_request_from_config(&config);
         if mtp_requested {
@@ -1336,6 +1368,7 @@ impl InferenceRunner {
             return Err(Exception::custom("tokenizer vocabulary is empty"));
         }
 
+        check_benchmark_context(&self.state.model_path, prompt_tokens, generation_tokens)?;
         let prompt_ids = build_benchmark_prompt(prompt_tokens, vocab_size, seed);
         if self.state.is_native_only() {
             return crate::native_inference::benchmark_native(
@@ -1348,8 +1381,6 @@ impl InferenceRunner {
             )
             .map_err(Exception::custom);
         }
-        crate::native_inference::check_benchmark_workload(prompt_ids.len(), generation_tokens)
-            .map_err(Exception::custom)?;
         crate::native_inference::run_benchmark_trials(
             prompt_ids.len(),
             generation_tokens,
@@ -2082,6 +2113,22 @@ fn cache_mode_request_from_config(config: &InferenceRunnerConfig) -> CacheModeRe
         no_kv_quant: config.no_kv_quant || config.mtp_assistant_path.is_some() || config.qwen_mtp,
         fp8: config.fp8,
     }
+}
+
+fn check_benchmark_context(path: &Path, prompt: usize, output: usize) -> Result<(), Exception> {
+    crate::native_inference::check_benchmark_workload(prompt, output).map_err(Exception::custom)?;
+    let total = prompt
+        .checked_add(output)
+        .filter(|&n| n <= i32::MAX as usize - 64)
+        .ok_or_else(|| Exception::custom("benchmark exceeds MLX position range"))?;
+    if let Some(limit) = pmetal_data::inference_config::context_window(path)
+        && total > limit
+    {
+        return Err(Exception::custom(format!(
+            "benchmark requests {prompt} prompt + {output} generated tokens, exceeding the {limit}-token context window"
+        )));
+    }
+    Ok(())
 }
 
 /// KV cache slots for a prompt and the tokens generated after it.

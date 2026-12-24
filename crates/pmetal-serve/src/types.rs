@@ -679,9 +679,16 @@ impl EmbeddingsInput {
 pub struct EmbeddingsRequest {
     pub model: String,
     pub input: EmbeddingsInput,
+    /// Clip inputs to the model limit. Overlong inputs fail by default.
+    #[serde(default)]
+    pub truncate: bool,
+    /// Sentence-transformers instruction prefix to apply to text (e.g. `query`).
+    /// Token arrays are already encoded and cannot take a prompt.
+    #[serde(default)]
+    pub prompt_name: Option<String>,
     /// Optional pooling strategy. When absent, the model's own: the one its
     /// sentence-embedding configuration names, else `mean`. Accepted values:
-    /// `"mean"`, `"cls"`, `"max"`, `"last_token"`, `"weighted_mean"`.
+    /// `"auto"`, `"mean"`, `"cls"`, `"max"`, `"last_token"`, `"weighted_mean"`, `"mean_sqrt_len_tokens"`.
     #[serde(default)]
     pub pooling: Option<String>,
     /// `"float"` (the default) or `"base64"`: little-endian f32s, base64.
@@ -734,18 +741,10 @@ pub struct EmbeddingsResponse {
 /// `None` so the handler can 400 rather than silently applying a fallback;
 /// an absent field yields `Some(None)`.
 pub fn parse_pooling_mode(s: Option<&str>) -> Option<Option<pmetal_models::pooling::PoolingMode>> {
-    use pmetal_models::pooling::PoolingMode;
-    let Some(s) = s else {
-        return Some(None);
-    };
-    match s.to_ascii_lowercase().as_str() {
-        "mean" => Some(Some(PoolingMode::Mean)),
-        "cls" => Some(Some(PoolingMode::Cls)),
-        "max" => Some(Some(PoolingMode::Max)),
-        "last_token" | "last" => Some(Some(PoolingMode::LastToken)),
-        "weighted_mean" | "weighted" => Some(Some(PoolingMode::WeightedMean)),
-        "mean_sqrt_len_tokens" => Some(Some(PoolingMode::MeanSqrtLenTokens)),
-        _ => None,
+    match s {
+        None => Some(None),
+        Some(value) if value.trim().eq_ignore_ascii_case("auto") => Some(None),
+        Some(value) => value.parse().ok().map(Some),
     }
 }
 

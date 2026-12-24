@@ -89,9 +89,20 @@ pub fn write_adapter_config(
     targets: &[String],
     base_model: Option<&str>,
 ) -> Result<(), LoraError> {
-    let path = dir.as_ref().join(ADAPTER_CONFIG);
-    let text = serde_json::to_string_pretty(&peft_config(config, targets, base_model))
-        .map_err(|e| LoraError::Io(e.to_string()))?;
+    write_task_config(dir.as_ref(), config, targets, base_model, "CAUSAL_LM")
+}
+
+pub(crate) fn write_task_config(
+    dir: &Path,
+    config: &LoraConfig,
+    targets: &[String],
+    base_model: Option<&str>,
+    task: &str,
+) -> Result<(), LoraError> {
+    let path = dir.join(ADAPTER_CONFIG);
+    let mut settings = peft_config(config, targets, base_model);
+    settings["task_type"] = task.into();
+    let text = serde_json::to_string_pretty(&settings).map_err(|e| LoraError::Io(e.to_string()))?;
     std::fs::write(&path, text).map_err(|e| LoraError::Io(format!("{}: {e}", path.display())))
 }
 
@@ -139,14 +150,41 @@ pub fn lora_config_from_peft(config: &Value) -> Result<LoraConfig, LoraError> {
         .as_f64()
         .or_else(|| config["alpha"].as_f64())
         .ok_or_else(|| LoraError::InvalidState("adapter_config.json: no `lora_alpha`".into()))?;
+    if r > i32::MAX as u64 || !(alpha as f32).is_finite() {
+        return refuse("rank or alpha outside the runtime range");
+    }
+    let dropout = match &config["lora_dropout"] {
+        Value::Null => 0.0,
+        value => match value.as_f64() {
+            Some(p) if (0.0..1.0).contains(&p) && (p as f32) < 1.0 => p as f32,
+            _ => return refuse("lora_dropout outside [0, 1)"),
+        },
+    };
+    // An empty target list selects every linear projection. Dropping a
+    // malformed entry could silently broaden the scope of the adapter.
     let target_modules = match &config["target_modules"] {
         Value::Array(names) => names
             .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect(),
-        Value::String(name) => vec![name.clone()],
-        _ => Vec::new(),
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::from)
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                LoraError::InvalidState(
+                    "adapter_config.json: expected non-empty target module names".into(),
+                )
+            })?,
+        Value::String(name) if !name.trim().is_empty() => vec![name.clone()],
+        Value::Null => Vec::new(),
+        _ => return refuse("malformed target_modules"),
     };
+    for field in ["use_rslora", "use_dora", "fan_in_fan_out"] {
+        if !config[field].is_null() && !config[field].is_boolean() {
+            return refuse(&format!("non-boolean {field}"));
+        }
+    }
     let init_lora_weights = match &config["init_lora_weights"] {
         Value::Null | Value::Bool(true) => pmetal_core::LoraInit::Standard,
         Value::String(s) if s.eq_ignore_ascii_case("pissa") => pmetal_core::LoraInit::Pissa,
@@ -158,7 +196,7 @@ pub fn lora_config_from_peft(config: &Value) -> Result<LoraConfig, LoraError> {
     Ok(LoraConfig::builder()
         .r(r as usize)
         .alpha(alpha as f32)
-        .dropout(config["lora_dropout"].as_f64().unwrap_or(0.0) as f32)
+        .dropout(dropout)
         .target_modules(target_modules)
         .use_rslora(config["use_rslora"].as_bool().unwrap_or(false))
         .use_dora(config["use_dora"].as_bool().unwrap_or(false))
@@ -229,6 +267,14 @@ mod tests {
             json!({"fan_in_fan_out": true}),
             json!({"bias": "all"}),
             json!({"peft_type": "IA3"}),
+            json!({"target_modules": ["q_proj", null]}),
+            json!({"target_modules": {}}),
+            json!({"target_modules": [" "]}),
+            json!({"r": 1_u64 << 32}),
+            json!({"lora_alpha": 1e100}),
+            json!({"lora_dropout": -0.1}),
+            json!({"lora_dropout": 1.0}),
+            json!({"use_rslora": "true"}),
         ] {
             assert!(
                 lora_config_from_peft(&base(extra.clone())).is_err(),

@@ -145,6 +145,7 @@ fn validate_rerank_request_enforces_exact_bounds() {
         top_n: None,
         return_documents: None,
         max_tokens_per_doc: None,
+        positive_label: None,
     };
     assert!(validate_rerank_request(&ok_max_docs).is_ok());
 
@@ -155,6 +156,7 @@ fn validate_rerank_request_enforces_exact_bounds() {
         top_n: Some(1),
         return_documents: Some(true),
         max_tokens_per_doc: Some(64),
+        positive_label: None,
     };
     assert!(validate_rerank_request(&ok_exact_chars).is_ok());
 
@@ -335,4 +337,241 @@ async fn end_to_end_rerank_with_tiny_llm_on_both_routes() {
     }
 
     assert_no_unobserved_error();
+}
+
+fn xlm_router(labels: Value, bias: &[f32]) -> (axum::Router, tempfile::TempDir) {
+    use pmetal_models::{
+        DynamicModel, architectures::encoder::EncoderModel, loader::encoder_checkpoint_tensors,
+    };
+    use pmetal_runtime::compat::Array;
+    use tokenizers_legacy::processors::roberta::RobertaProcessing;
+
+    let dir = tempfile::tempdir().unwrap();
+    // Ten position rows with pad=1 leave room for eight real tokens.
+    let mut config = json!({
+        "architectures":["XLMRobertaForSequenceClassification"],
+        "model_type":"xlm-roberta",
+        "vocab_size":16, "hidden_size":32, "num_attention_heads":2,
+        "intermediate_size":64, "num_hidden_layers":1, "type_vocab_size":1,
+        "max_position_embeddings":10, "pad_token_id":1
+    });
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(labels.as_object().unwrap().clone());
+    let config = config.to_string();
+    std::fs::write(dir.path().join("config.json"), &config).unwrap();
+    let model = EncoderModel::from_config_str(&config).unwrap();
+    let mut weights = encoder_checkpoint_tensors(&model).unwrap();
+    for (key, tensor) in &mut weights {
+        match key.as_str() {
+            "classifier.out_proj.weight" => *tensor = Array::zeros_f32(&[bias.len() as i32, 32]),
+            "classifier.out_proj.bias" => *tensor = Array::from_slice(bias, &[bias.len() as i32]),
+            _ => {}
+        }
+    }
+    let entries = weights
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect::<Vec<_>>();
+    Array::save_safetensors(
+        dir.path().join("model.safetensors").to_str().unwrap(),
+        &entries,
+    )
+    .unwrap();
+    let tokenizer = pmetal_data::tokenizer::testing::word_level(
+        &["[UNK]", "<pad>", "query", "one", "two", "<s>", "</s>"],
+        &[],
+    );
+    let mut raw = tokenizer.inner().legacy().unwrap().clone();
+    raw.with_post_processor(Some(RobertaProcessing::new(
+        ("</s>".into(), 6),
+        ("<s>".into(), 5),
+    )));
+    let tokenizer =
+        pmetal_data::Tokenizer::from_bytes(raw.to_string(false).unwrap().as_bytes()).unwrap();
+    let path = dir.path().to_path_buf();
+    let engine = pmetal_serve::InferenceEngine::new_with_backend(
+        move || Ok(DynamicModel::load(&path)?),
+        tokenizer,
+        "tiny-bge".into(),
+        dir.path(),
+        32,
+        false,
+        32,
+    )
+    .unwrap();
+    assert_eq!(engine.room_after(0).unwrap(), 8);
+    (
+        pmetal_serve::server::build_router_with(engine, &ServeConfig::default()),
+        dir,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn xlm_roberta_uses_the_trained_head_and_tokenizer_pair_template() {
+    // Same head layout and label metadata as BAAI/bge-reranker-v2-m3.
+    let (router, _dir) = xlm_router(json!({"id2label":{"0":"LABEL_0"}}), &[2.0]);
+    let reply = post(
+        &router,
+        "/v1/rerank",
+        &json!({
+            "query":"query", "documents":["one", {"text":"one two one two one"}]
+        }),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let payload = reply.json();
+    // Four framing tokens, one query token, and 1 or 3 document tokens.
+    assert_eq!(payload["usage"]["total_tokens"], 6 + 8);
+    for index in 0..2 {
+        let row = &payload["results"][index];
+        assert_eq!(row["index"], index);
+        let score = row["relevance_score"].as_f64().unwrap();
+        assert!((score - sigmoid_yes_no(2.0, 0.0)).abs() < 1e-6);
+    }
+    let oversized = post(
+        &router,
+        "/rerank",
+        &json!({
+            "query":"query query query query", "documents":["one"]
+        }),
+    )
+    .await;
+    assert_eq!(
+        oversized.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        oversized.text()
+    );
+    assert_no_unobserved_error();
+}
+
+/// Reference logits from the unquantized ONNX export, CPUExecutionProvider,
+/// revision 233902d25c440f23af6f7d6e94d2946bac0bee0a. Use the original
+/// tokenizer with right padding and paired segment IDs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PMETAL_MSMARCO_DIR with cross-encoder/ms-marco-MiniLM-L-6-v2"]
+async fn released_cross_encoder_matches_onnx_on_mixed_length_pairs() {
+    let router =
+        released_encoder_router("PMETAL_MSMARCO_DIR", "cross-encoder/ms-marco-MiniLM-L-6-v2").await;
+    let reply = post(&router, "/v1/rerank", &json!({
+        "query": "What is the capital of France?",
+        "documents": ["The largest city in Japan is Tokyo.", "Paris is the capital of France.", "The French Revolution began in 1789."]
+    })).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+    let payload = reply.json();
+    assert_eq!(payload["usage"]["total_tokens"], 52);
+    let results = payload["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    for (item, (index, expected)) in
+        results
+            .iter()
+            .zip([(1, 8.50071239), (2, -8.46440029), (0, -10.01148319)])
+    {
+        assert_eq!(item["index"], index);
+        let p = item["relevance_score"].as_f64().unwrap();
+        let logit = (p / (1.0 - p)).ln();
+        assert!(
+            (logit - expected).abs() < 1e-3,
+            "document {index}: {logit} vs {expected}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn positive_label_selects_multiclass_and_independent_multilabel_outputs() {
+    for (problem, expected) in [
+        (
+            "single_label_classification",
+            1.0 / (1.0 + 2.0 * 1.0_f64.exp()),
+        ),
+        ("multi_label_classification", 0.5),
+        ("regression", 0.5),
+    ] {
+        let (router, _dir) = xlm_router(
+            json!({
+                "label2id":{"neutral":0,"contradiction":1,"entailment":2},
+                "problem_type": problem,
+            }),
+            &[1.0, 1.0, 0.0],
+        );
+        let metadata = get(&router, "/v1/models/tiny-bge").await.json();
+        let limits = &metadata["capabilities"]["limits"];
+        assert_eq!(limits["max_output_tokens"], 0);
+        assert_eq!(limits["supports_tools"], false);
+        assert_eq!(limits["supports_structured_output"], false);
+        let head = &metadata["capabilities"]["classifier"];
+        assert_eq!(head["num_labels"], 3);
+        assert_eq!(head["problem_type"], problem);
+        assert_eq!(head["id2label"]["2"], "entailment");
+        assert!(head["default_positive_label"].is_null());
+        let list = get(&router, "/v1/models").await.json();
+        assert_eq!(list["data"][0]["capabilities"]["classifier"], *head);
+        for (path, label) in [("/v1/rerank", json!("ENTAILMENT")), ("/rerank", json!(2))] {
+            let response = post(
+                &router,
+                path,
+                &json!({
+                    "query":"query", "documents":["one"], "positive_label":label
+                }),
+            )
+            .await;
+            assert_eq!(response.status, StatusCode::OK, "{}", response.text());
+            let score = response.json()["results"][0]["relevance_score"]
+                .as_f64()
+                .unwrap();
+            assert!((score - expected).abs() < 1e-6, "{problem} {score}");
+        }
+        for label in [json!(null), json!(3), json!("missing"), json!(" ")] {
+            let response = post(
+                &router,
+                "/rerank",
+                &json!({
+                    "query":"query", "documents":["one"], "positive_label":label
+                }),
+            )
+            .await;
+            assert_eq!(
+                response.status,
+                StatusCode::BAD_REQUEST,
+                "{}",
+                response.text()
+            );
+            assert_eq!(response.json()["error"]["param"], "positive_label");
+        }
+    }
+    assert_no_unobserved_error();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn positive_label_overrides_binary_defaults_and_rejects_non_classifiers() {
+    let (router, _dir) = xlm_router(
+        json!({"id2label":{"0":"relevant","1":"irrelevant"}}),
+        &[2.0, 1.0],
+    );
+    for (label, expected) in [
+        (json!(null), sigmoid_yes_no(2.0, 1.0)),
+        (json!("irrelevant"), sigmoid_yes_no(1.0, 2.0)),
+    ] {
+        let reply = post(
+            &router,
+            "/v1/rerank",
+            &json!({"query":"query","documents":["one"],"positive_label":label}),
+        )
+        .await;
+        let score = reply.json()["results"][0]["relevance_score"]
+            .as_f64()
+            .unwrap();
+        assert!((score - expected).abs() < 1e-6);
+    }
+    let (llm, _llm_dir) = app(256);
+    let reply = post(
+        &llm,
+        "/rerank",
+        &json!({"query":"query","documents":["one"],"positive_label":0}),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.json()["error"]["param"], "positive_label");
 }

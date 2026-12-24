@@ -6,10 +6,13 @@
 //! headers (a few kilobytes per file, however large the weights) and says what
 //! is missing.
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use pmetal_core::safetensors_index::ShardIndex;
+
 use crate::select::{WeightFormat, shards_in_index};
-use crate::tensors::{SafetensorsSummary, summarize_safetensors};
+use crate::tensors::{SafetensorsSummary, summarize_shard};
 
 /// What [`verify_model_dir`] found.
 #[derive(Debug, Clone, Default)]
@@ -50,9 +53,12 @@ impl ModelDirReport {
 /// one (its absence is only a warning, except that a GGUF needs none).
 ///
 /// A directory with no weights at all is incomplete. Weights are looked for
-/// directly in `dir`. Symlinked files (the Hub cache layout) are followed; a
+/// in the checkpoint root or its declared sentence-transformers trunk.
+/// Symlinked files (the Hub cache layout) are followed. A
 /// dangling link counts as missing.
-pub fn verify_model_dir(dir: &Path) -> ModelDirReport {
+pub fn verify_model_dir(root: &Path) -> ModelDirReport {
+    let trunk = pmetal_core::transformer_dir(root);
+    let dir = trunk.as_path();
     let mut report = ModelDirReport::default();
     if !dir.is_dir() {
         report
@@ -83,11 +89,13 @@ pub fn verify_model_dir(dir: &Path) -> ModelDirReport {
     let has_gguf = has(&|n| n.ends_with(".gguf") && !n.starts_with("mmproj"));
     let has_pytorch = has(&|n| n.ends_with(".bin") && n.starts_with("pytorch_model"));
 
-    if has_safetensors {
+    if has_safetensors
+        || (!has_gguf && !has_pytorch && has(&|n| n.ends_with(".safetensors.index.json")))
+    {
         check_safetensors(dir, &names, &mut report);
     } else if has_gguf {
         check_gguf(dir, &names, &mut report);
-    } else if has_pytorch {
+    } else if has_pytorch || has(&|n| n == "pytorch_model.bin.index.json") {
         check_pytorch(dir, &names, &mut report);
     } else {
         // An index without any shard, or nothing at all.
@@ -112,6 +120,50 @@ pub fn verify_model_dir(dir: &Path) -> ModelDirReport {
             // Not every repository has one (a diffusion checkpoint's weights
             // are the whole model), but a language model cannot load without.
             Err(_) => report.warnings.push("config.json is missing".into()),
+        }
+    }
+    if let Ok(bytes) = std::fs::read(root.join("modules.json"))
+        && let Ok(modules) = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes)
+    {
+        for module in modules {
+            let kind = module["type"]
+                .as_str()
+                .unwrap_or_default()
+                .rsplit('.')
+                .next();
+            if !matches!(kind, Some("Dense" | "Pooling")) {
+                continue;
+            }
+            let Some(path) = module["path"]
+                .as_str()
+                .filter(|p| crate::select::is_safe_relative_path(p))
+            else {
+                report
+                    .problems
+                    .push("missing or unsafe sentence-transformers module path".into());
+                continue;
+            };
+            let component = root.join(path);
+            if !component.join("config.json").is_file() {
+                report
+                    .problems
+                    .push(format!("{path}/config.json is missing"));
+            }
+            if kind == Some("Dense") {
+                let file = component.join("model.safetensors");
+                match summarize_shard(&file, &["linear.weight"]) {
+                    Ok(summary) => {
+                        report.safetensors.get_or_insert_default().merge(&summary);
+                        report.weight_bytes = report
+                            .weight_bytes
+                            .saturating_add(size_of(&file).unwrap_or(0));
+                        report.weight_files.push(file);
+                    }
+                    Err(err) => report
+                        .problems
+                        .push(format!("{path}/model.safetensors: {err}")),
+                }
+            }
         }
     }
     report
@@ -165,7 +217,10 @@ fn verify_diffusers_bundle(dir: &Path, top_names: &[String], report: &mut ModelD
         check_gguf(dir, top_names, report);
         found_gguf = true;
     }
-    if top_names.iter().any(|n| n.ends_with(".safetensors")) {
+    if top_names
+        .iter()
+        .any(|n| n.ends_with(".safetensors") || n.ends_with(".safetensors.index.json"))
+    {
         check_safetensors(dir, top_names, report);
         found_safetensors = true;
     }
@@ -370,40 +425,50 @@ fn check_safetensors(dir: &Path, names: &[String], report: &mut ModelDirReport) 
             names
                 .iter()
                 .find(|n| n.ends_with(".safetensors.index.json"))
-        })
-        .cloned();
-    let mut files: Vec<String> = names
-        .iter()
-        .filter(|n| n.ends_with(".safetensors"))
-        .cloned()
-        .collect();
-    if let Some(index_name) = index_name {
-        match std::fs::read(dir.join(&index_name))
-            .map_err(|e| e.to_string())
-            .and_then(|b| shards_in_index(&b).map_err(|e| e.to_string()))
-        {
-            Ok(shards) => {
-                for shard in &shards {
-                    if size_of(&dir.join(shard)).is_none() {
-                        report.problems.push(format!("shard {shard} is missing"));
-                    }
-                }
-                // Only the shards the index names are the model; another
-                // layout beside them is not checked.
-                files = shards;
+        });
+    let index = if let Some(name) = index_name {
+        match ShardIndex::read(&dir.join(name)) {
+            Ok(index) if !index.weight_map.is_empty() => Some(index),
+            Ok(_) => {
+                report
+                    .problems
+                    .push(format!("{name}: weight index names no shards"));
+                return;
             }
-            Err(e) => report.problems.push(format!("{index_name}: {e}")),
+            Err(e) => {
+                report.problems.push(format!("{name}: {e}"));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    // Group once so verification remains linear in the number of tensor
+    // names apart from ordering shards for deterministic reporting.
+    let mut files: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    if let Some(index) = &index {
+        for (tensor, shard) in &index.weight_map {
+            files.entry(shard).or_default().push(tensor);
+        }
+    } else {
+        for name in names.iter().filter(|n| n.ends_with(".safetensors")) {
+            files.entry(name).or_default();
         }
     }
     let mut total = SafetensorsSummary::default();
-    for name in &files {
+    for (name, required) in files {
         let path = dir.join(name);
         let Some(size) = size_of(&path) else {
-            continue; // already reported as missing
+            report.problems.push(format!("shard {name} is missing"));
+            continue;
         };
         report.weight_files.push(path.clone());
         report.weight_bytes += size;
-        match summarize_safetensors(&path) {
+        match summarize_shard(&path, &required) {
+            Ok(summary) if summary.tensors == 0 => {
+                report.problems.push(format!("{name} contains no tensors"))
+            }
             Ok(summary) => total.merge(&summary),
             Err(e) => report.problems.push(e.to_string()),
         }
@@ -414,17 +479,16 @@ fn check_safetensors(dir: &Path, names: &[String], report: &mut ModelDirReport) 
 fn check_gguf(dir: &Path, names: &[String], report: &mut ModelDirReport) {
     report.format = Some(WeightFormat::Gguf);
     // Open each model once: a split set opens from any of its shards.
-    let mut opened_sets: Vec<PathBuf> = Vec::new();
+    let mut opened_sets = HashSet::new();
     for name in names
         .iter()
         .filter(|n| n.ends_with(".gguf") && !n.starts_with("mmproj"))
     {
         let path = dir.join(name);
         let entry = pmetal_gguf::first_shard_path(&path).unwrap_or(path.clone());
-        if opened_sets.contains(&entry) {
+        if !opened_sets.insert(entry.clone()) {
             continue;
         }
-        opened_sets.push(entry.clone());
         match pmetal_gguf::GgufModel::open(&entry) {
             Ok(model) => {
                 for shard in model.shard_paths() {
@@ -450,22 +514,19 @@ fn check_pytorch(dir: &Path, names: &[String], report: &mut ModelDirReport) {
             .map_err(|e| e.to_string())
             .and_then(|b| shards_in_index(&b).map_err(|e| e.to_string()))
         {
-            Ok(shards) => {
-                for shard in &shards {
-                    if size_of(&dir.join(shard)).is_none() {
-                        report.problems.push(format!("shard {shard} is missing"));
-                    }
-                }
-                files = shards;
-            }
+            Ok(shards) => files = shards,
             Err(e) => report.problems.push(format!("{index_name}: {e}")),
         }
     }
     for name in files {
         let path = dir.join(&name);
-        if let Some(size) = size_of(&path) {
-            report.weight_bytes += size;
-            report.weight_files.push(path);
+        match size_of(&path) {
+            Some(0) => report.problems.push(format!("shard {name} is empty")),
+            Some(size) => {
+                report.weight_bytes += size;
+                report.weight_files.push(path);
+            }
+            None => report.problems.push(format!("shard {name} is missing")),
         }
     }
 }
@@ -508,6 +569,30 @@ mod tests {
     }
 
     #[test]
+    fn nested_transformer_and_projection_must_both_be_complete() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        for path in ["0_Transformer", "1_Pooling", "2_Dense"] {
+            std::fs::create_dir(dir.join(path)).unwrap();
+            std::fs::write(dir.join(path).join("config.json"), "{}").unwrap();
+        }
+        std::fs::write(dir.join("modules.json"),r#"[{"type":"Transformer","path":"0_Transformer"},{"type":"Pooling","path":"1_Pooling"},{"type":"Dense","path":"2_Dense"}]"#).unwrap();
+        write_test_safetensors(
+            &dir.join("0_Transformer/model.safetensors"),
+            &[("w", "F32", &[4, 4])],
+        );
+        assert!(!verify_model_dir(dir).is_complete());
+        write_test_safetensors(
+            &dir.join("2_Dense/model.safetensors"),
+            &[("linear.weight", "F32", &[2, 4])],
+        );
+        let report = verify_model_dir(dir);
+        assert!(report.is_loadable_language_model(), "{report:?}");
+        assert_eq!(report.weight_files.len(), 2);
+        assert_eq!(report.safetensors.unwrap().data_bytes(), 96);
+    }
+
+    #[test]
     fn a_config_with_no_weights_is_not_a_model() {
         let dir = model_dir();
         let report = verify_model_dir(dir.path());
@@ -523,7 +608,7 @@ mod tests {
     fn a_missing_shard_is_named() {
         let dir = model_dir();
         write_index(dir.path(), &["s1.safetensors", "s2.safetensors"]);
-        write_test_safetensors(&dir.path().join("s1.safetensors"), &[("w", "F16", &[4])]);
+        write_test_safetensors(&dir.path().join("s1.safetensors"), &[("t0", "F16", &[4])]);
         let report = verify_model_dir(dir.path());
         assert!(
             report.problems.iter().any(|p| p.contains("s2.safetensors")),
@@ -543,6 +628,45 @@ mod tests {
         .unwrap();
         let report = verify_model_dir(dir.path());
         assert!(!report.is_complete());
+    }
+
+    #[test]
+    fn standalone_weights_must_exist_and_have_content() {
+        for name in ["model.safetensors", "pytorch_model.bin"] {
+            let dir = model_dir();
+            let blob = dir.path().join("blob");
+            std::os::unix::fs::symlink(&blob, dir.path().join(name)).unwrap();
+            assert!(!verify_model_dir(dir.path()).is_complete());
+            std::fs::write(&blob, []).unwrap();
+            assert!(!verify_model_dir(dir.path()).is_complete());
+            write_test_safetensors(&blob, &[]);
+            if name.ends_with(".safetensors") {
+                assert!(!verify_model_dir(dir.path()).is_complete());
+            }
+        }
+    }
+
+    #[test]
+    fn nested_shards_must_hold_the_tensors_the_index_promises() {
+        let dir = model_dir();
+        let root = dir.path();
+        std::fs::create_dir(root.join("weights")).unwrap();
+        write_index(root, &["weights/a.safetensors", "weights/b.safetensors"]);
+        for (name, tensor) in [("a", "t0"), ("b", "t1")] {
+            write_test_safetensors(
+                &root.join(format!("weights/{name}.safetensors")),
+                &[(tensor, "F16", &[4])],
+            );
+        }
+        assert!(verify_model_dir(root).is_complete());
+        write_index(root, &["weights/b.safetensors", "weights/a.safetensors"]);
+        let report = verify_model_dir(root);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|e| e.contains("missing indexed tensor"))
+        );
     }
 
     #[test]
@@ -578,7 +702,7 @@ mod tests {
     fn a_second_layout_beside_an_index_is_not_the_models_problem() {
         let dir = model_dir();
         write_index(dir.path(), &["s1.safetensors"]);
-        write_test_safetensors(&dir.path().join("s1.safetensors"), &[("w", "F16", &[4])]);
+        write_test_safetensors(&dir.path().join("s1.safetensors"), &[("t0", "F16", &[4])]);
         std::fs::write(dir.path().join("consolidated.safetensors"), b"junk").unwrap();
         assert!(verify_model_dir(dir.path()).is_complete());
     }

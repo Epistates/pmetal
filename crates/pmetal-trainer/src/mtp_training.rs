@@ -687,6 +687,11 @@ pub fn save_qwen3_next_mtp_checkpoint<O: StatefulOptimizer>(
     // checkpoint whose table and flag disagree.
     let mut config = config.clone();
     config.mtp_use_dedicated_embeddings = Some(true);
+    // These are runtime RMSNorm multipliers. An original Qwen checkpoint
+    // stores deltas to which the loader adds one.
+    let mut config = serde_json::to_value(&config)
+        .map_err(|e| Exception::custom(format!("serialize MTP config: {e}")))?;
+    config["mtp_norm_deltas"] = false.into();
     let gen_cfg = serde_json::json!({ "mtp_draft_tokens": 3 });
     save_mtp_checkpoint_transactional(
         dir,
@@ -1014,10 +1019,20 @@ mod tests {
         };
         save_qwen3_next_mtp_checkpoint(dir.path(), &model, &config, &optimizer, &meta).unwrap();
 
+        let target = make_qwen3_next_mtp_config(&config, 2);
         let loaded =
-            pmetal_models::architectures::load_qwen3_next_mtp_from_dir(dir.path(), &config)
+            pmetal_models::architectures::load_qwen3_next_mtp_from_dir(dir.path(), &target)
                 .unwrap();
         assert_eq!(loaded.config.mtp_num_hidden_layers(), 1);
+        let original = model.flatten_params();
+        let restored = loaded.flatten_params();
+        for (name, weight) in original {
+            assert_eq!(
+                weight.as_slice::<f32>(),
+                restored[&name].as_slice::<f32>(),
+                "{name}"
+            );
+        }
         assert!(dir.path().join("model.safetensors").exists());
         assert!(dir.path().join("optimizer.safetensors").exists());
     }

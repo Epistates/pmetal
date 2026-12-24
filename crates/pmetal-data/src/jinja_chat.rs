@@ -52,7 +52,7 @@ pub const RESERVED_TEMPLATE_KWARGS: &[&str] =
     &["messages", "tools", "documents", "add_generation_prompt"];
 
 /// A single chat message in the shape HF Jinja templates expect.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct JinjaMessage {
     /// `"user"` / `"assistant"` / `"system"` / `"tool"`.
     pub role: String,
@@ -677,8 +677,8 @@ fn now_strftime(fmt: &str) -> Result<String, String> {
                 .ok()
                 .and_then(|v| v.parse::<jiff::civil::Date>().ok())
         })
-        .and_then(|d| d.to_zoned(TimeZone::UTC).ok());
-    let now = frozen.unwrap_or_else(|| jiff::Timestamp::now().to_zoned(TimeZone::UTC));
+        .and_then(|d| d.to_zoned_datetime(TimeZone::UTC).ok());
+    let now = frozen.unwrap_or_else(|| jiff::Timestamp::now().to_zoned_datetime(TimeZone::UTC));
     jiff::fmt::strtime::format(fmt, &now)
         .map_err(|e| format!("strftime_now: bad format {fmt:?}: {e}"))
 }

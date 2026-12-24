@@ -598,7 +598,8 @@ pub async fn fetch_model_meta_with(model_id: &str, options: &HubOptions) -> Resu
             .and_then(|s| s.estimated_params_b)
             .unwrap_or(0.0)
     };
-    let get = |key: &str| config.get(key).and_then(Value::as_u64);
+    let cfg = crate::fit::Config::new(&config);
+    let get = |key: &str| cfg.u64(key);
     Ok(HfModelMeta {
         model_id: model_id.to_owned(),
         commit,
@@ -613,9 +614,9 @@ pub async fn fetch_model_meta_with(model_id: &str, options: &HubOptions) -> Resu
             .get("model_type")
             .and_then(Value::as_str)
             .map(str::to_owned),
-        max_position_embeddings: get("max_position_embeddings"),
-        num_local_experts: get("num_local_experts"),
-        num_experts_per_tok: get("num_experts_per_tok"),
+        max_position_embeddings: spec.max_context_length.map(u64::from),
+        num_local_experts: spec.num_experts,
+        num_experts_per_tok: spec.active_experts,
         estimated_params_b: params_b,
         safetensors_bytes: summary.as_ref().and_then(|s| s.safetensors_bytes),
         quantization,

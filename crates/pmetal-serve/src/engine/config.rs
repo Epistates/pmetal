@@ -3,7 +3,58 @@
 #[allow(unused_imports)]
 use super::*;
 
+impl EngineState {
+    fn adapter_head(
+        &self,
+        path: &Path,
+    ) -> ServeResult<Option<pmetal_models::pooling::PreparedSentenceTransformerPipeline>> {
+        // A conventional weight file identifies the whole adapter bundle.
+        let dir = if path.is_dir() {
+            path
+        } else if matches!(
+            path.file_name().and_then(|v| v.to_str()),
+            Some("adapter_model.safetensors" | "lora_weights.safetensors")
+        ) {
+            path.parent().unwrap_or(Path::new("."))
+        } else {
+            return Ok(None);
+        };
+        let head = pmetal_models::pooling::SentenceTransformerPipeline::from_dir(dir)
+            .and_then(|pipeline| pipeline.map(|p| p.prepare()).transpose())
+            .map_err(|e| ServeError::invalid("path", format!("invalid adapter head: {e}")))?;
+        if let Some(h) = &head
+            && !self.embedding_head.as_ref().is_some_and(|base| {
+                base.modes() == h.modes()
+                    && base.include_prompt() == h.include_prompt()
+                    && base.config().normalize == h.config().normalize
+                    && base.projection_dimensions() == h.projection_dimensions()
+            })
+        {
+            return Err(ServeError::invalid(
+                "path",
+                "adapter embedding head is incompatible with the base pipeline",
+            ));
+        }
+        Ok(head)
+    }
+}
+
 impl InferenceEngine {
+    /// Apply a bundled embedding head to a backbone already loaded with
+    /// startup LoRA weights. Call before exposing the engine to requests.
+    pub fn with_startup_adapter_head(self, path: &Path) -> ServeResult<Self> {
+        let path = path.to_owned();
+        self.model
+            .call(move |state| -> ServeResult<()> {
+                if let Some(head) = state.adapter_head(&path)? {
+                    state.embedding_head = Some(head);
+                }
+                Ok(())
+            })
+            .map_err(|_| ServeError::ModelNotLoaded)??;
+        Ok(self)
+    }
+
     pub(super) fn create_request_caches(
         model: &DynamicModel,
         model_path: &Path,
@@ -58,7 +109,13 @@ impl InferenceEngine {
         ane_enabled: bool,
         ane_max_seq_len: usize,
     ) -> anyhow::Result<Self> {
-        let chat_template = detect_chat_template(model_path, &model_id);
+        let mut embedding = retrieval::EmbeddingProfile::read(model_path, &model_id);
+        let pipeline = embedding.pending_pipeline.take();
+        let encoder = pipeline
+            .as_ref()
+            .map(|pipeline| model_path.join(&pipeline.config().transformer_path));
+        let model_path = encoder.as_deref().unwrap_or(model_path);
+        let chat_template = tokenizer.chat_template(model_path, &model_id);
 
         // Collect stop tokens from all available sources using the canonical
         // `collect_all_stop_tokens` implementation from pmetal-data.
@@ -85,14 +142,18 @@ impl InferenceEngine {
         let load_started = Instant::now();
         let continuous_depth = Arc::new(ContinuousDepthCounters::default());
         let continuous_depth_thread = Arc::clone(&continuous_depth);
-        let num_params_holder = Arc::new(AtomicUsize::new(0));
-        let num_params_thread = Arc::clone(&num_params_holder);
+        let model_info = Arc::new(std::sync::OnceLock::new());
+        let info_thread = Arc::clone(&model_info);
 
         let model = ModelThread::spawn_with_background(
             "pmetal-model",
             move || {
                 load().and_then(|mut model| {
-                    num_params_thread.store(model.num_parameters(), Ordering::Relaxed);
+                    let (encoder_limit, classifier) = match &model {
+                        DynamicModel::Bert(encoder) => (Some(encoder.max_sequence_length()), encoder.classifier_metadata().cloned()),
+                        _ => (None, None),
+                    };
+                    info_thread.set((model.num_parameters(), encoder_limit, classifier)).expect("the loader runs once");
                     if let Ok(group) = pmetal_runtime::distributed::Group::init(false)
                         && group.size() > 1
                     {
@@ -111,7 +172,11 @@ impl InferenceEngine {
                             )),
                         }
                     }
+                    let embedding_head = pipeline.map(|p| p.prepare()).transpose()
+                        .map_err(|e| anyhow::anyhow!("embedding head: {e}"))?;
                     Ok(EngineState {
+                        embedding_head,
+                        adapter_heads: Default::default(),
                         model,
                         continuous: None,
                         continuous_depth: continuous_depth_thread,
@@ -152,10 +217,13 @@ impl InferenceEngine {
         let has_vision = !matches!(vision, Vision::Unsupported(_));
         let has_thinking = chat_template.has_thinking();
         let load_duration_ns = load_started.elapsed().as_nanos() as u64;
+        let (num_params, encoder_limit, classifier) =
+            model_info.get().expect("model loading succeeded").clone();
         let model_meta = ModelMetadata::from_model(
             &model_id,
             model_path,
-            num_params_holder.load(Ordering::Relaxed),
+            num_params,
+            classifier,
             has_vision,
             has_thinking,
             load_duration_ns,
@@ -167,13 +235,15 @@ impl InferenceEngine {
             vocab: Arc::new(std::sync::OnceLock::new()),
             grammar: Arc::new(std::sync::OnceLock::new()),
             model_vocab: model_vocab_size(model_path),
-            embedding: EmbeddingDefaults::read(model_path),
+            embedding,
+            encoder_only: encoder_limit.is_some(),
             vision,
             model_id,
             model_path: model_path.to_path_buf(),
             max_seq_len,
             context_tokens: pmetal_data::inference_config::context_window(model_path)
-                .map_or(max_seq_len, |window| window.min(max_seq_len)),
+                .map_or(max_seq_len, |window| window.min(max_seq_len))
+                .min(encoder_limit.unwrap_or(usize::MAX)),
             ane_max_seq_len,
             ane_draft_path: None,
             backend: preferred_backend,
@@ -398,7 +468,21 @@ impl InferenceEngine {
         let name = name.to_owned();
         let path = path.to_path_buf();
         self.model
-            .call(move |state| state.adapters.load_adapter(&name, &path, &mut state.model))
+            .call(move |state| {
+                if state.adapters.active_name() == Some(&name) {
+                    return Err(ServeError::Busy);
+                }
+                let head = state.adapter_head(&path)?;
+                let meta = state
+                    .adapters
+                    .load_adapter(&name, &path, &mut state.model)?;
+                if let Some(head) = head {
+                    state.adapter_heads.insert(name, head);
+                } else {
+                    state.adapter_heads.remove(&name);
+                }
+                Ok(meta)
+            })
             .map_err(|_| ServeError::ModelNotLoaded)?
     }
 
@@ -417,6 +501,7 @@ impl InferenceEngine {
                     &prefix_cache,
                     has_active_slots,
                 )?;
+                state.adapter_heads.remove(&name);
                 state.sync_active_adapter(&active_mirror);
                 Ok(())
             })
@@ -737,10 +822,26 @@ impl InferenceEngine {
         }
     }
 
-    /// Generate two tokens of a short prompt and wait for them, so the GPU
-    /// kernels the first request would compile are compiled now. Blocks: call
-    /// it from a thread that is not running async tasks.
+    /// Warm the same kernels that serve the model's primary task.
+    /// Call from a blocking thread outside the async executor.
     pub fn warm_up(&self) -> anyhow::Result<()> {
+        if self.is_cross_encoder() {
+            // Pair tokenization offloads work to Tokio's blocking pool.
+            tokio::runtime::Builder::new_current_thread()
+                .build()?
+                .block_on(self.classify_pairs("a".into(), vec!["b".into()], 1, None, 0))?;
+            return Ok(());
+        }
+        if self.is_embedding_model() {
+            let defaults = self.embedding_defaults();
+            let limit = defaults
+                .max_input_tokens
+                .unwrap_or(usize::MAX)
+                .min(self.room_after(0)?);
+            let ids = self.tokenize_embedding_bounded("Hello", limit)?;
+            futures::executor::block_on(self.embed(&[ids], defaults.pooling))?;
+            return Ok(());
+        }
         let prompt = self
             .tokenizer
             .encode("Hello")

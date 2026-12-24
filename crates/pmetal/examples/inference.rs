@@ -8,7 +8,7 @@
 use std::env;
 
 use pmetal::data::Tokenizer;
-use pmetal::data::chat_templates::{Message, detect_chat_template};
+use pmetal::data::chat_templates::Message;
 use pmetal::hub::resolve_model_path;
 use pmetal::models::{DynamicModel, GenerationConfig, generate_cached_async};
 
@@ -37,7 +37,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Load tokenizer and detect chat template
     let tokenizer = Tokenizer::from_model_dir(&model_path)?;
-    let template = detect_chat_template(&model_path, model_id);
+    let template = tokenizer.chat_template(&model_path, model_id);
     let formatted = template.apply(&[Message::user(prompt)]).text;
     // The template wrote the model's BOS itself.
     let input_ids = tokenizer.encode(&formatted)?;

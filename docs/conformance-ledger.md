@@ -18,21 +18,13 @@ Every change touching tokenization accounting, SSE framing, stop-sequence handli
 
 ## Running the Ledger Tests
 
-Note: `crates/pmetal-serve/Cargo.toml` sets `autotests = false`. Register:
-
-```toml
-[[test]]
-name = "conformance_ledger"
-path = "tests/conformance_ledger.rs"
-```
-
-Then run:
+The serving crate registers this suite explicitly. Run it with
 
 ```bash
 cargo test -p pmetal-serve --test conformance_ledger
 ```
 
-All tests are CPU-only and deterministic; they require no Metal GPU and no model weights on disk.
+The tests use CPU fixtures and require no model weights. Building the default runtime on macOS still requires the Metal compiler.
 
 ## Audit Policy
 

@@ -16,9 +16,9 @@ use crate::error::{Result, SpeechError};
 use crate::stt::WordTiming;
 use pmetal_runtime::compat::{Array, Dtype, nn};
 use std::collections::BTreeSet;
-use tokenizers::normalizers::NFKC;
-use tokenizers::pre_tokenizers::metaspace::{Metaspace, PrependScheme};
-use tokenizers::{
+use tokenizers_legacy::normalizers::NFKC;
+use tokenizers_legacy::pre_tokenizers::metaspace::{Metaspace, PrependScheme};
+use tokenizers_legacy::{
     Decoder, NormalizedString, Normalizer, PreTokenizedString, PreTokenizer, Tokenizer,
 };
 
@@ -195,8 +195,8 @@ pub(crate) fn split_words(
 
     let mut words = Vec::new();
     for (piece, _, _) in pre.get_splits(
-        tokenizers::OffsetReferential::Normalized,
-        tokenizers::OffsetType::Byte,
+        tokenizers_legacy::OffsetReferential::Normalized,
+        tokenizers_legacy::OffsetType::Byte,
     ) {
         let decoded = decode_pieces(tokenizer, &[piece.to_owned()])?;
         words.push(decoded);

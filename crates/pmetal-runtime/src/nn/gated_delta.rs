@@ -475,27 +475,20 @@ fn unit_lower_inverse(m: &Array) -> Array {
         let tg_x = 64_i32.min(chunk).max(1);
         let tg_y = (256 / tg_x).min(n_mats).max(1);
         let out_shape = [n_mats, chunk, chunk];
-        match unit_lower_inv_kernel().call(
-            &[&flat],
-            &[(&out_shape[..], Dtype::Float32)],
-            [chunk, n_mats, 1],
-            [tg_x, tg_y, 1],
-            &[],
-        ) {
-            Ok(mut outs) => outs.pop().expect("one output").reshape(&orig_shape),
-            Err(_) => {
-                // Fallback to Neumann product if kernel dispatch ever fails.
-                let eye = ops::eye(chunk, Dtype::Float32);
-                let mut power = eye.subtract(&m_const);
-                let mut inv = eye.add(&power);
-                let mut span = 2;
-                while span < chunk {
-                    power = ops::matmul(&power, &power);
-                    inv = ops::matmul(&inv, &eye.add(&power));
-                    span *= 2;
-                }
-                inv
-            }
+        let fused = crate::inline_array::metal_available().then(|| {
+            unit_lower_inv_kernel().call(
+                &[&flat],
+                &[(&out_shape[..], Dtype::Float32)],
+                [chunk, n_mats, 1],
+                [tg_x, tg_y, 1],
+                &[],
+            )
+        });
+        match fused {
+            Some(Ok(mut outs)) => outs.pop().expect("one output").reshape(&orig_shape),
+            // Repeated powers lose precision even for a matrix of prefix sums.
+            // The detached solve uses the same analytical VJP on both devices.
+            None | Some(Err(_)) => flat.tri_inv(false, true).reshape(&orig_shape),
         }
     } else {
         m_const.clone()
@@ -819,7 +812,7 @@ fn try_gdn_metal_kernel(
     if dk % 32 != 0 || dk > 256 || dk == 0 {
         return Ok(None);
     }
-    if g.ndim() != 3 {
+    if g.ndim() != 3 || !crate::inline_array::metal_available() {
         return Ok(None);
     }
 
@@ -881,7 +874,12 @@ pub fn gated_delta_state_advance(
     // Preconditions mirror `try_gdn_metal_kernel`: scalar gating, Dk % 32 == 0,
     // Dk <= 256. These match every Qwen3.5 GDN layer today.
     let dk = k.dim(3) as usize;
-    if g.ndim() == 3 && dk > 0 && dk % 32 == 0 && dk <= 256 {
+    if g.ndim() == 3
+        && dk > 0
+        && dk % 32 == 0
+        && dk <= 256
+        && crate::inline_array::metal_available()
+    {
         return Ok(Array::gdn_metal_state_update(
             k,
             v,

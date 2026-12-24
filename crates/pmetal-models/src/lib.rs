@@ -83,6 +83,7 @@ pub mod ollama;
 pub mod pack_experts;
 pub mod pld;
 pub mod pooling;
+pub mod projection;
 pub mod qwen3_next_mtp_engine;
 /// Backwards-compatible module alias for [`qwen3_next_mtp_engine`].
 pub use qwen3_next_mtp_engine as qwen3_next_mtp;

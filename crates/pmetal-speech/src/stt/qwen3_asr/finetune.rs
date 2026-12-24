@@ -159,7 +159,12 @@ impl Qwen3Asr {
             let audio = chunks::normalized(&audio);
             let waveform = Array::from_f32_slice(&audio, &[audio.len() as i32]);
             let features = self.front_end.features(&waveform)?;
-            let audio_tokens = super::audio_tokens(features.dim(1)) as usize;
+            let audio_tokens = self
+                .model
+                .config
+                .thinker_config
+                .audio_config
+                .audio_tokens(features.dim(1)) as usize;
             let prompt = self.prompt_ids(audio_tokens, sample.context.as_deref(), None)?;
             let target = self.target(sample).map_err(|e| match e {
                 SpeechError::Request(why) => SpeechError::Request(format!("recording {i}: {why}")),

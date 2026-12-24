@@ -200,7 +200,7 @@ pub async fn run_grpo_job(
     let tokenizer = Tokenizer::from_model_dir(&model_path)?;
 
     // 2b. Detect chat template
-    let chat_template = pmetal_data::chat_templates::detect_chat_template(&model_path, model_id);
+    let chat_template = tokenizer.chat_template(&model_path, model_id);
 
     // 3. Load the prompts: each row's conversation up to where the model
     // writes (generation prompt included), with its answer kept aside as the

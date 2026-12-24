@@ -20,7 +20,7 @@ use crate::group::{kill_group, kill_group_only, terminate_group};
 use crate::log::{LineAssembler, LogBuffer, LogLine, LogPage, MAX_LINE_BYTES, Stream, Utf8Stream};
 use crate::metrics::{JobMetrics, parse_record};
 use crate::tail::Tail;
-use crate::text::{redact_argv, redact_secrets, sanitize_delta, sanitize_line};
+use crate::text::{DeltaFilter, redact_argv, redact_secrets, sanitize_line};
 
 /// A supervised job's identifier.
 pub type JobId = String;
@@ -811,6 +811,7 @@ fn describe_exit(status: &std::process::ExitStatus) -> String {
 async fn read_stream<R: tokio::io::AsyncRead + Unpin>(job: Arc<Job>, mut stream: R, which: Stream) {
     let mut lines = LineAssembler::new(MAX_LINE_BYTES);
     let mut text = Utf8Stream::default();
+    let mut filter = DeltaFilter::default();
     let mut chunk = vec![0u8; 8 * 1024];
     loop {
         let n = match stream.read(&mut chunk).await {
@@ -818,18 +819,16 @@ async fn read_stream<R: tokio::io::AsyncRead + Unpin>(job: Arc<Job>, mut stream:
             Ok(n) => n,
         };
         if job.deltas && which == Stream::Stdout {
-            let delta = text.push(&chunk[..n]);
+            let delta = filter.push(&text.push(&chunk[..n]));
             if !delta.is_empty() {
-                // Sanitize ANSI/control sequences BEFORE secret redaction so an
-                // escape sequence embedded inside a token cannot bypass redaction.
-                let clean = sanitize_delta(&delta);
-                let redacted = redact_secrets(&clean);
-                if !redacted.is_empty() {
-                    job.emit(EventKind::Delta(redacted.into_owned()));
-                }
+                job.emit(EventKind::Delta(delta));
             }
         }
         lines.feed(&chunk[..n], |line| job.line(which, &line));
+    }
+    let rest = filter.finish();
+    if !rest.is_empty() {
+        job.emit(EventKind::Delta(rest));
     }
     lines.finish(|line| job.line(which, &line));
 }

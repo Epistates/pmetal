@@ -17,3 +17,13 @@ let report = pipe.generate(&WanRequest::new("A sunlit coastal cliffside at golde
 println!("Wrote {} frames to {}", report.num_frames, report.output_path.display());
 # Ok::<(), pmetal_video::VideoError>(())
 ```
+
+## Wan timestep selection
+
+Both UniPC and Euler use the configured static shift unless the checkpoint
+enables dynamic shifting. For dynamic schedules, PMetal computes the log
+shift from the number of transformer patches across all latent frames. Set
+`base_image_seq_len`, `max_image_seq_len`, `base_shift` and `max_shift` in
+`scheduler/scheduler_config.json` to the checkpoint's exponential-shift
+calibration. The pipeline rejects missing calibration before encoding text.
+An explicit `WanPipelineConfig::flow_shift` selects a static shift instead.

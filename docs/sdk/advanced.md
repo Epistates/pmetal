@@ -7,7 +7,7 @@ need. Each sub-crate is also publishable on its own if you want a narrower depen
 
 ## Architecture
 
-PMetal is a Rust workspace of 22 crates, plus the desktop app (`pmetal-gui`, its own workspace):
+PMetal is a Rust workspace of 24 crates, plus the desktop app (`pmetal-gui`, its own workspace):
 
 | Crate | Purpose |
 |-------|---------|
@@ -29,9 +29,11 @@ PMetal is a Rust workspace of 22 crates, plus the desktop app (`pmetal-gui`, its
 | `pmetal-vocoder` | BigVGAN neural vocoder & Qwen3-TTS 12 Hz causal speech codec |
 | `pmetal-speech` | Qwen3-TTS, Qwen3-ASR, Qwen3-ForcedAligner, and speech fine-tuning |
 | `pmetal-image` | Kandinsky ImageSR 2.0, GIF/video super-resolution, and FLUX.1 diffusion primitives |
+| `pmetal-music` | ACE-Music pipeline and request validation |
+| `pmetal-video` | Wan video generation and scheduling |
 | `pmetal-serve` | OpenAI-, Anthropic-, Ollama-, and Audio-compatible server with hot-swap multi-LoRA |
 | `pmetal-supervisor` | Runs `pmetal` commands as supervised child processes (TUI, MCP server, GUI, Python) |
-| `pmetal-mcp` | MCP server for Claude Desktop and other MCP clients (62 tools via `turbomcp`) |
+| `pmetal-mcp` | MCP server for Claude Desktop and other MCP clients (via `turbomcp`) |
 | `pmetal-py` | Python bindings (maturin/PyO3) |
 
 ## Model Loading

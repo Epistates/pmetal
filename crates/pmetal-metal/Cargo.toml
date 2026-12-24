@@ -22,6 +22,7 @@ ane = ["pmetal-core/ane", "dep:safetensors", "dep:memmap2"]
 pmetal-core = { workspace = true }
 
 # Metal bindings (modern objc2 ecosystem)
+block2 = { workspace = true }
 objc2 = { workspace = true }
 objc2-foundation = { workspace = true }
 objc2-metal = { workspace = true }

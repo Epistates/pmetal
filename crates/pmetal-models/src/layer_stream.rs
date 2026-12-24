@@ -21,9 +21,8 @@
 use std::alloc::{Layout, dealloc};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Read;
 #[cfg(not(unix))]
-use std::io::{Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -232,13 +231,6 @@ pub struct StreamedLayerWeights {
     pub io_us: u64,
 }
 
-#[derive(Deserialize)]
-struct SafetensorsTensorHeader {
-    dtype: String,
-    shape: Vec<usize>,
-    data_offsets: [u64; 2],
-}
-
 fn parse_safetensors_dtype(tag: &str) -> Option<Dtype> {
     match tag {
         "F32" => Some(Dtype::Float32),
@@ -256,10 +248,6 @@ fn parse_safetensors_dtype(tag: &str) -> Option<Dtype> {
         "BOOL" => Some(Dtype::Bool),
         _ => None,
     }
-}
-
-fn dtype_byte_size(dtype: Dtype) -> usize {
-    dtype.size_in_bytes()
 }
 
 /// Extract decoder layer index from standard HF tensor key patterns
@@ -292,39 +280,8 @@ pub fn extract_layer_index(key: &str) -> Option<usize> {
     None
 }
 
-/// Read the JSON header of a safetensors shard and return `(data_base_offset, entries)`.
-fn read_safetensors_header(
-    path: &Path,
-) -> std::io::Result<(u64, BTreeMap<String, SafetensorsTensorHeader>)> {
-    let mut file = File::open(path)?;
-    let mut len_buf = [0u8; 8];
-    file.read_exact(&mut len_buf)?;
-    let header_len = u64::from_le_bytes(len_buf);
-    if header_len == 0 || header_len > 256 * 1024 * 1024 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("invalid safetensors header length {header_len}"),
-        ));
-    }
-    let mut header_bytes = vec![0u8; header_len as usize];
-    file.read_exact(&mut header_bytes)?;
-    let raw: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&header_bytes)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-    let mut entries = BTreeMap::new();
-    for (k, v) in raw {
-        if k == "__metadata__" {
-            continue;
-        }
-        let parsed: SafetensorsTensorHeader = serde_json::from_value(v)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        entries.insert(k, parsed);
-    }
-    Ok((8 + header_len, entries))
-}
-
 struct PrefetchRequest {
-    manifest: LayerManifest,
+    manifest_idx: usize,
     reply_tx: mpsc::Sender<Result<StreamedLayerWeights, Exception>>,
 }
 
@@ -332,7 +289,7 @@ struct PrefetchRequest {
 /// slabs and a persistent background prefetcher thread.
 pub struct SafetensorsLayerStreamer {
     shards: Arc<Vec<Arc<File>>>,
-    layers: Vec<LayerManifest>,
+    layers: Arc<[LayerManifest]>,
     non_layer_specs: BTreeMap<String, TensorSliceSpec>,
     non_layer_bytes: u64,
     io_layers: Arc<AtomicU64>,
@@ -348,7 +305,10 @@ impl SafetensorsLayerStreamer {
     /// duplicating any shard on disk.
     pub fn open(model_dir: &Path) -> std::io::Result<Self> {
         let index_path = model_dir.join("model.safetensors.index.json");
-        let shard_paths: Vec<PathBuf> = if index_path.is_file() {
+        let single = model_dir.join("model.safetensors");
+        let shard_paths: Vec<PathBuf> = if single.is_file() {
+            vec![single]
+        } else if index_path.is_file() {
             // Reuse `pmetal_core::safetensors_index::ShardIndex` to enforce safe
             // relative shard paths and block directory traversal.
             let idx = pmetal_core::safetensors_index::ShardIndex::read(&index_path)
@@ -358,17 +318,13 @@ impl SafetensorsLayerStreamer {
                 .map(|rel| model_dir.join(rel))
                 .collect()
         } else {
-            let single = model_dir.join("model.safetensors");
-            if !single.is_file() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!(
-                        "no model.safetensors or model.safetensors.index.json in {}",
-                        model_dir.display()
-                    ),
-                ));
-            }
-            vec![single]
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "no model.safetensors or model.safetensors.index.json in {}",
+                    model_dir.display()
+                ),
+            ));
         };
 
         let mut shards = Vec::with_capacity(shard_paths.len());
@@ -377,86 +333,32 @@ impl SafetensorsLayerStreamer {
         let mut non_layer_bytes = 0u64;
 
         for (shard_idx, path) in shard_paths.iter().enumerate() {
-            let (base_offset, entries) = read_safetensors_header(path)?;
-            let file = Arc::new(File::open(path)?);
-            let file_len = file.metadata()?.len();
-            shards.push(file);
+            let mut file = File::open(path)?;
+            let (base_offset, entries) = pmetal_runtime::safetensors_header::read(&mut file)
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+            shards.push(Arc::new(file));
 
-            for (name, hdr) in entries {
-                let Some(dtype) = parse_safetensors_dtype(&hdr.dtype) else {
+            for (name, hdr) in entries.tensors() {
+                let Some(dtype) = parse_safetensors_dtype(&hdr.dtype.to_string()) else {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         format!("unsupported safetensors dtype {:?} for {name}", hdr.dtype),
                     ));
                 };
-                if hdr.data_offsets[1] < hdr.data_offsets[0] {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("inverted safetensors offsets for {name}"),
-                    ));
-                }
-                let byte_len_u64 = hdr.data_offsets[1] - hdr.data_offsets[0];
-                let file_offset =
-                    base_offset
-                        .checked_add(hdr.data_offsets[0])
-                        .ok_or_else(|| {
+                let file_offset = base_offset + hdr.data_offsets.0 as u64;
+                let byte_len = hdr.data_offsets.1 - hdr.data_offsets.0;
+                let shape = hdr
+                    .shape
+                    .iter()
+                    .map(|&d| {
+                        i32::try_from(d).map_err(|_| {
                             std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
-                                format!("file offset overflow for {name}"),
+                                format!("tensor {name} dimension {d} exceeds i32::MAX"),
                             )
-                        })?;
-                let file_end = file_offset.checked_add(byte_len_u64).ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("file extent overflow for {name}"),
-                    )
-                })?;
-                if file_end > file_len {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("tensor {name} extent {file_end} exceeds shard length {file_len}"),
-                    ));
-                }
-                let byte_len = usize::try_from(byte_len_u64).map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("tensor {name} byte length overflows usize"),
-                    )
-                })?;
-                let mut shape = Vec::with_capacity(hdr.shape.len());
-                let mut elem_count = 1usize;
-                for d in hdr.shape {
-                    let d_i32 = i32::try_from(d).map_err(|_| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("tensor {name} dimension {d} exceeds i32::MAX"),
-                        )
-                    })?;
-                    elem_count = elem_count.checked_mul(d).ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            format!("tensor {name} element count overflows usize"),
-                        )
-                    })?;
-                    shape.push(d_i32);
-                }
-                let expected_bytes =
-                    elem_count
-                        .checked_mul(dtype_byte_size(dtype))
-                        .ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                format!("tensor {name} byte size overflows usize"),
-                            )
-                        })?;
-                if expected_bytes != byte_len {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "tensor {name} header byte_len {byte_len} != shape*dtype {expected_bytes}"
-                        ),
-                    ));
-                }
+                        })
+                    })
+                    .collect::<std::io::Result<Vec<_>>>()?;
                 if let Some(layer_idx) = extract_layer_index(&name) {
                     by_layer
                         .entry(layer_idx)
@@ -486,7 +388,7 @@ impl SafetensorsLayerStreamer {
             }
         }
 
-        let layers: Vec<LayerManifest> = by_layer
+        let layers: Arc<[LayerManifest]> = by_layer
             .into_iter()
             .map(|(layer_idx, mut tensors)| {
                 tensors.sort_by(|a, b| a.name.cmp(&b.name));
@@ -505,6 +407,9 @@ impl SafetensorsLayerStreamer {
         let io_us = Arc::new(AtomicU64::new(0));
 
         let (prefetch_tx, prefetch_rx) = mpsc::channel::<PrefetchRequest>();
+        // Immutable manifests stay shared across prefetches. Only the slot
+        // travels through the channel, avoiding copies of every name and shape.
+        let worker_manifests = Arc::clone(&layers);
         let worker_shards = Arc::clone(&shards);
         let worker_layers = Arc::clone(&io_layers);
         let worker_bytes = Arc::clone(&io_bytes);
@@ -516,7 +421,7 @@ impl SafetensorsLayerStreamer {
                 while let Ok(req) = prefetch_rx.recv() {
                     let res = load_layer_zero_copy(
                         &worker_shards,
-                        &req.manifest,
+                        &worker_manifests[req.manifest_idx],
                         &worker_layers,
                         &worker_bytes,
                         &worker_us,
@@ -607,18 +512,21 @@ impl SafetensorsLayerStreamer {
         .map(|w| w.tensors)
     }
 
-    /// Synchronously stream `layer_idx` into a zero-copy page-aligned MLX slab.
-    pub fn load_layer(&self, layer_idx: usize) -> Result<StreamedLayerWeights, Exception> {
-        let manifest = self
-            .layers
-            .iter()
-            .find(|m| m.layer_idx == layer_idx)
-            .ok_or_else(|| {
+    fn manifest_index(&self, layer_idx: usize) -> Result<usize, Exception> {
+        // BTreeMap iteration sorted the manifests. Sparse layer indices are valid.
+        self.layers
+            .binary_search_by_key(&layer_idx, |m| m.layer_idx)
+            .map_err(|_| {
                 Exception::custom(format!(
                     "layer_idx {layer_idx} not found (num_layers={})",
                     self.layers.len()
                 ))
-            })?;
+            })
+    }
+
+    /// Synchronously stream `layer_idx` into a zero-copy page-aligned MLX slab.
+    pub fn load_layer(&self, layer_idx: usize) -> Result<StreamedLayerWeights, Exception> {
+        let manifest = &self.layers[self.manifest_index(layer_idx)?];
         load_layer_zero_copy(
             &self.shards,
             manifest,
@@ -632,20 +540,13 @@ impl SafetensorsLayerStreamer {
     /// the GPU computes the current layer. Call [`PrefetchedLayer::wait`] when
     /// ready to execute `layer_idx`.
     pub fn prefetch_layer(&self, layer_idx: usize) -> Result<PrefetchedLayer, Exception> {
-        let manifest = self
-            .layers
-            .iter()
-            .find(|m| m.layer_idx == layer_idx)
-            .ok_or_else(|| {
-                Exception::custom(format!(
-                    "layer_idx {layer_idx} not found (num_layers={})",
-                    self.layers.len()
-                ))
-            })?
-            .clone();
+        let manifest_idx = self.manifest_index(layer_idx)?;
         let (reply_tx, reply_rx) = mpsc::channel();
         self.prefetch_tx
-            .send(PrefetchRequest { manifest, reply_tx })
+            .send(PrefetchRequest {
+                manifest_idx,
+                reply_tx,
+            })
             .map_err(|_| Exception::custom("layer prefetch worker stopped"))?;
         Ok(PrefetchedLayer {
             reply_rx: Mutex::new(reply_rx),
@@ -789,6 +690,20 @@ mod tests {
         std::io::Write::write_all(&mut file, &(header_bytes.len() as u64).to_le_bytes()).unwrap();
         std::io::Write::write_all(&mut file, &header_bytes).unwrap();
         std::io::Write::write_all(&mut file, &payload).unwrap();
+    }
+
+    #[test]
+    fn single_file_takes_precedence_over_a_stale_index() {
+        let dir = tempfile::tempdir().unwrap();
+        write_safetensors_shard(
+            &dir.path().join("model.safetensors"),
+            &[("layers.7.weight", &[1], &[3.0])],
+        );
+        std::fs::write(dir.path().join("model.safetensors.index.json"), b"stale").unwrap();
+        let streamer = SafetensorsLayerStreamer::open(dir.path()).unwrap();
+        assert_eq!(streamer.num_layers(), 1);
+        assert_eq!(streamer.manifest_index(7).unwrap(), 0);
+        assert!(streamer.prefetch_layer(0).is_err());
     }
 
     #[test]

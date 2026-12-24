@@ -76,6 +76,7 @@ pub mod memory;
 pub mod nn;
 pub mod plugin_abi;
 pub mod rope;
+pub mod safetensors_header;
 
 pub mod mlx_quant;
 pub mod training;

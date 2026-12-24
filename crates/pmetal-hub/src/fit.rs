@@ -137,6 +137,9 @@ pub struct KvShape {
     pub window: u32,
     /// Cached values one token adds in one layer (keys plus values).
     pub elements_per_token: u64,
+    /// Per-token width for global layers when it differs from local layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_elements_per_token: Option<u64>,
 }
 
 impl KvShape {
@@ -146,14 +149,18 @@ impl KvShape {
             full_layers: layers,
             window_layers: 0,
             window: 0,
-            elements_per_token: 2 * kv_heads * head_dim,
+            elements_per_token: 2u64.saturating_mul(kv_heads).saturating_mul(head_dim),
+            global_elements_per_token: None,
         }
     }
 
     /// Cache size in bytes at `context` tokens, `bytes_per_element` per value.
     pub fn bytes(&self, context: u32, bytes_per_element: f64) -> f64 {
         let per_token = self.elements_per_token as f64 * bytes_per_element;
-        let full = self.full_layers as f64 * per_token * f64::from(context);
+        let global = self
+            .global_elements_per_token
+            .unwrap_or(self.elements_per_token);
+        let full = self.full_layers as f64 * global as f64 * bytes_per_element * f64::from(context);
         let windowed = self.window_layers as f64 * per_token * f64::from(context.min(self.window));
         full + windowed
     }
@@ -289,8 +296,31 @@ fn assumed_kv_bytes_per_token(params_b: f64) -> f64 {
     130_000.0 * (params_b / 8.0).sqrt().clamp(0.7, 4.0)
 }
 
-/// Estimate inference and training fit for a model on a device.
-pub fn estimate_fit(model: &ModelSpec, device: &DeviceSpec) -> FitEstimate {
+/// Device-independent requirements, in decimal GB. Available even when
+/// the calling process has no access to Metal.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct MemoryEstimate {
+    /// Resident weights at the selected quantization.
+    pub weights_gb: f64,
+    /// Whether the weight size came from checkpoint metadata.
+    pub weights_measured: bool,
+    /// KV cache at the requested context.
+    pub kv_cache_gb: f64,
+    /// Runtime overhead.
+    pub overhead_gb: f64,
+    /// Total inference memory.
+    pub total_required_gb: f64,
+    /// LoRA training memory at batch size one.
+    pub training_memory_gb: f64,
+    /// Assumptions and model compatibility warnings.
+    pub notes: Vec<String>,
+    activation_gb: f64,
+    uncompressed_kv_gb: f64,
+}
+
+/// Estimate a model's footprint without assuming a GPU or its throughput.
+pub fn estimate_memory(model: &ModelSpec) -> MemoryEstimate {
     let mut notes = Vec::new();
     if let Some(reason) = &model.unsupported {
         notes.push(format!("pmetal cannot run this model: {reason}"));
@@ -340,6 +370,64 @@ pub fn estimate_fit(model: &ModelSpec, device: &DeviceSpec) -> FitEstimate {
 
     // --- Total inference memory and fit ---
     let total_required_gb = weights_gb + kv_cache_gb + RUNTIME_OVERHEAD_GB;
+    // --- Training (LoRA, batch size 1, activations recomputed) ---
+    let hidden = model.hidden_size.map(|h| h as f64).unwrap_or_else(|| {
+        // hidden ≈ sqrt(params / (12 * layers)) for a dense transformer.
+        let layers = model.num_layers.unwrap_or(32).max(1) as f64;
+        (model.params_b * 1e9 / (12.0 * layers)).sqrt()
+    });
+    let layers = model.num_layers.unwrap_or(32) as f64;
+    let seq = f64::from(model.context_length);
+    // Layer-boundary activations for every layer, plus one layer's full
+    // activations while it is recomputed, in 2-byte values.
+    let activation_bytes = seq * hidden * (2.0 * layers + 34.0) * 2.0;
+    // Logits are materialized in fp32 with their gradient.
+    let logits_bytes = model.vocab_size.map_or(0.0, |v| seq * v as f64 * 8.0);
+    let lora_bytes = weight_bytes * LORA_STATE_BYTES_PER_PARAM / bpp.max(0.25);
+    let activation_gb = (activation_bytes + logits_bytes) / GB;
+    let training_memory_gb = weights_gb + activation_gb + lora_bytes / GB + RUNTIME_OVERHEAD_GB;
+
+    MemoryEstimate {
+        weights_gb,
+        weights_measured,
+        kv_cache_gb,
+        overhead_gb: RUNTIME_OVERHEAD_GB,
+        total_required_gb,
+        training_memory_gb,
+        notes,
+        activation_gb,
+        uncompressed_kv_gb: kv_bytes(2.0) / GB,
+    }
+}
+
+/// Estimate inference and training fit for a model on a device.
+pub fn estimate_fit(model: &ModelSpec, device: &DeviceSpec) -> FitEstimate {
+    compare_memory(model, device, estimate_memory(model))
+}
+
+/// Plan memory for a model and, where a working set is available, assess
+/// fit and throughput using the same estimates.
+pub fn plan_fit(
+    model: &ModelSpec,
+    device: Option<&DeviceSpec>,
+) -> (MemoryEstimate, Option<FitEstimate>) {
+    let memory = estimate_memory(model);
+    let fit = device.map(|d| compare_memory(model, d, memory.clone()));
+    (memory, fit)
+}
+
+fn compare_memory(model: &ModelSpec, device: &DeviceSpec, memory: MemoryEstimate) -> FitEstimate {
+    let MemoryEstimate {
+        weights_gb,
+        weights_measured,
+        kv_cache_gb,
+        total_required_gb,
+        training_memory_gb,
+        mut notes,
+        activation_gb,
+        uncompressed_kv_gb,
+        ..
+    } = memory;
     let utilization = |required: f64| {
         if device.memory_gb > 0.0 {
             required / device.memory_gb
@@ -375,7 +463,7 @@ pub fn estimate_fit(model: &ModelSpec, device: &DeviceSpec) -> FitEstimate {
     } else {
         1.0
     };
-    let bytes_per_token = weight_bytes * active_fraction + kv_bytes(kv_element_bytes);
+    let bytes_per_token = (weights_gb * active_fraction + kv_cache_gb) * GB;
     let efficiency = if model.is_moe {
         DECODE_EFFICIENCY_MOE
     } else {
@@ -387,22 +475,6 @@ pub fn estimate_fit(model: &ModelSpec, device: &DeviceSpec) -> FitEstimate {
         0.0
     };
 
-    // --- Training (LoRA, batch size 1, activations recomputed) ---
-    let hidden = model.hidden_size.map(|h| h as f64).unwrap_or_else(|| {
-        // hidden ≈ sqrt(params / (12 * layers)) for a dense transformer.
-        let layers = model.num_layers.unwrap_or(32).max(1) as f64;
-        (model.params_b * 1e9 / (12.0 * layers)).sqrt()
-    });
-    let layers = model.num_layers.unwrap_or(32) as f64;
-    let seq = f64::from(model.context_length);
-    // Layer-boundary activations for every layer, plus one layer's full
-    // activations while it is recomputed, in 2-byte values.
-    let activation_bytes = seq * hidden * (2.0 * layers + 34.0) * 2.0;
-    // Logits are materialized in fp32 with their gradient.
-    let logits_bytes = model.vocab_size.map_or(0.0, |v| seq * v as f64 * 8.0);
-    let lora_bytes = weight_bytes * LORA_STATE_BYTES_PER_PARAM / bpp.max(0.25);
-    let activation_gb = (activation_bytes + logits_bytes) / GB;
-    let training_memory_gb = weights_gb + activation_gb + lora_bytes / GB + RUNTIME_OVERHEAD_GB;
     let training_fit = level(training_memory_gb);
 
     let headroom_gb = (device.memory_gb - training_memory_gb).max(0.0);
@@ -440,7 +512,7 @@ pub fn estimate_fit(model: &ModelSpec, device: &DeviceSpec) -> FitEstimate {
         notes.push("Try reducing max-seq-len or use a smaller model for training".to_string());
     }
     if let Some(kv_bits) = model.kv_cache_bits {
-        let saved = (kv_bytes(2.0) / GB) - kv_cache_gb;
+        let saved = uncompressed_kv_gb - kv_cache_gb;
         if saved > 0.1 {
             notes.push(format!("KV cache q{kv_bits}: saves {saved:.1} GB vs fp16"));
         }
@@ -500,28 +572,57 @@ fn suggest_quantization(model: &ModelSpec, device: &DeviceSpec) -> Option<&'stat
 
 /// A `config.json` whose architecture fields may sit at the top level or, for
 /// multimodal wrappers, under `text_config`.
-struct Config<'a> {
+pub(crate) struct Config<'a> {
     root: &'a Value,
     text: Option<&'a Value>,
 }
 
 impl<'a> Config<'a> {
-    fn new(root: &'a Value) -> Self {
+    pub(crate) fn new(root: &'a Value) -> Self {
         Self {
             root,
-            text: root.get("text_config").filter(|t| t.is_object()),
+            text: ["text_config", "language_config", "llm_config"]
+                .into_iter()
+                .find_map(|key| root.get(key).filter(|t| t.is_object())),
         }
     }
 
     fn get(&self, key: &str) -> Option<&'a Value> {
         self.text
             .and_then(|t| t.get(key))
+            .filter(|v| !v.is_null())
             .or_else(|| self.root.get(key))
             .filter(|v| !v.is_null())
     }
 
-    fn u64(&self, key: &str) -> Option<u64> {
-        self.get(key).and_then(Value::as_u64)
+    pub(crate) fn u64(&self, key: &str) -> Option<u64> {
+        let aliases: &[&str] = match key {
+            "hidden_size" => &["n_embd", "d_model", "dim"],
+            "num_hidden_layers" => &["n_layer", "num_layers", "n_layers"],
+            "num_attention_heads" => &["n_head", "n_heads"],
+            "num_key_value_heads" => &["n_kv_heads", "num_kv_heads"],
+            "intermediate_size" => &["n_inner", "ffn_dim"],
+            _ => &[],
+        };
+        self.text
+            .into_iter()
+            .chain(std::iter::once(self.root))
+            .find_map(|c| {
+                std::iter::once(key)
+                    .chain(aliases.iter().copied())
+                    .find_map(|name| {
+                        c.get(name)?
+                            .as_u64()
+                            .filter(|&n| aliases.is_empty() || n != 0)
+                    })
+                    .or_else(|| {
+                        if key != "num_hidden_layers" {
+                            return None;
+                        }
+                        let n = c.get("layer_types")?.as_array()?.len();
+                        (n > 0).then_some(n as u64)
+                    })
+            })
     }
 
     fn str(&self, key: &str) -> Option<&'a str> {
@@ -592,6 +693,8 @@ fn count_params(cfg: &Config<'_>) -> Option<(f64, f64)> {
             let per_token = cfg
                 .u64("num_experts_per_tok")
                 .or_else(|| cfg.u64("num_activated_experts"))
+                .or_else(|| cfg.u64("num_active_experts"))
+                .or_else(|| cfg.u64("top_k_experts"))
                 .map_or(e, |k| (k as f64).min(e));
             (
                 layers - dense_layers,
@@ -617,24 +720,47 @@ fn count_params(cfg: &Config<'_>) -> Option<(f64, f64)> {
 /// attention layers to read it from.
 fn kv_shape_from_config(cfg: &Config<'_>) -> Option<KvShape> {
     let layers = cfg.u64("num_hidden_layers")?;
+    let layers = layers
+        - cfg
+            .u64("num_kv_shared_layers")
+            .filter(|&n| n < layers)
+            .unwrap_or(0);
     let heads = cfg.u64("num_attention_heads")?.max(1);
     let hidden = cfg.u64("hidden_size")?;
     let head_dim = cfg.u64("head_dim").unwrap_or(hidden / heads);
     let kv_heads = cfg.u64("num_key_value_heads").unwrap_or(heads);
     let elements = match cfg.u64("kv_lora_rank") {
         // Latent attention caches one compressed vector plus the rotary part.
-        Some(rank) => rank + cfg.u64("qk_rope_head_dim").unwrap_or(0),
-        None => 2 * kv_heads * head_dim,
+        Some(rank) => rank.checked_add(cfg.u64("qk_rope_head_dim").unwrap_or(0))?,
+        None => 2u64.checked_mul(kv_heads)?.checked_mul(head_dim)?,
     };
     let window = cfg
         .u64("sliding_window")
-        .filter(|_| cfg.bool("use_sliding_window") != Some(false))
+        .filter(|&w| w > 0 && cfg.bool("use_sliding_window") != Some(false))
         .map(|w| w.min(u64::from(u32::MAX)) as u32);
 
     // Which layers cache what, from the most explicit description available.
-    let (full, windowed) = if let Some(types) = cfg.get("layer_types").and_then(Value::as_array) {
-        let count = |kind: &str| types.iter().filter(|t| t.as_str() == Some(kind)).count() as u64;
-        (count("full_attention"), count("sliding_attention"))
+    let (full, windowed) = if let Some(types) = cfg
+        .get("layer_types")
+        .and_then(Value::as_array)
+        .filter(|types| !types.is_empty())
+    {
+        // A partial list or an unfamiliar tag should not make a model
+        // appear to require zero memory. Only known recurrent layers are free
+        // of a growing cache. Shared-KV layers reuse an earlier layer's cache.
+        let mut full = layers;
+        let mut sliding = 0;
+        for kind in types.iter().take(layers as usize) {
+            match kind.as_str() {
+                Some("sliding_attention") => {
+                    full -= 1;
+                    sliding += 1;
+                }
+                Some("linear_attention" | "mamba" | "ssm" | "conv" | "short_conv") => full -= 1,
+                _ => {}
+            }
+        }
+        (full, sliding)
     } else if let Some(pattern) = cfg.str("hybrid_override_pattern") {
         // One character per layer; `*` is attention, the rest are state-space
         // or feed-forward layers.
@@ -660,12 +786,25 @@ fn kv_shape_from_config(cfg: &Config<'_>) -> Option<KvShape> {
     } else {
         (layers, 0)
     };
-    // A sliding layer without a stated window caches everything.
+    let global_elements_per_token = if let Some(width) = cfg.u64("global_head_dim") {
+        let heads = if cfg.bool("attention_k_eq_v") == Some(true) {
+            cfg.u64("num_global_key_value_heads").unwrap_or(kv_heads)
+        } else {
+            kv_heads
+        };
+        let global = 2u64.checked_mul(heads)?.checked_mul(width)?;
+        (global != elements).then_some(global)
+    } else {
+        None
+    };
+    // An unbounded local layer still uses the local head width.
     let (full, windowed, window) = match window {
         Some(w) => (full, windowed, w),
+        None if global_elements_per_token.is_some() && windowed > 0 => (full, windowed, u32::MAX),
         None => (full + windowed, 0, 0),
     };
     Some(KvShape {
+        global_elements_per_token,
         full_layers: full,
         window_layers: windowed,
         window,
@@ -698,14 +837,11 @@ pub fn model_spec_from_config(config: &Value, weight_bytes: Option<u64>) -> Mode
     let active_experts = cfg
         .u64("num_experts_per_tok")
         .or_else(|| cfg.u64("num_activated_experts"))
-        .or_else(|| cfg.u64("num_active_experts"));
+        .or_else(|| cfg.u64("num_active_experts"))
+        .or_else(|| cfg.u64("top_k_experts"));
     let is_moe = experts.is_some_and(|e| e > 1);
 
-    let max_context = cfg
-        .u64("max_position_embeddings")
-        .or_else(|| cfg.u64("max_sequence_length"))
-        .or_else(|| cfg.u64("seq_length"))
-        .map(|c| c.min(1_048_576) as u32);
+    let max_context = pmetal_core::model_type::context_window_from_config(config);
     let context_length = max_context.map_or(DEFAULT_FIT_CONTEXT, |m| m.min(DEFAULT_FIT_CONTEXT));
 
     let layers = cfg.u64("num_hidden_layers").filter(|l| *l > 0);
@@ -870,6 +1006,51 @@ mod tests {
         }));
         close(total, 46.7, 0.2, "mixtral total");
         close(active, 12.9, 0.2, "mixtral active");
+    }
+
+    #[test]
+    fn fit_reads_nested_aliases_and_qwen4_attention_layers() {
+        let qwen = json!({"model_type":"qwen4_moe", "text_config":{
+            "num_hidden_layers":40, "hidden_size":2048, "num_attention_heads":16,
+            "head_dim":256, "num_key_value_heads":2, "full_attention_interval":4,"layer_types":[],
+            "max_position_embeddings":1048576
+        }});
+        let spec = model_spec_from_config(&qwen, None);
+        assert_eq!(spec.max_context_length, Some(1_048_576));
+        assert_eq!(spec.num_layers, Some(40));
+        assert_eq!(spec.kv, Some(KvShape::full_attention(10, 2, 256)));
+
+        let legacy = json!({"num_hidden_layers":4,"llm_config":{
+            "n_layer":12, "n_embd":768, "n_head":12, "n_positions":2048
+        }});
+        let spec = model_spec_from_config(&legacy, None);
+        assert_eq!(spec.num_layers, Some(12));
+        assert_eq!(spec.max_context_length, Some(2048));
+        assert_eq!(spec.kv, Some(KvShape::full_attention(12, 12, 64)));
+    }
+
+    #[test]
+    fn mixed_cache_widths_and_shared_layers_follow_the_text_tower() {
+        let config = json!({"hidden_size":2048, "num_attention_heads":8,
+            "num_key_value_heads":4, "head_dim":256, "global_head_dim":512,
+            "attention_k_eq_v":true, "num_global_key_value_heads":1,
+            "sliding_window":256, "num_kv_shared_layers":2,
+            "layer_types":["sliding_attention","full_attention","sliding_attention","full_attention"]});
+        let spec = model_spec_from_config(&config, None);
+        assert_eq!(spec.num_layers, Some(4));
+        assert_eq!(
+            spec.kv.unwrap().bytes(4096, 2.0),
+            2.0 * (4096.0 * 1024.0 + 256.0 * 2048.0)
+        );
+        let partial = json!({"hidden_size":256, "num_attention_heads":4, "num_hidden_layers":4,
+            "layer_types":["linear_attention","attention","unknown"]});
+        assert_eq!(
+            model_spec_from_config(&partial, None)
+                .kv
+                .unwrap()
+                .full_layers,
+            3
+        );
     }
 
     #[test]

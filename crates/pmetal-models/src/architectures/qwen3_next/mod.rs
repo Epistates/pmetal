@@ -791,7 +791,7 @@ impl Qwen3NextAttention {
         } else {
             Self::mask_type(mask)
         };
-        self.run_inner(x, mask, None, positions, mask_type, &mut Probe::off())
+        self.run_inner(x, mask, None, positions, mask_type, None, &mut Probe::off())
     }
 
     pub fn forward_profiled(
@@ -1016,10 +1016,32 @@ impl Qwen3NextAttention {
         probe: &mut Probe<'_>,
     ) -> Result<Array, Exception> {
         let mask_type = Self::mask_type(mask);
-        let (out, _) = self.run_inner(x, mask, cache, positions, mask_type, probe)?;
+        let (out, _) = self.run_inner(x, mask, cache, positions, mask_type, None, probe)?;
         Ok(out)
     }
 
+    /// Single-query QSA over a shared, already causal selection of KV rows.
+    /// Keep the cache in chronological order and gather only for attention.
+    pub(super) fn forward_selected_rows(
+        &mut self,
+        x: &Array,
+        rows: &Array,
+        cache: (&mut KVCache, usize),
+        positions: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        let (out, _) = self.run_inner(
+            x,
+            None,
+            Some(cache),
+            positions,
+            AttentionMaskType::None,
+            Some(rows),
+            &mut Probe::off(),
+        )?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn run_inner(
         &mut self,
         x: &Array,
@@ -1027,6 +1049,7 @@ impl Qwen3NextAttention {
         mut cache: Option<(&mut KVCache, usize)>,
         positions: Option<&Array>,
         mask_type: AttentionMaskType,
+        selected_rows: Option<&Array>,
         probe: &mut Probe<'_>,
     ) -> Result<(Array, Array), Exception> {
         let (b, l) = (x.dim(0), x.dim(1));
@@ -1048,6 +1071,17 @@ impl Qwen3NextAttention {
             .with_scale(self.scale)
             .with_mask_type(mask_type);
         let attended = probe.section("attn_sdpa", || {
+            if let Some(rows) = selected_rows {
+                let (kv, layer) = cache.as_mut().expect("selected rows require a KV cache");
+                let (keys, values) = kv.update_and_fetch(*layer, &keys, &values)?;
+                return fused_sdpa(
+                    &queries,
+                    &keys.take_axis(rows, 2),
+                    &values.take_axis(rows, 2),
+                    &attn_config,
+                    None,
+                );
+            }
             // A compressed (TurboQuant) cache attends over its own storage.
             if mask.is_none()
                 && let Some((kv, layer)) = cache.as_mut()
@@ -3026,7 +3060,7 @@ crate::impl_moe_offloadable!(
 /// 1. Stripping HF prefix `model.language_model.` → `model.` (VLM wrapper format)
 /// 2. Renaming `A_log` → `a_log` (Python uses `self.A_log`, Rust uses lowercase)
 /// 3. Stacking per-expert weights into SwitchGLU format
-/// 4. Conditional (1+w) RMSNorm offset (only when MTP or unsanitized conv detected)
+/// 4. Apply the (1+w) RMSNorm offset for checkpoints storing deltas
 /// 5. Transposing conv1d weights if needed
 pub fn sanitize_weights(
     weights: &mut HashMap<String, Array>,
@@ -3038,7 +3072,14 @@ pub fn sanitize_weights(
     let has_unsanitized_conv = weights
         .iter()
         .any(|(k, v)| k.contains("conv1d.weight") && v.ndim() == 3 && v.dim(2) != 1);
-    let should_shift_norms = has_mtp || has_unsanitized_conv;
+    // Wrapped Qwen4 MLX checkpoints retain q/k norm deltas even after
+    // transposing the convolutions and dropping MTP. Canonical GGUF
+    // tensors already contain the effective multipliers.
+    let wrapped_qwen4 = config.model_type.starts_with("qwen4")
+        && weights
+            .keys()
+            .any(|k| k.starts_with("language_model.model.layers."));
+    let should_shift_norms = has_mtp || has_unsanitized_conv || wrapped_qwen4;
 
     // Strip the vision-language wrapper prefixes and rename A_log → a_log,
     // the same canonicalization the native loader applies.

@@ -33,7 +33,7 @@ use model::CohereAsrV2Model;
 use pmetal_models::loader::load_weights;
 use pmetal_runtime::compat::Dtype;
 use std::path::Path;
-use tokenizers::Tokenizer;
+use tokenizers_legacy::Tokenizer;
 
 /// Transcript formatting style for Cohere Transcribe 2.0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

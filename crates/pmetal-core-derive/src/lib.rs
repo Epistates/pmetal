@@ -158,7 +158,8 @@ fn expand_config_builder(input: &DeriveInput) -> Result<TokenStream2, Vec<syn::E
 
     let vis = &input.vis;
     let ident = &input.ident;
-    let builder_ident = syn::Ident::new(&format!("{ident}Builder"), ident.span());
+    let builder_ident = quote::format_ident!("{}Builder", ident);
+    let generics = &input.generics;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
     let builder_doc = format!("Fluent builder for [`{ident}`].");
@@ -182,7 +183,7 @@ fn expand_config_builder(input: &DeriveInput) -> Result<TokenStream2, Vec<syn::E
         if let Some(inner) = config_builder_option_inner(fty) {
             let doc_some = format!("Set `{fname}`.");
             let doc_opt = format!("Set `{fname}` from an [`Option`].");
-            let opt_fn = syn::Ident::new(&format!("{fname}_opt"), fname.span());
+            let opt_fn = quote::format_ident!("{}_opt", fname);
             if is_string_or_pathbuf(inner) {
                 setters.push(quote! {
                     #(#cfg_attrs)*
@@ -259,7 +260,7 @@ fn expand_config_builder(input: &DeriveInput) -> Result<TokenStream2, Vec<syn::E
         #[doc = #builder_doc]
         #[automatically_derived]
         #[derive(::std::fmt::Debug, ::std::clone::Clone)]
-        #vis struct #builder_ident #ty_generics #where_clause {
+        #vis struct #builder_ident #generics #where_clause {
             inner: #ident #ty_generics,
         }
 

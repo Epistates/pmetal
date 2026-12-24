@@ -446,6 +446,7 @@ class InferOptions(TypedDict, total=False):
     mtp_draft_tokens: int
     tools: str | None
     fp8: bool
+    isq: str | None
     experts_dir: str | None
     ple_model: str | None
     ple_offload: Literal['auto', 'off', 'on', 'disable']
@@ -476,6 +477,7 @@ class InferOptions(TypedDict, total=False):
     target_ram_gb: float | None
     pin_expert_cache: bool
     expert_cache_policy: Literal['lfu', 'lru'] | None
+    expert_prefetch: Literal['auto', 'on', 'off']
     residency_bias: float | None
     pld: bool
     pld_draft_tokens: int
@@ -561,6 +563,8 @@ class InferSpec(_Spec):
     """Tools JSON. Flag: ``--tools``. Default: ``None``."""
     fp8: bool
     """FP8 Weights. Flag: ``--fp8``. Default: ``False``."""
+    isq: str | None
+    """In-Situ Quantization. Apply in-situ quantization after loading: off | q4 | q6 | q8 | mxfp4 | nvfp4 | dynamic-q4 | dynamic-q8 | auto (aliases: dq4, dq8, 4bit, 6bit, 8bit, none). Flag: ``--isq``. Default: ``None``."""
     experts_dir: str | None
     """Experts Dir. Flag: ``--experts-dir``. Default: ``None``."""
     ple_model: str | None
@@ -621,6 +625,8 @@ class InferSpec(_Spec):
     """Pin Expert Cache. Lock the host RAM expert cache arena with mlock to prevent swap eviction. Flag: ``--pin-expert-cache``. Default: ``False``."""
     expert_cache_policy: Literal['lfu', 'lru'] | None
     """Expert Cache Policy. Eviction policy for the offloaded expert cache (lfu or lru; default lfu). Flag: ``--expert-cache-policy``. One of: ``lfu``, ``lru``. Default: ``None``."""
+    expert_prefetch: Literal['auto', 'on', 'off']
+    """Expert Prefetch. Async background MoE expert SSD prefetch policy (auto = enable on >=200 GB/s UMA and >=2.5 GB/s SSD). Flag: ``--expert-prefetch``. One of: ``auto``, ``on``, ``off``. Default: ``'auto'``."""
     residency_bias: float | None
     """MoE Residency Bias. Additive router logit bonus for RAM-cached experts during selection (0 disables). Flag: ``--residency-bias``. From 0 to 10. Default: ``None``."""
     pld: bool
@@ -639,6 +645,7 @@ class ServeOptions(TypedDict, total=False):
     model: str
     tts_model: str | None
     tts_voice: list[str]
+    allowed_controls: list[str]
     stt_model: str | None
     stt_aligner: str | None
     image_model: str | None
@@ -664,6 +671,7 @@ class ServeOptions(TypedDict, total=False):
     adapter: list[str]
     max_adapters: int
     fp8: bool
+    isq: str | None
     kv_quant: int | None
     kv_k_bits: int | None
     kv_v_bits: int | None
@@ -703,6 +711,7 @@ class ServeOptions(TypedDict, total=False):
     target_ram_gb: float | None
     pin_expert_cache: bool
     expert_cache_policy: Literal['lfu', 'lru'] | None
+    expert_prefetch: Literal['auto', 'on', 'off']
     residency_bias: float | None
     adaptive_verify: bool
     max_models: int
@@ -711,6 +720,7 @@ class ServeOptions(TypedDict, total=False):
     peer: list[str]
     lan: bool
     web_search: bool
+    check_request: str | None
 
 @final
 class ServeSpec(_Spec):
@@ -726,11 +736,13 @@ class ServeSpec(_Spec):
         """A copy with the given fields replaced."""
 
     model: str
-    """Model. The language model; may be left out when a media model, --dynamic, --lan, or --peer is given. Flag: ``--model``. Default: ``''``."""
+    """Model. Language model, encoder, reranker or decision model. Optional with a media model, --dynamic, --lan or --peer. Flag: ``--model``. Default: ``''``."""
     tts_model: str | None
     """Speech Model. A Qwen3-TTS or Kokoro-82M model to serve on /v1/audio/speech. Flag: ``--tts-model``. Default: ``None``."""
     tts_voice: list[str]
     """Cloned Voices. A voice for a Base speech model to clone at load: NAME=RECORDING.wav (RECORDING.txt beside it, if any, is what it says). Flag: ``--tts-voice``. Default: ``[]``."""
+    allowed_controls: list[str]
+    """Allowed TTS Controls (csv). Comma-separated allowlist of TTS control tags/directives permitted on /v1/audio/speech (empty allows all). Flag: ``--allowed-controls``. Default: ``[]``."""
     stt_model: str | None
     """Transcription Model. A Qwen3-ASR, Cohere Transcribe, Whisper, or FishOmni model to serve on /v1/audio/transcriptions. Flag: ``--stt-model``. Default: ``None``."""
     stt_aligner: str | None
@@ -781,6 +793,8 @@ class ServeSpec(_Spec):
     """Max Loaded Adapters. Maximum hot-swap LoRA adapters kept loaded in the adapter registry. Flag: ``--max-adapters``. From 1 to 256. Default: ``32``."""
     fp8: bool
     """FP8 Weights. Flag: ``--fp8``. Default: ``False``."""
+    isq: str | None
+    """In-Situ Quantization. off, q4, q6, q8, mxfp4, nvfp4, dynamic-q4, dynamic-q8, or auto. Flag: ``--isq``. Default: ``None``."""
     kv_quant: int | None
     """KV Cache Bits. 8 / 4 / 0 (fp16); omit for auto. Flag: ``--kv-quant``. From 0 to 255. Default: ``None``."""
     kv_k_bits: int | None
@@ -859,6 +873,8 @@ class ServeSpec(_Spec):
     """Pin Expert Cache. Lock the host RAM expert cache arena with mlock to prevent swap eviction. Flag: ``--pin-expert-cache``. Default: ``False``."""
     expert_cache_policy: Literal['lfu', 'lru'] | None
     """Expert Cache Policy. Eviction policy for the offloaded expert cache (lfu or lru; default lfu). Flag: ``--expert-cache-policy``. One of: ``lfu``, ``lru``. Default: ``None``."""
+    expert_prefetch: Literal['auto', 'on', 'off']
+    """Expert Prefetch. Async background MoE expert SSD prefetch policy (auto = enable on >=200 GB/s UMA and >=2.5 GB/s SSD). Flag: ``--expert-prefetch``. One of: ``auto``, ``on``, ``off``. Default: ``'auto'``."""
     residency_bias: float | None
     """MoE Residency Bias. Additive router logit bonus for RAM-cached experts during selection (0 disables). Flag: ``--residency-bias``. From 0 to 10. Default: ``None``."""
     adaptive_verify: bool
@@ -875,6 +891,8 @@ class ServeSpec(_Spec):
     """LAN Discovery. Broadcast local models and discover LAN peers for model@peer serving. Flag: ``--lan``. Default: ``False``."""
     web_search: bool
     """Web Search. Enable web_search_options live retrieval in chat completions. Flag: ``--web-search``. Default: ``False``."""
+    check_request: str | None
+    """Check Request. Validate a JSON request payload offline without loading model weights and exit (0 = valid, 2 = invalid). Flag: ``--check-request``. Default: ``None``."""
 
 @type_check_only
 class GrpoOptions(TypedDict, total=False):
@@ -1423,6 +1441,7 @@ class EmbedTrainOptions(TypedDict, total=False):
     output_dir: str
     loss: Literal['info_nce', 'mnrl', 'triplet', 'cosent', 'cosine_similarity']
     pooling: Literal['auto', 'mean', 'cls', 'max', 'last_token', 'weighted_mean', 'mean_sqrt_len_tokens']
+    train_projections: bool
     temperature: float
     margin: float
     learning_rate: float
@@ -1460,6 +1479,8 @@ class EmbedTrainSpec(_Spec):
     """Loss. Flag: ``--loss``. One of: ``info_nce``, ``mnrl``, ``triplet``, ``cosent``, ``cosine_similarity``. Default: ``'info_nce'``."""
     pooling: Literal['auto', 'mean', 'cls', 'max', 'last_token', 'weighted_mean', 'mean_sqrt_len_tokens']
     """Pooling. auto reads the pooling the model was trained with (its sentence-transformers configuration), mean without one. Flag: ``--pooling``. One of: ``auto``, ``mean``, ``cls``, ``max``, ``last_token``, ``weighted_mean``, ``mean_sqrt_len_tokens``. Default: ``'auto'``."""
+    train_projections: bool
+    """Train Dense Projections. Train the checkpoint's Dense layers jointly with the encoder or LoRA adapters. Flag: ``--train-projections``. Default: ``False``."""
     temperature: float
     """Temperature. Flag: ``--temperature``. From 0.001 to 10. Default: ``0.05``."""
     margin: float
@@ -2868,7 +2889,7 @@ class PackExpertsOptions(TypedDict, total=False):
 
     model: str
     output: str
-    bits: int | None
+    bits: Literal[2, 4, 8] | None
 
 @final
 class PackExpertsSpec(_Spec):
@@ -2887,8 +2908,8 @@ class PackExpertsSpec(_Spec):
     """Model. Flag: ``--model``. Default: ``''``."""
     output: str
     """Output Dir. Flag: ``--output``. Default: ``'./packed_experts'``."""
-    bits: int | None
-    """Bits. Flag: ``--bits``. From 2 to 8. Default: ``None``."""
+    bits: Literal[2, 4, 8] | None
+    """Bits. Quantization bit width for packed experts: 2, 4, or 8. Flag: ``--bits``. One of: ``2``, ``4``, ``8``. Default: ``None``."""
 
 @type_check_only
 class TrainCallOptions(TypedDict, total=False):
@@ -3279,6 +3300,10 @@ class ModelArchitecture:
     Mixtral: ClassVar[ModelArchitecture]
     Olmoe: ClassVar[ModelArchitecture]
     Glm4Moe: ClassVar[ModelArchitecture]
+    Lfm2Moe: ClassVar[ModelArchitecture]
+    Flint: ClassVar[ModelArchitecture]
+    MiniMaxM3: ClassVar[ModelArchitecture]
+    Step5: ClassVar[ModelArchitecture]
 
 @final
 class Tokenizer:
@@ -3299,6 +3324,24 @@ class Tokenizer:
         The files of a Hub id are downloaded (Ctrl-C interrupts the download).
         Special tokens are read from the model's own configuration, not guessed.
         """
+    @property
+    def name_or_path(self) -> str:
+        """Local tokenizer source."""
+    @property
+    def chat_template(self) -> str | None:
+        """Jinja source used to render conversations."""
+    @property
+    def eos_token(self) -> str | None:
+        """End-of-sequence text available to the chat template."""
+    def with_chat_template(
+        self, template: str, mapping: dict[str, str] | None = None, map_eos_token: bool = True
+    ) -> Tokenizer:
+        """Share the vocabulary and configure rendering on a new tokenizer."""
+    def apply_chat_template(
+        self, messages: Sequence[dict[str, Any]], *, add_generation_prompt: bool = False,
+        enable_thinking: bool | None = None, tools: Sequence[dict[str, Any]] | None = None, **kwargs: Any
+    ) -> str:
+        """Render text. Pass the result to encode for token IDs."""
     def encode(self, text: str) -> list[int]:
         """Token ids for ``text``."""
     def decode(self, ids: Sequence[int]) -> str:
@@ -3567,6 +3610,7 @@ class InferCallOptions(TypedDict, total=False):
     mtp_model: str | None
     mtp_draft_tokens: int
     fp8: bool
+    isq: str | None
     experts_dir: str | None
     ple_model: str | None
     ple_offload: Literal['auto', 'off', 'on', 'disable']
@@ -3589,6 +3633,7 @@ class InferCallOptions(TypedDict, total=False):
     target_ram_gb: float | None
     pin_expert_cache: bool
     expert_cache_policy: Literal['lfu', 'lru'] | None
+    expert_prefetch: Literal['auto', 'on', 'off']
     residency_bias: float | None
     pld: bool
     pld_draft_tokens: int

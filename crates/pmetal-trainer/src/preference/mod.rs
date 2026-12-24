@@ -547,7 +547,11 @@ where
                 grad_norm: grad_norm_val,
                 chosen_reward: mean_of(&chosen),
                 rejected_reward: mean_of(&rejected),
-                accuracy: (pairs > 0).then(|| wins as f32 / pairs as f32),
+                accuracy: if pairs == 0 {
+                    None
+                } else {
+                    Some(wins as f32 / pairs as f32)
+                },
                 kl: (!kls.is_empty()).then(|| mean_of(&kls)),
             };
 

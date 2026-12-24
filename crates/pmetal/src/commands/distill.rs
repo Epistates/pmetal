@@ -310,8 +310,7 @@ pub(crate) async fn run_distillation(spec: DistillSpec, ctx: RunContext) -> anyh
 
     tracing::info!("Loading tokenizer...");
     let tokenizer = Tokenizer::from_model_dir(&student_path)?;
-    let chat_template =
-        pmetal_data::chat_templates::detect_chat_template(&student_path, student_id);
+    let chat_template = tokenizer.chat_template(&student_path, student_id);
 
     // A Hub dataset ID is downloaded; a path is used as it is.
     let dataset_file = pmetal_trainer::resolve_dataset_path(dataset_path).await?;
@@ -473,21 +472,11 @@ pub(crate) async fn run_distillation(spec: DistillSpec, ctx: RunContext) -> anyh
     let checkpoint_dir = validated_distill_output.join("checkpoints");
     let checkpoint_manager =
         pmetal_trainer::CheckpointManager::new(&checkpoint_dir)?.with_max_checkpoints(3);
-    if resume {
-        if let Some((lora_params, metadata)) = checkpoint_manager.load_latest()? {
-            tracing::info!(
-                "Resuming distillation from checkpoint at step {}",
-                metadata.step
-            );
-            use pmetal_lora::TrainableModel;
-            student_model.set_lora_parameters(&lora_params);
-            trainer.set_progress(metadata.step, metadata.epoch);
-        } else {
-            tracing::info!(
-                "No distillation checkpoint found in {:?}, starting fresh",
-                checkpoint_dir
-            );
-        }
+    if resume && !trainer.resume_from(&mut student_model, &checkpoint_manager)? {
+        tracing::info!(
+            "No distillation checkpoint found in {:?}, starting fresh",
+            checkpoint_dir
+        );
     }
 
     match method {

@@ -4,6 +4,72 @@
 use super::super::*;
 
 impl InferenceEngine {
+    fn gpu_request(&self, prompt: &PreparedPrompt, params: SamplingParams) -> GpuRequest {
+        GpuRequest {
+            input_ids: prompt.input_ids.clone(),
+            gen_config: self.build_generation_config(&params),
+            stop_sequences: params.stop_sequences,
+            logprobs_top_n: params.logprobs_top_n,
+            prompt_logprobs_top_n: params.prompt_logprobs_top_n,
+            constraint: params.constraint,
+            thinking_budget: params.thinking_budget,
+            media: prompt.media.clone(),
+            media_digest: prompt.media_digest,
+            adapter: params.adapter,
+            cache_salt: prompt.cache_salt,
+            cache_why: prompt.cache_why.clone(),
+        }
+    }
+
+    /// Score selected next-token labels under the same adapter, prefill
+    /// and cache namespace as a generation request. No tokens are decoded.
+    pub(crate) async fn rerank_logits(
+        &self,
+        prompt: &PreparedPrompt,
+        labels: &[u32],
+        adapter: Option<String>,
+    ) -> ServeResult<Vec<f32>> {
+        if self.backend == PreferredGenerationBackend::Ane {
+            return Err(ServeError::unsupported(
+                "model",
+                "the ANE engine does not expose reranking logits",
+            ));
+        }
+        self.room_after(prompt.input_ids.len())?;
+        let request = self.gpu_request(
+            prompt,
+            SamplingParams {
+                max_tokens: 1,
+                adapter,
+                ..Default::default()
+            },
+        );
+        let ctx = self.gpu_request_context();
+        let labels = labels.to_vec();
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        self.model
+            .submit(move |state| {
+                if reply.is_closed() {
+                    return;
+                }
+                let mut logits = Vec::new();
+                let result = Self::generate_on_model(
+                    state,
+                    &ctx,
+                    request,
+                    Some((&labels, &mut logits)),
+                    |_| {},
+                    |_, _| StepOutcome::Cancel,
+                )
+                .map(|_| logits);
+                let _ = reply.send(result);
+            })
+            .map_err(|_| ServeError::ModelNotLoaded)?;
+        answer
+            .await
+            .map_err(|_| ServeError::Internal("reranking panicked".into()))?
+    }
+
     /// Compute pooled sentence embeddings for token sequences.
     ///
     /// Forwards the sequences through the model's pre-lm-head trunk
@@ -34,24 +100,76 @@ impl InferenceEngine {
         mode: pmetal_models::pooling::PoolingMode,
         adapter: Option<String>,
     ) -> ServeResult<Vec<Vec<f32>>> {
-        let mut vectors = Vec::with_capacity(inputs.len());
+        self.embed_with_prompts(inputs, mode, adapter, &[]).await
+    }
+
+    pub(crate) async fn embed_with_prompts(
+        &self,
+        inputs: &[Vec<u32>],
+        mode: pmetal_models::pooling::PoolingMode,
+        adapter: Option<String>,
+        exclusions: &[usize],
+    ) -> ServeResult<Vec<Vec<f32>>> {
+        if !exclusions.is_empty() && exclusions.len() != inputs.len() {
+            return Err(ServeError::Internal("missing prompt lengths".into()));
+        }
+        if !self.embedding.allows_pooling_override && mode != self.embedding.defaults.pooling {
+            return Err(ServeError::invalid(
+                "pooling",
+                "cannot override the pooling of a multi-branch or projected model",
+            ));
+        }
+        if let Some(error) = &self.embedding.invalid {
+            return Err(ServeError::unsupported("model", error));
+        }
+        let context = self.room_after(0)?;
+        let limit = self
+            .embedding
+            .defaults
+            .max_input_tokens
+            .unwrap_or(context)
+            .min(context);
+        for (i, row) in inputs.iter().enumerate() {
+            if exclusions.get(i).is_some_and(|&n| n > 0 && n >= row.len()) {
+                return Err(ServeError::invalid(
+                    format!("input.{i}"),
+                    "prompt leaves no tokens to pool",
+                ));
+            }
+            if row.is_empty() || row.len() > limit {
+                return Err(ServeError::invalid(
+                    format!("input.{i}"),
+                    format!("expected 1 to {limit} tokens"),
+                ));
+            }
+        }
+        // Group similar lengths so an outlier doesn't force every short row
+        // through its full padded context. Scatter to caller order afterwards.
+        let mut vectors = vec![Vec::new(); inputs.len()];
+        let mut order = (0..inputs.len()).collect::<Vec<_>>();
+        order.sort_unstable_by_key(|&i| inputs[i].len());
         let mut start = 0;
         while start < inputs.len() {
             // As many sequences as fit the padded-token budget (at least one).
             let mut end = start;
             let mut longest = 0;
             while end < inputs.len() {
-                let next = longest.max(inputs[end].len());
+                let next = longest.max(inputs[order[end]].len());
                 if end > start && next * (end - start + 1) > EMBED_BATCH_TOKENS {
                     break;
                 }
                 longest = next;
                 end += 1;
             }
-            vectors.extend(
-                self.embed_batch(inputs[start..end].to_vec(), mode, adapter.clone())
-                    .await?,
-            );
+            let indices = &order[start..end];
+            let batch = indices
+                .iter()
+                .map(|&i| (inputs[i].clone(), exclusions.get(i).copied().unwrap_or(0)))
+                .collect();
+            let rows = self.embed_batch(batch, mode, adapter.clone()).await?;
+            for (&index, row) in indices.iter().zip(rows) {
+                vectors[index] = row;
+            }
             start = end;
         }
         Ok(vectors)
@@ -59,7 +177,7 @@ impl InferenceEngine {
 
     pub(in crate::engine) async fn embed_batch(
         &self,
-        tokenized: Vec<Vec<u32>>,
+        tokenized: Vec<(Vec<u32>, usize)>,
         mode: pmetal_models::pooling::PoolingMode,
         adapter: Option<String>,
     ) -> ServeResult<Vec<Vec<f32>>> {
@@ -69,7 +187,21 @@ impl InferenceEngine {
         let (reply, answer) = tokio::sync::oneshot::channel();
         self.model
             .submit(move |state| {
+                if reply.is_closed() {
+                    return;
+                }
                 let mut embed = || -> ServeResult<Vec<Vec<f32>>> {
+                    let vocab = state.model.vocab_size() as u32;
+                    if tokenized
+                        .iter()
+                        .flat_map(|(ids, _)| ids)
+                        .any(|&id| id >= vocab)
+                    {
+                        return Err(ServeError::invalid(
+                            "input",
+                            "token ID outside the model vocabulary",
+                        ));
+                    }
                     state.activate_adapter(
                         adapter.as_deref(),
                         &prefix_cache,
@@ -77,11 +209,16 @@ impl InferenceEngine {
                         false,
                     )?;
                     let encoder = state.model.takes_padding_mask();
-                    let seq_max = tokenized.iter().map(Vec::len).max().unwrap_or(0).max(1);
+                    let seq_max = tokenized
+                        .iter()
+                        .map(|(ids, _)| ids.len())
+                        .max()
+                        .unwrap_or(0)
+                        .max(1);
                     // Padded [batch, seq_max] token ids and mask.
                     let mut ids_flat: Vec<i32> = vec![0; batch * seq_max];
                     let mut mask_flat: Vec<f32> = vec![0.0; batch * seq_max];
-                    for (b, row) in tokenized.iter().enumerate() {
+                    for (b, (row, _)) in tokenized.iter().enumerate() {
                         for (j, &tok) in row.iter().enumerate() {
                             ids_flat[b * seq_max + j] = tok as i32;
                             mask_flat[b * seq_max + j] = 1.0;
@@ -98,17 +235,37 @@ impl InferenceEngine {
                         .model
                         .forward_hidden(&ids, padding_mask)
                         .map_err(ServeError::Model)?;
-                    // CLS and last-token pooling keep the hidden states' dtype.
-                    let pooled = pmetal_models::pooling::pool(&hidden, &mask, mode)
-                        .map_err(ServeError::Model)?
-                        .as_type::<f32>();
+                    // Prompts condition the transformer, but some checkpoints
+                    // explicitly exclude them from the subsequent reduction.
+                    let pool_mask = if tokenized.iter().any(|(_, n)| *n > 0) {
+                        for (b, (_, n)) in tokenized.iter().enumerate() {
+                            mask_flat[b * seq_max..b * seq_max + n].fill(0.0);
+                        }
+                        Array::from_slice(&mask_flat, &[batch as i32, seq_max as i32])
+                    } else {
+                        mask
+                    };
+                    let pipeline = state
+                        .adapters
+                        .active_name()
+                        .and_then(|name| state.adapter_heads.get(name))
+                        .or(state.embedding_head.as_ref());
+                    let pooled = match pipeline {
+                        Some(p) if mode == p.config().pooling => p.project(&hidden, &pool_mask),
+                        _ => pmetal_models::pooling::pool(&hidden, &pool_mask, mode),
+                    }
+                    .map_err(ServeError::Model)?
+                    .as_type::<f32>();
                     pooled.try_eval().map_err(|e| {
                         ServeError::Model(pmetal_runtime::compat::Exception::custom(e.to_string()))
                     })?;
                     pmetal_runtime::check_unobserved_error()
                         .map_err(|e| ServeError::Internal(format!("embedding: {e}")))?;
                     let hidden_dim = pooled.dim(1) as usize;
-                    let flat: Vec<f32> = pooled.as_slice::<f32>().to_vec();
+                    let flat = pooled.as_slice::<f32>();
+                    if flat.iter().any(|v| !v.is_finite()) {
+                        return Err(ServeError::Internal("non-finite embedding".into()));
+                    }
                     Ok((0..batch)
                         .map(|b| flat[b * hidden_dim..(b + 1) * hidden_dim].to_vec())
                         .collect())
@@ -317,20 +474,7 @@ impl InferenceEngine {
             return rx;
         }
 
-        let request = GpuRequest {
-            input_ids: prompt.input_ids.clone(),
-            gen_config: self.build_generation_config(&params),
-            stop_sequences: params.stop_sequences,
-            logprobs_top_n: params.logprobs_top_n,
-            prompt_logprobs_top_n: params.prompt_logprobs_top_n,
-            constraint: params.constraint.clone(),
-            thinking_budget: params.thinking_budget,
-            media: prompt.media.clone(),
-            media_digest: prompt.media_digest,
-            adapter: params.adapter,
-            cache_salt: prompt.cache_salt,
-            cache_why: prompt.cache_why.clone(),
-        };
+        let request = self.gpu_request(prompt, params);
         let ctx = self.gpu_request_context();
         let model = self.model.clone();
 

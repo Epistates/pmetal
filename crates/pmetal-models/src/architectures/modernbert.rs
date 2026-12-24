@@ -13,8 +13,8 @@
 //! no attention norm: the embedding norm stands in for it.
 //!
 //! Like [`BertModel`](super::bert::BertModel) this returns hidden states
-//! `[batch, seq, hidden]` for pooling; the masked-LM head, the decoder and any
-//! classification head are not part of it.
+//! `[batch, seq, hidden]` for pooling. Sequence-classification checkpoints
+//! expose their prediction head through [`ModernBertModel::classify`].
 
 use pmetal_runtime::compat::{Array, Dtype, Exception, nn, ops};
 use pmetal_runtime::impl_module_params;
@@ -446,16 +446,50 @@ impl ModernBertLayer {
     }
 }
 
+/// Transformers applies the prediction head to the pooled state, then
+/// a separate biased output projection. Dropout is disabled at inference.
+#[derive(Debug)]
+pub struct ModernBertPredictionHead {
+    dense: nn::Linear,
+    norm: nn::LayerNorm,
+    act: Activation,
+    mean: bool,
+    pub metadata: super::encoder::ClassifierMetadata,
+}
+impl_module_params!(ModernBertPredictionHead; dense, norm);
+
+impl ModernBertPredictionHead {
+    fn forward(&mut self, hidden: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
+        let pooled = if self.mean {
+            let all;
+            let mask = match mask {
+                Some(mask) => mask,
+                None => {
+                    all = Array::ones(&hidden.shape()[..2], Dtype::Int32);
+                    &all
+                }
+            };
+            crate::pooling::pool(hidden, mask, crate::pooling::PoolingMode::Mean)?
+        } else {
+            ops::slice_axis(hidden, 1, 0, 1).squeeze_axes(&[1])
+        };
+        let projected = super::utils::activate(self.act, &self.dense.forward(&pooled));
+        Ok(self.norm.forward(&projected))
+    }
+}
+
 /// The ModernBERT encoder.
 #[derive(Debug)]
 pub struct ModernBertModel {
     pub embeddings: ModernBertEmbeddings,
     pub layers: Vec<ModernBertLayer>,
     pub final_norm: nn::LayerNorm,
+    pub head: Option<Box<ModernBertPredictionHead>>,
+    pub classifier: Option<Box<nn::Linear>>,
     /// Model configuration (not a parameter).
     pub config: ModernBertConfig,
 }
-impl_module_params!(ModernBertModel; embeddings, layers, final_norm);
+impl_module_params!(ModernBertModel; embeddings, layers, final_norm, head, classifier);
 
 impl ModernBertModel {
     pub fn new(config: ModernBertConfig) -> Result<Self, Exception> {
@@ -470,14 +504,67 @@ impl ModernBertModel {
             embeddings: ModernBertEmbeddings::new(&config)?,
             layers,
             final_norm: layer_norm(&config)?,
+            head: None,
+            classifier: None,
             config,
         })
     }
 
     pub fn from_config_str(config_str: &str) -> Result<Self, Exception> {
-        let config: ModernBertConfig =
+        let value =
             serde_json::from_str(config_str).map_err(|e| Exception::custom(e.to_string()))?;
-        Self::new(config)
+        Self::from_config_value(value)
+    }
+
+    pub(super) fn from_config_value(value: Value) -> Result<Self, Exception> {
+        let config =
+            serde_json::from_value(value.clone()).map_err(|e| Exception::custom(e.to_string()))?;
+        let mut model = Self::new(config)?;
+        if super::encoder::is_sequence_classifier(&value) {
+            let metadata = super::encoder::ClassifierMetadata::from_config(&value)?;
+            let hidden = model.config.hidden_size;
+            let mean = match value["classifier_pooling"].as_str().unwrap_or("cls") {
+                "mean" => true,
+                "cls" => false,
+                other => {
+                    return Err(Exception::custom(format!(
+                        "unsupported ModernBERT classifier pooling {other:?}"
+                    )));
+                }
+            };
+            let name = value["classifier_activation"].as_str().unwrap_or("gelu");
+            let act = resolve_activation(name).ok_or_else(|| {
+                Exception::custom(format!(
+                    "unsupported ModernBERT classifier activation {name:?}"
+                ))
+            })?;
+            let bias = value["classifier_bias"].as_bool().unwrap_or(false);
+            model.classifier = Some(Box::new(linear(hidden, metadata.num_labels, true)?));
+            model.head = Some(Box::new(ModernBertPredictionHead {
+                dense: linear(hidden, hidden, bias)?,
+                norm: layer_norm(&model.config)?,
+                act,
+                mean,
+                metadata,
+            }));
+        }
+        Ok(model)
+    }
+
+    /// Raw sequence-classification logits after CLS or masked mean pooling.
+    pub fn classify(&mut self, ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
+        if ids.ndim() != 2 || ids.shape().iter().any(|&d| d <= 0) {
+            return Err(Exception::custom(
+                "classification needs nonempty [batch, sequence] token IDs",
+            ));
+        }
+        let hidden = self.forward(ids, mask)?;
+        let (Some(head), Some(output)) = (&mut self.head, &mut self.classifier) else {
+            return Err(Exception::custom(
+                "ModernBERT has no sequence classification head",
+            ));
+        };
+        Ok(output.forward(&head.forward(&hidden, mask)?))
     }
 
     pub fn config(&self) -> &ModernBertConfig {

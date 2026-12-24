@@ -57,7 +57,7 @@ pmetal infer \
 | `--prefill-step-size` | `2048` | Tokens processed per prompt prefill chunk |
 | `--stop-token` | none | Extra stop token ID (repeatable) |
 | `--draft-model` | none | Draft model for exact speculative decoding: a Gemma 4 MTP assistant, or with `--ane` a DFlash draft model (which runs on the GPU, drafting for the model on the ANE) |
-| `--mtp` | `false` | Bundled Qwen3Next/Qwen3.6 MTP exact speculative decoding |
+| `--mtp` | `false` | Qwen3Next, Qwen3.5/3.6 or Qwen4 MTP with a compatible predictor |
 | `--mtp-model` | bundled `mtp.*` in `--model` | External Qwen MTP checkpoint directory (needs `--mtp`) |
 | `--mtp-draft-tokens` | `3` | Qwen MTP draft tokens per verify step |
 | `--kv-quant` | engine default | KV cache quantization bits: `8` (q8_0), `4` (q4_0) or `0` (fp16) |
@@ -150,6 +150,98 @@ pmetal infer \
   --profile-output qwen35_layer_profile.json
 ```
 
+## Test a local model library
+
+From the checkout, use Python 3.11+ to inventory local files without loading weights.
+The default directory is `~/.lmstudio/models`. Set `PMETAL_MODEL_DIR` or supply a directory as
+the first positional argument. The runner groups split GGUF files, checks
+safetensors indexes and skips standalone projectors, adapters and draft models.
+
+```sh
+python3 scripts/inference_sweep.py --list
+just inference-sweep --max-gib 4
+just inference-sweep --only Qwen3.5 --contexts 128 512 2048 --trials 5
+just inference-sweep /path/to/models --smoke-only
+```
+
+`just inference-sweep --list` inventories checkpoints without compiling or
+accessing Metal. For inference, the recipe builds an optimized CLI in
+`target/sweep/pmetal` with whole-program LTO disabled. The first build
+compiles dependencies for this profile. Later runs reuse Cargo's cache.
+Use `just inference-sweep --bin target/release/pmetal` to skip compilation
+and measure an existing release build. Keep the same build profile when
+comparing results. Run on an idle machine with a visible Metal device and
+ample free memory.
+The default 24 GiB limit applies to weight files per model. Runtime allocations
+can be much larger. Use `--max-gib 0` to remove the limit.
+
+Each model gets two fresh greedy chat runs with a known answer. A different
+answer or inconsistent output triggers review. This is a text generation
+sanity check even for vision models. The default benchmark measures synthetic
+128- and 512-token prompts with 64 generated tokens and three timed trials
+per length. Prefill timing includes sampling the first token. The benchmark
+reports the remaining 63 steps as `decode_steps` and uses these to calculate
+`generation_tps`. One generated token gives zero decode steps and zero
+decode throughput. Use `--shared` to repeat with the native bridge disabled.
+
+Inspect `logs/inference/<timestamp>/summary.json` for device information,
+model paths, time to first token, median prefill and decode rates, and maximum
+reported peak memory. Numbered directories retain commands, stdout, stderr
+and any trace logs. Runs continue after individual model failures or timeouts
+(`--timeout` defaults to 600 seconds per process). Exit code 1 means at least
+one failure, invalid checkpoint or result needing review. Exit code 2 indicates
+a setup error. Logs can contain local paths and generated text.
+
+### Qwen4 long context and speculative decoding
+
+Select a target explicitly and raise the weight limit for larger models. Use
+`--windows` for total token budgets. For a 1,048,576-token model with 64
+generated tokens, the largest benchmark prompt is 1,048,512 tokens. Start
+with smaller workloads. A single timed trial still includes a separate warmup
+of the same length. Million-token runs can take hours.
+
+```sh
+just inference-sweep --only Qwen4-35B-A3B-MLX-4bit --max-gib 32 \
+  --windows 4096 32768 131072 --tokens 64 --trials 1 --timeout 7200
+
+just inference-sweep --only Qwen4-35B-A3B-MLX-4bit --max-gib 32 \
+  --windows 1048576 --tokens 64 --trials 1 --timeout 86400
+
+just inference-sweep --only Qwen4-35B-A3B-MLX-4bit --max-gib 32 \
+  --smoke-only --dflash /path/to/models/RadixArk/Qwen4-35B-A3B-Dflash2
+```
+
+Use `--retrieval-records` to check exact lookup separately from synthetic
+throughput. The sweep writes a deterministic ledger of unique account numbers
+and six-digit codes to a messages file. Each query runs in a fresh process.
+By default it asks for the first, middle and last records. Set
+`--retrieval-depths 10 90` to choose positions as percentages of the ledger.
+These positions refer to records. Check `retrieval[].prompt_tokens` in the
+summary for the actual token count, which depends on the tokenizer and chat
+template. Extra text or a wrong code triggers review and exit code 1.
+
+```sh
+just inference-sweep --only Qwen4-35B-A3B-MLX-4bit --max-gib 32 \
+  --smoke-only --retrieval-records 2048 --timeout 1800
+```
+
+Here `--smoke-only` skips synthetic benchmarks. The explicit lookup tests
+still run. This checks one structured lookup task at the measured lengths.
+
+A Qwen4 configuration with 10 attention
+layers, two KV heads and a head width of 256 needs 20 GiB of FP16 keys and
+values at 1,048,576 tokens, plus weights, recurrent state, indexer and
+working buffers. Inspect memory pressure before increasing the window.
+
+The optional speculative checks use a separate code prompt and compare
+generated token IDs against greedy decoding. Qwen4 verifies one token at a
+time by default. Add `--dflash-block-verify` to benchmark the experimental
+batched path. Both modes flag token mismatches for review.
+DFlash reports speedup including
+prefill. Qwen MTP reports decode speedup. Use `--mtp` for bundled weights or
+`--mtp-model /path/to/predictor` for a separate predictor. A configured
+`mtp_num_hidden_layers` alone does not establish that the weights are present.
+
 ## Which Engine Decodes
 
 A model is decoded by one of two implementations, and `pmetal infer` logs which one and why at startup (the `Engine selected` line).
@@ -208,7 +300,7 @@ not unpacked to bf16: the native engines read the packed words, and so does the 
 the other architectures run on (projections, embedding tables and routed experts alike). A
 decode step reads a quarter of the bytes a bf16 copy would, which is most of the time it takes.
 `--fp8` quantizes dense weights, so it unpacks a quantized checkpoint first. An architecture
-that cannot keep a quantized checkpoint packed (Mllama, Qwen4-Exp) logs what it unpacked.
+that cannot keep a quantized checkpoint packed (for example Mllama) logs what it unpacked.
 
 ## Continuing a Conversation
 

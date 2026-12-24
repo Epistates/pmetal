@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.18)
 project(pmetal_runtime_mlx LANGUAGES CXX C)
 set(CMAKE_CXX_STANDARD 20)
 
@@ -15,20 +15,44 @@ set(MLX_BUILD_EXAMPLES OFF)
 set(MLX_BUILD_BENCHMARKS OFF)
 set(MLX_BUILD_PYTHON_BINDINGS OFF)
 
-# Pinned to the commit of the v0.32.5 release (2026-11). Carries staged
-# `affine_qmm_t_nax` split-K (#4682), fast FP4-to-half `fp_qmm_t` (#4709),
-# `qmv_mma`/`qmv_nax` for 6-16 rows (#4712), `sdpa_split` mid-row kernels for
-# speculative decoding (#4723), M1/M2 head_dim 256/512 SDPA fixes (#4708/#4719),
-# distributed ring data-race fix (#4737), `gated_delta_update` f32 `g`/`beta`
-# (#4760), softmax/rms_norm grid truncation fix (#4717), and strided_scan OOB
-# fix (#4430). A commit, not the tag, so the pin cannot move. `just deps-check`
-# reports how far this is behind main and the latest tag. build.rs's
-# BUNDLED_MLX_GIT_TAG must name the same commit.
+# Declare Apple's Metal-cpp 27.0.1 before MLX requests its default 26
+# archive. FetchContent uses the first declaration and still honors
+# FETCHCONTENT_SOURCE_DIR_METAL_CPP for disconnected builds.
+FetchContent_Declare(
+  metal_cpp
+  URL https://codeload.github.com/apple/metal-cpp/tar.gz/8cdde68ae36a636c84cbb48ebcbc8f3b60251ea0
+  URL_HASH SHA256=c2f3d57088cef7264feb68c9fc552ce46e269979360db9877b16e251af368a08)
+
+# MLX v0.33.0. Pin the immutable commit and keep it in sync with
+# BUNDLED_MLX_GIT_TAG in build.rs, which also keys the shared library cache.
 FetchContent_Declare(
   mlx
   GIT_REPOSITORY "https://github.com/ml-explore/mlx.git"
-  GIT_TAG cfc675e9e59cb6ee29a647cf8fe87ef844eff879)
+  GIT_TAG e3bfb83227c593f289824ee011d1e13e1f44ceb7)
 FetchContent_MakeAvailable(mlx)
+
+# Metal-cpp 27 provides the same std::hash specialization as MLX 0.33.
+# Compile a build-local copy without the duplicate. Leave external source
+# trees untouched, including offline builds with older Metal headers.
+if(MLX_BUILD_METAL)
+  FetchContent_GetProperties(metal_cpp)
+  file(READ "${metal_cpp_SOURCE_DIR}/Foundation/NSSharedPtr.hpp" shared_ptr)
+  if(shared_ptr MATCHES "struct hash<NS::SharedPtr<T>>")
+    set(device "${mlx_SOURCE_DIR}/mlx/backend/metal/device.cpp")
+    file(READ "${device}" source)
+    string(REPLACE [=[template <typename T>
+struct hash<NS::SharedPtr<T>> {
+  size_t operator()(const NS::SharedPtr<T>& p) const {
+    return std::hash<T*>{}(p.get());
+  }
+};]=] "" source "${source}")
+    set(local_device "${CMAKE_CURRENT_BINARY_DIR}/device.cpp")
+    file(CONFIGURE OUTPUT "${local_device}" CONTENT "${source}" @ONLY)
+    get_target_property(sources mlx SOURCES)
+    list(REMOVE_ITEM sources "${device}")
+    set_property(TARGET mlx PROPERTY SOURCES "${sources};${local_device}")
+  endif()
+endif()
 
 # ── Expose include dir and libmlx.a for the cc::Build step ──
 # We build a tiny sentinel library so cmake --install gives us the lib dir.

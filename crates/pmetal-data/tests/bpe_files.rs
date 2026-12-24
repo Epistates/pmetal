@@ -23,7 +23,7 @@ struct Case {
 }
 
 fn nfc(text: &str) -> String {
-    use tokenizers::{NormalizedString, Normalizer, normalizers::NFC};
+    use tokenizers_legacy::{NormalizedString, Normalizer, normalizers::NFC};
     let mut normalized = NormalizedString::from(text);
     NFC.normalize(&mut normalized).expect("NFC");
     normalized.get().to_owned()

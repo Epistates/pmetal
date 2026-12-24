@@ -44,6 +44,18 @@ pub trait MtpTarget {
     /// states an MTP head reads, `[1, T, H]`, and the logits, `[1, T, V]`.
     fn forward(&mut self, tokens: &[u32]) -> Result<(Array, Array), Exception>;
 
+    /// Process the prompt. A target may project only the final position to
+    /// logits `[1, 1, V]`, keeping all prompt hidden states for the drafter.
+    fn prefill(&mut self, tokens: &[u32]) -> Result<(Array, Array), Exception> {
+        self.forward(tokens)
+    }
+
+    /// Whether repeated prefill calls append to the same sequence, with
+    /// hidden states aligned one-to-one to the supplied tokens.
+    fn supports_chunked_prefill(&self) -> bool {
+        false
+    }
+
     /// Run a verify block: [`forward`](Self::forward) for tokens that
     /// [`keep`](Self::keep) may cut back.
     fn verify(&mut self, tokens: &[u32]) -> Result<(Array, Array), Exception> {
@@ -60,6 +72,20 @@ pub trait MtpDrafter<T: MtpTarget> {
     /// Start a sequence. The target ran `prompt` and produced `hidden`, so
     /// `hidden[i]` predicted `prompt[i + 1]`.
     fn prefill(&mut self, target: &mut T, prompt: &[u32], hidden: &Array) -> Result<(), Exception>;
+
+    /// Prime both caches and return the target states and logits needed
+    /// for the first draw. A streaming implementation may return just the
+    /// final position after consuming earlier states in the drafter.
+    fn prepare_prompt(
+        &mut self,
+        target: &mut T,
+        prompt: &[u32],
+        _step: usize,
+    ) -> Result<(Array, Array), Exception> {
+        let (hidden, logits) = target.prefill(prompt)?;
+        self.prefill(target, prompt, &hidden)?;
+        Ok((hidden, logits))
+    }
 
     /// One draft step: the newest token and the hidden state that predicted
     /// it (`[1, 1, H]`; at a round's first step the target's, after that the
@@ -162,8 +188,8 @@ where
     let budget = num_draft_tokens.max(1);
 
     target.reset()?;
-    let (hidden, logits) = target.forward(input_ids)?;
-    drafter.prefill(target, input_ids, &hidden)?;
+    let (hidden, logits) =
+        drafter.prepare_prompt(target, input_ids, gen_config.prefill_step_size)?;
 
     // The first token is the target's alone.
     let mut pending = pick(

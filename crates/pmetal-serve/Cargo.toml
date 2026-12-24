@@ -43,7 +43,6 @@ pmetal-image = { workspace = true, optional = true }
 pmetal-music = { workspace = true, optional = true }
 pmetal-video = { workspace = true, optional = true }
 pmetal-distributed = { workspace = true, optional = true }
-tokenizers = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "signal", "sync", "time", "macros", "io-util"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -68,6 +67,7 @@ image = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+tokenizers-legacy = { workspace = true }
 # Fail every test at the bridge op that throws (pmetal-runtime `strict-errors`).
 pmetal-runtime = { workspace = true, features = ["strict-errors"] }
 tokio = { workspace = true, features = ["io-util"] }

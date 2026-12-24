@@ -4,6 +4,7 @@
 
 use crate::InlineArray;
 use crate::inline_array as bridge;
+use crate::native_common::kv_cache::CHUNK_TOKENS;
 
 use super::weights::NativeWeights;
 
@@ -174,6 +175,18 @@ impl NativeCache {
     }
 
     pub(super) fn reserve_decode_inputs(&mut self, additional_tokens: i32, dtype: i32) {
+        // Changing the padded SDPA shape can alter rounding and greedy IDs.
+        // Preserve the established shape unless explicitly benchmarking growth.
+        let grow = crate::env_flag::env_flag!("PMETAL_QWEN3_GROW_KV");
+        self.reserve_with_growth_policy(additional_tokens, dtype, grow);
+    }
+
+    pub(super) fn reserve_with_growth_policy(
+        &mut self,
+        additional_tokens: i32,
+        dtype: i32,
+        grow: bool,
+    ) {
         if additional_tokens <= 0 {
             return;
         }
@@ -181,6 +194,14 @@ impl NativeCache {
         let mut changed_indices = Vec::new();
         for (idx, cache) in self.kv_caches.iter_mut().enumerate() {
             if cache.turboquant.is_some() {
+                continue;
+            }
+            // Compiled attention masks unused slots but still runs SDPA over
+            // the entire allocation. A large output limit on a short prompt
+            // would therefore make even the first decode step scan that limit.
+            // Reserve short runs exactly. Beyond one normal growth step (one
+            // chunk or doubling the live prefix), let attention grow on demand.
+            if grow && additional_tokens > cache.offset.max(CHUNK_TOKENS) {
                 continue;
             }
             if crate::native_common::kv_cache::reserve_dense_kv_layer(

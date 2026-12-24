@@ -187,7 +187,7 @@ impl AceMusicLm {
         }
         let active_depth = model.model.ace_loop.as_ref().map_or(2, |rt| rt.depth);
 
-        let tokenizer = Tokenizer::from_file(lm_dir.join("tokenizer.json"))
+        let tokenizer = tokenizers::from_file(lm_dir.join("tokenizer.json"))
             .map_err(|e| MusicError::Tokenizer(format!("load tokenizer.json: {e}")))?;
         let contract = MusicTokenizerContract::from_tokenizer(&tokenizer)?;
 
@@ -216,17 +216,14 @@ impl AceMusicLm {
     }
 
     fn encode(&self, text: &str) -> Result<Vec<i32>> {
-        let enc = self
-            .tokenizer
-            .encode(text, false)
-            .map_err(|e| MusicError::Tokenizer(format!("encode failed: {e}")))?;
-        Ok(enc.get_ids().iter().map(|&id| id as i32).collect())
+        let enc = crate::contract::encode_ids(&self.tokenizer, text)?;
+        Ok(enc.iter().map(|&id| id as i32).collect())
     }
 
     fn decode(&self, ids: &[i32]) -> Result<String> {
         let u32s: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
         self.tokenizer
-            .decode(&u32s, false)
+            .decode(&u32s, &tokenizers::DecodeOptions::keep_specials())
             .map_err(|e| MusicError::Tokenizer(format!("decode failed: {e}")))
     }
 

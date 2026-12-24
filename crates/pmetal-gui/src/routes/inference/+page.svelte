@@ -1477,8 +1477,8 @@
             {#if message.tool_calls?.length}
               <div class="space-y-2">
                 {#each message.tool_calls as call (call.id)}
-                  {@const status = message.toolStatus?.[call.id] ?? 'pending'}
-                  {@const result = message.toolResults?.[call.id]}
+                  {const status = $derived(message.toolStatus?.[call.id] ?? 'pending')}
+                  {const result = $derived(message.toolResults?.[call.id])}
                   <div class="rounded-xl border border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-900/60 p-3 text-xs space-y-2">
                     <div class="flex items-center justify-between gap-3">
                       <span class="font-mono font-semibold text-surface-800 dark:text-surface-200">

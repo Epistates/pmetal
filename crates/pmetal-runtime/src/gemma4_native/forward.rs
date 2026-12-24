@@ -1,5 +1,5 @@
 use super::attention::{
-    apply_per_layer_input_block, compute_per_layer_inputs, layer_per_input,
+    PrefillAttention, apply_per_layer_input_block, compute_per_layer_inputs, layer_per_input,
     projected_attention_multi, shared_kv_attention_forward,
 };
 use super::cache::NativeCache;
@@ -168,6 +168,7 @@ pub(super) fn forward_hidden(
     let per_layer_inputs = compute_per_layer_inputs(weights, input_ids, &hidden);
 
     let rope_offset = cache.rope_offset;
+    let pass = PrefillAttention::new(rope_offset);
     let eps = weights.config.rms_norm_eps;
 
     let t_embed = if profile {
@@ -196,7 +197,7 @@ pub(super) fn forward_hidden(
                 let source_layer = *source_layer;
                 let attn = {
                     let source_cache = &cache.layers[source_layer];
-                    shared_kv_attention_forward(&hidden, layer, source_cache, rope_offset, eps)
+                    shared_kv_attention_forward(&hidden, layer, source_cache, &pass, eps)
                 };
                 let source_offset = cache.layers[source_layer].offset;
                 cache.layers[i].offset = source_offset;
@@ -210,7 +211,7 @@ pub(super) fn forward_hidden(
                     k_norm_w,
                     v_w.as_ref(),
                     &mut cache.layers[i],
-                    rope_offset,
+                    &pass,
                     weights.model_dtype,
                     eps,
                 )

@@ -16,6 +16,7 @@ impl InferenceEngine {
         stop_tokens: &[u32],
         stop_sequences: &[String],
         logprobs_top_n: Option<usize>,
+        label_logits: Option<(&[u32], &mut Vec<f32>)>,
         prompt_logprobs_top_n: Option<usize>,
         prefill_step_size: usize,
         prefix_cache: Option<&Arc<Mutex<pmetal_cache::prefix_cache::PrefixCache>>>,
@@ -331,6 +332,18 @@ impl InferenceEngine {
         }
 
         let first_logits = crate::continuous_driver::extract_last_logits(&prefill_logits)?;
+        // A reranker conditions on a fixed set of labels. Read only those
+        // logits, before sampling, EOS handling or a top-k approximation.
+        if let Some((labels, scores)) = label_logits {
+            *scores = rerank_logits(&first_logits, labels)?;
+            return Ok(DecodeRun {
+                speculative: None,
+                cached_prompt_tokens: prefix_hit_len,
+                finish_reason: "stop",
+                first_token_time_ms: None,
+                completion_tokens: 0,
+            });
+        }
         let mut decode_error: Option<ServeError> = None;
 
         // === Decode loop with 1-step look-ahead ===
@@ -426,5 +439,42 @@ impl InferenceEngine {
             first_token_time_ms,
             completion_tokens,
         })
+    }
+}
+
+fn rerank_logits(first_logits: &Array, labels: &[u32]) -> ServeResult<Vec<f32>> {
+    let width = first_logits.size();
+    if labels
+        .iter()
+        .any(|&id| id > i32::MAX as u32 || id as usize >= width)
+    {
+        return Err(ServeError::unsupported(
+            "model",
+            "reranking label exceeds the model vocabulary",
+        ));
+    }
+    let indices = Array::from_i32_slice(&labels.iter().map(|&id| id as i32).collect::<Vec<_>>());
+    let selected = first_logits
+        .reshape(&[-1])
+        .take_axis(&indices, 0)
+        .as_type::<f32>();
+    selected
+        .try_eval()
+        .map_err(|e| ServeError::Internal(format!("reranking: {e}")))?;
+    pmetal_runtime::check_unobserved_error()
+        .map_err(|e| ServeError::Internal(format!("reranking: {e}")))?;
+    Ok(selected.as_slice::<f32>().to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rerank_gathers_labels_in_order_from_only_the_final_position() {
+        let logits = Array::from_f32_slice(&[1., 2., 3., -7., 100., -8.], &[1, 2, 3]);
+        let last = crate::continuous_driver::extract_last_logits(&logits).unwrap();
+        assert_eq!(rerank_logits(&last, &[2, 0]).unwrap(), [-8., -7.]);
+        assert!(rerank_logits(&last, &[3]).is_err());
     }
 }

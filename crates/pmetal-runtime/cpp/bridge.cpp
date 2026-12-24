@@ -974,6 +974,15 @@ static const bool g_bridge_load_checked = [] {
     return true;
 }();
 
+bool mlx_inline_metal_available(void) {
+    namespace mx = mlx::core;
+    try {
+        return mx::metal::is_available() && mx::default_device().type == mx::Device::gpu;
+    } catch (...) {
+        return false;
+    }
+}
+
 const char* mlx_inline_get_metallib_path(void) {
     try {
         return mlx::core::metal::get_metallib_path().c_str();

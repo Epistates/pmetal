@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use pmetal_data::chat_templates::{Message, detect_chat_template};
+use pmetal_data::chat_templates::Message;
 use pmetal_data::doc_ingest::{DatasetRecipeMode, DocIngestOptions, ingest_documents_synthetic};
 use pmetal_models::GenerationConfig;
 use pmetal_runtime::compat::Array;
@@ -37,7 +37,7 @@ pub(super) async fn synth(
 
     let model_path = pmetal_hub::resolve_model_path(&model_id, None, None).await?;
     let tokenizer = pmetal_data::Tokenizer::from_model_dir(&model_path)?;
-    let chat_template = detect_chat_template(&model_path, &model_id);
+    let chat_template = tokenizer.chat_template(&model_path, &model_id);
     let mut model = pmetal_models::dispatcher::DynamicModel::load_with_options(
         &model_path,
         pmetal_models::dispatcher::DynamicModelLoadOptions::default(),

@@ -1130,13 +1130,15 @@ impl PackedDataLoader {
     /// Resume at `state`, taken from a loader built over the same samples and
     /// configuration.
     pub fn restore(&mut self, state: LoaderState) -> Result<()> {
-        self.start_epoch(state.epoch_seed);
         if state.position > self.order.len() {
             return Err(PMetalError::InvalidArgument(format!(
                 "cannot resume at batch {} of an epoch of {}",
                 state.position,
                 self.order.len()
             )));
+        }
+        if self.epoch_seed != state.epoch_seed {
+            self.start_epoch(state.epoch_seed);
         }
         self.position = state.position;
         Ok(())
@@ -1906,6 +1908,15 @@ mod tests {
 
         let mut resumed = PackedDataLoader::new(&samples, config(), true, 21).unwrap();
         resumed.restore(state).unwrap();
+        assert!(
+            resumed
+                .restore(LoaderState {
+                    epoch_seed: 99,
+                    position: usize::MAX
+                })
+                .is_err()
+        );
+        assert_eq!(resumed.state(), state);
         assert_eq!(row_signatures(resumed), rest);
     }
 

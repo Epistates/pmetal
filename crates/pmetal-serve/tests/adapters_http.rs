@@ -281,3 +281,53 @@ async fn register_execute_restore_and_delete_real_lora_adapter_over_http() {
         .unwrap();
     assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn embedding_adapter_selects_and_releases_its_own_dense_head() {
+    fn write_head(dir: &std::path::Path, bias: [f32; 2]) {
+        std::fs::write(dir.join("modules.json"),
+            r#"[{"path":"","type":"Transformer"},{"path":"1_Pooling","type":"Pooling"},{"path":"2_Dense","type":"Dense"}]"#).unwrap();
+        std::fs::create_dir(dir.join("1_Pooling")).unwrap();
+        std::fs::write(
+            dir.join("1_Pooling/config.json"),
+            r#"{"pooling_mode":"mean","word_embedding_dimension":32}"#,
+        )
+        .unwrap();
+        let dense = dir.join("2_Dense");
+        std::fs::create_dir(&dense).unwrap();
+        std::fs::write(dense.join("config.json"), r#"{"in_features":32,"out_features":2,"bias":true,"activation_function":"torch.nn.modules.linear.Identity"}"#).unwrap();
+        let w = InlineArray::from_f32_slice(&[0.; 64], &[2, 32]);
+        let b = InlineArray::from_f32_slice(&bias, &[2]);
+        InlineArray::save_safetensors(
+            dense.join("model.safetensors").to_str().unwrap(),
+            &[("linear.weight", &w), ("linear.bias", &b)],
+        )
+        .unwrap();
+    }
+    let (router, _dir) =
+        tiny_with(256, |dir| write_head(dir, [1., 0.])).router(&ServeConfig::default());
+    let adapter = tempfile::tempdir().unwrap();
+    write_real_lora_adapter(adapter.path(), 0.1);
+    write_head(adapter.path(), [0., 1.]);
+    let created = post(
+        &router,
+        "/v1/adapters",
+        &json!({"name":"projected","path":adapter.path()}),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    for (model, expected) in [
+        (MODEL_ID, [1., 0.]),
+        ("projected", [0., 1.]),
+        (MODEL_ID, [1., 0.]),
+    ] {
+        let reply = post(
+            &router,
+            "/v1/embeddings",
+            &json!({"model":model,"input":"hello"}),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        assert_eq!(reply.json()["data"][0]["embedding"], json!(expected));
+    }
+}

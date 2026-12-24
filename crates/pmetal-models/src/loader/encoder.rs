@@ -111,13 +111,88 @@ pub fn bert_checkpoint_name(family: EncoderFamily, parameter: &str) -> String {
     parameter.to_string()
 }
 
+/// Prefixes for the two linear projections of the inference head.
+fn classifier_names(family: EncoderFamily) -> [(&'static str, &'static str); 2] {
+    let (dense, output) = match family {
+        EncoderFamily::Bert => ("bert.pooler.dense.", "classifier."),
+        EncoderFamily::Roberta => ("classifier.dense.", "classifier.out_proj."),
+        EncoderFamily::DistilBert => ("pre_classifier.", "classifier."),
+    };
+    [
+        ("classifier.dense.", dense),
+        ("classifier.out_proj.", output),
+    ]
+}
+
+fn task_parameter(family: EncoderFamily, key: &str) -> String {
+    for (name, source) in classifier_names(family) {
+        if let Some(suffix @ ("weight" | "bias")) = key.strip_prefix(source) {
+            return format!("{name}{suffix}");
+        }
+    }
+    bert_param_name(family, key)
+}
+
+fn task_checkpoint(family: EncoderFamily, key: &str) -> String {
+    for (name, target) in classifier_names(family) {
+        if let Some(suffix) = key.strip_prefix(name) {
+            return format!("{target}{suffix}");
+        }
+    }
+    format!("{}{}", family.prefix(), bert_checkpoint_name(family, key))
+}
+
+/// Translate encoder adapter module names using the same layer names as
+/// the checkpoint loader. Retains only the layout, never model weights.
+#[derive(Clone, Copy)]
+pub struct EncoderModuleNames {
+    family: Option<EncoderFamily>,
+    classifier: bool,
+}
+
+impl EncoderModuleNames {
+    /// Resolve the module layout for a loaded encoder.
+    pub fn new(model: &EncoderModel) -> Self {
+        Self {
+            family: match model {
+                EncoderModel::Bert(m) => m.config.family().ok(),
+                EncoderModel::ModernBert(_) => None,
+            },
+            classifier: model.classifier_metadata().is_some(),
+        }
+    }
+
+    /// Translate a module path without its LoRA factor suffix.
+    pub fn checkpoint(self, module: &str) -> String {
+        let key = format!("{module}.weight");
+        let name = match self.family {
+            Some(f) if self.classifier => task_checkpoint(f, &key),
+            Some(f) => bert_checkpoint_name(f, &key),
+            None if self.classifier && module.starts_with("layers.") => format!("model.{key}"),
+            None => key,
+        };
+        name.trim_end_matches(".weight").to_string()
+    }
+
+    /// Translate a PEFT target back to the model's linear module path.
+    pub fn native(self, module: &str) -> String {
+        let key = format!("{module}.weight");
+        let name = match self.family {
+            Some(f) if self.classifier => task_parameter(f, &key),
+            Some(f) => bert_param_name(f, &key),
+            None => key.strip_prefix("model.").unwrap_or(&key).to_string(),
+        };
+        name.trim_end_matches(".weight").to_string()
+    }
+}
+
 /// Load a BERT, RoBERTa or DistilBERT encoder from a `transformers`
 /// checkpoint: a bare `*Model` (as sentence-transformers saves it) or a task
 /// model whose encoder sits under the family prefix.
 ///
 /// Fails, naming the difference, unless every encoder tensor is consumed,
-/// every parameter filled and every shape matches. The pooler and the task
-/// heads are not part of this model and are named exemptions.
+/// every parameter filled and every shape matches. A declared sequence
+/// classification head is required and checked just like the encoder.
 pub fn load_bert_weights(
     model: &mut BertModel,
     weights: HashMap<String, Array>,
@@ -132,18 +207,29 @@ pub fn load_bert_weights(
             "a pooler or task head, which is not part of the encoder",
         )
     };
+    let classifier = model.classifier.is_some();
     let mut policy = LoadPolicy::strict().allowing_unused_tensors(&[
-        head("*pooler.*"),
-        head("cls.*"),
-        head("lm_head.*"),
-        head("classifier.*"),
-        head("qa_outputs.*"),
-        head("vocab_transform.*"),
-        head("vocab_layer_norm.*"),
-        head("vocab_projector.*"),
-        head("pre_classifier.*"),
-        head("*predictions.*"),
+        // Fixed position and segment buffers in older transformers exports.
+        Exemption::new(
+            "*embeddings.position_ids",
+            "positions computed from the input",
+        ),
+        Exemption::new("*embeddings.token_type_ids", "provided by the tokenizer"),
     ]);
+    if !classifier {
+        policy = policy.allowing_unused_tensors(&[
+            head("*pooler.*"),
+            head("cls.*"),
+            head("lm_head.*"),
+            head("classifier.*"),
+            head("qa_outputs.*"),
+            head("vocab_transform.*"),
+            head("vocab_layer_norm.*"),
+            head("vocab_projector.*"),
+            head("pre_classifier.*"),
+            head("*predictions.*"),
+        ]);
+    }
     if model.config.sinusoidal_pos_embds {
         policy = policy.allowing_unloaded_params(&[Exemption::new(
             "embeddings.position_embeddings.weight",
@@ -153,7 +239,14 @@ pub fn load_bert_weights(
     assign_renamed(
         model,
         weights,
-        |key, value| (bert_param_name(family, key), value),
+        |key, value| {
+            let parameter = if classifier {
+                task_parameter(family, key)
+            } else {
+                bert_param_name(family, key)
+            };
+            (parameter, value)
+        },
         &policy,
     )
 }
@@ -164,8 +257,8 @@ pub fn load_bert_weights(
 /// checkpoint's, so the only rename is that prefix.
 ///
 /// Fails unless every encoder tensor is consumed, every parameter filled and
-/// every shape matches; the masked-LM head, the decoder and the classification
-/// head are named exemptions.
+/// every shape matches. A declared sequence classifier requires both the
+/// prediction head and the output projection.
 pub fn load_modernbert_weights(
     model: &mut ModernBertModel,
     weights: HashMap<String, Array>,
@@ -173,12 +266,15 @@ pub fn load_modernbert_weights(
     let head = |pattern: &'static str| {
         Exemption::new(pattern, "a task head, which is not part of the encoder")
     };
-    let policy = LoadPolicy::strict().allowing_unused_tensors(&[
-        head("head.*"),
-        head("decoder.*"),
-        head("classifier.*"),
-        head("*pooler.*"),
-    ]);
+    let mut policy = LoadPolicy::strict();
+    if model.head.is_none() {
+        policy = policy.allowing_unused_tensors(&[
+            head("head.*"),
+            head("decoder.*"),
+            head("classifier.*"),
+            head("*pooler.*"),
+        ]);
+    }
     assign_renamed(
         model,
         weights,
@@ -198,8 +294,8 @@ pub fn load_encoder_weights(
     }
 }
 
-/// The encoder's tensors under their `transformers` names (the bare `*Model`
-/// layout, which `transformers` and sentence-transformers load directly), for
+/// The encoder's tensors under their `transformers` names, preserving
+/// the task-model prefix and classification head when present, for
 /// whichever encoder `model` is.
 pub fn encoder_checkpoint_tensors(model: &EncoderModel) -> Result<Vec<(String, Array)>, LoadError> {
     match model {
@@ -208,7 +304,17 @@ pub fn encoder_checkpoint_tensors(model: &EncoderModel) -> Result<Vec<(String, A
             let mut tensors: Vec<(String, Array)> = model
                 .flatten_params()
                 .into_iter()
-                .map(|(name, array)| (name.to_string(), array))
+                .map(|(name, array)| {
+                    let key = if model.head.is_some()
+                        && !name.starts_with("classifier.")
+                        && !name.starts_with("head.")
+                    {
+                        format!("model.{name}")
+                    } else {
+                        name.to_string()
+                    };
+                    (key, array)
+                })
                 .collect();
             tensors.sort_by(|a, b| a.0.cmp(&b.0));
             Ok(tensors)
@@ -216,8 +322,8 @@ pub fn encoder_checkpoint_tensors(model: &EncoderModel) -> Result<Vec<(String, A
     }
 }
 
-/// The encoder's tensors under their `transformers` names (the bare `*Model`
-/// layout, which `transformers` and sentence-transformers load directly).
+/// The encoder's tensors under their `transformers` names, preserving
+/// the task-model prefix and classification head when present.
 ///
 /// What a fine-tuned encoder is saved as.
 pub fn bert_checkpoint_tensors(model: &BertModel) -> Result<Vec<(String, Array)>, LoadError> {
@@ -228,7 +334,14 @@ pub fn bert_checkpoint_tensors(model: &BertModel) -> Result<Vec<(String, Array)>
     let mut tensors: Vec<(String, Array)> = model
         .flatten_params()
         .into_iter()
-        .map(|(name, array)| (bert_checkpoint_name(family, &name), array))
+        .map(|(name, array)| {
+            let key = if model.classifier.is_some() {
+                task_checkpoint(family, &name)
+            } else {
+                bert_checkpoint_name(family, &name)
+            };
+            (key, array)
+        })
         .collect();
     tensors.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(tensors)
@@ -249,6 +362,157 @@ mod tests {
             max_position_embeddings: 16,
             model_type: Some(model_type.to_string()),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sequence_classification_uses_family_specific_layers_and_requires_every_weight() {
+        for (family, architecture, dense, output, activate) in [
+            (
+                "bert",
+                "BertForSequenceClassification",
+                "bert.pooler.dense",
+                "classifier",
+                0.5_f32.tanh(),
+            ),
+            (
+                "xlm-roberta",
+                "XLMRobertaForSequenceClassification",
+                "classifier.dense",
+                "classifier.out_proj",
+                0.5_f32.tanh(),
+            ),
+            (
+                "distilbert",
+                "DistilBertForSequenceClassification",
+                "pre_classifier",
+                "classifier",
+                0.5,
+            ),
+        ] {
+            let mut metadata = serde_json::to_value(config(family)).unwrap();
+            metadata["architectures"] = serde_json::json!([architecture]);
+            metadata["id2label"] = serde_json::json!({"0":"relevant","1":"irrelevant"});
+            let build = || BertModel::from_config_str(&metadata.to_string()).unwrap();
+            let model = build();
+            assert_eq!(
+                model
+                    .classifier
+                    .as_ref()
+                    .unwrap()
+                    .metadata
+                    .default_positive_label,
+                Some(0)
+            );
+            let mut weights: HashMap<_, _> = bert_checkpoint_tensors(&model)
+                .unwrap()
+                .into_iter()
+                .collect();
+            assert!(weights.contains_key(&format!(
+                "{}embeddings.word_embeddings.weight",
+                model.config.family().unwrap().prefix()
+            )));
+            let projection = format!("{output}.weight");
+            assert!(weights.remove(&projection).is_some());
+            let err = load_bert_weights(&mut build(), weights.clone()).unwrap_err();
+            assert!(
+                err.to_string().contains("classifier.out_proj.weight"),
+                "{err}"
+            );
+            let mut output_weights = [0.0f32; 16];
+            output_weights[0] = 2.0;
+            output_weights[8] = -3.0;
+            weights.insert(projection, Array::from_slice(&output_weights, &[2, 8]));
+            weights.insert(
+                format!("{output}.bias"),
+                Array::from_slice(&[0.25f32, -0.25], &[2]),
+            );
+            weights.insert(format!("{dense}.weight"), Array::zeros_f32(&[8, 8]));
+            weights.insert(
+                format!("{dense}.bias"),
+                Array::from_slice(&[0.5f32; 8], &[8]),
+            );
+            let mut model = build();
+            load_bert_weights(&mut model, weights).unwrap();
+            let ids = Array::from_slice(&[2i32, 3, 4, 5], &[1, 4]);
+            let segments = Array::from_slice(&[0i32, 0, 1, 1], &[1, 4]);
+            let logits = model.classify(&ids, None, Some(&segments)).unwrap();
+            assert_eq!(logits.shape(), &[1, 2]);
+            let data = logits.as_slice::<f32>();
+            assert!((data[0] - (2.0 * activate + 0.25)).abs() < 1e-5, "{family}");
+            assert!(
+                (data[1] - (-3.0 * activate - 0.25)).abs() < 1e-5,
+                "{family}"
+            );
+        }
+    }
+
+    #[test]
+    fn modernbert_sequence_head_matches_masked_pooling_activation_and_layer_norm() {
+        const H: usize = 32;
+        for mean in [false, true] {
+            let metadata = serde_json::json!({
+                "model_type":"modernbert", "architectures":["ModernBertForSequenceClassification"],
+                "vocab_size":20, "num_hidden_layers":1, "num_attention_heads":2,
+                "hidden_size":H, "intermediate_size":48, "max_position_embeddings":32,
+                "num_labels":1, "classifier_pooling": if mean {"mean"} else {"cls"},
+                "classifier_activation":"relu", "classifier_bias":mean, "norm_bias":mean
+            })
+            .to_string();
+            let build = || EncoderModel::from_config_str(&metadata).unwrap();
+            let mut weights: HashMap<_, _> = encoder_checkpoint_tensors(&build())
+                .unwrap()
+                .into_iter()
+                .collect();
+            assert!(weights.contains_key("model.embeddings.tok_embeddings.weight"));
+            assert_eq!(weights.contains_key("head.dense.bias"), mean);
+            assert_eq!(weights.contains_key("head.norm.bias"), mean);
+            assert!(weights.remove("head.norm.weight").is_some());
+            let err = load_encoder_weights(&mut build(), weights.clone()).unwrap_err();
+            assert!(err.to_string().contains("head.norm.weight"), "{err}");
+            let mut eye = vec![0.0f32; H * H];
+            for i in 0..H {
+                eye[i * H + i] = 1.0;
+            }
+            weights.insert(
+                "head.dense.weight".into(),
+                Array::from_slice(&eye, &[H as i32, H as i32]),
+            );
+            weights.insert(
+                "head.norm.weight".into(),
+                Array::from_slice(&[1.0f32; H], &[H as i32]),
+            );
+            if mean {
+                weights.insert("head.dense.bias".into(), Array::zeros_f32(&[H as i32]));
+                weights.insert("head.norm.bias".into(), Array::zeros_f32(&[H as i32]));
+            }
+            weights.insert(
+                "classifier.weight".into(),
+                Array::from_slice(&eye[..H], &[1, H as i32]),
+            );
+            weights.insert(
+                "classifier.bias".into(),
+                Array::from_slice(&[0.125f32], &[1]),
+            );
+            let mut model = build();
+            load_encoder_weights(&mut model, weights).unwrap();
+            assert_eq!(model.relevance_index(), Some(0));
+            let ids = Array::from_slice(&[1i32, 2, 3, 4, 0], &[1, 5]);
+            let mask = Array::from_slice(&[1i32, 1, 1, 1, 0], &[1, 5]);
+            let hidden = model.forward(&ids, Some(&mask)).unwrap();
+            let values = hidden.as_slice::<f32>();
+            let n = if mean { 4 } else { 1 };
+            let activated = (0..H)
+                .map(|j| {
+                    let x = (0..n).map(|i| values[i * H + j]).sum::<f32>() / n as f32;
+                    x.max(0.0)
+                })
+                .collect::<Vec<_>>();
+            let mu = activated.iter().sum::<f32>() / H as f32;
+            let variance = activated.iter().map(|v| (v - mu).powi(2)).sum::<f32>() / H as f32;
+            let expected = (activated[0] - mu) / (variance + 1e-5).sqrt() + 0.125;
+            let logits = model.classify(&ids, Some(&mask), None).unwrap();
+            assert!((logits.item_f32() - expected).abs() < 1e-4, "mean={mean}");
         }
     }
 

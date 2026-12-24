@@ -1253,6 +1253,25 @@ impl Drop for LogitCache {
     }
 }
 
+/// Check the shared layout before a sparse loss or host collation reads it.
+fn validate_sparse_layout(values: &Array, indices: &Array, vocab_size: usize) -> Result<()> {
+    token_layout(values.shape())?;
+    if values.shape() != indices.shape()
+        || values.dtype() != Dtype::Float32
+        || indices.dtype() != Dtype::Int32
+        || !(1..=i32::MAX as usize).contains(&vocab_size)
+    {
+        return Err(DistillError::LogitCache(format!(
+            "expected matching sparse f32 values and i32 indices, got {:?} {:?} and {:?} {:?}, vocabulary {vocab_size}",
+            values.dtype(),
+            values.shape(),
+            indices.dtype(),
+            indices.shape()
+        )));
+    }
+    Ok(())
+}
+
 /// A teacher's top-k logits for a run of tokens, as stored: `[.., k]` logit
 /// values and the `[.., k]` token ids they belong to, sorted from the largest
 /// logit down.
@@ -1271,12 +1290,11 @@ impl SparseLogits {
     /// Wrap `[.., k]` values (f32) and `[.., k]` ids (int32) from a
     /// `vocab_size` vocabulary.
     pub fn new(values: Array, indices: Array, vocab_size: usize) -> Result<Self> {
-        if values.shape() != indices.shape() || values.ndim() == 0 {
-            return Err(DistillError::LogitCache(format!(
-                "sparse logits need values and indices of one shape [.., k]; got {:?} and {:?}",
-                values.shape(),
-                indices.shape()
-            )));
+        validate_sparse_layout(&values, &indices, vocab_size)?;
+        if values.dim(-1) as usize > vocab_size {
+            return Err(DistillError::LogitCache(
+                "more top-k values than vocabulary entries".into(),
+            ));
         }
         Ok(Self {
             values,
@@ -1385,12 +1403,18 @@ impl SparseTargets {
     /// Wrap `[.., slots]` frequencies (f32) and `[.., slots]` ids (int32) drawn
     /// at `temperature` from a `vocab_size` vocabulary.
     pub fn new(probs: Array, indices: Array, vocab_size: usize, temperature: f32) -> Result<Self> {
-        if probs.shape() != indices.shape() || probs.shape().is_empty() {
-            return Err(DistillError::LogitCache(format!(
-                "sparse targets need frequencies and indices of one shape [.., slots]; got {:?} and {:?}",
-                probs.shape(),
-                indices.shape()
-            )));
+        validate_sparse_layout(&probs, &indices, vocab_size)?;
+        if !temperature.is_finite() || temperature <= 0.0 {
+            return Err(DistillError::InvalidTemperature(temperature));
+        }
+        if indices
+            .as_slice::<i32>()
+            .iter()
+            .any(|&id| id < 0 || id as usize >= vocab_size)
+        {
+            return Err(DistillError::LogitCache(
+                "sampled ids outside vocabulary".into(),
+            ));
         }
         Ok(Self {
             probs,
@@ -2314,6 +2338,18 @@ impl LogitCompressor {
 mod tests {
     use super::*;
     use serial_test::serial;
+
+    #[test]
+    #[serial]
+    fn sparse_constructors_reject_invalid_layouts_before_collation() {
+        let probs = Array::from_f32_slice(&[1.0], &[1, 1]);
+        let ids = Array::from_i32_slice_shaped(&[0], &[1, 1]);
+        assert!(SparseLogits::new(ids.clone(), probs.clone(), 2).is_err());
+        assert!(SparseLogits::new(probs.clone(), ids.clone(), 0).is_err());
+        assert!(SparseTargets::new(probs.clone(), ids, 2, f32::NAN).is_err());
+        let bad = Array::from_i32_slice_shaped(&[-1], &[1, 1]);
+        assert!(SparseTargets::new(probs, bad, 2, 1.0).is_err());
+    }
 
     #[test]
     #[serial]

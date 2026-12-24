@@ -39,6 +39,7 @@ void mlx_inline_set_metallib_path(const char* path);
 // The path MLX will load (or loaded) its Metal library from, "" when it
 // searches its default locations. Valid until the next set_metallib_path.
 const char* mlx_inline_get_metallib_path(void);
+bool mlx_inline_metal_available(void);
 
 // Build MLX's Metal device now, loading the metallib. A library it can't load
 // is reported through the error channel here, instead of throwing from

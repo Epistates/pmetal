@@ -12,7 +12,7 @@ It sits near the top of the workspace: it trains the models `pmetal-lora` builds
 
 ```toml
 [dependencies]
-pmetal-trainer = "0.8"
+pmetal-trainer = "0.9"
 ```
 
 ## Training Methods
@@ -354,3 +354,40 @@ taken from the data, among others), which `TrainingJobConfig::from_spec` applies
 ## License
 
 MIT OR Apache-2.0
+
+
+## Projected sentence embeddings
+
+`EmbeddingTrainer::with_pipeline` prepares ordered pooling branches and Dense
+projections once. Gradients pass through frozen projections by default.
+Set `EmbeddingTrainerConfig::builder().train_projections(true)` or pass
+`pmetal embed-train --train-projections` to optimize all existing Dense layers
+alongside the encoder or LoRA adapters. The trainer rejects this option for
+pipelines without a Dense layer. Training examples should include any task
+instructions the model expects.
+
+For a full fine-tune, load the output directory as a sentence-transformers
+model. With `--lora --train-projections`, the output contains both a PEFT
+adapter and the trained sentence-transformers head. The adapter weights alone
+omit the Dense updates. Pass the whole bundle to `pmetal serve --lora` or
+`--adapter NAME=PATH`. Both paths require matching pooling modes, prompt
+inclusion, normalization and projection dimensions. For a merged model,
+merge the PEFT adapter into a
+separate copy of the encoder, with encoder weights, configuration and tokenizer
+at its root. Copy `modules.json`, `sentence_bert_config.json`, `1_Pooling/`
+and every numbered `*_Dense/` directory from the adapter output into that
+root, replacing the previous head. Use this merged layout if the base model
+and trained head use different pooling, prompt inclusion or normalization.
+
+SDK callers can export the fitted head with
+`trainer.pipeline().unwrap().write_head(output, hidden_size, normalize)?`.
+The accessor returns the prepared pipeline, which holds the updated tensors.
+
+## Distillation checkpoints
+
+`pmetal distill --resume` restores the optimizer state and the loader's
+position and epoch seed together with the student weights. Use the same
+training data, teacher, optimizer, seed, batch size and schedule. The SDK
+equivalent is `DistillationTrainer::resume_from`. A legacy checkpoint
+without optimizer state starts with fresh moments. `set_progress` sets
+only the counters and discards pending resume state.

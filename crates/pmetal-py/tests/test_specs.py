@@ -330,3 +330,10 @@ def test_python_exports_no_standalone_config_classes():
         "DatasetFormat",
     ):
         assert not hasattr(pmetal, name), name
+
+
+def test_integer_choices_keep_their_serialized_type() -> None:
+    field = next(f for f in pmetal.PackExpertsSpec.fields() if f.name == "bits")
+    assert field.annotation == "Literal[2, 4, 8] | None"
+    assert pmetal.PackExpertsSpec(bits=4).bits == 4
+    assert pmetal.PackExpertsSpec.from_dict({"bits": "4"}).bits == 4

@@ -10,6 +10,7 @@ impl InferenceEngine {
         state: &mut EngineState,
         ctx: &GpuRequestContext,
         request: GpuRequest,
+        label_logits: Option<(&[u32], &mut Vec<f32>)>,
         on_prompt_logprobs: impl FnOnce(Vec<TokenLogprobEntry>),
         on_token: E,
     ) -> ServeResult<(DecodeRun, Instant)>
@@ -40,6 +41,7 @@ impl InferenceEngine {
         // the prompt's, an image) takes the plain path below: the reply is the
         // same either way.
         if state.speculator.is_some()
+            && label_logits.is_none()
             && request.media.is_none()
             && request.logprobs_top_n.is_none()
             && request.prompt_logprobs_top_n.is_none()
@@ -77,6 +79,7 @@ impl InferenceEngine {
             &stop_tokens,
             &request.stop_sequences,
             request.logprobs_top_n,
+            label_logits,
             request.prompt_logprobs_top_n,
             prefill_step_size,
             Some(&ctx.prefix_cache),
@@ -235,6 +238,7 @@ impl InferenceEngine {
             state,
             ctx,
             request,
+            None,
             |scored| {
                 // A client that has gone shows at the first token.
                 let _ = send_bounded(tx, TokenEvent::PromptLogprobs(scored));
@@ -350,7 +354,7 @@ impl InferenceEngine {
     /// defaults when it ships none): the pooling it was trained with, whether
     /// its vectors are unit length, and the longest input it takes.
     pub fn embedding_defaults(&self) -> EmbeddingDefaults {
-        self.embedding
+        self.embedding.defaults
     }
 
     /// Tokenize `text` for embedding as the model's tokenizer does: its own

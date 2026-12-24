@@ -141,6 +141,42 @@ pub(super) fn sliding_window_mask(
     crate::compat::ops::logical_and(&not_after, &within).reshape(&[1, 1, query_len, key_len])
 }
 
+/// Gemma 4 uses one sliding window across the stack. All layers of a pass
+/// attend to the same absolute key range after trimming, even if their
+/// backing caches have different starting positions. Keep one lazy MLX mask
+/// per pass, shared by projected and KV-sharing layers alike.
+pub(super) struct PrefillAttention {
+    pub(super) offset: i32,
+    sliding: std::cell::OnceCell<(i32, i32, InlineArray)>,
+}
+
+impl PrefillAttention {
+    pub(super) fn new(offset: i32) -> Self {
+        Self {
+            offset,
+            sliding: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub(super) fn sliding_mask(&self, len: i32, window: i32) -> &InlineArray {
+        let (cached_len, cached_window, mask) = self.sliding.get_or_init(|| {
+            let first = (self.offset - window + 1).max(0);
+            let keys = self.offset + len - first;
+            (
+                len,
+                window,
+                sliding_window_mask(self.offset, len, first, keys, window),
+            )
+        });
+        assert_eq!(
+            (*cached_len, *cached_window),
+            (len, window),
+            "inconsistent Gemma 4 sliding geometry within one pass"
+        );
+        mask
+    }
+}
+
 /// Causal attention of `queries` (`[B, H, S, D]`, at absolute positions
 /// `prev..prev + S`) over `keys` and `values`, which hold the absolute
 /// positions from `key_start` up to `prev + S`, with `window` limiting how far
@@ -156,12 +192,13 @@ pub(super) fn prefill_attention(
     queries: &InlineArray,
     keys: &InlineArray,
     values: &InlineArray,
-    prev: i32,
+    pass: &PrefillAttention,
     key_start: i32,
     window: Option<i32>,
 ) -> InlineArray {
     let (b, kv_heads, len, head_dim) = (keys.dim(0), keys.dim(1), keys.dim(2), keys.dim(3));
     let s = queries.dim(2);
+    let prev = pass.offset;
     let next = key_start + len;
     debug_assert_eq!(next, prev + s, "the keys end where this pass ends");
     // Query `prev` reaches back `window - 1` keys; later queries reach later
@@ -183,8 +220,8 @@ pub(super) fn prefill_attention(
         // (When the window covers everything up to the last query, it is the
         // causal mask.)
         Some(window) if prev + s > window => {
-            let mask = sliding_window_mask(prev, s, first, next - first, window);
-            queries.sdpa_with_mask(&slice(keys), &slice(values), 1.0, Some(&mask))
+            let mask = pass.sliding_mask(s, window);
+            queries.sdpa_with_mask(&slice(keys), &slice(values), 1.0, Some(mask))
         }
         _ => crate::decode::sdpa_causal_like_mlx(queries, keys, values, 1.0, s),
     }
@@ -281,12 +318,13 @@ pub(super) fn shared_kv_attention_forward(
     hidden: &InlineArray,
     layer: &LayerWeights,
     source_cache: &LayerCache,
-    rope_offset: i32,
+    pass: &PrefillAttention,
     eps: f32,
 ) -> InlineArray {
     let b = hidden.dim(0);
     let s = hidden.dim(1);
     let cache_len = source_cache.offset as i32;
+    let rope_offset = pass.offset;
     if s == 1 {
         return InlineArray::compiled_gemma4_shared_attn_decode(
             hidden,
@@ -357,7 +395,7 @@ pub(super) fn shared_kv_attention_forward(
         &queries,
         &source_keys,
         &source_values,
-        rope_offset,
+        pass,
         source_cache.base as i32,
         layer.sliding_window,
     );
@@ -393,12 +431,13 @@ pub(super) fn projected_attention_multi(
     k_norm_w: &InlineArray,
     v_w: Option<&LayerWeight>,
     layer_cache: &mut LayerCache,
-    rope_offset: i32,
+    pass: &PrefillAttention,
     dtype: i32,
     eps: f32,
 ) -> InlineArray {
     let (b, s) = (hidden.dim(0), hidden.dim(1));
     let (n_heads, n_kv, head_dim) = (layer.n_heads, layer.n_kv_heads, layer.head_dim);
+    let rope_offset = pass.offset;
     let next = rope_offset + s;
 
     let normed = hidden.rms_norm(Some(&layer.input_norm_w), eps);
@@ -491,7 +530,7 @@ pub(super) fn projected_attention_multi(
         &queries,
         &attended_keys,
         &attended_values,
-        rope_offset,
+        pass,
         key_start,
         layer.sliding_window,
     );

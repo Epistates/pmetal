@@ -8,6 +8,32 @@ This crate provides data loading, preprocessing, and batching utilities optimize
 
 `pmetal-trainer`, `pmetal-models`, `pmetal-serve`, the `pmetal` CLI and the Python bindings use it for datasets, tokenizers, chat templates and image preprocessing. It depends on `pmetal-core`, `pmetal-gguf` (GGUF tokenizers) and `pmetal-runtime` (batches are runtime arrays).
 
+## Tokenizer compatibility
+
+| Checkpoint | Encoding and decoding | Source spans for training |
+| --- | --- | --- |
+| Canonical `tokenizer.json` version 2.0 | Tokenizers 1.x | Verified byte-level reconstruction or a matching version 1.0 companion at `tokenizer-compat/tokenizer.json` |
+| Version 1.0 and reconstructed GGUF | Tokenizers 0.23 | Native offsets |
+
+Use `Tokenizer::from_model_dir` to apply the checkpoint's special tokens and BOS
+policy. Use `Tokenizer::chat_template` for its default and tool-use templates.
+The offset API rejects rows when reconstruction cannot account for the original
+text or the companion produces different token IDs. Plain inference does not
+require an offset companion.
+
+Serialized legacy tokenizers can retain a previous batch's padding and
+truncation settings. Loading a snapshot clears those settings for encoding,
+offset calculation and pair processing. Apply limits with
+`encode_with_special_tokens_bounded` or `encode_pairs_bounded`. The latter
+tokenizes a shared query once and clips each document within the pair
+template. Construct padding and attention masks together after tokenization.
+
+For Rust callers, `Tokenizer::inner()` now returns a `TokenizerEngine`.
+Use `.canonical()` or `.legacy()` for backend-specific operations. Corpus
+tokenization accepts the engine and the original 0.23 tokenizer. When constructing
+a `ChatTemplate` with a struct literal, initialize `tool_use_jinja_source` and
+`special_tokens` or use the defaults from `ChatTemplate::new`.
+
 ## Supported Formats
 
 The format is detected from a row's columns (structured layouts first) or
@@ -45,7 +71,7 @@ every shard in order (`rows::RowReader`).
 
 ```toml
 [dependencies]
-pmetal-data = "0.8"
+pmetal-data = "0.9"
 ```
 
 ## Usage

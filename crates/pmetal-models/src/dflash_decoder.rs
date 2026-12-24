@@ -1,39 +1,27 @@
 //! DFlash speculative-decoding loop.
 //!
 //! Glues a DFlash draft model of either generation
-//! ([`crate::dflash_drafts::DFlashDraft`]) together with a Qwen3 / Qwen3.5
+//! ([`crate::dflash_drafts::DFlashDraft`]) together with a compatible causal
 //! target so a single call to [`DFlashDecoder::generate`] runs the full
 //! draft→verify→accept→rollback cycle.
 //!
 //! # Verification
 //!
-//! The target runs one forward pass over the whole proposed block and draws
-//! its own token at every position of it, exactly as plain decoding would
-//! draw them one at a time: through the generation's
-//! [`DecodeSampler`] (temperature,
-//! top-k, top-p, min-p, penalties, bias, and the seed's `n`-th key for the
-//! `n`-th token). The drafts that equal the target's tokens are kept, the
-//! first one that doesn't is replaced by the target's token, and a block
-//! that is kept whole earns one more from the target (the bonus token). The
-//! draft is deterministic (each position's argmax), a point mass, for which
-//! "keep the draft if it is what the target draws" is exactly the
-//! rejection-sampling rule of Leviathan et al. (arXiv 2211.17192): every
-//! emitted token is distributed as the target alone would draw it, and a
-//! seeded run draws the same tokens as the seeded plain run
-//! ([`DFlashDecoder::generate_plain`]), up to bf16 ties: the verify's
-//! block-shaped forward rounds differently from one-token decoding, and where
-//! the target's top two logits are a rounding apart the two can pick
-//! differently ([`DFlashDecoder::next_token_top_two`] measures it).
+//! A draft proposes a path. The target samples each position with its own
+//! [`DecodeSampler`], keeping matching proposals and replacing the first
+//! mismatch with its own draw. A fully matched path earns one bonus draw.
 //!
-//! The other upstream verification modes (stream, chunked,
-//! parallel-lazy-logits, parallel-greedy-argmax) are straight-line variants
-//! of the same plumbing and can be added as needed without touching the
-//! target trait.
+//! Block verification evaluates all rows together and rewinds rejected
+//! state. Quantized block and single-token kernels can produce different
+//! logits. Qwen4 defaults to checking each proposal with the same cache
+//! updates and forward shape as [`DFlashDecoder::generate_plain`]. This
+//! avoids speculative writes and replay, but still costs one target step
+//! per output token.
 //!
 //! # Target model support
 //!
 //! Targets plug in via the [`DFlashTarget`] trait: Qwen3 and Qwen3.5 on both
-//! engines. On Qwen3.5 a rejected tail is rewound out of the GDN layers'
+//! engines, Qwen4 MoE on the dynamic engine. On Qwen3.5 a rejected tail is rewound out of the GDN layers'
 //! recurrent state as well as the attention caches, by replaying the
 //! verify's recurrence inputs over the accepted prefix (a [`MambaCache`] on
 //! the `DynamicModel` engine, the native target's own on the native one).
@@ -71,6 +59,12 @@ use crate::traits::ModelConfig;
 /// it trivial to add new architectures (Llama, Gemma, …) once their forward
 /// pass grows a `SpecCapture` tap point.
 pub trait DFlashTarget {
+    /// Whether linear verification should use the plain decode kernel to
+    /// preserve token parity across block-dependent target implementations.
+    fn requires_tokenwise_verification(&self) -> bool {
+        false
+    }
+
     /// Embed a `[B, T]` token id tensor into `[B, T, hidden]`.
     fn embed_tokens(&mut self, input_ids: &Array) -> Result<Array, Exception>;
 
@@ -285,6 +279,10 @@ pub trait DFlashTarget {
 /// decodes with `DFlashDecoder::new(&mut model, draft)`. Every hook is
 /// forwarded, the defaulted ones included, so a target's overrides hold.
 impl<T: DFlashTarget + ?Sized> DFlashTarget for &mut T {
+    fn requires_tokenwise_verification(&self) -> bool {
+        (**self).requires_tokenwise_verification()
+    }
+
     fn embed_tokens(&mut self, input_ids: &Array) -> Result<Array, Exception> {
         (**self).embed_tokens(input_ids)
     }
@@ -489,9 +487,9 @@ pub struct DFlashMetrics {
     pub acceptance_lengths: Vec<usize>,
     /// Total new tokens produced (not counting the prompt).
     pub num_generated: usize,
-    /// How many tokens were ever drafted (`block_size * num_iterations`).
+    /// Number of proposals, excluding the seed token of each block.
     pub total_drafted: usize,
-    /// How many drafted tokens the verifier accepted.
+    /// Number of accepted proposals retained in the output.
     pub total_accepted: usize,
 }
 
@@ -554,8 +552,6 @@ struct Run {
     finished: bool,
     /// A stop token was drawn.
     stopped_by_token: bool,
-    /// Where the last step's tokens start, to count only those kept.
-    last_step_from: usize,
     /// [`DFlashConfig::cancel`].
     cancel: Option<Arc<AtomicBool>>,
     /// How many of `tokens` have gone to the caller's `on_token`.
@@ -566,7 +562,6 @@ impl Run {
     /// Append drawn tokens, stopping at a stop token (which is dropped), the
     /// length limit, or a cancellation.
     fn emit(&mut self, drawn: &[u32], config: &GenerationConfig) {
-        self.last_step_from = self.tokens.len();
         for &token in drawn {
             if config.is_stop_token(token) {
                 self.stopped_by_token = true;
@@ -586,6 +581,17 @@ impl Run {
                 .is_some_and(|flag| flag.load(Ordering::SeqCst));
     }
 
+    /// The verified path ends in a target bonus token. A stop token or
+    /// length limit can truncate even the matched proposals preceding it.
+    fn emit_verified(&mut self, path: &[u32], drafted: usize, config: &GenerationConfig) {
+        let before = self.tokens.len();
+        self.emit(path, config);
+        let kept = self.tokens.len() - before;
+        self.metrics.acceptance_lengths.push(kept);
+        self.metrics.total_drafted += drafted;
+        self.metrics.total_accepted += kept.min(path.len() - 1);
+    }
+
     /// Hand the tokens decided since the last call to `on_token`, in order. A
     /// `false` from it ends the generation.
     fn deliver(&mut self, on_token: &mut dyn FnMut(u32) -> bool) {
@@ -600,11 +606,6 @@ impl Run {
     }
 
     fn finish(mut self) -> DFlashOutput {
-        // A stop token or the length limit can cut the last step short;
-        // count the tokens it kept, as the reference does.
-        if let Some(last) = self.metrics.acceptance_lengths.last_mut() {
-            *last = self.tokens.len().saturating_sub(self.last_step_from);
-        }
         self.metrics.num_generated = self.tokens.len() - self.prompt_len;
         DFlashOutput {
             tokens: self.tokens,
@@ -624,6 +625,7 @@ pub struct DFlashDecoder<T: DFlashTarget> {
     target: T,
     draft: DFlashDraft,
     target_layer_ids: Vec<usize>,
+    force_block_verify: bool,
 }
 
 impl<T: DFlashTarget> DFlashDecoder<T> {
@@ -640,7 +642,21 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
             target,
             draft,
             target_layer_ids,
+            force_block_verify: false,
         }
+    }
+
+    /// Opt into batched verification even for targets whose batched logits
+    /// may differ from their single-token logits. Intended for benchmarks.
+    #[must_use]
+    pub fn with_block_verification(mut self, enabled: bool) -> Self {
+        self.force_block_verify = enabled;
+        self
+    }
+
+    /// Whether linear rounds verify with single-token target forwards.
+    pub fn verifies_tokenwise(&self) -> bool {
+        !self.force_block_verify && self.target.requires_tokenwise_verification()
     }
 
     /// Borrow the underlying target model (mutably).
@@ -679,11 +695,20 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
         config: &DFlashConfig,
         headroom: usize,
         mut sampler: DecodeSampler,
-    ) -> Result<Run, Exception> {
+    ) -> Result<(Run, Array), Exception> {
         if prompt.is_empty() {
             return Err(Exception::custom("DFlash: the prompt has no tokens"));
         }
-        let total_max = prompt.len() + config.generation.max_new_tokens;
+        let total_max = prompt
+            .len()
+            .checked_add(config.generation.max_new_tokens)
+            .filter(|&n| {
+                n.checked_add(headroom)
+                    .is_some_and(|size| size <= i32::MAX as usize)
+            })
+            .ok_or_else(|| {
+                Exception::custom("DFlash: sequence length exceeds the runtime index range")
+            })?;
         self.target.reset_state();
         let mut kv_cache = self
             .target
@@ -712,19 +737,30 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
         let mut capture = SpecCapture::with_layers(self.target_layer_ids.clone());
         let draft_cache = self.draft.make_cache(total_max);
 
-        // The target processes the whole prompt in one pass and records
-        // hidden states at every tapped layer. The first "free" token is
-        // drawn from the last prompt position, and the tapped hidden states
-        // are the draft's first `target_hidden`.
-        let prompt_arr = array_from_row(prompt);
-        let last_logits = self.target.prefill_with_capture(
-            &prompt_arr,
-            Some(&mut kv_cache),
-            mamba_cache.as_mut(),
-            &mut capture,
+        // Retain draft taps in prompt order but bound the target's attention
+        // and vocabulary projections just as in ordinary cached generation.
+        let mut taps = Vec::new();
+        let last_logits = crate::generation::run_cached_prefill_chunks(
+            prompt,
+            config.generation.prefill_step_size,
+            |input| {
+                capture.clear();
+                let logits = self.target.prefill_with_capture(
+                    input,
+                    Some(&mut kv_cache),
+                    mamba_cache.as_mut(),
+                    &mut capture,
+                )?;
+                let hidden = capture.stack_hidden()?;
+                if input.dim(1) as usize != prompt.len() {
+                    hidden.eval();
+                }
+                taps.push(hidden);
+                Ok(logits)
+            },
         )?;
         let first = read_token(&sampler.sample(&last_row(&last_logits)))?;
-        let target_hidden = capture.stack_hidden()?;
+        let target_hidden = join_taps(taps);
 
         let mut run = Run {
             kv_cache,
@@ -739,14 +775,13 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
             total_max,
             finished: config.generation.max_new_tokens == 0,
             stopped_by_token: false,
-            last_step_from: prompt.len(),
             cancel: config.cancel.clone(),
             delivered: prompt.len(),
         };
         if !run.finished {
             run.emit(&[first], &config.generation);
         }
-        Ok(run)
+        Ok((run, last_logits))
     }
 
     /// Run the DFlash draft/verify loop from `prompt`.
@@ -781,7 +816,9 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
             // A block of one has nothing to guess.
             return self.plain_with(prompt, config, sampler, on_token);
         }
-        let mut run = self.begin(prompt, config, max_block_size, sampler)?;
+        let tokenwise = self.verifies_tokenwise();
+        let headroom = if tokenwise { 1 } else { max_block_size };
+        let (mut run, _) = self.begin(prompt, config, headroom, sampler)?;
         run.deliver(on_token);
 
         let mut adaptive_budget = config
@@ -792,6 +829,7 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
             let remaining = run.total_max.saturating_sub(run.tokens.len());
             let draft_len = match adaptive_budget.as_ref() {
                 Some(budget) => budget.next_depth(remaining.saturating_sub(1)),
+                None if tokenwise => (max_block_size - 1).min(remaining),
                 None => max_block_size - 1,
             };
             let block_size = draft_len + 1;
@@ -821,6 +859,43 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
                 for (slot, token) in block[1..].iter_mut().zip(read_tokens(&drafted)?) {
                     *slot = token;
                 }
+            }
+
+            if tokenwise {
+                let before = run.tokens.len();
+                let mut taps = Vec::with_capacity(block_size);
+                let mut matched = 0;
+                for position in 0..block_size {
+                    let (token, _) = self.target_step(&mut run)?;
+                    run.emit(&[token], &config.generation);
+                    run.deliver(on_token);
+                    let agrees = block.get(position + 1) == Some(&token);
+                    if agrees && !run.stopped_by_token {
+                        matched += 1;
+                    }
+                    if run.finished {
+                        break;
+                    }
+                    taps.push(run.capture.stack_hidden()?);
+                    if !agrees {
+                        break;
+                    }
+                }
+                run.metrics
+                    .acceptance_lengths
+                    .push(run.tokens.len() - before);
+                run.metrics.total_drafted += draft_len;
+                run.metrics.total_accepted += matched;
+                if let Some(budget) = adaptive_budget.as_mut() {
+                    budget.observe(draft_len, matched);
+                }
+                if !run.finished {
+                    if draft_len == 0 {
+                        taps.insert(0, run.target_hidden.clone());
+                    }
+                    run.target_hidden = join_taps(taps);
+                }
+                continue;
             }
 
             // Snapshot the Mamba cache BEFORE verify so a partial-accept
@@ -862,9 +937,6 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
                 "dflash round"
             );
 
-            run.metrics.acceptance_lengths.push(accepted_inputs);
-            run.metrics.total_drafted += block_size;
-            run.metrics.total_accepted += matched;
             if let Some(budget) = adaptive_budget.as_mut() {
                 budget.observe(draft_len, matched);
             }
@@ -883,7 +955,7 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
             // draws, and the draw where they part comes after them.
             let emitted = &drawn[..accepted_inputs];
             run.sampler.commit(emitted);
-            run.emit(emitted, &config.generation);
+            run.emit_verified(emitted, draft_len, &config.generation);
             run.deliver(on_token);
 
             // The next draft step conditions on the tapped hidden states of
@@ -915,6 +987,22 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
         )
     }
 
+    // Plain and tokenwise verification must execute exactly the same
+    // forward, sampling and history updates, including for seeded draws.
+    fn target_step(&mut self, run: &mut Run) -> Result<(u32, Array), Exception> {
+        run.capture.clear();
+        let input = array_from_row(&run.tokens[run.tokens.len() - 1..]);
+        let logits = self.target.forward_with_capture(
+            &input,
+            None,
+            Some(&mut run.kv_cache),
+            run.mamba_cache.as_mut(),
+            &mut run.capture,
+        )?;
+        let token = read_token(&run.sampler.sample(&last_row(&logits)))?;
+        Ok((token, logits))
+    }
+
     fn plain_with(
         &mut self,
         prompt: &[u32],
@@ -922,20 +1010,11 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
         sampler: DecodeSampler,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<DFlashOutput, Exception> {
-        let mut run = self.begin(prompt, config, 1, sampler)?;
+        let (mut run, _) = self.begin(prompt, config, 1, sampler)?;
         run.deliver(on_token);
         let mut metrics = DFlashMetrics::default();
         while !run.finished {
-            run.capture.clear();
-            let input = array_from_row(&run.tokens[run.tokens.len() - 1..]);
-            let logits = self.target.forward_with_capture(
-                &input,
-                None,
-                Some(&mut run.kv_cache),
-                run.mamba_cache.as_mut(),
-                &mut run.capture,
-            )?;
-            let token = read_token(&run.sampler.sample(&last_row(&logits)))?;
+            let (token, _) = self.target_step(&mut run)?;
             run.emit(&[token], &config.generation);
             run.deliver(on_token);
             metrics.acceptance_lengths.push(1);
@@ -960,7 +1039,39 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
             mamba.as_mut(),
             &mut capture,
         )?;
-        let last = last_row(&logits).as_dtype(Dtype::Float32.as_i32());
+        Self::top_two(&logits)
+    }
+
+    /// Replay plain generation through the specified generated position.
+    /// Return raw logits only if all draws, including that position, match.
+    pub fn replay_plain_top_two(
+        &mut self,
+        prompt: &[u32],
+        config: &DFlashConfig,
+        generated: &[u32],
+    ) -> Result<[(u32, f32); 2], Exception> {
+        if generated.is_empty() || generated.len() > config.generation.max_new_tokens {
+            return Err(Exception::custom("DFlash: invalid replay length"));
+        }
+        let (mut run, mut logits) =
+            self.begin(prompt, config, 1, config.generation.sampler(prompt))?;
+        for (i, &expected) in generated.iter().enumerate() {
+            if i > 0 && !run.finished {
+                let (token, step_logits) = self.target_step(&mut run)?;
+                logits = step_logits;
+                run.emit(&[token], &config.generation);
+            }
+            if run.tokens.get(prompt.len() + i) != Some(&expected) {
+                return Err(Exception::custom(format!(
+                    "DFlash: plain replay diverged at generated token {i}"
+                )));
+            }
+        }
+        Self::top_two(&logits)
+    }
+
+    fn top_two(logits: &Array) -> Result<[(u32, f32); 2], Exception> {
+        let last = last_row(logits).as_dtype(Dtype::Float32.as_i32());
         let _ = last.eval();
         pmetal_runtime::check_unobserved_error()
             .map_err(|e| Exception::custom(format!("top two: {e}")))?;
@@ -1087,7 +1198,7 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
         // Every round writes `max_tree_nodes` tokens and keeps at most
         // `max_tree_nodes - 1` (tree_budget) after compaction, so the cache
         // needs room for `prompt + max_new_tokens + max_tree_nodes` at peak.
-        let mut run = self.begin(prompt, active_config, max_tree_nodes, sampler)?;
+        let (mut run, _) = self.begin(prompt, active_config, max_tree_nodes, sampler)?;
         run.deliver(on_token);
         let mut past_length = prompt.len(); // cache length after prefill
 
@@ -1194,10 +1305,6 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
                 };
             }
 
-            run.metrics.acceptance_lengths.push(accepted_count);
-            run.metrics.total_drafted += tree_length.saturating_sub(1);
-            run.metrics.total_accepted += matched;
-
             // ── Commit accepted path ────────────────────────────────
             // `accepted_indices[0]` is the root — the seed we already
             // have in `run.tokens`. For positions 1..accepted_count
@@ -1208,7 +1315,7 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
                 .collect();
             emitted.push(bonus_token as u32);
             run.sampler.commit(&emitted);
-            run.emit(&emitted, &config.generation);
+            run.emit_verified(&emitted, tree_length.saturating_sub(1), &config.generation);
             run.deliver(on_token);
 
             // ── Compact the cache to keep only accepted positions ──
@@ -1247,6 +1354,15 @@ fn slice_axis_1(arr: &Array, start: i32, stop: i32) -> Array {
     start_v[1] = start;
     stop_v[1] = stop;
     arr.slice(&start_v, &stop_v)
+}
+
+/// Join captured hidden states in chronological order along the time axis.
+fn join_taps(mut taps: Vec<Array>) -> Array {
+    if taps.len() == 1 {
+        taps.pop().expect("one captured chunk")
+    } else {
+        ops::concatenate_axis(&taps.iter().collect::<Vec<_>>(), 1)
+    }
 }
 
 /// `[B, 1, vocab]` logits of one position as `[B, vocab]`.
@@ -1416,14 +1532,41 @@ fn apply_logit_softcap(logits: &Array, cap: Option<f32>) -> Array {
 /// clear message telling them which model type is missing capture support.
 fn dflash_architecture_unsupported(name: &str) -> Exception {
     Exception::custom(format!(
-        "DFlashTarget: architecture {name} does not yet expose `forward_with_capture`. \
-         Qwen3 and Qwen3.5 are wired today; other dense / hybrid models follow the same \
-         pattern — add a `forward_with_capture` method on the Model / ForCausalLM wrapper \
-         and a branch below. See `impl DFlashTarget for DynamicModel` in dflash_decoder.rs."
+        "DFlashTarget: {name} does not support speculative hidden-state capture"
     ))
 }
 
+/// Collapse each captured Qwen4 hyper-connection to the width expected by
+/// the draft. Prefill needs every tap but only the last target projection.
+fn qwen4_capture_hidden(
+    m: &mut crate::architectures::qwen4_exp::Qwen4ExpForCausalLM,
+    input_ids: &Array,
+    mask: Option<&Array>,
+    kv_cache: Option<&mut KVCache>,
+    mamba_cache: Option<&mut MambaCache>,
+    capture: &mut SpecCapture,
+) -> Result<Array, Exception> {
+    let hidden = m.model.forward_with_cache_and_capture(
+        input_ids,
+        mask,
+        kv_cache,
+        mamba_cache,
+        Some(capture),
+    )?;
+    let hc_width = m.config.hc_count * m.config.hidden_size;
+    for h in capture.hidden_states.values_mut() {
+        if h.ndim() == 3 && h.dim(2) == hc_width {
+            *h = m.model.hyper_connection_mixer.mix(h).0;
+        }
+    }
+    Ok(hidden)
+}
+
 impl DFlashTarget for DynamicModel {
+    fn requires_tokenwise_verification(&self) -> bool {
+        matches!(self, Self::Qwen4Exp(_))
+    }
+
     fn embed_tokens(&mut self, input_ids: &Array) -> Result<Array, Exception> {
         match self {
             Self::Qwen3(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
@@ -1466,6 +1609,24 @@ impl DFlashTarget for DynamicModel {
                 "DFlashTarget: BERT / DiffusionGemma are not causal LMs and cannot serve as DFlash targets",
             )),
         }
+    }
+
+    fn prefill_with_capture(
+        &mut self,
+        input_ids: &Array,
+        kv_cache: Option<&mut KVCache>,
+        mamba_cache: Option<&mut MambaCache>,
+        capture: &mut SpecCapture,
+    ) -> Result<Array, Exception> {
+        if let Self::Qwen4Exp(model) = self {
+            let hidden =
+                qwen4_capture_hidden(model, input_ids, None, kv_cache, mamba_cache, capture)?;
+            let t = hidden.dim(1);
+            return Ok(model.lm_head_forward(&ops::slice_axis(&hidden, 1, t - 1, t)));
+        }
+        let logits = self.forward_with_capture(input_ids, None, kv_cache, mamba_cache, capture)?;
+        let t = logits.dim(1);
+        Ok(ops::slice_axis(&logits, 1, t - 1, t))
     }
 
     fn forward_with_capture(
@@ -1539,23 +1700,9 @@ impl DFlashTarget for DynamicModel {
             Self::Granite(_) => Err(dflash_architecture_unsupported("Granite")),
             Self::NemotronH(_) => Err(dflash_architecture_unsupported("NemotronH")),
             Self::Qwen4Exp(m) => {
-                let hidden = m.model.forward_with_cache_and_capture(
-                    input_ids,
-                    mask,
-                    kv_cache,
-                    mamba_cache,
-                    Some(capture),
-                )?;
-                let hc_width = m.config.hc_count * m.config.hidden_size;
-                for h in capture.hidden_states.values_mut() {
-                    if h.ndim() == 3 && h.dim(2) == hc_width {
-                        *h = m.model.hyper_connection_mixer.mix(h).0;
-                    }
-                }
-                match &mut m.lm_head {
-                    Some(lm) => Module::forward(lm, &hidden),
-                    None => Ok(m.model.embed_tokens.as_linear(&hidden)),
-                }
+                let hidden =
+                    qwen4_capture_hidden(m, input_ids, mask, kv_cache, mamba_cache, capture)?;
+                Ok(m.lm_head_forward(&hidden))
             }
             Self::Nanbeige(m) => {
                 let _ = mamba_cache;
@@ -1648,10 +1795,7 @@ impl DFlashTarget for DynamicModel {
                     m.config.final_logit_softcapping,
                 ))
             }
-            Self::Qwen4Exp(m) => match &mut m.lm_head {
-                Some(lm) => Ok(Module::forward(lm, hidden)?),
-                None => Ok(m.model.embed_tokens.as_linear(hidden)),
-            },
+            Self::Qwen4Exp(m) => Ok(m.lm_head_forward(hidden)),
             Self::Nanbeige(m) => m.project_logits(hidden),
             Self::Lfm3(m) => m.project_logits(hidden),
             Self::MiniCpm5MoE(m) => m.project_logits(hidden),
@@ -2044,9 +2188,33 @@ mod tests {
             output.metrics.acceptance_lengths.iter().all(|&a| a >= 1),
             "every speculative step must accept at least the bonus token"
         );
+        assert_eq!(
+            output.metrics.total_drafted,
+            3 * output.metrics.acceptance_lengths.len(),
+            "each four-token block contains a seed and three proposals"
+        );
+        assert!(output.metrics.total_accepted < output.metrics.num_generated);
+    }
+
+    #[test]
+    #[serial]
+    fn replay_checks_each_draw_and_ranks_cached_logits() {
+        let mut decoder = DFlashDecoder::new(tiny_target(), tiny_draft(4));
+        let prompt = [1u32, 2, 3];
+        let cfg = config(GenerationConfig::greedy(5));
+        let plain = decoder.generate_plain(&prompt, &cfg).unwrap();
+        let mut generated = plain.tokens[prompt.len()..].to_vec();
+        for count in [1, 4] {
+            let ranks = decoder
+                .replay_plain_top_two(&prompt, &cfg, &generated[..count])
+                .unwrap();
+            assert_eq!(ranks[0].0, generated[count - 1]);
+        }
+        generated[1] ^= 1;
         assert!(
-            output.metrics.total_drafted >= 4,
-            "at least one draft block"
+            decoder
+                .replay_plain_top_two(&prompt, &cfg, &generated)
+                .is_err()
         );
     }
 
@@ -2064,6 +2232,7 @@ mod tests {
 
         let stopping = config(GenerationConfig::greedy(32).with_stop_tokens(vec![stop]));
         let speculative = decoder.generate(&prompt, &stopping).unwrap();
+        assert!(speculative.metrics.total_accepted <= at.saturating_sub(1));
         let plain_stopped = decoder.generate_plain(&prompt, &stopping).unwrap();
         for out in [&speculative, &plain_stopped] {
             assert_eq!(out.tokens, plain.tokens[..prompt.len() + at]);

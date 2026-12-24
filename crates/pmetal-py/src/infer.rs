@@ -213,6 +213,7 @@ const SIGNAL_POLL: Duration = Duration::from_millis(25);
 
 fn run(py: Python<'_>, spec: &InferSpec) -> PyResult<PyInferResult> {
     let config = runner_config(py, spec)?;
+    crate::system::init_device(py)?;
     let interrupt: Arc<Mutex<Option<PyErr>>> = Arc::default();
     let seen = interrupt.clone();
 

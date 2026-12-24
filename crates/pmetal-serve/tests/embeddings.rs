@@ -67,7 +67,13 @@ async fn token_ids_embed_as_the_text_does() {
     let by_ids = embed(&router, json!({"input": ids})).await;
     let by_lists = embed(&router, json!({"input": [ids.clone(), ids.clone()]})).await;
     assert_eq!(vector(&by_text, 0), vector(&by_ids, 0));
-    assert_eq!(vector(&by_lists, 1), vector(&by_text, 0));
+    // A batched matmul can round differently from a single-vector kernel.
+    for i in 0..2 {
+        let batch = vector(&by_lists, i);
+        let single = vector(&by_text, 0);
+        assert_eq!(batch.len(), single.len());
+        assert!(batch.iter().zip(single).all(|(a, b)| (a - b).abs() < 1e-6));
+    }
     assert_eq!(by_ids["usage"]["prompt_tokens"], ids.len());
 }
 
@@ -75,6 +81,7 @@ async fn token_ids_embed_as_the_text_does() {
 async fn a_batch_gives_each_input_the_vector_it_has_alone() {
     let (router, _dir) = app(512);
     let texts: Vec<String> = (1..=40)
+        .rev()
         .map(|n| format!("hi there {}", "the ".repeat(n)))
         .collect();
     let batched = embed(&router, json!({"input": texts})).await;
@@ -219,4 +226,129 @@ async fn an_input_longer_than_the_context_is_a_400() {
     assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
     assert_eq!(reply.json()["error"]["param"], "input.1");
     assert_eq!(reply.json()["error"]["code"], "context_length_exceeded");
+    let clipped = embed(&router, json!({"input":long, "truncate":true})).await;
+    assert_eq!(clipped["usage"]["prompt_tokens"], 32);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoint_prompts_match_manual_prefixes_and_require_text() {
+    let tiny = tiny_with(256, |dir| {
+        std::fs::write(
+            dir.join("config_sentence_transformers.json"),
+            r#"{"prompts":{"query":"Search: "}}"#,
+        )
+        .unwrap();
+    });
+    let (router, _dir) = tiny.router(&ServeConfig::default());
+    let expected = embed(&router, json!({"input":"Search: hi there"})).await;
+    let actual = embed(&router, json!({"prompt_name":"query"})).await;
+    assert_eq!(vector(&actual, 0), vector(&expected, 0));
+    for body in [
+        json!({"model": MODEL_ID, "input":"hi", "prompt_name":"missing"}),
+        json!({"model": MODEL_ID, "input":[1,2], "prompt_name":"query"}),
+        json!({"model": MODEL_ID, "input":[u32::MAX]}),
+    ] {
+        let reply = post(&router, "/v1/embeddings", &body).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn default_prompt_conditions_the_model_but_is_excluded_from_both_pooling_branches() {
+    let tiny = tiny_with(256, |dir| {
+        std::fs::write(
+            dir.join("modules.json"),
+            r#"[{"path":"","type":"Transformer"},{"path":"1_Pooling","type":"Pooling"}]"#,
+        )
+        .unwrap();
+        std::fs::create_dir(dir.join("1_Pooling")).unwrap();
+        std::fs::write(
+            dir.join("1_Pooling/config.json"),
+            r#"{"pooling_mode":["cls","lasttoken"],"include_prompt":false}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("config_sentence_transformers.json"),
+            r#"{"prompts":{"query":"q:","document":""},"default_prompt_name":"query"}"#,
+        )
+        .unwrap();
+    });
+    let tiny = tokio::task::spawn_blocking(move || {
+        tiny.engine.warm_up().unwrap();
+        tiny
+    })
+    .await
+    .unwrap();
+    let (router, _dir) = tiny.router(&ServeConfig::default());
+    let reply = embed(&router, json!({"input":["longer text","x"]})).await;
+    let row = vector(&reply, 1);
+    assert_eq!(row.len(), 64);
+    assert_eq!(row[..32], row[32..]);
+    let explicit = embed(
+        &router,
+        json!({"input":["longer text","x"], "prompt_name":"query"}),
+    )
+    .await;
+    assert_eq!(row, vector(&explicit, 1));
+    let doc = embed(&router, json!({"input":"x","prompt_name":"document"})).await;
+    assert_ne!(row, vector(&doc, 0));
+    let bad = post(
+        &router,
+        "/v1/embeddings",
+        &json!({"model":MODEL_ID,"input":"x","pooling":"mean"}),
+    )
+    .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+}
+
+/// The original tokenizer saves fixed 128-token padding and truncation.
+/// Reference columns from onnx/model.onnx with masked mean and L2 normalization.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires PMETAL_MINILM_DIR with sentence-transformers/all-MiniLM-L6-v2"]
+async fn released_minilm_respects_real_lengths_and_matches_onnx() {
+    let router = released_encoder_router("PMETAL_MINILM_DIR", MODEL_ID).await;
+    let short = "Paris is the capital of France.";
+    let long = "science ".repeat(300);
+    let result = embed(&router, json!({"input":[short,long], "truncate":true})).await;
+    assert_eq!(result["usage"]["prompt_tokens"], 265);
+    let expected = [
+        [
+            0.10070471,
+            0.03715287,
+            0.02822548,
+            -0.04166765,
+            0.06719169,
+            -0.04773555,
+        ],
+        [
+            0.0071805,
+            -0.02036762,
+            0.01877452,
+            0.01269512,
+            0.04223739,
+            -0.00438426,
+        ],
+    ];
+    for (index, reference) in expected.iter().enumerate() {
+        let values = vector(&result, index);
+        assert_eq!(values.len(), 384);
+        for (actual, expected) in values.iter().zip(reference) {
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "row {index}: {actual} vs {expected}"
+            );
+        }
+    }
+    let single = embed(&router, json!({"input":short})).await;
+    assert_eq!(single["usage"]["prompt_tokens"], 9);
+    for (a, b) in vector(&single, 0).iter().zip(vector(&result, 0)) {
+        assert!((a - b).abs() < 1e-5);
+    }
+    let rejected = post(
+        &router,
+        "/v1/embeddings",
+        &json!({"model":MODEL_ID,"input":long}),
+    )
+    .await;
+    assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
 }

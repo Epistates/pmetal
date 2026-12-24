@@ -179,7 +179,7 @@ fn known_pre_tokenizer(hash: &str) -> Option<&'static str> {
 /// the check text with its beginning-of-text token in front; hashed without
 /// it, the text matches another family's pre-tokenizer (`smaug-bpe`), whose
 /// splitting differs and so tokenizes differently in the engine.
-pub(super) fn pre_tokenizer_hash(tokenizer: &tokenizers::Tokenizer) -> Option<String> {
+pub(super) fn pre_tokenizer_hash(tokenizer: &tokenizers_legacy::Tokenizer) -> Option<String> {
     let ids = tokenizer.encode(LLAMA_PRETOKENIZER_CHECK, true).ok()?;
     Some(hash_token_ids(ids.get_ids()))
 }
@@ -191,7 +191,7 @@ pub(super) fn hash_token_ids(token_ids: &[u32]) -> String {
 }
 
 fn infer_pre_tokenizer(
-    tokenizer: &tokenizers::Tokenizer,
+    tokenizer: &tokenizers_legacy::Tokenizer,
     config_json: Option<&serde_json::Value>,
     tokenizer_config: Option<&serde_json::Value>,
     tokenizer_json: &serde_json::Value,
@@ -418,7 +418,7 @@ fn configured_token<'a>(
 /// a token marks a piece of text as the beginning of the sequence.
 fn special_token_id(
     kind: &str,
-    tokenizer: &tokenizers::Tokenizer,
+    tokenizer: &tokenizers_legacy::Tokenizer,
     tokenizer_config: Option<&serde_json::Value>,
     special_tokens_map: Option<&serde_json::Value>,
     config_json: Option<&serde_json::Value>,
@@ -475,7 +475,7 @@ fn is_byte_level(tokenizer_json: &serde_json::Value) -> bool {
 
 /// The vocabulary of a byte-level BPE tokenizer, as `(tokens, types)`.
 fn byte_level_vocab(
-    tokenizer: &tokenizers::Tokenizer,
+    tokenizer: &tokenizers_legacy::Tokenizer,
     vocab_size: usize,
 ) -> (Vec<String>, Vec<i32>) {
     let mut tokens = vec![String::new(); vocab_size];
@@ -524,7 +524,7 @@ struct SentencePieceVocab {
 /// Tokens the tokenizer added on top (Gemma's whitespace runs and image
 /// markers) override what the model has, as they do in Hugging Face.
 fn sentencepiece_vocab(
-    tokenizer: &tokenizers::Tokenizer,
+    tokenizer: &tokenizers_legacy::Tokenizer,
     model_dir: &Path,
     vocab_size: usize,
 ) -> anyhow::Result<SentencePieceVocab> {
@@ -616,7 +616,7 @@ pub(crate) fn add_tokenizer_metadata(
 
     let tokenizer_json_text = std::fs::read_to_string(&tokenizer_path)?;
     let tokenizer_json: serde_json::Value = serde_json::from_str(&tokenizer_json_text)?;
-    let tokenizer = tokenizers::Tokenizer::from_file(&tokenizer_path)
+    let tokenizer = tokenizers_legacy::Tokenizer::from_file(&tokenizer_path)
         .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
     let tokenizer_config = read_json_file(&model_dir.join("tokenizer_config.json"))?;
     let special_tokens_map = read_json_file(&model_dir.join("special_tokens_map.json"))?;

@@ -774,7 +774,7 @@ impl ModelArchitecture {
             Self::Olmoe => round_trip!(OlmoeConfig, config_content),
             Self::Glm4Moe => round_trip!(Glm4MoeConfig, config_content),
             Self::Gemma => {
-                let parsed = parse_gemma_config(&nested)?;
+                let parsed = parse_gemma_config(config_content)?;
                 serde_json::to_value(&parsed).map_err(|e| Exception::custom(e.to_string()))
             }
             Self::Mistral => round_trip!(MistralConfig, config_content),
@@ -925,6 +925,11 @@ pub fn with_gemma3_text_defaults(text: &mut serde_json::Value) {
     if object.get("model_type").and_then(|t| t.as_str()) != Some("gemma3_text") {
         return;
     }
+    if !object.contains_key("hidden_act") {
+        object
+            .entry("hidden_activation")
+            .or_insert(json!("gelu_pytorch_tanh"));
+    }
     for (key, default) in [
         ("vocab_size", json!(262_208)),
         ("hidden_size", json!(2304)),
@@ -933,7 +938,6 @@ pub fn with_gemma3_text_defaults(text: &mut serde_json::Value) {
         ("num_attention_heads", json!(8)),
         ("num_key_value_heads", json!(4)),
         ("head_dim", json!(256)),
-        ("hidden_activation", json!("gelu_pytorch_tanh")),
         ("max_position_embeddings", json!(131_072)),
         ("rms_norm_eps", json!(1e-6)),
         ("rope_theta", json!(1_000_000.0)),
@@ -958,19 +962,77 @@ pub fn with_gemma3_text_defaults(text: &mut serde_json::Value) {
 /// the same flags. Deserializing `GemmaConfig` straight from the checkpoint
 /// leaves both `false`, which is a Gemma 1 model wearing a Gemma 3 checkpoint.
 pub fn parse_gemma_config(config_content: &str) -> Result<GemmaConfig, Exception> {
-    let effective = unwrap_text_config(config_content)?;
-    let mut text = config_value(&effective)?;
+    use pmetal_core::model_type::{config_architectures, effective_model_type};
+    let mut root = config_value(config_content)?;
+    // Unwrapping first loses the only generation identifier in a compact
+    // wrapper. Resolve the parent using the same precedence as dispatch.
+    let stated = effective_model_type(&root).unwrap_or_default();
+    let model_type = match stated.as_str() {
+        "gemma" | "gemma2" | "gemma3_text" | "gemma4" | "gemma4_text" => stated.as_str(),
+        "gemma3" => "gemma3_text",
+        _ => config_architectures(&root)
+            .iter()
+            .find_map(|class| match class.to_ascii_lowercase().as_str() {
+                "gemmaforcausallm" => Some("gemma"),
+                "gemma2forcausallm" => Some("gemma2"),
+                "gemma3forcausallm" | "gemma3forconditionalgeneration" => Some("gemma3_text"),
+                _ => None,
+            })
+            .unwrap_or(&stated),
+    };
+    let mut text = if root.get("hidden_size").is_none() && root.get("text_config").is_some() {
+        root["text_config"].take()
+    } else {
+        root
+    };
+    let obj = text
+        .as_object_mut()
+        .ok_or_else(|| Exception::custom("expected a Gemma text configuration object"))?;
+    if !model_type.is_empty() {
+        obj.insert("model_type".into(), model_type.into());
+    }
+    // Upstream uses hidden_activation. Converted checkpoints can also
+    // carry the old hidden_act alias. Serde rejects both together.
+    if let Some(activation) = obj.remove("hidden_activation").filter(|v| !v.is_null()) {
+        obj.insert("hidden_act".into(), activation);
+    }
+    if model_type == "gemma2" {
+        // Missing settings inherit the HF Gemma2Config defaults. Explicit
+        // null softcaps/windows intentionally turn those features off.
+        let defaults = GemmaConfig::gemma2_2b();
+        for (key, value) in [
+            (
+                "num_key_value_heads",
+                serde_json::json!(defaults.num_key_value_heads),
+            ),
+            ("head_dim", serde_json::json!(defaults.head_dim)),
+            (
+                "query_pre_attn_scalar",
+                serde_json::json!(defaults.query_pre_attn_scalar),
+            ),
+            ("sliding_window", serde_json::json!(defaults.sliding_window)),
+            (
+                "attn_logit_softcapping",
+                serde_json::json!(defaults.attn_logit_softcapping),
+            ),
+            (
+                "final_logit_softcapping",
+                serde_json::json!(defaults.final_logit_softcapping),
+            ),
+            ("hidden_act", serde_json::json!("gelu_pytorch_tanh")),
+        ] {
+            obj.entry(key).or_insert(value);
+        }
+    }
     with_gemma3_text_defaults(&mut text);
     let mut config: GemmaConfig =
         serde_json::from_value(text).map_err(|e| Exception::custom(e.to_string()))?;
-    if config.model_type == "gemma3"
-        || config.model_type == "gemma4"
-        || config.model_type == "gemma4_text"
-        || config.model_type == "gemma3_text"
-    {
-        config.is_gemma3 = true;
-    } else if config.model_type == "gemma2" {
-        config.is_gemma2 = true;
+    config.is_gemma3 = matches!(model_type, "gemma3_text" | "gemma4" | "gemma4_text");
+    config.is_gemma2 = model_type == "gemma2";
+    if config.is_gemma3 && config.sliding_window_pattern <= 0 {
+        return Err(Exception::custom(
+            "Gemma sliding_window_pattern must be positive",
+        ));
     }
     Ok(config)
 }
@@ -2360,8 +2422,8 @@ impl DynamicModel {
     /// `self_attn.qkv_proj` first if the checkpoint ships one.
     ///
     /// Both variants are the same `PhiForCausalLM`; they differ only in which
-    /// `DynamicModel` arm they land in. Phi-3-mini fuses q/k/v and Phi-4-mini
-    /// does not, so the split runs unconditionally and no-ops on the latter.
+    /// `DynamicModel` arm they land in. Microsoft’s Phi-3 and Phi-4 Mini fuse
+    /// q/k/v. Converted checkpoints may already store separate projections.
     fn load_phi_variant(
         config_content: &str,
         model_dir: &Path,

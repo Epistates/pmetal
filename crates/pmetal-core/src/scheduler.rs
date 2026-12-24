@@ -241,7 +241,7 @@ pub fn warmup_steps_for(config: &crate::TrainingConfig, total_steps: usize) -> u
 /// into optimizer steps of `micro_batches_per_step`. `flush_each_epoch`
 /// says whether a partial accumulation at the end of an epoch still takes
 /// a step (as in the preference loop) or carries into the next epoch (as
-/// in the SFT loop).
+/// in the SFT loop). The final partial accumulation always takes a step.
 pub fn total_training_steps(
     config: &crate::TrainingConfig,
     micro_batches_per_epoch: usize,
@@ -254,9 +254,13 @@ pub fn total_training_steps(
     let per_step = micro_batches_per_step.max(1);
     let epochs = config.num_epochs.max(1);
     let total = if flush_each_epoch {
-        micro_batches_per_epoch.div_ceil(per_step) * epochs
+        micro_batches_per_epoch
+            .div_ceil(per_step)
+            .saturating_mul(epochs)
     } else {
-        micro_batches_per_epoch * epochs / per_step
+        // The product can overflow even when the quotient fits.
+        let batches = micro_batches_per_epoch as u128 * epochs as u128;
+        usize::try_from(batches.div_ceil(per_step as u128)).unwrap_or(usize::MAX)
     };
     total.max(1)
 }
@@ -317,11 +321,21 @@ mod tests {
             ..Default::default()
         };
         // 10 micro-batches an epoch, 4 per step. Flushing each epoch takes
-        // ceil(10/4) = 3 steps an epoch; carrying the remainder takes 30/4.
+        // ceil(10/4) = 3 steps an epoch; carrying the remainder takes ceil(30/4).
         assert_eq!(total_training_steps(&config, 10, 4, true), 9);
-        assert_eq!(total_training_steps(&config, 10, 4, false), 7);
+        assert_eq!(total_training_steps(&config, 10, 4, false), 8);
         assert_eq!(total_training_steps(&config, 10, 1, false), 30);
         assert_eq!(total_training_steps(&config, 0, 4, false), 1);
+        assert_eq!(
+            total_training_steps(&config, usize::MAX, usize::MAX, false),
+            3
+        );
+        for flush in [true, false] {
+            assert_eq!(
+                total_training_steps(&config, usize::MAX, 1, flush),
+                usize::MAX
+            );
+        }
         let capped = crate::TrainingConfig {
             max_steps: Some(5),
             ..config

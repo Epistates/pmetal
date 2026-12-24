@@ -1815,6 +1815,42 @@ impl<T: ModuleParameters> ModuleParameters for Vec<T> {
     }
 }
 
+// Boxing a large optional module changes its storage only. Preserve its
+// parameter names and trainable subset just as VisitLinears does for Box.
+impl<T: ModuleParameters> ModuleParameters for Box<T> {
+    fn num_parameters(&self) -> usize {
+        (**self).num_parameters()
+    }
+
+    fn parameters(&self) -> ModuleParamRef<'_> {
+        (**self).parameters()
+    }
+
+    fn parameters_mut(&mut self) -> ModuleParamMut<'_> {
+        (**self).parameters_mut()
+    }
+
+    fn trainable_parameters(&self) -> ModuleParamRef<'_> {
+        (**self).trainable_parameters()
+    }
+
+    fn freeze_parameters(&mut self, recursive: bool) {
+        (**self).freeze_parameters(recursive);
+    }
+
+    fn unfreeze_parameters(&mut self, recursive: bool) {
+        (**self).unfreeze_parameters(recursive);
+    }
+
+    fn all_frozen(&self) -> Option<bool> {
+        (**self).all_frozen()
+    }
+
+    fn any_frozen(&self) -> Option<bool> {
+        (**self).any_frozen()
+    }
+}
+
 // ── Option<T> where T: ModuleParameters ──────────────────────────────────
 
 impl<T: ModuleParameters> ModuleParameters for Option<T> {

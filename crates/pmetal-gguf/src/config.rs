@@ -36,6 +36,9 @@ pub enum GgufConfigError {
     /// The file has no `general.architecture`.
     #[error("the file has no general.architecture")]
     MissingArchitecture,
+    /// The declared prediction blocks leave no valid transformer stack.
+    #[error("invalid {0}.nextn_predict_layers for the declared block_count")]
+    InvalidPredictionLayers(String),
     /// The RoPE scaling the file states cannot be applied as it stands.
     #[error("{0}")]
     RopeScaling(String),
@@ -71,7 +74,7 @@ pub struct GgufArchConfig {
     pub name: Option<String>,
     /// Embedding width (`embedding_length`).
     pub hidden_size: Option<u32>,
-    /// Transformer layers (`block_count`).
+    /// Transformer layers, excluding any bundled Qwen prediction blocks.
     pub num_hidden_layers: Option<u32>,
     /// Attention heads (`attention.head_count`).
     pub num_attention_heads: Option<u32>,
@@ -231,11 +234,29 @@ impl GgufArchConfig {
                 u32::try_from(*info.dimensions.first()?).ok()
             });
         let rope_dimension_count = u32_of("rope.dimension_count");
+        // Qwen GGUF counts the prediction head as extra blocks even when
+        // the converter omits its tensors. Only the base stack runs in decode.
+        let mut num_hidden_layers = u32_of("block_count");
+        if matches!(
+            arch.as_str(),
+            "qwen35" | "qwen35moe" | "qwen3_5" | "qwen3next" | "qwen3_next"
+        ) && content
+            .get_metadata(&format!("{arch}.nextn_predict_layers"))
+            .is_some()
+        {
+            let invalid = || GgufConfigError::InvalidPredictionLayers(arch.clone());
+            let extra = u32_of("nextn_predict_layers").ok_or_else(invalid)?;
+            let base = num_hidden_layers
+                .and_then(|total| total.checked_sub(extra))
+                .filter(|&n| n > 0)
+                .ok_or_else(invalid)?;
+            num_hidden_layers = Some(base);
+        }
 
         Ok(Self {
             name: content.get_str("general.name").map(str::to_string),
             hidden_size: u32_of("embedding_length"),
-            num_hidden_layers: u32_of("block_count"),
+            num_hidden_layers,
             num_attention_heads: u32_of("attention.head_count"),
             num_key_value_heads: u32_of("attention.head_count_kv"),
             intermediate_size: u32_of("feed_forward_length"),
@@ -865,6 +886,28 @@ mod tests {
 
         let config = config_from_gguf(&content).unwrap();
         assert_eq!(config["vocab_size"], 32000);
+    }
+
+    #[test]
+    fn qwen_prediction_blocks_are_separate_from_the_decoder() {
+        for (count, expected) in [(0, Some(33)), (1, Some(32)), (33, None), (34, None)] {
+            let content = make_content(
+                "qwen35",
+                vec![
+                    ("qwen35.block_count", MetadataValue::Uint32(33)),
+                    ("qwen35.nextn_predict_layers", MetadataValue::Uint32(count)),
+                ],
+            );
+            let config = GgufArchConfig::from_gguf(&content);
+            if let Some(n) = expected {
+                assert_eq!(config.unwrap().num_hidden_layers, Some(n));
+            } else {
+                assert!(matches!(
+                    config,
+                    Err(GgufConfigError::InvalidPredictionLayers(_))
+                ));
+            }
+        }
     }
 
     #[test]

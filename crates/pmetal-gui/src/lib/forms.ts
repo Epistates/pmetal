@@ -106,6 +106,8 @@ export function modelMatchesAccepts(
       return (cat === 'llm' || cat === 'vlm') && caps.dflash;
     case 'mtp_target':
       return (cat === 'llm' || cat === 'vlm') && caps.mtp;
+    case 'serve':
+      return cat === 'llm' || cat === 'vlm' || cat === 'decision' || cat === 'embedding';
     case 'eval':
       return cat === 'llm' || cat === 'vlm' || cat === 'decision';
     case 'quantizable':

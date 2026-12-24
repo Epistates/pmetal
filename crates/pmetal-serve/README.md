@@ -8,11 +8,44 @@ This crate provides a drop-in local inference backend compatible with the OpenAI
 
 It builds on `pmetal-models`, `pmetal-data`, `pmetal-cache`, `pmetal-hub` and `pmetal-runtime` (plus optional `pmetal-speech`, `pmetal-vocoder`, `pmetal-image`, and `pmetal-distributed`), and the `pmetal` CLI (`pmetal serve`, behind that crate's `serve` feature) is its main user. The `pmetal serve` flags that shape the engine (ANE, a DFlash draft model, quantized and TurboQuant KV caches, the continuous-batching knobs) are fields of `pmetal_core::jobs::ServeSpec`.
 
+## Retrieval
+
+Build the CLI with `cargo build --release -p pmetal --features serve`.
+For a cross-encoder, run `pmetal serve --model cross-encoder/ms-marco-MiniLM-L6-v2`
+and post a JSON object with a `query` and a `documents` array to `/v1/rerank`.
+PMetal truncates the document inside the tokenizer's pair framing and keeps
+the query and segment IDs.
+
+For a multiclass, multi-label or multi-output regression cross-encoder, set `positive_label` to a
+zero-based integer or an unambiguous class name (ASCII case-insensitive).
+For example, an entailment classifier can score whether each document
+supports a query.
+
+```json
+{"query":"A cat is sleeping.","documents":["A cat naps.","The cat ran away."],"positive_label":"entailment"}
+```
+
+Inspect `capabilities.classifier` in `GET /v1/models` or `GET /v1/models/{id}`
+for `num_labels`, `id2label`, `problem_type` and `default_positive_label`.
+A null default requires an explicit choice. Both rerank routes return a
+score between zero and one. Single-logit heads use sigmoid. Binary heads
+default to class 1 unless the checkpoint indicates reversed order. Binary
+and multiclass single-label heads use softmax over all classes. Multi-label
+heads apply sigmoid to just the selected logit. Regression uses the same transform on the chosen output for ranking.
+This bounded score has no probability calibration. Embedding and generative rerankers reject `positive_label`.
+
+For embeddings, `truncate: true` clips long inputs at the model limit. By
+default, overlong inputs return HTTP 400. The field `prompt_name` selects a named text prefix. A checkpoint's
+`default_prompt_name` applies to text inputs when omitted. Pre-tokenized
+inputs are used as supplied. The server honors `include_prompt`, ordered
+pooling branches, safetensors Dense projections and optional normalization.
+A pooling override cannot change the inputs expected by a learned projection.
+
 ## Installation
 
 ```toml
 [dependencies]
-pmetal-serve = "0.8"
+pmetal-serve = "0.9"
 ```
 
 ## Endpoints
@@ -22,6 +55,7 @@ pmetal-serve = "0.8"
 | `/v1/chat/completions` | POST | Chat completions (non-streaming and SSE streaming), with images and videos |
 | `/v1/completions` | POST | Raw text completions |
 | `/v1/embeddings` | POST | Embeddings: the model's own pooling, unit length, `dimensions`, `base64` |
+| `/v1/rerank`, `/rerank` | POST | Score joint query/document pairs, embedding similarity or causal answer logits (Qwen3-Reranker) |
 | `/v1/responses` | POST | OpenAI Responses API: output items, function tools, streaming events |
 | `/v1/messages` | POST | Anthropic-compatible messages, with image blocks |
 | `/v1/messages/count_tokens` | POST | The input tokens a messages request would use |

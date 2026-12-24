@@ -30,6 +30,21 @@ echo "Workspace version: $WS_VER"
 
 ERRORS=0
 
+# Cargo dependency examples track the workspace major.minor release.
+# Keep historical migration notes and model version numbers out of the check.
+if ! awk -v series="${WS_VER%.*}" '
+    match($0, /pmetal(-[a-z]+)* = (\{ version = )?"[0-9]+\.[0-9]+"/) {
+        split(substr($0, RSTART, RLENGTH), fields, "\"")
+        if (fields[2] != series) {
+            print "FAIL: " FILENAME ":" FNR " expects PMetal " series
+            failed = 1
+        }
+    }
+    END { exit failed }
+' crates/*/README.md crates/pmetal/src/lib.rs docs/sdk/*.md docs/configuration/*.md; then
+    ERRORS=$((ERRORS + 1))
+fi
+
 if ! grep -q '^version\.workspace = true$' crates/pmetal-py/Cargo.toml; then
     echo "FAIL: crates/pmetal-py/Cargo.toml does not use version.workspace = true"
     ERRORS=$((ERRORS + 1))

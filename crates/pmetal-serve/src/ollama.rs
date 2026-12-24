@@ -902,9 +902,11 @@ async fn run_ollama_embed(
         &engine,
         resolved.adapter,
         inputs,
-        req.dimensions,
-        None,
-        req.truncate,
+        crate::routes::EmbeddingOptions {
+            dimensions: req.dimensions,
+            truncate: req.truncate,
+            ..Default::default()
+        },
     )
     .await?;
     Ok((

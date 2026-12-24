@@ -1,6 +1,6 @@
 # PMetal Documentation
 
-Complete documentation index for PMetal (v0.8.0) on Apple Silicon.
+Complete documentation index for PMetal (v0.9.1) on Apple Silicon.
 
 ## Getting Started
 
@@ -11,7 +11,7 @@ Complete documentation index for PMetal (v0.8.0) on Apple Silicon.
 
 ## Developer SDK (Rust)
 
-- [SDK Overview](sdk/overview.md): 22-crate architecture, dependency layering, minimal feature profiles, and v0.8.0 API stability (`#[non_exhaustive]`, opaque error sources)
+- [SDK Overview](sdk/overview.md): 24-crate architecture, dependency layering, minimal feature profiles, and v0.8.0 API stability (`#[non_exhaustive]`, opaque error sources)
 - [Inference & Serving SDK](sdk/inference-and-serving.md): `InferenceRunner`, `DynamicModel`, TurboQuant KV caches, ANE `WeightFormat`, speculative decoding, embedding `pmetal-serve` with hot-swap multi-LoRA, and supervised child jobs (`pmetal-supervisor`)
 - [Training & Adaptation SDK](sdk/training-and-adaptation.md): `orchestrator::run_training`, `TrainingLoop`, LoRA/QLoRA/DoRA/rsLoRA/PiSSA/OLoRA/LoRA+, GRPO/DAPO/GSPO, Preference/KTO, Distillation, RLKD, and `TrainingCallback`
 - [Speech, Distributed & Merging SDK](sdk/speech-and-distributed.md): Qwen3-TTS, Qwen3-ASR, Qwen3-ForcedAligner, speech fine-tuning, Thunderbolt 5 RDMA/JACCL, placement planning, disaggregated prefill/decode, and programmatic model merging

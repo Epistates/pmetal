@@ -333,8 +333,8 @@ pub enum Commands {
 
     /// Block-diffusion speculative decoding (DFlash).
     ///
-    /// Runs a Qwen3 target alongside a DFlash draft to emit multiple tokens
-    /// per forward pass with bit-identical output to greedy baseline.
+    /// Verify a DFlash or DFlash 2 draft against a compatible target.
+    /// Use --compare-greedy to check token parity and measure throughput.
     Dflash(crate::cli::dflash::DflashArgs),
 
     /// Show memory usage and available capacity
@@ -779,10 +779,8 @@ impl Commands {
         for_event_log_specs!(collect_names)
     }
 
-    /// Whether this command runs anything on MLX. The ones that don't skip the
-    /// metallib search and the device check in `main`, so a missing or broken
-    /// Metal library (or no network for the download fallback) can't stop
-    /// them. A new command counts as using MLX until it is listed here.
+    /// Whether this command requires a working MLX device. New commands
+    /// require one until listed here. Info still resolves the metallib path.
     pub fn uses_mlx(&self) -> bool {
         match self {
             #[cfg(feature = "trainer")]
@@ -809,7 +807,8 @@ impl Commands {
                     | cluster::ClusterSubcommand::Rdma(_)
                     | cluster::ClusterSubcommand::Status(_),
             }) => false,
-            Commands::Download(_)
+            Commands::Info { .. }
+            | Commands::Download(_)
             | Commands::List { .. }
             | Commands::Upload(_)
             | Commands::Verify(_)
@@ -833,6 +832,12 @@ impl Commands {
 
 #[cfg(test)]
 mod doc_examples;
+
+#[test]
+fn info_does_not_require_device_initialization() {
+    assert!(!Commands::Info { json: true }.uses_mlx());
+    assert!(!Commands::Info { json: false }.uses_mlx());
+}
 
 #[cfg(all(test, feature = "trainer"))]
 mod given_flags_tests {

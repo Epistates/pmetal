@@ -49,6 +49,38 @@ fn a_gemma_3_multimodal_config_that_states_only_what_differs_parses() {
     assert_eq!(gemma2, serde_json::json!({"model_type": "gemma2"}));
 }
 
+#[test]
+fn gemma_class_fallback_preserves_generation_and_activation_through_inspection() {
+    let config = r#"{"architectures":["Gemma3ForConditionalGeneration"],
+        "text_config":{"hidden_act":"silu","hidden_size":2560}}"#;
+    let arch = resolve_architecture(config).unwrap();
+    let inspected = arch.parse_config_json(config).unwrap();
+    let parsed = parse_gemma_config(config).unwrap();
+    assert_eq!(inspected, serde_json::to_value(&parsed).unwrap());
+    assert!(parsed.is_gemma3);
+    assert_eq!(parsed.hidden_act, "silu");
+    assert_eq!(parsed.rope_theta, 1_000_000.0);
+    let round_trip = parse_gemma_config(&inspected.to_string()).unwrap();
+    assert_eq!(round_trip.hidden_act, "silu");
+    assert!(
+        parse_gemma_config(r#"{"model_type":"gemma3_text","sliding_window_pattern":0}"#).is_err()
+    );
+}
+
+#[test]
+fn gemma2_class_fallback_applies_softcaps_and_respects_explicit_nulls() {
+    let config = r#"{"architectures":["Gemma2ForCausalLM"],"hidden_size":2304,
+        "num_attention_heads":8,"num_hidden_layers":26,"intermediate_size":9216,
+        "final_logit_softcapping":null,"hidden_act":"relu","hidden_activation":"gelu_pytorch_tanh"}"#;
+    let parsed = parse_gemma_config(config).unwrap();
+    assert!(parsed.is_gemma2);
+    assert_eq!(parsed.attn_logit_softcapping, Some(50.0));
+    assert_eq!(parsed.final_logit_softcapping, None);
+    assert_eq!(parsed.sliding_window, Some(4096));
+    assert_eq!(parsed.hidden_act, "gelu_pytorch_tanh");
+    assert_eq!(parsed.num_kv_heads(), 4);
+}
+
 /// A bundled-MTP checkpoint is its base architecture plus draft layers.
 /// `mlx-community/Qwen3.8-27B-MTP-4bit` states `qwen3_5_mtp` with no
 /// `architectures` array to fall back on, so before the suffix was

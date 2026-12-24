@@ -35,7 +35,7 @@ regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokenizers = { workspace = true }
+tokenizers-legacy = { workspace = true }
 lindera = { workspace = true, optional = true }
 
 [dev-dependencies]

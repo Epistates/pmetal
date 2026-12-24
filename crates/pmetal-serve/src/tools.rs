@@ -47,7 +47,7 @@ impl ToolFormat {
     /// on what it writes), else its type. `None` for a template that knows
     /// no tools.
     pub fn detect(template: &ChatTemplate) -> Option<Self> {
-        if let Some(source) = template.jinja_source.as_deref() {
+        if let Some(source) = template.jinja_source_for_tools(true) {
             if source.contains("<|tool_call>") {
                 return Some(Self::Gemma4);
             }
@@ -1560,6 +1560,8 @@ mod tests {
         assert_eq!(ToolFormat::detect(&template), Some(ToolFormat::Gemma4));
         template.jinja_source = Some("<|channel|> to=functions.x".into());
         assert_eq!(ToolFormat::detect(&template), Some(ToolFormat::Harmony));
+        template.tool_use_jinja_source = Some("[TOOL_CALLS] ...".into());
+        assert_eq!(ToolFormat::detect(&template), Some(ToolFormat::Mistral));
         assert_eq!(
             ToolFormat::detect(&ChatTemplate::new(ChatTemplateType::Llama3)),
             Some(ToolFormat::Llama3)

@@ -51,23 +51,15 @@ pub(super) fn attn_forward(
     cache: &mut KvLayerCache,
     rope_offset: i32,
     chunk_mask: Option<&InlineArray>, // prefill only — bool, [1, 1, s, offset+s]
-    chunk_size: i32,
+    local_start: i32,
 ) -> InlineArray {
     let n_heads = lw.n_heads;
     let n_kv_heads = lw.n_kv_heads;
     let head_dim = lw.head_dim;
     let scale = lw.attn_scale;
 
-    // A single decoded token on a chunked (RoPE) layer attends to the keys of
-    // its own chunk only, `[p - p % chunk, p]`, as transformers'
-    // `create_chunked_causal_mask` and the reference implementation's
-    // `block_pos == 0` mask define it. The cache keeps every position, so
-    // the chunk is where the keys read start.
-    let kv_start = if lw.use_rope && s == 1 && chunk_size > 0 {
-        (rope_offset / chunk_size) * chunk_size
-    } else {
-        0
-    };
+    // Global NoPE layers always need the full history.
+    let kv_start = if lw.use_rope { local_start } else { 0 };
 
     // Fused-decode fast path: T=1 on the bf16 path. One compiled kernel
     // covers both layer flavours (RoPE/NoPE) via static flags captured in
@@ -272,7 +264,7 @@ pub(super) fn attn_forward(
             crate::error::check_last_error()
                 .expect("Llama 4 TurboQuant masked prefill SDPA failed");
             output
-        } else if kv_start > 0 && num_new == 1 {
+        } else if kv_start > 0 {
             // Single-token decode past chunk 0 on a chunked RoPE layer:
             // append and attend directly over the packed TurboQuant suffix
             // `[kv_start..]` via the fused kernel (`first_token = kv_start`).
@@ -283,25 +275,6 @@ pub(super) fn attn_forward(
             tq_cache
                 .compute_attention(&queries, scale, kv_start as usize, None)
                 .expect("Llama 4 TurboQuant chunked decode packed attention failed")
-        } else if kv_start > 0 {
-            // Multi-token prefill starting past chunk 0: dequantize the chunk slice.
-            tq_cache
-                .append(&keys, &values)
-                .expect("Llama 4 TurboQuant chunked prefill append failed");
-            let all_keys = tq_cache
-                .dequantize_keys()
-                .expect("Llama 4 TurboQuant chunked prefill failed to dequantize keys");
-            let all_values = tq_cache
-                .dequantize_values()
-                .expect("Llama 4 TurboQuant chunked prefill failed to dequantize values");
-            cache.offset = next;
-            let chunk =
-                |a: &InlineArray| a.slice(&[0, 0, kv_start, 0], &[b, n_kv_heads, next, head_dim]);
-            let output =
-                queries.sdpa_with_mask(&chunk(&all_keys), &chunk(&all_values), scale, None);
-            crate::error::check_last_error()
-                .expect("Llama 4 TurboQuant chunked prefill SDPA failed");
-            output
         } else {
             let out = crate::turboquant_dispatch::turboquant_attention_step(
                 tq_cache, &queries, &keys, &values, scale, prev, "LLAMA4",
@@ -517,20 +490,9 @@ pub(super) fn attn_forward(
         cache.values = Some(v_buf);
         cache.offset = next;
 
-        // SDPA
-        if lw.use_rope {
-            // Local (chunked) layer:
-            // - For decode (s=1): the keys read start at the token's chunk
-            //   (`kv_start`), so every one of them is visible.
-            // - For prefill (s>1): apply the chunk mask.
-            if let Some(mask) = chunk_mask {
-                queries.sdpa_with_mask(&valid_keys, &valid_values, scale, Some(mask))
-            } else {
-                // Decode: causal (only 1 query token, always valid)
-                crate::decode::sdpa_causal_like_mlx(&queries, &valid_keys, &valid_values, scale, s)
-            }
+        if let (true, Some(mask)) = (lw.use_rope, chunk_mask) {
+            queries.sdpa_with_mask(&valid_keys, &valid_values, scale, Some(mask))
         } else {
-            // Global (NoPE) layer: full causal attention, no chunk constraint.
             crate::decode::sdpa_causal_like_mlx(&queries, &valid_keys, &valid_values, scale, s)
         }
     };

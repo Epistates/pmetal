@@ -58,7 +58,12 @@ use pmetal_models::dispatcher::ModelArchitecture;
 /// saying `"gelu_fast"` and a parsed enum re-serializing as `"gelu_new"` name
 /// the same function, and flagging that would be noise. Anything that resolves
 /// differently — or does not resolve at all — is still a finding.
-const ACTIVATION_KEYS: &[&str] = &["hidden_act", "hidden_activation", "activation_function"];
+const ACTIVATION_KEYS: &[&str] = &[
+    "hidden_act",
+    "hidden_activation",
+    "activation_function",
+    "output_gate_type",
+];
 
 /// Manifest tag for a checkpoint pmetal must decline to load.
 const UNSUPPORTED: &str = "Unsupported";
@@ -107,6 +112,35 @@ fn same_activation(raw: &serde_json::Value, parsed: &serde_json::Value) -> bool 
         (Some(f), Some(g)) => std::ptr::fn_addr_eq(f, g),
         _ => false,
     }
+}
+
+/// Qwen4 normalizes full_attention to indexed_attention when constructing
+/// its QSA layers. Preserve the exact position and count of every layer.
+fn qwen4_layer_types_agree(raw: &serde_json::Value, parsed: &serde_json::Value) -> bool {
+    let (Some(a), Some(b)) = (raw.as_array(), parsed.as_array()) else {
+        return false;
+    };
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x == y || (x == "full_attention" && y == "indexed_attention"))
+}
+
+#[test]
+fn qwen4_layer_alias_keeps_order_and_count() {
+    use serde_json::json;
+    let raw = json!(["linear_attention", "full_attention"]);
+    assert!(qwen4_layer_types_agree(
+        &raw,
+        &json!(["linear_attention", "indexed_attention"])
+    ));
+    assert!(!qwen4_layer_types_agree(
+        &raw,
+        &json!(["indexed_attention", "linear_attention"])
+    ));
+    assert!(!qwen4_layer_types_agree(&raw, &json!(["linear_attention"])));
+    assert!(same_activation(&json!("swish"), &json!("silu")));
+    assert!(!same_activation(&json!("swish"), &json!("sigmoid")));
 }
 
 /// Every place `key` could legitimately be stated in the raw config.
@@ -221,6 +255,9 @@ fn check_one(
         compared += 1;
         let agrees = candidates.iter().any(|raw_value| {
             values_agree(raw_value, parsed_value)
+                || (arch == ModelArchitecture::Qwen4Exp
+                    && key == "layer_types"
+                    && qwen4_layer_types_agree(raw_value, parsed_value))
                 || (ACTIVATION_KEYS.contains(&key.as_str())
                     && same_activation(raw_value, parsed_value))
         });

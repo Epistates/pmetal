@@ -17,7 +17,7 @@ This is the bottom of the workspace. `pmetal-cache`, `pmetal-models`,
 `pmetal-lora`, `pmetal-trainer`, `pmetal-data`, `pmetal-distill`,
 `pmetal-distributed`, `pmetal-merge`, `pmetal-vocoder`, `pmetal-speech`,
 `pmetal-image`, `pmetal-serve`, the `pmetal` CLI and the Python bindings all
-depend on it; it depends on no other workspace crate. It wraps pinned MLX `v0.32.5` statically and inherits the
+depend on it; it depends on no other workspace crate. It wraps pinned MLX `v0.33.0` statically and inherits the
 workspace's `unsafe_code = "deny"` lint: only the FFI boundary modules opt into
 `unsafe`, keeping the pure-Rust native engines and quantization code `unsafe`-free.
 
@@ -56,7 +56,7 @@ workspace's `unsafe_code = "deny"` lint: only the FFI boundary modules opt into
 
 ```toml
 [dependencies]
-pmetal-runtime = "0.8"
+pmetal-runtime = "0.9"
 ```
 
 The first build compiles MLX (see [Building](#building)).
@@ -168,13 +168,13 @@ cargo run --release -p pmetal-runtime --example native_generate -- --help
 
 ## Building
 
-The build script compiles MLX from source (CMake and a C++ toolchain are
+The build script pins Apple Metal-cpp 27.0.1 and compiles MLX from source (CMake and a C++ toolchain are
 required, plus the Metal toolchain for the metallib) and links it **statically**,
 so a binary built from this crate runs without any MLX library beside it. The
 first build is slow; these variables control it:
 
 - `PMETAL_MLX_PREFIX`: a directory in which a finished MLX build is kept,
-  one slot per MLX revision and feature set, and reused by later builds
+  one slot per MLX revision, CMake recipe and feature set, and reused by later builds
 - `PMETAL_MLX_STATIC=0`: link MLX as a shared library instead (many test
   binaries linking one dylib build faster than many linking a static archive)
 - `PMETAL_MLX_LIB_DIR`: link an MLX you built yourself instead

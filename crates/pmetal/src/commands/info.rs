@@ -1,17 +1,19 @@
 /// Show device information: GPU architecture, ANE cores, bandwidth, NAX, and unified memory.
 pub(crate) async fn run_info(json_output: bool) -> anyhow::Result<()> {
+    let system_memory = pmetal_metal::context::system_memory_bytes();
     let ctx_result = pmetal_metal::context::MetalContext::global();
 
     if json_output {
         let mut obj = match &ctx_result {
             Ok(ctx) => {
                 let props = ctx.properties();
-                let mut v = build_info_json(props, pmetal_runtime::memory::get_system_memory());
+                let mut v = build_info_json(props, Some(system_memory));
                 v["metal4_mpp_ready"] = serde_json::json!(ctx.supports_mpp());
                 v
             }
             Err(e) => serde_json::json!({
                 "metal_available": false,
+                "memory_total_gb": bytes_to_gb(system_memory),
                 "metal4_mpp_ready": false,
                 "error": e.to_string(),
             }),
@@ -59,7 +61,7 @@ pub(crate) async fn run_info(json_output: bool) -> anyhow::Result<()> {
         match &ctx_result {
             Ok(ctx) => {
                 let props = ctx.properties();
-                for line in build_info_lines(props, pmetal_runtime::memory::get_system_memory()) {
+                for line in build_info_lines(props, Some(system_memory)) {
                     println!("{line}");
                 }
                 println!(
@@ -73,6 +75,7 @@ pub(crate) async fn run_info(json_output: bool) -> anyhow::Result<()> {
             }
             Err(e) => {
                 println!("Metal:          unavailable ({})", e);
+                println!("System Memory:  {:.1} GB", bytes_to_gb(system_memory));
             }
         }
         #[cfg(feature = "ane")]

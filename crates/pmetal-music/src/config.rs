@@ -307,7 +307,12 @@ impl MusicRequest {
         if caption.is_empty() {
             return Err(MusicError::InvalidRequest("caption cannot be empty".into()));
         }
-        if caption.len() + lyrics.len() > 4096 {
+        if caption
+            .chars()
+            .chain(lyrics.chars())
+            .nth(crate::contract::MAX_PROMPT_CHARS)
+            .is_some()
+        {
             return Err(MusicError::InvalidRequest(
                 "combined caption and lyrics must fit within 4096 characters".into(),
             ));

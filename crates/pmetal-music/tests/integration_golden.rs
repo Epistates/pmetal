@@ -137,6 +137,15 @@ fn music_pipeline_config_default_values() {
 }
 
 #[test]
+fn music_request_measures_unicode_characters_instead_of_utf8_bytes() {
+    let mut request = MusicRequest::new("界".repeat(4095));
+    request.lyrics = "é".into();
+    assert!(request.validate().is_ok());
+    request.lyrics.push('ü');
+    assert!(request.validate().is_err());
+}
+
+#[test]
 fn music_request_validation_happy_and_error_paths() {
     let req = MusicRequest::new("upbeat synthwave track");
     assert!(req.validate().is_ok());

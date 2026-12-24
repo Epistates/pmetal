@@ -323,26 +323,51 @@ impl WanVideoPipeline {
             ));
         }
 
-        let spatial_multiple = (self.vae_cfg.latent_spatial_stride()
-            * self.transformer_cfg.patch_size[1])
-            .max(1) as u32;
-        if request.width == 0
-            || request.height == 0
-            || !request.width.is_multiple_of(spatial_multiple)
-            || !request.height.is_multiple_of(spatial_multiple)
-        {
-            return Err(VideoError::InvalidInput(format!(
-                "width ({}) and height ({}) must be non-zero multiples of {spatial_multiple}",
-                request.width, request.height
-            )));
+        let stride = self.vae_cfg.latent_spatial_stride();
+        let [patch_t, patch_h, patch_w] = self.transformer_cfg.patch_size;
+        if [patch_t, patch_h, patch_w].contains(&0) {
+            return Err(VideoError::InvalidConfig(
+                "Wan patch dimensions must be positive".into(),
+            ));
         }
-
         let temporal_stride = self.vae_cfg.latent_temporal_stride();
         let num_lat_frames = 1 + (request.num_frames - 1) / temporal_stride;
         let actual_frames = 1 + (num_lat_frames - 1) * temporal_stride;
         let lat_h = (request.height as usize) / self.vae_cfg.latent_spatial_stride();
         let lat_w = (request.width as usize) / self.vae_cfg.latent_spatial_stride();
         let z_dim = self.vae_cfg.z_dim;
+
+        if request.width == 0
+            || request.height == 0
+            || !(request.width as usize).is_multiple_of(stride)
+            || !(request.height as usize).is_multiple_of(stride)
+            || !lat_h.is_multiple_of(patch_h)
+            || !lat_w.is_multiple_of(patch_w)
+            || !num_lat_frames.is_multiple_of(patch_t)
+            || (self.model_index.expand_timesteps && patch_t != 1)
+        {
+            return Err(VideoError::InvalidInput(
+                "Wan dimensions must align with the VAE and transformer patch grid".into(),
+            ));
+        }
+        let checked_size = |dims: &[usize]| {
+            dims.iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(d))
+                .filter(|&n| n > 0 && i32::try_from(n).is_ok())
+                .ok_or_else(|| {
+                    VideoError::InvalidInput("Wan tensor exceeds runtime dimensions".into())
+                })
+        };
+        let seq_len_tokens =
+            checked_size(&[num_lat_frames / patch_t, lat_h / patch_h, lat_w / patch_w])?;
+        let total_elems = checked_size(&[num_lat_frames, lat_h, lat_w, z_dim])?;
+        let mut scheduler = WanScheduler::for_sequence(
+            self.config.scheduler,
+            self.config.flow_shift,
+            self.scheduler_json.as_ref(),
+            request.num_inference_steps,
+            seq_len_tokens,
+        )?;
 
         // 1. Text encoding via UMT5-XXL.
         if let Some(cb) = on_event.as_deref_mut() {
@@ -462,7 +487,6 @@ impl WanVideoPipeline {
         };
 
         // 3. Prepare initial Gaussian latents & scheduler.
-        let total_elems = num_lat_frames * lat_h * lat_w * z_dim;
         let noise_vec = deterministic_gaussian_noise(total_elems, request.seed);
         let mut latents = Array::from_slice(
             &noise_vec,
@@ -474,12 +498,6 @@ impl WanVideoPipeline {
                 z_dim as i32,
             ],
         );
-        let mut scheduler = WanScheduler::from_config(
-            self.config.scheduler,
-            self.config.flow_shift,
-            self.scheduler_json.as_ref(),
-        )?;
-        scheduler.set_timesteps(request.num_inference_steps)?;
         let timesteps = scheduler.timesteps();
 
         let boundary_timestep = self
@@ -500,12 +518,6 @@ impl WanVideoPipeline {
         };
 
         let mut active_expert: u8 = 0;
-        let patch_h = self.transformer_cfg.patch_size[1].max(1);
-        let patch_w = self.transformer_cfg.patch_size[2].max(1);
-        let seq_len_tokens = (num_lat_frames / self.transformer_cfg.patch_size[0].max(1))
-            * (lat_h / patch_h)
-            * (lat_w / patch_w);
-
         for (step_idx, &t) in timesteps.iter().enumerate() {
             let use_second = boundary_timestep.is_some_and(|b| t < b);
             let target_expert = if use_second { 2 } else { 1 };
