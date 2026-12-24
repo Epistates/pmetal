@@ -133,7 +133,7 @@ mod tests {
         write_weights(&dir.path().join("model-00001-of-00002.safetensors"));
         std::fs::write(
             dir.path().join("model.safetensors.index.json"),
-            r#"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}"#,
+            r#"{"weight_map":{"w":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}"#,
         )
         .unwrap();
         let err = run_verify(args(dir.path(), true)).unwrap_err().to_string();

@@ -806,7 +806,11 @@ impl InferenceRunner {
 
         // 6. Apply chat template + tokenize
         let prompt_started = Instant::now();
-        let (input_ids, template_type, thinks) = if use_chat {
+        let (input_ids, template_type, thinks) = if benchmark.is_some() && !has_media {
+            // benchmark() supplies synthetic IDs. Rendering an empty conversation
+            // here trips templates that require messages[0] (Gemma, Nanbeige).
+            (Vec::new(), None, false)
+        } else if use_chat {
             let detected = tokenizer.chat_template(model_path, &model_path.to_string_lossy());
 
             let mut messages = build_chat_messages(

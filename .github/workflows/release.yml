@@ -583,7 +583,7 @@ jobs:
       - name: Build abi3 wheel
         run: |
           uv venv --python 3.11 .venv-build
-          uv pip install --python .venv-build/bin/python "maturin>=1.17,<2.0"
+          uv pip install --python .venv-build/bin/python "maturin>=1.16,<2.0"
           PATH="$PWD/.venv-build/bin:$PATH" just build-wheel
 
       - name: Build free-threaded wheel (Python 3.14t, optional)

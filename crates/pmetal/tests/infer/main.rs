@@ -95,6 +95,12 @@ fn figures(line: &str) -> Vec<(&str, f64)> {
 #[test]
 fn benchmark_times_the_model_on_either_engine() {
     let (_dir, model) = workspace();
+    // Real templates often require a first message even for synthetic workloads.
+    std::fs::write(
+        model.join("chat_template.jinja"),
+        "{{ messages[0]['role'] }}",
+    )
+    .unwrap();
     for engine in [Engine::Native, Engine::Shared] {
         let output = infer(
             &model,
@@ -109,7 +115,11 @@ fn benchmark_times_the_model_on_either_engine() {
                 "2",
             ],
         );
-        let (stdout, _) = succeeded(engine, &output);
+        let (stdout, stderr) = succeeded(engine, &output);
+        assert!(
+            !stderr.contains("Jinja chat template render failed"),
+            "{stderr}"
+        );
         let trials = stdout.lines().filter(|l| l.starts_with("Trial ")).count();
         assert_eq!(trials, 2, "{engine:?} engine:\n{stdout}");
         let averages = stdout

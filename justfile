@@ -179,7 +179,7 @@ _python-stub mode:
     set -euo pipefail
     venv=$PWD/target/py-stub-venv
     [ -x $venv/bin/python ] || uv venv -q -p 3.12 $venv
-    [ -x $venv/bin/maturin ] || uv pip install -q -p $venv/bin/python "maturin>=1.17,<2.0"
+    [ -x $venv/bin/maturin ] || uv pip install -q -p $venv/bin/python "maturin>=1.16,<2.0"
     cd crates/pmetal-py
     VIRTUAL_ENV=$venv $venv/bin/maturin develop -q --profile dev
     $venv/bin/python stub.py {{mode}}
