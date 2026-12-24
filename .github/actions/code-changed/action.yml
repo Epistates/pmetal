@@ -27,7 +27,7 @@ outputs:
   gui_rust:
     description: >-
       `true` when `crates/pmetal-gui/src-tauri`, its direct/transitive
-      workspace crate dependencies, manifests, or core CI files changed.
+      workspace crate dependencies, generated job types, manifests, or core CI files changed.
     value: ${{ steps.detect.outputs.gui_rust }}
   python:
     description: >-
@@ -149,7 +149,8 @@ runs:
               crates/pmetal-gui/src-tauri/*)
                 gui=true; gui_rust=true
                 ;;
-              crates/pmetal-gui/package.json | crates/pmetal-gui/bun.lock)
+              # The Tauri typegen test compares the generated TS with the Rust specs.
+              crates/pmetal-gui/package.json | crates/pmetal-gui/bun.lock | crates/pmetal-gui/src/lib/specs.generated.ts)
                 gui=true; gui_frontend=true; gui_rust=true
                 ;;
               crates/pmetal-gui/*)

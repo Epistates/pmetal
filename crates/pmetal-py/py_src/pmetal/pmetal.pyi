@@ -1931,6 +1931,7 @@ class DflashOptions(TypedDict, total=False):
     json: bool
     no_chat: bool
     tree_budget: int
+    block_verify: bool
     compare_greedy: bool
 
 @final
@@ -1966,6 +1967,8 @@ class DflashSpec(_Spec):
     """No Chat Template. Flag: ``--no-chat``. Default: ``False``."""
     tree_budget: int
     """Tree Budget. Flag: ``--tree-budget``. From 0 to 256. Default: ``0``."""
+    block_verify: bool
+    """Experimental Block Verification. Flag: ``--block-verify``. Default: ``False``."""
     compare_greedy: bool
     """Compare With Greedy. Flag: ``--compare-greedy``. Default: ``False``."""
 
