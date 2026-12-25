@@ -162,6 +162,12 @@ jobs:
           bun test
           bun run build
 
+      - name: Exercise production navigation in WebKit
+        working-directory: crates/pmetal-gui
+        run: |
+          bun run playwright-core install --with-deps webkit
+          node test/navigation.mjs
+
       - name: Upload frontend bundle for Tauri check
         if: needs.changes.outputs.gui_rust == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

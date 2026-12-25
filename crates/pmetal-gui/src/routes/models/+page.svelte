@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { page } from '$app/state';
   import { downloadsStore, modelsStore } from '#lib/stores.svelte.js';
   import {
     errorMessage,
@@ -15,6 +16,16 @@
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
 
   let filter = $state('');
+  let openedPath = '';
+  $effect(() => {
+    const path = page.url.searchParams.get('path');
+    if (!path || openedPath === path) return;
+    const match = modelsStore.models.find(m => m.path === path);
+    if (match) {
+      openedPath = path;
+      void select(match);
+    }
+  });
   let verifying = $state(false);
   let verifyReport = $state<Record<string, unknown> | null>(null);
   let verifyError = $state<string | null>(null);
@@ -36,7 +47,7 @@
       (m) =>
         !filter.trim() ||
         m.id.toLowerCase().includes(filter.trim().toLowerCase()) ||
-        m.model_type.includes(filter.trim().toLowerCase()),
+        [m.model_type, m.profile?.family, m.path].some(v => v?.toLowerCase().includes(filter.trim().toLowerCase())),
     ),
   );
 
@@ -219,11 +230,11 @@
     </section>
   {/if}
 
-  <div class="grid grid-cols-1 gap-6 xl:grid-cols-5">
-    <section class="card xl:col-span-3 self-start" aria-label="Models on this Mac">
+  <div class="grid grid-cols-1 gap-6 lg:grid-cols-5">
+    <section class="card lg:col-span-3 self-start" aria-label="Models on this Mac">
       <div class="card-header">
         <label for="model-filter" class="sr-only">Filter models</label>
-        <input id="model-filter" class="input" type="search" placeholder="Filter models…" bind:value={filter} />
+        <input id="model-filter" class="input" type="search" placeholder="Filter by name, family or path…" bind:value={filter} />
       </div>
       {#if (modelsStore.loading || !modelsStore.loaded) && modelsStore.models.length === 0}
         <div class="flex items-center gap-2.5 p-6 text-surface-500" role="status">
@@ -233,7 +244,7 @@
       {:else if modelsStore.models.length === 0}
         <div class="p-8 text-center text-surface-500">
           <p class="font-medium text-surface-800 dark:text-surface-200">No models yet.</p>
-          <p class="mt-1 text-sm">Download one from the right, or add a folder that has some.</p>
+          <p class="mt-1 text-sm">Add a local folder or download a model from Hugging Face.</p>
         </div>
       {:else if models.length === 0}
         <p class="p-6 text-sm text-surface-500">No model matches “{filter}”.</p>
@@ -271,7 +282,7 @@
       {/if}
     </section>
 
-    <div class="xl:col-span-2 space-y-6">
+    <div class="lg:col-span-2 space-y-6">
       {#if selected}
         <section class="card" aria-label="Model details">
           <div class="card-header"><h2 class="font-semibold break-all">{selected.id}</h2></div>

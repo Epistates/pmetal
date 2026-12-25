@@ -3,6 +3,7 @@
   import { errorMessage, listMcpConfigs, listNativePlugins } from '#lib/api.js';
 
   let loading = $state(false);
+  let mcpError = $state<string | null>(null);
   let error = $state<string | null>(null);
   let pluginsData = $state<{ directory: string | null; output: string } | null>(null);
   let mcpData = $state<{
@@ -14,15 +15,13 @@
   async function refreshAll() {
     loading = true;
     error = null;
-    try {
-      const [plugins, mcp] = await Promise.all([listNativePlugins(), listMcpConfigs()]);
-      pluginsData = plugins;
-      mcpData = mcp;
-    } catch (e) {
-      error = errorMessage(e);
-    } finally {
-      loading = false;
-    }
+    mcpError = null;
+    const [native, mcp] = await Promise.allSettled([listNativePlugins(), listMcpConfigs()]);
+    if (native.status === 'fulfilled') pluginsData = native.value;
+    else error = errorMessage(native.reason);
+    if (mcp.status === 'fulfilled') mcpData = mcp.value;
+    else mcpError = errorMessage(mcp.reason);
+    loading = false;
   }
 
   onMount(() => {
@@ -43,20 +42,20 @@
     </button>
   </div>
 
-  {#if error}
-    <p role="alert" class="text-sm text-red-600 dark:text-red-400">{error}</p>
-  {/if}
-
-  <div class="grid grid-cols-1 gap-6 xl:grid-cols-2">
+  <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
     <section class="card" aria-label="Native plugins">
       <div class="card-header">
-        <h2 class="font-semibold">Native ABI Plugins (`pmetal plugins list`)</h2>
+        <h2 class="font-semibold">Native plugins</h2>
         {#if pluginsData?.directory}
           <p class="text-xs font-mono text-surface-500 mt-0.5 break-all">{pluginsData.directory}</p>
         {/if}
       </div>
       <div class="card-body">
-        {#if pluginsData}
+        {#if error}
+          <p role="alert" class="text-sm text-red-600 dark:text-red-400">{error}</p>
+        {:else if pluginsData && !pluginsData.output.trim()}
+          <p class="text-sm text-surface-500">No native plugins installed.</p>
+        {:else if pluginsData}
           <pre class="max-h-80 overflow-auto rounded-lg bg-surface-900 p-3 font-mono text-xs text-surface-100 whitespace-pre-wrap">{pluginsData.output}</pre>
         {:else if loading}
           <p class="text-sm text-surface-500">Scanning native plugins directory…</p>
@@ -66,13 +65,15 @@
 
     <section class="card" aria-label="External MCP servers">
       <div class="card-header">
-        <h2 class="font-semibold">Configured MCP Clients</h2>
+        <h2 class="font-semibold">MCP servers</h2>
         {#if mcpData}
           <p class="text-xs font-mono text-surface-500 mt-0.5 break-all">{mcpData.path}</p>
         {/if}
       </div>
       <div class="card-body space-y-3">
-        {#if mcpData}
+        {#if mcpError}
+          <p role="alert" class="text-sm text-red-600 dark:text-red-400">{mcpError}</p>
+        {:else if mcpData}
           {#if !mcpData.exists}
             <p class="text-sm text-surface-500">
               No MCP config file found at <code class="font-mono text-xs">{mcpData.path}</code> yet.

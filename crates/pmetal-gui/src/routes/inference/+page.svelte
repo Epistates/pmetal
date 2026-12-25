@@ -911,17 +911,16 @@
   }
 
   function handleKeyDown(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       handleSend();
     }
   }
 </script>
 
-<!-- Full-height chat layout — override page padding via negative margin trick -->
-<div class="flex flex-col" style="height: calc(100vh - 4rem); margin: -1.5rem;">
+<div class="flex flex-col h-full min-h-0">
   <!-- Top config bar -->
-  <div class="flex-shrink-0 px-4 py-3 bg-white dark:bg-surface-800 border-b border-surface-200 dark:border-surface-700">
+  <div class="flex-shrink-0 max-h-[45%] overflow-y-auto scrollbar-thin px-4 py-3 bg-white dark:bg-surface-800 border-b border-surface-200 dark:border-surface-700">
     <div class="flex items-center gap-3 flex-wrap">
       <!-- Model selector -->
       <div class="flex-1 min-w-[200px] max-w-[400px]">
@@ -1338,22 +1337,32 @@
 
   <!-- Messages area -->
   <div
-    class="flex-1 overflow-y-auto scrollbar-thin p-4 space-y-4"
+    class="flex-1 overflow-y-auto scrollbar-thin px-6 py-4 space-y-4 w-full max-w-5xl mx-auto"
     bind:this={messagesEl}
     aria-label="Conversation"
     aria-live="polite"
     style="min-height: 0;"
   >
     {#if messages.length === 0}
-      <div class="flex items-center justify-center h-full">
-        <div class="text-center">
-          <div class="w-16 h-16 rounded-2xl bg-gradient-to-br from-accent-400 to-orange-600 flex items-center justify-center mx-auto mb-4" aria-hidden="true">
-            <span class="text-white font-bold text-2xl">P</span>
-          </div>
-          <h3 class="text-lg font-semibold text-surface-900 dark:text-surface-100 mb-1">PMetal Inference</h3>
-          <p class="text-surface-500 dark:text-surface-400 text-sm max-w-xs">
-            Select a model above and start chatting. Supports streaming, LoRA adapters, and thinking tokens.
-          </p>
+      <div class="grid place-items-center min-h-full text-center">
+        <div>
+          <h1 class="text-2xl mb-2">{selectedModel ? 'New conversation' : 'Chat with a local model'}</h1>
+          {#if modelsStore.loaded && !models.length}
+            <p class="text-sm text-surface-500 mb-4">Add a compatible language model to start chatting.</p>
+            <a href="/models" class="btn-primary">Browse models</a>
+          {:else if !selectedModel}
+            <p class="text-sm text-surface-500">Choose a model above to get started.</p>
+          {:else}
+            <p class="text-sm text-surface-500 mb-4 break-all">{selectedModel.split('/').pop()}</p>
+            <div class="flex flex-wrap gap-2 justify-center">
+              {#each ['Explain a concept', 'Review code', 'Summarize text'] as topic}
+                <button class="btn-secondary btn-sm" onclick={() => {
+                  userInput = topic + '\n' + userInput;
+                  document.getElementById('inf-input')?.focus();
+                }}>{topic}</button>
+              {/each}
+            </div>
+          {/if}
         </div>
       </div>
     {:else if selectedModel}
@@ -1614,7 +1623,7 @@
       <textarea
         id="inf-input"
         class="input flex-1 resize-none min-h-[44px] max-h-[120px]"
-        placeholder="Type a message... (Enter to send, Shift+Enter for newline)"
+        placeholder="Message · Enter to send, Shift+Enter for a new line"
         rows="1"
         bind:value={userInput}
         onkeydown={handleKeyDown}

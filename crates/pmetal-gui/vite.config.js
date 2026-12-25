@@ -15,6 +15,8 @@ export default defineConfig(async () => ({
     tailwindcss(),
     sveltekit({
       preprocess: vitePreprocess(),
+      // Ship every route with the desktop shell, including dynamic job pages.
+      output: { bundleStrategy: "single" },
       adapter: adapter({ fallback: "index.html" }),
     }),
   ],

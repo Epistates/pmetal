@@ -212,9 +212,9 @@ describe('ImageCompareSlider and JobPage', () => {
         props: { kind: 'train' },
       }).body;
       expect(ready).toContain('Fine-tune');
-      expect(ready).toContain('1-Click Recipes');
+      expect(ready).toContain('Presets');
       expect(ready).toContain('Start fine-tune');
-      expect(ready).toContain('Nothing has run here yet.');
+      expect(ready).toContain('Run monitor');
     } finally {
       formsStore.forms = prevForms;
       formsStore.loaded = prevLoaded;

@@ -17,6 +17,7 @@
   let query = $state('');
   let selectedIdx = $state(0);
   let inputEl: HTMLInputElement | undefined = $state();
+  let dialog = $state<HTMLDialogElement>();
   let unlistenTray: (() => void) | null = null;
 
   const entries: LaunchEntry[] = $derived.by(() => {
@@ -74,7 +75,7 @@
         detail = m.base_model ? `LoRA adapter (${m.base_model})` : 'LoRA adapter';
       }
       return {
-        id: `model:${m.id}`,
+        id: `model:${m.path}`,
         label: m.id,
         detail,
         path,
@@ -99,11 +100,17 @@
 
   $effect(() => {
     if (open) {
+      dialog?.showModal();
       selectedIdx = 0;
       queueMicrotask(() => inputEl?.focus());
     } else {
+      dialog?.close();
       query = '';
     }
+  });
+
+  $effect(() => {
+    if (open) document.getElementById('launch-results')?.children[selectedIdx]?.scrollIntoView({ block: 'nearest' });
   });
 
   function close() {
@@ -121,7 +128,7 @@
       open = !open;
       return;
     }
-    if (!open) return;
+    if (!open || ev.isComposing) return;
     if (ev.key === 'Escape') {
       ev.preventDefault();
       close();
@@ -132,7 +139,7 @@
       ev.preventDefault();
       selectedIdx =
         filtered.length > 0 ? (selectedIdx - 1 + filtered.length) % filtered.length : 0;
-    } else if (ev.key === 'Enter' && filtered[selectedIdx]) {
+    } else if (ev.key === 'Enter' && ev.target === inputEl && filtered[selectedIdx]) {
       ev.preventDefault();
       void selectEntry(filtered[selectedIdx]);
     }
@@ -158,20 +165,14 @@
   });
 </script>
 
-{#if open}
-  <div
-    class="fixed inset-0 z-50 flex items-start justify-center bg-black/50 pt-24 px-4"
-    role="dialog"
-    aria-modal="true"
-    aria-label="Quick Launcher"
-    tabindex="-1"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) close();
-    }}
-    onkeydown={(e) => {
-      if (e.key === 'Escape') close();
-    }}
-  >
+<dialog
+  bind:this={dialog}
+  aria-label="Quick Launcher"
+  class="mx-auto mt-24 w-full max-w-xl overflow-hidden rounded-xl bg-transparent p-0 shadow-2xl backdrop:bg-black/50"
+  oncancel={close}
+  closedby="any"
+>
+  {#if open}
     <div class="w-full max-w-xl overflow-hidden rounded-xl border border-surface-200 bg-white shadow-2xl dark:border-surface-700 dark:bg-surface-800">
       <div class="flex items-center border-b border-surface-200 px-4 py-3 dark:border-surface-700">
         <svg class="mr-3 h-5 w-5 text-surface-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
@@ -180,6 +181,8 @@
         <input
           bind:this={inputEl}
           bind:value={query}
+          aria-label="Search pages and models"
+          oninput={() => selectedIdx = 0}
           type="text"
           placeholder="Jump to a model, fine-tuning job, or page…"
           class="w-full bg-transparent text-sm text-surface-900 placeholder-surface-400 focus:outline-none dark:text-surface-100"
@@ -187,7 +190,7 @@
         <kbd class="ml-2 rounded bg-surface-100 px-1.5 py-0.5 text-xs text-surface-500 dark:bg-surface-700 dark:text-surface-300">ESC</kbd>
       </div>
 
-      <div class="max-h-80 overflow-y-auto p-2">
+      <div id="launch-results" class="max-h-80 overflow-y-auto p-2">
         {#if filtered.length === 0}
           <div class="px-4 py-8 text-center text-sm text-surface-500 dark:text-surface-400">
             No matching pages or local models
@@ -217,5 +220,5 @@
         </div>
       {/if}
     </div>
-  </div>
-{/if}
+  {/if}
+</dialog>

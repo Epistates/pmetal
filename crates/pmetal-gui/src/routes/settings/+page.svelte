@@ -95,7 +95,11 @@
   </div>
 
   {#if !config}
-    <p class="text-surface-500" role="status">{configStore.error ?? 'Loading…'}</p>
+    {#if configStore.error}
+      <div role="alert" class="card card-body">{configStore.error} <button class="btn-secondary" onclick={() => configStore.load()}>Retry</button></div>
+    {:else}
+      <p role="status" class="text-surface-500">Loading preferences…</p>
+    {/if}
   {:else}
     {#each config.notes as note}
       <div class="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200" role="alert">
@@ -121,6 +125,7 @@
               class="rounded-lg border p-3 text-left {config.theme === theme.value ? 'border-primary-500 bg-primary-50 dark:bg-primary-900/30' : 'border-surface-200 dark:border-surface-700'}"
               onclick={() => setTheme(theme.value)}
             >
+              <span aria-hidden="true" class="theme-preview {theme.value}"><span></span></span>
               <span class="block text-sm font-medium">{theme.label}</span>
               <span class="block text-xs text-surface-500">{theme.description}</span>
             </button>
@@ -278,3 +283,10 @@
 >
   <p>Private and gated downloads stop working until you save a token again.</p>
 </ConfirmDialog>
+
+<style>
+  .theme-preview { display: block; background: white; border: 1px solid #8799bc60; border-left: 32px solid #101b30; border-radius: 6px; padding: 10px; margin-bottom: 10px; }
+  .theme-preview.dark { background: #1b2638; }
+  .theme-preview.system { background: linear-gradient(115deg, white 50%, #1b2638 50%); }
+  .theme-preview span { display: block; width: 34%; height: 5px; background: #397ff8; border-radius: 4px; box-shadow: 0 10px #8799bc80; margin-bottom: 12px; }
+</style>

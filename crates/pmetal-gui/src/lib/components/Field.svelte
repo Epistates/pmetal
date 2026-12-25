@@ -75,7 +75,7 @@
   let mediaSrc = $state<string | null>(null);
 
   $effect(() => {
-    const trimmed = value.trim();
+    const trimmed = value?.trim() ?? '';
     if (
       (widget === 'audio_file' || widget === 'image_file' || widget === 'video_file') &&
       trimmed.startsWith('/')

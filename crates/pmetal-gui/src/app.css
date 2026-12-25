@@ -3,18 +3,18 @@
 /* ── Theme ──────────────────────────────────────────────────────────────────── */
 
 @theme {
-  /* Primary colors — indigo for readability */
-  --color-primary-50: #eef2ff;
-  --color-primary-100: #e0e7ff;
-  --color-primary-200: #c7d2fe;
-  --color-primary-300: #a5b4fc;
-  --color-primary-400: #818cf8;
-  --color-primary-500: #6366f1;
-  --color-primary-600: #4f46e5;
-  --color-primary-700: #4338ca;
-  --color-primary-800: #3730a3;
-  --color-primary-900: #312e81;
-  --color-primary-950: #1e1b4b;
+  /* Primary colors — blue for readability */
+  --color-primary-50: #eff6ff;
+  --color-primary-100: #dbeafe;
+  --color-primary-200: #bdd9ff;
+  --color-primary-300: #92bdff;
+  --color-primary-400: #64a1ff;
+  --color-primary-500: #397ff8;
+  --color-primary-600: #215fd6;
+  --color-primary-700: #194eb5;
+  --color-primary-800: #193f91;
+  --color-primary-900: #1b3971;
+  --color-primary-950: #112146;
 
   /* Accent colors — warm copper/amber for PMetal branding */
   --color-accent-50: #fffbeb;
@@ -29,22 +29,22 @@
   --color-accent-900: #78350f;
   --color-accent-950: #451a03;
 
-  /* Surface colors for dark mode — zinc scale */
-  --color-surface-50: #fafafa;
-  --color-surface-100: #f4f4f5;
-  --color-surface-200: #e4e4e7;
-  --color-surface-300: #d4d4d8;
-  --color-surface-400: #a1a1aa;
-  --color-surface-500: #71717a;
-  --color-surface-600: #52525b;
-  --color-surface-700: #3f3f46;
-  --color-surface-800: #27272a;
-  --color-surface-900: #18181b;
-  --color-surface-950: #09090b;
+  /* Surface colors for dark mode — slate scale */
+  --color-surface-50: #f6f8fb;
+  --color-surface-100: #edf1f7;
+  --color-surface-200: #dfe5ee;
+  --color-surface-300: #c4cddc;
+  --color-surface-400: #95a2b6;
+  --color-surface-500: #65738a;
+  --color-surface-600: #48566c;
+  --color-surface-700: #303e54;
+  --color-surface-800: #1b2638;
+  --color-surface-900: #111a29;
+  --color-surface-950: #0b121f;
 
   /* Fonts */
-  --font-sans: 'Inter', system-ui, sans-serif;
-  --font-mono: 'JetBrains Mono', 'Menlo', monospace;
+  --font-sans: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --font-mono: ui-monospace, Menlo, monospace;
 
   /* Animation */
   --animate-pulse-slow: pulse 3s cubic-bezier(0.4, 0, 0.6, 1) infinite;
@@ -85,42 +85,42 @@ body {
 @layer components {
   .btn {
     @apply inline-flex items-center justify-center gap-2;
-    @apply px-4 py-2 rounded-lg font-medium;
-    @apply transition-all duration-150;
+    @apply px-3.5 py-2 rounded-lg text-sm font-medium;
+    @apply transition-colors duration-150;
     @apply focus:outline-none focus:ring-2 focus:ring-offset-2;
     @apply disabled:opacity-50 disabled:cursor-not-allowed;
   }
 
   .btn-primary {
-    @apply inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg font-medium transition-all duration-150 focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed;
+    @apply inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors duration-150 focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed;
     @apply bg-primary-600 text-white;
     @apply hover:bg-primary-700;
     @apply focus:ring-primary-500;
   }
 
   .btn-accent {
-    @apply inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg font-medium transition-all duration-150 focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed;
-    @apply bg-accent-500 text-white;
-    @apply hover:bg-accent-600;
+    @apply inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors duration-150 focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed;
+    @apply bg-accent-700 text-white;
+    @apply hover:bg-accent-800;
     @apply focus:ring-accent-400;
   }
 
   .btn-secondary {
-    @apply inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg font-medium transition-all duration-150 focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed;
-    @apply bg-surface-200 text-surface-900 dark:bg-surface-700 dark:text-surface-100;
-    @apply hover:bg-surface-300 dark:hover:bg-surface-600;
+    @apply inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors duration-150 focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed;
+    @apply bg-white border border-surface-300 text-surface-800 dark:bg-surface-800 dark:border-surface-600 dark:text-surface-100;
+    @apply hover:bg-surface-100 dark:hover:bg-surface-700;
     @apply focus:ring-surface-400;
   }
 
   .btn-danger {
-    @apply inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg font-medium transition-all duration-150 focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed;
+    @apply inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors duration-150 focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed;
     @apply bg-red-600 text-white;
     @apply hover:bg-red-700;
     @apply focus:ring-red-500;
   }
 
   .btn-ghost {
-    @apply inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg font-medium transition-all duration-150 focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed;
+    @apply inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors duration-150 focus:outline-none focus:ring-2 focus:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed;
     @apply text-surface-600 dark:text-surface-400;
     @apply hover:bg-surface-100 dark:hover:bg-surface-800;
     @apply focus:ring-surface-400;
@@ -141,24 +141,24 @@ body {
   }
 
   .card-header {
-    @apply px-6 py-4 border-b border-surface-200 dark:border-surface-700;
+    @apply px-5 py-3.5 border-b border-surface-200 dark:border-surface-700;
   }
 
   .card-body {
-    @apply p-6;
+    @apply p-5;
   }
 
   .card-footer {
-    @apply px-6 py-4 border-t border-surface-200 dark:border-surface-700;
+    @apply px-5 py-3.5 border-t border-surface-200 dark:border-surface-700;
   }
 
   .input {
-    @apply block w-full rounded-lg;
+    @apply block min-w-0 w-full rounded-lg text-sm;
     @apply bg-white dark:bg-surface-800;
     @apply border border-surface-300 dark:border-surface-600;
     @apply px-4 py-2;
     @apply text-surface-900 dark:text-surface-100;
-    @apply placeholder-surface-400 dark:placeholder-surface-500;
+    @apply placeholder-surface-500 dark:placeholder-surface-400;
     @apply focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-primary-500;
     @apply disabled:opacity-50 disabled:cursor-not-allowed;
   }
@@ -194,32 +194,6 @@ body {
 
   .badge-neutral {
     @apply inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-surface-100 text-surface-800 dark:bg-surface-700 dark:text-surface-200;
-  }
-
-  .nav-link {
-    @apply flex items-center gap-3 px-4 py-2.5 rounded-lg;
-    @apply text-surface-600 dark:text-surface-400;
-    @apply hover:bg-surface-100 dark:hover:bg-surface-800;
-    @apply hover:text-surface-900 dark:hover:text-surface-100;
-    @apply transition-colors duration-150;
-  }
-
-  .nav-link-active {
-    @apply bg-primary-50 dark:bg-primary-900/30;
-    @apply text-primary-700 dark:text-primary-300;
-    @apply hover:bg-primary-100 dark:hover:bg-primary-900/50;
-  }
-
-  .stat-card {
-    @apply bg-white dark:bg-surface-800 rounded-xl border border-surface-200 dark:border-surface-700 shadow-sm p-6;
-  }
-
-  .stat-value {
-    @apply text-3xl font-bold text-surface-900 dark:text-surface-100;
-  }
-
-  .stat-label {
-    @apply text-sm text-surface-500 dark:text-surface-400;
   }
 
   .progress-bar {
@@ -309,3 +283,60 @@ body {
 .markdown-content code.inline-code {
   @apply bg-surface-100 dark:bg-surface-700 text-surface-800 dark:text-surface-200 rounded px-1.5 py-0.5 text-xs font-mono;
 }
+
+/* Desktop workspace */
+html { font-size: 15px; accent-color: var(--color-primary-600); }
+html.dark { color-scheme: dark; }
+button:enabled, summary { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--color-primary-400); outline-offset: 2px; }
+.rail {
+  background: #101b30;
+  color: #c7d3e6;
+  width: 216px;
+  display: flex;
+  flex-direction: column;
+  font-size: 13px;
+  border-right: 1px solid #25334a;
+}
+.brand, .launcher, .rail nav a, .group-toggle, .toolbar {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+.brand { padding: 20px; font-size: 19px; letter-spacing: -.5px; font-weight: 650; color: white; }
+.launcher {
+  margin: 0 14px 14px;
+  padding: 7px 10px;
+  border: 1px solid #35425a;
+  background: #1c2a42;
+  border-radius: 8px;
+}
+.launcher kbd { margin-left: auto; font-size: 11px; color: #a9bad5; }
+.rail nav { padding: 0 12px; scrollbar-width: thin; scrollbar-color: #36465e transparent; }
+.rail nav section:first-child { margin-bottom: 12px; }
+.rail nav section:last-child { margin-top: 12px; border-top: 1px solid #293952; padding-top: 12px; }
+.rail nav a, .group-toggle { width: 100%; padding: 8px 11px; border-radius: 7px; font-weight: 500; margin: 2px 0; }
+.rail nav a svg { color: #95accd; }
+.rail nav a:hover, .launcher:hover, .group-toggle:hover { background: #20304b; color: white; }
+.rail nav a[aria-current] { color: white; background: #215fd6; }
+.rail nav a[aria-current] svg { color: white; }
+.group-toggle { justify-content: space-between; color: #a1b4cf; }
+.group-toggle[aria-expanded=true] svg { transform: rotate(90deg); }
+.rail footer { color: #a1b4cf; padding: 15px 20px; font-size: 11px; border-top: 1px solid #293952; }
+.toolbar { min-height: 52px; padding: 0 24px; border-bottom: 1px solid var(--color-border); background: white; font-size: 13px; }
+.dark .toolbar { background: var(--color-surface-800); }
+.toolbar a:hover { color: var(--color-primary-500); }
+#main-content > .space-y-6 { margin-inline: auto; width: 100%; max-width: 1520px; }
+#main-content > .max-w-3xl { max-width: 840px; }
+#main-content h1 { letter-spacing: -.035em; font-weight: 650; }
+#main-content h1 + p { font-size: 14px; max-width: 75ch; }
+.card { min-width: 0; box-shadow: 0 2px 4px #142e5606; }
+.card-header h2 { font-size: 15px; letter-spacing: -.015em; }
+.card-header a { font-size: 13px; font-weight: 500; }
+.card summary:hover { color: var(--color-primary-500); }
+.card details[open] > summary { border-bottom: 1px solid var(--color-border); }
+.dark .text-surface-500 { color: #a2b1c7; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}
+.stat-label { font-size: 13px; color: var(--color-text-secondary); }

@@ -37,6 +37,7 @@
   let copied = $state<string | null>(null);
 
   async function runProbe(path = probePath, method: 'GET' | 'POST' = probeMethod, body = probeBody) {
+    if (probing) return;
     probing = true;
     probeError = null;
     probePath = path;
@@ -83,12 +84,12 @@
 <div class="space-y-6">
   <div class="flex flex-wrap items-center justify-between gap-3">
     <div>
-      <h1 class="text-2xl font-bold text-surface-900 dark:text-surface-100">Serve Control</h1>
+      <h1 class="text-2xl font-bold text-surface-900 dark:text-surface-100">Servers</h1>
       <p class="text-surface-500 dark:text-surface-400 mt-1">
-        Monitor active PMetal OpenAI, Anthropic, Ollama, and multimodal API servers and probe endpoints live.
+        Manage local servers and test API endpoints.
       </p>
     </div>
-    <a href="/run/serve" class="btn-primary">Configure &amp; Launch Server</a>
+    <a href="/run/serve" class="btn-primary">New server</a>
   </div>
 
   <section class="card" aria-label="Managed server jobs">
@@ -96,7 +97,11 @@
       <h2 class="font-semibold">Managed Servers</h2>
       <span class="text-xs text-surface-500">{serveJobs.length} total</span>
     </div>
-    {#if serveJobs.length === 0}
+    {#if jobsStore.error}
+      <p role="alert" class="card-body text-sm">{jobsStore.error} <button class="btn-secondary btn-sm" onclick={() => jobsStore.refresh()}>Retry</button></p>
+    {:else if !jobsStore.loaded}
+      <p role="status" class="card-body text-sm">Checking servers…</p>
+    {:else if serveJobs.length === 0}
       <div class="p-6 text-sm text-surface-500">
         No server instances launched in this session yet.
         <a href="/run/serve" class="underline ml-1">Launch a server</a> to start serving local models.
@@ -130,7 +135,7 @@
                   Inspect port {parsePort(job.serve.url)}
                 </button>
               {/if}
-              <a href={`/jobs`} class="btn-ghost btn-sm">View logs</a>
+              <a href={`/jobs?id=${encodeURIComponent(job.id)}`} class="btn-ghost btn-sm">View logs</a>
               {#if job.state === 'running'}
                 <button type="button" class="btn-danger btn-sm" onclick={() => void jobsStore.stop(job.id)}>
                   Stop
@@ -145,13 +150,13 @@
 
   <section class="card" aria-label="Endpoint inspector">
     <div class="card-header flex flex-wrap items-center justify-between gap-3">
-      <h2 class="font-semibold">Local Endpoint Inspector</h2>
+      <h2 class="font-semibold">Endpoint inspector</h2>
       <div class="flex flex-wrap gap-1.5">
-        <button type="button" class="btn-secondary btn-sm" onclick={() => runProbe('/health', 'GET', '')}>/health</button>
-        <button type="button" class="btn-secondary btn-sm" onclick={() => runProbe('/v1/models', 'GET', '')}>/v1/models</button>
-        <button type="button" class="btn-secondary btn-sm" onclick={() => runProbe('/api/tags', 'GET', '')}>/api/tags</button>
-        <button type="button" class="btn-secondary btn-sm" onclick={() => runProbe('/v1/adapters', 'GET', '')}>/v1/adapters</button>
-        <button type="button" class="btn-secondary btn-sm" onclick={() => runProbe('/metrics', 'GET', '')}>/metrics</button>
+        <button type="button" class="btn-secondary btn-sm" disabled={probing} onclick={() => runProbe('/health', 'GET', '')}>/health</button>
+        <button type="button" class="btn-secondary btn-sm" disabled={probing} onclick={() => runProbe('/v1/models', 'GET', '')}>/v1/models</button>
+        <button type="button" class="btn-secondary btn-sm" disabled={probing} onclick={() => runProbe('/api/tags', 'GET', '')}>/api/tags</button>
+        <button type="button" class="btn-secondary btn-sm" disabled={probing} onclick={() => runProbe('/v1/adapters', 'GET', '')}>/v1/adapters</button>
+        <button type="button" class="btn-secondary btn-sm" disabled={probing} onclick={() => runProbe('/metrics', 'GET', '')}>/metrics</button>
         <button type="button" class="btn-ghost btn-sm" onclick={loadChatTest}>Chat POST preset</button>
       </div>
     </div>

@@ -32,7 +32,7 @@ const icons = {
   chip: 'M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m2 6h-2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9V9z',
   thumbs: 'M14 10h4.764a2 2 0 011.789 2.894l-3.5 7A2 2 0 0115.263 21h-4.017c-.163 0-.326-.02-.485-.06L7 20m7-10V5a2 2 0 00-2-2h-.095c-.5 0-.905.405-.905.905 0 .714-.211 1.412-.608 2.006L7 11v9m7-10h-2M7 20H5a2 2 0 01-2-2v-6a2 2 0 012-2h2.5',
   cloud: 'M3 15a4 4 0 004 4h9a5 5 0 10-.1-9.999 5.002 5.002 0 10-9.78 2.096A4.001 4.001 0 003 15z',
-  server: 'M5 12h14M12 5v14',
+  server: 'M3 4h18v6H3zM3 14h18v6H3zM6 7h1m-1 10h1',
   music: 'M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm12-3c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zM9 10l12-3',
   video: 'M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z',
   shield: 'M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z',
@@ -54,10 +54,14 @@ const job = (key: JobKey, label: string, sublabel: string | undefined, icon: str
 
 export const SECTIONS: NavSection[] = [
   {
-    title: 'Overview',
+    title: 'Workspace',
     items: [
       { path: '/', label: 'Dashboard', icon: icons.home },
-      { path: '/jobs', label: 'Jobs', sublabel: 'Everything running and run', icon: icons.list },
+      { path: '/jobs', label: 'Jobs', sublabel: 'Progress, logs and results', icon: icons.list },
+      { path: '/inference', label: 'Chat', sublabel: 'Talk to a model', icon: icons.chat },
+      { path: '/serve', label: 'Servers', sublabel: 'Live server & endpoints', icon: icons.server },
+      { path: '/models', label: 'Models', sublabel: 'On this Mac and the Hub', icon: icons.box },
+      { path: '/datasets', label: 'Datasets', sublabel: 'Workbench & Hub', icon: icons.db },
     ],
   },
   {
@@ -77,23 +81,14 @@ export const SECTIONS: NavSection[] = [
   {
     title: 'Run',
     items: [
-      { path: '/inference', label: 'Chat', sublabel: 'Talk to a model', icon: icons.chat },
-      { path: '/serve', label: 'Serve Control', sublabel: 'Live server & endpoints', icon: icons.server },
       job('serve', 'Serve', 'Launch API server', icons.server),
       job('dflash', 'DFlash', 'Speculative decoding', icons.bolt),
-      job('speak', 'Speak', 'Text to speech', icons.speaker),
-      job('transcribe', 'Transcribe', 'Speech to text', icons.mic),
+      job('speak', 'Speak', 'Text to speech · Qwen or Epichord', icons.speaker),
+      job('transcribe', 'Transcribe', 'Speech to text · ASR or Epichord', icons.mic),
       job('image', 'Image', 'FLUX.1 text-to-image', icons.image),
       job('upscale', 'Upscale', 'Image super-resolution', icons.image),
       job('video', 'Video', 'Wan2.2 & LTX-Video', icons.video),
       job('compose', 'Compose', 'Music generation', icons.music),
-    ],
-  },
-  {
-    title: 'Library',
-    items: [
-      { path: '/models', label: 'Models', sublabel: 'On this Mac and the Hub', icon: icons.box },
-      { path: '/datasets', label: 'Datasets', sublabel: 'Workbench & Hub', icon: icons.db },
     ],
   },
   {
@@ -116,12 +111,12 @@ export const SECTIONS: NavSection[] = [
       job('bench', 'Benchmark', 'Training throughput', icons.music),
       job('bench_workload', 'Workload', 'Inference & training', icons.music),
       job('bench_corpus', 'Corpus', 'Multi-prompt benchmark', icons.chart),
-      job('bench_gen', 'Gen Speed', 'Decode tokens/sec', icons.bolt),
+      job('bench_gen', 'Decode speed', 'Benchmark tokens/s', icons.chart),
       job('bench_gdn', 'GDN Kernel', 'Gated DeltaNet kernels', icons.chip),
     ],
   },
   {
-    title: 'Cluster & Plugins',
+    title: 'Infrastructure',
     items: [
       { path: '/cluster', label: 'Cluster', sublabel: 'TB5 RDMA & placement', icon: icons.chip },
       job('cluster_up', 'Cluster Up', 'Start distributed node', icons.server),

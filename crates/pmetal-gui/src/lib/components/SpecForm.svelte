@@ -28,6 +28,10 @@
   let { form, values = $bindable(), issues = {}, hidden = [] }: Props = $props();
 
   let filter = $state('');
+  let expandAll = $state(false);
+  $effect(() => {
+    if (Object.keys(issues).length) filter = '';
+  });
   const uid = $derived(`spec-${form.key}`);
 
   // ── Resolved profiles for all model fields in this form ───────────────────
@@ -78,6 +82,8 @@
       resolvedProfiles.student ??
       null,
   );
+
+  const epichord = $derived(values.epichord === 'true' && (form.key === 'speak' || form.key === 'transcribe'));
 
   const visibleHidden = $derived.by(() => {
     const out = new Set(hidden);
@@ -181,6 +187,7 @@
   }
 
   function dynamicOptionsFor(fieldName: string): string[] | undefined {
+    if (epichord && (fieldName === 'voice' || fieldName === 'language')) return undefined;
     if (!activeProfile) return undefined;
     if (fieldName === 'voice' && activeProfile.capabilities.voices.length > 0) {
       return activeProfile.capabilities.voices;
@@ -196,7 +203,7 @@
 
   function open(group: { required: boolean; fields: { name: string }[] }): boolean {
     return (
-      group.required ||
+      expandAll || group.required ||
       filter.trim() !== '' ||
       group.fields.some((f) => f.name in issues)
     );
@@ -232,8 +239,21 @@
       placeholder="Find an option…"
       bind:value={filter}
     />
+    <button type="button" aria-pressed={expandAll} class="btn-secondary btn-sm shrink-0" onclick={() => expandAll = !expandAll}>
+      {expandAll ? 'Essential groups' : 'Expand all'}
+    </button>
     <button type="button" class="btn-ghost btn-sm shrink-0" onclick={reset}>Reset all</button>
   </div>
+
+  {#if epichord}
+    <div class="rounded-lg bg-primary-50 p-3 text-sm text-primary-800 dark:bg-primary-950 dark:text-primary-200">
+      {#if form.key === 'speak'}
+        Choose a local Kokoro-82M snapshot. Enter a voice such as <code>af_heart</code> or use the model default. Speed ranges from 0.5 to 2.0.
+      {:else}
+        Choose a local Cohere Transcribe 2.0 snapshot. Use a language code such as <code>en</code> and select JSON for word times.
+      {/if}
+    </div>
+  {/if}
 
   {#if activeProfile && activeProfile.category !== 'unknown'}
     <div class="flex flex-wrap items-center gap-1.5 rounded-lg border border-surface-200 dark:border-surface-700 bg-surface-50 dark:bg-surface-800/60 px-3 py-2 text-xs">

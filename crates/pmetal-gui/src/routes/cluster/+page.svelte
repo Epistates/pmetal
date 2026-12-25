@@ -75,29 +75,29 @@
     <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
       <div class="card card-body">
         <p class="stat-label">Local GPU</p>
-        <p class="text-base font-semibold mt-1">{deviceStore.info.gpu_name}</p>
+        <p class="text-sm font-semibold mt-1 break-words">{deviceStore.info.gpu_name}</p>
       </div>
       <div class="card card-body">
         <p class="stat-label">Unified Memory</p>
-        <p class="text-base font-semibold mt-1">{deviceStore.info.total_memory_formatted}</p>
+        <p class="text-sm font-semibold mt-1 break-words">{deviceStore.info.total_memory_formatted}</p>
       </div>
       <div class="card card-body">
         <p class="stat-label">RDMA Status</p>
-        <p class="text-base font-semibold mt-1">{deviceStore.info.rdma_status}</p>
+        <p class="text-sm font-semibold mt-1 break-words">{deviceStore.info.rdma_status}</p>
       </div>
       <div class="card card-body">
         <p class="stat-label">RDMA Interfaces</p>
-        <p class="text-base font-semibold mt-1">
+        <p class="text-sm font-semibold mt-1 break-words">
           {deviceStore.info.rdma_interfaces.length ? deviceStore.info.rdma_interfaces.join(', ') : 'None'}
         </p>
       </div>
     </div>
   {/if}
 
-  <div class="grid grid-cols-1 gap-6 xl:grid-cols-2">
+  <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
     <section class="card" aria-label="Cluster topology status">
       <div class="card-header flex flex-wrap items-center justify-between gap-2">
-        <h2 class="font-semibold">Cluster Topology (`pmetal cluster status`)</h2>
+        <h2 class="font-semibold">Cluster topology</h2>
         <div class="flex items-center gap-3">
           <label class="flex items-center gap-1.5 text-xs cursor-pointer">
             <input type="checkbox" class="rounded" bind:checked={discover} />
@@ -121,7 +121,7 @@
 
     <section class="card" aria-label="Shard placement planner">
       <div class="card-header">
-        <h2 class="font-semibold">Placement Planner (`pmetal cluster preview`)</h2>
+        <h2 class="font-semibold">Placement planner</h2>
       </div>
       <form class="card-body space-y-4" onsubmit={computePlacement}>
         <div>

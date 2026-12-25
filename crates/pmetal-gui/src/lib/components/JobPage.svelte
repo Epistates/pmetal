@@ -20,7 +20,15 @@
 
   const form = $derived(formsStore.get(kind));
   const jobs = $derived(jobsStore.of(kind));
-  const binaryError = $derived(configStore.config?.pmetal_binary_error ?? null);
+  const binaryError = $derived.by(() => {
+    const config = configStore.config;
+    if (config?.pmetal_binary_error) return config.pmetal_binary_error;
+    const cli = config?.binary_info;
+    if (form && cli?.subcommands.length && !cli.subcommands.includes(form.subcommand)) {
+      return `${cli.path} (${cli.version ?? 'unknown version'}) does not include “${form.subcommand}”. Open the current PMetal app or set PMETAL_BIN to a full CLI build and restart.`;
+    }
+    return null;
+  });
 
   let values = $state<Record<string, string>>({});
   let issues = $state<Record<string, string>>({});
@@ -28,7 +36,7 @@
   let submitting = $state(false);
   let selectedId = $state<string | null>(null);
   let activeRecipeId = $state<string | null>(null);
-  let loadedKind = '';
+  let loadedKind = $state('');
 
   const recipes = $derived(recipesFor(kind));
 
@@ -42,7 +50,6 @@
   $effect(() => {
     const current = form;
     if (!current || loadedKind === current.key) return;
-    loadedKind = current.key;
     const next = defaultsOf(current);
     try {
       const saved = JSON.parse(localStorage.getItem(`pmetal.form.${current.key}`) ?? '{}');
@@ -72,6 +79,7 @@
       }
     }
     values = next;
+    loadedKind = current.key;
     activeRecipeId = null;
     issues = {};
     formError = null;
@@ -127,14 +135,23 @@
     selected ? (selected.result?.output_path ?? selected.output ?? values.output ?? '') : '',
   );
 
+  // Keep the native settings in the form when switching engines. Send only
+  // Epichord controls so hidden values from a previous job cannot leak through.
+  const nativeOnly = $derived(values.epichord !== 'true' ? [] :
+    kind === 'transcribe' ? ['no_punctuation', 'prompt', 'aligner'] :
+    kind === 'speak' ? ['language', 'instructions', 'reference', 'reference_text',
+      'temperature', 'top_p', 'top_k', 'repetition_penalty', 'max_frames', 'text_input', 'seed'] : []);
+
   async function submit(e: Event) {
     e.preventDefault();
-    if (!form || submitting) return;
+    if (!form || submitting || binaryError) return;
     submitting = true;
     formError = null;
     issues = {};
     try {
-      const job = await jobsStore.start(kind, values as never);
+      const submitted = { ...values };
+      for (const key of nativeOnly) delete submitted[key];
+      const job = await jobsStore.start(kind, submitted as never);
       selectedId = job.id;
       try {
         localStorage.setItem(storageKey, JSON.stringify(values));
@@ -167,6 +184,7 @@
       <p class="text-sm text-surface-500 mt-1">
         {formsStore.error ?? `This version of PMetal has no job called “${kind}”.`}
       </p>
+      {#if formsStore.error}<button class="btn-secondary mt-3" onclick={() => formsStore.load()}>Reload forms</button>{/if}
     </div>
   {:else}
     <div>
@@ -187,7 +205,7 @@
             <div class="rounded-lg border border-surface-200 dark:border-surface-700 bg-surface-50/70 dark:bg-surface-900/40 p-3 space-y-2">
               <div class="flex items-center justify-between gap-2">
                 <span class="text-xs font-semibold uppercase tracking-wide text-surface-600 dark:text-surface-300">
-                  1-Click Recipes
+                  Presets
                 </span>
                 {#if activeRecipeId}
                   {const activeRecipe = $derived(recipes.find((r) => r.id === activeRecipeId))}
@@ -219,13 +237,17 @@
               </div>
             </div>
           {/if}
-          <SpecForm {form} bind:values {issues} />
+          <!-- Field effects run before parent effects. Mount only after defaults,
+               saved values and URL overrides are available. -->
+          {#if loadedKind === form.key}
+            <SpecForm {form} bind:values {issues} hidden={nativeOnly} />
+          {/if}
         </div>
-        <div class="card-footer space-y-3">
+        <div class="card-footer space-y-3 sticky bottom-0 rounded-b-xl bg-white dark:bg-surface-800">
           {#if formError}
             <p role="alert" class="text-sm text-red-600 dark:text-red-400">{formError}</p>
           {/if}
-          <button type="submit" class="btn-primary w-full" disabled={submitting || !!binaryError}>
+          <button type="submit" class="btn-primary w-full" disabled={loadedKind !== form.key || submitting || !!binaryError}>
             {submitting ? 'Starting…' : `Start ${form.label.toLowerCase()}`}
           </button>
         </div>
@@ -271,10 +293,9 @@
           {/key}
         {:else}
           <div class="card card-body text-center text-surface-500">
-            <p class="font-medium text-surface-700 dark:text-surface-300">Nothing has run here yet.</p>
+            <p class="font-medium text-surface-700 dark:text-surface-300">Run monitor</p>
             <p class="text-sm mt-1">
-              Fill in the settings and start. Progress, output and the result appear here, and the
-              run carries on if you leave this page.
+              Progress, logs and results will appear here. You can switch pages while the job runs.
             </p>
           </div>
         {/if}

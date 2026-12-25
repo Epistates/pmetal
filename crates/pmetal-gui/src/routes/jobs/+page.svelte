@@ -1,19 +1,22 @@
 <script lang="ts">
+  import { page } from '$app/state';
   import { jobsStore } from '#lib/jobs.svelte.js';
   import JobMonitor from '#lib/components/JobMonitor.svelte';
   import { formatDuration, getStatusBadgeClass, stateLabel } from '#lib/utils.js';
 
   type Filter = 'all' | 'active' | 'finished';
   let filter = $state<Filter>('all');
+  let query = $state('');
   let selectedId = $state<string | null>(null);
 
   const jobs = $derived(
     jobsStore.jobs.filter((j) => {
       const active = j.state === 'running' || j.state === 'stopping';
+      if (![j.label, j.title, j.kind].some(t => t?.toLowerCase().includes(query.trim().toLowerCase()))) return false;
       return filter === 'all' || (filter === 'active' ? active : !active);
     }),
   );
-  const selected = $derived(jobsStore.get(selectedId));
+  const selected = $derived(jobs.find(j => j.id === (selectedId ?? page.url.searchParams.get('id'))) ?? jobs[0]);
 
   const filters: { value: Filter; label: string }[] = [
     { value: 'all', label: 'All' },
@@ -23,12 +26,11 @@
 </script>
 
 <div class="space-y-6">
-  <div class="flex items-end justify-between">
+  <div class="flex flex-wrap items-center justify-between gap-3">
     <div>
       <h1 class="text-2xl font-bold text-surface-900 dark:text-surface-100">Jobs</h1>
       <p class="text-surface-500 dark:text-surface-400 mt-1">
-        Everything PMetal is running or has run since it was opened. Jobs carry on while you use
-        other pages, and are stopped when you quit.
+        Jobs run across pages until you quit PMetal.
       </p>
     </div>
     <div class="flex gap-1" role="group" aria-label="Show">
@@ -56,14 +58,15 @@
     <div class="card card-body text-center">
       <p class="font-medium text-surface-800 dark:text-surface-200">No jobs yet.</p>
       <p class="mt-1 text-sm text-surface-500">
-        Start one from Train, Run, Tools or Measure in the sidebar; it will appear here.
+        Start a job from the sidebar to track progress here.
       </p>
     </div>
   {:else}
-    <div class="grid grid-cols-1 gap-6 xl:grid-cols-5">
-      <div class="card xl:col-span-2 self-start">
+    <input class="input max-w-sm" type="search" aria-label="Search jobs" placeholder="Search jobs by model or task…" bind:value={query} />
+    <div class="grid grid-cols-1 gap-6 lg:grid-cols-5">
+      <div class="card lg:col-span-2 self-start">
         {#if jobs.length === 0}
-          <p class="p-6 text-sm text-surface-500">No {filter === 'active' ? 'running' : 'finished'} jobs.</p>
+          <p class="p-6 text-sm text-surface-500">No jobs match this filter.</p>
         {:else}
           <ul class="divide-y divide-surface-200 dark:divide-surface-700" aria-label="Jobs">
             {#each jobs as job (job.id)}
@@ -93,7 +96,7 @@
         {/if}
       </div>
 
-      <div class="xl:col-span-3 min-w-0">
+      <div class="lg:col-span-3 min-w-0">
         {#if selected}
           {#key selected.id}
             <JobMonitor job={selected} onremoved={() => (selectedId = null)} />

@@ -402,14 +402,17 @@ let unlisteners: (() => void)[] = [];
 /** Load stores concurrently without blocking the UI shell; listen first. */
 export async function initializeStores() {
   // Listen first, so nothing that happens while loading is missed.
-  unlisteners.push(
-    await api.onJobUpdate((job) => jobsStore.upsert(job)),
-    await api.onJobOutput((e) => jobsStore.appendOutput(e.job_id, e.lines)),
-    await api.onJobsResync(() => void jobsStore.refresh()),
-    await api.onDownloadUpdate((d) => downloadsStore.update(d)),
-    await api.onModelsUpdated(() => void modelsStore.reload()),
-    await api.onDatasetsUpdated(() => void datasetsStore.reloadCached()),
-  );
+  const subscriptions = await Promise.allSettled([
+    api.onJobUpdate((job) => jobsStore.upsert(job)),
+    api.onJobOutput((e) => jobsStore.appendOutput(e.job_id, e.lines)),
+    api.onJobsResync(() => void jobsStore.refresh()),
+    api.onDownloadUpdate((d) => downloadsStore.update(d)),
+    api.onModelsUpdated(() => void modelsStore.reload()),
+    api.onDatasetsUpdated(() => void datasetsStore.reloadCached()),
+  ]);
+  for (const result of subscriptions) {
+    if (result.status === 'fulfilled') unlisteners.push(result.value);
+  }
   await Promise.allSettled([
     configStore.load(),
     formsStore.load(),
@@ -419,6 +422,8 @@ export async function initializeStores() {
     datasetsStore.loadCached(),
     deviceStore.refresh(),
   ]);
+  const failure = subscriptions.find((r) => r.status === 'rejected');
+  if (failure) throw failure.reason;
 }
 
 export function cleanupStores() {

@@ -10,6 +10,10 @@
   import type { DatasetRecipeMode, DatasetToolRequest, DocIngestReport } from '#lib/api.js';
   import { formatBytes, formatEta, getStatusBadgeClass } from '#lib/utils.js';
 
+  let localQuery = $state('');
+  const localDatasets = $derived(datasetsStore.cached.filter(d =>
+    [d.name, d.path].some(v => v.toLowerCase().includes(localQuery.trim().toLowerCase()))
+  ));
   let query = $state('');
   let downloadError = $state<string | null>(null);
 
@@ -170,7 +174,7 @@
     </section>
   {/if}
 
-  <div class="grid grid-cols-1 gap-6 xl:grid-cols-2">
+  <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
     <section class="card self-start" aria-label="Datasets on this Mac">
       <div class="card-header flex items-center justify-between gap-2">
         <h2 class="font-semibold">On this Mac</h2>
@@ -178,21 +182,28 @@
           {datasetsStore.loading ? 'Scanning…' : 'Rescan'}
         </button>
       </div>
-      {#if (datasetsStore.loading || !datasetsStore.loaded) && datasetsStore.cached.length === 0}
+      {#if datasetsStore.cached.length}
+        <div class="px-5 pt-4">
+          <input class="input" aria-label="Filter local datasets" type="search" placeholder="Filter by name or path…" bind:value={localQuery} />
+        </div>
+      {/if}
+      {#if datasetsStore.loading && datasetsStore.cached.length === 0}
         <div class="flex items-center gap-2.5 p-6 text-surface-500" role="status">
           <div class="w-4 h-4 border-2 border-accent-500 border-t-transparent rounded-full animate-spin"></div>
           <span>Scanning cached datasets…</span>
         </div>
       {:else if datasetsStore.cached.length === 0}
-        <p class="p-6 text-sm text-surface-500">No datasets downloaded yet. Find one on the right.</p>
+        <p class="p-6 text-sm text-surface-500">{datasetsStore.error && !datasetsStore.loaded ? 'Local scan failed. Try Rescan.' : 'Download a dataset from Hugging Face to see it here.'}</p>
       {:else}
         <ul class="divide-y divide-surface-200 dark:divide-surface-700">
-          {#each datasetsStore.cached as dataset (dataset.path)}
+          {#each localDatasets as dataset (dataset.path)}
             <li class="px-6 py-3">
-              <p class="text-sm font-medium">{dataset.name}</p>
+              <p class="text-sm font-medium break-all">{dataset.name}</p>
               <p class="text-xs text-surface-500">{dataset.size_formatted}</p>
               <p class="break-all font-mono text-xs text-surface-400">{dataset.path}</p>
             </li>
+          {:else}
+            <li class="card-body text-sm text-surface-500">No matching datasets.</li>
           {/each}
         </ul>
       {/if}

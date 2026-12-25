@@ -11,6 +11,9 @@ field, its default and its range are the command line's own.
 
 ## Pages
 
+The sidebar keeps Jobs, Chat, Servers, Models and Datasets visible. Expand a group to
+browse its tools or use ⌘K to find a page or local model.
+
 | Page | Description |
 |------|-------------|
 | **Dashboard** | Models on this Mac, what is running, the device |
@@ -21,6 +24,7 @@ field, its default and its range are the command line's own.
 | **Tools** | Merge, fuse an adapter, quantize, importance matrix (`imatrix`), write an Ollama Modelfile, pack experts |
 | **Measure** | Perplexity, training throughput, a real workload |
 | **Advanced** | MTP and draft training, diffusion LoRA, tokenize, vocode, decide |
+| **Infrastructure** | Cluster topology, placement, node startup, native plugins and MCP servers |
 | **Settings** | Theme, Hugging Face token (Keychain), model folders |
 
 A job page is `/run/<job>` (`/run/train`, `/run/serve`, ...), one component for all of them.
@@ -55,6 +59,9 @@ bun tauri dev
 # Checks
 bun run check      # svelte-check, strict TypeScript
 bun test           # form helpers, chart, sidebar, component renders
+bun run build
+bun run playwright-core install webkit
+node test/navigation.mjs  # built routes in WebKit with simulated native IPC
 cargo test --manifest-path src-tauri/Cargo.toml
 
 # Build production binary
@@ -110,10 +117,16 @@ five times a second. Quitting asks first if jobs run, then stops them; a trainin
 adapter on the way.
 
 The `pmetal` binary is found by `pmetal_supervisor::locate_pmetal_binary`: `PMETAL_BIN`, else the
-one beside the app (the release bundle carries it as a sidecar), else `~/.cargo/bin`,
+one beside the app (the release bundle carries it as a sidecar), a workspace debug or release build,
+`~/.cargo/bin`, `/Applications/PMetal.app/Contents/MacOS/pmetal`,
 `/opt/homebrew/bin`, `/usr/local/bin` or `PATH`. `just build-gui-bundle` reproduces the release
 bundle locally. The Models and Datasets pages read the Hub cache and search the Hub through
 `pmetal-hub` (`pmetal_hub::local`, `search_models`, `search_datasets`), as the other surfaces do.
+
+For development, run `cargo build --locked -p pmetal --features serve,mcp` before starting
+the GUI. This keeps the job commands, including ACE Music Compose, in sync with the forms.
+For Epichord speech, also run [the staging script](../../docs/models/speech.md#epichord-local-inference)
+before using speech. The workspace debug CLI finds the staged worker under `target/`.
 
 ### Chat
 

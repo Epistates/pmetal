@@ -1,6 +1,7 @@
 <script lang="ts">
   import '../app.css';
-  import { onMount, onDestroy } from 'svelte';
+  import { onMount, onDestroy, tick } from 'svelte';
+  import { afterNavigate } from '$app/navigation';
   import { page } from '$app/state';
   import { initializeStores, cleanupStores, configStore, deviceStore, formsStore } from '#lib/stores.svelte.js';
   import { jobsStore } from '#lib/jobs.svelte.js';
@@ -36,15 +37,7 @@
     };
     mq.addEventListener('change', onChange);
 
-    (async () => {
-      try {
-        stopListening = await onAppQuitting(() => (quitting = true));
-        await initializeStores();
-      } catch (e) {
-        console.error('Failed to initialize stores:', e);
-        initError = e instanceof Error ? e.message : String(e);
-      }
-    })();
+    void connect();
 
     return () => mq.removeEventListener('change', onChange);
   });
@@ -54,16 +47,31 @@
     stopListening?.();
   });
 
-  function isActive(path: string): boolean {
-    const pathname = page.url.pathname;
-    return path === '/' ? pathname === '/' : pathname === path || pathname.startsWith(`${path}/`);
+  let connecting = $state(false);
+  async function connect() {
+    if (connecting) return;
+    connecting = true;
+    cleanupStores();
+    const results = await Promise.allSettled([
+      initializeStores(),
+      stopListening ? Promise.resolve() : onAppQuitting(() => (quitting = true)).then(fn => { stopListening = fn; }),
+    ]);
+    const failure = results.find(r => r.status === 'rejected');
+    initError = failure ? String(failure.reason) : null;
+    connecting = false;
   }
 
-  const title = $derived.by(() => {
-    const items = SECTIONS.flatMap((s) => s.items);
-    const item = items.find((i) => isActive(i.path));
-    const kind = /^\/run\/(.+)$/.exec(page.url.pathname)?.[1];
-    return item?.label ?? (kind ? formsStore.get(kind)?.label : undefined) ?? 'PMetal';
+  const current = $derived(SECTIONS.find(s => s.items.some(i => i.path === page.url.pathname)));
+  const title = $derived(current?.items.find(i => i.path === page.url.pathname)?.label
+    ?? formsStore.get(page.params.kind ?? '')?.label ?? 'PMetal');
+  let expanded = $state<Record<string, boolean>>({});
+  let content: HTMLElement;
+  afterNavigate(() => {
+    if (current) expanded[current.title] = true;
+    content?.scrollTo(0, 0);
+    void tick().then(() => {
+      document.querySelector('.rail a[aria-current="page"]')?.scrollIntoView({ block: 'nearest' });
+    });
   });
 
   async function toggleTheme() {
@@ -76,92 +84,83 @@
   }
 </script>
 
-<a
-  href="#main-content"
-  class="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:m-2 focus:rounded focus:bg-white focus:px-3 focus:py-2 focus:text-sm dark:focus:bg-surface-800"
->
-  Skip to content
-</a>
-
-<div class="flex h-screen overflow-hidden bg-surface-50 dark:bg-surface-900">
-  <aside class="w-64 flex flex-col bg-white dark:bg-surface-800 border-r border-surface-200 dark:border-surface-700">
-    <div class="h-16 flex items-center px-6 border-b border-surface-200 dark:border-surface-700">
-      <div class="flex items-center gap-3">
-        <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-accent-500 to-orange-600 flex items-center justify-center shadow-sm" aria-hidden="true">
-          <span class="text-white font-bold text-lg">P</span>
-        </div>
-        <span class="text-xl font-bold text-surface-900 dark:text-surface-100">PMetal</span>
-      </div>
-    </div>
-
-    <nav class="flex-1 p-4 space-y-4 overflow-y-auto scrollbar-thin" aria-label="Main navigation">
-      {#each SECTIONS as section (section.title)}
-        <div>
-          <p class="px-4 mb-1 text-xs font-semibold uppercase tracking-wider text-surface-400 dark:text-surface-500">
-            {section.title}
-          </p>
-          <div class="space-y-0.5">
+<svelte:head><title>{title} · PMetal</title></svelte:head>
+<a href="#main-content" class="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:bg-white focus:text-black">Skip to content</a>
+<div class="flex h-screen overflow-hidden">
+  <aside class="rail">
+    <a href="/" class="brand">
+      <svg width="30" height="30" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <path d="M2 10 16 3l14 7-14 7z" fill="#94ceff"/>
+        <path d="m2 16 4-2 10 5 10-5 4 2-14 7z" fill="#569bff"/>
+        <path d="m2 22 4-2 10 5 10-5 4 2-14 7z" fill="#3570ed"/>
+      </svg>
+      PMetal
+    </a>
+    <button class="launcher" aria-label="Open Quick Launcher" onclick={() => launcherOpen = true}>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+      Search <kbd>⌘K</kbd>
+    </button>
+    <nav aria-label="Main navigation" class="flex-1 overflow-y-auto">
+      {#each SECTIONS as section, index (section.title)}
+        {const fixed = $derived(index === 0 || section.title === 'App')}
+        {const visible = $derived(fixed || expanded[section.title] === true)}
+        <section>
+          {#if !fixed}
+            <button class="group-toggle" aria-expanded={visible} onclick={() => expanded[section.title] = !visible}>
+              {section.title}
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>
+            </button>
+          {/if}
+          {#if visible}
             {#each section.items as item (item.path)}
-              <a
-                href={item.path}
-                class="nav-link {isActive(item.path) ? 'nav-link-active' : ''}"
-                aria-current={isActive(item.path) ? 'page' : undefined}
-              >
-                <svg class="w-5 h-5 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={item.icon} />
+              <a href={item.path} title={item.sublabel} aria-current={page.url.pathname === item.path ? 'page' : undefined}>
+                <svg width="17" height="17" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.7" d={item.icon} />
                 </svg>
-                <div class="min-w-0 flex-1">
-                  <div class="font-medium leading-tight">{item.label}</div>
-                  {#if item.sublabel}
-                    <div class="text-xs opacity-60 leading-tight mt-0.5">{item.sublabel}</div>
-                  {/if}
-                </div>
-                {#if item.path === '/jobs' && running > 0}
-                  <span class="badge-primary" aria-label={`${running} running`}>{running}</span>
-                {/if}
+                {item.label}
+                {#if item.path === '/jobs' && running}<span class="ml-auto">{running}</span>{/if}
               </a>
             {/each}
-          </div>
-        </div>
+          {/if}
+        </section>
       {/each}
     </nav>
-
-    <div class="p-4 border-t border-surface-200 dark:border-surface-700">
-      <div class="text-xs text-surface-400 dark:text-surface-500">
-        PMetal{version ? ` v${version}` : ''} · Apple Silicon
-      </div>
-    </div>
+    <footer>{deviceStore.info?.gpu_name ?? 'Apple Silicon'}{version ? ' · v' + version : ''}</footer>
   </aside>
 
-  <main class="flex-1 flex flex-col overflow-hidden">
-    <header class="h-16 flex items-center justify-between px-6 bg-white dark:bg-surface-800 border-b border-surface-200 dark:border-surface-700">
-      <div class="text-lg font-semibold text-surface-900 dark:text-surface-100">{title}</div>
-      <div class="flex items-center gap-4">
-        <button
-          class="btn-ghost btn-sm flex items-center gap-1.5 text-xs text-surface-500 dark:text-surface-400"
-          aria-label="Open Quick Launcher"
-          onclick={() => (launcherOpen = true)}
-        >
-          <span>Quick Launch</span>
-          <kbd class="rounded bg-surface-100 px-1.5 py-0.5 text-[11px] dark:bg-surface-700">⌘K</kbd>
-        </button>
-        <button class="btn-ghost btn-sm" aria-label="Toggle dark mode" onclick={toggleTheme}>
-          <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
-          </svg>
-        </button>
-      </div>
+  <main class="flex-1 min-w-0 flex flex-col overflow-hidden">
+    <header class="toolbar">
+      <span class="text-surface-500">{current?.title ?? 'Workspace'}</span>
+      <span aria-hidden="true" class="text-surface-400">/</span>
+      <strong>{title}</strong>
+      <a href="/jobs" class="ml-auto flex items-center gap-2">
+        <span class="size-2 rounded-full {running ? 'bg-emerald-500' : 'bg-surface-400'}"></span>
+        {jobsStore.error ? 'Jobs unavailable' : !jobsStore.loaded ? 'Checking jobs…' : running ? running + ' running' : 'Idle'}
+      </a>
+      <button class="btn-ghost btn-sm" aria-label="Toggle dark mode" onclick={toggleTheme}>
+        <svg width="17" height="17" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+          <path stroke-width="2" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
+        </svg>
+      </button>
     </header>
-
     <QuickLauncher bind:open={launcherOpen} />
-
-    <div class="flex-1 overflow-y-auto scrollbar-thin p-6" id="main-content" tabindex="-1">
-      {#if initError}
-        <div class="mb-4 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200" role="alert">
-          PMetal could not finish loading: {initError}. Some pages may be empty; restart the app if this keeps happening.
-        </div>
-      {/if}
-      {@render children()}
+    {#if initError}
+      <div class="flex items-center justify-between bg-amber-100 text-amber-950 px-5 py-2 text-sm" role="alert">
+        <span class="truncate" title={initError}>Some live updates are unavailable. {initError}</span>
+        <button class="btn-secondary btn-sm" disabled={connecting} onclick={connect}>Reconnect</button>
+      </div>
+    {/if}
+    <div bind:this={content} class="flex-1 min-h-0 overflow-y-auto scrollbar-thin {page.url.pathname === '/inference' ? '' : 'p-6'}" id="main-content" tabindex="-1">
+      <svelte:boundary>
+        {@render children()}
+        {#snippet failed(error, reset)}
+          <div role="alert" class="card card-body m-6">
+            <h1>Couldn’t display {title}</h1>
+            <p class="my-3 text-sm break-words">{String(error)}</p>
+            <button class="btn-primary" onclick={reset}>Try again</button>
+          </div>
+        {/snippet}
+      </svelte:boundary>
     </div>
   </main>
 
