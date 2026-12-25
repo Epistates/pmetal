@@ -91,7 +91,8 @@ jobs:
     needs: [changes, lint]
     if: ${{ !cancelled() && needs.changes.outputs.python != 'false' && needs.lint.result != 'failure' && needs.lint.result != 'cancelled' }}
     runs-on: macos-latest
-    timeout-minutes: 50
+    # Cold wheel builds and interpreter tests took 46 minutes on macOS.
+    timeout-minutes: 90
     env:
       # Keep panic="unwind" from [profile.wheel] and static MLX, while skipping
       # fat LTO in CI so linking completes in minutes instead of 40+ minutes.

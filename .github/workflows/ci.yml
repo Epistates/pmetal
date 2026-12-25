@@ -179,7 +179,8 @@ jobs:
     needs: [changes, deny, gui-frontend]
     if: ${{ !cancelled() && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.gui_rust == 'true') && needs.deny.result != 'failure' && needs.deny.result != 'cancelled' && needs.gui-frontend.result != 'failure' && needs.gui-frontend.result != 'cancelled' }}
     runs-on: macos-latest
-    timeout-minutes: 60
+    # On a cold arm64 runner, compilation alone can exceed an hour.
+    timeout-minutes: 150
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
