@@ -14,6 +14,8 @@ pub(crate) mod doctor;
 pub(crate) mod download;
 #[cfg(feature = "trainer")]
 pub(crate) mod embed_train;
+#[cfg(feature = "speech")]
+mod epichord;
 #[cfg(all(feature = "lora", feature = "trainer"))]
 pub(crate) mod eval;
 #[cfg(feature = "trainer")]

@@ -127,7 +127,8 @@ stage-gui-sidecar: build-cli
         exit 1
     fi
     cp "$METALLIB" "$SIDECAR_DIR/mlx.metallib"
-    echo "Staged sidecar for $TRIPLE"
+    scripts/epichord/stage.sh
+    echo "Staged sidecars for $TRIPLE"
 
 # Build the Python wheel the way CI ships it: MLX linked statically, the `pmetal`
 # command line (which `pmetal.run` runs) and the metallib built with the

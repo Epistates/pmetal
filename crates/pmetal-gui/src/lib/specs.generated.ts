@@ -27,8 +27,8 @@ export interface JobFields {
   pack_experts: 'model' | 'output' | 'bits';
   tokenize: 'input' | 'output' | 'tokenizer' | 'text_column' | 'docs_per_shard';
   vocode: 'model' | 'input' | 'output' | 'chunk_frames';
-  speak: 'model' | 'text' | 'voice' | 'speed' | 'instructions' | 'reference' | 'reference_text' | 'language' | 'output' | 'seed' | 'temperature' | 'top_k' | 'top_p' | 'repetition_penalty' | 'max_frames' | 'text_input';
-  transcribe: 'model' | 'input' | 'language' | 'prompt' | 'aligner' | 'mode' | 'no_punctuation' | 'format' | 'output';
+  speak: 'model' | 'epichord' | 'text' | 'voice' | 'speed' | 'instructions' | 'reference' | 'reference_text' | 'language' | 'output' | 'seed' | 'temperature' | 'top_k' | 'top_p' | 'repetition_penalty' | 'max_frames' | 'text_input';
+  transcribe: 'model' | 'epichord' | 'input' | 'language' | 'prompt' | 'aligner' | 'mode' | 'no_punctuation' | 'format' | 'output';
   upscale: 'model' | 'input' | 'output' | 'upscale_factor' | 'recursive' | 'creativity' | 'one_step_t' | 'overlap' | 'quant' | 'color_fix' | 'bit_depth' | 'quality' | 'target_width' | 'target_height' | 'staged' | 'vae_tiling' | 'vae_tile_size' | 'lora' | 'transformer_gguf' | 'save_quantized' | 'profile' | 'video_codec' | 'video_crf' | 'fps' | 'max_frames' | 'no_audio';
   image: 'model' | 'prompt' | 'output' | 'input' | 'strength' | 'width' | 'height' | 'steps' | 'guidance_scale' | 'seed' | 'quant' | 'lora' | 'transformer_gguf';
   compose: 'model' | 'caption' | 'lyrics' | 'output' | 'duration' | 'max_duration' | 'bpm' | 'keyscale' | 'timesignature' | 'score' | 'no_abc' | 'no_music' | 'seed' | 'precision' | 'loop_depth' | 'no_drafter' | 'sampler' | 'steps' | 'redo' | 'cfg_scale' | 'full_context' | 'fixed_window' | 'resident_text_encoders' | 'staged' | 'decoder_fp32';
@@ -71,8 +71,8 @@ export const JOB_FIELD_NAMES: Record<JobKey, readonly string[]> = {
   pack_experts: ['model', 'output', 'bits'],
   tokenize: ['input', 'output', 'tokenizer', 'text_column', 'docs_per_shard'],
   vocode: ['model', 'input', 'output', 'chunk_frames'],
-  speak: ['model', 'text', 'voice', 'speed', 'instructions', 'reference', 'reference_text', 'language', 'output', 'seed', 'temperature', 'top_k', 'top_p', 'repetition_penalty', 'max_frames', 'text_input'],
-  transcribe: ['model', 'input', 'language', 'prompt', 'aligner', 'mode', 'no_punctuation', 'format', 'output'],
+  speak: ['model', 'epichord', 'text', 'voice', 'speed', 'instructions', 'reference', 'reference_text', 'language', 'output', 'seed', 'temperature', 'top_k', 'top_p', 'repetition_penalty', 'max_frames', 'text_input'],
+  transcribe: ['model', 'epichord', 'input', 'language', 'prompt', 'aligner', 'mode', 'no_punctuation', 'format', 'output'],
   upscale: ['model', 'input', 'output', 'upscale_factor', 'recursive', 'creativity', 'one_step_t', 'overlap', 'quant', 'color_fix', 'bit_depth', 'quality', 'target_width', 'target_height', 'staged', 'vae_tiling', 'vae_tile_size', 'lora', 'transformer_gguf', 'save_quantized', 'profile', 'video_codec', 'video_crf', 'fps', 'max_frames', 'no_audio'],
   image: ['model', 'prompt', 'output', 'input', 'strength', 'width', 'height', 'steps', 'guidance_scale', 'seed', 'quant', 'lora', 'transformer_gguf'],
   compose: ['model', 'caption', 'lyrics', 'output', 'duration', 'max_duration', 'bpm', 'keyscale', 'timesignature', 'score', 'no_abc', 'no_music', 'seed', 'precision', 'loop_depth', 'no_drafter', 'sampler', 'steps', 'redo', 'cfg_scale', 'full_context', 'fixed_window', 'resident_text_encoders', 'staged', 'decoder_fp32'],

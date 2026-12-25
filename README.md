@@ -100,8 +100,8 @@ pmetal infer --model Qwen/Qwen3.6-35B-A3B --mtp --mtp-model ./qwen-mtp --prompt 
 | `eval` | Perplexity on a dataset, or a benchmark: GSM8K, MMLU, ARC, HellaSwag, IFEval subset, your own |
 | `dataset`, `tokenize` | Dataset analysis, conversion and preparation; pretraining shards |
 | `vocode` | Mel spectrogram to waveform with a BigVGAN vocoder |
-| `speak` | Text to speech with a Qwen3-TTS model: named speakers, a voice described in words, or a cloned voice |
-| `transcribe` | Speech to text with Qwen3-ASR (word timings via Qwen3-ForcedAligner) or Cohere Transcribe 2.0 (built-in alignment heads, verbatim/clean modes) |
+| `speak` | Qwen3-TTS voice design and cloning, or Kokoro-82M with optional [Epichord](docs/models/speech.md#epichord-local-inference) inference |
+| `transcribe` | Speech to text with Qwen3-ASR (word timings via Qwen3-ForcedAligner) or Cohere Transcribe 2.0 with native or [Epichord](docs/models/speech.md#epichord-local-inference) inference |
 | `upscale` | Image, GIF, and video super-resolution with Kandinsky ImageSR 2.0 |
 | `train-tts` | Fine-tune a Qwen3-TTS Base model on one speaker into a CustomVoice model that speaks as them by name |
 | `train-asr` | Fine-tune a Qwen3-ASR model on recordings and their transcripts |

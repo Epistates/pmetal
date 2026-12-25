@@ -9,6 +9,8 @@ mod common;
 mod tiny_model;
 
 mod engine_ab_real_weights;
+#[cfg(all(unix, feature = "speech", feature = "cli"))]
+mod epichord;
 mod fuse_expert_adapters;
 #[path = "graceful_stop/main.rs"]
 mod graceful_stop;

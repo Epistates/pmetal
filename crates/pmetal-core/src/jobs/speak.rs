@@ -22,6 +22,17 @@ pub struct SpeakSpec {
     pub model: String,
 
     #[job(
+        label = "Use Epichord",
+        group = "Model",
+        argv = "--epichord",
+        flag,
+        default_bool = false,
+        help = "Use Epichord for Kokoro-82M synthesis"
+    )]
+    #[serde(default)]
+    pub epichord: bool,
+
+    #[job(
         label = "Text",
         group = "Input",
         argv = "--text",
@@ -36,7 +47,7 @@ pub struct SpeakSpec {
         label = "Voice",
         group = "Voice",
         argv = "--voice",
-        visible_when = "model.takes_voice",
+        visible_when = "epichord || model.takes_voice",
         help = "Named speaker (CustomVoice or Kokoro voices/*.safetensors)"
     )]
     #[serde(default)]
@@ -48,7 +59,7 @@ pub struct SpeakSpec {
         argv = "--speed",
         min = 0.25,
         max = 4.0,
-        visible_when = "model.takes_speed",
+        visible_when = "epichord || model.takes_speed",
         help = "Playback tempo multiplier for Kokoro TTS (0.25 to 4.0, default 1.0)"
     )]
     #[serde(default)]
@@ -206,6 +217,7 @@ impl Default for SpeakSpec {
     fn default() -> Self {
         Self {
             model: String::new(),
+            epichord: false,
             text: String::new(),
             voice: None,
             speed: None,
@@ -238,6 +250,29 @@ impl SpeakSpec {
                 *field = None;
             }
         }
+        if self.epichord
+            && (self.instructions.is_some()
+                || self.reference.is_some()
+                || self.language != "auto"
+                || self.temperature.is_some()
+                || self.top_k.is_some()
+                || self.top_p.is_some()
+                || self.repetition_penalty.is_some()
+                || self.max_frames.is_some()
+                || self.text_input.is_some()
+                || self.seed != default_seed())
+        {
+            errs.push(FieldError::new(
+                "epichord",
+                "Epichord supports Kokoro voice and speed only. Reset Qwen3-TTS options.",
+            ));
+        }
+        if self.epichord && self.speed.is_some_and(|s| !(0.5..=2.0).contains(&s)) {
+            errs.push(FieldError::new(
+                "speed",
+                "Epichord speed must be between 0.5 and 2.0",
+            ));
+        }
         if self.text.trim().is_empty() && !errs.iter().any(|e| e.field == "text") {
             errs.push(FieldError::new("text", "--text is empty"));
         }
@@ -254,6 +289,26 @@ impl SpeakSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn epichord_is_opt_in_and_rejects_cloning() {
+        let mut spec = SpeakSpec {
+            model: "hexgrad/Kokoro-82M".into(),
+            text: "Hello.".into(),
+            output: "speech.wav".into(),
+            voice: Some("af_heart".into()),
+            speed: Some(1.1),
+            ..Default::default()
+        };
+        assert!(!spec.to_argv().iter().any(|arg| arg == "--epichord"));
+        spec.epichord = true;
+        spec.normalize().unwrap();
+        spec.speed = Some(3.0);
+        assert_eq!(spec.normalize().unwrap_err()[0].field, "speed");
+        spec.speed = None;
+        spec.reference = Some("sample.wav".into());
+        assert_eq!(spec.normalize().unwrap_err()[0].field, "epichord");
+    }
 
     #[test]
     fn the_required_fields_are_named_and_empty_options_dropped() {

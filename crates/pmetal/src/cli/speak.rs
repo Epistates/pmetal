@@ -11,9 +11,13 @@ use pmetal_core::jobs::SpeakSpec;
 /// with --reference-text if you have what it says).
 #[derive(Args, Debug)]
 pub struct SpeakArgs {
-    /// A Qwen3-TTS model: a Hugging Face id or a local path
+    /// A Qwen3-TTS or Kokoro-82M model: a Hugging Face id or a local path
     #[arg(short, long = "model")]
     pub model: String,
+
+    /// Use Epichord for Kokoro-82M synthesis
+    #[arg(long)]
+    pub epichord: bool,
 
     /// The words to speak
     #[arg(short, long = "text")]
@@ -81,6 +85,7 @@ impl From<SpeakArgs> for SpeakSpec {
     fn from(a: SpeakArgs) -> Self {
         SpeakSpec {
             model: a.model,
+            epichord: a.epichord,
             text: a.text,
             voice: a.voice,
             instructions: a.instructions,

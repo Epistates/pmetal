@@ -447,3 +447,20 @@ fn failures_a_person_can_act_on_say_so() {
     assert!(explain_failure("HTTP 401 from huggingface.co").contains("Settings"));
     assert_eq!(explain_failure("shape mismatch"), "shape mismatch");
 }
+
+#[tokio::test]
+async fn an_older_speech_cli_cannot_start_an_epichord_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = hub(&dir, "echo 'Usage: pmetal speak --model MODEL'");
+    let v = values(&[
+        ("model", "hexgrad/Kokoro-82M"),
+        ("text", "Hello"),
+        ("output", "voice.wav"),
+        ("epichord", "true"),
+    ]);
+    let Err(StartError::Message(e)) = hub.start("speak", &v, None) else {
+        panic!("expected an unsupported flag warning");
+    };
+    assert!(e.message().contains("speak --epichord"));
+    assert!(hub.list().is_empty());
+}

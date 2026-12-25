@@ -13,6 +13,36 @@ PMetal speaks text with Qwen3-TTS and transcribes speech with Qwen3-ASR and Cohe
 
 The releases load from the Hub or a local directory, in their own precision or as MLX-quantized checkpoints, which run packed (`mlx-community/Qwen3-ASR-1.7B-8bit`).
 
+## Epichord local inference
+
+In **Run → Speak** or **Run → Transcribe**, enable **Use Epichord** in the Model group.
+Select an installed model folder or enter its cached Hugging Face ID. The desktop
+bundle includes [Epichord 0.2.0](https://crates.io/crates/epichord-cli) with MLX 0.33.0.
+Weights are separate. The speech worker reads local snapshots and does not download missing files.
+
+For the standalone CLI, run the following from a PMetal checkout on Apple silicon.
+The staging script builds the published worker and its matching Metal library together.
+
+```sh
+scripts/epichord/stage.sh
+export PMETAL_EPICHORD_BIN="$PWD/crates/pmetal-gui/src-tauri/binaries/epichord/epichord"
+
+pmetal speak --epichord --model hexgrad/Kokoro-82M --voice af_heart \
+  --speed 1.0 --text "Please open my notes." --output notes.wav
+pmetal transcribe --epichord --model CohereLabs/cohere-transcribe-2.0-nano \
+  --language en --input notes.wav --format json
+```
+
+An existing `epichord` on PATH also works. Use `epichord models` and
+`epichord voices` to inspect a local installation. The MLX community Kokoro BF16
+and Cohere Nano 8-bit snapshots are supported too.
+
+Kokoro accepts voice and speed from 0.5 to 2.0. Cohere accepts ISO language codes and
+`--mode clean` for dictation. JSON requires the alignment tokenizer for word times.
+The language field is null when no language code was supplied. PMetal decodes
+the input recording before handing a temporary 16 kHz WAV to Epichord.
+The switch applies to individual speech jobs. The HTTP server keeps its native models.
+
 ## Parity with the reference
 
 The reference is Qwen's own `qwen-tts` and `qwen-asr` packages. On real weights in float32, PMetal draws the same speech codes frame for frame for every kind of voice (named speaker, designed voice, cloned voice with and without its transcript), encodes a recording into the same codec codes, gives the same speaker vector to within 1.1e-5, and gives the same transcript and the same word timings.

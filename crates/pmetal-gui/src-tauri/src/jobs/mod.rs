@@ -254,9 +254,10 @@ impl JobHub {
                  restart the app."
             )))
         })?;
-        if let Err(reason) = &self.binary {
-            return Err(StartError::Message(AppError::new(reason.clone())));
-        }
+        let binary = self
+            .binary
+            .as_ref()
+            .map_err(|reason| StartError::Message(AppError::new(reason.clone())))?;
         let ctx = LaunchContext {
             output_root: self.output_root.clone(),
             now: chrono::Local::now(),
@@ -264,6 +265,26 @@ impl JobHub {
         let launch = job_kind
             .prepare(values, &ctx)
             .map_err(StartError::Invalid)?;
+        // Older CLI builds can advertise both speech commands without the worker flag.
+        if matches!(kind, "speak" | "transcribe")
+            && values.get("epichord").is_some_and(|v| v == "true")
+        {
+            let supported = std::process::Command::new(binary)
+                .args([kind, "--help"])
+                .output()
+                .is_ok_and(|out| {
+                    out.status.success()
+                        && String::from_utf8_lossy(&out.stdout)
+                            .split_whitespace()
+                            .any(|arg| arg == "--epichord")
+                });
+            if !supported {
+                return Err(StartError::Message(AppError::new(format!(
+                    "{} does not advertise {kind} --epichord. Disable Use Epichord or set PMETAL_BIN to an updated CLI and restart.",
+                    binary.display()
+                ))));
+            }
+        }
         self.spawn(kind, job_kind.form().label, launch, token)
     }
 

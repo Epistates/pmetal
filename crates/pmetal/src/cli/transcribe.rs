@@ -10,6 +10,10 @@ pub struct TranscribeArgs {
     #[arg(short, long = "model")]
     pub model: String,
 
+    /// Use Epichord for Cohere Transcribe 2.0 recognition
+    #[arg(long)]
+    pub epichord: bool,
+
     /// The recording: WAV, FLAC, MP3, AAC or ALAC in M4A or MP4, Opus in Ogg,
     /// AIFF or CAF, at any rate
     #[arg(short, long = "input")]
@@ -50,6 +54,7 @@ impl From<TranscribeArgs> for TranscribeSpec {
     fn from(a: TranscribeArgs) -> Self {
         TranscribeSpec {
             model: a.model,
+            epichord: a.epichord,
             input: a.input,
             language: a.language,
             prompt: a.prompt,

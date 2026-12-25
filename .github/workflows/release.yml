@@ -377,6 +377,17 @@ jobs:
             echo "No Developer ID certificate - will use ad-hoc signing"
           fi
 
+      - name: Build and sign Epichord with MLX 0.33.0
+        env:
+          APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
+        run: |
+          set -euo pipefail
+          scripts/epichord/stage.sh
+          worker=crates/pmetal-gui/src-tauri/binaries/epichord/epichord
+          if [[ "$APPLE_CERT_IMPORTED" == true ]]; then
+            codesign --force --verify --timestamp --options runtime --sign "$APPLE_DEVELOPER_ID" "$worker"
+          fi
+
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         env:
@@ -427,6 +438,9 @@ jobs:
             exit 1
           fi
           echo "Bundled sidecar + resources:"
+          worker="$APP_PATH/Contents/Resources/epichord"
+          test -s "$worker/mlx.metallib"
+          "$worker/epichord" --version
           ls -lh "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources/mlx.metallib"
           echo "OK: no libmlx dependency."
 

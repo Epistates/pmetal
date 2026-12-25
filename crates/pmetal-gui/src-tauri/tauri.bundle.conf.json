@@ -3,7 +3,8 @@
   "bundle": {
     "externalBin": ["binaries/pmetal"],
     "resources": {
-      "binaries/mlx.metallib": "mlx.metallib"
+      "binaries/mlx.metallib": "mlx.metallib",
+      "binaries/epichord/": "epichord/"
     }
   }
 }

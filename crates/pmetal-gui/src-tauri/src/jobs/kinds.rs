@@ -1001,6 +1001,41 @@ mod tests {
     }
 
     #[test]
+    fn speech_forms_forward_epichord_to_the_supervised_cli() {
+        let root = tempfile::tempdir().unwrap();
+        for (key, model, field, input) in [
+            ("speak", "hexgrad/Kokoro-82M", "text", "Hello"),
+            (
+                "transcribe",
+                "CohereLabs/cohere-transcribe-2.0-nano",
+                "input",
+                "speech.wav",
+            ),
+        ] {
+            let launch = find(key)
+                .unwrap()
+                .prepare(
+                    &values(&[
+                        ("model", model),
+                        (field, input),
+                        ("epichord", "true"),
+                        (
+                            "output",
+                            if key == "speak" {
+                                "voice.wav"
+                            } else {
+                                "words.txt"
+                            },
+                        ),
+                    ]),
+                    &ctx(root.path()),
+                )
+                .unwrap();
+            assert!(launch.plan.argv.iter().any(|arg| arg == "--epichord"));
+        }
+    }
+
+    #[test]
     fn default_file_outputs_preserve_their_extensions() {
         let root = tempfile::tempdir().unwrap();
         let speak = find("speak")

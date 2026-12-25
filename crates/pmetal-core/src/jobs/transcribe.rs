@@ -22,6 +22,17 @@ pub struct TranscribeSpec {
     pub model: String,
 
     #[job(
+        label = "Use Epichord",
+        group = "Model",
+        argv = "--epichord",
+        flag,
+        default_bool = false,
+        help = "Use Epichord for Cohere Transcribe 2.0 recognition"
+    )]
+    #[serde(default)]
+    pub epichord: bool,
+
+    #[job(
         label = "Recording",
         group = "Input",
         argv = "--input",
@@ -71,7 +82,7 @@ pub struct TranscribeSpec {
         argv = "--mode",
         kind = "enum",
         enum_options = ["verbatim", "clean"],
-        visible_when = "model.supports_dictation_mode",
+        visible_when = "epichord || model.supports_dictation_mode",
         help = "Cohere Transcribe 2.0 formatting: verbatim keeps fillers/disfluencies, clean omits them"
     )]
     #[serde(default)]
@@ -120,6 +131,7 @@ impl Default for TranscribeSpec {
     fn default() -> Self {
         Self {
             model: String::new(),
+            epichord: false,
             input: String::new(),
             language: None,
             prompt: None,
@@ -148,7 +160,11 @@ impl TranscribeSpec {
         if self.format.is_empty() {
             self.format = default_format();
         }
-        let errs = self.validate_descriptors();
+        let mut errs = self.validate_descriptors();
+        if self.epichord && (self.prompt.is_some() || self.aligner.is_some() || self.no_punctuation)
+        {
+            errs.push(FieldError::new("epichord", "Epichord uses native alignment and punctuation. Remove prompt, aligner and no-punctuation options."));
+        }
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
 }
@@ -156,6 +172,22 @@ impl TranscribeSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn epichord_accepts_clean_timed_speech_but_not_an_external_aligner() {
+        let mut spec = TranscribeSpec {
+            model: "CohereLabs/cohere-transcribe-2.0-nano".into(),
+            epichord: true,
+            input: "clip.wav".into(),
+            mode: Some("clean".into()),
+            format: "json".into(),
+            ..Default::default()
+        };
+        spec.normalize().unwrap();
+        assert!(spec.to_argv().iter().any(|arg| arg == "--epichord"));
+        spec.aligner = Some("aligner".into());
+        assert_eq!(spec.normalize().unwrap_err()[0].field, "epichord");
+    }
 
     #[test]
     fn the_required_fields_are_named_and_the_format_checked() {

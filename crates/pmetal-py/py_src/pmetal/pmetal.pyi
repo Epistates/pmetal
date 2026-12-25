@@ -2307,6 +2307,7 @@ class SpeakOptions(TypedDict, total=False):
     """The fields of ``SpeakSpec``, as keyword arguments."""
 
     model: str
+    epichord: bool
     text: str
     voice: str | None
     speed: float | None
@@ -2338,6 +2339,8 @@ class SpeakSpec(_Spec):
 
     model: str
     """Speech Model. A Qwen3-TTS (CustomVoice / VoiceDesign / Base) or Kokoro-82M model. Flag: ``--model``. Default: ``''``."""
+    epichord: bool
+    """Use Epichord. Use Epichord for Kokoro-82M synthesis. Flag: ``--epichord``. Default: ``False``."""
     text: str
     """Text. The words to speak. Flag: ``--text``. Default: ``''``."""
     voice: str | None
@@ -2374,6 +2377,7 @@ class TranscribeOptions(TypedDict, total=False):
     """The fields of ``TranscribeSpec``, as keyword arguments."""
 
     model: str
+    epichord: bool
     input: str
     language: str | None
     prompt: str | None
@@ -2398,6 +2402,8 @@ class TranscribeSpec(_Spec):
 
     model: str
     """Transcription Model. An ASR model (CohereLabs/cohere-transcribe-2.0-nano, mlx-community/Qwen3-ASR-1.7B-8bit, Whisper, FishOmni). Flag: ``--model``. Default: ``''``."""
+    epichord: bool
+    """Use Epichord. Use Epichord for Cohere Transcribe 2.0 recognition. Flag: ``--epichord``. Default: ``False``."""
     input: str
     """Recording. The recording: WAV, FLAC, MP3, AAC or ALAC in M4A or MP4, Opus in Ogg, AIFF or CAF, at any rate. Flag: ``--input``. Default: ``''``."""
     language: str | None

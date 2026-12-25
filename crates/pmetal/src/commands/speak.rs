@@ -13,7 +13,7 @@ use std::time::Instant;
 /// are enough.
 const MAX_REFERENCE_SECONDS: f64 = 600.0;
 
-fn write_wav_output(output: &str, samples: &[f32], rate: u32) -> anyhow::Result<()> {
+pub(super) fn write_wav_output(output: &str, samples: &[f32], rate: u32) -> anyhow::Result<()> {
     let pcm = pmetal_vocoder::audio::to_pcm16(&pmetal_runtime::compat::Array::from_f32_slice(
         samples,
         &[samples.len() as i32],
@@ -31,6 +31,9 @@ fn write_wav_output(output: &str, samples: &[f32], rate: u32) -> anyhow::Result<
 }
 
 pub(crate) async fn run_speak(spec: SpeakSpec) -> anyhow::Result<()> {
+    if spec.epichord {
+        return super::epichord::speak(&spec);
+    }
     let dir = pmetal_hub::resolve_model_path(&spec.model, None, None).await?;
     if pmetal_speech::is_kokoro_dir(&dir) {
         if spec.instructions.is_some()

@@ -1015,12 +1015,14 @@ fn speech_commands_round_trip_every_field() {
         [
             SpeakSpec {
                 model: "m".into(),
+                epichord: true,
                 text: "Hello.".into(),
                 output: "o.wav".into(),
                 ..Default::default()
             },
             SpeakSpec {
                 model: "m".into(),
+                epichord: false,
                 text: "Hello there.".into(),
                 voice: Some("ryan".into()),
                 instructions: Some("quietly".into()),
@@ -1048,12 +1050,14 @@ fn speech_commands_round_trip_every_field() {
         [
             TranscribeSpec {
                 model: "m".into(),
+                epichord: true,
                 input: "note.m4a".into(),
                 format: "text".into(),
                 ..Default::default()
             },
             TranscribeSpec {
                 model: "m".into(),
+                epichord: false,
                 input: "note.m4a".into(),
                 language: Some("en".into()),
                 prompt: Some("TurboClipboard pmetal".into()),
