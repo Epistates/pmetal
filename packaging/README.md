@@ -11,7 +11,7 @@ Release packaging assets for distributing the `pmetal` CLI on macOS (Apple Silic
     ```
   - Pin a specific release:
     ```sh
-    sh packaging/install.sh --version v0.9.1 --prefix "$HOME/.local"
+    sh packaging/install.sh --version v0.9.2 --prefix "$HOME/.local"
     ```
 - `homebrew/pmetal.rb.in` — Homebrew formula template for `epistates/tap/pmetal`. Replace `__VERSION__` (without leading `v`) and `__SHA256__` during release publishing.
 - `smoke.sh` — Clean-environment (`env -i`) release smoke check that verifies archive layout (`pmetal` + `mlx.metallib`), runs `./pmetal --version`, and checks `otool -L` for non-portable build/developer path leaks.

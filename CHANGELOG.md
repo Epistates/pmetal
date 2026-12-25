@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-25
+
+### Added
+
+- Use `--epichord` with `pmetal speak` for Kokoro speech synthesis or `pmetal transcribe` for Cohere transcription. The desktop app includes Epichord 0.2.0 and its Metal library. Model weights must be installed separately.
+
+### Changed
+
+- The desktop sidebar keeps Jobs, Chat, Servers, Models and Datasets visible. Use ⌘K to find a page or local model.
+
+### Fixed
+
+- Desktop diagnostics now report the CLI selected at startup. Development builds can use the installed PMetal app’s CLI when a workspace build is unavailable.
+- Speech forms warn when the selected CLI lacks Epichord support.
+
 ## [0.9.1] - 2026-12-24
 
 ### Added
