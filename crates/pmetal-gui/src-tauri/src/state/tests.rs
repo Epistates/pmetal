@@ -20,7 +20,12 @@ fn fixture_with(binary: std::result::Result<PathBuf, String>) -> Fixture {
         output_root: dir.path().join("out"),
         hub_cache: dir.path().join("hub"),
     };
-    let state = AppState::new(paths, in_memory(), binary, Downloads::new(2, sink()));
+    let state = AppState::new(
+        paths,
+        in_memory(),
+        binary.map(|path| (path, pmetal_supervisor::BinarySource::ExplicitEnv)),
+        Downloads::new(2, sink()),
+    );
     Fixture { dir, state }
 }
 
@@ -95,7 +100,10 @@ async fn an_old_settings_file_with_a_token_is_migrated_at_startup() {
     let state = AppState::new(
         paths,
         token.clone(),
-        Ok("/bin/sleep".into()),
+        Ok((
+            "/bin/sleep".into(),
+            pmetal_supervisor::BinarySource::ExplicitEnv,
+        )),
         Downloads::new(1, sink()),
     );
 
@@ -127,7 +135,10 @@ async fn a_token_that_could_not_be_moved_is_reported() {
     let state = AppState::new(
         paths,
         crate::secrets::unavailable(),
-        Ok("/bin/sleep".into()),
+        Ok((
+            "/bin/sleep".into(),
+            pmetal_supervisor::BinarySource::ExplicitEnv,
+        )),
         Downloads::new(1, sink()),
     );
     let view = state.config().await;
@@ -195,7 +206,10 @@ async fn a_folder_added_for_models_is_checked_saved_and_scanned() {
     let again = AppState::new(
         paths,
         in_memory(),
-        Ok("/bin/sleep".into()),
+        Ok((
+            "/bin/sleep".into(),
+            pmetal_supervisor::BinarySource::ExplicitEnv,
+        )),
         Downloads::new(1, sink()),
     );
     assert_eq!(again.config().await.custom_model_dirs.len(), 1);

@@ -134,6 +134,7 @@ pub struct AppState {
     settings: RwLock<Settings>,
     pub token: HfToken,
     pub jobs: JobHub,
+    binary_source: pmetal_supervisor::BinarySource,
     models: CachedScan<CachedModel>,
     datasets: CachedScan<CachedDatasetInfo>,
     gpu_ready: tokio::sync::OnceCell<()>,
@@ -147,7 +148,7 @@ impl AppState {
     pub fn new(
         paths: AppPaths,
         token: HfToken,
-        binary: std::result::Result<PathBuf, String>,
+        located: std::result::Result<(PathBuf, pmetal_supervisor::BinarySource), String>,
         downloads: Downloads,
     ) -> Self {
         let (settings, report) = settings::load(&paths.settings, &token);
@@ -165,7 +166,12 @@ impl AppState {
                 aside.display()
             ));
         }
+        let (binary, binary_source) = match located {
+            Ok((path, source)) => (Ok(path), source),
+            Err(reason) => (Err(reason), pmetal_supervisor::BinarySource::Missing),
+        };
         Self {
+            binary_source,
             jobs: JobHub::new(binary.clone(), paths.output_root.clone()),
             paths,
             settings: RwLock::new(settings),
@@ -209,8 +215,9 @@ impl AppState {
     pub async fn config(&self) -> ConfigView {
         let settings = self.settings.read().await.clone();
         let token = self.token.clone();
+        let selected = self.binary.clone().map(|path| (path, self.binary_source));
         let (hf_token_set, binary_info) = tokio::task::spawn_blocking(move || {
-            (token.is_set(), pmetal_supervisor::inspect_pmetal_binary())
+            (token.is_set(), pmetal_supervisor::inspect_binary(selected))
         })
         .await
         .unwrap_or_else(|_| {

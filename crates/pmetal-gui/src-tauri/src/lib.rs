@@ -41,15 +41,17 @@ pub fn run() {
             }
         }),
     );
-    let binary = pmetal_supervisor::locate_pmetal_binary();
-    match &binary {
-        Ok(path) => tracing::info!(path = %path.display(), "using the pmetal command-line tool"),
+    let located = pmetal_supervisor::locate_pmetal_binary_with_source();
+    match &located {
+        Ok((path, _)) => {
+            tracing::info!(path = %path.display(), "using the pmetal command-line tool")
+        }
         Err(reason) => tracing::error!("{reason}"),
     }
     let state = AppState::new(
         AppPaths::detect(),
         secrets::HfToken::system(),
-        binary,
+        located,
         downloads,
     );
     logging::install_panic_hook(

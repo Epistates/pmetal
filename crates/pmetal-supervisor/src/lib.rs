@@ -57,8 +57,8 @@ mod tail;
 mod text;
 
 pub use binary::{
-    BINARY_ENV, BinaryInfo, BinarySource, inspect_pmetal_binary, locate_pmetal_binary,
-    locate_pmetal_binary_with_source, resolve_pmetal_binary,
+    BINARY_ENV, BinaryInfo, BinarySource, inspect_binary, inspect_pmetal_binary,
+    locate_pmetal_binary, locate_pmetal_binary_with_source, resolve_pmetal_binary,
 };
 pub use group::kill_group;
 pub use launch::{EVENTS_FILE, EventsFile, LaunchOptions, LaunchPlan, METRICS_FILE};

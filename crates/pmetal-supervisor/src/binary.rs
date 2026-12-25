@@ -79,38 +79,18 @@ fn workspace_target_candidates(exe: Option<&Path>) -> Vec<PathBuf> {
 /// An explicit `PMETAL_BIN` is never second-guessed: if it is not a file the
 /// answer is an error, not a quiet run of some other `pmetal`.
 pub fn locate_pmetal_binary() -> Result<PathBuf, String> {
-    locate_with(
-        std::env::var_os(BINARY_ENV),
-        std::env::current_exe().ok().as_deref(),
-        std::env::var_os("CARGO_HOME").map(PathBuf::from),
-        dirs::home_dir(),
-        std::env::var_os("PATH"),
-        &[
-            PathBuf::from("/opt/homebrew/bin/pmetal"),
-            PathBuf::from("/usr/local/bin/pmetal"),
-        ],
-    )
+    locate_pmetal_binary_with_source().map(|(path, _)| path)
 }
 
 /// Inspect the resolved `pmetal` executable's version, source, and compiled subcommands.
 pub fn inspect_pmetal_binary() -> BinaryInfo {
+    inspect_binary(locate_pmetal_binary_with_source())
+}
+
+/// Inspect the exact executable selected when the job supervisor started.
+/// A new workspace build may have appeared since that choice was made.
+pub fn inspect_binary(located: Result<(PathBuf, BinarySource), String>) -> BinaryInfo {
     let expected_version = env!("CARGO_PKG_VERSION").to_string();
-    let exe = std::env::current_exe().ok();
-    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
-    let home = dirs::home_dir();
-    let path_var = std::env::var_os("PATH");
-    let fixed = [
-        PathBuf::from("/opt/homebrew/bin/pmetal"),
-        PathBuf::from("/usr/local/bin/pmetal"),
-    ];
-    let located = locate_with_source(
-        std::env::var_os(BINARY_ENV),
-        exe.as_deref(),
-        cargo_home,
-        home,
-        path_var,
-        &fixed,
-    );
     match located {
         Err(err) => BinaryInfo {
             path: None,
@@ -209,7 +189,7 @@ fn explicit(value: Option<OsString>) -> Option<PathBuf> {
     value.filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
-/// [`locate_pmetal_binary`] with its inputs given, so the search can be tested.
+/// Resolve the CLI and retain its source for diagnostics about the running app.
 pub fn locate_pmetal_binary_with_source() -> Result<(PathBuf, BinarySource), String> {
     locate_with_source(
         std::env::var_os(BINARY_ENV),
@@ -218,6 +198,7 @@ pub fn locate_pmetal_binary_with_source() -> Result<(PathBuf, BinarySource), Str
         dirs::home_dir(),
         std::env::var_os("PATH"),
         &[
+            PathBuf::from("/Applications/PMetal.app/Contents/MacOS/pmetal"),
             PathBuf::from("/opt/homebrew/bin/pmetal"),
             PathBuf::from("/usr/local/bin/pmetal"),
         ],
@@ -225,7 +206,8 @@ pub fn locate_pmetal_binary_with_source() -> Result<(PathBuf, BinarySource), Str
 }
 
 /// [`locate_pmetal_binary`] with its inputs given, so the search can be tested.
-pub fn locate_with(
+#[cfg(test)]
+fn locate_with(
     explicit_bin: Option<OsString>,
     exe: Option<&Path>,
     cargo_home: Option<PathBuf>,
@@ -268,9 +250,13 @@ fn locate_with_source(
     if let Some(cargo) = cargo_home.or_else(|| home.as_ref().map(|h| h.join(".cargo"))) {
         candidates.push((cargo.join("bin/pmetal"), BinarySource::CargoBin));
     }
+    // A GUI checkout without a CLI build can use the signed app's full
+    // sidecar. Keep other consumers' package-manager lookup order unchanged.
+    let desktop = exe.is_some_and(|p| p.file_name().is_some_and(|n| n == "pmetal-gui"));
     candidates.extend(
         fixed
             .iter()
+            .filter(|p| desktop || !p.ends_with("Contents/MacOS/pmetal"))
             .cloned()
             .map(|p| (p, BinarySource::FixedInstall)),
     );
@@ -366,6 +352,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(found, sidecar);
+    }
+
+    #[test]
+    fn desktop_uses_the_installed_app_before_homebrew_but_prefers_a_workspace_build() {
+        let root = tempfile::tempdir().unwrap();
+        let gui = root.path().join("target/debug/pmetal-gui");
+        let app = executable(&root.path().join("PMetal.app/Contents/MacOS"), "pmetal");
+        let brew = executable(&root.path().join("brew"), "pmetal");
+        let fixed = [app.clone(), brew.clone()];
+        let locate = |exe: &Path| locate_with(None, Some(exe), None, None, None, &fixed).unwrap();
+        assert_eq!(locate(&gui), app);
+        assert_eq!(locate(&root.path().join("mcp")), brew);
+        let local = executable(&root.path().join("target/debug"), "pmetal");
+        assert_eq!(locate(&gui), local);
     }
 
     #[test]
