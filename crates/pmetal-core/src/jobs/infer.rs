@@ -350,7 +350,7 @@ pub struct InferSpec {
         argv = "--resident-layers",
         help = "Keep this many initial dense decoder layers in memory and stream the rest from safetensors"
     )]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub resident_layers: Option<usize>,
 
     #[job(

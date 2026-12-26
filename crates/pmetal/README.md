@@ -11,7 +11,8 @@ This is the umbrella crate that re-exports all PMetal sub-crates behind feature 
 ```toml
 [dependencies]
 pmetal = "0.10"                                      # default features
-pmetal = { version = "0.10", features = ["full"] }   # every sub-crate
+# For distributed, media, dashboard, serving and MCP support, use this instead
+# pmetal = { version = "0.10", features = ["product"] }
 ```
 
 ## Quick Start
@@ -152,36 +153,45 @@ cargo run -p pmetal --example finetune_ane -- \
     --dim 768 --seq 256 --steps 5
 
 # Supervise a pmetal CLI subprocess without linking MLX in the caller
-cargo run -p pmetal --example sdk_supervisor
+cargo run -p pmetal --features supervisor --example sdk_supervisor
 ```
 
 ## Re-exports
 
-All sub-crates are available as modules:
+The default features provide these modules.
 
 ```rust
 use pmetal::cache; // pmetal-cache
 use pmetal::core; // pmetal-core
 use pmetal::data; // pmetal-data
 use pmetal::distill; // pmetal-distill
-use pmetal::distributed; // pmetal-distributed
 use pmetal::gguf; // pmetal-gguf
 use pmetal::hub; // pmetal-hub
-use pmetal::image; // pmetal-image
 use pmetal::lora; // pmetal-lora
 use pmetal::merge; // pmetal-merge
 use pmetal::metal; // pmetal-metal
 use pmetal::models; // pmetal-models
 use pmetal::prelude::*; // commonly used types from all crates
 use pmetal::runtime; // pmetal-runtime
-use pmetal::speech; // pmetal-speech
-use pmetal::supervisor; // pmetal-supervisor (enabled with `dashboard`)
 use pmetal::trainer; // pmetal-trainer
-use pmetal::vocoder; // pmetal-vocoder
 ```
 
-Plus top-level library modules: `pmetal::inference_runner` (`InferenceRunner`, `InferenceRunnerConfig`), `pmetal::native_inference`, and `pmetal::version` (`device_info`, `banner`).
-With the `serve` and `mcp` features enabled, `pmetal::serve` (`pmetal-serve`) and `pmetal::mcp` (`pmetal-mcp`) are also re-exported.
+The default build also includes `pmetal::inference_runner` (`InferenceRunner`,
+`InferenceRunnerConfig`), `pmetal::native_inference` and `pmetal::version`.
+
+Enable `full` for the following additional modules, or enable each by name.
+
+```rust
+# #[cfg(feature = "full")]
+use pmetal::{distributed, image, music, speech, video, vocoder};
+```
+
+The `product` feature adds the dashboard, serving and MCP to `full`.
+
+```rust
+# #[cfg(feature = "product")]
+use pmetal::{mcp, serve, supervisor};
+```
 
 ## License
 

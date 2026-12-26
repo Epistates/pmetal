@@ -153,11 +153,19 @@ fn train_spec_round_trips_every_field() {
 fn train_flags_reach_the_job_config() {
     use pmetal_trainer::orchestrator::TrainingJobConfig;
 
-    let spec = busy_train_spec();
+    // Keep schedule coverage in the default build, which cannot start a
+    // distributed job. The parser-only test above still exercises every flag.
+    let mut spec = busy_train_spec();
+    if !cfg!(feature = "distributed") {
+        spec.distributed_auto = false;
+        spec.distributed_peers = None;
+    }
     let Ok(Commands::Train(args)) = try_parse("train", spec.to_argv()) else {
         panic!("not a train command")
     };
     let job = TrainingJobConfig::from_spec(&TrainSpec::from(args)).unwrap();
+    #[cfg(feature = "distributed")]
+    assert!(job.dispatch.distributed.is_some());
     let t = &job.training;
     assert_eq!(t.max_steps, Some(40));
     assert_eq!(t.warmup_steps, 7);
