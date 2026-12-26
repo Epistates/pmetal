@@ -247,6 +247,21 @@ jobs:
         if: needs.changes.outputs.rust != 'false'
         run: cargo test --locked --workspace --exclude pmetal-py --profile ci --no-fail-fast -- --test-threads=1
 
+      - name: Build CPU tokenization CLI
+        if: needs.changes.outputs.rust != 'false'
+        timeout-minutes: 30
+        run: cargo build --locked --profile ci -p pmetal --bin pmetal --no-default-features --features cli
+
+      - name: Check tokenization parity and measurement receipts
+        if: needs.changes.outputs.rust != 'false'
+        timeout-minutes: 10
+        run: |
+          python3 scripts/perf_receipt.py --self-test
+          python3 scripts/quality_receipt.py --self-test
+          export PMETAL_BIN="$PWD/target/ci/pmetal"
+          python3 -I -B scripts/check_tokenize.py --ci
+          echo "Token parity passed. Timings are diagnostic only." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Test GUI Rust crate
         if: needs.changes.outputs.gui_rust == 'true'
         run: cargo test --locked --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml --profile ci -- --test-threads=1
