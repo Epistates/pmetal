@@ -25,7 +25,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -100,55 +100,70 @@ impl LayerResidencyPlan {
         memory_budget_bytes: u64,
         headroom: f64,
     ) -> Self {
-        let num_layers = layer_bytes.len();
-        let keep = (1.0 - headroom.clamp(0.0, 0.5)).max(0.5);
-        let usable = (memory_budget_bytes as f64 * keep) as u64;
-        let base_fixed = non_layer_bytes.saturating_add(kv_cache_bytes);
-        let max_layer = layer_bytes.iter().copied().max().unwrap_or(0);
+        Self::plan_with_slabs(
+            layer_bytes,
+            layer_bytes,
+            non_layer_bytes,
+            kv_cache_bytes,
+            memory_budget_bytes,
+            headroom,
+        )
+    }
 
-        // First check if the entire model fits resident with zero streaming.
-        let all_layers_bytes: u64 = layer_bytes.iter().copied().sum();
-        if base_fixed.saturating_add(all_layers_bytes) <= usable {
-            let total = base_fixed.saturating_add(all_layers_bytes);
-            return Self {
-                num_layers,
-                resident_layers: num_layers,
-                streamed_layers: 0,
-                resident_bytes: total,
-                peak_working_set_bytes: total,
+    fn plan_with_slabs(
+        weights: &[u64],
+        slabs: &[u64],
+        fixed: u64,
+        kv: u64,
+        budget: u64,
+        headroom: f64,
+    ) -> Self {
+        let reserved = if headroom.is_finite() {
+            headroom.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let usable = budget.saturating_sub((budget as f64 * reserved).ceil() as u64);
+        let total = weights.iter().map(|&v| u128::from(v)).sum::<u128>();
+        let mut streamed = 0u128;
+        let mut largest = 0u64;
+        let bounded = |n: u128| u64::try_from(n).unwrap_or(u64::MAX);
+        let mut smallest = None;
+        // Scan from fully resident toward fully streamed. The footprint is
+        // not monotone: moving a large layer to SSD can grow both slabs.
+        for prefix in (0..=weights.len()).rev() {
+            if prefix < weights.len() {
+                streamed += u128::from(weights[prefix]);
+                largest = largest.max(slabs[prefix]);
+            }
+            let resident = u128::from(fixed) + u128::from(kv) + (total - streamed);
+            let peak = resident + 2 * u128::from(largest);
+            let plan = Self {
+                num_layers: weights.len(),
+                resident_layers: prefix,
+                streamed_layers: weights.len() - prefix,
+                resident_bytes: bounded(resident),
+                peak_working_set_bytes: bounded(peak),
                 usable_budget_bytes: usable,
-                ssd_bytes_per_pass: 0,
+                ssd_bytes_per_pass: bounded(streamed),
             };
-        }
-
-        // Reserve double-buffered streaming slab budget (2x largest layer) so
-        // layer i computes while layer i+1 prefetches concurrently.
-        let stream_scratch = max_layer.saturating_mul(2);
-        let mut resident_layers = 0usize;
-        let mut acc = base_fixed.saturating_add(stream_scratch);
-        for &lb in layer_bytes {
-            if acc.saturating_add(lb) <= usable {
-                acc = acc.saturating_add(lb);
-                resident_layers += 1;
-            } else {
-                break;
+            if peak <= u128::from(usable) {
+                return plan;
+            }
+            if smallest
+                .as_ref()
+                .is_none_or(|p: &Self| p.peak_working_set_bytes > plan.peak_working_set_bytes)
+            {
+                smallest = Some(plan);
             }
         }
+        // There is always a candidate, even for an empty decoder.
+        smallest.expect("inclusive prefix range contains zero")
+    }
 
-        let resident_layer_bytes: u64 = layer_bytes[..resident_layers].iter().copied().sum();
-        let ssd_bytes_per_pass: u64 = layer_bytes[resident_layers..].iter().copied().sum();
-        let resident_bytes = base_fixed.saturating_add(resident_layer_bytes);
-        let peak_working_set_bytes = resident_bytes.saturating_add(stream_scratch);
-
-        Self {
-            num_layers,
-            resident_layers,
-            streamed_layers: num_layers - resident_layers,
-            resident_bytes,
-            peak_working_set_bytes,
-            usable_budget_bytes: usable,
-            ssd_bytes_per_pass,
-        }
+    /// False if even the least expensive split exceeds the usable budget.
+    pub fn fits(&self) -> bool {
+        self.peak_working_set_bytes <= self.usable_budget_bytes
     }
 }
 
@@ -299,46 +314,105 @@ pub struct SafetensorsLayerStreamer {
     worker: Option<JoinHandle<()>>,
 }
 
+/// Header-only view shared by whole-layer and routed expert streams.
+pub(crate) struct StreamShard {
+    pub file: Arc<File>,
+    pub data_offset: u64,
+    pub tensors: Vec<(String, safetensors::tensor::TensorInfo)>,
+}
+
+pub(crate) fn stream_shards(dir: &Path) -> std::io::Result<Vec<StreamShard>> {
+    use pmetal_core::safetensors_index::{INDEX_FILE, ShardIndex};
+    use std::io::{Error, ErrorKind};
+    let single = "model.safetensors";
+    let index = if dir.join(single).is_file() {
+        None
+    } else if dir.join(INDEX_FILE).is_file() {
+        Some(
+            ShardIndex::read(&dir.join(INDEX_FILE))
+                .map_err(|e| Error::new(ErrorKind::InvalidData, e))?,
+        )
+    } else {
+        return Err(Error::new(
+            ErrorKind::NotFound,
+            format!("no {single} or {INDEX_FILE} in {}", dir.display()),
+        ));
+    };
+    let files = index
+        .as_ref()
+        .map_or_else(|| vec![single], ShardIndex::shards);
+    let mut shards = Vec::with_capacity(files.len());
+    let mut found = 0;
+    for name in files {
+        let path = crate::loader::validate_shard_path(dir, name)
+            .map_err(|e| Error::new(ErrorKind::InvalidData, e.to_string()))?;
+        let mut file = File::open(&path)?;
+        let (data_offset, header) = pmetal_runtime::safetensors_header::read(&mut file)
+            .map_err(|e| Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        let tensors: Vec<_> = header
+            .tensors()
+            .into_iter()
+            .filter(|(key, _)| {
+                index
+                    .as_ref()
+                    .is_none_or(|idx| idx.shard_of(key) == Some(name))
+            })
+            .map(|(key, info)| (key, info.clone()))
+            .collect();
+        found += tensors.len();
+        shards.push(StreamShard {
+            file: Arc::new(file),
+            data_offset,
+            tensors,
+        });
+    }
+    if let Some(idx) = index
+        && found != idx.weight_map.len()
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "found {found} of {} tensors in their indexed shards",
+                idx.weight_map.len()
+            ),
+        ));
+    }
+    Ok(shards)
+}
+
 impl SafetensorsLayerStreamer {
     /// Open a HuggingFace checkpoint directory (`model.safetensors.index.json`
     /// or single `model.safetensors`) and index all decoder layers without
     /// duplicating any shard on disk.
     pub fn open(model_dir: &Path) -> std::io::Result<Self> {
-        let index_path = model_dir.join("model.safetensors.index.json");
-        let single = model_dir.join("model.safetensors");
-        let shard_paths: Vec<PathBuf> = if single.is_file() {
-            vec![single]
-        } else if index_path.is_file() {
-            // Reuse `pmetal_core::safetensors_index::ShardIndex` to enforce safe
-            // relative shard paths and block directory traversal.
-            let idx = pmetal_core::safetensors_index::ShardIndex::read(&index_path)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            idx.shards()
-                .into_iter()
-                .map(|rel| model_dir.join(rel))
-                .collect()
-        } else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!(
-                    "no model.safetensors or model.safetensors.index.json in {}",
-                    model_dir.display()
-                ),
-            ));
-        };
+        Self::open_filtered(model_dir, |_| true)
+    }
 
-        let mut shards = Vec::with_capacity(shard_paths.len());
+    pub(crate) fn open_filtered(
+        model_dir: &Path,
+        keep: impl Fn(&str) -> bool,
+    ) -> std::io::Result<Self> {
+        Self::open_indexed(model_dir, keep, extract_layer_index)
+    }
+
+    pub(crate) fn open_indexed(
+        model_dir: &Path,
+        keep: impl Fn(&str) -> bool,
+        layer_index: impl Fn(&str) -> Option<usize>,
+    ) -> std::io::Result<Self> {
+        let headers = stream_shards(model_dir)?;
+        let mut shards = Vec::with_capacity(headers.len());
         let mut by_layer: BTreeMap<usize, Vec<TensorSliceSpec>> = BTreeMap::new();
         let mut non_layer_specs: BTreeMap<String, TensorSliceSpec> = BTreeMap::new();
         let mut non_layer_bytes = 0u64;
 
-        for (shard_idx, path) in shard_paths.iter().enumerate() {
-            let mut file = File::open(path)?;
-            let (base_offset, entries) = pmetal_runtime::safetensors_header::read(&mut file)
-                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-            shards.push(Arc::new(file));
-
-            for (name, hdr) in entries.tensors() {
+        for (shard_idx, shard) in headers.into_iter().enumerate() {
+            shards.push(shard.file);
+            let base_offset = shard.data_offset;
+            for (name, hdr) in shard.tensors {
+                if !keep(&name) {
+                    continue;
+                }
                 let Some(dtype) = parse_safetensors_dtype(&hdr.dtype.to_string()) else {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -359,7 +433,7 @@ impl SafetensorsLayerStreamer {
                         })
                     })
                     .collect::<std::io::Result<Vec<_>>>()?;
-                if let Some(layer_idx) = extract_layer_index(&name) {
+                if let Some(layer_idx) = layer_index(&name) {
                     by_layer
                         .entry(layer_idx)
                         .or_default()
@@ -418,13 +492,20 @@ impl SafetensorsLayerStreamer {
         let worker = std::thread::Builder::new()
             .name("pmetal-layer-prefetch".into())
             .spawn(move || {
+                // Alternate two scratch slabs. MLX or a caller can retain an
+                // older view, so the loader must recover exclusive ownership
+                // before writing the next layer.
+                let mut slots = [None, None];
+                let mut slot = 0;
                 while let Ok(req) = prefetch_rx.recv() {
+                    slot ^= 1;
                     let res = load_layer_zero_copy(
                         &worker_shards,
                         &worker_manifests[req.manifest_idx],
                         &worker_layers,
                         &worker_bytes,
                         &worker_us,
+                        &mut slots[slot],
                     );
                     let _ = req.reply_tx.send(res);
                 }
@@ -458,6 +539,38 @@ impl SafetensorsLayerStreamer {
         &self.layers
     }
 
+    fn slab_bytes(layer: &LayerManifest) -> u64 {
+        layer.tensors.iter().fold(0u64, |acc, t| {
+            let bytes = t
+                .byte_len
+                .max(1)
+                .checked_next_multiple_of(PAGE_SIZE)
+                .unwrap_or(usize::MAX);
+            acc.saturating_add(bytes as u64)
+        })
+    }
+
+    /// Fixed tensors plus either the whole stack or the two read slabs.
+    pub(crate) fn stack_bytes(&self, stream: bool) -> u64 {
+        let stack = if stream {
+            self.layers
+                .iter()
+                .map(Self::slab_bytes)
+                .max()
+                .unwrap_or(0)
+                .saturating_mul(2)
+        } else {
+            self.layers
+                .iter()
+                .fold(0u64, |bytes, l| bytes.saturating_add(l.total_bytes as u64))
+        };
+        self.non_layer_bytes.saturating_add(stack)
+    }
+
+    pub(crate) fn fixed_tensors(&self) -> impl Iterator<Item = &TensorSliceSpec> {
+        self.non_layer_specs.values()
+    }
+
     /// Compute the optimal hybrid resident/streamed plan for this checkpoint
     /// under `memory_budget_bytes`.
     pub fn plan_residency(
@@ -466,8 +579,10 @@ impl SafetensorsLayerStreamer {
         memory_budget_bytes: u64,
     ) -> LayerResidencyPlan {
         let sizes: Vec<u64> = self.layers.iter().map(|l| l.total_bytes as u64).collect();
-        LayerResidencyPlan::plan(
+        let slabs: Vec<_> = self.layers.iter().map(Self::slab_bytes).collect();
+        LayerResidencyPlan::plan_with_slabs(
             &sizes,
+            &slabs,
             self.non_layer_bytes,
             kv_cache_bytes,
             memory_budget_bytes,
@@ -478,6 +593,11 @@ impl SafetensorsLayerStreamer {
     /// Non-layer tensor descriptors indexed by tensor name.
     pub fn has_non_layer_tensor(&self, key: &str) -> bool {
         self.non_layer_specs.contains_key(key)
+    }
+
+    /// Inspect a non-decoder tensor without reading its data.
+    pub fn non_layer_spec(&self, key: &str) -> Option<&TensorSliceSpec> {
+        self.non_layer_specs.get(key)
     }
 
     /// Zero-copy load a selected subset of non-decoder tensors (e.g.
@@ -508,6 +628,7 @@ impl SafetensorsLayerStreamer {
             &self.io_layers,
             &self.io_bytes,
             &self.io_us,
+            &mut None,
         )
         .map(|w| w.tensors)
     }
@@ -533,6 +654,7 @@ impl SafetensorsLayerStreamer {
             &self.io_layers,
             &self.io_bytes,
             &self.io_us,
+            &mut None,
         )
     }
 
@@ -609,6 +731,7 @@ fn load_layer_zero_copy(
     io_layers: &AtomicU64,
     io_bytes: &AtomicU64,
     io_us_counter: &AtomicU64,
+    slot: &mut Option<Arc<PageAlignedSlab>>,
 ) -> Result<StreamedLayerWeights, Exception> {
     let started = Instant::now();
     // Place each tensor at its own 16 KB page boundary inside one slab so
@@ -618,11 +741,23 @@ fn load_layer_zero_copy(
     let mut cursor = 0usize;
     for t in &manifest.tensors {
         offsets.push(cursor);
-        cursor += t.byte_len.max(1).next_multiple_of(PAGE_SIZE);
+        cursor = t
+            .byte_len
+            .max(1)
+            .checked_next_multiple_of(PAGE_SIZE)
+            .and_then(|n| cursor.checked_add(n))
+            .ok_or_else(|| Exception::custom("layer slab size overflow"))?;
     }
 
-    let mut slab = PageAlignedSlab::allocate(cursor)
-        .map_err(|e| Exception::custom(format!("allocate layer slab: {e}")))?;
+    let mut slab = match slot
+        .take()
+        .and_then(Arc::into_inner)
+        .filter(|s| s.capacity >= cursor)
+    {
+        Some(s) => s,
+        None => PageAlignedSlab::allocate(cursor)
+            .map_err(|e| Exception::custom(format!("allocate layer slab: {e}")))?,
+    };
 
     let mut bytes_read = 0usize;
     for (t, &dst_offset) in manifest.tensors.iter().zip(&offsets) {
@@ -637,6 +772,7 @@ fn load_layer_zero_copy(
     }
 
     let slab = Arc::new(slab);
+    *slot = Some(slab.clone());
     let mut tensors = BTreeMap::new();
     for (t, &dst_offset) in manifest.tensors.iter().zip(&offsets) {
         let owner = Arc::clone(&slab);
@@ -693,6 +829,65 @@ mod tests {
     }
 
     #[test]
+    fn stream_only_indexed_tensors_and_reject_missing_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        write_safetensors_shard(
+            &dir.path().join("a.safetensors"),
+            &[
+                ("layers.0.weight", &[1], &[1.0]),
+                ("layers.7.weight", &[1], &[3.0]),
+            ],
+        );
+        let index = dir.path().join("model.safetensors.index.json");
+        std::fs::write(
+            &index,
+            r#"{"weight_map":{"layers.0.weight":"a.safetensors"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            SafetensorsLayerStreamer::open(dir.path())
+                .unwrap()
+                .num_layers(),
+            1
+        );
+        std::fs::write(
+            &index,
+            r#"{"weight_map":{"layers.1.weight":"a.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(SafetensorsLayerStreamer::open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn prefetch_never_overwrites_live_views_on_slot_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        write_safetensors_shard(
+            &dir.path().join("model.safetensors"),
+            &[
+                ("layers.0.weight", &[1], &[7.0]),
+                ("layers.1.weight", &[1], &[2.0]),
+            ],
+        );
+        let reader = SafetensorsLayerStreamer::open(dir.path()).unwrap();
+        let first = reader.prefetch_layer(0).unwrap().wait().unwrap();
+        let mut held = first.tensors["layers.0.weight"].clone();
+        drop(first);
+        for _ in 0..5 {
+            let mut layer = reader.prefetch_layer(1).unwrap().wait().unwrap();
+            assert_eq!(
+                layer
+                    .tensors
+                    .get_mut("layers.1.weight")
+                    .unwrap()
+                    .to_f32_vec(1)
+                    .unwrap(),
+                vec![2.0]
+            );
+        }
+        assert_eq!(held.to_f32_vec(1).unwrap(), vec![7.0]);
+    }
+
+    #[test]
     fn single_file_takes_precedence_over_a_stale_index() {
         let dir = tempfile::tempdir().unwrap();
         write_safetensors_shard(
@@ -704,6 +899,28 @@ mod tests {
         assert_eq!(streamer.num_layers(), 1);
         assert_eq!(streamer.manifest_index(7).unwrap(), 0);
         assert!(streamer.prefetch_layer(0).is_err());
+    }
+
+    #[test]
+    fn residency_uses_only_tail_slabs_and_reports_infeasible_plans() {
+        let sizes = [100, 10, 10, 10, 10, 10];
+        let p = LayerResidencyPlan::plan(&sizes, 0, 0, 130, 0.0);
+        assert_eq!(
+            (
+                p.resident_layers,
+                p.peak_working_set_bytes,
+                p.ssd_bytes_per_pass
+            ),
+            (2, 130, 40)
+        );
+        let padded =
+            LayerResidencyPlan::plan_with_slabs(&sizes, &[112, 15, 15, 15, 15, 15], 0, 0, 130, 0.0);
+        assert_eq!(padded.resident_layers, 1);
+        let impossible = LayerResidencyPlan::plan(&sizes, 0, 0, 119, 0.0);
+        assert!(!impossible.fits());
+        assert_eq!(impossible.peak_working_set_bytes, 120);
+        assert!(!LayerResidencyPlan::plan(&[u64::MAX, 100], 1, 1, 100, 0.0).fits());
+        assert!(LayerResidencyPlan::plan(&[], 0, 0, 0, 0.2).fits());
     }
 
     #[test]

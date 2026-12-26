@@ -815,6 +815,8 @@ pub(super) fn attn_forward_with_tree_ctx(
             // Tree verify: use the caller-supplied additive mask that
             // encodes tree visibility instead of "causal" semantics.
             queries.sdpa_with_mask(&valid_keys, &valid_values, scale, Some(ctx.attention_mask))
+        } else if prev > 0 && s >= 128 && head_dim == 256 {
+            queries.cached_causal(&valid_keys, &valid_values, scale)
         } else {
             crate::decode::sdpa_causal_like_mlx(&queries, &valid_keys, &valid_values, scale, s)
         }
@@ -836,5 +838,65 @@ pub(super) fn attn_forward_with_tree_ctx(
     } else {
         // Qwen3 standard output: o_proj(attn_out)
         o_proj.matmul_from(&output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compat::Dtype;
+
+    #[test]
+    fn cached_causal_uses_the_right_aligned_diagonal() {
+        // Uniform logits, one nonzero value at the last key. Only the
+        // final query may see it, and its probability is exactly 1/256.
+        let dtype = Dtype::Bfloat16;
+        let q = InlineArray::zeros(&[1, 2, 128, 256], dtype);
+        let k = InlineArray::zeros(&[1, 1, 256, 256], dtype);
+        let mut values = vec![0.0; 256 * 256];
+        values[255 * 256..].fill(1.0);
+        let v = InlineArray::from_f32_slice(&values, k.shape()).as_dtype(dtype);
+        let mut out = q.cached_causal(&k, &v, 0.0625);
+        let output = out.to_f32_vec(q.size()).unwrap();
+        let (heads, remainder) = output.as_chunks::<{ 128 * 256 }>();
+        assert_eq!(heads.len(), 2);
+        assert!(remainder.is_empty());
+        for head in heads {
+            assert!(head[..127 * 256].iter().all(|&x| x == 0.0));
+            assert!(head[127 * 256..].iter().all(|&x| x == 1.0 / 256.0));
+        }
+    }
+
+    #[test]
+    fn cached_causal_preserves_mlx_attention_across_chunk_boundaries() {
+        // Exercise both softmax kernels, strided KV views, the first-chunk
+        // fallback, and different offsets on the same compiled trace.
+        for dtype in [Dtype::Bfloat16, Dtype::Float16] {
+            for (batch, q_len, k_len) in
+                [(1, 128, 128), (2, 129, 177), (1, 256, 4096), (1, 131, 4097)]
+            {
+                let make = |heads, len, phase: f32| {
+                    let data: Vec<_> = (0..batch * heads * len * 256)
+                        .map(|i| (i as f32 * 0.173 + phase).sin())
+                        .collect();
+                    InlineArray::from_f32_slice(&data, &[batch, heads, len, 256]).as_dtype(dtype)
+                };
+                let q = make(4, q_len, 0.0);
+                let kv = |phase| make(2, k_len + 7, phase).slice(&[0; 4], &[batch, 2, k_len, 256]);
+                let (k, v) = (kv(0.3), kv(1.5));
+                let mut expected = q.sdpa(&k, &v, 0.0625, "causal");
+                let mut actual = q.cached_causal(&k, &v, 0.0625);
+                assert_eq!(actual.shape(), q.shape());
+                assert_eq!(actual.dtype(), dtype);
+                let reference = expected.to_f32_vec(q.size()).unwrap();
+                let output = actual.to_f32_vec(q.size()).unwrap();
+                for (i, (a, b)) in reference.iter().zip(output).enumerate() {
+                    assert!(
+                        a.is_finite() && a.to_bits() == b.to_bits(),
+                        "{dtype:?} {q_len}x{k_len} at {i}: expected {a}, got {b}"
+                    );
+                }
+            }
+        }
     }
 }

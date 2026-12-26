@@ -47,15 +47,17 @@ pub fn load_safetensors_shard(path: &str) -> Option<Vec<(String, InlineArray)>> 
 ///
 /// # Errors
 /// The file can't be opened or its header can't be read, MLX's loader rejects
-/// it and the per-tensor fallback can't read some tensor either (an
-/// unsupported dtype, a misaligned tensor, an `i64` value that doesn't fit the
-/// `i32` the fallback holds it in). The message carries MLX's reason and the
+/// it and the per-tensor fallback can't read some tensor either (an unsupported dtype). The message carries MLX's reason and the
 /// fallback's.
 pub fn try_load_safetensors_shard(path: &str) -> RuntimeResult<Vec<(String, InlineArray)>> {
-    let c_path = std::ffi::CString::new(path)
-        .map_err(|_| load_error(path, "the path contains a NUL byte"))?;
     // The header says how many tensors there are, so no cap can cut one off.
     let entries = safetensors_entry_count(path).map_err(|why| load_error(path, why))?;
+    load_entries(path, entries)
+}
+
+fn load_entries(path: &str, entries: usize) -> RuntimeResult<Vec<(String, InlineArray)>> {
+    let c_path = std::ffi::CString::new(path)
+        .map_err(|_| load_error(path, "the path contains a NUL byte"))?;
     if entries == 0 {
         return Ok(Vec::new());
     }
@@ -138,6 +140,30 @@ fn safetensors_entry_count(path: &str) -> Result<usize, String> {
     Ok(tensors.names().len())
 }
 
+/// Select tensors by name before copying any payloads into MLX. When the
+/// entire shard is wanted, retain the ordinary batched loader.
+pub fn try_load_safetensors_filtered(
+    path: &str,
+    mut keep: impl FnMut(&str) -> bool,
+) -> RuntimeResult<Vec<(String, InlineArray)>> {
+    let mapped = map_safetensors_file(path).map_err(|e| load_error(path, e))?;
+    let tensors = SafeTensors::deserialize(&mapped).map_err(|e| load_error(path, e))?;
+    let names = tensors.names();
+    let count = names.len();
+    let selected: Vec<_> = names.into_iter().filter(|k| keep(k)).collect();
+    if selected.len() == count {
+        return load_entries(path, count);
+    }
+    let mut result = Vec::with_capacity(selected.len());
+    for key in selected {
+        let tensor = tensors.tensor(key).map_err(|e| load_error(path, e))?;
+        let array = inline_array_from_tensor_view(&tensor)
+            .map_err(|why| load_error(path, format!("tensor {key}: {why}")))?;
+        result.push((key.to_string(), array));
+    }
+    Ok(result)
+}
+
 fn load_safetensors_shard_fallback(path: &str) -> Result<Vec<(String, InlineArray)>, String> {
     let mapped = map_safetensors_file(path)?;
     let tensors = SafeTensors::deserialize(&mapped)
@@ -163,19 +189,6 @@ fn map_safetensors_file(path: &str) -> Result<Mmap, String> {
     unsafe { Mmap::map(&file) }.map_err(|e| format!("cannot map: {e}"))
 }
 
-fn as_typed_slice<T>(data: &[u8]) -> Result<&[T], String> {
-    // SAFETY: We only accept fully aligned, remainder-free views.
-    let (prefix, values, suffix) = unsafe { data.align_to::<T>() };
-    if prefix.is_empty() && suffix.is_empty() {
-        Ok(values)
-    } else {
-        Err(format!(
-            "the data is not aligned to {} bytes or not a whole number of elements",
-            std::mem::size_of::<T>()
-        ))
-    }
-}
-
 fn shape_to_i32(shape: &[usize]) -> Result<Vec<i32>, String> {
     shape
         .iter()
@@ -186,37 +199,40 @@ fn shape_to_i32(shape: &[usize]) -> Result<Vec<i32>, String> {
 fn inline_array_from_tensor_view(
     tensor: &safetensors::tensor::TensorView<'_>,
 ) -> Result<InlineArray, String> {
-    let shape = shape_to_i32(tensor.shape())?;
-    Ok(match tensor.dtype() {
-        SafeDtype::F32 => {
-            InlineArray::from_f32_slice(as_typed_slice::<f32>(tensor.data())?, &shape)
-        }
-        SafeDtype::I32 => {
-            InlineArray::from_i32_slice_shaped(as_typed_slice::<i32>(tensor.data())?, &shape)
-        }
-        SafeDtype::U32 => {
-            InlineArray::from_u32_slice(as_typed_slice::<u32>(tensor.data())?, &shape)
-        }
-        SafeDtype::U8 => InlineArray::from_u8_slice(as_typed_slice::<u8>(tensor.data())?, &shape),
-        SafeDtype::F16 => {
-            InlineArray::from_u16_bits_slice(as_typed_slice::<u16>(tensor.data())?, &shape, 9)
-        }
-        SafeDtype::BF16 => {
-            InlineArray::from_u16_bits_slice(as_typed_slice::<u16>(tensor.data())?, &shape, 11)
-        }
-        // MLX holds an FP8 payload in a uint8 array (see `to_fp8`).
-        SafeDtype::F8_E4M3 => {
-            InlineArray::from_u8_slice(as_typed_slice::<u8>(tensor.data())?, &shape)
-        }
-        SafeDtype::I64 => {
-            let mut owned = as_typed_slice::<i64>(tensor.data())?.to_vec();
-            let ptr = owned.as_mut_ptr().cast::<u8>();
-            // SAFETY: `owned` is moved into the MLX external-buffer owner and
-            // remains immutable until MLX releases its last reference.
-            unsafe { InlineArray::from_external(ptr, &shape, crate::dtype::I64, owned) }
-        }
+    use crate::dtype;
+    // The format permits unaligned payloads. Copy bytes once into MLX-owned
+    // storage before reinterpreting the dtype, never casting the file pointer.
+    let (ty, width) = match tensor.dtype() {
+        SafeDtype::BOOL => (dtype::BOOL, 1),
+        SafeDtype::I8 => (dtype::I8, 1),
+        SafeDtype::I16 => (dtype::I16, 2),
+        SafeDtype::U16 => (dtype::U16, 2),
+        SafeDtype::U64 => (dtype::U64, 8),
+        SafeDtype::F32 => (dtype::F32, 4),
+        SafeDtype::I32 => (dtype::I32, 4),
+        SafeDtype::U32 => (dtype::U32, 4),
+        SafeDtype::F16 => (dtype::F16, 2),
+        SafeDtype::BF16 => (dtype::BF16, 2),
+        SafeDtype::I64 => (dtype::I64, 8),
+        SafeDtype::U8 | SafeDtype::F8_E4M3 => (dtype::U8, 1),
         other => return Err(format!("the dtype {other:?} is not supported")),
-    })
+    };
+    let mut shape = shape_to_i32(tensor.shape())?;
+    let scalar = shape.is_empty();
+    if scalar {
+        shape.push(1);
+    }
+    let last = shape.last_mut().ok_or("missing byte dimension")?;
+    *last = last
+        .checked_mul(width)
+        .ok_or("tensor byte width exceeds i32::MAX")?;
+    let bytes = InlineArray::from_u8_slice(tensor.data(), &shape);
+    let result = if ty == dtype::U8 {
+        bytes
+    } else {
+        bytes.view(ty)
+    };
+    Ok(if scalar { result.reshape(&[]) } else { result })
 }
 
 /// Thin wrapper around libc free so we can call it without a libc dependency.
@@ -341,6 +357,32 @@ pub fn random_seed(seed: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtered_shard_preserves_unaligned_scalar() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("mixed.safetensors");
+        let mut header = r#"{"skip":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"keep":{"dtype":"F32","shape":[],"data_offsets":[1,5]}}"#.to_owned();
+        while !header.len().is_multiple_of(8) {
+            header.push(' ');
+        }
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.push(0);
+        file.extend_from_slice(&42.5f32.to_le_bytes());
+        std::fs::write(&path, file).expect("write fixture");
+        let path = path.to_str().expect("utf8");
+        let mut selected = try_load_safetensors_filtered(path, |key| key == "keep").expect("load");
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].0, "keep");
+        assert_eq!(selected[0].1.ndim(), 0);
+        assert_eq!(selected[0].1.to_f32_vec(1).expect("scalar"), vec![42.5]);
+        assert!(
+            try_load_safetensors_filtered(path, |_| false)
+                .expect("skip all")
+                .is_empty()
+        );
+    }
 
     /// ⚠️ The regression this exists for: the loader used to size its buffers
     /// to a fixed 2048 and the C++ side stopped there, returning a count that

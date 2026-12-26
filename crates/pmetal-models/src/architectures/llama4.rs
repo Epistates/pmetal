@@ -81,7 +81,10 @@ pub struct Llama4TextConfig {
     #[serde(default = "default_use_qk_norm")]
     pub use_qk_norm: bool,
     /// Whether to use temperature tuning for long context.
-    #[serde(default = "default_attn_temperature_tuning")]
+    #[serde(
+        default = "default_attn_temperature_tuning",
+        deserialize_with = "temperature_enabled"
+    )]
     pub attn_temperature_tuning: bool,
     /// Floor scale for temperature computation.
     #[serde(default = "default_floor_scale")]
@@ -124,6 +127,21 @@ fn default_attention_chunk_size() -> i32 {
 fn default_use_qk_norm() -> bool {
     true
 }
+/// Scout conversions store this switch as an integer (including 4).
+/// Match the native engine's positive-value test.
+fn temperature_enabled<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Bool(flag) => Ok(flag),
+        value => value
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .map(|n| n > 0)
+            .ok_or_else(|| {
+                serde::de::Error::custom("expected a boolean or integer temperature switch")
+            }),
+    }
+}
+
 fn default_attn_temperature_tuning() -> bool {
     true
 }

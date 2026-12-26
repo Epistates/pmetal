@@ -18,7 +18,7 @@ The scripts use small models (`Qwen/Qwen3-0.6B`), which are downloaded to the Hu
 - `serve_openai.sh` - OpenAI-compatible local server with continuous batching
 - `serve_multilora_ollama.sh` - Unified OpenAI + Anthropic + Ollama server with live multi-LoRA adapters and cluster introspection
 
-The prebuilt release binary and the Homebrew formula include `serve`. A binary built from source needs it enabled: `cargo build -p pmetal --release --features serve,mcp`.
+The prebuilt release binary and the Homebrew formula include `serve`. A binary built from source needs it enabled: `cargo build -p pmetal --release --features product`.
 
 ### Cluster, Quantization and Benchmarking
 

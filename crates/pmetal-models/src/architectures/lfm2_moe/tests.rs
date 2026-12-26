@@ -180,3 +180,74 @@ fn lfm2_moe_placeholder_offload_contract() {
     assert!(model.requires_expert_offloading());
     assert!(model.offloaded_experts().is_none());
 }
+
+#[test]
+fn dense_lfm25_normalizes_aliases_and_never_allocates_routers() {
+    let raw = r#"{"model_type":"lfm2","hidden_size":2048,"block_dim":2048,
+        "intermediate_size":12288,"block_ff_dim":12288,"num_attention_heads":32,
+        "num_key_value_heads":8,"num_hidden_layers":3,"full_attn_idxs":[2],
+        "tie_embedding":true,"block_auto_adjust_ff_dim":true,"block_multiple_of":256}"#;
+    let cfg = Lfm2MoeConfig::from_dense_json(raw).unwrap();
+    assert_eq!(cfg.intermediate_size, 8192);
+    assert_eq!(
+        cfg.effective_layer_types(),
+        ["conv", "conv", "full_attention"]
+    );
+    assert!((0..3).all(|layer| !cfg.is_moe_layer(layer)));
+    for invalid in [
+        raw.replacen("12288,", "8192,", 1),
+        raw.replace("[2]", "[3]"),
+        raw.replace(":256", ":0"),
+        raw.replace(":8,", ":3,"),
+        raw.replace("\"lfm2\"", "\"lfm2\",\"num_experts\":8"),
+    ] {
+        assert!(
+            Lfm2MoeConfig::from_dense_json(&invalid).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn dense_lfm2_cached_decode_matches_full_sequence() {
+    let cfg = Lfm2MoeConfig::from_dense_json(
+        r#"{
+        "vocab_size":32,"hidden_size":16,"intermediate_size":32,
+        "block_auto_adjust_ff_dim":false,"num_hidden_layers":3,
+        "num_attention_heads":2,"num_key_value_heads":1,
+        "layer_types":["conv","full_attention","conv"]}"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.intermediate_size, 32);
+    let mut model = Lfm2MoeForCausalLM::new(cfg).unwrap();
+    model.eval().unwrap();
+    let ids = Array::from_i32_slice(&[3, 8, 2, 9, 4]).reshape(&[1, 5]);
+    let logits = model.forward(&ids, None).unwrap();
+    let mut expected = logits.slice(&[0, 4, 0], &[1, 5, 32]);
+    let mut kv = model.create_cache(16);
+    let mut conv = model.create_mamba_cache();
+    for (start, end) in [(0, 1), (1, 4), (4, 5)] {
+        let part = ids.slice(&[0, start], &[1, end]);
+        let mut result = model
+            .forward_with_cache_last(&part, None, Some(&mut kv), Some(&mut conv))
+            .unwrap();
+        result.eval();
+        if end == 5 {
+            let a = expected.to_f32_vec(32).unwrap();
+            let b = result.to_f32_vec(32).unwrap();
+            assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4));
+        }
+    }
+}
+
+#[test]
+fn dense_implicit_schedule_is_lazy_and_all_attention() {
+    let mut cfg = Lfm2MoeConfig::from_dense_json(
+        r#"{"intermediate_size":1024,"num_hidden_layers":2147483647}"#,
+    )
+    .unwrap();
+    assert!(cfg.layer_types.is_none());
+    cfg.num_hidden_layers = 3;
+    assert_eq!(cfg.effective_layer_types(), ["full_attention"; 3]);
+}

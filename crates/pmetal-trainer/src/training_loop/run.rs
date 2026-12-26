@@ -252,6 +252,13 @@ impl TrainingLoop {
             self.config.pack_max_seq_len,
         )?;
         tracing::info!(
+            original_tokens = stats.original_tokens,
+            retained_tokens = stats.total_tokens,
+            excluded_tokens = stats.original_tokens.saturating_sub(stats.total_tokens),
+            supervised_tokens = stats.supervised_tokens,
+            unsupervised_rows = stats.unsupervised_rows,
+            truncated = stats.truncated_sequences,
+            dropped = stats.dropped_sequences,
             "Packing: {} sequences → {} rows, {:.1}% efficiency, avg {:.1} seqs/row",
             stats.num_sequences,
             stats.num_batches,
@@ -302,12 +309,46 @@ impl TrainingLoop {
             return Ok(false);
         };
         let (params, metadata) = CheckpointManager::load_checkpoint(&dir)?;
+        let state = TrainState::load(&dir)?;
+        if let Some(expected) = &self.resume_identity {
+            if !dir
+                .join(crate::checkpoint::CHECKPOINT_COMMIT_FILE)
+                .is_file()
+            {
+                return Err(SftError::Config(
+                    "strict resume requires a committed checkpoint".into(),
+                ));
+            }
+            let current = model.lora_parameters();
+            if params.len() != current.len()
+                || current.iter().any(|(name, value)| {
+                    params.get(name).is_none_or(|saved| {
+                        saved.shape() != value.shape() || saved.dtype() != value.dtype()
+                    })
+                })
+            {
+                return Err(SftError::Config(
+                    "checkpoint parameter names, shapes or dtypes differ from this model".into(),
+                ));
+            }
+            if metadata.resume_identity.as_ref() != Some(expected) {
+                return Err(SftError::Config("checkpoint identity missing or different (model, tokenizer, ordered data, masks or training settings). Start a new run in a separate output directory".into()));
+            }
+            if !state
+                .as_ref()
+                .is_some_and(|s| s.loader.is_some() && s.optimizer.is_some())
+            {
+                return Err(SftError::Config(
+                    "strict resume requires both optimizer and loader state".into(),
+                ));
+            }
+        }
         tracing::info!("Resuming from checkpoint at step {}", metadata.step);
         model.set_lora_parameters(&params);
         self.step = metadata.step;
         self.epoch = metadata.epoch;
         self.running_loss = metadata.running_loss;
-        self.pending_resume = TrainState::load(&dir)?;
+        self.pending_resume = state;
 
         // Restore the persisted best-loss snapshot so rollback works after resume.
         if let Some(snapshot) = crate::checkpoint::load_best_snapshot(manager.checkpoint_dir()) {

@@ -955,8 +955,10 @@ fn resuming_at_the_step_limit_preserves_the_checkpoint() {
     let manager = CheckpointManager::new(dir.path()).unwrap();
     let config = || resume_config(OptimizerType::AdamW, 3);
     let mut model = seeded_model(33);
-    TrainingLoop::new(config())
-        .unwrap()
+    let identity = serde_json::json!({"schema":"test","dropout":0.03_f32,"lr":0.0002_f64});
+    let mut initial = TrainingLoop::new(config()).unwrap();
+    initial.resume_identity = Some(identity.clone());
+    initial
         .run(
             &mut model,
             create_dummy_dataset(5, 12),
@@ -964,7 +966,15 @@ fn resuming_at_the_step_limit_preserves_the_checkpoint() {
             Some(&manager),
         )
         .unwrap();
+    let mut incompatible = TrainingLoop::new(config()).unwrap();
+    incompatible.resume_identity = Some(serde_json::json!({"schema":"different"}));
+    let mut untouched = seeded_model(99);
+    let original = untouched.lora_parameters();
+    assert!(incompatible.resume_from(&mut untouched, &manager).is_err());
+    assert_eq!(incompatible.current_step(), 0);
+    assert_eq!(lora_diff(&untouched.lora_parameters(), &original), 0.0);
     let mut resumed = TrainingLoop::new(config()).unwrap();
+    resumed.resume_identity = Some(identity);
     assert!(resumed.resume_from(&mut model, &manager).unwrap());
     let before = model.lora_parameters();
     resumed
@@ -1050,8 +1060,8 @@ fn resuming_from_a_checkpoint_continues_the_run_bit_for_bit() {
     }
 }
 
-/// A resume without the optimizer's state is the old behaviour, now said
-/// out loud: the run goes on, from zero moments, and ends elsewhere.
+/// A damaged committed checkpoint must fail before changing the model.
+/// Legacy weight-only checkpoints can still resume from zero moments.
 #[test]
 fn a_resume_without_the_optimizer_state_ends_somewhere_else() {
     let kind = OptimizerType::AdamW;
@@ -1069,10 +1079,21 @@ fn a_resume_without_the_optimizer_state_ends_somewhere_else() {
         .unwrap()
         .run(&mut interrupted, dataset(), None, Some(&manager))
         .unwrap();
-    // Take away what makes the resume exact.
     let latest = manager.latest_dir().unwrap().unwrap();
     std::fs::remove_file(latest.join("train_state.json")).unwrap();
 
+    let mut damaged = seeded_model(33);
+    let original = damaged.lora_parameters();
+    assert!(
+        TrainingLoop::new(resume_config(kind, 7))
+            .unwrap()
+            .resume_from(&mut damaged, &manager)
+            .is_err()
+    );
+    assert_eq!(lora_diff(&original, &damaged.lora_parameters()), 0.0);
+
+    // Reproduce the older on-disk format, which predates commit manifests.
+    std::fs::remove_file(latest.join(crate::checkpoint::CHECKPOINT_COMMIT_FILE)).unwrap();
     let mut resumed = seeded_model(33);
     let mut training_loop = TrainingLoop::new(resume_config(kind, 7)).unwrap();
     assert!(training_loop.resume_from(&mut resumed, &manager).unwrap());

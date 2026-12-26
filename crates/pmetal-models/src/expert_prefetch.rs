@@ -451,6 +451,7 @@ enum SlotState {
     InFlight {
         generation: u64,
         layer_idx: usize,
+        expert_count: usize,
         cancelled: Arc<AtomicBool>,
     },
     Ready {
@@ -549,6 +550,7 @@ impl AsyncExpertPrefetcher {
             g.slots[slot] = SlotState::InFlight {
                 generation,
                 layer_idx,
+                expert_count: experts.len(),
                 cancelled: Arc::clone(&cancelled),
             };
             self.state.1.notify_all();
@@ -577,6 +579,41 @@ impl AsyncExpertPrefetcher {
             }
         }
         sent
+    }
+
+    /// A demand read is due. Consume a completed prediction or invalidate
+    /// a late one atomically. A cancelled worker cannot publish stale data
+    /// into a reused slot. The loader does I/O outside this critical section.
+    pub fn take_ready(&self, layer_idx: usize) -> Option<PrefetchedExpertSlab> {
+        self.take_at_demand(layer_idx).0
+    }
+
+    /// Also return how many scheduled experts missed their demand deadline.
+    pub(crate) fn take_at_demand(&self, layer_idx: usize) -> (Option<PrefetchedExpertSlab>, usize) {
+        let mut g = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for slot in &mut g.slots {
+            match slot {
+                SlotState::Ready { slab } if slab.layer_idx == layer_idx => {
+                    if let SlotState::Ready { slab } = std::mem::replace(slot, SlotState::Empty) {
+                        return (Some(slab), 0);
+                    }
+                }
+                SlotState::InFlight {
+                    layer_idx: l,
+                    cancelled,
+                    expert_count,
+                    ..
+                } if *l == layer_idx => {
+                    let late = *expert_count;
+                    cancelled.store(true, Ordering::Release);
+                    *slot = SlotState::Empty;
+                    self.state.1.notify_all();
+                    return (None, late);
+                }
+                _ => {}
+            }
+        }
+        (None, 0)
     }
 
     /// Take a prefetched slab for `layer_idx`, awaiting an in-flight match or returning `None`.
@@ -776,7 +813,7 @@ mod tests {
             })
         }));
         started.wait();
-        pf.cancel_layer(7);
+        assert_eq!(pf.take_at_demand(7).1, 1);
         release.wait();
         assert!(pf.take_prefetched(7).is_none());
         drop(pf);

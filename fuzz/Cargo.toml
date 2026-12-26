@@ -2,6 +2,7 @@
 name = "pmetal-fuzz"
 version = "0.0.0"
 publish = false
+license = "MIT OR Apache-2.0"
 edition = "2024"
 
 [package.metadata]
@@ -53,3 +54,32 @@ name = "jinja_chat"
 path = "fuzz_targets/jinja_chat.rs"
 test = false
 doc = false
+
+# Match the main and GUI workspaces when checking fuzz targets locally.
+# cargo-fuzz uses its own optimized instrumentation for actual fuzzing.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = 0
+
+[profile.dev.build-override]
+opt-level = 0
+
+[profile.ci]
+inherits = "dev"
+opt-level = 1
+debug = 0
+lto = false
+codegen-units = 16
+incremental = false
+
+[profile.ci.package."*"]
+opt-level = 3
+
+[profile.ci.build-override]
+opt-level = 0
+codegen-units = 16

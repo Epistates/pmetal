@@ -417,7 +417,8 @@ fn native_prefill_and_decode(profile: &str) {
 /// be `transformers`'.
 fn native_chunked_prefill(profile: &str) {
     use pmetal_cache::test_utils::to_f32_vec_eval;
-    use pmetal_runtime::decode::{prefill_last_logits, prompt_tokens_to_input};
+    use pmetal_runtime::decode::prompt_tokens_to_input;
+    use pmetal_runtime::qwen3_native::prefill_last_logits;
     use pmetal_runtime::qwen3_native::{NativeCache, forward_step_last, load_config, load_model};
 
     let fx = checkpoint(profile);
@@ -434,7 +435,7 @@ fn native_chunked_prefill(profile: &str) {
     let mut reports = Vec::new();
     for chunk in [1, 2, 7, 33, 64, 69, 70, 1000] {
         let mut cache = NativeCache::new_empty(&weights);
-        let logits = prefill_last_logits(&weights, &mut cache, &ids, chunk, forward_step_last);
+        let logits = prefill_last_logits(&weights, &mut cache, &ids, chunk);
         drain_bridge("native chunked prefill");
         reports.push(ParityReport::compute(
             &format!("chunk_{chunk}_last_logits"),
@@ -445,7 +446,7 @@ fn native_chunked_prefill(profile: &str) {
 
         let mut cache = NativeCache::new_empty(&weights);
         let head = &ids[..ids.len() - 1];
-        prefill_last_logits(&weights, &mut cache, head, chunk, forward_step_last).eval();
+        prefill_last_logits(&weights, &mut cache, head, chunk).eval();
         let step = forward_step_last(
             &weights,
             &prompt_tokens_to_input(&ids[ids.len() - 1..]),
@@ -470,8 +471,7 @@ fn native_chunked_prefill(profile: &str) {
 #[serial]
 fn swish_native_forked_prefix_continues_to_the_whole_prompts_logits() {
     use pmetal_cache::test_utils::to_f32_vec_eval;
-    use pmetal_runtime::decode::prefill_last_logits;
-    use pmetal_runtime::qwen3_native::{NativeCache, forward_step_last, load_config, load_model};
+    use pmetal_runtime::qwen3_native::{NativeCache, load_config, load_model, prefill_last_logits};
 
     let fx = checkpoint("swish");
     let config = load_config(fx.path()).expect("native config parses");
@@ -485,11 +485,11 @@ fn swish_native_forked_prefix_continues_to_the_whole_prompts_logits() {
     let (prefix, suffix) = ids.split_at(PREFILL as usize);
 
     let mut origin = NativeCache::new_empty(&weights);
-    prefill_last_logits(&weights, &mut origin, prefix, 16, forward_step_last).eval();
+    prefill_last_logits(&weights, &mut origin, prefix, 16).eval();
     let mut fork = origin.fork();
 
     let continue_with = |cache: &mut NativeCache, tokens: &[u32], what: &str| {
-        let logits = prefill_last_logits(&weights, cache, tokens, 16, forward_step_last);
+        let logits = prefill_last_logits(&weights, cache, tokens, 16);
         drain_bridge(what);
         ParityReport::compute(what, &logits.reshape(&[1, 1, -1]), &last, PREFILL_TOL)
     };
@@ -512,7 +512,8 @@ fn swish_native_forked_prefix_continues_to_the_whole_prompts_logits() {
 #[serial]
 fn swish_native_quantized_kv_prefill_does_not_depend_on_the_passes() {
     use pmetal_cache::test_utils::{max_abs_diff, to_f32_vec_eval};
-    use pmetal_runtime::decode::{prefill_last_logits, prompt_tokens_to_input};
+    use pmetal_runtime::decode::prompt_tokens_to_input;
+    use pmetal_runtime::qwen3_native::prefill_last_logits;
     use pmetal_runtime::qwen3_native::{
         NativeCache, QuantCacheConfig, forward_step_last, load_config, load_model,
     };
@@ -541,13 +542,7 @@ fn swish_native_quantized_kv_prefill_does_not_depend_on_the_passes() {
     };
     let run = |chunk: usize| {
         let mut cache = quantized_cache();
-        let prefill = prefill_last_logits(
-            &weights,
-            &mut cache,
-            &ids[..ids.len() - 1],
-            chunk,
-            forward_step_last,
-        );
+        let prefill = prefill_last_logits(&weights, &mut cache, &ids[..ids.len() - 1], chunk);
         prefill.eval();
         forward_step_last(
             &weights,

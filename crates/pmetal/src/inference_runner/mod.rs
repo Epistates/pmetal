@@ -79,7 +79,11 @@ pub struct InferenceRunnerConfig {
     pub qwen_mtp: bool,
     /// Number of Qwen MTP draft tokens to verify per speculative step.
     pub qwen_mtp_draft_tokens: usize,
-    /// Optional packed expert weights directory for SSD-offloaded MoE.
+    /// Plan decoder and expert residency after tokenizing the prompt.
+    pub auto_layers: bool,
+    /// Number of initial dense decoder layers to keep resident during SSD inference.
+    pub resident_layers: Option<usize>,
+    /// Optional expert weights directory for SSD-offloaded MoE.
     pub experts_dir: Option<String>,
     /// Optional donor checkpoint path supplying higher-precision PLE / n-gram weights.
     pub ple_model_path: Option<PathBuf>,
@@ -87,6 +91,10 @@ pub struct InferenceRunnerConfig {
     pub ple_offload: pmetal_runtime::disk_embedding::PleOffloadMode,
     /// Quantize weights to FP8 E4M3 (~2x memory savings).
     pub fp8: bool,
+    /// In-situ quantization requires the dynamic model before cache setup.
+    pub isq: pmetal_models::isq::IsqMode,
+    /// Per-request prefetch policy. None retains the loader's default.
+    pub expert_prefetch: Option<pmetal_models::expert_prefetch::ExpertPrefetchMode>,
 
     // ── Prompt ───────────────────────────────────────────────────────────
     /// User prompt text.
@@ -206,10 +214,14 @@ impl Default for InferenceRunnerConfig {
             qwen_mtp_path: None,
             qwen_mtp: false,
             qwen_mtp_draft_tokens: Qwen3NextMtpConfig::default().num_draft_tokens,
+            auto_layers: false,
+            resident_layers: None,
             experts_dir: None,
             ple_model_path: None,
             ple_offload: pmetal_runtime::disk_embedding::PleOffloadMode::Auto,
             fp8: false,
+            isq: Default::default(),
+            expert_prefetch: None,
             prompt: String::new(),
             chat_messages: None,
             system_message: None,
@@ -288,6 +300,26 @@ impl InferenceRunnerConfig {
             })
             .transpose()?;
         let ple_offload = parse_ple_offload(&spec.ple_offload)?;
+        let isq = spec
+            .isq
+            .as_deref()
+            .unwrap_or("off")
+            .parse::<pmetal_models::isq::IsqMode>()
+            .map_err(|err| format!("isq: {err}"))?;
+        let expert_prefetch = spec
+            .expert_prefetch
+            .parse()
+            .map_err(|err: String| format!("expert_prefetch: {err}"))?;
+        if isq.is_active()
+            && (spec.fp8
+                || spec.auto_layers
+                || spec.resident_layers.is_some()
+                || spec.lora.is_some())
+        {
+            return Err(
+                "isq cannot be combined with fp8, auto_layers, resident_layers or lora".into(),
+            );
+        }
         Ok(Self {
             model_path: PathBuf::new(),
             lora_path: spec.lora.clone(),
@@ -295,10 +327,14 @@ impl InferenceRunnerConfig {
             qwen_mtp_path: None,
             qwen_mtp: spec.mtp,
             qwen_mtp_draft_tokens: spec.mtp_draft_tokens.max(1),
+            auto_layers: spec.auto_layers,
+            resident_layers: spec.resident_layers,
             experts_dir: spec.experts_dir.clone(),
             ple_model_path: None,
             ple_offload,
             fp8: spec.fp8,
+            isq,
+            expert_prefetch: Some(expert_prefetch),
             prompt: spec.prompt.clone(),
             chat_messages: None,
             system_message: spec.system.clone(),
@@ -408,6 +444,8 @@ pub struct InferenceRunner {
     pub tokenizer: Tokenizer,
     /// Generation state. Public for split-borrow access.
     pub state: InferenceGenState,
+    /// Changes made to the loaded model by the requested in-situ quantization.
+    pub isq_report: Option<pmetal_models::isq::IsqReport>,
     chat_template_type: Option<ChatTemplateType>,
     is_chat: bool,
     thinks: bool,
@@ -450,6 +488,8 @@ pub struct InferenceGenState {
     videos: Vec<ProcessedMedia>,
     /// Preprocessed Inkling 2 images (alongside the processor config).
     inkling_images: Vec<Inkling2ProcessedImage>,
+    /// Evaluated before decoder loading to release the vision tower.
+    glimmer_features: Option<pmetal_models::architectures::glimmer_vision::GlimmerFeatures>,
     /// Placeholder image token ID for Inkling 2.
     inkling_image_token_id: u32,
     /// Preprocessed Gemma 4 images and the prompt's `image_token_id`.
@@ -461,6 +501,10 @@ pub struct InferenceGenState {
 }
 
 enum RunnerMedia {
+    Glimmer(
+        Vec<pmetal_data::glimmer_image::GlimmerMedia>,
+        pmetal_core::capabilities::GlimmerTokens,
+    ),
     Qwen3_5(Qwen3_5MultimodalConfig),
     Inkling2(Inkling2ImageProcessor),
     Gemma4(Box<Gemma4ImageProcessor>, Box<Gemma4MultimodalConfig>),
@@ -651,11 +695,39 @@ impl InferenceRunner {
             pld: config.pld,
             thinking_budget: config.thinking_budget.is_some(),
         };
-        let native_bridge_info = if has_media
-            && matches!(
-                detected_arch,
-                Some(ModelArchitecture::Gemma4 | ModelArchitecture::Qwen4Exp)
-            ) {
+        if config.auto_layers && config.resident_layers.is_some() {
+            return Err(Exception::custom(
+                "choose either --auto-layers or --resident-layers",
+            ));
+        }
+        let layer_offload = config.auto_layers || config.resident_layers.is_some();
+        if layer_offload
+            && ((has_media && detected_arch != Some(ModelArchitecture::MuseGlimmer))
+                || mtp_requested
+                || config.lora_path.is_some()
+                || config.fp8
+                || config.experts_dir.is_some()
+                || config.loop_layers.is_some()
+                || config.ple_model_path.is_some()
+                || config.moe_routing.is_active())
+        {
+            return Err(Exception::custom(
+                "Automatic or explicit placement requires text inference without adapters, FP8 conversion, MoE routing, PLE donors, looped layers or MTP",
+            ));
+        }
+        if config.isq.is_active() && (config.fp8 || layer_offload || config.lora_path.is_some()) {
+            return Err(Exception::custom(
+                "isq requires a resident dynamic model without FP8 or LoRA",
+            ));
+        }
+        // Native-only runners have no mutable weight graph for ISQ.
+        let native_bridge_info = if config.isq.is_active()
+            || layer_offload
+            || has_media
+                && matches!(
+                    detected_arch,
+                    Some(ModelArchitecture::Gemma4 | ModelArchitecture::Qwen4Exp)
+                ) {
             None
         } else {
             crate::native_inference::load_native_runtime_info(model_path, &engine_request)
@@ -680,6 +752,31 @@ impl InferenceRunner {
                 Some(RunnerMedia::Qwen3_5(
                     Qwen3_5MultimodalConfig::from_model_dir(model_path)?,
                 ))
+            } else if allow_media_base && detected_arch == Some(ModelArchitecture::MuseGlimmer) {
+                use pmetal_data::glimmer_image::{
+                    GlimmerFrame, GlimmerMedia, GlimmerVideoProcessor,
+                };
+                use pmetal_models::architectures::glimmer_vision::GlimmerVision;
+                let tokens = GlimmerVision::media_tokens(model_path)?;
+                let processor = (!videos.is_empty())
+                    .then(|| GlimmerVideoProcessor::for_video(model_path, tokens))
+                    .transpose()?;
+                let mut items = images
+                    .iter()
+                    .map(|p| GlimmerMedia::image(GlimmerFrame::File(p.clone())))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if let Some(processor) = processor {
+                    for clip in &videos {
+                        let frames =
+                            pmetal_data::qwen_vl_processing::video_frame_paths(&clip.frames_dir)
+                                .map_err(|e| Exception::custom(e.to_string()))?;
+                        items.push(processor.sample(
+                            frames.into_iter().map(GlimmerFrame::File).collect(),
+                            clip.fps,
+                        )?);
+                    }
+                }
+                Some(RunnerMedia::Glimmer(items, tokens))
             } else if allow_media_base && detected_arch == Some(ModelArchitecture::Inkling2) {
                 if !videos.is_empty() {
                     return Err(Exception::custom(
@@ -702,7 +799,7 @@ impl InferenceRunner {
                 Some(RunnerMedia::Gemma4(Box::new(proc), Box::new(mm_cfg)))
             } else {
                 return Err(Exception::custom(
-                    "images and videos require a Qwen3.5 / Qwen4-MoE, Gemma 4 vision, or \
+                    "images and videos require a Qwen3.5 / Qwen4-MoE, Muse Glimmer, Gemma 4 vision, or \
                      Inkling 2 vision model (no LoRA, FP8, expert offload or MTP)",
                 ));
             }
@@ -712,7 +809,7 @@ impl InferenceRunner {
         // timestamp), so placeholders are expanded in the prompt text.
         let prompt_started = Instant::now();
         let (image_media, video_media, inkling_images, gemma4_batch) = match &multimodal {
-            None => (Vec::new(), Vec::new(), Vec::new(), None),
+            None | Some(RunnerMedia::Glimmer(..)) => (Vec::new(), Vec::new(), Vec::new(), None),
             Some(RunnerMedia::Qwen3_5(cfg)) => {
                 let (imgs, vids) = preprocess_media(model_path, cfg, &images, &videos)?;
                 (imgs, vids, Vec::new(), None)
@@ -757,6 +854,9 @@ impl InferenceRunner {
                     )
                     .map_err(|e| Exception::custom(e.to_string()))
                 }
+                Some(RunnerMedia::Glimmer(items, _)) => {
+                    pmetal_data::glimmer_image::GlimmerMedia::expand(&text, items)
+                }
                 Some(RunnerMedia::Inkling2(proc)) => {
                     let counts: Vec<usize> = inkling_images.iter().map(|i| i.num_tokens).collect();
                     expand_image_placeholders(&text, &proc.image_token, &counts)
@@ -798,7 +898,10 @@ impl InferenceRunner {
         let mut preloaded_model = if native_bridge_candidate {
             tracing::info!("Bridge-native path detected — skipping shared model load");
             None
-        } else if config.lora_path.is_none() {
+        } else if config.lora_path.is_none()
+            && !config.auto_layers
+            && !matches!(multimodal, Some(RunnerMedia::Glimmer(..)))
+        {
             Some(load_standard_model_for_inference(model_path, &config)?)
         } else {
             None
@@ -858,6 +961,9 @@ impl InferenceRunner {
             // Without a template, the images' and then the videos'
             // placeholders precede the text, as the processor takes them.
             let prefix = match &multimodal {
+                Some(RunnerMedia::Glimmer(..)) => {
+                    "<|patch|>".repeat(images.len()) + &"<|video|>".repeat(videos.len())
+                }
                 Some(RunnerMedia::Inkling2(proc)) => {
                     format!("<|content_image|>{}<|end_message|>", proc.image_token)
                         .repeat(images.len())
@@ -907,6 +1013,33 @@ impl InferenceRunner {
                 tracing::info!(max_tokens, source = %default.source, "Default output budget");
                 max_tokens
             }
+        };
+
+        // The serial CLI drops the encoder before constructing the decoder.
+        let glimmer_features = if let Some(RunnerMedia::Glimmer(items, tokens)) = &multimodal {
+            use pmetal_data::glimmer_image::GlimmerMedia;
+            use pmetal_models::architectures::glimmer_vision::GlimmerVision;
+            check_request_context(model_path, input_ids.len(), max_tokens.max(1), "Glimmer")?;
+            let (decoder, features) = if config.auto_layers {
+                GlimmerVision::load_serial_with_budget(
+                    model_path,
+                    dense_layer_budget(config.target_ram_gb)?,
+                    kv_capacity(input_ids.len(), max_tokens),
+                    &input_ids,
+                    items,
+                )?
+            } else {
+                GlimmerMedia::validate_prompt(items, *tokens, &input_ids)?;
+                let features = GlimmerVision::load(model_path)?.encode_media(items)?;
+                (
+                    load_standard_model_for_inference(model_path, &config)?,
+                    features,
+                )
+            };
+            preloaded_model = Some(decoder);
+            Some(features)
+        } else {
+            None
         };
 
         // 6b. Load sampling defaults: transformers' defaults → generation_config.json → mode preset
@@ -965,6 +1098,7 @@ impl InferenceRunner {
         if mtp_requested {
             cache_request.no_kv_quant = true;
         }
+        let mut isq_report = None;
         let (model, cache, mamba_cache, native_turboquant, native_quant_config) = if let Some(
             native_info,
         ) =
@@ -1092,9 +1226,34 @@ impl InferenceRunner {
                 ));
             }
         } else {
-            let m = preloaded_model
-                .take()
-                .expect("standard path should preload the dynamic model");
+            let mut m = if config.auto_layers && glimmer_features.is_none() {
+                let budget = dense_layer_budget(config.target_ram_gb)?;
+                DynamicModel::load_auto_resident(
+                    model_path,
+                    budget,
+                    max_seq_len,
+                    1,
+                    pmetal_models::offload_plan::AutoResidencyOptions {
+                        reserve_glimmer_vision: false,
+                        ple_offload: config.ple_offload,
+                        expert_cache_bytes: config
+                            .expert_cache_mb
+                            .map(|mb| mb.saturating_mul(1 << 20)),
+                        pin_memory: config.pin_expert_cache,
+                        policy: config.expert_cache_policy,
+                        prefetch: config.expert_prefetch,
+                    },
+                )?
+            } else {
+                preloaded_model
+                    .take()
+                    .ok_or_else(|| Exception::custom("missing preloaded model"))?
+            };
+            if config.isq.is_active() {
+                let report = pmetal_models::isq::apply_isq(&mut m, config.isq, None)?;
+                tracing::info!(?report, "Applied in-situ quantization");
+                isq_report = Some(report);
+            }
             if config.kv_quant_preset.is_some() || config.kv_qjl {
                 tracing::warn!(
                     kv_quant_preset = ?config.kv_quant_preset,
@@ -1103,7 +1262,14 @@ impl InferenceRunner {
                 );
             }
 
-            let base_cache_config = m.create_cache(max_seq_len).config().clone();
+            // The external assistant may require a larger local window than
+            // the target. This runner loads the assistant after cache creation.
+            let base_cache_config = if config.mtp_assistant_path.is_some() {
+                m.decode_cache_config(max_seq_len)
+                    .with_layer_windows(|_| None)
+            } else {
+                m.decode_cache_config(max_seq_len)
+            };
             tracing::info!(tokens = max_seq_len, "Base KV cache created");
             let cache_selection = select_cache_mode_for_model(
                 &base_cache_config,
@@ -1296,6 +1462,7 @@ impl InferenceRunner {
 
         Ok(Self {
             tokenizer,
+            isq_report,
             state: InferenceGenState {
                 model,
                 gen_config,
@@ -1318,6 +1485,7 @@ impl InferenceRunner {
                 videos: video_media,
                 inkling_images,
                 inkling_image_token_id,
+                glimmer_features,
                 gemma4_batch,
                 pld_config,
                 thinking_budget,
@@ -1791,6 +1959,31 @@ impl InferenceGenState {
             return Ok(output);
         }
 
+        if let Some(ref features) = self.glimmer_features {
+            let LoadedModel::Standard(DynamicModel::MuseGlimmer(ref mut model)) = self.model else {
+                return Err(Exception::custom("Glimmer media require a Glimmer decoder"));
+            };
+            let merged = features.merge(model, &self.input_ids)?;
+            let mut offset = 0;
+            let output = generate_cached_async_streaming(
+                |input, cache| {
+                    if offset >= merged.dim(1) {
+                        return model.forward_with_cache_last(input, None, Some(cache));
+                    }
+                    let end = offset + input.dim(1);
+                    let chunk = pmetal_runtime::compat::ops::slice_axis(&merged, 1, offset, end);
+                    offset = end;
+                    model.forward_embeddings_last(chunk, cache)
+                },
+                &self.input_ids,
+                self.gen_config.clone(),
+                &mut self.cache,
+                on_token_guarded,
+            )?;
+            self.last_decode_metrics = output.decode_metrics;
+            return Ok(output);
+        }
+
         if !self.inkling_images.is_empty() {
             let mut vision = Inkling2VisionModel::load(&self.model_path)
                 .map_err(|e| Exception::custom(e.to_string()))?;
@@ -2121,15 +2314,24 @@ fn cache_mode_request_from_config(config: &InferenceRunnerConfig) -> CacheModeRe
 
 fn check_benchmark_context(path: &Path, prompt: usize, output: usize) -> Result<(), Exception> {
     crate::native_inference::check_benchmark_workload(prompt, output).map_err(Exception::custom)?;
+    check_request_context(path, prompt, output, "benchmark")
+}
+
+fn check_request_context(
+    path: &Path,
+    prompt: usize,
+    output: usize,
+    workload: &str,
+) -> Result<(), Exception> {
     let total = prompt
         .checked_add(output)
         .filter(|&n| n <= i32::MAX as usize - 64)
-        .ok_or_else(|| Exception::custom("benchmark exceeds MLX position range"))?;
+        .ok_or_else(|| Exception::custom(format!("{workload} exceeds MLX position range")))?;
     if let Some(limit) = pmetal_data::inference_config::context_window(path)
         && total > limit
     {
         return Err(Exception::custom(format!(
-            "benchmark requests {prompt} prompt + {output} generated tokens, exceeding the {limit}-token context window"
+            "{workload} requests {prompt} prompt + {output} generated tokens, exceeding the {limit}-token context window"
         )));
     }
     Ok(())
@@ -2215,10 +2417,29 @@ fn preprocess_media(
     Ok((images, videos))
 }
 
+/// Use the Metal working set as a ceiling even for explicit user budgets.
+pub fn dense_layer_budget(target_gib: Option<f64>) -> Result<u64, Exception> {
+    let device = pmetal_models::HardwareProfile::detect(None).working_set_bytes;
+    match target_gib {
+        Some(gib) if gib.is_finite() && gib > 0.0 => Ok(device.min((gib * 1073741824.0) as u64)),
+        Some(_) => Err(Exception::custom(
+            "--target-ram-gb must be finite and positive",
+        )),
+        None => Ok(device),
+    }
+}
+
 fn load_standard_model_for_inference(
     model_path: &Path,
     config: &InferenceRunnerConfig,
 ) -> Result<DynamicModel, Exception> {
+    if let Some(n) = config.resident_layers {
+        tracing::info!(
+            resident_layers = n,
+            "Streaming decoder layers from safetensors"
+        );
+        return DynamicModel::load_layer_streamed(model_path, n);
+    }
     tracing::info!("Loading dynamic model");
     let looped_depth = config
         .loop_layers
@@ -2229,10 +2450,8 @@ fn load_standard_model_for_inference(
         model_path,
         pmetal_models::dispatcher::DynamicModelLoadOptions {
             prefer_expert_offload: config.experts_dir.is_some(),
-            // Generation reads every weight once a token: a quantized
-            // checkpoint stays packed, unless FP8 is asked for on top, which
-            // quantizes dense weights.
-            keep_quantized: !config.fp8,
+            // Explicit conversions need dense source weights.
+            keep_quantized: !config.fp8 && !config.isq.is_active(),
             ple_model_dir: config.ple_model_path.clone(),
             ple_offload: config.ple_offload,
             moe_routing: config.moe_routing,
@@ -2277,6 +2496,9 @@ fn load_standard_model_for_inference(
                 ..pmetal_models::expert_offload::ExpertOffloadOptions::default()
             }
         };
+        if let Some(prefetch) = config.expert_prefetch {
+            offload_opts.prefetch = prefetch;
+        }
         if let Some(policy) = config.expert_cache_policy {
             offload_opts.policy = policy;
         }
@@ -2286,7 +2508,7 @@ fn load_standard_model_for_inference(
         model.enable_expert_offloading_with_options(experts_path, offload_opts)?;
     } else if model.requires_expert_offloading() {
         return Err(Exception::custom(
-            "this model requires expert offloading; repack routed experts with `pmetal pack-experts` and pass --experts-dir <packed_dir>",
+            "this model requires expert offloading. Pass --experts-dir with the compatible local checkpoint or the output of `pmetal pack-experts`",
         ));
     }
 

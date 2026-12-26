@@ -58,8 +58,8 @@ fn write_jsonl(path: &Path, rows: usize) {
 }
 
 fn write_parquet(jsonl: &Path, path: &Path) {
-    use arrow::json::ReaderBuilder;
-    use arrow::json::reader::infer_json_schema_from_seekable;
+    use arrow_json::ReaderBuilder;
+    use arrow_json::reader::infer_json_schema_from_seekable;
     let mut file = std::io::BufReader::new(std::fs::File::open(jsonl).unwrap());
     let (schema, _) = infer_json_schema_from_seekable(&mut file, Some(1000)).unwrap();
     let schema = std::sync::Arc::new(schema);

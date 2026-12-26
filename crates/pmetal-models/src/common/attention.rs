@@ -105,9 +105,40 @@ pub fn gqa_sdpa_forward<F>(
     o_proj: &mut nn::Linear,
     params: GqaAttnParams<'_>,
     mask: Option<&Array>,
+    cache: Option<(&mut KVCache, usize)>,
+    positions: Option<&Array>,
+    qk_norm: F,
+) -> Result<Array, Exception>
+where
+    F: FnMut(Array, Array) -> Result<(Array, Array), Exception>,
+{
+    gqa_sdpa_with_output(
+        x,
+        q_proj,
+        k_proj,
+        v_proj,
+        params,
+        mask,
+        cache,
+        positions,
+        qk_norm,
+        |output| Module::forward(o_proj, output),
+    )
+}
+
+/// Apply the architecture's output transform on every attention backend.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gqa_sdpa_with_output<F>(
+    x: &Array,
+    q_proj: &mut nn::Linear,
+    k_proj: &mut nn::Linear,
+    v_proj: &mut nn::Linear,
+    params: GqaAttnParams<'_>,
+    mask: Option<&Array>,
     mut cache: Option<(&mut KVCache, usize)>,
     positions: Option<&Array>,
     mut qk_norm: F,
+    mut project: impl FnMut(&Array) -> Result<Array, Exception>,
 ) -> Result<Array, Exception>
 where
     F: FnMut(Array, Array) -> Result<(Array, Array), Exception>,
@@ -212,7 +243,7 @@ where
                 let output = output
                     .transpose_axes(&[0, 2, 1, 3])
                     .reshape(&[batch, seq_len, -1]);
-                return Module::forward(o_proj, &output);
+                return project(&output);
             }
         }
     }
@@ -231,12 +262,17 @@ where
         let output = output
             .transpose_axes(&[0, 2, 1, 3])
             .reshape(&[batch, seq_len, -1]);
-        return Module::forward(o_proj, &output);
+        return project(&output);
     }
 
     let (keys, values, cache_mask) = if let Some((cache, layer_idx)) = cache {
         let (k, v) = cache.update_and_fetch(layer_idx, &keys, &values)?;
-        let wmask = if mask.is_none() {
+        // A matching contiguous cache already returns the reachable keys.
+        // Let SDPA apply the local band without building a second dense mask.
+        let same_window = params.sliding_window.is_some_and(|size| {
+            cache.config().sliding_window_for(layer_idx) == Some(size as usize)
+        });
+        let wmask = if mask.is_none() && !same_window {
             cache.window_mask(layer_idx, seq_len as usize)
         } else {
             None
@@ -259,7 +295,7 @@ where
     let output = output
         .transpose_axes(&[0, 2, 1, 3])
         .reshape(&[batch, seq_len, -1]);
-    Module::forward(o_proj, &output)
+    project(&output)
 }
 
 /// Validate read-only whether a GQA/MHA attention block can shard cleanly.

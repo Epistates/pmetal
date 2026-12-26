@@ -18,16 +18,18 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arrow::array::{Array as ArrowArray, AsArray};
-use arrow::datatypes::{
-    DataType, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
-    UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+use arrow_array::Array as ArrowArray;
+use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
+use arrow_array::types::{
+    Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type,
+    UInt16Type, UInt32Type, UInt64Type,
 };
-use arrow::record_batch::RecordBatch;
+use arrow_schema::DataType;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use pmetal_core::{PMetalError, Result};
@@ -373,7 +375,7 @@ fn open_rows(path: &Path) -> Result<RowIter> {
 }
 
 /// Parse one JSON value as a row.
-fn to_row(value: Value, location: &str) -> Result<Row> {
+fn to_row(value: Value, location: impl std::fmt::Display) -> Result<Row> {
     match value {
         Value::Object(row) => Ok(row),
         other => Err(invalid_data(format!(
@@ -447,18 +449,35 @@ impl Iterator for JsonlRows {
             if text.is_empty() {
                 continue;
             }
-            let location = format!("{}:{}", self.path.display(), self.line);
             return Some(
                 serde_json::from_str::<Value>(text)
-                    .map_err(|e| invalid_data(format!("{location}: invalid JSON: {e}")))
-                    .and_then(|value| to_row(value, &location)),
+                    .map_err(|e| {
+                        invalid_data(format!(
+                            "{}:{}: invalid JSON: {e}",
+                            self.path.display(),
+                            self.line
+                        ))
+                    })
+                    .and_then(|value| {
+                        to_row(value, format_args!("{}:{}", self.path.display(), self.line))
+                    }),
             );
         }
     }
 }
 
 /// Keys under which an object that wraps a dataset keeps its rows.
-const WRAPPER_KEYS: &[&str] = &["data", "rows", "train", "examples", "items", "instances"];
+const WRAPPER_KEYS: &[&str] = &[
+    "data",
+    "rows",
+    "train",
+    "examples",
+    "items",
+    "instances",
+    "records",
+    "samples",
+    "dataset",
+];
 
 /// A `.json` file: an array of objects, an object wrapping one (`{"data":
 /// [...]}`), or a single object. A file that is several objects in a row (JSON
@@ -477,29 +496,23 @@ fn json_rows(path: &Path) -> Result<RowIter> {
     let location = path.display().to_string();
     let items = match value {
         Value::Array(items) => items,
-        Value::Object(map) => {
-            let wrapped = WRAPPER_KEYS
-                .iter()
-                .find_map(|key| match map.get(*key) {
-                    Some(Value::Array(items)) => Some(items.clone()),
-                    _ => None,
-                })
-                .or_else(|| {
-                    // The only array-valued key.
-                    let mut arrays = map.values().filter_map(|v| v.as_array());
-                    match (arrays.next(), arrays.next()) {
-                        (Some(items), None) if items.iter().all(Value::is_object) => {
-                            Some(items.clone())
-                        }
-                        _ => None,
-                    }
-                });
+        Value::Object(mut map) => {
+            // A single array of objects can itself be a column, e.g. messages,
+            // conversations or a structured completion. Only unwrap named
+            // containers, moving their rows out without cloning the dataset.
+            let wrapped = WRAPPER_KEYS.iter().find_map(|&key| {
+                if let Some(Value::Array(rows)) = map.get_mut(key) {
+                    Some(std::mem::take(rows))
+                } else {
+                    None
+                }
+            });
             wrapped.unwrap_or_else(|| vec![Value::Object(map)])
         }
         other => vec![other],
     };
     Ok(Box::new(items.into_iter().enumerate().map(
-        move |(i, item)| to_row(item, &format!("{location}: row {}", i + 1)),
+        move |(i, item)| to_row(item, format_args!("{location}: row {}", i + 1)),
     )))
 }
 
@@ -568,19 +581,19 @@ fn arrow_value_at(col: &dyn ArrowArray, row: usize, location: &str) -> Result<Op
         | DataType::LargeBinary
         | DataType::FixedSizeBinary(_)
         | DataType::BinaryView => return Ok(None),
-        DataType::List(_) => arrow_list_value(col.as_list::<i32>().value(row).as_ref(), location)?,
-        DataType::LargeList(_) => {
-            arrow_list_value(col.as_list::<i64>().value(row).as_ref(), location)?
-        }
+        DataType::List(_) => list_value(col.as_list::<i32>(), row, location)?,
+        DataType::LargeList(_) => list_value(col.as_list::<i64>(), row, location)?,
         DataType::FixedSizeList(_, _) => {
-            arrow_list_value(col.as_fixed_size_list().value(row).as_ref(), location)?
+            let list = col.as_fixed_size_list();
+            let start = list.value_offset_at(row);
+            arrow_list_value(
+                list.values().as_ref(),
+                start..list.value_offset_at(row + 1),
+                location,
+            )?
         }
-        DataType::ListView(_) => {
-            arrow_list_value(col.as_list_view::<i32>().value(row).as_ref(), location)?
-        }
-        DataType::LargeListView(_) => {
-            arrow_list_value(col.as_list_view::<i64>().value(row).as_ref(), location)?
-        }
+        DataType::ListView(_) => list_view_value(col.as_list_view::<i32>(), row, location)?,
+        DataType::LargeListView(_) => list_view_value(col.as_list_view::<i64>(), row, location)?,
         DataType::Struct(_) => {
             let s = col.as_struct();
             let mut map = Row::with_capacity(s.num_columns());
@@ -593,11 +606,12 @@ fn arrow_value_at(col: &dyn ArrowArray, row: usize, location: &str) -> Result<Op
         }
         DataType::Map(_, _) => {
             let m = col.as_map();
-            let entries = m.value(row);
-            let keys = entries.column(0);
-            let vals = entries.column(1);
+            let offsets = m.value_offsets();
+            let entries = offsets[row] as usize..offsets[row + 1] as usize;
+            let keys = m.keys();
+            let vals = m.values();
             let mut map = Row::with_capacity(entries.len());
-            for i in 0..entries.len() {
+            for i in entries {
                 if keys.is_null(i) {
                     continue;
                 }
@@ -670,7 +684,7 @@ fn arrow_value_at(col: &dyn ArrowArray, row: usize, location: &str) -> Result<Op
             return Ok(dict_val);
         }
         _ => {
-            let s = arrow::util::display::array_value_to_string(col, row)
+            let s = arrow_cast::display::array_value_to_string(col, row)
                 .map_err(|e| invalid_data(format!("{location}: {e}")))?;
             Value::String(s)
         }
@@ -678,39 +692,61 @@ fn arrow_value_at(col: &dyn ArrowArray, row: usize, location: &str) -> Result<Op
     Ok(Some(val))
 }
 
-fn arrow_list_value(child: &dyn ArrowArray, location: &str) -> Result<Value> {
-    let mut items = Vec::with_capacity(child.len());
-    for i in 0..child.len() {
+// Reuse the parent array and its offsets. Calling value(row) would allocate
+// a sliced array (and potentially one per nested field) for every list.
+fn list_value<O: arrow_array::OffsetSizeTrait>(
+    list: &arrow_array::GenericListArray<O>,
+    row: usize,
+    location: &str,
+) -> Result<Value> {
+    let offsets = list.value_offsets();
+    arrow_list_value(
+        list.values().as_ref(),
+        offsets[row].as_usize()..offsets[row + 1].as_usize(),
+        location,
+    )
+}
+
+fn list_view_value<O: arrow_array::OffsetSizeTrait>(
+    list: &arrow_array::GenericListViewArray<O>,
+    row: usize,
+    location: &str,
+) -> Result<Value> {
+    // List views can overlap or appear out of order.
+    let start = list.value_offset(row).as_usize();
+    let len = list.value_size(row).as_usize();
+    arrow_list_value(list.values().as_ref(), start..start + len, location)
+}
+
+fn arrow_list_value(
+    child: &dyn ArrowArray,
+    range: std::ops::Range<usize>,
+    location: &str,
+) -> Result<Value> {
+    let mut items = Vec::with_capacity(range.len());
+    for i in range {
         items.push(arrow_value_at(child, i, location)?.unwrap_or(Value::Null));
     }
     Ok(Value::Array(items))
 }
 
-/// Append the rows of `batch` directly from typed Arrow columns into `out`
-/// (nulls are left out, so a missing value is a missing key).
-fn push_batch_rows(batch: &RecordBatch, location: &str, out: &mut VecDeque<Row>) -> Result<()> {
-    let schema = batch.schema();
-    let num_cols = batch.num_columns();
-    let cols = batch.columns();
-    let fields = schema.fields();
-
-    for row_idx in 0..batch.num_rows() {
-        let mut map = Row::with_capacity(num_cols);
-        for (field, col) in fields.iter().zip(cols.iter()) {
-            if let Some(v) = arrow_value_at(col.as_ref(), row_idx, location)? {
-                map.insert(field.name().clone(), v);
-            }
+fn batch_row(batch: &RecordBatch, index: usize, location: &str) -> Result<Row> {
+    let mut map = Row::with_capacity(batch.num_columns());
+    for (field, col) in batch.schema_ref().fields().iter().zip(batch.columns()) {
+        if let Some(v) = arrow_value_at(col.as_ref(), index, location)? {
+            map.insert(field.name().clone(), v);
         }
-        out.push_back(map);
     }
-    Ok(())
+    Ok(map)
 }
 
-/// Rows from record batches, decoded a batch at a time.
+/// Keep only the columnar batch. Previewing one row should never materialize
+/// the rest of a potentially large IPC batch as owned JSON.
 struct BatchRows {
     location: String,
     batches: Box<dyn Iterator<Item = std::result::Result<RecordBatch, String>> + Send>,
-    pending: VecDeque<Row>,
+    current: Option<RecordBatch>,
+    index: usize,
     done: bool,
 }
 
@@ -723,7 +759,8 @@ impl BatchRows {
         Self {
             location: path.display().to_string(),
             batches: Box::new(batches.map(|b| b.map_err(|e| e.to_string()))),
-            pending: VecDeque::new(),
+            current: None,
+            index: 0,
             done: false,
         }
     }
@@ -733,24 +770,29 @@ impl Iterator for BatchRows {
     type Item = Result<Row>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while self.pending.is_empty() {
-            if self.done {
-                return None;
-            }
-            match self.batches.next()? {
-                Ok(batch) => {
-                    if let Err(e) = push_batch_rows(&batch, &self.location, &mut self.pending) {
-                        return Some(Err(e));
-                    }
+        while !self.done {
+            if let Some(batch) = &self.current {
+                let result = batch_row(batch, self.index, &self.location);
+                self.index += 1;
+                if self.index == batch.num_rows() {
+                    self.current = None;
                 }
-                Err(e) => {
-                    // The file's reader is not trusted to go on after this.
+                return Some(result);
+            }
+            match self.batches.next() {
+                Some(Ok(batch)) if batch.num_rows() == 0 => continue,
+                Some(Ok(batch)) => {
+                    self.current = Some(batch);
+                    self.index = 0;
+                }
+                Some(Err(e)) => {
                     self.done = true;
                     return Some(Err(invalid_data(format!("{}: {e}", self.location))));
                 }
+                None => self.done = true,
             }
         }
-        self.pending.pop_front().map(Ok)
+        None
     }
 }
 
@@ -786,46 +828,64 @@ impl ParquetRows {
 
 /// Arrow IPC: the file format, or the stream format `datasets` caches in.
 fn arrow_rows(path: &Path) -> Result<RowIter> {
-    use arrow::ipc::reader::{FileReader, StreamReader};
+    use arrow_ipc::reader::{FileReader, StreamReader};
 
-    let open = || File::open(path).map_err(|e| io_error(path, "open", e));
-    let project = |schema: &arrow::datatypes::Schema| -> Vec<usize> {
-        schema
-            .fields()
+    let mut input = BufReader::new(File::open(path).map_err(|e| io_error(path, "open", e))?);
+    let file_format = input
+        .fill_buf()
+        .map_err(|e| io_error(path, "read", e))?
+        .starts_with(b"ARROW1");
+    // The initial reader is ready to use for text-only datasets. Arrow
+    // requires projection at construction, so only rebuild it for binary
+    // columns. Rewind the same open file even if the path was replaced.
+    let project = |schema: &arrow_schema::Schema| -> Option<Vec<usize>> {
+        let fields = schema.fields();
+        let first = fields
             .iter()
-            .enumerate()
-            .filter(|(_, f)| is_json_representable(f.data_type()))
-            .map(|(i, _)| i)
-            .collect()
+            .position(|f| !is_json_representable(f.data_type()))?;
+        let mut keep: Vec<_> = (0..first).collect();
+        keep.extend(
+            (first + 1..fields.len()).filter(|&i| is_json_representable(fields[i].data_type())),
+        );
+        Some(keep)
     };
-
-    if let Ok(probe) = FileReader::try_new(open()?, None) {
-        let keep = project(&probe.schema());
-        let reader = FileReader::try_new(open()?, Some(keep))
-            .map_err(|e| invalid_data(format!("{}: {e}", path.display())))?;
+    let rewind = |input: &BufReader<File>| -> Result<BufReader<File>> {
+        let mut file = input
+            .get_ref()
+            .try_clone()
+            .map_err(|e| io_error(path, "duplicate", e))?;
+        file.rewind().map_err(|e| io_error(path, "rewind", e))?;
+        Ok(BufReader::new(file))
+    };
+    let invalid = |e| invalid_data(format!("{}: {e}", path.display()));
+    if file_format {
+        let mut reader = FileReader::try_new(input, None).map_err(invalid)?;
+        if let Some(keep) = project(&reader.schema()) {
+            reader = FileReader::try_new(rewind(reader.get_ref())?, Some(keep)).map_err(invalid)?;
+        }
         return Ok(Box::new(BatchRows::new(path, reader)));
     }
-    let probe = StreamReader::try_new(BufReader::new(open()?), None)
+    let mut reader = StreamReader::try_new(input, None)
         .map_err(|e| invalid_data(format!("{}: not an Arrow file: {e}", path.display())))?;
-    let keep = project(&probe.schema());
-    let reader = StreamReader::try_new(BufReader::new(open()?), Some(keep))
-        .map_err(|e| invalid_data(format!("{}: {e}", path.display())))?;
+    if let Some(keep) = project(&reader.schema()) {
+        reader = StreamReader::try_new(rewind(reader.get_ref())?, Some(keep)).map_err(invalid)?;
+    }
     Ok(Box::new(BatchRows::new(path, reader)))
 }
 
 /// CSV or TSV with a header row; column types are inferred from the head of
 /// the file.
 fn csv_rows(path: &Path, delimiter: u8) -> Result<RowIter> {
-    use arrow::csv::reader::{Format, ReaderBuilder};
+    use arrow_csv::reader::{Format, ReaderBuilder};
 
     let format = Format::default()
         .with_header(true)
         .with_delimiter(delimiter);
-    let file = File::open(path).map_err(|e| io_error(path, "open", e))?;
+    let mut file = File::open(path).map_err(|e| io_error(path, "open", e))?;
     let (schema, _) = format
-        .infer_schema(BufReader::new(file), Some(1000))
+        .infer_schema(BufReader::new(&mut file), Some(1000))
         .map_err(|e| invalid_data(format!("{}: {e}", path.display())))?;
-    let file = File::open(path).map_err(|e| io_error(path, "open", e))?;
+    file.rewind().map_err(|e| io_error(path, "rewind", e))?;
     let reader = ReaderBuilder::new(Arc::new(schema))
         .with_format(format)
         .with_batch_size(BATCH_ROWS)
@@ -915,10 +975,110 @@ mod tests {
         assert!(err.to_string().contains("row 2"), "{err}");
     }
 
+    #[test]
+    fn nested_chat_and_preference_columns_are_one_json_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        for sample in [
+            json!({"messages": [{"role":"user","content":"q"},{"role":"assistant","content":"a"}]}),
+            json!({"conversations": [{"from":"human","value":"hello"}]}),
+            json!({"prompt":"q","completion":[{"role":"assistant","content":"a"}]}),
+            json!({"prompt":"q","chosen":[{"content":"a"}],"rejected":"b"}),
+            json!({"text":"hi","tools":[]}),
+        ] {
+            let path = write(dir.path(), "sample.json", &sample.to_string());
+            assert_eq!(rows_of(&path), vec![sample.as_object().unwrap().clone()]);
+        }
+        for key in WRAPPER_KEYS {
+            let path = write(
+                dir.path(),
+                "wrapper.json",
+                &json!({(*key):[{"text":"one"},{"text":"two"}]}).to_string(),
+            );
+            assert_eq!(rows_of(&path).len(), 2, "{key}");
+        }
+    }
+
+    #[test]
+    fn columnar_rows_release_each_batch_and_stop_at_reader_errors() {
+        let batch = batch_of("{\"x\":1}\n{\"x\":2}\n");
+        let weak = Arc::downgrade(batch.column(0));
+        let mut rows = BatchRows::new(
+            Path::new("input.arrow"),
+            [
+                Ok(RecordBatch::new_empty(batch.schema())),
+                Ok(batch),
+                Ok(batch_of("{\"x\":3}\n")),
+                Err("read failure"),
+                Ok(batch_of("{\"x\":4}\n")),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(rows.next().unwrap().unwrap()["x"], 1);
+        assert!(
+            weak.upgrade().is_some(),
+            "the partially consumed batch stays columnar"
+        );
+        assert_eq!(rows.next().unwrap().unwrap()["x"], 2);
+        assert!(
+            weak.upgrade().is_none(),
+            "release the completed batch before reading more"
+        );
+        assert_eq!(rows.next().unwrap().unwrap()["x"], 3);
+        let err = rows.next().unwrap().unwrap_err();
+        assert!(
+            err.to_string().contains("input.arrow: read failure"),
+            "{err}"
+        );
+        assert!(rows.next().is_none());
+    }
+
+    #[test]
+    fn sliced_lists_maps_and_overlapping_views_preserve_nested_nulls() {
+        use arrow_array::builder::{Int32Builder, MapBuilder, StringBuilder};
+        use arrow_array::{FixedSizeListArray, Int32Array, LargeListViewArray, ListArray};
+        use arrow_schema::Field;
+
+        let parts = vec![Some(vec![Some(0), Some(1)]), Some(vec![Some(2), None])];
+        let list = ListArray::from_iter_primitive::<Int32Type, _, _>(parts.clone()).slice(1, 1);
+        let fixed =
+            FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(parts, 2).slice(1, 1);
+        for array in [&list as &dyn ArrowArray, &fixed] {
+            assert_eq!(
+                arrow_value_at(array, 0, "test").unwrap(),
+                Some(json!([2, null]))
+            );
+        }
+        let views = LargeListViewArray::new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            vec![2_i64, 0, 1].into(),
+            vec![1_i64, 3, 0].into(),
+            Arc::new(Int32Array::from(vec![Some(7), None, Some(9)])),
+            None,
+        );
+        for (i, expected) in [json!([9]), json!([7, null, 9]), json!([])]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(arrow_value_at(&views, i, "test").unwrap(), Some(expected));
+        }
+        let mut map = MapBuilder::new(None, StringBuilder::new(), Int32Builder::new());
+        map.keys().append_value("first");
+        map.values().append_value(1);
+        map.append(true).unwrap();
+        map.keys().append_value("second");
+        map.values().append_null();
+        map.append(true).unwrap();
+        let sliced = map.finish().slice(1, 1);
+        assert_eq!(
+            arrow_value_at(&sliced, 0, "test").unwrap(),
+            Some(json!({"second":null}))
+        );
+    }
+
     /// Write `rows` (as JSONL text) out as a record batch.
     fn batch_of(jsonl: &str) -> RecordBatch {
-        use arrow::json::ReaderBuilder;
-        use arrow::json::reader::infer_json_schema_from_seekable;
+        use arrow_json::ReaderBuilder;
+        use arrow_json::reader::infer_json_schema_from_seekable;
         let mut cursor = std::io::Cursor::new(jsonl.as_bytes().to_vec());
         let (schema, _) = infer_json_schema_from_seekable(&mut cursor, None).unwrap();
         ReaderBuilder::new(Arc::new(schema))
@@ -958,9 +1118,9 @@ mod tests {
     }
 
     #[test]
-    fn a_parquet_binary_column_is_left_out() {
-        use arrow::array::{ArrayRef, BinaryArray, Int64Array};
-        use arrow::datatypes::{Field, Schema};
+    fn binary_columns_are_projected_out_of_parquet_and_both_ipc_formats() {
+        use arrow_array::{ArrayRef, BinaryArray, Int64Array};
+        use arrow_schema::{Field, Schema};
         let dir = tempfile::tempdir().unwrap();
         let schema = Arc::new(Schema::new(vec![
             Field::new("n", DataType::Int64, false),
@@ -980,10 +1140,26 @@ mod tests {
                 .unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
-        let rows = rows_of(&path);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["n"], json!(7));
-        assert!(!rows[0].contains_key("image"));
+        let ipc = dir.path().join("file.arrow");
+        let mut file =
+            arrow_ipc::writer::FileWriter::try_new(File::create(&ipc).unwrap(), batch.schema_ref())
+                .unwrap();
+        file.write(&batch).unwrap();
+        file.finish().unwrap();
+        let stream = dir.path().join("stream.arrow");
+        let mut writer = arrow_ipc::writer::StreamWriter::try_new(
+            File::create(&stream).unwrap(),
+            batch.schema_ref(),
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        for input in [path, ipc, stream] {
+            let rows = rows_of(&input);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["n"], json!(7));
+            assert!(!rows[0].contains_key("image"));
+        }
     }
 
     #[test]
@@ -992,7 +1168,7 @@ mod tests {
         let batch = batch_of(NESTED);
 
         let file_path = dir.path().join("file.arrow");
-        let mut writer = arrow::ipc::writer::FileWriter::try_new(
+        let mut writer = arrow_ipc::writer::FileWriter::try_new(
             File::create(&file_path).unwrap(),
             &batch.schema(),
         )
@@ -1001,7 +1177,7 @@ mod tests {
         writer.finish().unwrap();
 
         let stream_path = dir.path().join("stream.arrow");
-        let mut writer = arrow::ipc::writer::StreamWriter::try_new(
+        let mut writer = arrow_ipc::writer::StreamWriter::try_new(
             File::create(&stream_path).unwrap(),
             &batch.schema(),
         )
@@ -1148,11 +1324,11 @@ mod tests {
 
     #[test]
     fn direct_arrow_batch_conversion_handles_scalars_lists_structs_dicts_and_nulls() {
-        use arrow::array::{
-            ArrayRef, BooleanArray, DictionaryArray, Float64Array, Int64Array, ListBuilder,
-            StringArray, StringBuilder, StructBuilder,
+        use arrow_array::builder::{ListBuilder, StringBuilder, StructBuilder};
+        use arrow_array::{
+            ArrayRef, BooleanArray, DictionaryArray, Float64Array, Int64Array, StringArray,
         };
-        use arrow::datatypes::{Field, Fields, Schema};
+        use arrow_schema::{Field, Fields, Schema};
 
         let msg_fields = Fields::from(vec![
             Field::new("role", DataType::Utf8, false),
@@ -1180,7 +1356,7 @@ mod tests {
         }
 
         let dict_vals = StringArray::from(vec!["alpha", "beta"]);
-        let dict_keys = arrow::array::Int32Array::from(vec![Some(1), Some(0)]);
+        let dict_keys = arrow_array::Int32Array::from(vec![Some(1), Some(0)]);
         let dict_col = DictionaryArray::try_new(dict_keys, Arc::new(dict_vals)).unwrap();
 
         let schema = Arc::new(Schema::new(vec![
@@ -1217,8 +1393,12 @@ mod tests {
         )
         .unwrap();
 
-        let mut out = VecDeque::new();
-        push_batch_rows(&batch, "test.arrow", &mut out).unwrap();
+        let out = BatchRows::new(
+            Path::new("test.arrow"),
+            std::iter::once(Ok::<_, String>(batch)),
+        )
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
         assert_eq!(out.len(), 2);
 
         let r0 = &out[0];

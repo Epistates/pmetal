@@ -25,6 +25,9 @@ distributed = [
 ]
 
 [dependencies]
+pmetal-gguf = { workspace = true }
+tempfile = { workspace = true }
+rustix = { workspace = true, features = ["fs"] }
 pmetal-core = { workspace = true }
 pmetal-cache = { workspace = true }
 pmetal-lora = { workspace = true }
@@ -63,7 +66,6 @@ crc = { workspace = true }
 # Fail every test at the bridge op that throws (pmetal-runtime `strict-errors`).
 pmetal-runtime = { workspace = true, features = ["strict-errors"] }
 serial_test = { workspace = true }
-tempfile = { workspace = true }
 
 [lints]
 workspace = true

@@ -121,10 +121,10 @@ pub(super) struct TensorSource {
     pub(super) slice: Option<TensorSliceSpec>,
 }
 
-pub(super) struct ShardReader {
-    pub(super) file: fs::File,
-    pub(super) data_offset: u64,
-    pub(super) tensors: HashMap<String, safetensors::tensor::TensorInfo>,
+pub(crate) struct ShardReader {
+    pub(crate) file: fs::File,
+    pub(crate) data_offset: u64,
+    pub(crate) tensors: HashMap<String, safetensors::tensor::TensorInfo>,
 }
 
 pub(super) struct MatrixDataView {
@@ -135,7 +135,7 @@ pub(super) struct MatrixDataView {
 }
 
 impl ShardReader {
-    pub(super) fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         let mut file =
             fs::File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
         let mut header_len_bytes = [0u8; 8];
@@ -402,6 +402,7 @@ impl ExpertTensorLayout {
             }
             for sub in [
                 ".mlp.switch_mlp.",
+                ".moe.switch_mlp.",
                 ".experts.switch_glu.",
                 ".block_sparse_moe.switch_mlp.",
                 ".feed_forward.switch_mlp.",
@@ -434,7 +435,13 @@ impl ExpertTensorLayout {
                     layer_prefix: prefix.to_string(),
                 });
             }
-            for sub in [".mlp.experts.", ".feed_forward.experts.", ".experts."] {
+            for sub in [
+                ".mlp.experts.",
+                ".moe.experts.",
+                ".block_sparse_moe.experts.",
+                ".feed_forward.experts.",
+                ".experts.",
+            ] {
                 if names.iter().any(|n| {
                     n.starts_with(&dot_prefix)
                         && n.contains(sub)
@@ -446,16 +453,23 @@ impl ExpertTensorLayout {
                     });
                 }
             }
-            let block_sparse_sub = ".block_sparse_moe.experts.";
-            if names.iter().any(|n| {
-                n.starts_with(&dot_prefix)
-                    && n.contains(block_sparse_sub)
-                    && n.ends_with(".w1.weight")
-            }) {
-                return Ok(Self::SplitW1W2W3PerExpert {
-                    layer_prefix: prefix.to_string(),
-                    sub_prefix: block_sparse_sub.to_string(),
-                });
+            for block_sparse_sub in [
+                ".block_sparse_moe.experts.",
+                ".mlp.experts.",
+                ".moe.experts.",
+                ".feed_forward.experts.",
+                ".experts.",
+            ] {
+                if names.iter().any(|n| {
+                    n.starts_with(&dot_prefix)
+                        && n.contains(block_sparse_sub)
+                        && n.ends_with(".w1.weight")
+                }) {
+                    return Ok(Self::SplitW1W2W3PerExpert {
+                        layer_prefix: prefix.to_string(),
+                        sub_prefix: block_sparse_sub.to_string(),
+                    });
+                }
             }
         }
 

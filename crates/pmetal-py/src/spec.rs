@@ -29,7 +29,16 @@ pub trait SpecType: Spec + Clone {
 /// The spec's fields as a JSON object.
 fn object_of<S: SpecType>(spec: &S) -> PyResult<Map<String, Value>> {
     match value_of(spec) {
-        Ok(Value::Object(map)) => Ok(map),
+        Ok(Value::Object(mut map)) => {
+            // Serde may omit unset options on the wire. They are still valid
+            // Python keywords and attributes, including resident_layers.
+            for field in S::field_descriptors() {
+                if field.shape == FieldShape::Optional && !map.contains_key(field.name) {
+                    map.insert(field.name.to_owned(), Value::Null);
+                }
+            }
+            Ok(map)
+        }
         Ok(other) => Err(config_err(format!(
             "{} serialized to {other}, not an object",
             S::NAME
@@ -194,7 +203,7 @@ pub fn from_dict<S: SpecType>(data: &Bound<'_, PyDict>) -> PyResult<S> {
 }
 
 pub fn to_json<S: SpecType>(spec: &S) -> PyResult<String> {
-    serde_json::to_string_pretty(spec).map_err(config_err)
+    serde_json::to_string_pretty(&object_of(spec)?).map_err(config_err)
 }
 
 pub fn from_json<S: SpecType>(json: &str) -> PyResult<S> {

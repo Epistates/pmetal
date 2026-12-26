@@ -50,7 +50,7 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
     use sha2::Digest as _;
     let mut file = std::fs::File::open(path)?;
     let mut hasher = sha2::Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
+    let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
@@ -59,6 +59,21 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex(&hasher.finalize()))
+}
+
+// A valid MTLB header and length also describe a different build's kernels.
+fn validate_copy(path: &Path, expected: Option<&str>) -> io::Result<()> {
+    validate_metallib(path)?;
+    if let Some(expected) = expected {
+        let actual = sha256_file(path)?;
+        if actual != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("mlx.metallib SHA-256 mismatch (expected {expected}, found {actual})"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -112,7 +127,7 @@ impl Cache {
     /// [`Cache::prune`] off it.
     pub fn get(&self, sha256: &str) -> Option<PathBuf> {
         let path = self.entry(sha256);
-        match validate_metallib(&path) {
+        match validate_copy(&path, Some(sha256)) {
             Ok(()) => {
                 let _ = std::fs::File::options()
                     .write(true)
@@ -219,11 +234,10 @@ pub struct Located {
 /// Find a whole metallib for the MLX this bridge links.
 ///
 /// In order: [`OVERRIDE_VAR`]; the [`Cache::user`] entry for `sha256`, the
-/// hash of the copy the caller carries; [`BUILT_PATH`]; then `candidates`,
-/// locations the caller ships its copy in (next to the executable, an app
-/// bundle's resources). Every file is checked with [`validate_metallib`];
-/// `on_reject` hears about each one that exists but fails, and the search
-/// moves on.
+/// hash of the copy the caller carries; its packaged `candidates`; then
+/// [`BUILT_PATH`] for development. Automatically selected files must match
+/// the supplied digest. An explicit operator override can use another build
+/// and still has to pass [`validate_metallib`].
 ///
 /// Locations that hold some other MLX's metallib, such as a package manager's
 /// `lib/mlx.metallib`, are deliberately not searched.
@@ -266,7 +280,7 @@ pub fn locate_with_roots(
         }
     }
 
-    let mut usable = |path: &Path| match validate_metallib(path) {
+    let mut usable = |path: &Path| match validate_copy(path, sha256) {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => {
@@ -280,15 +294,15 @@ pub fn locate_with_roots(
             source: Source::Cache,
         });
     }
-    if let Some(path) = built.map(Path::to_path_buf).filter(|p| usable(p)) {
+    if let Some(path) = candidates.iter().find(|p| usable(p)) {
         return Some(Located {
-            path,
-            source: Source::Build,
+            path: path.clone(),
+            source: Source::Candidate,
         });
     }
-    candidates.iter().find(|p| usable(p)).map(|path| Located {
-        path: path.clone(),
-        source: Source::Candidate,
+    built.filter(|p| usable(p)).map(|path| Located {
+        path: path.to_owned(),
+        source: Source::Build,
     })
 }
 
@@ -392,6 +406,38 @@ mod tests {
         assert_eq!(cache.get(&sha), None);
         assert!(!path.exists());
         assert_eq!(cache.install(&good, &sha).unwrap(), path);
+    }
+
+    #[test]
+    fn stale_copies_with_valid_headers_do_not_mask_the_packaged_library() {
+        if std::env::var_os(OVERRIDE_VAR).is_some() {
+            return;
+        }
+        let (tmp, cache) = scratch();
+        let good = fake_metallib(4096, 4);
+        let other = fake_metallib(4096, 5);
+        let sha = sha256_hex(&good);
+        let entry = cache.install(&good, &sha).unwrap();
+        std::fs::write(&entry, &other).unwrap();
+        let stale = tmp.path().join("stale.metallib");
+        let packaged = tmp.path().join("mlx.metallib");
+        let built = tmp.path().join("built.metallib");
+        std::fs::write(&stale, other).unwrap();
+        std::fs::write(&packaged, &good).unwrap();
+        std::fs::write(&built, good).unwrap();
+        let mut rejected = Vec::new();
+        let found = locate_with_roots(
+            Some(&sha),
+            Some(&cache),
+            Some(&built),
+            &[stale.clone(), packaged.clone()],
+            |path, _| rejected.push(path.to_owned()),
+        )
+        .unwrap();
+        assert!(!entry.exists());
+        assert_eq!(rejected, [stale]);
+        assert_eq!(found.path, packaged);
+        assert_eq!(found.source, Source::Candidate);
     }
 
     #[test]

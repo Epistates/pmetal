@@ -34,11 +34,12 @@ impl Hints {
         idempotent: false,
         open_world: false,
     };
-    /// Writes results that replace earlier ones of the same name.
+    /// Writes results that replace earlier ones of the same name. Repeating
+    /// a write may use a different random seed or a changed input.
     pub const OVERWRITE: Self = Self {
         read_only: false,
         destructive: true,
-        idempotent: true,
+        idempotent: false,
         open_world: false,
     };
 

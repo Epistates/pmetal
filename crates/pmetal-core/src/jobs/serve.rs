@@ -286,6 +286,26 @@ pub struct ServeSpec {
     pub max_seq_len: Option<usize>,
 
     #[job(
+        label = "Automatic decoder residency",
+        group = "Model",
+        argv = "--auto-layers",
+        flag,
+        default_bool = false,
+        help = "Fit the model to memory and stream dense layers or routed MoE experts as needed"
+    )]
+    #[serde(default)]
+    pub auto_layers: bool,
+
+    #[job(
+        label = "Resident decoder layers",
+        group = "Model",
+        argv = "--resident-layers",
+        help = "Keep this many initial dense decoder layers in memory and stream the rest from safetensors"
+    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_layers: Option<usize>,
+
+    #[job(
         label = "Experts Dir",
         group = "Model",
         argv = "--experts-dir",
@@ -748,12 +768,12 @@ pub struct ServeSpec {
     pub expert_cache_mb: Option<usize>,
 
     #[job(
-        label = "Target RAM Ceiling (GB)",
+        label = "Target RAM Ceiling (GiB)",
         group = "Model",
         argv = "--target-ram-gb",
-        min = 4.0,
+        min = 0.001,
         max = 2048.0,
-        help = "Explicit unified memory ceiling in GiB for adaptive MoE offloading"
+        help = "Unified memory budget in GiB for automatic residency or MoE offload"
     )]
     #[serde(default)]
     pub target_ram_gb: Option<f64>,
@@ -924,6 +944,8 @@ impl Default for ServeSpec {
             request_timeout: default_request_timeout(),
             cache_limit: default_cache_limit(),
             max_seq_len: None,
+            auto_layers: false,
+            resident_layers: None,
             experts_dir: None,
             ple_model: None,
             ple_offload: default_ple_offload(),
@@ -989,6 +1011,18 @@ impl ServeSpec {
     /// Run descriptor + cross-field validation.
     pub fn normalize(&mut self) -> Result<(), Vec<FieldError>> {
         let mut errs = self.validate_descriptors();
+        if self.auto_layers && self.resident_layers.is_some() {
+            errs.push(FieldError::new(
+                "auto_layers",
+                "choose either automatic or explicit layer residency",
+            ));
+        }
+        if !self.auto_layers && self.target_ram_gb.is_some_and(|gb| gb < 4.0) {
+            errs.push(FieldError::new(
+                "target_ram_gb",
+                "MoE offload requires at least 4 GiB",
+            ));
+        }
         for model in [
             &mut self.tts_model,
             &mut self.stt_model,
@@ -1062,6 +1096,8 @@ impl ServeSpec {
                 ("draft_tree_budget", self.draft_tree_budget.is_some()),
                 ("continuous_batch", self.continuous_batch),
                 ("ane", self.ane),
+                ("auto_layers", self.auto_layers),
+                ("resident_layers", self.resident_layers.is_some()),
                 ("experts_dir", self.experts_dir.is_some()),
                 ("ple_model", self.ple_model.is_some()),
                 ("ple_offload", self.ple_offload != "auto"),

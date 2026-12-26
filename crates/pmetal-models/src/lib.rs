@@ -51,6 +51,7 @@ pub mod common;
 pub mod ddtree;
 pub mod decision;
 pub mod decoder_layer;
+mod dense_stream;
 pub mod dflash_decoder;
 pub mod dflash_drafter;
 pub mod dflash_drafts;

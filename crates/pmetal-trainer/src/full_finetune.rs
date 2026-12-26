@@ -147,7 +147,7 @@ fn optimizer_bytes(request: &MemoryRequest) -> f64 {
 /// backward pass (`gradient_checkpointing`), or every layer's kept; and the
 /// logits with their gradient unless the loss never forms them.
 fn activation_bytes(request: &MemoryRequest) -> f64 {
-    let tokens = (request.batch_size * request.seq_len) as f64;
+    let tokens = request.batch_size as f64 * request.seq_len as f64;
     let hidden = request.hidden as f64;
     let layers = request.layers as f64;
     // Hidden-sized 2-byte rows kept per token and layer. Without checkpointing
@@ -185,7 +185,11 @@ pub fn estimate_memory(request: &MemoryRequest) -> MemoryEstimate {
 impl MemoryEstimate {
     /// The whole estimate, in bytes.
     pub fn total(&self) -> u64 {
-        self.weights + self.gradients + self.optimizer + self.activations + self.overhead
+        self.weights
+            .saturating_add(self.gradients)
+            .saturating_add(self.optimizer)
+            .saturating_add(self.activations)
+            .saturating_add(self.overhead)
     }
 
     /// Refuse the run if it needs more than `budget` bytes, naming the parts

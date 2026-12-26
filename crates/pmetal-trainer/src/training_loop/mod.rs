@@ -290,6 +290,8 @@ pub struct TrainingLoop {
     /// Set once the run has said why cut cross-entropy is not in effect, so
     /// the reason is given once rather than every step.
     pub(crate) cce_unavailable_reported: std::cell::Cell<bool>,
+    /// When configured, require this identity on every resumed checkpoint.
+    pub(crate) resume_identity: Option<serde_json::Value>,
     /// What [`Self::resume_from`] loaded, for [`Self::run`] to continue from.
     pub(crate) pending_resume: Option<TrainState>,
 }
@@ -332,6 +334,7 @@ impl TrainingLoop {
             micro_steps_per_update: 1,
             planned_micro_batches: None,
             cce_unavailable_reported: std::cell::Cell::new(false),
+            resume_identity: None,
             pending_resume: None,
         })
     }
@@ -1062,6 +1065,8 @@ impl TrainingLoop {
             self.get_learning_rate() as f64,
         );
 
+        metadata.resume_identity = self.resume_identity.clone();
+        metadata.seed = self.config.training.seed;
         if let Some(loss) = eval_loss {
             metadata = metadata.with_best_val_loss(loss);
         }

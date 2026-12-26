@@ -167,6 +167,21 @@ pub trait TrainableModel: ModuleParameters {
         Ok(pmetal_runtime::decode::last_token_hidden(&logits))
     }
 
+    /// Recurrent state carried alongside the KV cache during policy rollouts.
+    fn rollout_state(&self) -> Option<pmetal_cache::kv_cache::MambaCache> {
+        None
+    }
+
+    /// Return last-position logits and advance both parts of the rollout state.
+    fn rollout_step(
+        &mut self,
+        input: &Array,
+        cache: &mut pmetal_cache::kv_cache::KVCache,
+        _state: Option<&mut pmetal_cache::kv_cache::MambaCache>,
+    ) -> Result<Array, LoraError> {
+        self.forward_with_cache_last(input, None, Some(cache))
+    }
+
     /// Create a KV cache for this model.
     ///
     /// Creates an appropriately sized cache based on the model's configuration.

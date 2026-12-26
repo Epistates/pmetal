@@ -1,0 +1,41 @@
+{
+  "comparison": "Full-history versus per-layer dense KV on M4 Max",
+  "model": "Muse-Glimmer-1.5-30B-MLX-4bit",
+  "run_date": "2026-12-26",
+  "bounded_cli_sha256": "41807cc1d41a5d7492c3bf4110643caf94508d4208f9c0540604dcc2aa0b5adb",
+  "prompt_expression": "\" red blue green yellow\" * 540 + \" What is 2+3? Reply with just the number.\"",
+  "hide_thinking": true,
+  "settings": {
+    "max_new_tokens": 48,
+    "temperature": 0.0,
+    "top_k": 0,
+    "top_p": 1.0,
+    "min_p": 0.0,
+    "repetition_penalty": 1.0,
+    "frequency_penalty": 0.0,
+    "presence_penalty": 0.0,
+    "stop_tokens": [
+      200001,
+      200008
+    ]
+  },
+  "prompt_tokens": 2325,
+  "generated_tokens": 48,
+  "stopped_by": "length",
+  "visible_text": "",
+  "full_ids_sha256": "8a25d1ff7b2c9a3343fdeb37214a53ce4f7bcff8568868246c57288584e57e35",
+  "bounded_ids_sha256": "8a25d1ff7b2c9a3343fdeb37214a53ce4f7bcff8568868246c57288584e57e35",
+  "prompt_lookup": {
+    "cli_sha256": "bbc5269f3cac1684b89d6e39fcbe04627be269db52aaac808769b8a49dbc6ee8",
+    "args": [
+      "--pld",
+      "--pld-draft-tokens",
+      "6"
+    ],
+    "drafted": 14,
+    "accepted": 5,
+    "corrections": 2,
+    "bonus": 1,
+    "ids_sha256": "8a25d1ff7b2c9a3343fdeb37214a53ce4f7bcff8568868246c57288584e57e35"
+  }
+}

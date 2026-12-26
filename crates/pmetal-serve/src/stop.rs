@@ -17,7 +17,7 @@ pub struct StopFilter {
     /// sequence.
     held: String,
     /// The stop sequence that ended the text, once one has.
-    matched: Option<String>,
+    matched: Option<usize>,
 }
 
 /// First suffix that could grow into a stop at or before the best match.
@@ -41,7 +41,11 @@ pub(crate) fn pending_start(
 impl StopFilter {
     /// A filter for `stops`; empty strings are ignored.
     pub fn new(stops: &[String]) -> Self {
-        let stops: Vec<String> = stops.iter().filter(|s| !s.is_empty()).cloned().collect();
+        Self::from_owned(stops.to_vec())
+    }
+
+    pub(crate) fn from_owned(mut stops: Vec<String>) -> Self {
+        stops.retain(|s| !s.is_empty());
         let longest = stops.iter().map(String::len).max().unwrap_or(0);
         Self {
             stops,
@@ -60,7 +64,7 @@ impl StopFilter {
     /// The stop sequence that was seen (the longest, when several begin at
     /// the same place).
     pub fn matched(&self) -> Option<&str> {
-        self.matched.as_deref()
+        self.matched.map(|index| self.stops[index].as_str())
     }
 
     /// Take in `text`; returns the part of the reply that can be shown.
@@ -72,15 +76,33 @@ impl StopFilter {
             return text.to_owned();
         }
         self.held.push_str(text);
-        self.release(false)
+        self.release(false, String::new())
     }
 
-    fn release(&mut self, eof: bool) -> String {
+    /// The assembler already owns the decoded delta. Reuse its storage
+    /// unless we need to append it to a prefix held from a previous delta.
+    pub(crate) fn push_owned(&mut self, text: String) -> String {
+        if self.stopped() {
+            return String::new();
+        }
+        if self.stops.is_empty() {
+            return text;
+        }
+        if !self.held.is_empty() {
+            self.held.push_str(&text);
+            return self.release(false, text);
+        }
+        self.held = text;
+        self.release(false, String::new())
+    }
+
+    fn release(&mut self, eof: bool, mut spare: String) -> String {
         let complete = self
             .stops
             .iter()
-            .filter_map(|stop| self.held.find(stop.as_str()).map(|at| (at, stop)))
-            .min_by_key(|(at, stop)| (*at, std::cmp::Reverse(stop.len())));
+            .enumerate()
+            .filter_map(|(index, stop)| self.held.find(stop.as_str()).map(|at| (at, index)))
+            .min_by_key(|(at, stop)| (*at, std::cmp::Reverse(self.stops[*stop].len())));
 
         // A complete match can still lose to an earlier partial one, or a
         // longer one at the same byte. At EOF only complete matches compete.
@@ -89,11 +111,26 @@ impl StopFilter {
             if i == 0 {
                 return String::new();
             }
+            // A previous prefix and a fresh owned chunk were joined. The
+            // chunk's allocation can now hold the next incomplete suffix.
+            if self.held.len() - i <= spare.capacity() {
+                spare.clear();
+                spare.push_str(&self.held[i..]);
+                self.held.truncate(i);
+                return std::mem::replace(&mut self.held, spare);
+            }
+            // When most of a chunk is a possible stop, retain the larger
+            // allocation for continued matching and copy the shorter prefix.
+            if i < self.held.len() - i {
+                let released = self.held[..i].to_owned();
+                self.held.drain(..i);
+                return released;
+            }
             let kept = self.held.split_off(i);
             return std::mem::replace(&mut self.held, kept);
         }
         if let Some((at, stop)) = complete {
-            self.matched = Some(stop.clone());
+            self.matched = Some(stop);
             self.held.truncate(at);
         }
         std::mem::take(&mut self.held)
@@ -104,7 +141,7 @@ impl StopFilter {
         if self.held.is_empty() {
             return String::new();
         }
-        self.release(true)
+        self.release(true, String::new())
     }
 }
 
@@ -121,6 +158,26 @@ mod tests {
         }
         out.push_str(&filter.finish());
         (out, filter.stopped())
+    }
+
+    #[test]
+    fn owned_deltas_reuse_storage_and_resolve_split_stops() {
+        for stops in [vec![], vec![String::from("END")]] {
+            let mut filter = StopFilter::new(&stops);
+            let delta = String::from("hello");
+            let ptr = delta.as_ptr();
+            let released = filter.push_owned(delta);
+            assert_eq!(released, "hello");
+            assert_eq!(released.as_ptr(), ptr);
+        }
+
+        let mut filter = StopFilter::new(&["世".into(), "世界".into()]);
+        assert_eq!(filter.push_owned("你好世".into()), "你好");
+        assert_eq!(filter.matched(), None);
+        assert_eq!(filter.push_owned("界!".into()), "");
+        assert_eq!(filter.matched(), Some("世界"));
+        assert_eq!(filter.push_owned("more".into()), "");
+        assert_eq!(filter.finish(), "");
     }
 
     #[test]

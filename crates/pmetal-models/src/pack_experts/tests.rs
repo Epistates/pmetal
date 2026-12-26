@@ -159,6 +159,22 @@ fn test_pack_experts_8bit_and_cross_bit_stacked_and_all_fused_layouts() {
         build_safetensors_bytes(&split_ref_tensors),
     )
     .unwrap();
+    verify_dense_stream(&split_dir);
+
+    // Step 5 also publishes projections under "moe" instead of "mlp".
+    let step_dir = tmp.path().join("step");
+    fs::create_dir_all(&step_dir).unwrap();
+    fs::copy(split_dir.join("config.json"), step_dir.join("config.json")).unwrap();
+    let step_weights = split_ref_tensors
+        .iter()
+        .map(|(k, v)| (k.replace(".mlp.", ".moe."), v.clone()))
+        .collect();
+    fs::write(
+        step_dir.join("model.safetensors"),
+        build_safetensors_bytes(&step_weights),
+    )
+    .unwrap();
+    verify_dense_stream(&step_dir);
     pack_experts(&split_dir, &split_out8, Some(8)).unwrap();
     let ref_layer = fs::read(split_out8.join("layer_00.bin")).unwrap();
     let ref_layout = ExpertPackLayout::load(&split_out8).unwrap();
@@ -227,6 +243,7 @@ fn test_pack_experts_8bit_and_cross_bit_stacked_and_all_fused_layouts() {
             ),
         );
         fs::write(dir.join("model.safetensors"), build_safetensors_bytes(&m)).unwrap();
+        verify_dense_stream(&dir);
         pack_experts(&dir, &out, Some(8)).unwrap();
         assert_eq!(
             fs::read(out.join("layer_00.bin")).unwrap(),
@@ -289,6 +306,7 @@ fn test_pack_experts_8bit_and_cross_bit_stacked_and_all_fused_layouts() {
             ),
         );
         fs::write(dir.join("model.safetensors"), build_safetensors_bytes(&m)).unwrap();
+        verify_dense_stream(&dir);
         pack_experts(&dir, &out, Some(8)).unwrap();
         assert_eq!(
             fs::read(out.join("layer_00.bin")).unwrap(),
@@ -347,6 +365,7 @@ fn test_pack_experts_8bit_and_cross_bit_stacked_and_all_fused_layouts() {
             ),
         );
         fs::write(dir.join("model.safetensors"), build_safetensors_bytes(&m)).unwrap();
+        verify_dense_stream(&dir);
         pack_experts(&dir, &out, Some(8)).unwrap();
         assert_eq!(
             fs::read(out.join("layer_00.bin")).unwrap(),
@@ -782,4 +801,212 @@ fn build_safetensors_bytes(
     out.extend_from_slice(header_bytes);
     out.extend_from_slice(&data_buf);
     out
+}
+
+#[test]
+#[ignore = "needs PMETAL_STREAM_CHECKPOINT pointing to a local MoE checkpoint"]
+fn direct_stream_real_checkpoint() {
+    use pmetal_runtime::compat::Array;
+    let path = std::path::PathBuf::from(std::env::var_os("PMETAL_STREAM_CHECKPOINT").unwrap());
+    let ids = Array::from_i32_slice(&[7, 10, 13, 19]).reshape(&[1, 4]);
+    let run = |stream: bool| {
+        let mut model = crate::DynamicModel::load_with_options(
+            &path,
+            crate::dispatcher::DynamicModelLoadOptions {
+                keep_quantized: true,
+                prefer_expert_offload: stream,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if stream {
+            model
+                .enable_expert_offloading_with_options(
+                    &path,
+                    crate::expert_offload::ExpertOffloadOptions {
+                        slab_bytes: 128 << 20,
+                        cache_bytes: 0,
+                        pin_memory: false,
+                        adaptive_cache: false,
+                        prefetch: crate::expert_prefetch::ExpertPrefetchMode::Off,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let logits = model.forward(&ids, None).unwrap().as_type::<f32>();
+        logits.eval();
+        if stream {
+            let stats = model.expert_read_stats().unwrap();
+            assert!(stats.experts > 0);
+            eprintln!(
+                "{} routed expert reads, {} bytes",
+                stats.experts, stats.bytes
+            );
+        }
+        logits
+    };
+    let streamed = run(true);
+    let resident = run(false);
+    let err = streamed.subtract(&resident).abs().max(None).item_f32();
+    eprintln!("{} logits, max abs error {err}", resident.size());
+    assert!(err < 2e-4);
+    if let Ok(gib) = std::env::var("PMETAL_STREAM_BUDGET_GIB") {
+        let budget = gib.parse::<u64>().unwrap().checked_mul(1 << 30).unwrap();
+        let mut model =
+            crate::DynamicModel::load_auto_resident(&path, budget, 64, 1, Default::default())
+                .unwrap();
+        let logits = model.forward(&ids, None).unwrap().as_type::<f32>();
+        let err = logits.subtract(&resident).abs().max(None).item_f32();
+        let reads = model
+            .expert_read_stats()
+            .expect("budget must force streaming")
+            .experts;
+        eprintln!("automatic placement at {gib} GiB, {reads} reads, max abs error {err}");
+        assert!(reads > 0);
+        assert!(err < 2e-4);
+    }
+}
+
+fn open_direct(dir: &Path) -> crate::expert_offload::OffloadedExperts {
+    crate::expert_offload::OffloadedExperts::open_with_options(
+        dir,
+        crate::expert_offload::ExpertOffloadOptions {
+            prefetch: crate::expert_prefetch::ExpertPrefetchMode::Off,
+            slab_bytes: 1,
+            cache_bytes: 1 << 20,
+            adaptive_cache: false,
+            pin_memory: false,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn verify_dense_stream(dir: &Path) {
+    use pmetal_runtime::compat::{Array, nn};
+    let source = open_direct(dir);
+    let ids = Array::from_slice(&[1i32, 0, 1], &[3, 1]);
+    let scores = Array::from_f32_slice(&[1., 1., 1.], &[3, 1]);
+    let x = Array::from_f32_slice(
+        &(0..48).map(|i| i as f32 / 1000.).collect::<Vec<_>>(),
+        &[3, 16],
+    );
+    let (actual, _) = source.routed(0, &x, &ids, &scores).unwrap();
+    for (i, id) in [1, 0, 1].into_iter().enumerate() {
+        let proj = |r, c, seed| {
+            let entries = make_weight_matrix(r, c, seed + id as f32)
+                .into_iter()
+                .map(|v| f32::from_bits((f32_to_bf16(v) as u32) << 16))
+                .collect::<Vec<_>>();
+            Array::from_f32_slice(&entries, &[r as i32, c as i32]).t()
+        };
+        let row = |a: &Array| a.slice(&[i as i32, 0], &[i as i32 + 1, 16]);
+        let hidden = nn::silu(&row(&x).matmul(&proj(8, 16, 0.2)))
+            .multiply(&row(&x).matmul(&proj(8, 16, 1.2)));
+        let expected = hidden.matmul(&proj(16, 8, 2.2));
+        let err = row(&actual).subtract(&expected).abs().max(None).item_f32();
+        assert!(err < 1e-4, "{dir:?} row {i} error {err}");
+    }
+    assert_eq!(source.stats().experts, 2);
+    assert_eq!(source.stats().cache_hits, 1);
+}
+
+#[test]
+#[serial_test::serial]
+fn direct_stream_mlx_modes_match_quantized_matmul() {
+    use pmetal_runtime::{
+        QuantizedMode as Q,
+        compat::{Array, nn},
+    };
+    for (mode, name, bits, group) in [
+        (Q::Affine, "affine", 2, 32),
+        (Q::Affine, "affine", 4, 32),
+        (Q::Affine, "affine", 8, 32),
+        (Q::Mxfp4, "mxfp4", 4, 32),
+        (Q::Mxfp8, "mxfp8", 8, 32),
+        (Q::Nvfp4, "nvfp4", 4, 16),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let cfg = serde_json::json!({"text_config":{"hidden_size":32,"moe_intermediate_size":64,"num_experts":2,"num_hidden_layers":2},"quantization":{"bits":bits,"group_size":group,"mode":name}});
+        fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        let mut tensors = HashMap::new();
+        let mut matrices = Vec::new();
+        for (i, (proj, r, c)) in [
+            ("gate_proj", 64, 32),
+            ("up_proj", 64, 32),
+            ("down_proj", 32, 64),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("language_model.model.layers.1.mlp.switch_mlp.{proj}");
+            let data = (0..2 * r * c)
+                .map(|j| ((j + 39 * i as i32) as f32 * 0.37).sin() * 0.1)
+                .collect::<Vec<_>>();
+            let w = Array::from_f32_slice(&data, &[2, r, c]);
+            let (words, scales, bias) = if mode == Q::Affine {
+                let (q, s, b) = w.quantize_weights(group, bits);
+                (q, s, Some(b))
+            } else {
+                let (q, s) = w.quantize_weights_mode(group, bits, mode);
+                (q, s, None)
+            };
+            let expert = |a: &Array| a.slice(&[1, 0, 0], &[2, r, a.dim(2)]).reshape(&[r, -1]);
+            matrices.push((expert(&words), expert(&scales), bias.as_ref().map(expert)));
+            tensors.insert(format!("{key}.weight"), words);
+            tensors.insert(format!("{key}.scales"), scales);
+            if let Some(b) = bias {
+                tensors.insert(format!("{key}.biases"), b);
+            }
+        }
+        let mut map = serde_json::Map::new();
+        for (file, weights) in [("a.safetensors", true), ("b.safetensors", false)] {
+            let entries = tensors
+                .iter()
+                .filter(|(k, _)| k.ends_with(".weight") == weights)
+                .map(|(k, v)| {
+                    map.insert(k.clone(), serde_json::json!(file));
+                    (k.as_str(), v)
+                })
+                .collect::<Vec<_>>();
+            Array::save_safetensors(dir.join(file).to_str().unwrap(), &entries).unwrap();
+        }
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            serde_json::json!({"weight_map":map}).to_string(),
+        )
+        .unwrap();
+        let source = open_direct(dir);
+        let x = Array::from_f32_slice(&[0.3; 32], &[1, 32]);
+        let (out, _) = source
+            .routed(
+                1,
+                &x,
+                &Array::from_slice(&[1i32], &[1, 1]),
+                &Array::from_f32_slice(&[1.], &[1, 1]),
+            )
+            .unwrap();
+        let project = |x: &Array, i: usize| {
+            let (w, s, b) = &matrices[i];
+            x.quantized_matmul_mode(w, s, b.as_ref(), true, group, bits, mode)
+        };
+        let expected = project(&nn::silu(&project(&x, 0)).multiply(&project(&x, 1)), 2);
+        let err = out.subtract(&expected).abs().max(None).item_f32();
+        assert!(err < 1e-5, "{name} {bits} bits: {err}");
+        assert_eq!(source.stats().experts, 1);
+        assert_eq!(source.stats().bytes, source.layout().expert_size as u64);
+
+        // A physically present sidecar omitted from the index must not be used.
+        let missing = "language_model.model.layers.1.mlp.switch_mlp.down_proj.scales";
+        assert!(map.remove(missing).is_some());
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            serde_json::json!({"weight_map":map}).to_string(),
+        )
+        .unwrap();
+        let err = stream::Direct::open(dir).unwrap_err().to_string();
+        assert!(err.contains("missing scales"), "{err}");
+    }
 }

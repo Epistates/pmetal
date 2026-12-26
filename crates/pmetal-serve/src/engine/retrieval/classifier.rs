@@ -112,7 +112,7 @@ impl InferenceEngine {
                     return;
                 }
                 let result = (|| {
-                    state.activate_adapter(adapter.as_deref(), &prefix_cache, &active, false)?;
+                    state.activate_adapter(adapter.as_deref(), &prefix_cache, &active)?;
                     let DynamicModel::Bert(model) = &mut state.model else {
                         return Err(ServeError::unsupported(
                             "model",

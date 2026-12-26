@@ -76,9 +76,9 @@ fn emit_mlx_rpath(path: &str) {
 /// watches the library it links (see `emit_link_inputs_rerun`), so rewriting
 /// it on every run would make every build rerun this script.
 #[cfg(target_os = "macos")]
-fn set_dylib_install_name(dylib: &std::path::Path) {
+fn set_dylib_install_name(dylib: &std::path::Path) -> bool {
     if !dylib.exists() {
-        return;
+        return false;
     }
     let current = Command::new("otool")
         .arg("-D")
@@ -88,7 +88,7 @@ fn set_dylib_install_name(dylib: &std::path::Path) {
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
     if current.is_some_and(|text| text.lines().nth(1) == Some(&*dylib.display().to_string())) {
-        return;
+        return true;
     }
     let status = Command::new("install_name_tool")
         .args([
@@ -98,7 +98,7 @@ fn set_dylib_install_name(dylib: &std::path::Path) {
         ])
         .status();
     match status {
-        Ok(s) if s.success() => {}
+        Ok(s) if s.success() => return true,
         Ok(s) => println!(
             "cargo:warning=install_name_tool -id {} failed: {s}",
             dylib.display()
@@ -108,6 +108,7 @@ fn set_dylib_install_name(dylib: &std::path::Path) {
             dylib.display()
         ),
     }
+    false
 }
 
 /// Publish a key dependents read as `DEP_PMETAL_RUNTIME_<KEY>`.
@@ -364,10 +365,13 @@ fn resolve_metal_toolchain_id() -> Option<String> {
         .find(works)
 }
 
-fn run_cmake_build() -> PathBuf {
+fn run_cmake_build(scratch: Option<&Path>) -> PathBuf {
     let cmake_src = prepare_cmake_source();
 
     let mut config = Config::new(&cmake_src);
+    if let Some(dir) = scratch {
+        config.out_dir(dir);
+    }
     config.very_verbose(false);
     config.define("CMAKE_INSTALL_PREFIX", ".");
     config.define("CMAKE_C_COMPILER", "/usr/bin/cc");
@@ -623,11 +627,31 @@ fn build_and_link() {
                 // Re-stamp the install name against the current cache path
                 // — safe if the cache was moved since the last build.
                 #[cfg(target_os = "macos")]
-                set_dylib_install_name(&lib.join(mlx_dylib_name()));
+                assert!(
+                    !mlx_builds_shared() || set_dylib_install_name(&lib.join(mlx_dylib_name())),
+                    "cached MLX must have a stable install name"
+                );
                 (lib, inc)
             }
             None => {
-                let dst = run_cmake_build();
+                // On a cold cache miss CMake fetches MLX sources, builds
+                // objects and installs another library. Keep those in a
+                // private directory until the shared prefix is verified.
+                // Uncached and disconnected builds retain their normal
+                // CMake tree for subsequent rebuilds.
+                let scratch = mlx_prefix
+                    .as_ref()
+                    .filter(|_| {
+                        env::var_os("FETCHCONTENT_FULLY_DISCONNECTED").is_none()
+                            && env::var_os("FETCHCONTENT_SOURCE_DIR_MLX").is_none()
+                    })
+                    .map(|_| {
+                        tempfile::Builder::new()
+                            .prefix("mlx-cmake-")
+                            .tempdir_in(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"))
+                            .expect("create MLX build directory")
+                    });
+                let dst = run_cmake_build(scratch.as_ref().map(tempfile::TempDir::path));
                 // This tree may have built the other kind before (the env var
                 // changed, not the OUT_DIR). Both paths below go on the link
                 // search path, so drop the leftover or it decides the linkage.
@@ -662,7 +686,13 @@ fn build_and_link() {
                             // The cache copy has the build-tree install name
                             // baked in. Rewrite it to the cache location.
                             #[cfg(target_os = "macos")]
-                            set_dylib_install_name(&prefix.join("lib").join(mlx_dylib_name()));
+                            assert!(
+                                !mlx_builds_shared()
+                                    || set_dylib_install_name(
+                                        &prefix.join("lib").join(mlx_dylib_name())
+                                    ),
+                                "cached MLX must have a stable install name before dropping the build tree"
+                            );
                             // Link the cache, as every later build does, not this
                             // build tree: a binary linked here would load MLX and
                             // its metallib from a directory that another variant's
@@ -675,6 +705,11 @@ fn build_and_link() {
                             "cargo:warning=Failed to populate PMETAL_MLX_PREFIX cache: {e}"
                         ),
                     }
+                }
+                // Cache publication failed. The linker and any dynamically
+                // linked binaries now depend on the build tree surviving.
+                if let Some(dir) = scratch {
+                    let _ = dir.keep();
                 }
                 // No cache: link this build tree. CMake puts the fetched
                 // target's libs in _deps too.
@@ -698,6 +733,14 @@ fn build_and_link() {
             }
         }
     };
+
+    // cmake::Config publishes its staging directory as cargo:root on a
+    // cold build. Override it with the durable prefix on both cache paths.
+    if let Some(prefix) = &mlx_prefix
+        && mlx_lib_dir_built == prefix.join("lib")
+    {
+        emit_bridge_metadata("root", prefix.display().to_string());
+    }
 
     // ── Link libmlx ──
     println!(

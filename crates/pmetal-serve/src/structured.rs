@@ -225,7 +225,7 @@ impl GrammarFactory {
         };
         let phase = if trigger_token.is_some() {
             Phase::FreeUntilTrigger
-        } else if splitter.in_reasoning() {
+        } else if splitter.in_reasoning() || splitter.awaiting_recipient() {
             Phase::Reasoning
         } else if thinks {
             Phase::Start
@@ -435,7 +435,7 @@ impl LogitsProcessor for GrammarProcessor {
                 return;
             }
             Phase::Reasoning => {
-                if !self.splitter.in_reasoning() {
+                if !self.splitter.in_reasoning() && !self.splitter.awaiting_recipient() {
                     self.phase = Phase::Answer;
                 }
                 return;
@@ -1198,6 +1198,49 @@ mod tests {
                 .item_f32(),
             0.0
         );
+    }
+
+    #[test]
+    fn glimmer_budget_spans_messages_and_grammar_waits_for_answer() {
+        let (tok, factory) = setup(&[
+            "<|endoftext|>",
+            "<|start|>",
+            "<|message|>",
+            "<|eom|>",
+            "<|eot|>",
+        ]);
+        let prompt = tok.encode("<|start|>assistant").unwrap();
+        let mut grammar = factory
+            .compile(&ConstraintSpec::JsonObject, &tok, &prompt, false)
+            .unwrap()
+            .processor();
+        let mut budget = ThinkingBudget::new(&tok, &prompt, 1).processor();
+        let vocab = ByteVocab::from_tokenizer(&tok).unwrap().len() + 3;
+        let logits = InlineArray::from_f32_slice(&vec![0.0; vocab], &[1, vocab as i32]);
+        let score = |out: InlineArray, id: i32| out.slice(&[0, id], &[1, id + 1]).item_f32();
+        let end = tok.inner().token_to_id("<|eom|>").unwrap() as i32;
+        for segment in [
+            " to=self<|message|>x",
+            "<|eom|><|start|>assistant to=self<|message|>",
+        ] {
+            for id in tok.encode(segment).unwrap() {
+                assert_eq!(score(grammar.process(&logits), id as i32), 0.);
+                grammar.accept(id);
+                budget.accept(id);
+            }
+            assert_eq!(score(budget.process(&logits), end), 0.);
+            assert!(score(budget.process(&logits), b'x' as i32).is_infinite());
+        }
+        for id in tok
+            .encode("<|eom|><|start|>assistant to=user<|message|>")
+            .unwrap()
+        {
+            assert_eq!(score(grammar.process(&logits), id as i32), 0.);
+            grammar.accept(id);
+            budget.accept(id);
+        }
+        assert!(score(grammar.process(&logits), b'x' as i32).is_infinite());
+        assert_eq!(score(budget.process(&logits), b'x' as i32), 0.);
     }
 
     #[test]

@@ -1,7 +1,9 @@
-//! MiniMax-M3 / MiniMax-M3.1-Flash hybrid lightning-attention + GQA + sparse MoE
-//! architecture (`minimax_m3`, `MiniMaxM3ForCausalLM`).
+//! MiniMax M3 text decoders.
 //!
-//! Implements the MiniMax-M3.1-Flash text decoder:
+//! M3.1 Flash uses a block indexer for each KV group, centered RMS norms,
+//! partial RoPE, sigmoid expert routing and clipped SwiGLU.
+//! The hybrid M3 decoder supports a different attention schedule.
+//!
 //! - Hybrid per-layer attention schedule (`"lightning_attention"` and `"full_attention"`,
 //!   parsed from `layer_types`, `attn_type_list` (`0 = lightning`, `1 = full`), or
 //!   `lightning_interval`)
@@ -15,10 +17,13 @@
 
 mod attention;
 mod config;
+mod mixed;
 mod moe;
+mod sparse;
+pub(crate) mod stream;
 
 pub use attention::{MiniMaxM3Attention, MiniMaxM3LightningAttention};
-pub use config::MiniMaxM3Config;
+pub use config::{MiniMaxM3Config, SparseAttentionConfig};
 pub use moe::{MiniMaxM3DecoderLayer, MiniMaxM3FeedForward, MiniMaxM3MoeBlock, MiniMaxM3Router};
 
 use std::collections::HashMap;
@@ -59,7 +64,10 @@ impl MiniMaxM3Model {
             .enumerate()
             .map(|(i, ty)| MiniMaxM3DecoderLayer::new(&config, i, ty))
             .collect::<Result<Vec<_>, _>>()?;
-        let norm = build_rms_norm(config.hidden_size, config.rms_norm_eps)?;
+        let mut norm = build_rms_norm(config.hidden_size, config.rms_norm_eps)?;
+        if config.use_gemma_norm {
+            sparse::init_centered(&mut norm);
+        }
         Ok(Self {
             config,
             embed_tokens,
@@ -91,6 +99,37 @@ impl MiniMaxM3Model {
         positions: Option<&Array>,
         mut capture: Option<&mut SpecCapture>,
     ) -> Result<Array, Exception> {
+        if self.config.sparse_attention_config.is_some() && mask.is_some() {
+            return Err(Exception::custom(
+                "MiniMax sparse attention supports causal text without external masks",
+            ));
+        }
+        // Check the entire layout before appending even the first index key.
+        if let (Some(index), Some(cache)) =
+            (&self.config.sparse_attention_config, kv_cache.as_deref())
+        {
+            let cfg = cache.config();
+            let n = self.layers.len();
+            let d = self.config.get_head_dim() as usize;
+            let main = (self.config.num_kv_heads() as usize, d, d);
+            if cfg.num_layers != 2 * n
+                || cfg.mode != pmetal_cache::kv_cache::CacheMode::Standard
+                || (0..2 * n).any(|slot| {
+                    let shape = if slot < n {
+                        main
+                    } else {
+                        (1, index.sparse_index_dim as usize, 1)
+                    };
+                    cfg.layer_shape(slot) != shape
+                        || cfg.sliding_window_for(slot).is_some()
+                        || cache.rope_offset_for(slot) != cache.rope_offset_for(0)
+                })
+            {
+                return Err(Exception::custom(
+                    "MiniMax sparse attention needs aligned full-history KV and index slots from create_cache",
+                ));
+            }
+        }
         let mut hidden = Module::forward(&mut self.embed_tokens, input_ids)?;
         let use_ckpt = self.grad_checkpoint && kv_cache.is_none() && mamba_cache.is_none();
 
@@ -112,7 +151,11 @@ impl MiniMaxM3Model {
                 buf.record_hidden(layer_idx, hidden.clone());
             }
         }
-        Module::forward(&mut self.norm, &hidden)
+        if self.config.use_gemma_norm {
+            Ok(sparse::centered(&self.norm, &hidden))
+        } else {
+            Module::forward(&mut self.norm, &hidden)
+        }
     }
 }
 
@@ -126,6 +169,7 @@ impl_module_params!(MiniMaxM3ForCausalLM; model, lm_head);
 
 impl MiniMaxM3ForCausalLM {
     pub fn new(config: MiniMaxM3Config) -> Result<Self, Exception> {
+        config.validate()?;
         let lm_head = build_lm_head(
             config.hidden_size,
             config.vocab_size,
@@ -241,12 +285,22 @@ impl MiniMaxM3ForCausalLM {
     }
 
     pub fn create_cache(&self, max_seq_len: usize) -> KVCache {
-        KVCache::new(KVCacheConfig::new(
-            self.model.config.num_hidden_layers as usize,
-            max_seq_len,
-            self.model.config.num_kv_heads() as usize,
-            self.model.config.get_head_dim() as usize,
-        ))
+        let c = &self.model.config;
+        let n = c.num_hidden_layers as usize;
+        let h = c.num_kv_heads() as usize;
+        let d = c.get_head_dim() as usize;
+        let cfg = if let Some(index) = &c.sparse_attention_config {
+            KVCacheConfig::new(2 * n, max_seq_len, h, d).with_layer_shapes(|i| {
+                if i < n {
+                    (h, d, d)
+                } else {
+                    (1, index.sparse_index_dim as usize, 1)
+                }
+            })
+        } else {
+            KVCacheConfig::new(n, max_seq_len, h, d)
+        };
+        KVCache::new(cfg)
     }
 
     /// Create the recurrent lightning-attention state cache (`None` when all layers are full attention).
@@ -302,6 +356,16 @@ crate::impl_moe_offloadable!(
         MiniMaxM3FeedForward::Dense(_) => None,
     }),
     attach: |this, experts_dir, options| {
+        if this.model.config.sparse_attention_config.is_some() && !experts_dir.join("layout.json").exists()
+            && mixed::is_release(experts_dir).map_err(|e|Exception::custom(e.to_string()))? {
+            let stream=crate::expert_offload::OffloadedExperts::open_minimax(experts_dir,&this.model.config,options)?;
+            for (i,layer) in this.model.layers.iter_mut().enumerate() {
+                if let MiniMaxM3FeedForward::MoE(block)=&mut layer.mlp {
+                    block.switch_mlp.attach_offload(i,stream.clone());
+                }
+            }
+            return Ok(());
+        }
         let expected = this.model.config.num_local_experts as usize;
         crate::common::switch_mlp::attach_switch_mlp_offload_with_options(
             experts_dir,
@@ -326,7 +390,15 @@ impl_causal_lm_model!(MiniMaxM3ForCausalLM, MiniMaxM3Config);
 // ============================================================================
 
 fn canonicalize_minimax_m3_key(key: &str) -> String {
-    let mut k = key.to_string();
+    let mut k = key
+        .strip_prefix("language_model.")
+        .unwrap_or(key)
+        .to_string();
+    k = k.replace(".self_attn.index_", ".indexer.index_");
+    k = k.replace(
+        ".block_sparse_moe.e_score_correction_bias",
+        ".mlp.gate.e_score_correction_bias",
+    );
     if k.contains(".block_sparse_moe.") {
         k = k.replace(".block_sparse_moe.", ".mlp.");
     }
@@ -361,7 +433,11 @@ pub fn sanitize_minimax_m3_weights(
                 }
             }
         }
-        remapped.insert(nk, v);
+        if remapped.insert(nk.clone(), v).is_some() {
+            return Err(Exception::custom(format!(
+                "duplicate MiniMax parameter {nk}"
+            )));
+        }
     }
     stack_experts("minimax_m3", remapped)
 }
@@ -373,12 +449,46 @@ pub fn load_minimax_m3_weights_with_options(
     policy: &LoadPolicy,
     skip_routed_experts: bool,
 ) -> Result<(), LoadError> {
+    let model_dir = model_dir.as_ref();
+    if mixed::is_release(model_dir)? {
+        if model.model.config.sparse_attention_config.is_none() {
+            return Err(LoadError::SafeTensors(
+                "MiniMax MXFP8/NVFP4 requires sparse text experts".into(),
+            ));
+        }
+        return mixed::load(model, model_dir, policy, skip_routed_experts);
+    }
+    // Extraction runs before canonicalization. Include checkpoint names so
+    // index projections and stacked experts stay packed across the rename.
+    let aliases = if policy.keep_quantized {
+        crate::loader::packable_paths(model)
+            .into_iter()
+            .filter_map(|path| {
+                let alias = path
+                    .replace(".mlp.", ".block_sparse_moe.")
+                    .replace(".indexer.", ".self_attn.");
+                (alias != path).then_some(alias)
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     crate::loader::load_prepared_filtered(
         model,
         model_dir,
         policy,
-        &[],
+        &aliases,
         |key| {
+            if [
+                "vision_tower.",
+                "multi_modal_projector.",
+                "patch_merge_mlp.",
+            ]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+            {
+                return false;
+            }
             !(skip_routed_experts
                 && (key.contains(".mlp.experts.")
                     || key.contains(".mlp.switch_mlp.")
@@ -386,7 +496,7 @@ pub fn load_minimax_m3_weights_with_options(
                     || key.contains(".block_sparse_moe.switch_mlp.")))
         },
         |weights, packed| {
-            packed.rename(canonicalize_minimax_m3_key);
+            packed.rename(canonicalize_minimax_m3_key)?;
             sanitize_minimax_m3_weights(weights).map_err(|e| LoadError::SafeTensors(e.to_string()))
         },
     )

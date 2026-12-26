@@ -146,6 +146,18 @@ impl InlineArray {
         }
     }
 
+    /// Causal attention for a prompt chunk following cached keys.
+    pub(crate) fn cached_causal(&self, k: &Self, v: &Self, scale: f32) -> Self {
+        let mut dst = MaybeUninit::<RawBuf>::uninit();
+        // SAFETY: all inputs live through the call and the bridge constructs one output.
+        unsafe {
+            mlx_inline_cached_causal(dst.as_mut_ptr(), &self.raw, &k.raw, &v.raw, scale);
+            Self {
+                raw: dst.assume_init(),
+            }
+        }
+    }
+
     /// SDPA with optional mask array. Pass `None` for no mask.
     #[inline]
     pub fn sdpa_with_mask(&self, k: &Self, v: &Self, scale: f32, mask: Option<&Self>) -> Self {
@@ -211,6 +223,18 @@ impl InlineArray {
                     raw: b.assume_init(),
                 })
                 .collect()
+        }
+    }
+
+    /// Include a side output in this lazy graph without a host synchronization.
+    pub fn depends_on(&self, dependency: &Self) -> Self {
+        let mut dst = MaybeUninit::<RawBuf>::uninit();
+        // SAFETY: both arrays are live and the bridge constructs one output.
+        unsafe {
+            mlx_inline_depends(dst.as_mut_ptr(), &self.raw, &dependency.raw);
+            Self {
+                raw: dst.assume_init(),
+            }
         }
     }
 

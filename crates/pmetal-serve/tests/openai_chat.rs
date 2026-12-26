@@ -117,16 +117,20 @@ async fn a_conversation_that_continues_reads_its_prompt_from_the_cache() {
     assert!(cached < second["usage"]["prompt_tokens"].as_u64().unwrap());
 
     // And in Anthropic's terms: those tokens are read from the cache, not input.
-    let reply = post(
-        &router,
-        "/v1/messages",
-        &json!({"model": MODEL_ID, "max_tokens": 2, "temperature": 0, "messages": [
+    let continuation = json!({"model": MODEL_ID, "max_tokens": 2, "temperature": 0, "messages": [
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": text_of(&first, 0)},
-            {"role": "user", "content": "once more"}]}),
+            {"role": "user", "content": "once more"}]});
+    let isolated = post_with_headers(
+        &router,
+        "/v1/messages",
+        &continuation,
+        &[("x-cache-salt", "separate")],
     )
     .await
     .json();
+    assert_eq!(isolated["usage"]["cache_read_input_tokens"], 0);
+    let reply = post(&router, "/v1/messages", &continuation).await.json();
     assert!(reply["usage"]["cache_read_input_tokens"].as_u64().unwrap() > 0);
 }
 
@@ -510,6 +514,29 @@ fn completion(extra: Value) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cached_usage_counts_each_prompt_once_across_choices() {
+    let (router, _dir) = app(256);
+    let prompts = json!([[10, 11, 12, 13], [20, 21, 22, 23, 24, 25]]);
+    let path = "/v1/completions";
+    let mut body = completion(json!({"prompt": prompts, "max_tokens": 2}));
+    let cold = post(&router, path, &body).await.json();
+    assert_eq!(cold["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+
+    body["n"] = json!(2);
+    let warm = post(&router, path, &body).await.json();
+    body["stream"] = json!(true);
+    body["stream_options"] = json!({"include_usage": true});
+    let frames = post(&router, path, &body).await.sse_json();
+    for reply in [&warm, frames.last().unwrap()] {
+        let usage = &reply["usage"];
+        assert_eq!(usage["prompt_tokens"], 10);
+        // Each exact hit replays its last token for next-token logits.
+        assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 3 + 5);
+        assert_eq!(usage["completion_tokens"], 8);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn completions_take_every_prompt_form() {
     let (router, _dir) = app(256);
     let text = |reply: &Value, i: usize| reply["choices"][i]["text"].as_str().unwrap().to_string();
@@ -635,5 +662,31 @@ async fn completions_stream_with_usage_and_refuse_what_they_cannot_do() {
         let reply = post(&router, "/v1/completions", &completion(extra)).await;
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.text());
         assert_eq!(reply.json()["error"]["param"], param);
+    }
+}
+
+/// The fixture has no non-ASCII merges, so each multibyte scalar arrives
+/// at the production detokenizer as separate byte tokens.
+#[tokio::test(flavor = "multi_thread")]
+async fn byte_tokens_survive_sse_detokenization_and_stop_matching() {
+    let (router, _dir) = app(512);
+    let phrase = "café你好🦀🚀";
+    let format = json!({"type":"json_schema", "json_schema":{
+        "name":"unicode", "strict":true, "schema":{"type":"string", "enum":[phrase]}
+    }});
+    for (stop, expected) in [(None, "\"café你好🦀🚀\""), (Some("好🦀"), "\"café你")] {
+        let mut body = chat(json!({
+            "max_tokens":64, "logit_bias":{}, "stream":true, "response_format":format,
+        }));
+        if let Some(stop) = stop {
+            body["stop"] = json!([stop]);
+        }
+        let reply = post(&router, "/v1/chat/completions", &body).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.text());
+        assert_eq!(reply.sse().last().unwrap().1, "[DONE]");
+        let frames = reply.sse_json();
+        let text = streamed_text(&frames, 0);
+        assert_eq!(text.trim(), expected, "{}", reply.text());
+        assert!(!reply.text().contains('\u{fffd}'));
     }
 }

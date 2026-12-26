@@ -1207,6 +1207,8 @@ fn run_preview(args: PreviewArgs) -> Result<()> {
         let plan = streamer.plan_residency(workload.kv_cache_bytes, gpu_ws);
         serde_json::json!({
             "num_layers": streamer.num_layers(),
+            "fits": plan.fits(),
+            "usable_budget_bytes": plan.usable_budget_bytes,
             "resident_layers": plan.resident_layers,
             "streamed_layers": plan.streamed_layers,
             "non_layer_bytes": streamer.non_layer_bytes(),
@@ -1273,6 +1275,11 @@ fn run_preview(args: PreviewArgs) -> Result<()> {
             }
         }
         if let Some(ref ls) = layer_stream_plan {
+            if ls["fits"] == false {
+                println!(
+                    "No decoder split fits the available memory. Showing the lowest estimated peak."
+                );
+            }
             println!(
                 "\nDirect-Safetensors Layer Streaming: resident={} streamed={} peak={:.2} GiB",
                 ls["resident_layers"],

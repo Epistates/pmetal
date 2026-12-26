@@ -86,29 +86,23 @@ if [ "$OS" != "Darwin" ] || [ "$ARCH" != "arm64" ]; then
     die "PMetal requires macOS on Apple Silicon (Darwin/arm64), detected ${OS}/${ARCH}"
 fi
 
-# Reject version tags with unexpected characters to prevent URL injection.
-if [ "$VERSION" != "latest" ]; then
-    case "$VERSION" in
-        *[!A-Za-z0-9._-]*|"")
-            die "invalid --version value: $VERSION"
-            ;;
-    esac
-fi
-
-ASSET="pmetal-cli-aarch64-apple-darwin.tar.gz"
-if [ "$VERSION" = "latest" ]; then
-    BASE_URL="https://github.com/${REPO}/releases/latest/download"
+# Resolve latest once, from its checksum manifest. The archive download
+# then uses a version-specific URL even if another release appears mid-install.
+if [ "$VERSION" = latest ]; then
+    SUMS_URL="https://github.com/${REPO}/releases/latest/download/SHA256SUMS"
+    TAG="<tag-from-SHA256SUMS>"
 else
-    BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+    case "$VERSION" in *[!v0-9.]*) die "invalid release tag" ;; esac
+    printf '%s' "$VERSION" | grep -Eq '^v[0-9]+[.][0-9]+[.][0-9]+$' || die "expected --version vX.Y.Z or latest"
+    TAG="$VERSION"
+    SUMS_URL="https://github.com/${REPO}/releases/download/${TAG}/SHA256SUMS"
 fi
-TARBALL_URL="${BASE_URL}/${ASSET}"
-SUMS_URL="${BASE_URL}/SHA256SUMS"
 BIN_DIR="${PREFIX}/bin"
 
 if [ "$DRY_RUN" -eq 1 ]; then
     printf 'Dry run (no downloads or filesystem writes):\n'
     printf '  platform:   %s/%s\n' "$OS" "$ARCH"
-    printf '  tarball:    %s\n' "$TARBALL_URL"
+    printf '  tarball:    %s\n' "https://github.com/${REPO}/releases/download/${TAG}/pmetal-${TAG}-aarch64-apple-darwin.tar.gz"
     printf '  checksums:  %s\n' "$SUMS_URL"
     printf '  install_to: %s/pmetal\n' "$BIN_DIR"
     printf '  metallib:   %s/mlx.metallib\n' "$BIN_DIR"
@@ -135,17 +129,36 @@ compute_sha256() {
 }
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pmetal-install.XXXXXX")"
-ARCHIVE="${TMP_DIR}/${ASSET}"
 SUMS="${TMP_DIR}/SHA256SUMS"
 EXTRACT_DIR="${TMP_DIR}/extract"
 
-printf 'Downloading %s ...\n' "$TARBALL_URL"
-curl --proto '=https' --tlsv1.2 -fSL "$TARBALL_URL" -o "$ARCHIVE"
 printf 'Downloading %s ...\n' "$SUMS_URL"
-curl --proto '=https' --tlsv1.2 -fSL "$SUMS_URL" -o "$SUMS"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fSL "$SUMS_URL" -o "$SUMS"
 
-EXPECTED_SHA="$(awk -v asset="$ASSET" '$2 == asset || $2 == ("*" asset) { print $1; exit }' "$SUMS")"
-[ -n "$EXPECTED_SHA" ] || die "checksum entry for ${ASSET} not found in SHA256SUMS"
+# sha256sum emits ./name for the workflow's ./*.tar.gz glob. Ignore
+# desktop bundles, wheels and unrelated entries. Reject ambiguous manifests.
+ENTRY="$(awk '
+    NF == 2 {
+        name = $2
+        sub(/^[*]/, "", name)
+        if (index(name, "./") == 1) name = substr(name, 3)
+        if (name ~ /^pmetal-v[0-9]+[.][0-9]+[.][0-9]+-aarch64-apple-darwin[.]tar[.]gz$/) {
+            count++
+            if (length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/) print tolower($1), name
+        }
+    }
+    END { if (count != 1) exit 1 }
+' "$SUMS")" || die "expected exactly one PMetal CLI archive in SHA256SUMS"
+[ -n "$ENTRY" ] || die "invalid SHA-256 in SHA256SUMS"
+EXPECTED_SHA=${ENTRY%% *}
+ASSET=${ENTRY#* }
+TAG=${ASSET#pmetal-}
+TAG=${TAG%-aarch64-apple-darwin.tar.gz}
+[ "$VERSION" = latest ] || [ "$TAG" = "$VERSION" ] || die "archive tag $TAG does not match $VERSION"
+ARCHIVE="${TMP_DIR}/${ASSET}"
+TARBALL_URL="https://github.com/${REPO}/releases/download/${TAG}/${ASSET}"
+printf 'Downloading %s ...\n' "$TARBALL_URL"
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fSL "$TARBALL_URL" -o "$ARCHIVE"
 ACTUAL_SHA="$(compute_sha256 "$ARCHIVE")"
 if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
     die "SHA-256 mismatch for ${ASSET}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}"
@@ -153,18 +166,18 @@ fi
 printf 'Verified SHA-256: %s\n' "$ACTUAL_SHA"
 
 mkdir -p "$EXTRACT_DIR"
-tar -xzf "$ARCHIVE" -C "$EXTRACT_DIR"
-
-BIN_SRC="$(find "$EXTRACT_DIR" -type f -name pmetal | head -n 1)"
-LIB_SRC="$(find "$EXTRACT_DIR" -type f -name mlx.metallib | head -n 1)"
-[ -n "$BIN_SRC" ] || die "archive did not contain a pmetal binary"
-[ -n "$LIB_SRC" ] || die "archive did not contain mlx.metallib"
+tar -xzf "$ARCHIVE" -C "$EXTRACT_DIR" pmetal mlx.metallib
+BIN_SRC="$EXTRACT_DIR/pmetal"
+LIB_SRC="$EXTRACT_DIR/mlx.metallib"
+for file in "$BIN_SRC" "$LIB_SRC"; do
+    [ -f "$file" ] && [ ! -L "$file" ] && [ -s "$file" ] || die "invalid archive member: ${file##*/}"
+done
 
 mkdir -p "$BIN_DIR"
 
 # Stage inside BIN_DIR so rename(2) is atomic on the same filesystem.
-STAGE_BIN="${BIN_DIR}/.pmetal.tmp.$$"
-STAGE_LIB="${BIN_DIR}/.mlx.metallib.tmp.$$"
+STAGE_BIN="$(mktemp "${BIN_DIR}/.pmetal.XXXXXX")"
+STAGE_LIB="$(mktemp "${BIN_DIR}/.mlx.metallib.XXXXXX")"
 cp "$BIN_SRC" "$STAGE_BIN"
 cp "$LIB_SRC" "$STAGE_LIB"
 chmod 0755 "$STAGE_BIN"

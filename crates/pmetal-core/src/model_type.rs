@@ -260,7 +260,12 @@ const REFUSALS: &[Refusal] = &[
         family: "DeepSeek V4 / V4.1",
         reason: "its attention and expert routing differ from DeepSeek V3 and are not \
                  implemented",
-        model_types: &["deepseek_v4", "deepseek_v41", "memt_deepseek_v4"],
+        model_types: &[
+            "deepseek_v4",
+            "deepseek_v41",
+            "deepseek_v41_text",
+            "memt_deepseek_v4",
+        ],
         classes: &[
             "deepseekv4forcausallm",
             "deepseekv41forcausallm",
@@ -347,15 +352,10 @@ const REFUSALS: &[Refusal] = &[
         classes: &["minimaxm2forcausallm"],
     },
     Refusal {
-        family: "MiniMax-M3 and MiniMax-01",
-        reason: "the MiniMax-01 and MiniMax-M3 vision-language decoders are not implemented; \
-                 plain MiniMax-M3 text checkpoints (`minimax_m3`) are supported",
-        model_types: &["minimax", "minimax_m3_vl", "minimax_text_01"],
-        classes: &[
-            "minimaxm3sparseforconditionalgeneration",
-            "minimaxtext01forcausallm",
-            "minimaxforcausallm",
-        ],
+        family: "MiniMax-01",
+        reason: "the MiniMax-01 decoder is not implemented",
+        model_types: &["minimax", "minimax_text_01"],
+        classes: &["minimaxtext01forcausallm", "minimaxforcausallm"],
     },
     // Gemma beside the Gemma 1-4 text decoders.
     Refusal {
@@ -478,11 +478,9 @@ const REFUSALS: &[Refusal] = &[
     // The rest of what the Hub's trending list carries.
     Refusal {
         family: "LFM2 / LFM3 multimodal",
-        reason: "its dense LFM2 and multimodal LFM2/LFM3 wrappers are not implemented; \
-                 LFM2-MoE (`lfm2_moe`) and LFM3 (`lfm3`) text checkpoints are supported",
-        model_types: &["lfm2", "lfm2_vl", "lfm3_vl", "lfm3_omni", "lfm3_audio"],
+        reason: "only the LFM2, LFM2-MoE and LFM3 text architectures are implemented",
+        model_types: &["lfm2_vl", "lfm3_vl", "lfm3_omni", "lfm3_audio"],
         classes: &[
-            "lfm2forcausallm",
             "lfm2vlforconditionalgeneration",
             "lfm3vlforconditionalgeneration",
             "lfm3omniforconditionalgeneration",
@@ -1380,6 +1378,21 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
         capabilities: ArchitectureCapabilities::causal_llm().with_looped_depth(true),
     },
     ArchitectureSpec {
+        id: "MuseGlimmer",
+        display_name: "Muse Glimmer",
+        profile_family: "MuseGlimmer",
+        model_types: &["muse_glimmer", "muse_glimmer_text"],
+        classes: &[
+            "museglimmerforconditionalgeneration",
+            "museglimmerforcausallm",
+        ],
+        keeps_quantized_packed: true,
+        supports_moe_offload: false,
+        supports_vision: true,
+        supports_lora: false,
+        capabilities: ArchitectureCapabilities::causal_llm(),
+    },
+    ArchitectureSpec {
         id: "Nanbeige",
         display_name: "Nanbeige",
         profile_family: "Nanbeige",
@@ -1416,6 +1429,18 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
         capabilities: ArchitectureCapabilities::causal_llm().with_moe(true),
     },
     ArchitectureSpec {
+        id: "Lfm2",
+        display_name: "LFM2 / LFM2.5",
+        profile_family: "LFM2",
+        model_types: &["lfm2"],
+        classes: &["lfm2forcausallm"],
+        keeps_quantized_packed: true,
+        supports_moe_offload: false,
+        supports_vision: false,
+        supports_lora: false,
+        capabilities: ArchitectureCapabilities::causal_llm().with_packed_seq(false),
+    },
+    ArchitectureSpec {
         id: "Lfm2Moe",
         display_name: "LFM2 MoE",
         profile_family: "LFM2 MoE",
@@ -1445,8 +1470,18 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
         id: "MiniMaxM3",
         display_name: "MiniMax M3",
         profile_family: "MiniMax M3",
-        model_types: &["minimax_m3", "minimax_m3_text", "minimax_m3_flash"],
-        classes: &["minimaxm3forcausallm", "minimaxm3flashforcausallm"],
+        model_types: &[
+            "minimax_m3",
+            "minimax_m3_text",
+            "minimax_m3_flash",
+            "minimax_m3_vl",
+        ],
+        classes: &[
+            "minimaxm3forcausallm",
+            "minimaxm3flashforcausallm",
+            "minimaxm3sparseforconditionalgeneration",
+            "minimaxm3sparseforcausallm",
+        ],
         keeps_quantized_packed: true,
         supports_moe_offload: true,
         supports_vision: false,
@@ -1695,8 +1730,8 @@ mod tests {
             }
         }
 
-        // Exactly 31 architectures and 17 MoE-offloadable architectures.
-        assert_eq!(ARCHITECTURE_REGISTRY.len(), 31);
+        // Exactly 33 architectures and 17 MoE-offloadable architectures.
+        assert_eq!(ARCHITECTURE_REGISTRY.len(), 33);
         assert_eq!(moe_offload_primary_types().count(), 17);
     }
 
@@ -1734,6 +1769,11 @@ mod tests {
             ("lfm2_moe", "Lfm2MoeForCausalLM", "Lfm2Moe"),
             ("flint", "FlintForCausalLM", "Flint"),
             ("minimax_m3", "MiniMaxM3ForCausalLM", "MiniMaxM3"),
+            (
+                "minimax_m3_vl",
+                "MiniMaxM3SparseForConditionalGeneration",
+                "MiniMaxM3",
+            ),
             ("step5", "Step5ForCausalLM", "Step5"),
         ] {
             let spec = architecture_spec_for_model_type(mt)
@@ -1747,8 +1787,8 @@ mod tests {
             );
             assert!(unsupported_family(mt, &[]).is_none());
         }
-        // VLM/dense variants remain explicitly refused.
-        for refused in ["lfm2", "lfm2_vl", "minimax_m3_vl", "step5_vl"] {
+        // Multimodal variants remain explicitly refused.
+        for refused in ["lfm2_vl", "step5_vl"] {
             assert!(
                 unsupported_family(refused, &[]).is_some(),
                 "{refused} must remain refused"

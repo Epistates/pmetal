@@ -505,7 +505,7 @@ pub async fn chat(
         &prepared.prompt,
         &prepared.params,
         Some(&tool_plan),
-    );
+    )?;
     let started = Instant::now();
 
     if !req.stream {
@@ -604,7 +604,7 @@ pub async fn generate_text(
     let cache_why_slot = prepared.prompt.attach_cache_why();
     let prompt_tokens = prepared.prompt.input_ids.len();
     let event_stream =
-        generate::start_choice(&state, &engine, &prepared.prompt, &prepared.params, None);
+        generate::start_choice(&state, &engine, &prepared.prompt, &prepared.params, None)?;
     let started = Instant::now();
 
     if !req.stream {

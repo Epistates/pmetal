@@ -994,3 +994,117 @@ fn prefix_cache_freezes_shared_segment_and_avoids_cow_on_suffix_append() {
 fn hit_or_clone_repeat_check(cache: &KVCache) -> KVCache {
     cache.repeat_batch(11).unwrap()
 }
+
+#[test]
+fn mixed_windows_bound_local_history_and_preserve_global_positions() {
+    let cfg = KVCacheConfig::new(2, 1024, 1, 1).with_layer_windows(|i| (i == 0).then_some(4));
+    assert_eq!(cfg.memory_footprint(), (1024 + 4) * 8);
+    assert!(!cfg.is_full_dense());
+    let mut cache = KVCache::new(cfg);
+    for i in 0..128 {
+        let x = seq_tensor(i as f32, 1);
+        for layer in 0..2 {
+            let (k, _) = cache.update_and_fetch(layer, &x, &x).unwrap();
+            assert_eq!(k.dim(2), if layer == 0 { (i + 1).min(4) } else { i + 1 });
+            assert_eq!(cache.rope_offset_for(layer), i + 1);
+        }
+    }
+    assert_eq!(cache.seq_len(), 128);
+    assert_eq!(
+        to_f32_vec_eval(&cache.get(0).unwrap().0),
+        [124., 125., 126., 127.]
+    );
+    assert_eq!(cache.get(1).unwrap().0.dim(2), 128);
+    let mut batch = cache.repeat_batch(2).unwrap();
+    assert!(!batch.is_two_segment(0));
+    assert!(batch.is_two_segment(1));
+    // Global layers share the single-row prefix until a private tail arrives.
+    assert_eq!(batch.get(1).unwrap().0.shape(), &[1, 1, 128, 1]);
+    let x = seq_tensor(128., 2).reshape(&[2, 1, 1, 1]);
+    for (layer, len) in [(0, 4), (1, 129)] {
+        let (k, _) = batch.update_and_fetch(layer, &x, &x).unwrap();
+        assert_eq!(k.shape(), &[2, 1, len, 1]);
+        let data = to_f32_vec_eval(&k);
+        assert_eq!(data[len as usize - 1], 128.);
+        assert_eq!(data.last(), Some(&129.));
+    }
+    let removed = cache.rollback(128);
+    assert!((1..128).contains(&removed));
+    for i in 0..2 {
+        assert_eq!(cache.rope_offset_for(i), (128 - removed) as i32);
+    }
+    cache.reset();
+    assert!(cache.is_empty());
+}
+
+#[test]
+fn heterogeneous_cache_round_trips_local_global_and_shared_layers() {
+    let layout = KVCacheConfig::new(3, 128, 2, 32)
+        .with_layer_shapes(|i| [(2, 32, 32), (1, 64, 64), (0, 32, 32)][i])
+        .with_layer_windows(|i| (i != 1).then_some(4));
+    assert_eq!(layout.admission_bytes_per_token(), (128 + 128) * 4);
+    assert_eq!(layout.memory_footprint(), (128 * 4 + 128 * 128) * 4);
+    assert!(!layout.is_full_dense());
+    for mode in [
+        CacheMode::Standard,
+        CacheMode::Quantized {
+            bits: 8,
+            group_size: 32,
+        },
+    ] {
+        let cfg = layout.clone().with_mode(mode);
+        let mut cache = KVCache::new(cfg.clone());
+        for step in 0..6 {
+            for (i, h, d) in [(0, 2, 32), (1, 1, 64)] {
+                let x = patterned_tensor(1, h, 5, d, step as f32);
+                let _ = cache.update_and_fetch(i, &x, &x).unwrap();
+                let (k, _) = cache.get_for_chunk(i, 5).unwrap();
+                assert_eq!(
+                    k.dim(2),
+                    if i == 0 && step > 0 && mode == CacheMode::Standard {
+                        8
+                    } else {
+                        (step + 1) * 5
+                    }
+                );
+            }
+        }
+        let state = cache.export_tensors().unwrap();
+        let restored = KVCache::import_tensors(
+            cfg,
+            state.total_tokens,
+            state.token_count_layer,
+            &state.layers,
+            &state.tensors.into_iter().collect(),
+        )
+        .unwrap();
+        assert_eq!(restored.total_tokens(), 30);
+        assert!(restored.get(2).is_none());
+        for i in 0..2 {
+            let (k, v) = cache.get(i).unwrap();
+            let (rk, rv) = restored.get(i).unwrap();
+            assert_eq!(to_f32_vec_eval(&k), to_f32_vec_eval(&rk));
+            assert_eq!(to_f32_vec_eval(&v), to_f32_vec_eval(&rv));
+        }
+    }
+}
+
+#[test]
+fn turboquant_uses_the_rotation_tables_for_each_head_width() {
+    let mode = TurboQuantConfig::uniform(4, 4)
+        .with_recent_window(Some(8))
+        .with_sink_tokens(2);
+    let cfg = KVCacheConfig::new(2, 512, 2, 64)
+        .with_layer_shapes(|i| [(2, 64, 64), (1, 128, 128)][i])
+        .with_turboquant_config(mode);
+    let mut mixed = KVCache::new(cfg);
+    for (i, h, d) in [(0, 2, 64), (1, 1, 128)] {
+        let mut uniform =
+            KVCache::new(KVCacheConfig::new(1, 512, h, d).with_turboquant_config(mode));
+        let x = patterned_tensor(1, h, 256, d, 1.);
+        let (k, v) = mixed.update_and_fetch(i, &x, &x).unwrap();
+        let (ref_k, ref_v) = uniform.update_and_fetch(0, &x, &x).unwrap();
+        assert_eq!(to_f32_vec_eval(&k), to_f32_vec_eval(&ref_k));
+        assert_eq!(to_f32_vec_eval(&v), to_f32_vec_eval(&ref_v));
+    }
+}

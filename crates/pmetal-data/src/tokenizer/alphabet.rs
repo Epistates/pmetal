@@ -74,6 +74,19 @@ fn alphabet_of(decoder: Option<&DecoderWrapper>) -> Option<ByteAlphabet> {
 }
 
 impl TokenizerEngine {
+    /// Whether decoding concatenates token bytes directly, so a streaming
+    /// caller can forget previous tokens at a complete UTF-8 boundary.
+    /// A byte alphabet inside a composite decoder is insufficient: other
+    /// stages can depend on position or surrounding text.
+    pub fn decodes_raw_bytes(&self) -> bool {
+        if let Some(t) = self.legacy() {
+            return matches!(t.get_decoder(), Some(DecoderWrapper::ByteLevel(_)));
+        }
+        self.canonical().is_some_and(|t| {
+            matches!(t.get_model(), tokenizers::pipeline::Model::BPE(model) if model.is_byte_level())
+        })
+    }
+
     /// Identify the byte encoding without inferring it from a model name.
     pub fn byte_alphabet(&self) -> Option<ByteAlphabet> {
         if let Some(t) = self.legacy() {

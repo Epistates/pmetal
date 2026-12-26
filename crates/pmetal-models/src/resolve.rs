@@ -146,7 +146,49 @@ impl ModelArchitecture {
     pub fn resolve_config(config: &serde_json::Value) -> Result<Self, UnsupportedModel> {
         let model_type = effective_model_type(config).unwrap_or_default();
         let architectures = config_architectures(config);
-        Self::resolve(&model_type, &architectures)
+        let text = config
+            .get("text_config")
+            .filter(|v| v.is_object())
+            .unwrap_or(config);
+        let arch = Self::resolve(&model_type, &architectures)?;
+        let (family, reason) = match arch {
+            Self::Step5
+                if text["use_head_wise_attn_gate"] == true || text["rope_theta"].is_array() =>
+            {
+                (
+                    "Step-5 Preview text",
+                    "the released layout needs head-wise gates and per-layer rotary bases",
+                )
+            }
+            Self::MiniMaxM3
+                if model_type == "minimax_m3_vl"
+                    || text["use_gemma_norm"] == true
+                    || text["sparse_attention_config"].is_object()
+                    || architectures
+                        .iter()
+                        .any(|a| a.to_ascii_lowercase().starts_with("minimaxm3sparse")) =>
+            {
+                if let Ok(c) = serde_json::from_value::<
+                    crate::architectures::minimax_m3::MiniMaxM3Config,
+                >(text.clone())
+                    && c.sparse_attention_config.is_some()
+                    && c.validate().is_ok()
+                {
+                    return Ok(arch);
+                }
+                (
+                    "MiniMax M3 sparse text",
+                    "missing or unsupported block indexer, rotary, or expert configuration",
+                )
+            }
+            _ => return Ok(arch),
+        };
+        Err(UnsupportedModel {
+            model_type,
+            architectures,
+            family: Some(family),
+            reason: Some(reason),
+        })
     }
 
     /// The architecture's own primary `model_type`, for the list of what is supported.
@@ -228,9 +270,11 @@ mod tests {
                 | ModelArchitecture::Mllama
                 | ModelArchitecture::Qwen4Exp
                 | ModelArchitecture::Inkling2
+                | ModelArchitecture::MuseGlimmer
                 | ModelArchitecture::Nanbeige
                 | ModelArchitecture::Lfm3
                 | ModelArchitecture::MiniCpm5MoE
+                | ModelArchitecture::Lfm2
                 | ModelArchitecture::Lfm2Moe
                 | ModelArchitecture::Flint
                 | ModelArchitecture::MiniMaxM3

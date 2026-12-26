@@ -35,7 +35,8 @@ pub use families::*;
 pub use pmetal_core::safetensors_index::ShardIndex as WeightIndex;
 
 pub(crate) use assign::{
-    load_prepared, load_prepared_filtered, load_prepared_with, packable_paths,
+    assign_prepared_packed, load_prepared, load_prepared_filtered, load_prepared_with,
+    packable_paths,
 };
 pub(crate) use checkpoint::validate_shard_path;
 pub(crate) use families::{install_gemma4_packed, read_gemma4_checkpoint_with};

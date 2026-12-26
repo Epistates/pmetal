@@ -1,0 +1,50 @@
+{
+  "snapshot_sha256": "dc28cdab55c56e28fb7981eb0487aa95416bead4a84f70a4ce6a9db07c6a524d",
+  "pmetal_sha256": "285680aef188bf05a93ba26e8d392ad60ae3e0cce4f118bbff993c1257674b97",
+  "mlx_lm": "0.32.2",
+  "mlx": "0.33.0",
+  "settings": {
+    "temperature": 0,
+    "top_k": 0,
+    "top_p": 1,
+    "min_p": 0,
+    "repetition_penalty": 1,
+    "frequency_penalty": 0,
+    "presence_penalty": 0,
+    "max_new_tokens": 48,
+    "stop_tokens": [
+      2,
+      7
+    ]
+  },
+  "cases": [
+    {
+      "prompt": "Name three planets and their moons.",
+      "prompt_tokens": 16,
+      "generated_tokens": 48,
+      "stopped_by": "length",
+      "ids_sha256": "6bee3663cd1f7ed23d8174e7886c5458be724b65df6390a9a4ae6d2d1a3103e1"
+    },
+    {
+      "prompt": "What is two plus three? Reply with just the number.",
+      "prompt_tokens": 22,
+      "generated_tokens": 1,
+      "stopped_by": "eos",
+      "ids_sha256": "1b3dd3b6275f7fb3b13641b1bea23ab8a6cf7e188e7f495b633f686885c16fe9"
+    },
+    {
+      "prompt": "Write a Python function for a moving average.",
+      "prompt_tokens": 18,
+      "generated_tokens": 48,
+      "stopped_by": "length",
+      "ids_sha256": "8a87be09d7365e9c79f9f17d9e5943bf46bd631873c5009aa679b394491b7798"
+    },
+    {
+      "prompt": "Describe the seasons on Earth.",
+      "prompt_tokens": 16,
+      "generated_tokens": 48,
+      "stopped_by": "length",
+      "ids_sha256": "1dba620890d2987393736dcb6658c94399e9ee1f66320cf5f9f20889da40d947"
+    }
+  ]
+}

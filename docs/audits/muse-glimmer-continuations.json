@@ -1,0 +1,43 @@
+{
+  "snapshot_sha256": "6d3477298c3f39d55399dda03a7aa3e26b749729b09e412aaf453b717f70499f",
+  "pmetal_sha256": "419d2b1fd830cd8ce8de557dd66fe918a0fe33639164b0921f7a96f643672164",
+  "mlx_lm": "0.32.2",
+  "mlx": "0.33.0",
+  "settings": {
+    "temperature": 0,
+    "top_k": 0,
+    "top_p": 1,
+    "min_p": 0,
+    "repetition_penalty": 1,
+    "frequency_penalty": 0,
+    "presence_penalty": 0,
+    "max_new_tokens": 96,
+    "stop_tokens": [
+      200001,
+      200008
+    ]
+  },
+  "cases": [
+    {
+      "prompt": "What is two plus three? Reply with just the number.",
+      "prompt_tokens": 164,
+      "generated_tokens": 96,
+      "stopped_by": "length",
+      "ids_sha256": "4a28d26893c14b60437810f905bc2514c6b810aa3e56bc011cb1d2b6d433504a"
+    },
+    {
+      "prompt": "Name three planets and their moons.",
+      "prompt_tokens": 159,
+      "generated_tokens": 96,
+      "stopped_by": "length",
+      "ids_sha256": "3b0798d73fa5323ef93ab64a16b458cf50c91f82763ada47fd40f19f78d01b7a"
+    },
+    {
+      "prompt": "Write a Python function for a moving average.",
+      "prompt_tokens": 161,
+      "generated_tokens": 96,
+      "stopped_by": "length",
+      "ids_sha256": "fd2c55f6472a5c82853a3d26f4f5067f760993ac3859a43e41449ed2e1aa3e83"
+    }
+  ]
+}

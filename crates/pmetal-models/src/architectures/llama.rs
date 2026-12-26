@@ -14,7 +14,7 @@ use crate::common::{
     BatchedGqaAttnCfg, GqaAttnParams, PreNormDecoderLayer, RopeMode, SwiGluMlp,
     batched_prenorm_layer, build_gqa_projections, build_lm_head, build_rms_norm, create_kv_cache,
     forward_batched_prenorm_lm, gqa_sdpa_forward, layers_have_scalar_rope, project_lm_head,
-    run_decoder_layers, shard_gqa_projections, standard_rotary_embedding, validate_gqa_projections,
+    shard_gqa_projections, standard_rotary_embedding, validate_gqa_projections,
 };
 use crate::{
     impl_attention_module, impl_causal_lm_forwards, impl_causal_lm_model, impl_model_config,
@@ -271,6 +271,7 @@ pub struct LlamaModel {
     /// Recompute each layer's activations during the backward pass instead of
     /// holding them. Training only; see `crate::checkpointing`.
     pub grad_checkpoint: bool,
+    pub(crate) stream: Option<crate::dense_stream::DenseStream>,
 }
 impl_module_params!(LlamaModel; embed_tokens, layers, norm);
 
@@ -291,6 +292,7 @@ impl LlamaModel {
             layers,
             norm,
             grad_checkpoint: false,
+            stream: None,
         })
     }
 
@@ -311,7 +313,8 @@ impl LlamaModel {
         let hidden_states = Module::forward(&mut self.embed_tokens, input_ids)?;
         // With no custom mask, gqa_sdpa_forward selects MLX causal SDPA.
         // Materializing a square f32 mask here costs 4 GiB at 32K tokens.
-        let hidden_states = run_decoder_layers(
+        let hidden_states = crate::dense_stream::run(
+            self.stream.as_ref(),
             &mut self.layers,
             hidden_states,
             mask,
@@ -319,6 +322,7 @@ impl LlamaModel {
             positions,
             self.grad_checkpoint,
             capture,
+            None,
         )?;
         Module::forward(&mut self.norm, &hidden_states)
     }
@@ -367,6 +371,11 @@ impl LlamaForCausalLM {
         active_indices: &[usize],
         cache: &mut pmetal_cache::kv_cache::FusedBatchKVCache,
     ) -> Result<Array, Exception> {
+        if self.model.stream.is_some() {
+            return Err(Exception::custom(
+                "streamed decoders require serial inference",
+            ));
+        }
         let cfg = &self.model.config;
         let attn_cfg = BatchedGqaAttnCfg::for_rotary(
             cfg.num_attention_heads,

@@ -55,6 +55,21 @@ async fn every_tool_states_every_hint_a_client_needs() {
         for hint in ["readOnlyHint", "idempotentHint", "openWorldHint"] {
             assert!(a[hint].is_boolean(), "{name} does not state {hint}");
         }
+        if matches!(
+            name,
+            "train" | "distill" | "quantize" | "merge_models" | "image" | "mcp_external_call"
+        ) {
+            assert_eq!(a["readOnlyHint"], false, "{name}");
+            assert_eq!(a["destructiveHint"], true, "{name}");
+            assert_eq!(a["idempotentHint"], false, "{name}");
+        }
+        if name == "mcp_external_call" {
+            assert_eq!(a["openWorldHint"], true);
+        }
+        if name == "start_serve" {
+            assert_eq!(a["idempotentHint"], false);
+            assert_eq!(a["destructiveHint"], false);
+        }
         // Destructive only means something for a tool that changes things.
         if a["readOnlyHint"] == json!(false) {
             assert!(a["destructiveHint"].is_boolean(), "{name}: destructiveHint");

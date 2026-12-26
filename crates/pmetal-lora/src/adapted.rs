@@ -1042,6 +1042,23 @@ impl crate::TrainableModel for AdaptedModel {
         true
     }
 
+    /// Recurrent state carried alongside the KV cache during policy rollouts.
+    fn rollout_state(&self) -> Option<pmetal_cache::kv_cache::MambaCache> {
+        self.model.create_mamba_cache()
+    }
+
+    /// Return last-position logits and advance both parts of the rollout state.
+    fn rollout_step(
+        &mut self,
+        input: &Array,
+        cache: &mut pmetal_cache::kv_cache::KVCache,
+        state: Option<&mut pmetal_cache::kv_cache::MambaCache>,
+    ) -> Result<Array, LoraError> {
+        self.model
+            .forward_with_hybrid_cache_last(input, None, Some(cache), state)
+            .map_err(LoraError::Mlx)
+    }
+
     fn create_cache(&self, max_seq_len: usize) -> Option<pmetal_cache::kv_cache::KVCache> {
         Some(AdaptedModel::create_cache(self, max_seq_len))
     }

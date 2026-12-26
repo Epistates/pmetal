@@ -164,6 +164,39 @@ pub fn fused_sdpa(
     config: &FusedAttentionConfig,
     custom_mask: Option<&Array>,
 ) -> Result<Array, Exception> {
+    // The first query in a cached chunk can reach at most window - 1
+    // earlier keys. Drop the unreachable prefix before constructing a mask.
+    // A single query then needs no mask, even far beyond the local window.
+    if let (None, AttentionMaskType::SlidingWindow(window), None) =
+        (custom_mask, config.mask_type, config.logit_softcapping)
+        && window > 0
+        && queries.dim(2) > 0
+        && keys.dim(2) >= queries.dim(2)
+        && keys.dim(2) == values.dim(2)
+    {
+        let q = queries.dim(2);
+        let k = keys.dim(2);
+        let start = (k - q - (window - 1)).max(0);
+        if start > 0 {
+            let suffix = |x: &Array| x.slice(&[0, 0, start, 0], &[x.dim(0), x.dim(1), k, x.dim(3)]);
+            let keys = suffix(keys);
+            let values = suffix(values);
+            if q == 1 {
+                return Ok(queries.sdpa(&keys, &values, config.scale, ""));
+            }
+            let mask = create_sliding_window_mask(q, k - start, window)?
+                .as_dtype(queries.dtype().as_i32());
+            return Ok(queries.sdpa_with_mask(&keys, &values, config.scale, Some(&mask)));
+        }
+        if k <= window {
+            return Ok(queries.sdpa(
+                keys,
+                values,
+                config.scale,
+                if q == 1 { "" } else { "causal" },
+            ));
+        }
+    }
     if custom_mask.is_none()
         && let Some(cap) = config.logit_softcapping
         && crate::inline_array::metal_available()
@@ -211,7 +244,7 @@ pub fn fused_sdpa(
     if let (None, AttentionMaskType::SlidingWindow(window)) = (custom_mask, config.mask_type)
         && window > 0
         && queries.dim(2) == keys.dim(2)
-        && queries.dim(2) > 2 * window
+        && queries.dim(2) > window.saturating_mul(2)
     {
         return blocked_sliding_sdpa(queries, keys, values, config, window);
     }

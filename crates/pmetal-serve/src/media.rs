@@ -38,6 +38,7 @@ use std::collections::{HashMap, VecDeque};
 
 use base64::Engine as _;
 use pmetal_data::chat_templates::{ContentPart, Message};
+use pmetal_data::glimmer_image::{GlimmerFrame, GlimmerMedia, GlimmerVideoProcessor};
 use pmetal_data::qwen_vl_processing::{RgbImage, VideoFrames, decode_image};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -503,9 +504,15 @@ struct Encoded {
 /// header, refusing one over [`MAX_IMAGE_PIXELS`] before any of it is
 /// decoded.
 fn read_header(payload: &str, what: &str) -> ServeResult<Encoded> {
-    let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact: String;
+    let payload = if payload.chars().any(char::is_whitespace) {
+        compact = payload.chars().filter(|c| !c.is_whitespace()).collect();
+        compact.as_str()
+    } else {
+        payload
+    };
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(compact.as_bytes())
+        .decode(payload.as_bytes())
         .map_err(|e| bad(what, format!("invalid base64: {e}")))?;
     let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
         .with_guessed_format()
@@ -526,12 +533,12 @@ fn read_header(payload: &str, what: &str) -> ServeResult<Encoded> {
     Ok(Encoded { bytes, pixels })
 }
 
-/// Decode every image and video frame. CPU work, for the blocking pool.
-///
-/// What a request may ask for is bounded before anything is decoded: at most
-/// [`MAX_MEDIA_ITEMS`] images and frames, each at most [`MAX_IMAGE_PIXELS`],
-/// [`MAX_REQUEST_PIXELS`] in all.
-pub fn decode_media(sources: &[MediaSource]) -> ServeResult<Vec<DecodedMedia>> {
+enum EncodedMedia {
+    Image(usize, Encoded),
+    Video(usize, Vec<Encoded>, Option<f64>),
+}
+
+fn checked_media(sources: &[MediaSource]) -> ServeResult<Vec<EncodedMedia>> {
     let items: usize = sources
         .iter()
         .map(|source| match source {
@@ -555,9 +562,9 @@ pub fn decode_media(sources: &[MediaSource]) -> ServeResult<Vec<DecodedMedia>> {
                 images += 1;
                 let image = read_header(payload, &format!("image {images}"))?;
                 total_pixels += image.pixels;
-                encoded.push(vec![image]);
+                encoded.push(EncodedMedia::Image(images, image));
             }
-            MediaSource::Video { frames, .. } => {
+            MediaSource::Video { frames, fps } => {
                 videos += 1;
                 let mut video = Vec::with_capacity(frames.len());
                 for (k, frame) in frames.iter().enumerate() {
@@ -565,7 +572,7 @@ pub fn decode_media(sources: &[MediaSource]) -> ServeResult<Vec<DecodedMedia>> {
                     total_pixels += image.pixels;
                     video.push(image);
                 }
-                encoded.push(video);
+                encoded.push(EncodedMedia::Video(videos, video, *fps));
             }
         }
         if total_pixels > MAX_REQUEST_PIXELS {
@@ -576,29 +583,67 @@ pub fn decode_media(sources: &[MediaSource]) -> ServeResult<Vec<DecodedMedia>> {
             )));
         }
     }
-    let (mut images, mut videos) = (0, 0);
-    sources
-        .iter()
-        .zip(encoded)
-        .map(|(source, mut raw)| match source {
-            MediaSource::Image(_) => {
-                images += 1;
-                let image = raw.remove(0);
-                decode_image(&image.bytes)
-                    .map(DecodedMedia::Image)
-                    .map_err(|e| bad(&format!("image {images}"), e))
-            }
-            MediaSource::Video { fps, .. } => {
-                videos += 1;
+    Ok(encoded)
+}
+
+/// Decode every image and video frame. CPU work, for the blocking pool.
+///
+/// What a request may ask for is bounded before anything is decoded: at most
+/// [`MAX_MEDIA_ITEMS`] images and frames, each at most [`MAX_IMAGE_PIXELS`],
+/// [`MAX_REQUEST_PIXELS`] in all.
+pub fn decode_media(sources: &[MediaSource]) -> ServeResult<Vec<DecodedMedia>> {
+    checked_media(sources)?
+        .into_iter()
+        .map(|source| match source {
+            EncodedMedia::Image(i, image) => decode_image(&image.bytes)
+                .map(DecodedMedia::Image)
+                .map_err(|e| bad(&format!("image {i}"), e)),
+            EncodedMedia::Video(i, raw, fps) => {
                 let frames = raw
-                    .iter()
+                    .into_iter()
                     .enumerate()
                     .map(|(k, frame)| {
                         decode_image(&frame.bytes)
-                            .map_err(|e| bad(&format!("video {videos}, frame {k}"), e))
+                            .map_err(|e| bad(&format!("video {i}, frame {k}"), e))
                     })
                     .collect::<ServeResult<Vec<_>>>()?;
-                Ok(DecodedMedia::Video(VideoFrames { frames, fps: *fps }))
+                Ok(DecodedMedia::Video(VideoFrames { frames, fps }))
+            }
+        })
+        .collect()
+}
+
+/// Apply the same request limits to every source frame, including frames
+/// discarded by temporal sampling. Only selected frames need RGB buffers.
+pub(crate) fn decode_glimmer_media(
+    sources: &[MediaSource],
+    path: &std::path::Path,
+    tokens: pmetal_data::glimmer_image::GlimmerTokens,
+) -> ServeResult<Vec<GlimmerMedia>> {
+    use pmetal_runtime::compat::Exception;
+    let processor = sources
+        .iter()
+        .any(|s| matches!(s, MediaSource::Video { .. }))
+        .then(|| GlimmerVideoProcessor::for_video(path, tokens))
+        .transpose()
+        .map_err(|e| bad("video", e))?;
+    checked_media(sources)?
+        .into_iter()
+        .map(|source| match source {
+            EncodedMedia::Image(i, image) => {
+                let at = format!("image {i}");
+                let pixels = decode_image(&image.bytes).map_err(|e| bad(&at, e))?;
+                GlimmerMedia::image(GlimmerFrame::Pixels(pixels)).map_err(|e| bad(&at, e))
+            }
+            EncodedMedia::Video(i, raw, fps) => {
+                let at = format!("video {i}");
+                let proc = processor.as_ref().expect("checked video sources");
+                proc.sample_map(raw, fps, |index, frame| {
+                    decode_image(&frame.bytes)
+                        .map(GlimmerFrame::Pixels)
+                        .map_err(|e| Exception::custom(format!("frame {index}: {e}")))
+                })
+                .map_err(|e| bad(&at, e))
             }
         })
         .collect()
@@ -830,6 +875,63 @@ mod tests {
             refused(&many).contains("the most is 512"),
             "{}",
             refused(&many)
+        );
+    }
+
+    #[test]
+    fn glimmer_checks_skipped_headers_and_keeps_source_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = png_base64(28, 28);
+        let still = MediaSource::Image(image.clone());
+        let tokens = pmetal_data::glimmer_image::GlimmerTokens {
+            image: 30,
+            video: Some(31),
+        };
+        let invalid = [
+            MediaSource::Image("!!!".into()),
+            MediaSource::Video {
+                frames: vec!["!!!".into()],
+                fps: None,
+            },
+        ];
+        for (video, reason) in [
+            (None, "video_token_id"),
+            (Some(31), "processor_config.json"),
+        ] {
+            assert!(
+                matches!(decode_glimmer_media(&invalid,dir.path(),pmetal_data::glimmer_image::GlimmerTokens { video,..tokens }),
+                Err(ServeError::BadRequest(msg)) if msg.contains(reason))
+            );
+        }
+        // Still-only requests do not require a video processor.
+        assert!(decode_glimmer_media(std::slice::from_ref(&still), dir.path(), tokens).is_ok());
+        let path = dir.path().join("processor_config.json");
+        let valid =
+            include_str!("../../pmetal-models/tests/fixtures/glimmer-vision/processor_config.json");
+        let mut incompatible: serde_json::Value = serde_json::from_str(valid).unwrap();
+        incompatible["video_processor"]["patch_size"] = json!(16);
+        std::fs::write(&path, incompatible.to_string()).unwrap();
+        assert!(matches!(decode_glimmer_media(&invalid,dir.path(),tokens),
+            Err(ServeError::BadRequest(msg)) if msg.contains("unsupported Glimmer video processor")));
+        std::fs::write(path, valid).unwrap();
+        let video = |frames| MediaSource::Video {
+            frames,
+            fps: Some(24.),
+        };
+        let mut frames = vec![image.clone(); 48];
+        let parts =
+            decode_glimmer_media(&[still, video(frames.clone())], dir.path(), tokens).unwrap();
+        assert_eq!(parts[1].groups(), 2);
+        let text = GlimmerMedia::expand("<|patch|><|video|>", &parts).unwrap();
+        assert!(text.contains("Time: 1.3s<|video|>"));
+        frames[1] = "!!!".into();
+        assert!(
+            matches!(decode_glimmer_media(&[video(frames)], dir.path(),tokens),
+            Err(ServeError::BadRequest(msg)) if msg.contains("video 1, frame 1: invalid base64"))
+        );
+        assert!(
+            matches!(decode_glimmer_media(&[video(vec![image; MAX_MEDIA_ITEMS + 1])], dir.path(),tokens),
+            Err(ServeError::BadRequest(msg)) if msg.contains("the most is 512"))
         );
     }
 

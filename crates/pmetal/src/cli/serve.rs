@@ -120,7 +120,17 @@ pub struct ServeArgs {
     #[arg(long = "max-seq-len")]
     pub max_seq_len: Option<usize>,
 
-    /// Path to packed expert weights directory for SSD-offloaded MoE inference.
+    /// Fit the model to the device working set or --target-ram-gb. Stream
+    /// dense layers or routed MoE experts from safetensors when needed.
+    #[arg(long, conflicts_with = "resident_layers")]
+    pub auto_layers: bool,
+
+    /// Keep N initial decoder layers resident and stream the rest from SSD
+    /// (Llama, Mistral, Qwen2, Qwen3, Muse Glimmer text). Zero streams every decoder layer.
+    #[arg(long, value_name = "N")]
+    pub resident_layers: Option<usize>,
+
+    /// Stream routed MoE experts from a compatible local safetensors model or packed expert directory.
     #[arg(long = "experts-dir")]
     pub experts_dir: Option<String>,
 
@@ -230,12 +240,10 @@ pub struct ServeArgs {
     #[arg(long = "cb-max-blocks", default_value_t = 0)]
     pub cb_max_blocks: usize,
 
-    /// Decode each request on its own cache, one forward per request, so a
-    /// reply is bit for bit what the request gets alone. By default a model
-    /// with a batched forward decodes all requests together, several times
-    /// faster under load, and a request that shares its batch can differ from
-    /// its solo reply in the last bit of a logit (a greedy near-tie may fall
-    /// the other way).
+    /// Decode each request on its own cache, one forward per request.
+    /// Use for comparisons with solo or streamed decoding. The default
+    /// fused forward can change logits and greedy choices as requests
+    /// join or leave a batch.
     #[arg(long = "cb-exact")]
     pub cb_exact: bool,
 
@@ -316,7 +324,7 @@ pub struct ServeArgs {
     #[arg(long = "expert-cache-mb")]
     pub expert_cache_mb: Option<usize>,
 
-    /// Explicit unified memory ceiling in GiB for adaptive MoE offloading.
+    /// Unified memory budget in GiB for --auto-layers or adaptive MoE offloading.
     #[arg(long = "target-ram-gb")]
     pub target_ram_gb: Option<f64>,
 
@@ -398,6 +406,8 @@ impl ServeArgs {
             request_timeout: self.request_timeout,
             cache_limit: self.cache_limit,
             max_seq_len: self.max_seq_len,
+            auto_layers: self.auto_layers,
+            resident_layers: self.resident_layers,
             experts_dir: self.experts_dir,
             ple_model: self.ple_model,
             ple_offload: self.ple_offload,

@@ -438,3 +438,22 @@ fn a_repetition_stop_is_reported_and_counts_what_was_shown() {
         );
     }
 }
+
+#[test]
+fn requested_isq_quantizes_a_model_that_would_otherwise_run_natively() {
+    let (_dir, model) = workspace();
+    let mut runner = InferenceRunner::prepare(InferenceRunnerConfig {
+        model_path: model,
+        prompt: "the cat".into(),
+        temperature: Some(0.0),
+        max_tokens: Some(4),
+        isq: pmetal::models::isq::IsqMode::Q4,
+        ..Default::default()
+    })
+    .expect("prepare");
+    let report = runner.isq_report.expect("applied ISQ");
+    assert!(report.quantized_layers > 0, "{report:?}");
+    assert!(report.bytes_after < report.bytes_before, "{report:?}");
+    assert!(!runner.state.is_native_only());
+    runner.state.generate_streaming(|_| true).expect("generate");
+}

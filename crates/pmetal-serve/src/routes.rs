@@ -58,9 +58,8 @@ pub struct ServingMetrics {
 }
 
 /// Pick the right streaming receiver: the continuous-batching pump
-/// when enabled, else the single-request path. Falls through to the
-/// single-request path if the pump rejects (e.g. queue saturated) so
-/// saturation degrades to higher latency rather than 5xx errors.
+/// when eligible, else the single-request path. Saturation is reported
+/// through the stream by the model thread.
 ///
 /// A prompt with images or videos always takes the single-request path: the
 /// pump drives each slot by token ids alone, so it has no way to feed the
@@ -69,7 +68,7 @@ pub(crate) fn stream_tokens(
     engine: &InferenceEngine,
     prompt: &PreparedPrompt,
     params: SamplingParams,
-) -> tokio::sync::mpsc::Receiver<TokenEvent> {
+) -> Result<tokio::sync::mpsc::Receiver<TokenEvent>, ServeError> {
     // Adaptive speculation: when both a drafter and continuous batching are
     // enabled, a lone text request without logprobs takes the speculative path
     // for minimal latency while concurrent bursts flow into the fused batcher.
@@ -78,27 +77,16 @@ pub(crate) fn stream_tokens(
         && engine.continuous_batching_depth() == (0, 0)
         && engine.queue_depth() == 0;
     // A request that scores its prompt needs every prompt position's logits,
-    // which a batch's prefill does not keep. Requests targeting a LoRA adapter
-    // (or switching back from one) run atomically on the single-request model
-    // thread so adapter weight fusion never mixes with batched base slots.
+    // which a batch's prefill does not keep. The model thread groups
+    // compatible adapter requests and serializes changes of weight set.
     if !prompt.has_media()
-        && prompt.cache_salt() == 0
         && params.prompt_logprobs_top_n.is_none()
-        && params.adapter.is_none()
-        && engine.active_adapter().is_none()
         && engine.continuous_batching_enabled()
         && !prefer_speculation
     {
-        match engine.generate_batched(&prompt.input_ids, params.clone()) {
-            Ok(rx) => return rx,
-            Err(e) => {
-                tracing::warn!(
-                    "continuous-batching enqueue failed ({e}); falling back to single-request path"
-                );
-            }
-        }
+        return engine.generate_batched_with_salt(&prompt.input_ids, params, prompt.cache_salt());
     }
-    engine.generate_streaming_prompt(prompt, params)
+    Ok(engine.generate_streaming_prompt(prompt, params))
 }
 
 impl ServingMetrics {
@@ -886,7 +874,7 @@ pub async fn serving_metrics(State(state): State<Arc<AppState>>) -> impl IntoRes
 pub(crate) struct StreamTotals {
     pub completion_tokens: usize,
     pub reasoning_tokens: usize,
-    /// Prompt tokens the prefix cache supplied to the first choice.
+    /// Cached tokens summed once per prompt, using its first choice.
     pub cached_tokens: usize,
     pub finished: usize,
     pub failed: bool,
@@ -902,6 +890,7 @@ pub(crate) fn merged_sse<S, C, T>(
     permit: OwnedSemaphorePermit,
     opening: Vec<Event>,
     streams: Vec<S>,
+    choices_per_prompt: usize,
     mut convert: C,
     closing: T,
 ) -> impl Stream<Item = SseEvent> + Send + 'static
@@ -922,8 +911,9 @@ where
         if let ChoiceEvent::Done(done) = &event {
             totals.completion_tokens += done.finish.completion_tokens;
             totals.reasoning_tokens += done.finish.reasoning_tokens;
-            if index == 0 {
-                totals.cached_tokens = done.metrics.as_ref().map_or(0, |m| m.cached_prompt_tokens);
+            // Streams are prompt-major even when choices finish out of order.
+            if index.is_multiple_of(choices_per_prompt) {
+                totals.cached_tokens += done.metrics.as_ref().map_or(0, |m| m.cached_prompt_tokens);
             }
             totals.finished += 1;
         }
@@ -1469,7 +1459,7 @@ pub async fn chat_completions(
     // Use request-time timestamp per OpenAI spec — not model creation time.
     let created = Utc::now().timestamp();
 
-    let choices = generate::start_choices(&state, &engine, &prompt, &params, Some(&tool_plan), n);
+    let choices = generate::start_choices(&state, &engine, &prompt, &params, Some(&tool_plan), n)?;
     let wants_logprobs = logprobs_top_n.is_some();
 
     if stream {
@@ -1588,7 +1578,7 @@ pub async fn chat_completions(
                 })
             }
         };
-        let body = merged_sse(permit, opening, choices, convert, closing);
+        let body = merged_sse(permit, opening, choices, n, convert, closing);
         return Ok(sse_response(body));
     }
 
@@ -1820,7 +1810,7 @@ pub async fn completions(
             &prepared.params,
             None,
             n,
-        ));
+        )?);
         echoes.extend(std::iter::repeat_n(text.clone(), n));
         prompt_ids.extend(std::iter::repeat_n(Arc::new(ids.clone()), n));
     }
@@ -1931,7 +1921,7 @@ pub async fn completions(
             }
         };
         return Ok(sse_response(merged_sse(
-            permit, opening, streams, convert, closing,
+            permit, opening, streams, n, convert, closing,
         )));
     }
 
@@ -1946,7 +1936,11 @@ pub async fn completions(
     }
     let usage = generate::usage_of(
         prompt_tokens,
-        replies.first().map_or(0, Collected::cached_tokens),
+        replies
+            .iter()
+            .step_by(n)
+            .map(Collected::cached_tokens)
+            .sum(),
         replies.iter().map(|r| (r.completion_tokens(), 0)),
     );
     let choices = replies

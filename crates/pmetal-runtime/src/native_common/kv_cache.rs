@@ -41,9 +41,11 @@ pub const CHUNK_TOKENS: i32 = 256;
 #[inline]
 pub fn round_up_to_chunk(n: i32) -> i32 {
     debug_assert!(n >= 0, "round_up_to_chunk: negative token count");
-    // i32::div_ceil is unstable on the toolchain pmetal targets, so spell it
-    // out: ((n + chunk - 1) / chunk) * chunk.
-    ((n + CHUNK_TOKENS - 1) / CHUNK_TOKENS) * CHUNK_TOKENS
+    // A final partial chunk may extend past the backend's dimension limit.
+    // Saturate the result, never the input to the division (which rounds down).
+    let chunk = i64::from(CHUNK_TOKENS);
+    let rounded = ((i64::from(n) + chunk - 1) / chunk) * chunk;
+    rounded.min(i64::from(i32::MAX)) as i32
 }
 
 /// Growth strategy for [`next_capacity`] / [`alloc_or_grow_kv`].
@@ -537,6 +539,10 @@ mod tests {
     fn amortized_initial_round_up() {
         let p = GrowthPolicy::AmortizedChunked;
         assert_eq!(next_capacity(p, None, 0), Some(0));
+        assert_eq!(next_capacity(p, None, i32::MAX), Some(i32::MAX));
+        assert_eq!(next_capacity(p, Some(i32::MAX), i32::MAX), None);
+        assert_eq!(round_up_to_chunk(i32::MAX - 255), i32::MAX - 255);
+        assert_eq!(round_up_to_chunk(i32::MAX - 254), i32::MAX);
         assert_eq!(next_capacity(p, None, 1), Some(CHUNK_TOKENS));
         assert_eq!(next_capacity(p, None, CHUNK_TOKENS), Some(CHUNK_TOKENS));
         assert_eq!(

@@ -162,6 +162,23 @@ pub(super) fn moe_forward(lw: &LayerWeights, x: &InlineArray) -> InlineArray {
 // GDN layer forward
 // ============================================================================
 
+/// The last kernel_width - 1 inputs start at the number of new tokens.
+/// A slice pins the whole prompt per layer. For long chunks, gather just
+/// the history and attach it to the convolution graph. Without the dependency
+/// the lazy gather would itself retain the input until the next chunk.
+/// Speculative replay already retains that input for arbitrary rewinds.
+fn conv_with_history(input: InlineArray, tokens: i32, replay: bool) -> (InlineArray, InlineArray) {
+    let end = input.dim(1);
+    if tokens >= 64 && end > tokens && !replay {
+        let rows = InlineArray::from_i32_slice(&(tokens..end).collect::<Vec<_>>());
+        let history = input.take_axis(&rows, 1);
+        (input.depends_on(&history), history)
+    } else {
+        let history = input.slice(&[0, tokens, 0], input.shape());
+        (input, history)
+    }
+}
+
 /// `gdn_forward`, appending the recurrence's inputs to `replays` when
 /// given, so a speculative verify can rewind the layer to any prefix of the
 /// block (see [`super::speculative`]). Recording takes the general path at
@@ -286,10 +303,7 @@ pub(super) fn gdn_forward_recording(
         .unwrap_or_else(|| InlineArray::zeros(&[b, ck - 1, cd], dtype));
     let conv_in = conv_state.concatenate_2(&qkv, 1);
 
-    // ⚠️ The state is the last `ck - 1` inputs. `[1, ck)` is that only when
-    // s == 1; after an s-token prefill it kept the oldest ones, so the first
-    // decode steps convolved over the wrong tokens.
-    let new_conv = conv_in.slice(&[0, s, 0], &[b, s + ck - 1, cd]);
+    let (conv_in, new_conv) = conv_with_history(conv_in, s, replays.is_some());
     let conv_out = conv_in
         .conv1d(
             lw.gdn_conv_w
@@ -341,7 +355,15 @@ pub(super) fn gdn_forward_recording(
         .take()
         .unwrap_or_else(|| InlineArray::zeros(&[b, nv, dv, dk], 10));
     let (out, new_state) = if fused_gdn {
-        InlineArray::gdn_metal_step(&q, &k, &v, &g, &beta, &ssm_state, s)
+        let standard = || InlineArray::gdn_metal_step(&q, &k, &v, &g, &beta, &ssm_state, s);
+        if s >= 64 && dk == 128 && dv == 128 && crate::env_flag::env_flag!("PMETAL_PACKED_GDN") {
+            crate::gdn_packed::prefill(&q, &k, &v, &g, &beta, &ssm_state).unwrap_or_else(|error| {
+                tracing::warn!(%error, "packed GDN unavailable, using standard Metal recurrence");
+                standard()
+            })
+        } else {
+            standard()
+        }
     } else {
         crate::nn::gated_delta::gated_delta_with_gates(&q, &k, &v, &g, &beta, &ssm_state, None)
             .expect("validated native GDN tensors must satisfy the recurrence")
@@ -497,4 +519,39 @@ pub(super) fn gdn_forward_tree(
         .as_ref()
         .expect("invariant: GDN layer loads gdn_out_w")
         .matmul_from(&flat)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conv_history_keeps_exact_tail_without_pinning_prompt() {
+        for (batch, tokens, width, replay) in [
+            (1, 1, 4, false),
+            (1, 63, 4, false),
+            (1, 64, 4, false),
+            (2, 129, 6, false),
+            (1, 65, 4, true),
+        ] {
+            let end = tokens + width - 1;
+            let data: Vec<_> = (0..batch * end * 2).map(|x| x as f32).collect();
+            let input = InlineArray::from_f32_slice(&data, &[batch, end, 2]);
+            let (full, mut tail) = conv_with_history(input, tokens, replay);
+            full.try_eval().unwrap();
+            assert_eq!(tail.shape(), &[batch, width - 1, 2]);
+            if batch == 1 && tokens >= 64 && !replay {
+                let base = full.try_data_ptr().unwrap() as usize;
+                let ptr = tail.try_data_ptr().unwrap() as usize;
+                assert!(!(base..base + data.len() * size_of::<f32>()).contains(&ptr));
+            }
+            let expected: Vec<_> = data
+                .chunks_exact(end as usize * 2)
+                .flat_map(|chunk| chunk[tokens as usize * 2..].iter().copied())
+                .collect();
+            assert_eq!(tail.to_f32_vec(expected.len()).unwrap(), expected);
+            let mut full = full;
+            assert_eq!(full.to_f32_vec(data.len()).unwrap(), data);
+        }
+    }
 }

@@ -956,12 +956,38 @@ pub fn merge_inkling2_image_features(
         )));
     }
 
+    splice_media_embeddings(text_embeds, input_ids, image_features, image_token_id)
+}
+
+/// Interleave media rows and text spans. The text embedding table may cover
+/// the full prompt or just its non-media tokens in prompt order.
+pub(crate) fn splice_media_embeddings(
+    text_embeds: &Array,
+    input_ids: &[u32],
+    image_features: &Array,
+    image_token_id: u32,
+) -> Result<Array, Exception> {
+    if text_embeds.ndim() != 3
+        || text_embeds.dim(0) != 1
+        || image_features.ndim() != 2
+        || image_features.dim(1) != text_embeds.dim(2)
+    {
+        return Err(Exception::custom(
+            "incompatible text and media embedding shapes",
+        ));
+    }
     let n_img_tokens = input_ids.iter().filter(|&&id| id == image_token_id).count();
     let n_features = image_features.dim(0) as usize;
     if n_img_tokens != n_features {
         return Err(Exception::custom(format!(
             "image placeholder token count ({n_img_tokens}) does not match vision features ({n_features})"
         )));
+    }
+    let compact = text_embeds.dim(1) as usize != input_ids.len();
+    if compact && text_embeds.dim(1) as usize != input_ids.len() - n_features {
+        return Err(Exception::custom(
+            "text embedding count differs from non-media token count",
+        ));
     }
     if n_features == 0 {
         return Ok(text_embeds.clone());
@@ -992,7 +1018,8 @@ pub fn merge_inkling2_image_features(
             segments.push(chunk);
             feat_off += span;
         } else {
-            segments.push(slice_axis(text_embeds, 1, start as i32, pos as i32));
+            let offset = start as i32 - if compact { feat_off } else { 0 };
+            segments.push(slice_axis(text_embeds, 1, offset, offset + span));
         }
     }
 

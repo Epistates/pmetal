@@ -59,7 +59,7 @@
 
 use pmetal_runtime::compat::{Array, Dtype, Exception, ops};
 
-use super::{CacheMode, KVCache, KVCacheConfig};
+use super::{KVCache, KVCacheConfig};
 
 /// Rows are allocated this many at a time.
 pub const ROW_STEP: usize = 4;
@@ -154,7 +154,7 @@ impl FusedBatchKVCache {
     /// `Exception`. Callers that need quantized or sliding caches must
     /// fall back to the per-slot path.
     pub fn new(config: KVCacheConfig, max_slots: usize) -> Result<Self, Exception> {
-        if !matches!(config.mode, CacheMode::Standard) {
+        if !config.is_full_dense() {
             return Err(Exception::custom(format!(
                 "FusedBatchKVCache only supports CacheMode::Standard, got {:?}",
                 config.mode,
@@ -478,7 +478,7 @@ impl FusedBatchKVCache {
     /// When the cache is not a plain dense one, holds no tokens, or holds no
     /// room for the next token; or `batch_idx` is out of range.
     pub fn load_slot(&mut self, batch_idx: usize, source: &KVCache) -> Result<(), Exception> {
-        if !matches!(source.config().mode, CacheMode::Standard) {
+        if !source.config().is_full_dense() {
             return Err(Exception::custom(format!(
                 "FusedBatchKVCache::load_slot: a {:?} cache cannot be loaded into the fused one",
                 source.config().mode,
@@ -662,13 +662,19 @@ impl FusedBatchKVCache {
     /// `layer_idx`, `[N]` int32: what the layer's RoPE rotates the new token
     /// by. Read it before that layer's update.
     pub fn positions(&mut self, layer_idx: usize, active: &[usize]) -> Array {
-        let offsets: Vec<usize> = active
+        if let Some(memo) = &self.positions
+            && memo.active == active
+            && active
+                .iter()
+                .map(|&row| self.offset_for(layer_idx, row))
+                .eq(memo.offsets.iter().copied())
+        {
+            return memo.array.clone();
+        }
+        let offsets: Vec<_> = active
             .iter()
             .map(|&row| self.offset_for(layer_idx, row))
             .collect();
-        if let Some(array) = PerStep::get(&self.positions, active, &offsets) {
-            return array;
-        }
         let as_i32: Vec<i32> = offsets.iter().map(|&o| o as i32).collect();
         let array = Array::from_i32_slice(&as_i32);
         self.positions = Some(PerStep {
@@ -719,16 +725,11 @@ impl FusedBatchKVCache {
         if !self.has_shared_prefix() {
             return Ok(None);
         }
-        if layer_idx >= self.config.num_layers {
-            return Err(Exception::custom(format!(
-                "FusedBatchKVCache: layer_idx {} out of range ({})",
-                layer_idx, self.config.num_layers,
-            )));
-        }
+        let sorted = self.validate_append(layer_idx, active_indices, new_k, new_v)?;
         let plen = self.shared_prefix_len;
         if active_indices
             .iter()
-            .any(|&idx| idx >= self.max_slots || self.offsets[layer_idx][idx] < plen)
+            .any(|&idx| self.offsets[layer_idx][idx] < plen)
             || self.prefix_keys[layer_idx].is_none()
             || self.prefix_values[layer_idx].is_none()
         {
@@ -736,149 +737,13 @@ impl FusedBatchKVCache {
             return Ok(None);
         }
 
-        let n_active = active_indices.len();
-        if n_active == 0 {
-            return Err(Exception::custom(
-                "FusedBatchKVCache::update_and_fetch_two_segment_batched: empty active_indices",
-            ));
-        }
-        let heads = self.config.num_kv_heads as i32;
-        let d_k = self.config.head_dim as i32;
-        let d_v = self.config.value_head_dim as i32;
-        if new_k.shape() != [n_active as i32, heads, 1, d_k]
-            || new_v.shape() != [n_active as i32, heads, 1, d_v]
-        {
-            return Err(Exception::custom(format!(
-                "FusedBatchKVCache: new_k/new_v shape mismatch (expected [{}, {}, 1, {}]/[.., {}]; got {:?}/{:?})",
-                n_active,
-                heads,
-                d_k,
-                d_v,
-                new_k.shape(),
-                new_v.shape(),
-            )));
-        }
-
-        let mut seen = vec![false; self.max_slots];
-        for &idx in active_indices {
-            if std::mem::replace(&mut seen[idx], true) {
-                return Err(Exception::custom(format!(
-                    "FusedBatchKVCache: slot {idx} appears twice in active_indices",
-                )));
-            }
-            if self.offsets[layer_idx][idx] + 1 > self.config.max_seq_len {
-                return Err(Exception::custom(format!(
-                    "FusedBatchKVCache: slot {} exceeds max_seq_len {}",
-                    idx, self.config.max_seq_len,
-                )));
-            }
-            self.reserve_row(idx)?;
-        }
-        let deepest_tail = active_indices
-            .iter()
-            .map(|&idx| self.offsets[layer_idx][idx] - plen)
-            .max()
-            .unwrap_or(0);
-        self.reserve_positions(deepest_tail + 1)?;
-        self.fit_layer(layer_idx);
-        let rows = self.rows;
-        let has_full_inactive = (0..rows)
-            .any(|r| !seen[r] && self.offsets[layer_idx][r].saturating_sub(plen) >= self.capacity);
-
-        let positions: Vec<i32> = (0..rows)
-            .map(|r| self.offsets[layer_idx][r].saturating_sub(plen) as i32)
-            .collect();
-        let mut source = vec![n_active as i32; rows];
-        for (n, &slot) in active_indices.iter().enumerate() {
-            source[slot] = n as i32;
-        }
-        let in_order = n_active == rows && active_indices.iter().enumerate().all(|(n, &s)| n == s);
-
-        let mut k_full = self.layer_keys[layer_idx].take().expect("fitted");
-        let mut v_full = self.layer_values[layer_idx].take().expect("fitted");
-        let spread = |new: &Array, dim: i32, dtype: i32| -> Array {
-            let new = new.as_dtype(dtype);
-            if in_order {
-                return new;
-            }
-            let zero_row = ops::zeros(&[1, heads, 1, dim], Dtype::Float32).as_dtype(dtype);
-            let with_zero = ops::concatenate_axis(&[&new, &zero_row], 0);
-            with_zero.take_axis(&Array::from_i32_slice(&source), 0)
-        };
-        if n_active == 1 {
-            let (slot, at) = (active_indices[0] as i32, positions[active_indices[0]]);
-            let k_new = new_k.as_dtype(k_full.dtype_raw());
-            let v_new = new_v.as_dtype(v_full.dtype_raw());
-            k_full = k_full.slice_set(&k_new, &[slot, 0, at, 0], &[slot + 1, heads, at + 1, d_k]);
-            v_full = v_full.slice_set(&v_new, &[slot, 0, at, 0], &[slot + 1, heads, at + 1, d_v]);
-        } else if has_full_inactive {
-            let k_new = new_k.as_dtype(k_full.dtype_raw());
-            let v_new = new_v.as_dtype(v_full.dtype_raw());
-            for (n, &slot_idx) in active_indices.iter().enumerate() {
-                let slot = slot_idx as i32;
-                let at = positions[slot_idx];
-                let k_row = k_new.slice(&[n as i32, 0, 0, 0], &[n as i32 + 1, heads, 1, d_k]);
-                let v_row = v_new.slice(&[n as i32, 0, 0, 0], &[n as i32 + 1, heads, 1, d_v]);
-                k_full =
-                    k_full.slice_set(&k_row, &[slot, 0, at, 0], &[slot + 1, heads, at + 1, d_k]);
-                v_full =
-                    v_full.slice_set(&v_row, &[slot, 0, at, 0], &[slot + 1, heads, at + 1, d_v]);
-            }
-        } else {
-            let at = Array::from_i32_slice_shaped(&positions, &[rows as i32, 1, 1, 1])
-                .broadcast_to(&[rows as i32, heads, 1, 1]);
-            let k_rows = spread(new_k, d_k, k_full.dtype_raw());
-            let v_rows = spread(new_v, d_v, v_full.dtype_raw());
-            k_full = k_full.put_along_axis_op(
-                &at.broadcast_to(&[rows as i32, heads, 1, d_k]),
-                &k_rows,
-                2,
-            );
-            v_full = v_full.put_along_axis_op(
-                &at.broadcast_to(&[rows as i32, heads, 1, d_v]),
-                &v_rows,
-                2,
-            );
-        }
-
-        let query_off_vec: Vec<i32> = active_indices
-            .iter()
-            .map(|&i| self.offsets[layer_idx][i] as i32)
-            .collect();
-        for &idx in active_indices {
-            self.offsets[layer_idx][idx] += 1;
-        }
+        let query_offsets = self.positions(layer_idx, active_indices);
+        let (tail_k, tail_v, _) =
+            self.append_rows(layer_idx, active_indices, new_k, new_v, plen, sorted)?;
         let tail_len_vec: Vec<i32> = active_indices
             .iter()
             .map(|&i| (self.offsets[layer_idx][i] - plen) as i32)
             .collect();
-        let t_tail_max = tail_len_vec.iter().copied().max().unwrap_or(1);
-
-        let first = active_indices[0];
-        let consecutive = active_indices
-            .iter()
-            .enumerate()
-            .all(|(row, &slot)| slot == first + row);
-        let rows_of = |buf: &Array, dim: i32| -> Array {
-            if consecutive {
-                buf.slice(
-                    &[first as i32, 0, 0, 0],
-                    &[(first + n_active) as i32, heads, t_tail_max, dim],
-                )
-            } else {
-                let gather = Array::from_i32_slice_shaped(
-                    &active_indices.iter().map(|&i| i as i32).collect::<Vec<_>>(),
-                    &[n_active as i32],
-                );
-                buf.slice(&[0, 0, 0, 0], &[rows as i32, heads, t_tail_max, dim])
-                    .take_axis(&gather, 0)
-            }
-        };
-        let tail_k = rows_of(&k_full, d_k);
-        let tail_v = rows_of(&v_full, d_v);
-        self.layer_keys[layer_idx] = Some(k_full);
-        self.layer_values[layer_idx] = Some(v_full);
-
         let prefix_k = self.prefix_keys[layer_idx]
             .as_ref()
             .expect("prefix_keys present")
@@ -895,7 +760,7 @@ impl FusedBatchKVCache {
             tail_k,
             tail_v,
             tail_lengths: Array::from_i32_slice(&tail_len_vec),
-            query_offsets: Array::from_i32_slice(&query_off_vec),
+            query_offsets,
         }))
     }
 
@@ -919,9 +784,37 @@ impl FusedBatchKVCache {
         new_k: &Array,
         new_v: &Array,
     ) -> Result<(Array, Array, Option<Array>), Exception> {
+        let sorted = self.validate_append(layer_idx, active_indices, new_k, new_v)?;
         if self.has_shared_prefix() {
             self.materialize_shared_prefix()?;
         }
+        let (k, v, t_max) = self.append_rows(layer_idx, active_indices, new_k, new_v, 0, sorted)?;
+        // Equal lengths (including singletons) need neither a mask nor
+        // a temporary vector of offsets.
+        let mask = if active_indices
+            .iter()
+            .all(|&i| self.offsets[layer_idx][i] == t_max)
+        {
+            None
+        } else {
+            let offsets: Vec<_> = active_indices
+                .iter()
+                .map(|&i| self.offsets[layer_idx][i])
+                .collect();
+            Some(self.padding_mask(active_indices, &offsets, t_max as i32))
+        };
+        Ok((k, v, mask))
+    }
+
+    // Reject malformed writes before materializing a shared prefix or
+    // changing any layer's capacity, offsets or position metadata.
+    fn validate_append(
+        &self,
+        layer_idx: usize,
+        active_indices: &[usize],
+        new_k: &Array,
+        new_v: &Array,
+    ) -> Result<bool, Exception> {
         if layer_idx >= self.config.num_layers {
             return Err(Exception::custom(format!(
                 "FusedBatchKVCache: layer_idx {} out of range ({})",
@@ -952,7 +845,12 @@ impl FusedBatchKVCache {
             )));
         }
 
-        let mut seen = vec![false; self.max_slots];
+        let sorted = active_indices.windows(2).all(|pair| pair[0] < pair[1]);
+        let mut seen = if sorted {
+            Vec::new()
+        } else {
+            vec![false; self.max_slots]
+        };
         for &idx in active_indices {
             if idx >= self.max_slots {
                 return Err(Exception::custom(format!(
@@ -960,18 +858,36 @@ impl FusedBatchKVCache {
                     idx, self.max_slots,
                 )));
             }
-            if std::mem::replace(&mut seen[idx], true) {
+            if !sorted && std::mem::replace(&mut seen[idx], true) {
                 return Err(Exception::custom(format!(
                     "FusedBatchKVCache: slot {idx} appears twice in active_indices",
                 )));
             }
-            if self.offsets[layer_idx][idx] + 1 > self.config.max_seq_len {
+            if self.offsets[layer_idx][idx] >= self.config.max_seq_len {
                 return Err(Exception::custom(format!(
                     "FusedBatchKVCache: slot {} exceeds max_seq_len {}",
                     idx, self.config.max_seq_len,
                 )));
             }
         }
+        Ok(sorted)
+    }
+
+    // Both layouts store only private tokens in the mutable buffers. Offsets
+    // are absolute, so subtract the immutable prefix when indexing a buffer.
+    fn append_rows(
+        &mut self,
+        layer_idx: usize,
+        active_indices: &[usize],
+        new_k: &Array,
+        new_v: &Array,
+        prefix: usize,
+        sorted: bool,
+    ) -> Result<(Array, Array, usize), Exception> {
+        let n_active = active_indices.len();
+        let heads = self.config.num_kv_heads as i32;
+        let d_k = self.config.head_dim as i32;
+        let d_v = self.config.value_head_dim as i32;
         for &idx in active_indices {
             self.reserve_row(idx)?;
         }
@@ -982,39 +898,23 @@ impl FusedBatchKVCache {
             .map(|&idx| self.offsets[layer_idx][idx])
             .max()
             .unwrap_or(0);
-        self.reserve_positions(deepest_active + 1)?;
+        let t_max = deepest_active + 1 - prefix;
+        self.reserve_positions(t_max)?;
         self.fit_layer(layer_idx);
         let rows = self.rows;
-        let has_full_inactive =
-            (0..rows).any(|r| !seen[r] && self.offsets[layer_idx][r] >= self.capacity);
-
-        // Where each row writes, and which of the step's tokens it writes.
-        // A row that is not in the step takes the zero row appended to the
-        // new tokens.
-        let positions: Vec<i32> = (0..rows)
-            .map(|r| self.offsets[layer_idx][r] as i32)
-            .collect();
-        let mut source = vec![n_active as i32; rows];
-        for (n, &slot) in active_indices.iter().enumerate() {
-            source[slot] = n as i32;
-        }
-        let in_order = n_active == rows && active_indices.iter().enumerate().all(|(n, &s)| n == s);
-
+        let position = |slot: usize| self.offsets[layer_idx][slot].saturating_sub(prefix) as i32;
+        // Active slots have room by construction. Only inactive rows can
+        // force the scatter to fall back to per-row updates.
+        let has_full_inactive = n_active > 1
+            && n_active < rows
+            && (0..rows).any(|r| position(r) as usize >= self.capacity);
+        let in_order = sorted && n_active == rows;
         let mut k_full = self.layer_keys[layer_idx].take().expect("fitted");
         let mut v_full = self.layer_values[layer_idx].take().expect("fitted");
-        let spread = |new: &Array, dim: i32, dtype: i32| -> Array {
-            let new = new.as_dtype(dtype);
-            if in_order {
-                return new;
-            }
-            let zero_row = ops::zeros(&[1, heads, 1, dim], Dtype::Float32).as_dtype(dtype);
-            let with_zero = ops::concatenate_axis(&[&new, &zero_row], 0);
-            with_zero.take_axis(&Array::from_i32_slice(&source), 0)
-        };
         if n_active == 1 {
             // One row: a slice update in place, as a single request's cache
             // does, instead of a scatter over every row.
-            let (slot, at) = (active_indices[0] as i32, positions[active_indices[0]]);
+            let (slot, at) = (active_indices[0] as i32, position(active_indices[0]));
             let k_new = new_k.as_dtype(k_full.dtype_raw());
             let v_new = new_v.as_dtype(v_full.dtype_raw());
             k_full = k_full.slice_set(&k_new, &[slot, 0, at, 0], &[slot + 1, heads, at + 1, d_k]);
@@ -1027,7 +927,7 @@ impl FusedBatchKVCache {
             let v_new = new_v.as_dtype(v_full.dtype_raw());
             for (n, &slot_idx) in active_indices.iter().enumerate() {
                 let slot = slot_idx as i32;
-                let at = positions[slot_idx];
+                let at = position(slot_idx);
                 let k_row = k_new.slice(&[n as i32, 0, 0, 0], &[n as i32 + 1, heads, 1, d_k]);
                 let v_row = v_new.slice(&[n as i32, 0, 0, 0], &[n as i32 + 1, heads, 1, d_v]);
                 k_full =
@@ -1036,6 +936,23 @@ impl FusedBatchKVCache {
                     v_full.slice_set(&v_row, &[slot, 0, at, 0], &[slot + 1, heads, at + 1, d_v]);
             }
         } else {
+            let positions = (0..rows).map(position).collect::<Vec<_>>();
+            let source = (!in_order).then(|| {
+                let mut source = vec![n_active as i32; rows];
+                for (n, &slot) in active_indices.iter().enumerate() {
+                    source[slot] = n as i32;
+                }
+                Array::from_i32_slice(&source)
+            });
+            let spread = |new: &Array, dim: i32, dtype: i32| -> Array {
+                let new = new.as_dtype(dtype);
+                let Some(source) = &source else { return new };
+                if n_active == rows {
+                    return new.take_axis(source, 0);
+                }
+                let zero_row = ops::zeros(&[1, heads, 1, dim], Dtype::Float32).as_dtype(dtype);
+                ops::concatenate_axis(&[&new, &zero_row], 0).take_axis(source, 0)
+            };
             let at = Array::from_i32_slice_shaped(&positions, &[rows as i32, 1, 1, 1])
                 .broadcast_to(&[rows as i32, heads, 1, 1]);
             let k_rows = spread(new_k, d_k, k_full.dtype_raw());
@@ -1061,30 +978,24 @@ impl FusedBatchKVCache {
         // (T_max = max(new_offset) among active slots). Slots that are
         // consecutive and in order are a view of the buffer; any other
         // choice is gathered into a batch.
-        let new_offsets: Vec<usize> = active_indices
-            .iter()
-            .map(|&i| self.offsets[layer_idx][i])
-            .collect();
-        let t_max = new_offsets.iter().copied().max().unwrap_or(0);
         let t_max_i32 = t_max as i32;
         let first = active_indices[0];
         let consecutive = active_indices
             .iter()
             .enumerate()
             .all(|(row, &slot)| slot == first + row);
+        let gather = (!consecutive).then(|| {
+            Array::from_i32_slice(&active_indices.iter().map(|&i| i as i32).collect::<Vec<_>>())
+        });
         let rows_of = |buf: &Array, dim: i32| -> Array {
-            if consecutive {
+            if let Some(gather) = &gather {
+                buf.slice(&[0, 0, 0, 0], &[rows as i32, heads, t_max_i32, dim])
+                    .take_axis(gather, 0)
+            } else {
                 buf.slice(
                     &[first as i32, 0, 0, 0],
                     &[(first + n_active) as i32, heads, t_max_i32, dim],
                 )
-            } else {
-                let gather = Array::from_i32_slice_shaped(
-                    &active_indices.iter().map(|&i| i as i32).collect::<Vec<_>>(),
-                    &[n_active as i32],
-                );
-                buf.slice(&[0, 0, 0, 0], &[rows as i32, heads, t_max_i32, dim])
-                    .take_axis(&gather, 0)
             }
         };
         let k_out = rows_of(&k_full, d_k);
@@ -1092,12 +1003,7 @@ impl FusedBatchKVCache {
         self.layer_keys[layer_idx] = Some(k_full);
         self.layer_values[layer_idx] = Some(v_full);
 
-        // Nothing is padded when every row reaches as far as the longest.
-        let mask = new_offsets
-            .iter()
-            .any(|&o| o != t_max)
-            .then(|| self.padding_mask(active_indices, &new_offsets, t_max_i32));
-        Ok((k_out, v_out, mask))
+        Ok((k_out, v_out, t_max))
     }
 }
 
@@ -1428,6 +1334,36 @@ mod tests {
         assert_eq!(seg.prefix_k.data_ptr(), prefix_ptr);
         seg.tail_lengths.eval();
         assert_eq!(seg.tail_lengths.as_slice::<i32>(), &[1, 3, 1, 5]);
+
+        assert_eq!(seg.query_offsets.as_slice::<i32>(), &[128, 130, 128, 132]);
+        let before = fused.offsets().to_vec();
+        for invalid in [[0, 1, 1, 3], [0, 1, 2, 12]] {
+            assert!(
+                fused
+                    .update_and_fetch_two_segment_batched(0, &invalid, &nk, &nv)
+                    .is_err()
+            );
+            assert!(
+                fused
+                    .update_and_fetch_batched(0, &invalid, &nk, &nv)
+                    .is_err()
+            );
+            assert!(fused.has_shared_prefix());
+            assert_eq!(fused.offsets(), before);
+            assert_eq!(
+                fused.prefix_keys[0].as_ref().unwrap().data_ptr(),
+                prefix_ptr
+            );
+        }
+        let reordered = fused
+            .update_and_fetch_two_segment_batched(0, &[3, 1, 0, 2], &nk, &nv)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reordered.query_offsets.as_slice::<i32>(),
+            &[133, 131, 129, 129]
+        );
+        assert_eq!(reordered.tail_lengths.as_slice::<i32>(), &[6, 4, 2, 2]);
 
         // Adding a slot without the shared prefix cleanly materializes back to contiguous.
         let (other_src, ..) = prefilled(&mut rng, 10);

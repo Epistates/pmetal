@@ -47,7 +47,7 @@ fn is_non_text_auxiliary_weight(key: &str) -> bool {
 }
 
 fn is_qwen3_next_raw_routed_expert_weight(key: &str) -> bool {
-    key.contains(".mlp.experts.")
+    key.contains(".mlp.experts.") || key.contains(".mlp.switch_mlp.")
 }
 
 fn should_keep_qwen3_next_raw_weight(key: &str, options: Qwen3NextLoadOptions) -> bool {
@@ -136,7 +136,7 @@ pub fn load_qwen3_next_weights_with_options(
             "{module}.weight"
         ));
         key.strip_suffix(".weight").unwrap_or(&key).to_string()
-    });
+    })?;
     let packed = if options.skip_routed_experts || options.unpack_quantized_experts {
         HashMap::new()
     } else {
@@ -346,8 +346,8 @@ pub(crate) fn read_gemma4_checkpoint_with(
             pmetal_runtime::gemma4_native::normalize_checkpoint_key(m)
                 .unwrap_or_else(|| m.to_string())
         };
-        packed.rename(normalize_module);
-        donor_packed.rename(normalize_module);
+        packed.rename(normalize_module)?;
+        donor_packed.rename(normalize_module)?;
 
         let mut overridden_modules: std::collections::HashSet<String> =
             donor_packed.modules().map(str::to_owned).collect();
@@ -430,7 +430,7 @@ pub(crate) fn install_gemma4_packed(
             .fold(module.to_string(), |module, (model, checkpoint)| {
                 module.replace(checkpoint, model)
             })
-    });
+    })?;
     let count = packed.install(model)?;
     tracing::info!("{count} Gemma 4 projections and tables stay packed ({dtype:?})");
     Ok(())
@@ -716,6 +716,10 @@ mod tests {
         ));
         assert!(!should_keep_qwen3_next_raw_weight(
             "model.language_model.layers.0.mlp.experts.gate_up_proj",
+            options
+        ));
+        assert!(!should_keep_qwen3_next_raw_weight(
+            "model.language_model.layers.0.mlp.switch_mlp.down_proj.scales",
             options
         ));
         assert!(!should_keep_qwen3_next_raw_weight(

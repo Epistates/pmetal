@@ -809,7 +809,7 @@ pub async fn responses(
         &run.prepared.prompt,
         &run.prepared.params,
         Some(&run.plan),
-    );
+    )?;
 
     if stream {
         let opening: Vec<Event> = builder.start().into_iter().map(sse_event).collect();
@@ -838,7 +838,7 @@ pub async fn responses(
             Vec::new()
         };
         // The Responses stream has no `[DONE]`: `response.completed` ends it.
-        let body = merged_sse(permit, opening, vec![choice], convert, closing);
+        let body = merged_sse(permit, opening, vec![choice], 1, convert, closing);
         return Ok(sse_response(body));
     }
 
@@ -1209,6 +1209,24 @@ async fn handle_ws_text_frame<W: tokio::io::AsyncWriteExt + Unpin>(
             };
         }
     };
+    let choice = match generate::start_choice(
+        state,
+        &run.engine,
+        &run.prepared.prompt,
+        &run.prepared.params,
+        Some(&run.plan),
+    ) {
+        Ok(choice) => Box::pin(choice),
+        Err(e) => {
+            let info = e.describe();
+            let err =
+                json!({"type": "error", "error": {"code": info.kind, "message": info.message}});
+            return match crate::websocket::write_text(writer, &err.to_string()).await {
+                Ok(()) => WsLoopAction::Continue,
+                Err(_) => WsLoopAction::Break,
+            };
+        }
+    };
     for (_, ev) in run.builder.start() {
         if crate::websocket::write_text(writer, &ev.to_string())
             .await
@@ -1217,13 +1235,6 @@ async fn handle_ws_text_frame<W: tokio::io::AsyncWriteExt + Unpin>(
             return WsLoopAction::Break;
         }
     }
-    let choice = Box::pin(generate::start_choice(
-        state,
-        &run.engine,
-        &run.prepared.prompt,
-        &run.prepared.params,
-        Some(&run.plan),
-    ));
     let _permit = run.permit;
     let prompt_tokens = run.prompt_tokens;
     let base_messages = run.messages;

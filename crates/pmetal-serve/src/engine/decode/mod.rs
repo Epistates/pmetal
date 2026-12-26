@@ -131,6 +131,23 @@ impl InferenceEngine {
                     decode: Box::new(decode),
                 })
             }
+            PromptMedia::Glimmer { items } => {
+                let DynamicModel::MuseGlimmer(model) = &mut state.model else {
+                    return Err(ServeError::Internal(
+                        "Glimmer vision requires a Glimmer decoder".into(),
+                    ));
+                };
+                if state.glimmer_vision.is_none() {
+                    state.glimmer_vision = Some(
+                        pmetal_models::architectures::glimmer_vision::GlimmerVision::load_for_decoder(
+                            model_path,model,
+                        )?,
+                    );
+                }
+                let vision = state.glimmer_vision.as_ref().expect("loaded above");
+                let embeddings = vision.encode_media(items)?.merge(model, input_ids)?;
+                Ok(MediaForward::Glimmer { embeddings })
+            }
             PromptMedia::Inkling2 {
                 images,
                 image_token_id,
@@ -261,6 +278,14 @@ impl InferenceEngine {
             MediaForward::Mllama {
                 input_ids, prefill, ..
             } => mllama(model)?.forward_full(input_ids, Some(prefill.as_ref()), None, Some(cache)),
+            MediaForward::Glimmer { embeddings } => {
+                let DynamicModel::MuseGlimmer(model) = model else {
+                    return Err(pmetal_runtime::compat::Exception::custom(
+                        "Glimmer vision requires a Glimmer decoder",
+                    ));
+                };
+                model.forward_embeddings_last(embeddings.clone(), cache)
+            }
             MediaForward::Inkling2 { embeddings } => {
                 let inkling = model.as_inkling2_mut().ok_or_else(|| {
                     pmetal_runtime::compat::Exception::custom("not an Inkling 2 model")
@@ -303,9 +328,12 @@ impl InferenceEngine {
         mamba_cache: Option<&mut MambaCache>,
     ) -> Result<Array, pmetal_runtime::compat::Exception> {
         match media {
-            None | Some(MediaForward::Inkling2 { .. } | MediaForward::Gemma4 { .. }) => {
-                model.forward_with_hybrid_cache_last(input, None, Some(cache), mamba_cache)
-            }
+            None
+            | Some(
+                MediaForward::Glimmer { .. }
+                | MediaForward::Inkling2 { .. }
+                | MediaForward::Gemma4 { .. },
+            ) => model.forward_with_hybrid_cache_last(input, None, Some(cache), mamba_cache),
             Some(MediaForward::Qwen3_5 { next_position, .. }) => {
                 let at = Array::from_i32_slice(&[next_position + step as i32]);
                 if let Some(qwen) = model.as_qwen3_next_mut() {

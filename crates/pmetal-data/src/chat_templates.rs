@@ -445,6 +445,8 @@ pub enum ChatTemplateType {
     /// GPT-OSS Harmony format: <|start|>role<|message|>content<|end|>
     /// OpenAI's first open-weight models with multi-channel support.
     GptOss,
+    /// Muse Glimmer addresses each assistant message to a recipient.
+    MuseGlimmer,
     /// Llama-4 format: <|header_start|>role<|header_end|>content<|eot|>
     Llama4,
     /// DeepSeek format: <｜User｜>content<｜end▁of▁sentence｜>
@@ -472,7 +474,7 @@ impl ChatTemplateType {
             Self::Vicuna => "</s>",
             Self::Zephyr => "</s>",
             Self::GptOss => "<|return|>",
-            Self::Llama4 => "<|eot|>",
+            Self::Llama4 | Self::MuseGlimmer => "<|eot|>",
             Self::DeepSeek => "<｜end▁of▁sentence｜>",
             Self::Cohere => "<|END_OF_TURN_TOKEN|>",
             Self::Inkling2 => "<|content_model_end_sampling|>",
@@ -492,7 +494,7 @@ impl ChatTemplateType {
         match self {
             Self::Llama2 => Some("<s>"),
             Self::Llama3 => Some("<|begin_of_text|>"),
-            Self::Llama4 => Some("<|begin_of_text|>"),
+            Self::Llama4 | Self::MuseGlimmer => Some("<|begin_of_text|>"),
             Self::DeepSeek => Some("<｜begin▁of▁sentence｜>"),
             Self::Cohere => Some("<BOS_TOKEN>"),
             Self::Gemma4 => Some("<bos>"),
@@ -1741,6 +1743,10 @@ fn detect_template_from_jinja(jinja: &str) -> Option<ChatTemplate> {
     {
         return Some(ChatTemplate::phi3());
     }
+    // Glimmer shares the start and message delimiters with Harmony.
+    if jinja.contains("<|start|>assistant to=self<|message|>") && jinja.contains("<|eot|>") {
+        return Some(ChatTemplate::new(ChatTemplateType::MuseGlimmer));
+    }
     // GPT-OSS Harmony: <|start|> + <|message|>
     if jinja.contains("<|start|>") && jinja.contains("<|message|>") {
         return Some(ChatTemplate::gpt_oss());
@@ -1765,6 +1771,9 @@ fn detect_template_from_jinja(jinja: &str) -> Option<ChatTemplate> {
 pub fn detect_template_from_model(model_name: &str) -> ChatTemplate {
     let name_lower = model_name.to_lowercase();
 
+    if name_lower.contains("muse-glimmer") || name_lower.contains("muse_glimmer") {
+        return ChatTemplate::new(ChatTemplateType::MuseGlimmer);
+    }
     // GPT-OSS / Harmony format (OpenAI's first open-weight models)
     if name_lower.contains("gpt-oss")
         || name_lower.contains("gptoss")
@@ -2424,6 +2433,21 @@ mod tests {
         assert_eq!(
             detect_template_from_model("Qwen/Qwen2-7B").template_type,
             ChatTemplateType::Qwen
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_preserves_recipient_template() {
+        let src = "<|start|>assistant to=self<|message|>{{ reasoning_effort }}<|eot|>";
+        let template = ChatTemplate::from_jinja(src, None, None, "local");
+        assert_eq!(template.template_type, ChatTemplateType::MuseGlimmer);
+        assert_eq!(template.template_type.eos_token(), "<|eot|>");
+        assert!(documented_reasoning_effort_levels(template.template_type).is_none());
+        let bare = detect_template_from_model("Muse-Glimmer-1.5-30B");
+        assert_eq!(bare.template_type, template.template_type);
+        assert!(
+            bare.render(&[], None, &ChatTemplateKwargs::default(), true)
+                .is_err()
         );
     }
 

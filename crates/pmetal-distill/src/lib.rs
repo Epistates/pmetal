@@ -88,7 +88,7 @@ pub use losses::{
 pub use offline::{
     CacheMetadata, CompressedLogits, DEFAULT_MAX_SHARD_BYTES, LogitCache, LogitCompressor,
     SHARD_FORMAT_VERSION, SHARD_MAGIC, ShardedLogitCacheReader, ShardedLogitCacheWriter,
-    SparseLogits, SparseTargets,
+    SparseLogits, SparseTargets, TeacherInputs,
 };
 pub use reasoning::RationaleLoss;
 pub use taid::{TaidConfig, TaidDistiller, TaidError, TaidLossOutput};

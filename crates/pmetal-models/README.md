@@ -71,7 +71,7 @@ forward pass continues to return token states.
 
 ```toml
 [dependencies]
-pmetal-models = "0.9"
+pmetal-models = "0.10"
 ```
 
 ## Usage

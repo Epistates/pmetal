@@ -1594,10 +1594,13 @@ impl DFlashTarget for DynamicModel {
             Self::Granite(_) => Err(dflash_architecture_unsupported("Granite")),
             Self::NemotronH(_) => Err(dflash_architecture_unsupported("NemotronH")),
             Self::Qwen4Exp(m) => Ok(m.model.embed_tokens.forward(input_ids)),
+            Self::MuseGlimmer(m) => m.model.embed(input_ids),
             Self::Nanbeige(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
             Self::Lfm3(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
             Self::MiniCpm5MoE(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
-            Self::Lfm2Moe(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
+            Self::Lfm2(m) | Self::Lfm2Moe(m) => {
+                Module::forward(&mut m.model.embed_tokens, input_ids)
+            }
             Self::Flint(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
             Self::MiniMaxM3(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
             Self::Step5(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
@@ -1704,6 +1707,10 @@ impl DFlashTarget for DynamicModel {
                     qwen4_capture_hidden(m, input_ids, mask, kv_cache, mamba_cache, capture)?;
                 Ok(m.lm_head_forward(&hidden))
             }
+            Self::MuseGlimmer(m) => {
+                let _ = mamba_cache;
+                m.forward_with_capture(input_ids, mask, kv_cache, capture)
+            }
             Self::Nanbeige(m) => {
                 let _ = mamba_cache;
                 m.forward_with_capture(input_ids, mask, kv_cache, capture)
@@ -1715,7 +1722,7 @@ impl DFlashTarget for DynamicModel {
                 let _ = mamba_cache;
                 m.forward_with_capture(input_ids, mask, kv_cache, capture)
             }
-            Self::Lfm2Moe(m) => {
+            Self::Lfm2(m) | Self::Lfm2Moe(m) => {
                 m.forward_with_capture(input_ids, mask, kv_cache, mamba_cache, capture)
             }
             Self::Flint(m) => {
@@ -1796,10 +1803,11 @@ impl DFlashTarget for DynamicModel {
                 ))
             }
             Self::Qwen4Exp(m) => Ok(m.lm_head_forward(hidden)),
+            Self::MuseGlimmer(m) => m.project_logits(hidden),
             Self::Nanbeige(m) => m.project_logits(hidden),
             Self::Lfm3(m) => m.project_logits(hidden),
             Self::MiniCpm5MoE(m) => m.project_logits(hidden),
-            Self::Lfm2Moe(m) => m.project_logits(hidden),
+            Self::Lfm2(m) | Self::Lfm2Moe(m) => m.project_logits(hidden),
             Self::Flint(m) => m.project_logits(hidden),
             Self::MiniMaxM3(m) => m.project_logits(hidden),
             Self::Step5(m) => m.project_logits(hidden),
@@ -1841,7 +1849,7 @@ impl DFlashTarget for DynamicModel {
         max_seq_len: usize,
         mode: pmetal_cache::kv_cache::CacheMode,
     ) -> KVCache {
-        DynamicModel::create_cache_with_mode(self, max_seq_len, mode)
+        DynamicModel::create_decode_cache_with_mode(self, max_seq_len, mode)
     }
 
     fn make_mamba_cache(&self) -> Option<MambaCache> {
@@ -1850,6 +1858,9 @@ impl DFlashTarget for DynamicModel {
 
     fn supports_tree_verify(&self) -> bool {
         match self {
+            // The local band is indexed by contiguous KV rows. Tree
+            // siblings occupy different rows at the same logical depth.
+            Self::MuseGlimmer(_) => false,
             Self::Qwen3(m) => !m.config.use_sliding_window,
             Self::Qwen2(m) => !m.config().use_sliding_window,
             Self::Qwen3MoE(_) => true,

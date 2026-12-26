@@ -3,12 +3,11 @@
 //!
 //! `pmetal infer`, the GUI and `pmetal serve` all choose a cache the same way:
 //! an explicit request (`--kv-quant`, `--kv-turboquant`, a TurboQuant preset,
-//! `--no-kv-quant`) is honoured as asked; otherwise the cache is fp16 unless
-//! the weights plus a full-length fp16 cache would take more than
-//! [`WORKING_SET_FRACTION`] of what the GPU may keep resident, and then it is
-//! 8-bit. The weights are counted from the files the directory loads (an FP8
-//! checkpoint, or `fp8` quantization at load, halves them), not from a
-//! parameter count that a config may not state.
+//! `--no-kv-quant`) takes precedence. Automatic selection uses dense storage
+//! in the model dtype unless weights and cache exceed [`WORKING_SET_FRACTION`]
+//! of the GPU working set and an 8-bit cache would save memory.
+//!
+//! Weight estimates use the files loaded from the model directory when available.
 //!
 //! The server's default context length ([`default_serve_context_len`]) draws on
 //! the same budget, so the context it offers is one the cache selection then
@@ -156,6 +155,7 @@ pub struct CacheModeSelection {
     pub source: CacheModeSource,
     pub estimated_weight_bytes: u64,
     pub estimated_fp16_kv_bytes: u64,
+    pub estimated_dense_kv_bytes: u64,
     pub working_set_bytes: Option<u64>,
 }
 
@@ -276,6 +276,10 @@ pub fn select_cache_mode_with_working_set(
     request: CacheModeRequest,
     working_set_bytes: Option<u64>,
 ) -> CacheModeSelection {
+    let dense_bytes = base_cache_config
+        .clone()
+        .with_mode(CacheMode::Standard)
+        .memory_footprint();
     let estimated_fp16_kv_bytes = estimate_fp16_kv_cache_bytes(base_cache_config);
 
     if request.no_kv_quant || request.kv_quant == Some(0) {
@@ -284,6 +288,7 @@ pub fn select_cache_mode_with_working_set(
             source: CacheModeSource::ForcedFp16,
             estimated_weight_bytes,
             estimated_fp16_kv_bytes,
+            estimated_dense_kv_bytes: dense_bytes as u64,
             working_set_bytes,
         };
     }
@@ -294,25 +299,27 @@ pub fn select_cache_mode_with_working_set(
             source: CacheModeSource::Explicit,
             estimated_weight_bytes,
             estimated_fp16_kv_bytes,
+            estimated_dense_kv_bytes: dense_bytes as u64,
             working_set_bytes,
         };
     }
 
-    let estimated_total_fp16 = estimated_weight_bytes.saturating_add(estimated_fp16_kv_bytes);
+    // Quantization retains full history even on local layers. At long
+    // contexts it can cost more than bounded dense storage. Compare both
+    // layouts in the actual compute dtype before changing precision.
+    let estimated_total = estimated_weight_bytes.saturating_add(dense_bytes as u64);
+    let q8 = CacheMode::Quantized {
+        bits: 8,
+        group_size: request.kv_group_size,
+    };
     let prefer_q8 = working_set_bytes.is_some_and(|working_set| {
         working_set > 0
-            && estimated_total_fp16 > ((working_set as f64) * WORKING_SET_FRACTION) as u64
+            && estimated_total > ((working_set as f64) * WORKING_SET_FRACTION) as u64
+            && base_cache_config.clone().with_mode(q8).memory_footprint() < dense_bytes
     });
 
     CacheModeSelection {
-        mode: if prefer_q8 {
-            CacheMode::Quantized {
-                bits: 8,
-                group_size: request.kv_group_size,
-            }
-        } else {
-            CacheMode::Standard
-        },
+        mode: if prefer_q8 { q8 } else { CacheMode::Standard },
         source: if prefer_q8 {
             CacheModeSource::AutoQ8
         } else {
@@ -320,6 +327,7 @@ pub fn select_cache_mode_with_working_set(
         },
         estimated_weight_bytes,
         estimated_fp16_kv_bytes,
+        estimated_dense_kv_bytes: dense_bytes as u64,
         working_set_bytes,
     }
 }
@@ -517,6 +525,7 @@ pub fn log_cache_selection(selection: &CacheModeSelection, max_seq_len: usize) {
         source = selection.source.as_str(),
         tokens = max_seq_len,
         estimated_weight_gb = format!("{estimated_weight_gb:.2}"),
+        estimated_dense_kv_gib = format!("{:.2}", selection.estimated_dense_kv_bytes as f64 / (1u64 << 30) as f64),
         estimated_fp16_kv_gb = format!("{estimated_fp16_kv_gb:.2}"),
         working_set_gb = working_set_gb.map(|value| format!("{value:.2}")),
         "KV cache"
@@ -544,6 +553,25 @@ mod tests {
         assert_eq!(base.num_layers, 40);
         let looped = KVCacheConfig::new(48, 1 << 20, 2, 256);
         assert_eq!(cache_sizing_config(&looped, Some(&config)).num_layers, 48);
+    }
+
+    #[test]
+    fn glimmer_long_context_avoids_larger_full_history_q8() {
+        let full = KVCacheConfig::new(52, 65536, 2, 128);
+        let mixed = full
+            .clone()
+            .with_layer_windows(|i| (i % 4 != 3).then_some(2048));
+        assert_eq!(full.memory_footprint(), 6656 << 20);
+        assert_eq!(mixed.memory_footprint(), 1820 << 20);
+        let choose = |cfg| {
+            select_cache_mode_with_working_set(cfg, 0, CacheModeRequest::default(), Some(1 << 30))
+                .mode
+        };
+        assert_eq!(choose(&mixed), CacheMode::Standard);
+        assert!(matches!(
+            choose(&full),
+            CacheMode::Quantized { bits: 8, .. }
+        ));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import signal
@@ -448,3 +449,38 @@ def test_a_job_still_running_at_exit_is_stopped(fake_cli, tmp_path):
         time.sleep(0.05)
     os.kill(pid, signal.SIGKILL)
     pytest.fail("the job outlived the program that started it")
+
+
+def test_async_job_drains_final_events_and_closes_twice(fake_cli):
+    cli = fake_cli(SLOW.replace("range(1000)", "range(3)"))
+
+    async def consume():
+        async with pmetal.start(SPEC, cli=cli) as job:
+            events = [event async for event in job]
+            result = await job.wait_async()
+        assert [e["line"] for e in events] == ["0", "1", "2"]
+        assert tuple(events) == result.events
+        await job.aclose()
+        job.close()
+        assert job.status == "completed"
+
+    asyncio.run(consume())
+
+
+def test_async_cancellation_and_break_stop_the_job(fake_cli):
+    cli = fake_cli(SLOW)
+
+    async def consume():
+        async with pmetal.start(SPEC, cli=cli, stop_grace=0.5) as job:
+            async for _ in job:
+                break
+        assert job.status == "stopped"
+        async with pmetal.start(SPEC, cli=cli, stop_grace=0.5) as job:
+            task = asyncio.create_task(job.wait_async())
+            await asyncio.sleep(0.1)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert job.status == "stopped"
+
+    asyncio.run(asyncio.wait_for(consume(), timeout=10))

@@ -57,6 +57,47 @@ static array optional_input(const mlx_inline_array* a) {
 
 extern "C" {
 
+// MLX 0.33 materializes scores for rectangular D=256 attention on pre-NAX
+// GPUs. Every row here sees at least one key, so the generic mask reduction
+// and second pass zeroing fully hidden rows are redundant. Preserve MLX's
+// query scaling, GQA grouping, finite mask floor and precise softmax.
+void mlx_inline_cached_causal(mlx_inline_array* dst, const mlx_inline_array* queries,
+    const mlx_inline_array* keys, const mlx_inline_array* values, float scale) {
+    BRIDGE_TRY_DST("cached_causal", dst, {
+        const auto& q = as_arr(queries);
+        const auto& k = as_arr(keys);
+        const auto& v = as_arr(values);
+        if (q.ndim() != 4 || k.ndim() != 4 || k.shape() != v.shape() ||
+            q.shape(0) != k.shape(0) || q.shape(3) != 256 || k.shape(3) != 256 ||
+            q.shape(2) < 128 || q.shape(2) >= k.shape(2) || k.shape(1) <= 0 ||
+            q.shape(1) <= k.shape(1) || q.shape(1) % k.shape(1) ||
+            (q.dtype() != bfloat16 && q.dtype() != float16) ||
+            q.dtype() != k.dtype() || q.dtype() != v.dtype() ||
+            pmetal_runtime_grad_depth() || default_device().type != Device::gpu ||
+            metal::is_nax_available()) {
+            new (dst->buf) array(bridge_sdpa(q, k, v, scale, "causal", std::nullopt, std::nullopt));
+        } else {
+            const int rows = q.shape(2), cols = k.shape(2);
+            const int heads = k.shape(1);
+            auto grouped = unflatten(multiply(array(scale, q.dtype()), q), 1,
+                                     {heads, q.shape(1) / heads});
+            auto scores = matmul(grouped, swapaxes(expand_dims(k, 2), -1, -2));
+            static auto* mask = make_compiled([](const std::vector<array>& x) -> std::vector<array> {
+                return {where(greater_equal(x[1], x[2]), x[0],
+                              array(finfo(x[0].dtype()).min, x[0].dtype()))};
+            });
+            auto visible = invoke_compiled(*mask, {scores, expand_dims(arange(cols - rows, cols), 1),
+                                                   expand_dims(arange(cols), 0)})[0];
+            auto probs = softmax(visible, std::vector<int>{-1}, true);
+            static auto* clean = make_compiled([](const std::vector<array>& x) -> std::vector<array> {
+                return {where(isnan(x[0]), array(0, x[0].dtype()), x[0])};
+            });
+            auto weights = invoke_compiled(*clean, {probs})[0];
+            new (dst->buf) array(flatten(matmul(weights, expand_dims(v, 2)), 1, 2));
+        }
+    });
+}
+
 void mlx_inline_fused_swiglu(mlx_inline_array* dst,
     const mlx_inline_array* gate, const mlx_inline_array* up) {
     BRIDGE_TRY_DST("fused_swiglu", dst, {

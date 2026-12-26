@@ -4,6 +4,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::impl_model_config;
 
+/// Block indexer published with the MiniMax M3.1 Flash text tower.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SparseAttentionConfig {
+    pub use_sparse_attention: bool,
+    pub sparse_index_dim: i32,
+    pub sparse_num_index_heads: i32,
+    pub sparse_block_size: i32,
+    pub sparse_topk_blocks: i32,
+    pub sparse_score_type: String,
+    pub sparse_init_block: i32,
+    pub sparse_local_block: i32,
+    pub sparse_attention_freq: Vec<i32>,
+    pub sparse_disable_index_value: Vec<i32>,
+}
+
 /// MiniMax-M3 / MiniMax-M3.1-Flash model configuration (`model_type: "minimax_m3"`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MiniMaxM3Config {
@@ -88,14 +103,36 @@ pub struct MiniMaxM3Config {
     #[serde(default = "default_routed_scaling_factor")]
     pub routed_scaling_factor: f32,
     /// Router activation (`"sigmoid"` or `"softmax"`).
-    #[serde(default = "default_router_activation")]
+    #[serde(default = "default_router_activation", alias = "scoring_func")]
     pub router_activation: String,
     /// Whether router carries a load-balancing bias buffer (`e_score_correction_bias`).
-    #[serde(default)]
+    #[serde(default, alias = "use_routing_bias")]
     pub use_expert_bias: bool,
     /// Whether `lm_head` shares weights with `model.embed_tokens`.
     #[serde(default)]
     pub tie_word_embeddings: bool,
+    #[serde(default)]
+    pub sparse_attention_config: Option<SparseAttentionConfig>,
+    #[serde(default)]
+    pub use_gemma_norm: bool,
+    #[serde(default)]
+    pub dense_intermediate_size: Option<i32>,
+    #[serde(default)]
+    pub shared_intermediate_size: Option<i32>,
+    #[serde(default)]
+    pub moe_layer_freq: Option<Vec<i32>>,
+    #[serde(default)]
+    pub hidden_act: Option<String>,
+    #[serde(default)]
+    pub swiglu_alpha: Option<f32>,
+    #[serde(default)]
+    pub swiglu_limit: Option<f32>,
+    #[serde(default)]
+    pub rotary_dim: Option<i32>,
+    #[serde(default)]
+    pub attention_output_gate: bool,
+    #[serde(default)]
+    pub qk_norm_type: Option<String>,
     /// Optional RoPE scaling configuration.
     #[serde(default)]
     pub rope_scaling: Option<serde_json::Value>,
@@ -187,6 +224,17 @@ impl Default for MiniMaxM3Config {
             router_activation: default_router_activation(),
             use_expert_bias: false,
             tie_word_embeddings: false,
+            sparse_attention_config: None,
+            use_gemma_norm: false,
+            dense_intermediate_size: None,
+            shared_intermediate_size: None,
+            moe_layer_freq: None,
+            hidden_act: None,
+            swiglu_alpha: None,
+            swiglu_limit: None,
+            rotary_dim: None,
+            attention_output_gate: false,
+            qk_norm_type: None,
             rope_scaling: None,
             rope_parameters: None,
         }
@@ -208,6 +256,9 @@ impl MiniMaxM3Config {
     }
 
     pub fn rotary_dim(&self) -> i32 {
+        if let Some(dim) = self.rotary_dim {
+            return dim;
+        }
         let factor = if self.partial_rotary_factor <= 0.0 || self.partial_rotary_factor > 1.0 {
             1.0
         } else {
@@ -219,6 +270,9 @@ impl MiniMaxM3Config {
 
     /// Resolve the per-layer attention schedule (`"lightning_attention"` or `"full_attention"`).
     pub fn effective_layer_types(&self) -> Vec<String> {
+        if self.sparse_attention_config.is_some() {
+            return vec!["full_attention".into(); self.num_hidden_layers.max(0) as usize];
+        }
         if let Some(ref types) = self.layer_types {
             return types.clone();
         }
@@ -255,6 +309,9 @@ impl MiniMaxM3Config {
 
     /// Whether `layer_idx` uses sparse MoE instead of dense MLP.
     pub fn use_moe_at(&self, layer_idx: usize) -> bool {
+        if let Some(freq) = &self.moe_layer_freq {
+            return freq.get(layer_idx) == Some(&1);
+        }
         let idx = layer_idx as i32;
         self.num_local_experts > 0
             && idx >= self.first_k_dense_replace
@@ -286,6 +343,79 @@ impl MiniMaxM3Config {
                 "minimax_m3: unsupported router_activation {:?} (expected \"sigmoid\" or \"softmax\")",
                 self.router_activation
             )));
+        }
+        let n = self.num_hidden_layers as usize;
+        if self.hidden_size <= 0
+            || self.vocab_size <= 0
+            || self.intermediate_size <= 0
+            || self.get_head_dim() <= 0
+            || self
+                .num_attention_heads
+                .checked_mul(self.get_head_dim())
+                .is_none()
+            || self.get_moe_intermediate_size() <= 0
+            || !self.rms_norm_eps.is_finite()
+            || self.rms_norm_eps <= 0.
+            || !self.routed_scaling_factor.is_finite()
+            || self.routed_scaling_factor <= 0.
+            || self.rotary_dim() > self.get_head_dim()
+            || self.rotary_dim() < 2
+            || self.rotary_dim() % 2 != 0
+            || self
+                .moe_layer_freq
+                .as_ref()
+                .is_some_and(|v| v.len() != n || v.iter().any(|x| !matches!(x, 0 | 1)))
+        {
+            return Err(Exception::custom(
+                "minimax_m3: invalid dimensions, rotary width or MoE schedule",
+            ));
+        }
+        if let Some(s) = &self.sparse_attention_config {
+            if !s.use_sparse_attention
+                || s.sparse_index_dim < self.rotary_dim()
+                || s.sparse_num_index_heads != kv_heads
+                || s.sparse_block_size <= 0
+                || s.sparse_topk_blocks <= 0
+                || s.sparse_score_type != "max"
+                || s.sparse_init_block != 0
+                || s.sparse_local_block != 1
+                || s.sparse_attention_freq.len() != n
+                || s.sparse_disable_index_value.len() != n
+                || s.sparse_attention_freq.iter().any(|&x| x != 1)
+                || s.sparse_disable_index_value.iter().any(|&x| x != 1)
+                || self.layer_types.is_some()
+                || self.attn_type_list.is_some()
+                || self.attention_output_gate
+                || !self.use_gemma_norm
+                || !self.use_qk_norm
+                || self.qk_norm_type.as_deref() != Some("per_head")
+                || self.hidden_act.as_deref() != Some("swigluoai")
+                || self.router_activation != "sigmoid"
+                || !self.use_expert_bias
+                || !self.norm_topk_prob
+                || self.n_shared_experts != 1
+                || self.moe_layer_freq.is_none()
+                || self.dense_intermediate_size.unwrap_or(0) <= 0
+                || self.shared_intermediate_size.unwrap_or(0) <= 0
+                || ![self.swiglu_alpha, self.swiglu_limit]
+                    .iter()
+                    .all(|v| v.is_some_and(|x| x.is_finite() && x > 0.))
+                || self.num_hidden_layers.checked_mul(2).is_none()
+                || s.sparse_num_index_heads
+                    .checked_mul(s.sparse_index_dim)
+                    .is_none()
+                || s.sparse_topk_blocks
+                    .checked_mul(s.sparse_block_size)
+                    .is_none()
+            {
+                return Err(Exception::custom(
+                    "minimax_m3: unsupported sparse block indexer, MoE or normalization layout",
+                ));
+            }
+        } else if self.use_gemma_norm || self.hidden_act.as_deref() == Some("swigluoai") {
+            return Err(Exception::custom(
+                "minimax_m3: missing sparse attention configuration",
+            ));
         }
         let types = self.effective_layer_types();
         if types.len() != self.num_hidden_layers as usize {

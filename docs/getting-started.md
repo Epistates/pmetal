@@ -21,7 +21,7 @@ For building from source (`cargo install`, `brew install` and the repository), a
 brew install epistates/tap/pmetal
 
 # Option 2: crates.io (serve and mcp are opt-in features)
-cargo install pmetal --features serve,mcp
+cargo install pmetal --features product
 ```
 
 A prebuilt binary and the desktop app are on the [Releases](https://github.com/Epistates/pmetal/releases) page. See [Installation](/installation/) for every option, including building from source and GUI setup.

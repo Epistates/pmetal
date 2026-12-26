@@ -81,6 +81,7 @@ bridge_extern! {
         scale: f32,
         offset_arr: *const RawBuf,
     );
+    pub(super) fn mlx_inline_cached_causal(dst: *mut RawBuf, q: *const RawBuf, k: *const RawBuf, v: *const RawBuf, scale: f32);
     pub(super) fn mlx_inline_sdpa(
         dst: *mut RawBuf,
         q: *const RawBuf,
@@ -175,6 +176,7 @@ bridge_extern! {
     pub(super) fn mlx_inline_stack(dst: *mut RawBuf, arrays: *const RawBuf, num: i32, axis: i32);
     pub(super) fn mlx_inline_norm_l2(dst: *mut RawBuf, a: *const RawBuf, axis: i32, keepdims: bool);
 
+    pub(super) fn mlx_inline_depends(dst: *mut RawBuf, value: *const RawBuf, dependency: *const RawBuf);
     pub(super) fn mlx_inline_conv1d(
         dst: *mut RawBuf,
         input: *const RawBuf,

@@ -736,6 +736,8 @@ pub(crate) struct AdapterRuntime {
     base_snapshots: HashMap<String, Array>,
     /// Loaded adapters: adapter name -> `(base_param_key -> compact low-rank factors)`.
     loaded: HashMap<String, HashMap<String, LowRankDelta>>,
+    /// Names can be reused after unload. Never reuse the prior revision's SSD cache.
+    revisions: HashMap<String, uuid::Uuid>,
     /// Configured capacity cap for simultaneously loaded adapters.
     max_loaded: usize,
 }
@@ -752,6 +754,7 @@ impl AdapterRuntime {
             active: None,
             base_snapshots: HashMap::new(),
             loaded: HashMap::new(),
+            revisions: HashMap::new(),
             max_loaded: MAX_LOADED_ADAPTERS,
         }
     }
@@ -771,6 +774,12 @@ impl AdapterRuntime {
         path: &Path,
         model: &mut DynamicModel,
     ) -> ServeResult<LoadedAdapterMeta> {
+        if model.layer_stream_stats().is_some() {
+            return Err(ServeError::invalid(
+                "path",
+                "cannot attach adapters to streamed decoder layers",
+            ));
+        }
         if self.loaded.len() >= self.max_loaded && !self.loaded.contains_key(name) {
             return Err(ServeError::invalid(
                 "name",
@@ -961,6 +970,7 @@ impl AdapterRuntime {
             rank: inferred_rank,
             matched_tensors: deltas.len(),
         };
+        self.revisions.insert(name.to_owned(), uuid::Uuid::new_v4());
         self.loaded.insert(name.to_owned(), deltas);
         Ok(meta)
     }
@@ -982,6 +992,7 @@ impl AdapterRuntime {
             self.restore_base_weights(model, prefix_cache)?;
         }
         self.loaded.remove(name);
+        self.revisions.remove(name);
         Ok(())
     }
 
@@ -1056,7 +1067,7 @@ impl AdapterRuntime {
                     .split_once("|dyn=")
                     .map_or(cur.as_str(), |(b, _)| b)
                     .to_owned();
-                guard.set_model_namespace(format!("{base}|dyn={target_name}"));
+                guard.set_model_namespace(format!("{base}|dyn={}", self.revisions[target_name]));
             }
             self.active = Some(target_name.to_owned());
         }

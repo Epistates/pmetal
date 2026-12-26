@@ -21,7 +21,7 @@ use pmetal_runtime::compat::{Array, Exception};
 use safetensors::tensor::Dtype as SafeDtype;
 use sha2::{Digest, Sha256};
 
-use crate::kv_cache::{CacheMode, KVCache, KVCacheConfig};
+use crate::kv_cache::{KVCache, KVCacheConfig};
 use crate::paged_kv::{BlockKey, GlobalKvBlockPool, GlobalPoolStats, PoolSlotId};
 use crate::prefix_disk::KvConfigFingerprint;
 use ssd::{ManifestEntry, SsdTier};
@@ -54,7 +54,7 @@ pub struct PagedPrefixKey<'a> {
 /// Configuration for [`PagedPrefixStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PagedPrefixConfig {
-    /// Target dense KV cache layout ([`CacheMode::Standard`]).
+    /// Target dense KV cache layout ([`crate::kv_cache::CacheMode::Standard`]).
     pub kv_config: KVCacheConfig,
     /// Fixed number of tokens per KV block.
     pub block_size: usize,
@@ -402,7 +402,7 @@ impl PagedPrefixStore {
             .saturating_sub(1)
             .min(self.config.kv_config.max_seq_len)
             / bs;
-        if self.config.kv_config.mode != CacheMode::Standard || max_blocks == 0 {
+        if !self.config.kv_config.is_full_dense() || max_blocks == 0 {
             self.stats.prefix_misses = self.stats.prefix_misses.saturating_add(1);
             return Ok(PagedLookupResult::default());
         }
@@ -491,9 +491,7 @@ impl PagedPrefixStore {
         kv_cache: &KVCache,
     ) -> Result<usize, Exception> {
         self.reap_ssd();
-        if self.config.kv_config.mode != CacheMode::Standard
-            || kv_cache.config().mode != CacheMode::Standard
-        {
+        if !self.config.kv_config.is_full_dense() || !kv_cache.config().is_full_dense() {
             return Ok(0);
         }
         let (cfg, exp) = (kv_cache.config(), &self.config.kv_config);

@@ -299,6 +299,19 @@ fn attention_is_the_definition() {
     }
 }
 
+#[test]
+#[serial]
+fn sliding_cached_chunks_match_full_mask_at_every_boundary() {
+    for q in [1, 2, 5] {
+        for past in [0, 1, 3, 4, 31] {
+            for window in [1, 4, 64] {
+                let c = case(Spec::new(4, 2, q, past + q).mask(Mask::Window(window)), 927);
+                check_values(&c, Dtype::Float32, 2e-5);
+            }
+        }
+    }
+}
+
 /// Gemma 2's attention logit softcapping: `cap · tanh(scores / cap)` before
 /// the softmax, with grouped heads and every mask.
 #[test]

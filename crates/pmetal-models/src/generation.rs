@@ -14,7 +14,7 @@
 use std::time::Duration;
 
 use pmetal_cache::kv_cache::KVCache;
-use pmetal_runtime::compat::ops::{async_eval, logsumexp_axis_keepdims, select_axis};
+use pmetal_runtime::compat::ops::{logsumexp_axis_keepdims, select_axis};
 use pmetal_runtime::compat::{Array, Dtype, Exception};
 use pmetal_runtime::decode::{
     DecodeSampler, SamplingParams, last_token_logits, prompt_tokens_to_input,
@@ -645,8 +645,10 @@ impl pmetal_metal::ane::lm::TokenSampler for HostLogitsSampler {
             return pmetal_metal::ane::lm::Greedy.sample(logits);
         }
         let row = Array::from_f32_slice(logits, &[1, logits.len() as i32]);
-        let token = self.sampler.sample(&row).item_u32();
-        pmetal_runtime::check_unobserved_error()
+        let token = self
+            .sampler
+            .sample(&row)
+            .try_item_u32()
             .map_err(|e| MetalError::Internal(format!("sampling: {e}")))?;
         Ok(token)
     }
@@ -811,8 +813,10 @@ where
 
     for _ in 0..config.max_new_tokens {
         let logits = forward_fn(&prompt_tokens_to_input(&all_tokens))?;
-        let next_token = sampler.sample(&last_token_logits(&logits)).item_u32();
-        pmetal_runtime::check_unobserved_error().map_err(Exception::from)?;
+        let next_token = sampler
+            .sample(&last_token_logits(&logits))
+            .try_item_u32()
+            .map_err(Exception::from)?;
         if config.is_stop_token(next_token) {
             return Ok(GenerationOutput::ended(
                 all_tokens,
@@ -870,8 +874,10 @@ where
     let logits = run_cached_prefill_chunks(input_ids, config.prefill_step_size, |chunk_input| {
         forward_fn(chunk_input, cache)
     })?;
-    let mut next_token = sampler.sample(&last_token_logits(&logits)).item_u32();
-    pmetal_runtime::check_unobserved_error().map_err(Exception::from)?;
+    let mut next_token = sampler
+        .sample(&last_token_logits(&logits))
+        .try_item_u32()
+        .map_err(Exception::from)?;
 
     for _ in 0..config.max_new_tokens {
         if config.is_stop_token(next_token) {
@@ -890,8 +896,10 @@ where
         // Forward with cache: only the new token runs.
         let token_input = Array::from_slice(&[next_token as i32], &[1, 1]);
         let logits = forward_fn(&token_input, cache)?;
-        next_token = sampler.sample(&select_axis(&logits, 0, 1)).item_u32();
-        pmetal_runtime::check_unobserved_error().map_err(Exception::from)?;
+        next_token = sampler
+            .sample(&select_axis(&logits, 0, 1))
+            .try_item_u32()
+            .map_err(Exception::from)?;
     }
 
     Ok(GenerationOutput::ended(
@@ -971,7 +979,7 @@ where
     }
     let mut logits = first_logits.clone();
     let mut current = sampler.sample(&logits);
-    async_eval([&current]);
+    current.try_async_eval().map_err(Exception::from)?;
 
     for i in 0..max_tokens {
         let started = std::time::Instant::now();
@@ -979,21 +987,14 @@ where
             let input = current.as_dtype(Dtype::Int32.as_i32()).reshape(&[1, -1]);
             let next_logits = step(&input, i)?;
             let next = sampler.sample(&next_logits);
-            async_eval([&next]);
+            next.try_async_eval().map_err(Exception::from)?;
             Some((next, next_logits))
         } else {
             None
         };
 
-        if i == 0 {
-            // Surfaces an error in the prefill or the first step here, as an
-            // error, instead of in the read below.
-            current
-                .try_eval()
-                .map_err(|e| Exception::custom(e.to_string()))?;
-        }
-        // Blocks while the GPU computes the step queued above.
-        let token = current.item_u32();
+        // Every queued step can fail, including after a successful prefill.
+        let token = current.try_item_u32().map_err(Exception::from)?;
         step_ns.push(started.elapsed().as_nanos());
 
         if on_token(token, &logits).is_break() {
@@ -1694,6 +1695,31 @@ mod tests {
         let logits = Array::from_slice(&[0.0f32, 1.0, 2.0], &[1, 3]);
         let (_, top) = token_logprobs(&logits, 0, 10).unwrap();
         assert_eq!(top.len(), 3, "top_n is capped by vocab size");
+    }
+
+    #[test]
+    fn pipelined_decode_propagates_late_device_errors() {
+        let logits = Array::from_slice(&[0.0f32, 1.0], &[1, 2]);
+        let mut emitted = Vec::new();
+        let result = decode_pipelined(
+            &logits,
+            &mut GenerationConfig::greedy(4).sampler(&[0]),
+            4,
+            |_, step| {
+                if step == 1 {
+                    // Leave a real bridge error pending after a successful first token.
+                    let _ = pmetal_runtime::expect_runtime_errors(|| logits.item_f32());
+                }
+                Ok(logits.clone())
+            },
+            |token, _| {
+                emitted.push(token);
+                std::ops::ControlFlow::Continue(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(emitted, [1]);
+        pmetal_runtime::check_unobserved_error().unwrap();
     }
 
     #[test]

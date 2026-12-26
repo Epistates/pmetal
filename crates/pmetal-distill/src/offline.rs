@@ -832,10 +832,28 @@ fn default_sampling_temperature() -> f32 {
     1.0
 }
 
+/// Inputs that fix the meaning and position of every cached teacher target.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeacherInputs {
+    /// SHA-256 by relative checkpoint filename.
+    pub teacher: std::collections::BTreeMap<String, String>,
+    /// Student tokenizer files used to produce the teacher's input.
+    pub tokenizer: std::collections::BTreeMap<String, String>,
+    /// Ordered token, label and image digest.
+    pub dataset_sha256: String,
+    /// Maximum tokens passed to the teacher per example.
+    pub max_seq_len: usize,
+    /// Exact IEEE representation of the distillation temperature.
+    pub temperature_bits: u32,
+}
+
 /// Metadata for the logit cache.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct CacheMetadata {
+    /// Absent on legacy caches, which cannot establish input equivalence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<TeacherInputs>,
     /// Number of cached sequences.
     pub num_sequences: usize,
     /// Compression method.
@@ -856,6 +874,7 @@ pub struct CacheMetadata {
 impl Default for CacheMetadata {
     fn default() -> Self {
         Self {
+            inputs: None,
             num_sequences: 0,
             compression: "none".to_string(),
             top_k: 128,
@@ -888,7 +907,7 @@ impl LogitCache {
         std::fs::create_dir_all(&cache_dir)?;
 
         let metadata_path = cache_dir.join("metadata.json");
-        let metadata = if metadata_path.exists() {
+        let mut metadata = if metadata_path.exists() {
             let file = File::open(&metadata_path)?;
             serde_json::from_reader(file).map_err(DistillError::json)?
         } else {
@@ -906,13 +925,47 @@ impl LogitCache {
             let paths: Vec<PathBuf> = existing_shards.into_iter().map(|(_, p)| p).collect();
             Some(ShardedLogitCacheReader::open_files(&paths)?)
         };
+        // A crash can leave committed shards ahead of metadata.json. Only
+        // recover a bound writer. A read-only open still requires finalization.
+        if metadata.inputs.is_some()
+            && let Some(reader) = &reader
+            && let Some(&last) = reader.index.keys().max()
+            && last >= metadata.num_sequences
+        {
+            let record = reader.read_compressed(last)?;
+            use CompressedLogits::*;
+            let shape = match &record {
+                Full { shape, .. }
+                | Int8 { shape, .. }
+                | Int4 { shape, .. }
+                | Int8PerToken { shape, .. }
+                | Int4PerToken { shape, .. }
+                | TopKSparse { shape, .. }
+                | Sampled { shape, .. } => shape,
+                TopK { .. } => {
+                    return Err(DistillError::LogitCache(
+                        "cannot recover a legacy shard without a vocabulary size".into(),
+                    ));
+                }
+            };
+            let (_, vocab) = token_layout(shape)?;
+            if metadata.vocab_size != 0 && metadata.vocab_size != vocab {
+                return Err(DistillError::LogitCache(
+                    "inconsistent shard vocabulary".into(),
+                ));
+            }
+            metadata.vocab_size = vocab;
+            metadata.num_sequences = last
+                .checked_add(1)
+                .ok_or_else(|| DistillError::LogitCache("shard sequence ID overflow".into()))?;
+        }
         let writer = ShardedLogitCacheWriter::new(&cache_dir)?;
 
         Ok(Self {
             cache_dir,
             compression,
             top_k,
-            sampling_temperature: 1.0,
+            sampling_temperature: metadata.sampling_temperature,
             metadata,
             sharded_reader: RwLock::new(reader),
             sharded_writer: Mutex::new(Some(writer)),
@@ -1225,6 +1278,57 @@ impl LogitCache {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .is_some()
+    }
+
+    /// Check the requested encoding even when the cache was opened read-only.
+    pub fn validate_encoding(&self, compression: &CompressionMethod, top_k: usize) -> Result<()> {
+        if self.metadata.compression != compression_name(compression)
+            || self.metadata.top_k != top_k
+        {
+            return Err(DistillError::LogitCache(format!(
+                "requested {} (k={top_k}), cached {} (k={})",
+                compression_name(compression),
+                self.metadata.compression,
+                self.metadata.top_k
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuse to relabel existing shards or mix targets from different runs.
+    /// Persist the binding before writing the first shard so a stopped job can resume.
+    pub fn bind_inputs(&mut self, inputs: TeacherInputs) -> Result<()> {
+        let mismatch = || {
+            DistillError::LogitCache(
+                "teacher cache provenance missing or incompatible, choose a new cache directory"
+                    .into(),
+            )
+        };
+        self.validate_encoding(&self.compression, self.top_k)?;
+        if let Some(saved) = &self.metadata.inputs {
+            if saved != &inputs
+                || self.metadata.sampling_temperature.to_bits() != inputs.temperature_bits
+            {
+                return Err(mismatch());
+            }
+            return Ok(());
+        }
+        if self.metadata.num_sequences != 0
+            || self.is_sharded()
+            || self.cache_dir.join("metadata.json").exists()
+            || std::fs::read_dir(&self.cache_dir)?.any(|entry| {
+                entry.map_or(true, |e| {
+                    e.file_name().to_string_lossy().starts_with("seq_")
+                })
+            })
+        {
+            return Err(mismatch());
+        }
+        self.sampling_temperature = f32::from_bits(inputs.temperature_bits);
+        self.metadata.sampling_temperature = self.sampling_temperature;
+        self.metadata.max_seq_len = inputs.max_seq_len;
+        self.metadata.inputs = Some(inputs);
+        self.save_metadata()
     }
 
     /// Update metadata.
@@ -2340,6 +2444,50 @@ mod tests {
     use serial_test::serial;
 
     #[test]
+    fn teacher_inputs_survive_reopen_and_reject_stale_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = TeacherInputs {
+            teacher: [("model".into(), "v1".into())].into(),
+            tokenizer: [("tokenizer".into(), "v1".into())].into(),
+            dataset_sha256: "ordered".into(),
+            max_seq_len: 64,
+            temperature_bits: 0.7_f32.to_bits(),
+        };
+        let open = |k| LogitCache::new(dir.path(), CompressionMethod::TopK, k).unwrap();
+        open(3).bind_inputs(inputs.clone()).unwrap();
+        let mut reopened = open(3);
+        reopened.bind_inputs(inputs.clone()).unwrap();
+        assert_eq!(reopened.sampling_temperature, 0.7);
+        let reader = LogitCache::load(dir.path()).unwrap();
+        assert!(
+            reader
+                .validate_encoding(&CompressionMethod::Sampled, 3)
+                .is_err()
+        );
+        assert!(
+            reader
+                .validate_encoding(&CompressionMethod::TopK, 4)
+                .is_err()
+        );
+        assert!(open(4).bind_inputs(inputs.clone()).is_err());
+        let logits = Array::from_slice(&[1f32, 2., 3., 4.], &[1, 1, 4]);
+        reopened.cache_sequence(0, &logits).unwrap();
+        reopened.flush().unwrap();
+        drop(reopened);
+        let mut recovered = open(3);
+        recovered.bind_inputs(inputs.clone()).unwrap();
+        assert_eq!(recovered.metadata().num_sequences, 1);
+        assert_eq!(recovered.metadata().vocab_size, 4);
+        assert!(recovered.has_sequence(0));
+        let mut changed = inputs.clone();
+        changed.dataset_sha256 = "reordered".into();
+        assert!(open(3).bind_inputs(changed).is_err());
+        let mut changed = inputs;
+        changed.temperature_bits = 1.0_f32.to_bits();
+        assert!(open(3).bind_inputs(changed).is_err());
+    }
+
+    #[test]
     #[serial]
     fn sparse_constructors_reject_invalid_layouts_before_collation() {
         let probs = Array::from_f32_slice(&[1.0], &[1, 1]);
@@ -2729,6 +2877,7 @@ mod tests {
     fn logit_cache_falls_back_to_legacy_per_sequence_files() {
         let dir = tempfile::tempdir().unwrap();
         let meta = CacheMetadata {
+            inputs: None,
             num_sequences: 1,
             compression: "top_k".to_string(),
             top_k: 2,

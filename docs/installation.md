@@ -51,22 +51,30 @@ The formula builds the command line from source against the MLX revision PMetal 
 Each [release](https://github.com/Epistates/pmetal/releases) carries a code-signed `pmetal-<version>-aarch64-apple-darwin.tar.gz` with the binary and the `mlx.metallib` it was built with (the binary embeds a copy as well), a checksum file, and the desktop app as a DMG. The binary includes `pmetal serve` and `pmetal mcp`.
 
 ```bash
-gh release download v0.9.2 --repo Epistates/pmetal --pattern 'pmetal-*-aarch64-apple-darwin.tar.gz*'
-shasum -a 256 -c pmetal-v0.9.2-aarch64-apple-darwin.tar.gz.sha256
-tar xzf pmetal-v0.9.2-aarch64-apple-darwin.tar.gz
-sudo install -m 755 pmetal-v0.9.2-aarch64-apple-darwin /usr/local/bin/pmetal
-pmetal --version
+(
+set -e
+cd "$(mktemp -d)"
+tag=$(gh release view --repo Epistates/pmetal --json tagName --jq .tagName)
+archive="pmetal-${tag}-aarch64-apple-darwin.tar.gz"
+gh release download "$tag" --repo Epistates/pmetal --pattern "$archive" --pattern "$archive.sha256"
+shasum -a 256 -c "$archive.sha256"
+tar xzf "$archive" pmetal mlx.metallib
+sudo mkdir -p /usr/local/bin
+sudo install -m 755 pmetal /usr/local/bin/pmetal
+sudo install -m 644 mlx.metallib /usr/local/bin/mlx.metallib
+/usr/local/bin/pmetal --version
+)
 ```
 
-Or download the tarball from the release page in a browser and run the last two commands.
+The commands above require the GitHub CLI (`gh`). For a user-local installation from a checkout, run `sh packaging/install.sh`. This downloads and verifies the latest release and installs both files in `~/.local/bin`.
 
 ## Install from crates.io
 
 ```bash
 # CLI, TUI, Neural Engine and distributed training, plus the server and the MCP server
-cargo install pmetal --features serve,mcp
+cargo install pmetal --features product
 
-# Without the server and the MCP server
+# Text training and inference CLI
 cargo install pmetal
 ```
 
@@ -77,8 +85,8 @@ MLX is linked statically into a release build, so the installed binary does not 
 ```bash
 git clone https://github.com/epistates/pmetal.git && cd pmetal
 
-# Release build (default features: CLI, TUI, trainer, LoRA, merge, vocoder, speech, image, ANE, distributed)
-cargo build --release --features serve,mcp
+# Complete release build with media, dashboard, serving and distributed support
+cargo build --release --features product
 
 # Build without the Neural Engine
 cargo build --release --no-default-features --features dashboard,trainer,lora,merge
@@ -145,7 +153,7 @@ pip install maturin
 maturin develop --profile wheel
 ```
 
-`just build-wheel` builds the wheel the way a release ships it (MLX linked statically, the command line and the metallib inside the package) into `target/wheels/`. The `wheel` profile unwinds on a Rust panic so Python sees an exception; the plain release profile aborts the interpreter.
+`just build-wheel` builds the wheel the way a release ships it (MLX linked statically, the command line and the metallib inside the package) into `target/wheels/`. The extension uses the unwinding `wheel` profile so Python can handle Rust panics as exceptions. Release builds set `PMETAL_WHEEL_CLI_DIR` to the extracted CLI archive directory to ship the same executable in all three distributions.
 
 Then in Python:
 

@@ -24,8 +24,10 @@ use crate::expert_layout::{ExpertComponent, ExpertPackKind, ExpertPackLayout, Pa
 use anyhow::{Context, Result, bail};
 
 mod layout;
+pub(crate) use layout::ShardReader;
 mod pack;
 mod quantize;
+pub(crate) mod stream;
 mod util;
 
 #[allow(unused_imports)]

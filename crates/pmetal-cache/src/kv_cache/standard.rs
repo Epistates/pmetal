@@ -46,8 +46,8 @@ pub struct TwoSegmentKv {
 pub struct KVCache {
     /// Configuration.
     config: KVCacheConfig,
-    /// The window of a sliding or rotating mode.
-    window: Option<Window>,
+    /// At least one layer can evict history.
+    windowed: bool,
     /// Per-layer dense entries.
     layer_caches: Vec<DenseLayer>,
     /// Identifier of the frozen shared prefix when two-segment mode is active.
@@ -90,11 +90,18 @@ impl KVCache {
         };
         let turboquant_layers = match config.mode {
             CacheMode::TurboQuant { config: turboquant } => {
-                // One set of rotations and codebooks for every layer.
-                let shared = TurboShared::new(config.head_dim, config.value_head_dim, turboquant);
+                // Reuse rotations for layers of equal width. Gemma 4 local
+                // and global heads can have different dimensions.
+                let mut shared = std::collections::HashMap::new();
                 Some(
                     (0..config.num_layers)
-                        .map(|_| TurboLayer::new(turboquant, &shared))
+                        .map(|i| {
+                            let (_, k, v) = config.layer_shape(i);
+                            let tables = shared
+                                .entry((k, v))
+                                .or_insert_with(|| TurboShared::new(k, v, turboquant));
+                            TurboLayer::new(turboquant, tables)
+                        })
                         .collect(),
                 )
             }
@@ -102,7 +109,7 @@ impl KVCache {
         };
 
         Self {
-            window: Window::of(config.mode),
+            windowed: Window::of(config.mode).is_some() || config.layer_windows().is_some(),
             config,
             layer_caches,
             shared_prefix_id: None,
@@ -160,7 +167,8 @@ impl KVCache {
         let layer_caches = self
             .layer_caches
             .iter()
-            .map(|layer| layer.repeat_batch(n, self.window))
+            .enumerate()
+            .map(|(i, layer)| layer.repeat_batch(n, self.config.layer_window(i)))
             .collect::<Result<Vec<_>, _>>()?;
         let quantized_layers = match &self.quantized_layers {
             Some(layers) => Some(
@@ -188,7 +196,8 @@ impl KVCache {
         } else {
             self.layer_caches
                 .iter()
-                .map(|layer| layer.retained(self.window))
+                .enumerate()
+                .map(|(i, layer)| layer.retained(self.config.layer_window(i)))
                 .max()
                 .unwrap_or(0)
         }
@@ -274,25 +283,26 @@ impl KVCache {
         } else {
             // Un-compacted windowed layers can roll back up to `max_rollback`
             // (`self.seen`), which may exceed `window.size()` (`self.seq_len()`).
-            let mut trimmed = if self.window.is_some() {
+            let mut trimmed = if self.windowed {
                 n.min(self.total_tokens)
             } else {
                 n.min(current_seq)
             };
-            if let Some(window) = self.window {
+            if self.windowed {
                 // Every layer must give back the same count.
                 trimmed = self
                     .layer_caches
                     .iter()
-                    .filter(|layer| !layer.is_empty())
-                    .map(|layer| layer.max_rollback(Some(window)))
+                    .enumerate()
+                    .filter(|(_, layer)| !layer.is_empty())
+                    .map(|(i, layer)| layer.max_rollback(self.config.layer_window(i)))
                     .fold(trimmed, usize::min);
             }
             if trimmed == 0 {
                 return 0;
             }
-            for layer in &mut self.layer_caches {
-                layer.rollback(trimmed, self.window);
+            for (i, layer) in self.layer_caches.iter_mut().enumerate() {
+                layer.rollback(trimmed, self.config.layer_window(i));
             }
             trimmed
         };
@@ -312,10 +322,7 @@ impl KVCache {
     /// already holds a frozen shared prefix (avoiding copy-on-write on
     /// multi-turn saves).
     pub fn freeze_shared_prefix(&mut self, prefix_id: u64) {
-        if self.window.is_some()
-            || self.quantized_layers.is_some()
-            || self.turboquant_layers.is_some()
-        {
+        if self.windowed || self.quantized_layers.is_some() || self.turboquant_layers.is_some() {
             return;
         }
         if self.shared_prefix_id.is_some()
@@ -325,7 +332,7 @@ impl KVCache {
         }
         let mut froze_any = false;
         for layer in &mut self.layer_caches {
-            layer.freeze_as_shared_prefix(self.window);
+            layer.freeze_as_shared_prefix(None);
             froze_any |= layer.has_shared_prefix();
         }
         if froze_any {
@@ -340,7 +347,7 @@ impl KVCache {
 
     /// Whether `layer_idx` currently stores an immutable shared-prefix segment.
     pub fn is_two_segment(&self, layer_idx: usize) -> bool {
-        self.window.is_none()
+        self.config.layer_window(layer_idx).is_none()
             && self.quantized_layers.is_none()
             && self.turboquant_layers.is_none()
             && self
@@ -474,10 +481,7 @@ impl KVCache {
         tree_length: usize,
         accepted_indices: &[usize],
     ) -> Result<(), Exception> {
-        if self.quantized_layers.is_some()
-            || self.turboquant_layers.is_some()
-            || self.window.is_some()
-        {
+        if self.quantized_layers.is_some() || self.turboquant_layers.is_some() || self.windowed {
             return Err(Exception::custom(
                 "KVCache::compact_tree_suffix requires CacheMode::Standard",
             ));
@@ -576,7 +580,7 @@ impl KVCache {
         let fetched = self.layer_caches[layer_idx].update(
             new_keys,
             new_values,
-            self.window,
+            self.config.layer_window(layer_idx),
             self.config.max_seq_len,
         )?;
         if is_count_layer {
@@ -596,7 +600,7 @@ impl KVCache {
     pub fn window_mask(&self, layer_idx: usize, new_len: usize) -> Option<Array> {
         self.layer_caches
             .get(layer_idx)?
-            .window_mask(self.window, new_len)
+            .window_mask(self.config.layer_window(layer_idx), new_len)
     }
 
     /// Attend a single decode token straight to a compressed cache.
@@ -689,7 +693,22 @@ impl KVCache {
         if let Some(tq_layers) = &self.turboquant_layers {
             return tq_layers.get(layer_idx)?.current();
         }
-        self.layer_caches.get(layer_idx)?.current(self.window)
+        self.layer_caches
+            .get(layer_idx)?
+            .current(self.config.layer_window(layer_idx))
+    }
+
+    /// Read the keys visible to all queries in the most recent append.
+    /// A shared-KV layer needs the history before the first query as well
+    /// as the new keys. Returns None if that history was already evicted.
+    pub fn get_for_chunk(&self, layer_idx: usize, len: usize) -> Option<(Array, Array)> {
+        if len == 0 || len > self.rope_offset_for(layer_idx) as usize {
+            return None;
+        }
+        match self.config.layer_window(layer_idx) {
+            Some(window) => self.layer_caches.get(layer_idx)?.chunk_view(window, len),
+            None => self.get(layer_idx),
+        }
     }
 
     /// The dense key buffer of a layer, for tests that watch where it lives.
@@ -796,28 +815,37 @@ impl KVCache {
         })
     }
 
+    /// Finish the updated layer before releasing its streamed projection weights.
+    pub fn eval_layer(&self, index: usize) -> Result<(), Exception> {
+        if index >= self.config.num_layers {
+            return Err(Exception::custom(format!("KV cache has no layer {index}")));
+        }
+        self.eval_layer_unchecked(index);
+        Ok(())
+    }
+
+    fn eval_layer_unchecked(&self, index: usize) {
+        if let Some(layers) = &self.quantized_layers {
+            if let Some((pairs, _, _)) = layers[index].export_active() {
+                for (_, arr) in pairs {
+                    arr.eval();
+                }
+            }
+        } else if let Some(layers) = &self.turboquant_layers {
+            if let Some((k, v)) = layers[index].current() {
+                k.eval();
+                v.eval();
+            }
+        } else {
+            self.layer_caches[index].eval_arrays();
+        }
+    }
+
     /// Materialize all lazy MLX arrays held across layers so prefix-cache
     /// snapshots do not pin full prefill computation graphs in memory.
     pub fn eval(&self) {
-        if let Some(ref q_layers) = self.quantized_layers {
-            for layer in q_layers {
-                if let Some((pairs, _, _)) = layer.export_active() {
-                    for (_, arr) in pairs {
-                        arr.eval();
-                    }
-                }
-            }
-        } else if let Some(ref tq_layers) = self.turboquant_layers {
-            for layer in tq_layers {
-                if let Some((k, v)) = layer.current() {
-                    k.eval();
-                    v.eval();
-                }
-            }
-        } else {
-            for layer in &self.layer_caches {
-                layer.eval_arrays();
-            }
+        for index in 0..self.config.num_layers {
+            self.eval_layer_unchecked(index);
         }
     }
 
@@ -913,13 +941,13 @@ impl KVCache {
                         ] {
                             if arr.ndim() != 4
                                 || arr.dim(0) <= 0
-                                || arr.dim(1) != config.num_kv_heads as i32
+                                || arr.dim(1) != config.layer_shape(idx).0 as i32
                                 || (arr.dim(2) as usize) < offset
                             {
                                 return Err(Exception::custom(format!(
                                     "KV cache import: invalid shape {:?} for kv.l{idx}.{name} (offset={offset}, heads={})",
                                     arr.shape(),
-                                    config.num_kv_heads
+                                    config.layer_shape(idx).0
                                 )));
                             }
                         }
@@ -959,17 +987,18 @@ impl KVCache {
                                     ))
                                 })
                         };
+                        let (heads, kd, vd) = config.layer_shape(idx);
                         let k = req("k")?;
                         let v = req("v")?;
                         if k.ndim() != 4
                             || v.ndim() != 4
                             || k.dim(0) <= 0
                             || k.dim(0) != v.dim(0)
-                            || k.dim(1) != config.num_kv_heads as i32
-                            || v.dim(1) != config.num_kv_heads as i32
+                            || k.dim(1) != heads as i32
+                            || v.dim(1) != heads as i32
                             || k.dim(2) != v.dim(2)
-                            || k.dim(3) != config.head_dim as i32
-                            || v.dim(3) != config.value_head_dim as i32
+                            || k.dim(3) != kd as i32
+                            || v.dim(3) != vd as i32
                             || filled > k.dim(2) as usize
                             || filled > seen
                             || evicted > seen

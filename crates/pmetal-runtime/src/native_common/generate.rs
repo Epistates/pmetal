@@ -93,19 +93,47 @@ pub fn run_benchmark_trial<W, C>(
     prefill_chunk: usize,
     prepare_cache: impl FnMut(&mut C),
     forward_step_last: impl FnMut(&W, &InlineArray, &mut C) -> InlineArray,
-    mut forward_step: impl FnMut(&W, &InlineArray, &mut C) -> InlineArray,
+    forward_step: impl FnMut(&W, &InlineArray, &mut C) -> InlineArray,
 ) -> BenchmarkTrial {
-    crate::inline_array::reset_peak_memory();
-
-    let prompt_tic = std::time::Instant::now();
-    let (first_tok, mut sampler) = crate::decode::prefill_first_token_chunked(
+    run_benchmark_with_prefill(
+        tag,
+        model_dtype,
         weights,
         cache,
         prompt_ids,
-        SamplingParams::new(0.0),
-        prefill_chunk,
-        forward_step_last,
-    );
+        generation_tokens,
+        prepare_cache,
+        |w, c, ids, params| {
+            crate::decode::prefill_first_token_chunked(
+                w,
+                c,
+                ids,
+                params,
+                prefill_chunk,
+                forward_step_last,
+            )
+        },
+        forward_step,
+    )
+}
+
+/// Time the same prefill entry point as inference, including engine-specific
+/// cache materialization and first-token sampling.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_benchmark_with_prefill<W, C>(
+    tag: &str,
+    model_dtype: i32,
+    weights: &W,
+    cache: &mut C,
+    prompt_ids: &[u32],
+    generation_tokens: usize,
+    prepare_cache: impl FnMut(&mut C),
+    prefill: impl FnOnce(&W, &mut C, &[u32], SamplingParams) -> (u32, DecodeSampler),
+    mut forward_step: impl FnMut(&W, &InlineArray, &mut C) -> InlineArray,
+) -> BenchmarkTrial {
+    crate::inline_array::reset_peak_memory();
+    let prompt_tic = std::time::Instant::now();
+    let (first_tok, mut sampler) = prefill(weights, cache, prompt_ids, SamplingParams::new(0.0));
     let primed = crate::decode::prime_generation(
         tag,
         model_dtype,

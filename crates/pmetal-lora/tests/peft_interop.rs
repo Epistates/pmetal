@@ -1,10 +1,8 @@
 //! Adapters in the PEFT layout: what is written, what is read, and that they
 //! round-trip.
 //!
-//! The tests that need `peft` itself (an adapter it wrote, loaded here; one
-//! written here, loaded there) are `#[ignore]`d and read a directory named by
-//! `PMETAL_PEFT_ORACLE`, which a script builds with `transformers` and `peft`
-//! (see `oracle_agrees_with_peft`).
+//! Run `uv run --python 3.12 scripts/check_peft_interop.py` to generate the Python fixtures,
+//! run the ignored test, and load PMetal's saved adapters back into PEFT.
 
 use crate::common;
 
@@ -291,9 +289,8 @@ fn full_module_names_select_their_modules() {
 /// Agreement with `peft`, both ways, on a tiny Llama. Run with
 /// `PMETAL_PEFT_ORACLE` set to a directory holding:
 ///
-/// - `base/`: a `transformers` Llama (`config.json`, `model.safetensors`,
-///   `logits.safetensors` for the base model) with the tiny config of the
-///   `llama` case in `common`, float32;
+/// - `base/`: a `transformers` Llama (`config.json`, `model.safetensors`)
+///   using the tiny float32 `llama` case in `common`;
 /// - `lora/`, `rslora/`, `dora/`: `peft` adapters on it (rank 8, alpha 24,
 ///   `target_modules="all-linear"`, with every tensor randomised) saved with
 ///   `save_pretrained`, each with a `logits.safetensors` of the adapted
@@ -323,7 +320,7 @@ fn oracle_agrees_with_peft() {
         let want = load_safetensors_map(dir.join("logits.safetensors")).unwrap()["logits"].clone();
         let diff = max_abs_diff(&got, &want);
         println!("{variant}: max |logit difference| against peft = {diff:.3e}");
-        assert!(diff < 2e-3, "{variant}: {diff}");
+        assert!(diff < 1e-5, "{variant}: {diff}");
 
         // The other way: this adapter, written here, for peft to load.
         let out = root.join(format!("rust_{variant}"));

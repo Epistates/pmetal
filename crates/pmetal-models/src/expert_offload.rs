@@ -44,6 +44,7 @@ use pmetal_runtime::compat::{Array, Dtype, Exception, nn, ops};
 use pmetal_runtime::native_moe::{GateUp, switch_glu, switch_glu_gated_input, switch_mlp};
 use pmetal_runtime::native_weight::{LayerWeight, QuantParams};
 
+use crate::architectures::minimax_m3::{MiniMaxM3Config, stream::ExpertStream};
 use crate::expert_io::ExpertOffloadContext;
 use crate::expert_layout::{ExpertComponent, ExpertPackKind, ExpertPackLayout, PackedBits};
 use crate::expert_prefetch::{
@@ -52,10 +53,12 @@ use crate::expert_prefetch::{
 };
 use crate::gguf_expert_stream::{GgufExpertStreamSource, gguf_file_has_streamable_experts};
 use crate::offload_plan::HardwareProfile;
+use crate::pack_experts::stream::{Direct, Encoding, Order};
 
 /// Apple Silicon's page size: slabs are aligned to it and a whole number of
 /// pages long, which is what lets MLX wrap them without a copy.
-const PAGE: usize = 16384;
+pub(crate) const PAGE: usize = 16384;
+pub(crate) const RETAINED_SLABS: usize = 4;
 
 /// The most expert bytes one slab holds by default ([`SLAB_BYTES_ENV_VAR`] sets it). A pass whose routing
 /// reaches more experts than fit runs in token windows, each with the experts
@@ -224,6 +227,12 @@ pub struct ExpertReadStats {
     pub prefetch_hits: u64,
     /// Expert lookups where a prefetch slab existed for the layer but did not contain the expert.
     pub prefetch_misses: u64,
+    /// Bytes copied from ready predictions, including repeated consumers.
+    pub prefetch_served_bytes: u64,
+    /// Predicted bytes still pending at demand, including queued reads.
+    pub prefetch_late_bytes: u64,
+    /// Logical bytes in predictions accepted by the worker queue.
+    pub prefetch_requested_bytes: u64,
 }
 
 impl ExpertReadStats {
@@ -255,6 +264,9 @@ struct ReadCounters {
     cache_misses: AtomicU64,
     prefetch_hits: AtomicU64,
     prefetch_misses: AtomicU64,
+    prefetch_served_bytes: AtomicU64,
+    prefetch_late_bytes: AtomicU64,
+    prefetch_requested_bytes: AtomicU64,
 }
 
 /// Where the time of one offloaded layer went, for the profile.
@@ -334,10 +346,9 @@ impl SlabPool {
         free.push(slab);
         // A model whose layers differ in how many experts they route to would
         // otherwise keep every size it ever needed.
-        const KEEP: usize = 4;
-        if free.len() > KEEP {
+        if free.len() > RETAINED_SLABS {
             free.sort_by_key(|s| std::cmp::Reverse(s.capacity));
-            for raw in free.split_off(KEEP) {
+            for raw in free.split_off(RETAINED_SLABS) {
                 raw.free();
             }
         }
@@ -710,8 +721,35 @@ impl ExpertCache {
 }
 
 #[derive(Debug)]
+enum ShardSource {
+    MiniMax(ExpertStream),
+    Direct(Direct),
+}
+
+impl ShardSource {
+    /// # Safety
+    /// Slots must name disjoint, live writable records in dst until return.
+    #[allow(unsafe_code)]
+    unsafe fn read_slots(
+        &self,
+        layer: usize,
+        slots: &[(usize, usize)],
+        dst: *mut u8,
+    ) -> std::io::Result<()> {
+        // SAFETY: both implementations have the same record ownership contract.
+        unsafe {
+            match self {
+                Self::MiniMax(src) => src.read_slots(layer, slots, dst),
+                Self::Direct(src) => src.read_slots(layer, slots, dst),
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 enum ExpertSource {
     Packed(Box<ExpertOffloadContext>),
+    Shards(Arc<ShardSource>),
     Gguf(Arc<GgufExpertStreamSource>),
 }
 
@@ -762,8 +800,30 @@ impl OffloadedExperts {
     /// Open packed experts in `dir` (or a streamable `.gguf` MoE file/dir when no
     /// `layout.json` is present) with explicit slab, cache, and prefetch options.
     pub fn open_with_options(dir: &Path, options: ExpertOffloadOptions) -> std::io::Result<Self> {
-        if !dir.join("layout.json").exists() && gguf_file_has_streamable_experts(dir) {
+        if !dir.join("layout.json").exists()
+            && !dir.join("model.safetensors").is_file()
+            && !dir.join("model.safetensors.index.json").is_file()
+            && gguf_file_has_streamable_experts(dir)
+        {
             return Self::open_gguf(dir, options);
+        }
+        if !dir.join("layout.json").exists()
+            && (dir.join("model.safetensors").is_file()
+                || dir.join("model.safetensors.index.json").is_file())
+        {
+            let (source, layout, params) = Direct::open(dir).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("direct expert stream: {e:#}"),
+                )
+            })?;
+            return Ok(Self::with_source(
+                ExpertSource::Shards(Arc::new(ShardSource::Direct(source))),
+                layout,
+                params,
+                dir,
+                options,
+            ));
         }
         let ctx = ExpertOffloadContext::new(dir)?;
         let layout = ctx.layout.clone();
@@ -784,6 +844,38 @@ impl OffloadedExperts {
                 ),
             ));
         }
+        Ok(Self::with_source(
+            ExpertSource::Packed(Box::new(ctx)),
+            layout,
+            params,
+            dir,
+            options,
+        ))
+    }
+
+    pub(crate) fn open_minimax(
+        dir: &Path,
+        config: &MiniMaxM3Config,
+        options: ExpertOffloadOptions,
+    ) -> Result<Arc<Self>, Exception> {
+        let (source, layout) = ExpertStream::open(dir, config)
+            .map_err(|e| Exception::custom(format!("MiniMax expert stream: {e:#}")))?;
+        Ok(Arc::new(Self::with_source(
+            ExpertSource::Shards(Arc::new(ShardSource::MiniMax(source))),
+            layout,
+            QuantParams::defaults_for(QuantizedMode::Nvfp4),
+            dir,
+            options,
+        )))
+    }
+
+    fn with_source(
+        source: ExpertSource,
+        layout: ExpertPackLayout,
+        params: QuantParams,
+        dir: &Path,
+        options: ExpertOffloadOptions,
+    ) -> Self {
         let cache = ExpertCache::new(
             layout.expert_size,
             options.cache_bytes,
@@ -819,8 +911,8 @@ impl OffloadedExperts {
             .is_some()
             .then(|| Mutex::new(MarkovExpertPredictor::new()));
         let (layer_ordinals, next_moe_layer) = build_layer_topology(&layout.moe_layer_indices);
-        Ok(Self {
-            source: ExpertSource::Packed(Box::new(ctx)),
+        Self {
+            source,
             layout,
             slabs: Arc::new(SlabPool::default()),
             slab_bytes: options.slab_bytes,
@@ -832,7 +924,7 @@ impl OffloadedExperts {
             prefetcher,
             layer_ordinals,
             next_moe_layer,
-        })
+        }
     }
 
     /// Open a `.gguf` MoE file (or directory containing a single `.gguf`) for
@@ -932,7 +1024,7 @@ impl OffloadedExperts {
     pub fn gguf_source(&self) -> Option<&Arc<GgufExpertStreamSource>> {
         match &self.source {
             ExpertSource::Gguf(src) => Some(src),
-            ExpertSource::Packed(_) => None,
+            ExpertSource::Packed(_) | ExpertSource::Shards(_) => None,
         }
     }
 
@@ -950,6 +1042,12 @@ impl OffloadedExperts {
             pinned_bytes,
             prefetch_hits: self.counters.prefetch_hits.load(Ordering::Relaxed),
             prefetch_misses: self.counters.prefetch_misses.load(Ordering::Relaxed),
+            prefetch_served_bytes: self.counters.prefetch_served_bytes.load(Ordering::Relaxed),
+            prefetch_late_bytes: self.counters.prefetch_late_bytes.load(Ordering::Relaxed),
+            prefetch_requested_bytes: self
+                .counters
+                .prefetch_requested_bytes
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -984,6 +1082,15 @@ impl OffloadedExperts {
         self.counters.cache_misses.store(0, Ordering::Relaxed);
         self.counters.prefetch_hits.store(0, Ordering::Relaxed);
         self.counters.prefetch_misses.store(0, Ordering::Relaxed);
+        self.counters
+            .prefetch_served_bytes
+            .store(0, Ordering::Relaxed);
+        self.counters
+            .prefetch_late_bytes
+            .store(0, Ordering::Relaxed);
+        self.counters
+            .prefetch_requested_bytes
+            .store(0, Ordering::Relaxed);
     }
 
     /// The layout of the packed files.
@@ -1205,11 +1312,25 @@ impl OffloadedExperts {
         weights: &Array,
         mut eval_window: impl FnMut(&Arc<Slab>, usize, &Array, &Array, &Array) -> Array,
     ) -> Result<(Array, OffloadTimings), Exception> {
-        let ExpertSource::Packed(ctx) = &self.source else {
+        if matches!(self.source, ExpertSource::Gguf(_)) {
             return Err(Exception::custom(
                 "packed expert slab path invoked on a GGUF stream source",
             ));
         };
+        if x_flat.ndim() != 2
+            || inds.ndim() != 2
+            || inds.shape() != weights.shape()
+            || x_flat.dim(0) != inds.dim(0)
+            || x_flat.dim(1) as usize != self.layout().hidden_dim
+        {
+            return Err(Exception::custom(format!(
+                "expert layer {layer_idx} expects hidden width {} and matching routes, got input {:?}, ids {:?}, weights {:?}",
+                self.layout().hidden_dim,
+                x_flat.shape(),
+                inds.shape(),
+                weights.shape()
+            )));
+        }
         let (tokens, top_k) = (x_flat.dim(0) as usize, inds.dim(1) as usize);
         let inds_u32 = inds.as_dtype(Dtype::Uint32.as_i32());
         inds_u32.eval();
@@ -1222,13 +1343,28 @@ impl OffloadedExperts {
         }
 
         let expert_size = self.layout.expert_size;
-        let max_slots = (self.slab_bytes / expert_size).max(top_k);
+        // NVFP4 global factors were read once at open, not on each miss.
+        let read_bytes = if matches!(&self.source, ExpertSource::Shards(src) if matches!(src.as_ref(),ShardSource::MiniMax(_)))
+        {
+            expert_size - 3 * size_of::<f32>()
+        } else {
+            expert_size
+        };
+        let max_slots = (self.slab_bytes.min(i32::MAX as usize - PAGE) / expert_size).max(top_k);
+        if max_slots > (i32::MAX as usize - PAGE) / expert_size {
+            return Err(Exception::custom("expert route exceeds MLX slab limit"));
+        }
         let mut timings = OffloadTimings::default();
         let mut outputs = Vec::new();
-        let mut prefetched = self
+        let (prefetched, late) = self
             .prefetcher
             .as_ref()
-            .and_then(|pf| pf.take_prefetched(layer_idx));
+            .map_or((None, 0), |pf| pf.take_at_demand(layer_idx));
+        if late > 0 {
+            self.counters
+                .prefetch_late_bytes
+                .fetch_add(late.saturating_mul(read_bytes) as u64, Ordering::Relaxed);
+        }
         let mut observed_experts: Vec<usize> = Vec::new();
         for (start, end) in token_windows(&chosen, top_k, max_slots) {
             let window = &chosen[start * top_k..end * top_k];
@@ -1289,8 +1425,18 @@ impl OffloadedExperts {
                     // SAFETY: `slab` holds `experts.len() * expert_size` bytes, every miss slot is
                     // distinct and within bounds, and nothing else reads `slab` yet.
                     #[allow(unsafe_code)]
-                    unsafe { ctx.read_experts_into_slots(layer_idx, &misses, slab.ptr.as_ptr()) }
-                        .map_err(|e| {
+                    unsafe {
+                        match &self.source {
+                            ExpertSource::Packed(ctx) => {
+                                ctx.read_experts_into_slots(layer_idx, &misses, slab.ptr.as_ptr())
+                            }
+                            ExpertSource::Shards(src) => {
+                                src.read_slots(layer_idx, &misses, slab.ptr.as_ptr())
+                            }
+                            ExpertSource::Gguf(_) => unreachable!(),
+                        }
+                    }
+                    .map_err(|e| {
                         Exception::custom(format!("expert pread layer {layer_idx}: {e}"))
                     })?;
 
@@ -1316,14 +1462,23 @@ impl OffloadedExperts {
                 // SAFETY: the slab holds `experts.len() * expert_size` bytes, and
                 // nothing else has it until the arrays below are built.
                 #[allow(unsafe_code)]
-                unsafe { ctx.read_experts_into(layer_idx, &experts_usize, slab.ptr.as_ptr()) }
-                    .map_err(|e| {
-                        Exception::custom(format!("expert pread layer {layer_idx}: {e}"))
-                    })?;
+                unsafe {
+                    match &self.source {
+                        ExpertSource::Packed(ctx) => {
+                            ctx.read_experts_into(layer_idx, &experts_usize, slab.ptr.as_ptr())
+                        }
+                        ExpertSource::Shards(src) => src.read_slots(
+                            layer_idx,
+                            &experts_usize.into_iter().enumerate().collect::<Vec<_>>(),
+                            slab.ptr.as_ptr(),
+                        ),
+                        ExpertSource::Gguf(_) => unreachable!(),
+                    }
+                }
+                .map_err(|e| Exception::custom(format!("expert pread layer {layer_idx}: {e}")))?;
                 (0, experts.len())
             };
-            // Drop prefetched bytes after the first window consumes them.
-            prefetched = None;
+
             let read_us = read_start.elapsed().as_micros() as u64;
             timings.read_us += read_us;
             timings.experts_read += misses_len;
@@ -1332,7 +1487,7 @@ impl OffloadedExperts {
                 .fetch_add(misses_len as u64, Ordering::Relaxed);
             self.counters
                 .bytes
-                .fetch_add((misses_len * expert_size) as u64, Ordering::Relaxed);
+                .fetch_add((misses_len * read_bytes) as u64, Ordering::Relaxed);
             self.counters.read_us.fetch_add(read_us, Ordering::Relaxed);
             self.counters
                 .cache_hits
@@ -1341,6 +1496,9 @@ impl OffloadedExperts {
                 .cache_misses
                 .fetch_add(misses_len as u64, Ordering::Relaxed);
             if pf_hits > 0 {
+                self.counters
+                    .prefetch_served_bytes
+                    .fetch_add((pf_hits * read_bytes) as u64, Ordering::Relaxed);
                 self.counters
                     .prefetch_hits
                     .fetch_add(pf_hits as u64, Ordering::Relaxed);
@@ -1356,7 +1514,7 @@ impl OffloadedExperts {
                     ctrl.record_access(true, 0);
                 }
                 for _ in 0..misses_len {
-                    ctrl.record_access(false, expert_size as u64);
+                    ctrl.record_access(false, read_bytes as u64);
                 }
                 let budget = ctrl.recommended_budget_bytes();
                 drop(ctrl);
@@ -1378,7 +1536,12 @@ impl OffloadedExperts {
                     slice_axis(weights, 0, start as i32, end as i32),
                 )
             };
-            outputs.push(eval_window(&slab, experts.len(), &x_w, &slots, &w_w));
+            let output = eval_window(&slab, experts.len(), &x_w, &slots, &w_w);
+            // Lazy graphs would retain every slab until the full prompt is evaluated.
+            if end < tokens {
+                output.eval();
+            }
+            outputs.push(output);
         }
 
         // Update Markov routing table and schedule background prefetch for the next MoE layer.
@@ -1394,12 +1557,44 @@ impl OffloadedExperts {
             if !predicted.is_empty()
                 && let Some(pf) = &self.prefetcher
                 && let Some(&next_layer) = self.next_moe_layer.get(&layer_idx)
-                && let Some(file) = ctx.file_manager.file_for_layer(next_layer).cloned()
             {
                 let num_experts = self.layout.num_experts;
-                pf.submit_prefetch(next_layer, predicted, move |l, ex| {
-                    prefetch_packed_experts(&file, l, ex, expert_size, num_experts)
-                });
+                let requested = predicted.len().saturating_mul(read_bytes);
+                let submitted = match &self.source {
+                    ExpertSource::Packed(ctx) => ctx
+                        .file_manager
+                        .file_for_layer(next_layer)
+                        .cloned()
+                        .is_some_and(|file| {
+                            pf.submit_prefetch(next_layer, predicted, move |l, ex| {
+                                prefetch_packed_experts(&file, l, ex, expert_size, num_experts)
+                            })
+                        }),
+                    ExpertSource::Shards(src) => {
+                        let src = src.clone();
+                        pf.submit_prefetch(next_layer, predicted, move |layer_idx, experts| {
+                            let mut bytes = vec![0; experts.len() * expert_size];
+                            let slots: Vec<_> = experts.iter().copied().enumerate().collect();
+                            // SAFETY: each enumerated slot has one full writable record until read_slots returns.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                src.read_slots(layer_idx, &slots, bytes.as_mut_ptr())?
+                            };
+                            Ok(PrefetchedExpertSlab {
+                                layer_idx,
+                                experts: experts.to_vec(),
+                                expert_size,
+                                bytes,
+                            })
+                        })
+                    }
+                    ExpertSource::Gguf(_) => false,
+                };
+                if submitted {
+                    self.counters
+                        .prefetch_requested_bytes
+                        .fetch_add(requested as u64, Ordering::Relaxed);
+                }
             }
         }
 
@@ -1424,8 +1619,8 @@ impl OffloadedExperts {
         let pack = layout.bits.pack_factor() as i32;
         let group = layout.group_size as i32;
         let s = slots as i32;
-        let words = external(slab, Dtype::Uint32, 4);
-        let halves = external(slab, Dtype::Bfloat16, 2);
+        let words = || external(slab, Dtype::Uint32, 4);
+
         let part = |source: &Array, unit: usize, c: &ExpertComponent, r: i32, c_dim: i32| {
             let per_record = (stride / unit) as i32;
             let records = source
@@ -1435,8 +1630,68 @@ impl OffloadedExperts {
             let to = ((c.offset + c.size) / unit) as i32;
             slice_axis(&records, 1, from, to).reshape(&[s, r, c_dim])
         };
+        if let ExpertSource::Shards(src) = &self.source
+            && let ShardSource::Direct(source) = src.as_ref()
+        {
+            let (ty, order) = match source.encoding {
+                Encoding::Dense(t, order) => (t, Some(order)),
+                Encoding::Packed(_, t) => (t, None),
+            };
+            let unit = match ty {
+                Dtype::Uint8 => 1,
+                Dtype::Float32 => 4,
+                _ => 2,
+            };
+            let data = external(slab, ty, unit);
+            if let Some(order) = order {
+                let gate_up = w.offset == layout.record.gate_weight.offset
+                    || w.offset == layout.record.up_weight.offset;
+                let matrix = match order {
+                    Order::Transposed if gate_up => {
+                        let from = if w.offset == 0 { 0 } else { rows };
+                        data.slice(&[0], &[s * (stride / unit) as i32])
+                            .reshape(&[s, (stride / unit) as i32])
+                            .slice(&[0, 0], &[s, 2 * rows * cols])
+                            .reshape(&[s, cols, 2 * rows])
+                            .slice(&[0, 0, from], &[s, cols, from + rows])
+                    }
+                    Order::Interleaved if gate_up => {
+                        let phase = i32::from(w.offset != 0);
+                        data.slice(&[0], &[s * (stride / unit) as i32])
+                            .reshape(&[s, (stride / unit) as i32])
+                            .slice(&[0, 0], &[s, 2 * rows * cols])
+                            .reshape(&[s, rows, 2, cols])
+                            .slice(&[0, 0, phase, 0], &[s, rows, phase + 1, cols])
+                            .reshape(&[s, rows, cols])
+                            .swap_axes(-1, -2)
+                    }
+                    Order::Transposed => part(&data, unit, w, cols, rows),
+                    _ => part(&data, unit, w, rows, cols).swap_axes(-1, -2),
+                };
+                return LayerWeight::Dense(matrix);
+            }
+            return LayerWeight::Quantized {
+                weight: part(&words(), 4, w, rows, cols / pack),
+                scales: part(&data, unit, sc, rows, cols / group),
+                biases: (b.size > 0).then(|| part(&data, unit, b, rows, cols / group)),
+                tensor_scale: None,
+                params: self.params,
+            };
+        }
+        if self.params.mode == QuantizedMode::Nvfp4 {
+            let bytes = external(slab, Dtype::Uint8, 1);
+            let floats = external(slab, Dtype::Float32, 4);
+            return LayerWeight::Quantized {
+                weight: part(&words(), 4, w, rows, cols / pack),
+                scales: part(&bytes, 1, sc, rows, cols / group),
+                biases: None,
+                tensor_scale: Some(part(&floats, 4, b, 1, 1).reshape(&[s])),
+                params: self.params,
+            };
+        }
+        let halves = external(slab, Dtype::Bfloat16, 2);
         LayerWeight::Quantized {
-            weight: part(&words, 4, w, rows, cols / pack),
+            weight: part(&words(), 4, w, rows, cols / pack),
             scales: part(&halves, 2, sc, rows, cols / group),
             biases: Some(part(&halves, 2, b, rows, cols / group)),
             tensor_scale: None,

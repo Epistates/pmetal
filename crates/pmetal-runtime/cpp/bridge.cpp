@@ -776,6 +776,12 @@ void mlx_inline_norm_l2(mlx_inline_array* dst, const mlx_inline_array* a, int ax
             mlx::core::square(as_arr(a)), axis, keepdims))));
 }
 
+void mlx_inline_depends(mlx_inline_array* dst, const mlx_inline_array* value,
+                        const mlx_inline_array* dependency) {
+    BRIDGE_TRY_DST("depends", dst,
+        new (dst->buf) array(mlx::core::depends({as_arr(value)}, {as_arr(dependency)})[0]));
+}
+
 // Conv1d
 void mlx_inline_conv1d(mlx_inline_array* dst, const mlx_inline_array* input,
                          const mlx_inline_array* weight, int stride, int padding,

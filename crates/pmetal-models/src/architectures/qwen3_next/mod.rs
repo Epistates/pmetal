@@ -10,6 +10,7 @@
 //! Ported from the MLX reference implementation (Apple, 2025).
 
 pub mod ace_loop;
+mod batch;
 pub use ace_loop::{ACE_LOOP_CONTEXT, AceLoopConfig, AceLoopRuntime};
 
 use pmetal_runtime::compat::ops::{slice_axis, slice_last_from, slice_last_to};
@@ -1564,26 +1565,19 @@ pub(crate) fn attach_expert_offload_with_options(
         return Err(Exception::custom("no MoE layers found to offload"));
     }
     let experts = OffloadedExperts::open_shared_with_options(experts_dir, options)?;
+    for (layer_idx, block) in blocks.iter() {
+        experts.validate_layer(
+            *layer_idx,
+            block.num_experts as usize,
+            crate::expert_layout::ExpertPackKind::Gated,
+            experts_dir,
+        )?;
+    }
     for (layer_idx, block) in blocks.iter_mut() {
-        if !experts.layout().moe_layer_indices.contains(layer_idx) {
-            return Err(Exception::custom(format!(
-                "layer {layer_idx} is a sparse layer, but the packed experts in {} have none for it",
-                experts_dir.display()
-            )));
-        }
-        if experts.layout().num_experts != block.num_experts as usize {
-            return Err(Exception::custom(format!(
-                "the packed experts hold {} experts per layer, the model has {}",
-                experts.layout().num_experts,
-                block.num_experts
-            )));
-        }
         block.layer_idx = *layer_idx;
         block.offloaded = Some(experts.clone());
-        // The experts come from the files from here on: free the stacks.
-        block.switch_mlp.gate_proj.weight = Array::zeros_f32(&[1]);
-        block.switch_mlp.up_proj.weight = Array::zeros_f32(&[1]);
-        block.switch_mlp.down_proj.weight = Array::zeros_f32(&[1]);
+        block.packed_experts = None;
+        block.switch_mlp.attach_offload(*layer_idx, experts.clone());
         block.routed_experts_loaded = false;
     }
 

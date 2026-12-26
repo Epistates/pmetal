@@ -3262,7 +3262,7 @@ pub fn load_qwen4_exp_weights(
         ));
         key.strip_suffix(".weight").unwrap_or(&key).to_string()
     };
-    packed_linears.rename(canonical_module);
+    packed_linears.rename(canonical_module)?;
 
     let mut donor_files = if let Some(ref donor_dir) = options.ple_dir {
         let donor_files = CheckpointFiles::open(donor_dir)?;
@@ -3301,7 +3301,7 @@ pub fn load_qwen4_exp_weights(
                 crate::loader::take_packed_linears(&mut donor_weights)?
             };
             donor_packed.absorb(&mut donor_mlx);
-            donor_packed.rename(canonical_module);
+            donor_packed.rename(canonical_module)?;
 
             // Normalize donor keys onto `model.layers.*` matching canonical base keys
             // so overridden PLE weights and packed modules replace the base checkpoint.

@@ -28,6 +28,9 @@ pub const DEFAULT_MAX_INFLIGHT_WRITES: usize = 4;
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub(crate) enum ModeFingerprint {
     Standard,
+    LayerWindows {
+        windows: Vec<Option<usize>>,
+    },
     SlidingWindow {
         window_size: usize,
     },
@@ -61,6 +64,8 @@ pub(crate) struct KvConfigFingerprint {
     pub(crate) value_head_dim: usize,
     pub(crate) dtype_raw: i32,
     pub(crate) mode: ModeFingerprint,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) layer_shapes: Vec<(usize, usize, usize)>,
 }
 
 impl KvConfigFingerprint {
@@ -70,7 +75,12 @@ impl KvConfigFingerprint {
         mamba_num_layers: Option<usize>,
     ) -> Self {
         let mode = match cfg.mode {
-            CacheMode::Standard => ModeFingerprint::Standard,
+            CacheMode::Standard => match cfg.layer_windows() {
+                Some(windows) => ModeFingerprint::LayerWindows {
+                    windows: windows.to_vec(),
+                },
+                None => ModeFingerprint::Standard,
+            },
             CacheMode::SlidingWindow { window_size } => {
                 ModeFingerprint::SlidingWindow { window_size }
             }
@@ -98,6 +108,7 @@ impl KvConfigFingerprint {
             head_dim: cfg.head_dim,
             value_head_dim: cfg.value_head_dim,
             dtype_raw: cfg.dtype.as_i32(),
+            layer_shapes: cfg.layer_shapes.clone(),
             mode,
         }
     }

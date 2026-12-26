@@ -116,7 +116,7 @@ fn access_config(
         .map(|c| c.trim().to_owned())
         .filter(|c| !c.is_empty())
         .collect();
-    let mut cfg = pmetal_serve::ServeConfig::builder()
+    let cfg = pmetal_serve::ServeConfig::builder()
         .port(spec.port)
         .host(spec.host.clone())
         .max_concurrent(spec.max_concurrent)
@@ -137,15 +137,17 @@ fn access_config(
         .allowed_controls(allowed_controls)
         .build();
     #[cfg(feature = "distributed")]
-    {
+    let cfg = {
+        let mut cfg = cfg;
         cfg.disaggregated = disaggregated;
-    }
+        cfg
+    };
     Ok(cfg)
 }
 
 /// The speech model of `--tts-model`, resolved (and downloaded) now and loaded
 /// once the server is up.
-#[cfg(feature = "serve")]
+#[cfg(feature = "speech")]
 async fn speech_load(
     id: &str,
     voices: &[String],
@@ -180,6 +182,7 @@ async fn speech_load(
 
 /// The speech-to-text model `id` names (Qwen3-ASR or Cohere Transcribe 2.0),
 /// with the forced aligner `aligner` names if any, loaded behind the server.
+#[cfg(feature = "speech")]
 async fn transcription_load(
     id: &str,
     aligner: Option<&str>,
@@ -200,7 +203,7 @@ async fn transcription_load(
 
 /// The image super-resolution model `id` names, resolved now and loaded
 /// once the server is up.
-#[cfg(feature = "serve")]
+#[cfg(feature = "image")]
 async fn image_upscale_load(
     id: &str,
     quant_str: &str,
@@ -235,7 +238,7 @@ async fn image_upscale_load(
 
 /// The FLUX.1 text-to-image / edit model named by `--image-gen-model`, resolved now
 /// and loaded once the server is up.
-#[cfg(feature = "serve")]
+#[cfg(feature = "image")]
 async fn image_gen_load(
     id: &str,
     quant_str: &str,
@@ -263,7 +266,7 @@ async fn image_gen_load(
     })
 }
 
-#[cfg(feature = "serve")]
+#[cfg(feature = "music")]
 async fn music_load(
     id: &str,
     precision_str: &str,
@@ -292,7 +295,7 @@ async fn music_load(
     })
 }
 
-#[cfg(feature = "serve")]
+#[cfg(feature = "video")]
 async fn video_load(
     id: &str,
     precision_str: &str,
@@ -434,6 +437,29 @@ fn build_router_configs(
         extra_args.push("--max-seq-len".to_owned());
         extra_args.push(seq.to_string());
     }
+    if spec.auto_layers {
+        extra_args.push("--auto-layers".to_owned());
+        extra_args.extend(["--ple-offload".to_owned(), spec.ple_offload.clone()]);
+        if let Some(entries) = spec.prefix_cache_entries {
+            extra_args.extend(["--prefix-cache-entries".to_owned(), entries.to_string()]);
+        }
+        if let Some(mb) = spec.prefix_cache_mb {
+            extra_args.extend(["--prefix-cache-mb".to_owned(), mb.to_string()]);
+        }
+        if spec.pin_expert_cache {
+            extra_args.push("--pin-expert-cache".to_owned());
+        }
+        if let Some(policy) = &spec.expert_cache_policy {
+            extra_args.extend(["--expert-cache-policy".to_owned(), policy.clone()]);
+        }
+        if let Some(gb) = spec.target_ram_gb {
+            extra_args.extend(["--target-ram-gb".to_owned(), gb.to_string()]);
+        }
+    }
+    if let Some(n) = spec.resident_layers {
+        extra_args.push("--resident-layers".to_owned());
+        extra_args.push(n.to_string());
+    }
     if spec.fp8 {
         extra_args.push("--fp8".to_owned());
     }
@@ -456,6 +482,7 @@ fn build_router_configs(
     }
     if spec.continuous_batch {
         extra_args.push("--continuous-batch".to_owned());
+        extra_args.extend(["--cb-max-slots".to_owned(), spec.cb_max_slots.to_string()]);
     }
     if let Some(mb) = spec.expert_cache_mb {
         extra_args.push("--expert-cache-mb".to_owned());
@@ -604,6 +631,30 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         std::process::exit(2);
     }
 
+    #[cfg(not(feature = "speech"))]
+    if spec.tts_model.is_some() {
+        anyhow::bail!("--tts-model requires the 'speech' feature");
+    }
+    #[cfg(not(feature = "speech"))]
+    if spec.stt_model.is_some() {
+        anyhow::bail!("--stt-model requires the 'speech' feature");
+    }
+    #[cfg(not(feature = "image"))]
+    if spec.image_model.is_some() {
+        anyhow::bail!("--image-model requires the 'image' feature");
+    }
+    #[cfg(not(feature = "image"))]
+    if spec.image_gen_model.is_some() {
+        anyhow::bail!("--image-gen-model requires the 'image' feature");
+    }
+    #[cfg(not(feature = "music"))]
+    if spec.music_model.is_some() {
+        anyhow::bail!("--music-model requires the 'music' feature");
+    }
+    #[cfg(not(feature = "video"))]
+    if spec.video_model.is_some() {
+        anyhow::bail!("--video-model requires the 'video' feature");
+    }
     let runtime_opts = serve_runtime_options_from_env()?;
     if runtime_opts.router_mode {
         let serve_cfg = access_config(&spec, api_keys)?;
@@ -702,46 +753,42 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
             .map_err(|e| pmetal_serve::error::ServeError::Internal(e.to_string()))?
         })
     });
-    let speech = match spec.tts_model.as_deref() {
-        Some(id) => Some(speech_load(id, &spec.tts_voice).await?),
-        None => None,
+    let mut loads = ModelLoads {
+        llm_loader: Some(llm_loader),
+        ..Default::default()
     };
-    let transcription = match spec.stt_model.as_deref() {
-        Some(id) => Some(transcription_load(id, spec.stt_aligner.as_deref()).await?),
-        None => None,
-    };
-    let image_upscale = match spec.image_model.as_deref() {
-        Some(id) => Some(image_upscale_load(id, &spec.image_quant).await?),
-        None => None,
-    };
-    let image_gen = match spec.image_gen_model.as_deref() {
-        Some(id) => Some(image_gen_load(id, &spec.image_gen_quant).await?),
-        None => None,
-    };
-    let music = match spec.music_model.as_deref() {
-        Some(id) => Some(music_load(id, &spec.music_precision, spec.music_staged).await?),
-        None => None,
-    };
-    let video = match spec.video_model.as_deref() {
-        Some(id) => Some(video_load(id, &spec.video_precision, spec.video_staged).await?),
-        None => None,
-    };
+    #[cfg(feature = "speech")]
+    if let Some(id) = spec.tts_model.as_deref() {
+        loads.speech = Some(speech_load(id, &spec.tts_voice).await?);
+    }
+    #[cfg(feature = "speech")]
+    if let Some(id) = spec.stt_model.as_deref() {
+        loads.transcription = Some(transcription_load(id, spec.stt_aligner.as_deref()).await?);
+    }
+    #[cfg(feature = "image")]
+    if let Some(id) = spec.image_model.as_deref() {
+        loads.image_upscale = Some(image_upscale_load(id, &spec.image_quant).await?);
+    }
+    #[cfg(feature = "image")]
+    if let Some(id) = spec.image_gen_model.as_deref() {
+        loads.image_gen = Some(image_gen_load(id, &spec.image_gen_quant).await?);
+    }
+    #[cfg(feature = "music")]
+    if let Some(id) = spec.music_model.as_deref() {
+        loads.music = Some(music_load(id, &spec.music_precision, spec.music_staged).await?);
+    }
+    #[cfg(feature = "video")]
+    if let Some(id) = spec.video_model.as_deref() {
+        loads.video = Some(video_load(id, &spec.video_precision, spec.video_staged).await?);
+    }
     if spec.model.trim().is_empty() {
-        let loads = ModelLoads {
-            llm: None,
-            llm_loader: Some(llm_loader),
-            speech,
-            transcription,
-            image_gen,
-            image_upscale,
-            music,
-            video,
-        };
         return run_server_loading(loads, access_config(&spec, api_keys)?).await;
     }
     let ServeSpec {
         model: ref model_id,
         max_seq_len,
+        auto_layers,
+        resident_layers,
         ref experts_dir,
         ref ple_model,
         ref ple_offload,
@@ -791,6 +838,26 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     let loop_layers = loop_layers.clone();
     let ple_offload_mode =
         pmetal::inference_runner::parse_ple_offload(ple_offload).map_err(anyhow::Error::msg)?;
+    let layer_offload = auto_layers || resident_layers.is_some();
+    if layer_offload
+        && (ane_enabled
+            || lora.is_some()
+            || !spec.adapter.is_empty()
+            || experts_dir.is_some()
+            || ple_model.is_some()
+            || loop_layers.is_some()
+            || draft_model.is_some()
+            || mtp
+            || mtp_model.is_some()
+            || fp8
+            || moe_top_k.is_some()
+            || moe_norm_rescale
+            || residency_bias.is_some())
+    {
+        anyhow::bail!(
+            "Automatic or explicit placement requires GPU text inference without adapters, draft models, MTP, FP8 conversion, MoE settings, PLE donors or looped layers"
+        );
+    }
     let lora = lora.clone();
     let kv_turboquant_preset = kv_turboquant_preset.clone();
     let draft_model = draft_model.clone();
@@ -824,12 +891,12 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         None
     };
     if pmetal_models::decision::is_decision_model(&model_path) {
-        if speech.is_some()
-            || transcription.is_some()
-            || image_upscale.is_some()
-            || image_gen.is_some()
-            || music.is_some()
-            || video.is_some()
+        if spec.tts_model.is_some()
+            || spec.stt_model.is_some()
+            || spec.image_model.is_some()
+            || spec.image_gen_model.is_some()
+            || spec.music_model.is_some()
+            || spec.video_model.is_some()
         {
             anyhow::bail!(
                 "a decision model serves alone on /v1/systemone; serve other models from their own `pmetal serve` instance"
@@ -943,6 +1010,9 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         })
         .transpose()?
         .unwrap_or(pmetal_models::isq::IsqMode::Off);
+    if layer_offload && parsed_isq.is_active() {
+        anyhow::bail!("Layer streaming cannot be combined with --isq");
+    }
     if fp8 && parsed_isq.is_active() {
         anyhow::bail!("--isq and --fp8 cannot be used together");
     }
@@ -969,8 +1039,58 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
     tracing::info!("Loading model from {:?}...", model_path);
     #[cfg(feature = "lora")]
     let lora_namespace_path = lora_adapter.as_ref().map(|(p, _)| p.clone());
+    // An explicit RAM prefix cache competes with decoder residency. In
+    // automatic mode otherwise leave the budget to active sequences.
+    let prefix_cache_entries =
+        if auto_layers && prefix_cache_mb.is_none() && prefix_cache_entries.is_none() {
+            Some(0)
+        } else {
+            prefix_cache_entries
+        };
+    let auto_budget = if auto_layers {
+        let budget = pmetal::inference_runner::dense_layer_budget(target_ram_gb)?;
+        let reserve = if prefix_cache_entries == Some(0) {
+            0
+        } else {
+            let mb = prefix_cache_mb.unwrap_or(2048);
+            anyhow::ensure!(
+                mb > 0,
+                "--auto-layers requires a bounded prefix cache or --prefix-cache-entries 0"
+            );
+            (mb as u64).saturating_mul(1 << 20)
+        };
+        anyhow::ensure!(reserve < budget, "RAM prefix cache exceeds layer budget");
+        Some(budget - reserve)
+    } else {
+        None
+    };
     let load_path = encoder_dir.clone();
     let load = move || -> anyhow::Result<DynamicModel> {
+        if let Some(budget) = auto_budget {
+            let slots = if continuous_batch {
+                cb_max_slots.max(1)
+            } else {
+                1
+            };
+            return Ok(DynamicModel::load_auto_resident(
+                &load_path,
+                budget,
+                max_seq_len,
+                slots,
+                pmetal_models::offload_plan::AutoResidencyOptions {
+                    reserve_glimmer_vision: true,
+                    ple_offload: ple_offload_mode,
+                    expert_cache_bytes: expert_cache_mb.map(|mb| mb.saturating_mul(1 << 20)),
+                    pin_memory: pin_expert_cache,
+                    policy: parsed_cache_policy,
+                    prefetch: Some(parsed_prefetch_mode),
+                },
+            )?);
+        }
+        if let Some(n) = resident_layers {
+            return DynamicModel::load_layer_streamed(&load_path, n)
+                .map_err(|e| anyhow::anyhow!(e.to_string()));
+        }
         let mut model = DynamicModel::load_with_options(
             &load_path,
             pmetal_models::dispatcher::DynamicModelLoadOptions {
@@ -992,7 +1112,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
             model.quantize_fp8()?;
         }
 
-        // Enable expert offloading if a packed experts directory is provided
+        // Enable expert offloading when an expert source is provided
         if let Some(ref experts_dir) = experts_dir {
             let experts_path = std::path::Path::new(experts_dir);
             let mut offload_opts = if let Some(mb) = expert_cache_mb {
@@ -1037,7 +1157,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
             model.enable_expert_offloading_with_options(experts_path, offload_opts)?;
         } else if model.requires_expert_offloading() {
             anyhow::bail!(
-                "this model requires expert offloading; repack routed experts with `pmetal pack-experts` and pass --experts-dir <packed_dir>"
+                "this model requires expert offloading. Pass --experts-dir with the compatible local checkpoint or the output of `pmetal pack-experts`"
             );
         }
 
@@ -1135,19 +1255,10 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         Ok(engine)
     };
 
-    let loads = ModelLoads {
-        llm: Some(ModelLoad {
-            id: model_id,
-            load: Box::new(load_engine),
-        }),
-        llm_loader: Some(llm_loader),
-        speech,
-        transcription,
-        image_gen,
-        image_upscale,
-        music,
-        video,
-    };
+    loads.llm = Some(ModelLoad {
+        id: model_id,
+        load: Box::new(load_engine),
+    });
     run_server_loading(loads, access_config(&spec, api_keys)?).await
 }
 
@@ -1272,6 +1383,39 @@ mod tests {
             parse_serve_runtime_options(|k| (k == ROUTER_MEMORY_FLOOR_MB_ENV).then(|| "-5".into()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn router_workers_preserve_automatic_placement() {
+        let spec = ServeSpec {
+            auto_layers: true,
+            target_ram_gb: Some(8.0),
+            ple_offload: "off".into(),
+            continuous_batch: true,
+            cb_max_slots: 3,
+            prefix_cache_entries: Some(10),
+            prefix_cache_mb: Some(128),
+            pin_expert_cache: true,
+            expert_cache_policy: Some("lru".into()),
+            expert_cache_mb: Some(512),
+            ..Default::default()
+        };
+        let (_, worker) =
+            build_router_configs(&spec, &parse_serve_runtime_options(|_| None).unwrap());
+        let args = worker.extra_args;
+        assert!(args.iter().any(|arg| arg == "--auto-layers"));
+        assert!(args.iter().any(|arg| arg == "--pin-expert-cache"));
+        for pair in [
+            ["--target-ram-gb", "8"],
+            ["--ple-offload", "off"],
+            ["--cb-max-slots", "3"],
+            ["--prefix-cache-entries", "10"],
+            ["--prefix-cache-mb", "128"],
+            ["--expert-cache-policy", "lru"],
+            ["--expert-cache-mb", "512"],
+        ] {
+            assert!(args.windows(2).any(|w| w == pair), "{pair:?}");
+        }
     }
 
     #[test]

@@ -533,6 +533,16 @@ impl DenseLayer {
         (join(keys), join(values))
     }
 
+    /// Reconstruct the view from the last append for a layer that shares
+    /// these keys. A previous compaction may have dropped the necessary
+    /// history for an arbitrary older chunk.
+    pub(super) fn chunk_view(&self, window: Window, len: usize) -> Option<(Array, Array)> {
+        if len == 0 || len > self.max_rollback(Some(window)) {
+            return None;
+        }
+        Some(self.view(Some(window), len))
+    }
+
     /// What is cached now, as a single-token step would see it.
     pub(super) fn current(&self, window: Option<Window>) -> Option<(Array, Array)> {
         if self.has_shared_prefix() && window.is_none() {

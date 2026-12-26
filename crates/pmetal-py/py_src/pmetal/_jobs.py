@@ -17,6 +17,7 @@ loss and learning rate per step); ``on_event`` receives them as dicts.
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import copy
 import json
@@ -25,7 +26,7 @@ import shutil
 import subprocess
 import tempfile
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -346,6 +347,54 @@ class Job:
             seen += len(events)
             if done:
                 return
+
+    def close(self) -> None:
+        """Stop any unfinished job. Repeated calls are safe."""
+        self.cancel()
+
+    async def aclose(self) -> None:
+        """Stop and reap the job without blocking the event loop."""
+        if not self._native.finished():
+            self._native.stop()
+            await asyncio.to_thread(self._native.wait, self._native.stop_deadline())
+
+    async def wait_async(self, *, check: bool = True) -> JobResult:
+        """Wait for a result. Cancelling the await stops the job."""
+        try:
+            # Long jobs must not occupy the executor needed for cleanup.
+            while not self._native.finished():
+                await asyncio.sleep(0.05)
+            return self.wait(0, check=check)
+        except asyncio.CancelledError:
+            await self.aclose()
+            raise
+
+    async def __aiter__(self) -> AsyncIterator[dict[str, Any]]:
+        """Stream events. Use async with for cleanup on an early break."""
+        seen = 0
+        try:
+            while True:
+                done = self._native.finished()
+                for event in self._native.events(seen):
+                    seen += 1
+                    yield event
+                if done:
+                    return
+                await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            await self.aclose()
+            raise
+
+    async def __aenter__(self) -> Job:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.aclose()
 
     def __enter__(self) -> Job:
         return self

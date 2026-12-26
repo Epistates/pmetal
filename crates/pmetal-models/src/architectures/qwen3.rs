@@ -19,9 +19,8 @@ use std::sync::Arc;
 use crate::common::{
     BatchedGqaAttnCfg, GqaAttnParams, RopeMode, SwiGluMlp, batched_prenorm_layer,
     build_gqa_projections, build_lm_head, forward_batched_prenorm_lm, gqa_sdpa_forward,
-    layers_have_scalar_rope, parse_mrope_section, project_lm_head,
-    run_decoder_layers_with_deepstack, shard_gqa_projections, standard_rotary_embedding,
-    validate_gqa_projections,
+    layers_have_scalar_rope, parse_mrope_section, project_lm_head, shard_gqa_projections,
+    standard_rotary_embedding, validate_gqa_projections,
 };
 use crate::decoder_layer::std_pre_norm_forward;
 use crate::traits::ModelConfig;
@@ -522,6 +521,7 @@ pub struct Qwen3Model {
     /// Recompute each layer's activations during the backward pass instead of
     /// holding them. Training only; see `crate::checkpointing`.
     pub grad_checkpoint: bool,
+    pub(crate) stream: Option<crate::dense_stream::DenseStream>,
 }
 impl_module_params!(Qwen3Model; embed_tokens, layers, norm);
 
@@ -543,6 +543,7 @@ impl Qwen3Model {
             layers,
             norm,
             grad_checkpoint: false,
+            stream: None,
         })
     }
 
@@ -564,6 +565,7 @@ impl Qwen3Model {
             layers,
             norm,
             grad_checkpoint: false,
+            stream: None,
         })
     }
 
@@ -583,6 +585,7 @@ impl Qwen3Model {
             layers,
             norm,
             grad_checkpoint: false,
+            stream: None,
         })
     }
 
@@ -640,7 +643,8 @@ impl Qwen3Model {
         capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
         deepstack: Option<(&Array, &[Array])>,
     ) -> Result<Array, Exception> {
-        let h = run_decoder_layers_with_deepstack(
+        let h = crate::dense_stream::run(
+            self.stream.as_ref(),
             &mut self.layers,
             embeddings,
             mask,
@@ -760,6 +764,11 @@ impl Qwen3ForCausalLM {
         active_indices: &[usize],
         cache: &mut pmetal_cache::kv_cache::FusedBatchKVCache,
     ) -> Result<Array, Exception> {
+        if self.model.stream.is_some() {
+            return Err(Exception::custom(
+                "streamed decoders require serial inference",
+            ));
+        }
         let cfg = &self.config;
         let attn_cfg = BatchedGqaAttnCfg::for_rotary(
             cfg.num_attention_heads,

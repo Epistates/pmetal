@@ -91,10 +91,8 @@ impl<S: 'static> ModelThread<S> {
     /// Like [`spawn`](Self::spawn), with work the thread does between jobs:
     /// while the queue is empty it calls `background` for as long as that
     /// reports [`Background::Busy`], and once it reports [`Background::Idle`]
-    /// it sleeps until the next job. Jobs always go first, so a long run of
-    /// background steps never starves them, and work only a job can create
-    /// (a new request, say) is picked up without polling. It first runs after
-    /// the first job.
+    /// it sleeps until the next job. Under sustained load a background step
+    /// runs between bursts of at most 16 jobs to keep active decodes moving.
     pub fn spawn_with_background<E: Send + 'static>(
         name: &str,
         init: impl FnOnce() -> Result<S, E> + Send + 'static,
@@ -172,6 +170,8 @@ impl<S: 'static> ModelThread<S> {
     }
 }
 
+const JOB_BURST: usize = 16;
+
 fn run<S>(
     state: &mut S,
     queue: &mpsc::Receiver<Job<S>>,
@@ -191,18 +191,28 @@ fn run<S>(
         out.ok()
     }
     let mut idle = true;
+    let mut burst = 0;
     loop {
         let job = match background.as_mut() {
-            Some(work) if !idle => match queue.try_recv() {
-                Ok(job) => job,
-                Err(mpsc::TryRecvError::Disconnected) => return,
-                Err(mpsc::TryRecvError::Empty) => {
+            Some(work) if !idle => {
+                let next = if burst < JOB_BURST {
+                    match queue.try_recv() {
+                        Ok(job) => Some(job),
+                        Err(mpsc::TryRecvError::Disconnected) => return,
+                        Err(mpsc::TryRecvError::Empty) => None,
+                    }
+                } else {
+                    None
+                };
+                let Some(job) = next else {
+                    burst = 0;
                     // A panicking step counts as idle, or it would spin.
                     idle = guarded("background model work", || work(state))
                         .is_none_or(|b| b == Background::Idle);
                     continue;
-                }
-            },
+                };
+                job
+            }
             _ => match queue.recv() {
                 Ok(job) => job,
                 Err(_) => return,
@@ -211,6 +221,7 @@ fn run<S>(
         pending.fetch_sub(1, Ordering::Relaxed);
         guarded("a model job", || job(state));
         // The job may have given the background work something to do.
+        burst = burst.saturating_add(1);
         idle = false;
     }
 }
@@ -221,6 +232,27 @@ mod tests {
     use pmetal_runtime::compat::Array;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn sustained_jobs_cannot_starve_decode() {
+        let (send, queue) = mpsc::channel::<Job<usize>>();
+        for _ in 0..JOB_BURST * 3 {
+            send.send(Box::new(|count| *count += 1)).unwrap();
+        }
+        drop(send);
+        let (tx, rx) = mpsc::channel();
+        run(
+            &mut 0,
+            &queue,
+            &AtomicUsize::new(JOB_BURST * 3),
+            Some(Box::new(move |count| {
+                tx.send(*count).unwrap();
+                Background::Busy
+            })),
+        );
+        assert_eq!(rx.recv().unwrap(), JOB_BURST);
+        assert_eq!(rx.recv().unwrap(), JOB_BURST * 2);
+    }
 
     /// The reason this exists: an array built lazily on the owning thread is
     /// evaluated by later jobs, queued from other threads, after the threads

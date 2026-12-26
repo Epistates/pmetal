@@ -352,6 +352,12 @@ impl DistillationTrainer {
         self.loop_state.add_callback(callback);
     }
 
+    /// Bind saves and restores to the same model, data and effective loss settings.
+    /// Supplying an identity requires complete, verified optimizer and loader state.
+    pub fn bind_resume_identity(&mut self, identity: serde_json::Value) {
+        self.loop_state.resume_identity = Some(identity);
+    }
+
     /// Restore weights, optimizer state and loader position from the latest
     /// checkpoint. Use the same dataset, seed, model and training configuration.
     /// Older weight-only checkpoints resume with fresh optimizer moments.
@@ -1188,6 +1194,8 @@ impl DistillationTrainer {
                             stats.loss as f64,
                             next_lr as f64,
                         );
+                        metadata.resume_identity = self.loop_state.resume_identity.clone();
+                        metadata.seed = seed;
                         if let Some(loss) = eval_loss {
                             metadata = metadata.with_best_val_loss(loss);
                         }
@@ -1669,6 +1677,7 @@ mod tests {
             trainer.loop_state.config.training.max_steps = Some(limit);
             trainer.loop_state.config.dataloader.shuffle = true;
             trainer.loop_state.config.checkpoint_every = 3;
+            trainer.bind_resume_identity(serde_json::json!({"teacher": "a", "temperature": 1.5}));
             trainer
         };
         let dir = tempfile::tempdir().unwrap();
@@ -1681,6 +1690,10 @@ mod tests {
             .run(&mut student, &mut teacher, corpus(), None, Some(&manager))
             .unwrap();
         let expected = adapter_values(&student);
+        let mut mismatch = make_trainer(5);
+        mismatch.bind_resume_identity(serde_json::json!({"teacher": "b", "temperature": 1.5}));
+        assert!(mismatch.resume_from(&mut student, &manager).is_err());
+        assert_eq!(adapter_values(&student), expected);
         let mut resumed = make_trainer(5);
         assert!(resumed.resume_from(&mut student, &manager).unwrap());
         assert_eq!(resumed.loop_state.step, 3);

@@ -11,7 +11,7 @@ use crate::common::{
     BatchedGqaAttnCfg, GqaAttnParams, PreNormDecoderLayer, RopeMode, SwiGluMlp,
     batched_prenorm_layer, build_gqa_projections, build_lm_head, build_rms_norm,
     forward_batched_prenorm_lm, gqa_sdpa_forward, layers_have_scalar_rope, parse_mrope_section,
-    project_lm_head, run_decoder_layers_with_deepstack, standard_rotary_embedding,
+    project_lm_head, standard_rotary_embedding,
 };
 use crate::traits::ModelConfig;
 use crate::{
@@ -391,6 +391,7 @@ pub struct Qwen2Model {
     /// Recompute each layer's activations during the backward pass instead of
     /// holding them. Training only; see `crate::checkpointing`.
     pub grad_checkpoint: bool,
+    pub(crate) stream: Option<crate::dense_stream::DenseStream>,
 }
 impl_module_params!(Qwen2Model; embed_tokens, layers, norm);
 
@@ -411,6 +412,7 @@ impl Qwen2Model {
             layers,
             norm,
             grad_checkpoint: false,
+            stream: None,
         })
     }
 
@@ -442,7 +444,8 @@ impl Qwen2Model {
         capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
         deepstack: Option<(&Array, &[Array])>,
     ) -> Result<Array, Exception> {
-        let hidden_states = run_decoder_layers_with_deepstack(
+        let hidden_states = crate::dense_stream::run(
+            self.stream.as_ref(),
             &mut self.layers,
             embeddings,
             mask,
@@ -521,6 +524,11 @@ impl Qwen2ForCausalLM {
         active_indices: &[usize],
         cache: &mut pmetal_cache::kv_cache::FusedBatchKVCache,
     ) -> Result<Array, Exception> {
+        if self.model.stream.is_some() {
+            return Err(Exception::custom(
+                "streamed decoders require serial inference",
+            ));
+        }
         let cfg = &self.model.config;
         let attn_cfg = BatchedGqaAttnCfg::for_rotary(
             cfg.num_attention_heads,

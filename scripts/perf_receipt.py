@@ -10,30 +10,34 @@ Usage:
     python3 scripts/perf_receipt.py --self-test
     python3 scripts/perf_receipt.py --name pld_decode --baseline-ms 12.4,12.6 --candidate-ms 7.8,7.9 \\
         --baseline-sha abc123 --candidate-sha abc123 --out receipt.json
-    python3 scripts/perf_receipt.py --name fwht --cmd-a "..." --cmd-b "..." --pairs 3
+    python3 scripts/perf_receipt.py --name fwht --cmd-a "..." --cmd-b "..." --pairs 6
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import math
+import os
 import platform
+import re
 import subprocess
 import sys
 import time
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 
-RECEIPT_SCHEMA = "pmetal.perf_receipt.v1"
+RECEIPT_SCHEMA = "pmetal.perf_receipt.v3"
 
 
 def canonical_json_bytes(payload: dict[str, Any]) -> bytes:
     """Serialize a dict deterministically for SHA-256 digesting."""
-    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return json.dumps(payload, allow_nan=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 def compute_digest(payload_without_digest: dict[str, Any]) -> str:
@@ -116,6 +120,59 @@ def detect_hardware_info() -> dict[str, str]:
     return info
 
 
+def host_state():
+    """Sample outside the timed region. pmset reports warnings, not die temperature."""
+    state = {}
+    if sys.platform == "darwin":
+        for name, cmd in [
+            ("power", ["pmset", "-g", "batt"]),
+            ("thermal", ["pmset", "-g", "therm"]),
+            ("swap", ["sysctl", "-n", "vm.swapusage"]),
+            ("pressure_level", ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"]),
+            ("memory_bytes", ["sysctl", "-n", "hw.memsize"]),
+        ]:
+            try:
+                value = subprocess.check_output(cmd, timeout=3, text=True).strip()
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if value:
+                state[name] = value.splitlines()[0] if name == "power" else value
+    return state
+
+
+def idle_sample():
+    """Between-process macOS load snapshot. Do not record names or command lines."""
+    if sys.platform != "darwin":
+        return {}
+    state = {"utc": datetime.now(timezone.utc).isoformat(), "load1": os.getloadavg()[0]}
+    try:
+        readings = subprocess.check_output(["ps", "-A", "-o", "pcpu="], text=True, timeout=3)
+        cpu = [float(x) for x in readings.split()]
+        state["cpu_core_percent"] = round(sum(cpu), 1)
+        state["busiest_process_percent"] = max(cpu)
+        gpu = subprocess.check_output(["ioreg", "-r", "-c", "IOAccelerator", "-d", "1"],
+                                      text=True, errors="replace", timeout=3)
+        utilization = re.findall(r'"Device Utilization %"=(\d+)', gpu)
+        if utilization:
+            state["gpu_percent"] = max(map(int, utilization))
+        state["pressure_level"] = int(subprocess.check_output(
+            ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], timeout=3))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        state["incomplete"] = True
+    return state
+
+
+def host_ready(sample):
+    """Require complete, plausible telemetry at the end of the settling window."""
+    if not isinstance(sample, dict) or sample.get("incomplete"):
+        return False
+    cpu, gpu = sample.get("cpu_core_percent"), sample.get("gpu_percent")
+    pressure = sample.get("pressure_level")
+    return (type(cpu) in (int, float) and 0 <= cpu <= 250
+            and type(gpu) in (int, float) and 0 <= gpu <= 30
+            and type(pressure) is int and pressure == 1)
+
+
 def abba_schedule(pairs: int) -> list[str]:
     """Return interleaved ``A, B, B, A`` execution schedule for ``pairs`` blocks."""
     if pairs < 1:
@@ -126,18 +183,193 @@ def abba_schedule(pairs: int) -> list[str]:
     return order
 
 
-def run_timed_command(cmd: str) -> tuple[float, str]:
-    """Execute shell command and return ``(elapsed_ms, stdout_sha256)``."""
-    t0 = time.perf_counter()
-    proc = subprocess.run(
-        cmd,
-        shell=True,
-        capture_output=True,
-        check=True,
-    )
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    out_sha = hashlib.sha256(proc.stdout).hexdigest()
-    return elapsed_ms, out_sha
+def normalize_trace(data: dict[str, Any]) -> dict[str, Any]:
+    """Validate an inference JSON result, retaining only public benchmark data."""
+    if not isinstance(data, dict):
+        raise ValueError("expected one JSON object")
+    trace = {}
+    for kind in ("prompt", "generated"):
+        key = f"{kind}_token_ids"
+        ids = data.get(key)
+        count = data.get(f"{kind}_tokens")
+        if (not isinstance(ids, list) or not ids or type(count) is not int
+                or len(ids) != count
+                or any(type(i) is not int or not 0 <= i < 2**32 for i in ids)):
+            raise ValueError(f"missing, empty or inconsistent {key}")
+        trace[key] = ids
+        trace[f"{kind}_tokens"] = count
+    for key in ("model", "engine_build"):
+        if not isinstance(data.get(key), str) or not data[key].strip():
+            raise ValueError(f"missing {key}")
+        trace[key] = data[key]
+    settings = data.get("settings")
+    if (not isinstance(settings, dict)
+            or type(settings.get("temperature")) not in (float, int)
+            or settings["temperature"] != 0):
+        raise ValueError("exact parity requires greedy generation")
+    for key in ("top_p", "min_p", "frequency_penalty", "presence_penalty", "repetition_penalty"):
+        value = settings.get(key)
+        if type(value) not in (float, int) or not math.isfinite(value):
+            raise ValueError(f"missing or invalid {key}")
+    if (not 0 <= settings["top_p"] <= 1 or not 0 <= settings["min_p"] <= 1
+            or settings["repetition_penalty"] <= 0
+            or type(settings.get("top_k")) is not int or settings["top_k"] < 0):
+        raise ValueError("invalid sampling settings")
+    stops = settings.get("stop_tokens")
+    if not isinstance(stops, list) or any(type(i) is not int or not 0 <= i < 2**32 for i in stops):
+        raise ValueError("missing or invalid stop token IDs")
+    settings = {**settings, "stop_tokens": sorted(set(stops))}
+    limit = settings.get("max_new_tokens")
+    reason = data.get("stopped_by")
+    count = trace["generated_tokens"]
+    if (type(limit) is not int or count > limit or reason not in ("length", "eos")
+            or (reason == "length" and count != limit) or (reason == "eos" and not stops)):
+        raise ValueError("incomplete or interrupted generation")
+    if "snapshot_sha256" in data:
+        revision = data["snapshot_sha256"]
+        if (not isinstance(revision, str) or len(revision) != 64
+                or any(c not in "0123456789abcdef" for c in revision)):
+            raise ValueError("invalid snapshot digest")
+        trace["snapshot_sha256"] = revision
+    trace.update(settings=settings, stopped_by=reason)
+    for key in ("seconds", "time_to_first_token_seconds", "model_load_seconds"):
+        value = data.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"invalid timing for {key}")
+        trace[key] = value
+    canonical_json_bytes(trace)
+    return trace
+
+
+def run_timed_command(cmd: str) -> dict[str, Any]:
+    t0 = time.perf_counter_ns()
+    proc = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, check=True,
+                          env={**os.environ, "PMETAL_RECEIPT_TRACE": "1"})
+    elapsed = (time.perf_counter_ns() - t0) / 1e6
+    return {"elapsed_ms": elapsed, "trace": normalize_trace(json.loads(proc.stdout))}
+
+
+def snapshot_identity(root):
+    """Identify the local text checkpoint outside measured process time."""
+    if not root.is_dir():
+        raise ValueError("--snapshot needs a local model directory")
+    hashes = {}
+    candidates = set(root.iterdir())
+    for subdir in ("tokenizer-compat", "chat_templates"):
+        directory = root / subdir
+        if directory.is_dir():
+            candidates.update(directory.iterdir())
+    # macOS writes AppleDouble metadata alongside assets on exFAT volumes.
+    # An explicitly indexed file is still included below.
+    candidates = {p for p in candidates if not p.name.startswith("._")}
+    for index in root.glob("*.safetensors.index.json"):
+        if index.name.startswith("._"):
+            continue
+        data = json.loads(index.read_text(encoding="utf-8"))
+        mapping = data.get("weight_map") if isinstance(data, dict) else None
+        if not isinstance(mapping, dict) or not mapping:
+            raise ValueError(f"invalid weight map in {index}")
+        if not all(isinstance(v, str) for v in mapping.values()):
+            raise ValueError(f"invalid shard name in {index}")
+        for name in set(mapping.values()):
+            if (not name or Path(name).is_absolute() or ".." in Path(name).parts
+                    or not name.endswith(".safetensors") or not (root / name).is_file()):
+                raise ValueError(f"missing or invalid shard {name!r} in {index}")
+            candidates.add(root / name)
+    for file in sorted(candidates):
+        if file.suffix not in {".json", ".bin", ".safetensors", ".model", ".txt", ".jinja", ".gguf"}:
+            continue
+        if not file.is_file():
+            continue
+        digest = hashlib.sha256()
+        with file.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(4 * 1024 * 1024), b""):
+                digest.update(chunk)
+        hashes[file.relative_to(root).as_posix()] = digest.hexdigest()
+    if not any(name.endswith((".safetensors", ".bin", ".gguf")) for name in hashes):
+        raise ValueError("no weights found in snapshot")
+    if not any(prefix + name in hashes for prefix in ("", "tokenizer-compat/")
+               for name in ("tokenizer.json", "tokenizer.model", "vocab.json")):
+        raise ValueError("no tokenizer found in snapshot")
+    return compute_digest(hashes)
+
+
+def collect(a: str, b: str, pairs: int, snapshot: Path | None = None, *, sample_load=False) -> list[dict[str, Any]]:
+    schedule = abba_schedule(pairs)
+    commands = {"A": a, "B": b}
+    # Keep warm-up outputs for parity checking but exclude their timings.
+    before = snapshot_identity(snapshot) if snapshot else None
+    trials = []
+    for slot in ["A", "B", *schedule]:
+        # Allow a fresh driver utilization sample after the previous process exits.
+        context = {}
+        if sample_load:
+            samples = []
+            for _ in range(5):
+                time.sleep(1.25)
+                state = idle_sample()
+                samples.append(state)
+                if host_ready(state):
+                    break
+            context = {"host_samples": samples, "settle_seconds": 1.25 * len(samples)}
+        trials.append({"slot": slot, **context, **run_timed_command(commands[slot])})
+    if snapshot:
+        for row in trials:
+            if Path(row["trace"]["model"]).resolve() != snapshot.resolve():
+                raise ValueError("command used a different model than --snapshot")
+            row["trace"]["snapshot_sha256"] = before
+        if before != snapshot_identity(snapshot):
+            raise ValueError("checkpoint contents changed during collection")
+    return trials
+
+
+def paired_interval(a, b):
+    """Exact two-sided sign interval for the median paired block speedup."""
+    if len(a) != len(b) or not a or len(a) % 2:
+        raise ValueError("expected two readings per side per block")
+    ratios = [(a[i] + a[i + 1]) / (b[i] + b[i + 1]) for i in range(0, len(a), 2)]
+    if any(not math.isfinite(r) or r <= 0 for r in ratios):
+        raise ValueError("invalid block ratio")
+    ordered = sorted(ratios)
+    n = len(ratios)
+    # Choose the tightest symmetric ranks with each binomial tail <= 2.5%.
+    tail = 0
+    interval = None
+    for rank in range(n // 2):
+        tail += math.comb(n, rank)
+        if 40 * tail > (1 << n):
+            break
+        interval = [ordered[rank], ordered[-1 - rank]]
+    return {"block_ratios": ratios, "median": percentile(ratios, 0.5), "ci95": interval}
+
+
+def score_trials(name, trials, min_speedup, **kwargs):
+    if len(trials) < 6 or (len(trials) - 2) % 4:
+        raise ValueError("expected two warm-ups and complete ABBA blocks")
+    schedule = abba_schedule((len(trials) - 2) // 4)
+    times = {"A": [], "B": []}
+    identities = {}
+    hashes = {}
+    for i, (slot, row) in enumerate(zip(["A", "B", *schedule], trials)):
+        if row["slot"] != slot:
+            raise ValueError("invalid trial order")
+        elapsed = row["elapsed_ms"]
+        if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed <= 0:
+            raise ValueError("invalid trial duration")
+        trace = normalize_trace(row["trace"])
+        identity = {k: v for k, v in trace.items() if not k.endswith("seconds")}
+        if identities.setdefault(slot, identity) != identity:
+            raise ValueError(f"non-deterministic output or configuration for {slot}")
+        hashes[slot] = compute_digest({"ids": trace["generated_token_ids"]})
+        if i >= 2:
+            times[slot].append(elapsed)
+    if identities["A"].get("snapshot_sha256") != identities["B"].get("snapshot_sha256"):
+        raise ValueError("different snapshot digests")
+    for key in ("model", "prompt_token_ids", "settings", "stopped_by"):
+        if identities["A"][key] != identities["B"][key]:
+            raise ValueError(f"mismatched {key}")
+    return build_receipt(name, times["A"], times["B"], schedule, hashes["A"],
+                         hashes["B"], min_speedup, trials=trials, **kwargs)
 
 
 def build_receipt(
@@ -149,11 +381,11 @@ def build_receipt(
     candidate_token_sha256: str,
     min_speedup: float = 1.0,
     git_sha: str | None = None,
-    hardware: dict[str, str] | None = None,
-    metadata: dict[str, Any] | None = None,
+    hardware: dict[str, Any] | None = None,
+    trials: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Construct a signed ABBA performance receipt dictionary."""
-    if any(t <= 0.0 for t in baseline_ms) or any(t <= 0.0 for t in candidate_ms):
+    """Summarize measurements. Manual imports cannot qualify for publication."""
+    if any(not math.isfinite(t) or t <= 0 for t in [*baseline_ms, *candidate_ms, min_speedup]):
         raise ValueError("all timing samples must be strictly positive")
 
     base_stats = summarize_samples(baseline_ms)
@@ -163,14 +395,26 @@ def build_receipt(
         bool(baseline_token_sha256)
         and baseline_token_sha256 == candidate_token_sha256
     )
-    passed = parity_ok and speedup >= min_speedup
+    paired = paired_interval(baseline_ms, candidate_ms) if trials is not None else None
+    passed = bool(parity_ok and speedup >= min_speedup and paired and paired["ci95"]
+                  and paired["ci95"][0] >= min_speedup)
+
+    if hardware is None:
+        hardware = detect_hardware_info()
+    if trials and (hardware.get("system") == "Darwin" or any("host_samples" in t for t in trials)):
+        # Preserve the entire schedule for diagnosis. Never cherry-pick quiet trials.
+        for trial in trials:
+            samples = trial.get("host_samples")
+            if not isinstance(samples, list) or not samples or not host_ready(samples[-1]):
+                passed = False
+                break
 
     body: dict[str, Any] = {
         "schema": RECEIPT_SCHEMA,
         "name": name,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "git_sha": git_sha if git_sha is not None else detect_git_sha(),
-        "hardware": hardware if hardware is not None else detect_hardware_info(),
+        "hardware": hardware,
         "schedule": schedule,
         "baseline": {
             "samples_ms": [round(x, 6) for x in baseline_ms],
@@ -184,13 +428,20 @@ def build_receipt(
         },
         "comparison": {
             "speedup_ratio": round(speedup, 6),
+            "paired_wall": paired,
             "min_speedup_required": min_speedup,
             "token_sha256_parity": parity_ok,
             "passed": passed,
         },
     }
-    if metadata:
-        body["metadata"] = metadata
+    body["source"] = "measured" if trials is not None else "imported"
+    if trials is not None:
+        body["trials"] = trials
+        for phase in ("time_to_first_token_seconds", "seconds", "model_load_seconds"):
+            sides = [[row["trace"][phase] for row in trials[2:] if row["slot"] == slot]
+                     for slot in ("A", "B")]
+            body["comparison"][phase] = (paired_interval(*sides)
+                                          if all(min(side) > 0 for side in sides) else None)
 
     digest = compute_digest(body)
     receipt = dict(body)
@@ -205,6 +456,25 @@ def verify_receipt(receipt: dict[str, Any]) -> bool:
         return False
     body = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
     return compute_digest(body) == expected
+
+
+def qualifies(receipt):
+    """Recompute all derived fields. Integrity alone cannot establish parity."""
+    try:
+        if (not verify_receipt(receipt) or receipt["schema"] != RECEIPT_SCHEMA
+                or receipt.get("source") != "measured"
+                or len(receipt["trials"]) < 26
+                or not receipt["trials"][0]["trace"].get("snapshot_sha256")
+                or receipt["comparison"]["min_speedup_required"] < 1.0):
+            return False
+        rebuilt = score_trials(receipt["name"], receipt["trials"],
+                               receipt["comparison"]["min_speedup_required"],
+                               git_sha=receipt["git_sha"], hardware=receipt["hardware"])
+        return rebuilt["comparison"]["passed"] and all(
+            rebuilt[k] == receipt[k] for k in ("schedule", "baseline", "candidate", "comparison")
+        )
+    except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
+        return False
 
 
 def parse_float_list(raw: str) -> list[float]:
@@ -229,7 +499,7 @@ def run_self_test() -> int:
         hardware={"system": "TestOS", "machine": "arm64"},
     )
     assert receipt["comparison"]["token_sha256_parity"] is True
-    assert receipt["comparison"]["passed"] is True
+    assert receipt["comparison"]["passed"] is False  # manual samples
     assert 1.9 < receipt["comparison"]["speedup_ratio"] < 2.1
     assert verify_receipt(receipt) is True
 
@@ -268,8 +538,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--self-test", action="store_true", help="Run built-in tests.")
     parser.add_argument("--verify", type=Path, help="Verify digest of an existing receipt JSON.")
+    parser.add_argument("--snapshot", type=Path, help="Fingerprint local weights and tokenizer for qualification.")
+    parser.add_argument("--qualify", type=Path, help="Require a measured v3 pass and recompute scores.")
     parser.add_argument("--name", default="benchmark", help="Benchmark name.")
-    parser.add_argument("--pairs", type=int, default=2, help="Number of ABBA blocks.")
+    parser.add_argument("--pairs", type=int, default=6, help="Number of ABBA blocks.")
     parser.add_argument("--cmd-a", help="Baseline command to run for A slots.")
     parser.add_argument("--cmd-b", help="Candidate command to run for B slots.")
     parser.add_argument("--baseline-ms", help="Comma-separated baseline timings in ms.")
@@ -283,54 +555,41 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return run_self_test()
 
-    if args.verify is not None:
-        data = json.loads(args.verify.read_text(encoding="utf-8"))
-        ok = verify_receipt(data)
-        print("VALID" if ok else "INVALID")
+    if args.verify or args.qualify:
+        if args.verify and args.qualify:
+            parser.error("choose one of --verify and --qualify")
+        try:
+            path = args.verify or args.qualify
+            reader = gzip.open if path.suffix == ".gz" else open
+            with reader(path, "rt", encoding="utf-8") as stream:
+                data = json.load(stream)
+            ok = isinstance(data, dict) and (qualifies(data) if args.qualify else verify_receipt(data))
+        except (OSError, EOFError, ValueError, TypeError, RecursionError, zlib.error):
+            ok = False
+        if args.qualify:
+            print("PASS" if ok else "UNQUALIFIED")
+        else:
+            print("VALID" if ok else "INVALID")
         return 0 if ok else 1
-
-    if args.cmd_a and args.cmd_b:
-        schedule = abba_schedule(args.pairs)
-        a_ms: list[float] = []
-        b_ms: list[float] = []
-        a_hashes: set[str] = set()
-        b_hashes: set[str] = set()
-        for slot in schedule:
-            cmd = args.cmd_a if slot == "A" else args.cmd_b
-            ms, out_sha = run_timed_command(cmd)
-            if slot == "A":
-                a_ms.append(ms)
-                a_hashes.add(out_sha)
-            else:
-                b_ms.append(ms)
-                b_hashes.add(out_sha)
-        if len(a_hashes) != 1 or len(b_hashes) != 1:
-            print("WARNING: non-deterministic output across repeated runs", file=sys.stderr)
-        base_sha = next(iter(a_hashes))
-        cand_sha = next(iter(b_hashes))
-    elif args.baseline_ms and args.candidate_ms:
-        a_ms = parse_float_list(args.baseline_ms)
-        b_ms = parse_float_list(args.candidate_ms)
-        schedule = abba_schedule(max(1, min(len(a_ms), len(b_ms)) // 2))
-        base_sha = args.baseline_sha
-        cand_sha = args.candidate_sha
-    else:
-        parser.error("provide either --self-test, --verify, --cmd-a/--cmd-b, or --baseline-ms/--candidate-ms")
-        return 2
-
-    receipt = build_receipt(
-        name=args.name,
-        baseline_ms=a_ms,
-        candidate_ms=b_ms,
-        schedule=schedule,
-        baseline_token_sha256=base_sha,
-        candidate_token_sha256=cand_sha,
-        min_speedup=args.min_speedup,
-    )
+    try:
+        if args.cmd_a and args.cmd_b:
+            trials = collect(args.cmd_a, args.cmd_b, args.pairs, args.snapshot,
+                             sample_load=sys.platform == "darwin")
+            receipt = score_trials(args.name, trials, args.min_speedup)
+        elif args.baseline_ms and args.candidate_ms:
+            receipt = build_receipt(args.name, parse_float_list(args.baseline_ms),
+                                    parse_float_list(args.candidate_ms), [],
+                                    args.baseline_sha, args.candidate_sha, args.min_speedup)
+        else:
+            parser.error("provide two commands or two timing series")
+    except (OSError, ValueError, subprocess.CalledProcessError, ArithmeticError) as exc:
+        parser.error(str(exc))
     rendered = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(rendered, encoding="utf-8")
+        writer = gzip.open if args.out.suffix == ".gz" else open
+        with writer(args.out, "wt", encoding="utf-8") as stream:
+            stream.write(rendered)
     else:
         sys.stdout.write(rendered)
     return 0 if receipt["comparison"]["passed"] else 1

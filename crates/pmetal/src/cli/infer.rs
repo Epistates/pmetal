@@ -35,14 +35,14 @@ pub struct InferArgs {
     pub messages_file: Option<String>,
 
     /// Image file to show the model, before the prompt text (repeatable, in
-    /// order). Qwen3.5-family / Qwen4-MoE, Gemma 4 vision, and Inkling 2 models.
+    /// order). Qwen3.5-family / Qwen4-MoE, Gemma 4 vision, Muse Glimmer and Inkling 2 models.
     #[arg(long = "image")]
     pub image: Vec<String>,
 
     /// Directory of a video's frames to show the model, after the images
     /// (repeatable, in order). Its image files are the frames, in natural
     /// file-name order; video files are not decoded, so extract the frames
-    /// first. Qwen3.5-family / Qwen4-MoE vision models.
+    /// first. Qwen3.5-family, Qwen4-MoE vision and Muse Glimmer models.
     #[arg(long = "video", value_name = "FRAMES_DIR")]
     pub video: Vec<String>,
 
@@ -178,7 +178,17 @@ pub struct InferArgs {
     #[arg(long = "isq")]
     pub isq: Option<String>,
 
-    /// Path to packed expert weights directory for SSD-offloaded MoE inference.
+    /// Fit the model to the device working set or --target-ram-gb. Stream
+    /// dense layers or routed MoE experts from safetensors when needed.
+    #[arg(long, conflicts_with = "resident_layers")]
+    pub auto_layers: bool,
+
+    /// Keep N initial decoder layers resident and stream the rest from SSD
+    /// (Llama, Mistral, Qwen2, Qwen3, Muse Glimmer text). Zero streams every decoder layer.
+    #[arg(long, value_name = "N")]
+    pub resident_layers: Option<usize>,
+
+    /// Stream routed MoE experts from a compatible local safetensors model or packed expert directory.
     #[arg(long = "experts-dir")]
     pub experts_dir: Option<String>,
 
@@ -294,7 +304,7 @@ pub struct InferArgs {
     #[arg(long = "expert-cache-mb")]
     pub expert_cache_mb: Option<usize>,
 
-    /// Explicit unified memory ceiling in GiB for adaptive MoE offloading.
+    /// Unified memory budget in GiB for --auto-layers or adaptive MoE offloading.
     #[arg(long = "target-ram-gb")]
     pub target_ram_gb: Option<f64>,
 
@@ -385,6 +395,8 @@ impl From<InferArgs> for InferSpec {
             tools: a.tools,
             fp8: a.fp8,
             isq: a.isq,
+            auto_layers: a.auto_layers,
+            resident_layers: a.resident_layers,
             experts_dir: a.experts_dir,
             ple_model: a.ple_model,
             ple_offload: a.ple_offload,

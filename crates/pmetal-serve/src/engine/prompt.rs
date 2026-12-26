@@ -323,6 +323,23 @@ impl InferenceEngine {
                 .await
                 .map_err(|e| ServeError::Internal(e.to_string()))??
             }
+            Vision::Glimmer(tokens) => {
+                let tokens = *tokens;
+                let path = self.model_path.clone();
+                let (text, items) = tokio::task::spawn_blocking(move || {
+                    use pmetal_data::glimmer_image::GlimmerMedia;
+                    let items = crate::media::decode_glimmer_media(&sources, &path, tokens)?;
+                    let expanded = GlimmerMedia::expand(&text, &items)
+                        .map_err(|e| ServeError::BadRequest(e.to_string()))?;
+                    Ok::<_, ServeError>((expanded, items))
+                })
+                .await
+                .map_err(|e| ServeError::Internal(e.to_string()))??;
+                let ids = self.tokenize(&text)?;
+                pmetal_data::glimmer_image::GlimmerMedia::validate_prompt(&items, tokens, &ids)
+                    .map_err(|e| ServeError::BadRequest(e.to_string()))?;
+                (ids, PromptMedia::Glimmer { items })
+            }
             Vision::Inkling2 { processor } => {
                 if sources
                     .iter()
@@ -413,14 +430,8 @@ impl InferenceEngine {
             }
             Vision::Unsupported(_) => unreachable!("refused above"),
         };
-        if input_ids.len() >= self.max_seq_len {
-            return Err(ServeError::BadRequest(format!(
-                "the prompt is {} tokens with its images and videos, which leaves no room to \
-                 generate in this server's {}-token context (--max-seq-len)",
-                input_ids.len(),
-                self.max_seq_len
-            )));
-        }
+        // Apply the same model and server limits as sampling_params.
+        self.room_after(input_ids.len())?;
         Ok(PreparedPrompt {
             input_ids,
             media: Some(Arc::new(media)),

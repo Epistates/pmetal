@@ -816,7 +816,7 @@ pub fn load_image_source(source: &str) -> Result<RgbImage> {
 /// Decode image bytes (PNG, JPEG, WebP, ...) to RGB8.
 pub fn decode_image(bytes: &[u8]) -> Result<RgbImage> {
     image::load_from_memory(bytes)
-        .map(|image| image.to_rgb8())
+        .map(|image| image.into_rgb8())
         .map_err(|e| invalid(format!("could not decode image: {e}")))
 }
 

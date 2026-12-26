@@ -62,6 +62,7 @@ mod adamw_kernel;
 mod codebook_kernel;
 pub mod exlr8_kernel;
 pub mod gdn_chunk_kernel;
+mod gdn_packed;
 pub(crate) mod gdn_tree_kernel;
 pub mod hadamard;
 pub mod optimizer;
@@ -74,6 +75,7 @@ pub use optimizer::{AdamW, ParamClass, ParamSet};
 pub mod disk_embedding;
 pub mod memory;
 pub mod nn;
+#[cfg(feature = "experimental-plugins")]
 pub mod plugin_abi;
 pub mod rope;
 pub mod safetensors_header;

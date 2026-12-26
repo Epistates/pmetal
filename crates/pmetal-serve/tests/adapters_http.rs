@@ -55,7 +55,24 @@ fn write_real_lora_adapter(dir: &std::path::Path, scale_value: f32) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn register_execute_restore_and_delete_real_lora_adapter_over_http() {
-    let (router, _model_dir) = tiny(256).router(&ServeConfig::default());
+    exercise_adapter_lifecycle(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batched_adapter_group_restores_the_base_model() {
+    exercise_adapter_lifecycle(true).await;
+}
+
+async fn exercise_adapter_lifecycle(batched: bool) {
+    let tiny = tiny(256);
+    if batched {
+        tiny.engine
+            .enable_continuous_batching_auto(
+                pmetal_serve::continuous_batch::BatcherConfig::default(),
+            )
+            .unwrap();
+    }
+    let (router, _model_dir) = tiny.router(&ServeConfig::default());
 
     // 1. A directory without .safetensors weights must be rejected (no fake adapters).
     let empty_dir = tempfile::tempdir().unwrap();

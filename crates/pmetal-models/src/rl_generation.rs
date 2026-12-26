@@ -23,7 +23,7 @@
 use pmetal_runtime::compat::{Array, Exception, ops};
 use pmetal_runtime::decode::DecodeSampler;
 
-use pmetal_cache::kv_cache::{KVCache, KVCacheConfig};
+use pmetal_cache::kv_cache::{KVCache, KVCacheConfig, MambaCache};
 use pmetal_cache::prefix_cache::PrefixCache;
 
 use crate::generation::{GenerationConfig, run_cached_prefill_chunks_at};
@@ -188,6 +188,20 @@ impl BatchedRlGenerator {
     where
         F: FnMut(&Array, &mut KVCache) -> RlGenResult<Array>,
     {
+        self.generate_with_state(|input, kv, _| forward_fn(input, kv), prompt_tokens, None)
+    }
+
+    /// Generate with an empty recurrent cache for hybrid policies. A KV-only
+    /// prefix cannot reconstruct the recurrent state, so skip prefix reuse.
+    pub fn generate_with_state<F>(
+        &mut self,
+        mut forward_fn: F,
+        prompt_tokens: &[u32],
+        mut state: Option<MambaCache>,
+    ) -> RlGenResult<BatchedGenerationOutput>
+    where
+        F: FnMut(&Array, &mut KVCache, Option<&mut MambaCache>) -> RlGenResult<Array>,
+    {
         let batch = self.config.num_generations;
         let prompt_len = prompt_tokens.len();
         if prompt_len == 0 {
@@ -203,7 +217,7 @@ impl BatchedRlGenerator {
         // tokens (all but the last when the prompt repeats), so only the
         // rest runs, and what runs also yields the logits of the prompt's
         // last token, which every completion's first token is sampled from.
-        let hit = match self.prefix_cache.as_mut() {
+        let hit = match self.prefix_cache.as_mut().filter(|_| state.is_none()) {
             Some(prefix_cache) => {
                 prefix_cache.find_longest_prefix(prompt_tokens, &self.kv_config)?
             }
@@ -217,11 +231,11 @@ impl BatchedRlGenerator {
             &prompt_tokens[covered..],
             covered,
             generation.prefill_step_size,
-            |chunk| forward_fn(chunk, &mut prefilled),
+            |chunk| forward_fn(chunk, &mut prefilled, state.as_mut()),
         )?;
         // [1, T, V] -> [1, V] at the prompt's last position.
         let last_logits = ops::select_axis(&logits, logits.dim(1) - 1, 1);
-        if let Some(prefix_cache) = self.prefix_cache.as_mut() {
+        if let Some(prefix_cache) = self.prefix_cache.as_mut().filter(|_| state.is_none()) {
             prefix_cache.insert(prompt_tokens, &prefilled);
         }
 
@@ -237,6 +251,7 @@ impl BatchedRlGenerator {
                 forward_fn,
                 prompt_tokens,
                 &prefilled,
+                state.as_ref(),
                 &last_logits,
                 &generation,
             );
@@ -245,6 +260,7 @@ impl BatchedRlGenerator {
         // Every completion continues from its own row of the prefilled
         // cache and draws its first token from the same logits.
         let mut cache = prefilled.repeat_batch(batch)?;
+        let mut state = state.as_ref().map(|s| s.repeat_batch(batch)).transpose()?;
         let mut sampler = DecodeSampler::new(generation.sampling_params(), prompt_tokens);
         let vocab = last_logits.dim(-1);
         let mut tokens = sampler.sample(&ops::broadcast_to(&last_logits, &[batch as i32, vocab]));
@@ -277,7 +293,7 @@ impl BatchedRlGenerator {
             // One forward for the whole batch: row i takes its own token.
             let input = tokens.as_dtype(pmetal_runtime::compat::Dtype::Int32.as_i32());
             let input = input.reshape(&[batch as i32, 1]);
-            let logits = forward_fn(&input, &mut cache)?;
+            let logits = forward_fn(&input, &mut cache, state.as_mut())?;
             tokens = sampler.sample(&ops::select_axis(&logits, 0, 1));
         }
 
@@ -299,11 +315,12 @@ impl BatchedRlGenerator {
         mut forward_fn: F,
         prompt_tokens: &[u32],
         prefilled: &KVCache,
+        state: Option<&MambaCache>,
         last_logits: &Array,
         generation: &GenerationConfig,
     ) -> RlGenResult<BatchedGenerationOutput>
     where
-        F: FnMut(&Array, &mut KVCache) -> RlGenResult<Array>,
+        F: FnMut(&Array, &mut KVCache, Option<&mut MambaCache>) -> RlGenResult<Array>,
     {
         let batch = self.config.num_generations;
         let prompt_len = prompt_tokens.len();
@@ -319,6 +336,7 @@ impl BatchedRlGenerator {
 
             if max_new > 0 {
                 let mut cache = prefilled.fork();
+                let mut state = state.cloned();
                 let mut params = generation.sampling_params();
                 if let Some(base_seed) = params.seed {
                     // Derive a distinct stream per completion in the group.
@@ -343,7 +361,7 @@ impl BatchedRlGenerator {
                         break;
                     }
                     let input = Array::from_slice(&[token as i32], &[1, 1]);
-                    let logits = forward_fn(&input, &mut cache)?;
+                    let logits = forward_fn(&input, &mut cache, state.as_mut())?;
                     token_arr = sampler.sample(&ops::select_axis(&logits, 0, 1));
                 }
             }
@@ -549,6 +567,40 @@ mod tests {
         // sampled from the third step's logits) at batch five.
         assert_eq!(*shapes.borrow(), vec![(1, 3), (5, 1), (5, 1), (5, 1)]);
         assert!(out.token_ids.iter().all(|s| s == &[1, 2, 3, 4, 5, 6, 7]));
+    }
+
+    #[test]
+    fn recurrent_group_repeats_both_states_and_never_reuses_kv_alone() {
+        let config = BatchedRlConfig::new(3)
+            .with_max_new_tokens(3)
+            .with_temperature(0.0);
+        let mut generator = BatchedRlGenerator::new(config, create_test_kv_config());
+        let prompt = [1, 2, 3];
+        generator.generate(counting_model, &prompt).unwrap();
+        for _ in 0..2 {
+            let mut calls = 0;
+            generator
+                .generate_with_state(
+                    |input, kv, state| {
+                        let entry = state.unwrap().get_mut(0).unwrap();
+                        if calls == 0 {
+                            assert_eq!(input.dim(1), 3);
+                            assert!(entry.ssm_state.is_none());
+                            entry.ssm_state = Some(Array::from_slice(&[1f32, 2.], &[1, 1, 1, 2]));
+                            entry.conv_state = Some(Array::from_slice(&[3f32], &[1, 1, 1]));
+                        } else {
+                            assert_eq!(entry.ssm_state.as_ref().unwrap().shape(), &[3, 1, 1, 2]);
+                            assert_eq!(entry.conv_state.as_ref().unwrap().shape(), &[3, 1, 1]);
+                        }
+                        calls += 1;
+                        counting_model(input, kv)
+                    },
+                    &prompt,
+                    Some(MambaCache::new(1)),
+                )
+                .unwrap();
+            assert_eq!(calls, 3);
+        }
     }
 
     #[test]

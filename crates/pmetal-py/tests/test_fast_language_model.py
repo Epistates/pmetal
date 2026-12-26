@@ -236,11 +236,12 @@ def test_fast_vision_model_and_in_memory_dataset_staging(tmp_path: Path) -> None
             Path(path).write_text(json.dumps({"prompt": "2+2?"}) + "\n", encoding="utf-8")
 
     grpo_out = tmp_path / "staged_hf"
-    grpo_spec = GRPOTrainer(
-        model=model,
-        train_dataset=FakeHFDataset(),
-        args=GRPOConfig(output_dir=str(grpo_out)),
-    ).to_spec()
+    with pytest.warns(UserWarning, match="SFT-only.*quantization='nf4'"):
+        grpo_spec = GRPOTrainer(
+            model=model,
+            train_dataset=FakeHFDataset(),
+            args=GRPOConfig(output_dir=str(grpo_out)),
+        ).to_spec()
     assert Path(grpo_spec.dataset).is_file()
     assert "2+2?" in Path(grpo_spec.dataset).read_text(encoding="utf-8")
 

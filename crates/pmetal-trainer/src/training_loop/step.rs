@@ -64,7 +64,7 @@ pub(crate) struct MicroOutput {
 
 /// The number of labels at positions `1..` that are not ignored: the tokens a
 /// causal language-model loss scores. An f32 scalar, outside any gradient.
-fn counted_tokens(labels: &Array) -> Array {
+pub(crate) fn counted_tokens(labels: &Array) -> Array {
     labels
         .index((.., 1..))
         .ne(&Array::from_int(IGNORE_INDEX))

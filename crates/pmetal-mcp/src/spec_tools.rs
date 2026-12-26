@@ -331,7 +331,16 @@ impl<S: Spec> SpecTool for SpecEntry<S> {
             .iter()
             .any(|d| matches!(d.kind, FieldKind::ModelPicker | FieldKind::DatasetPicker));
         let mut hints = self.config.hints;
-        hints.open_world = open_world;
+        hints.open_world |= open_world;
+        // A training directory can already contain checkpoints. The launcher
+        // also resets its metrics and events files on each run.
+        if S::LOG_METRICS_FIELD.is_some() || S::OUTPUT_FIELD.is_some() {
+            hints = hints.destructive();
+        }
+        // Retrying a launch creates a separate process and job ID.
+        if self.config.mode == Mode::Job {
+            hints = hints.idempotent(false);
+        }
         let mut tool = neutral::Tool::new(self.config.name, Value::Object(schema))
             .with_description(self.config.description)
             .with_annotations(hints.annotations());

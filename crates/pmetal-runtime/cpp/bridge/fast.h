@@ -29,6 +29,8 @@ void mlx_inline_rope_with_pos_ids(mlx_inline_array* dst, const mlx_inline_array*
     const mlx_inline_array* offset_arr);
 
 // ── Scaled-dot-product attention ─────────────────────────────────────────
+void mlx_inline_cached_causal(mlx_inline_array* dst, const mlx_inline_array* queries,
+    const mlx_inline_array* keys, const mlx_inline_array* values, float scale);
 void mlx_inline_sdpa(mlx_inline_array* dst,
     const mlx_inline_array* q, const mlx_inline_array* k,
     const mlx_inline_array* v, float scale, const char* mask_mode);
@@ -49,6 +51,8 @@ void mlx_inline_split(const mlx_inline_array* input, const int* indices, int num
     int axis, mlx_inline_array* outputs);
 
 // ── Convolution ──────────────────────────────────────────────────────────
+void mlx_inline_depends(mlx_inline_array* dst, const mlx_inline_array* value,
+    const mlx_inline_array* dependency);
 void mlx_inline_conv1d(mlx_inline_array* dst, const mlx_inline_array* input,
     const mlx_inline_array* weight, int stride, int padding, int dilation, int groups);
 void mlx_inline_conv2d(mlx_inline_array* dst, const mlx_inline_array* input, const mlx_inline_array* weight, int stride_h, int stride_w, int pad_h, int pad_w, int dil_h, int dil_w, int groups);

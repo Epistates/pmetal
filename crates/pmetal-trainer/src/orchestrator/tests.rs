@@ -271,3 +271,122 @@ fn a_job_built_from_a_spec_overrides_the_file_throughout() {
     merge_job_overrides_into_full_config(&mut full, &job);
     assert_eq!((full.training.num_epochs, full.lora.r), (2, 8));
 }
+
+#[test]
+fn streamed_checkpoint_replays_a_partial_accumulation_and_rejects_changes() {
+    use pmetal_runtime::compat::{Array, Dtype, random};
+    let model = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let weights = model.path().join("model.safetensors");
+    std::fs::write(
+        model.path().join("config.json"),
+        r#"{
+        "model_type":"llama","num_attention_heads":2,"hidden_size":32,
+        "num_hidden_layers":1,"intermediate_size":64,"vocab_size":64,
+        "tie_word_embeddings":true,"max_position_embeddings":64
+    }"#,
+    )
+    .unwrap();
+    random::seed(15);
+    let matrix =
+        |rows, cols| random::normal(&[rows, cols], Dtype::Float32).multiply(&Array::from_f32(0.03));
+    let norm = || Array::from_slice(&[1f32; 32], &[32]);
+    let tensors = [
+        ("model.embed_tokens.weight", matrix(64, 32)),
+        ("model.norm.weight", norm()),
+        ("model.layers.0.input_layernorm.weight", norm()),
+        ("model.layers.0.post_attention_layernorm.weight", norm()),
+        ("model.layers.0.self_attn.q_proj.weight", matrix(32, 32)),
+        ("model.layers.0.self_attn.k_proj.weight", matrix(32, 32)),
+        ("model.layers.0.self_attn.v_proj.weight", matrix(32, 32)),
+        ("model.layers.0.self_attn.o_proj.weight", matrix(32, 32)),
+        ("model.layers.0.mlp.gate_proj.weight", matrix(64, 32)),
+        ("model.layers.0.mlp.up_proj.weight", matrix(64, 32)),
+        ("model.layers.0.mlp.down_proj.weight", matrix(32, 64)),
+    ];
+    let entries = tensors.iter().map(|(k, v)| (*k, v)).collect::<Vec<_>>();
+    Array::save_safetensors(weights.to_str().unwrap(), &entries).unwrap();
+    let config_path = model.path().join("config.json");
+    let original = std::fs::read_to_string(&config_path).unwrap();
+    for (key, bad_value) in [
+        ("num_hidden_layers", serde_json::json!(2)),
+        ("tie_word_embeddings", serde_json::json!(false)),
+        ("intermediate_size", serde_json::json!(128)),
+        ("model_type", serde_json::json!("qwen3")),
+    ] {
+        let mut malformed: serde_json::Value = serde_json::from_str(&original).unwrap();
+        malformed[key] = bad_value;
+        std::fs::write(&config_path, malformed.to_string()).unwrap();
+        assert!(
+            crate::streamed_lora::SafetensorsDecoderSource::open(model.path(), 1.0).is_err(),
+            "{key}"
+        );
+    }
+    std::fs::write(config_path, original).unwrap();
+    let manager = CheckpointManager::new(out.path().join("checkpoints")).unwrap();
+    let run = |resume, token| {
+        let mut full = FullTrainingConfig::default();
+        full.training.gradient_accumulation_steps = 2;
+        full.training.num_epochs = 1;
+        full.training.batch_size = 1;
+        full.training.save_steps = Some(2);
+        full.training.learning_rate = 0.001;
+        full.lora.r = 2;
+        full.lora.target_modules = vec!["q_proj".into(), "v_proj".into()];
+        let job = TrainingJobConfig {
+            lora: full.lora.clone(),
+            resume,
+            ..Default::default()
+        };
+        let loader = DataLoaderConfig::builder()
+            .batch_size(1)
+            .max_seq_len(16)
+            .drop_last(false)
+            .build();
+        let config = build_training_loop_config(&full, &job.dispatch, &loader, false);
+        let data = TrainingDataset::from_samples(
+            (0..5)
+                .map(|n| pmetal_data::Sample::new(vec![token, 2, 3, 4, n + 5]))
+                .collect(),
+        );
+        run_streamed_lora_path(
+            &job,
+            &full,
+            model.path(),
+            config,
+            data,
+            &manager,
+            &mut None,
+            &mut None,
+            out.path().to_str().unwrap(),
+            None,
+            false,
+        )
+    };
+    let result = run(false, 1).unwrap();
+    assert_eq!(result.1, 3);
+    let (_, saved) = manager.load_latest().unwrap().unwrap();
+    assert_eq!(saved.step, 4);
+    assert!(run(true, 9).is_err());
+    let reload = || {
+        let path = out.path().join(pmetal_lora::peft::ADAPTER_WEIGHTS);
+        pmetal_runtime::inline_array::load_safetensors_shard(path.to_str().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|(k, mut v)| {
+                let count = v.size();
+                (k, v.to_f32_vec(count).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let expected = reload();
+    assert!(
+        expected
+            .iter()
+            .any(|(key, values)| key.contains("lora_B") && values.iter().any(|&x| x != 0.0))
+    );
+    let resumed = run(true, 1).unwrap();
+    assert_eq!(resumed.1, 3);
+    assert_eq!(resumed.2, 5);
+    assert_eq!(reload(), expected);
+}

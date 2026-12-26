@@ -59,6 +59,45 @@ pub fn forward_step(
     logits
 }
 
+/// Return the last prompt logits while committing only cache state between
+/// chunks. The intermediate hidden output stays lazy so MLX can prune the
+/// final layer's work downstream of the KV or recurrent state writes.
+///
+/// # Panics
+/// Panics on an empty prompt or a zero chunk size.
+pub fn prefill_last_logits(
+    weights: &NativeWeights,
+    cache: &mut NativeCache,
+    mut tokens: &[u32],
+    chunk: usize,
+) -> InlineArray {
+    assert!(!tokens.is_empty(), "prefill needs at least one token");
+    assert!(chunk > 0, "a prefill chunk holds at least one token");
+    // TurboQuant must attend densely to the entire initial prompt.
+    if !cache
+        .kv_caches
+        .iter()
+        .any(|layer| layer.turboquant.is_some())
+    {
+        while tokens.len() > chunk {
+            let (part, rest) = tokens.split_at(chunk);
+            let ids = crate::decode::prompt_tokens_to_input(part);
+            let hidden = embed_tokens(weights, &ids);
+            drop(decoder_trunk(weights, hidden, cache, None, None));
+            cache.materialize_states(false);
+            if !crate::env_flag::env_flag!("PMETAL_REUSE_PREFILL_CACHE") {
+                crate::inline_array::clear_cache();
+            }
+            tokens = rest;
+        }
+    }
+    forward_step_last(
+        weights,
+        &crate::decode::prompt_tokens_to_input(tokens),
+        cache,
+    )
+}
+
 /// [`forward_step`]'s logits for the last position alone, `[B, vocab]`.
 ///
 /// The LM head runs over one row instead of `T`: over a 150k-token vocabulary

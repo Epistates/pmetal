@@ -182,6 +182,105 @@ impl Default for Lfm2MoeConfig {
 }
 
 impl Lfm2MoeConfig {
+    /// Normalize Liquid's dense LFM2 and LFM2.5 schema before constructing
+    /// the shared conv/GQA stack. HF stores the pre-SwiGLU width under two
+    /// names. MoE checkpoints already store the effective width.
+    pub fn from_dense_json(content: &str) -> Result<Self, Exception> {
+        #[derive(Deserialize)]
+        struct Dense {
+            #[serde(default = "default_true")]
+            block_auto_adjust_ff_dim: bool,
+            block_ffn_dim_multiplier: Option<f64>,
+            block_multiple_of: Option<i32>,
+            block_use_swiglu: Option<bool>,
+            use_pos_enc: Option<bool>,
+            conv_dim: Option<i32>,
+        }
+        let mut value: serde_json::Value =
+            json5::from_str(content).map_err(|e| Exception::custom(e.to_string()))?;
+        let dense: Dense =
+            serde_json::from_value(value.clone()).map_err(|e| Exception::custom(e.to_string()))?;
+        let fields = value
+            .as_object_mut()
+            .ok_or_else(|| Exception::custom("lfm2: expected object"))?;
+        for (legacy, canonical) in [
+            ("block_ff_dim", "intermediate_size"),
+            ("tie_embedding", "tie_word_embeddings"),
+            ("block_norm_eps", "norm_eps"),
+            ("num_heads", "num_attention_heads"),
+            ("block_dim", "hidden_size"),
+        ] {
+            if let Some(v) = fields.remove(legacy) {
+                if fields.get(canonical).is_some_and(|other| other != &v) {
+                    return Err(Exception::custom(format!(
+                        "lfm2: conflicting {legacy} and {canonical}"
+                    )));
+                }
+                fields.insert(canonical.to_owned(), v);
+            }
+        }
+        if !fields.contains_key("intermediate_size")
+            || dense.block_use_swiglu == Some(false)
+            || dense.use_pos_enc == Some(false)
+            || ["num_experts", "n_routed_experts", "num_local_experts"]
+                .iter()
+                .any(|&k| fields.get(k).is_some_and(|v| v.as_i64() != Some(0)))
+        {
+            return Err(Exception::custom(
+                "lfm2: expected dense SwiGLU width and rotary attention",
+            ));
+        }
+        fields.remove("num_local_experts");
+        fields.remove("n_routed_experts");
+        fields.insert("num_experts".into(), 0.into());
+        fields.insert("model_type".into(), "lfm2".into());
+        let mut c: Self =
+            serde_json::from_value(value).map_err(|e| Exception::custom(e.to_string()))?;
+        c.num_dense_layers = c.num_hidden_layers;
+        c.num_experts_per_tok = 0;
+        c.use_expert_bias = false;
+        if c.hidden_size <= 0
+            || c.num_attention_heads <= 0
+            || c.num_kv_heads() <= 0
+            || c.hidden_size % c.num_attention_heads != 0
+            || c.num_attention_heads % c.num_kv_heads() != 0
+            || c.get_head_dim() != c.hidden_size / c.num_attention_heads
+            || c.get_head_dim() % 2 != 0
+            || c.intermediate_size <= 0
+            || c.num_hidden_layers <= 0
+            || c.vocab_size <= 0
+            || dense.conv_dim.is_some_and(|dim| dim != c.hidden_size)
+        {
+            return Err(Exception::custom(
+                "lfm2: invalid head, convolution or feed-forward geometry",
+            ));
+        }
+        if dense.block_auto_adjust_ff_dim {
+            let multiple = i64::from(dense.block_multiple_of.unwrap_or(256));
+            let scaled = (i64::from(c.intermediate_size) * 2 / 3) as f64
+                * dense.block_ffn_dim_multiplier.unwrap_or(1.0);
+            if multiple <= 0 || !(1.0..=i32::MAX as f64).contains(&scaled) {
+                return Err(Exception::custom(
+                    "lfm2: invalid adjusted feed-forward width",
+                ));
+            }
+            c.intermediate_size = i32::try_from(
+                (scaled as i64 + multiple - 1) / multiple * multiple,
+            )
+            .map_err(|_| Exception::custom("lfm2: adjusted feed-forward width overflows"))?;
+        }
+        if let Some(indices) = &c.full_attn_idxs {
+            if indices
+                .iter()
+                .any(|&i| !(0..c.num_hidden_layers).contains(&i))
+            {
+                return Err(Exception::custom("lfm2: attention index out of bounds"));
+            }
+        }
+        c.validate()?;
+        Ok(c)
+    }
+
     /// Effective number of key/value heads.
     pub fn num_kv_heads(&self) -> i32 {
         self.num_key_value_heads.unwrap_or(self.num_attention_heads)
@@ -211,7 +310,7 @@ impl Lfm2MoeConfig {
         }
         (0..self.num_hidden_layers.max(0))
             .map(|i| {
-                if i % 4 == 2 {
+                if self.model_type == "lfm2" || i % 4 == 2 {
                     "full_attention".to_string()
                 } else {
                     "conv".to_string()
@@ -245,27 +344,30 @@ impl Lfm2MoeConfig {
                 self.conv_l_cache
             )));
         }
-        let types = self.effective_layer_types();
-        if types.len() != self.num_hidden_layers as usize {
-            return Err(Exception::custom(format!(
-                "lfm2_moe: layer_types length {} does not match num_hidden_layers {}",
-                types.len(),
-                self.num_hidden_layers
-            )));
-        }
-        for ty in &types {
-            if !matches!(ty.as_str(), "conv" | "full_attention" | "sliding_attention") {
+        // Only explicit layouts can contain invalid names or lengths. Avoid
+        // materializing potentially enormous implicit schedules during inspection.
+        if let Some(types) = &self.layer_types {
+            if types.len() != self.num_hidden_layers as usize {
                 return Err(Exception::custom(format!(
-                    "lfm2_moe: unsupported layer_type {ty:?}"
+                    "lfm2_moe: layer_types length {} does not match num_hidden_layers {}",
+                    types.len(),
+                    self.num_hidden_layers
                 )));
             }
+            for ty in types {
+                if !matches!(ty.as_str(), "conv" | "full_attention" | "sliding_attention") {
+                    return Err(Exception::custom(format!(
+                        "lfm2_moe: unsupported layer_type {ty:?}"
+                    )));
+                }
+            }
+            if types.iter().any(|t| t == "sliding_attention") && self.sliding_window.is_none() {
+                return Err(Exception::custom(
+                    "lfm2_moe: sliding_attention requires sliding_window to be set",
+                ));
+            }
         }
-        if types.iter().any(|t| t == "sliding_attention") && self.sliding_window.is_none() {
-            return Err(Exception::custom(
-                "lfm2_moe: sliding_attention requires sliding_window to be set",
-            ));
-        }
-        let has_moe = (0..self.num_hidden_layers as usize).any(|i| self.is_moe_layer(i));
+        let has_moe = self.num_experts > 0 && self.num_dense_layers < self.num_hidden_layers;
         if has_moe && (self.num_experts_per_tok < 1 || self.num_experts_per_tok > self.num_experts)
         {
             return Err(Exception::custom(format!(

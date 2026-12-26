@@ -217,13 +217,17 @@ pub fn sha256_file(path: &Path, max_bytes: Option<u64>) -> Option<String> {
         }
         hasher.update(&buf[..n]);
     }
+    Some(digest_hex(hasher))
+}
+
+fn digest_hex(hasher: Sha256) -> String {
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
     for b in digest {
         use std::fmt::Write as _;
         let _ = write!(&mut hex, "{b:02x}");
     }
-    Some(hex)
+    hex
 }
 
 /// Extract `model_type` (or first `architectures` entry) from `model_dir/config.json`.
@@ -277,9 +281,179 @@ pub fn build_dataset_manifest(
     }
 }
 
+/// Hash the exact ordered input to the loader, including supervision masks.
+/// Prefix every variable-length field with its length so sample boundaries
+/// and missing vs explicit labels cannot alias.
+pub fn dataset_identity(dataset: &pmetal_data::TrainingDataset) -> io::Result<String> {
+    let mut h = Sha256::new();
+    h.update(b"pmetal.dataset.v1");
+    h.update(dataset.len().to_le_bytes());
+    for sample in dataset.samples() {
+        h.update(sample.input_ids.len().to_le_bytes());
+        for token in &sample.input_ids {
+            h.update(token.to_le_bytes());
+        }
+        h.update([u8::from(sample.labels.is_some())]);
+        if let Some(labels) = &sample.labels {
+            h.update(labels.len().to_le_bytes());
+            for label in labels {
+                h.update(label.to_le_bytes());
+            }
+        }
+        let images = sample.images.as_deref().unwrap_or_default();
+        h.update(images.len().to_le_bytes());
+        for path in images {
+            h.update(required_digest(path)?);
+        }
+    }
+    Ok(digest_hex(h))
+}
+
+fn required_digest(path: &Path) -> io::Result<String> {
+    sha256_file(path, None)
+        .ok_or_else(|| io::Error::other(format!("cannot fingerprint {}", path.display())))
+}
+
+/// Content identities are independent of the snapshot's location and mtime.
+pub fn checkpoint_inputs(root: &Path) -> io::Result<std::collections::BTreeMap<String, String>> {
+    artifact_inputs(root, true)
+}
+
+/// Hash tokenizer and template assets without scanning the student weights.
+pub fn tokenizer_inputs(root: &Path) -> io::Result<std::collections::BTreeMap<String, String>> {
+    artifact_inputs(root, false)
+}
+
+fn artifact_inputs(
+    root: &Path,
+    weights: bool,
+) -> io::Result<std::collections::BTreeMap<String, String>> {
+    let mut files = std::collections::BTreeMap::new();
+    let single = root.is_file();
+    let directory = if single {
+        if root.extension().and_then(|ext| ext.to_str()) == Some("gguf") {
+            let model = pmetal_gguf::GgufModel::open(root).map_err(io::Error::other)?;
+            for (index, shard) in model.shard_paths().enumerate() {
+                files.insert(format!("gguf/{index}"), required_digest(shard)?);
+            }
+        } else {
+            files.insert("weights".into(), required_digest(root)?);
+        }
+        root.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+    } else {
+        root
+    };
+    let index = directory.join("model.safetensors.index.json");
+    if weights && !single && index.try_exists()? {
+        let shards =
+            pmetal_core::safetensors_index::ShardIndex::read(&index).map_err(io::Error::other)?;
+        for name in shards.shards() {
+            files.insert(name.to_owned(), required_digest(&directory.join(name))?);
+        }
+    }
+    for prefix in ["", "tokenizer-compat", "chat_templates"] {
+        let dir = directory.join(prefix);
+        if !prefix.is_empty() && !dir.try_exists()? {
+            continue;
+        }
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let relative = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if name.starts_with("._") || files.contains_key(&relative) {
+                continue;
+            }
+            let ext = path.extension().and_then(|s| s.to_str());
+            let is_weight = weights
+                && !single
+                && prefix.is_empty()
+                && (matches!(ext, Some("safetensors" | "gguf" | "bin"))
+                    || name == "model.safetensors.index.json");
+            if is_weight
+                || matches!(ext, Some("jinja" | "model"))
+                || matches!(
+                    name,
+                    "config.json"
+                        | "tokenizer.json"
+                        | "tokenizer_config.json"
+                        | "added_tokens.json"
+                        | "generation_config.json"
+                        | "special_tokens_map.json"
+                        | "preprocessor_config.json"
+                        | "processor_config.json"
+                        | "chat_template.json"
+                        | "video_preprocessor_config.json"
+                        | "merges.txt"
+                        | "vocab.json"
+                        | "vocab.txt"
+                )
+            {
+                files.insert(relative, required_digest(&path)?);
+            }
+        }
+    }
+    Ok(files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_inputs_distinguish_order_masks_and_changed_shards() {
+        use pmetal_data::{Sample, TrainingDataset};
+        let a = Sample::new(vec![1, 2]);
+        let b = Sample::new(vec![3, 4]);
+        let fingerprint =
+            |samples| dataset_identity(&TrainingDataset::from_samples(samples)).unwrap();
+        let initial = fingerprint(vec![a.clone(), b.clone()]);
+        assert_ne!(initial, fingerprint(vec![b.clone(), a.clone()]));
+        let mut masked = a;
+        masked.labels = Some(vec![-100, 2]);
+        assert_ne!(initial, fingerprint(vec![masked, b]));
+        let dir = tempfile::tempdir().unwrap();
+        let shard = dir.path().join("model.safetensors");
+        fs::write(&shard, b"123").unwrap();
+        let before = checkpoint_inputs(dir.path()).unwrap();
+        fs::write(dir.path().join("._model.safetensors"), b"metadata").unwrap();
+        assert_eq!(before, checkpoint_inputs(dir.path()).unwrap());
+        fs::write(shard, b"456").unwrap();
+        assert_ne!(before, checkpoint_inputs(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn nested_shards_and_alternate_tokenizers_are_part_of_the_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("parts")).unwrap();
+        fs::create_dir(root.join("tokenizer-compat")).unwrap();
+        fs::write(
+            root.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"w":"parts/w.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(checkpoint_inputs(root).is_err());
+        fs::write(root.join("parts/w.safetensors"), "abc").unwrap();
+        let first = checkpoint_inputs(root).unwrap();
+        fs::write(root.join("parts/w.safetensors"), "xyz").unwrap();
+        let second = checkpoint_inputs(root).unwrap();
+        assert_ne!(first, second);
+        fs::write(root.join("tokenizer-compat/tokenizer.json"), "{}").unwrap();
+        assert_ne!(second, checkpoint_inputs(root).unwrap());
+        assert!(
+            !tokenizer_inputs(root)
+                .unwrap()
+                .contains_key("parts/w.safetensors")
+        );
+    }
 
     #[test]
     fn manifest_atomic_write_round_trip_and_config_sha256() {

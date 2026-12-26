@@ -54,6 +54,13 @@ Rows come from JSONL, JSON, Parquet, Arrow (IPC file or stream) and CSV/TSV
 files, or from a directory: a Hugging Face dataset repository's `train` split,
 every shard in order (`rows::RowReader`).
 
+For JSON, use a top-level array of examples, a single example, or a wrapper
+named `data`, `rows`, `train`, `examples`, `items`, `instances`, `records`,
+`samples` or `dataset`. Other array-valued fields stay inside their example.
+For instance, a single object with two `messages` is one training example.
+For large JSON datasets use JSONL to read one line at a time. Parquet, Arrow
+and CSV readers keep a columnar batch and convert each requested row on demand.
+
 ## Features
 
 - **Sequence Packing**: First-fit / best-fit decreasing, block-diagonal masks, per-document positions, padding
@@ -71,7 +78,7 @@ every shard in order (`rows::RowReader`).
 
 ```toml
 [dependencies]
-pmetal-data = "0.9"
+pmetal-data = "0.10"
 ```
 
 ## Usage

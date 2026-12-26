@@ -10,8 +10,8 @@ This is the umbrella crate that re-exports all PMetal sub-crates behind feature 
 
 ```toml
 [dependencies]
-pmetal = "0.9"                                      # default features
-pmetal = { version = "0.9", features = ["full"] }   # every sub-crate
+pmetal = "0.10"                                      # default features
+pmetal = { version = "0.10", features = ["full"] }   # every sub-crate
 ```
 
 ## Quick Start
@@ -78,8 +78,7 @@ fn main() {
 
 ## Feature Flags
 
-The default set is `cli`, `dashboard`, `trainer`, `lora`, `merge`, `vocoder`, `speech`, `image`, `ane` and `distributed`; the
-rest come in transitively.
+The default set is `cli`, `trainer`, `lora`, `merge` and `ane`. Use `product` for the complete installer including the dashboard, media, distributed, serving and MCP commands. Plugin scaffolding requires `experimental-plugins`.
 
 | Feature | Crate | Default | Description |
 |---------|-------|---------|-------------|
@@ -88,7 +87,7 @@ rest come in transitively.
 | `gguf` | `pmetal-gguf` | yes* | GGUF format with imatrix quantization |
 | `metal` | `pmetal-metal` | yes* | Custom Metal GPU kernels + ANE runtime |
 | `hub` | `pmetal-hub` | yes* | HuggingFace Hub integration |
-| `supervisor` | `pmetal-supervisor` | yes* | Supervised `pmetal` subprocess runner and macOS Seatbelt sandbox (*via `dashboard`, no MLX dependency) |
+| `supervisor` | `pmetal-supervisor` | no | Supervised `pmetal` subprocess runner and macOS Seatbelt sandbox (*via `dashboard`, no MLX dependency) |
 | `runtime` | `pmetal-runtime` | yes* | Tensor runtime: arrays, ops, attention, RoPE, native engines |
 | `cache` | `pmetal-cache` | yes* | KV caches, prefix reuse, speculative-decoding state |
 | `models` | `pmetal-models` | yes* | LLM architectures (Llama, Qwen, DeepSeek, ...) |
@@ -97,15 +96,15 @@ rest come in transitively.
 | `data` | `pmetal-data` | yes* | Dataset loading and preprocessing (*via `cli` and `trainer`) |
 | `distill` | `pmetal-distill` | yes* | Knowledge distillation incl. TAID (*via `trainer`) |
 | `merge` | `pmetal-merge` | yes | Model merging (18 strategies: Linear, SLERP, TIES, DARE, DELLA, ModelStock, etc.) |
-| `distributed` | `pmetal-distributed` | yes | Distributed training (mDNS, Ring All-Reduce) and the `cluster` subcommand |
+| `distributed` | `pmetal-distributed` | no | Distributed training (mDNS, Ring All-Reduce) and the `cluster` subcommand |
 | `ane` | `pmetal-metal` | yes | Apple Neural Engine direct programming |
-| `dashboard` | — | yes | TUI control center |
+| `dashboard` | — | no | TUI control center |
 | `native-only` | `pmetal-runtime` | no | Bridge-only build, without `pmetal-cache` or `pmetal-models` |
-| `vocoder` | `pmetal-vocoder` | yes | BigVGAN neural vocoder (`pmetal vocode`) |
-| `speech` | `pmetal-speech` | yes | Qwen3-TTS & Qwen3-ASR synthesis, transcription, forced alignment, and fine-tuning |
-| `image` | `pmetal-image` | yes | FLUX.1 image generation/editing (`pmetal image`) and Kandinsky ImageSR 2.0 super-resolution (`pmetal upscale`) |
-| `music` | `pmetal-music` | yes | ACE-Music-V1-Flash text-to-song composition (`pmetal compose`) |
-| `video` | `pmetal-video` | yes | Wan2.1/Wan2.2 & LTX-Video video generation (`pmetal video`) |
+| `vocoder` | `pmetal-vocoder` | no | BigVGAN neural vocoder (`pmetal vocode`) |
+| `speech` | `pmetal-speech` | no | Qwen3-TTS & Qwen3-ASR synthesis, transcription, forced alignment, and fine-tuning |
+| `image` | `pmetal-image` | no | FLUX.1 image generation/editing (`pmetal image`) and Kandinsky ImageSR 2.0 super-resolution (`pmetal upscale`) |
+| `music` | `pmetal-music` | no | ACE-Music-V1-Flash text-to-song composition (`pmetal compose`) |
+| `video` | `pmetal-video` | no | Wan2.1/Wan2.2 & LTX-Video video generation (`pmetal video`) |
 | `japanese-word-timings` | `pmetal-speech` | no | Embeds Japanese dictionary for Qwen3-ForcedAligner word timings |
 | `korean-word-timings` | `pmetal-speech` | no | Embeds Korean dictionary for Qwen3-ForcedAligner word timings |
 | `serve` | `pmetal-serve` | no | OpenAI-, Anthropic-, and Ollama-compatible inference server (`pmetal serve`) |
@@ -114,7 +113,7 @@ rest come in transitively.
 
 `serve` and `mcp` stay opt-in so library consumers don't inherit axum and turbomcp. The prebuilt
 release binary and the Homebrew formula both enable them; a build from source does with
-`cargo install pmetal --features serve,mcp`.
+`cargo install pmetal --features product`.
 
 ## Hardware Support
 

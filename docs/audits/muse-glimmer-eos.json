@@ -1,0 +1,29 @@
+{
+  "snapshot_sha256": "6d3477298c3f39d55399dda03a7aa3e26b749729b09e412aaf453b717f70499f",
+  "pmetal_sha256": "419d2b1fd830cd8ce8de557dd66fe918a0fe33639164b0921f7a96f643672164",
+  "mlx_lm": "0.32.2",
+  "mlx": "0.33.0",
+  "settings": {
+    "temperature": 0,
+    "top_k": 0,
+    "top_p": 1,
+    "min_p": 0,
+    "repetition_penalty": 1,
+    "frequency_penalty": 0,
+    "presence_penalty": 0,
+    "max_new_tokens": 512,
+    "stop_tokens": [
+      200001,
+      200008
+    ]
+  },
+  "cases": [
+    {
+      "prompt": "What is two plus three? Reply with just the number.",
+      "prompt_tokens": 164,
+      "generated_tokens": 109,
+      "stopped_by": "eos",
+      "ids_sha256": "9ccec10a9479b93f4576b8e1efbc6071ce35cac41e1144abc87933bccb1d7178"
+    }
+  ]
+}

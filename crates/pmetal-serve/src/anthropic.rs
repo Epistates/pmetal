@@ -649,6 +649,8 @@ pub async fn count_tokens(
 /// `POST /v1/messages` — Anthropic-compatible message generation.
 pub async fn messages(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    crate::auth_scope::MaybeAuth(auth): crate::auth_scope::MaybeAuth,
     ApiJson(req): ApiJson<MessagesRequest>,
 ) -> Result<Response, ServeError> {
     let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
@@ -679,7 +681,7 @@ pub async fn messages(
         .as_ref()
         .filter(|t| t.kind != "disabled")
         .and_then(|t| t.budget_tokens);
-    let generate::Prepared { prompt, params } = generate::prepare(
+    let generate::Prepared { mut prompt, params } = generate::prepare(
         &engine,
         &messages,
         &tool_plan,
@@ -697,11 +699,12 @@ pub async fn messages(
         resolved.adapter,
     )
     .await?;
+    prompt.set_cache_salt(state.derive_cache_salt(&headers, auth.as_ref()));
     let prompt_tokens = prompt.input_ids.len();
 
     let request_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
     let model_id = resolved.model_id;
-    let choice = generate::start_choice(&state, &engine, &prompt, &params, Some(&tool_plan));
+    let choice = generate::start_choice(&state, &engine, &prompt, &params, Some(&tool_plan))?;
 
     if req.stream.unwrap_or(false) {
         let start = MessageEvent::MessageStart {
@@ -747,6 +750,7 @@ pub async fn messages(
             permit,
             vec![encode_event(&start)],
             vec![choice],
+            1,
             convert,
             |_| Vec::new(),
         );

@@ -143,20 +143,46 @@ impl ModelProfile {
                 .unwrap_or(false)
         };
 
-        let model_type = root
-            .get("model_type")
-            .and_then(Value::as_str)
-            .or_else(|| text.get("model_type").and_then(Value::as_str))
-            .unwrap_or("unknown")
-            .to_string();
-
-        let hidden_size = u64_field("hidden_size").unwrap_or(4096);
-        let num_hidden_layers = u64_field("num_hidden_layers").unwrap_or(32);
-        let num_attention_heads = u64_field("num_attention_heads").unwrap_or(32).max(1);
+        use pmetal_core::model_type::{
+            config_architectures, effective_model_type, resolve_architecture,
+        };
+        let model_type = effective_model_type(&root).unwrap_or_default();
+        let architecture = resolve_architecture(&model_type, &config_architectures(&root))
+            .map_err(|reason| reason.reason.to_owned())?;
+        // Require the shape that drives the estimate. Optional widths may be
+        // derived, but malformed dimensions must never select a smaller plan.
+        let dimension = |key: &str| {
+            u64_field(key)
+                .filter(|&n| (1..=i32::MAX as u64).contains(&n))
+                .ok_or_else(|| format!("missing or invalid model dimension {key}"))
+        };
+        for key in [
+            "num_key_value_heads",
+            "head_dim",
+            "intermediate_size",
+            "max_position_embeddings",
+            "moe_intermediate_size",
+            "intermediate_size_mlp",
+            "num_local_experts",
+            "num_experts",
+            "n_routed_experts",
+            "num_experts_per_tok",
+        ] {
+            if text
+                .get(key)
+                .or_else(|| root.get(key))
+                .is_some_and(|v| !v.is_null())
+            {
+                dimension(key)?;
+            }
+        }
+        let hidden_size = dimension("hidden_size")?;
+        let num_hidden_layers = dimension("num_hidden_layers")?;
+        let num_attention_heads = dimension("num_attention_heads")?;
         let num_key_value_heads = u64_field("num_key_value_heads").unwrap_or(num_attention_heads);
         let head_dim = u64_field("head_dim").unwrap_or(hidden_size / num_attention_heads);
         let intermediate_size = u64_field("intermediate_size").unwrap_or(hidden_size * 4);
-        let vocab_size = u64_field("vocab_size").unwrap_or(32_000);
+        let vocab_size = dimension("vocab_size")?;
         let max_position_embeddings = u64_field("max_position_embeddings").unwrap_or(4096);
         let tie_word_embeddings = bool_field("tie_word_embeddings");
 
@@ -173,19 +199,20 @@ impl ModelProfile {
             .or_else(|| u64_field("intermediate_size_mlp"))
             .unwrap_or(intermediate_size);
 
-        let is_gdn_hybrid = matches!(
-            model_type.to_ascii_lowercase().as_str(),
-            "qwen3_next"
-                | "qwen3_5"
-                | "qwen3_5_text"
-                | "qwen3_5_moe"
-                | "qwen3_5_moe_text"
-                | "qwen4_exp"
-                | "qwen4_exp_text"
-                | "qwen4_moe"
-                | "qwen4_moe_text"
-        );
-
+        let is_gdn_hybrid = architecture.is_some_and(|a| matches!(a.id, "Qwen3Next" | "Qwen4Exp"));
+        // Bound every product before doing the fast u64 accounting below.
+        let h = u128::from(hidden_size);
+        let attention =
+            2 * h * u128::from(num_attention_heads + num_key_value_heads) * u128::from(head_dim);
+        let ffn = h
+            * u128::from(num_experts)
+            * (3 * u128::from(moe_intermediate_size.max(intermediate_size)) + 1);
+        let upper = (attention + ffn)
+            .saturating_mul(u128::from(num_hidden_layers))
+            .saturating_add(2 * u128::from(vocab_size) * h);
+        if head_dim == 0 || upper > u128::from(u64::MAX / 32) {
+            return Err("invalid or unrepresentable model shape".into());
+        }
         let embedding_params = vocab_size.saturating_mul(hidden_size);
         let lm_head_params = if tie_word_embeddings {
             0
@@ -267,6 +294,8 @@ pub enum PlannedMode {
     QloraNf4,
     /// 4-bit QLoRA with NF4 + 8-bit double quantization (tightest 4-bit footprint).
     QloraNf4DoubleQuant,
+    /// Explicit 8-bit LoRA with scale overhead.
+    QloraInt8,
     /// Even 4-bit QLoRA exceeds unified memory; recommend NVMe layer-streamed LoRA.
     StreamedLora,
 }
@@ -277,6 +306,7 @@ impl PlannedMode {
         match self {
             Self::FullFineTune | Self::LoraBf16 | Self::StreamedLora => None,
             Self::QloraFp4 => Some("fp4"),
+            Self::QloraInt8 => Some("int8"),
             Self::QloraNf4 | Self::QloraNf4DoubleQuant => Some("nf4"),
         }
     }
@@ -290,11 +320,12 @@ impl PlannedMode {
     fn base_bytes_per_param(self) -> f64 {
         match self {
             Self::FullFineTune | Self::LoraBf16 => 2.0,
+            Self::QloraInt8 => 1.125,
             Self::QloraFp4 => 4.5 / 8.0,
             Self::QloraNf4 => 4.25 / 8.0,
             Self::QloraNf4DoubleQuant => 4.13 / 8.0,
-            // Streamed LoRA holds ~2 active decoder slabs + embeddings in RAM.
-            Self::StreamedLora => 0.25,
+            // Frozen streamed slabs are costed explicitly below.
+            Self::StreamedLora => 2.0,
         }
     }
 }
@@ -322,6 +353,79 @@ pub struct TrainingPlan {
     pub reasons: Vec<String>,
 }
 
+impl TrainingPlan {
+    /// Reprice the settings after applying user constraints and backend selection.
+    pub fn validate_execution(&mut self, model: &ModelProfile) -> Result<(), String> {
+        // An invalid override must never retain the proposal's fit verdict.
+        self.fits_in_memory = false;
+        self.estimated_peak_bytes = 0;
+        self.reasons.clear();
+        if self.batch_size == 0 || self.max_seq_len == 0 || self.gradient_accumulation_steps == 0 {
+            return Err("batch, context and accumulation must all be positive".into());
+        }
+        if self.max_seq_len as u64 > model.max_position_embeddings {
+            return Err(format!(
+                "requested context {} exceeds model window {}",
+                self.max_seq_len, model.max_position_embeddings
+            ));
+        }
+        if self.mode == PlannedMode::StreamedLora
+            && (model.is_moe()
+                || model.is_gdn_hybrid
+                || self.cut_cross_entropy
+                || self.sequence_packing
+                || !self.gradient_checkpointing)
+        {
+            return Err("streaming requires a dense decoder, boundary checkpoints, padded rows and materialized logits".into());
+        }
+        if self.batch_size > i32::MAX as usize
+            || self.lora_r > i32::MAX as usize
+            || (self.mode != PlannedMode::FullFineTune && self.lora_r == 0)
+        {
+            return Err("invalid batch size or adapter rank for the tensor backend".into());
+        }
+        if model.is_gdn_hybrid && (self.max_seq_len > 512 || self.sequence_packing) {
+            return Err(
+                "automatic GDN training requires unpacked sequences of at most 512 tokens".into(),
+            );
+        }
+        let estimate = estimate_candidate_memory(
+            model,
+            CandidateConfig {
+                mode: self.mode,
+                lora_r: self.lora_r,
+                optimizer: self.optimizer,
+                batch_size: self.batch_size,
+                seq_len: self.max_seq_len,
+                gradient_checkpointing: self.gradient_checkpointing,
+                cut_cross_entropy: self.cut_cross_entropy,
+            },
+        );
+        self.estimated_peak_bytes = estimate.total();
+        self.fits_in_memory = self.estimated_peak_bytes <= self.safe_budget_bytes;
+        self.reasons.push(format!(
+            "Effective {:?} with {:?} uses batch {}, accumulation {}, context {} and rank {}. Checkpointing={}, packing={}, Cut Cross-Entropy={}",
+            self.mode, self.optimizer, self.batch_size, self.gradient_accumulation_steps,
+            self.max_seq_len, self.lora_r, self.gradient_checkpointing,
+            self.sequence_packing, self.cut_cross_entropy
+        ));
+        self.reasons.push(format!(
+            "Estimated bytes for weights {}, gradients {}, optimizer {}, activations {} and overhead {} against a {} byte budget",
+            estimate.weights, estimate.gradients, estimate.optimizer, estimate.activations,
+            estimate.overhead, self.safe_budget_bytes
+        ));
+        if !self.fits_in_memory {
+            return Err(format!(
+                "effective {:?} plan exceeds the {} byte safe budget by {} bytes. Reduce batch size, context, or adapter rank",
+                self.mode,
+                self.safe_budget_bytes,
+                self.estimated_peak_bytes - self.safe_budget_bytes
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CandidateConfig {
     mode: PlannedMode,
@@ -346,9 +450,13 @@ fn estimate_candidate_memory(model: &ModelProfile, cfg: CandidateConfig) -> Memo
     } else {
         // Approximate LoRA adapter params across Q/K/V/O + Gate/Up/Down per layer.
         let r = cfg.lora_r as u64;
-        let per_layer_lora = 4 * 2 * model.hidden_size * r
-            + 3 * (model.hidden_size + model.moe_intermediate_size) * r;
-        let lora_params = (model.num_hidden_layers * per_layer_lora).max(1_000_000);
+        let per_layer_lora = (8 * model.hidden_size
+            + 3 * (model.hidden_size + model.moe_intermediate_size))
+            .saturating_mul(r);
+        let lora_params = model
+            .num_hidden_layers
+            .saturating_mul(per_layer_lora)
+            .max(1_000_000);
         // Adapters train in f32 (no separate master copy).
         (lora_params, false)
     };
@@ -372,6 +480,42 @@ fn estimate_candidate_memory(model: &ModelProfile, cfg: CandidateConfig) -> Memo
         gradient_checkpointing: cfg.gradient_checkpointing,
         cut_cross_entropy: cfg.cut_cross_entropy,
     });
+    if cfg.mode == PlannedMode::StreamedLora {
+        let non_layer = model
+            .embedding_params
+            .saturating_mul(if model.tie_word_embeddings { 1 } else { 2 });
+        let layer_params = model
+            .total_params
+            .saturating_sub(non_layer)
+            .div_ceil(model.num_hidden_layers.max(1));
+        let streamed = crate::streamed_lora::StreamedLoraConfig {
+            num_layers: model.num_hidden_layers as usize,
+            hidden_size: model.hidden_size as usize,
+            bytes_per_frozen_layer: layer_params.saturating_mul(2),
+            non_layer_bytes: non_layer.saturating_mul(2),
+            total_lora_params: trainable,
+            batch_size: cfg.batch_size,
+            seq_len: cfg.seq_len,
+            activation_elem_bytes: 4,
+        }
+        .estimate_memory();
+        // The runner materializes logits and keeps a separate accumulated
+        // gradient in addition to the current micro-batch's gradients.
+        let logits = (cfg.batch_size as u64)
+            .saturating_mul(cfg.seq_len as u64)
+            .saturating_mul(model.vocab_size)
+            .saturating_mul(4);
+        est.weights = streamed
+            .frozen_window_bytes
+            .saturating_add(trainable.saturating_mul(4));
+        est.gradients = trainable.saturating_mul(8);
+        est.activations = streamed
+            .streamed_peak_bytes
+            .saturating_sub(streamed.frozen_window_bytes)
+            .saturating_sub(streamed.lora_and_optimizer_bytes)
+            .saturating_add(logits);
+        return est;
+    }
     // LoRA/QLoRA keeps base weights frozen so MLX retains fewer intermediate
     // backward buffers than full-parameter training (~70% of full-finetune
     // activations, and ~1 GiB runtime overhead on <=16 GiB systems).
@@ -402,7 +546,9 @@ pub fn plan_training(
             model.model_type
         ));
     }
-    max_seq_len = max_seq_len.min(model.max_position_embeddings.max(256) as usize);
+    max_seq_len = max_seq_len
+        .min(model.max_position_embeddings as usize)
+        .max(1);
 
     // 2. Cut Cross-Entropy: huge memory win on large vocabularies (>65K).
     let cut_cross_entropy = model.vocab_size >= CCE_VOCAB_THRESHOLD;
@@ -555,7 +701,7 @@ pub fn plan_training(
             ));
         } else {
             chosen_mode = PlannedMode::StreamedLora;
-            chosen_opt = OptimizerType::AdamW8bit;
+            chosen_opt = OptimizerType::AdamW;
             chosen_ckpt = true;
             reasons.push(format!(
                 "even 4-bit QLoRA ({:.1} GiB est.) exceeds safe UMA budget ({:.1} GiB on {}); use NVMe layer-streamed LoRA or a larger Mac/cluster",
@@ -606,6 +752,23 @@ pub fn plan_training(
         }
     }
 
+    let streaming = chosen_mode == PlannedMode::StreamedLora;
+    if streaming {
+        let original_context = max_seq_len;
+        for &length in &seq_candidates {
+            chosen_est = eval_cand(chosen_mode, chosen_opt, batch_size, length, true);
+            max_seq_len = length;
+            fits = !model.is_moe() && !model.is_gdn_hybrid && chosen_est.total() <= budget;
+            if fits {
+                break;
+            }
+        }
+        if original_context != max_seq_len {
+            reasons.push(format!("streaming reduced context from {original_context} to {max_seq_len} to limit saved activations and logits"));
+        }
+        reasons.retain(|reason| !reason.starts_with("enabled Cut Cross-Entropy"));
+        reasons.push("Streamed execution uses padded rows, materialized logits and resident embeddings. Verify decoder compatibility before loading.".into());
+    }
     // 7. Compute gradient accumulation to hit target effective tokens/step.
     let target_tokens = goal
         .target_effective_tokens
@@ -626,6 +789,7 @@ pub fn plan_training(
             (lr, Some(16.0))
         }
         PlannedMode::QloraFp4
+        | PlannedMode::QloraInt8
         | PlannedMode::QloraNf4
         | PlannedMode::QloraNf4DoubleQuant
         | PlannedMode::StreamedLora => {
@@ -653,8 +817,8 @@ pub fn plan_training(
         optimizer: chosen_opt,
         loraplus_lr_ratio,
         gradient_checkpointing: chosen_ckpt,
-        cut_cross_entropy,
-        sequence_packing,
+        cut_cross_entropy: !streaming && cut_cross_entropy,
+        sequence_packing: !streaming && sequence_packing,
         reasons,
     }
 }
@@ -662,6 +826,46 @@ pub fn plan_training(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_missing_or_invalid_dimensions() {
+        let mut config = serde_json::json!({"model_type":"llama","num_hidden_layers":32,"num_attention_heads":16,"vocab_size":32000});
+        assert!(ModelProfile::from_config_json(&config.to_string()).is_err());
+        for value in [0, u64::MAX, i32::MAX as u64] {
+            config["hidden_size"] = value.into();
+            assert!(ModelProfile::from_config_json(&config.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn aliases_and_overrides_use_the_same_execution_limits() {
+        for alias in [
+            "qwen3_6_moe",
+            "qwen3_6_text",
+            "qwen3.5",
+            "qwen4_moe",
+            "qwen4_exp",
+        ] {
+            let json = serde_json::json!({"text_config":{"model_type":alias,"hidden_size":1024,"num_hidden_layers":24,"num_attention_heads":16,"vocab_size":32000}});
+            let model = ModelProfile::from_config_json(&json.to_string()).unwrap();
+            assert!(model.is_gdn_hybrid, "{alias}");
+            let hw = HardwareProfile::from_unified_memory_gib("test", 128, false);
+            let mut plan = plan_training(&hw, &model, &PlanGoal::default());
+            plan.batch_size = 1;
+            plan.reasons.push("stale estimate".into());
+            plan.validate_execution(&model).unwrap();
+            assert!(plan.reasons[0].contains("batch 1,"));
+            assert!(!plan.reasons.iter().any(|r| r.contains("stale")));
+            plan.max_seq_len = 4096;
+            assert!(plan.validate_execution(&model).is_err());
+            assert!(!plan.fits_in_memory);
+            assert!(plan.reasons.is_empty());
+            plan.max_seq_len = 512;
+            plan.safe_budget_bytes = 1;
+            assert!(plan.validate_execution(&model).is_err());
+            assert!(!plan.fits_in_memory);
+        }
+    }
 
     fn qwen3_0_6b() -> ModelProfile {
         ModelProfile::from_config_json(
@@ -796,7 +1000,12 @@ mod tests {
     fn llama_70b_recommends_streamed_on_36gb_and_qlora_on_128gb() {
         let m4_pro_36 = HardwareProfile::from_unified_memory_gib("Apple M4 Pro", 36, false);
         let plan_36 = plan_training(&m4_pro_36, &llama_70b(), &PlanGoal::default());
-        assert!(!plan_36.fits_in_memory);
+        assert!(plan_36.fits_in_memory);
+        assert!(!plan_36.sequence_packing && !plan_36.cut_cross_entropy);
+        assert_eq!(plan_36.optimizer, OptimizerType::AdamW);
+        let mut effective = plan_36.clone();
+        effective.validate_execution(&llama_70b()).unwrap();
+        assert_eq!(effective.estimated_peak_bytes, plan_36.estimated_peak_bytes);
         assert_eq!(plan_36.mode, PlannedMode::StreamedLora);
 
         let m4_max_128 = HardwareProfile::from_unified_memory_gib("Apple M4 Max", 128, false);

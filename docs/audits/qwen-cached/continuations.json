@@ -1,0 +1,27 @@
+{
+  "snapshot_sha256": "55bacf3d8d03f74effb5143d177578236f60bb804af09e6e4a4c202429cf2a2b",
+  "baseline_sha256": "fc16ed00bd8b70d266ac17f3feb2cbba1735db47fb31cb494c9e978414385e2c",
+  "candidate_sha256": "29ce2a7521ab8e312a8a6ec0e8eccad6600a1816c8aad3779191a4c55bc52453",
+  "cases": [
+    {
+      "prompt_tokens": 141,
+      "generated_tokens": 64,
+      "trace_sha256": "a6b781262a9d9f789e4dff40a6b30159d9109c0368214bc5b1580ec8109bf514"
+    },
+    {
+      "prompt_tokens": 2061,
+      "generated_tokens": 64,
+      "trace_sha256": "213c82160a531f97f3151e2212a3385c414aba88cad2280a7c6e4ced2f186b33"
+    },
+    {
+      "prompt_tokens": 4111,
+      "generated_tokens": 64,
+      "trace_sha256": "bfe835a339aad6f4afcfed2673313ba6b83c1826b70bdca641e59645dfb824e9"
+    },
+    {
+      "prompt_tokens": 16401,
+      "generated_tokens": 64,
+      "trace_sha256": "26c572371cfd59e0d81954e1f5043e3a6318f4adae9600d080fcb68ea6207c4a"
+    }
+  ]
+}

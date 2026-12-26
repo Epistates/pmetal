@@ -67,6 +67,18 @@ pub trait SlotForward {
         recurrent: Option<&mut MambaCache>,
     ) -> Result<Array, Exception>;
 
+    /// Decode a group of hybrid rows in a single model call. The caller
+    /// selects this path only for models that implement it.
+    fn forward_hybrid_batch(
+        &mut self,
+        _input_ids: &Array,
+        _indices: &[usize],
+        _kv: &mut BatchKVCache,
+        _states: &mut [MambaCache],
+    ) -> Result<Array, Exception> {
+        Err(Exception::custom("no grouped hybrid decode implementation"))
+    }
+
     /// One fused `[N_active, 1]` decode forward over every active slot,
     /// writing into the shared [`FusedBatchKVCache`]. `input_ids` is the
     /// `[N_active, 1]` int32 token ids and `active_indices` their rows in the
@@ -703,6 +715,35 @@ pub fn drive_decode_step<F: SlotForward>(
         ops::concatenate_axis(&refs, 0)
     };
     let ids: Vec<SlotId> = slots.iter().map(|&(slot, _)| slot).collect();
+    sample_and_read(state, &ids, &logits)
+}
+
+/// Preserve the scheduler order across gather, forward and per-row sampling.
+pub(crate) fn drive_hybrid_step<F: SlotForward>(
+    forward: &mut F,
+    state: &mut ContinuousEngineState,
+    slots: &[(SlotId, u32)],
+) -> Result<Vec<SlotStepOutput>, Exception> {
+    let mut rows = Vec::with_capacity(slots.len());
+    let mut tokens = Vec::with_capacity(slots.len());
+    let mut ids = Vec::with_capacity(slots.len());
+    for &(id, token) in slots {
+        ids.push(id);
+        tokens.push(token as i32);
+        rows.push(
+            state
+                .batch_idx(id)
+                .ok_or_else(|| Exception::custom("hybrid decode slot not admitted"))?,
+        );
+    }
+    let input = Array::from_i32_slice_shaped(&tokens, &[slots.len() as i32, 1]);
+    let states = state
+        .recurrent
+        .as_mut()
+        .ok_or_else(|| Exception::custom("missing hybrid state"))?;
+    let logits = forward
+        .forward_hybrid_batch(&input, &rows, &mut state.caches, states)?
+        .squeeze_axes(&[1]);
     sample_and_read(state, &ids, &logits)
 }
 

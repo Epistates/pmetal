@@ -20,6 +20,36 @@ use crate::model_type::{
     resolve_architecture,
 };
 
+/// Glimmer placeholder IDs advertised by config.json. Local processor files
+/// and tower weights are checked separately when the modality is requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlimmerTokens {
+    /// Still image placeholder.
+    pub image: u32,
+    /// Usable video placeholder, if distinct from the still image token.
+    pub video: Option<u32>,
+}
+
+impl GlimmerTokens {
+    /// Read the optional video ID independently so malformed video metadata
+    /// cannot disable still images.
+    pub fn from_config(config: &Value) -> Option<Self> {
+        if !config["vision_config"].is_object() || config["model_type"] == "muse_glimmer_text" {
+            return None;
+        }
+        let id = |key: &str| u32::try_from(config[key].as_u64()?).ok();
+        let image = id("image_token_id")?;
+        let video = id("video_token_id").filter(|&v| v != image);
+        Some(Self { image, video })
+    }
+
+    /// Require a video-capable checkpoint before reading any frames.
+    pub fn require_video(self) -> Result<u32, &'static str> {
+        self.video
+            .ok_or("Glimmer video requires a u32 video_token_id distinct from image_token_id")
+    }
+}
+
 /// High-level modality / task category of a model directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -444,6 +474,13 @@ fn build_llm_profile(
             "Mllama" => {
                 caps.vision = true;
                 caps.chat_vision = false; // serve only until infer supports mllama
+                spec.profile_family
+            }
+            "MuseGlimmer" => {
+                let tokens = GlimmerTokens::from_config(config);
+                caps.vision = tokens.is_some();
+                caps.chat_vision = caps.vision;
+                caps.video_input = tokens.is_some_and(|ids| ids.video.is_some());
                 spec.profile_family
             }
             "Qwen2" if qwen_vl => {
@@ -1783,6 +1820,43 @@ fn eval_atom(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glimmer_video_requires_distinct_u32() {
+        let mut cfg = serde_json::json!({"vision_config":{}, "image_token_id":30});
+        for (value, expected) in [
+            (None, None),
+            (Some(30), None),
+            (Some(-1), None),
+            (Some(4294967296i64), None),
+            (Some(4294967295), Some(u32::MAX)),
+        ] {
+            cfg["video_token_id"] = serde_json::json!(value);
+            let tokens = GlimmerTokens::from_config(&cfg).unwrap();
+            assert_eq!(tokens.video, expected);
+            assert_eq!(tokens.require_video().ok(), expected);
+        }
+        cfg["image_token_id"] = serde_json::json!(4294967296u64);
+        assert!(GlimmerTokens::from_config(&cfg).is_none());
+    }
+
+    #[test]
+    fn glimmer_vision_capabilities_follow_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (ty, vision) in [("muse_glimmer", true), ("muse_glimmer_text", false)] {
+            let mut cfg = serde_json::json!({"model_type":ty});
+            if vision {
+                cfg["vision_config"] = serde_json::json!({});
+                cfg["image_token_id"] = serde_json::json!(200092);
+                cfg["video_token_id"] = serde_json::json!(200091);
+            }
+            std::fs::write(tmp.path().join("config.json"), cfg.to_string()).unwrap();
+            let caps =
+                inspect_model_dir(tmp.path(), false, Some("SafeTensors"), false, None).capabilities;
+            assert_eq!(caps.chat_vision, vision);
+            assert_eq!(caps.video_input, vision);
+        }
+    }
 
     #[test]
     fn kokoro_dir_is_classified_with_voices_and_speed() {

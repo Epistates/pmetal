@@ -580,6 +580,35 @@ impl Speculator {
         }
     }
 
+    /// The target layout used by this drafter. A Gemma assistant can
+    /// require more history than the target's own local attention.
+    pub fn target_cache_config(
+        &self,
+        target: &DynamicModel,
+        max_seq_len: usize,
+    ) -> pmetal_cache::kv_cache::KVCacheConfig {
+        match &self.drafter {
+            Drafter::Gemma4 { assistant, .. } => {
+                Self::assistant_layout(target, assistant, max_seq_len)
+            }
+            _ => target.decode_cache_config(max_seq_len),
+        }
+    }
+
+    fn assistant_layout(
+        target: &DynamicModel,
+        assistant: &Gemma4AssistantForCausalLM,
+        max_seq_len: usize,
+    ) -> pmetal_cache::kv_cache::KVCacheConfig {
+        let layout = target.decode_cache_config(max_seq_len);
+        if let DynamicModel::Gemma4(model) = target
+            && assistant.config.text_config.sliding_window > model.config.sliding_window
+        {
+            return layout.with_layer_windows(|_| None);
+        }
+        layout
+    }
+
     /// What drafts: `"qwen-mtp"`, `"gemma4-assistant"`, `"dflash"` or `"prompt-lookup"`.
     pub fn kind(&self) -> &'static str {
         match self.drafter {
@@ -692,7 +721,10 @@ impl Speculator {
                 Ok(Self::mtp_run(&out))
             }
             Drafter::Gemma4 { assistant, config } => {
-                let mut kv = target.create_cache_with_mode(max_seq_len, cache_mode);
+                let mut kv = DynamicModel::cache_from_config(
+                    Self::assistant_layout(target, assistant, max_seq_len),
+                    cache_mode,
+                );
                 let DynamicModel::Gemma4(model) = target else {
                     return Err(mismatch("this speculator drafts for Gemma 4", target));
                 };
@@ -742,7 +774,7 @@ impl Speculator {
                 })
             }
             Drafter::PromptLookup(pld_cfg) => {
-                let mut kv = target.create_cache_with_mode(max_seq_len, cache_mode);
+                let mut kv = target.create_decode_cache_with_mode(max_seq_len, cache_mode);
                 let mut mamba = target.create_mamba_cache();
                 let is_hybrid = mamba.is_some();
                 let expected_mamba_layers = mamba.as_ref().map(|m| m.num_layers());

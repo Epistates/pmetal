@@ -99,3 +99,11 @@ def test_the_command_line_is_the_packages_version():
     with warnings.catch_warnings():
         warnings.simplefilter("error")  # a version mismatch is a RuntimeWarning
         assert pmetal.find_cli() == Path(os.environ["PMETAL_BIN"])
+
+
+def test_isq_generation_matches_the_bundled_cli(tiny_model):
+    options = dict(max_tokens=12, temperature=0.0, isq="q4", expert_prefetch="off")
+    spec = pmetal.InferSpec(model=str(tiny_model), prompt="the cat", json=True, **options)
+    text = pmetal.infer(tiny_model, "the cat", **options)
+    assert text
+    assert pmetal.run(spec).json()["text"] == text

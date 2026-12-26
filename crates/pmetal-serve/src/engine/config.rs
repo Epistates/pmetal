@@ -61,15 +61,11 @@ impl InferenceEngine {
         max_seq_len: usize,
         request: CacheModeRequest,
     ) -> (KVCache, Option<MambaCache>) {
-        let base_cache = model.create_cache(max_seq_len);
-        let selection = select_cache_mode_for_model(
-            base_cache.config(),
-            model_path,
-            model.num_parameters(),
-            request,
-        );
+        let base_cache = model.decode_cache_config(max_seq_len);
+        let selection =
+            select_cache_mode_for_model(&base_cache, model_path, model.num_parameters(), request);
         log_cache_selection(&selection, max_seq_len);
-        let cache = model.create_cache_with_mode(max_seq_len, selection.mode);
+        let cache = DynamicModel::cache_from_config(base_cache, selection.mode);
         let mamba_cache = model.create_mamba_cache();
         (cache, mamba_cache)
     }
@@ -182,6 +178,7 @@ impl InferenceEngine {
                         continuous_depth: continuous_depth_thread,
                         qwen_vision: None,
                         inkling_vision: None,
+                        glimmer_vision:None,
                         gemma4_vision: None,
                         speculator: None,
                         adapters: crate::adapters::AdapterRuntime::new(),
@@ -494,7 +491,7 @@ impl InferenceEngine {
         let active_mirror = Arc::clone(&self.active_adapter);
         self.model
             .call(move |state| {
-                let has_active_slots = state.has_continuous_work(true);
+                let has_active_slots = state.has_continuous_work();
                 state.adapters.unload_adapter(
                     &name,
                     &mut state.model,
@@ -554,8 +551,15 @@ impl InferenceEngine {
         let tokenizer = Arc::clone(&self.tokenizer);
         let prefix_cache = Arc::clone(&self.prefix_cache);
         let per_slot_decode = batcher_config.per_slot_decode;
-        let pump = self
-            .model
+        let depth = batcher_config.max_queue_depth;
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&depth) {
+            return Err(ServeError::invalid(
+                "max_queue_depth",
+                "invalid batch queue capacity",
+            ));
+        }
+        let permits = Arc::new(tokio::sync::Semaphore::new(depth));
+        self.model
             .call(move |state| {
                 let mut pump = ContinuousPump::new_with_prefix_cache(
                     batcher_config,
@@ -564,11 +568,17 @@ impl InferenceEngine {
                     Some(prefix_cache),
                 );
                 // A hybrid model's slots each carry their own recurrent
-                // state, and share no prefix cache. Otherwise a model with a
+                // state, cached alongside their KV snapshots. Otherwise a model with a
                 // fused decode forward decodes its requests together, when
                 // its cache is a plain dense one.
                 if let Some(template) = state.model.create_mamba_cache() {
                     pump = pump.with_recurrent_state(&template);
+                    // Batched matrix products can round differently from serial
+                    // vector products. Keep exact per-slot decode the default.
+                    pump.group_hybrid = !per_slot_decode
+                        && matches!(&state.model,DynamicModel::Qwen3Next(m) if m.model.ace_loop.is_none())
+                        && std::env::var("PMETAL_BATCH_GDN").as_deref()==Ok("1");
+                    tracing::info!(grouped_gdn=pump.group_hybrid, "hybrid decode policy");
                 } else if !per_slot_decode && state.model.supports_fused_batched() {
                     if let Err(e) = pump.enable_fused_decode() {
                         tracing::info!("continuous batching decodes one request at a time: {e}");
@@ -576,13 +586,12 @@ impl InferenceEngine {
                 }
                 let max_slots = pump.max_slots();
                 let pump = Arc::new(Mutex::new(pump));
-                state.continuous = Some(Arc::clone(&pump));
+                state.continuous = Some(pump);
                 state.continuous_depth.set_capacity(max_slots);
                 state.continuous_depth.update(0, 0);
-                pump
             })
             .map_err(|_| ServeError::ModelNotLoaded)?;
-        *guard = Some(pump);
+        *guard = Some(permits);
         Ok(())
     }
 
@@ -605,9 +614,8 @@ impl InferenceEngine {
     /// Returns an mpsc receiver that emits one `TokenEvent::Token` per
     /// generated token and exactly one `TokenEvent::Done` /
     /// `TokenEvent::Error` terminator — mirroring the streaming
-    /// contract of `generate_streaming`. A request the pump's queue has
-    /// no room for runs on the single-request path instead, into the
-    /// same receiver.
+    /// contract of `generate_streaming`. A full queue produces a retryable
+    /// error without blocking active batches behind a serial generation.
     ///
     /// Errors if continuous batching is not enabled (call
     /// [`enable_continuous_batching`](Self::enable_continuous_batching)
@@ -616,6 +624,16 @@ impl InferenceEngine {
         &self,
         input_ids: &[u32],
         params: SamplingParams,
+    ) -> ServeResult<tokio::sync::mpsc::Receiver<TokenEvent>> {
+        self.generate_batched_with_salt(input_ids, params, 0)
+    }
+
+    /// Run a batched text request with an isolated prefix-cache namespace.
+    pub fn generate_batched_with_salt(
+        &self,
+        input_ids: &[u32],
+        params: SamplingParams,
+        cache_salt: u64,
     ) -> ServeResult<tokio::sync::mpsc::Receiver<TokenEvent>> {
         Self::validate_params(&params, self.max_seq_len)?;
         if input_ids.is_empty() {
@@ -627,11 +645,18 @@ impl InferenceEngine {
                     .into(),
             ));
         }
-        if !self.continuous_batching_enabled() {
-            return Err(ServeError::Internal(
+        // Hold the generation lock until submission so disable/re-enable
+        // cannot route a reservation to a different pump.
+        let queue = self.continuous.lock().map_err(|_| ServeError::Busy)?;
+        let permits = queue.as_ref().ok_or_else(|| {
+            ServeError::Internal(
                 "continuous batching not enabled; call enable_continuous_batching first".into(),
-            ));
-        }
+            )
+        })?;
+        let permit = Arc::clone(permits)
+            .try_acquire_owned()
+            .map_err(|_| ServeError::Busy)?;
+        let submitted = std::time::Instant::now();
 
         let gen_config = self.build_generation_config(&params);
         let slot_params = crate::continuous_batch::SlotParams {
@@ -652,15 +677,14 @@ impl InferenceEngine {
             media: None,
             media_digest: None,
             adapter: params.adapter,
-            cache_salt: 0,
+            cache_salt,
             cache_why: None,
         };
         let slot_budget = params.thinking_budget.map(|budget| {
             crate::structured::ThinkingBudget::new(&self.tokenizer, input_ids, budget)
         });
         let ctx = self.gpu_request_context();
-        // Room for every event the request can produce: the scheduler never
-        // waits on one slow reader, and a full channel would drop tokens.
+        // The pump reserves room for a terminal event for stalled readers.
         let (tx, rx) =
             tokio::sync::mpsc::channel::<TokenEvent>(ContinuousPump::events_capacity(&slot_params));
 
@@ -668,30 +692,32 @@ impl InferenceEngine {
         // the model thread too; queueing the job also wakes the scheduler.
         self.model
             .submit(move |state| {
-                // Continuous batching serves the base model only. If a prior
-                // single-request LoRA job fused an adapter between route check
-                // and execution, either restore base weights cleanly (when no
-                // slots are active) or execute this request on the single path.
-                if request.adapter.is_some() {
-                    Self::stream_on_model(state, &ctx, request, &tx);
+                if tx.is_closed() {
                     return;
                 }
-                if state.adapters.active_name().is_some()
-                    && let Err(err) =
-                        state.activate_adapter(None, &ctx.prefix_cache, &ctx.active_adapter, true)
-                {
+                // Joining the current group is a no-op. A different weight
+                // set may only be activated when the pump has fully drained.
+                if let Err(err) = state.activate_adapter(
+                    request.adapter.as_deref(),
+                    &ctx.prefix_cache,
+                    &ctx.active_adapter,
+                ) {
                     let _ = send_bounded(&tx, TokenEvent::Error(err.to_string()));
                     return;
                 }
                 let enqueued = match state.continuous.as_ref().map(|pump| pump.lock()) {
                     Some(Ok(mut pump)) => {
-                        let res = pump.enqueue_with_sender(
+                        let res = pump.enqueue_in_namespace(
                             request.input_ids.clone(),
                             slot_params,
                             request.gen_config.clone(),
                             request.constraint.clone(),
                             tx.clone(),
+                            request.cache_salt,
                         );
+                        if let Ok(slot) = &res {
+                            pump.track_wait(*slot, permit, submitted);
+                        }
                         if let (Ok(slot), Some(budget)) = (&res, slot_budget) {
                             pump.set_thinking_budget(*slot, budget);
                         }
@@ -713,11 +739,8 @@ impl InferenceEngine {
                     }
                 };
                 if let Err(e) = enqueued {
-                    tracing::warn!(
-                        "continuous-batching enqueue failed ({e}); running the request on the \
-                         single-request path"
-                    );
-                    Self::stream_on_model(state, &ctx, request, &tx);
+                    tracing::warn!(error=%e, "continuous batch admission rejected");
+                    let _ = tx.try_send(TokenEvent::Error(format!("batch admission failed: {e}")));
                 }
             })
             .map_err(|_| ServeError::ModelNotLoaded)?;
@@ -750,7 +773,7 @@ impl InferenceEngine {
     /// loaded model and calls
     /// [`enable_continuous_batching`](Self::enable_continuous_batching).
     ///
-    /// The cache config comes from `DynamicModel::create_cache(max_seq_len)`
+    /// The cache config comes from `DynamicModel::decode_cache_config(max_seq_len)`
     /// so it matches exactly what `create_request_caches` hands out for
     /// single-request generation.
     pub fn enable_continuous_batching_auto(
@@ -762,7 +785,9 @@ impl InferenceEngine {
             // As many blocks as the device can hold beside the model, though
             // never more than every slot could fill.
             let block_size = batcher_config.effective_block_size();
-            let per_position = cache_config.memory_footprint() / cache_config.max_seq_len.max(1);
+            // Short requests fill every local layer. Charging the average
+            // over a long context would over-admit many short requests.
+            let per_position = cache_config.admission_bytes_per_token();
             // The prefix cache may fill its byte budget beside the model.
             let prefix_bytes = self
                 .prefix_cache

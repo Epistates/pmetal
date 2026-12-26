@@ -117,3 +117,36 @@ def test_a_real_model_answers_with_a_chat_template():
         temperature=0.0,
     )
     assert "4" in text
+
+
+@pytest.mark.parametrize("cls", [pmetal.InferSpec, pmetal.ServeSpec])
+def test_resident_layers_is_optional_and_zero_means_stream_every_layer(cls):
+    spec = cls(model="example")
+    assert spec.resident_layers is None
+    assert "--resident-layers" not in spec.to_argv()
+    spec.resident_layers = 0
+    argv = spec.to_argv()
+    assert argv[argv.index("--resident-layers") + 1] == "0"
+    assert cls.from_json(spec.to_json()).resident_layers == 0
+    spec.resident_layers = None
+    assert spec == cls(model="example")
+
+
+def test_isq_options_are_checked_before_loading(tmp_path):
+    with pytest.raises(pmetal.ConfigError, match="isq"):
+        pmetal.infer(tmp_path / "missing", "text", isq="q4", resident_layers=0)
+    with pytest.raises(pmetal.ConfigError, match="isq"):
+        pmetal.infer(tmp_path / "missing", "text", isq="not-a-mode")
+
+
+def test_missing_ple_donor_is_reported(tiny_model, tmp_path):
+    with pytest.raises(FileNotFoundError):
+        pmetal.infer(tiny_model, "the cat", ple_model=str(tmp_path / "missing"), max_tokens=1)
+
+
+@pytest.mark.real_model
+def test_streamed_and_resident_generation_match():
+    model = os.environ["PMETAL_TEST_MODEL_DIR"]
+    prompt = "The capital of France is"
+    expected = pmetal.infer(model, prompt, temperature=0.0, max_tokens=12)
+    assert pmetal.infer(model, prompt, temperature=0.0, max_tokens=12, resident_layers=0) == expected

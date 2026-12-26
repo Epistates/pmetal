@@ -4,30 +4,30 @@ How PMetal's 24 workspace crates fit together, how to pick a minimal dependency 
 
 ## Umbrella Crate vs. Sub-Crates
 
-You can consume PMetal either through the umbrella crate (`pmetal`) or by depending on individual `pmetal-*` crates directly. The Rust crates share the `0.9` release series. The Python extension ships separately on PyPI.
+You can consume PMetal either through the umbrella crate (`pmetal`) or by depending on individual `pmetal-*` crates directly. The Rust crates share the `0.10` release series. The Python extension ships separately on PyPI.
 
-**Important for library authors:** `pmetal`'s default features are tailored for `cargo install pmetal` and include the CLI (`clap`, `indicatif`), the TUI (`ratatui`, `crossterm`), and `pmetal-distributed` (`libp2p`). For library code, set `default-features = false` and opt in to the modules you actually use:
+**Important for library authors:** `pmetal`'s default features are tailored for `cargo install pmetal` and include the CLI, trainer, merge and ANE features. For library code, set `default-features = false` and opt in to the modules you actually use:
 
 ```toml
 [dependencies]
 # Inference-only SDK (no CLI, TUI, trainer, or libp2p)
-pmetal = { version = "0.9", default-features = false, features = ["hub", "data", "models"] }
+pmetal = { version = "0.10", default-features = false, features = ["hub", "data", "models"] }
 
 # Training + LoRA + distillation (no CLI, TUI, or libp2p)
-pmetal = { version = "0.9", default-features = false, features = ["hub", "trainer", "ane"] }
+pmetal = { version = "0.10", default-features = false, features = ["hub", "trainer", "ane"] }
 
 # Embedded HTTP server with multi-LoRA & Ollama API
-pmetal-serve = { version = "0.9", default-features = false }
+pmetal-serve = { version = "0.10", default-features = false }
 
 # Speech synthesis & transcription only
-pmetal-speech = "0.9"
+pmetal-speech = "0.10"
 
 # Image, GIF & video super-resolution + FLUX diffusion primitives
-pmetal-image = "0.9"
+pmetal-image = "0.10"
 
 # Job specs & supervised subprocess runner only (zero MLX/Metal dependency!)
-pmetal-core = "0.9"
-pmetal-supervisor = "0.9"
+pmetal-core = "0.10"
+pmetal-supervisor = "0.10"
 ```
 
 ### Recommended Feature Profiles
@@ -120,7 +120,7 @@ let default_bound = default_buffer_cache_limit();
 let _ = (current, default_bound);
 ```
 
-When embedding `pmetal` in a standalone macOS binary, `pmetal_runtime::metallib::locate` discovers `mlx.metallib` from `PMETAL_METALLIB_PATH`, the per-version cache, the build directory, or next to the executable.
+When embedding `pmetal` in a standalone macOS binary, `pmetal_runtime::metallib::locate` discovers `mlx.metallib` from `PMETAL_METALLIB_PATH`, the per-version cache, packaged candidates, or the build directory, in that order. Automatic selection verifies the expected digest when available.
 
 ## v0.8.0 API Stability & Migration Notes
 

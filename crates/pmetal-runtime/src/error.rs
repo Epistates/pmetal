@@ -391,6 +391,18 @@ mod tests {
         assert_eq!(check_last_error(), Ok(()));
     }
 
+    #[test]
+    fn token_read_reports_prior_and_scalar_errors_once() {
+        clear_last_error();
+        let token = crate::InlineArray::from_f32_slice(&[7.0], &[1]);
+        let invalid = crate::InlineArray::from_f32_slice(&[1.0, 2.0], &[2]);
+        let _ = expect_runtime_errors(|| invalid.item_f32());
+        assert!(token.try_item_u32().is_err());
+        assert_eq!(token.try_item_u32().unwrap(), 7);
+        assert!(invalid.try_item_u32().is_err());
+        check_unobserved_error().unwrap();
+    }
+
     // End-to-end: trigger a real C++ exception and confirm the channel
     // delivers it as a `RuntimeError::CxxException` on this thread. We use
     // `item_f32` on a 2-element array — MLX's `array::item<T>()` throws

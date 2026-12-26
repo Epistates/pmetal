@@ -457,7 +457,7 @@ pub(super) fn benchmark_real_inference_session(
         model.enable_expert_offloading(Path::new(experts_dir))?;
     } else if model.requires_expert_offloading() {
         anyhow::bail!(
-            "this model requires expert offloading; repack routed experts with `pmetal pack-experts` and rerun bench-workload with --experts-dir <packed_dir>"
+            "this model requires expert offloading. Pass --experts-dir with the compatible local checkpoint or the output of `pmetal pack-experts`"
         );
     }
     let cache_max_seq_len = max_prompt_tokens
@@ -694,7 +694,7 @@ pub(super) async fn benchmark_real_training(
     let lora = LoraConfig::default();
 
     let training_start = Instant::now();
-    let mut dispatch = DispatchConfig::builder()
+    let dispatch = DispatchConfig::builder()
         .sequence_packing(true)
         .pack_max_seq_len_opt(None)
         .gradient_checkpointing(true)
@@ -705,10 +705,6 @@ pub(super) async fn benchmark_real_training(
         .loss_scale(1.0)
         .no_adaptive_lr(true)
         .build();
-    #[cfg(feature = "distributed")]
-    {
-        dispatch.distributed = None;
-    }
     let result = run_training(
         TrainingJobConfig::builder()
             .model_id(model_id.to_string())

@@ -585,3 +585,72 @@ async fn metrics_file_fallback_and_wait_timeout_work() {
 
     s.shutdown().await;
 }
+
+#[tokio::test]
+async fn history_survives_forgetting_without_arguments_or_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = dir.path().join("history");
+    let s = Supervisor::with_history(
+        fake_pmetal(dir.path(), "echo private >&2; exit 7"),
+        Limits::default(),
+        Some(history.clone()),
+    );
+    let id = s.spawn(request(&["private"])).unwrap();
+    assert!(matches!(
+        finished(&s, &id).await,
+        ProcessStatus::Failed { exit_code: 7, .. }
+    ));
+    assert!(!s.summary(&id).unwrap().history_write_failed);
+    s.forget(&id).unwrap();
+    drop(s);
+    let saved = std::fs::read_to_string(history.join(format!("{id}.json"))).unwrap();
+    assert!(!saved.contains("private"));
+    let record: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(record["id"], id);
+    assert_eq!(record["state"], "failed");
+    assert_eq!(record["exit_code"], 7);
+    assert!(record["finished_at"].is_string());
+}
+
+#[tokio::test]
+async fn history_reports_interrupted_publication_without_faking_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = dir.path().join("history");
+    let s = Supervisor::with_history(
+        fake_pmetal(dir.path(), "exec sleep 60"),
+        Limits::default(),
+        Some(history.clone()),
+    );
+    let id = s.spawn(request(&[])).unwrap();
+    let old = dir.path().join("old");
+    std::fs::rename(&history, &old).unwrap();
+    std::fs::write(&history, "unavailable").unwrap();
+    s.stop(&id).unwrap();
+    assert_eq!(finished(&s, &id).await, ProcessStatus::Stopped);
+    assert!(s.summary(&id).unwrap().history_write_failed);
+    let saved = std::fs::read(old.join(format!("{id}.json"))).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(record["state"], "pending");
+    assert!(record["finished_at"].is_null());
+    assert!(matches!(s.spawn(request(&[])), Err(Error::Io(_))));
+    assert_eq!(s.running(), 0);
+}
+
+#[tokio::test]
+async fn history_records_a_failed_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Supervisor::with_history(
+        dir.path().join("absent"),
+        Limits::default(),
+        Some(dir.path().to_owned()),
+    );
+    assert!(matches!(s.spawn(request(&[])), Err(Error::Io(_))));
+    let path = std::fs::read_dir(dir.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(record["state"], "spawn_failed");
+}

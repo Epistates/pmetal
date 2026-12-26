@@ -13,9 +13,7 @@ use futures::Stream;
 use futures::future::join_all;
 use futures::stream::StreamExt;
 
-use crate::assemble::{
-    Assembler, AssemblerConfig, ChoiceDone, ChoiceEvent, Failure, Piece, run_choice,
-};
+use crate::assemble::{Assembler, ChoiceDone, ChoiceEvent, Failure, Piece, run_choice};
 use crate::engine::{InferenceEngine, PreparedPrompt, SamplingParams, TokenLogprobEntry};
 use crate::error::{ServeError, ServeResult};
 use crate::request::{ResolvedStops, SamplingRequest, sampling_params};
@@ -77,6 +75,16 @@ pub(crate) fn prepare_raw(
     })
 }
 
+/// Only the assembler sees the answer channel. A raw-token suffix match
+/// could stop generation inside reasoning or across a channel boundary.
+/// Control-token stops stay with the engine because decoding can hide them.
+fn choice_sampling(params: &SamplingParams, index: usize) -> (SamplingParams, Vec<String>) {
+    let mut choice = params.clone();
+    choice.seed = choice.seed.map(|seed| seed.wrapping_add(index as u64));
+    let stops = std::mem::take(&mut choice.stop_sequences);
+    (choice, stops)
+}
+
 /// Start `n` generations of `prompt` on `engine`, each read through an
 /// [`Assembler`] configured from `params.stop_sequences` and `plan`. Seeds
 /// step by one per choice, so a seeded request is repeatable and its choices
@@ -88,29 +96,28 @@ pub(crate) fn start_choices(
     params: &SamplingParams,
     plan: Option<&ToolPlan>,
     n: usize,
-) -> Vec<impl Stream<Item = ChoiceEvent> + Send + 'static> {
+) -> ServeResult<Vec<impl Stream<Item = ChoiceEvent> + Send + 'static>> {
     let deadline = state.deadline();
     (0..n)
         .map(|i| {
-            let mut choice_params = params.clone();
-            choice_params.seed = choice_params.seed.map(|seed| seed.wrapping_add(i as u64));
-            let rx = stream_tokens(engine, prompt, choice_params);
+            let (choice_params, stops) = choice_sampling(params, i);
+            let rx = stream_tokens(engine, prompt, choice_params)?;
             let metrics = Arc::clone(state);
-            let assembler = Assembler::new(AssemblerConfig {
-                tokenizer: engine.tokenizer_arc(),
-                prompt: prompt.input_ids.clone(),
-                stops: params.stop_sequences.clone(),
-                tools: plan.and_then(|p| p.parse.clone()),
-                single_tool_call: plan.is_some_and(|p| p.single_call),
-            });
-            run_choice(rx, assembler, deadline).inspect(move |event| {
+            let assembler = Assembler::from_prompt(
+                engine.tokenizer_arc(),
+                &prompt.input_ids,
+                stops,
+                plan.and_then(|p| p.parse.clone()),
+                plan.is_some_and(|p| p.single_call),
+            );
+            Ok(run_choice(rx, assembler, deadline).inspect(move |event| {
                 if let ChoiceEvent::Done(ChoiceDone {
                     metrics: Some(m), ..
                 }) = event
                 {
                     metrics.record_request(m);
                 }
-            })
+            }))
         })
         .collect()
 }
@@ -122,10 +129,10 @@ pub(crate) fn start_choice(
     prompt: &PreparedPrompt,
     params: &SamplingParams,
     plan: Option<&ToolPlan>,
-) -> impl Stream<Item = ChoiceEvent> + Send + 'static {
-    start_choices(state, engine, prompt, params, plan, 1)
+) -> ServeResult<impl Stream<Item = ChoiceEvent> + Send + 'static> {
+    Ok(start_choices(state, engine, prompt, params, plan, 1)?
         .pop()
-        .expect("requested 1 choice")
+        .expect("requested 1 choice"))
 }
 
 /// A finished reply.
@@ -237,4 +244,60 @@ pub(crate) fn usage_of(
 /// How long a request has, from now.
 pub(crate) fn deadline_after(timeout: Option<std::time::Duration>) -> Option<(Instant, u64)> {
     timeout.map(|t| (Instant::now() + t, t.as_secs()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::TokenEvent;
+    use pmetal_data::tokenizer::testing::byte_level_bpe;
+
+    #[tokio::test]
+    async fn choice_stops_only_in_answer_and_closes_engine_channel() {
+        let tokenizer = Arc::new(byte_level_bpe(
+            &[],
+            &["<|im_start|>", "<think>", "</think>", "<end>"],
+            None,
+        ));
+        let control = tokenizer.inner().token_to_id("<end>").unwrap();
+        let params = SamplingParams {
+            seed: Some(u64::MAX),
+            stop_sequences: vec!["END".into()],
+            extra_stop_token_ids: vec![control],
+            ..Default::default()
+        };
+        let (engine_params, stops) = choice_sampling(&params, 1);
+        assert!(engine_params.stop_sequences.is_empty());
+        assert_eq!(engine_params.extra_stop_token_ids, [control]);
+        assert_eq!(engine_params.seed, Some(0));
+        assert_eq!(params.stop_sequences, ["END"]);
+
+        let prompt = tokenizer
+            .encode_with_special_tokens("<|im_start|><think>")
+            .unwrap();
+        let assembler = Assembler::from_prompt(Arc::clone(&tokenizer), &prompt, stops, None, false);
+        let ids = tokenizer
+            .encode("internal END</think>answer ENDignored")
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(ids.len());
+        for id in ids {
+            tx.try_send(TokenEvent::Token { id, logprob: None })
+                .unwrap();
+        }
+        // Fail immediately if the assembler consumes beyond the answer stop.
+        let events = run_choice(
+            rx,
+            assembler,
+            deadline_after(Some(std::time::Duration::from_secs(5))),
+        );
+        let reply = collect(events).await.unwrap();
+        assert_eq!(reply.reasoning, "internal END");
+        assert_eq!(reply.content, "answer ");
+        assert_eq!(reply.finish_reason(), "stop");
+        assert_eq!(
+            reply.done.unwrap().finish.stop_sequence.as_deref(),
+            Some("END")
+        );
+        assert!(tx.is_closed());
+    }
 }

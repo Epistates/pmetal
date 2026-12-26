@@ -1,0 +1,14 @@
+{
+  "title": "Reduce streaming stop filter allocations",
+  "objective": "Minimize requested heap bytes while preserving every released prefix, matched stop and EOF decision for owned answer deltas.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-serve/src/stop.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/stream-stop/check.py",
+    "challenges/stream-stop/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/stream-stop/check.py"],
+  "timeoutMs": 30000
+}

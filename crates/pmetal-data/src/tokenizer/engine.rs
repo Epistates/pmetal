@@ -419,6 +419,8 @@ mod tests {
         json["role_to_token"] = serde_json::json!({"bos_token":"<s>","eos_token":"<evt>"});
         let current = Tokenizer::from_bytes(json.to_string().as_bytes()).unwrap();
         assert!(current.inner().canonical().is_some());
+        assert!(legacy.inner().decodes_raw_bytes());
+        assert!(current.inner().decodes_raw_bytes());
         assert_eq!(current.eos_token_id(), legacy.inner().token_to_id("<evt>"));
         let texts = ["hi🌙", "<s>hi", "<evt>", "", "café"];
         for add in [true, false] {

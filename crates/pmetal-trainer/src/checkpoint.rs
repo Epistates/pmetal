@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Result, SftError};
 
+mod publication;
+
 // ---------------------------------------------------------------------------
 // Best-snapshot persistence (for rollback-on-resume)
 // ---------------------------------------------------------------------------
@@ -342,6 +344,9 @@ impl TrainState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct CheckpointMetadata {
+    /// Versioned, content-bound identity for strict orchestrated resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_identity: Option<serde_json::Value>,
     /// Current training step.
     pub step: usize,
     /// Current epoch.
@@ -366,6 +371,7 @@ impl CheckpointMetadata {
     /// Create new metadata for the current training state.
     pub fn new(step: usize, epoch: usize, running_loss: f64, learning_rate: f64) -> Self {
         Self {
+            resume_identity: None,
             step,
             epoch,
             running_loss,
@@ -419,30 +425,25 @@ fn write_checkpoint_to_dir<'a>(
     metadata_json: &str,
     state: Option<&TrainState>,
 ) -> Result<()> {
-    fs::create_dir_all(dir).map_err(|e| {
-        SftError::Io(std::io::Error::new(
-            e.kind(),
-            format!("Failed to create directory: {e}"),
-        ))
-    })?;
+    publication::publish(dir, state.and_then(|s| s.loader), |dir| {
+        let weights_path = dir.join("lora_weights.safetensors");
+        let entries: Vec<(&str, &Array)> = params.into_iter().collect();
+        Array::save_safetensors(path_as_str(&weights_path)?, &entries).map_err(Exception::from)?;
 
-    let weights_path = dir.join("lora_weights.safetensors");
-    let entries: Vec<(&str, &Array)> = params.into_iter().collect();
-    Array::save_safetensors(path_as_str(&weights_path)?, &entries).map_err(Exception::from)?;
+        let metadata_path = dir.join("metadata.json");
+        write_file_atomic(&metadata_path, metadata_json.as_bytes()).map_err(|e| {
+            SftError::Io(std::io::Error::new(
+                e.kind(),
+                format!("Failed to write metadata: {e}"),
+            ))
+        })?;
 
-    let metadata_path = dir.join("metadata.json");
-    write_file_atomic(&metadata_path, metadata_json.as_bytes()).map_err(|e| {
-        SftError::Io(std::io::Error::new(
-            e.kind(),
-            format!("Failed to write metadata: {e}"),
-        ))
-    })?;
+        if let Some(state) = state {
+            state.write(dir)?;
+        }
 
-    if let Some(state) = state {
-        state.write(dir)?;
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Checkpoint manager for saving and loading training state.
@@ -541,7 +542,7 @@ impl CheckpointManager {
             tracing::info!("Saved best checkpoint at step {}", metadata.step);
         }
 
-        self.cleanup_old_checkpoints()?;
+        self.cleanup_old_checkpoints(metadata.step)?;
 
         tracing::info!(
             "Saved checkpoint at step {} to {:?}",
@@ -568,7 +569,7 @@ impl CheckpointManager {
     }
 
     /// Clean up old checkpoints, keeping only the most recent ones.
-    fn cleanup_old_checkpoints(&self) -> Result<()> {
+    fn cleanup_old_checkpoints(&self, current: usize) -> Result<()> {
         let Some(max) = self.max_checkpoints else {
             return Ok(());
         };
@@ -584,21 +585,24 @@ impl CheckpointManager {
             .filter_map(|entry| entry.ok())
             .filter_map(|entry| {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with("step_") {
-                    let step = name.strip_prefix("step_")?.parse::<usize>().ok()?;
-                    Some((step, entry.path()))
-                } else {
-                    None
+                let step = name.strip_prefix("step_")?.parse::<usize>().ok()?;
+                let path = entry.path();
+                if step == current
+                    || name != format!("step_{step}")
+                    || publication::check_contents(&path).is_err()
+                    || !path.join(CHECKPOINT_COMMIT_FILE).is_file()
+                    || !path.join("lora_weights.safetensors").is_file()
+                    || !path.join("metadata.json").is_file()
+                {
+                    return None;
                 }
+                Some((step, path))
             })
             .collect();
 
-        // Sort by step (oldest first)
-        step_dirs.sort_by_key(|(step, _)| *step);
-
-        // Remove old checkpoints
-        while step_dirs.len() > max {
-            let (step, path) = step_dirs.remove(0);
+        // A resumed branch may publish a lower step. Always reserve the latest slot.
+        step_dirs.sort_unstable_by_key(|(step, _)| std::cmp::Reverse(*step));
+        for (step, path) in step_dirs.into_iter().skip(max.saturating_sub(1)) {
             if let Err(e) = fs::remove_dir_all(&path) {
                 tracing::warn!("Failed to remove old checkpoint {}: {}", step, e);
             } else {
@@ -613,6 +617,7 @@ impl CheckpointManager {
     pub fn load_checkpoint<P: AsRef<Path>>(checkpoint_path: P) -> Result<LoadedCheckpoint> {
         let checkpoint_path = checkpoint_path.as_ref();
 
+        publication::verify(checkpoint_path)?;
         // Load weights
         let weights_path = checkpoint_path.join("lora_weights.safetensors");
         let params =
@@ -688,8 +693,19 @@ impl CheckpointManager {
             ))
         })?;
 
-        let checkpoint_path = self.checkpoint_dir.join(step_name.trim());
-        Ok(checkpoint_path.exists().then_some(checkpoint_path))
+        let step = step_name
+            .trim()
+            .strip_prefix("step_")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|step| format!("step_{step}") == step_name.trim())
+            .ok_or_else(|| SftError::Config("invalid latest checkpoint marker".into()))?;
+        let checkpoint_path = self.checkpoint_dir.join(format!("step_{step}"));
+        if !checkpoint_path.symlink_metadata()?.is_dir() {
+            return Err(SftError::Config(
+                "latest checkpoint must be a directory".into(),
+            ));
+        }
+        Ok(Some(checkpoint_path))
     }
 
     /// Load the best checkpoint.
@@ -890,6 +906,16 @@ mod tests {
         // Should have kept the most recent ones
         let steps: Vec<usize> = checkpoints.iter().map(|(s, _)| *s).collect();
         assert_eq!(steps, vec![30, 40, 50]);
+
+        let extra = manager.checkpoint_dir.join("step_30/notes");
+        fs::write(&extra, "keep").unwrap();
+        let manager = manager.with_max_checkpoints(1);
+        let latest = manager
+            .save_checkpoint(&params, &CheckpointMetadata::new(1, 0, 0.4, 1e-4), false)
+            .unwrap();
+        assert_eq!(manager.latest_dir().unwrap(), Some(latest));
+        assert!(extra.exists());
+        assert!(!manager.checkpoint_dir.join("step_50").exists());
     }
 
     #[test]

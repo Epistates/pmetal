@@ -113,7 +113,7 @@ pmetal infer --model Qwen/Qwen3.6-35B-A3B --mtp --mtp-model ./qwen-mtp --prompt 
 | `bench`, `bench-gen`, `bench-workload`, `bench-corpus`, `bench-gdn` | Training, generation, workload and kernel benchmarks |
 | `pack-experts` | Pack MoE expert weights for SSD-offloaded inference |
 
-`serve` and `mcp` are in the prebuilt binary and the Homebrew formula; if you build from source, add `--features serve,mcp`.
+`serve` and `mcp` are in the prebuilt binary and the Homebrew formula; if you build from source, add `--features product`.
 
 ### Terminal UI
 
@@ -248,14 +248,18 @@ Loaded from the Hugging Face Hub or a local directory; the architecture is detec
 | Nemotron-H, Nemotron 3 | hybrid Mamba-2 and attention (Nemotron 3 Nano and Super, Nemotron-H 4B to 12B) | `nemotron_h`, `nemotronh`, `nemotron-h` |
 | GPT-OSS | 20B, 120B (MXFP4 checkpoints run packed) | `gpt_oss`, `gptoss`, `gpt-oss` |
 | Inkling 2 | 2-Mini, 2-Mini-Base; image input | `inkling2`, `inkling2_text`, `inkling2_loop`, `inkling2_loop_text` |
+| Muse Glimmer | 1.5 30B text inference with gated local and global attention. Requires the checkpoint template for chat. | `muse_glimmer`, `muse_glimmer_text` |
 | Nanbeige | looped decoder (`Nanbeige4.3-3B`) | `nanbeige` |
 | LFM3 | hybrid short-conv + sliding/full attention (`LFM3-1.7B`) | `lfm3` |
 | MiniCPM5 MoE | gated-attention sparse MoE (`MiniCPM5-15B-A2.5B`, MLX & HF) | `minicpm5_moe` |
+| LFM2 / LFM2.5 dense | Short convolution and GQA, including packed 4-bit LFM2.5-1.2B-Instruct inference | `lfm2` |
 | LFM2.5-MoE | hybrid short-conv + GQA + sparse MoE (`LFM2.5-24B-A2B`); optional SSD/NVMe expert offloading | `lfm2_moe`, `lfm2moe`, `lfm2_5_moe` |
 | Flint | sparse MoE + GQA (`Flint 40B-A2.5B`); optional SSD/NVMe expert offloading | `flint`, `flint_moe` |
-| MiniMax-M3.1-Flash | hybrid lightning/GQA attention + QK-norm + sparse MoE; optional SSD/NVMe expert offloading | `minimax_m3`, `minimax_m3_text`, `minimax_m3_flash` |
-| Step-5-Preview | GQA + sparse MoE + optional sliding window; optional SSD/NVMe expert offloading | `step5`, `step5_text`, `step5_preview` |
+| MiniMax M3 compatible text layouts | hybrid lightning/GQA attention + QK-norm + sparse MoE; optional SSD/NVMe expert offloading | `minimax_m3`, `minimax_m3_text`, `minimax_m3_flash` |
+| Step 5 compatible text layouts | GQA + sparse MoE + optional sliding window; optional SSD/NVMe expert offloading | `step5`, `step5_text`, `step5_preview` |
 | Clef | decision models (`pmetal decide`, `/v1/systemone`) | Qwen3, Qwen3.5, and Qwen4-MoE backbones |
+
+The released MiniMax-M3.1-Flash and Step-5-Preview checkpoints require [additional operators](docs/models/supported.md) and are currently unsupported.
 
 Quantized checkpoints load packed: MLX-quantized (affine, mxfp4, nvfp4, mxfp8), NVIDIA ModelOpt NVFP4 and FP8, and gpt-oss MXFP4. Direct `.gguf` files (and GGUF-only directories) also load through the dispatcher for `pmetal infer`, `pmetal eval`, and `pmetal serve` (see [GGUF checkpoints](docs/models/supported.md#gguf-checkpoints)).
 
@@ -265,7 +269,7 @@ Quantized checkpoints load packed: MLX-quantized (affine, mxfp4, nvfp4, mxfp8), 
 
 **Image & video**: Kandinsky ImageSR 2.0 upscales images, GIFs, and videos via `pmetal upscale` and `/v1/images/upscale`, alongside FLUX.1 diffusion primitives in `pmetal-image`. See [`docs/models/image.md`](docs/models/image.md).
 
-**Fine-tuning**: LoRA and QLoRA (`--quantization nf4|fp4|int8`) apply to every architecture the dispatcher loads, with sequence packing, gradient checkpointing and the fused optimizer. The LM head, MoE routers and routed experts stay as loaded; LoRA adapts the routed experts of Qwen3-MoE, DeepSeek and Nemotron-H one adapter per expert. Adapters are written in the PEFT layout. DiffusionGemma trains through `train-diffusion`.
+**Fine-tuning** supports LoRA and QLoRA (`--quantization nf4|fp4|int8`) on compatible architectures. Dense LFM2 and LFM2.5 support inference only. The LM head, MoE routers and routed experts stay as loaded; LoRA adapts the routed experts of Qwen3-MoE, DeepSeek and Nemotron-H one adapter per expert. Adapters are written in the PEFT layout. DiffusionGemma trains through `train-diffusion`.
 
 **Speculative decoding** (exact: every drafted token is verified, so output quality does not change):
 
@@ -387,27 +391,37 @@ macOS 14 (Sonoma) or later. NAX (the neural accelerators in M5-generation GPU co
 brew install epistates/tap/pmetal
 ```
 
-**Prebuilt binary.** Download the `pmetal-<version>-aarch64-apple-darwin.tar.gz` asset from the [Releases](https://github.com/Epistates/pmetal/releases) page. It holds the `pmetal` binary and the `mlx.metallib` it was built with:
+**Prebuilt binary.** Use the GitHub CLI (`gh`) to download and verify the latest [release](https://github.com/Epistates/pmetal/releases), then install `pmetal` and its matching `mlx.metallib`.
 
 ```bash
-tar xzf pmetal-v0.9.2-aarch64-apple-darwin.tar.gz
-sudo install -m 755 pmetal-v0.9.2-aarch64-apple-darwin /usr/local/bin/pmetal
-pmetal --version
+(
+set -e
+cd "$(mktemp -d)"
+tag=$(gh release view --repo Epistates/pmetal --json tagName --jq .tagName)
+archive="pmetal-${tag}-aarch64-apple-darwin.tar.gz"
+gh release download "$tag" --repo Epistates/pmetal --pattern "$archive" --pattern "$archive.sha256"
+shasum -a 256 -c "$archive.sha256"
+tar xzf "$archive" pmetal mlx.metallib
+sudo mkdir -p /usr/local/bin
+sudo install -m 755 pmetal /usr/local/bin/pmetal
+sudo install -m 644 mlx.metallib /usr/local/bin/mlx.metallib
+/usr/local/bin/pmetal --version
+)
 ```
 
 **crates.io:**
 
 ```bash
-cargo install pmetal --features serve,mcp
+cargo install pmetal --features product
 ```
 
-`serve` and `mcp` are off by default so library users do not inherit axum and `turbomcp`; leave them out if you only want the training CLI and TUI. Building needs the Xcode command line tools, the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`) and CMake (`brew install cmake`). MLX is linked statically, so the installed binary is self-contained.
+The default build includes the training CLI. Add `--features dashboard` for the TUI or `--features product` for the complete distribution. Building needs the Xcode command line tools, the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`) and CMake (`brew install cmake`). MLX is linked statically, so the installed binary is self-contained.
 
 **From source:**
 
 ```bash
 git clone https://github.com/epistates/pmetal.git && cd pmetal
-cargo build --release --features serve,mcp   # target/release/pmetal
+cargo build --release --features product   # target/release/pmetal
 ```
 
 The repository pins its toolchain in `rust-toolchain.toml` (rustup installs it on first use); the minimum supported Rust version for library users is 1.95.

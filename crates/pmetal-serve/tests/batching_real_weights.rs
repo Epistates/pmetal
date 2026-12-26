@@ -749,6 +749,29 @@ async fn hybrid_requests_in_a_batch_match_the_single_request_path() {
     pmetal_runtime::check_unobserved_error().unwrap();
 }
 
+/// Short unscored greedy requests exercise the grouped recurrent path.
+/// Scored requests in the exact test above must remain serial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PMETAL_BATCH_HYBRID_CHECKPOINT and PMETAL_BATCH_GDN=1"]
+async fn hybrid_grouped_greedy_first_steps() {
+    assert_eq!(std::env::var("PMETAL_BATCH_GDN").as_deref(), Ok("1"));
+    let dir = hybrid_checkpoint();
+    let engine = engine(&dir, 3, Some(false));
+    let mut requests = greedy_requests(&dir);
+    for (_, params) in &mut requests {
+        params.logprobs_top_n = None;
+        params.max_tokens = 4;
+    }
+    let want = alone(&engine, &requests).await;
+    let got = batched(&engine, &requests, Duration::ZERO).await;
+    assert_eq!(got.len(), want.len());
+    for (got, want) in got.iter().zip(&want) {
+        assert_eq!(got.tokens, want.tokens);
+        assert_eq!(got.finish, want.finish);
+    }
+    pmetal_runtime::check_unobserved_error().unwrap();
+}
+
 /// A hybrid chat's next turn repeats the conversation so far: the pump
 /// restores the recurrent state the earlier prompt left and the KV beside it,
 /// runs only the new turn, and replies as a cold prefill would, within bf16
@@ -857,5 +880,148 @@ fn fused_step_cost_by_rows() {
         }
         println!("{n:>4} | {best:.2} | {:.0}", n as f64 * 1000.0 / best);
     }
+    pmetal_runtime::check_unobserved_error().unwrap();
+}
+
+/// Exercise real TCP disconnects, queue admission, and reuse of a fused row
+/// while its neighbour continues decoding. Use a one-entry RAM cache so
+/// that an unrelated prompt deterministically evicts the previous prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PMETAL_BATCH_CHECKPOINT pointing to mlx-community/Qwen3-0.6B-4bit"]
+async fn packed_qwen3_http_prefix_eviction_and_disconnect() {
+    use pmetal_models::dispatcher::DynamicModelLoadOptions;
+    use serde_json::{Value, json};
+    use tokio::time::{sleep, timeout};
+
+    let dir = checkpoint();
+    let load = dir.clone();
+    let engine = InferenceEngine::new_with_backend(
+        move || {
+            Ok(DynamicModel::load_with_options(
+                &load,
+                DynamicModelLoadOptions {
+                    keep_quantized: true,
+                    ..Default::default()
+                },
+            )?)
+        },
+        pmetal_data::Tokenizer::from_model_dir(&dir).unwrap(),
+        "qwen3".into(),
+        &dir,
+        2048,
+        false,
+        4096,
+    )
+    .unwrap();
+    engine.set_prefix_cache_limits(1, 16 << 20);
+    engine
+        .enable_continuous_batching_auto(BatcherConfig {
+            max_slots: 2,
+            per_slot_decode: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = pmetal_serve::ServeConfig::default();
+    config.port = addr.port();
+    config.max_concurrent = 4;
+    let router = pmetal_serve::server::build_router_with(engine, &config);
+    let base = format!("http://{addr}/v1");
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let complete = |ids: Vec<u32>| {
+        let req = client.post(format!("{base}/completions")).json(&json!({
+            "model":"qwen3", "prompt":ids, "temperature":0, "max_tokens":24, "logprobs":1
+        }));
+        async move {
+            let response = req.send().await.unwrap();
+            let status = response.status();
+            let body = response.json::<Value>().await.unwrap();
+            assert!(status.is_success(), "{body}");
+            body
+        }
+    };
+    let cached = |reply: &Value| {
+        reply["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap()
+    };
+    let prompt = vec![1, 2, 3, 4];
+    let cold = complete(prompt.clone()).await;
+    assert_eq!(cached(&cold), 0);
+    let hit = complete(prompt.clone()).await;
+    assert_eq!(cached(&hit), 3);
+    assert_eq!(cold["usage"]["completion_tokens"], 24);
+    assert_eq!(hit["choices"][0]["text"], cold["choices"][0]["text"]);
+    let extended = complete(vec![1, 2, 3, 4, 5, 6]).await;
+    assert_eq!(cached(&extended), 4);
+
+    let wait_depth = |active, queued| {
+        let client = client.clone();
+        let url = format!("{base}/metrics");
+        async move {
+            timeout(Duration::from_secs(10), async {
+                loop {
+                    let metrics = client
+                        .get(&url)
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap()
+                        .json::<Value>()
+                        .await
+                        .unwrap();
+                    let batch = &metrics["continuous_batching"];
+                    if batch["active_slots"] == active && batch["queued_requests"] == queued {
+                        return;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("batch depth did not converge");
+        }
+    };
+    let mut streams = Vec::new();
+    for id in [21, 37] {
+        let mut response = client
+            .post(format!("{base}/completions"))
+            .json(&json!({
+                "model":"qwen3", "prompt":[id,13,8,5,3,2,1], "temperature":0,
+                "max_tokens":1500, "stream":true, "logit_bias":{"64":100}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(response.chunk().await.unwrap().is_some());
+        streams.push(response);
+    }
+    let queued = tokio::spawn(complete(prompt.clone()));
+    wait_depth(2usize, 1usize).await;
+    drop(streams.remove(0));
+    let resumed = queued.await.unwrap();
+    wait_depth(1, 0).await;
+    assert_eq!(
+        cached(&resumed),
+        0,
+        "unrelated streams should evict the prefix"
+    );
+    assert_eq!(resumed["choices"], cold["choices"]);
+    drop(streams);
+    wait_depth(0, 0).await;
+    let retry = complete(prompt).await;
+    assert_eq!(cached(&retry), 3);
+    assert_eq!(retry["choices"], hit["choices"]);
+    server.abort();
     pmetal_runtime::check_unobserved_error().unwrap();
 }

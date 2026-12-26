@@ -52,8 +52,9 @@ bindings = "pyo3"
 profile = "wheel"
 # The wheel carries the metallib MLX loads its kernels from, and (when the
 # release job puts it there) the `pmetal` command line that `pmetal.run` runs.
+exclude = ["py_src/pmetal/mlx.metallib"]  # Stale output from earlier local builds.
 include = [
-    { path = "py_src/pmetal/mlx.metallib", format = "wheel" },
+    { path = "py_src/pmetal/_bin/mlx.metallib", format = "wheel" },
     { path = "py_src/pmetal/_bin/pmetal", format = "wheel" },
 ]
 

@@ -69,13 +69,15 @@ pub(crate) fn attach_gated_offload_with_options<T>(
     }
     let experts = OffloadedExperts::open_shared_with_options(experts_dir, options)?;
     let count = layers.len();
-    for (layer_idx, target) in layers {
+    for (layer_idx, _) in &layers {
         experts.validate_layer(
-            layer_idx,
+            *layer_idx,
             expected_num_experts,
             ExpertPackKind::Gated,
             experts_dir,
         )?;
+    }
+    for (layer_idx, target) in layers {
         attach(target, layer_idx, experts.clone());
     }
     tracing::info!(

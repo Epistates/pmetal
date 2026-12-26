@@ -527,8 +527,8 @@ fn a_json_array_file_is_read_as_rows() {
 /// same rows in JSONL.
 #[test]
 fn a_parquet_chat_dataset_trains_like_its_jsonl() {
-    use arrow::json::ReaderBuilder;
-    use arrow::json::reader::infer_json_schema_from_seekable;
+    use arrow_json::ReaderBuilder;
+    use arrow_json::reader::infer_json_schema_from_seekable;
     use parquet::arrow::ArrowWriter;
 
     let tokenizer = char_tokenizer(None);
@@ -761,17 +761,31 @@ fn a_real_bpe_tokenizer_masks_exactly_the_assistant_turns() {
         first(&[alpaca("Say hi \u{e9}", " Hello  wörld")]),
         first(&[json!({"prompt": "2+2=", "completion": " 4"})]),
     ];
-    println!("{trained:#?}");
-    // The answer starts with two spaces, and the tokenizer joins the first to
-    // the header's newline ("\n " is one token, which starts in the prompt), so
-    // that token is prompt and one space is not trained: the model is shown
-    // the header alone, and could not produce that joined token anyway.
+    // Check the BPE boundary independently of the offsets used by the loss
+    // mask. Some vocabularies merge the first space with the header newline.
+    // Qwen3 encodes it separately, so both spaces must receive loss.
+    let header = "<|im_start|>assistant\n";
+    let full = tokenizer.encode(&format!("{header}  Gut, danke!")).unwrap();
+    let spaces = if full.starts_with(&tokenizer.encode(header).unwrap()) {
+        "  "
+    } else {
+        let merged = tokenizer.encode(&format!("{header} ")).unwrap();
+        assert!(full.starts_with(&merged), "unexpected ChatML boundary");
+        assert_eq!(
+            tokenizer.decode_with_special_tokens(&merged).unwrap(),
+            format!("{header} ")
+        );
+        " "
+    };
     assert_eq!(
         trained[0],
-        " Gut, danke!\n\nUnd dir? 🙂 x²<|im_end|>\nPrima.<|im_end|>\n"
+        format!("{spaces}Gut, danke!\n\nUnd dir? 🙂 x²<|im_end|>\nPrima.<|im_end|>\n")
     );
-    assert_eq!(trained[1], " Hello  wörld<|endoftext|>");
-    assert_eq!(trained[2], " 4<|endoftext|>");
+    let eos = tokenizer
+        .eos_token_str()
+        .expect("ChatML tokenizer has an EOS");
+    assert_eq!(trained[1], format!(" Hello  wörld{eos}"));
+    assert_eq!(trained[2], format!(" 4{eos}"));
 }
 
 // -- offsets, truncation and options -------------------------------------------

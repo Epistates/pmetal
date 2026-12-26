@@ -63,9 +63,9 @@ use crate::continuous_batch::{
 };
 use crate::continuous_driver::{
     ContinuousEngineState, SlotForward, drive_decode_step, drive_fused_decode_step,
-    drive_prefill_step,
+    drive_hybrid_step, drive_prefill_step,
 };
-use crate::engine::{TokenEvent, TokenLogprobEntry, detect_stop_sequence_suffix};
+use crate::engine::{StopWindow, TokenEvent, TokenLogprobEntry};
 use crate::structured::Constraint;
 use pmetal_cache::kv_cache::{FusedBatchKVCache, KVCache, KVCacheConfig, MambaCache, ROW_STEP};
 use pmetal_cache::prefix_cache::PrefixCache;
@@ -78,6 +78,8 @@ use tokio::sync::mpsc;
 
 /// Per-slot request record that the pump tracks across ticks.
 struct SlotRecord {
+    waiting: Option<tokio::sync::OwnedSemaphorePermit>,
+    cache_salt: u64,
     tx: mpsc::Sender<TokenEvent>,
     /// Current decoded token used as the next decode input.
     current_token: Option<u32>,
@@ -93,13 +95,10 @@ struct SlotRecord {
     /// cache: the slot's penalties start from it at admit time, and the
     /// prefix cache saves the KV state under it after prefill.
     prompt: Vec<u32>,
-    /// Just the generated-so-far tokens. Used for stop-sequence
-    /// detection, so only the output text is decoded each tick.
-    generated: Vec<u32>,
     /// Token ids that end the request without being part of the reply.
     stop_tokens: Vec<u32>,
     /// Raw text stop sequences to scan for after each emitted token.
-    stop_sequences: Vec<String>,
+    text_stops: StopWindow,
     /// When set, emit per-token logprobs with top-N alternatives.
     logprobs_top_n: Option<usize>,
     /// A grammar the output must conform to; its processor joins the slot's
@@ -132,6 +131,7 @@ pub enum Tick {
 /// Cross-request continuous-batching pump.
 pub struct ContinuousPump {
     batcher: ContinuousBatcher,
+    pub(crate) group_hybrid: bool,
     state: ContinuousEngineState,
     records: HashMap<SlotId, SlotRecord>,
     /// Cache config used for newly-admitted slots. Stashed at
@@ -172,6 +172,7 @@ impl ContinuousPump {
         let state = ContinuousEngineState::new(max_slots, cache_config.clone());
         Self {
             batcher,
+            group_hybrid: false,
             state,
             records: HashMap::new(),
             cache_config,
@@ -224,11 +225,9 @@ impl ContinuousPump {
     /// will emit one `TokenEvent::Token` per generated token, followed
     /// by exactly one `TokenEvent::Done` (or `TokenEvent::Error`).
     ///
-    /// The pump never waits on a slow reader (that would stall every other
-    /// slot), so the channel holds the whole response: its capacity is
-    /// `channel_capacity` or [`events_capacity`](Self::events_capacity),
-    /// whichever is larger. A tokio channel allocates as it fills, so a
-    /// large capacity costs nothing up front.
+    /// The pump never waits on a slow reader. Callers may request extra
+    /// room beyond the default window. Exhausting the window retires the
+    /// slot and leaves a terminal error for the reader.
     pub fn enqueue(
         &mut self,
         prompt: Vec<u32>,
@@ -242,15 +241,24 @@ impl ContinuousPump {
         Ok((slot, rx))
     }
 
-    /// How many events a request with `params` can produce: one per token
-    /// and one to finish. Its channel must hold that many.
+    /// Bound unread events per slot, reserving a terminal event. Logprobs
+    /// carry additional heap storage so use a smaller window for them.
     pub fn events_capacity(params: &SlotParams) -> usize {
-        params.max_new_tokens.saturating_add(1)
+        crate::engine::event_capacity(params.max_new_tokens, params.logprobs_top_n)
     }
 
-    /// [`enqueue`](Self::enqueue) into a channel the caller made, which must
-    /// hold [`events_capacity`](Self::events_capacity) events. On error
-    /// nothing is sent, so the caller can still use `tx` for the request.
+    /// Count mailbox time in TTFT and retain the reservation until prefill or cancellation.
+    pub(crate) fn track_wait(
+        &mut self,
+        slot: SlotId,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        submitted: Instant,
+    ) {
+        let rec = self.records.get_mut(&slot).expect("slot was just enqueued");
+        rec.waiting = Some(permit);
+        rec.start = submitted;
+    }
+
     /// Attach a [`ThinkingBudget`](crate::structured::ThinkingBudget)
     /// processor to an already-enqueued slot before its first admission tick.
     pub fn set_thinking_budget(&mut self, slot: SlotId, budget: crate::structured::ThinkingBudget) {
@@ -259,7 +267,9 @@ impl ContinuousPump {
         }
     }
 
-    /// Remove any idle prefix cache entry references before dropping.
+    /// [`enqueue`](Self::enqueue) into a channel the caller made, which must
+    /// hold [`events_capacity`](Self::events_capacity) events. On error
+    /// nothing is sent, so the caller can still use `tx` for the request.
     pub fn enqueue_with_sender(
         &mut self,
         prompt: Vec<u32>,
@@ -267,6 +277,20 @@ impl ContinuousPump {
         gen_config: GenerationConfig,
         constraint: Option<Constraint>,
         tx: mpsc::Sender<TokenEvent>,
+    ) -> Result<SlotId, EnqueueError> {
+        self.enqueue_in_namespace(prompt, params, gen_config, constraint, tx, 0)
+    }
+
+    /// The namespace must accompany both lookup and insertion, even when
+    /// the scheduler interleaves slots from different authenticated clients.
+    pub fn enqueue_in_namespace(
+        &mut self,
+        prompt: Vec<u32>,
+        params: SlotParams,
+        gen_config: GenerationConfig,
+        constraint: Option<Constraint>,
+        tx: mpsc::Sender<TokenEvent>,
+        cache_salt: u64,
     ) -> Result<SlotId, EnqueueError> {
         let needed = Self::events_capacity(&params);
         if tx.max_capacity() < needed {
@@ -280,7 +304,6 @@ impl ContinuousPump {
         let stop_sequences = params.stop_sequences.clone();
         let logprobs_top_n = params.logprobs_top_n;
 
-        let mut scheduler_prompt = prompt.clone();
         let mut prefix_seed = None;
         let mut state_seed = None;
         let mut prefix_hit_len = 0usize;
@@ -288,17 +311,17 @@ impl ContinuousPump {
         let expected_mamba_layers = self.state.recurrent_num_layers();
         if let Some(prefix_cache) = self.prefix_cache.as_ref() {
             match prefix_cache.lock() {
-                Ok(mut guard) => match guard.find_longest_prefix_for(
+                Ok(mut guard) => match guard.find_longest_prefix_with_salt(
                     &prompt,
                     &self.cache_config,
                     expected_mamba_layers,
+                    cache_salt,
                 ) {
                     // An entry of the other kind (with recurrent state for a
                     // model without, or the reverse) is not this model's.
                     Ok(Some(hit)) if hit.restored_state.is_some() != hybrid => {}
                     Ok(Some(hit)) => {
                         prefix_hit_len = hit.prefix_len;
-                        scheduler_prompt = prompt[prefix_hit_len..].to_vec();
                         prefix_seed = Some(hit.restored_cache);
                         state_seed = hit.restored_state;
                         tracing::debug!(
@@ -329,21 +352,24 @@ impl ContinuousPump {
         // The scheduler consumes the original prompt or, on a prefix hit,
         // only its uncached suffix; the record keeps all of it, so the
         // repetition penalty covers the restored part too.
-        let slot = self
-            .batcher
-            .enqueue_after_prefix(scheduler_prompt, params, prefix_hit_len)?;
+        let slot = self.batcher.enqueue_after_prefix(
+            prompt[prefix_hit_len..].to_vec(),
+            params,
+            prefix_hit_len,
+        )?;
         self.records.insert(
             slot,
             SlotRecord {
+                waiting: None,
+                cache_salt,
                 tx,
                 current_token: None,
                 start: Instant::now(),
                 emitted: 0,
                 gen_config,
                 prompt,
-                generated: Vec::new(),
                 stop_tokens,
-                stop_sequences,
+                text_stops: StopWindow::new(stop_sequences),
                 logprobs_top_n,
                 constraint,
                 thinking_budget: None,
@@ -379,14 +405,27 @@ impl ContinuousPump {
         let hung_up: Vec<SlotId> = self
             .records
             .iter()
-            .filter(|(_, rec)| rec.tx.is_closed())
+            .filter(|(_, rec)| {
+                if rec.tx.is_closed() {
+                    return true;
+                }
+                // Only the model thread produces events. Each tick emits at
+                // most one token per slot, followed by a possible terminator.
+                if rec.tx.capacity() < 2 {
+                    let _ = rec.tx.try_send(TokenEvent::Error(
+                        "slow consumer: unread token limit reached".into(),
+                    ));
+                    return true;
+                }
+                false
+            })
             .map(|(&slot, _)| slot)
             .collect();
         for slot in hung_up {
             tracing::debug!(
                 target: "pmetal_serve::continuous_pump",
                 ?slot,
-                "client hung up; freeing its slot"
+                "disconnected or stalled client, freeing slot"
             );
             self.cancel(slot);
         }
@@ -428,6 +467,11 @@ impl ContinuousPump {
             self.guarded(&slots, |pump| pump.run_decode(forward, &slots));
         }
         if let Some(chunk) = step.prefill {
+            if let Some(rec) = self.records.get_mut(&chunk.slot)
+                && rec.waiting.take().is_some()
+            {
+                tracing::debug!(slot = ?chunk.slot, queue_us = rec.start.elapsed().as_micros(), "batch prefill started");
+            }
             self.guarded(&[chunk.slot], |pump| pump.run_prefill(forward, chunk));
         }
         Ok(Tick::Ran)
@@ -531,18 +575,24 @@ impl ContinuousPump {
         // Build (slot, current_token) inputs. Each slot's penalty history is
         // already on the GPU with its sampler.
         let mut inputs: Vec<(SlotId, u32)> = Vec::with_capacity(slots.len());
+        let mut group = self.group_hybrid && slots.len() > 1;
         for s in slots {
             let rec = self
                 .records
                 .get(s)
                 .ok_or_else(|| Exception::custom(format!("missing record for {s:?}")))?;
+            // A larger GEMM can round differently. Preserve exact probabilities
+            // and seeded draws even when another request opted into grouping.
+            group &= rec.gen_config.temperature == 0.0 && rec.logprobs_top_n.is_none();
             let tok = rec.current_token.ok_or_else(|| {
                 Exception::custom(format!("slot {s:?} in Decode without a current token"))
             })?;
             inputs.push((*s, tok));
         }
 
-        let outs = if self.state.has_fused_cache() {
+        let outs = if group {
+            drive_hybrid_step(forward, &mut self.state, &inputs)?
+        } else if self.state.has_fused_cache() {
             drive_fused_decode_step(forward, &mut self.state, &inputs)?
         } else {
             drive_decode_step(forward, &mut self.state, &inputs)?
@@ -603,33 +653,36 @@ impl ContinuousPump {
     }
 
     fn save_prefix_if_possible(&mut self, slot: SlotId) {
-        let Some(prefix_cache) = self.prefix_cache.as_ref().cloned() else {
+        let Some(prefix_cache) = self.prefix_cache.as_ref() else {
             return;
         };
-        let Some((tokens, prefix_hit_len)) = self
-            .records
-            .get(&slot)
-            .map(|rec| (rec.prompt.clone(), rec.prefix_hit_len))
-        else {
-            return;
-        };
-        // For a hybrid model, the recurrent state as the prompt left it.
-        let state = self.state.recurrent_for(slot).cloned();
-        let Some(cache) = self.state.cache_for(slot) else {
+        let Some(rec) = self.records.get(&slot) else {
             return;
         };
         match prefix_cache.lock() {
             Ok(mut guard) => {
+                // A disabled cache must not force a GPU synchronization.
+                if !guard.is_enabled() {
+                    return;
+                }
+                let Some((cache, state)) = self.state.slot_caches(slot) else {
+                    return;
+                };
                 cache.eval();
-                if let Some(mc) = state.as_ref() {
+                if let Some(mc) = state.as_deref() {
                     mc.eval();
                 }
-                guard.insert_with_state(&tokens, cache, state.as_ref());
-                if prefix_hit_len > 0 {
+                guard.insert_with_state_and_salt(
+                    &rec.prompt,
+                    cache,
+                    state.as_deref(),
+                    rec.cache_salt,
+                );
+                if rec.prefix_hit_len > 0 {
                     tracing::debug!(
                         target: "pmetal_serve::continuous_pump",
-                        restored = prefix_hit_len,
-                        saved = tokens.len(),
+                        restored = rec.prefix_hit_len,
+                        saved = rec.prompt.len(),
                         "saved extended prefix after continuous-batch hit"
                     );
                 }
@@ -707,7 +760,6 @@ impl ContinuousPump {
             return Ok(false);
         }
         rec.emitted = rec.emitted.saturating_add(1);
-        rec.generated.push(token);
 
         // A receiver that has gone is noticed (and its slot freed) at the
         // start of the next tick.
@@ -715,16 +767,10 @@ impl ContinuousPump {
 
         // Stop-sequence detection (skipped when the pump has no tokenizer or
         // the slot has no raw-text stops configured).
-        if rec.stop_sequences.is_empty() {
-            return Ok(false);
-        }
-        let Some(tokenizer) = self.tokenizer.as_ref() else {
-            return Ok(false);
-        };
-        Ok(
-            detect_stop_sequence_suffix(tokenizer.as_ref(), &rec.generated, &rec.stop_sequences)
-                .is_some(),
-        )
+        Ok(self
+            .tokenizer
+            .as_ref()
+            .is_some_and(|tokenizer| rec.text_stops.push(tokenizer, token).is_some()))
     }
 
     /// Move every retired slot out of the batcher, free its row, and
@@ -951,6 +997,33 @@ mod tests {
         assert_eq!(pump.active_slots(), 0);
     }
 
+    #[test]
+    fn batch_reservation_released_on_prefill_or_disconnect() {
+        let mut pump = ContinuousPump::new(BatcherConfig::default(), cache_cfg(), None);
+        let mut stub = Stub {
+            vocab: 64,
+            next: HashMap::new(),
+        };
+        let queue = Arc::new(tokio::sync::Semaphore::new(1));
+        for disconnect in [true, false] {
+            let (slot, rx) = pump
+                .enqueue(vec![1], params(8, vec![]), GenerationConfig::default(), 16)
+                .unwrap();
+            pump.track_wait(
+                slot,
+                queue.clone().try_acquire_owned().unwrap(),
+                Instant::now(),
+            );
+            assert_eq!(queue.available_permits(), 0);
+            if disconnect {
+                drop(rx);
+            }
+            pump.tick(&mut stub).unwrap();
+            assert_eq!(queue.available_permits(), 1);
+            assert_eq!(pump.active_slots(), usize::from(!disconnect));
+        }
+    }
+
     #[tokio::test]
     async fn enqueue_tick_emits_done_on_length_limit() {
         let mut pump = ContinuousPump::new(BatcherConfig::default(), cache_cfg(), None);
@@ -1031,7 +1104,7 @@ mod tests {
         prefix_cache
             .lock()
             .unwrap()
-            .insert(&[1, 2], &cache_with_len(2));
+            .insert_with_salt(&[1, 2], &cache_with_len(2), 42);
 
         let mut pump = ContinuousPump::new_with_prefix_cache(
             BatcherConfig::default(),
@@ -1040,14 +1113,16 @@ mod tests {
             Some(Arc::clone(&prefix_cache)),
         );
         let mut stub = RecordingStub { calls: Vec::new() };
-        let (_slot, _rx) = pump
-            .enqueue(
-                vec![1, 2, 3],
-                params(1, vec![]),
-                GenerationConfig::default(),
-                16,
-            )
-            .unwrap();
+        let (tx, _rx) = mpsc::channel(16);
+        pump.enqueue_in_namespace(
+            vec![1, 2, 3],
+            params(1, vec![]),
+            GenerationConfig::default(),
+            None,
+            tx,
+            42,
+        )
+        .unwrap();
 
         assert_eq!(pump.tick(&mut stub).unwrap(), Tick::Ran);
         assert_eq!(
@@ -1059,11 +1134,55 @@ mod tests {
         let hit = prefix_cache
             .lock()
             .unwrap()
-            .find_longest_prefix(&[1, 2, 3, 4], &cache_cfg())
+            .find_longest_prefix_with_salt(&[1, 2, 3, 4], &cache_cfg(), None, 42)
             .unwrap()
             .expect("extended prompt should be cached after prefill");
         assert_eq!(hit.prefix_len, 3);
         assert_eq!(hit.restored_cache.seq_len(), 3);
+        for other in [0, 43] {
+            assert!(
+                prefix_cache
+                    .lock()
+                    .unwrap()
+                    .find_longest_prefix_with_salt(&[1, 2, 3, 4], &cache_cfg(), None, other)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn logprob_window_prices_alternative_vectors_without_overflow() {
+        let mut p = params(10000, vec![]);
+        for (n, capacity) in [(0, 129), (20, 103), (usize::MAX, 2)] {
+            p.logprobs_top_n = Some(n);
+            assert_eq!(ContinuousPump::events_capacity(&p), capacity);
+        }
+    }
+
+    #[test]
+    fn stalled_reader_gets_terminal_error_and_releases_slot() {
+        let mut pump = ContinuousPump::new(BatcherConfig::default(), cache_cfg(), None);
+        let p = params(10000, vec![]);
+        let capacity = ContinuousPump::events_capacity(&p);
+        assert_eq!(capacity, 513);
+        let (tx, mut rx) = mpsc::channel(capacity);
+        pump.enqueue_with_sender(vec![1], p, GenerationConfig::default(), None, tx.clone())
+            .unwrap();
+        for _ in 1..capacity {
+            tx.try_send(TokenEvent::Token {
+                id: 1,
+                logprob: None,
+            })
+            .unwrap();
+        }
+        pump.reap_disconnected();
+        assert_eq!(pump.pending_depth(), 0);
+        assert_eq!(pump.active_slots(), 0);
+        for _ in 1..capacity {
+            assert!(matches!(rx.try_recv(), Ok(TokenEvent::Token { .. })));
+        }
+        assert!(matches!(rx.try_recv(), Ok(TokenEvent::Error(_))));
     }
 
     /// A request that restored a cached prefix moves into the fused cache

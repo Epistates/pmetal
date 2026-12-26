@@ -118,6 +118,30 @@ pub struct GdnVerifyInputs {
 }
 
 impl MambaCache {
+    /// Expand one prefilled sequence into independent rollout rows. Every
+    /// state tensor has a leading sequence axis. Its other axes are opaque.
+    pub fn repeat_batch(&self, batch: usize) -> Result<Self, Exception> {
+        let rows = i32::try_from(batch)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| Exception::custom("invalid recurrent rollout width"))?;
+        let mut result = self.clone();
+        for entry in &mut result.layers {
+            for array in [&mut entry.conv_state, &mut entry.ssm_state]
+                .into_iter()
+                .flatten()
+            {
+                let mut shape = array.shape().to_vec();
+                if shape.first() != Some(&1) {
+                    return Err(Exception::custom("expected one prefilled recurrent row"));
+                }
+                shape[0] = rows;
+                *array = ops::broadcast_to(array, &shape);
+            }
+        }
+        Ok(result)
+    }
+
     /// Create a new Mamba cache with the specified number of layers.
     pub fn new(num_layers: usize) -> Self {
         let layers = (0..num_layers)

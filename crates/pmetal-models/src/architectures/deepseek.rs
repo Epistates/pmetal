@@ -104,6 +104,38 @@ pub struct DeepSeekConfig {
 }
 
 impl DeepSeekConfig {
+    /// Read both the original DeepSeek schema and Transformers' nested
+    /// rotary parameters, used by GLM-5. Keep scaling metadata for YaRN.
+    pub fn from_config_json(content: &str) -> Result<Self> {
+        let mut value = crate::dispatcher::config_value(content)?;
+        if let Some(params) = value
+            .get("rope_parameters")
+            .filter(|v| !v.is_null())
+            .cloned()
+        {
+            let fields = params
+                .as_object()
+                .ok_or_else(|| Exception::custom("expected a rope_parameters object"))?;
+            if let Some(theta) = fields.get("rope_theta") {
+                let base = theta
+                    .as_f64()
+                    .filter(|x| x.is_finite() && *x > 0.0 && *x <= f32::MAX as f64)
+                    .ok_or_else(|| Exception::custom("invalid rope_parameters.rope_theta"))?;
+                if !value["rope_theta"].is_null() && value["rope_theta"].as_f64() != Some(base) {
+                    return Err(Exception::custom("conflicting DeepSeek rotary bases"));
+                }
+                value["rope_theta"] = theta.clone();
+            }
+            if !value["rope_scaling"].is_null() && value["rope_scaling"] != params {
+                return Err(Exception::custom(
+                    "conflicting DeepSeek rotary scaling configurations",
+                ));
+            }
+            value["rope_scaling"] = params;
+        }
+        serde_json::from_value(value).map_err(|e| Exception::custom(e.to_string()))
+    }
+
     pub fn q_head_dim(&self) -> i32 {
         self.qk_nope_head_dim + self.qk_rope_head_dim
     }

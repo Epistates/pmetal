@@ -24,7 +24,9 @@ pub use diagnostics::{
 };
 
 mod safetensors;
-pub use safetensors::{load_safetensors_shard, random_seed, try_load_safetensors_shard};
+pub use safetensors::{
+    load_safetensors_shard, random_seed, try_load_safetensors_filtered, try_load_safetensors_shard,
+};
 
 mod autograd;
 pub use autograd::{checkpoint_apply, checkpoint_apply_unchecked, value_and_grad};

@@ -22,8 +22,8 @@ which uses the ``wheel`` profile.
 def configure_metallib(package_dir: str | os.PathLike[str]) -> str | None:
     """Point MLX at the ``mlx.metallib`` built with it and return its path.
 
-    Looks at ``PMETAL_METALLIB_PATH``, the user cache, the file the build left,
-    and ``package_dir``. Called by the package on import.
+    Looks at ``PMETAL_METALLIB_PATH``, the user cache,
+    ``package_dir/_bin`` and the file the build left. Called by the package on import.
     """
 
 def system_info() -> dict[str, Any]:
@@ -447,6 +447,7 @@ class InferOptions(TypedDict, total=False):
     tools: str | None
     fp8: bool
     isq: str | None
+    auto_layers: bool
     experts_dir: str | None
     ple_model: str | None
     ple_offload: Literal['auto', 'off', 'on', 'disable']
@@ -483,6 +484,7 @@ class InferOptions(TypedDict, total=False):
     pld_draft_tokens: int
     adaptive_verify: bool
     thinking_budget: int | None
+    resident_layers: int | None
 
 @final
 class InferSpec(_Spec):
@@ -544,7 +546,7 @@ class InferSpec(_Spec):
     draft_model: str | None
     """Draft Model. Flag: ``--draft-model``. Default: ``None``."""
     image: list[str]
-    """Images. Image files shown before the prompt text, in order (Qwen3.5-family vision models). Flag: ``--image``. Default: ``[]``."""
+    """Images. Image files shown before the prompt text, in order. Flag: ``--image``. Default: ``[]``."""
     video: list[str]
     """Videos. Directories of extracted video frames, shown after the images, in order. Flag: ``--video``. Default: ``[]``."""
     video_fps: float | None
@@ -565,6 +567,8 @@ class InferSpec(_Spec):
     """FP8 Weights. Flag: ``--fp8``. Default: ``False``."""
     isq: str | None
     """In-Situ Quantization. Apply in-situ quantization after loading: off | q4 | q6 | q8 | mxfp4 | nvfp4 | dynamic-q4 | dynamic-q8 | auto (aliases: dq4, dq8, 4bit, 6bit, 8bit, none). Flag: ``--isq``. Default: ``None``."""
+    auto_layers: bool
+    """Automatic decoder residency. Fit the model to memory and stream dense layers or routed MoE experts as needed. Flag: ``--auto-layers``. Default: ``False``."""
     experts_dir: str | None
     """Experts Dir. Flag: ``--experts-dir``. Default: ``None``."""
     ple_model: str | None
@@ -620,7 +624,7 @@ class InferSpec(_Spec):
     expert_cache_mb: int | None
     """Expert Cache (MB). Host RAM cache budget in MiB for offloaded MoE experts (auto-planned if unset). Flag: ``--expert-cache-mb``. From 0 to 1.04858e+06. Default: ``None``."""
     target_ram_gb: float | None
-    """Target RAM Ceiling (GB). Explicit unified memory ceiling in GiB for adaptive MoE offloading. Flag: ``--target-ram-gb``. From 4 to 2048. Default: ``None``."""
+    """Target RAM Ceiling (GiB). Unified memory budget in GiB for automatic residency or MoE offload. Flag: ``--target-ram-gb``. From 0.001 to 2048. Default: ``None``."""
     pin_expert_cache: bool
     """Pin Expert Cache. Lock the host RAM expert cache arena with mlock to prevent swap eviction. Flag: ``--pin-expert-cache``. Default: ``False``."""
     expert_cache_policy: Literal['lfu', 'lru'] | None
@@ -637,6 +641,8 @@ class InferSpec(_Spec):
     """Adaptive Verify Width. Dynamically adjust DFlash speculative draft width from acceptance rate. Flag: ``--adaptive-verify``. Default: ``False``."""
     thinking_budget: int | None
     """Thinking Token Budget. Cap tokens spent inside <think>...</think> before steering toward </think>. Flag: ``--thinking-budget``. From 1 to 1.04858e+06. Default: ``None``."""
+    resident_layers: int | None
+    """Resident decoder layers. Keep this many initial dense decoder layers in memory and stream the rest from safetensors. Flag: ``--resident-layers``. From 0 to 9.22337e+18. Default: ``None``."""
 
 @type_check_only
 class ServeOptions(TypedDict, total=False):
@@ -664,6 +670,7 @@ class ServeOptions(TypedDict, total=False):
     request_timeout: int
     cache_limit: int
     max_seq_len: int | None
+    auto_layers: bool
     experts_dir: str | None
     ple_model: str | None
     ple_offload: Literal['auto', 'off', 'on', 'disable']
@@ -721,6 +728,7 @@ class ServeOptions(TypedDict, total=False):
     lan: bool
     web_search: bool
     check_request: str | None
+    resident_layers: int | None
 
 @final
 class ServeSpec(_Spec):
@@ -779,6 +787,8 @@ class ServeSpec(_Spec):
     """Buffer Cache (MB). MB of freed GPU buffers kept for reuse; more is a touch faster, less holds less memory. Flag: ``--cache-limit``. From 0 to 1.04858e+06. Default: ``256``."""
     max_seq_len: int | None
     """Max Seq Len. Default: the model's context window, capped by device memory. Flag: ``--max-seq-len``. From 256 to 4.1943e+06. Default: ``None``."""
+    auto_layers: bool
+    """Automatic decoder residency. Fit the model to memory and stream dense layers or routed MoE experts as needed. Flag: ``--auto-layers``. Default: ``False``."""
     experts_dir: str | None
     """Experts Dir. Flag: ``--experts-dir``. Default: ``None``."""
     ple_model: str | None
@@ -868,7 +878,7 @@ class ServeSpec(_Spec):
     expert_cache_mb: int | None
     """Expert Cache (MB). Host RAM cache budget in MiB for offloaded MoE experts (auto-planned if unset). Flag: ``--expert-cache-mb``. From 0 to 1.04858e+06. Default: ``None``."""
     target_ram_gb: float | None
-    """Target RAM Ceiling (GB). Explicit unified memory ceiling in GiB for adaptive MoE offloading. Flag: ``--target-ram-gb``. From 4 to 2048. Default: ``None``."""
+    """Target RAM Ceiling (GiB). Unified memory budget in GiB for automatic residency or MoE offload. Flag: ``--target-ram-gb``. From 0.001 to 2048. Default: ``None``."""
     pin_expert_cache: bool
     """Pin Expert Cache. Lock the host RAM expert cache arena with mlock to prevent swap eviction. Flag: ``--pin-expert-cache``. Default: ``False``."""
     expert_cache_policy: Literal['lfu', 'lru'] | None
@@ -893,6 +903,8 @@ class ServeSpec(_Spec):
     """Web Search. Enable web_search_options live retrieval in chat completions. Flag: ``--web-search``. Default: ``False``."""
     check_request: str | None
     """Check Request. Validate a JSON request payload offline without loading model weights and exit (0 = valid, 2 = invalid). Flag: ``--check-request``. Default: ``None``."""
+    resident_layers: int | None
+    """Resident decoder layers. Keep this many initial dense decoder layers in memory and stream the rest from safetensors. Flag: ``--resident-layers``. From 0 to 9.22337e+18. Default: ``None``."""
 
 @type_check_only
 class GrpoOptions(TypedDict, total=False):
@@ -3303,12 +3315,14 @@ class ModelArchitecture:
     Mllama: ClassVar[ModelArchitecture]
     Qwen4Exp: ClassVar[ModelArchitecture]
     Inkling2: ClassVar[ModelArchitecture]
+    MuseGlimmer: ClassVar[ModelArchitecture]
     Nanbeige: ClassVar[ModelArchitecture]
     Lfm3: ClassVar[ModelArchitecture]
     MiniCpm5MoE: ClassVar[ModelArchitecture]
     Mixtral: ClassVar[ModelArchitecture]
     Olmoe: ClassVar[ModelArchitecture]
     Glm4Moe: ClassVar[ModelArchitecture]
+    Lfm2: ClassVar[ModelArchitecture]
     Lfm2Moe: ClassVar[ModelArchitecture]
     Flint: ClassVar[ModelArchitecture]
     MiniMaxM3: ClassVar[ModelArchitecture]
@@ -3620,6 +3634,7 @@ class InferCallOptions(TypedDict, total=False):
     mtp_draft_tokens: int
     fp8: bool
     isq: str | None
+    auto_layers: bool
     experts_dir: str | None
     ple_model: str | None
     ple_offload: Literal['auto', 'off', 'on', 'disable']
@@ -3648,6 +3663,7 @@ class InferCallOptions(TypedDict, total=False):
     pld_draft_tokens: int
     adaptive_verify: bool
     thinking_budget: int | None
+    resident_layers: int | None
 
 INFER_COMMAND_LINE_ONLY: tuple[str, ...]
 """The ``InferSpec`` fields only the command line honours: ``infer`` raises ``ConfigError`` for one that is set. Run the spec with ``pmetal.run``."""

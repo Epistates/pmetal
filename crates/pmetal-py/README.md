@@ -157,6 +157,18 @@ for event in job:  # events as the job writes them
 job.wait()  # or job.cancel()
 ```
 
+Use an async context manager when a consumer might leave the loop early.
+Cancelling `wait_async()` stops the job. To stop it explicitly, call
+`await job.aclose()` or use `job.close()` in synchronous code.
+
+```python
+async def train(spec):
+    async with pmetal.start(spec) as job:
+        async for event in job:
+            print(event["event"])
+        return await job.wait_async()
+```
+
 `job.cancel()` is SIGTERM to the process group, then SIGKILL after `stop_grace`
 seconds (30 by default); `pmetal train` finishes its step and saves the adapter.
 The job inherits the environment and working directory of the program.
@@ -188,6 +200,17 @@ tokens, metrics = gen.generate(prompt_ids, max_new_tokens=128, temperature=0.7, 
 (such as `--benchmark`, `--profile-layers`, or `--messages-file`), and `pmetal.find_cli()` returns
 the `pmetal` executable that `run()` / `start()` invoke. Sampling starts from the model's own `generation_config.json`; what you pass
 overrides it. Temperature 0 or less is greedy.
+
+For one-shot inference, use `resident_layers=0` to stream every transformer
+layer from disk, or `auto_layers=True` to let the loader choose how many
+layers to keep in memory. Choose one of these options per call. For models
+with offloaded experts, `expert_prefetch="off"` disables prefetch for that
+request only.
+
+To quantize a resident model at load time, pass `isq="q4"` to
+`pmetal.infer` or `pmetal.infer_with_metrics`. This selects the dynamic GPU
+engine. In-situ quantization is incompatible with layer streaming, FP8
+and LoRA.
 
 ## Chat templates
 
@@ -265,8 +288,8 @@ aborts the interpreter on a Rust panic instead of raising `PanicException`
 `wheel` profile is release optimization with `panic = "unwind"`. MLX is linked
 statically (`PMETAL_MLX_STATIC=1`) so the wheel runs where it was not built, the
 deployment target gives the wheel its `macosx_14_0` tag, and the `mlx.metallib`
-built with that MLX goes in `py_src/pmetal/` while the `pmetal` command line
-goes in `py_src/pmetal/_bin/pmetal` before the build, which `just build-wheel` does.
+built with that MLX sits beside the CLI in `py_src/pmetal/_bin/`. Both the
+extension and the bundled CLI use that copy.
 
 ## License
 

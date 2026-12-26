@@ -1345,7 +1345,9 @@ impl GptOssForCausalLM {
             )));
         }
         if !packed.is_empty() {
-            packed.rename(|module| module.replace(".mlp.router", ".mlp.gate"));
+            packed
+                .rename(|module| module.replace(".mlp.router", ".mlp.gate"))
+                .map_err(|e| Exception::custom(e.to_string()))?;
             let count = packed
                 .install(self)
                 .map_err(|e| Exception::custom(e.to_string()))?;
@@ -1517,6 +1519,16 @@ mod tests {
             sliding_window: 16,
             ..GptOssConfig::default()
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn local_verify_cache_matches_full_history_after_rejection() {
+        let mut c = tiny_gpt_oss_config();
+        c.sliding_window = 2;
+        crate::dispatcher::check_local_verify_cache(crate::DynamicModel::GptOss(
+            GptOssForCausalLM::new(c).unwrap(),
+        ));
     }
 
     #[test]

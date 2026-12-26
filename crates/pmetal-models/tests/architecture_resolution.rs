@@ -198,14 +198,6 @@ const REFUSED_RELEASED: &[Refused] = &[
         "MiniMax-M2",
     ),
     (
-        "MiniMax-M3",
-        "minimax_m3_vl",
-        "MiniMaxM3SparseForConditionalGeneration",
-        None,
-        None,
-        "MiniMax-M3 and MiniMax-01",
-    ),
-    (
         "Phi-2",
         "phi",
         "PhiForCausalLM",
@@ -629,6 +621,13 @@ const SUPPORTED_RELEASED: &[Supported] = &[
         ModelArchitecture::Bert,
     ),
     (
+        "Muse-Glimmer-1.5-30B",
+        "muse_glimmer",
+        "MuseGlimmerForConditionalGeneration",
+        Some("muse_glimmer_text"),
+        ModelArchitecture::MuseGlimmer,
+    ),
+    (
         "Nanbeige4.3-3B",
         "nanbeige",
         "NanbeigeForCausalLM",
@@ -765,4 +764,20 @@ fn detect_reads_the_config_in_the_directory() {
         .expect_err("declined")
         .to_string();
     assert!(text.contains("DeepSeek V4"), "{text}");
+}
+
+#[test]
+fn sparse_minimax_requires_a_compatible_tower() {
+    let mut wrapper: Value =
+        serde_json::from_str(include_str!("fixtures/minimax_sparse.json")).unwrap();
+    for config in [&wrapper, &wrapper["text_config"]] {
+        assert_eq!(
+            ModelArchitecture::resolve_config(config).unwrap(),
+            ModelArchitecture::MiniMaxM3
+        );
+    }
+    wrapper["text_config"]["sparse_attention_config"]["sparse_attention_freq"] = json!([1, 0]);
+    for config in [&wrapper, &wrapper["text_config"]] {
+        assert!(ModelArchitecture::resolve_config(config).is_err());
+    }
 }

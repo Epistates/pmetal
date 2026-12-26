@@ -223,6 +223,12 @@ pub(super) fn run_lora_path(
             );
             true
         } else {
+            if config.dispatch.auto_fit {
+                anyhow::bail!(
+                    "--auto priced gradient checkpointing but {} cannot enable it",
+                    model.architecture_name()
+                );
+            }
             tracing::warn!(
                 "Gradient checkpointing requested but not supported by {} architecture.",
                 model.architecture_name()
@@ -259,7 +265,32 @@ pub(super) fn run_lora_path(
         }
     }
 
+    let loader = &training_loop_config.dataloader;
+    let mut settings = serde_json::to_value(&training_loop_config.training)?;
+    for key in ["output_dir", "logging_steps", "save_steps"] {
+        if let Some(object) = settings.as_object_mut() {
+            object.remove(key);
+        }
+    }
+    let identity = serde_json::json!({
+        "schema":"pmetal.resume.v1",
+        "model":crate::run_manifest::checkpoint_inputs(model_path)?,
+        "train":crate::run_manifest::dataset_identity(&train_dataset)?,
+        "eval":eval_dataset.as_ref().map(crate::run_manifest::dataset_identity).transpose()?,
+        "settings":settings,
+        "lora":config.lora,
+        "freeze_embeddings":full.map(|f|f.freeze_embeddings),
+        "qlora":config.qlora.as_ref().map(|q|(format!("{:?}",q.scheme),q.block_size,q.double_quant)),
+        "qat":config.qat.as_ref().map(|q|(&q.scheme,q.group_size,q.delay_fraction)),
+        "loader":[loader.batch_size,loader.max_seq_len,loader.rank,loader.world_size],
+        "shuffle":loader.shuffle,"seed":loader.seed,"pad":loader.pad_token_id,"drop_last":loader.drop_last,
+        "packing":training_loop_config.use_sequence_packing,"row_limit":training_loop_config.pack_max_seq_len,
+        "cce":training_loop_config.use_cut_cross_entropy,"checkpointing":effective_grad_ckpt,
+        "checkpoint_layers":training_loop_config.gradient_checkpointing_layers,
+        "no_adaptive_lr":config.dispatch.no_adaptive_lr
+    });
     let mut training_loop = TrainingLoop::new(training_loop_config)?;
+    training_loop.resume_identity = Some(identity);
     attach_distributed_sync(&mut training_loop, distributed_sync);
 
     if let Some(cb) = metrics_callback.take() {
@@ -287,7 +318,10 @@ pub(super) fn run_lora_path(
     }
 
     if config.resume && !training_loop.resume_from(&mut model, checkpoint_manager)? {
-        tracing::info!("No checkpoint found, starting fresh");
+        anyhow::bail!(
+            "--resume requires a committed checkpoint in {}",
+            checkpoint_manager.checkpoint_dir().display()
+        );
     }
 
     tracing::info!(
@@ -359,13 +393,16 @@ pub(super) fn run_streamed_lora_path(
     model_path: &Path,
     training_loop_config: TrainingLoopConfig,
     train_dataset: TrainingDataset,
+    checkpoint_manager: &CheckpointManager,
     metrics_callback: &mut Option<Box<dyn TrainingCallback>>,
     extra_callbacks: &mut Option<Vec<Box<dyn TrainingCallback>>>,
     output_dir: &str,
     phase_cb: Option<&dyn PhaseCallback>,
     has_metrics_cb: bool,
 ) -> anyhow::Result<(f64, usize, usize, bool, f64)> {
-    use pmetal_runtime::compat::optimizers::{AdamWBuilder, Optimizer};
+    use crate::checkpoint::TrainState;
+    use crate::training_loop::step::{GradAccumulator, MicroOutput, counted_tokens};
+    use pmetal_runtime::compat::{Array, FlattenedModuleParam, optimizers::StatefulOptimizer};
 
     let source =
         crate::streamed_lora::SafetensorsDecoderSource::open(model_path, config.lora.scaling())
@@ -398,30 +435,85 @@ pub(super) fn run_streamed_lora_path(
         .unwrap_or_else(|| embed_w.clone());
 
     let rms_norm_eps = source.geometry().rms_norm_eps;
-    let num_layers = source.streamer().num_layers();
-    let rank = (config.lora.r as i32).max(1);
+    let rank = i32::try_from(config.lora.r)?;
     let adapters = source
         .init_layer_adapters(rank, &config.lora.target_modules)
         .map_err(|e| anyhow::anyhow!("Failed to initialize streamed LoRA adapters: {e}"))?;
     let mut trainer = crate::streamed_lora::StreamedLoraTrainer::new(source, adapters)
         .map_err(|e| anyhow::anyhow!("Failed to construct StreamedLoraTrainer: {e}"))?;
 
-    let lr = full_config.training.learning_rate as f32;
-    let wd = full_config.training.weight_decay as f32;
-    let mut optimizers = (0..num_layers)
-        .map(|_| {
-            AdamWBuilder::new(lr)
-                .weight_decay(wd)
-                .build()
-                .map_err(|e| anyhow::anyhow!("AdamW build failed: {e}"))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-
+    let settings = &full_config.training;
+    let checkpoint_every = training_loop_config.checkpoint_every;
+    let accum = settings.gradient_accumulation_steps.max(1);
+    let identity = serde_json::json!({
+        "schema": "pmetal.streamed.resume.v1",
+        "model": crate::run_manifest::checkpoint_inputs(model_path)?,
+        "train": crate::run_manifest::dataset_identity(&train_dataset)?,
+        "settings": settings,
+        "lora": config.lora,
+        "shuffle": training_loop_config.dataloader.shuffle,
+        "pad": training_loop_config.dataloader.pad_token_id,
+        "drop_last": training_loop_config.dataloader.drop_last,
+    });
     let mut dataloader =
         pmetal_data::DataLoader::new(train_dataset, training_loop_config.dataloader.clone(), None);
-    let max_steps = full_config.training.max_steps;
-    let num_epochs = full_config.training.num_epochs.max(1);
-    let logging_steps = full_config.training.logging_steps.max(1);
+    let mut schedule = TrainingLoop::new(training_loop_config)?;
+    let total_micro = schedule.plan_schedule(dataloader.num_batches(), accum);
+    let mut optimizer = schedule.build_optimizer(None);
+    let mut pending = GradAccumulator::default();
+    let num_epochs = settings.num_epochs.max(1);
+    let logging_steps = settings.logging_steps.max(1);
+    let mut start_epoch = 0;
+    let mut step = 0usize;
+    let mut micro = 0usize;
+    let mut last_loss = 0.0;
+    if config.resume {
+        let dir = checkpoint_manager
+            .latest_dir()?
+            .ok_or_else(|| anyhow::anyhow!("missing streamed checkpoint"))?;
+        anyhow::ensure!(
+            dir.join(crate::checkpoint::CHECKPOINT_COMMIT_FILE)
+                .is_file(),
+            "uncommitted streamed checkpoint"
+        );
+        let (weights, meta) = CheckpointManager::load_checkpoint(&dir)?;
+        anyhow::ensure!(
+            meta.resume_identity.as_ref() == Some(&identity),
+            "streamed checkpoint inputs or settings changed"
+        );
+        let state = TrainState::load(&dir)?
+            .ok_or_else(|| anyhow::anyhow!("missing streamed training state"))?;
+        let moments = state
+            .optimizer
+            .ok_or_else(|| anyhow::anyhow!("missing streamed optimizer state"))?;
+        let loader = state
+            .loader
+            .ok_or_else(|| anyhow::anyhow!("missing streamed loader position"))?;
+        let current = trainer.flatten_params();
+        anyhow::ensure!(
+            current.len() == weights.len()
+                && current.iter().all(|(key, value)| {
+                    weights
+                        .get(key)
+                        .is_some_and(|w| w.shape() == value.shape() && w.dtype() == value.dtype())
+                }),
+            "streamed checkpoint tensor layout differs"
+        );
+        start_epoch = meta.epoch;
+        micro = meta.step;
+        anyhow::ensure!(
+            micro <= total_micro && start_epoch < num_epochs,
+            "streamed checkpoint exceeds the schedule"
+        );
+        step = micro.div_ceil(accum);
+        last_loss = meta.running_loss;
+        dataloader.restore(loader)?;
+        optimizer.import_state(&moments)?;
+        for (name, slot) in trainer.flatten_params_mut() {
+            *slot = weights[name.as_str()].clone();
+        }
+        optimizer.train_weights(&mut trainer);
+    }
 
     let mut all_callbacks: Vec<Box<dyn TrainingCallback>> = Vec::new();
     if let Some(cb) = metrics_callback.take() {
@@ -437,27 +529,34 @@ pub(super) fn run_streamed_lora_path(
     }
 
     let train_start = std::time::Instant::now();
-    let mut step = 0usize;
     let mut total_tokens = 0usize;
-    let mut last_loss = 0.0f64;
-
-    'epochs: for epoch in 0..num_epochs {
-        dataloader.reset(Some(config.seed + epoch as u64));
+    let mut window_tokens = 0usize;
+    let mut window_start = train_start;
+    'epochs: for epoch in start_epoch..num_epochs {
+        if !config.resume || epoch != start_epoch {
+            dataloader.reset(Some(config.seed.wrapping_add(epoch as u64)));
+        }
         while let Some(batch) = dataloader
             .try_next_batch()
             .map_err(|e| anyhow::anyhow!("DataLoader failed: {e}"))?
         {
-            if max_steps.is_some_and(|m| step >= m) {
+            if micro >= total_micro {
                 break 'epochs;
             }
             if all_callbacks.iter().any(|cb| cb.should_stop()) {
                 break 'epochs;
             }
-            let step_t0 = std::time::Instant::now();
             let batch_tokens = batch.input_ids.size();
             let input_hidden = embed_w.take_axis(&batch.input_ids, 0);
             input_hidden.eval();
             let labels = batch.labels;
+            let count = counted_tokens(&labels);
+            count.eval();
+            anyhow::ensure!(
+                count.item_f32() > 0.0,
+                "streamed batch has no supervised targets"
+            );
+            let mut gradients = FlattenedModuleParam::new();
 
             let stats = trainer
                 .step(
@@ -475,23 +574,67 @@ pub(super) fn run_streamed_lora_path(
                             pmetal_data::IGNORE_INDEX as i32,
                         )
                     },
-                    |layer_idx, params, grads| {
-                        for (k, g) in grads {
-                            if let Some(p) = params.get_mut(&k) {
-                                optimizers[layer_idx].update_single(&k, &g, p)?;
-                                p.eval();
-                            }
+                    |layer_idx, _, grads| {
+                        // Each local VJP differentiates a token mean. Restore
+                        // sums before merging micro-batches of unequal lengths.
+                        for (key, grad) in grads {
+                            gradients.insert(
+                                crate::streamed_lora::adapter_name(layer_idx, &key),
+                                grad.multiply(&count),
+                            );
                         }
                         Ok(())
                     },
                 )
                 .map_err(|e| anyhow::anyhow!("StreamedLoraTrainer step {step} failed: {e}"))?;
-
-            step += 1;
+            crate::step_check::check_step(step + 1, stats.loss)?;
+            pending.add(MicroOutput {
+                loss_sum: Array::from_f32(stats.loss).multiply(&count),
+                count,
+                grads: gradients,
+            });
+            micro += 1;
             total_tokens += batch_tokens;
-            last_loss = stats.loss as f64;
-            let step_secs = step_t0.elapsed().as_secs_f64().max(1e-6);
-            let tok_s = batch_tokens as f64 / step_secs;
+            window_tokens += batch_tokens;
+            if pending.micro_batches() < accum && micro < total_micro {
+                pending.eval_held(&[])?;
+                continue;
+            }
+            let finished = pending
+                .finish(settings.max_grad_norm as f32)
+                .ok_or_else(|| anyhow::anyhow!("empty streamed accumulation"))?;
+            let (loss, _) = crate::step_check::eval_and_check_step(
+                step + 1,
+                &finished.loss,
+                finished.grad_norm.as_ref(),
+                [],
+            )?;
+            schedule.set_step(micro - 1);
+            let lr = schedule.get_scheduled_lr();
+            optimizer.set_learning_rate(lr);
+            crate::step_check::apply_and_materialize(&mut trainer, &mut optimizer, finished.grads)?;
+            step += 1;
+            last_loss = loss as f64;
+            if checkpoint_every > 0 && step.is_multiple_of(checkpoint_every) {
+                let mut meta =
+                    crate::CheckpointMetadata::new(micro, epoch, last_loss, f64::from(lr))
+                        .with_seed(config.seed);
+                meta.resume_identity = Some(identity.clone());
+                let state = TrainState {
+                    loader: Some(dataloader.state()),
+                    optimizer: Some(optimizer.export_state()),
+                };
+                optimizer.eval_weights(&mut trainer);
+                let saved = checkpoint_manager.save_checkpoint_with_state(
+                    &trainer.flatten_params(),
+                    &meta,
+                    false,
+                    &state,
+                );
+                optimizer.train_weights(&mut trainer);
+                saved?;
+            }
+            let tok_s = window_tokens as f64 / window_start.elapsed().as_secs_f64().max(1e-6);
             if step % logging_steps == 0 || step == 1 {
                 tracing::info!(
                     step,
@@ -506,9 +649,11 @@ pub(super) fn run_streamed_lora_path(
             metrics.epoch = epoch;
             metrics.total_epochs = num_epochs;
             metrics.loss = last_loss;
-            metrics.lr = full_config.training.learning_rate;
+            metrics.lr = f64::from(lr);
             metrics.tok_sec = tok_s;
-            metrics.tokens = batch_tokens;
+            metrics.tokens = window_tokens;
+            window_tokens = 0;
+            window_start = std::time::Instant::now();
             for cb in &mut all_callbacks {
                 cb.on_step_end_with_metrics(&metrics);
             }
@@ -516,6 +661,8 @@ pub(super) fn run_streamed_lora_path(
     }
 
     let train_elapsed_secs = train_start.elapsed().as_secs_f64();
+
+    optimizer.eval_weights(&mut trainer);
 
     // Save PEFT-compatible adapter_model.safetensors + adapter_config.json.
     let out_path = Path::new(output_dir);

@@ -80,7 +80,8 @@ pmetal train \
 | `--neftune-alpha` | none | NEFTune noise alpha on the token embeddings of every training forward pass (5 for small models, 15 for larger) |
 | `--auto` | `false` | Auto-select QLoRA/BF16, batch size, gradient accumulation, cut cross-entropy and checkpointing for this Mac's unified memory |
 | `--seed` | `42` | Random seed |
-| `--resume` | `false` | Resume from the latest checkpoint in the output directory |
+| `--resume` | `false` | Resume from the latest committed checkpoint with matching inputs and settings |
+| `--stream-layers` | `false` | Read frozen safetensors layers during forward and backward passes for dense GPU LoRA |
 
 ### Optimizer and schedule
 
@@ -244,3 +245,23 @@ Training produces, in the output directory:
 - [Supported Models](/models/supported/): LoRA-compatible architectures
 - [pmetal fuse](/cli/fuse/): Fold the adapter into the base model
 - [pmetal infer](/cli/infer/): Run the adapter (`--lora`)
+
+
+### Streamed LoRA and restart compatibility
+
+Use `--stream-layers` for unquantized dense Llama, Mistral, Qwen2 and Qwen3
+checkpoints with global attention and default full RoPE. The loader checks
+layer count, projection shapes, normalization and output weights before training.
+Use standard initialization, frozen biases and zero adapter dropout. Evaluate
+the exported adapter separately. Distributed updates, DoRA, QAT, ANE and
+in-training validation are unavailable in this mode. The planner budgets two
+frozen layers, embeddings and head, boundary activations, loss workspace,
+adapters, gradients and optimizer state. Allow extra memory for runtime overhead.
+
+Use one writer per output directory. A streamed restart restores the loader
+position and optimizer at a saved update boundary. Keep model files, data,
+tokenizer and settings unchanged. The checkpoint directory number counts
+microbatches while the save interval counts optimizer updates. Preserve legacy
+runs separately. Strict resume requires input identities and a committed
+checkpoint. With retention enabled the current checkpoint always occupies
+one slot, even when the configured limit is zero.

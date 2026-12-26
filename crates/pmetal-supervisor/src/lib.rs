@@ -48,6 +48,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 mod binary;
 mod group;
+mod history;
 mod launch;
 mod log;
 mod metrics;

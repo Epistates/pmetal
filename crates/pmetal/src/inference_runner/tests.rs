@@ -463,3 +463,38 @@ fn benchmark_reserves_output_inside_the_qwen4_window() {
     assert!(check_benchmark_context(dir.path(), 1_048_513, 64).is_err());
     assert!(check_benchmark_context(dir.path(), usize::MAX, 1).is_err());
 }
+
+#[test]
+fn glimmer_context_includes_the_full_output_budget() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"text_config":{"max_position_embeddings":4096}}"#,
+    )
+    .unwrap();
+    let check = |prompt, output| check_request_context(dir.path(), prompt, output, "Glimmer");
+    assert!(check(4095, 1).is_ok());
+    assert!(check(4096, 1).is_err());
+    assert!(check(4000, 97).is_err());
+    assert!(check(usize::MAX, 1).is_err());
+}
+
+#[test]
+fn quantization_and_prefetch_are_request_local() {
+    use pmetal_models::{expert_prefetch::ExpertPrefetchMode, isq::IsqMode};
+    let first = InferenceRunnerConfig::from_spec(&InferSpec {
+        isq: Some("q4".into()),
+        expert_prefetch: "off".into(),
+        ..spec()
+    })
+    .unwrap();
+    let second = InferenceRunnerConfig::from_spec(&InferSpec {
+        expert_prefetch: "on".into(),
+        ..spec()
+    })
+    .unwrap();
+    assert_eq!(first.isq, IsqMode::Q4);
+    assert_eq!(first.expert_prefetch, Some(ExpertPrefetchMode::Off));
+    assert_eq!(second.isq, IsqMode::Off);
+    assert_eq!(second.expert_prefetch, Some(ExpertPrefetchMode::On));
+}

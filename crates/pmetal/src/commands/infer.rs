@@ -358,16 +358,8 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         apply_messages_file(&mut runner_config, path)?;
     }
     let backend: InferenceBackend = spec.backend.parse().map_err(anyhow::Error::msg)?;
-    let isq_mode: pmetal_models::isq::IsqMode = match spec.isq.as_deref() {
-        Some(raw) => raw
-            .parse()
-            .map_err(|e: String| anyhow::anyhow!("--isq: {e}"))?,
-        None => pmetal_models::isq::IsqMode::Off,
-    };
-    let expert_prefetch_mode: pmetal_models::expert_prefetch::ExpertPrefetchMode = spec
-        .expert_prefetch
-        .parse()
-        .map_err(|e: String| anyhow::anyhow!("--expert-prefetch: {e}"))?;
+    let isq_mode = runner_config.isq;
+    let expert_prefetch_mode = runner_config.expert_prefetch.unwrap_or_default();
 
     let InferSpec {
         model: ref model_id,
@@ -458,8 +450,15 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         }
     };
 
-    if fp8 && isq_mode.is_active() {
-        anyhow::bail!("--isq cannot be combined with --fp8");
+    if (spec.auto_layers || spec.resident_layers.is_some())
+        && (ane || isq_mode.is_active() || profile_layers || draft_model.is_some())
+    {
+        anyhow::bail!(
+            "Dense layer streaming is incompatible with ANE, in-situ quantization, layer profiling and draft models"
+        );
+    }
+    if ane && isq_mode.is_active() {
+        anyhow::bail!("--isq requires GPU inference and cannot be combined with --ane");
     }
     if !images.is_empty() || !videos.is_empty() {
         // Images and videos go through the native engine's multimodal
@@ -594,49 +593,18 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             max_tokens.unwrap_or(pmetal_data::inference_config::FALLBACK_MAX_TOKENS),
         )
     });
-    let mut runner = {
-        let _prefetch_guard =
-            pmetal_models::expert_offload::scoped_expert_prefetch_override(expert_prefetch_mode);
-        match benchmark_workload {
-            Some((prompt, output)) => {
-                InferenceRunner::prepare_benchmark(runner_config, prompt, output)?
-            }
-            None => InferenceRunner::prepare(runner_config)?,
+    let mut runner = match benchmark_workload {
+        Some((prompt, output)) => {
+            InferenceRunner::prepare_benchmark(runner_config, prompt, output)?
         }
+        None => InferenceRunner::prepare(runner_config)?,
     };
-    let isq_report = if isq_mode.is_active() {
-        match runner.state.dynamic_model_mut() {
-            Some(model) => {
-                let report = pmetal_models::isq::apply_isq(model, isq_mode, None)
-                    .map_err(|e| anyhow::anyhow!("--isq failed: {e}"))?;
-                tracing::info!(
-                    requested = %report.requested_mode,
-                    resolved = %report.resolved_mode,
-                    quantized_layers = report.quantized_layers,
-                    protected_layers = report.protected_layers,
-                    skipped_layers = report.skipped_layers,
-                    bytes_before = report.bytes_before,
-                    bytes_after = report.bytes_after,
-                    "Applied in-situ quantization"
-                );
-                Some(report)
-            }
-            None => {
-                tracing::warn!(
-                    isq = %isq_mode,
-                    "--isq requires the dynamic model inference path; ignoring on native-only/LoRA runner"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let isq_report = runner.isq_report;
     let use_chat = runner.is_chat();
     // Whether the output opens with thinking: asked for, or the chat
     // template's own default (Gemma 4 and Qwen3.5-0.8B don't).
     let thinking_requested_off = no_thinking;
-    let no_thinking = !runner.thinks();
+    let no_thinking = thinking_requested_off || !runner.thinks();
     let gen_config = runner.state.gen_config();
 
     if profile_layers {
@@ -793,7 +761,11 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         }
     );
     if use_chat && thinking_requested_off {
-        say!("Thinking:    disabled");
+        if runner.thinks() {
+            say!("Thinking:    hidden (the template still enables reasoning)");
+        } else {
+            say!("Thinking:    disabled");
+        }
     } else if use_chat && !no_thinking {
         say!(
             "Thinking:    on{}",
@@ -1037,6 +1009,19 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
                 .map(|m| f64::from(m.acceptance_rate())),
             first_step_logits: first_step_logits.as_deref(),
         });
+        // Input IDs are reversible. Only include them for explicit benchmark
+        // collection, never in ordinary JSON replies.
+        if std::env::var_os("PMETAL_RECEIPT_TRACE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            let cfg = runner.state.gen_config();
+            report["prompt_token_ids"] = serde_json::json!(input_ids);
+            report["engine_build"] = serde_json::json!(env!("PMETAL_VERSION"));
+            report["settings"] = serde_json::json!({
+                "max_new_tokens":cfg.max_new_tokens,"temperature":cfg.temperature,
+                "top_k":cfg.top_k,"top_p":cfg.top_p,"min_p":cfg.min_p,
+                "repetition_penalty":cfg.repetition_penalty,"frequency_penalty":cfg.frequency_penalty,
+                "presence_penalty":cfg.presence_penalty,"stop_tokens":cfg.stop_tokens,
+            });
+        }
         // Token-level parity checks must distinguish IDs that decode to
         // the same text. Never include the prompt in this field.
         if output.token_ids.len() == input_ids.len() + output.num_generated {
@@ -1059,11 +1044,16 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             } else {
                 String::new()
             };
-            let prefetch_info = if stats.prefetch_hits + stats.prefetch_misses > 0 {
+            let prefetch_info = if stats.prefetch_requested_bytes > 0
+                || stats.prefetch_hits + stats.prefetch_misses > 0
+            {
                 format!(
-                    ", prefetch {}/{} hits",
+                    ", prefetch {}/{} hits ({} requested, {} late, {} served bytes)",
                     stats.prefetch_hits,
-                    stats.prefetch_hits + stats.prefetch_misses
+                    stats.prefetch_hits + stats.prefetch_misses,
+                    stats.prefetch_requested_bytes,
+                    stats.prefetch_late_bytes,
+                    stats.prefetch_served_bytes
                 )
             } else {
                 String::new()

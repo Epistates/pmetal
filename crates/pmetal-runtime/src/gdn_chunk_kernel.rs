@@ -412,6 +412,33 @@ mod tests {
     }
 
     #[test]
+    fn packed_gdn_matches_metal_output_and_recurrent_state() {
+        if !crate::inline_array::metal_available() {
+            return;
+        }
+        for dtype in [Dtype::Float32, Dtype::Float16, Dtype::Bfloat16] {
+            for (b, t, hk, hv) in [(2, 65, 1, 4), (1, 257, 2, 2), (1, 2048, 2, 4)] {
+                let (q, k, v, g, beta, state) = make_test_inputs(b, t, hk, hv, 128, dtype);
+                let beta = beta.as_dtype(dtype.as_i32());
+                let (y, s) = crate::gdn_packed::prefill(&q, &k, &v, &g, &beta, &state).unwrap();
+                let (yr, sr) = InlineArray::gdn_metal_step(&q, &k, &v, &g, &beta, &state, t);
+                for (name, mut got, mut reference) in [("y", y, yr), ("state", s, sr)] {
+                    assert_eq!(got.shape(), reference.shape());
+                    assert_eq!(got.dtype(), reference.dtype());
+                    let a = got.to_f32_vec(got.size()).unwrap();
+                    let r = reference.to_f32_vec(reference.size()).unwrap();
+                    for (i, (x, expected)) in a.iter().zip(&r).enumerate() {
+                        assert!(
+                            x.is_finite() && x.to_bits() == expected.to_bits(),
+                            "{name}[{i}] {dtype:?} T={t} got {x}, expected {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn gdn_chunk_prefill_matches_reference_across_chunk_boundaries_and_gqa() {
         for &(b, t, hk, hv) in &[(1, 64, 2, 4), (1, 97, 2, 4), (2, 160, 1, 2)] {
             let (q, k, v, g, beta, state) = make_test_inputs(b, t, hk, hv, 128, Dtype::Float32);

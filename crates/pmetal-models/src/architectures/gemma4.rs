@@ -1823,7 +1823,7 @@ impl Gemma4Model {
                         .map_or(0, |c| c.rope_offset_for(shared_source) - seq_len),
                 );
                 if let Some(cache_ref) = cache.as_ref() {
-                    let (source_keys, source_values) = cache_ref.get(shared_source).ok_or_else(|| {
+                    let (source_keys, source_values) = cache_ref.get_for_chunk(shared_source, seq_len as usize).ok_or_else(|| {
                         Exception::custom(format!(
                             "Gemma 4 shared-KV layer {i} missing source layer {shared_source} cache"
                         ))
@@ -2582,6 +2582,29 @@ mod moe_tests {
     /// Packing the attention projections (QLoRA's base) keeps `forward` close
     /// to the dense output: the attention reaches its projections only
     /// through `Linear::forward`, never their stored weight.
+    #[test]
+    #[serial_test::serial]
+    fn local_verify_cache_matches_full_history_after_rejection() {
+        let mut c = tiny_config(false);
+        c.sliding_window = 2;
+        crate::dispatcher::check_local_verify_cache(crate::DynamicModel::Gemma4(
+            Gemma4ForCausalLM::new(c).unwrap(),
+        ));
+    }
+
+    #[test]
+    #[serial]
+    fn shared_local_verify_cache_preserves_early_queries() {
+        let mut c = tiny_config(false);
+        c.sliding_window = 2;
+        c.num_hidden_layers = 4;
+        c.layer_types.extend_from_within(..);
+        c.num_kv_shared_layers = Some(2);
+        crate::dispatcher::check_local_verify_cache(crate::DynamicModel::Gemma4(
+            Gemma4ForCausalLM::new(c).unwrap(),
+        ));
+    }
+
     #[test]
     #[serial]
     fn packed_projections_preserve_attention_within_tolerance() {

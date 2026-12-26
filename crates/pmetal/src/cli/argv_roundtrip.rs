@@ -778,6 +778,8 @@ fn infer_spec_round_trips_every_field() {
         tools: Some("tools.json".into()),
         fp8: true,
         isq: Some("dynamic-q4".into()),
+        auto_layers: false,
+        resident_layers: Some(7),
         experts_dir: Some("experts".into()),
         ple_model: Some("donor".into()),
         ple_offload: "on".into(),
@@ -826,7 +828,12 @@ fn infer_spec_round_trips_every_field() {
         messages_file: Some("chat.json".into()),
         ..Default::default()
     };
-    round_trips("infer", [plain, busy, conversation], |c| match c {
+    let auto = InferSpec {
+        auto_layers: true,
+        target_ram_gb: Some(0.25),
+        ..plain.clone()
+    };
+    round_trips("infer", [plain, busy, conversation, auto], |c| match c {
         Commands::Infer(a) => Some(a),
         _ => None,
     });
@@ -1517,6 +1524,8 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         request_timeout: 60,
         cache_limit: 64,
         max_seq_len: Some(8192),
+        auto_layers: false,
+        resident_layers: Some(7),
         experts_dir: Some("experts".into()),
         ple_model: Some("donor".into()),
         ple_offload: "on".into(),
@@ -1596,9 +1605,15 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         music_model: Some("music".into()),
         ..Default::default()
     };
+    let auto = ServeSpec {
+        auto_layers: true,
+        target_ram_gb: Some(0.25),
+        ..plain.clone()
+    };
     for spec in [
         plain,
         busy,
+        auto,
         speech_only,
         transcription_only,
         image_only,

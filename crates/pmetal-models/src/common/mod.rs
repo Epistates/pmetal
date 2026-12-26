@@ -42,3 +42,5 @@ pub use norm::{
     RmsNormConfig, build_layer_norm, build_rms_norm, build_rms_norm_pair, placeholder_rms_norm,
 };
 pub use rotary::{rotary_embedding, standard_rotary_embedding};
+
+pub(crate) use attention::gqa_sdpa_with_output;

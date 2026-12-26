@@ -116,7 +116,7 @@ jobs:
           cache-all-crates: 'true'
           cache-on-failure: 'true'
 
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: just
 
@@ -131,6 +131,11 @@ jobs:
           uv pip install --python .venv-build/bin/python "maturin>=1.16,<2.0"
           PATH="$PWD/.venv-build/bin:$PATH" just build-wheel
 
+      - name: Test Python field mappings and native bindings
+        run: |
+          PYO3_PYTHON="$PWD/.venv-build/bin/python" PMETAL_MLX_STATIC=1 MACOSX_DEPLOYMENT_TARGET=14.0 \
+            cargo test --locked --target aarch64-apple-darwin --profile wheel -p pmetal-py --lib
+
       - name: Save MLX
         if: steps.mlx.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
         uses: ./.github/actions/mlx-cache
@@ -144,7 +149,7 @@ jobs:
           set -euo pipefail
           ls target/wheels
           whl_listing=$(unzip -l target/wheels/*.whl)
-          grep -q 'pmetal/mlx.metallib$' <<<"$whl_listing"
+          grep -q 'pmetal/_bin/mlx.metallib$' <<<"$whl_listing"
           grep -q 'pmetal/_bin/pmetal$' <<<"$whl_listing"
           grep -q 'pmetal/py.typed$' <<<"$whl_listing"
           grep -q 'pmetal/pmetal.pyi$' <<<"$whl_listing"
@@ -160,7 +165,7 @@ jobs:
           cd crates/pmetal-py
           PMETAL_MLX_STATIC=1 MACOSX_DEPLOYMENT_TARGET=14.0 \
             "$GITHUB_WORKSPACE/.venv-build/bin/maturin" build \
-            --strip \
+            --locked --target aarch64-apple-darwin --strip \
             --out "$GITHUB_WORKSPACE/target/wheels" \
             --interpreter "$GITHUB_WORKSPACE/.venv-314t/bin/python"
           ls "$GITHUB_WORKSPACE"/target/wheels/*-cp314-cp314t-macosx_14_0_arm64.whl
@@ -180,9 +185,12 @@ jobs:
             uv venv --python "${ver}+gil" "$venv"
             if [[ "$ver" == "3.11" ]]; then
               uv pip install --python "$venv/bin/python" "$whl" "pytest>=8" "mypy>=1.15" "pyright>=1.1.400"
+              "$venv/bin/python" -I packaging/smoke-wheel.py
               (
                 cd "$GITHUB_WORKSPACE/crates/pmetal-py"
-                PATH="$venv/bin:$PATH" "$venv/bin/python" -m pytest tests -v
+                # Exercise real subprocess training and inference from the installed wheel.
+                cli=$("$venv/bin/python" -I -c 'import pmetal; print(pmetal.find_cli())')
+                PMETAL_BIN="$cli" PATH="$venv/bin:$PATH" "$venv/bin/python" -m pytest tests -v
               )
             else
               uv pip install --python "$venv/bin/python" "$whl" "pytest>=8"

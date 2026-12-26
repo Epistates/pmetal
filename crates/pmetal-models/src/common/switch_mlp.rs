@@ -293,8 +293,19 @@ impl SwitchMlp {
         inds: &Array,
         scores: &Array,
     ) -> Result<Array, Exception> {
+        self.forward_with_activation(x_flat, inds, scores, |gate, up| nn::silu(gate).multiply(up))
+    }
+
+    /// Apply the same expert nonlinearity to resident and offloaded weights.
+    pub(crate) fn forward_with_activation(
+        &self,
+        x_flat: &Array,
+        inds: &Array,
+        scores: &Array,
+        activate: impl Fn(&Array, &Array) -> Array,
+    ) -> Result<Array, Exception> {
         if let Some((layer_idx, ref experts)) = self.offloaded {
-            let (routed, _) = experts.routed(layer_idx, x_flat, inds, scores)?;
+            let (routed, _) = experts.routed_with(layer_idx, x_flat, inds, scores, activate)?;
             return Ok(routed);
         }
         let (gate_w, gate_lora) = gather_weight_and_adapter(&self.gate_proj)?;
@@ -318,7 +329,7 @@ impl SwitchMlp {
             inds,
             scores,
             |gate, up, expert_ids| {
-                let activated = nn::silu(gate).multiply(up);
+                let activated = activate(gate, up);
                 observe_experts_per_slot(&self.down_proj.weight, &activated, expert_ids);
                 activated
             },
@@ -511,13 +522,15 @@ pub(crate) fn attach_switch_mlp_offload_with_options<'a>(
     }
     let experts = OffloadedExperts::open_shared_with_options(experts_dir, options)?;
     let layers = blocks.len();
-    for (layer_idx, switch_mlp) in blocks {
+    for (layer_idx, _) in &blocks {
         experts.validate_layer(
-            layer_idx,
+            *layer_idx,
             expected_num_experts,
             ExpertPackKind::Gated,
             experts_dir,
         )?;
+    }
+    for (layer_idx, switch_mlp) in blocks {
         switch_mlp.attach_offload(layer_idx, experts.clone());
     }
     tracing::info!(
@@ -543,13 +556,15 @@ pub(crate) fn attach_plain_switch_mlp_offload_with_options<'a>(
     }
     let experts = OffloadedExperts::open_shared_with_options(experts_dir, options)?;
     let layers = blocks.len();
-    for (layer_idx, switch_mlp) in blocks {
+    for (layer_idx, _) in &blocks {
         experts.validate_layer(
-            layer_idx,
+            *layer_idx,
             expected_num_experts,
             ExpertPackKind::Plain,
             experts_dir,
         )?;
+    }
+    for (layer_idx, switch_mlp) in blocks {
         switch_mlp.attach_offload(layer_idx, experts.clone());
     }
     tracing::info!(

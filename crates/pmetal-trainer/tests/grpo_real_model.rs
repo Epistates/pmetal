@@ -24,15 +24,23 @@ fn run(loss_type: &str) {
     let tokenizer = Tokenizer::from_model_dir(&dir).unwrap();
     let lora = LoraConfig::builder().r(8).alpha(16.0).build();
     let mut model = DynamicLoraModel::from_pretrained(&dir, lora).unwrap();
-    let before: Vec<f32> = model
-        .lora_parameters()
-        .values()
-        .flat_map(|v| {
-            let mut v = v.clone();
-            let n = v.size();
-            v.to_f32_vec(n).unwrap()
-        })
-        .collect();
+    // A different hash-map iteration order must never count as an update.
+    let snapshot = |model: &DynamicLoraModel| {
+        model
+            .lora_parameters()
+            .into_iter()
+            .map(|(name, mut value)| {
+                let n = value.size();
+                let weights = value.to_f32_vec(n).unwrap();
+                assert!(
+                    weights.iter().all(|x| x.is_finite()),
+                    "{name} contains non-finite weights"
+                );
+                (name, weights)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = snapshot(&model);
 
     let prompts = [
         "Q: What is 27 + 58?\nA:",
@@ -114,17 +122,13 @@ fn run(loss_type: &str) {
         }
     }
     assert_eq!(trainer.step, total);
-    let after: Vec<f32> = model
-        .lora_parameters()
-        .values()
-        .flat_map(|v| {
-            let mut v = v.clone();
-            let n = v.size();
-            v.to_f32_vec(n).unwrap()
-        })
-        .collect();
-    assert_ne!(
-        before, after,
+    let after = snapshot(&model);
+    assert!(
+        before.keys().eq(after.keys()),
+        "adapter parameter names changed"
+    );
+    assert!(
+        before != after,
         "GRPO training must update adapter parameters"
     );
     println!("{loss_type}: clipped on some update: {clipped_any}");

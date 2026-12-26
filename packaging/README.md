@@ -11,17 +11,20 @@ Release packaging assets for distributing the `pmetal` CLI on macOS (Apple Silic
     ```
   - Pin a specific release:
     ```sh
-    sh packaging/install.sh --version v0.9.2 --prefix "$HOME/.local"
+    sh packaging/install.sh --version v0.10.0 --prefix "$HOME/.local"
     ```
 - `homebrew/pmetal.rb.in` — Homebrew formula template for `epistates/tap/pmetal`. Replace `__VERSION__` (without leading `v`) and `__SHA256__` during release publishing.
-- `smoke.sh` — Clean-environment (`env -i`) release smoke check that verifies archive layout (`pmetal` + `mlx.metallib`), runs `./pmetal --version`, and checks `otool -L` for non-portable build/developer path leaks.
+- `smoke.sh` — Clean-environment (`env -i`) release smoke check that verifies archive layout (`pmetal` + `mlx.metallib`), checks the version, verifies `info --json` selects the packaged Metal library with the expected digest, and checks `otool -L` for non-portable build/developer path leaks.
   ```sh
-  sh packaging/smoke.sh dist/pmetal-cli-aarch64-apple-darwin.tar.gz
+  sh packaging/smoke.sh dist/pmetal-v0.10.0-aarch64-apple-darwin.tar.gz
   ```
+
+- `smoke-wheel.py` checks the installed extension, bundled CLI, library selection, versions and dynamic dependencies with an empty home. Run `<venv>/bin/python -I packaging/smoke-wheel.py` after installing the wheel in a fresh environment. Pass the extracted CLI directory as an argument to compare both packaged files byte for byte.
+- `sh packaging/smoke-app.sh PMetal.app cli-artifact` relocates the app to a temporary path containing spaces. It checks the arm64 sidecar UUID and Metal library against the extracted release, inspects all three executables for external dependencies and runs `--check-bundle` with an empty home and no window.
 
 ## Release Checklist
 
-1. Build `pmetal` and stage `pmetal` + `mlx.metallib` into `pmetal-cli-aarch64-apple-darwin.tar.gz`.
+1. Build `pmetal` and stage `pmetal` + `mlx.metallib` into `pmetal-v0.10.0-aarch64-apple-darwin.tar.gz`.
 2. Generate `SHA256SUMS` containing the tarball checksum.
-3. Run `sh packaging/smoke.sh pmetal-cli-aarch64-apple-darwin.tar.gz`.
+3. Run `sh packaging/smoke.sh pmetal-v0.10.0-aarch64-apple-darwin.tar.gz`.
 4. Render `homebrew/pmetal.rb.in` with the release version and SHA-256 and update `epistates/tap`.

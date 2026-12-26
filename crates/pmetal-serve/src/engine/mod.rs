@@ -251,30 +251,48 @@ fn build_generation_config_from_parts(
     config
 }
 
-/// Return the longest unambiguous stop ending the decoded tail. The
-/// assembler cuts text within tokens, so the engine only needs the match,
-/// never a second pass decoding progressively longer token suffixes.
-pub(crate) fn detect_stop_sequence_suffix<'a>(
-    tokenizer: &pmetal_data::Tokenizer,
-    generated: &[u32],
-    stop_sequences: &'a [String],
-) -> Option<&'a str> {
-    let longest = stop_sequences.iter().map(String::len).max().unwrap_or(0);
-    if generated.is_empty() || longest == 0 {
-        return None;
+/// Raw engine callers can request suffix stops without an answer assembler.
+/// Retain only the decode window, independent of the completion budget.
+#[derive(Debug)]
+pub(crate) struct StopWindow {
+    stops: Vec<String>,
+    longest: usize,
+    tokens: Vec<u32>,
+}
+
+impl StopWindow {
+    pub(crate) fn new(stops: Vec<String>) -> Self {
+        let longest = stops.iter().map(String::len).max().unwrap_or(0);
+        Self {
+            stops,
+            longest,
+            tokens: Vec::new(),
+        }
     }
-    let tail = &generated[generated.len().saturating_sub(longest + 4)..];
 
-    let decoded = tokenizer.decode(tail).unwrap_or_default();
-    let matched = stop_sequences
-        .iter()
-        .filter(|seq| !seq.is_empty() && decoded.ends_with(seq.as_str()))
-        .max_by_key(|seq| seq.len())?;
-
-    let until = decoded.len() - matched.len() + 1;
-    crate::stop::pending_start(&decoded, stop_sequences, longest, until)
-        .is_none()
-        .then_some(matched.as_str())
+    pub(crate) fn push(&mut self, tokenizer: &pmetal_data::Tokenizer, token: u32) -> Option<&str> {
+        if self.longest == 0 {
+            return None;
+        }
+        // Keep the same four tokens of tokenizer context as the suffix
+        // check. Compact in batches to amortize moving the live window.
+        let width = self.longest.saturating_add(4);
+        if self.tokens.len() >= width.saturating_mul(2) {
+            self.tokens.drain(..width);
+        }
+        self.tokens.push(token);
+        let from = self.tokens.len().saturating_sub(width);
+        let decoded = tokenizer.decode(&self.tokens[from..]).ok()?;
+        let matched = self
+            .stops
+            .iter()
+            .filter(|seq| !seq.is_empty() && decoded.ends_with(seq.as_str()))
+            .max_by_key(|seq| seq.len())?;
+        let until = decoded.len() - matched.len() + 1;
+        crate::stop::pending_start(&decoded, &self.stops, self.longest, until)
+            .is_none()
+            .then_some(matched.as_str())
+    }
 }
 
 /// The `vocab_size` of the checkpoint's config (the width of its logits), 0
@@ -400,9 +418,8 @@ pub struct InferenceEngine {
     paged_prefix: Arc<Mutex<Option<pmetal_cache::paged_prefix::PagedPrefixStore>>>,
     /// Lock-free cumulative block-paged RAM hit and SSD promotion counters for Prometheus.
     paged_prefix_counters: Arc<PagedPrefixCounters>,
-    /// The continuous-batching pump while it is enabled (`None` by
-    /// default). The model thread drives it.
-    continuous: Mutex<Option<Arc<Mutex<ContinuousPump>>>>,
+    /// Shared queue budget across the model mailbox and the pump's pending queue.
+    continuous: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// Lock-free mirror of continuous-batching `(active_slots, pending_depth, max_slots)`
     /// updated on enqueue, tick, enable, and disable so HTTP callers never block on `pump`.
     continuous_depth: Arc<ContinuousDepthCounters>,
@@ -627,6 +644,7 @@ struct EngineState {
     qwen_vision: Option<Qwen3_5Vision>,
     /// An Inkling 2 vision tower, loaded lazily by the first image request.
     inkling_vision: Option<Inkling2VisionModel>,
+    glimmer_vision: Option<pmetal_models::architectures::glimmer_vision::GlimmerVision>,
     /// A Gemma 4 vision tower + multimodal embedder, loaded lazily by the first image request.
     gemma4_vision: Option<Gemma4Vision>,
     /// The drafter that speeds single-request decoding up, once enabled (see
@@ -637,13 +655,11 @@ struct EngineState {
 }
 
 impl EngineState {
-    fn has_continuous_work(&self, include_pending: bool) -> bool {
+    fn has_continuous_work(&self) -> bool {
         self.continuous
             .as_ref()
             .and_then(|pump| pump.lock().ok())
-            .is_some_and(|pump| {
-                pump.active_slots() > 0 || (include_pending && pump.pending_depth() > 0)
-            })
+            .is_some_and(|pump| pump.active_slots() > 0 || pump.pending_depth() > 0)
     }
 
     fn sync_active_adapter(&self, mirror: &Mutex<Option<String>>) {
@@ -657,9 +673,8 @@ impl EngineState {
         requested: Option<&str>,
         prefix_cache: &Arc<Mutex<PrefixCache>>,
         mirror: &Mutex<Option<String>>,
-        include_pending: bool,
     ) -> ServeResult<()> {
-        let has_active = self.has_continuous_work(include_pending);
+        let has_active = self.has_continuous_work();
         self.adapters
             .activate(requested, &mut self.model, prefix_cache, has_active)?;
         self.sync_active_adapter(mirror);
@@ -696,6 +711,7 @@ enum Vision {
         processor: Box<MllamaImageProcessor>,
         image_token_id: u32,
     },
+    Glimmer(pmetal_data::glimmer_image::GlimmerTokens),
     /// Inkling 2 multimodal vision-language checkpoint (`inkling2` / `inkling2_loop`).
     Inkling2 {
         processor: Box<Inkling2ImageProcessor>,
@@ -731,6 +747,13 @@ impl Vision {
             return vision.unwrap_or_else(|e| Self::Unsupported(e.to_string()));
         }
         let has_tower = config.get("vision_config").is_some_and(|v| v.is_object());
+        if model_type == "muse_glimmer" {
+            return pmetal_models::architectures::glimmer_vision::GlimmerVision::media_tokens(
+                model_path,
+            )
+            .map(Self::Glimmer)
+            .unwrap_or_else(|e| Self::Unsupported(e.to_string()));
+        }
         if model_type == "mllama" && has_tower {
             // The processor's settings; every field has the released
             // checkpoint's value as its default.
@@ -874,6 +897,9 @@ enum PromptMedia {
         images: Vec<RgbImage>,
         cross_attention_mask: Vec<f32>,
     },
+    Glimmer {
+        items: Vec<pmetal_data::glimmer_image::GlimmerMedia>,
+    },
     /// Inkling 2 preprocessed image tiles ready to encode on the model thread.
     Inkling2 {
         images: Vec<Inkling2ProcessedImage>,
@@ -908,8 +934,13 @@ enum MediaForward {
         prefill: Box<CrossAttentionInputs>,
         decode: Box<CrossAttentionInputs>,
     },
+    Glimmer {
+        embeddings: Array,
+    },
     /// Prompt embeddings with image placeholder spans replaced by Inkling 2 vision features.
-    Inkling2 { embeddings: Array },
+    Inkling2 {
+        embeddings: Array,
+    },
     /// Prompt embeddings with image spans replaced by Gemma 4 vision features.
     Gemma4 {
         input_ids: Array,
@@ -948,6 +979,19 @@ impl crate::continuous_driver::SlotForward for ModelForward<'_> {
             .forward_with_hybrid_cache_last(&input, None, Some(cache), recurrent)
     }
 
+    fn forward_hybrid_batch(
+        &mut self,
+        input: &Array,
+        rows: &[usize],
+        kv: &mut pmetal_cache::kv_cache::BatchKVCache,
+        states: &mut [MambaCache],
+    ) -> Result<Array, pmetal_runtime::compat::Exception> {
+        self.model
+            .as_qwen3_next_mut()
+            .ok_or_else(|| pmetal_runtime::compat::Exception::custom("unsupported hybrid model"))?
+            .decode_batch(input, rows, kv, states)
+    }
+
     fn forward_batched(
         &mut self,
         input_ids: &Array,
@@ -979,27 +1023,35 @@ pub struct EmbeddingDefaults {
 
 mod retrieval;
 
-/// Push an event into a per-client channel without letting a stalled TCP
-/// reader deadlock the shared `ModelThread` (Slowloris DoS).
-fn send_bounded(tx: &tokio::sync::mpsc::Sender<TokenEvent>, mut ev: TokenEvent) -> bool {
-    const STALL_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
-    let deadline = std::time::Instant::now() + STALL_LIMIT;
-    loop {
-        match tx.try_send(ev) {
-            Ok(()) => return true,
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
-            Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
-                if std::time::Instant::now() >= deadline {
-                    tracing::warn!(
-                        "Cancelling stalled streaming client (write backpressure exceeded 250ms)"
-                    );
-                    return false;
-                }
-                ev = returned;
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+/// Bound unread tokens and their alternative logprobs. One slot is always
+/// reserved for the terminal event, even for a zero-token scoring request.
+pub(crate) fn event_capacity(max_tokens: usize, alternatives: Option<usize>) -> usize {
+    let window = match alternatives {
+        None => 512,
+        Some(n) => {
+            const ALTERNATIVE_BYTES: usize = 16 * 1024;
+            let bytes = n.saturating_mul(size_of::<(u32, f32)>()).max(1);
+            (ALTERNATIVE_BYTES / bytes).clamp(1, 128)
         }
+    };
+    max_tokens.clamp(1, window) + 1
+}
+
+fn stream_capacity(params: &SamplingParams) -> usize {
+    event_capacity(params.max_tokens.min(256), params.logprobs_top_n)
+        + usize::from(params.prompt_logprobs_top_n.is_some())
+}
+
+/// Each stream has a single producer. A slow reader must not park the
+/// shared model thread or exhaust the slot reserved for a terminal event.
+fn send_bounded(tx: &tokio::sync::mpsc::Sender<TokenEvent>, ev: TokenEvent) -> bool {
+    if matches!(ev, TokenEvent::Token { .. }) && tx.capacity() < 2 {
+        let _ = tx.try_send(TokenEvent::Error(
+            "slow consumer: unread token limit reached".into(),
+        ));
+        return false;
     }
+    tx.try_send(ev).is_ok()
 }
 
 /// One continuous-batching step, run by the model thread between jobs: a
@@ -1016,19 +1068,9 @@ fn continuous_step(state: &mut EngineState) -> Background {
         tracing::error!(target: "pmetal_serve::continuous_batch", "pump mutex poisoned");
         return Background::Idle;
     };
-    // Continuous batching serves unmodified base weights only. Never step a
-    // batch while a LoRA adapter is still fused into `state.model`.
-    if state.adapters.active_name().is_some() {
-        if pump.active_slots() == 0 && pump.pending_depth() == 0 {
-            return Background::Idle;
-        }
-        tracing::error!(
-            target: "pmetal_serve::continuous_batch",
-            active_adapter = ?state.adapters.active_name(),
-            "refusing to run continuous-batching step while a LoRA adapter is active"
-        );
-        return Background::Idle;
-    }
+    // Admission pins a single weight set for every active and pending
+    // slot. Both adapter switches and unloads refuse to change it until
+    // the last request retires, including between prefill chunks.
     let mut forward = ModelForward {
         model: &mut state.model,
     };
@@ -1059,6 +1101,9 @@ fn pump_accelerated<R>(prompt_tokens: usize, tx: &tokio::sync::mpsc::Sender<Toke
 where
     R: FnOnce(&mut dyn FnMut(u32) -> bool) -> Result<GenerationOutput, String>,
 {
+    if tx.is_closed() {
+        return;
+    }
     let start = Instant::now();
     let mut first_token_time_ms = None;
     let mut completion_tokens = 0usize;

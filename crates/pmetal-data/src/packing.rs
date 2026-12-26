@@ -549,9 +549,15 @@ impl PackerConfig {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct PackingStats {
+    /// Tokens before explicit truncation and minimum-length filtering.
+    pub original_tokens: usize,
+    /// Unmasked causal targets after shifting each row by one token.
+    pub supervised_tokens: usize,
+    /// Packed rows without a single supervised next-token target.
+    pub unsupervised_rows: usize,
     /// Tokens in the packed rows that belong to a document.
     pub total_tokens: usize,
-    /// Total capacity (rows * max_length).
+    /// Combined capacity of ordinary and overflow rows.
     pub total_capacity: usize,
     /// Number of batches created.
     pub num_batches: usize,
@@ -584,7 +590,23 @@ impl PackingStats {
         let num_sequences: usize = batches.iter().map(|b| b.num_sequences).sum();
         let max_seqs = batches.iter().map(|b| b.num_sequences).max().unwrap_or(0);
 
+        let (supervised_tokens, unsupervised_rows) = batches
+            .iter()
+            .map(|batch| {
+                batch
+                    .labels
+                    .iter()
+                    .skip(1)
+                    .filter(|&&label| label != IGNORE_INDEX)
+                    .count()
+            })
+            .fold((0, 0), |(tokens, empty), count| {
+                (tokens + count, empty + usize::from(count == 0))
+            });
         Self {
+            original_tokens: total_tokens,
+            supervised_tokens,
+            unsupervised_rows,
             total_tokens,
             total_capacity,
             num_batches: batches.len(),
@@ -764,20 +786,32 @@ impl SequencePacker {
 
     /// Pack samples into batches and return stats.
     pub fn pack_with_stats(&self, samples: &[Sample]) -> Result<(Vec<PackedBatch>, PackingStats)> {
-        let plan = self.plan(samples)?;
+        self.pack_at_width(samples, self.config.max_length)
+    }
+
+    fn pack_at_width(
+        &self,
+        samples: &[Sample],
+        width: usize,
+    ) -> Result<(Vec<PackedBatch>, PackingStats)> {
+        let plan = self.plan(samples, width)?;
         let batches = plan
             .rows
             .par_iter()
             .map(|row| self.create_packed_batch(samples, row))
             .collect::<Result<Vec<_>>>()?;
-        let mut stats = PackingStats::from_batches(&batches, self.config.max_length);
+        let mut stats = PackingStats::from_batches(&batches, width);
+        // Overflow rows occupy only their own length, not a model-sized row per short batch.
+        stats.total_capacity = batches.iter().map(|b| width.max(b.real_tokens())).sum();
+        stats.efficiency = stats.total_tokens as f64 / stats.total_capacity.max(1) as f64;
+        stats.original_tokens = samples.iter().map(|s| s.input_ids.len()).sum();
         stats.truncated_sequences = plan.truncated;
         stats.dropped_sequences = plan.dropped;
         Ok((batches, stats))
     }
 
     /// Decide which sample goes in which row, touching lengths only.
-    fn plan(&self, samples: &[Sample]) -> Result<Plan> {
+    fn plan(&self, samples: &[Sample], width: usize) -> Result<Plan> {
         let config = &self.config;
         if config.max_length == 0 || config.max_length > u32::MAX as usize {
             return Err(PMetalError::InvalidArgument(format!(
@@ -801,6 +835,7 @@ impl SequencePacker {
         }
         let min_length = config.min_length.max(1);
         let (mut truncated, mut dropped) = (0, 0);
+        let mut overflow = Vec::new();
         let mut lens: Vec<(u32, usize)> = Vec::with_capacity(samples.len());
         for (index, sample) in samples.iter().enumerate() {
             let len = sample.input_ids.len();
@@ -811,24 +846,29 @@ impl SequencePacker {
             if len > cap {
                 truncated += 1;
             }
-            lens.push((index as u32, len.min(cap)));
+            if len.min(cap) > width {
+                overflow.push(vec![index as u32]);
+            } else {
+                lens.push((index as u32, len.min(cap)));
+            }
         }
 
         // Stable, so equal lengths keep the dataset's order.
         let longest_first = |lens: &mut Vec<(u32, usize)>| {
             lens.sort_by_key(|&(_, len)| std::cmp::Reverse(len));
         };
-        let rows = match config.algorithm {
-            PackingAlgorithm::Greedy => plan_greedy(&lens, config.max_length),
+        let mut rows = match config.algorithm {
+            PackingAlgorithm::Greedy => plan_greedy(&lens, width),
             PackingAlgorithm::FirstFitDecreasing => {
                 longest_first(&mut lens);
-                plan_first_fit(&lens, config.max_length)
+                plan_first_fit(&lens, width)
             }
             PackingAlgorithm::BestFitDecreasing => {
                 longest_first(&mut lens);
-                plan_best_fit(&lens, config.max_length)
+                plan_best_fit(&lens, width)
             }
         };
+        rows.extend(overflow);
         Ok(Plan {
             rows,
             truncated,
@@ -1058,7 +1098,25 @@ pub struct PackedDataLoader {
 impl PackedDataLoader {
     /// Pack `samples` and serve the rows, shuffled by `seed` when `shuffle`.
     pub fn new(samples: &[Sample], config: PackerConfig, shuffle: bool, seed: u64) -> Result<Self> {
-        let (batches, stats) = SequencePacker::new(config.clone()).pack_with_stats(samples)?;
+        let width = config.max_length;
+        Self::with_row_width(samples, config, width, shuffle, seed)
+    }
+
+    /// Pack short documents to a preferred width. Longer documents get their
+    /// own rows and are clipped only at the configured sequence limit.
+    pub fn with_row_width(
+        samples: &[Sample],
+        config: PackerConfig,
+        width: usize,
+        shuffle: bool,
+        seed: u64,
+    ) -> Result<Self> {
+        if width == 0 || width > config.max_length {
+            return Err(PMetalError::InvalidArgument(
+                "packing width must be within the sequence limit".into(),
+            ));
+        }
+        let (batches, stats) = SequencePacker::new(config.clone()).pack_at_width(samples, width)?;
         let mut loader = Self {
             config,
             batches,
@@ -1449,6 +1507,9 @@ mod tests {
 
         let total_tokens: usize = batches.iter().map(|b| b.total_tokens()).sum();
         assert_eq!(total_tokens, 18); // 10 + 5 + 3
+        assert_eq!(stats.original_tokens, 23);
+        assert_eq!(stats.supervised_tokens, 15);
+        assert_eq!(stats.unsupervised_rows, 0);
         assert_eq!(stats.truncated_sequences, 1);
         assert_eq!(stats.dropped_sequences, 0);
     }
@@ -1918,6 +1979,42 @@ mod tests {
         );
         assert_eq!(resumed.state(), state);
         assert_eq!(row_signatures(resumed), rest);
+    }
+
+    #[test]
+    fn adaptive_rows_keep_supervised_tail_and_resume_order() {
+        let mut samples = vec![Sample::new(vec![1; 64]); 98];
+        samples.push(Sample::new(vec![2; 128]));
+        let mut long = Sample::new(vec![3; 4096]);
+        let mut labels = vec![IGNORE_INDEX; 4096];
+        labels[4095] = 9;
+        long.labels = Some(labels);
+        samples.push(long);
+        let width = compute_pack_seq_len(
+            &samples
+                .iter()
+                .map(|s| s.input_ids.len())
+                .collect::<Vec<_>>(),
+            4096,
+        );
+        assert_eq!(width, 128);
+        let mut loader = PackedDataLoader::with_row_width(
+            &samples,
+            PackerConfig::with_max_length(4096),
+            width,
+            true,
+            42,
+        )
+        .unwrap();
+        assert_eq!(loader.stats.truncated_sequences, 0);
+        assert_eq!(loader.stats.total_tokens, 98 * 64 + 128 + 4096);
+        assert_eq!(loader.batches.len(), 51);
+        assert_eq!(loader.batches.last().unwrap().labels.last(), Some(&9));
+        let order = loader.order.clone();
+        let state = loader.state();
+        loader.reset(Some(77));
+        loader.restore(state).unwrap();
+        assert_eq!(loader.order, order);
     }
 
     #[test]

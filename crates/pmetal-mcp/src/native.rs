@@ -1187,7 +1187,7 @@ pub fn definitions() -> Vec<neutral::Tool> {
         tool_for::<McpExternalCallArgs>(
             "mcp_external_call",
             "Invoke an external tool (<server>::<tool>) configured in ~/.pmetal/mcp.json.",
-            Hints::CREATE.open_world(),
+            Hints::OVERWRITE.open_world(),
         ),
     ];
     // What the job tools return is declared, so a client can rely on its shape.

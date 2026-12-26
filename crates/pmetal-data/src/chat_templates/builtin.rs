@@ -458,6 +458,9 @@ pub(super) fn source(template: ChatTemplateType) -> &'static str {
         ChatTemplateType::Vicuna => VICUNA,
         ChatTemplateType::Zephyr => ZEPHYR,
         ChatTemplateType::GptOss => GPT_OSS,
+        ChatTemplateType::MuseGlimmer => {
+            "{{ raise_exception('Muse Glimmer requires the checkpoint chat template') }}"
+        }
         ChatTemplateType::DeepSeek => DEEPSEEK,
         ChatTemplateType::Cohere => COHERE,
         ChatTemplateType::Inkling2 => INKLING2,

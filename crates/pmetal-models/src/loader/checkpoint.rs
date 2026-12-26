@@ -116,10 +116,7 @@ impl Checkpoint {
     ) -> Result<HashMap<String, Array>, LoadError> {
         match &self.layout {
             Layout::Single(path) => {
-                let filtered: HashMap<String, Array> = read_file(path, self.format)?
-                    .into_iter()
-                    .filter(|(key, _)| keep(key))
-                    .collect();
+                let filtered: HashMap<String, Array> = read_file(path, self.format, keep)?;
                 if self.format == FileFormat::Safetensors {
                     eval_loaded_safetensors(filtered.values())?;
                 }
@@ -145,10 +142,9 @@ impl Checkpoint {
                 let mut tensors = HashMap::new();
                 for shard in shards {
                     let path = validate_shard_path(&self.dir, shard)?;
-                    let filtered: HashMap<String, Array> = read_file(&path, self.format)?
-                        .into_iter()
-                        .filter(|(key, _)| wanted.contains(key.as_str()))
-                        .collect();
+                    let filtered: HashMap<String, Array> = read_file(&path, self.format, |key| {
+                        wanted.contains(key) && index.shard_of(key) == Some(shard.as_str())
+                    })?;
                     // Materialize raw Load ops shard-by-shard on MLX's CPU stream
                     // so slow external storage never stalls a Metal GPU command buffer.
                     if self.format == FileFormat::Safetensors {
@@ -191,10 +187,23 @@ fn eval_loaded_safetensors<'a>(
     Ok(())
 }
 
-fn read_file(path: &Path, format: FileFormat) -> Result<HashMap<String, Array>, LoadError> {
+fn read_file(
+    path: &Path,
+    format: FileFormat,
+    mut keep: impl FnMut(&str) -> bool,
+) -> Result<HashMap<String, Array>, LoadError> {
     match format {
-        FileFormat::Safetensors => load_shard(path),
-        FileFormat::PyTorch => read_torch(path),
+        FileFormat::Safetensors => pmetal_runtime::inline_array::try_load_safetensors_filtered(
+            path.to_str()
+                .ok_or_else(|| LoadError::SafeTensors(format!("Non-UTF8 path: {path:?}")))?,
+            keep,
+        )
+        .map(|pairs| pairs.into_iter().collect())
+        .map_err(|e| LoadError::SafeTensors(e.to_string())),
+        FileFormat::PyTorch => Ok(read_torch(path)?
+            .into_iter()
+            .filter(|(k, _)| keep(k))
+            .collect()),
     }
 }
 

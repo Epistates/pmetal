@@ -22,8 +22,8 @@ which uses the ``wheel`` profile.
 def configure_metallib(package_dir: str | os.PathLike[str]) -> str | None:
     """Point MLX at the ``mlx.metallib`` built with it and return its path.
 
-    Looks at ``PMETAL_METALLIB_PATH``, the user cache, the file the build left,
-    and ``package_dir``. Called by the package on import.
+    Looks at ``PMETAL_METALLIB_PATH``, the user cache,
+    ``package_dir/_bin`` and the file the build left. Called by the package on import.
     """
 
 def system_info() -> dict[str, Any]:

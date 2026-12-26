@@ -154,6 +154,9 @@ fn validate_offline_cache(
             dataset_len
         );
     }
+    if let Some(id) = (0..dataset_len).find(|&id| !cache.has_sequence(id)) {
+        anyhow::bail!("offline cache missing sequence {id}, run with --offline-generate");
+    }
     if metadata.vocab_size == 0 {
         anyhow::bail!(
             "offline cache {:?} is missing vocab metadata",
@@ -169,7 +172,7 @@ fn validate_cache_for_generation(
     max_seq_len: usize,
 ) -> anyhow::Result<()> {
     let metadata = cache.metadata();
-    if metadata.num_sequences == 0 {
+    if metadata.num_sequences == 0 || (metadata.model.is_empty() && metadata.inputs.is_some()) {
         return Ok(());
     }
     if metadata.model != teacher_id {
@@ -390,6 +393,7 @@ pub(crate) async fn run_distillation(spec: DistillSpec, ctx: RunContext) -> anyh
         );
     distill_config.offline = offline_config.clone();
 
+    let loss_settings = serde_json::to_value(&distill_config.loss)?;
     let distiller = Distiller::new(distill_config)?;
 
     let training_loop_config = TrainingLoopConfig::builder()
@@ -432,7 +436,29 @@ pub(crate) async fn run_distillation(spec: DistillSpec, ctx: RunContext) -> anyh
         .use_cut_cross_entropy(false)
         .build();
 
+    use pmetal_trainer::run_manifest::{checkpoint_inputs, dataset_identity, tokenizer_inputs};
+    let teacher_inputs = pmetal_distill::TeacherInputs {
+        teacher: checkpoint_inputs(&teacher_path)?,
+        tokenizer: tokenizer_inputs(&student_path)?,
+        dataset_sha256: dataset_identity(&train_dataset)?,
+        max_seq_len,
+        temperature_bits: temperature.to_bits(),
+    };
+    let resume_identity = serde_json::json!({
+        "schema": "pmetal.distill.resume.v1",
+        "inputs": teacher_inputs,
+        "student": checkpoint_inputs(&student_path)?,
+        "adapter": student_lora_config,
+        "eval": eval_dataset.as_ref().map(dataset_identity).transpose()?,
+        "training": training_loop_config.training,
+        "seed": seed,
+        "method": method,
+        "loss": loss_settings,
+        "on_policy": [on_policy, on_policy_max_tokens, on_policy_temperature],
+        "offline": offline_config.as_ref().map(|cfg| (&cfg.compression, cfg.top_k)),
+    });
     let mut trainer = DistillationTrainer::new(distiller, training_loop_config)?;
+    trainer.bind_resume_identity(resume_identity);
     if on_policy > 0.0 {
         trainer = trainer.with_on_policy(pmetal_trainer::OnPolicyConfig {
             probability: on_policy,
@@ -473,10 +499,7 @@ pub(crate) async fn run_distillation(spec: DistillSpec, ctx: RunContext) -> anyh
     let checkpoint_manager =
         pmetal_trainer::CheckpointManager::new(&checkpoint_dir)?.with_max_checkpoints(3);
     if resume && !trainer.resume_from(&mut student_model, &checkpoint_manager)? {
-        tracing::info!(
-            "No distillation checkpoint found in {:?}, starting fresh",
-            checkpoint_dir
-        );
+        anyhow::bail!("No distillation checkpoint found in {:?}", checkpoint_dir);
     }
 
     match method {
@@ -496,42 +519,24 @@ pub(crate) async fn run_distillation(spec: DistillSpec, ctx: RunContext) -> anyh
         pmetal_distill::DistillMethod::Offline => {
             let offline_cfg = offline_config.expect("offline config required for offline mode");
             let metadata_path = offline_cfg.logits_path.join("metadata.json");
-            let mut cache = if !offline_cfg.generate && metadata_path.exists() {
-                LogitCache::load(&offline_cfg.logits_path)?
-            } else {
-                // A sampled cache's draws are taken at the loss's temperature,
-                // which the loss then has to use.
+            let generate = offline_cfg.generate || !metadata_path.try_exists()?;
+            let mut cache = if generate {
                 LogitCache::new(
                     &offline_cfg.logits_path,
                     offline_cfg.compression.clone(),
                     offline_cfg.top_k,
                 )?
-                .with_sampling_temperature(temperature)
+            } else {
+                LogitCache::load(&offline_cfg.logits_path)?
             };
-
-            let cache_complete = !offline_cfg.generate
-                && metadata_path.exists()
-                && validate_offline_cache(&cache, teacher_id, max_seq_len, train_dataset.len())
-                    .is_ok();
-            if !cache_complete {
-                if !offline_cfg.generate && metadata_path.exists() {
-                    // Existing cache is incomplete or mismatched and `--offline-generate`
-                    // was not requested — surface the validation error rather than silently
-                    // overwriting cached logits.
-                    validate_offline_cache(&cache, teacher_id, max_seq_len, train_dataset.len())?;
-                }
-                if offline_cfg.generate {
-                    tracing::info!(
-                        "Forcing teacher logit cache generation (--offline-generate) into {:?}",
-                        offline_cfg.logits_path
-                    );
-                } else {
-                    validate_cache_for_generation(&cache, teacher_id, max_seq_len)?;
-                    tracing::info!(
-                        "Generating teacher logits for offline distillation into {:?}",
-                        offline_cfg.logits_path
-                    );
-                }
+            cache.validate_encoding(&offline_cfg.compression, offline_cfg.top_k)?;
+            cache.bind_inputs(teacher_inputs)?;
+            if generate {
+                validate_cache_for_generation(&cache, teacher_id, max_seq_len)?;
+                tracing::info!(
+                    "Generating missing teacher logits in {:?}",
+                    offline_cfg.logits_path
+                );
                 let mut teacher_model = pmetal_models::DynamicModel::load(&teacher_path)
                     .map_err(|e| anyhow::anyhow!("Failed to load teacher model: {}", e))?;
                 generate_teacher_logit_cache(

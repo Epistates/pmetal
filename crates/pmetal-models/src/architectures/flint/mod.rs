@@ -228,7 +228,7 @@ pub fn load_flint_weights_with_options(
                 } else {
                     name.to_string()
                 }
-            });
+            })?;
             sanitize_flint_weights(weights).map_err(|e| LoadError::SafeTensors(e.to_string()))
         },
     )

@@ -14,7 +14,7 @@ impl InferenceEngine {
         input_ids: &[u32],
         max_tokens: usize,
         stop_tokens: &[u32],
-        stop_sequences: &[String],
+        stop_sequences: Vec<String>,
         logprobs_top_n: Option<usize>,
         label_logits: Option<(&[u32], &mut Vec<f32>)>,
         prompt_logprobs_top_n: Option<usize>,
@@ -42,7 +42,8 @@ impl InferenceEngine {
         let _wired = WiredLimit::max();
         let _stream = GenerationStream::enter();
 
-        let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
+        let mut completion_tokens = 0;
+        let mut stops = StopWindow::new(stop_sequences);
         let mut first_token_time_ms: Option<f64> = None;
         let mut finish_reason: &'static str = "length";
         let mut cancelled = false;
@@ -83,7 +84,7 @@ impl InferenceEngine {
         let mut paged_hit_len = 0usize;
         let mut paged_attempted = false;
         if !is_hybrid
-            && cache.config().mode == pmetal_cache::kv_cache::CacheMode::Standard
+            && cache.config().is_full_dense()
             && let Some(paged_arc) = paged_prefix
             && let Ok(mut guard) = paged_arc.lock()
             && let Some(store) = guard.as_mut()
@@ -286,7 +287,7 @@ impl InferenceEngine {
         if can_reuse_prefix && !prefill_slice.is_empty() {
             let mut evaluated = false;
             if !is_hybrid
-                && cache.config().mode == pmetal_cache::kv_cache::CacheMode::Standard
+                && cache.config().is_full_dense()
                 && let Some(paged_arc) = paged_prefix
                 && let Ok(mut guard) = paged_arc.lock()
                 && let Some(store) = guard.as_mut()
@@ -400,7 +401,7 @@ impl InferenceEngine {
                     None => None,
                 };
 
-                generated.push(token);
+                completion_tokens += 1;
 
                 // Emit to the caller, logprob entry and all.
                 match on_token(token, logprob_entry) {
@@ -416,7 +417,7 @@ impl InferenceEngine {
                 // match are kept: where the text is cut is the reply's
                 // business (see `crate::stop`), and a token can hold text
                 // before the stop sequence.
-                if detect_stop_sequence_suffix(tokenizer, &generated, stop_sequences).is_some() {
+                if stops.push(tokenizer, token).is_some() {
                     finish_reason = "stop";
                     return std::ops::ControlFlow::Break(());
                 }
@@ -431,7 +432,6 @@ impl InferenceEngine {
             finish_reason = "cancelled";
         }
 
-        let completion_tokens = generated.len();
         Ok(DecodeRun {
             speculative: None,
             cached_prompt_tokens: prefix_hit_len,

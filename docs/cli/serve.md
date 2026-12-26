@@ -1,6 +1,9 @@
 # pmetal serve
 
-Start an OpenAI-compatible inference server.
+For text-only serving from source, use
+`cargo build -p pmetal --release --no-default-features --features serve`.
+Add the corresponding `speech`, `image`, `music`, `video` or `distributed`
+features for optional endpoints. The `product` bundle enables all five.
 
 Start an HTTP inference server with OpenAI- and Anthropic-compatible APIs. The prebuilt release binary and the Homebrew formula include this command; a build from source needs the `serve` feature (see the note at the end of this page).
 
@@ -38,7 +41,10 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | `--request-timeout` | `1800` | Seconds one request may run before the server ends it (a 504, or an error frame in a stream); `0` for no limit |
 | `--cache-limit` | `256` | Megabytes of freed GPU buffers kept for reuse (MLX's buffer cache). A server holds several models, so it keeps a little: more is a touch faster, less holds less memory, `0` keeps none |
 | `--max-seq-len` | the model's window, within memory | Context length held per sequence (prompt plus output); see [Context length](#context-length) |
-| `--experts-dir` | none | Packed expert directory for SSD-offloaded MoE inference (see [`pmetal pack-experts`](/cli/pack-experts/)) |
+| `--auto-layers` | off | Choose [dense layer placement](../models/supported.md#ssd-decoder-layer-streaming) or [MoE expert placement](../models/supported.md#ssd-expert-streaming) from the memory budget. Includes [Glimmer vision placement](../models/supported.md#muse-glimmer-images-and-video). Omit `--resident-layers` and `--experts-dir`. |
+| `--target-ram-gb` | device working set | Optional GiB budget for `--auto-layers` or adaptive MoE offload. This estimate guides placement without enforcing a process memory limit. |
+| `--resident-layers N` | disabled | Keep the first N dense decoder layers resident and [stream the remainder](../models/supported.md#ssd-decoder-layer-streaming) from safetensors. Zero streams every layer. |
+| `--experts-dir` | none | Use the same local directory as `--model` for [direct MoE streaming](../models/supported.md#ssd-expert-streaming). For packed experts, see [`pmetal pack-experts`](/cli/pack-experts/). |
 | `--fp8` | `false` | Quantize weights to FP8 (E4M3) at load time, about 2x memory savings |
 | `--kv-quant` | engine default | KV cache quantization bits: `8` (q8_0), `4` (q4_0) or `0` (fp16) |
 | `--kv-k-bits` | none | Asymmetric K cache quantization bits (`2`..`8`, overrides `--kv-quant` for keys) |
@@ -60,7 +66,7 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | `--cb-max-queue-depth` | `256` | Requests that may wait for a slot |
 | `--cb-block-size` | `32` | Tokens per block that admission counts KV memory in |
 | `--cb-max-blocks` | `0` | KV blocks that may be reserved at once (`0` is what the device can hold beside the model) |
-| `--cb-exact` | `false` | One forward per request, bit for bit the single-request reply |
+| `--cb-exact` | `false` | One forward per request. Use this for reproducible comparisons with streamed models, which decode per request even when continuous batching is enabled. |
 | `--adapter` | none | Pre-load a named LoRA adapter at startup as `NAME=PATH`; repeatable. Adapters are also hot-swappable at runtime via `/v1/adapters` |
 | `--lora` | none | Pre-load a single LoRA adapter from a bare filesystem `PATH` (directory or safetensors file) |
 | `--max-adapters` | `32` | Maximum number of hot-loaded LoRA adapters kept in memory |
@@ -143,6 +149,7 @@ Four families read media in chat messages, on both chat endpoints, streaming or 
 | Qwen3.5, 3.6, 3.8, 4 (`qwen4_moe`) (checkpoints that ship a vision tower) | images and videos | [`pmetal infer --image`](/cli/infer/): the same prompt tokens and the same greedy reply, token for token |
 | Gemma 4 (`gemma4`, `gemma4_unified` with `vision_config`) | images | Gemma 4 vision tower + multimodal embedder |
 | Llama 3.2 Vision (Mllama) | images | transformers' processor and `generate`: the same prompt tokens and the same greedy reply, token for token |
+| [Muse Glimmer 1.5](../models/supported.md#muse-glimmer-images-and-video) with a vision tower | images and video frames | Still image features checked against the 4-bit checkpoint unpacked to float32. Video features checked with a small Transformers fixture. |
 | Inkling 2 (`inkling2`, `inkling2_loop`) | images | Inkling 2 vision encoder |
 
 On `/v1/chat/completions`, a message's `content` is a list of parts:
@@ -163,8 +170,11 @@ the frames you send, which the processor samples down to its own rate (2 per sec
 released configs) and uses to time-stamp them in the prompt (24 is assumed when it is absent, as
 the reference processor assumes). Video files are not decoded: extract the frames and send those.
 
-A message may hold any number of images and videos, in any order among its text, and later turns
-may add more. The Qwen and Llama 3.2 Vision model cards show the image before the question, which
+Each request can include up to 512 images and video frames combined, with at most 50 megapixels
+per image or frame and 200 megapixels in total. For Glimmer, all source frames count toward
+these limits. The server checks each frame’s base64 and image header before sampling. It decodes
+the pixel data only for selected frames, so corruption confined to skipped pixel data may go
+undetected. Messages may mix images, videos and text in any order, and later turns may add more. The Qwen and Llama 3.2 Vision model cards show the image before the question, which
 is what `pmetal infer --image` sends.
 
 ```bash
@@ -222,6 +232,20 @@ curl http://localhost:8080/v1/chat/completions \
   -d '{"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
+### Slow streaming clients
+
+Read the response continuously and move expensive processing off the read loop.
+PMetal stops a request if another token would exceed its unread event budget.
+The engine reserves a final event for the error and immediately frees the
+producer to serve other requests. Discard a partial response on a stream error.
+
+The default engine queues allow up to 256 unread tokens per single request
+and 512 per continuous batch slot. With generated logprobs the limit is at
+most 128 tokens and decreases as the requested alternative count grows.
+Prompt logprobs have a separate event slot. These limits apply between the
+engine and the reply assembler. Network and client buffers can add their own
+delay.
+
 ### Continuous batching
 
 `--continuous-batch` serves requests together instead of one after another. The
@@ -239,12 +263,34 @@ NTK) takes the one-forward-per-request path, and so does every Granite release
 (a Granite's residual multiplier has no place in the batched forward). Gemma 3 and
 4, gpt-oss, the hybrid models (Qwen 3.5 and later, Nemotron-H, Granite 4.0-H),
 DeepSeek, Llama 4, quantized, TurboQuant and sliding-window caches, and the other
-architectures decode one forward per request. A request that decodes alone gets
-what the single-request path gives it, bit for bit; with company its logits can
-differ in the last bit of a bf16 value, so a greedy near-tie may fall the other
-way. `--cb-exact` decodes every request on its own cache, so a reply is exactly
-the single-request one however requests join and leave, at the cost of the
-batched speed.
+architectures decode one forward per request.
+
+Batch composition can change floating-point results enough to change a
+greedy choice. The [Qwen3 replay](../audits/implementation.md#dense-decoder-streaming)
+shows an example. For reproducible comparisons with solo or streamed decoding,
+use `--cb-exact`. It runs a separate forward pass and cache per request.
+
+For non-looped Qwen3Next models, `PMETAL_BATCH_GDN=1` experimentally groups
+recurrent layers across concurrent greedy requests. Attention retains per-request
+cache offsets. Sampling, requested log probabilities or `--cb-exact` disable this
+optimization for the step. Grouping may change near-tie decisions.
+
+OpenAI, Responses, Anthropic Messages and Ollama generation use the same
+prefix-cache namespace policy. A trusted gateway can set `x-cache-salt` per
+tenant. Clients sharing a namespace may reuse each other's prefixes. Immediate
+batch submission failures propagate to the API. The queue depth covers requests
+waiting for the model thread and requests waiting for prefill. At capacity,
+HTTP generation returns 429 with a one-second retry interval. The model thread
+offers the scheduler a step after at most 16 consecutive jobs. This bounds the
+number of intervening jobs, though a single long job may still delay a step.
+Batch time to first token includes the model thread wait. Admission failures detected
+later on the model thread can terminate a stream after its headers were sent.
+Requests using the same active LoRA adapter may run together. Switching weights
+requires draining queued and running work. The pump reserves room for a terminal
+event and retires stalled streams after at most 512 unread token events, or 128
+when log probabilities are requested. The default channel also budgets 16 KiB
+for unread alternative token IDs and scores, with room for at least one token.
+This estimate excludes allocator overhead and HTTP buffers.
 
 A request that begins with tokens an earlier request already ran reuses their
 K/V. For a hybrid model the cached prefix holds the recurrent state beside the
@@ -562,8 +608,8 @@ Start `pmetal serve` with `--video-model Wan-AI/Wan2.2-TI2V-5B-Diffusers` (plus 
 
 :::note
 The prebuilt release binary and the Homebrew formula both ship this command (they are built with
-`--features serve,mcp`). If you build PMetal yourself, `serve` is opt-in:
-`cargo install pmetal --features serve,mcp`.
+`--features product`). If you build PMetal yourself, `serve` is opt-in:
+`cargo install pmetal --features product`.
 :::
 
 ## See Also

@@ -8,7 +8,8 @@ fuzz_target!(|data: &[u8]| {
 
     // Also exercise full ZIP / ZIP64 container parsing via TorchArchive::open.
     if data.starts_with(b"PK") {
-        let path = std::env::temp_dir().join(format!("pmetal-fuzz-torch-{}.pt", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("pmetal-fuzz-torch-{}.pt", std::process::id()));
         if let Ok(mut f) = std::fs::File::create(&path) {
             let _ = f.write_all(data);
             let _ = pmetal_hub::torch::TorchArchive::open(&path);

@@ -254,6 +254,28 @@ fn check_one(
         }
         compared += 1;
         let agrees = candidates.iter().any(|raw_value| {
+            if arch == ModelArchitecture::Llama4
+                && key == "attn_temperature_tuning"
+                && let Some(flag) = raw_value.as_i64()
+            {
+                return parsed_value.as_bool() == Some(flag > 0);
+            }
+            if arch == ModelArchitecture::Lfm2 && key == "block_auto_adjust_ff_dim" {
+                // parse_config_json returns the effective FFN width, which must
+                // be marked as already adjusted to round-trip through the loader.
+                return parsed_value == false && parsed_obj.contains_key("intermediate_size");
+            }
+            if arch == ModelArchitecture::Lfm2
+                && key == "intermediate_size"
+                && raw["block_auto_adjust_ff_dim"].as_bool().unwrap_or(true)
+                && let Some(width) = raw_value.as_u64()
+            {
+                let multiple = raw["block_multiple_of"].as_u64().unwrap_or(256);
+                let factor = raw["block_ffn_dim_multiplier"].as_f64().unwrap_or(1.0);
+                let adjusted = ((width * 2 / 3) as f64 * factor) as u64;
+                return multiple > 0
+                    && parsed_value.as_u64() == Some(adjusted.div_ceil(multiple) * multiple);
+            }
             values_agree(raw_value, parsed_value)
                 || (arch == ModelArchitecture::Qwen4Exp
                     && key == "layer_types"

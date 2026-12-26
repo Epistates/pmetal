@@ -182,6 +182,28 @@ Every dependency is declared once, in the root `[workspace.dependencies]`, and k
 - **Lockfiles are the install.** CI installs with `bun install --frozen-lockfile` and builds against the committed `Cargo.lock` files; GitHub Actions are pinned to a commit, with the release in a comment.
 - **Check before you push a dependency change.** `just audit-deps` checks every pinned crate and npm package against OSV's malware and advisory records and lists the versions younger than a week; `just deny` checks advisories, licenses and sources for the crates the macOS build compiles. `just deps-check` reports what is behind.
 
+Run `just check-workspace-deps` after changing a Rust dependency. This checks
+manifest inheritance, resolved direct versions and the shared dev and CI
+profiles across the root, GUI and fuzz workspaces. The two tokenizer
+adapters intentionally use different API generations.
+
+### Keeping local builds small
+
+`just check`, lint, documentation and non-release Rust test recipes share
+`target/ci` and omit debug symbols. Use `cargo check --profile ci` for the
+same profile when working directly with Cargo. The dev profile
+keeps PMetal source locations. Both disable incremental caches by default.
+Use `CARGO_INCREMENTAL=1` for repeated edits to one build configuration.
+Keep the same profile and feature set where possible so Cargo can reuse
+artifacts. Release optimization and benchmark symbols are independent.
+
+`just prune-preview 7` lists build units unchanged for seven days.
+`just prune 7` removes those units, skipping profiles locked by Cargo.
+The default is three days. Age measures modification time, so a cached
+dependency reused without recompilation may be rebuilt after pruning.
+The shared MLX prefix stays in place. On a successful cache fill the build
+script discards its temporary CMake tree after verifying the cached files.
+
 ## Licensing
 
 By contributing, you agree that your contributions will be licensed under the same dual MIT/Apache 2.0 license as the project. New dependencies must have a permissive license (`just deny` checks this against `deny.toml`), and third-party code you adapt needs an attribution in `THIRD_PARTY_NOTICES`.

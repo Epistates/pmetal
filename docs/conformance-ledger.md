@@ -26,6 +26,17 @@ cargo test -p pmetal-serve --test conformance_ledger
 
 The tests use CPU fixtures and require no model weights. Building the default runtime on macOS still requires the Metal compiler.
 
+### Additional integration coverage
+
+- **C2 and C3** use [the byte-level tokenizer and SSE route](../crates/pmetal-serve/tests/openai_chat.rs) in `byte_tokens_survive_sse_detokenization_and_stop_matching`. The grammar forces accented Latin, Chinese and emoji through separate byte tokens. The test checks the entire response and a stop spanning Chinese and emoji.
+- **C4** uses the same HTTP fixture in `a_conversation_that_continues_reads_its_prompt_from_the_cache`. A continued OpenAI conversation hits the cache through Anthropic Messages and misses under another salt.
+- **C7** covers [queue reservation before GPU dispatch](../crates/pmetal-serve/src/engine/tests.rs), [release on disconnect](../crates/pmetal-serve/src/continuous_pump.rs) and [background scheduling under sustained arrivals](../crates/pmetal-models/src/model_thread.rs).
+
+```sh
+cargo test -p pmetal-serve --test integration -- byte_tokens_survive a_conversation_that_continues
+cargo test -p pmetal-serve -p pmetal-models --lib -- batch_queue_rejects batch_reservation sustained_jobs
+```
+
 ## Audit Policy
 
 1. Any PR adding a new wire endpoint (OpenAI, Anthropic, Responses, Ollama) must extend **C6** with error-shape checks.

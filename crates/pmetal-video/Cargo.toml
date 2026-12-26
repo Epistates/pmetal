@@ -14,17 +14,13 @@ categories = ["multimedia::video", "science"]
 exclude = ["tests/"]
 
 [dependencies]
-pmetal-core = { workspace = true }
-pmetal-gguf = { workspace = true }
 pmetal-image = { workspace = true }
 pmetal-runtime = { workspace = true }
 image = { workspace = true }
-safetensors = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokenizers = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
 # Fail every test at the runtime op that throws (pmetal-runtime `strict-errors`).

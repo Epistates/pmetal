@@ -299,6 +299,22 @@ pub(crate) struct PackedLinear {
 }
 
 impl PackedLinear {
+    /// A byte-compatible microscaled projection, optionally stacked by expert.
+    pub(crate) fn microscaled(
+        weight: Array,
+        scales: Array,
+        tensor_scale: Option<Array>,
+        mode: pmetal_runtime::QuantizedMode,
+    ) -> Self {
+        Self {
+            weight,
+            scales,
+            tensor_scale,
+            params: QuantParams::defaults_for(mode),
+            biases: None,
+        }
+    }
+
     /// Construct an affine-packed quantized linear/expert module.
     pub(crate) fn affine(
         weight: Array,
@@ -472,11 +488,30 @@ impl PackedLinears {
 
     /// Rename the module paths (a loader that canonicalizes checkpoint keys
     /// has to canonicalize these the same way).
-    pub(crate) fn rename(&mut self, f: impl Fn(&str) -> String) {
-        self.modules = std::mem::take(&mut self.modules)
+    pub(crate) fn rename(&mut self, f: impl Fn(&str) -> String) -> Result<(), LoadError> {
+        // Validate the full mapping before moving a single packed weight.
+        // Otherwise HashMap iteration order chooses a random winner for aliases.
+        let mut sources = HashMap::with_capacity(self.modules.len());
+        for source in self.modules.keys() {
+            let dest = f(source);
+            if let Some(previous) = sources.insert(dest.clone(), source.clone()) {
+                return Err(LoadError::SafeTensors(format!(
+                    "duplicate packed module {dest} from {previous} and {source}"
+                )));
+            }
+        }
+        self.modules = sources
             .into_iter()
-            .map(|(module, packed)| (f(&module), packed))
+            .map(|(dest, source)| {
+                (
+                    dest,
+                    self.modules
+                        .remove(&source)
+                        .expect("validated unique source"),
+                )
+            })
             .collect();
+        Ok(())
     }
 
     /// Put each packed weight on the `Linear` at its module path: the words in
@@ -809,4 +844,29 @@ pub(super) fn wanted_with_aux(key: &str, keep: &mut impl FnMut(&str) -> bool) ->
         })
         || pmetal_runtime::native_loader::quant_sidecar_base(key)
             .is_some_and(|base| keep(&format!("{base}.weight")))
+}
+
+#[cfg(test)]
+mod packed_name_tests {
+    use super::*;
+    #[test]
+    fn collision_rejects_both_aliases_before_mutating_packed_weights() {
+        let mut packed = PackedLinears::default();
+        for path in ["attn.o_proj", "attn.out_proj"] {
+            packed.insert(
+                path.into(),
+                PackedLinear::affine(
+                    Array::zeros_i32(&[1, 4]),
+                    Array::zeros_f32(&[1, 1]),
+                    Array::zeros_f32(&[1, 1]),
+                    4,
+                    32,
+                ),
+            );
+        }
+        assert!(packed.rename(|p| p.replace("out_proj", "o_proj")).is_err());
+        assert_eq!(packed.modules().count(), 2);
+        assert!(packed.take("attn.o_proj").is_some());
+        assert!(packed.take("attn.out_proj").is_some());
+    }
 }

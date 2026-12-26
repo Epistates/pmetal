@@ -423,6 +423,21 @@ impl TrainableModel for DynamicLoraModel {
         TrainableModel::forward_with_cache_last(&mut self.inner, input_ids, mask, cache)
     }
 
+    /// Recurrent state carried alongside the KV cache during policy rollouts.
+    fn rollout_state(&self) -> Option<pmetal_cache::kv_cache::MambaCache> {
+        self.create_mamba_cache()
+    }
+
+    /// Return last-position logits and advance both parts of the rollout state.
+    fn rollout_step(
+        &mut self,
+        input: &Array,
+        cache: &mut pmetal_cache::kv_cache::KVCache,
+        state: Option<&mut pmetal_cache::kv_cache::MambaCache>,
+    ) -> Result<Array, LoraError> {
+        self.forward_with_hybrid_cache_last(input, None, Some(cache), state)
+    }
+
     fn create_cache(&self, max_seq_len: usize) -> Option<KVCache> {
         TrainableModel::create_cache(&self.inner, max_seq_len)
     }

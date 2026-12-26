@@ -93,13 +93,23 @@ impl BatchSource {
                 compute_pack_seq_len(&lengths, dataloader.max_seq_len)
             }
         };
-        // Long samples are truncated to the packing length, not skipped.
-        let packer = PackerConfig::with_max_length(max_seq_len)
-            .with_max_seq_length(max_seq_len)
+        // An explicit packing cap is a user constraint. The p99 heuristic
+        // only controls the preferred width of short rows.
+        let cap = pack_max_seq_len
+            .unwrap_or(dataloader.max_seq_len)
+            .min(dataloader.max_seq_len);
+        let packer = PackerConfig::with_max_length(cap)
+            .with_max_seq_length(cap)
             .mask_boundaries(true);
-        let loader = PackedDataLoader::new(samples, packer, dataloader.shuffle, dataloader.seed)
-            .and_then(|l| l.with_sharding(dataloader.rank, dataloader.world_size.max(1)))
-            .map_err(|e| SftError::Mlx(Exception::custom(e.to_string())))?;
+        let loader = PackedDataLoader::with_row_width(
+            samples,
+            packer,
+            max_seq_len.min(cap),
+            dataloader.shuffle,
+            dataloader.seed,
+        )
+        .and_then(|l| l.with_sharding(dataloader.rank, dataloader.world_size.max(1)))
+        .map_err(|e| SftError::Mlx(Exception::custom(e.to_string())))?;
         let stats = loader.stats();
         Ok((Self::Packed(Box::new(loader)), stats))
     }

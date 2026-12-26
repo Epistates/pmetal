@@ -176,3 +176,50 @@ fn argmax(row: &[f32]) -> usize {
         })
         .0
 }
+
+#[test]
+fn batched_qwen_reorders_sparse_rows_and_returns_to_serial_decode() {
+    use pmetal_cache::kv_cache::BatchKVCache;
+    let mut model = DynamicModel::from_config(QWEN3_NEXT).unwrap();
+    let mut sequences = [
+        Sequence::start(&mut model, &[3, 11, 7, 2, 9]),
+        Sequence::start(&mut model, &[40, 5, 17]),
+    ];
+    let mut kv = BatchKVCache::new(3, model.create_cache(64).config().clone());
+    let mut states = vec![model.create_mamba_cache().unwrap(); 3];
+    for (sequence, row) in sequences.iter_mut().zip([0, 2]) {
+        std::mem::swap(kv.get_mut(row).unwrap(), &mut sequence.kv);
+        std::mem::swap(&mut states[row], &mut sequence.recurrent);
+    }
+    for rows in [[0, 2], [2, 0], [0, 2]] {
+        let tokens = rows.map(|row| argmax(&sequences[row / 2].last) as i32);
+        let logits = model
+            .as_qwen3_next_mut()
+            .unwrap()
+            .decode_batch(
+                &Array::from_i32_slice_shaped(&tokens, &[2, 1]),
+                &rows,
+                &mut kv,
+                &mut states,
+            )
+            .unwrap();
+        for (i, row) in rows.into_iter().enumerate() {
+            let seq = &mut sequences[row / 2];
+            seq.tokens.push(tokens[i]);
+            seq.last = last_row(&pmetal_runtime::compat::ops::slice_axis(
+                &logits,
+                0,
+                i as i32,
+                i as i32 + 1,
+            ));
+            seq.assert_matches_recompute(&mut model, "hybrid group");
+        }
+    }
+    for (sequence, row) in sequences.iter_mut().zip([0, 2]) {
+        std::mem::swap(kv.get_mut(row).unwrap(), &mut sequence.kv);
+        std::mem::swap(&mut states[row], &mut sequence.recurrent);
+        sequence.step(&mut model);
+        sequence.assert_matches_recompute(&mut model, "after leaving group");
+    }
+    pmetal_runtime::check_unobserved_error().unwrap();
+}

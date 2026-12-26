@@ -26,7 +26,11 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-arrow = { workspace = true }
+arrow-array = { workspace = true }
+arrow-cast = { workspace = true }
+arrow-csv = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
 parquet = { workspace = true }
 tokenizers = { workspace = true }
 tokenizers-legacy = { workspace = true }
@@ -42,6 +46,8 @@ base64 = { workspace = true }
 flate2 = { workspace = true }
 
 [dev-dependencies]
+# Only fixture writers infer schemas from JSON through Arrow.
+arrow-json = { workspace = true }
 # Fail every test at the bridge op that throws (pmetal-runtime `strict-errors`).
 pmetal-runtime = { workspace = true, features = ["strict-errors"] }
 tempfile = { workspace = true }

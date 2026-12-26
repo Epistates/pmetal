@@ -1,0 +1,32 @@
+{
+  "vision_config": {
+    "hidden_size": 16,
+    "intermediate_size": 32,
+    "num_attention_heads": 2,
+    "num_hidden_layers": 2,
+    "layer_types": [
+      "window_attention",
+      "full_attention"
+    ],
+    "hidden_act": "gelu",
+    "patch_temporal": 2,
+    "patch_size": 14,
+    "merge_size": 2,
+    "pos_emb_height": 4,
+    "pos_emb_width": 4,
+    "layer_norm_eps": 1e-05,
+    "rope_parameters": {
+      "rope_type": "default",
+      "rope_theta": 10000.0
+    }
+  },
+  "text_config": {
+    "hidden_size": 32,
+    "rms_norm_eps": 1e-05
+  },
+  "projector_hidden_size": 16,
+  "projector_hidden_act": "gelu",
+  "out_hidden_size": 64,
+  "image_token_id": 30,
+  "video_token_id": 31
+}

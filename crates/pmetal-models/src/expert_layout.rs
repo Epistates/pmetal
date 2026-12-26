@@ -25,6 +25,12 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum PackedBits {
+    /// Unpacked float32 elements in a direct safetensors stream.
+    #[serde(skip)]
+    Float32,
+    /// Unpacked float16 or bfloat16 elements in a direct safetensors stream.
+    #[serde(skip)]
+    Float16,
     /// 8-bit affine quantization (4 values per uint32).
     Eight,
     /// 4-bit affine quantization (8 values per uint32).
@@ -37,6 +43,8 @@ impl PackedBits {
     /// Bit width of each packed value.
     pub fn bit_width(self) -> u32 {
         match self {
+            Self::Float32 => 32,
+            Self::Float16 => 16,
             Self::Eight => 8,
             Self::Four => 4,
             Self::Two => 2,
@@ -46,6 +54,8 @@ impl PackedBits {
     /// Values packed per uint32.
     pub fn pack_factor(self) -> usize {
         match self {
+            Self::Float32 => 1,
+            Self::Float16 => 2,
             Self::Eight => 4,
             Self::Four => 8,
             Self::Two => 16,

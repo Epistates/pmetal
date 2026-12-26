@@ -15,7 +15,7 @@ use crate::common::{
     BatchedGqaAttnCfg, GqaAttnParams, PreNormDecoderLayer, RopeMode, SwiGluMlp,
     batched_prenorm_layer, build_gqa_projections, build_lm_head, build_rms_norm, create_kv_cache,
     forward_batched_prenorm_lm, gqa_sdpa_forward, layers_have_scalar_rope, project_lm_head,
-    resolve_causal_mask, run_decoder_layers, standard_rotary_embedding,
+    resolve_causal_mask, standard_rotary_embedding,
 };
 use crate::{
     impl_attention_module, impl_causal_lm_forwards, impl_causal_lm_model, impl_model_config,
@@ -287,6 +287,7 @@ pub struct MistralModel {
     /// Recompute each layer's activations during the backward pass instead of
     /// holding them. Training only; see `crate::checkpointing`.
     pub grad_checkpoint: bool,
+    pub(crate) stream: Option<crate::dense_stream::DenseStream>,
 }
 impl_module_params!(MistralModel; embed_tokens, layers, norm);
 
@@ -307,6 +308,7 @@ impl MistralModel {
             layers,
             norm,
             grad_checkpoint: false,
+            stream: None,
         })
     }
 
@@ -332,7 +334,8 @@ impl MistralModel {
             input_ids.dim(1),
         )?;
         let effective_mask = causal_mask.as_ref().or(mask);
-        let hidden_states = run_decoder_layers(
+        let hidden_states = crate::dense_stream::run(
+            self.stream.as_ref(),
             &mut self.layers,
             hidden_states,
             effective_mask,
@@ -340,6 +343,7 @@ impl MistralModel {
             positions,
             self.grad_checkpoint,
             capture,
+            None,
         )?;
         Module::forward(&mut self.norm, &hidden_states)
     }
@@ -387,6 +391,11 @@ impl MistralForCausalLM {
         active_indices: &[usize],
         cache: &mut pmetal_cache::kv_cache::FusedBatchKVCache,
     ) -> Result<Array, Exception> {
+        if self.model.stream.is_some() {
+            return Err(Exception::custom(
+                "streamed decoders require serial inference",
+            ));
+        }
         let cfg = &self.model.config;
         let attn_cfg = BatchedGqaAttnCfg::for_rotary(
             cfg.num_attention_heads,

@@ -18,8 +18,8 @@
 //!    drop the frozen slab before stepping to `i - 1`.
 //!
 //! Peak GPU memory scales with **2 frozen layers + LoRA adapters + boundary
-//! checkpoints**, allowing 27B–125B+ models to fine-tune in 2–6 GB of GPU
-//! memory on Apple Silicon.
+//! checkpoints + resident embeddings and head**. Include the loss workspace
+//! and runtime overhead when budgeting a complete training run.
 
 use pmetal_runtime::compat::{Array, Exception, FlattenedModuleParam};
 use pmetal_runtime::inline_array::value_and_grad;
@@ -51,7 +51,7 @@ pub struct StreamedLoraConfig {
 /// layer-streamed LoRA.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamedLoraMemoryEstimate {
-    /// GPU bytes required for 2 double-buffered frozen layer slabs.
+    /// GPU bytes for two frozen decoder slabs and resident non-layer weights.
     pub frozen_window_bytes: u64,
     /// GPU bytes for resident LoRA weights + gradients + AdamW (m, v) in fp32.
     pub lora_and_optimizer_bytes: u64,
@@ -69,12 +69,12 @@ impl StreamedLoraConfig {
     /// Estimate peak GPU memory for layer-streamed LoRA vs full-resident LoRA.
     pub fn estimate_memory(&self) -> StreamedLoraMemoryEstimate {
         // Double-buffered frozen slabs (active layer + prefetched next layer).
-        // When embeddings + lm_head are streamed individually at the start/end
-        // of the pass, peak frozen footprint is max(2 layers, half of non-layer).
+        // The current runner retains embeddings, final norm and head throughout
+        // the sweep, including while both decoder slabs are resident.
         let frozen_window_bytes = self
             .bytes_per_frozen_layer
             .saturating_mul(2)
-            .max(self.non_layer_bytes / 2);
+            .saturating_add(self.non_layer_bytes);
         // LoRA weights (fp32) + grads (fp32) + AdamW m & v (2 x fp32) = 16 bytes/param.
         let lora_and_optimizer_bytes = self.total_lora_params.saturating_mul(16);
         let one_boundary = (self.batch_size as u64)
@@ -264,6 +264,47 @@ pub struct StreamedLoraTrainer<S: StreamedLayerSource> {
     adapters: Vec<FlattenedModuleParam>,
 }
 
+/// Parameter names shared by accumulated gradients, optimizers and snapshots.
+pub(crate) fn adapter_name(layer: usize, name: &str) -> Rc<str> {
+    Rc::from(format!("layers.{layer}.{name}"))
+}
+
+impl<S: StreamedLayerSource> pmetal_runtime::compat::ModuleParameters for StreamedLoraTrainer<S> {
+    fn num_parameters(&self) -> usize {
+        self.adapters.iter().map(|layer| layer.len()).sum()
+    }
+
+    fn parameters(&self) -> pmetal_runtime::compat::ModuleParamRef<'_> {
+        self.adapters
+            .iter()
+            .enumerate()
+            .flat_map(|(i, layer)| {
+                layer.iter().map(move |(k, v)| {
+                    (
+                        adapter_name(i, k),
+                        pmetal_runtime::compat::NestedValue::Value(v),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn parameters_mut(&mut self) -> pmetal_runtime::compat::ModuleParamMut<'_> {
+        self.adapters
+            .iter_mut()
+            .enumerate()
+            .flat_map(|(i, layer)| {
+                layer.iter_mut().map(move |(k, v)| {
+                    (
+                        adapter_name(i, k),
+                        pmetal_runtime::compat::NestedValue::Value(v),
+                    )
+                })
+            })
+            .collect()
+    }
+}
+
 impl<S: StreamedLayerSource> StreamedLoraTrainer<S> {
     /// Create a streamed LoRA trainer with one resident adapter parameter map
     /// per decoder layer (`adapters.len() == source.num_layers()`).
@@ -318,11 +359,13 @@ impl<S: StreamedLayerSource> StreamedLoraTrainer<S> {
         // 1. Streamed forward sweep (0..L): at most one frozen layer resident.
         let mut hidden = input_hidden.clone();
         for layer_idx in 0..num_layers {
+            store.save(layer_idx, &hidden)?;
+            // Consume the outstanding handle before scheduling the next slab.
+            // The source has only one pending slot.
+            let frozen = self.source.load_layer(layer_idx)?;
             if layer_idx + 1 < num_layers {
                 self.source.prefetch_layer(layer_idx + 1);
             }
-            store.save(layer_idx, &hidden)?;
-            let frozen = self.source.load_layer(layer_idx)?;
             let next_hidden = S::forward_layer(&frozen, &self.adapters[layer_idx], &hidden)?;
             // Materialize boundary output so frozen layer can be dropped immediately.
             let detached = pmetal_runtime::compat::ops::stop_gradient(&next_hidden);
@@ -345,11 +388,11 @@ impl<S: StreamedLayerSource> StreamedLoraTrainer<S> {
 
         // 3. Streamed reverse backward sweep (L-1..0): exact layer-local VJP.
         for layer_idx in (0..num_layers).rev() {
+            let h_in = store.take(layer_idx)?;
+            let frozen = self.source.load_layer(layer_idx)?;
             if layer_idx > 0 {
                 self.source.prefetch_layer(layer_idx - 1);
             }
-            let h_in = store.take(layer_idx)?;
-            let frozen = self.source.load_layer(layer_idx)?;
 
             // Stable key ordering so flat arg slices match adapter keys 1:1.
             let mut keys: Vec<Rc<str>> = self.adapters[layer_idx].keys().cloned().collect();
@@ -425,41 +468,185 @@ pub struct StreamedDecoderGeometry {
 impl StreamedDecoderGeometry {
     /// Read decoder geometry from a HuggingFace checkpoint's `config.json`.
     pub fn from_model_dir(model_dir: &std::path::Path, lora_scale: f32) -> Result<Self, Exception> {
+        Self::parse(model_dir, lora_scale).map(|(geometry, _, _)| geometry)
+    }
+
+    fn parse(
+        model_dir: &std::path::Path,
+        lora_scale: f32,
+    ) -> Result<(Self, crate::planner::ModelProfile, bool), Exception> {
         let cfg_text = std::fs::read_to_string(model_dir.join("config.json"))
             .map_err(|e| Exception::custom(format!("read config.json: {e}")))?;
         let val: serde_json::Value = serde_json::from_str(&cfg_text)
             .map_err(|e| Exception::custom(format!("parse config.json: {e}")))?;
         let cfg = val.get("text_config").unwrap_or(&val);
-        let hidden_size = cfg["hidden_size"]
-            .as_i64()
-            .ok_or_else(|| Exception::custom("config.json missing hidden_size"))?
-            as i32;
-        let intermediate_size = cfg["intermediate_size"]
-            .as_i64()
-            .unwrap_or((hidden_size as i64) * 4) as i32;
-        let num_attention_heads = cfg["num_attention_heads"]
-            .as_i64()
-            .ok_or_else(|| Exception::custom("config.json missing num_attention_heads"))?
-            as i32;
-        let num_key_value_heads = cfg["num_key_value_heads"]
-            .as_i64()
-            .unwrap_or(num_attention_heads as i64) as i32;
-        let head_dim = cfg["head_dim"]
-            .as_i64()
-            .map(|h| h as i32)
-            .unwrap_or(hidden_size / num_attention_heads.max(1));
+        use pmetal_core::model_type::{
+            config_architectures, effective_model_type, resolve_architecture,
+        };
+        let family = effective_model_type(&val).unwrap_or_default();
+        let arch = resolve_architecture(&family, &config_architectures(&val))
+            .map_err(|err| Exception::custom(err.reason.to_owned()))?;
+        let non_default_rope = ["rope_scaling", "rope_parameters"].iter().any(|key| {
+            cfg.get(*key).filter(|v| !v.is_null()).is_some_and(|rope| {
+                rope.get("rope_type")
+                    .or_else(|| rope.get("type"))
+                    .and_then(|t| t.as_str())
+                    != Some("default")
+            })
+        });
+        if !arch.is_some_and(|a| matches!(a.id, "Llama" | "Qwen2" | "Qwen3" | "Mistral"))
+            || non_default_rope
+            || cfg["sliding_window"]
+                .as_u64()
+                .is_some_and(|n| n > 0 && cfg["use_sliding_window"].as_bool() != Some(false))
+            || cfg["hidden_act"]
+                .as_str()
+                .is_some_and(|act| !matches!(act, "silu" | "swish"))
+            || cfg["partial_rotary_factor"]
+                .as_f64()
+                .is_some_and(|v| v != 1.0)
+            || !val["quantization"].is_null()
+            || !val["quantization_config"].is_null()
+        {
+            return Err(Exception::custom(format!(
+                "streamed LoRA requires a supported dense unquantized SwiGLU decoder with full default RoPE and global attention, got {family}"
+            )));
+        }
+        let profile =
+            crate::planner::ModelProfile::from_config_json(&cfg_text).map_err(Exception::custom)?;
+        let hidden_size = profile.hidden_size as i32;
+        let intermediate_size = i32::try_from(profile.intermediate_size)
+            .map_err(|_| Exception::custom("streamed intermediate size overflow"))?;
+        let num_attention_heads = profile.num_attention_heads as i32;
+        let num_key_value_heads = profile.num_key_value_heads as i32;
+        let head_dim = profile.head_dim as i32;
         let rms_norm_eps = cfg["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32;
-        let rope_theta = cfg["rope_theta"].as_f64().unwrap_or(10_000.0) as f32;
-        Ok(Self {
-            hidden_size,
-            intermediate_size,
-            num_attention_heads,
-            num_key_value_heads,
-            head_dim,
-            rms_norm_eps,
-            rope_theta,
-            lora_scale,
-        })
+        let rope_theta = cfg["rope_parameters"]["rope_theta"]
+            .as_f64()
+            .or_else(|| cfg["rope_theta"].as_f64())
+            .unwrap_or(10_000.0) as f32;
+        if profile.is_moe()
+            || num_attention_heads % num_key_value_heads != 0
+            || num_attention_heads.checked_mul(head_dim).is_none()
+            || head_dim % 2 != 0
+            || ![rms_norm_eps, rope_theta, lora_scale]
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.0)
+        {
+            return Err(Exception::custom(
+                "invalid streamed decoder geometry or scaling",
+            ));
+        }
+        Ok((
+            Self {
+                hidden_size,
+                intermediate_size,
+                num_attention_heads,
+                num_key_value_heads,
+                head_dim,
+                rms_norm_eps,
+                rope_theta,
+                lora_scale,
+            },
+            profile,
+            arch.is_some_and(|a| a.id == "Qwen3"),
+        ))
+    }
+
+    fn validate_weights(
+        &self,
+        streamer: &pmetal_models::SafetensorsLayerStreamer,
+        profile: &crate::planner::ModelProfile,
+        qk_norm: bool,
+    ) -> Result<(), Exception> {
+        use pmetal_models::layer_stream::TensorSliceSpec;
+        use pmetal_runtime::compat::Dtype;
+        fn require(
+            spec: Option<&TensorSliceSpec>,
+            name: &str,
+            shape: &[i32],
+        ) -> Result<(), Exception> {
+            let tensor =
+                spec.ok_or_else(|| Exception::custom(format!("missing streamed tensor {name}")))?;
+            if tensor.shape != shape
+                || !matches!(
+                    tensor.dtype,
+                    Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16
+                )
+            {
+                return Err(Exception::custom(format!(
+                    "expected floating-point {name} {shape:?}, found {:?} {:?}",
+                    tensor.dtype, tensor.shape
+                )));
+            }
+            Ok(())
+        }
+        if streamer.num_layers() as u64 != profile.num_hidden_layers {
+            return Err(Exception::custom(format!(
+                "expected {} decoder layers, found {}",
+                profile.num_hidden_layers,
+                streamer.num_layers()
+            )));
+        }
+        let h = self.hidden_size;
+        let v = i32::try_from(profile.vocab_size)
+            .map_err(|_| Exception::custom("invalid vocabulary size"))?;
+        for (name, shape) in [
+            ("embed_tokens.weight", &[v, h][..]),
+            ("norm.weight", &[h][..]),
+        ] {
+            require(
+                streamer
+                    .non_layer_spec(&format!("model.{name}"))
+                    .or_else(|| streamer.non_layer_spec(name)),
+                name,
+                shape,
+            )?;
+        }
+        if !profile.tie_word_embeddings || streamer.has_non_layer_tensor("lm_head.weight") {
+            require(
+                streamer.non_layer_spec("lm_head.weight"),
+                "lm_head.weight",
+                &[v, h],
+            )?;
+        }
+        let q = self.num_attention_heads * self.head_dim;
+        let kv = self.num_key_value_heads * self.head_dim;
+        let f = self.intermediate_size;
+        for (idx, layer) in streamer.layers().iter().enumerate() {
+            if layer.layer_idx != idx {
+                return Err(Exception::custom(format!("missing decoder layer {idx}")));
+            }
+            let prefix = format!("model.layers.{idx}.");
+            let lookup = |key: &str| layer.tensors.iter().find(|t| t.name == key);
+            for name in ["input_layernorm", "post_attention_layernorm"] {
+                let key = format!("{prefix}{name}.weight");
+                require(lookup(&key), &key, &[h])?;
+            }
+            for name in ["q_norm", "k_norm"] {
+                let key = format!("{prefix}self_attn.{name}.weight");
+                if qk_norm || lookup(&key).is_some() {
+                    require(lookup(&key), &key, &[self.head_dim])?;
+                }
+            }
+            for (name, rows, cols) in [
+                ("self_attn.q_proj", q, h),
+                ("self_attn.k_proj", kv, h),
+                ("self_attn.v_proj", kv, h),
+                ("self_attn.o_proj", h, q),
+                ("mlp.gate_proj", f, h),
+                ("mlp.up_proj", f, h),
+                ("mlp.down_proj", h, f),
+            ] {
+                let key = format!("{prefix}{name}.weight");
+                require(lookup(&key), &key, &[rows, cols])?;
+                let bias = format!("{prefix}{name}.bias");
+                if let Some(spec) = lookup(&bias) {
+                    require(Some(spec), &bias, &[rows])?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -488,9 +675,10 @@ pub struct SafetensorsDecoderSource {
 impl SafetensorsDecoderSource {
     /// Open a HuggingFace safetensors checkpoint directory for layer-streamed LoRA.
     pub fn open(model_dir: &std::path::Path, lora_scale: f32) -> Result<Self, Exception> {
-        let geometry = StreamedDecoderGeometry::from_model_dir(model_dir, lora_scale)?;
+        let (geometry, profile, qk_norm) = StreamedDecoderGeometry::parse(model_dir, lora_scale)?;
         let streamer = pmetal_models::SafetensorsLayerStreamer::open(model_dir)
             .map_err(|e| Exception::custom(format!("open SafetensorsLayerStreamer: {e}")))?;
+        geometry.validate_weights(&streamer, &profile, qk_norm)?;
         Ok(Self {
             streamer,
             geometry,
@@ -526,6 +714,15 @@ impl SafetensorsDecoderSource {
             ("up_proj", g.hidden_size, g.intermediate_size),
             ("down_proj", g.intermediate_size, g.hidden_size),
         ];
+        if rank <= 0
+            || targets
+                .iter()
+                .any(|t| t != "all-linear" && !specs.iter().any(|(name, _, _)| t == name))
+        {
+            return Err(Exception::custom(
+                "streamed LoRA needs a positive rank and supported projection targets",
+            ));
+        }
         let mut layers = Vec::with_capacity(self.streamer.num_layers());
         let a_std = 1.0f32 / (rank.max(1) as f32).sqrt();
         for _layer_idx in 0..self.streamer.num_layers() {
@@ -734,7 +931,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn memory_estimate_matches_airllm_scale_savings_for_125b_and_27b_models() {
+    fn memory_estimate_retains_embeddings_and_both_decoder_slabs() {
         // 27B dense model (64 layers x ~850 MiB bf16 = ~54 GiB resident) with rank-16 LoRA.
         let cfg_27b = StreamedLoraConfig {
             num_layers: 64,
@@ -747,9 +944,9 @@ mod tests {
             activation_elem_bytes: 2,
         };
         let est = cfg_27b.estimate_memory();
-        // Peak GPU working set is ~2.4 GiB vs ~56 GiB resident (>20x reduction!).
-        assert!(est.streamed_peak_bytes < (3u64 << 30), "{est:?}");
-        assert!(est.memory_reduction_factor > 20.0, "{est:?}");
+        assert_eq!(est.frozen_window_bytes, (1700u64 << 20) + (2u64 << 30));
+        assert!(est.streamed_peak_bytes > est.frozen_window_bytes);
+        assert!(est.resident_baseline_bytes > est.streamed_peak_bytes);
     }
 
     #[test]
@@ -865,6 +1062,7 @@ mod tests {
             active: Arc<AtomicUsize>,
             peak_active: Arc<AtomicUsize>,
             prefetches: usize,
+            pending: Option<usize>,
         }
 
         impl StreamedLayerSource for MockDecoderSource {
@@ -875,6 +1073,9 @@ mod tests {
             }
 
             fn load_layer(&mut self, layer_idx: usize) -> Result<Self::FrozenLayer, Exception> {
+                if let Some(pending) = self.pending.take() {
+                    assert_eq!(pending, layer_idx, "prefetch consumed out of order");
+                }
                 let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
                 self.peak_active.fetch_max(now, Ordering::SeqCst);
                 Ok(TrackedLayer {
@@ -883,7 +1084,11 @@ mod tests {
                 })
             }
 
-            fn prefetch_layer(&mut self, _layer_idx: usize) {
+            fn prefetch_layer(&mut self, layer_idx: usize) {
+                assert!(
+                    self.pending.replace(layer_idx).is_none(),
+                    "discarded prefetch"
+                );
                 self.prefetches += 1;
             }
 
@@ -953,6 +1158,7 @@ mod tests {
             active: Arc::clone(&active),
             peak_active: Arc::clone(&peak_active),
             prefetches: 0,
+            pending: None,
         };
         let init_adapters = make_adapters();
         let mut trainer = StreamedLoraTrainer::new(source, init_adapters.clone()).unwrap();

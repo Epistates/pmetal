@@ -28,7 +28,13 @@ pmetal distill \
   --offline-cache ./output/distilled/teacher_logits
 ```
 
-`--offline-compression` picks how the cache is stored: `top_k` (the default, `--offline-top-k` entries per position, read back sparse and never densified), `none`, `int8`, `int4`, or `sampled` (Random-Sampling KD, an unbiased estimate of the teacher where a top-k cache is biased toward its head). `--offline-generate` writes the cache before training.
+`--offline-compression` picks how the cache is stored: `top_k` (the default, `--offline-top-k` entries per position, read back sparse and never densified), `none`, `int8`, `int4`, or `sampled` (Random-Sampling KD, an unbiased estimate of the teacher where a top-k cache is biased toward its head). `--offline-generate` fills missing sequences before training. Reuse requires
+matching teacher file digests, student tokenizer assets, ordered training samples,
+sequence limit, temperature, compression method and `--offline-top-k`. Existing caches without these identities require
+a fresh `--offline-cache` directory. The first validation reads all teacher shards.
+Use one writer per cache directory. Pass the same encoding flags on a read-only
+run. Resume also checks the student, teacher, training and validation samples
+and loss settings before applying the saved adapter.
 
 ### Progressive Distillation
 Gradually reduces the teacher's influence over the run.

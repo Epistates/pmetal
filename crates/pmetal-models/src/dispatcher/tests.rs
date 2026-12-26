@@ -641,3 +641,61 @@ fn nanbeige_lfm3_and_minicpm5_moe_resolve_and_construct_from_config() {
         assert_eq!(model.hidden_size(), 16);
     }
 }
+
+#[test]
+fn dense_lfm2_is_not_a_routed_model_and_normalizes_once() {
+    let arch = ModelArchitecture::resolve("lfm2", &[]).unwrap();
+    assert_eq!(arch, ModelArchitecture::Lfm2);
+    assert!(!arch.supports_moe_offload());
+    assert!(!arch.capabilities().moe);
+    assert_eq!(
+        ModelArchitecture::resolve("", &["Lfm2ForCausalLM".into()]).unwrap(),
+        arch
+    );
+    let raw = r#"{"model_type":"lfm2","intermediate_size":12288,"block_auto_adjust_ff_dim":true}"#;
+    let parsed = arch.parse_config_json(raw).unwrap();
+    assert_eq!(parsed["intermediate_size"], 8192);
+    assert_eq!(arch.parse_config_json(&parsed.to_string()).unwrap(), parsed);
+}
+
+#[test]
+fn glm5_rotary_parameters_survive_dispatch() {
+    let mut cfg = serde_json::to_value(DeepSeekConfig::default()).unwrap();
+    cfg["model_type"] = "glm_moe_dsa".into();
+    cfg.as_object_mut().unwrap().remove("rope_theta");
+    cfg["rope_parameters"] = serde_json::json!({"rope_type":"default","rope_theta":1000000});
+    let parsed = DeepSeekConfig::from_config_json(&cfg.to_string()).unwrap();
+    assert_eq!(parsed.rope_theta, 1_000_000.0);
+    parsed.rotary(true).unwrap();
+    cfg["rope_theta"] = 10000.into();
+    assert!(DeepSeekConfig::from_config_json(&cfg.to_string()).is_err());
+}
+
+#[test]
+fn scout_temperature_switch_accepts_bool_and_integer() {
+    for (raw, expected) in [("false", false), ("true", true), ("0", false), ("4", true)] {
+        let mut cfg = serde_json::to_value(Llama4TextConfig::default()).unwrap();
+        cfg["attn_temperature_tuning"] = serde_json::from_str(raw).unwrap();
+        let parsed: Llama4TextConfig = serde_json::from_value(cfg).unwrap();
+        assert_eq!(parsed.attn_temperature_tuning, expected);
+    }
+}
+
+#[test]
+fn incompatible_extracted_towers_are_identified_before_allocation() {
+    for (cfg, family) in [
+        (
+            serde_json::json!({"model_type":"step5","rope_theta":[10000,1000000]}),
+            "Step-5 Preview text",
+        ),
+        (
+            serde_json::json!({"architectures":["MiniMaxM3SparseForCausalLM"]}),
+            "MiniMax M3 sparse text",
+        ),
+    ] {
+        assert_eq!(
+            ModelArchitecture::resolve_config(&cfg).unwrap_err().family,
+            Some(family)
+        );
+    }
+}

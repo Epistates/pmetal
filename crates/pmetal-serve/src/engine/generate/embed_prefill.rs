@@ -202,12 +202,7 @@ impl InferenceEngine {
                             "token ID outside the model vocabulary",
                         ));
                     }
-                    state.activate_adapter(
-                        adapter.as_deref(),
-                        &prefix_cache,
-                        &active_mirror,
-                        false,
-                    )?;
+                    state.activate_adapter(adapter.as_deref(), &prefix_cache, &active_mirror)?;
                     let encoder = state.model.takes_padding_mask();
                     let seq_max = tokenized
                         .iter()
@@ -320,12 +315,15 @@ impl InferenceEngine {
         let (reply, answer) = tokio::sync::oneshot::channel();
         self.model
             .submit(move |state| {
+                if reply.is_closed() {
+                    return;
+                }
                 let run = || -> ServeResult<(
                     pmetal_distributed::KvStreamHeader,
                     Vec<pmetal_distributed::KvLayerChunk>,
                     u64,
                 )> {
-                    state.activate_adapter(None, &prefix_cache, &active_mirror, true)?;
+                    state.activate_adapter(None, &prefix_cache, &active_mirror)?;
                     let started = Instant::now();
                     let mut cache = state.model.create_cache(max_seq);
                     let mut mamba = state.model.create_mamba_cache();
@@ -353,6 +351,9 @@ impl InferenceEngine {
                     let num_layers = cache.config().num_layers;
                     let mut chunks = Vec::with_capacity(num_layers);
                     for layer_idx in 0..num_layers {
+                        if reply.is_closed() {
+                            return Err(ServeError::Internal("prefill cancelled".into()));
+                        }
                         let Some((k, v)) = cache.get(layer_idx) else {
                             continue;
                         };
@@ -425,7 +426,8 @@ impl InferenceEngine {
                     };
                     Ok((header, chunks, started.elapsed().as_micros() as u64))
                 };
-                let _ = reply.send(run());
+                let result = run();
+                let _ = reply.send(result);
             })
             .map_err(|_| ServeError::ModelNotLoaded)?;
         answer
@@ -464,9 +466,7 @@ impl InferenceEngine {
         prompt: &PreparedPrompt,
         params: SamplingParams,
     ) -> tokio::sync::mpsc::Receiver<TokenEvent> {
-        // Channel capacity: buffer enough events so normal streaming never
-        // stalls the generation thread waiting for HTTP consumption.
-        let (tx, rx) = tokio::sync::mpsc::channel::<TokenEvent>(256);
+        let (tx, rx) = tokio::sync::mpsc::channel::<TokenEvent>(stream_capacity(&params));
 
         // Validate before dispatching — send error through channel if invalid.
         if let Err(e) = Self::validate_params(&params, self.max_seq_len) {
@@ -523,116 +523,41 @@ impl InferenceEngine {
                 let req = pmetal_distributed::PrefillJobRequest {
                     request_id: uuid::Uuid::new_v4().to_string(),
                     model_id,
-                    token_ids: prefix_tokens.clone(),
+                    token_ids: prefix_tokens,
                     start_pos: 0,
                     preferred_codec: kv_codec,
                     sparse_warmup: None,
                 };
-                let mut stream =
-                    match pmetal_distributed::DisaggregatedDecodeClient::request_prefill(
-                        prefill_addr,
-                        &req,
-                    )
-                    .await
-                    {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = tx
-                                .send(TokenEvent::Error(format!(
-                                    "disaggregated prefill connect failed ({prefill_addr}): {e}"
-                                )))
-                                .await;
-                            return;
-                        }
-                    };
-                let header = stream.header.clone();
-                let mut chunks: Vec<pmetal_distributed::KvLayerChunk> =
-                    Vec::with_capacity(header.num_layers as usize);
-                loop {
-                    match stream.next_message().await {
-                        Ok(Some(pmetal_distributed::KvStreamMessage::KvLayer(chunk))) => {
-                            chunks.push(chunk);
-                        }
-                        Ok(Some(pmetal_distributed::KvStreamMessage::Done(_))) | Ok(None) => break,
-                        Ok(Some(pmetal_distributed::KvStreamMessage::Error(err))) => {
-                            let _ = tx
-                                .send(TokenEvent::Error(format!(
-                                    "disaggregated prefill worker error ({}): {}",
-                                    err.code, err.message
-                                )))
-                                .await;
-                            return;
-                        }
-                        Ok(Some(_)) => {}
-                        Err(e) => {
-                            let _ = tx
-                                .send(TokenEvent::Error(format!(
-                                    "disaggregated prefill stream error: {e}"
-                                )))
-                                .await;
+                let transfer = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    result = super::remote::receive(prefill_addr, &req) => match result {
+                        Ok(transfer) => transfer,
+                        Err(error) => {
+                            let _ = tx.try_send(TokenEvent::Error(error));
                             return;
                         }
                     }
-                }
+                };
                 let queued = model.submit(move |state| {
-                    let mut cache = state.model.create_cache(ctx.max_seq_len);
-                    let mut seed_ok = true;
-                    for chunk in &chunks {
-                        let mut decode_floats = |raw: &[u8], scales: &[f32]| -> Vec<f32> {
-                            match header.codec {
-                                pmetal_distributed::KvWireCodec::Raw => raw
-                                    .as_chunks::<4>()
-                                    .0
-                                    .iter()
-                                    .map(|b| f32::from_le_bytes(*b))
-                                    .collect(),
-                                pmetal_distributed::KvWireCodec::SymmetricInt8 { group_size } => {
-                                    pmetal_distributed::disaggregated::dequantize_symmetric_i8(
-                                        raw,
-                                        scales,
-                                        (group_size as usize).max(1),
-                                    )
-                                }
-                                other => {
-                                    tracing::error!(?other, "unsupported KV wire codec");
-                                    seed_ok = false;
-                                    Vec::new()
-                                }
-                            }
-                        };
-                        let k_f32 = decode_floats(&chunk.keys, &chunk.k_scales);
-                        let v_f32 = decode_floats(&chunk.values, &chunk.v_scales);
-                        let shape = [
-                            1,
-                            chunk.n_kv_heads as i32,
-                            chunk.num_tokens as i32,
-                            chunk.head_dim as i32,
-                        ];
-                        let k_arr = Array::from_f32_slice(&k_f32, &shape)
-                            .as_dtype(cache.config().dtype.as_i32());
-                        let v_arr = Array::from_f32_slice(&v_f32, &shape)
-                            .as_dtype(cache.config().dtype.as_i32());
-                        if let Err(e) =
-                            cache.update_and_fetch(chunk.layer_idx as usize, &k_arr, &v_arr)
-                        {
-                            tracing::error!(
-                                layer = chunk.layer_idx,
-                                "failed to seed disaggregated KV layer: {e}"
-                            );
-                            seed_ok = false;
-                            break;
-                        }
+                    if tx.is_closed() {
+                        return;
                     }
-                    if seed_ok {
-                        cache.eval();
-                        if let Ok(mut pc) = ctx.prefix_cache.lock() {
-                            pc.insert_with_media(
-                                &prefix_tokens,
-                                &cache,
-                                request.cache_salt,
-                                request.media_digest,
-                            );
-                        }
+                    let mut cache = state.model.create_cache(ctx.max_seq_len);
+                    if let Err(error) = transfer.install(&mut cache, || tx.is_closed()) {
+                        let _ = tx.try_send(TokenEvent::Error(error));
+                        return;
+                    }
+                    if tx.is_closed() {
+                        return;
+                    }
+                    if let Ok(mut pc) = ctx.prefix_cache.lock() {
+                        pc.insert_with_media(
+                            &req.token_ids,
+                            &cache,
+                            request.cache_salt,
+                            request.media_digest,
+                        );
                     }
                     Self::stream_on_model(state, &ctx, request, &tx);
                 });

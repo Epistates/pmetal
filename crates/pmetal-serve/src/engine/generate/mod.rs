@@ -24,7 +24,6 @@ impl InferenceEngine {
             request.adapter.as_deref(),
             &ctx.prefix_cache,
             &ctx.active_adapter,
-            true,
         )?;
         let start = Instant::now();
         let media = match request.media.as_deref() {
@@ -77,7 +76,7 @@ impl InferenceEngine {
             &request.input_ids,
             max_tokens,
             &stop_tokens,
-            &request.stop_sequences,
+            request.stop_sequences,
             request.logprobs_top_n,
             label_logits,
             request.prompt_logprobs_top_n,
@@ -137,15 +136,16 @@ impl InferenceEngine {
         if let Some(constraint) = &request.constraint {
             sampler = sampler.with_processor(constraint.processor());
         }
-        let mut generated: Vec<u32> = Vec::with_capacity(request.gen_config.max_new_tokens);
+        let mut completion_tokens: usize = 0;
+        let mut stops = StopWindow::new(request.stop_sequences);
         let mut first_token_time_ms: Option<f64> = None;
         let mut finish_reason: &'static str = "length";
         let mut cancelled = false;
         let tokenizer = ctx.tokenizer.as_ref();
 
-        let base_cache = model.create_cache(ctx.max_seq_len);
+        let base_cache = speculator.target_cache_config(model, ctx.max_seq_len);
         let selection = select_cache_mode_for_model(
-            base_cache.config(),
+            &base_cache,
             &ctx.model_path,
             model.num_parameters(),
             ctx.cache_request,
@@ -169,7 +169,7 @@ impl InferenceEngine {
                     }
                     // A stop token never arrives here: the drafter ends the
                     // generation at it, and says so in the run.
-                    generated.push(token);
+                    completion_tokens += 1;
                     if let StepOutcome::Cancel = on_token(token, None) {
                         cancelled = true;
                         return false;
@@ -177,13 +177,11 @@ impl InferenceEngine {
                     // As in the plain path, the tokens that complete a stop
                     // sequence are kept: where the text is cut is the
                     // reply's business (see `crate::stop`).
-                    if detect_stop_sequence_suffix(tokenizer, &generated, &request.stop_sequences)
-                        .is_some()
-                    {
+                    if stops.push(tokenizer, token).is_some() {
                         finish_reason = "stop";
                         return false;
                     }
-                    if generated.len() % 256 == 0 {
+                    if completion_tokens.is_multiple_of(256) {
                         pmetal_runtime::inline_array::clear_cache();
                     }
                     true
@@ -217,7 +215,7 @@ impl InferenceEngine {
                 cached_prompt_tokens: run.cached_prompt_tokens,
                 finish_reason,
                 first_token_time_ms,
-                completion_tokens: generated.len(),
+                completion_tokens,
             },
             start,
         ))
@@ -232,6 +230,10 @@ impl InferenceEngine {
         request: GpuRequest,
         tx: &tokio::sync::mpsc::Sender<TokenEvent>,
     ) {
+        // A queued request may have timed out before the model was free.
+        if tx.is_closed() {
+            return;
+        }
         let prompt_tokens = request.input_ids.len();
 
         let run = Self::generate_on_model(
@@ -416,3 +418,5 @@ impl InferenceEngine {
 }
 
 mod embed_prefill;
+#[cfg(feature = "distributed")]
+mod remote;

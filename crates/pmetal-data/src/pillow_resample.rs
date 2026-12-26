@@ -83,6 +83,8 @@ impl TapQuantization {
 /// field — `2` for bilinear, `3` for bicubic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResampleFilter {
+    /// Three-lobe windowed sinc used for Muse Glimmer images.
+    Lanczos,
     /// Triangle / linear interpolation. `PIL.Image.BILINEAR`, code `2`.
     Bilinear,
     /// Cubic convolution with `a = -0.5` — the Catmull-Rom spline.
@@ -94,12 +96,9 @@ pub enum ResampleFilter {
 impl ResampleFilter {
     /// Map a `PIL.Image.Resampling` code to a filter.
     ///
-    /// Only the two filters real VLM processors use are accepted; `0` (nearest),
-    /// `1` (lanczos), `4` (box) and `5` (hamming) are rejected rather than
-    /// silently approximated, since substituting a filter would shift every
-    /// pixel the model sees.
     pub fn from_pil_code(code: u64) -> Option<Self> {
         match code {
+            1 => Some(Self::Lanczos),
             2 => Some(Self::Bilinear),
             3 => Some(Self::Bicubic),
             _ => None,
@@ -109,6 +108,7 @@ impl ResampleFilter {
     /// The `PIL.Image.Resampling` code for this filter.
     pub fn pil_code(self) -> u64 {
         match self {
+            Self::Lanczos => 1,
             Self::Bilinear => 2,
             Self::Bicubic => 3,
         }
@@ -120,7 +120,7 @@ impl<'de> serde::Deserialize<'de> for ResampleFilter {
         let code = u64::deserialize(deserializer)?;
         Self::from_pil_code(code).ok_or_else(|| {
             serde::de::Error::custom(format!(
-                "unsupported PIL resample code {code}; pmetal implements 2 (bilinear) and \
+                "unsupported PIL resample code {code}; pmetal implements 1 (Lanczos), 2 (bilinear) and \
                  3 (bicubic)"
             ))
         })
@@ -131,6 +131,7 @@ impl ResampleFilter {
     /// Kernel half-width in input pixels, before downscale stretching.
     fn support(self) -> f64 {
         match self {
+            Self::Lanczos => 3.0,
             Self::Bilinear => 1.0,
             Self::Bicubic => 2.0,
         }
@@ -140,6 +141,16 @@ impl ResampleFilter {
     fn kernel(self, x: f64) -> f64 {
         let x = x.abs();
         match self {
+            Self::Lanczos => {
+                if x == 0.0 {
+                    return 1.0;
+                }
+                if x >= 3.0 {
+                    return 0.0;
+                }
+                let t = x * std::f64::consts::PI;
+                (t.sin() / t) * ((t / 3.0).sin() / (t / 3.0))
+            }
             Self::Bilinear => {
                 if x < 1.0 {
                     1.0 - x

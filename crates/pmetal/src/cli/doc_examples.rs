@@ -247,6 +247,7 @@ fn command_is_built(argv: &[String]) -> bool {
     // arm evaluates to `false`, which looks like `!matches!(...)`.
     #[allow(clippy::match_like_matches_macro)]
     match argv.get(1).map(String::as_str) {
+        Some("plugin") => cfg!(feature = "experimental-plugins"),
         Some("serve") => cfg!(feature = "serve"),
         Some("mcp" | "mcp-client") => cfg!(feature = "mcp"),
         Some("eval") => cfg!(all(feature = "lora", feature = "trainer")),

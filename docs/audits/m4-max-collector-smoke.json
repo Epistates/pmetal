@@ -1,0 +1,833 @@
+{
+  "baseline": {
+    "samples_ms": [
+      1352.791209,
+      1389.158417,
+      1366.327458,
+      1382.622042,
+      1355.898625,
+      1355.431291
+    ],
+    "summary": {
+      "count": 6,
+      "iqr_ms": 23.000271,
+      "max_ms": 1389.158417,
+      "median_ms": 1361.113042,
+      "min_ms": 1352.791209,
+      "q1_ms": 1355.548125,
+      "q3_ms": 1378.548396
+    },
+    "token_sha256": "09bba6dc4b5ff6947db5dcb17dcc1ee3e14199f7c3311247dc1337770f0854a1"
+  },
+  "candidate": {
+    "samples_ms": [
+      377.484083,
+      392.296959,
+      384.466125,
+      390.629708,
+      384.009708,
+      384.1065
+    ],
+    "summary": {
+      "count": 6,
+      "iqr_ms": 5.054906,
+      "max_ms": 392.296959,
+      "median_ms": 384.286313,
+      "min_ms": 377.484083,
+      "q1_ms": 384.033906,
+      "q3_ms": 389.088812
+    },
+    "token_sha256": "09bba6dc4b5ff6947db5dcb17dcc1ee3e14199f7c3311247dc1337770f0854a1"
+  },
+  "comparison": {
+    "min_speedup_required": 1.0,
+    "passed": true,
+    "speedup_ratio": 3.541924,
+    "token_sha256_parity": true
+  },
+  "created_at_utc": "2026-12-26T04:34:04.870450+00:00",
+  "git_sha": "4cd86040f40135af7e0ce6c5ec36c1a16f302cc7",
+  "hardware": {
+    "cpu_brand": "Apple M4 Max",
+    "machine": "arm64",
+    "python": "3.15.3",
+    "release": "27.2.0",
+    "system": "Darwin"
+  },
+  "name": "qwen-smoke",
+  "receipt_sha256": "600b9483e04a3d489deb54fa68234e60a48fead6b3acf86ed2c8988b2f5c11e2",
+  "schedule": [
+    "A",
+    "B",
+    "B",
+    "A",
+    "A",
+    "B",
+    "B",
+    "A",
+    "A",
+    "B",
+    "B",
+    "A"
+  ],
+  "schema": "pmetal.perf_receipt.v2",
+  "source": "measured",
+  "trials": [
+    {
+      "elapsed_ms": 1819.78325,
+      "slot": "A",
+      "trace": {
+        "engine_build": "mlx-lm 0.32.2 mlx 0.32.5",
+        "generated_token_ids": [
+          9419,
+          0,
+          2500,
+          628,
+          353,
+          1438,
+          488,
+          3242
+        ],
+        "generated_tokens": 8,
+        "model": "/Volumes/model-ssd/huggingface/hub/models--mlx-community--Qwen3.5-0.8B-4bit/snapshots/da28692b5f139cb0ec58a356b437486b7dac7462",
+        "model_load_seconds": 0.6756644169799984,
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          9419,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "prompt_tokens": 13,
+        "seconds": 0.019667041022330523,
+        "settings": {
+          "frequency_penalty": 0,
+          "max_new_tokens": 8,
+          "min_p": 0,
+          "presence_penalty": 0,
+          "repetition_penalty": 1,
+          "stop_tokens": [
+            248044,
+            248046
+          ],
+          "temperature": 0,
+          "top_k": 0,
+          "top_p": 1
+        },
+        "snapshot_sha256": "55bacf3d8d03f74effb5143d177578236f60bb804af09e6e4a4c202429cf2a2b",
+        "stopped_by": "length",
+        "time_to_first_token_seconds": 0.040092458948493004
+      }
+    },
+    {
+      "elapsed_ms": 448.150583,
+      "slot": "B",
+      "trace": {
+        "engine_build": "0.9.2 (4cd86040)",
+        "generated_token_ids": [
+          9419,
+          0,
+          2500,
+          628,
+          353,
+          1438,
+          488,
+          3242
+        ],
+        "generated_tokens": 8,
+        "model": "/Volumes/model-ssd/huggingface/hub/models--mlx-community--Qwen3.5-0.8B-4bit/snapshots/da28692b5f139cb0ec58a356b437486b7dac7462",
+        "model_load_seconds": 0.303602917,
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          9419,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "prompt_tokens": 13,
+        "seconds": 0.023317291,
+        "settings": {
+          "frequency_penalty": 0.0,
+          "max_new_tokens": 8,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repetition_penalty": 1.0,
+          "stop_tokens": [
+            248044,
+            248046
+          ],
+          "temperature": 0.0,
+          "top_k": 0,
+          "top_p": 1.0
+        },
+        "snapshot_sha256": "55bacf3d8d03f74effb5143d177578236f60bb804af09e6e4a4c202429cf2a2b",
+        "stopped_by": "length",
+        "time_to_first_token_seconds": 0.017295542
+      }
+    },
+    {
+      "elapsed_ms": 1352.791209,
+      "slot": "A",
+      "trace": {
+        "engine_build": "mlx-lm 0.32.2 mlx 0.32.5",
+        "generated_token_ids": [
+          9419,
+          0,
+          2500,
+          628,
+          353,
+          1438,
+          488,
+          3242
+        ],
+        "generated_tokens": 8,
+        "model": "/Volumes/model-ssd/huggingface/hub/models--mlx-community--Qwen3.5-0.8B-4bit/snapshots/da28692b5f139cb0ec58a356b437486b7dac7462",
+        "model_load_seconds": 0.6527329999953508,
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          9419,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "prompt_tokens": 13,
+        "seconds": 0.015712999971583486,
+        "settings": {
+          "frequency_penalty": 0,
+          "max_new_tokens": 8,
+          "min_p": 0,
+          "presence_penalty": 0,
+          "repetition_penalty": 1,
+          "stop_tokens": [
+            248044,
+            248046
+          ],
+          "temperature": 0,
+          "top_k": 0,
+          "top_p": 1
+        },
+        "snapshot_sha256": "55bacf3d8d03f74effb5143d177578236f60bb804af09e6e4a4c202429cf2a2b",
+        "stopped_by": "length",
+        "time_to_first_token_seconds": 0.03471687505953014
+      }
+    },
+    {
+      "elapsed_ms": 377.484083,
+      "slot": "B",
+      "trace": {
+        "engine_build": "0.9.2 (4cd86040)",
+        "generated_token_ids": [
+          9419,
+          0,
+          2500,
+          628,
+          353,
+          1438,
+          488,
+          3242
+        ],
+        "generated_tokens": 8,
+        "model": "/Volumes/model-ssd/huggingface/hub/models--mlx-community--Qwen3.5-0.8B-4bit/snapshots/da28692b5f139cb0ec58a356b437486b7dac7462",
+        "model_load_seconds": 0.287710042,
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          9419,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "prompt_tokens": 13,
+        "seconds": 0.021681333,
+        "settings": {
+          "frequency_penalty": 0.0,
+          "max_new_tokens": 8,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repetition_penalty": 1.0,
+          "stop_tokens": [
+            248044,
+            248046
+          ],
+          "temperature": 0.0,
+          "top_k": 0,
+          "top_p": 1.0
+        },
+        "snapshot_sha256": "55bacf3d8d03f74effb5143d177578236f60bb804af09e6e4a4c202429cf2a2b",
+        "stopped_by": "length",
+        "time_to_first_token_seconds": 0.01456325
+      }
+    },
+    {
+      "elapsed_ms": 392.296959,
+      "slot": "B",
+      "trace": {
+        "engine_build": "0.9.2 (4cd86040)",
+        "generated_token_ids": [
+          9419,
+          0,
+          2500,
+          628,
+          353,
+          1438,
+          488,
+          3242
+        ],
+        "generated_tokens": 8,
+        "model": "/Volumes/model-ssd/huggingface/hub/models--mlx-community--Qwen3.5-0.8B-4bit/snapshots/da28692b5f139cb0ec58a356b437486b7dac7462",
+        "model_load_seconds": 0.286213625,
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          9419,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "prompt_tokens": 13,
+        "seconds": 0.024671125,
+        "settings": {
+          "frequency_penalty": 0.0,
+          "max_new_tokens": 8,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repetition_penalty": 1.0,
+          "stop_tokens": [
+            248044,
+            248046
+          ],
+          "temperature": 0.0,
+          "top_k": 0,
+          "top_p": 1.0
+        },
+        "snapshot_sha256": "55bacf3d8d03f74effb5143d177578236f60bb804af09e6e4a4c202429cf2a2b",
+        "stopped_by": "length",
+        "time_to_first_token_seconds": 0.017070833
+      }
+    },
+    {
+      "elapsed_ms": 1389.158417,
+      "slot": "A",
+      "trace": {
+        "engine_build": "mlx-lm 0.32.2 mlx 0.32.5",
+        "generated_token_ids": [
+          9419,
+          0,
+          2500,
+          628,
+          353,
+          1438,
+          488,
+          3242
+        ],
+        "generated_tokens": 8,
+        "model": "/Volumes/model-ssd/huggingface/hub/models--mlx-community--Qwen3.5-0.8B-4bit/snapshots/da28692b5f139cb0ec58a356b437486b7dac7462",
+        "model_load_seconds": 0.6562932089436799,
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          9419,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "prompt_tokens": 13,
+        "seconds": 0.016804917016997933,
+        "settings": {
+          "frequency_penalty": 0,
+          "max_new_tokens": 8,
+          "min_p": 0,
+          "presence_penalty": 0,
+          "repetition_penalty": 1,
+          "stop_tokens": [
+            248044,
+            248046
+          ],
+          "temperature": 0,
+          "top_k": 0,
+          "top_p": 1
+        },
+        "snapshot_sha256": "55bacf3d8d03f74effb5143d177578236f60bb804af09e6e4a4c202429cf2a2b",
+        "stopped_by": "length",
+        "time_to_first_token_seconds": 0.03436879091896117
+      }
+    },
+    {
+      "elapsed_ms": 1366.327458,
+      "slot": "A",
+      "trace": {
+        "engine_build": "mlx-lm 0.32.2 mlx 0.32.5",
+        "generated_token_ids": [
+          9419,
+          0,
+          2500,
+          628,
+          353,
+          1438,
+          488,
+          3242
+        ],
+        "generated_tokens": 8,
+        "model": "/Volumes/model-ssd/huggingface/hub/models--mlx-community--Qwen3.5-0.8B-4bit/snapshots/da28692b5f139cb0ec58a356b437486b7dac7462",
+        "model_load_seconds": 0.6521123750135303,
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          9419,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "prompt_tokens": 13,
+        "seconds": 0.01694991602562368,
+        "settings": {
+          "frequency_penalty": 0,
+          "max_new_tokens": 8,
+          "min_p": 0,
+          "presence_penalty": 0,
+          "repetition_penalty": 1,
+          "stop_tokens": [
+            248044,
+            248046
+          ],
+          "temperature": 0,
+          "top_k": 0,
+          "top_p": 1
+        },
+        "snapshot_sha256": "55bacf3d8d03f74effb5143d177578236f60bb804af09e6e4a4c202429cf2a2b",
+        "stopped_by": "length",
+        "time_to_first_token_seconds": 0.03271970897912979
+      }
+    },
+    {
+      "elapsed_ms": 384.466125,
+      "slot": "B",
+      "trace": {
+        "engine_build": "0.9.2 (4cd86040)",
+        "generated_token_ids": [
+          9419,
+          0,
+          2500,
+          628,
+          353,
+          1438,
+          488,
+          3242
+        ],
+        "generated_tokens": 8,
+        "model": "/Volumes/model-ssd/huggingface/hub/models--mlx-community--Qwen3.5-0.8B-4bit/snapshots/da28692b5f139cb0ec58a356b437486b7dac7462",
+        "model_load_seconds": 0.281629418,
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          9419,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "prompt_tokens": 13,
+        "seconds": 0.022387,
+        "settings": {
+          "frequency_penalty": 0.0,
+          "max_new_tokens": 8,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repetition_penalty": 1.0,
+          "stop_tokens": [
+            248044,
+            248046
+          ],
+          "temperature": 0.0,
+          "top_k": 0,
+          "top_p": 1.0
+        },
+        "snapshot_sha256": "55bacf3d8d03f74effb5143d177578236f60bb804af09e6e4a4c202429cf2a2b",
+        "stopped_by": "length",
+        "time_to_first_token_seconds": 0.013953999
+      }
+    },
+    {
+      "elapsed_ms": 390.629708,
+      "slot": "B",
+      "trace": {
+        "engine_build": "0.9.2 (4cd86040)",
+        "generated_token_ids": [
+          9419,
+          0,
+          2500,
+          628,
+          353,
+          1438,
+          488,
+          3242
+        ],
+        "generated_tokens": 8,
+        "model": "/Volumes/model-ssd/huggingface/hub/models--mlx-community--Qwen3.5-0.8B-4bit/snapshots/da28692b5f139cb0ec58a356b437486b7dac7462",
+        "model_load_seconds": 0.284169208,
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          9419,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "prompt_tokens": 13,
+        "seconds": 0.024879416,
+        "settings": {
+          "frequency_penalty": 0.0,
+          "max_new_tokens": 8,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repetition_penalty": 1.0,
+          "stop_tokens": [
+            248044,
+            248046
+          ],
+          "temperature": 0.0,
+          "top_k": 0,
+          "top_p": 1.0
+        },
+        "snapshot_sha256": "55bacf3d8d03f74effb5143d177578236f60bb804af09e6e4a4c202429cf2a2b",
+        "stopped_by": "length",
+        "time_to_first_token_seconds": 0.016534542
+      }
+    },
+    {
+      "elapsed_ms": 1382.622042,
+      "slot": "A",
+      "trace": {
+        "engine_build": "mlx-lm 0.32.2 mlx 0.32.5",
+        "generated_token_ids": [
+          9419,
+          0,
+          2500,
+          628,
+          353,
+          1438,
+          488,
+          3242
+        ],
+        "generated_tokens": 8,
+        "model": "/Volumes/model-ssd/huggingface/hub/models--mlx-community--Qwen3.5-0.8B-4bit/snapshots/da28692b5f139cb0ec58a356b437486b7dac7462",
+        "model_load_seconds": 0.6618049170356244,
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          9419,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "prompt_tokens": 13,
+        "seconds": 0.016943291993811727,
+        "settings": {
+          "frequency_penalty": 0,
+          "max_new_tokens": 8,
+          "min_p": 0,
+          "presence_penalty": 0,
+          "repetition_penalty": 1,
+          "stop_tokens": [
+            248044,
+            248046
+          ],
+          "temperature": 0,
+          "top_k": 0,
+          "top_p": 1
+        },
+        "snapshot_sha256": "55bacf3d8d03f74effb5143d177578236f60bb804af09e6e4a4c202429cf2a2b",
+        "stopped_by": "length",
+        "time_to_first_token_seconds": 0.035595957888290286
+      }
+    },
+    {
+      "elapsed_ms": 1355.898625,
+      "slot": "A",
+      "trace": {
+        "engine_build": "mlx-lm 0.32.2 mlx 0.32.5",
+        "generated_token_ids": [
+          9419,
+          0,
+          2500,
+          628,
+          353,
+          1438,
+          488,
+          3242
+        ],
+        "generated_tokens": 8,
+        "model": "/Volumes/model-ssd/huggingface/hub/models--mlx-community--Qwen3.5-0.8B-4bit/snapshots/da28692b5f139cb0ec58a356b437486b7dac7462",
+        "model_load_seconds": 0.6505197500810027,
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          9419,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "prompt_tokens": 13,
+        "seconds": 0.017079832963645458,
+        "settings": {
+          "frequency_penalty": 0,
+          "max_new_tokens": 8,
+          "min_p": 0,
+          "presence_penalty": 0,
+          "repetition_penalty": 1,
+          "stop_tokens": [
+            248044,
+            248046
+          ],
+          "temperature": 0,
+          "top_k": 0,
+          "top_p": 1
+        },
+        "snapshot_sha256": "55bacf3d8d03f74effb5143d177578236f60bb804af09e6e4a4c202429cf2a2b",
+        "stopped_by": "length",
+        "time_to_first_token_seconds": 0.0334326250012964
+      }
+    },
+    {
+      "elapsed_ms": 384.009708,
+      "slot": "B",
+      "trace": {
+        "engine_build": "0.9.2 (4cd86040)",
+        "generated_token_ids": [
+          9419,
+          0,
+          2500,
+          628,
+          353,
+          1438,
+          488,
+          3242
+        ],
+        "generated_tokens": 8,
+        "model": "/Volumes/model-ssd/huggingface/hub/models--mlx-community--Qwen3.5-0.8B-4bit/snapshots/da28692b5f139cb0ec58a356b437486b7dac7462",
+        "model_load_seconds": 0.284088751,
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          9419,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "prompt_tokens": 13,
+        "seconds": 0.02343425,
+        "settings": {
+          "frequency_penalty": 0.0,
+          "max_new_tokens": 8,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repetition_penalty": 1.0,
+          "stop_tokens": [
+            248044,
+            248046
+          ],
+          "temperature": 0.0,
+          "top_k": 0,
+          "top_p": 1.0
+        },
+        "snapshot_sha256": "55bacf3d8d03f74effb5143d177578236f60bb804af09e6e4a4c202429cf2a2b",
+        "stopped_by": "length",
+        "time_to_first_token_seconds": 0.013656876
+      }
+    },
+    {
+      "elapsed_ms": 384.1065,
+      "slot": "B",
+      "trace": {
+        "engine_build": "0.9.2 (4cd86040)",
+        "generated_token_ids": [
+          9419,
+          0,
+          2500,
+          628,
+          353,
+          1438,
+          488,
+          3242
+        ],
+        "generated_tokens": 8,
+        "model": "/Volumes/model-ssd/huggingface/hub/models--mlx-community--Qwen3.5-0.8B-4bit/snapshots/da28692b5f139cb0ec58a356b437486b7dac7462",
+        "model_load_seconds": 0.281802875,
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          9419,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "prompt_tokens": 13,
+        "seconds": 0.024686375,
+        "settings": {
+          "frequency_penalty": 0.0,
+          "max_new_tokens": 8,
+          "min_p": 0.0,
+          "presence_penalty": 0.0,
+          "repetition_penalty": 1.0,
+          "stop_tokens": [
+            248044,
+            248046
+          ],
+          "temperature": 0.0,
+          "top_k": 0,
+          "top_p": 1.0
+        },
+        "snapshot_sha256": "55bacf3d8d03f74effb5143d177578236f60bb804af09e6e4a4c202429cf2a2b",
+        "stopped_by": "length",
+        "time_to_first_token_seconds": 0.014960083
+      }
+    },
+    {
+      "elapsed_ms": 1355.431291,
+      "slot": "A",
+      "trace": {
+        "engine_build": "mlx-lm 0.32.2 mlx 0.32.5",
+        "generated_token_ids": [
+          9419,
+          0,
+          2500,
+          628,
+          353,
+          1438,
+          488,
+          3242
+        ],
+        "generated_tokens": 8,
+        "model": "/Volumes/model-ssd/huggingface/hub/models--mlx-community--Qwen3.5-0.8B-4bit/snapshots/da28692b5f139cb0ec58a356b437486b7dac7462",
+        "model_load_seconds": 0.6539742918685079,
+        "prompt_token_ids": [
+          248045,
+          846,
+          198,
+          9419,
+          248046,
+          198,
+          248045,
+          74455,
+          198,
+          248068,
+          271,
+          248069,
+          271
+        ],
+        "prompt_tokens": 13,
+        "seconds": 0.017669917084276676,
+        "settings": {
+          "frequency_penalty": 0,
+          "max_new_tokens": 8,
+          "min_p": 0,
+          "presence_penalty": 0,
+          "repetition_penalty": 1,
+          "stop_tokens": [
+            248044,
+            248046
+          ],
+          "temperature": 0,
+          "top_k": 0,
+          "top_p": 1
+        },
+        "snapshot_sha256": "55bacf3d8d03f74effb5143d177578236f60bb804af09e6e4a4c202429cf2a2b",
+        "stopped_by": "length",
+        "time_to_first_token_seconds": 0.03637829190120101
+      }
+    }
+  ]
+}

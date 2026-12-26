@@ -223,7 +223,7 @@ pub struct InferSpec {
         argv = "--image",
         repeat,
         visible_when = "model.chat_vision",
-        help = "Image files shown before the prompt text, in order (Qwen3.5-family vision models)"
+        help = "Image files shown before the prompt text, in order"
     )]
     #[serde(default)]
     pub image: Vec<String>,
@@ -332,6 +332,26 @@ pub struct InferSpec {
     )]
     #[serde(default)]
     pub isq: Option<String>,
+
+    #[job(
+        label = "Automatic decoder residency",
+        group = "Model",
+        argv = "--auto-layers",
+        flag,
+        default_bool = false,
+        help = "Fit the model to memory and stream dense layers or routed MoE experts as needed"
+    )]
+    #[serde(default)]
+    pub auto_layers: bool,
+
+    #[job(
+        label = "Resident decoder layers",
+        group = "Model",
+        argv = "--resident-layers",
+        help = "Keep this many initial dense decoder layers in memory and stream the rest from safetensors"
+    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_layers: Option<usize>,
 
     #[job(
         label = "Experts Dir",
@@ -586,12 +606,12 @@ pub struct InferSpec {
     pub expert_cache_mb: Option<usize>,
 
     #[job(
-        label = "Target RAM Ceiling (GB)",
+        label = "Target RAM Ceiling (GiB)",
         group = "Model",
         argv = "--target-ram-gb",
-        min = 4.0,
+        min = 0.001,
         max = 2048.0,
-        help = "Explicit unified memory ceiling in GiB for adaptive MoE offloading"
+        help = "Unified memory budget in GiB for automatic residency or MoE offload"
     )]
     #[serde(default)]
     pub target_ram_gb: Option<f64>,
@@ -724,6 +744,8 @@ impl Default for InferSpec {
             tools: None,
             fp8: false,
             isq: None,
+            auto_layers: false,
+            resident_layers: None,
             experts_dir: None,
             ple_model: None,
             ple_offload: default_ple_offload(),
@@ -768,6 +790,18 @@ impl InferSpec {
     /// Run descriptor + cross-field validation.
     pub fn normalize(&mut self) -> Result<(), Vec<FieldError>> {
         let mut errs = self.validate_descriptors();
+        if self.auto_layers && self.resident_layers.is_some() {
+            errs.push(FieldError::new(
+                "auto_layers",
+                "choose either automatic or explicit layer residency",
+            ));
+        }
+        if !self.auto_layers && self.target_ram_gb.is_some_and(|gb| gb < 4.0) {
+            errs.push(FieldError::new(
+                "target_ram_gb",
+                "MoE offload requires at least 4 GiB",
+            ));
+        }
         // What to answer is a prompt or a conversation, not both and not neither
         // (a benchmark makes its own).
         let has_prompt = !self.prompt.trim().is_empty();

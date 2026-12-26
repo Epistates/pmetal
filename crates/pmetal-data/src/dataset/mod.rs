@@ -838,20 +838,20 @@ mod tests {
         );
     }
 
-    fn write_parquet(path: &Path, schema: Arc<arrow::datatypes::Schema>, batch: &RecordBatch) {
+    fn write_parquet(path: &Path, schema: Arc<arrow_schema::Schema>, batch: &RecordBatch) {
         use parquet::arrow::arrow_writer::ArrowWriter;
         let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), schema, None).unwrap();
         writer.write(batch).unwrap();
         writer.close().unwrap();
     }
 
-    use arrow::record_batch::RecordBatch;
+    use arrow_array::RecordBatch;
     use std::sync::Arc;
 
     #[test]
     fn test_parquet_loading() {
-        use arrow::array::StringBuilder;
-        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow_array::builder::StringBuilder;
+        use arrow_schema::{DataType, Field, Schema};
 
         let temp_file = tempfile::NamedTempFile::new().unwrap();
         let path = temp_file.path().to_path_buf();
@@ -894,8 +894,8 @@ mod tests {
 
     #[test]
     fn test_parquet_missing_column() {
-        use arrow::array::StringBuilder;
-        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow_array::builder::StringBuilder;
+        use arrow_schema::{DataType, Field, Schema};
 
         let temp_file = tempfile::NamedTempFile::new().unwrap();
         let path = temp_file.path().to_path_buf();
@@ -922,8 +922,8 @@ mod tests {
 
     #[test]
     fn test_parquet_reasoning_format() {
-        use arrow::array::StringBuilder;
-        use arrow::datatypes::{DataType, Field, Schema};
+        use arrow_array::builder::StringBuilder;
+        use arrow_schema::{DataType, Field, Schema};
 
         let temp_file = tempfile::NamedTempFile::new().unwrap();
         let path = temp_file.path().to_path_buf();

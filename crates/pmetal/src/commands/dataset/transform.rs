@@ -807,11 +807,10 @@ mod tests {
     /// converted dataset lost its labels, scores and message lists.
     #[test]
     fn converting_parquet_keeps_columns_that_are_not_strings() {
-        use arrow::array::{
-            ArrayRef, Float64Array, Int64Array, ListBuilder, StringArray, StringBuilder,
-        };
-        use arrow::datatypes::{Field, Schema};
-        use arrow::record_batch::RecordBatch;
+        use arrow_array::RecordBatch;
+        use arrow_array::builder::{ListBuilder, StringBuilder};
+        use arrow_array::{ArrayRef, Float64Array, Int64Array, StringArray};
+        use arrow_schema::{Field, Schema};
         use parquet::arrow::arrow_writer::ArrowWriter;
         use std::sync::Arc;
 

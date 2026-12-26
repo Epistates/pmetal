@@ -668,6 +668,7 @@ pub enum Commands {
     Cluster(crate::cli::cluster::ClusterArgs),
 
     /// Manage native C-ABI (`PMETAL_PLUGIN_ABI_V1`) architecture, quant, and sampler plugins
+    #[cfg(feature = "experimental-plugins")]
     Plugin {
         #[command(subcommand)]
         action: PluginAction,
@@ -683,6 +684,7 @@ pub enum Commands {
 
 /// Plugin SDK and registry subcommands (`pmetal plugin`).
 #[derive(Subcommand, Debug)]
+#[cfg(feature = "experimental-plugins")]
 pub enum PluginAction {
     /// Scaffold a new Rust `cdylib` plugin + C99 header implementing `PMETAL_PLUGIN_ABI_V1`
     New {
@@ -799,6 +801,7 @@ impl Commands {
             }
             #[cfg(feature = "mcp")]
             Commands::Mcp | Commands::McpClient { .. } => false,
+            #[cfg(feature = "experimental-plugins")]
             Commands::Plugin { .. } => false,
             #[cfg(feature = "distributed")]
             Commands::Cluster(cluster::ClusterArgs {

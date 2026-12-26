@@ -89,30 +89,6 @@ pub async fn run_training(
     tracing::info!("Loading model: {}", full_config.model.model_id);
     let model_path = resolve_model_path(&full_config.model.model_id).await?;
 
-    // What this run starts from, beside its results: the terminal UI and the
-    // desktop app list an adapter with its base model from it. A resumed run
-    // keeps the record of the run it continues.
-    let record_dir = Path::new(&output_dir);
-    if !(config.resume && TrainingInfo::read(record_dir).is_some()) {
-        let method = if config.dispatch.ane {
-            "ane"
-        } else if config.full.is_some() {
-            "full"
-        } else {
-            match (config.qlora.is_some(), config.lora.use_dora) {
-                (false, false) => "lora",
-                (true, false) => "qlora",
-                (false, true) => "dora",
-                (true, true) => "qdora",
-            }
-        };
-        let mut info = TrainingInfo::starting(full_config.model.model_id.clone());
-        info.base_model_path = Some(model_path.display().to_string());
-        info.dataset = Some(full_config.dataset.dataset_id.clone());
-        info.method = Some(method.to_string());
-        info.write_or_warn(record_dir);
-    }
-
     // -----------------------------------------------------------------------
     // Phase 3: Load model config
     // -----------------------------------------------------------------------
@@ -153,112 +129,148 @@ pub async fn run_training(
         }
     }
 
+    if config.dispatch.stream_layers
+        && (config.full.is_some() || config.qlora.is_some() || config.dispatch.ane)
+    {
+        anyhow::bail!("--stream-layers requires an unquantized GPU LoRA run");
+    }
     if config.dispatch.auto_fit {
-        if let Some(hw) = crate::planner::HardwareProfile::detect() {
-            if let Ok(model_profile) = crate::planner::ModelProfile::from_model_dir(&model_path) {
-                let goal = crate::planner::PlanGoal {
-                    max_seq_len: (full_config.training.max_seq_len > 0)
-                        .then_some(full_config.training.max_seq_len),
-                    full_finetune: config.full.is_some(),
-                    target_effective_tokens: None,
-                };
-                let plan = crate::planner::plan_training(&hw, &model_profile, &goal);
-                tracing::info!(
-                    "Auto-fit planner ({}): mode={:?}, batch={}, grad_accum={}, seq_len={}, cce={}, ckpt={}, packing={}, est_peak={:.1} GiB / {:.1} GiB budget",
-                    plan.device_name,
-                    plan.mode,
-                    plan.batch_size,
-                    plan.gradient_accumulation_steps,
-                    plan.max_seq_len,
-                    plan.cut_cross_entropy,
-                    plan.gradient_checkpointing,
-                    plan.sequence_packing,
-                    plan.estimated_peak_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                    plan.safe_budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                );
-                for reason in &plan.reasons {
-                    tracing::info!("  auto-fit: {reason}");
+        use crate::planner::PlannedMode;
+        let hw = crate::planner::HardwareProfile::detect()
+            .ok_or_else(|| anyhow::anyhow!("--auto requires a usable Metal device"))?;
+        let model_profile = crate::planner::ModelProfile::from_model_dir(&model_path)
+            .map_err(|e| anyhow::anyhow!("--auto requires a readable model configuration: {e}"))?;
+        let goal = crate::planner::PlanGoal {
+            max_seq_len: (full_config.training.max_seq_len > 0)
+                .then_some(full_config.training.max_seq_len),
+            full_finetune: config.full.is_some(),
+            target_effective_tokens: None,
+        };
+        let mut plan = crate::planner::plan_training(&hw, &model_profile, &goal);
+        tracing::info!(
+            "Auto-fit proposal before overrides ({}): mode={:?}, batch={}, grad_accum={}, seq_len={}, cce={}, ckpt={}, packing={}, est_peak={:.1} GiB / {:.1} GiB budget",
+            plan.device_name,
+            plan.mode,
+            plan.batch_size,
+            plan.gradient_accumulation_steps,
+            plan.max_seq_len,
+            plan.cut_cross_entropy,
+            plan.gradient_checkpointing,
+            plan.sequence_packing,
+            plan.estimated_peak_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            plan.safe_budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+        for reason in &plan.reasons {
+            tracing::info!("  proposed: {reason}");
+        }
+        if config.qlora.is_none() && config.full.is_none() && !config.dispatch.stream_layers {
+            if let Some(qname) = plan.mode.quantization_name() {
+                if let Ok(scheme) = qname.parse::<QuantizationScheme>() {
+                    config.qlora = Some(QLoraOrchConfig {
+                        scheme,
+                        block_size: 64,
+                        double_quant: plan.mode.double_quant(),
+                    });
                 }
-                if config.qlora.is_none() && config.full.is_none() {
-                    if let Some(qname) = plan.mode.quantization_name() {
-                        if let Ok(scheme) = qname.parse::<QuantizationScheme>() {
-                            config.qlora = Some(QLoraOrchConfig {
-                                scheme,
-                                block_size: 64,
-                                double_quant: plan.mode.double_quant(),
-                            });
-                        }
-                    } else if matches!(plan.mode, crate::planner::PlannedMode::StreamedLora) {
-                        if !config.dispatch.stream_layers
-                            && crate::streamed_lora::SafetensorsDecoderSource::open(
-                                &model_path,
-                                config.lora.scaling(),
-                            )
-                            .is_ok()
-                        {
-                            tracing::info!(
-                                "Auto-fit planner selected StreamedLora (streaming frozen decoder layers from safetensors)"
-                            );
-                            config.dispatch.stream_layers = true;
-                        } else if !config.dispatch.stream_layers {
-                            tracing::warn!(
-                                "Auto-fit planner recommended StreamedLora (estimated peak exceeds safe UMA budget), \
-                                 falling back to NF4 double-quant QLoRA + gradient checkpointing"
-                            );
-                            config.qlora = Some(QLoraOrchConfig {
-                                scheme: QuantizationScheme::Nf4,
-                                block_size: 64,
-                                double_quant: true,
-                            });
-                        }
-                    }
-                }
-                // Respect explicit CLI flags when `--auto` is paired with overrides
-                // (e.g. `pmetal train --auto --learning-rate 1e-4 --lora-r 32`).
-                // Surfaces that build specs via `Explicit::All` still get full planner defaults.
-                let allow_auto = |flag: &str| match &config.explicit {
-                    Explicit::All => true,
-                    Explicit::Only(flags) => !flags.contains(flag),
-                };
-                if allow_auto("--batch-size") {
-                    full_config.training.batch_size = plan.batch_size;
-                }
-                if allow_auto("--gradient-accumulation-steps") {
-                    full_config.training.gradient_accumulation_steps =
-                        plan.gradient_accumulation_steps;
-                }
-                if allow_auto("--max-seq-len") {
-                    full_config.training.max_seq_len = plan.max_seq_len;
-                }
-                if allow_auto("--learning-rate") {
-                    full_config.training.learning_rate = plan.learning_rate;
-                }
-                if allow_auto("--optimizer") {
-                    full_config.training.optimizer = plan.optimizer;
-                }
-                if allow_auto("--lora-r") {
-                    full_config.lora.r = plan.lora_r;
-                    config.lora.r = plan.lora_r;
-                }
-                if allow_auto("--lora-alpha") {
-                    full_config.lora.alpha = plan.lora_alpha;
-                    config.lora.alpha = plan.lora_alpha;
-                }
-                if allow_auto("--loraplus-lr-ratio") {
-                    full_config.lora.loraplus_lr_ratio = plan.loraplus_lr_ratio;
-                    config.lora.loraplus_lr_ratio = plan.loraplus_lr_ratio;
-                }
-                if allow_auto("--cut-cross-entropy") {
-                    config.dispatch.cut_cross_entropy = plan.cut_cross_entropy;
-                }
-                if allow_auto("--no-gradient-checkpointing") {
-                    config.dispatch.gradient_checkpointing = plan.gradient_checkpointing;
-                }
-                if allow_auto("--no-sequence-packing") {
-                    config.dispatch.sequence_packing = plan.sequence_packing;
+            } else if matches!(plan.mode, crate::planner::PlannedMode::StreamedLora) {
+                if !config.dispatch.stream_layers
+                    && crate::streamed_lora::SafetensorsDecoderSource::open(
+                        &model_path,
+                        config.lora.scaling(),
+                    )
+                    .is_ok()
+                {
+                    tracing::info!(
+                        "Auto-fit planner selected StreamedLora (streaming frozen decoder layers from safetensors)"
+                    );
+                    config.dispatch.stream_layers = true;
+                } else if !config.dispatch.stream_layers {
+                    anyhow::bail!(
+                        "--auto cannot fit even 4-bit QLoRA and this checkpoint cannot stream layers. Use a smaller checkpoint or more memory"
+                    );
                 }
             }
         }
+        // Respect explicit CLI flags when `--auto` is paired with overrides
+        // (e.g. `pmetal train --auto --learning-rate 1e-4 --lora-r 32`).
+        // Surfaces that build specs via `Explicit::All` still get full planner defaults.
+        let allow_auto = |flag: &str| match &config.explicit {
+            Explicit::All => true,
+            Explicit::Only(flags) => !flags.contains(flag),
+        };
+        if allow_auto("--batch-size") {
+            full_config.training.batch_size = plan.batch_size;
+        }
+        if allow_auto("--gradient-accumulation-steps") {
+            full_config.training.gradient_accumulation_steps = plan.gradient_accumulation_steps;
+        }
+        if allow_auto("--max-seq-len") || full_config.training.max_seq_len == 0 {
+            full_config.training.max_seq_len = plan.max_seq_len;
+        }
+        if allow_auto("--learning-rate") {
+            full_config.training.learning_rate = plan.learning_rate;
+        }
+        if allow_auto("--optimizer") {
+            full_config.training.optimizer = plan.optimizer;
+        }
+        if allow_auto("--lora-r") {
+            full_config.lora.r = plan.lora_r;
+            config.lora.r = plan.lora_r;
+        }
+        if allow_auto("--lora-alpha") {
+            full_config.lora.alpha = plan.lora_alpha;
+            config.lora.alpha = plan.lora_alpha;
+        }
+        if allow_auto("--loraplus-lr-ratio") {
+            full_config.lora.loraplus_lr_ratio = plan.loraplus_lr_ratio;
+            config.lora.loraplus_lr_ratio = plan.loraplus_lr_ratio;
+        }
+        if allow_auto("--cut-cross-entropy") {
+            config.dispatch.cut_cross_entropy = plan.cut_cross_entropy;
+        }
+        if allow_auto("--no-gradient-checkpointing") {
+            config.dispatch.gradient_checkpointing = plan.gradient_checkpointing;
+        }
+        if allow_auto("--no-sequence-packing") {
+            config.dispatch.sequence_packing = plan.sequence_packing;
+        }
+        plan.mode = if config.full.is_some() {
+            PlannedMode::FullFineTune
+        } else if config.dispatch.stream_layers {
+            PlannedMode::StreamedLora
+        } else {
+            match config.qlora.as_ref().map(|q| (q.scheme, q.double_quant)) {
+                Some((QuantizationScheme::Nf4, true)) => PlannedMode::QloraNf4DoubleQuant,
+                Some((QuantizationScheme::Nf4, false)) => PlannedMode::QloraNf4,
+                Some((QuantizationScheme::Fp4 | QuantizationScheme::Mxfp4, _)) => {
+                    PlannedMode::QloraFp4
+                }
+                Some((QuantizationScheme::Int8, _)) => PlannedMode::QloraInt8,
+                _ => PlannedMode::LoraBf16,
+            }
+        };
+        if config.dispatch.stream_layers {
+            if !allow_auto("--cut-cross-entropy") && config.dispatch.cut_cross_entropy {
+                anyhow::bail!("streamed training materializes the loss logits");
+            }
+            config.dispatch.cut_cross_entropy = false;
+            config.dispatch.sequence_packing = false;
+            config.dispatch.gradient_checkpointing = true;
+        }
+        plan.batch_size = full_config.training.batch_size;
+        plan.gradient_accumulation_steps = full_config.training.gradient_accumulation_steps;
+        plan.max_seq_len = full_config.training.max_seq_len;
+        plan.lora_r = config.lora.r;
+        plan.lora_alpha = config.lora.alpha;
+        plan.loraplus_lr_ratio = config.lora.loraplus_lr_ratio;
+        plan.optimizer = full_config.training.optimizer;
+        plan.learning_rate = full_config.training.learning_rate;
+        plan.gradient_checkpointing = config.dispatch.gradient_checkpointing;
+        plan.cut_cross_entropy = config.dispatch.cut_cross_entropy;
+        plan.sequence_packing = config.dispatch.sequence_packing;
+        plan.validate_execution(&model_profile)
+            .map_err(anyhow::Error::msg)?;
+        tracing::info!(plan=%serde_json::to_string(&plan)?, "Effective training plan");
     }
 
     // Auto-detect max_seq_len if requested (0)
@@ -284,6 +296,64 @@ pub async fn run_training(
                 full_config.training.max_seq_len
             );
         }
+    }
+
+    config.training = full_config.training.clone();
+    if config.resume && config.dispatch.ane {
+        anyhow::bail!(
+            "--resume requires GPU training. The ANE orchestration path cannot restore optimizer and loader state"
+        );
+    }
+
+    if config.dispatch.stream_layers {
+        anyhow::ensure!(
+            !config.lora.use_dora && config.qat.is_none() && !config.dispatch.ane,
+            "layer streaming cannot execute DoRA, QAT or ANE training"
+        );
+        anyhow::ensure!(
+            config.eval_dataset.is_none(),
+            "streamed LoRA cannot evaluate a validation split during training"
+        );
+        anyhow::ensure!(
+            config.lora.dropout == 0.0
+                && matches!(
+                    config.lora.init_lora_weights,
+                    pmetal_core::LoraInit::Standard
+                )
+                && matches!(config.lora.bias, pmetal_core::LoraBias::None),
+            "streamed LoRA requires zero dropout, standard initialization and frozen biases"
+        );
+        #[cfg(feature = "distributed")]
+        anyhow::ensure!(
+            config.dispatch.distributed.is_none(),
+            "streamed training does not support distributed updates"
+        );
+        config.dispatch.sequence_packing = false;
+        config.dispatch.gradient_checkpointing = true;
+        config.dispatch.cut_cross_entropy = false;
+    }
+    // What this run starts from, beside its results: the terminal UI and the
+    // desktop app list an adapter with its base model from it. A resumed run
+    // keeps the record of the run it continues.
+    let record_dir = Path::new(&output_dir);
+    if !(config.resume && TrainingInfo::read(record_dir).is_some()) {
+        let method = if config.dispatch.ane {
+            "ane"
+        } else if config.full.is_some() {
+            "full"
+        } else {
+            match (config.qlora.is_some(), config.lora.use_dora) {
+                (false, false) => "lora",
+                (true, false) => "qlora",
+                (false, true) => "dora",
+                (true, true) => "qdora",
+            }
+        };
+        let mut info = TrainingInfo::starting(full_config.model.model_id.clone());
+        info.base_model_path = Some(model_path.display().to_string());
+        info.dataset = Some(full_config.dataset.dataset_id.clone());
+        info.method = Some(method.to_string());
+        info.write_or_warn(record_dir);
     }
 
     if let Some(ref cfg) = model_config_json {
@@ -620,6 +690,7 @@ pub async fn run_training(
                 &model_path,
                 training_loop_config,
                 train_dataset,
+                &checkpoint_manager,
                 &mut metrics_callback,
                 &mut extra_callbacks,
                 &output_dir,

@@ -956,7 +956,7 @@ impl Qwen3_5VisionModel {
 }
 
 /// `x * cos + rotate_half(x) * sin` in f32, back in `x`'s dtype.
-fn rotate(x: &Array, cos: &Array, sin: &Array) -> Array {
+pub(super) fn rotate(x: &Array, cos: &Array, sin: &Array) -> Array {
     let dtype = x.dtype();
     let x = x.as_dtype(Dtype::Float32.as_i32());
     let d = x.dim(-1);

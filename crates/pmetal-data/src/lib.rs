@@ -27,6 +27,8 @@ pub mod dataset;
 pub mod doc_ingest;
 pub mod gguf_tokenizer;
 #[cfg(feature = "runtime")]
+pub mod glimmer_image;
+#[cfg(feature = "runtime")]
 pub mod image_processing;
 pub mod infer_stream;
 pub mod inference_config;

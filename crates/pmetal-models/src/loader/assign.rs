@@ -288,7 +288,6 @@ pub(crate) fn load_prepared_filtered<
     ) -> Result<HashMap<String, Array>, LoadError>,
 ) -> Result<(), LoadError> {
     let model_dir = model_dir.as_ref();
-    let snapshot = ParamSnapshot::of(model);
     // The layers a quantized tensor may stay packed on: projections, embedding
     // tables and stacked experts.
     let linear_paths = policy.keep_quantized.then(|| {
@@ -299,6 +298,21 @@ pub(crate) fn load_prepared_filtered<
     let (loaded, mut packed) =
         super::load_weights_keeping_packed_filtered(model_dir, linear_paths.as_deref(), keep)?;
     let loaded = prepare(loaded, &mut packed)?;
+    assign_prepared_packed(model, model_dir, loaded, packed, policy)
+}
+
+/// Install already canonicalized dense and packed tensors with the same
+/// completeness checks as a generic checkpoint.
+pub(crate) fn assign_prepared_packed<
+    M: ModuleParameters + ModuleParametersExt + pmetal_runtime::compat::VisitLinears,
+>(
+    model: &mut M,
+    model_dir: &Path,
+    loaded: HashMap<String, Array>,
+    packed: super::PackedLinears,
+    policy: &LoadPolicy,
+) -> Result<(), LoadError> {
+    let snapshot = ParamSnapshot::of(model);
     let report = assign_checked_with_packed(model, loaded, packed, policy, &snapshot)
         .map_err(|e| e.with_quantization_hint(model_dir))?;
     eval_loaded_parameters(model)?;

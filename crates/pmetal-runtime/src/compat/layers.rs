@@ -57,6 +57,36 @@ pub struct LinearQuant {
     pub codebook: Option<Codebook>,
 }
 
+impl LinearQuant {
+    fn project(&self, x: &Array, weight: &Array) -> Array {
+        let product = |w: &Array, scales: &Array, biases: Option<&Array>| {
+            x.quantized_matmul_mode(
+                w,
+                scales,
+                biases,
+                true,
+                self.params.group_size,
+                self.params.bits,
+                self.params.mode,
+            )
+        };
+        // Keep independent decode requests on MLX's batch axis. A 2-D
+        // weight lets MLX flatten [B, 1, K] into [B, K] and switch reduction
+        // kernels as requests join. Singleton axes are broadcast views.
+        if self.params.mode == QuantizedMode::Affine
+            && matches!(x.shape(), [b, 1, _] if *b > 1)
+            && !crate::nn::training::is_training()
+        {
+            return product(
+                &weight.expand_dims(0),
+                &self.scales.expand_dims(0),
+                self.biases.as_ref().map(|b| b.expand_dims(0)).as_ref(),
+            );
+        }
+        product(weight, &self.scales, self.biases.as_ref())
+    }
+}
+
 /// A 4-bit codebook weight format: each weight is `values[code] · absmax`
 /// over its group, the scheme NF4 (Dettmers et al., 2023, §3) uses.
 ///
@@ -554,15 +584,7 @@ impl Linear {
         } else {
             x.as_dtype(quant.dtype.as_i32())
         };
-        let y = x.quantized_matmul_mode(
-            &self.weight.value,
-            &quant.scales,
-            quant.biases.as_ref(),
-            true,
-            quant.params.group_size,
-            quant.params.bits,
-            quant.params.mode,
-        );
+        let y = quant.project(&x, &self.weight.value);
         let y = match &quant.tensor_scale {
             Some(scale) => y.multiply(&scale.as_dtype(y.dtype().as_i32())),
             None => y,
@@ -1519,15 +1541,7 @@ impl Embedding {
         } else {
             x.as_dtype(quant.dtype.as_i32())
         };
-        x.quantized_matmul_mode(
-            &self.weight.value,
-            &quant.scales,
-            quant.biases.as_ref(),
-            true,
-            quant.params.group_size,
-            quant.params.bits,
-            quant.params.mode,
-        )
+        quant.project(&x, &self.weight.value)
     }
 
     /// The table as a dense `[rows, dims]` array, unpacked if it is packed.
@@ -2171,6 +2185,46 @@ mod tests {
         let got = values(&norm.forward(&x));
         for (i, (w, g)) in want.iter().zip(&got).enumerate() {
             assert!((w - *g as f64).abs() < 1e-4, "element {i}: {g} vs {w}");
+        }
+    }
+
+    #[test]
+    fn packed_decode_matches_individual_rows_for_linear_and_tied_head() {
+        random::seed(3201);
+        for (dtype, bits) in [(Dtype::Bfloat16, 4), (Dtype::Float16, 8)] {
+            let mut layer = Linear::new(1024, 2048, false).unwrap();
+            layer.weight.value = layer.weight.value.as_dtype(dtype.as_i32());
+            layer
+                .quantize(QuantParams {
+                    bits,
+                    ..QuantParams::defaults_for(QuantizedMode::Affine)
+                })
+                .unwrap();
+            let table = Embedding {
+                weight: layer.weight.clone(),
+                quant: layer.quant.clone().map(Box::new),
+                neftune_alpha: None,
+            };
+            let x = random::normal(&[8, 1, 1024], dtype);
+            let expected: Vec<_> = (0..8)
+                .flat_map(|i| {
+                    let row = x.slice(&[i, 0, 0], &[i + 1, 1, 1024]);
+                    values(&layer.forward(&row))
+                })
+                .collect();
+            assert!(expected.iter().all(|v| v.is_finite()));
+            for batch in [2, 3, 4, 8] {
+                let input = x.slice(&[0, 0, 0], &[batch, 1, 1024]);
+                for out in [layer.forward(&input), table.as_linear(&input)] {
+                    assert_eq!(out.shape(), &[batch, 1, 2048]);
+                    let actual = values(&out);
+                    let error = actual.iter().zip(&expected).position(|(a, b)| a != b);
+                    assert_eq!(
+                        error, None,
+                        "{bits}-bit batch {batch} first differing logit"
+                    );
+                }
+            }
         }
     }
 

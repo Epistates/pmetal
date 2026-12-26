@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 
 #[cfg(feature = "mcp")]
 use cli::McpClientAction;
-use cli::{Cli, Commands, PluginAction};
+#[cfg(feature = "experimental-plugins")]
+use cli::PluginAction;
+use cli::{Cli, Commands};
 
 /// The gzip-compressed `mlx.metallib` built with the MLX this binary links,
 /// embedded by build.rs. Empty when the build had none.
@@ -65,9 +67,8 @@ fn extract_embedded_metallib(_sha256: &str) -> Option<PathBuf> {
 /// before anything builds its Metal device.
 ///
 /// In order (`pmetal_runtime::metallib::locate`): `PMETAL_METALLIB_PATH`; the
-/// metallib cache's entry for the embedded copy; the file the build produced,
-/// while it exists; an `mlx.metallib` next to the executable, as the release
-/// tarball ships it. Failing those, the embedded copy is written into the
+/// metallib cache's entry for the embedded copy; the release tarball's
+/// `mlx.metallib` next to the executable; the original build file. Failing those, the embedded copy is written into the
 /// cache. Each binary's copy is keyed by MLX revision and content hash, so
 /// installed pmetal versions don't overwrite each other's.
 fn ensure_metallib() {
@@ -867,6 +868,7 @@ async fn tokio_main(
             commands::cluster::run(args.command).await?;
         }
 
+        #[cfg(feature = "experimental-plugins")]
         Commands::Plugin { action } => match action {
             PluginAction::New { name, output } => {
                 let parent = output.unwrap_or_else(|| PathBuf::from("."));

@@ -13,7 +13,7 @@
 //! tokens, `false` for environment observations) so GRPO policy gradients never
 //! reinforce tool outputs.
 
-use pmetal_cache::kv_cache::{CacheMode, KVCache, TurboQuantConfig};
+use pmetal_cache::kv_cache::{CacheMode, KVCache, MambaCache, TurboQuantConfig};
 use pmetal_lora::TrainableModel;
 use pmetal_models::generation::{GenerationConfig, run_cached_prefill_chunks_at};
 use pmetal_models::rl_generation::{BatchedGenerationOutput, BatchedRlConfig, BatchedRlGenerator};
@@ -133,13 +133,15 @@ pub fn sample_completions<M: TrainableModel>(
     let kv_config = cache.config();
 
     let mut generator = BatchedRlGenerator::new(rl_config, kv_config.clone());
-    generator.generate(
-        |input, cache| {
+    let state = model.rollout_state();
+    generator.generate_with_state(
+        |input, cache, state| {
             model
-                .forward_with_cache_last(input, None, Some(cache))
+                .rollout_step(input, cache, state)
                 .map_err(|e| Exception::custom(e.to_string()))
         },
         prompt,
+        state,
     )
 }
 
@@ -217,13 +219,15 @@ pub fn sample_multiturn_trajectories<M: TrainableModel, E: RolloutEnvironment>(
     config: &MultiTurnConfig,
 ) -> Result<Vec<MultiTurnTrajectory>, Exception> {
     let prefill_cache = config.rollout.resolve_cache(model)?;
-    sample_multiturn_with_forward(
-        |input, cache| {
+    let state = model.rollout_state();
+    sample_multiturn_with_state(
+        |input, cache, state| {
             model
-                .forward_with_cache_last(input, None, Some(cache))
+                .rollout_step(input, cache, state)
                 .map_err(|e| Exception::custom(e.to_string()))
         },
         prefill_cache,
+        state,
         prompt,
         env,
         config,
@@ -234,13 +238,35 @@ pub fn sample_multiturn_trajectories<M: TrainableModel, E: RolloutEnvironment>(
 /// empty [`KVCache`] (kept public for custom engines and deterministic tests).
 pub fn sample_multiturn_with_forward<F, E>(
     mut forward_fn: F,
-    mut prefilled: KVCache,
+    prefilled: KVCache,
     prompt: &[u32],
     env: &mut E,
     config: &MultiTurnConfig,
 ) -> Result<Vec<MultiTurnTrajectory>, Exception>
 where
     F: FnMut(&Array, &mut KVCache) -> Result<Array, Exception>,
+    E: RolloutEnvironment,
+{
+    sample_multiturn_with_state(
+        |input, kv, _| forward_fn(input, kv),
+        prefilled,
+        None,
+        prompt,
+        env,
+        config,
+    )
+}
+
+fn sample_multiturn_with_state<F, E>(
+    mut forward_fn: F,
+    mut prefilled: KVCache,
+    mut state: Option<MambaCache>,
+    prompt: &[u32],
+    env: &mut E,
+    config: &MultiTurnConfig,
+) -> Result<Vec<MultiTurnTrajectory>, Exception>
+where
+    F: FnMut(&Array, &mut KVCache, Option<&mut MambaCache>) -> Result<Array, Exception>,
     E: RolloutEnvironment,
 {
     if prompt.is_empty() {
@@ -272,7 +298,7 @@ where
     // Prefill the shared prompt ONCE into `prefilled` and fork per trajectory.
     let prompt_logits =
         run_cached_prefill_chunks_at(prompt, 0, generation.prefill_step_size, |chunk| {
-            forward_fn(chunk, &mut prefilled)
+            forward_fn(chunk, &mut prefilled, state.as_mut())
         })?;
     let initial_last_logits = ops::select_axis(&prompt_logits, prompt_logits.dim(1) - 1, 1);
 
@@ -282,6 +308,7 @@ where
     for traj_idx in 0..config.rollout.num_generations {
         env.reset(traj_idx)?;
         let mut cache = prefilled.fork();
+        let mut state = state.clone();
         let mut last_logits = initial_last_logits.clone();
 
         let mut params = generation.sampling_params();
@@ -318,13 +345,13 @@ where
                     // Commit the final emitted token into the KV cache so a
                     // subsequent observation turn sees the full assistant turn.
                     let input = Array::from_slice(&[token as i32], &[1, 1]);
-                    let logits = forward_fn(&input, &mut cache)?;
+                    let logits = forward_fn(&input, &mut cache, state.as_mut())?;
                     last_logits = ops::select_axis(&logits, 0, 1);
                     break;
                 }
 
                 let input = Array::from_slice(&[token as i32], &[1, 1]);
-                let logits = forward_fn(&input, &mut cache)?;
+                let logits = forward_fn(&input, &mut cache, state.as_mut())?;
                 last_logits = ops::select_axis(&logits, 0, 1);
                 token_arr = sampler.sample(&last_logits);
             }
@@ -358,7 +385,7 @@ where
                         obs_slice,
                         pos,
                         generation.prefill_step_size,
-                        |chunk| forward_fn(chunk, &mut cache),
+                        |chunk| forward_fn(chunk, &mut cache, state.as_mut()),
                     )?;
                     last_logits = ops::select_axis(&obs_logits, obs_logits.dim(1) - 1, 1);
                 }
@@ -466,7 +493,7 @@ mod tests {
             },
         ] {
             let kv_cfg = KVCacheConfig::new(2, 128, 4, 64).with_mode(mode);
-            let cache = KVCache::new(kv_cfg);
+            let cache = KVCache::new(kv_cfg.clone());
             let mut env = TwoTurnToolEnv { resets: 0 };
             let config = MultiTurnConfig {
                 rollout: RolloutConfig {
@@ -502,6 +529,31 @@ mod tests {
             // Prompt [2,3,4] prefilled ONCE (len=3), then each of 2 trajectories
             // prefills ONLY its 2 observation tokens [10,11] (len=2).
             assert_eq!(*chunk_lens.borrow(), vec![3, 2, 2]);
+
+            // Each trajectory must start with exactly the prompt's state.
+            // Subsequent tool and policy tokens advance the same trajectory.
+            let mut staged = Vec::new();
+            let hybrid = sample_multiturn_with_state(
+                |input, kv, state| {
+                    let entry = state.unwrap().get_mut(0).unwrap();
+                    let seen = entry.ssm_state.as_ref().map_or(0, |x| x.dim(1));
+                    staged.push(seen);
+                    let n = seen + input.dim(1);
+                    entry.ssm_state = Some(Array::from_slice(&vec![0f32; n as usize], &[1, n]));
+                    counting_model(input, kv)
+                },
+                KVCache::new(kv_cfg),
+                Some(MambaCache::new(1)),
+                &[2, 3, 4],
+                &mut env,
+                &config,
+            )
+            .unwrap();
+            assert_eq!(hybrid.len(), 2);
+            assert_eq!(staged[0], 0);
+            let halfway = staged.len().div_ceil(2);
+            assert_eq!(staged[1], 3);
+            assert_eq!(&staged[1..halfway], &staged[halfway..]);
 
             for t in &trajs {
                 // Turn 0 assistant: [5, 6] (stops on 6)

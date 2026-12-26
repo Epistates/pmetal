@@ -33,15 +33,107 @@ Loaded from the Hugging Face Hub or a local directory; the architecture is detec
 | Nemotron-H, Nemotron 3 | `NemotronH` | hybrid Mamba-2 and attention (Nemotron 3 Nano and Super, Nemotron-H 4B to 12B) | `nemotron_h`, `nemotronh`, `nemotron-h` |
 | GPT-OSS | `GptOss` | 20B, 120B | `gpt_oss`, `gptoss`, `gpt-oss` |
 | Inkling 2 | `Inkling2` | 2-Mini, 2-Mini-Base; image input | `inkling2`, `inkling2_text`, `inkling2_loop`, `inkling2_loop_text` |
+| Muse Glimmer | `MuseGlimmer` | 1.5 30B text, images and video frames with gated local and global attention. Requires the checkpoint template for chat. `--no-thinking` hides reasoning but still uses generation tokens. | `muse_glimmer`, `muse_glimmer_text` |
 | Nanbeige | `Nanbeige` | looped decoder (`Nanbeige4.3-3B`) | `nanbeige` |
 | LFM3 | `Lfm3` | hybrid short-conv + sliding/full attention (`LFM3-1.7B`) | `lfm3` |
 | MiniCPM5 MoE | `MiniCpm5MoE` | gated-attention sparse MoE (`MiniCPM5-15B-A2.5B`, MLX & HF) | `minicpm5_moe` |
+| LFM2 / LFM2.5 | `Lfm2` | Dense short convolution and grouped-query attention. Verified packed 4-bit inference on LFM2.5-1.2B-Instruct. | `lfm2` |
 | LFM2 MoE | `Lfm2Moe` | hybrid short-conv + GQA attention + sparse MoE (`LFM2.5-24B-A2B`); optional SSD/NVMe expert offloading | `lfm2_moe`, `lfm2moe`, `lfm2_5_moe` |
 | Flint | `Flint` | sparse MoE + GQA (`Flint 40B-A2.5B`); optional SSD/NVMe expert offloading | `flint`, `flint_moe` |
-| MiniMax M3 | `MiniMaxM3` | hybrid lightning/GQA attention + QK-norm + sparse MoE (`MiniMax-M3.1-Flash`); optional SSD/NVMe expert offloading | `minimax_m3`, `minimax_m3_text`, `minimax_m3_flash` |
-| Step 5 | `Step5` | GQA + sparse MoE + optional sliding window (`Step-5-Preview`); optional SSD/NVMe expert offloading | `step5`, `step5_text`, `step5_preview` |
+| MiniMax M3 | `MiniMaxM3` | hybrid lightning/GQA or M3.1 Flash sparse text attention with MoE | `minimax_m3`, `minimax_m3_text`, `minimax_m3_flash`, `minimax_m3_vl` |
+| Step 5 | `Step5` | GQA + sparse MoE + optional sliding window (compatible text layouts only); optional SSD/NVMe expert offloading | `step5`, `step5_text`, `step5_preview` |
+
+MiniMax M3.1 Flash supports causal text with a standard full-history cache. The loader accepts dense and MLX-converted weights and the release’s mixed MXFP8/NVFP4 format. Mixed weights stay packed. To stream NVFP4 routed experts directly, pass the same local model directory to `--model` and `--experts-dir` for inference or serving. Vision inputs and external masks are unsupported. Verification covers miniature checkpoints and one full-width released expert. Full-scale inference remains unverified.
+
+The released Step-5-Preview wrapper and its extracted text tower need per-layer rotary bases and head-wise attention gates. See the [configuration and generation checks](../audits/implementation.md#model-coverage).
 
 The Clef decision models (`pmetal decide`, `POST /v1/systemone`) run natively on Qwen3 and Qwen3.5 backbones (and Qwen4-MoE via `DynamicModel::forward_hidden_media`), and fall back to `DynamicModel::forward_hidden` for other architectures.
+
+### SSD decoder layer streaming
+
+For dense Llama, Mistral, Qwen2, Qwen3 and Muse Glimmer text decoders, `--resident-layers N` keeps the first N layers in memory. Each forward pass reads the remaining layers from the original safetensors checkpoint. The default omits streaming. Set N to zero to stream every layer, or choose a value below the decoder depth.
+
+```sh
+MODEL=/path/to/Qwen3-0.6B-4bit
+pmetal infer --model "$MODEL" --resident-layers 14 --prompt "Explain gravity."
+pmetal serve --model "$MODEL" --resident-layers 14
+```
+
+To select the split automatically, use `--auto-layers` instead of `--resident-layers`. Add `--target-ram-gb` to set a smaller budget than the Metal device’s recommended working set.
+
+```sh
+pmetal infer --model "$MODEL" --auto-layers --prompt "Explain gravity."
+pmetal serve --model "$MODEL" --auto-layers --target-ram-gb 12 --max-seq-len 4096
+```
+
+The planner reserves 20% headroom and estimates the dense KV cache at four bytes per scalar for the requested context. It accounts for alignment in both prefetch buffers. It keeps the largest prefix that fits, including all layers when possible. If no split fits, reduce the context or the number of active sequences, or increase the budget. The budget guides placement and does not enforce an operating-system memory limit.
+
+For serving, each continuous-batching slot gets a cache allowance. In automatic mode the RAM prefix cache defaults to disabled. Set `--prefix-cache-mb` to reserve a bounded cache before planning. Specifying only a positive `--prefix-cache-entries` reserves 2 GiB.
+
+Budget memory for embeddings, the final norm and output head, the KV cache, activations, resident layers and two aligned layer buffers. The reader prefetches one layer ahead. Streaming trades extra disk reads per token for lower weight residency. No repacking is required.
+
+For Muse Glimmer, text inference reads the language tower from the original multimodal checkpoint. It preserves the sliding and global attention schedule and supports the `language_model.model.layers.N` and `model.language_model.layers.N` namespaces. Images and video frames can use the same streamed decoder.
+
+The loader accepts standard `model.layers.N` or `layers.N` names with floating-point weights or compatible MLX packed projections. Inference uses the shared GPU decoder and serial layer execution. Use a fused checkpoint for adapted weights. Runtime adapters, FP8 conversion, in-situ quantization, ANE, draft models and MTP are unavailable in this mode. Glimmer images and video frames are the only supported media inputs with dense streaming.
+
+Rust callers can use `DynamicModel::load_with_layer_budget(path, bytes, context, sequences)` to obtain the model and the selected plan, or `DynamicModel::load_layer_streamed(path, n)` for explicit placement and inspect `layer_stream_stats()`. Streamed layers contain placeholders between forwards. Use a fully loaded model for training, editing or export.
+
+### Muse Glimmer images and video
+
+Use the original multimodal directory with its tokenizer and chat template. Pass one `--image` flag per file in prompt order.
+
+```sh
+pmetal infer --model "$GLIMMER" --image photo.png --prompt "What does the sign say?" --auto-layers --target-ram-gb 12
+```
+
+The Glimmer 1.5 processor uses RGB, Lanczos resizing and a cap of 4,096 merged tokens per image. Each group of four 14×14 patches produces one image token. Budget context for the images, chat template, reasoning and answer. For video, pass a directory of extracted frames in natural filename order and specify the rate of those frames. PMetal does not decode video containers.
+
+```sh
+pmetal infer --model "$GLIMMER" --video frames --video-fps 30 --prompt "What changes in this clip?" --auto-layers
+```
+
+The capability report reads placeholder IDs from `config.json`. Video requires a distinct unsigned 32-bit `video_token_id` and compatible `video_processor` settings in `processor_config.json`. Still images work without those video settings. The CLI checks the expanded prompt plus requested output against the checkpoint context. HTTP caps output at the remaining space in the smaller of the server and model contexts.
+
+The released processor samples uniformly at a target of two frames per second, up to 600 frames. It assumes 24 fps if the source rate is missing. Each pair uses the first frame’s timestamp and up to 256 merged tokens. A single frame is repeated. The encoder processes up to 4,096 merged tokens per batch. All pairs still count toward the context limit, so shorten the clip or increase the context for long inputs.
+
+With `--auto-layers`, the CLI inspects image dimensions and estimates memory for the vision weights, temporary arrays for the largest encoder batch and the projected rows for all media. It streams the vision blocks from the original shards if the resident encoder would exceed the budget. It releases the encoder before loading the decoder and accounts for the retained media features and prompt embeddings. Text-only CLI prompts skip the vision reservation.
+
+The server [checks source frames](../cli/serve.md) before sampling and decodes only the selected frames. When resizing reduces the pixel count, it downsizes each decoded frame on the CPU before queueing it for the model. The CLI keeps paths until the corresponding batch is needed. Both paths look up text embeddings only for the non-media positions of mixed prompts.
+
+The server can receive images and video after the decoder is loaded. Automatic placement reserves space for the encoder and a serial media request up to the configured context, with at most 4,096 merged tokens per encoder batch. The planner chooses the split that keeps the most decoder layers resident. When two splits keep the same number, it prefers resident vision blocks to avoid extra reads. The server loads the encoder lazily on the first media request. A streamed encoder keeps its patch embedder, adapter and output projection resident and reads each vision block once per encoder batch using two page-aligned buffers. The estimate includes promoted BF16 matrices. Actual memory also depends on allocator behavior, image decoding and attention kernels.
+
+Rust callers can use `GlimmerVision::load_with_budget(path, bytes, counts)` for a sequence of batch token counts from `GlimmerMedia::batch_counts` or `GlimmerVision::load_streamed(path)` to force streaming. Inspect `stream_stats()` for block reads. Set `AutoResidencyOptions::reserve_glimmer_vision` for a shared decoder and load its encoder with `GlimmerVision::load_for_decoder`.
+
+### SSD expert streaming
+
+For automatic placement on a compatible MoE checkpoint, use the original local model directory.
+
+```sh
+MODEL=/path/to/Qwen4-35B-A3B-MLX-4bit
+pmetal infer --model "$MODEL" --auto-layers --target-ram-gb 8 --prompt "Explain sparse routing."
+pmetal serve --model "$MODEL" --auto-layers --target-ram-gb 8 --max-seq-len 4096
+```
+
+PMetal reads tensor headers and estimates the cost of resident weights and KV state for each active sequence. It leaves 20% headroom. When space is tight it first tries streaming per-layer embedding tables, respecting `--ple-offload`. If the experts still exceed the budget it streams routed experts and divides the remaining space between read buffers and a cache of whole expert records. This preserves the model’s routing decisions. Use `--expert-cache-mb` to cap that cache or set it to zero to disable caching.
+
+Automatic placement skips the SSD speed probe, so speculative expert prefetch stays off unless requested with `--expert-prefetch on`. The planner reserves space for two additional routes when prefetch is enabled.
+
+The same serving slot and RAM prefix cache rules apply as for dense placement. A budget too small for the base weights, KV state and minimum read buffers fails before weight loading. Actual memory use can vary with activations, allocator behavior and file-backed pages. Rust callers can use `DynamicModel::load_auto_resident(path, bytes, context, sequences, options)` for either placement strategy.
+
+To force expert streaming, point both `--model` and `--experts-dir` at the original local directory. This works with `infer` and `serve` and requires no second copy of the weights.
+
+```sh
+MODEL=/path/to/Qwen4-35B-A3B-MLX-4bit
+pmetal infer --model "$MODEL" --experts-dir "$MODEL" --prompt "Explain sparse routing."
+```
+
+PMetal reads routed experts from `model.safetensors` or the shards named in `model.safetensors.index.json`. Attention, routers and shared experts still need resident memory. This option does not stream whole decoder layers on dense models.
+
+- Dense expert weights can use F16, BF16 or F32 in supported split, stacked or fused layouts.
+- Split or stacked MLX projections can use affine 2/4/8-bit, MXFP4, MXFP8 or NVFP4 with compatible groups and sidecars. The general reader requires a uniform expert encoding. MiniMax M3.1 Flash has a dedicated mixed MXFP8/NVFP4 reader.
+- Packed fused projections, missing sidecars and unsupported layouts fail at attachment. For checkpoints supported by [pack-experts](../cli/pack-experts.md), you can also supply a separate packed directory.
+
+See the [checkpoint and fixture checks](../audits/implementation.md#direct-ssd-expert-streaming) for the extent of verification.
 
 ### Not supported yet
 
@@ -57,14 +149,14 @@ A `model_type` maps to exactly one architecture above or to none, so a family th
 | DeepSeek V1 | `deepseek` | plain attention, not multi-head latent attention |
 | GLM | `glm4`, `glm5_next` | not implemented (`glm4_moe`, `glm4_moe_lite`, and `glm_moe_dsa` are supported) |
 | Kimi | `kimi_k2`, `kimi_k25`, `kimi_k3`, `kimi_k31`, `kimi_linear`, `kimi_vl` | not implemented |
-| MiniMax | `minimax`, `minimax_m2`, `minimax_m25`, `minimax_m3_vl`, `minimax_text_01` | not implemented (plain `minimax_m3` text checkpoints are supported) |
+| MiniMax | `minimax`, `minimax_m2`, `minimax_m25`, `minimax_text_01` | not implemented (plain `minimax_m3` text checkpoints are supported) |
 | Gemma 3n, Gemma 4 assistant, PaliGemma, embedding Gemma | `gemma3n`, `gemma4_assistant`, `gemma4_unified_assistant`, `paligemma`, `embedding_gemma2` | different architectures or speculative drafters (`--draft-model`) |
 | Phi-1, Phi-2, Phi-3.5-MoE, Phi multimodal | `phi`, `phimoe`, `phi3small`, `phi3_v`, `phi4mm`, `phi4_multimodal` | different architectures |
 | Granite variants | `granite_swa`, `granitemoe_swa`, `granite_switch`, `granite_speech`, `granite4_vision`, `granite_vision`, `granite_docling`, `granite_docling_text` | sliding-window, speech and vision variants |
 | Nemotron-H Omni and Puzzle, Nemotron | `nemotron_h_omni`, `nemotron_h_puzzle`, `nemotron` | different architectures |
-| LFM2 dense / VL, LFM3 multimodal, Ling / Ring (Bailing), Molmo 3, Amazon Ergo | `lfm2`, `lfm2_vl`, `lfm3_vl`, `lfm3_omni`, `lfm3_audio`, `bailing_moe*`, `bailing_hybrid`, `molmo3`, `ergo` | not implemented (`lfm2_moe` and `lfm3` text checkpoints are supported) |
+| LFM2 VL, LFM3 multimodal, Ling / Ring (Bailing), Molmo 3, Amazon Ergo | `lfm2_vl`, `lfm3_vl`, `lfm3_omni`, `lfm3_audio`, `bailing_moe*`, `bailing_hybrid`, `molmo3`, `ergo` | not implemented (`lfm2_moe` and `lfm3` text checkpoints are supported) |
 
-The same is true of the rest of the Hub's trending families (MiMo, Hunyuan, OLMo, SmolLM3, EXAONE, Apertus, Falcon, ERNIE 4.5, Mamba/Jamba and others): a `model_type` outside the tables above is refused, not guessed. (`Step 5` checkpoints with `step5`, `step5_text`, or `step5_preview` are supported.)
+The same is true of the rest of the Hub's trending families (MiMo, Hunyuan, OLMo, SmolLM3, EXAONE, Apertus, Falcon, ERNIE 4.5, Mamba/Jamba and others): a `model_type` outside the tables above is refused, not guessed.
 
 Quantized checkpoints load packed: MLX-quantized checkpoints (affine, mxfp4, nvfp4, mxfp8), NVIDIA ModelOpt NVFP4 and FP8, and gpt-oss MXFP4.
 
@@ -99,7 +191,7 @@ to export DFlash draft checkpoints for the dedicated `pmetal dflash` runtime.
 
 ## LoRA / QLoRA Training Support
 
-LoRA and QLoRA apply to every architecture the dispatcher loads (the table above). QLoRA (`--quantization nf4|fp4|mxfp4|int8` on the CLI and in `pmetal-lora` / `pmetal-trainer`) packs the same model LoRA trains and attaches the adapters to it, with sequence packing, gradient checkpointing and the fused optimizer. The LM head, MoE routers and routed experts stay as loaded; LoRA adapts the routed experts of Qwen3-MoE, Qwen3Next (Qwen 3.5 / 3.6 MoE), DeepSeek and Nemotron-H, one adapter per expert. Adapters are written as a PEFT directory (`adapter_model.safetensors` and `adapter_config.json`).
+Training coverage varies by architecture. Dense LFM2 and LFM2.5 currently support inference only. QLoRA (`--quantization nf4|fp4|mxfp4|int8` on the CLI and in `pmetal-lora` / `pmetal-trainer`) packs the same model LoRA trains and attaches the adapters to it, with sequence packing, gradient checkpointing and the fused optimizer. The LM head, MoE routers and routed experts stay as loaded; LoRA adapts the routed experts of Qwen3-MoE, Qwen3Next (Qwen 3.5 / 3.6 MoE), DeepSeek and Nemotron-H, one adapter per expert. Adapters are written as a PEFT directory (`adapter_model.safetensors` and `adapter_config.json`).
 
 | Model kind | Command |
 |------------|---------|

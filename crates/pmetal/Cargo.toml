@@ -17,11 +17,10 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [features]
-# `distributed` is on-by-default so a stock `pmetal` binary ships the
-# `pmetal cluster` subcommand and the trainer's `--distributed-auto` flag.
-# Library consumers who don't want libp2p in their dependency tree can
-# opt out via `pmetal = { version = "x", default-features = false, features = [...] }`.
-default = ["cli", "dashboard", "trainer", "lora", "merge", "vocoder", "speech", "image", "music", "video", "ane", "distributed"]
+# Text training and inference by default. Release installers opt into the complete product.
+default = ["cli", "trainer", "lora", "merge", "ane"]
+product = ["full", "dashboard", "serve", "mcp"]
+experimental-plugins = ["cli", "pmetal-runtime/experimental-plugins"]
 
 # Foundation crates (no MLX dependency)
 core = ["dep:pmetal-core"]
@@ -29,7 +28,7 @@ gguf = ["dep:pmetal-gguf", "core"]
 metal = ["dep:pmetal-metal", "core"]
 hub = ["dep:pmetal-hub", "core"]
 supervisor = ["dep:pmetal-supervisor", "core"]
-distributed = ["dep:pmetal-distributed", "pmetal-trainer?/distributed"]
+distributed = ["dep:pmetal-distributed", "pmetal-trainer?/distributed", "pmetal-serve?/distributed"]
 
 # Runtime-dependent crates
 runtime = ["dep:pmetal-runtime", "core", "metal"]
@@ -146,7 +145,8 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 # Parquet fixtures for the dataset commands
-arrow = { workspace = true }
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
 parquet = { workspace = true }
 # Fail every test at the bridge op that throws (pmetal-runtime `strict-errors`).
 pmetal-runtime = { workspace = true, features = ["strict-errors"] }

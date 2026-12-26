@@ -180,7 +180,7 @@ where
         ));
     }
     crate::loader::load_prepared(model, model_dir, &policy, |weights, packed| {
-        packed.rename(|module| qwen_vl_text_key(module).unwrap_or_else(|| module.to_string()));
+        packed.rename(|module| qwen_vl_text_key(module).unwrap_or_else(|| module.to_string()))?;
         Ok(weights
             .into_iter()
             .filter_map(|(k, v)| qwen_vl_text_key(&k).map(|nk| (nk, v)))
@@ -227,7 +227,7 @@ fn load_with_stacked_experts_filtered_vl<M: ModuleParametersExt + VisitLinears>(
             let weights = if remap_vl_keys {
                 packed.rename(|module| {
                     qwen_vl_text_key(module).unwrap_or_else(|| module.to_string())
-                });
+                })?;
                 weights
                     .into_iter()
                     .filter_map(|(k, v)| qwen_vl_text_key(&k).map(|nk| (nk, v)))
@@ -361,6 +361,14 @@ fn unwrap_text_config(config_content: &str) -> Result<std::borrow::Cow<'_, str>,
         {
             obj.entry("tie_word_embeddings")
                 .or_insert_with(|| tie.clone());
+        }
+        // MiniMax's sparse tower declares only a class. Retain the wrapper
+        // identity across serialization instead of defaulting to hybrid M3.
+        if config_json["model_type"] == "minimax_m3_vl"
+            && let Some(obj) = text.as_object_mut()
+        {
+            obj.entry("model_type")
+                .or_insert_with(|| config_json["model_type"].clone());
         }
         let inner = serde_json::to_string(&text).map_err(|e| Exception::custom(e.to_string()))?;
         Ok(std::borrow::Cow::Owned(inner))
@@ -698,12 +706,16 @@ define_dynamic_model! {
     Qwen4Exp(Qwen4ExpForCausalLM) { moe_offload: true },
     /// Thinking Machines Inkling 2 / Inkling 2 Loop (`inkling2`, `inkling2_loop`).
     Inkling2(Inkling2ForCausalLM) { moe_offload: true },
+    /// Muse Glimmer text tower.
+    MuseGlimmer(MuseGlimmerForCausalLM) { moe_offload: false },
     /// Nanbeige looped GQA decoder (`nanbeige`).
     Nanbeige(NanbeigeForCausalLM) { moe_offload: false },
     /// Liquid AI LFM3 hybrid short-convolution and sliding/full attention (`lfm3`).
     Lfm3(Lfm3ForCausalLM) { moe_offload: false },
     /// OpenBMB MiniCPM5-MoE gated-attention sparse MoE decoder (`minicpm5_moe`).
     MiniCpm5MoE(MiniCpm5MoeForCausalLM) { moe_offload: true },
+    /// Dense LFM2 and LFM2.5 share the conv/GQA stack without routers.
+    Lfm2(Lfm2MoeForCausalLM) { moe_offload: false },
     /// Liquid AI LFM2-MoE / LFM2.5-24B-A2B hybrid conv/attention + sparse MoE (`lfm2_moe`).
     Lfm2Moe(Lfm2MoeForCausalLM) { moe_offload: true },
     /// Flint 40B-A2.5B sparse MoE + GQA decoder (`flint`).
@@ -779,7 +791,10 @@ impl ModelArchitecture {
             }
             Self::Mistral => round_trip!(MistralConfig, config_content),
             Self::Phi | Self::Phi4 => round_trip!(PhiConfig, config_content),
-            Self::DeepSeek => round_trip!(DeepSeekConfig, config_content),
+            Self::DeepSeek => {
+                serde_json::to_value(DeepSeekConfig::from_config_json(config_content)?)
+                    .map_err(|e| Exception::custom(e.to_string()))
+            }
             Self::Cohere => round_trip!(CohereConfig, config_content),
             Self::Granite => serde_json::to_value(GraniteConfig::from_config_json(config_content)?)
                 .map_err(|e| Exception::custom(e.to_string())),
@@ -815,9 +830,23 @@ impl ModelArchitecture {
                     .map_err(|e| Exception::custom(e.to_string()))?;
                 serde_json::to_value(&parsed).map_err(|e| Exception::custom(e.to_string()))
             }
+            Self::MuseGlimmer => {
+                let c: MuseGlimmerConfig =
+                    json5::from_str(&nested).map_err(|e| Exception::custom(e.to_string()))?;
+                c.validate()?;
+                serde_json::to_value(c).map_err(|e| Exception::custom(e.to_string()))
+            }
             Self::Nanbeige => round_trip!(NanbeigeConfig, config_content),
             Self::Lfm3 => round_trip!(Lfm3Config, config_content),
             Self::MiniCpm5MoE => round_trip!(MiniCpm5MoeConfig, config_content),
+            Self::Lfm2 => {
+                let mut normalized =
+                    serde_json::to_value(Lfm2MoeConfig::from_dense_json(config_content)?)
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                // Re-reading the effective width must not apply SwiGLU rounding twice.
+                normalized["block_auto_adjust_ff_dim"] = false.into();
+                Ok(normalized)
+            }
             Self::Lfm2Moe => round_trip!(Lfm2MoeConfig, config_content),
             Self::Flint => round_trip!(FlintConfig, config_content),
             Self::MiniMaxM3 => round_trip!(MiniMaxM3Config, &nested),
@@ -878,8 +907,8 @@ macro_rules! dispatch_grad_checkpoint_models {
         dispatch_groups!($self;
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next,
-                Gemma, Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, Nanbeige,
-                Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5
+                Gemma, Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, MuseGlimmer, Nanbeige,
+                Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5
             ] => |m| {
                 let $f = $($borrow)+ m.model.grad_checkpoint;
                 $res
@@ -1316,6 +1345,220 @@ impl std::fmt::Debug for DynamicModel {
 }
 
 impl DynamicModel {
+    /// Load a text decoder with the first `resident` layers in memory and
+    /// the remaining layers read from local safetensors on every forward.
+    /// This model is for serial inference only. Its streamed parameters are
+    /// placeholders outside forward calls and cannot be saved or fine-tuned.
+    pub fn load_layer_streamed(dir: impl AsRef<Path>, resident: usize) -> Result<Self, Exception> {
+        let dir = dir.as_ref();
+        let (model, reader) = Self::open_dense_decoder(dir)?;
+        model.install_dense_stream(dir, reader, resident)
+    }
+
+    fn open_dense_decoder(
+        dir: &Path,
+    ) -> Result<(Self, crate::SafetensorsLayerStreamer), Exception> {
+        let raw = std::fs::read_to_string(dir.join("config.json"))
+            .map_err(|e| Exception::custom(e.to_string()))?;
+        let arch = resolve_architecture(&raw)?;
+        let supported = match arch {
+            ModelArchitecture::MuseGlimmer => true,
+            ModelArchitecture::Llama
+            | ModelArchitecture::Mistral
+            | ModelArchitecture::Qwen2
+            | ModelArchitecture::Qwen3 => !has_vision_config(&raw),
+            _ => false,
+        };
+        if !supported {
+            return Err(Exception::custom(format!(
+                "layer streaming requires a supported dense text decoder, got {arch}"
+            )));
+        }
+        let reader = if arch == ModelArchitecture::MuseGlimmer {
+            crate::SafetensorsLayerStreamer::open_filtered(
+                dir,
+                MuseGlimmerForCausalLM::is_text_tensor,
+            )
+        } else {
+            crate::SafetensorsLayerStreamer::open(dir)
+        }
+        .map_err(|e| Exception::custom(e.to_string()))?;
+        Ok((Self::from_config(&raw)?, reader))
+    }
+
+    /// Load a dense safetensors decoder under an estimated working-set budget.
+    /// Reserve full-precision cache capacity for each active sequence and 20%
+    /// headroom. If all layers fit, use ordinary packed resident inference.
+    pub fn load_with_layer_budget(
+        dir: impl AsRef<Path>,
+        budget_bytes: u64,
+        context: usize,
+        sequences: usize,
+    ) -> Result<(Self, crate::LayerResidencyPlan), Exception> {
+        Self::load_budgeted_decoder(dir.as_ref(), budget_bytes, context, sequences, false)
+    }
+
+    pub(crate) fn load_budgeted_decoder(
+        dir: &Path,
+        budget_bytes: u64,
+        context: usize,
+        sequences: usize,
+        reserve_vision: bool,
+    ) -> Result<(Self, crate::LayerResidencyPlan), Exception> {
+        Self::prepare_budgeted_decoder(dir, budget_bytes, context, sequences, reserve_vision)?()
+    }
+
+    // Keep the validated split, shard index and lazy template together. A
+    // serial encoder can run and drop its weights before this loader executes.
+    pub(crate) fn prepare_budgeted_decoder(
+        dir: &Path,
+        budget_bytes: u64,
+        context: usize,
+        sequences: usize,
+        reserve_vision: bool,
+    ) -> Result<impl FnOnce() -> Result<(Self, crate::LayerResidencyPlan), Exception> + '_, Exception>
+    {
+        if context == 0 || sequences == 0 || budget_bytes == 0 {
+            return Err(Exception::custom(
+                "layer budget, context and sequence count must be positive",
+            ));
+        }
+        let (model, reader) = Self::open_dense_decoder(dir)?;
+        let cache = model.decode_cache_config(context);
+        // Use the unquantized cache layout, even if a later policy selects
+        // compressed KV. The lazy model template has F32 parameters.
+        let mut kv = 0u64;
+        for i in 0..cache.num_layers {
+            let (heads, k, v) = cache.layer_shape(i);
+            let len = cache.sliding_window_for(i).unwrap_or(context).min(context);
+            let bytes = [heads, len, sequences, 4]
+                .into_iter()
+                .try_fold(k as u64 + v as u64, |n, m| n.checked_mul(m as u64));
+            kv = bytes
+                .and_then(|n| n.checked_add(kv))
+                .ok_or_else(|| Exception::custom("decoder KV budget overflow"))?;
+        }
+        let vision = if reserve_vision && matches!(model, Self::MuseGlimmer(_)) {
+            let raw = std::fs::read_to_string(dir.join("config.json"))
+                .map_err(|e| Exception::custom(e.to_string()))?;
+            if has_vision_config(&raw) {
+                crate::architectures::glimmer_vision::VisionFootprint::for_server(dir, context)?
+            } else {
+                Default::default()
+            }
+        } else {
+            Default::default()
+        };
+        // Decoder layers are used every token. Prefer the split keeping
+        // more of those resident, then avoid image I/O on ties.
+        let mut plan = reader.plan_residency(kv.saturating_add(vision.resident), budget_bytes);
+        let mut stream_vision = false;
+        if vision.streamed < vision.resident && (!plan.fits() || plan.streamed_layers > 0) {
+            let alt = reader.plan_residency(kv.saturating_add(vision.streamed), budget_bytes);
+            if !plan.fits() || (alt.fits() && alt.resident_layers > plan.resident_layers) {
+                plan = alt;
+                stream_vision = true;
+            }
+        }
+        let vision_bytes = if stream_vision {
+            vision.streamed
+        } else {
+            vision.resident
+        };
+        if !plan.fits() {
+            return Err(Exception::custom(format!(
+                "no layer split fits: minimum {} bytes including {} bytes of KV and {vision_bytes} bytes for vision, usable {} bytes after headroom. Reduce context or concurrent slots, or increase the memory budget",
+                plan.peak_working_set_bytes, kv, plan.usable_budget_bytes
+            )));
+        }
+        tracing::info!(
+            resident_layers = plan.resident_layers,
+            streamed_layers = plan.streamed_layers,
+            kv_bytes = kv,
+            stream_vision,
+            vision_bytes,
+            estimated_peak_bytes = plan.peak_working_set_bytes,
+            usable_bytes = plan.usable_budget_bytes,
+            ssd_bytes_per_pass = plan.ssd_bytes_per_pass,
+            "Dense decoder residency plan"
+        );
+        Ok(move || {
+            let mut loaded = if plan.streamed_layers == 0 {
+                drop(reader);
+                drop(model);
+                Self::load_with_options(
+                    dir,
+                    DynamicModelLoadOptions {
+                        keep_quantized: true,
+                        ..Default::default()
+                    },
+                )?
+            } else {
+                model.install_dense_stream(dir, reader, plan.resident_layers)?
+            };
+            if let Self::MuseGlimmer(m) = &mut loaded {
+                m.model.stream_vision = stream_vision;
+            }
+            Ok((loaded, plan))
+        })
+    }
+
+    fn install_dense_stream(
+        mut self,
+        dir: &Path,
+        reader: crate::SafetensorsLayerStreamer,
+        resident: usize,
+    ) -> Result<Self, Exception> {
+        let policy = self.architecture().load_policy().keeping_quantized(true);
+        macro_rules! install {
+            ($model:ident) => {{
+                let stream = crate::dense_stream::DenseStream::prepare(
+                    dir,
+                    reader,
+                    &mut $model.model.layers,
+                    resident,
+                    &policy,
+                )?;
+                let tail = $model.model.layers.split_off(resident);
+                crate::loader::load_prepared_filtered(
+                    $model,
+                    dir,
+                    &policy,
+                    &[],
+                    |k| stream.keep(k),
+                    |w, _| Ok(w),
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                $model.model.layers.extend(tail);
+                $model.model.stream = Some(stream);
+            }};
+        }
+        match &mut self {
+            Self::Llama(m) => install!(m),
+            Self::Mistral(m) => install!(m),
+            Self::Qwen2(m) => install!(m),
+            Self::Qwen3(m) => install!(m),
+            Self::MuseGlimmer(m) => m.load_streamed_weights(dir, &policy, reader, resident)?,
+            _ => return Err(Exception::custom("unsupported streamed decoder")),
+        }
+        Ok(self)
+    }
+
+    /// Completed decoder-layer reads since this streamed model was opened.
+    pub fn layer_stream_stats(&self) -> Option<crate::LayerStreamStats> {
+        let stream = match self {
+            Self::Llama(m) => &m.model.stream,
+            Self::Mistral(m) => &m.model.stream,
+            Self::Qwen2(m) => &m.model.stream,
+            Self::Qwen3(m) => &m.model.stream,
+            Self::MuseGlimmer(m) => &m.model.stream,
+            _ => return None,
+        };
+        stream.as_ref().map(|s| s.reader.stats())
+    }
+}
+
+impl DynamicModel {
     fn init_post_load_fast_paths(&mut self) -> Result<(), Exception> {
         match self {
             Self::GptOss(model) => model.init_stacked_moe(),
@@ -1405,9 +1648,9 @@ impl DynamicModel {
             ModelArchitecture::Phi4 => {
                 simple_new!(PhiConfig, PhiForCausalLM::new, config_content, Phi4)
             }
-            ModelArchitecture::DeepSeek => {
-                simple_new!(DeepSeekConfig, DeepSeek::new, config_content, DeepSeek)
-            }
+            ModelArchitecture::DeepSeek => Ok(Self::DeepSeek(DeepSeek::new(
+                DeepSeekConfig::from_config_json(config_content)?,
+            )?)),
             ModelArchitecture::Cohere => {
                 simple_new!(CohereConfig, CohereForCausalLM::new, config_content, Cohere)
             }
@@ -1466,6 +1709,15 @@ impl DynamicModel {
                 let text_cfg = cfg.text_config.unwrap_or_default();
                 Ok(Self::Inkling2(Inkling2ForCausalLM::new(text_cfg)?))
             }
+            ModelArchitecture::MuseGlimmer => {
+                let effective = unwrap_text_config(config_content)?;
+                simple_new!(
+                    MuseGlimmerConfig,
+                    MuseGlimmerForCausalLM::new,
+                    &effective,
+                    MuseGlimmer
+                )
+            }
             ModelArchitecture::Nanbeige => {
                 simple_new!(
                     NanbeigeConfig,
@@ -1485,6 +1737,9 @@ impl DynamicModel {
                     MiniCpm5MoE
                 )
             }
+            ModelArchitecture::Lfm2 => Ok(Self::Lfm2(Lfm2MoeForCausalLM::new(
+                Lfm2MoeConfig::from_dense_json(config_content)?,
+            )?)),
             ModelArchitecture::Lfm2Moe => {
                 simple_new!(
                     Lfm2MoeConfig,
@@ -1592,7 +1847,7 @@ impl DynamicModel {
                             crate::architectures::llama4::sanitize_key(&format!("{module}.weight"))
                                 .and_then(|key| key.strip_suffix(".weight").map(str::to_owned))
                                 .unwrap_or_else(|| module.to_string())
-                        });
+                        })?;
                         Ok(crate::architectures::llama4::sanitize_checkpoint(weights))
                     },
                 )
@@ -1780,18 +2035,20 @@ impl DynamicModel {
                     .into_iter()
                     .filter_map(|(key, value)| Some((gemma_text_key(&key)?, value)))
                     .collect();
-                packed.rename(|module| {
-                    let module = gemma_text_key(&format!("{module}.weight"))
-                        .and_then(|key| key.strip_suffix(".weight").map(str::to_owned))
-                        .unwrap_or_else(|| module.to_string());
-                    // `model.layers.3.…` is `model.layers.gemma2.3.…` in the tree.
-                    match module.strip_prefix("model.layers.") {
-                        Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => {
-                            format!("model.layers.{layer_kind}.{rest}")
+                packed
+                    .rename(|module| {
+                        let module = gemma_text_key(&format!("{module}.weight"))
+                            .and_then(|key| key.strip_suffix(".weight").map(str::to_owned))
+                            .unwrap_or_else(|| module.to_string());
+                        // `model.layers.3.…` is `model.layers.gemma2.3.…` in the tree.
+                        match module.strip_prefix("model.layers.") {
+                            Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => {
+                                format!("model.layers.{layer_kind}.{rest}")
+                            }
+                            _ => module,
                         }
-                        _ => module,
-                    }
-                });
+                    })
+                    .map_err(|e| Exception::custom(e.to_string()))?;
                 load_checked(&mut model, model_dir, &LoadPolicy::strict(), |model| {
                     crate::loader::load_gemma_weights(model, &weights_effective)
                         .map_err(|e| Exception::custom(e.to_string()))?;
@@ -1831,8 +2088,7 @@ impl DynamicModel {
             // multi-token-prediction layer the config does not enable have no
             // parameter and are left unread.
             ModelArchitecture::DeepSeek => {
-                let config: DeepSeekConfig = json5::from_str(&config_content)
-                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let config = DeepSeekConfig::from_config_json(&config_content)?;
                 let mut policy = LoadPolicy::strict().keeping_quantized(options.keep_quantized);
                 // V3 ships its multi-token-prediction layers after the trunk, as
                 // `model.layers.{num_hidden_layers + i}.*`. They are a separate
@@ -2015,6 +2271,19 @@ impl DynamicModel {
                 model.eval()?;
                 Ok(Self::Inkling2(model))
             }
+            ModelArchitecture::MuseGlimmer => {
+                let config: MuseGlimmerConfig =
+                    json5::from_str(&unwrap_text_config(&config_content)?)
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                let mut model = MuseGlimmerForCausalLM::new(config)?;
+                let policy = ModelArchitecture::MuseGlimmer
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                model
+                    .load_weights(model_dir, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Ok(Self::MuseGlimmer(model))
+            }
             ModelArchitecture::Nanbeige => simple_load!(
                 NanbeigeConfig,
                 NanbeigeForCausalLM::new,
@@ -2060,6 +2329,17 @@ impl DynamicModel {
                 .map_err(|e| Exception::custom(e.to_string()))?;
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::MiniCpm5MoE(model))
+            }
+            ModelArchitecture::Lfm2 => {
+                let mut model =
+                    Lfm2MoeForCausalLM::new(Lfm2MoeConfig::from_dense_json(&config_content)?)?;
+                let policy = ModelArchitecture::Lfm2
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                load_lfm2_moe_weights_with_options(&mut model, model_dir, &policy, false)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Lfm2(model))
             }
             ModelArchitecture::Lfm2Moe => {
                 let config: Lfm2MoeConfig = json5::from_str(&config_content)
@@ -2829,7 +3109,7 @@ impl DynamicModel {
 
     pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
         dispatch_groups!(self;
-            [Llama, Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Qwen4Exp, Gemma4, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5]
+            [Llama, Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Qwen4Exp, Gemma4, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5]
                 => |m| m.forward(input_ids, mask),
             [Llama4, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, Cohere, Granite, GptOss]
                 => |m| m.forward(input_ids, mask, None);
@@ -2874,7 +3154,7 @@ impl DynamicModel {
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Gemma, Gemma4,
                 Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, NemotronH, GptOss, Mllama,
-                Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5
+                MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5
             ] => |m| m.forward_with_positions(input_ids, mask, positions);
             // BERT / DiffusionGemma / Qwen4Exp are not packed-position causal LMs.
             other => Err(Exception::custom(format!(
@@ -2994,7 +3274,7 @@ impl DynamicModel {
                 | Self::Cohere(_)
                 | Self::GptOss(_)
                 | Self::Mllama(_)
-                | Self::Nanbeige(_)
+                | Self::MuseGlimmer(_) | Self::Nanbeige(_)
                 | Self::MiniCpm5MoE(_)
                 | Self::Flint(_)
                 | Self::Step5(_)
@@ -3044,7 +3324,7 @@ impl DynamicModel {
         mask: Option<&Array>,
     ) -> Result<Array, Exception> {
         dispatch_groups!(self;
-            [Llama, Qwen2, Qwen3Next, Qwen4Exp, Mistral, Gemma, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5]
+            [Llama, Qwen2, Qwen3Next, Qwen4Exp, Mistral, Gemma, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5]
                 => |m| m.model.forward(input_ids, mask),
             [Llama4, Qwen3, Qwen3MoE, DeepSeek, Cohere, Granite, GptOss]
                 => |m| m.model.forward(input_ids, mask, None),
@@ -3088,7 +3368,7 @@ impl DynamicModel {
             [
                 Llama, Qwen2, Qwen3, Qwen3MoE, Qwen3Next, Gemma, Gemma4,
                 Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss,
-                Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5
+                MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5
             ] => |m| m.model.forward_with_positions(input_ids, mask, p);
             Self::Mixtral(m) => m.model.forward_with_capture(input_ids, mask, None, p, None),
             Self::Olmoe(m) => m.model.forward_with_capture(input_ids, mask, None, p, None),
@@ -3125,14 +3405,14 @@ impl DynamicModel {
         dispatch_groups!(self;
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Gemma, Mistral, Phi, Phi4,
-                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, Nanbeige, MiniCpm5MoE, Flint, MiniMaxM3, Step5
+                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, MuseGlimmer, Nanbeige, MiniCpm5MoE, Flint, MiniMaxM3, Step5
             ] => |m| m.forward_with_cache_last(input_ids, mask, cache);
             Self::NemotronH(_)
             | Self::Qwen3Next(_)
             | Self::Qwen4Exp(_)
             | Self::Inkling2(_)
             | Self::Lfm3(_)
-            | Self::Lfm2Moe(_)
+            | Self::Lfm2(_) | Self::Lfm2Moe(_)
             | Self::Bert(_)
             | Self::DiffusionGemma(_) => Ok(last_token_hidden(
                 &self.forward_with_cache(input_ids, mask, cache)?,
@@ -3149,7 +3429,7 @@ impl DynamicModel {
         dispatch_groups!(self;
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Gemma, Mistral, Phi, Phi4,
-                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, Nanbeige, MiniCpm5MoE, Flint, MiniMaxM3, Step5
+                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, MuseGlimmer, Nanbeige, MiniCpm5MoE, Flint, MiniMaxM3, Step5
             ] => |m| m.forward_with_cache(input_ids, mask, cache);
             // Hybrid recurrent+attention models require both a KV cache and a
             // Mamba/GDN state cache. Use `forward_with_hybrid_cache` instead.
@@ -3158,7 +3438,7 @@ impl DynamicModel {
             | Self::Qwen4Exp(_)
             | Self::Inkling2(_)
             | Self::Lfm3(_)
-            | Self::Lfm2Moe(_) => {
+            | Self::Lfm2(_) | Self::Lfm2Moe(_) => {
                 Err(Exception::custom(
                     "Hybrid architecture requires both KV and Mamba caches. \
                      Use DynamicModel::forward_with_hybrid_cache with both \
@@ -3234,7 +3514,7 @@ impl DynamicModel {
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Qwen4Exp, Gemma,
                 Gemma4, Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, Inkling2,
-                Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5
+                MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5
             ] => |m| Some(&mut m.model.embed_tokens);
             Self::NemotronH(m) => Some(&mut m.backbone.embeddings),
             Self::Mllama(m) => Some(&mut m.language_model.embed_tokens),
@@ -3248,7 +3528,7 @@ impl DynamicModel {
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Qwen4Exp,
                 Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, NemotronH,
-                Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5
+                MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5
             ] => |m| m.lm_head.as_ref();
             Self::Mllama(m) => Some(&m.lm_head),
             Self::Inkling2(m) => Some(&m.lm_head),
@@ -3356,6 +3636,9 @@ impl DynamicModel {
     /// weight: a `uint32` payload read as the model dtype is silent noise.
     /// `Float32` for a model with no floating-point parameter at all.
     pub fn compute_dtype(&self) -> Dtype {
+        if let Self::MuseGlimmer(m) = self {
+            return m.activation_dtype();
+        }
         let params = self.flatten_params();
         params
             .iter()
@@ -3382,9 +3665,55 @@ impl DynamicModel {
         KVCache::new(config)
     }
 
+    /// Cache layout for sequential generation, including a linear speculative
+    /// verification pass. Each update retains the preceding window minus one
+    /// key, so the entire most recent append can be rewound. Use create_cache
+    /// for arbitrary historical edits, tree masks or full-prefix sharing.
+    pub fn decode_cache_config(&self, max_seq_len: usize) -> KVCacheConfig {
+        if let Self::MuseGlimmer(model) = self {
+            return model.decode_cache_config(max_seq_len);
+        }
+        let base = self
+            .create_cache_layout(max_seq_len)
+            .config()
+            .clone()
+            .with_dtype(self.compute_dtype());
+        match self {
+            Self::GptOss(model) if model.config().sliding_window > 0 => {
+                let c = model.config();
+                base.with_layer_windows(|i| {
+                    (c.attention_type_at(i)
+                        == crate::architectures::gpt_oss::AttentionType::SlidingAttention)
+                        .then_some(c.sliding_window as usize)
+                })
+            }
+            Self::Gemma4(model) if model.config.sliding_window > 0 => {
+                let c = &model.config;
+                base.with_layer_shapes(|i| {
+                    let dim = c.layer_head_dim(i) as usize;
+                    let heads = if c.kv_shared_source_layer(i).is_some() {
+                        0
+                    } else {
+                        c.layer_num_kv_heads(i) as usize
+                    };
+                    (heads, dim, dim)
+                })
+                .with_layer_windows(|i| {
+                    (!c.is_full_attention(i)).then_some(c.sliding_window as usize)
+                })
+            }
+            _ => base,
+        }
+    }
+
+    /// Build a sequential cache with the requested storage precision.
+    pub fn create_decode_cache_with_mode(&self, max_seq_len: usize, mode: CacheMode) -> KVCache {
+        Self::cache_from_config(self.decode_cache_config(max_seq_len), mode)
+    }
+
     fn create_cache_layout(&self, max_seq_len: usize) -> KVCache {
         dispatch_groups!(self;
-            [Llama, Gemma, Mistral, Phi, Phi4, DeepSeek, Granite, Qwen4Exp, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5, Qwen3Next]
+            [Llama, Gemma, Mistral, Phi, Phi4, DeepSeek, Granite, Qwen4Exp, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5, Qwen3Next]
                 => |m| m.create_cache(max_seq_len),
             [Qwen2, Qwen3, NemotronH] => |m| KVCache::new(KVCacheConfig::new(
                 m.config().num_hidden_layers() as usize,
@@ -3457,9 +3786,12 @@ impl DynamicModel {
     /// the specified mode. Use `CacheMode::Quantized { bits: 8, group_size: 64 }`
     /// for the recommended q8_0 "free lunch" (< 0.4% PPL loss, 12-38% throughput gain).
     pub fn create_cache_with_mode(&self, max_seq_len: usize, mode: CacheMode) -> KVCache {
-        let base = self.create_cache(max_seq_len);
-        let base_config = base.config();
-        let safe_mode = sanitize_cache_mode_for_config(base_config, mode);
+        Self::cache_from_config(self.create_cache(max_seq_len).config().clone(), mode)
+    }
+
+    /// Apply a storage policy to a previously sized model layout.
+    pub fn cache_from_config(base_config: KVCacheConfig, mode: CacheMode) -> KVCache {
+        let safe_mode = sanitize_cache_mode_for_config(&base_config, mode);
         if safe_mode != mode {
             tracing::info!(
                 requested = %mode.describe(),
@@ -3470,7 +3802,7 @@ impl DynamicModel {
             );
         }
 
-        let config = base_config.clone().with_mode(safe_mode);
+        let config = base_config.with_mode(safe_mode);
         KVCache::new(config)
     }
 
@@ -3483,7 +3815,7 @@ impl DynamicModel {
             // 4 short-conv slots per logical layer execution (kv + post_attn + post_mlp).
             Self::Inkling2(m) => Some(m.create_mamba_cache()),
             Self::Lfm3(m) => Some(m.create_mamba_cache()),
-            Self::Lfm2Moe(m) => Some(m.create_mamba_cache()),
+            Self::Lfm2(m) | Self::Lfm2Moe(m) => Some(m.create_mamba_cache()),
             Self::MiniMaxM3(m) => m.create_mamba_cache(),
             // Only a Granite with Mamba layers; plain and MoE Granite are
             // attention-only.
@@ -3505,7 +3837,9 @@ impl DynamicModel {
             Self::Qwen4Exp(m) => m.forward_with_cache(input_ids, mask, kv_cache, mamba_cache),
             Self::Inkling2(m) => m.forward_with_cache(input_ids, mask, kv_cache, mamba_cache),
             Self::Lfm3(m) => m.forward_with_cache(input_ids, mask, kv_cache, mamba_cache),
-            Self::Lfm2Moe(m) => m.forward_with_cache(input_ids, mask, kv_cache, mamba_cache),
+            Self::Lfm2(m) | Self::Lfm2Moe(m) => {
+                m.forward_with_cache(input_ids, mask, kv_cache, mamba_cache)
+            }
             Self::MiniMaxM3(m) => {
                 m.forward_with_hybrid_cache(input_ids, mask, kv_cache, mamba_cache)
             }
@@ -3536,7 +3870,9 @@ impl DynamicModel {
             Self::Qwen4Exp(m) => m.forward_with_cache_last(input_ids, mask, kv_cache, mamba_cache),
             Self::Inkling2(m) => m.forward_with_cache_last(input_ids, mask, kv_cache, mamba_cache),
             Self::Lfm3(m) => m.forward_with_cache_last(input_ids, mask, kv_cache, mamba_cache),
-            Self::Lfm2Moe(m) => m.forward_with_cache_last(input_ids, mask, kv_cache, mamba_cache),
+            Self::Lfm2(m) | Self::Lfm2Moe(m) => {
+                m.forward_with_cache_last(input_ids, mask, kv_cache, mamba_cache)
+            }
             Self::MiniMaxM3(m) => {
                 m.forward_with_hybrid_cache_last(input_ids, mask, kv_cache, mamba_cache)
             }
@@ -3558,7 +3894,8 @@ impl DynamicModel {
         config: GenerationConfig,
         on_token: impl FnMut(u32) -> bool,
     ) -> Result<GenerationOutput, Exception> {
-        let mut cache = self.create_cache(ids.len() + config.max_new_tokens + 64);
+        let mut cache =
+            KVCache::new(self.decode_cache_config(ids.len() + config.max_new_tokens + 64));
         let mut mamba = self.create_mamba_cache();
         crate::generation::generate_cached_async_streaming(
             |input, cache| {
@@ -3582,6 +3919,9 @@ impl DynamicModel {
     /// haven't been plumbed through, etc.). When adding a new arch,
     /// default to `false` and expose `true` only after a parity test.
     pub fn supports_fused_batched(&self) -> bool {
+        if self.layer_stream_stats().is_some() {
+            return false;
+        }
         match self {
             // Every arch below gates on `has_scalar_rope`: `BatchedGqaAttnCfg`
             // is scalar-only by design, carrying one `rope_base` and position
@@ -3799,7 +4139,7 @@ impl DynamicModel {
 
     pub fn vocab_size(&self) -> i32 {
         dispatch_groups!(self;
-            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5]
+            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5]
                 => |m| m.config().vocab_size(),
             [Llama4, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, Cohere, Granite, Gemma4, Qwen4Exp]
                 => |m| m.config.vocab_size;
@@ -3813,7 +4153,7 @@ impl DynamicModel {
 
     pub fn hidden_size(&self) -> i32 {
         dispatch_groups!(self;
-            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2Moe, Flint, MiniMaxM3, Step5]
+            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5]
                 => |m| m.config().hidden_size(),
             [Llama4, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, Cohere, Granite, Gemma4, Qwen4Exp]
                 => |m| m.config.hidden_size;
@@ -3828,12 +4168,11 @@ impl DynamicModel {
     /// Enable SSD-offloaded MoE inference: each sparse layer reads the experts
     /// its tokens route to from `experts_dir`.
     ///
-    /// Supported across all 13 MoE architectures whose declarative
-    /// [`pmetal_core::model_type::ArchitectureSpec`] sets
-    /// `supports_moe_offload = true` (`Qwen3Next`, `Qwen4Exp`, `Qwen3MoE`,
-    /// `Mixtral`, `Olmoe`, `Glm4Moe`, `DeepSeek`, `MiniCpm5MoE`, `Gemma4`,
-    /// `Llama4`, `Granite`, `NemotronH`, and `Inkling2`).
-    /// The `experts_dir` should contain packed expert files from `pmetal pack-experts`.
+    /// Set [`DynamicModelLoadOptions::prefer_expert_offload`] at load time to
+    /// avoid materializing routed weights. Pass the original local checkpoint
+    /// for a supported safetensors layout, a streamable GGUF source, or the
+    /// output directory from `pmetal pack-experts`. Support depends on both
+    /// the architecture and the on-disk projection format.
     pub fn enable_expert_offloading(&mut self, experts_dir: &Path) -> Result<(), Exception> {
         self.as_moe_offloadable_mut()
             .ok_or_else(crate::common::moe_offload::unsupported_moe_offload_error)?
@@ -3922,6 +4261,51 @@ impl Module<Array> for DynamicModel {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn check_local_verify_cache(mut model: DynamicModel) {
+    use crate::dflash_decoder::DFlashTarget;
+    model.eval().unwrap();
+    assert!(!model.supports_tree_verify());
+    let mut full = model.create_cache(128);
+    let mut local = model.make_kv_cache_with_mode(128, CacheMode::Standard);
+    assert!(full.config().is_full_dense());
+    assert_eq!(local.config().sliding_window_for(0), Some(2));
+    assert_eq!(local.config().sliding_window_for(1), None);
+    assert_eq!(
+        local.config().admission_bytes_per_token(),
+        2 * local.config().num_kv_heads
+            * (local.config().head_dim + local.config().value_head_dim)
+            * local.config().dtype.size_in_bytes()
+    );
+    // A verifier writes the entire block at once. Exercise repeated
+    // compactions, rejection of more than one window, and complete rewind.
+    for (ids, reject) in [
+        (&[1, 2, 3, 4, 5][..], 0),
+        (&[6, 7, 8, 9, 10], 4),
+        (&[11, 12, 13, 14], 4),
+        (&[15, 16, 17], 1),
+        (&[18], 0),
+    ] {
+        let input = Array::from_i32_slice(ids).reshape(&[1, ids.len() as i32]);
+        let mut run = |cache: &mut KVCache| {
+            let mut logits = model.forward_with_cache(&input, None, Some(cache)).unwrap();
+            let values = logits.to_f32_vec(logits.size()).unwrap();
+            assert_eq!(cache.rollback(reject), reject);
+            values
+        };
+        let expected = run(&mut full);
+        let actual = run(&mut local);
+        assert_eq!(expected.len(), actual.len());
+        for (a, b) in expected.iter().zip(actual) {
+            assert!((a - b).abs() < 1e-4, "{ids:?}: {a} vs {b}");
+        }
+        assert_eq!(full.total_tokens(), local.total_tokens());
+        assert_eq!(local.rope_offset_for(0), full.rope_offset_for(0));
+        assert_eq!(local.get(1).unwrap().0.dim(2), full.total_tokens() as i32);
+        assert!(local.get(0).unwrap().0.dim(2) <= 2);
+    }
+}
 
 #[cfg(test)]
 mod registry_dispatch_tests {

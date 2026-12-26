@@ -2,10 +2,10 @@
 
 use crate::decode::{DecodeSampler, SamplingParams};
 use crate::inline_array as bridge;
-use crate::native_common::generate::{generate_pipelined, run_benchmark_trial};
+use crate::native_common::generate::{generate_pipelined, run_benchmark_with_prefill};
 
 use super::cache::NativeCache;
-use super::forward::{forward_step, forward_step_last};
+use super::forward::{forward_step, prefill_last_logits};
 use super::weights::NativeWeights;
 
 /// Run prompt prefill and return the first sampled token and the
@@ -20,18 +20,17 @@ pub fn prefill_first_token(
     input_ids: &[u32],
     params: SamplingParams,
 ) -> (u32, DecodeSampler) {
-    crate::decode::prefill_first_token_chunked(
-        weights,
-        cache,
-        input_ids,
-        params,
-        prefill_chunk(cache),
-        forward_step_last,
-    )
+    let mut sampler = DecodeSampler::new(params, input_ids);
+    let logits = prefill_last_logits(weights, cache, input_ids, prefill_chunk(cache));
+    let token = sampler.sample(&logits);
+    token.eval();
+    (token.item_u32(), sampler)
 }
 
 /// Tokens per prefill pass for `cache`: [`PREFILL_CHUNK`](crate::decode::PREFILL_CHUNK),
-/// or the whole prompt when the cache is TurboQuant's.
+/// or the whole prompt when the cache is TurboQuant's. For profiling,
+/// `PMETAL_QWEN_PREFILL_CHUNK` accepts powers of two from 128 to 8192.
+/// Chunk boundaries can change rounding, so this is opt-in.
 ///
 /// TurboQuant prefills a prompt's attention densely, from the pass's own keys
 /// and values, only when the cache is empty; a later pass attends to the
@@ -41,7 +40,11 @@ pub fn prefill_chunk(cache: &NativeCache) -> usize {
     if cache.kv_caches.iter().any(|kv| kv.turboquant.is_some()) {
         usize::MAX
     } else {
-        crate::decode::PREFILL_CHUNK
+        std::env::var("PMETAL_QWEN_PREFILL_CHUNK")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| n.is_power_of_two() && (128..=8192).contains(n))
+            .unwrap_or(crate::decode::PREFILL_CHUNK)
     }
 }
 
@@ -88,17 +91,15 @@ pub fn benchmark_trial(
     prompt_ids: &[u32],
     generation_tokens: usize,
 ) -> crate::decode::BenchmarkTrial {
-    let chunk = prefill_chunk(cache);
-    run_benchmark_trial(
+    run_benchmark_with_prefill(
         "NATIVE",
         weights.model_dtype,
         weights,
         cache,
         prompt_ids,
         generation_tokens,
-        chunk,
         |c| prepare_generation_cache(c, generation_tokens.saturating_sub(1), weights.model_dtype),
-        forward_step_last,
+        prefill_first_token,
         forward_step,
     )
 }

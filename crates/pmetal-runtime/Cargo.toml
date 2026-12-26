@@ -14,6 +14,7 @@ categories = ["science", "hardware-support"]
 links = "pmetal_runtime"
 
 [features]
+experimental-plugins = []
 default = ["accelerate", "metal", "native-models"]
 accelerate = []
 metal = []
@@ -55,6 +56,7 @@ serial_test = { workspace = true }
 [build-dependencies]
 cc = { workspace = true }
 cmake = { workspace = true }
+tempfile = { workspace = true }
 sha2 = { workspace = true }
 
 # Inherit workspace lints (`unsafe_code = "deny"`). The FFI boundary modules

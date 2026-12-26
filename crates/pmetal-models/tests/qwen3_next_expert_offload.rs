@@ -185,7 +185,7 @@ struct Models {
     _experts: tempfile::TempDir,
 }
 
-fn models(slab_bytes: Option<usize>) -> Models {
+fn models(slab_bytes: Option<usize>, direct: bool) -> Models {
     let checkpoint = tempfile::tempdir().expect("tempdir");
     std::fs::copy(
         fixture_path("qwen3_5_moe_config.json"),
@@ -202,11 +202,11 @@ fn models(slab_bytes: Option<usize>) -> Models {
     let ids = ref_tensor(&reference, "input_ids").clone();
 
     let experts = tempfile::tempdir().expect("tempdir");
-    let packed = pack(&weights, experts.path());
 
     // Resident: the stacks hold what the packed files dequantize to.
     let mut resident = DynamicModel::load(checkpoint.path()).expect("resident loads");
-    {
+    if !direct {
+        let packed = pack(&weights, experts.path());
         let qwen = resident.as_qwen3_next_mut().expect("Qwen3Next");
         let mut sparse = 0;
         for (layer, packed) in qwen.model.layers.iter_mut().zip(&packed) {
@@ -229,9 +229,14 @@ fn models(slab_bytes: Option<usize>) -> Models {
     )
     .expect("offloaded loads");
     assert!(offloaded.requires_expert_offloading());
+    let path = if direct {
+        checkpoint.path()
+    } else {
+        experts.path()
+    };
     match slab_bytes {
-        Some(bytes) => offloaded.enable_expert_offloading_with_slab_bytes(experts.path(), bytes),
-        None => offloaded.enable_expert_offloading(experts.path()),
+        Some(bytes) => offloaded.enable_expert_offloading_with_slab_bytes(path, bytes),
+        None => offloaded.enable_expert_offloading(path),
     }
     .expect("offloading enables");
     assert!(!offloaded.requires_expert_offloading());
@@ -261,13 +266,13 @@ fn step(
 
 /// Prefill, decode and a continuation of the offloaded model against the
 /// resident one, with the slab at `slab_bytes` (the default when `None`).
-fn compare(slab_bytes: Option<usize>) {
+fn compare(slab_bytes: Option<usize>, direct: bool) {
     let Models {
         mut resident,
         mut offloaded,
         ids,
         ..
-    } = models(slab_bytes);
+    } = models(slab_bytes, direct);
     let t = ids.dim(1);
     let caches = |model: &DynamicModel| {
         (
@@ -305,7 +310,7 @@ fn compare(slab_bytes: Option<usize>) {
 
 #[test]
 fn offloaded_experts_match_resident_experts() {
-    compare(None);
+    compare(None, false);
 }
 
 /// A slab that holds a token's experts and little more: every pass runs in
@@ -313,5 +318,10 @@ fn offloaded_experts_match_resident_experts() {
 /// join to the same result.
 #[test]
 fn offloaded_experts_in_small_slabs_match_resident_experts() {
-    compare(Some(1));
+    compare(Some(1), false);
+}
+
+#[test]
+fn direct_safetensors_stream_matches_resident_with_hybrid_caches() {
+    compare(Some(1), true);
 }

@@ -354,9 +354,9 @@ fn test_tokenize_corpus_writes_readable_shards() {
 /// usable document is an error rather than an empty output directory.
 #[test]
 fn test_tokenize_corpus_reads_parquet_and_rejects_an_empty_corpus() {
-    use arrow::array::{ArrayRef, StringArray};
-    use arrow::datatypes::{DataType, Field, Schema};
-    use arrow::record_batch::RecordBatch;
+    use arrow_array::RecordBatch;
+    use arrow_array::{ArrayRef, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
     use pmetal_data::streaming::tokenize_corpus;
     use std::sync::Arc;
 

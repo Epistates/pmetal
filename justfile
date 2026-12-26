@@ -27,21 +27,23 @@ preflight: fmt-check check-workspace-deps check-publish-order check-crates-io li
 fmt:
     cargo fmt --all
     cargo fmt --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml
+    cargo fmt --manifest-path fuzz/Cargo.toml
 
 # Check formatting without changing files (CI: check job)
 fmt-check:
     cargo fmt --all -- --check
     cargo fmt --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml -- --check
+    cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
 # ─── Linting ────────────────────────────────────────────────────────
 
 # Clippy with default features (CI: check job)
 lint:
-    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy --profile ci --workspace --all-targets -- -D warnings
 
 # Clippy with ALL features enabled (catches cfg-gated field mismatches)
 lint-all-features:
-    cargo clippy --workspace --all-targets --all-features -- -D warnings
+    cargo clippy --profile ci --workspace --all-targets --all-features -- -D warnings
 
 # Clippy on the smallest CLI build (`cli` alone: no trainer, LoRA or ANE), and
 # on pmetal-trainer built alone, without the `distributed` feature the
@@ -49,13 +51,13 @@ lint-all-features:
 # else compiles the paths those features gate off, so unused-code warnings
 # there went unseen.
 lint-min-features:
-    cargo clippy -p pmetal --all-targets --no-default-features --features cli -- -D warnings
-    cargo clippy -p pmetal-trainer --all-targets -- -D warnings
+    cargo clippy --profile ci -p pmetal --all-targets --no-default-features --features cli -- -D warnings
+    cargo clippy --profile ci -p pmetal-trainer --all-targets -- -D warnings
 
 # Rustdoc with warnings as errors: an intra-doc link that doesn't resolve or
 # points at a private item, or prose rustdoc reads as HTML (CI: check job)
 doc-check:
-    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude pmetal-py --no-deps
+    RUSTDOCFLAGS="-D warnings" cargo doc --profile ci --workspace --exclude pmetal-py --no-deps
 
 # ─── Building ───────────────────────────────────────────────────────
 
@@ -69,11 +71,11 @@ build-debug:
 
 # Check compilation without building
 check:
-    cargo check --workspace
+    cargo check --profile ci --workspace
 
 # Build CLI binary (mirrors release CI: feature set + self-contained MLX)
 build-cli:
-    PMETAL_MLX_STATIC=1 cargo build --release -p pmetal --features serve,mcp
+    PMETAL_MLX_STATIC=1 cargo build --locked --release -p pmetal --features product
 
 # Check local checkpoints serially on Metal, with per-model logs.
 [positional-arguments]
@@ -91,16 +93,16 @@ gui-frontend:
 
 # Check GUI compiles (mirrors release CI -- catches cfg mismatches)
 check-gui: gui-frontend
-    cargo check --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml
+    cargo check --profile ci --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml
 
 # Clippy for the GUI crate, which `--workspace` does not reach (see `fmt`).
 lint-gui: gui-frontend
-    cargo clippy --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml --all-targets -- -D warnings
+    cargo clippy --profile ci --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml --all-targets -- -D warnings
 
 # The GUI's own tests, which `--workspace` does not reach either: the job
 # runner, the keychain token, path checks, and the Tauri security configuration.
 test-gui: gui-frontend
-    cargo test --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml
+    cargo test --profile ci --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml
 
 # Stage the CLI sidecar + metallib the release bundle expects.
 #
@@ -142,30 +144,36 @@ stage-gui-sidecar: build-cli
 build-wheel interpreter="":
     #!/usr/bin/env zsh
     set -euo pipefail
-    MATURIN_ARGS=(--strip --out ../../target/wheels)
+    TRIPLE=$(rustc -vV | sed -n 's/^host: //p')
+    MATURIN_ARGS=(--locked --target "$TRIPLE" --strip --out ../../target/wheels)
     if [[ -n "{{ interpreter }}" ]]; then MATURIN_ARGS+=(--interpreter "{{ interpreter }}"); fi
-    export PMETAL_MLX_STATIC=1 MACOSX_DEPLOYMENT_TARGET=14.0
+    export PMETAL_MLX_STATIC=1
     PKG=crates/pmetal-py/py_src/pmetal
     mkdir -p "$PKG/_bin"
-    META=$(
-      cargo build --profile wheel -p pmetal --features serve,mcp --message-format=json-render-diagnostics \
-        | jq -r 'select(.reason == "build-script-executed")
-            | select(.package_id | test("pmetal-runtime"))
-            | .env | map({(.[0]): .[1]}) | add
-            | "\(.PMETAL_RUNTIME_MLX_METALLIB) \(.PMETAL_RUNTIME_MLX_METALLIB_SHA256)"' \
-        | tail -n 1
-    )
-    cp target/wheel/pmetal "$PKG/_bin/pmetal"
-    # Not `path`: in zsh that is the array tied to PATH, and reading into it
-    # leaves the next command with no search path.
-    read -r METALLIB SHA256 <<< "$META"
-    if [[ ! -f "$METALLIB" ]]; then
-        echo "FAIL: the bridge's build published no metallib ($META)"
+    # A release ships the exact CLI from its tarball, including its signature.
+    # Standalone Python builds still produce their own CLI.
+    if [[ -n "${PMETAL_WHEEL_CLI_DIR:-}" ]]; then
+        CLI="$PMETAL_WHEEL_CLI_DIR/pmetal"
+        METALLIB="$PMETAL_WHEEL_CLI_DIR/mlx.metallib"
+    else
+        cargo build --locked --profile wheel --target "$TRIPLE" -p pmetal --features product
+        CLI="target/$TRIPLE/wheel/pmetal"
+        METALLIB=""
+    fi
+    EXPECTED=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+    ACTUAL=$("$CLI" --version | awk 'NR == 1 {print $2}')
+    if [[ -z "$EXPECTED" || "$ACTUAL" != "$EXPECTED" ]]; then
+        echo "FAIL: wheel expects pmetal $EXPECTED, got $ACTUAL from $CLI" >&2
         exit 1
     fi
-    cp "$METALLIB" "$PKG/mlx.metallib"
-    echo "$SHA256  $PKG/mlx.metallib" | shasum -a 256 -c -
-    cd crates/pmetal-py && maturin build "${MATURIN_ARGS[@]}"
+    INFO=$(env -u PMETAL_METALLIB_PATH "$CLI" info --json)
+    if [[ -z "$METALLIB" ]]; then METALLIB=$(jq -er '.mlx.metallib' <<<"$INFO"); fi
+    SHA256=$(jq -er '.mlx.metallib_sha256' <<<"$INFO")
+    [[ -x "$CLI" && -s "$METALLIB" && -n "$SHA256" ]]
+    cp "$CLI" "$PKG/_bin/pmetal"
+    cp "$METALLIB" "$PKG/_bin/mlx.metallib"
+    echo "$SHA256  $PKG/_bin/mlx.metallib" | shasum -a 256 -c -
+    cd crates/pmetal-py && MACOSX_DEPLOYMENT_TARGET=14.0 maturin build "${MATURIN_ARGS[@]}"
 
 # The Python type stub is what the compiled module says it is: build the
 # extension (dev profile) into a venv under target/ and compare the stub
@@ -192,21 +200,22 @@ test-python:
 
 # Build the release GUI bundle the way release CI does (sidecar included)
 build-gui-bundle: stage-gui-sidecar
-    cd crates/pmetal-gui && bun run tauri build -c src-tauri/tauri.bundle.conf.json
+    cd crates/pmetal-gui && PMETAL_MLX_STATIC=1 bun run tauri build -c src-tauri/tauri.bundle.conf.json -- --locked
 
 # ─── Testing ────────────────────────────────────────────────────────
 
-# Keep target/ bounded: drop the incremental caches and every build artifact
-# not rebuilt in the last `days` days. The MLX prefix stays, so MLX is not
-# compiled again; what was dropped is rebuilt when next needed.
+# Show stale Cargo units without touching the shared MLX prefix.
+prune-preview days="3":
+    python3 scripts/prune_target.py {{quote(days)}}
+
+# Remove only stale build units, skipping profiles locked by Cargo.
 prune days="3":
-    find target -mindepth 2 -maxdepth 2 -name incremental -type d -exec rm -rf {} + 2>/dev/null || true
-    find target -mindepth 3 -maxdepth 3 \( -path '*/deps/*' -o -path '*/build/*' -o -path '*/.fingerprint/*' \) -not -path 'target/mlx-prefix/*' -mtime +{{days}} -exec rm -rf {} + 2>/dev/null || true
+    python3 scripts/prune_target.py --apply {{quote(days)}}
     du -sh target
 
 # Run all workspace tests, single-threaded for Metal GPU safety (CI: test job)
 test:
-    cargo test --workspace --exclude pmetal-py -- --test-threads=1
+    cargo test --profile ci --workspace --exclude pmetal-py -- --test-threads=1
 
 # Run all workspace tests in release mode (CI: release test job)
 test-release:
@@ -214,19 +223,19 @@ test-release:
 
 # Run tests for a specific package
 test-pkg pkg:
-    cargo test --package {{ pkg }} -- --test-threads=1
+    cargo test --profile ci --package {{ pkg }} -- --test-threads=1
 
 # Run tests with output shown
 test-verbose:
-    cargo test --workspace --exclude pmetal-py -- --test-threads=1 --nocapture
+    cargo test --profile ci --workspace --exclude pmetal-py -- --test-threads=1 --nocapture
 
 # Run only unit tests (no doc tests)
 test-unit:
-    cargo test --workspace --exclude pmetal-py --lib -- --test-threads=1
+    cargo test --profile ci --workspace --exclude pmetal-py --lib -- --test-threads=1
 
 # Run specific test by name
 test-name name:
-    cargo test {{ name }} -- --test-threads=1 --nocapture
+    cargo test --profile ci {{ name }} -- --test-threads=1 --nocapture
 
 # ─── Version & Release ──────────────────────────────────────────────
 
@@ -269,9 +278,12 @@ bump new_version:
 
 # ─── Dependencies ───────────────────────────────────────────────────
 
-# Update all dependencies
+# Refresh all Cargo resolutions together. Review release age before committing.
 update:
     cargo update
+    cargo update --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml
+    cargo update --manifest-path fuzz/Cargo.toml
+    scripts/check-workspace-deps.sh
 
 # Report everything behind upstream: crates in all three cargo workspaces
 # (majors included), bun and the GUI's JS, the MLX pin, the Rust toolchain,
@@ -306,22 +318,24 @@ clean:
 
 # Build documentation
 doc:
-    cargo doc --workspace --exclude pmetal-py --no-deps --open
+    cargo doc --profile ci --workspace --exclude pmetal-py --no-deps --open
 
 # Show dependency tree
 deps:
     cargo tree --workspace
 
 # License, advisory, ban and source policy from deny.toml (CI: deny job).
-# The GUI is a separate workspace, so it gets its own run against the same file.
+# The GUI and fuzz workspaces use the same policy.
 deny:
     cargo deny check
     cargo deny --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml check
+    cargo deny --manifest-path fuzz/Cargo.toml check
 
 # Security advisories only, with deny.toml's reviewed ignores applied
 audit:
     cargo deny check advisories
     cargo deny --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml check advisories
+    cargo deny --manifest-path fuzz/Cargo.toml check advisories
 
 # CI: Dependencies, weekly (Mondays). Before a release, run it with --fail-on-young.
 # Malware and advisories (OSV) for every pinned crate and npm package, and versions younger than a week
@@ -364,4 +378,4 @@ train model_path output_dir:
 
 # Launch TUI dashboard
 tui:
-    cargo run --release --bin pmetal -- tui
+    cargo run --release --features product --bin pmetal -- tui

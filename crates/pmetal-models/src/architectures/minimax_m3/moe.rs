@@ -1,7 +1,7 @@
 use pmetal_cache::kv_cache::{KVCache, MambaCacheEntry};
 use pmetal_runtime::compat::{
-    Array, Dtype, Exception, ModuleParamMut, ModuleParamRef, ModuleParameters, Param, VisitLinears,
-    nn,
+    Array, Dtype, Exception, Module, ModuleParamMut, ModuleParamRef, ModuleParameters, Param,
+    VisitLinears, nn,
 };
 use pmetal_runtime::impl_module_params;
 
@@ -11,6 +11,17 @@ use crate::moe_routing::{MoeRoutingOverride, topk_normalize_residency};
 
 use super::attention::{MiniMaxM3Attention, MiniMaxM3LightningAttention};
 use super::config::MiniMaxM3Config;
+use super::sparse::{BlockIndexer, centered, init_centered};
+use pmetal_runtime::gpt_oss_native::glu;
+
+fn dense(m: &mut SwiGluMlp, x: &Array, act: Option<(f32, f32)>) -> Result<Array, Exception> {
+    let Some((alpha, limit)) = act else {
+        return m.forward(x);
+    };
+    let gate = Module::forward(&mut m.gate_proj, x)?;
+    let up = Module::forward(&mut m.up_proj, x)?;
+    Module::forward(&mut m.down_proj, &glu(&gate, &up, alpha, limit))
+}
 
 /// MiniMax-M3 sparse MoE router (`mlp.gate.weight`).
 #[derive(Debug, Clone)]
@@ -18,6 +29,7 @@ pub struct MiniMaxM3Router {
     pub weight: Array,
     pub e_score_correction_bias: Param<Option<Array>>,
     pub use_sigmoid: bool,
+    input_precision: bool,
 }
 impl_module_params!(MiniMaxM3Router; weight, e_score_correction_bias);
 
@@ -37,6 +49,7 @@ impl MiniMaxM3Router {
             weight,
             e_score_correction_bias,
             use_sigmoid,
+            input_precision: false,
         }
     }
 
@@ -53,9 +66,13 @@ impl MiniMaxM3Router {
     ) -> Result<(Array, Array), Exception> {
         let out_dtype = x_flat.dtype_raw();
         let f32_dtype = Dtype::Float32.as_i32();
-        let logits = x_flat
-            .as_dtype(f32_dtype)
-            .matmul(&self.weight.as_dtype(f32_dtype).t());
+        let logits = if self.input_precision {
+            x_flat.matmul(&self.weight.t()).as_dtype(f32_dtype)
+        } else {
+            x_flat
+                .as_dtype(f32_dtype)
+                .matmul(&self.weight.as_dtype(f32_dtype).t())
+        };
         if self.use_sigmoid {
             let scores = nn::sigmoid(&logits);
             let selection = match &self.e_score_correction_bias.value {
@@ -73,6 +90,17 @@ impl MiniMaxM3Router {
                     norm_rescale,
                     residency_bias,
                 )?
+            } else if self.input_precision && norm_topk_prob && !norm_rescale {
+                // Match the sparse tower's tie breaking and its denominator
+                // for very small sigmoid scores. Bias only affects selection.
+                let inds = pmetal_runtime::compat::ops::negative(&selection)
+                    .argpartition(top_k - 1, -1)
+                    .slice(&[0, 0], &[scores.dim(0), top_k])
+                    .stop_gradient()
+                    .as_type::<i32>();
+                let chosen = scores.take_along_axis(&inds, -1);
+                let denom = chosen.sum_axis(-1, true).add_scalar(1e-20);
+                (inds, chosen.divide(&denom))
             } else {
                 let (inds, weights) = pmetal_runtime::native_moe::top_k_scores_residency(
                     &scores,
@@ -84,7 +112,14 @@ impl MiniMaxM3Router {
                 );
                 (inds.as_type::<i32>(), weights)
             };
-            Ok((inds, weights.as_dtype(out_dtype)))
+            Ok((
+                inds,
+                if self.input_precision {
+                    weights
+                } else {
+                    weights.as_dtype(out_dtype)
+                },
+            ))
         } else {
             Ok(pmetal_runtime::native_moe::route_top_k_residency(
                 &logits,
@@ -112,6 +147,7 @@ pub struct MiniMaxM3MoeBlock {
     pub gate: MiniMaxM3Router,
     pub switch_mlp: SwitchMlp,
     pub shared_experts: Option<SwiGluMlp>,
+    activation: Option<(f32, f32)>,
 }
 impl_module_params!(MiniMaxM3MoeBlock; gate, switch_mlp, shared_experts);
 
@@ -121,7 +157,9 @@ impl MiniMaxM3MoeBlock {
         let shared_experts = if config.n_shared_experts > 0 {
             Some(SwiGluMlp::new_dims(
                 config.hidden_size,
-                config.get_moe_intermediate_size() * config.n_shared_experts,
+                config
+                    .shared_intermediate_size
+                    .unwrap_or(config.get_moe_intermediate_size() * config.n_shared_experts),
                 false,
             )?)
         } else {
@@ -134,12 +172,20 @@ impl MiniMaxM3MoeBlock {
             norm_rescale: false,
             residency_bias: 0.0,
             routed_scaling_factor: config.routed_scaling_factor,
-            gate: MiniMaxM3Router::new(
-                config.hidden_size,
-                num_experts,
-                config.router_activation == "sigmoid",
-                config.use_expert_bias,
-            ),
+            activation: config
+                .sparse_attention_config
+                .as_ref()
+                .and(config.swiglu_alpha.zip(config.swiglu_limit)),
+            gate: {
+                let mut gate = MiniMaxM3Router::new(
+                    config.hidden_size,
+                    num_experts,
+                    config.router_activation == "sigmoid",
+                    config.use_expert_bias,
+                );
+                gate.input_precision = config.sparse_attention_config.is_some();
+                gate
+            },
             switch_mlp: SwitchMlp::new(
                 num_experts,
                 config.hidden_size,
@@ -195,16 +241,24 @@ impl MiniMaxM3MoeBlock {
             self.norm_rescale,
             self.residency_bias,
         )?;
-        let mut routed = self
-            .switch_mlp
-            .forward(&flat, &indices, &weights)?
-            .reshape(&shape);
-        if (self.routed_scaling_factor - 1.0).abs() > 1e-6 {
+        let mut routed = if let Some((alpha, limit)) = self.activation {
+            let weights = weights
+                .multiply(&Array::from_f32(self.routed_scaling_factor))
+                .as_dtype(flat.dtype_raw());
+            self.switch_mlp
+                .forward_with_activation(&flat, &indices, &weights, |g, u| {
+                    glu(g, u, alpha, limit)
+                })?
+        } else {
+            self.switch_mlp.forward(&flat, &indices, &weights)?
+        }
+        .reshape(&shape);
+        if self.activation.is_none() && (self.routed_scaling_factor - 1.0).abs() > 1e-6 {
             let scale = Array::from_f32(self.routed_scaling_factor).as_dtype(routed.dtype_raw());
             routed = routed.multiply(&scale);
         }
         if let Some(ref mut shared) = self.shared_experts {
-            routed = routed.add(&shared.forward(x)?);
+            routed = routed.add(&dense(shared, x, self.activation)?);
         }
         Ok(routed)
     }
@@ -314,6 +368,8 @@ impl MiniMaxM3FeedForward {
 #[derive(Debug, Clone)]
 pub struct MiniMaxM3DecoderLayer {
     pub self_attn: MiniMaxM3Attention,
+    pub indexer: Option<BlockIndexer>,
+    activation: Option<(f32, f32)>,
     pub mlp: MiniMaxM3FeedForward,
     pub input_layernorm: nn::RmsNorm,
     pub post_attention_layernorm: nn::RmsNorm,
@@ -321,6 +377,7 @@ pub struct MiniMaxM3DecoderLayer {
 impl_module_params!(
     MiniMaxM3DecoderLayer;
     self_attn,
+    indexer,
     mlp,
     input_layernorm,
     post_attention_layernorm
@@ -332,7 +389,7 @@ impl MiniMaxM3DecoderLayer {
         layer_idx: usize,
         layer_type: &str,
     ) -> Result<Self, Exception> {
-        let self_attn = match layer_type {
+        let mut self_attn = match layer_type {
             "lightning_attention" => {
                 MiniMaxM3Attention::Lightning(MiniMaxM3LightningAttention::new(config, layer_idx)?)
             }
@@ -359,14 +416,30 @@ impl MiniMaxM3DecoderLayer {
         } else {
             MiniMaxM3FeedForward::Dense(SwiGluMlp::new_dims(
                 config.hidden_size,
-                config.intermediate_size,
+                config
+                    .dense_intermediate_size
+                    .unwrap_or(config.intermediate_size),
                 false,
             )?)
         };
-        let (input_layernorm, post_attention_layernorm) =
+        let (mut input_layernorm, mut post_attention_layernorm) =
             build_rms_norm_pair(config.hidden_size, config.rms_norm_eps)?;
+        if config.use_gemma_norm
+            && let MiniMaxM3Attention::Full(a) = &mut self_attn
+        {
+            init_centered(&mut input_layernorm);
+            init_centered(&mut post_attention_layernorm);
+            for norm in [&mut a.q_norm, &mut a.k_norm].into_iter().flatten() {
+                init_centered(norm);
+            }
+        }
         Ok(Self {
             self_attn,
+            indexer: BlockIndexer::new(config, layer_idx)?,
+            activation: config
+                .sparse_attention_config
+                .as_ref()
+                .and(config.swiglu_alpha.zip(config.swiglu_limit)),
             mlp,
             input_layernorm,
             post_attention_layernorm,
@@ -381,6 +454,19 @@ impl MiniMaxM3DecoderLayer {
         ssm_entry: Option<&mut MambaCacheEntry>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
+        if let Some(indexer) = &mut self.indexer {
+            let MiniMaxM3Attention::Full(attn) = &mut self.self_attn else {
+                return Err(Exception::custom("MiniMax indexer requires GQA"));
+            };
+            let normed = centered(&self.input_layernorm, x);
+            let h = x.add(&indexer.forward(attn, &normed, kv_cache, positions)?);
+            let post = centered(&self.post_attention_layernorm, &h);
+            let y = match &mut self.mlp {
+                MiniMaxM3FeedForward::Dense(m) => dense(m, &post, self.activation)?,
+                MiniMaxM3FeedForward::MoE(m) => m.forward(&post)?,
+            };
+            return Ok(h.add(&y));
+        }
         let normed = self.input_layernorm.forward(x);
         let attn_out = match &mut self.self_attn {
             MiniMaxM3Attention::Lightning(attn) => attn.forward(&normed, ssm_entry)?,

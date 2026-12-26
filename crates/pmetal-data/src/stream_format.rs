@@ -91,9 +91,79 @@ const GEMMA_HEADER_MAX_TOKENS: usize = 4;
 /// Longest Inkling 2 message recipient name before giving up on `<|content_...|>`
 const INKLING_HEADER_MAX_TOKENS: usize = 16;
 
+/// Muse Glimmer opens the first header in the prompt. Only explicitly
+/// addressed bodies are visible. Unknown recipients can be tool calls.
+#[derive(Debug, Clone)]
+struct Glimmer {
+    start: u32,
+    message: u32,
+    eom: u32,
+    eot: u32,
+    recipients: [Vec<u32>; 3],
+    header: Vec<u32>,
+    reading_header: bool,
+    body: Route,
+}
+
+impl Glimmer {
+    fn new(tokenizer: &Tokenizer) -> Option<Self> {
+        let id = |name| tokenizer.inner().token_to_id(name);
+        let start = id("<|start|>")?;
+        let message = id("<|message|>")?;
+        let eom = id("<|eom|>")?;
+        let eot = id("<|eot|>")?;
+        Some(Self {
+            start,
+            message,
+            eom,
+            eot,
+            recipients: [
+                tokenizer.encode("assistant to=self").ok()?,
+                tokenizer.encode("assistant to=user").ok()?,
+                tokenizer.encode("assistant to=commentary").ok()?,
+            ],
+            header: Vec::new(),
+            reading_header: false,
+            body: Route::Answer, // Raw completions without chat framing.
+        })
+    }
+
+    fn route(&mut self, token: u32) -> Route {
+        if token == self.start || token == self.eom || token == self.eot {
+            self.header.clear();
+            self.reading_header = token == self.start;
+            self.body = Route::Markup;
+        } else if token == self.message {
+            if self.reading_header {
+                self.body = match self.recipients.iter().position(|ids| *ids == self.header) {
+                    Some(0) => Route::Reasoning,
+                    Some(1 | 2) => Route::Answer,
+                    _ => Route::Markup,
+                };
+                self.reading_header = false;
+            }
+        } else if self.reading_header {
+            // Discard oversized or malformed headers until the next frame.
+            if self
+                .recipients
+                .iter()
+                .any(|ids| ids.len() > self.header.len())
+            {
+                self.header.push(token);
+            } else {
+                self.reading_header = false;
+            }
+        } else {
+            return self.body;
+        }
+        Route::Markup
+    }
+}
+
 /// Sorts a chat model's tokens into reasoning, answer and markup.
 #[derive(Debug, Clone)]
 pub struct ReasoningSplitter {
+    glimmer: Option<Box<Glimmer>>,
     think_open: Vec<u32>,
     think_close: Vec<u32>,
     turn_starts: Vec<u32>,
@@ -131,6 +201,11 @@ impl ReasoningSplitter {
         let inkling_end = id("<|end_message|>");
         let inkling_active = inkling_thinking.is_some() && inkling_end.is_some();
         let splitter = Self {
+            glimmer: harmony_channel
+                .is_none()
+                .then(|| Glimmer::new(tokenizer))
+                .flatten()
+                .map(Box::new),
             think_open: ids(THINK_OPEN_NAMES),
             think_close: ids(THINK_CLOSE_NAMES),
             turn_starts: ids(TURN_START_NAMES),
@@ -187,8 +262,25 @@ impl ReasoningSplitter {
         self.in_reasoning && self.header.is_none()
     }
 
+    /// Glimmer can emit several reasoning messages before the answer.
+    pub fn recipient_message_end(&self) -> Option<u32> {
+        self.glimmer.as_ref().map(|g| g.eom)
+    }
+
+    /// A constrained answer must wait for its recipient header to finish.
+    pub fn awaiting_recipient(&self) -> bool {
+        self.glimmer
+            .as_ref()
+            .is_some_and(|g| g.body == Route::Markup)
+    }
+
     /// Where `token` belongs, advancing the state.
     pub fn route(&mut self, token: u32) -> Route {
+        if let Some(g) = &mut self.glimmer {
+            let route = g.route(token);
+            self.in_reasoning = g.body == Route::Reasoning;
+            return route;
+        }
         if let Some(header) = self.header.as_mut() {
             match header {
                 Header::Gemma { .. } if Some(token) == self.gemma_close => {
@@ -493,6 +585,59 @@ mod tests {
             out.reasoning_text(tok),
             tok.decode(&out.answer).unwrap().trim().to_string(),
         )
+    }
+
+    #[test]
+    fn glimmer_routes_only_complete_recipient_messages() {
+        let tok = tokenizer(
+            &[
+                "[UNK]",
+                "assistant",
+                "to=self",
+                "to=user",
+                "to=commentary",
+                "plan",
+                "Paris",
+                "hi",
+            ],
+            &[
+                ("<|start|>", true),
+                ("<|message|>", true),
+                ("<|eom|>", true),
+                ("<|eot|>", true),
+            ],
+        );
+        let prompt = "<|start|>user<|message|>hi<|eot|><|start|>assistant";
+        let reply =
+            " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>Paris<|eot|>";
+        assert_eq!(
+            split(&tok, prompt, reply),
+            (Some("plan".into()), "Paris".into())
+        );
+        let mut formatter = StreamFormatter::new(&tok, false);
+        formatter.prime(&ids(&tok, prompt));
+        let visible: String = ids(&tok, reply)
+            .into_iter()
+            .map(|t| formatter.push_token(&tok, t))
+            .collect();
+        assert_eq!(visible, "Paris");
+        assert_eq!(
+            split(
+                &tok,
+                prompt,
+                " to=self<|message|>plan<|eom|>hi<|start|>assistant to=user"
+            ),
+            (Some("plan".into()), String::new())
+        );
+        assert_eq!(
+            split(
+                &tok,
+                prompt,
+                " to=tool<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>hi"
+            ),
+            (None, "hi".into())
+        );
+        assert_eq!(split(&tok, "", "Paris"), (None, "Paris".into()));
     }
 
     const WORDS: &[&str] = &[

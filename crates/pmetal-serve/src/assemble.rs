@@ -72,7 +72,7 @@ pub struct Finish {
 }
 
 pub struct Assembler {
-    decoder: ReplyDecoder<Option<TokenLogprobEntry>>,
+    decoder: ReplyDecoder<TokenLogprobEntry>,
     filter: StopFilter,
     tools: Option<ToolStream>,
     single_tool_call: bool,
@@ -91,26 +91,41 @@ pub struct Assembler {
 
 impl Assembler {
     pub fn new(config: AssemblerConfig) -> Self {
-        let keep_special = config.tools.is_some();
+        Self::from_prompt(
+            config.tokenizer,
+            &config.prompt,
+            config.stops,
+            config.tools,
+            config.single_tool_call,
+        )
+    }
+
+    /// Prompt IDs are needed only to prime the channel splitter.
+    pub(crate) fn from_prompt(
+        tokenizer: Arc<pmetal_data::Tokenizer>,
+        prompt: &[u32],
+        stops: Vec<String>,
+        tools: Option<(ToolFormat, ToolSet)>,
+        single_tool_call: bool,
+    ) -> Self {
+        let keep_special = tools.is_some();
         // Harmony's calls are messages the decoder reads itself; every other
         // family writes them into the answer text for the tool stream.
-        let harmony = matches!(config.tools, Some((ToolFormat::Harmony, _)));
+        let harmony = matches!(tools, Some((ToolFormat::Harmony, _)));
         let decoder = if harmony {
-            ReplyDecoder::Harmony(HarmonyDecoder::new(config.tokenizer))
+            ReplyDecoder::Harmony(HarmonyDecoder::new(tokenizer))
         } else {
             ReplyDecoder::Channels(
-                ChannelDecoder::new(config.tokenizer, &config.prompt)
-                    .keeping_special_tokens(keep_special),
+                ChannelDecoder::new(tokenizer, prompt).keeping_special_tokens(keep_special),
             )
         };
         Self {
             decoder,
-            filter: StopFilter::new(&config.stops),
-            tools: config
-                .tools
+            filter: StopFilter::from_owned(stops),
+            tools: tools
                 .filter(|_| !harmony)
                 .map(|(format, tools)| ToolStream::new(format, tools)),
-            single_tool_call: config.single_tool_call,
+            single_tool_call,
             tokens: 0,
             answer_in: 0,
             released: 0,
@@ -181,7 +196,7 @@ impl Assembler {
         )
     }
 
-    fn take(&mut self, delta: ChannelDelta<Option<TokenLogprobEntry>>, out: &mut Vec<Piece>) {
+    fn take(&mut self, delta: ChannelDelta<TokenLogprobEntry>, out: &mut Vec<Piece>) {
         if !delta.reasoning.is_empty() {
             out.push(Piece::Reasoning(delta.reasoning));
         }
@@ -197,11 +212,11 @@ impl Assembler {
         }
         let start = self.answer_in;
         self.answer_in += delta.content.len();
-        let entries: Vec<TokenLogprobEntry> = delta.aux.into_iter().flatten().collect();
+        let entries = delta.aux;
         if !entries.is_empty() {
             self.batches.push_back((start, self.answer_in, entries));
         }
-        let released = self.filter.push(&delta.content);
+        let released = self.filter.push_owned(delta.content);
         self.release(released, out);
     }
 
@@ -216,7 +231,11 @@ impl Assembler {
         while let Some((start, end, _)) = self.batches.front() {
             if *end <= self.released || (stopped && *start < self.released) {
                 let (.., entries) = self.batches.pop_front().expect("just seen");
-                self.carry.extend(entries);
+                if self.carry.is_empty() {
+                    self.carry = entries;
+                } else {
+                    self.carry.extend(entries);
+                }
             } else {
                 break;
             }

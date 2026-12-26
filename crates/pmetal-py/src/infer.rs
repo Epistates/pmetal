@@ -74,7 +74,25 @@ pub(crate) const MAPPED: &[&str] = &[
     "mtp_model",
     "mtp_draft_tokens",
     "fp8",
+    "isq",
+    "auto_layers",
+    "resident_layers",
     "experts_dir",
+    "ple_model",
+    "ple_offload",
+    "loop_layers",
+    "moe_top_k",
+    "moe_norm_rescale",
+    "residency_bias",
+    "expert_cache_mb",
+    "expert_prefetch",
+    "target_ram_gb",
+    "pin_expert_cache",
+    "expert_cache_policy",
+    "pld",
+    "pld_draft_tokens",
+    "adaptive_verify",
+    "thinking_budget",
     "kv_quant",
     "kv_k_bits",
     "kv_v_bits",
@@ -199,6 +217,11 @@ fn runner_config(py: Python<'_>, spec: &InferSpec) -> PyResult<InferenceRunnerCo
     }
     let qwen_mtp_path = spec
         .mtp_model
+        .as_deref()
+        .map(|path| resolve_model(py, path, &hub))
+        .transpose()?;
+    config.ple_model_path = spec
+        .ple_model
         .as_deref()
         .map(|path| resolve_model(py, path, &hub))
         .transpose()?;
@@ -334,8 +357,7 @@ mod tests {
     /// dropped by `infer`.
     #[test]
     fn every_infer_spec_field_is_accounted_for() {
-        let value = serde_json::to_value(InferSpec::default()).unwrap();
-        let fields: Vec<&String> = value.as_object().unwrap().keys().collect();
+        let fields = spec::dir(&InferSpec::default()).unwrap();
         for field in &fields {
             let mapped = MAPPED.contains(&field.as_str());
             let cli_only = COMMAND_LINE_ONLY.contains(&field.as_str());

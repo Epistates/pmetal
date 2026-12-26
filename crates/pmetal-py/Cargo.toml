@@ -14,7 +14,7 @@ name = "pmetal"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { workspace = true, features = ["extension-module", "abi3-py311"] }
+pyo3 = { workspace = true, features = ["abi3-py311"] }
 pmetal-core = { workspace = true }
 pmetal-lib = { workspace = true, features = ["hub", "data", "models", "lora", "trainer"] }
 pmetal-runtime = { workspace = true }

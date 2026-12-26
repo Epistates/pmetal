@@ -1040,7 +1040,9 @@ pub fn prefill_last_logits<Weights, Cache>(
         let out = forward_last(weights, &prompt_tokens_to_input(part), cache);
         if index + 1 < passes {
             out.eval();
-            crate::inline_array::clear_cache();
+            if !crate::env_flag::env_flag!("PMETAL_REUSE_PREFILL_CACHE") {
+                crate::inline_array::clear_cache();
+            }
         } else {
             logits = Some(out);
         }

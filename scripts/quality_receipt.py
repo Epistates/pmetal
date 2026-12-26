@@ -73,9 +73,21 @@ def kl_and_top1_from_logits(
     kl_sum = 0.0
     agree = 0
     for ref, cand in zip(ref_rows, cand_rows):
-        p = softmax(ref)
-        q = softmax(cand)
-        kl_sum += kl_divergence_from_probs(p, q)
+        if (len(ref) < 2 or len(ref) != len(cand)
+                or any(type(x) not in (float, int) or not math.isfinite(x)
+                       for row in (ref, cand) for x in row)):
+            raise ValueError("expected aligned finite full-vocabulary logits")
+        # Work in log space so underflow in q cannot hide a large error.
+        def log_probs(row):
+            peak = max(row)
+            z = math.log(math.fsum(math.exp(x - peak) for x in row))
+            return [x - peak - z for x in row]
+
+        lp, lq = log_probs(ref), log_probs(cand)
+        distance = math.fsum(math.exp(a) * (a - b) for a, b in zip(lp, lq))
+        if not math.isfinite(distance):
+            raise ValueError("non-finite KL divergence")
+        kl_sum += max(0.0, distance)
         ref_top = max(range(len(ref)), key=ref.__getitem__)
         cand_top = max(range(len(cand)), key=cand.__getitem__)
         if ref_top == cand_top:
@@ -98,15 +110,20 @@ def build_quality_receipt(
     quant_mode: str = "",
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Construct a signed quality receipt dictionary with pass/fail gates."""
+    """Construct a quality receipt dictionary with pass/fail gates."""
     values = [
         kl_divergence,
         top1_agreement,
         tool_call_logit_margin,
         needle_recall,
     ]
-    if not all(math.isfinite(v) for v in values):
+    if not all(math.isfinite(v) for v in [*values, max_kl, min_top1, min_tool_margin, min_needle_recall]):
         raise ValueError("quality metrics must all be finite")
+
+    if min(kl_divergence, max_kl) < 0 or not all(
+        0 <= v <= 1 for v in (needle_recall, top1_agreement, min_top1, min_needle_recall)
+    ):
+        raise ValueError("negative KL or agreement/recall outside [0,1]")
 
     checks = {
         "kl_divergence_ok": kl_divergence <= max_kl,
@@ -118,6 +135,7 @@ def build_quality_receipt(
 
     body: dict[str, Any] = {
         "schema": RECEIPT_SCHEMA,
+        "source": "imported_metrics",
         "name": name,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "model_id": model_id,
@@ -144,6 +162,75 @@ def build_quality_receipt(
     receipt = dict(body)
     receipt["receipt_sha256"] = digest
     return receipt
+
+
+def score_evidence(path, name, model_id, quant_mode, **thresholds):
+    """Read one aligned full-logit pair or exact retrieval result per JSONL line."""
+    if not model_id.strip() or not quant_mode.strip():
+        raise ValueError("evidence requires model ID and quantization mode")
+    digest = hashlib.sha256()
+    positions = needles = hits = tools = 0
+    kl = agreement = 0.0
+    margin = math.inf
+    vocab = None
+    seen = set()
+    with path.open("rb") as stream:
+        for line in stream:
+            digest.update(line)
+            item = json.loads(line)
+            key = item["id"]
+            if not isinstance(key, str) or not key.strip() or key in seen:
+                raise ValueError("every evidence row requires a unique nonempty ID")
+            seen.add(key)
+            if item["kind"] == "needle":
+                expected, actual = item["expected"], item["actual"]
+                if not isinstance(expected, str) or not expected.strip() or not isinstance(actual, str):
+                    raise ValueError("invalid retrieval strings")
+                hits += actual == expected
+                needles += 1
+            elif item["kind"] == "logits":
+                ref, cand = item["reference"], item["candidate"]
+                if not isinstance(ref, list) or not isinstance(cand, list):
+                    raise ValueError("logits must be arrays")
+                if vocab is None:
+                    vocab = len(ref)
+                if len(ref) != vocab:
+                    raise ValueError("vocabulary changed")
+                divergence, same = kl_and_top1_from_logits([ref], [cand])
+                positions += 1
+                kl += divergence
+                agreement += same
+                if "tool_token" in item:
+                    target = item["tool_token"]
+                    if type(target) is not int or not 0 <= target < vocab:
+                        raise ValueError("invalid tool token ID")
+                    tools += 1
+                    margin = min(margin, cand[target] - max(
+                        value for i, value in enumerate(cand) if i != target))
+            else:
+                raise ValueError("unknown evidence row kind")
+    if not (positions and needles and tools):
+        raise ValueError("need logits, tool targets and retrieval cases")
+    receipt = build_quality_receipt(
+        name, kl / positions, agreement / positions, margin, hits / needles,
+        model_id=model_id, quant_mode=quant_mode, **thresholds,
+    )
+    del receipt["receipt_sha256"]
+    receipt.update(source="paired_logits_v1", evidence_sha256=digest.hexdigest(),
+                   counts=dict(positions=positions, needles=needles, tools=tools, vocab=vocab))
+    receipt["receipt_sha256"] = compute_digest(receipt)
+    return receipt
+
+
+def qualifies(receipt, path):
+    """Replay published evidence using the standard thresholds."""
+    if not verify_receipt(receipt) or receipt.get("source") != "paired_logits_v1":
+        return False
+    replay = score_evidence(path, receipt["name"], receipt["model_id"], receipt["quant_mode"])
+    return replay["passed"] and all(
+        receipt.get(k) == v for k, v in replay.items()
+        if k not in ("created_at_utc", "receipt_sha256")
+    )
 
 
 def verify_receipt(receipt: dict[str, Any]) -> bool:
@@ -208,6 +295,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--self-test", action="store_true", help="Run built-in tests.")
     parser.add_argument("--verify", type=Path, help="Verify digest of an existing receipt JSON.")
+    parser.add_argument("--evidence", type=Path, help="Paired logits and retrieval JSONL")
+    parser.add_argument("--qualify", type=Path, help="Replay sealed receipt against --evidence")
     parser.add_argument("--name", default="quality_eval", help="Evaluation name.")
     parser.add_argument("--model-id", default="", help="Model identifier.")
     parser.add_argument("--quant-mode", default="", help="Quantization mode.")
@@ -225,29 +314,33 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return run_self_test()
 
-    if args.verify is not None:
-        data = json.loads(args.verify.read_text(encoding="utf-8"))
-        ok = verify_receipt(data)
-        print("VALID" if ok else "INVALID")
-        return 0 if ok else 1
-
-    if None in (args.kl, args.top1, args.tool_margin, args.needle_recall):
-        parser.error("provide --self-test, --verify, or all of --kl --top1 --tool-margin --needle-recall")
-        return 2
-
-    receipt = build_quality_receipt(
-        name=args.name,
-        kl_divergence=args.kl,
-        top1_agreement=args.top1,
-        tool_call_logit_margin=args.tool_margin,
-        needle_recall=args.needle_recall,
-        max_kl=args.max_kl,
-        min_top1=args.min_top1,
-        min_tool_margin=args.min_tool_margin,
-        min_needle_recall=args.min_needle_recall,
-        model_id=args.model_id,
-        quant_mode=args.quant_mode,
-    )
+    try:
+        if args.verify or args.qualify:
+            if args.qualify and (args.verify or not args.evidence):
+                parser.error("use --qualify with --evidence and without --verify")
+            data = json.loads((args.verify or args.qualify).read_text(encoding="utf-8"))
+            if args.qualify:
+                ok = qualifies(data, args.evidence)
+                print("PASS" if ok else "UNQUALIFIED")
+            else:
+                ok = verify_receipt(data)
+                print("VALID" if ok else "INVALID")
+            return 0 if ok else 1
+        metrics = (args.kl, args.top1, args.tool_margin, args.needle_recall)
+        options = dict(name=args.name, max_kl=args.max_kl, min_top1=args.min_top1,
+                       min_tool_margin=args.min_tool_margin, min_needle_recall=args.min_needle_recall,
+                       model_id=args.model_id, quant_mode=args.quant_mode)
+        if args.evidence:
+            if any(value is not None for value in metrics):
+                parser.error("cannot combine --evidence with imported scores")
+            receipt = score_evidence(args.evidence, **options)
+        else:
+            if None in metrics:
+                parser.error("provide --evidence or all four metrics")
+            receipt = build_quality_receipt(kl_divergence=args.kl, top1_agreement=args.top1,
+                tool_call_logit_margin=args.tool_margin, needle_recall=args.needle_recall, **options)
+    except (OSError, ValueError, TypeError, KeyError, ArithmeticError, AttributeError) as exc:
+        parser.error(str(exc))
     rendered = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

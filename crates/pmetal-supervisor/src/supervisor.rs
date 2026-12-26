@@ -17,6 +17,7 @@ use tokio::process::Command;
 use tokio::sync::broadcast;
 
 use crate::group::{kill_group, kill_group_only, terminate_group};
+use crate::history::History;
 use crate::log::{LineAssembler, LogBuffer, LogLine, LogPage, MAX_LINE_BYTES, Stream, Utf8Stream};
 use crate::metrics::{JobMetrics, parse_record};
 use crate::tail::Tail;
@@ -148,6 +149,8 @@ pub struct JobSummary {
     pub args: Vec<String>,
     /// How the process stands.
     pub status: ProcessStatus,
+    /// The outcome could not be committed to the configured history directory.
+    pub history_write_failed: bool,
     /// When it was started.
     pub started_at: DateTime<Utc>,
     /// When it ended.
@@ -231,6 +234,7 @@ pub struct StepPage {
 }
 
 struct JobState {
+    history_write_failed: bool,
     status: ProcessStatus,
     finished_at: Option<DateTime<Utc>>,
     metrics: JobMetrics,
@@ -251,7 +255,7 @@ struct Job {
     deltas: bool,
     state: Mutex<JobState>,
     logs: Mutex<LogBuffer>,
-    stop_requested: AtomicBool,
+    history: Option<History>,
     /// Set as soon as `child.wait()` reaps the leader PID, preventing delayed
     /// `SIGKILL` or `kill_all_now()` from signalling a recycled PID.
     reaped: AtomicBool,
@@ -284,6 +288,7 @@ impl Job {
             command: self.command.clone(),
             args: self.args.clone(),
             status: state.status.clone(),
+            history_write_failed: state.history_write_failed,
             started_at: self.started_at,
             finished_at: state.finished_at,
             output: self.output.as_ref().map(|p| p.display().to_string()),
@@ -333,6 +338,7 @@ impl Job {
 }
 
 struct Inner {
+    history_dir: Option<PathBuf>,
     jobs: Mutex<HashMap<JobId, Arc<Job>>>,
     /// Slots reserved by in-flight `spawn()` calls while performing FS I/O and
     /// `cmd.spawn()` outside the `jobs` lock.
@@ -382,9 +388,24 @@ pub struct Supervisor {
 impl Supervisor {
     /// A supervisor that runs `binary` and enforces `limits`.
     pub fn new(binary: impl Into<PathBuf>, limits: Limits) -> Self {
+        Self::with_history(
+            binary,
+            limits,
+            std::env::var_os("PMETAL_JOB_HISTORY").map(PathBuf::from),
+        )
+    }
+
+    /// Choose where to persist minimal job outcomes. Pass None to disable history
+    /// independently of the PMETAL_JOB_HISTORY environment variable.
+    pub fn with_history(
+        binary: impl Into<PathBuf>,
+        limits: Limits,
+        history_dir: Option<PathBuf>,
+    ) -> Self {
         let (events, _) = broadcast::channel(EVENT_BACKLOG);
         Self {
             inner: Arc::new(Inner {
+                history_dir,
                 jobs: Mutex::new(HashMap::new()),
                 pending_spawns: AtomicUsize::new(0),
                 binary: binary.into(),
@@ -485,26 +506,45 @@ impl Supervisor {
             SpawnSlotGuard(&self.inner.pending_spawns)
         };
 
-        // Start both files empty so a rerun into the same directory is not
-        // read as this run's steps.
-        for file in [&metrics_file, &events_file].into_iter().flatten() {
-            if let Some(parent) = file.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| Error::Io(format!("cannot create {}: {e}", parent.display())))?;
+        let history = self
+            .inner
+            .history_dir
+            .as_deref()
+            .map(|dir| History::begin(dir, &id))
+            .transpose()
+            .map_err(|e| Error::Io(format!("cannot record job {id}: {e}")))?;
+        let mut launch = || -> Result<_, Error> {
+            // Start both files empty so a rerun into the same directory is not
+            // read as this run's steps.
+            for file in [&metrics_file, &events_file].into_iter().flatten() {
+                if let Some(parent) = file.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        Error::Io(format!("cannot create {}: {e}", parent.display()))
+                    })?;
+                }
+                std::fs::write(file, b"")
+                    .map_err(|e| Error::Io(format!("cannot create {}: {e}", file.display())))?;
             }
-            std::fs::write(file, b"")
-                .map_err(|e| Error::Io(format!("cannot create {}: {e}", file.display())))?;
-        }
 
-        let mut child = cmd.spawn().map_err(|e| {
-            Error::Io(format!(
-                "failed to spawn {} {subcommand}: {e}",
-                self.inner.binary.display()
-            ))
+            let child = cmd.spawn().map_err(|e| {
+                Error::Io(format!(
+                    "failed to spawn {} {subcommand}: {e}",
+                    self.inner.binary.display()
+                ))
+            })?;
+            let pid = child.id().ok_or_else(|| {
+                Error::Io("the job exited before it could be tracked".to_string())
+            })?;
+            Ok((child, pid))
+        };
+        let (mut child, pid) = launch().map_err(|error| {
+            if let Some(record) = &history
+                && let Err(write) = record.spawn_failed()
+            {
+                return Error::Io(format!("{error}. History update for {id} failed: {write}"));
+            }
+            error
         })?;
-        let pid = child
-            .id()
-            .ok_or_else(|| Error::Io("the job exited before it could be tracked".to_string()))?;
 
         let mut full_args = vec![subcommand.clone()];
         full_args.extend(argv);
@@ -517,6 +557,7 @@ impl Supervisor {
             pid,
             deltas,
             state: Mutex::new(JobState {
+                history_write_failed: false,
                 status: ProcessStatus::Running,
                 finished_at: None,
                 metrics: JobMetrics::default(),
@@ -526,7 +567,7 @@ impl Supervisor {
                 steps_seen: 0,
             }),
             logs: Mutex::new(LogBuffer::default()),
-            stop_requested: AtomicBool::new(false),
+            history,
             reaped: AtomicBool::new(false),
             events: self.inner.events.clone(),
         });
@@ -557,12 +598,14 @@ impl Supervisor {
         {
             let mut state = locked(&job.state);
             match state.status {
+                ProcessStatus::Running if job.reaped.load(Ordering::SeqCst) => {
+                    return Err(Error::NotRunning);
+                }
                 ProcessStatus::Running => state.status = ProcessStatus::Stopping,
                 ProcessStatus::Stopping | ProcessStatus::Stopped => return Ok(()),
                 _ => return Err(Error::NotRunning),
             }
         }
-        job.stop_requested.store(true, Ordering::SeqCst);
         terminate(job, self.inner.limits.stop_grace);
         Ok(())
     }
@@ -598,7 +641,7 @@ impl Supervisor {
         for job in &active {
             let needs_terminate = {
                 let mut state = locked(&job.state);
-                if state.status == ProcessStatus::Running {
+                if state.status == ProcessStatus::Running && !job.reaped.load(Ordering::SeqCst) {
                     state.status = ProcessStatus::Stopping;
                     true
                 } else {
@@ -606,7 +649,6 @@ impl Supervisor {
                 }
             };
             if needs_terminate {
-                job.stop_requested.store(true, Ordering::SeqCst);
                 terminate(job.clone(), self.inner.limits.stop_grace);
             }
         }
@@ -624,8 +666,9 @@ impl Supervisor {
     /// what they are writing.
     pub fn kill_all_now(&self) {
         for job in locked(&self.inner.jobs).values() {
-            if job.status().is_active() && !job.reaped.load(Ordering::SeqCst) {
-                job.stop_requested.store(true, Ordering::SeqCst);
+            let mut state = locked(&job.state);
+            if state.status.is_active() && !job.reaped.load(Ordering::SeqCst) {
+                state.status = ProcessStatus::Stopping;
                 kill_group(job.pid);
             }
         }
@@ -767,7 +810,7 @@ async fn supervise(
         let _ = task.await;
     }
 
-    let stopped = job.stop_requested.load(Ordering::SeqCst);
+    let stopped = job.status() == ProcessStatus::Stopping;
     let status = match exit {
         Ok(_) if stopped => ProcessStatus::Stopped,
         Ok(es) if es.success() => ProcessStatus::Completed {
@@ -789,10 +832,20 @@ async fn supervise(
             error: e.to_string(),
         },
     };
+    let finished_at = Utc::now();
+    let mut history_write_failed = false;
+    if let Some(record) = job.history.clone() {
+        let outcome = status.clone();
+        history_write_failed = !matches!(
+            tokio::task::spawn_blocking(move || record.finish(&outcome, finished_at)).await,
+            Ok(Ok(()))
+        );
+    }
     {
         let mut state = locked(&job.state);
+        state.history_write_failed = history_write_failed;
         state.status = status.clone();
-        state.finished_at = Some(Utc::now());
+        state.finished_at = Some(finished_at);
     }
     job.emit(EventKind::Exited(status));
 }

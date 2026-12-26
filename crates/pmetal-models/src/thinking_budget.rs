@@ -33,10 +33,16 @@ impl ThinkingBudget {
         let magistral_close = id("[/THINK]");
         let gemma_close = id("<channel|>");
         let harmony_end = id("<|channel|>").and_then(|_| id("<|end|>"));
-        let close_tokens: Vec<u32> = [think_close, magistral_close, gemma_close, harmony_end]
-            .into_iter()
-            .flatten()
-            .collect();
+        let close_tokens: Vec<u32> = [
+            splitter.recipient_message_end(),
+            think_close,
+            magistral_close,
+            gemma_close,
+            harmony_end,
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         let entered_reasoning = splitter.in_reasoning();
         let think_open = match (id("<think>"), id("[THINK]")) {
             (Some(a), Some(b)) => Some((a, b)),
@@ -157,7 +163,10 @@ impl LogitsProcessor for ThinkingBudgetProcessor {
             }
             pmetal_data::stream_format::Route::Answer
             | pmetal_data::stream_format::Route::Markup => {
-                if self.entered_reasoning && !self.splitter.in_reasoning() {
+                if self.entered_reasoning
+                    && !self.splitter.in_reasoning()
+                    && self.splitter.recipient_message_end().is_none()
+                {
                     self.done = true;
                 }
             }

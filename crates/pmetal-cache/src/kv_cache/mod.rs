@@ -102,6 +102,10 @@ pub struct KVCacheConfig {
     pub dtype: Dtype,
     /// Cache mode.
     pub mode: CacheMode,
+    layer_windows: Vec<Option<usize>>,
+    // (KV heads, key channels, value channels). Zero heads denote a layer
+    // that reuses another layer's keys instead of storing a copy.
+    pub(crate) layer_shapes: Vec<(usize, usize, usize)>,
 }
 
 /// KV cache mode.
@@ -314,7 +318,13 @@ pub fn sanitize_cache_mode_for_dims(
 
 /// Sanitizes a cache mode using a base KV cache configuration.
 pub fn sanitize_cache_mode_for_config(config: &KVCacheConfig, mode: CacheMode) -> CacheMode {
-    sanitize_cache_mode_for_dims(config.head_dim, config.value_head_dim, mode)
+    let mut safe = sanitize_cache_mode_for_dims(config.head_dim, config.value_head_dim, mode);
+    for &(heads, k, v) in &config.layer_shapes {
+        if heads > 0 {
+            safe = sanitize_cache_mode_for_dims(k, v, safe);
+        }
+    }
+    safe
 }
 
 impl KVCacheConfig {
@@ -333,7 +343,81 @@ impl KVCacheConfig {
             value_head_dim: head_dim,
             dtype: Dtype::Float32,
             mode: CacheMode::Standard,
+            layer_windows: Vec::new(),
+            layer_shapes: Vec::new(),
         }
+    }
+
+    /// Describe heterogeneous KV geometry. Supply (heads, key width, value
+    /// width) for each layer and zero heads for a shared-KV consumer.
+    pub fn with_layer_shapes(mut self, shape: impl FnMut(usize) -> (usize, usize, usize)) -> Self {
+        self.layer_shapes = (0..self.num_layers).map(shape).collect();
+        if self
+            .layer_shapes
+            .iter()
+            .all(|&row| row == (self.num_kv_heads, self.head_dim, self.value_head_dim))
+        {
+            self.layer_shapes.clear();
+        }
+        self
+    }
+
+    /// Effective (head count, key width, value width) for a cache slot.
+    pub fn layer_shape(&self, layer: usize) -> (usize, usize, usize) {
+        self.layer_shapes.get(layer).copied().unwrap_or((
+            self.num_kv_heads,
+            self.head_dim,
+            self.value_head_dim,
+        ))
+    }
+
+    /// Bound the dense history of local attention layers. Return None for
+    /// global attention. Explicit quantized or uniform modes take precedence.
+    /// The most recent append can rewind in full. Older history may be evicted.
+    pub fn with_layer_windows(mut self, mut window: impl FnMut(usize) -> Option<usize>) -> Self {
+        self.layer_windows = (0..self.num_layers)
+            .map(|i| {
+                window(i)
+                    .map(|n| n.max(1))
+                    .filter(|&n| n < self.max_seq_len)
+            })
+            .collect();
+        if self.layer_windows.iter().all(Option::is_none) {
+            self.layer_windows.clear();
+        }
+        self
+    }
+
+    pub(crate) fn layer_windows(&self) -> Option<&[Option<usize>]> {
+        (self.mode == CacheMode::Standard
+            && !self.layer_windows.is_empty()
+            && self.layer_windows.len() == self.num_layers)
+            .then_some(&self.layer_windows)
+    }
+
+    fn layer_window(&self, layer: usize) -> Option<dense::Window> {
+        match self.layer_windows() {
+            Some(windows) => windows
+                .get(layer)
+                .copied()
+                .flatten()
+                .map(|recent| dense::Window { sinks: 0, recent }),
+            None => dense::Window::of(self.mode),
+        }
+    }
+
+    /// Size of a contiguous local window, excluding modes with attention sinks.
+    pub fn sliding_window_for(&self, layer: usize) -> Option<usize> {
+        self.layer_window(layer)
+            .filter(|w| w.sinks == 0)
+            .map(|w| w.recent)
+    }
+
+    /// True for a uniform full-history layout suitable for fused or paged storage.
+    pub fn is_full_dense(&self) -> bool {
+        self.mode == CacheMode::Standard
+            && self.layer_windows().is_none()
+            && self.layer_shapes.is_empty()
     }
 
     /// Set the data type for cached tensors.
@@ -452,14 +536,46 @@ impl KVCacheConfig {
         self
     }
 
+    /// Charge each admitted token for all dense layers. The maximum cost
+    /// occurs before any local layer starts evicting old entries.
+    pub fn admission_bytes_per_token(&self) -> usize {
+        if self.layer_windows().is_some() {
+            (0..self.num_layers)
+                .map(|i| {
+                    let (heads, k, v) = self.layer_shape(i);
+                    heads * (k + v) * self.dtype.size_in_bytes()
+                })
+                .sum()
+        } else {
+            self.memory_footprint().div_ceil(self.max_seq_len.max(1))
+        }
+    }
+
     /// Calculate the memory footprint for this configuration in bytes: the
     /// cache full to `max_seq_len` tokens (a windowed mode, to its window),
     /// batch size 1.
     ///
     /// Useful for understanding memory requirements before allocation.
     pub fn memory_footprint(&self) -> usize {
-        let key_dim = self.head_dim;
-        let value_dim = self.value_head_dim;
+        if self.layer_shapes.is_empty() && self.layer_windows().is_none() {
+            return self.head_bytes(self.head_dim, self.value_head_dim, self.max_seq_len)
+                * self.num_kv_heads
+                * self.num_layers;
+        }
+        let windows = self.layer_windows();
+        (0..self.num_layers)
+            .map(|i| {
+                let (heads, k, v) = self.layer_shape(i);
+                let len = windows
+                    .and_then(|w| w[i])
+                    .unwrap_or(self.max_seq_len)
+                    .min(self.max_seq_len);
+                heads * self.head_bytes(k, v, len)
+            })
+            .sum()
+    }
+
+    fn head_bytes(&self, key_dim: usize, value_dim: usize, max_seq_len: usize) -> usize {
         let scalar = self.dtype.size_in_bytes();
         // One affine-quantized row of `dim` channels: the packed words, plus
         // a scale and a bias per group in the model's dtype.
@@ -468,9 +584,9 @@ impl KVCacheConfig {
             4 * affine::packed_words(dim, bits) + 2 * scalar * dim.div_ceil(g)
         };
         let dense_row = (key_dim + value_dim) * scalar;
-        let per_head = match self.mode {
+        match self.mode {
             CacheMode::Quantized { bits, group_size } => {
-                self.max_seq_len
+                max_seq_len
                     * (affine_row(key_dim, bits, group_size)
                         + affine_row(value_dim, bits, group_size))
             }
@@ -479,7 +595,7 @@ impl KVCacheConfig {
                 value_bits,
                 group_size,
             } => {
-                self.max_seq_len
+                max_seq_len
                     * (affine_row(key_dim, key_bits, group_size)
                         + affine_row(value_dim, value_bits, group_size))
             }
@@ -488,20 +604,19 @@ impl KVCacheConfig {
                 // the sequence is packed (the ring also holds up to one
                 // eviction chunk more, which this does not count).
                 let dense_tokens =
-                    (config.sink_tokens + config.recent_window.unwrap_or(0)).min(self.max_seq_len);
+                    (config.sink_tokens + config.recent_window.unwrap_or(0)).min(max_seq_len);
                 let packed_row = turboquant_row_bytes(config.keys, key_dim)
                     + turboquant_row_bytes(config.values, value_dim);
-                dense_tokens * dense_row + (self.max_seq_len - dense_tokens) * packed_row
+                dense_tokens * dense_row + (max_seq_len - dense_tokens) * packed_row
             }
             _ => {
                 let tokens = match dense::Window::of(self.mode) {
-                    Some(window) => window.size().min(self.max_seq_len),
-                    None => self.max_seq_len,
+                    Some(window) => window.size().min(max_seq_len),
+                    None => max_seq_len,
                 };
                 tokens * dense_row
             }
-        };
-        per_head * self.num_kv_heads * self.num_layers
+        }
     }
 
     /// Format the memory footprint as a human-readable string.

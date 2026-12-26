@@ -2,7 +2,7 @@
 # Clean-environment smoke test for a release PMetal CLI tarball.
 #
 # Usage:
-#   sh packaging/smoke.sh path/to/pmetal-cli-aarch64-apple-darwin.tar.gz
+#   sh packaging/smoke.sh path/to/pmetal-v0.10.0-aarch64-apple-darwin.tar.gz
 
 set -eu
 
@@ -38,12 +38,11 @@ mkdir -p "$EXTRACT_DIR" "$EMPTY_HOME"
 
 tar -xzf "$TARBALL" -C "$EXTRACT_DIR"
 
-BIN="$(find "$EXTRACT_DIR" -type f -name pmetal | head -n 1)"
-LIB="$(find "$EXTRACT_DIR" -type f -name mlx.metallib | head -n 1)"
-
-[ -n "$BIN" ] || die "tarball does not contain pmetal binary"
+BIN="$EXTRACT_DIR/pmetal"
+LIB="$EXTRACT_DIR/mlx.metallib"
+[ -f "$BIN" ] && [ ! -L "$BIN" ] || die "missing root-level pmetal"
+[ -f "$LIB" ] && [ ! -L "$LIB" ] || die "missing root-level mlx.metallib"
 [ -x "$BIN" ] || die "pmetal binary is not executable: $BIN"
-[ -n "$LIB" ] || die "tarball does not contain mlx.metallib"
 [ -s "$LIB" ] || die "mlx.metallib is empty: $LIB"
 
 printf 'OK: found executable %s and non-empty %s\n' "$BIN" "$LIB"
@@ -51,7 +50,33 @@ printf 'OK: found executable %s and non-empty %s\n' "$BIN" "$LIB"
 # Run with an isolated, empty environment so dev caches or env vars cannot mask bugs.
 VERSION_OUT="$(env -i HOME="$EMPTY_HOME" PATH="/usr/bin:/bin" "$BIN" --version)"
 [ -n "$VERSION_OUT" ] || die "pmetal --version produced empty output"
+case "${TARBALL##*/}" in
+    pmetal-v*-aarch64-apple-darwin.tar.gz)
+        expected=${TARBALL##*/}
+        expected=${expected#pmetal-v}
+        expected=${expected%-aarch64-apple-darwin.tar.gz}
+        actual=$(printf '%s\n' "$VERSION_OUT" | awk 'NR == 1 {print $2}')
+        [ "$actual" = "$expected" ] || die "archive expects $expected, CLI reports $VERSION_OUT"
+        ;;
+esac
 printf 'OK: clean-env --version -> %s\n' "$VERSION_OUT"
+
+# A local build tree can mask a missing or stale copy in the archive.
+env -i HOME="$EMPTY_HOME" PATH="/usr/bin:/bin" "$BIN" info --json > "$TMP_DIR/info.json"
+python3 - "$LIB" "$TMP_DIR/info.json" <<'PYTHON'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+library, report = map(Path, sys.argv[1:])
+mlx = json.loads(report.read_text())["mlx"]
+if not mlx["metallib"] or not library.samefile(mlx["metallib"]):
+    sys.exit(f"FAIL: CLI selected {mlx['metallib']} instead of {library}")
+if hashlib.sha256(library.read_bytes()).hexdigest() != mlx["metallib_sha256"]:
+    sys.exit("FAIL: packaged mlx.metallib differs from the CLI build")
+print("OK: CLI selected the matching packaged mlx.metallib")
+PYTHON
 
 # Check dynamic linkage for leaked developer or build-runner paths on macOS.
 if command -v otool >/dev/null 2>&1; then

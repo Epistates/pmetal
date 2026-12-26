@@ -41,7 +41,7 @@ rate schedules. It depends on no other workspace crate except its own
 
 ```toml
 [dependencies]
-pmetal-core = "0.9"
+pmetal-core = "0.10"
 ```
 
 ## Usage

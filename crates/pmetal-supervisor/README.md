@@ -41,7 +41,7 @@ job API and the desktop app run their jobs through it.
 
 ```toml
 [dependencies]
-pmetal-supervisor = "0.9"
+pmetal-supervisor = "0.10"
 ```
 
 ## Usage
@@ -171,6 +171,25 @@ assert!(!policy.allow_network);
 | Text & process groups | `redact_secrets`, `redact_argv`, `sanitize_line`, `kill_group` |
 | Binary discovery | `BINARY_ENV`, `resolve_pmetal_binary`, `locate_pmetal_binary` |
 | Seatbelt sandbox (`sandbox`) | `SandboxPolicy`, `SandboxOutput`, `SandboxError`, `build_sbpl_profile`, `run_python`, `run_bash`, `wrap_command_args` |
+
+## Optional job history
+
+Set `PMETAL_JOB_HISTORY` to a private directory before starting a client, or
+use `Supervisor::with_history(binary, limits, Some(directory))`. The default
+without the variable keeps history in memory. Passing `None` explicitly
+disables disk records. Use a local filesystem supporting atomic replacement
+and directory sync.
+
+The supervisor writes a `pmetal.job.v1` JSON file per job ID before launch.
+An initial write failure prevents launch. A `pending` record means the final
+outcome is unknown, including after a crash. Never use it to infer that a
+process is alive or to restart a job automatically. A final record includes
+the request and finish times, state and optional exit code. States include
+`completed`, `failed`, `stopped` and `spawn_failed`. If the terminal write
+fails, `JobSummary::history_write_failed` reports it separately from the
+child's exit status. Arguments, environment, log text, output paths and PIDs
+are omitted. In-memory pruning and `forget` leave these records intact.
+Operators manage retention in the selected directory.
 
 ## Feature flags
 

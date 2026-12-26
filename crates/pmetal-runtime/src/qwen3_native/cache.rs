@@ -77,6 +77,11 @@ impl NativeCache {
     /// entire prefill graph attached; when decode builds its graph those prefill
     /// nodes are included, adding hundreds of extra AsType/Matmul/etc. nodes.
     pub fn eval_and_detach_states(&mut self) {
+        self.materialize_states(true);
+    }
+
+    // Intermediate chunks must retain spare capacity for subsequent writes.
+    pub(super) fn materialize_states(&mut self, trim_dense: bool) {
         // Collect all non-None state arrays into a temporary vec for batch eval.
         let mut to_eval: Vec<&mut InlineArray> = Vec::new();
         for c in &mut self.gdn_caches {
@@ -92,7 +97,7 @@ impl NativeCache {
                 &mut c.keys,
                 &mut c.values,
                 c.offset,
-                true,
+                trim_dense,
                 [
                     c.quantized_keys.as_mut(),
                     c.quantized_values.as_mut(),

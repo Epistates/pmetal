@@ -917,7 +917,7 @@ pub fn load_minicpm5_moe_weights_with_options(
                     name.to_string()
                 }
             };
-            packed.rename(remap_q_gate);
+            packed.rename(remap_q_gate)?;
             let remapped: HashMap<String, Array> = weights
                 .into_iter()
                 .map(|(k, v)| (remap_q_gate(&k), v))

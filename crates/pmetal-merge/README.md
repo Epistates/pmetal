@@ -47,7 +47,7 @@ It computes on `pmetal-runtime` arrays and needs only `pmetal-hub` to resolve mo
 
 ```toml
 [dependencies]
-pmetal-merge = "0.9"
+pmetal-merge = "0.10"
 ```
 
 ## Usage

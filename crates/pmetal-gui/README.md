@@ -120,10 +120,12 @@ The `pmetal` binary is found by `pmetal_supervisor::locate_pmetal_binary`: `PMET
 one beside the app (the release bundle carries it as a sidecar), a workspace debug or release build,
 `~/.cargo/bin`, `/Applications/PMetal.app/Contents/MacOS/pmetal`,
 `/opt/homebrew/bin`, `/usr/local/bin` or `PATH`. `just build-gui-bundle` reproduces the release
-bundle locally. The Models and Datasets pages read the Hub cache and search the Hub through
+bundle locally. Run `PMetal.app/Contents/MacOS/pmetal-gui --check-bundle` with
+`PMETAL_BIN` unset to check the desktop Metal library, CLI version and commands,
+and Epichord worker without opening a window. The Models and Datasets pages read the Hub cache and search the Hub through
 `pmetal-hub` (`pmetal_hub::local`, `search_models`, `search_datasets`), as the other surfaces do.
 
-For development, run `cargo build --locked -p pmetal --features serve,mcp` before starting
+For development, run `cargo build --locked -p pmetal --features product` before starting
 the GUI. This keeps the job commands, including ACE Music Compose, in sync with the forms.
 For Epichord speech, also run [the staging script](../../docs/models/speech.md#epichord-local-inference)
 before using speech. The workspace debug CLI finds the staged worker under `target/`.

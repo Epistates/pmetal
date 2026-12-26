@@ -84,10 +84,26 @@ fn vision_is_detected_from_the_checkpoint() {
             Vision::Unsupported(why) => why,
             Vision::Qwen3_5 { .. }
             | Vision::Mllama { .. }
+            | Vision::Glimmer(_)
             | Vision::Inkling2 { .. }
             | Vision::Gemma4 { .. } => "reads images".into(),
         }
     };
+    let mut glimmer: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../pmetal-models/tests/fixtures/glimmer-vision/config.json"
+    ))
+    .unwrap();
+    glimmer["model_type"] = serde_json::json!("muse_glimmer");
+    for video in [None, Some(30), Some(31), Some(4294967296u64)] {
+        glimmer["video_token_id"] = serde_json::json!(video);
+        assert_eq!(why(glimmer.clone()), "reads images");
+    }
+    glimmer["image_token_id"] = serde_json::json!(4294967296u64);
+    assert!(why(glimmer).contains("image_token_id"));
+    assert_ne!(
+        why(serde_json::json!({"model_type":"muse_glimmer_text"})),
+        "reads images"
+    );
     assert_eq!(
         why(serde_json::json!({"model_type": "llama"})),
         "it is a text-only model"
@@ -230,11 +246,19 @@ fn a_finished_ane_run_reports_its_tokens_and_done() {
 }
 
 #[test]
+fn cancelled_ane_request_skips_queued_work() {
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    drop(rx);
+    pump_accelerated(1, &tx, |_| panic!("cancelled request started prefill"));
+}
+
+#[test]
 fn a_client_that_leaves_stops_an_ane_run() {
     let (tx, rx) = tokio::sync::mpsc::channel(16);
-    drop(rx);
     let mut stopped = false;
     pump_accelerated(1, &tx, |on_token| {
+        assert!(on_token(0));
+        drop(rx);
         stopped = !on_token(1);
         Ok(token_output(2))
     });
@@ -273,11 +297,12 @@ fn test_build_generation_config_merges_request_params() {
 
 #[test]
 fn create_request_caches_allocates_mamba_cache_for_hybrid_models() {
+    let model_dir = tempfile::tempdir().unwrap();
     let model =
         DynamicModel::NemotronH(NemotronHForCausalLM::new(tiny_nemotron_h_config()).unwrap());
     let (cache, mamba_cache) = InferenceEngine::create_request_caches(
         &model,
-        std::env::temp_dir().as_path(),
+        model_dir.path(),
         64,
         CacheModeRequest::default(),
     );
@@ -288,6 +313,7 @@ fn create_request_caches_allocates_mamba_cache_for_hybrid_models() {
 
 #[test]
 fn continuous_cache_config_honors_the_cache_request() {
+    let model_dir = tempfile::tempdir().unwrap();
     let override_mode = pmetal_cache::kv_cache::CacheMode::TurboQuant {
         config: pmetal_cache::kv_cache::TurboQuantConfig::uniform(4, 4),
     };
@@ -299,7 +325,7 @@ fn continuous_cache_config_honors_the_cache_request() {
         },
         test_tokenizer(),
         "tiny-llama".into(),
-        std::env::temp_dir().as_path(),
+        model_dir.path(),
         64,
         false,
         1024,
@@ -313,6 +339,47 @@ fn continuous_cache_config_honors_the_cache_request() {
 
     let cfg = engine.create_continuous_cache_config().unwrap();
     assert_eq!(cfg.mode, override_mode);
+}
+
+#[test]
+fn batch_queue_rejects_overflow_before_the_model_thread_runs() {
+    let model_dir = tempfile::tempdir().unwrap();
+    let engine = InferenceEngine::new_with_backend(
+        || {
+            Ok(DynamicModel::Llama(LlamaForCausalLM::new(
+                tiny_llama_config(),
+            )?))
+        },
+        test_tokenizer(),
+        "tiny-llama".into(),
+        model_dir.path(),
+        64,
+        false,
+        1024,
+    )
+    .unwrap();
+    engine
+        .enable_continuous_batching_auto(crate::continuous_batch::BatcherConfig {
+            max_queue_depth: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    let (release, gate) = std::sync::mpsc::channel();
+    engine
+        .model
+        .submit(move |_| {
+            let _ = gate.recv_timeout(std::time::Duration::from_secs(10));
+        })
+        .unwrap();
+    let first = engine.generate_batched(&[1], greedy(2)).unwrap();
+    assert!(matches!(
+        engine.generate_batched(&[2], greedy(2)),
+        Err(ServeError::Busy)
+    ));
+    drop(first);
+    release.send(()).unwrap();
+    engine.model.call(|_| ()).unwrap();
+    let _replacement = engine.generate_batched(&[3], greedy(2)).unwrap();
 }
 
 /// Tiny Qwen 3.5 (gated-delta-net + attention): its decode step keeps
@@ -346,7 +413,7 @@ const TINY_GRANITE_HYBRID: &str = r#"{
     "max_position_embeddings": 256, "rms_norm_eps": 1e-5
 }"#;
 
-/// Continuous batching on a hybrid model gives each request exactly what
+/// Continuous batching on a hybrid or local model gives each request exactly what
 /// it gets alone. Every slot carries its own recurrent state, so four
 /// requests through two slots, decoded in alternation and then reusing
 /// the rows, must match their single-request greedy replies token for
@@ -354,8 +421,28 @@ const TINY_GRANITE_HYBRID: &str = r#"{
 /// the slots shared Qwen 3.5's decode state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn continuous_batching_on_hybrid_models_matches_single_requests() {
+    let model_dir = tempfile::tempdir().unwrap();
     type Load = fn() -> anyhow::Result<DynamicModel>;
-    let models: [(&str, Load); 3] = [
+    let models: [(&str, Load); 4] = [
+        ("gpt_oss", || {
+            use pmetal_models::architectures::gpt_oss::{GptOssConfig, GptOssForCausalLM};
+            Ok(DynamicModel::GptOss(GptOssForCausalLM::new(
+                GptOssConfig {
+                    hidden_size: 32,
+                    intermediate_size: 48,
+                    num_hidden_layers: 2,
+                    num_attention_heads: 4,
+                    num_key_value_heads: 1,
+                    head_dim: 8,
+                    vocab_size: 64,
+                    num_local_experts: 4,
+                    experts_per_token: 2,
+                    num_experts_per_tok: Some(2),
+                    sliding_window: 2,
+                    ..Default::default()
+                },
+            )?))
+        }),
         ("qwen3_next", || {
             Ok(DynamicModel::from_config(TINY_QWEN3_NEXT)?)
         }),
@@ -374,12 +461,17 @@ async fn continuous_batching_on_hybrid_models_matches_single_requests() {
             load,
             test_tokenizer(),
             name.into(),
-            std::env::temp_dir().as_path(),
+            model_dir.path(),
             64,
             false,
             1024,
         )
         .unwrap();
+        if name == "gpt_oss" {
+            let layout = engine.create_continuous_cache_config().unwrap();
+            assert_eq!(layout.sliding_window_for(0), Some(2));
+            assert_eq!(layout.sliding_window_for(1), None);
+        }
         // Each token's log-probability as well: a tiny random model
         // can repeat one token whatever its state, but not with the same
         // probabilities.
@@ -509,6 +601,7 @@ async fn collect_stream(mut rx: tokio::sync::mpsc::Receiver<TokenEvent>) -> Vec<
 /// with "There is no Stream(gpu, N) in current thread".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn requests_from_every_thread_share_one_model() {
+    let model_dir = tempfile::tempdir().unwrap();
     let engine = Arc::new(
         InferenceEngine::new_with_backend(
             || {
@@ -518,7 +611,7 @@ async fn requests_from_every_thread_share_one_model() {
             },
             test_tokenizer(),
             "tiny-llama".into(),
-            std::env::temp_dir().as_path(),
+            model_dir.path(),
             64,
             false,
             1024,
@@ -568,6 +661,35 @@ fn test_tokenizer() -> pmetal_data::Tokenizer {
     tokenizer.with_pre_tokenizer(Some(Whitespace));
     let json = tokenizer.to_string(false).expect("serialize tokenizer");
     pmetal_data::Tokenizer::from_bytes(json.as_bytes()).expect("wrapper tokenizer")
+}
+
+fn detect_stop_sequence_suffix<'a>(
+    tokenizer: &pmetal_data::Tokenizer,
+    generated: &[u32],
+    stops: &'a [String],
+) -> Option<&'a str> {
+    let (&last, prefix) = generated.split_last()?;
+    let mut window = StopWindow::new(stops.to_vec());
+    for &token in prefix {
+        window.push(tokenizer, token);
+    }
+    let matched = window.push(tokenizer, last)?;
+    stops.iter().find(|s| *s == matched).map(String::as_str)
+}
+
+#[test]
+fn stop_window_storage_tracks_the_pattern_instead_of_the_budget() {
+    let tokenizer = subword_tokenizer();
+    let mut none = StopWindow::new(vec![]);
+    let mut window = StopWindow::new(vec!["END".into()]);
+    for _ in 0..1024 {
+        assert_eq!(none.push(&tokenizer, 1), None);
+        assert_eq!(window.push(&tokenizer, 1), None);
+        assert!(window.tokens.len() <= 14);
+    }
+    assert_eq!(none.tokens.capacity(), 0);
+    assert_eq!(window.push(&tokenizer, 2), None);
+    assert_eq!(window.push(&tokenizer, 3), Some("END"));
 }
 
 #[test]
@@ -718,4 +840,49 @@ fn hybrid_prefill_boundaries_include_periodic_tail_retry_and_final_marks() {
         InferenceEngine::hybrid_prefill_boundaries(0, 4352, 8192),
         vec![4096, 4351, 4352]
     );
+}
+
+#[test]
+fn stalled_stream_reserves_a_terminal_error_without_polling() {
+    let params = SamplingParams {
+        max_tokens: 4096,
+        logprobs_top_n: Some(20),
+        prompt_logprobs_top_n: Some(0),
+        ..Default::default()
+    };
+    let capacity = stream_capacity(&params);
+    assert_eq!(capacity, 104);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(capacity);
+    assert!(send_bounded(&tx, TokenEvent::PromptLogprobs(vec![])));
+    pump_accelerated(1, &tx, |emit| {
+        for id in 0..102 {
+            assert!(emit(id));
+        }
+        assert!(!emit(102));
+        Ok(token_output(103))
+    });
+    drop(tx);
+    assert!(matches!(rx.try_recv(), Ok(TokenEvent::PromptLogprobs(_))));
+    for expected in 0..102 {
+        assert!(matches!(rx.try_recv(), Ok(TokenEvent::Token { id, .. }) if id == expected));
+    }
+    assert!(matches!(rx.try_recv(), Ok(TokenEvent::Error(e)) if e.contains("slow consumer")));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn short_stream_can_queue_every_token_and_done() {
+    let params = SamplingParams {
+        max_tokens: 2,
+        ..Default::default()
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(stream_capacity(&params));
+    pump_accelerated(1, &tx, |emit| {
+        assert!(emit(1) && emit(2));
+        Ok(token_output(2))
+    });
+    assert_eq!(tx.capacity(), 0);
+    assert!(matches!(rx.try_recv(), Ok(TokenEvent::Token { id: 1, .. })));
+    assert!(matches!(rx.try_recv(), Ok(TokenEvent::Token { id: 2, .. })));
+    assert!(matches!(rx.try_recv(), Ok(TokenEvent::Done { .. })));
 }

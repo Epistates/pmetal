@@ -297,8 +297,8 @@ pub(crate) fn init_gpu_blocking(app: &AppHandle, show_error_dialog: bool) {
 /// MLX cannot load a single Metal kernel without it. The bundled app carries
 /// one as a Tauri resource; a build from a source checkout uses the one its
 /// build produced. The search is `pmetal_runtime::metallib::locate`'s, as the
-/// CLI's: `PMETAL_METALLIB_PATH`, the per-version metallib cache, the build's
-/// own file, then the bundle resource and a copy next to the executable. The
+/// CLI's: `PMETAL_METALLIB_PATH`, the per-version metallib cache, the bundle
+/// resource, a copy next to the executable, then the build's own file. The
 /// `pmetal` processes this app starts run their own search.
 fn ensure_metallib(app: &AppHandle) {
     use pmetal_runtime::metallib;

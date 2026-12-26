@@ -27,9 +27,9 @@ pmetal infer \
 | `--lora` | none | LoRA adapter: a directory written by `pmetal train` (or any PEFT adapter directory) or its weights file |
 | `--chat` | `false` | Apply the model's chat template (instruct models and `--tools` use it regardless) |
 | `--system` | none | System message |
-| `--image` | none | Image file to show a Qwen3.5-family vision model, before the prompt (repeatable, in order) |
-| `--video` | none | Directory of a video's frames to show a Qwen3.5-family vision model, after the images (repeatable). The frames are its image files in natural file-name order (`frame2.png` before `frame10.png`); video files are not decoded |
-| `--video-fps` | `24` | Frame rate of the `--video` frames. They are sampled to the checkpoint's rate (2 per second in the released configs, at least 4 and at most 768 frames) and time-stamped in the prompt. Without it the frames are taken to be 24 per second with a warning: frames extracted at 2 per second would then mostly be dropped and their timestamps would be 12 times too small |
+| `--image` | none | Image file shown before the prompt (repeatable, in order). Supports Qwen3.5-family vision, Qwen4 MoE vision, Gemma 4 vision, Inkling 2 and [Muse Glimmer](../models/supported.md#muse-glimmer-images-and-video). |
+| `--video` | none | Directory of a video's frames to show a Qwen3.5-family vision model or Muse Glimmer, after the images (repeatable). The frames are its image files in natural file-name order (`frame2.png` before `frame10.png`); video files are not decoded |
+| `--video-fps` | `24` | Frame rate of the `--video` frames. They are sampled to the checkpoint's rate (2 per second in the released configs, up to 600 sampled frames for Glimmer or 4 to 768 for Qwen) and time-stamped in the prompt. If omitted, the processor assumes 24 fps. For frames extracted at 2 fps, set `--video-fps 2` to preserve timing and avoid dropping most frames. |
 | `--max-tokens` | model default | Maximum generation length (see [Output Length](#output-length)) |
 | `--temperature` | model default | Sampling temperature; `0` is greedy |
 | `--top-k` | model default | Top-k sampling; `0` disables |
@@ -49,7 +49,10 @@ pmetal infer \
 | `--json` | `false` | Print one JSON object on stdout instead of streaming the text: `model`, `text`, `prompt_tokens`, `generated_tokens`, `stopped_by` (`eos`, `length`, `interrupted` or `repetition`: see [Statistics](#statistics)), `seconds`, `time_to_first_token_seconds`, `model_load_seconds`, `decode_tokens_per_second` and `speculative_acceptance` (see [Statistics](#statistics)), plus `first_step_logits` when `--top-logits` is set. The banner and statistics go to stderr |
 | `--top-logits` | none | With `--json`, include the first generation step's top-`k` raw `(token_id, token, logit)` entries (1–1000, sorted descending, before penalties or temperature) as `first_step_logits` |
 | `--fp8` | `false` | FP8 weights (about 2x memory reduction) |
-| `--experts-dir` | none | Packed expert directory for SSD-offloaded MoE inference (see [`pmetal pack-experts`](/cli/pack-experts/)) |
+| `--auto-layers` | off | Choose [dense layer placement](../models/supported.md#ssd-decoder-layer-streaming) or [MoE expert placement](../models/supported.md#ssd-expert-streaming) from the memory budget. Includes [Glimmer vision placement](../models/supported.md#muse-glimmer-images-and-video). Omit `--resident-layers` and `--experts-dir`. |
+| `--target-ram-gb` | device working set | Optional GiB budget for `--auto-layers` or adaptive MoE offload. This estimate guides placement without enforcing a process memory limit. |
+| `--resident-layers N` | disabled | Keep the first N dense decoder layers resident and [stream the remainder](../models/supported.md#ssd-decoder-layer-streaming) from safetensors. Zero streams every layer. |
+| `--experts-dir` | none | Use the same local directory as `--model` for [direct MoE streaming](../models/supported.md#ssd-expert-streaming). For packed experts, see [`pmetal pack-experts`](/cli/pack-experts/). |
 | `--backend` | `auto` | Generation path: `auto` (the GPU, or the ANE with `--ane`), `standard` (the GPU, whatever `--ane` says) or `ane` (Apple Neural Engine) |
 | `--ane` | `false` | Run on the Apple Neural Engine (experimental) |
 | `--ane-weights` | `int8` | ANE weight quantization format: `fp16`, `int8`, `lut6`, or `lut4` |
@@ -249,7 +252,7 @@ A model is decoded by one of two implementations, and `pmetal infer` logs which 
 - **The architecture's own engine.** Qwen3 (dense and MoE), Qwen3.5/3.6/3.8, Gemma 4 (dense, MoE and the QAT releases), Llama 4, DeepSeek V3 and gpt-oss each have one, built for that architecture's layers and cache. It is the default for these.
 - **The shared model**, the one `pmetal serve` runs, for every other architecture, and for a run that asks for something only it does: `--lora`, `--fp8`, `--experts-dir`, a Gemma 4 `--draft-model`, or a KV cache mode the architecture's engine does not have (for example `--kv-quant` on Gemma 4, whose cache is not quantized).
 
-pmetal runs a model on its architecture's own engine whenever it recognises the architecture, and on the shared model when `PMETAL_DISABLE_NATIVE_BRIDGE` is set or the run uses a LoRA adapter (`--lora`), FP8 weights (`--fp8`), expert offload (`--experts-dir`), a Gemma 4 draft model (`--draft-model`) or a KV cache mode the architecture's engine does not have. The speeds measured so far, on 2026-11-27:
+pmetal runs a model on its architecture's own engine whenever it recognises the architecture, and on the shared model when `PMETAL_DISABLE_NATIVE_BRIDGE` is set or the run uses a LoRA adapter (`--lora`), FP8 weights (`--fp8`), expert offload (`--experts-dir`), decoder streaming (`--resident-layers` or `--auto-layers`), a Gemma 4 draft model (`--draft-model`) or a KV cache mode the architecture's engine does not have. The speeds measured so far, on 2026-11-27:
 
 | Checkpoint | Quantization | Machine | Architecture's engine | Shared model | Ratio |
 |---|---|---|---|---|---|

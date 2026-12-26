@@ -1,6 +1,8 @@
 # pmetal plugin
 
-Manage native C-ABI (`PMETAL_PLUGIN_ABI_V1`) plugins for custom quantization schemes, architectures, and samplers.
+This experimental command creates C ABI scaffolding and lists manifests.
+It does not execute third-party plugins. Build with
+`cargo build -p pmetal --features experimental-plugins` to enable it.
 
 ## Usage
 

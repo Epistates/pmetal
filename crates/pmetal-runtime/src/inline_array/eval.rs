@@ -150,6 +150,14 @@ impl InlineArray {
         unsafe { mlx_inline_item_u32(std::ptr::from_ref(&self.raw).cast_mut()) }
     }
 
+    /// Read a scalar token, propagating deferred device and conversion errors.
+    pub fn try_item_u32(&self) -> RuntimeResult<u32> {
+        self.try_eval()?;
+        crate::error::checked(|| unsafe {
+            mlx_inline_item_u32(std::ptr::from_ref(&self.raw).cast_mut())
+        })
+    }
+
     /// The element of a one-element array as `i32`, converted as
     /// [`as_dtype`](Self::as_dtype) converts: a float is truncated.
     pub fn item_i32(&self) -> i32 {

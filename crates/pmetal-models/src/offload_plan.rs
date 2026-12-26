@@ -1,4 +1,4 @@
-//! Hardware-adaptive MoE + PLE offload planner ("BigMoe-style" profiling).
+//! Hardware-adaptive placement for MoE experts and per-layer embeddings.
 //!
 //! Inspects the unified-memory working set, safetensors/packed-expert footprint,
 //! and optional SSD read throughput to size:
@@ -6,6 +6,9 @@
 //! - the page-aligned pread slab budget (`slab_bytes`),
 //! - the PLE n-gram table offload policy (`ple_offload`), and
 //! - the recommended prefill chunk size (`recommended_prefill_step_size`).
+
+mod automatic;
+pub use automatic::AutoResidencyOptions;
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -395,6 +398,37 @@ struct CheckpointSizes {
     expert_size: usize,
 }
 
+fn routed_layer(name: &str) -> Option<&str> {
+    let (layer, key) = name
+        .strip_prefix("layers.")
+        .or_else(|| name.split_once(".layers.").map(|(_, rest)| rest))
+        .and_then(|rest| rest.split_once('.'))?;
+    if [
+        "moe.experts.",
+        "moe.switch_mlp.",
+        "mlp.experts.",
+        "mlp.switch_mlp.",
+        "experts.",
+        "block_sparse_moe.experts.",
+        "block_sparse_moe.switch_mlp.",
+        "block_sparse_moe.input_linear.",
+        "block_sparse_moe.output_linear.",
+        "feed_forward.experts.",
+        "feed_forward.switch_mlp.",
+        "mixer.experts.",
+        "mixer.switch_mlp.",
+    ]
+    .iter()
+    .any(|prefix| key.starts_with(prefix))
+        && !name.contains(".mtp.")
+        && !name.starts_with("mtp.")
+    {
+        Some(layer)
+    } else {
+        None
+    }
+}
+
 fn inspect_checkpoint_sizes(model_dir: &Path, experts_dir: Option<&Path>) -> CheckpointSizes {
     let mut resident_base_bytes = 0u64;
     let mut ple_bytes = 0u64;
@@ -410,18 +444,21 @@ fn inspect_checkpoint_sizes(model_dir: &Path, experts_dir: Option<&Path>) -> Che
             .saturating_mul(layout.expert_size as u64);
     }
 
-    let mut shard_files: HashSet<String> = HashSet::new();
-    let index_path = model_dir.join("model.safetensors.index.json");
-    if let Ok(raw) = std::fs::read_to_string(&index_path)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        && let Some(map) = val.get("weight_map").and_then(|w| w.as_object())
-    {
-        for file in map.values().filter_map(|v| v.as_str()) {
-            shard_files.insert(file.to_string());
-        }
-    } else if model_dir.join("model.safetensors").exists() {
-        shard_files.insert("model.safetensors".to_string());
-    }
+    let packed_layout = total_expert_bytes > 0;
+    let mut nvfp4_records = 0u64;
+    let mut routed_layers = HashSet::new();
+    let single = "model.safetensors";
+    let index = if model_dir.join(single).is_file() {
+        None
+    } else {
+        pmetal_core::safetensors_index::ShardIndex::read(
+            &model_dir.join("model.safetensors.index.json"),
+        )
+        .ok()
+    };
+    let shard_files = index
+        .as_ref()
+        .map_or_else(|| vec![single], |idx| idx.shards());
 
     let mut parsed_any = false;
     for shard in &shard_files {
@@ -429,15 +466,25 @@ fn inspect_checkpoint_sizes(model_dir: &Path, experts_dir: Option<&Path>) -> Che
         if let Ok(tensors) = read_safetensors_tensor_sizes(&path) {
             parsed_any = true;
             for (name, bytes) in tensors {
+                if index
+                    .as_ref()
+                    .is_some_and(|idx| idx.shard_of(&name) != Some(*shard))
+                {
+                    continue;
+                }
                 if name.contains(".ngram_embedding.") || name.contains("embed_tokens_per_layer") {
                     ple_bytes = ple_bytes.saturating_add(bytes);
-                } else if name.contains(".mlp.experts.") || name.contains(".mlp.switch_mlp.") {
-                    if experts_dir.is_none() {
+                } else if let Some(layer) = routed_layer(&name) {
+                    if !packed_layout && !name.ends_with(".input_global_scale") {
+                        routed_layers.insert(layer.to_owned());
+                        nvfp4_records += u64::from(name.ends_with(".w1.weight_packed"));
                         total_expert_bytes = total_expert_bytes.saturating_add(bytes);
                     }
                 } else if !name.starts_with("model.visual.")
                     && !name.starts_with("visual.")
                     && !name.starts_with("vision_tower.")
+                    && !name.starts_with("patch_merge_mlp.")
+                    && !name.starts_with("multi_modal_projector.")
                     && !name.starts_with("model.vision_tower.")
                     && !name.starts_with("mtp.")
                     && !name.contains(".mtp.")
@@ -457,6 +504,25 @@ fn inspect_checkpoint_sizes(model_dir: &Path, experts_dir: Option<&Path>) -> Che
         }
     }
 
+    // Direct streams keep the original representation, including scale and bias
+    // tensors. Count sparse layers only, since hybrid models skip some layers.
+    let mut records = nvfp4_records;
+    if records == 0
+        && !routed_layers.is_empty()
+        && let Ok(data) = std::fs::read(model_dir.join("config.json"))
+        && let Ok(root) = serde_json::from_slice::<serde_json::Value>(&data)
+    {
+        let cfg = root.get("text_config").unwrap_or(&root);
+        if let Some(n) = ["num_experts", "n_routed_experts", "num_local_experts"]
+            .iter()
+            .find_map(|k| cfg[k].as_u64())
+        {
+            records = n.saturating_mul(routed_layers.len() as u64);
+        }
+    }
+    if let Some(bytes) = total_expert_bytes.checked_div(records) {
+        expert_size = bytes.max(1) as usize;
+    }
     CheckpointSizes {
         resident_base_bytes,
         ple_bytes,
@@ -525,11 +591,21 @@ fn estimate_kv_bytes(model_dir: &Path, context_len: usize) -> u64 {
         .and_then(|v| v.as_u64())
         .unwrap_or(2);
     let head_dim = cfg.get("head_dim").and_then(|v| v.as_u64()).unwrap_or(128);
+    // MiniMax stores one extra index key and a single dummy value per layer.
+    let index_bytes = cfg
+        .pointer("/sparse_attention_config/sparse_index_dim")
+        .and_then(|v| v.as_u64())
+        .map_or(0, |dim| {
+            dim.saturating_add(1)
+                .saturating_mul(2)
+                .saturating_mul(num_layers)
+        });
     // 2 tensors (K+V) * 2 bytes (bf16/fp16) per token per attention layer.
     attn_layers
         .saturating_mul(kv_heads)
         .saturating_mul(head_dim)
         .saturating_mul(4)
+        .saturating_add(index_bytes)
         .saturating_mul(context_len as u64)
 }
 
@@ -565,6 +641,56 @@ fn probe_dir_read_gbps(dir: &Path) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_records_exclude_shared_weights_and_dense_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"text_config":{"num_local_experts":2,"num_hidden_layers":8}}"#,
+        )
+        .unwrap();
+        let header = serde_json::to_vec(&serde_json::json!({
+            "model.layers.2.feed_forward.experts.gate_up_proj":{"data_offsets":[0,512]},
+            "model.layers.5.feed_forward.experts.gate_up_proj":{"data_offsets":[512,1024]},
+            "model.layers.5.feed_forward.shared_experts.gate_proj.weight":{"data_offsets":[1024,1088]}
+        })).unwrap();
+        let mut data = (header.len() as u64).to_le_bytes().to_vec();
+        data.extend(header);
+        std::fs::write(dir.path().join("model.safetensors"), data).unwrap();
+        let sizes = inspect_checkpoint_sizes(dir.path(), Some(dir.path()));
+        assert_eq!(sizes.resident_base_bytes, 64);
+        assert_eq!(sizes.total_expert_bytes, 1024);
+        assert_eq!(sizes.expert_size, 256);
+    }
+
+    #[test]
+    fn native_minimax_experts_and_index_cache_are_accounted_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            include_str!("../tests/fixtures/minimax_sparse.json"),
+        )
+        .unwrap();
+        let header=serde_json::to_vec(&serde_json::json!({
+            "language_model.model.layers.1.block_sparse_moe.experts.0.w1.weight_packed":{"data_offsets":[0,512]},
+            "language_model.model.layers.1.block_sparse_moe.experts.0.w1.weight_scale":{"data_offsets":[512,576]},
+            "language_model.model.layers.1.block_sparse_moe.experts.0.w1.weight_global_scale":{"data_offsets":[576,580]},
+            "language_model.model.layers.1.block_sparse_moe.experts.0.w1.input_global_scale":{"data_offsets":[580,584]},
+            "language_model.model.layers.1.block_sparse_moe.shared_experts.gate_proj.weight":{"data_offsets":[584,648]}
+        })).unwrap();
+        let mut data = (header.len() as u64).to_le_bytes().to_vec();
+        data.extend(header);
+        std::fs::write(dir.path().join("model.safetensors"), data).unwrap();
+        let sizes = inspect_checkpoint_sizes(dir.path(), Some(dir.path()));
+        assert_eq!(sizes.resident_base_bytes, 64);
+        assert_eq!(sizes.total_expert_bytes, 580);
+        assert_eq!(sizes.expert_size, 580);
+        assert_eq!(
+            estimate_kv_bytes(dir.path(), 32),
+            32 * 2 * (2 * 16 * 4 + 17 * 2)
+        );
+    }
 
     #[test]
     fn constrained_16gb_mac_plans_offload_and_streaming_ple() {

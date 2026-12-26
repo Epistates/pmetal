@@ -240,7 +240,7 @@ pub fn load_step5_weights_with_options(
                     || key.contains(".moe.switch_mlp.")))
         },
         |weights, packed| {
-            packed.rename(canonicalize_step5_key);
+            packed.rename(canonicalize_step5_key)?;
             sanitize_step5_weights(weights).map_err(|e| LoadError::SafeTensors(e.to_string()))
         },
     )

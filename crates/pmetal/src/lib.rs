@@ -7,10 +7,10 @@
 //!
 //! ```toml
 //! [dependencies]
-//! pmetal = "0.9"
-//! pmetal = { version = "0.9", features = ["full"] }  # all library sub-crates
+//! pmetal = "0.10"
+//! pmetal = { version = "0.10", features = ["full"] }  # all library sub-crates
 //! # Slim library dependency without CLI, TUI, or libp2p:
-//! pmetal = { version = "0.9", default-features = false, features = ["hub", "data", "models"] }
+//! pmetal = { version = "0.10", default-features = false, features = ["hub", "data", "models"] }
 //! ```
 //!
 //! ## Feature Flags
@@ -18,8 +18,8 @@
 //! | Feature | Crate | Default | Notes |
 //! |---------|-------|---------|-------|
 //! | `cli` | `pmetal` | yes | CLI binary and CLI-only dependencies |
-//! | `dashboard` | `pmetal-supervisor` | yes | TUI control center (enables `cli` and `supervisor`) |
-//! | `supervisor` | `pmetal-supervisor` | yes* | Supervised `pmetal` subprocess runner and macOS Seatbelt sandbox |
+//! | `dashboard` | `pmetal-supervisor` | no | TUI control center (enables `cli` and `supervisor`) |
+//! | `supervisor` | `pmetal-supervisor` | no | Supervised `pmetal` subprocess runner and macOS Seatbelt sandbox |
 //! | `core` | `pmetal-core` | yes* | Foundation types, configs, traits, job specs |
 //! | `gguf` | `pmetal-gguf` | yes* | GGUF format reader, writer, quantization |
 //! | `metal` | `pmetal-metal` | yes* | Metal 3/4 GPU kernels & context |
@@ -33,12 +33,12 @@
 //! | `data` | `pmetal-data` | yes* | Dataset loading, chat templates, tokenization |
 //! | `distill` | `pmetal-distill` | yes* | Knowledge distillation |
 //! | `merge` | `pmetal-merge` | yes | Model merging & LoRA fusing |
-//! | `vocoder` | `pmetal-vocoder` | yes | BigVGAN neural vocoder & Qwen3-TTS codec |
-//! | `speech` | `pmetal-speech` | yes | Qwen3-TTS, Qwen3-ASR, forced aligner, speech fine-tuning |
-//! | `image` | `pmetal-image` | yes | Kandinsky ImageSR 2.0 super-resolution & 2D VAE |
-//! | `music` | `pmetal-music` | yes | ACE-Music-V1-Flash text-to-song generation |
-//! | `video` | `pmetal-video` | yes | Wan2.2 / Wan2.1 video generation (`pmetal video`) |
-//! | `distributed` | `pmetal-distributed` | yes | Distributed training, TB5 RDMA/JACCL, cluster planning |
+//! | `vocoder` | `pmetal-vocoder` | no | BigVGAN neural vocoder & Qwen3-TTS codec |
+//! | `speech` | `pmetal-speech` | no | Qwen3-TTS, Qwen3-ASR, forced aligner, speech fine-tuning |
+//! | `image` | `pmetal-image` | no | Kandinsky ImageSR 2.0 super-resolution & 2D VAE |
+//! | `music` | `pmetal-music` | no | ACE-Music-V1-Flash text-to-song generation |
+//! | `video` | `pmetal-video` | no | Wan2.2 / Wan2.1 video generation (`pmetal video`) |
+//! | `distributed` | `pmetal-distributed` | no | Distributed training, TB5 RDMA/JACCL, cluster planning |
 //! | `native-only` | `pmetal-runtime` | no | Minimal bridge-native inference without `cache` or `models` |
 //! | `serve` | `pmetal-serve` | no | OpenAI, Anthropic, Ollama & Audio HTTP server |
 //! | `mcp` | `pmetal-mcp` | no | Model Context Protocol server (via `turbomcp`) |

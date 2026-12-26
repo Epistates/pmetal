@@ -101,6 +101,11 @@ fn verify_offload_roundtrip(name: &str, ckpt_dir: &Path, ids: &[i32]) {
 
     let tokens = Array::from_slice(ids, &[1, ids.len() as i32]);
     let ref_logits = resident.forward(&tokens, None).unwrap();
+    let mut auto = DynamicModel::load_auto_resident(ckpt_dir, 1 << 30, 64, 1, Default::default())
+        .unwrap_or_else(|e| panic!("{name}: automatic placement failed: {e}"));
+    assert!(auto.expert_read_stats().is_none());
+    let got = auto.forward(&tokens, None).unwrap();
+    assert!(max_abs_diff(&ref_logits, &got) < 1e-4);
     let got_logits = offloaded.forward(&tokens, None).unwrap();
     ref_logits.eval();
     got_logits.eval();
@@ -117,6 +122,14 @@ fn verify_offload_roundtrip(name: &str, ckpt_dir: &Path, ids: &[i32]) {
         stats.experts > 0 && stats.bytes > 0,
         "{name}: expected SSD expert reads > 0, got {stats:?}"
     );
+    offloaded
+        .enable_expert_offloading_with_slab_bytes(ckpt_dir, 1)
+        .unwrap_or_else(|e| panic!("{name}: direct attachment failed: {e}"));
+    let direct = offloaded.forward(&tokens, None).unwrap();
+    let diff = max_abs_diff(&ref_logits, &direct);
+    eprintln!("{name}: direct stream max absolute difference {diff}");
+    assert!(diff < 1e-4, "{name}: direct stream diverged by {diff}");
+    assert!(offloaded.expert_read_stats().unwrap().experts > 0);
 }
 
 #[test]
@@ -145,6 +158,49 @@ fn qwen3_moe_offload_matches_resident() {
     let tensors = bf16_params(model.flatten_params(), |k, v| Some((k.to_string(), v)));
     save_checkpoint(&ckpt, serde_json::to_value(&cfg).unwrap(), &tensors);
     verify_offload_roundtrip("qwen3_moe", &ckpt, &[1, 7, 13, 21]);
+}
+
+#[test]
+#[serial]
+fn automatic_placement_streams_only_when_needed() {
+    random::seed(1021);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let cfg = Qwen3MoEConfig {
+        hidden_size: HIDDEN,
+        intermediate_size: 128,
+        moe_intermediate_size: Some(INTER),
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_key_value_heads: Some(2),
+        head_dim: 16,
+        vocab_size: VOCAB,
+        num_experts: 32,
+        num_experts_per_tok: 2,
+        decoder_sparse_step: 1,
+        tie_word_embeddings: true,
+        ..Default::default()
+    };
+    let model = Qwen3MoE::new(cfg.clone()).unwrap();
+    let tensors = bf16_params(model.flatten_params(), |k, v| Some((k.to_string(), v)));
+    save_checkpoint(dir, serde_json::to_value(cfg).unwrap(), &tensors);
+    let load = |budget, slots| {
+        DynamicModel::load_auto_resident(dir, budget, 64, slots, Default::default())
+    };
+    let mut full = load(8 << 20, 1).unwrap();
+    let mut streamed = load(1 << 20, 1).unwrap();
+    assert!(full.expert_read_stats().is_none());
+    assert_eq!(streamed.expert_read_stats().unwrap().experts, 0);
+    assert!(load(1 << 20, 32).is_err());
+    let mut a = full.create_cache(64);
+    let mut b = streamed.create_cache(64);
+    for ids in [&[1, 7, 13, 21][..], &[9], &[10]] {
+        let x = Array::from_i32_slice(ids).reshape(&[1, -1]);
+        let expected = full.forward_with_cache(&x, None, Some(&mut a)).unwrap();
+        let got = streamed.forward_with_cache(&x, None, Some(&mut b)).unwrap();
+        assert!(max_abs_diff(&expected, &got) < 1e-4);
+    }
+    assert!(streamed.expert_read_stats().unwrap().experts > 0);
 }
 
 #[test]

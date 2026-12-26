@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-26
+
+### Migration
+
+- Use `--features product` for the full CLI, dashboard, media, distributed execution, serving and MCP. For a text server use `--no-default-features --features serve`. Plugin commands require `experimental-plugins`.
+- Preserve existing checkpoints and teacher caches. Strict GPU resume and offline distillation now verify input identities. Start a fresh run or cache when an older artifact lacks the required metadata.
+- JSON datasets with a custom array wrapper should use a [recognized container name](crates/pmetal-data/README.md) such as `rows`. Other arrays stay inside the example.
+
+### Added
+
+- Glimmer 1.5 inference accepts still images and extracted video frames through the CLI and server, with early context and memory checks.
+- Performance and quality reports record workload identity, token parity and separate prefill and decode measurements. See the [implementation audit](docs/audits/implementation.md) for tested configurations and remaining limitations.
+
+### Changed
+
+- Parquet, Arrow and CSV readers convert only the rows requested by the caller. JSON dataset wrappers no longer copy the entire array.
+- Streaming reply decoding releases confirmed byte tokens. Slow clients have bounded queues, and cancellation interrupts remote prefill.
+- Training reports retained, excluded and supervised token counts. Long samples can use a separate packing row up to the configured limit.
+
+### Fixed
+
+- The CLI and Python now apply requested in-situ quantization even when a model defaults to the native engine. Python also honors per-request expert prefetch and explicit zero resident layers.
+- PMetal verifies the Metal library digest before selecting a cached or packaged copy. The desktop app and Python wheel now use the same release CLI as the standalone archive.
+- Streaming and JSON responses from `/v1/completions` now count cached tokens once per prompt across all prompts and choices.
+- Fixed a Qwen3 4-bit decoding discrepancy where batching requests together could change the greedy token.
+- A single JSON chat or preference example keeps its nested messages together.
+- Text stops inside reasoning no longer end the visible HTTP response. Remote prefill checks cache geometry and completeness before installation.
+- The macOS installer, manual instructions and Homebrew template use the archive layout and checksums produced by the release workflow.
+
 ## [0.9.2] - 2026-12-25
 
 ### Added

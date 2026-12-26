@@ -291,7 +291,10 @@ impl_causal_lm_model!(Lfm2MoeForCausalLM, Lfm2MoeConfig);
 /// conventions into PMetal's parameter tree (`feed_forward.*`, `operator_norm`,
 /// `ffn_norm`, `embedding_norm`).
 fn canonicalize_lfm2_moe_key(key: &str) -> String {
-    let mut k = key.to_string();
+    let mut k = key
+        .replace(".self_attn.out_proj", ".self_attn.o_proj")
+        .replace(".self_attn.q_layernorm.", ".self_attn.q_norm.")
+        .replace(".self_attn.k_layernorm.", ".self_attn.k_norm.");
     if k == "model.norm.weight" {
         return "model.embedding_norm.weight".to_string();
     }
@@ -444,11 +447,26 @@ pub fn load_lfm2_moe_weights_with_options(
     skip_routed_experts: bool,
 ) -> Result<(), LoadError> {
     let conv_kernel = model.config().conv_l_cache;
+    // Packing is decided against checkpoint paths before sanitization.
+    // Include only aliases of projections actually present in this layer.
+    let mut aliases = Vec::new();
+    if policy.keep_quantized {
+        for (i, layer) in model.model.layers.iter().enumerate() {
+            if layer.self_attn.is_some() {
+                aliases.push(format!("model.layers.{i}.self_attn.out_proj"));
+            }
+            if matches!(layer.feed_forward, Lfm2MoeFeedForward::Dense(_)) {
+                for name in ["w1", "w2", "w3"] {
+                    aliases.push(format!("model.layers.{i}.feed_forward.{name}"));
+                }
+            }
+        }
+    }
     crate::loader::load_prepared_filtered(
         model,
         model_dir,
         policy,
-        &[],
+        &aliases,
         |key| {
             !(skip_routed_experts
                 && (key.contains(".feed_forward.experts.")
@@ -457,7 +475,7 @@ pub fn load_lfm2_moe_weights_with_options(
                     || key.contains(".mlp.switch_mlp.")))
         },
         |weights, packed| {
-            packed.rename(canonicalize_lfm2_moe_key);
+            packed.rename(canonicalize_lfm2_moe_key)?;
             sanitize_lfm2_moe_weights(weights, conv_kernel)
                 .map_err(|e| LoadError::SafeTensors(e.to_string()))
         },
