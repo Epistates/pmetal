@@ -132,6 +132,9 @@ runs:
                 rust=true; gui=true; gui_frontend=true; gui_rust=true
                 python=true; python_lint=true; python_bindings=true; fuzz=true
                 ;;
+              challenges/tokenize/*)
+                rust=true
+                ;;
               .github/workflows/ci.yml | scripts/*)
                 rust=true; gui=true; gui_frontend=true; gui_rust=true
                 ;;
