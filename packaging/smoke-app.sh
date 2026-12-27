@@ -25,7 +25,7 @@ if [ -z "$expected" ] || [ "$(uuid "$cli")" != "$expected" ]; then
 fi
 
 for exe in "$gui" "$cli" "$resources/epichord/epichord"; do
-    lipo -verify_arch arm64 "$exe"
+    lipo "$exe" -verify_arch arm64
     links=$(otool -arch arm64 -L "$exe")
     printf '%s\n' "$links" | awk '
         NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {
