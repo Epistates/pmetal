@@ -1,0 +1,22 @@
+{
+  "title": "Minimize GGUF IQ block decoder IR work",
+  "objective": "Minimize reachable LLVM IR work units across the nine IQ block decoders (IQ4_NL, IQ4_XS, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M) while preserving bit-exact f32 parity with the ggml reference (including every f16 scale bit pattern) and allocating zero heap bytes.",
+  "metric": "IR work units and allocations",
+  "solution": "crates/pmetal-gguf/src/iq_dequant.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "crates/pmetal-gguf/src/iq_grids.rs",
+    "challenges/gguf-iq-dequant/check.py",
+    "challenges/gguf-iq-dequant/probe.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal-gguf", "revision": "0.10.0" }
+  ],
+  "direction": "min",
+  "criteria": [
+    { "name": "ir_work_units", "direction": "min", "weight": 1 },
+    { "name": "alloc_bytes", "direction": "min", "weight": 0, "max": 0 }
+  ],
+  "evaluate": ["python3", "-I", "-B", "challenges/gguf-iq-dequant/check.py"],
+  "timeoutMs": 30000
+}

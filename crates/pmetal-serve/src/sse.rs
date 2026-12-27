@@ -527,6 +527,7 @@ impl<Aux> HarmonyDecoder<Aux> {
 
 /// The decoder an [`Assembler`](crate::assemble::Assembler) reads a reply
 /// with: the channel splitter, or Harmony's message reader.
+#[allow(clippy::large_enum_variant)]
 pub enum ReplyDecoder<Aux = ()> {
     Channels(ChannelDecoder<Aux>),
     Harmony(HarmonyDecoder<Aux>),

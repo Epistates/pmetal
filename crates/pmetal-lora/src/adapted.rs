@@ -26,6 +26,10 @@ use crate::peft::{
     ADAPTER_WEIGHTS, LEGACY_ADAPTER_WEIGHTS, PEFT_PREFIX, find_adapter_weights, hf_module_name,
     peft_tensor_name,
 };
+use crate::target_match::{
+    self, adapter_key, canonical_module, is_adapter_key, is_scope_targeted_flags,
+    native_key_from_map,
+};
 use crate::{
     LoraError, PackedBase, QLoraConfig, load_safetensors_map, quantize_base, save_safetensors_map,
 };
@@ -36,12 +40,6 @@ fn encoder_names(model: &DynamicModel) -> Option<EncoderModuleNames> {
         _ => None,
     }
 }
-
-/// Prefix the dispatcher's parameter tree puts in front of the decoder stack.
-///
-/// Adapter files written by the per-architecture path omit it, so it is stripped
-/// on save and tolerated on load.
-const TRUNK_PREFIX: &str = "model.";
 
 /// How a full-parameter fine-tune differs from the default: which of the
 /// model's own parameters stay as loaded.
@@ -868,28 +866,12 @@ impl AdaptedModel {
 /// Filter projections by VLM component tuning toggles (`tune_vision`,
 /// `tune_projector`, `tune_language`).
 fn is_scope_targeted(path: &str, config: &LoraConfig) -> bool {
-    if path.contains("vision_tower")
-        || path.contains("vision_model")
-        || path.contains("visual.")
-        || path.starts_with("visual")
-    {
-        return config.tune_vision;
-    }
-    if path.contains("mm_projector")
-        || path.contains("multi_modal_projector")
-        || path.contains("merger")
-        || path.contains("aligner")
-        || path.contains("embed_vision")
-    {
-        return config.tune_projector;
-    }
-    if path.contains("language_model")
-        || path.contains("model.layers.")
-        || path.starts_with("layers.")
-    {
-        return config.tune_language;
-    }
-    true
+    is_scope_targeted_flags(
+        path,
+        config.tune_vision,
+        config.tune_projector,
+        config.tune_language,
+    )
 }
 
 /// Whether a projection at `path` should carry an adapter.
@@ -903,20 +885,12 @@ fn is_scope_targeted(path: &str, config: &LoraConfig) -> bool {
 /// (see [`DynamicModel::output_projection_path`]). MoE routers and routed
 /// experts never do; see [`moe_role`].
 fn is_targeted(path: &str, targets: &[String], output: Option<&str>) -> bool {
-    if moe_role(path).is_some() {
-        return false;
-    }
-    if targets.is_empty() {
-        return output != Some(path);
-    }
-    let module = canonical_module(&hf_module_name(path));
-    targets.iter().any(|target| {
-        let target = canonical_module(target);
-        module == target
-            || module
-                .strip_suffix(target.as_str())
-                .is_some_and(|rest| rest.ends_with('.'))
-    })
+    target_match::is_targeted_path(
+        path,
+        targets,
+        output,
+        pmetal_models::moe_routing::is_router_path,
+    )
 }
 
 /// What a projection does in a mixture-of-experts block that puts it out of
@@ -931,21 +905,7 @@ fn is_targeted(path: &str, targets: &[String], output: Option<&str>) -> bool {
 /// field named `layer`, so its path ends `router.layer`, and Gemma 4's (and
 /// DiffusionGemma's) in one named `proj`, so its path ends `router.proj`.
 pub(crate) fn moe_role(path: &str) -> Option<&'static str> {
-    if pmetal_models::moe_routing::is_router_path(path) {
-        return Some("a router picks experts by argmax");
-    }
-    if path.contains(".experts.") {
-        return Some("routed experts are read by the stacked expert kernels");
-    }
-    None
-}
-
-/// A module name with the spellings that differ between a text model and the
-/// multimodal wrapper around it removed: `model.language_model.layers.0.x` and
-/// `model.layers.0.x` and `layers.0.x` are the same module.
-fn canonical_module(name: &str) -> String {
-    let name = name.replace("model.language_model.", "model.");
-    name.strip_prefix(TRUNK_PREFIX).unwrap_or(&name).to_string()
+    target_match::moe_role_with(path, pmetal_models::moe_routing::is_router_path)
 }
 
 /// The in-memory key (see [`AdaptedModel::lora_parameters`]) an adapter file's
@@ -956,37 +916,7 @@ fn native_key(
     modules: &HashMap<String, String>,
     ours: &FlattenedModuleParam,
 ) -> Option<String> {
-    if let Some(rest) = name.strip_prefix(PEFT_PREFIX) {
-        const PARTS: [(&str, &str); 6] = [
-            (".lora_A.weight", ".lora_a"),
-            (".lora_B.weight", ".lora_b"),
-            (".lora_expert_A", ".lora_a"),
-            (".lora_expert_B", ".lora_b"),
-            (".lora_magnitude_vector.weight", ".lora_magnitude"),
-            (".lora_magnitude_vector", ".lora_magnitude"),
-        ];
-        let (module, native) = PARTS
-            .iter()
-            .find_map(|(suffix, native)| rest.strip_suffix(suffix).map(|m| (m, *native)))?;
-        let key = format!("{}{native}", modules.get(&canonical_module(module))?);
-        return ours.contains_key(key.as_str()).then_some(key);
-    }
-    if !is_adapter_key(name) {
-        return None;
-    }
-    [name.to_string(), adapter_key(name)]
-        .into_iter()
-        .find(|key| ours.contains_key(key.as_str()))
-}
-
-fn is_adapter_key(path: &str) -> bool {
-    path.ends_with(".lora_a") || path.ends_with(".lora_b") || path.ends_with(".lora_magnitude")
-}
-
-/// Drop the dispatcher's trunk prefix so the key matches what the
-/// per-architecture path wrote.
-fn adapter_key(path: &str) -> String {
-    path.strip_prefix(TRUNK_PREFIX).unwrap_or(path).to_string()
+    native_key_from_map(name, modules, |key| ours.contains_key(key))
 }
 
 /// Everything the trainer asks of a model it is fine-tuning.

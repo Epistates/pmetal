@@ -13,7 +13,7 @@
 //!   request increments its generation counter so all of its slots become
 //!   immediately reclaimable at the cold end without scanning the pool.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 
 /// Number of slot positions stored in each cold-to-hot LRU descriptor chunk.
@@ -149,31 +149,92 @@ impl LruChunk {
         }
     }
 
-    fn pop_coldest(&mut self) -> Option<(PoolSlotId, u8)> {
-        if self.live_count == 0 {
-            return None;
-        }
-        for (w, mask) in self.live_mask.iter_mut().enumerate() {
-            if *mask != 0 {
-                let tz = mask.trailing_zeros() as usize;
-                let pos = w * 64 + tz;
-                *mask &= !(1u64 << tz);
-                self.live_count -= 1;
-                return Some((self.slots[pos], pos as u8));
-            }
-        }
-        None
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.live_mask = [0; 4];
+        self.live_count = 0;
     }
 }
 
-#[derive(Debug, Clone, Default)]
+const NO_SLOT: u32 = u32::MAX;
+const FLAG_OCCUPIED: u8 = 1;
+const FLAG_PINNED: u8 = 2;
+const FLAG_IN_LRU: u8 = 4;
+const STACK_DEDUP_CAP: usize = 64;
+
+#[derive(Debug, Clone, Copy)]
 struct SlotMeta {
-    key: Option<BlockKey>,
+    history_id: u64,
     generation: u64,
-    pinned: bool,
-    chunk_idx: u32,
+    layer_idx: u32,
+    block_id: u32,
+    /// `chunk_idx` while `FLAG_IN_LRU` is set; `pin_prev` while `FLAG_PINNED` is set.
+    link_a: u32,
+    /// `pin_next` while `FLAG_PINNED` is set; `free_next` while on the free list.
+    link_b: u32,
+    mark: u32,
     pos_in_chunk: u8,
-    in_lru: bool,
+    flags: u8,
+}
+
+impl Default for SlotMeta {
+    fn default() -> Self {
+        Self {
+            history_id: 0,
+            generation: 0,
+            layer_idx: 0,
+            block_id: 0,
+            link_a: NO_SLOT,
+            link_b: NO_SLOT,
+            mark: 0,
+            pos_in_chunk: 0,
+            flags: 0,
+        }
+    }
+}
+
+impl SlotMeta {
+    #[inline]
+    fn key(self) -> Option<BlockKey> {
+        if (self.flags & FLAG_OCCUPIED) != 0 {
+            Some(BlockKey {
+                history_id: self.history_id,
+                layer_idx: self.layer_idx,
+                block_id: self.block_id,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn is_pinned(self) -> bool {
+        (self.flags & FLAG_PINNED) != 0
+    }
+
+    #[inline]
+    fn is_in_lru(self) -> bool {
+        (self.flags & FLAG_IN_LRU) != 0
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HistoryEntry {
+    history_id: u64,
+    generation: u64,
+    pinned_head: u32,
+}
+
+#[inline]
+fn hash_key(key: BlockKey) -> usize {
+    let mut h = key
+        .history_id
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add((key.layer_idx as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+        ^ (key.block_id as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    (h ^ (h >> 31)) as usize
 }
 
 /// Global exact-LRU block pool shared across all offloaded layers and active
@@ -182,11 +243,24 @@ struct SlotMeta {
 pub struct GlobalKvBlockPool {
     capacity_slots: usize,
     slots: Vec<SlotMeta>,
+    current_mark: u32,
     chunks: Vec<LruChunk>,
-    key_to_slot: HashMap<BlockKey, PoolSlotId>,
-    free_slots: Vec<PoolSlotId>,
-    history_generations: HashMap<u64, u64>,
-    pinned_by_history: HashMap<u64, HashSet<PoolSlotId>>,
+    /// Reusable chunk allocations kept after compaction to avoid churn.
+    spare_chunks: Vec<LruChunk>,
+    /// Reusable temporary outer Vec used during compaction.
+    compact_chunks: Vec<LruChunk>,
+    /// Open-addressed linear-probing table storing `slot + 1` (`0` = empty).
+    key_table: Vec<u32>,
+    /// Next never-allocated slot index (`0..capacity_slots`).
+    next_fresh_slot: u32,
+    /// Intrusive singly-linked list head of reclaimed free slots (via `link_b`).
+    free_head: u32,
+    /// Active histories with generation token and intrusive pinned-list head.
+    histories: Vec<HistoryEntry>,
+    /// Reusable scratch buffer for large batches (`len > STACK_DEDUP_CAP`).
+    scratch_resolved: Vec<(u32, u32)>,
+    /// Reusable dedup set used only for large batches (`len > STACK_DEDUP_CAP`).
+    scratch_seen: HashSet<u32>,
     next_generation: u64,
     used_slots: usize,
     pinned_slots: usize,
@@ -201,15 +275,20 @@ impl GlobalKvBlockPool {
     pub fn new(capacity_slots: usize) -> Self {
         let cap = capacity_slots.max(1);
         let slots = vec![SlotMeta::default(); cap];
-        let free_slots = (0..cap).rev().map(|i| PoolSlotId(i as u32)).collect();
+        let table_cap = (cap + (cap >> 2) + 1).max(8).next_power_of_two();
         Self {
             capacity_slots: cap,
             slots,
+            current_mark: 0,
             chunks: Vec::new(),
-            key_to_slot: HashMap::new(),
-            free_slots,
-            history_generations: HashMap::new(),
-            pinned_by_history: HashMap::new(),
+            spare_chunks: Vec::new(),
+            compact_chunks: Vec::new(),
+            key_table: vec![0u32; table_cap],
+            next_fresh_slot: 0,
+            free_head: NO_SLOT,
+            histories: Vec::new(),
+            scratch_resolved: Vec::new(),
+            scratch_seen: HashSet::new(),
             next_generation: 1,
             used_slots: 0,
             pinned_slots: 0,
@@ -218,6 +297,110 @@ impl GlobalKvBlockPool {
             evictions: 0,
             compactions: 0,
         }
+    }
+
+    #[inline]
+    fn table_lookup(&self, key: BlockKey) -> Option<PoolSlotId> {
+        let mask = self.key_table.len() - 1;
+        let mut idx = hash_key(key) & mask;
+        loop {
+            let entry = self.key_table[idx];
+            if entry == 0 {
+                return None;
+            }
+            let s = (entry - 1) as usize;
+            let meta = self.slots[s];
+            if (meta.flags & FLAG_OCCUPIED) != 0
+                && meta.history_id == key.history_id
+                && meta.layer_idx == key.layer_idx
+                && meta.block_id == key.block_id
+            {
+                return Some(PoolSlotId(s as u32));
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn table_insert(&mut self, key: BlockKey, slot: PoolSlotId) {
+        let mask = self.key_table.len() - 1;
+        let mut idx = hash_key(key) & mask;
+        let target = slot.0 + 1;
+        loop {
+            let entry = self.key_table[idx];
+            if entry == 0 || entry == target {
+                self.key_table[idx] = target;
+                return;
+            }
+            let meta = self.slots[(entry - 1) as usize];
+            if (meta.flags & FLAG_OCCUPIED) != 0
+                && meta.history_id == key.history_id
+                && meta.layer_idx == key.layer_idx
+                && meta.block_id == key.block_id
+            {
+                self.key_table[idx] = target;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn table_remove(&mut self, key: BlockKey, slot: PoolSlotId) {
+        let mask = self.key_table.len() - 1;
+        let mut idx = hash_key(key) & mask;
+        let target = slot.0 + 1;
+        loop {
+            let entry = self.key_table[idx];
+            if entry == 0 {
+                return;
+            }
+            if entry == target {
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+        // Backward-shift subsequent entries in the cluster to avoid tombstones.
+        let mut hole = idx;
+        let mut scan = (hole + 1) & mask;
+        loop {
+            let entry = self.key_table[scan];
+            if entry == 0 {
+                self.key_table[hole] = 0;
+                return;
+            }
+            let meta = self.slots[(entry - 1) as usize];
+            let ideal = hash_key(BlockKey {
+                history_id: meta.history_id,
+                layer_idx: meta.layer_idx,
+                block_id: meta.block_id,
+            }) & mask;
+            let dist_scan = scan.wrapping_sub(ideal) & mask;
+            let dist_hole = hole.wrapping_sub(ideal) & mask;
+            if dist_hole < dist_scan {
+                self.key_table[hole] = entry;
+                hole = scan;
+            }
+            scan = (scan + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn find_history(&self, history_id: u64) -> Option<usize> {
+        self.histories
+            .iter()
+            .position(|h| h.history_id == history_id)
+    }
+
+    fn next_mark(&mut self) -> u32 {
+        if self.current_mark == u32::MAX {
+            for slot in &mut self.slots {
+                slot.mark = 0;
+            }
+            self.current_mark = 1;
+        } else {
+            self.current_mark += 1;
+        }
+        self.current_mark
     }
 
     /// Configured total capacity in slots.
@@ -240,12 +423,16 @@ impl GlobalKvBlockPool {
 
     /// Ensure `history_id` has an active generation token and return it.
     pub fn register_history(&mut self, history_id: u64) -> u64 {
-        if let Some(&generation) = self.history_generations.get(&history_id) {
-            return generation;
+        if let Some(idx) = self.find_history(history_id) {
+            return self.histories[idx].generation;
         }
         let generation = self.next_generation;
         self.next_generation = self.next_generation.saturating_add(1);
-        self.history_generations.insert(history_id, generation);
+        self.histories.push(HistoryEntry {
+            history_id,
+            generation,
+            pinned_head: NO_SLOT,
+        });
         generation
     }
 
@@ -257,51 +444,97 @@ impl GlobalKvBlockPool {
     /// slots (which are detached from the LRU chain) are reclaimed right away
     /// so pool capacity and `pinned_slots` never leak.
     pub fn free_history(&mut self, history_id: u64) {
-        self.history_generations.remove(&history_id);
+        let Some(idx) = self.find_history(history_id) else {
+            self.next_generation = self.next_generation.saturating_add(1);
+            return;
+        };
+        let mut cur = self.histories.swap_remove(idx).pinned_head;
         // Advance generation monotonically so re-registering the same ID later
         // never aliases stale slots.
         self.next_generation = self.next_generation.saturating_add(1);
-        if let Some(pinned) = self.pinned_by_history.remove(&history_id) {
-            for slot in pinned {
-                self.reclaim_stale_slot(slot);
-            }
+        while cur != NO_SLOT {
+            let next = self.slots[cur as usize].link_b;
+            self.slots[cur as usize].link_a = NO_SLOT;
+            self.slots[cur as usize].link_b = NO_SLOT;
+            self.reclaim_stale_slot(PoolSlotId(cur));
+            cur = next;
+        }
+    }
+
+    fn track_pinned(&mut self, history_id: u64, slot: PoolSlotId) {
+        let s = slot.0;
+        let old_head = if let Some(idx) = self.find_history(history_id) {
+            let prev = self.histories[idx].pinned_head;
+            self.histories[idx].pinned_head = s;
+            prev
+        } else {
+            NO_SLOT
+        };
+        let meta = &mut self.slots[s as usize];
+        meta.link_a = NO_SLOT;
+        meta.link_b = old_head;
+        if old_head != NO_SLOT {
+            self.slots[old_head as usize].link_a = s;
         }
     }
 
     fn untrack_pinned(&mut self, history_id: u64, slot: PoolSlotId) {
-        if let Some(set) = self.pinned_by_history.get_mut(&history_id) {
-            set.remove(&slot);
-            if set.is_empty() {
-                self.pinned_by_history.remove(&history_id);
-            }
+        let s = slot.0;
+        let (prev, next) = {
+            let meta = &mut self.slots[s as usize];
+            let p = meta.link_a;
+            let n = meta.link_b;
+            meta.link_a = NO_SLOT;
+            meta.link_b = NO_SLOT;
+            (p, n)
+        };
+        if prev != NO_SLOT {
+            self.slots[prev as usize].link_b = next;
+        } else if let Some(idx) = self.find_history(history_id) {
+            self.histories[idx].pinned_head = next;
+        }
+        if next != NO_SLOT {
+            self.slots[next as usize].link_a = prev;
         }
     }
 
+    #[inline]
     fn is_slot_live(&self, slot: PoolSlotId) -> bool {
-        let meta = &self.slots[slot.0 as usize];
-        let Some(key) = meta.key else {
+        let meta = self.slots[slot.0 as usize];
+        if (meta.flags & FLAG_OCCUPIED) == 0 {
             return false;
-        };
-        self.history_generations
-            .get(&key.history_id)
-            .is_some_and(|&generation| generation == meta.generation)
+        }
+        self.histories
+            .iter()
+            .any(|h| h.history_id == meta.history_id && h.generation == meta.generation)
     }
 
     fn detach_from_lru(&mut self, slot: PoolSlotId) {
         let meta = &mut self.slots[slot.0 as usize];
-        if meta.in_lru {
-            if let Some(chunk) = self.chunks.get_mut(meta.chunk_idx as usize) {
+        if (meta.flags & FLAG_IN_LRU) != 0 {
+            if let Some(chunk) = self.chunks.get_mut(meta.link_a as usize) {
                 chunk.remove_pos(meta.pos_in_chunk);
             }
-            meta.in_lru = false;
+            meta.flags &= !FLAG_IN_LRU;
+            meta.link_a = NO_SLOT;
+        }
+    }
+
+    fn alloc_chunk(&mut self) -> LruChunk {
+        if let Some(mut chunk) = self.spare_chunks.pop() {
+            chunk.clear();
+            chunk
+        } else {
+            LruChunk::new()
         }
     }
 
     fn append_to_hot_end(&mut self, slot: PoolSlotId) {
-        debug_assert!(!self.slots[slot.0 as usize].in_lru);
-        debug_assert!(!self.slots[slot.0 as usize].pinned);
+        debug_assert!(!self.slots[slot.0 as usize].is_in_lru());
+        debug_assert!(!self.slots[slot.0 as usize].is_pinned());
         if self.chunks.last().is_none_or(LruChunk::is_full) {
-            self.chunks.push(LruChunk::new());
+            let chunk = self.alloc_chunk();
+            self.chunks.push(chunk);
         }
         let chunk_idx = (self.chunks.len() - 1) as u32;
         let pos = self
@@ -310,14 +543,14 @@ impl GlobalKvBlockPool {
             .expect("chunk pushed when empty or full")
             .push(slot);
         let meta = &mut self.slots[slot.0 as usize];
-        meta.chunk_idx = chunk_idx;
+        meta.link_a = chunk_idx;
         meta.pos_in_chunk = pos;
-        meta.in_lru = true;
+        meta.flags |= FLAG_IN_LRU;
         self.maybe_compact();
     }
 
     fn move_to_hot_end(&mut self, slot: PoolSlotId) {
-        if self.slots[slot.0 as usize].pinned {
+        if self.slots[slot.0 as usize].is_pinned() {
             return;
         }
         self.detach_from_lru(slot);
@@ -329,9 +562,13 @@ impl GlobalKvBlockPool {
         if self.chunks.len() <= threshold {
             return;
         }
-        let mut compacted = Vec::with_capacity(threshold);
-        for chunk in self.chunks.drain(..) {
+        let mut old_chunks = std::mem::take(&mut self.chunks);
+        let mut compacted = std::mem::take(&mut self.compact_chunks);
+        compacted.clear();
+        for mut chunk in old_chunks.drain(..) {
             if chunk.live_count == 0 {
+                chunk.clear();
+                self.spare_chunks.push(chunk);
                 continue;
             }
             for (pos, &slot) in chunk.slots.iter().enumerate() {
@@ -341,7 +578,11 @@ impl GlobalKvBlockPool {
                     continue;
                 }
                 if compacted.last().is_none_or(LruChunk::is_full) {
-                    compacted.push(LruChunk::new());
+                    let next = self.spare_chunks.pop().map_or_else(LruChunk::new, |mut c| {
+                        c.clear();
+                        c
+                    });
+                    compacted.push(next);
                 }
                 let new_chunk_idx = (compacted.len() - 1) as u32;
                 let new_pos = compacted
@@ -349,109 +590,127 @@ impl GlobalKvBlockPool {
                     .expect("chunk pushed when empty or full")
                     .push(slot);
                 let meta = &mut self.slots[slot.0 as usize];
-                meta.chunk_idx = new_chunk_idx;
+                meta.link_a = new_chunk_idx;
                 meta.pos_in_chunk = new_pos;
-                meta.in_lru = true;
+                meta.flags |= FLAG_IN_LRU;
             }
+            chunk.clear();
+            self.spare_chunks.push(chunk);
         }
         self.chunks = compacted;
+        self.compact_chunks = old_chunks;
         self.compactions += 1;
     }
 
     fn reclaim_stale_slot(&mut self, slot: PoolSlotId) {
         self.detach_from_lru(slot);
         let (old_key, was_pinned) = {
-            let meta = &mut self.slots[slot.0 as usize];
-            let k = meta.key.take();
-            let p = meta.pinned;
-            meta.pinned = false;
-            meta.generation = 0;
-            (k, p)
+            let meta = self.slots[slot.0 as usize];
+            (meta.key(), meta.is_pinned())
         };
         if let Some(old_key) = old_key {
-            if self.key_to_slot.get(&old_key) == Some(&slot) {
-                self.key_to_slot.remove(&old_key);
-            }
+            self.table_remove(old_key, slot);
             if was_pinned {
                 self.untrack_pinned(old_key.history_id, slot);
             }
             self.used_slots = self.used_slots.saturating_sub(1);
         }
+        {
+            let meta = &mut self.slots[slot.0 as usize];
+            meta.flags &= !(FLAG_OCCUPIED | FLAG_PINNED);
+            meta.generation = 0;
+        }
         if was_pinned {
             self.pinned_slots = self.pinned_slots.saturating_sub(1);
         }
-        self.free_slots.push(slot);
+        let prev_free = self.free_head;
+        self.slots[slot.0 as usize].link_b = prev_free;
+        self.free_head = slot.0;
     }
 
     fn claim_slot(
         &mut self,
-        protected: &HashSet<PoolSlotId>,
+        protected_mark: u32,
+        protected_count: usize,
     ) -> Result<(PoolSlotId, Option<BlockKey>), PoolExhausted> {
-        if let Some(free) = self.free_slots.pop() {
-            return Ok((free, None));
+        if self.free_head != NO_SLOT {
+            let free = self.free_head;
+            self.free_head = self.slots[free as usize].link_b;
+            self.slots[free as usize].link_b = NO_SLOT;
+            return Ok((PoolSlotId(free), None));
+        }
+        if (self.next_fresh_slot as usize) < self.capacity_slots {
+            let slot = PoolSlotId(self.next_fresh_slot);
+            self.next_fresh_slot += 1;
+            return Ok((slot, None));
         }
 
-        // Scan chunks cold-to-hot; stale slots are reclaimed immediately and
-        // live non-protected slots are evicted in exact recency order.
-        let mut deferred_protected: Vec<PoolSlotId> = Vec::new();
-        let mut chosen: Option<(PoolSlotId, Option<BlockKey>)> = None;
-
-        'outer: for chunk_idx in 0..self.chunks.len() {
-            while let Some((slot, _pos)) = self.chunks[chunk_idx].pop_coldest() {
-                self.slots[slot.0 as usize].in_lru = false;
-                if !self.is_slot_live(slot) {
-                    let old_key = self.slots[slot.0 as usize].key.take();
-                    if let Some(k) = old_key {
-                        if self.key_to_slot.get(&k) == Some(&slot) {
-                            self.key_to_slot.remove(&k);
+        // Scan chunks cold-to-hot without popping protected entries: stale slots
+        // are reclaimed immediately and the coldest live non-protected slot is
+        // evicted in exact recency order.
+        for chunk_idx in 0..self.chunks.len() {
+            if self.chunks[chunk_idx].live_count == 0 {
+                continue;
+            }
+            for w in 0..4 {
+                let mut mask = self.chunks[chunk_idx].live_mask[w];
+                while mask != 0 {
+                    let tz = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let pos = w * 64 + tz;
+                    let slot = self.chunks[chunk_idx].slots[pos];
+                    if !self.is_slot_live(slot) {
+                        self.chunks[chunk_idx].remove_pos(pos as u8);
+                        let old_key = self.slots[slot.0 as usize].key();
+                        if let Some(k) = old_key {
+                            self.table_remove(k, slot);
+                            self.used_slots = self.used_slots.saturating_sub(1);
                         }
+                        let meta = &mut self.slots[slot.0 as usize];
+                        meta.flags &= !(FLAG_OCCUPIED | FLAG_IN_LRU);
+                        meta.link_a = NO_SLOT;
+                        meta.generation = 0;
+                        return Ok((slot, None));
+                    }
+                    if protected_mark != 0 && self.slots[slot.0 as usize].mark == protected_mark {
+                        continue;
+                    }
+                    self.chunks[chunk_idx].remove_pos(pos as u8);
+                    let old_key = self.slots[slot.0 as usize].key();
+                    if let Some(k) = old_key {
+                        self.table_remove(k, slot);
                         self.used_slots = self.used_slots.saturating_sub(1);
+                        self.evictions += 1;
                     }
-                    chosen = Some((slot, None));
-                    break 'outer;
+                    let meta = &mut self.slots[slot.0 as usize];
+                    meta.flags &= !(FLAG_OCCUPIED | FLAG_IN_LRU);
+                    meta.link_a = NO_SLOT;
+                    meta.generation = 0;
+                    return Ok((slot, old_key));
                 }
-                if protected.contains(&slot) {
-                    deferred_protected.push(slot);
-                    continue;
-                }
-                let old_key = self.slots[slot.0 as usize].key.take();
-                if let Some(k) = old_key {
-                    if self.key_to_slot.get(&k) == Some(&slot) {
-                        self.key_to_slot.remove(&k);
-                    }
-                    self.used_slots = self.used_slots.saturating_sub(1);
-                    self.evictions += 1;
-                }
-                chosen = Some((slot, old_key));
-                break 'outer;
             }
         }
 
-        // Put back any protected slots that were popped while scanning cold end.
-        for slot in deferred_protected {
-            self.append_to_hot_end(slot);
-        }
-
-        chosen.ok_or(PoolExhausted {
+        Err(PoolExhausted {
             capacity_slots: self.capacity_slots,
-            unavailable_slots: self.pinned_slots + protected.len(),
+            unavailable_slots: self.pinned_slots + protected_count,
         })
     }
 
     fn assign_slot(&mut self, slot: PoolSlotId, key: BlockKey, generation: u64, pinned: bool) {
         let meta = &mut self.slots[slot.0 as usize];
-        meta.key = Some(key);
+        meta.history_id = key.history_id;
         meta.generation = generation;
-        meta.pinned = pinned;
-        meta.in_lru = false;
-        self.key_to_slot.insert(key, slot);
+        meta.layer_idx = key.layer_idx;
+        meta.block_id = key.block_id;
+        meta.link_a = NO_SLOT;
+        meta.link_b = NO_SLOT;
+        meta.flags = FLAG_OCCUPIED | if pinned { FLAG_PINNED } else { 0 };
+        self.table_insert(key, slot);
         self.used_slots += 1;
         if pinned {
             self.pinned_slots += 1;
-            self.pinned_by_history
-                .entry(key.history_id)
-                .or_default()
-                .insert(slot);
+            self.track_pinned(key.history_id, slot);
         } else {
             self.append_to_hot_end(slot);
         }
@@ -459,7 +718,7 @@ impl GlobalKvBlockPool {
 
     /// Look up `key` if it is currently live in the pool without updating recency.
     pub fn peek_slot(&self, key: BlockKey) -> Option<PoolSlotId> {
-        let &slot = self.key_to_slot.get(&key)?;
+        let slot = self.table_lookup(key)?;
         if self.is_slot_live(slot) {
             Some(slot)
         } else {
@@ -469,36 +728,33 @@ impl GlobalKvBlockPool {
 
     /// Pin an existing live block out of the LRU eviction chain.
     pub fn pin_block(&mut self, key: BlockKey) -> bool {
-        let Some(&slot) = self.key_to_slot.get(&key) else {
+        let Some(slot) = self.table_lookup(key) else {
             return false;
         };
         if !self.is_slot_live(slot) {
             self.reclaim_stale_slot(slot);
             return false;
         }
-        if !self.slots[slot.0 as usize].pinned {
+        if !self.slots[slot.0 as usize].is_pinned() {
             self.detach_from_lru(slot);
-            self.slots[slot.0 as usize].pinned = true;
+            self.slots[slot.0 as usize].flags |= FLAG_PINNED;
             self.pinned_slots += 1;
-            self.pinned_by_history
-                .entry(key.history_id)
-                .or_default()
-                .insert(slot);
+            self.track_pinned(key.history_id, slot);
         }
         true
     }
 
     /// Unpin a live block and place it at the hot end of the LRU chain.
     pub fn unpin_block(&mut self, key: BlockKey) -> bool {
-        let Some(&slot) = self.key_to_slot.get(&key) else {
+        let Some(slot) = self.table_lookup(key) else {
             return false;
         };
         if !self.is_slot_live(slot) {
             self.reclaim_stale_slot(slot);
             return false;
         }
-        if self.slots[slot.0 as usize].pinned {
-            self.slots[slot.0 as usize].pinned = false;
+        if self.slots[slot.0 as usize].is_pinned() {
+            self.slots[slot.0 as usize].flags &= !FLAG_PINNED;
             self.pinned_slots = self.pinned_slots.saturating_sub(1);
             self.untrack_pinned(key.history_id, slot);
             self.append_to_hot_end(slot);
@@ -514,25 +770,75 @@ impl GlobalKvBlockPool {
         pinned: bool,
     ) -> Result<(PoolSlotId, Option<BlockKey>), PoolExhausted> {
         let generation = self.register_history(key.history_id);
-        if let Some(&slot) = self.key_to_slot.get(&key) {
+        if let Some(slot) = self.table_lookup(key) {
             if self.is_slot_live(slot) {
                 if pinned {
                     self.pin_block(key);
+                } else if self.slots[slot.0 as usize].is_pinned() {
+                    self.unpin_block(key);
                 } else {
-                    if self.slots[slot.0 as usize].pinned {
-                        self.unpin_block(key);
-                    } else {
-                        self.move_to_hot_end(slot);
-                    }
+                    self.move_to_hot_end(slot);
                 }
                 return Ok((slot, None));
             }
             self.reclaim_stale_slot(slot);
         }
-        let empty = HashSet::new();
-        let (slot, evicted) = self.claim_slot(&empty)?;
+        let (slot, evicted) = self.claim_slot(0, 0)?;
         self.assign_slot(slot, key, generation, pinned);
         Ok((slot, evicted))
+    }
+
+    fn resolve_slice(
+        &mut self,
+        history_id: u64,
+        layer_idx: u32,
+        mark: u32,
+        resolved: &mut [(u32, u32)],
+    ) -> (usize, usize) {
+        let mut hits = 0usize;
+        let mut protected_count = 0usize;
+        for entry in resolved.iter_mut() {
+            let key = BlockKey {
+                history_id,
+                layer_idx,
+                block_id: entry.0,
+            };
+            if let Some(slot) = self.table_lookup(key) {
+                if self.is_slot_live(slot) {
+                    self.move_to_hot_end(slot);
+                    if self.slots[slot.0 as usize].mark != mark {
+                        self.slots[slot.0 as usize].mark = mark;
+                        protected_count += 1;
+                    }
+                    hits += 1;
+                    entry.1 = slot.0;
+                    continue;
+                }
+                self.reclaim_stale_slot(slot);
+            }
+        }
+        (hits, protected_count)
+    }
+
+    fn dedup_into_stack(requested: &[u32], out: &mut [(u32, u32); STACK_DEDUP_CAP]) -> usize {
+        let mut n = 0usize;
+        for &blk in requested {
+            if !out[..n].iter().any(|&(b, _)| b == blk) {
+                out[n] = (blk, NO_SLOT);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn dedup_into_scratch(&mut self, requested_blocks: &[u32]) {
+        self.scratch_resolved.clear();
+        self.scratch_seen.clear();
+        for &blk in requested_blocks {
+            if self.scratch_seen.insert(blk) {
+                self.scratch_resolved.push((blk, NO_SLOT));
+            }
+        }
     }
 
     /// Plan one layer's deduplicated block table and SSD miss batch in three stages
@@ -547,60 +853,82 @@ impl GlobalKvBlockPool {
         requested_blocks: &[u32],
     ) -> Result<LayerPlan, PoolExhausted> {
         let generation = self.register_history(history_id);
+        let mark = self.next_mark();
 
-        // Stage 1: Resolve (deduplicate block IDs while preserving first-seen order).
-        let mut unique_blocks = Vec::with_capacity(requested_blocks.len());
-        let mut seen = HashSet::with_capacity(requested_blocks.len());
-        for &blk in requested_blocks {
-            if seen.insert(blk) {
-                unique_blocks.push(blk);
-            }
-        }
+        if requested_blocks.len() <= STACK_DEDUP_CAP {
+            let mut stack_buf = [(0u32, NO_SLOT); STACK_DEDUP_CAP];
+            let unique_len = Self::dedup_into_stack(requested_blocks, &mut stack_buf);
+            let (hits, mut protected_count) =
+                self.resolve_slice(history_id, layer_idx, mark, &mut stack_buf[..unique_len]);
 
-        // Stage 2: Access — classify hits first and promote/protect them before claiming misses.
-        let mut resolved: Vec<(u32, Option<PoolSlotId>)> = Vec::with_capacity(unique_blocks.len());
-        let mut protected: HashSet<PoolSlotId> = HashSet::with_capacity(unique_blocks.len());
-        let mut hits = 0usize;
-
-        for &blk in &unique_blocks {
-            let key = BlockKey {
-                history_id,
-                layer_idx,
-                block_id: blk,
+            let miss_count = unique_len - hits;
+            let mut slot_map = Vec::with_capacity(unique_len);
+            let mut misses = if miss_count == 0 {
+                Vec::new()
+            } else {
+                Vec::with_capacity(miss_count)
             };
-            if let Some(&slot) = self.key_to_slot.get(&key) {
-                if self.is_slot_live(slot) {
-                    self.move_to_hot_end(slot);
-                    protected.insert(slot);
-                    hits += 1;
-                    resolved.push((blk, Some(slot)));
-                    continue;
+            for &(blk, existing) in &stack_buf[..unique_len] {
+                if existing != NO_SLOT {
+                    slot_map.push((blk, PoolSlotId(existing)));
+                } else {
+                    let key = BlockKey {
+                        history_id,
+                        layer_idx,
+                        block_id: blk,
+                    };
+                    let (slot, evicted) = self.claim_slot(mark, protected_count)?;
+                    self.assign_slot(slot, key, generation, false);
+                    if self.slots[slot.0 as usize].mark != mark {
+                        self.slots[slot.0 as usize].mark = mark;
+                        protected_count += 1;
+                    }
+                    misses.push(BlockMiss { key, slot, evicted });
+                    slot_map.push((blk, slot));
                 }
-                self.reclaim_stale_slot(slot);
             }
-            resolved.push((blk, None));
+            self.hits += hits as u64;
+            self.misses += misses.len() as u64;
+            return Ok(LayerPlan {
+                slot_map,
+                misses,
+                hits,
+            });
         }
 
-        // Stage 3: Claim cold slots for misses and emit the block table + miss list.
-        let mut slot_map = Vec::with_capacity(unique_blocks.len());
-        let mut misses = Vec::with_capacity(unique_blocks.len() - hits);
-        for (blk, existing) in resolved {
-            if let Some(slot) = existing {
-                slot_map.push((blk, slot));
+        self.dedup_into_scratch(requested_blocks);
+        let unique_len = self.scratch_resolved.len();
+        let mut scratch = std::mem::take(&mut self.scratch_resolved);
+        let (hits, mut protected_count) =
+            self.resolve_slice(history_id, layer_idx, mark, &mut scratch[..unique_len]);
+
+        let miss_count = unique_len - hits;
+        let mut slot_map = Vec::with_capacity(unique_len);
+        let mut misses = if miss_count == 0 {
+            Vec::new()
+        } else {
+            Vec::with_capacity(miss_count)
+        };
+        for &(blk, existing) in &scratch[..unique_len] {
+            if existing != NO_SLOT {
+                slot_map.push((blk, PoolSlotId(existing)));
             } else {
                 let key = BlockKey {
                     history_id,
                     layer_idx,
                     block_id: blk,
                 };
-                let (slot, evicted) = self.claim_slot(&protected)?;
+                let (slot, evicted) = self.claim_slot(mark, protected_count)?;
                 self.assign_slot(slot, key, generation, false);
-                protected.insert(slot);
+                if self.slots[slot.0 as usize].mark != mark {
+                    self.slots[slot.0 as usize].mark = mark;
+                    protected_count += 1;
+                }
                 misses.push(BlockMiss { key, slot, evicted });
                 slot_map.push((blk, slot));
             }
         }
-
+        self.scratch_resolved = scratch;
         self.hits += hits as u64;
         self.misses += misses.len() as u64;
 
@@ -620,12 +948,52 @@ impl GlobalKvBlockPool {
         block_ids: &[u32],
     ) -> Result<Vec<BlockMiss>, PoolExhausted> {
         let generation = self.register_history(history_id);
-        let mut installed = Vec::new();
-        let mut protected = HashSet::new();
-        let mut seen = HashSet::new();
+        let mark = self.next_mark();
 
-        for &blk in block_ids {
-            if !seen.insert(blk) {
+        if block_ids.len() <= STACK_DEDUP_CAP {
+            let mut stack_buf = [(0u32, NO_SLOT); STACK_DEDUP_CAP];
+            let unique_len = Self::dedup_into_stack(block_ids, &mut stack_buf);
+            let (hits, mut protected_count) =
+                self.resolve_slice(history_id, layer_idx, mark, &mut stack_buf[..unique_len]);
+            let miss_count = unique_len - hits;
+            let mut installed = if miss_count == 0 {
+                Vec::new()
+            } else {
+                Vec::with_capacity(miss_count)
+            };
+            for &(blk, existing) in &stack_buf[..unique_len] {
+                if existing != NO_SLOT {
+                    continue;
+                }
+                let key = BlockKey {
+                    history_id,
+                    layer_idx,
+                    block_id: blk,
+                };
+                let (slot, evicted) = self.claim_slot(mark, protected_count)?;
+                self.assign_slot(slot, key, generation, false);
+                if self.slots[slot.0 as usize].mark != mark {
+                    self.slots[slot.0 as usize].mark = mark;
+                    protected_count += 1;
+                }
+                installed.push(BlockMiss { key, slot, evicted });
+            }
+            return Ok(installed);
+        }
+
+        self.dedup_into_scratch(block_ids);
+        let unique_len = self.scratch_resolved.len();
+        let mut scratch = std::mem::take(&mut self.scratch_resolved);
+        let (hits, mut protected_count) =
+            self.resolve_slice(history_id, layer_idx, mark, &mut scratch[..unique_len]);
+        let miss_count = unique_len - hits;
+        let mut installed = if miss_count == 0 {
+            Vec::new()
+        } else {
+            Vec::with_capacity(miss_count)
+        };
+        for &(blk, existing) in &scratch[..unique_len] {
+            if existing != NO_SLOT {
                 continue;
             }
             let key = BlockKey {
@@ -633,19 +1001,15 @@ impl GlobalKvBlockPool {
                 layer_idx,
                 block_id: blk,
             };
-            if let Some(&slot) = self.key_to_slot.get(&key) {
-                if self.is_slot_live(slot) {
-                    self.move_to_hot_end(slot);
-                    protected.insert(slot);
-                    continue;
-                }
-                self.reclaim_stale_slot(slot);
-            }
-            let (slot, evicted) = self.claim_slot(&protected)?;
+            let (slot, evicted) = self.claim_slot(mark, protected_count)?;
             self.assign_slot(slot, key, generation, false);
-            protected.insert(slot);
+            if self.slots[slot.0 as usize].mark != mark {
+                self.slots[slot.0 as usize].mark = mark;
+                protected_count += 1;
+            }
             installed.push(BlockMiss { key, slot, evicted });
         }
+        self.scratch_resolved = scratch;
         Ok(installed)
     }
 }

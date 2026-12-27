@@ -85,209 +85,13 @@
 //! back to a shorter prefix). The fused `[N, 1]` decode carries no recurrent
 //! state and refuses them.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
-
 use pmetal_models::generation::prefill_chunk_len;
 
-/// Opaque identifier for a request in flight.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct SlotId(pub u64);
-
-impl SlotId {
-    fn next() -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(1);
-        SlotId(COUNTER.fetch_add(1, Ordering::Relaxed))
-    }
-}
-
-/// Sampling + stopping config attached to a slot.
-///
-/// Kept decoupled from `pmetal_models::generation::GenerationConfig` so
-/// this module doesn't drag in model-side types. The engine translates
-/// between the two.
-#[derive(Debug, Clone)]
-pub struct SlotParams {
-    pub max_new_tokens: usize,
-    pub stop_tokens: Vec<u32>,
-    pub stop_sequences: Vec<String>,
-    /// Chunked prefill size (tokens per forward during the Prefilling phase).
-    pub prefill_step_size: usize,
-    /// When `Some(n)`, the driver emits per-token log-probabilities
-    /// alongside the sampled token — `n == 0` means the chosen-token
-    /// logprob only; `n > 0` includes the top-`n` alternatives. `None`
-    /// (default) skips the logprob computation entirely.
-    pub logprobs_top_n: Option<usize>,
-}
-
-/// One slot in the batch.
-#[non_exhaustive]
-pub struct Slot {
-    pub id: SlotId,
-    pub state: SlotState,
-    /// The prompt tokens to prefill: the whole prompt, or on a prefix-cache
-    /// hit only the part after the restored prefix.
-    pub prompt: Vec<u32>,
-    pub generated: Vec<u32>,
-    pub params: SlotParams,
-    /// Index into `prompt` marking how many prompt tokens have been
-    /// prefilled so far. Advances during chunked prefill.
-    pub prefilled: usize,
-    /// Tokens of the prompt already in the slot's KV cache before `prompt`
-    /// starts (a restored prefix); chunk sizing counts them as depth.
-    pub cached_prefix: usize,
-    /// Epoch-style counter for ordering ticks deterministically.
-    pub enqueued_at: Instant,
-    /// Final reason, populated only after transition to
-    /// `SlotState::Finished` or `SlotState::Cancelled`.
-    pub finish_reason: Option<FinishReason>,
-    /// Reserved token blocks for this request while the slot is active.
-    pub reserved_blocks: usize,
-}
-
-/// State machine for a slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum SlotState {
-    /// Waiting for a slot to open up.
-    Pending,
-    /// Prompt is being processed (may span multiple steps).
-    Prefilling,
-    /// Prompt done; per-step batched decode is producing completion tokens.
-    Decoding,
-    /// Terminated normally (stop token / EOS / length limit).
-    Finished,
-    /// Terminated by the caller (client disconnect, shutdown, etc).
-    Cancelled,
-}
-
-/// Terminal outcome of a slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum FinishReason {
-    /// Hit `max_new_tokens`.
-    Length,
-    /// Emitted a stop token.
-    Stop,
-    /// Hit a stop sequence in decoded text.
-    StopSequence,
-    /// Client cancelled or scheduler retired.
-    Cancelled,
-}
-
-/// Scheduler configuration.
-#[derive(Debug, Clone)]
-pub struct BatcherConfig {
-    /// Maximum number of concurrently Decoding or Prefilling slots.
-    pub max_slots: usize,
-    /// Upper bound on the pending queue — new requests are rejected with
-    /// [`EnqueueError::Saturated`] when this is exceeded.
-    pub max_queue_depth: usize,
-    /// Token block size used by the paged-KV admission policy.
-    pub block_size: usize,
-    /// Maximum active token blocks. `0` disables the block-budget gate.
-    pub max_blocks: usize,
-    /// How many later requests may be admitted ahead of a pending one that
-    /// does not fit the block budget yet. Past it the request is a barrier:
-    /// nothing behind it is admitted until it is, so a stream of small
-    /// requests cannot starve a large one.
-    pub max_overtakes: usize,
-    /// Decode every request on its own cache, one forward per request, even
-    /// for a model that can decode a batch as one forward.
-    ///
-    /// A request then gets, bit for bit, the tokens the single-request path
-    /// gives it. In a fused batch the matmuls run as `[N, hidden]` products
-    /// where a lone request's run as vector products, which add in another
-    /// order, so the last bit of a bf16 logit can differ and a near-tie in
-    /// greedy decoding can fall the other way. The fused batch reads the
-    /// weights once for all its requests, several times faster under load.
-    pub per_slot_decode: bool,
-}
-
-impl Default for BatcherConfig {
-    fn default() -> Self {
-        // 8 slots is a conservative default for Apple silicon — KV cache
-        // memory scales linearly with batch size, and large models
-        // already sit close to the memory ceiling at batch 1.
-        Self {
-            max_slots: 8,
-            max_queue_depth: 256,
-            block_size: 32,
-            max_blocks: 0,
-            max_overtakes: 16,
-            per_slot_decode: false,
-        }
-    }
-}
-
-impl BatcherConfig {
-    /// Effective block size after clamping invalid input.
-    pub fn effective_block_size(&self) -> usize {
-        self.block_size.max(1)
-    }
-
-    /// Reserve enough blocks for a request's worst-case active context.
-    pub fn reserved_blocks_for(&self, tokens: usize) -> usize {
-        if self.max_blocks == 0 {
-            return 0;
-        }
-        tokens
-            .max(1)
-            .div_ceil(self.effective_block_size())
-            .min(self.max_blocks)
-    }
-}
-
-/// Fraction of the device's recommended working set the model, its KV
-/// caches and the scheduler may fill together. The rest is the headroom for
-/// activations, the sampling temporaries and the allocator's cache.
-pub const DEVICE_MEMORY_SHARE: f64 = 0.85;
-
-/// How many token blocks of KV cache fit in the device's working set beside
-/// what is already resident, so admission can stop before memory runs out.
-///
-/// `device_limit_bytes` is what the device recommends a process keep wired
-/// (ask the device: it is a different fraction of the RAM on every Mac),
-/// `resident_bytes` what the process holds now (the weights, above all),
-/// `bytes_per_block` what one block of a request's KV cache takes. The
-/// result is at most `ceiling_blocks` (what every slot could ever use) and at
-/// least one, since a request that does not fit beside the model alone is
-/// no better off refused.
-pub fn kv_block_budget(
-    device_limit_bytes: usize,
-    resident_bytes: usize,
-    bytes_per_block: usize,
-    ceiling_blocks: usize,
-) -> usize {
-    let usable = (device_limit_bytes as f64 * DEVICE_MEMORY_SHARE) as usize;
-    let free = usable.saturating_sub(resident_bytes);
-    (free / bytes_per_block.max(1)).clamp(1, ceiling_blocks.max(1))
-}
-
-/// One chunk of a slot's prompt to feed to the model.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct PrefillChunk {
-    pub slot: SlotId,
-    /// The exact token slice to feed to forward() this iteration.
-    pub chunk: Vec<u32>,
-    /// Whether this is the final chunk (so the scheduler can
-    /// transition the slot to `Decoding` after this step).
-    pub final_chunk: bool,
-}
-
-/// One scheduler iteration: what to run before the batch is re-formed.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct Step {
-    /// Slots to decode one token each, as one batched step. Empty when no
-    /// slot is decoding.
-    pub decode: Vec<SlotId>,
-    /// One chunk of the prompt of the slot that is prefilling, to run after
-    /// the decode.
-    pub prefill: Option<PrefillChunk>,
-}
+use crate::batch_plan::{BatchPlanner, PlanEnqueueError};
+pub use crate::batch_plan::{
+    BatcherConfig, DEVICE_MEMORY_SHARE, FinishReason, PrefillChunk, Slot, SlotId, SlotParams,
+    SlotState, Step, kv_block_budget,
+};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -303,18 +107,6 @@ pub enum EnqueueError {
     ChannelTooSmall { capacity: usize, needed: usize },
 }
 
-/// Pending request, queued but not yet assigned to a slot.
-struct PendingRequest {
-    id: SlotId,
-    prompt: Vec<u32>,
-    params: SlotParams,
-    cached_prefix: usize,
-    enqueued_at: Instant,
-    reserved_blocks: usize,
-    /// How many later requests were admitted ahead of this one.
-    overtaken: usize,
-}
-
 /// The continuous batching scheduler.
 ///
 /// Tick the scheduler in a loop: `next_step()` tells you what to
@@ -322,22 +114,14 @@ struct PendingRequest {
 /// sampled tokens to update slot state. Finished slots are moved to an
 /// outbox the caller drains via `drain_retired()`.
 pub struct ContinuousBatcher {
-    config: BatcherConfig,
-    slots: Vec<Slot>,
-    pending: VecDeque<PendingRequest>,
-    /// Set when the active requests share one padded KV buffer (see
-    /// [`pad_rows`](Self::pad_rows)).
-    padded_row_step: Option<usize>,
+    planner: BatchPlanner,
 }
 
 impl ContinuousBatcher {
     /// Create a new batcher with the given config.
     pub fn new(config: BatcherConfig) -> Self {
         Self {
-            config,
-            slots: Vec::new(),
-            pending: VecDeque::new(),
-            padded_row_step: None,
+            planner: BatchPlanner::new(config),
         }
     }
 
@@ -349,25 +133,22 @@ impl ContinuousBatcher {
     /// takes is then `rows * longest`, not the sum of what each request
     /// needs, and admission has to charge it that way.
     pub fn pad_rows(&mut self, row_step: usize) {
-        self.padded_row_step = Some(row_step.max(1));
+        self.planner.pad_rows(row_step);
     }
 
     /// Config snapshot.
     pub fn config(&self) -> &BatcherConfig {
-        &self.config
+        self.planner.config()
     }
 
     /// Number of currently active slots (Prefilling or Decoding).
     pub fn active_slots(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|s| matches!(s.state, SlotState::Prefilling | SlotState::Decoding))
-            .count()
+        self.planner.active_slots()
     }
 
     /// Depth of the pending queue.
     pub fn pending_depth(&self) -> usize {
-        self.pending.len()
+        self.planner.pending_depth()
     }
 
     /// Enqueue a new request. Returns its `SlotId`; the caller uses this
@@ -377,7 +158,12 @@ impl ContinuousBatcher {
         prompt: Vec<u32>,
         params: SlotParams,
     ) -> Result<SlotId, EnqueueError> {
-        self.enqueue_after_prefix(prompt, params, 0)
+        self.planner
+            .enqueue(prompt, params)
+            .map_err(|err| match err {
+                PlanEnqueueError::EmptyPrompt => EnqueueError::EmptyPrompt,
+                PlanEnqueueError::Saturated => EnqueueError::Saturated,
+            })
     }
 
     /// Enqueue a request whose first `cached_prefix` tokens are already in
@@ -390,142 +176,17 @@ impl ContinuousBatcher {
         params: SlotParams,
         cached_prefix: usize,
     ) -> Result<SlotId, EnqueueError> {
-        if prompt.is_empty() {
-            return Err(EnqueueError::EmptyPrompt);
-        }
-        if self.pending.len() >= self.config.max_queue_depth {
-            return Err(EnqueueError::Saturated);
-        }
-        let id = SlotId::next();
-        let request_tokens = cached_prefix
-            .saturating_add(prompt.len())
-            .saturating_add(params.max_new_tokens);
-        let reserved_blocks = self.config.reserved_blocks_for(request_tokens);
-        self.pending.push_back(PendingRequest {
-            id,
-            prompt,
-            params,
-            cached_prefix,
-            enqueued_at: Instant::now(),
-            reserved_blocks,
-            overtaken: 0,
-        });
-        Ok(id)
-    }
-
-    /// Count of slots not yet terminated (Pending + Prefilling + Decoding).
-    /// This is the "pool size" the scheduler caps on, including
-    /// not-yet-prefilling slots to prevent runaway enqueueing when
-    /// prefill hasn't kicked in yet.
-    fn pool_size(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|s| {
-                matches!(
-                    s.state,
-                    SlotState::Pending | SlotState::Prefilling | SlotState::Decoding
-                )
+        self.planner
+            .enqueue_after_prefix(prompt, params, cached_prefix)
+            .map_err(|err| match err {
+                PlanEnqueueError::EmptyPrompt => EnqueueError::EmptyPrompt,
+                PlanEnqueueError::Saturated => EnqueueError::Saturated,
             })
-            .count()
     }
 
+    #[cfg(test)]
     fn active_reserved_blocks(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|s| {
-                matches!(
-                    s.state,
-                    SlotState::Pending | SlotState::Prefilling | SlotState::Decoding
-                )
-            })
-            .map(|s| s.reserved_blocks)
-            .sum()
-    }
-
-    /// Whether a request reserving `blocks` fits beside the active ones.
-    fn fits(&self, blocks: usize) -> bool {
-        let live = || {
-            self.slots.iter().filter(|s| {
-                matches!(
-                    s.state,
-                    SlotState::Pending | SlotState::Prefilling | SlotState::Decoding
-                )
-            })
-        };
-        let Some(row_step) = self.padded_row_step else {
-            return self.active_reserved_blocks() + blocks <= self.config.max_blocks;
-        };
-        let (rows, longest) = live().fold((1usize, blocks), |(rows, longest), s| {
-            (rows + 1, longest.max(s.reserved_blocks))
-        });
-        // Alone, a request always fits (its reservation is clamped to the
-        // budget); beside others the whole padded buffer must.
-        let padded_rows = (rows.div_ceil(row_step) * row_step).min(self.config.max_slots);
-        rows == 1 || padded_rows.max(rows) * longest <= self.config.max_blocks
-    }
-
-    /// The pending request to admit next, if any: the first that fits the
-    /// remaining block budget, unless a request ahead of it has been
-    /// overtaken [`BatcherConfig::max_overtakes`] times, which holds the line.
-    fn next_admissible_pending_position(&self) -> Option<usize> {
-        if self.pending.is_empty() {
-            return None;
-        }
-        if self.config.max_blocks == 0 {
-            return Some(0);
-        }
-        for (pos, req) in self.pending.iter().enumerate() {
-            if self.fits(req.reserved_blocks) {
-                return Some(pos);
-            }
-            if req.overtaken >= self.config.max_overtakes {
-                return None;
-            }
-        }
-        None
-    }
-
-    /// Pull pending requests into free slots until the batch is full.
-    ///
-    /// Called internally at the start of every `next_step`.
-    fn fill_slots(&mut self) {
-        while self.pool_size() < self.config.max_slots {
-            let req_pos = match self.next_admissible_pending_position() {
-                Some(pos) => pos,
-                None => break,
-            };
-            let req = match self.pending.remove(req_pos) {
-                Some(r) => r,
-                None => break,
-            };
-            for passed in self.pending.iter_mut().take(req_pos) {
-                passed.overtaken += 1;
-            }
-            self.slots.push(Slot {
-                id: req.id,
-                state: SlotState::Pending,
-                prompt: req.prompt,
-                generated: Vec::new(),
-                params: req.params,
-                prefilled: 0,
-                cached_prefix: req.cached_prefix,
-                enqueued_at: req.enqueued_at,
-                finish_reason: None,
-                reserved_blocks: req.reserved_blocks,
-            });
-        }
-
-        // Transition any Pending slot to Prefilling, unless another
-        // slot is already prefilling (D.1 policy: serial prefill).
-        let any_prefilling = self.slots.iter().any(|s| s.state == SlotState::Prefilling);
-        if !any_prefilling {
-            for slot in self.slots.iter_mut() {
-                if slot.state == SlotState::Pending {
-                    slot.state = SlotState::Prefilling;
-                    break;
-                }
-            }
-        }
+        self.planner.active_reserved_blocks()
     }
 
     /// Plan the next iteration, or `None` when there is nothing to do.
@@ -534,36 +195,7 @@ impl ContinuousBatcher {
     /// `Prefilling` (there is at most one) gets one chunk of its prompt after
     /// them, so a long prompt never holds the others up for more than a chunk.
     pub fn next_step(&mut self) -> Option<Step> {
-        self.fill_slots();
-
-        let decode: Vec<SlotId> = self
-            .slots
-            .iter()
-            .filter(|s| s.state == SlotState::Decoding)
-            .map(|s| s.id)
-            .collect();
-        let prefill = self
-            .slots
-            .iter()
-            .find(|s| s.state == SlotState::Prefilling)
-            .map(|slot| {
-                let start = slot.prefilled;
-                let remaining = slot.prompt.len() - start;
-                let step = slot.params.prefill_step_size;
-                // The single-request path's chunking, from the same depth: a
-                // step size of 0 prefills the rest in one forward.
-                let len = if step == 0 {
-                    remaining
-                } else {
-                    prefill_chunk_len(step, slot.cached_prefix + start).min(remaining)
-                };
-                PrefillChunk {
-                    slot: slot.id,
-                    chunk: slot.prompt[start..start + len].to_vec(),
-                    final_chunk: len == remaining,
-                }
-            });
-        (!decode.is_empty() || prefill.is_some()).then_some(Step { decode, prefill })
+        self.planner.next_step(prefill_chunk_len)
     }
 
     /// Update slot state after a prefill chunk has been processed.
@@ -573,13 +205,7 @@ impl ContinuousBatcher {
     /// transitions to `Decoding` so the next tick will include it in a
     /// batched decode.
     pub fn advance_prefill(&mut self, slot: SlotId, chunk_len: usize, final_chunk: bool) {
-        if let Some(s) = self.slots.iter_mut().find(|s| s.id == slot) {
-            debug_assert_eq!(s.state, SlotState::Prefilling);
-            s.prefilled = s.prefilled.saturating_add(chunk_len).min(s.prompt.len());
-            if final_chunk {
-                s.state = SlotState::Decoding;
-            }
-        }
+        self.planner.advance_prefill(slot, chunk_len, final_chunk);
     }
 
     /// Update slot state after a batched decode step.
@@ -594,37 +220,7 @@ impl ContinuousBatcher {
     where
         I: IntoIterator<Item = (SlotId, u32, bool)>,
     {
-        for (id, token, stop_seq_match) in sampled {
-            // A slot cancelled while its step ran has no token to take.
-            let Some(s) = self
-                .slots
-                .iter_mut()
-                .find(|s| s.id == id && s.state == SlotState::Decoding)
-            else {
-                continue;
-            };
-
-            // Stop token check fires before recording the token — mirrors
-            // the single-request decode loop.
-            if s.params.stop_tokens.contains(&token) {
-                s.state = SlotState::Finished;
-                s.finish_reason = Some(FinishReason::Stop);
-                continue;
-            }
-
-            s.generated.push(token);
-
-            if stop_seq_match {
-                s.state = SlotState::Finished;
-                s.finish_reason = Some(FinishReason::StopSequence);
-                continue;
-            }
-
-            if s.generated.len() >= s.params.max_new_tokens {
-                s.state = SlotState::Finished;
-                s.finish_reason = Some(FinishReason::Length);
-            }
-        }
+        self.planner.advance_decode(sampled);
     }
 
     /// Cancel a slot (client disconnect, shutdown, etc).
@@ -634,19 +230,7 @@ impl ContinuousBatcher {
     /// happens when the model-side driver sees the state flip and
     /// releases per-slot resources.
     pub fn cancel(&mut self, slot: SlotId) -> bool {
-        if let Some(s) = self.slots.iter_mut().find(|s| s.id == slot) {
-            if matches!(s.state, SlotState::Finished | SlotState::Cancelled) {
-                return false;
-            }
-            s.state = SlotState::Cancelled;
-            s.finish_reason = Some(FinishReason::Cancelled);
-            true
-        } else if let Some(pos) = self.pending.iter().position(|r| r.id == slot) {
-            self.pending.remove(pos);
-            true
-        } else {
-            false
-        }
+        self.planner.cancel(slot)
     }
 
     /// Move every `Finished` / `Cancelled` slot out of the active set
@@ -654,29 +238,17 @@ impl ContinuousBatcher {
     /// after each step to drain completed work and free slots for the
     /// pending queue.
     pub fn drain_retired(&mut self) -> Vec<Slot> {
-        let mut drained = Vec::new();
-        let mut i = 0;
-        while i < self.slots.len() {
-            if matches!(
-                self.slots[i].state,
-                SlotState::Finished | SlotState::Cancelled
-            ) {
-                drained.push(self.slots.swap_remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        drained
+        self.planner.drain_retired()
     }
 
     /// The state of a live slot.
     pub fn state(&self, slot: SlotId) -> Option<SlotState> {
-        self.slots.iter().find(|s| s.id == slot).map(|s| s.state)
+        self.planner.state(slot)
     }
 
     /// Inspect the live slots without taking ownership.
     pub fn slots(&self) -> &[Slot] {
-        &self.slots
+        self.planner.slots()
     }
 }
 
@@ -858,7 +430,7 @@ mod tests {
 
         // And d is still pending.
         assert_eq!(b.pending_depth(), 1);
-        assert!(b.pending.iter().any(|r| r.id == d));
+        assert!(b.planner.has_pending(d));
     }
 
     #[test]
@@ -998,7 +570,7 @@ mod tests {
         assert_eq!(prefill_of(b.next_step()).slot, a);
         assert_eq!(b.active_reserved_blocks(), 2);
         assert_eq!(b.pending_depth(), 1);
-        assert!(b.pending.iter().any(|r| r.id == c));
+        assert!(b.planner.has_pending(c));
 
         b.advance_prefill(a, 4, true);
         b.advance_decode([(a, 99u32, false)]);
@@ -1017,7 +589,7 @@ mod tests {
         assert_eq!(prefill_of(b.next_step()).slot, active);
 
         assert!(b.slots().iter().any(|s| s.id == small));
-        assert!(b.pending.iter().any(|r| r.id == big));
+        assert!(b.planner.has_pending(big));
         assert_eq!(b.pending_depth(), 1);
         assert_eq!(b.active_reserved_blocks(), 3);
     }
@@ -1111,7 +683,7 @@ mod tests {
             !admitted(&b).contains(&smalls[2]),
             "a request overtaken max_overtakes times holds the line"
         );
-        assert_eq!(b.pending.front().map(|r| r.id), Some(big));
+        assert_eq!(b.planner.front_pending_id(), Some(big));
 
         // Once the others leave, the big one goes first.
         for id in [first, second] {

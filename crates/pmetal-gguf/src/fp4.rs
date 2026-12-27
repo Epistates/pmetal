@@ -1,92 +1,137 @@
 pub(crate) const KVALUES_MXFP4: [i8; 16] =
     [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
+/// Exact IEEE-754 bit patterns for `e8m0_to_fp32_half(x)`.
+const E8M0_HALF_BITS: [u32; 256] = {
+    let mut table = [0u32; 256];
+    table[0] = 0x0020_0000;
+    table[1] = 0x0040_0000;
+    let mut x = 2usize;
+    while x < 256 {
+        table[x] = ((x as u32) - 1) << 23;
+        x += 1;
+    }
+    table
+};
+
+/// Exact IEEE-754 bit patterns for `ue4m3_to_fp32(x)`, mirrored across bit 7
+/// so indexing needs no mask.
+///
+/// `0x00` and `0x7f` (E4M3FN NaN) decode to `0.0`. Every other code is exact
+/// `raw * 0.5` where `raw` is the unsigned E4M3FN value.
+const UE4M3_HALF_BITS: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut v = 1usize;
+    while v < 127 {
+        let exp = (v >> 3) & 0x0f;
+        let man = (v & 0x07) as u32;
+        let bits = if exp == 0 {
+            // subnormal: man * 2^-9 * 0.5 = man * 2^-10
+            let shift = 31 - man.leading_zeros(); // highest set bit (0..=2)
+            let fp32_exp = (127 - 10 + shift) << 23;
+            let fp32_man = (man ^ (1u32 << shift)) << (23 - shift);
+            fp32_exp | fp32_man
+        } else {
+            // normal: (1 + man/8) * 2^(exp - 7) * 0.5 = (1 + man/8) * 2^(exp - 8)
+            let fp32_exp = ((127 + exp as i32 - 8) as u32) << 23;
+            let fp32_man = man << 20;
+            fp32_exp | fp32_man
+        };
+        table[v] = bits;
+        table[v | 0x80] = bits;
+        v += 1;
+    }
+    table
+};
+
+/// Exact UE4M3 codes indexed by `(bits - 0x3a80_0000) >> 19`, clamped to slot
+/// 299 (`0x7e` for finite values >= 432.0).
+const FP32_TO_UE4M3_LUT: [u8; 300] = {
+    let mut table = [0u8; 300];
+    let mut i = 0usize;
+    while i < 299 {
+        let bits = 0x3a80_0000u32 + ((i as u32) << 19);
+        if bits < 0x3c80_0000 {
+            table[i] = if bits >= 0x3c70_0000 {
+                8
+            } else if bits >= 0x3c50_0000 {
+                7
+            } else if bits >= 0x3c30_0000 {
+                6
+            } else if bits >= 0x3c10_0000 {
+                5
+            } else if bits >= 0x3be0_0000 {
+                4
+            } else if bits >= 0x3ba0_0000 {
+                3
+            } else if bits >= 0x3b40_0000 {
+                2
+            } else {
+                1
+            };
+        } else {
+            table[i] = ((bits.wrapping_sub(120 << 23).wrapping_add(1 << 19)) >> 20) as u8;
+        }
+        i += 1;
+    }
+    table[299] = 0x7e;
+    table
+};
+
 #[inline]
 pub(crate) fn e8m0_to_fp32_half(x: u8) -> f32 {
-    let bits = if x < 2 {
-        0x0020_0000u32 << x
-    } else {
-        (u32::from(x) - 1) << 23
-    };
-    f32::from_bits(bits)
+    f32::from_bits(E8M0_HALF_BITS[x as usize])
 }
 
 #[inline]
 pub(crate) fn ue4m3_to_fp32(x: u8) -> f32 {
     // E4M3FN unsigned scale: bit 7 is unused/sign in signed E4M3FN; 0x00 and
     // 0x7f (NaN) decode to 0.0.
-    let v = x & 0x7f;
-    if v == 0 || v == 0x7f {
-        return 0.0;
-    }
-
-    let exp = ((v >> 3) & 0x0f) as i32;
-    let man = (v & 0x07) as i32;
-    let raw = if exp == 0 {
-        man as f32 * 2.0f32.powi(-9)
-    } else {
-        (1.0 + man as f32 / 8.0) * 2.0f32.powi(exp - 7)
-    };
-    raw * 0.5
+    f32::from_bits(UE4M3_HALF_BITS[x as usize])
 }
 
 #[inline]
-pub(crate) fn fp32_to_ue4m3(mut x: f32) -> u8 {
-    if x <= 0.0 || !x.is_finite() {
-        return 0;
-    }
-    if x > 448.0 {
-        x = 448.0;
-    }
-
+pub(crate) fn fp32_to_ue4m3(x: f32) -> u8 {
     let bits = x.to_bits();
-    let fp32_exp = ((bits >> 23) & 0xff) as i32 - 127;
-    let fp32_man = ((bits >> 20) & 0x07) as i32;
-    let mut ue4m3_exp = fp32_exp + 7;
-
-    if ue4m3_exp <= 0 {
-        let man = (x * 512.0 + 0.5) as i32;
-        if man > 7 {
-            // Rounds up to smallest normal (exp = 1, man = 0)
-            return 1 << 3;
-        }
-        if man < 1 {
-            return 0;
-        }
-        return man as u8;
+    let idx = bits.wrapping_sub(0x3a80_0000);
+    let slot = (idx >> 19).min(299) as usize;
+    let code = FP32_TO_UE4M3_LUT[slot];
+    // 0x3a7f_ffff * 512.0 + 0.5 rounds to 1.0 under round-to-nearest-even.
+    if bits == 0x3a7f_ffff {
+        1
+    } else if idx >= 0x4500_0000 {
+        0
+    } else {
+        code
     }
-    if ue4m3_exp > 15 {
-        return 0x7e;
-    }
-
-    let round_bit = ((bits >> 19) & 1) as i32;
-    let mut ue4m3_man = fp32_man + round_bit;
-    if ue4m3_man > 7 {
-        ue4m3_man = 0;
-        ue4m3_exp += 1;
-    }
-    // E4M3FN reserves exp=15, man=7 (0x7f) for NaN; max finite value is 0x7e (448.0).
-    if ue4m3_exp > 15 || (ue4m3_exp == 15 && ue4m3_man >= 7) {
-        return 0x7e;
-    }
-
-    ((ue4m3_exp << 3) | ue4m3_man) as u8
 }
 
 #[inline]
 pub(crate) fn best_index_mxfp4(value: f32, scale: f32) -> u8 {
-    let mut best_index = 0usize;
-    let mut best_error = (KVALUES_MXFP4[0] as f32 * scale - value).abs();
+    const POS_Q: [f32; 7] = [1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0];
+    // Negating both `value` and `scale` leaves `|q * scale - value|` bit-identical,
+    // and flipping `value` picks the negative half (`index | 8`).
+    let neg = ((value.to_bits() ^ scale.to_bits()) >> 31) as u8;
+    let s = scale.abs();
+    let v = value.abs();
+    let mut best_index = 0u8;
+    let mut best_error = v;
 
-    for (index, quant) in KVALUES_MXFP4.iter().enumerate().skip(1) {
-        let error = (*quant as f32 * scale - value).abs();
+    let mut i = 0usize;
+    while i < 7 {
+        let error = (POS_Q[i] * s - v).abs();
         if error < best_error {
-            best_index = index;
+            best_index = (i as u8) + 1;
             best_error = error;
         }
+        i += 1;
     }
 
-    best_index as u8
+    if best_index == 0 {
+        0
+    } else {
+        best_index | (neg << 3)
+    }
 }
 
 #[cfg(test)]

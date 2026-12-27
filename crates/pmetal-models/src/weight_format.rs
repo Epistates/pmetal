@@ -286,232 +286,36 @@ impl WeightLoader {
     ///
     /// GGUF uses names like `blk.0.attn_q.weight`
     /// HuggingFace uses names like `model.layers.0.self_attn.q_proj.weight`
+    ///
+    /// See [`crate::gguf_key_map::gguf_to_hf_name`].
     pub fn gguf_to_hf_name(gguf_name: &str) -> String {
-        // A bias is named as the weight beside it: `attn_q.bias` is the bias of
-        // `attn_q.weight`.
-        if let Some(stem) = gguf_name.strip_suffix(".bias") {
-            let weight = format!("{stem}.weight");
-            let mapped = Self::gguf_to_hf_name(&weight);
-            return match mapped.strip_suffix(".weight") {
-                Some(hf_stem) if mapped != weight => format!("{hf_stem}.bias"),
-                _ => gguf_name.to_string(),
-            };
-        }
-
-        // Handle special cases first
-        match gguf_name {
-            "token_embd.weight" => return "model.embed_tokens.weight".to_string(),
-            "output_norm.weight" => return "model.norm.weight".to_string(),
-            "output.weight" => return "lm_head.weight".to_string(),
-            _ => {}
-        }
-
-        // Handle block tensors: blk.N.xxx -> model.layers.N.xxx
-        if gguf_name.starts_with("blk.") {
-            // Parse block number
-            let parts: Vec<&str> = gguf_name.splitn(3, '.').collect();
-            if parts.len() >= 3 {
-                let block_num = parts[1];
-                let rest = parts[2];
-
-                // Map tensor names
-                let hf_rest = match rest {
-                    // Attention
-                    "attn_norm.weight" => "input_layernorm.weight".to_string(),
-                    "attn_q.weight" => "self_attn.q_proj.weight".to_string(),
-                    "attn_k.weight" => "self_attn.k_proj.weight".to_string(),
-                    "attn_v.weight" => "self_attn.v_proj.weight".to_string(),
-                    "attn_output.weight" => "self_attn.o_proj.weight".to_string(),
-                    // FFN
-                    "ffn_norm.weight" => "post_attention_layernorm.weight".to_string(),
-                    "ffn_gate.weight" => "mlp.gate_proj.weight".to_string(),
-                    "ffn_up.weight" => "mlp.up_proj.weight".to_string(),
-                    "ffn_down.weight" => "mlp.down_proj.weight".to_string(),
-                    "ffn_gate_inp.weight" => "mlp.gate.weight".to_string(),
-                    "ffn_gate_exps.weight" => "mlp.experts.gate_proj.weight".to_string(),
-                    "ffn_up_exps.weight" => "mlp.experts.up_proj.weight".to_string(),
-                    "ffn_down_exps.weight" => "mlp.experts.down_proj.weight".to_string(),
-                    "ffn_gate_shexp.weight" => "mlp.shared_expert.gate_proj.weight".to_string(),
-                    "ffn_up_shexp.weight" => "mlp.shared_expert.up_proj.weight".to_string(),
-                    "ffn_down_shexp.weight" => "mlp.shared_expert.down_proj.weight".to_string(),
-                    "ffn_gate_inp_shexp.weight" => "mlp.shared_expert_gate.weight".to_string(),
-                    // Qwen3-specific (Q/K norm) & DeepSeek MLA
-                    "attn_q_norm.weight" => "self_attn.q_norm.weight".to_string(),
-                    "attn_k_norm.weight" => "self_attn.k_norm.weight".to_string(),
-                    "attn_q_a.weight" => "self_attn.q_a_proj.weight".to_string(),
-                    "attn_q_b.weight" => "self_attn.q_b_proj.weight".to_string(),
-                    "attn_q_a_norm.weight" => "self_attn.q_a_layernorm.weight".to_string(),
-                    "attn_kv_a_mqa.weight" => "self_attn.kv_a_proj_with_mqa.weight".to_string(),
-                    "attn_kv_b.weight" => "self_attn.kv_b_proj.weight".to_string(),
-                    "attn_kv_a_norm.weight" => "self_attn.kv_a_layernorm.weight".to_string(),
-                    // Post-norm / Qwen3.5 full-attention gate & norms
-                    "attn_post_norm.weight" | "post_attention_norm.weight" => {
-                        "post_attention_layernorm.weight".to_string()
-                    }
-                    // Pass through unknown
-                    other => other.to_string(),
-                };
-
-                return format!("model.layers.{}.{}", block_num, hf_rest);
-            }
-        }
-
-        // Pass through unknown names
-        gguf_name.to_string()
+        crate::gguf_key_map::gguf_to_hf_name(gguf_name)
     }
 
-    /// Map a Gemma 2 / Gemma 3 GGUF tensor name to HuggingFace format.
+    /// Map a Gemma 2 / Gemma 3 / Gemma 4 GGUF tensor name to HuggingFace
+    /// format, where `ffn_norm` is the *pre*-feedforward norm.
     ///
-    /// Gemma's per-layer norm layout differs from the Llama family, so the
-    /// generic [`Self::gguf_to_hf_name`] mis-maps it: in Gemma the GGUF
-    /// `ffn_norm` is the *pre*-feedforward norm (Llama's `ffn_norm` is the
-    /// post-attention norm), and Gemma carries a separate `post_attention_norm`
-    /// and `post_ffw_norm`. Names are taken verbatim from the `gguf` Python package's
-    /// `gguf/constants.py` `TENSOR_NAMES` for the Gemma architectures:
-    ///
-    /// | GGUF                        | HuggingFace                       |
-    /// |-----------------------------|-----------------------------------|
-    /// | `attn_norm`                 | `input_layernorm`                 |
-    /// | `post_attention_norm`       | `post_attention_layernorm`        |
-    /// | `attn_q/k/v/output`         | `self_attn.{q,k,v,o}_proj`        |
-    /// | `attn_q_norm`/`attn_k_norm` | `self_attn.{q,k}_norm`            |
-    /// | `ffn_norm`                  | `pre_feedforward_layernorm`       |
-    /// | `post_ffw_norm`             | `post_feedforward_layernorm`      |
-    /// | `ffn_gate/up/down`          | `mlp.{gate,up,down}_proj`         |
-    /// | `layer_output_scale`        | `layer_scalar` (Gemma 4)          |
+    /// See [`crate::gguf_key_map::gguf_to_hf_name_gemma`].
     pub fn gguf_to_hf_name_gemma(gguf_name: &str) -> String {
-        match gguf_name {
-            "token_embd.weight" => return "model.embed_tokens.weight".to_string(),
-            "output_norm.weight" => return "model.norm.weight".to_string(),
-            "output.weight" => return "lm_head.weight".to_string(),
-            _ => {}
-        }
-
-        if gguf_name.starts_with("blk.") {
-            let parts: Vec<&str> = gguf_name.splitn(3, '.').collect();
-            if parts.len() >= 3 {
-                let block_num = parts[1];
-                let hf_rest = match parts[2] {
-                    "attn_norm.weight" => "input_layernorm.weight",
-                    "post_attention_norm.weight" => "post_attention_layernorm.weight",
-                    "attn_q.weight" => "self_attn.q_proj.weight",
-                    "attn_k.weight" => "self_attn.k_proj.weight",
-                    "attn_v.weight" => "self_attn.v_proj.weight",
-                    "attn_output.weight" => "self_attn.o_proj.weight",
-                    "attn_q_norm.weight" => "self_attn.q_norm.weight",
-                    "attn_k_norm.weight" => "self_attn.k_norm.weight",
-                    // Gemma: ffn_norm is the PRE-feedforward norm (not
-                    // post-attention as in Llama).
-                    "ffn_norm.weight" => "pre_feedforward_layernorm.weight",
-                    "post_ffw_norm.weight" => "post_feedforward_layernorm.weight",
-                    "ffn_gate.weight" => "mlp.gate_proj.weight",
-                    "ffn_up.weight" => "mlp.up_proj.weight",
-                    "ffn_down.weight" => "mlp.down_proj.weight",
-                    // Gemma 4's per-layer output multiplier, a buffer of the
-                    // model and not a weight, named so in the checkpoint.
-                    "layer_output_scale.weight" => "layer_scalar",
-                    other => other,
-                };
-                return format!("model.layers.{block_num}.{hf_rest}");
-            }
-        }
-
-        gguf_name.to_string()
+        crate::gguf_key_map::gguf_to_hf_name_gemma(gguf_name)
     }
 
     /// Map HuggingFace tensor names to GGUF naming.
     ///
     /// HuggingFace uses names like `model.layers.0.self_attn.q_proj.weight`;
     /// GGUF uses names like `blk.0.attn_q.weight`.
+    ///
+    /// See [`crate::gguf_key_map::hf_to_gguf_name`].
     pub fn hf_to_gguf_name(hf_name: &str) -> String {
-        // A bias is named as the weight beside it.
-        if let Some(stem) = hf_name.strip_suffix(".bias") {
-            let weight = format!("{stem}.weight");
-            let mapped = Self::hf_to_gguf_name(&weight);
-            return match mapped.strip_suffix(".weight") {
-                Some(gguf_stem) if mapped != weight => format!("{gguf_stem}.bias"),
-                _ => hf_name.to_string(),
-            };
-        }
-
-        match hf_name {
-            "model.embed_tokens.weight" => return "token_embd.weight".to_string(),
-            "model.norm.weight" => return "output_norm.weight".to_string(),
-            "lm_head.weight" => return "output.weight".to_string(),
-            _ => {}
-        }
-
-        let Some(rest) = hf_name.strip_prefix("model.layers.") else {
-            return hf_name.to_string();
-        };
-        let Some((layer_idx, suffix)) = rest.split_once('.') else {
-            return hf_name.to_string();
-        };
-        if layer_idx.parse::<usize>().is_err() {
-            return hf_name.to_string();
-        }
-
-        let gguf_suffix = match suffix {
-            "input_layernorm.weight" => "attn_norm.weight",
-            "self_attn.q_proj.weight" => "attn_q.weight",
-            "self_attn.k_proj.weight" => "attn_k.weight",
-            "self_attn.v_proj.weight" => "attn_v.weight",
-            "self_attn.o_proj.weight" => "attn_output.weight",
-            "post_attention_layernorm.weight" => "ffn_norm.weight",
-            "mlp.gate.weight" => "ffn_gate_inp.weight",
-            "mlp.router.weight" => "ffn_gate_inp.weight",
-            "block_sparse_moe.gate.weight" => "ffn_gate_inp.weight",
-            "mlp.gate_proj.weight" => "ffn_gate.weight",
-            "mlp.up_proj.weight" => "ffn_up.weight",
-            "mlp.down_proj.weight" => "ffn_down.weight",
-            "mlp.experts.gate_proj.weight" => "ffn_gate_exps.weight",
-            "mlp.experts.up_proj.weight" => "ffn_up_exps.weight",
-            "mlp.experts.down_proj.weight" => "ffn_down_exps.weight",
-            // The stacked layout an MLX conversion (and a loaded model's own
-            // parameter tree) holds the routed experts in.
-            "mlp.switch_mlp.gate_proj.weight" => "ffn_gate_exps.weight",
-            "mlp.switch_mlp.up_proj.weight" => "ffn_up_exps.weight",
-            "mlp.switch_mlp.down_proj.weight" => "ffn_down_exps.weight",
-            "mlp.shared_expert.gate_proj.weight" => "ffn_gate_shexp.weight",
-            "mlp.shared_expert.up_proj.weight" => "ffn_up_shexp.weight",
-            "mlp.shared_expert.down_proj.weight" => "ffn_down_shexp.weight",
-            "mlp.shared_experts.gate_proj.weight" => "ffn_gate_shexp.weight",
-            "mlp.shared_experts.up_proj.weight" => "ffn_up_shexp.weight",
-            "mlp.shared_experts.down_proj.weight" => "ffn_down_shexp.weight",
-            "mlp.shared_expert_gate.weight" => "ffn_gate_inp_shexp.weight",
-            "self_attn.q_norm.weight" => "attn_q_norm.weight",
-            "self_attn.k_norm.weight" => "attn_k_norm.weight",
-            _ => suffix,
-        };
-
-        format!("blk.{layer_idx}.{gguf_suffix}")
+        crate::gguf_key_map::hf_to_gguf_name(hf_name)
     }
 
-    /// [`hf_to_gguf_name`](Self::hf_to_gguf_name) for Gemma 2 and Gemma 3, the
+    /// [`hf_to_gguf_name`](Self::hf_to_gguf_name) for Gemma 2, 3 and 4, the
     /// inverse of [`gguf_to_hf_name_gemma`](Self::gguf_to_hf_name_gemma).
     ///
-    /// Their four norms per block are named by what they wrap: the Hugging
-    /// Face `post_attention_layernorm` is the norm *after* attention
-    /// (`post_attention_norm`), and the feed-forward block has a pre- and a
-    /// post-norm of its own (`ffn_norm`, `post_ffw_norm`). Gemma 1 has the
-    /// Llama layout and uses the generic map.
+    /// See [`crate::gguf_key_map::hf_to_gguf_name_gemma`].
     pub fn hf_to_gguf_name_gemma(hf_name: &str) -> String {
-        if let Some(rest) = hf_name.strip_prefix("model.layers.")
-            && let Some((layer, suffix)) = rest.split_once('.')
-            && layer.parse::<usize>().is_ok()
-        {
-            let gguf_suffix = match suffix {
-                "post_attention_layernorm.weight" => Some("post_attention_norm.weight"),
-                "pre_feedforward_layernorm.weight" => Some("ffn_norm.weight"),
-                "post_feedforward_layernorm.weight" => Some("post_ffw_norm.weight"),
-                "layer_scalar" => Some("layer_output_scale.weight"),
-                _ => None,
-            };
-            if let Some(gguf_suffix) = gguf_suffix {
-                return format!("blk.{layer}.{gguf_suffix}");
-            }
-        }
-        Self::hf_to_gguf_name(hf_name)
+        crate::gguf_key_map::hf_to_gguf_name_gemma(hf_name)
     }
 }
 

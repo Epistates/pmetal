@@ -13,71 +13,11 @@
 //! are then compared by exact match after removing commas, dollar signs,
 //! everything up to a `#### `, and a trailing full stop, ignoring case.
 
-use std::sync::LazyLock;
-
-use regex::Regex;
-
-/// What an answer that matches no pattern is.
-pub(crate) const INVALID: &str = "[invalid]";
-
-/// The strings a generation stops at.
-pub(crate) const STOP: [&str; 3] = ["Question:", "</s>", "<|im_end|>"];
-
-static STRICT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"#### (-?[0-9.,]+)").expect("a valid pattern"));
-static FLEXIBLE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(-?[$0-9.,]{2,})|(-?[0-9]+)").expect("a valid pattern"));
-
-/// What the exact match removes from prediction and reference alike, in order.
-static IGNORED: LazyLock<[Regex; 4]> = LazyLock::new(|| {
-    [
-        Regex::new(",").expect("a valid pattern"),
-        Regex::new(r"\$").expect("a valid pattern"),
-        Regex::new(r"(?s).*#### ").expect("a valid pattern"),
-        Regex::new(r"\.$").expect("a valid pattern"),
-    ]
-});
-
-/// The answer after `#### `: the first match, stripped.
-pub(crate) fn strict_answer(response: &str) -> String {
-    STRICT
-        .captures(response)
-        .and_then(|c| c.get(1))
-        .map_or_else(|| INVALID.to_string(), |m| m.as_str().trim().to_string())
-}
-
-/// The last number in the response.
-pub(crate) fn flexible_answer(response: &str) -> String {
-    FLEXIBLE
-        .captures_iter(response)
-        .last()
-        .and_then(|c| c.get(1).or_else(|| c.get(2)))
-        .map_or_else(|| INVALID.to_string(), |m| m.as_str().trim().to_string())
-}
-
-fn normalize(text: &str) -> String {
-    let mut text = text.to_string();
-    for pattern in IGNORED.iter() {
-        text = pattern.replace_all(&text, "").into_owned();
-    }
-    text.to_lowercase()
-}
-
-/// Whether `prediction` is `reference` by the task's exact match.
-pub(crate) fn exact_match(prediction: &str, reference: &str) -> bool {
-    normalize(prediction) == normalize(reference)
-}
-
-/// The text of a generation up to the first of `stops`.
-pub(crate) fn truncate_at<'a>(text: &'a str, stops: &[&str]) -> &'a str {
-    let end = stops
-        .iter()
-        .filter(|stop| !stop.is_empty())
-        .filter_map(|stop| text.find(stop))
-        .min()
-        .unwrap_or(text.len());
-    &text[..end]
-}
+#[cfg(test)]
+pub(crate) use super::gsm8k_parse::INVALID;
+pub(crate) use super::gsm8k_parse::{
+    STOP, exact_match, flexible_answer, strict_answer, truncate_at,
+};
 
 #[cfg(test)]
 mod tests {

@@ -33,6 +33,7 @@ mod lora;
 pub mod peft;
 pub mod qat;
 mod qlora;
+pub(crate) mod target_match;
 mod trainable;
 
 pub use adapted::{AdaptedModel, FullFineTune};

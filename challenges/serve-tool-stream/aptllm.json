@@ -1,0 +1,15 @@
+{
+  "title": "Reduce tool-call stream scanner allocations",
+  "objective": "Minimize requested heap bytes while the streaming tool-call scanner cuts replies in all seven tool formats (Hermes, QwenXml, Llama3, Mistral, Gemma4, Harmony, Inkling2) into text, call blocks, and bare-JSON candidates at 1, 2, 3, 7, 19, and random 1..19 byte UTF-8 chunks, while preserving exact per-push segment parity with a whole-string reference, partial-marker hold-back, unterminated-block and bare-JSON handling, format detection, and instance isolation.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-serve/src/tool_stream.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/serve-tool-stream/check.py",
+    "challenges/serve-tool-stream/probe.rs"
+  ],
+  "direction": "min",
+  "subjects": [{ "kind": "project", "id": "pmetal-serve", "revision": "0.10.0" }],
+  "evaluate": ["python3", "-I", "-B", "challenges/serve-tool-stream/check.py"],
+  "timeoutMs": 30000
+}

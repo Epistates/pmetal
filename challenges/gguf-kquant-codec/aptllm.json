@@ -1,0 +1,14 @@
+{
+  "title": "Minimize GGUF K-quant block decoder IR work",
+  "objective": "Minimize deterministic LLVM IR instruction count for f16_to_f32, get_scale_min_k4, and dequantize_block_q{2,3,4,5,6,8}_k while preserving bit-exact IEEE-754 f16 conversion (all 65,536 bit patterns), exact K-quant decoding parity, and zero heap allocations.",
+  "metric": "Reachable LLVM IR work units",
+  "solution": "crates/pmetal-gguf/src/k_quant_dequant.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/gguf-kquant-codec/check.py",
+    "challenges/gguf-kquant-codec/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/gguf-kquant-codec/check.py"],
+  "timeoutMs": 30000
+}

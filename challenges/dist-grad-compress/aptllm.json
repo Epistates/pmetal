@@ -1,0 +1,19 @@
+{
+  "title": "Reduce allocations for gradient compression",
+  "objective": "Reduce requested heap bytes in compress_codec across TopK, Random, FP16, BF16, INT8, OneBit, additive decompression, and error-feedback updates without changing IEEE-754 rounding, non-finite propagation, sparse ordering, or error-feedback conservation.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-distributed/src/compress_codec.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/dist-grad-compress/check.py",
+    "challenges/dist-grad-compress/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/dist-grad-compress/check.py"
+  ],
+  "timeoutMs": 30000
+}

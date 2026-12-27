@@ -344,7 +344,7 @@ audit-deps *ARGS:
 
 # ─── Benchmarks ─────────────────────────────────────────────────────
 
-# Run all standalone AptLLM Tier-1 challenge checkers (no workspace build required)
+# Run all standalone offline challenge checkers (no workspace build required)
 check-challenges:
     python3 -I -B challenges/run.py --all
 

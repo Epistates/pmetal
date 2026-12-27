@@ -28,6 +28,7 @@ mod repo;
 pub mod resolve;
 pub mod search;
 pub mod select;
+mod select_plan;
 pub mod tensors;
 pub mod torch;
 pub mod transaction;

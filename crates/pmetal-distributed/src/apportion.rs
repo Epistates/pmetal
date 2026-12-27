@@ -18,28 +18,102 @@
 /// Arithmetic is exact (128-bit integers), so the result is reproducible on
 /// every rank, which placement requires.
 pub fn largest_remainder(total: usize, weights: &[u64]) -> Vec<usize> {
-    if weights.is_empty() {
+    let n = weights.len();
+    if n == 0 {
         return Vec::new();
     }
-    let all_zero = weights.iter().all(|&w| w == 0);
-    let weight = |i: usize| -> u128 { if all_zero { 1 } else { u128::from(weights[i]) } };
-    let sum: u128 = (0..weights.len()).map(weight).sum();
+    let sum: u128 = weights.iter().map(|&w| u128::from(w)).sum();
+    if sum == 0 {
+        let base = total / n;
+        let extra = total % n;
+        let mut parts = Vec::with_capacity(n);
+        for i in 0..n {
+            parts.push(base + usize::from(i < extra));
+        }
+        return parts;
+    }
 
-    let mut parts = Vec::with_capacity(weights.len());
-    let mut remainders = Vec::with_capacity(weights.len());
-    for i in 0..weights.len() {
-        let exact = total as u128 * weight(i);
-        parts.push((exact / sum) as usize);
-        remainders.push(exact % sum);
+    let total_u128 = total as u128;
+    let rem = |w: u64| -> u128 {
+        if w == 0 {
+            0
+        } else {
+            (total_u128 * u128::from(w)) % sum
+        }
+    };
+
+    let mut parts = Vec::with_capacity(n);
+    let mut assigned = 0usize;
+    let mut min_rem = u128::MAX;
+    let mut max_rem = 0u128;
+    for &w in weights {
+        let exact = total_u128 * u128::from(w);
+        let q = (exact / sum) as usize;
+        let r = exact % sum;
+        parts.push(q);
+        assigned += q;
+        if r < min_rem {
+            min_rem = r;
+        }
+        if r > max_rem {
+            max_rem = r;
+        }
     }
 
     // Fewer items are left over than there are recipients, since each part
     // lost less than one item to rounding down.
-    let leftover = total - parts.iter().sum::<usize>();
-    let mut order: Vec<usize> = (0..weights.len()).collect();
-    order.sort_by(|&a, &b| remainders[b].cmp(&remainders[a]).then(a.cmp(&b)));
-    for &i in order.iter().take(leftover) {
-        parts[i] += 1;
+    let leftover = total - assigned;
+    if leftover == 0 {
+        return parts;
+    }
+
+    // Find the exact remainder cutoff without allocating auxiliary vectors.
+    let (mut lo, mut hi) = if leftover == 1 {
+        (max_rem, max_rem)
+    } else {
+        (min_rem, max_rem)
+    };
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut gt = 0usize;
+        let mut eq = 0usize;
+        for &w in weights {
+            let r = rem(w);
+            if r > mid {
+                gt += 1;
+            } else if r == mid {
+                eq += 1;
+            }
+        }
+        if gt >= leftover {
+            lo = mid + 1;
+        } else if gt + eq >= leftover {
+            lo = mid;
+            hi = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    let threshold = lo;
+    let mut gt_count = 0usize;
+    for (i, &w) in weights.iter().enumerate() {
+        if rem(w) > threshold {
+            parts[i] += 1;
+            gt_count += 1;
+        }
+    }
+    let mut need = leftover - gt_count;
+    if need > 0 {
+        for (i, &w) in weights.iter().enumerate() {
+            if rem(w) == threshold {
+                parts[i] += 1;
+                need -= 1;
+                if need == 0 {
+                    break;
+                }
+            }
+        }
     }
     parts
 }

@@ -1,0 +1,17 @@
+{
+  "title": "Reduce allocations in workload benchmark length and throughput math",
+  "objective": "Reduce requested heap bytes in workload_math.rs without changing length order statistics, truncation percentages, auto length caps and labels, throughput helpers, or float edge-case behavior.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal/src/commands/bench/workload_math.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/cli-workload-analysis/check.py",
+    "challenges/cli-workload-analysis/probe.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal", "revision": "0.10.0" }
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/cli-workload-analysis/check.py"],
+  "timeoutMs": 30000
+}

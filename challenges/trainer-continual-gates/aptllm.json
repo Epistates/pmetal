@@ -1,0 +1,19 @@
+{
+  "title": "Reduce allocations in continual guard KL and regression gates",
+  "objective": "Minimize requested heap bytes across log_sum_exp, kl_divergence_from_logits, evaluate_off_subject_gate, and evaluate_anchor_gate while preserving f64 numerical stability for extreme logits, NaN/Inf fail-closed checks, empty/mismatched slice errors, and exact gate firing decisions.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-trainer/src/continual_guard/gates_math.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/trainer-continual-gates/check.py",
+    "challenges/trainer-continual-gates/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/trainer-continual-gates/check.py"
+  ],
+  "timeoutMs": 30000
+}

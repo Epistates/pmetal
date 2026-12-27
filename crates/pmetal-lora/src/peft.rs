@@ -27,20 +27,7 @@ pub use pmetal_core::paths::{
     find_adapter_weights,
 };
 
-/// What every tensor name in a PEFT adapter starts with.
-pub(crate) const PEFT_PREFIX: &str = "base_model.model.";
-
-/// A module's name in the Hugging Face model, from its path in the parameter
-/// tree: Gemma holds its layers under `layers.gemma1.N` or `layers.gemma2.N`
-/// by layer variant, which the checkpoint (and so PEFT) does not.
-pub(crate) fn hf_module_name(path: &str) -> String {
-    for variant in [".gemma1.", ".gemma2."] {
-        if let Some(at) = path.find(variant) {
-            return format!("{}.{}", &path[..at], &path[at + variant.len()..]);
-        }
-    }
-    path.to_string()
-}
+pub(crate) use crate::target_match::{PEFT_PREFIX, hf_module_name};
 
 /// The PEFT tensor name of an adapter tensor, `part` being `lora_A.weight`,
 /// `lora_B.weight` or `lora_magnitude_vector.weight`.

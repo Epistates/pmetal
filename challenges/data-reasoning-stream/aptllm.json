@@ -1,0 +1,21 @@
+{
+  "title": "Reduce reasoning splitter allocations and IR work",
+  "objective": "Minimize requested heap bytes and reachable LLVM IR work units of the pure-std ReasoningSplitter core (construction, prime, route) while preserving the exact per-token Route, in_reasoning, awaiting_recipient and recipient_message_end behavior across Qwen 3, Gemma 4, Harmony, Inkling 2, Glimmer, multi-turn resets, prompt priming and malformed headers.",
+  "metric": "Requested heap bytes and IR work units",
+  "solution": "crates/pmetal-data/src/reasoning_state.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/data-reasoning-stream/check.py",
+    "challenges/data-reasoning-stream/probe.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal-data", "revision": "0.10.0" }
+  ],
+  "direction": "min",
+  "criteria": [
+    { "name": "alloc_bytes", "direction": "min", "weight": 1, "scale": 1000 },
+    { "name": "ir_work_units", "direction": "min", "weight": 1, "scale": 200 }
+  ],
+  "evaluate": ["python3", "-I", "-B", "challenges/data-reasoning-stream/check.py"],
+  "timeoutMs": 30000
+}

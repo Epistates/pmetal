@@ -1,0 +1,18 @@
+{
+  "title": "Reduce allocations in the Ollama Modelfile builder and parser",
+  "objective": "Reduce requested heap bytes in ollama.rs while keeping Modelfile text, value quoting, refusal messages and parsing exactly the same.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-models/src/ollama.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/models-ollama-modelfile/check.py",
+    "challenges/models-ollama-modelfile/probe.rs",
+    "challenges/models-ollama-modelfile/thiserror_shim.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal-models", "revision": "0.10.0" }
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/models-ollama-modelfile/check.py"],
+  "timeoutMs": 30000
+}

@@ -119,6 +119,7 @@ pub mod topology;
 pub mod transport;
 
 // Advanced modules
+mod compress_codec;
 pub mod compression;
 pub mod metrics;
 pub mod namespace;

@@ -1,12 +1,19 @@
 # Host AdamW step
 
 `crates/pmetal-core/src/adamw.rs` implements the host-side AdamW scalar
-schedule and parameter update shared in semantics with the Metal kernel and
-`torch.optim.AdamW`. Minimize numerical drift against an `f64` reference while
-performing zero heap allocations.
+schedule and parameter update. It **must match the device Metal kernel
+bit-for-bit in `f32`**: scalars are computed in `f64` and rounded once to
+`f32`, and parameter/moment updates run in `f32` in the exact operation order
+of `pmetal_runtime::optimizer::AdamW`.
 
-This challenge uses the external [`@aptllm/cli`](https://github.com/aptllm/aptllm-cli#install)
-tool with zero AptLLM dependencies in any PMetal manifest.
+This challenge measures **reachable LLVM IR work units** while enforcing
+bit-exact `f32` parity and strictly zero heap allocations.
+
+> **Metric rotation note:** Earlier revisions scored `max_abs_err` against an
+> `f64` trajectory, which rewarded widening `adamw_update` intermediates to
+> `f64` and broke PMetal's bit-exact `f32` parity tests against the Metal
+> kernel. The benchmark intentionally rotated to `ir_work_units` +
+> `alloc_bytes == 0` with a bit-exact `f32::to_bits()` oracle.
 
 ## Standalone Check
 
@@ -30,25 +37,22 @@ aptllm --challenge host-adamw-step compare --base HEAD --repeat 3 --progress
 ## Metrics & Correctness Oracle
 
 `aptllm.json` uses multi-metric `criteria`:
-- `max_abs_err` (`min`, `weight: 1`, `scale: 1e-6`, `max: 1e-5`): maximum
-  absolute error on weights and step scalars vs an independent `f64`
-  `torch.optim.AdamW` reference across:
-  - Two independent 200-step deterministic SplitMix64 trajectories (64 params)
-  - Huge step counts (`1`, `1_000`, `u32::MAX`, `10_000_000_000` past
-    `i32::MAX`, catching `powi` wrapping bugs)
+- `ir_work_units` (`min`, `weight: 1`): reachable LLVM IR instruction count
+  across `AdamWStepScalars::new` and `adamw_update` (with explicit cost
+  penalties on `pow`/`powi`/`exp`/`log` intrinsics and libm calls). Inline
+  assembly and opaque external calls are rejected.
 - `alloc_bytes` (`min`, `weight: 0`, `max: 0`): requested heap bytes inside
   `AdamWStepScalars::new` and `adamw_update` must remain strictly `0`.
-- Also verifies `t == 0` panics, zero-gradient weight decay sanity, finite
-  outputs, and zero leaked live bytes.
+- Bit-exact `f32::to_bits()` oracle checks:
+  - Two independent 200-step deterministic SplitMix64 trajectories (64 params)
+    across two hyperparameter regimes
+  - Huge step counts (`1`, `1_000`, `u32::MAX`, `10_000_000_000` past
+    `i32::MAX`, catching `powi` wrapping bugs)
+  - `t == 0` panic check, mismatched slice length panic check, zero-gradient
+    weight-decay sanity, finite outputs, and zero leaked live bytes.
 
-## Optimization Ideas
+## Owning Tests
 
-- Keep all arithmetic strictly zero-allocation and branch-free in the inner
-  loop; avoid introducing temporary `Vec` buffers.
-- Precompute `inv_bias_correction2_sqrt = 1.0 / bias_correction2_sqrt` if
-  preserving `f32` parity within the error bound (test carefully against the
-  device Metal kernel!).
-- Compute `m_hat` / `v_hat` terms carefully to minimize rounding drift without
-  breaking exact `torch.optim.AdamW` decoupled weight-decay ordering.
-- Retain `f64::powf(t as f64)` (or an exact non-wrapping equivalent) so steps
-  past `i32::MAX` never wrap.
+- `cargo test --locked --offline --profile ci -p pmetal-core --lib -- adamw`
+- `cargo test --locked --offline --profile ci -p pmetal-runtime --lib -- the_host_update_in_core_matches_the_device_update_exactly`
+- `cargo test --locked --offline --profile ci -p pmetal-distributed --lib -- the_sharded_update_is_the_device_adamw_bit_for_bit`

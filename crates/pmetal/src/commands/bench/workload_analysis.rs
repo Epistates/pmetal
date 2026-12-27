@@ -3,9 +3,17 @@
 #[allow(unused_imports)]
 use super::*;
 
-pub(super) const AUTO_BENCH_WORKLOAD_MAX_SEQ_LEN_CAP: usize = 2048;
-pub(super) const AUTO_BENCH_WORKLOAD_MAX_PROMPT_TOKENS_CAP: usize = 1024;
-pub(super) const AUTO_BENCH_WORKLOAD_MIN_PROMPT_TOKENS: usize = 64;
+// The pure-`std` arithmetic lives in `workload_math`.
+#[allow(unused_imports)]
+pub(super) use super::workload_math::{
+    AUTO_BENCH_WORKLOAD_MAX_PROMPT_TOKENS_CAP, AUTO_BENCH_WORKLOAD_MAX_SEQ_LEN_CAP,
+    AUTO_BENCH_WORKLOAD_MIN_PROMPT_TOKENS, max_abs_diff, mean, mean_and_median, median,
+    ms_per_token, tok_per_sec,
+};
+use super::workload_math::{
+    auto_inference_context, auto_inference_prompt_len_cap, auto_sampled_source,
+    auto_training_seq_len_cap, length_stats,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum ResolvedWorkloadInferenceContext {
@@ -111,7 +119,7 @@ pub(super) fn resolve_workload_inference_prompt_len(
         max_prompt_tokens_source: if requested_max_prompt_tokens > 0 {
             "user".to_string()
         } else {
-            format!("auto-sampled-p95-capped-{auto_cap}")
+            auto_sampled_source(auto_cap)
         },
         ..summary
     })
@@ -149,22 +157,11 @@ pub(super) fn resolve_requested_workload_inference_context(
             "user-text-prefix".to_string(),
         ),
         WorkloadInferenceContext::Auto => {
-            if prompt_p95_tokens >= AUTO_BENCH_WORKLOAD_MIN_PROMPT_TOKENS {
-                (
-                    ResolvedWorkloadInferenceContext::Prompt,
-                    format!(
-                        "auto-prompt-p95-ge-{}",
-                        AUTO_BENCH_WORKLOAD_MIN_PROMPT_TOKENS
-                    ),
-                )
+            let (prompt, reason) = auto_inference_context(prompt_p95_tokens);
+            if prompt {
+                (ResolvedWorkloadInferenceContext::Prompt, reason)
             } else {
-                (
-                    ResolvedWorkloadInferenceContext::TextPrefix,
-                    format!(
-                        "auto-short-prompt-p95-{}-lt-{}",
-                        prompt_p95_tokens, AUTO_BENCH_WORKLOAD_MIN_PROMPT_TOKENS
-                    ),
-                )
+                (ResolvedWorkloadInferenceContext::TextPrefix, reason)
             }
         }
     }
@@ -215,7 +212,7 @@ pub(super) fn resolve_workload_training_seq_len(
         max_seq_len_source: if requested_max_seq_len > 0 {
             "user".to_string()
         } else {
-            format!("auto-sampled-p95-capped-{auto_cap}")
+            auto_sampled_source(auto_cap)
         },
         sample_median_tokens: stats.median_length,
         sample_p95_tokens: stats.p95_length,
@@ -228,22 +225,8 @@ pub(super) fn summarize_prompt_lengths(
     lengths: &[usize],
     max_prompt_tokens: usize,
 ) -> WorkloadPromptLenSelection {
-    if lengths.is_empty() {
+    let Some(stats) = length_stats(lengths, max_prompt_tokens) else {
         return empty_prompt_len_selection(max_prompt_tokens);
-    }
-
-    let mut sorted = lengths.to_vec();
-    sorted.sort_unstable();
-
-    let median_idx = sorted.len() / 2;
-    let p95_idx = ((sorted.len() * 95).div_ceil(100)).saturating_sub(1);
-    let truncated = if max_prompt_tokens == 0 {
-        0
-    } else {
-        lengths
-            .iter()
-            .filter(|&&len| len > max_prompt_tokens)
-            .count()
     };
 
     WorkloadPromptLenSelection {
@@ -252,10 +235,10 @@ pub(super) fn summarize_prompt_lengths(
         requested_max_prompt_tokens: max_prompt_tokens,
         effective_max_prompt_tokens: max_prompt_tokens,
         max_prompt_tokens_source: "derived".to_string(),
-        sample_median_prompt_tokens: sorted[median_idx],
-        sample_p95_prompt_tokens: sorted[p95_idx],
-        sample_max_prompt_tokens: *sorted.last().unwrap_or(&0),
-        sample_truncated_pct: (truncated as f64 * 100.0) / lengths.len() as f64,
+        sample_median_prompt_tokens: stats.median,
+        sample_p95_prompt_tokens: stats.p95,
+        sample_max_prompt_tokens: stats.max,
+        sample_truncated_pct: stats.truncated_pct,
     }
 }
 
@@ -281,19 +264,14 @@ pub(super) fn analyze_workload_training_dataset(
 }
 
 pub(super) fn workload_auto_training_seq_len_cap(model_path: &Path) -> usize {
-    workload_model_max_seq_len(model_path)
-        .unwrap_or(AUTO_BENCH_WORKLOAD_MAX_SEQ_LEN_CAP)
-        .clamp(64, AUTO_BENCH_WORKLOAD_MAX_SEQ_LEN_CAP)
+    auto_training_seq_len_cap(workload_model_max_seq_len(model_path))
 }
 
 pub(super) fn workload_auto_inference_prompt_len_cap(
     model_path: &Path,
     decode_steps: usize,
 ) -> usize {
-    let requested_window = workload_model_max_seq_len(model_path)
-        .map(|max_seq_len| max_seq_len.saturating_sub(decode_steps.saturating_add(8)))
-        .unwrap_or(AUTO_BENCH_WORKLOAD_MAX_PROMPT_TOKENS_CAP);
-    requested_window.clamp(32, AUTO_BENCH_WORKLOAD_MAX_PROMPT_TOKENS_CAP)
+    auto_inference_prompt_len_cap(workload_model_max_seq_len(model_path), decode_steps)
 }
 
 pub(super) fn workload_model_max_seq_len(model_path: &Path) -> Option<usize> {
@@ -335,50 +313,6 @@ pub(super) fn write_sampled_workload_dataset(
     }
     writer.flush()?;
     Ok(())
-}
-
-pub(super) fn tok_per_sec(tokens: usize, elapsed_ms: f64) -> f64 {
-    if tokens > 0 && elapsed_ms > 0.0 {
-        tokens as f64 / (elapsed_ms / 1000.0)
-    } else {
-        0.0
-    }
-}
-
-pub(super) fn ms_per_token(elapsed_ms: f64, tokens: usize) -> f64 {
-    if tokens > 0 {
-        elapsed_ms / tokens as f64
-    } else {
-        0.0
-    }
-}
-
-pub(super) fn mean_and_median(values: &mut [f64]) -> (f64, f64) {
-    (mean(values), median(values))
-}
-
-pub(super) fn mean(values: &[f64]) -> f64 {
-    if values.is_empty() {
-        0.0
-    } else {
-        values.iter().sum::<f64>() / values.len() as f64
-    }
-}
-
-pub(super) fn median(values: &mut [f64]) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    values.sort_by(|lhs, rhs| lhs.partial_cmp(rhs).unwrap_or(std::cmp::Ordering::Equal));
-    values[values.len() / 2]
-}
-
-pub(super) fn max_abs_diff(reference: &[f32], candidate: &[f32]) -> f32 {
-    reference
-        .iter()
-        .zip(candidate.iter())
-        .map(|(lhs, rhs)| (lhs - rhs).abs())
-        .fold(0.0f32, f32::max)
 }
 
 pub(super) fn print_workload_section<T>(

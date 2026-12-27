@@ -1,0 +1,24 @@
+{
+  "title": "Minimize adaptive LR trace regret with zero false rollbacks and zero step allocations",
+  "objective": "Minimize closed-loop trace regret across a 5-seed loss-dynamics simulator spanning clean decay, transient/burst spikes, plateaus, genuine divergence needing rollback, and noisy warmup while preserving LR bounds, finite outputs, divergence detection, spike recovery, zero false rollbacks, and zero steady-state heap allocations.",
+  "metric": "Closed-loop trace regret, false rollbacks, and step allocations",
+  "solution": "crates/pmetal-trainer/src/adaptive_lr_core.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/trainer-adaptive-lr/check.py",
+    "challenges/trainer-adaptive-lr/probe.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal-trainer", "revision": "0.10.0" }
+  ],
+  "receiptSchema": "pmetal.challenge_receipt.v1",
+  "seeds": [101, 202, 303, 404, 505],
+  "direction": "min",
+  "criteria": [
+    { "name": "trace_regret", "direction": "min", "weight": 1, "scale": 10.0 },
+    { "name": "false_rollbacks", "direction": "min", "weight": 0, "max": 0 },
+    { "name": "alloc_bytes", "direction": "min", "weight": 0, "max": 0 }
+  ],
+  "evaluate": ["python3", "-I", "-B", "challenges/trainer-adaptive-lr/check.py"],
+  "timeoutMs": 30000
+}

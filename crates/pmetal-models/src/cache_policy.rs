@@ -16,116 +16,214 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use pmetal_cache::kv_cache::{
-    CacheMode, KVCacheConfig, TurboQuantConfig, sanitize_cache_mode_for_config,
+use pmetal_cache::kv_cache::{CacheMode, KVCacheConfig, TurboQuantConfig, TurboQuantTensorConfig};
+
+use crate::cache_budget::{
+    self, CacheBudgetConfig, CacheModeRequestSpec, CacheModeSourceSpec, CacheModeSpec, KvShapeSpec,
+    TurboQuantPresetSpec, TurboQuantSpec, TurboQuantTensorSpec,
 };
-use pmetal_runtime::compat::Dtype;
 
 /// The fraction of the device's recommended working set the weights and the
 /// fp16 KV cache may fill before the cache goes to 8 bits (and the server's
 /// default context stops growing).
-pub const WORKING_SET_FRACTION: f64 = 0.70;
+pub const WORKING_SET_FRACTION: f64 = cache_budget::WORKING_SET_FRACTION;
+
+fn to_budget_tensor(config: TurboQuantTensorConfig) -> TurboQuantTensorSpec {
+    match config {
+        TurboQuantTensorConfig::Uniform { bits } => TurboQuantTensorSpec::Uniform { bits },
+        TurboQuantTensorConfig::Mixed {
+            regular_bits,
+            outlier_bits,
+            outlier_count,
+        } => TurboQuantTensorSpec::Mixed {
+            regular_bits,
+            outlier_bits,
+            outlier_count,
+        },
+    }
+}
+
+fn from_budget_tensor(config: TurboQuantTensorSpec) -> TurboQuantTensorConfig {
+    match config {
+        TurboQuantTensorSpec::Uniform { bits } => TurboQuantTensorConfig::uniform(bits),
+        TurboQuantTensorSpec::Mixed {
+            regular_bits,
+            outlier_bits,
+            outlier_count,
+        } => TurboQuantTensorConfig::mixed(regular_bits, outlier_bits, outlier_count),
+    }
+}
+
+fn to_budget_turboquant(config: TurboQuantConfig) -> TurboQuantSpec {
+    TurboQuantSpec {
+        keys: to_budget_tensor(config.keys),
+        values: to_budget_tensor(config.values),
+        recent_window: config.recent_window,
+        sink_tokens: config.sink_tokens,
+        center_keys: config.center_keys,
+        scale_key_channels: config.scale_key_channels,
+    }
+}
+
+fn from_budget_turboquant(config: TurboQuantSpec) -> TurboQuantConfig {
+    TurboQuantConfig {
+        keys: from_budget_tensor(config.keys),
+        values: from_budget_tensor(config.values),
+        recent_window: config.recent_window,
+        sink_tokens: config.sink_tokens,
+        center_keys: config.center_keys,
+        scale_key_channels: config.scale_key_channels,
+    }
+}
+
+fn to_budget_mode(mode: CacheMode) -> CacheModeSpec {
+    match mode {
+        CacheMode::Standard => CacheModeSpec::Standard,
+        CacheMode::SlidingWindow { window_size } => CacheModeSpec::SlidingWindow { window_size },
+        CacheMode::Rotating { max_size, keep } => CacheModeSpec::Rotating { max_size, keep },
+        CacheMode::Quantized { bits, group_size } => CacheModeSpec::Quantized { bits, group_size },
+        CacheMode::AsymmetricQuantized {
+            key_bits,
+            value_bits,
+            group_size,
+        } => CacheModeSpec::AsymmetricQuantized {
+            key_bits,
+            value_bits,
+            group_size,
+        },
+        CacheMode::TurboQuant { config } => CacheModeSpec::TurboQuant {
+            config: to_budget_turboquant(config),
+        },
+        _ => CacheModeSpec::Standard,
+    }
+}
+
+fn from_budget_mode(mode: CacheModeSpec) -> CacheMode {
+    match mode {
+        CacheModeSpec::Standard => CacheMode::Standard,
+        CacheModeSpec::SlidingWindow { window_size } => CacheMode::SlidingWindow { window_size },
+        CacheModeSpec::Rotating { max_size, keep } => CacheMode::Rotating { max_size, keep },
+        CacheModeSpec::Quantized { bits, group_size } => CacheMode::Quantized { bits, group_size },
+        CacheModeSpec::AsymmetricQuantized {
+            key_bits,
+            value_bits,
+            group_size,
+        } => CacheMode::AsymmetricQuantized {
+            key_bits,
+            value_bits,
+            group_size,
+        },
+        CacheModeSpec::TurboQuant { config } => CacheMode::TurboQuant {
+            config: from_budget_turboquant(config),
+        },
+    }
+}
+
+fn to_budget_request(request: CacheModeRequest) -> CacheModeRequestSpec {
+    CacheModeRequestSpec {
+        kv_quant: request.kv_quant,
+        kv_k_bits: request.kv_k_bits,
+        kv_v_bits: request.kv_v_bits,
+        kv_group_size: request.kv_group_size,
+        kv_turboquant: request.kv_turboquant,
+        kv_turboquant_preset: request.kv_turboquant_preset.map(|p| match p {
+            TurboQuantPreset::Q2_5 => TurboQuantPresetSpec::Q2_5,
+            TurboQuantPreset::Q3_5 => TurboQuantPresetSpec::Q3_5,
+        }),
+        no_kv_quant: request.no_kv_quant,
+        fp8: request.fp8,
+    }
+}
+
+fn from_budget_source(source: CacheModeSourceSpec) -> CacheModeSource {
+    match source {
+        CacheModeSourceSpec::ForcedFp16 => CacheModeSource::ForcedFp16,
+        CacheModeSourceSpec::Explicit => CacheModeSource::Explicit,
+        CacheModeSourceSpec::AutoFp16 => CacheModeSource::AutoFp16,
+        CacheModeSourceSpec::AutoQ8 => CacheModeSource::AutoQ8,
+    }
+}
+
+fn to_budget_kv_shape(kv: &pmetal_hub::fit::KvShape) -> KvShapeSpec {
+    KvShapeSpec {
+        full_layers: kv.full_layers,
+        window_layers: kv.window_layers,
+        window: kv.window,
+        elements_per_token: kv.elements_per_token,
+        global_elements_per_token: kv.global_elements_per_token,
+    }
+}
+
+type BudgetGeometry = (Vec<Option<usize>>, Vec<(usize, usize, usize)>);
+
+fn collect_budget_geometry(base: &KVCacheConfig) -> BudgetGeometry {
+    let windows = if base.mode == CacheMode::Standard {
+        let rows: Vec<Option<usize>> = (0..base.num_layers)
+            .map(|i| base.sliding_window_for(i))
+            .collect();
+        if rows.iter().any(Option::is_some) {
+            rows
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let default_shape = (base.num_kv_heads, base.head_dim, base.value_head_dim);
+    let shapes: Vec<(usize, usize, usize)> =
+        (0..base.num_layers).map(|i| base.layer_shape(i)).collect();
+    let shapes = if shapes.iter().any(|&s| s != default_shape) {
+        shapes
+    } else {
+        Vec::new()
+    };
+    (windows, shapes)
+}
+
+fn with_budget_config<R>(base: &KVCacheConfig, f: impl FnOnce(&CacheBudgetConfig<'_>) -> R) -> R {
+    let (windows, shapes) = collect_budget_geometry(base);
+    let cfg = CacheBudgetConfig {
+        num_layers: base.num_layers,
+        max_seq_len: base.max_seq_len,
+        num_kv_heads: base.num_kv_heads,
+        head_dim: base.head_dim,
+        value_head_dim: base.value_head_dim,
+        scalar_bytes: base.dtype.size_in_bytes(),
+        mode: to_budget_mode(base.mode),
+        layer_windows: &windows,
+        layer_shapes: &shapes,
+    };
+    f(&cfg)
+}
 
 pub fn explicit_cache_mode_override(
     base_cache_config: &KVCacheConfig,
     request: CacheModeRequest,
 ) -> Option<CacheMode> {
-    let explicit = request.no_kv_quant
-        || request.kv_quant == Some(0)
-        || request.kv_turboquant
-        || request.kv_turboquant_preset.is_some()
-        || request.kv_quant.is_some()
-        || request.kv_k_bits.is_some()
-        || request.kv_v_bits.is_some();
-
-    if !explicit {
-        return None;
+    let mode = with_budget_config(base_cache_config, |cfg| {
+        cache_budget::explicit_cache_mode_override(cfg, to_budget_request(request))
+    })?;
+    if matches!(mode, CacheModeSpec::Standard)
+        && !request.no_kv_quant
+        && request.kv_quant != Some(0)
+    {
+        tracing::warn!(
+            key_head_dim = base_cache_config.head_dim,
+            value_head_dim = base_cache_config.value_head_dim,
+            "KV cache: requested quantization unsupported for head dimensions; keeping the cache dense"
+        );
     }
-
-    let mode = if request.no_kv_quant || request.kv_quant == Some(0) {
-        CacheMode::Standard
-    } else {
-        resolve_cache_mode(
-            base_cache_config.head_dim,
-            base_cache_config.value_head_dim,
-            request,
-        )
-    };
-
-    Some(sanitize_cache_mode_for_config(base_cache_config, mode))
-}
-
-fn resolve_cache_mode(
-    key_head_dim: usize,
-    value_head_dim: usize,
-    request: CacheModeRequest,
-) -> CacheMode {
-    if request.no_kv_quant || request.kv_quant == Some(0) {
-        return CacheMode::Standard;
+    if let Some(preset) = request.kv_turboquant_preset
+        && (request.kv_quant.is_some()
+            || request.kv_k_bits.is_some()
+            || request.kv_v_bits.is_some())
+    {
+        tracing::warn!(
+            preset = preset.as_str(),
+            "TurboQuant preset overrides explicit KV bit flags"
+        );
     }
-
-    if let Some(preset) = request.kv_turboquant_preset {
-        if request.kv_quant.is_some() || request.kv_k_bits.is_some() || request.kv_v_bits.is_some()
-        {
-            tracing::warn!(
-                preset = preset.as_str(),
-                "TurboQuant preset overrides explicit KV bit flags"
-            );
-        }
-        return CacheMode::TurboQuant {
-            config: preset.config(key_head_dim, value_head_dim),
-        };
-    }
-
-    let kv_quant = request.kv_quant.unwrap_or(8);
-    match (request.kv_k_bits, request.kv_v_bits) {
-        (Some(k), Some(v)) => {
-            if request.kv_turboquant {
-                CacheMode::TurboQuant {
-                    config: TurboQuantConfig::uniform(k, v),
-                }
-            } else {
-                CacheMode::AsymmetricQuantized {
-                    key_bits: k,
-                    value_bits: v,
-                    group_size: request.kv_group_size,
-                }
-            }
-        }
-        (Some(k), None) | (None, Some(k)) => {
-            let v = request.kv_v_bits.unwrap_or(kv_quant);
-            let k_final = request.kv_k_bits.unwrap_or(kv_quant);
-            let _ = k; // suppress unused
-            if request.kv_turboquant {
-                CacheMode::TurboQuant {
-                    config: TurboQuantConfig::uniform(k_final, v),
-                }
-            } else if k_final == v {
-                CacheMode::Quantized {
-                    bits: k_final,
-                    group_size: request.kv_group_size,
-                }
-            } else {
-                CacheMode::AsymmetricQuantized {
-                    key_bits: k_final,
-                    value_bits: v,
-                    group_size: request.kv_group_size,
-                }
-            }
-        }
-        (None, None) => {
-            if request.kv_turboquant {
-                CacheMode::TurboQuant {
-                    config: TurboQuantConfig::uniform(kv_quant, kv_quant),
-                }
-            } else {
-                CacheMode::Quantized {
-                    bits: kv_quant,
-                    group_size: request.kv_group_size,
-                }
-            }
-        }
-    }
+    Some(from_budget_mode(mode))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,22 +280,6 @@ impl TurboQuantPreset {
         match self {
             Self::Q2_5 => "q2_5",
             Self::Q3_5 => "q3_5",
-        }
-    }
-
-    fn config(self, key_head_dim: usize, value_head_dim: usize) -> TurboQuantConfig {
-        let key_config = match self {
-            Self::Q2_5 => TurboQuantConfig::preset_q2_5(key_head_dim).keys,
-            Self::Q3_5 => TurboQuantConfig::preset_q3_5(key_head_dim).keys,
-        };
-        let value_config = match self {
-            Self::Q2_5 => TurboQuantConfig::preset_q2_5(value_head_dim).values,
-            Self::Q3_5 => TurboQuantConfig::preset_q3_5(value_head_dim).values,
-        };
-        TurboQuantConfig {
-            keys: key_config,
-            values: value_config,
-            ..TurboQuantConfig::uniform(8, 8)
         }
     }
 }
@@ -276,59 +358,43 @@ pub fn select_cache_mode_with_working_set(
     request: CacheModeRequest,
     working_set_bytes: Option<u64>,
 ) -> CacheModeSelection {
-    let dense_bytes = base_cache_config
-        .clone()
-        .with_mode(CacheMode::Standard)
-        .memory_footprint();
-    let estimated_fp16_kv_bytes = estimate_fp16_kv_cache_bytes(base_cache_config);
-
-    if request.no_kv_quant || request.kv_quant == Some(0) {
-        return CacheModeSelection {
-            mode: CacheMode::Standard,
-            source: CacheModeSource::ForcedFp16,
+    let sel = with_budget_config(base_cache_config, |cfg| {
+        cache_budget::select_cache_mode_with_working_set(
+            cfg,
             estimated_weight_bytes,
-            estimated_fp16_kv_bytes,
-            estimated_dense_kv_bytes: dense_bytes as u64,
+            to_budget_request(request),
             working_set_bytes,
-        };
-    }
-
-    if let Some(mode) = explicit_cache_mode_override(base_cache_config, request) {
-        return CacheModeSelection {
-            mode,
-            source: CacheModeSource::Explicit,
-            estimated_weight_bytes,
-            estimated_fp16_kv_bytes,
-            estimated_dense_kv_bytes: dense_bytes as u64,
-            working_set_bytes,
-        };
-    }
-
-    // Quantization retains full history even on local layers. At long
-    // contexts it can cost more than bounded dense storage. Compare both
-    // layouts in the actual compute dtype before changing precision.
-    let estimated_total = estimated_weight_bytes.saturating_add(dense_bytes as u64);
-    let q8 = CacheMode::Quantized {
-        bits: 8,
-        group_size: request.kv_group_size,
-    };
-    let prefer_q8 = working_set_bytes.is_some_and(|working_set| {
-        working_set > 0
-            && estimated_total > ((working_set as f64) * WORKING_SET_FRACTION) as u64
-            && base_cache_config.clone().with_mode(q8).memory_footprint() < dense_bytes
+        )
     });
-
+    if sel.source == CacheModeSourceSpec::Explicit
+        && matches!(sel.mode, CacheModeSpec::Standard)
+        && !request.no_kv_quant
+        && request.kv_quant != Some(0)
+    {
+        tracing::warn!(
+            key_head_dim = base_cache_config.head_dim,
+            value_head_dim = base_cache_config.value_head_dim,
+            "KV cache: requested quantization unsupported for head dimensions; keeping the cache dense"
+        );
+    }
+    if sel.source == CacheModeSourceSpec::Explicit
+        && let Some(preset) = request.kv_turboquant_preset
+        && (request.kv_quant.is_some()
+            || request.kv_k_bits.is_some()
+            || request.kv_v_bits.is_some())
+    {
+        tracing::warn!(
+            preset = preset.as_str(),
+            "TurboQuant preset overrides explicit KV bit flags"
+        );
+    }
     CacheModeSelection {
-        mode: if prefer_q8 { q8 } else { CacheMode::Standard },
-        source: if prefer_q8 {
-            CacheModeSource::AutoQ8
-        } else {
-            CacheModeSource::AutoFp16
-        },
-        estimated_weight_bytes,
-        estimated_fp16_kv_bytes,
-        estimated_dense_kv_bytes: dense_bytes as u64,
-        working_set_bytes,
+        mode: from_budget_mode(sel.mode),
+        source: from_budget_source(sel.source),
+        estimated_weight_bytes: sel.estimated_weight_bytes,
+        estimated_fp16_kv_bytes: sel.estimated_fp16_kv_bytes,
+        estimated_dense_kv_bytes: sel.estimated_dense_kv_bytes,
+        working_set_bytes: sel.working_set_bytes,
     }
 }
 
@@ -342,11 +408,7 @@ pub fn estimate_weight_bytes(model_path: &Path, param_count: usize, fp8: bool) -
 }
 
 pub(crate) fn estimate_weight_bytes_from_param_count(param_count: usize, fp8: bool) -> u64 {
-    // Single source of truth for the fp8/fp16 weight byte rates —
-    // see pmetal_core::constants::bytes_per_param.
-    let quant = if fp8 { "fp8" } else { "fp16" };
-    let bpp = pmetal_core::constants::bytes_per_param(quant);
-    (param_count as f64 * bpp) as u64
+    cache_budget::estimate_weight_bytes_from_param_count(param_count, fp8)
 }
 
 /// The context a server holds per sequence when none is given.
@@ -362,7 +424,7 @@ pub struct DefaultContextLength {
 }
 
 /// Shortest default context: what every model this server runs takes.
-pub const MIN_DEFAULT_CONTEXT: usize = 4096;
+pub const MIN_DEFAULT_CONTEXT: usize = cache_budget::MIN_DEFAULT_CONTEXT;
 
 /// The default per-sequence context of `pmetal serve`: the model's context
 /// window ([`context_window`](pmetal_data::inference_config::context_window),
@@ -392,13 +454,7 @@ pub fn default_serve_context_len(model_path: &Path, sequences: usize) -> Default
         }
         _ => None,
     };
-    let tokens = match (context_window, memory_cap) {
-        (Some(c), Some(m)) => c.min(m),
-        (Some(c), None) => c,
-        (None, Some(m)) => m,
-        (None, None) => MIN_DEFAULT_CONTEXT,
-    };
-    let tokens = (tokens / 1024 * 1024).max(MIN_DEFAULT_CONTEXT);
+    let tokens = cache_budget::default_context_tokens(context_window, memory_cap);
     DefaultContextLength {
         tokens,
         context_window,
@@ -420,20 +476,7 @@ pub(crate) fn context_that_fits(
     free: u64,
     sequences: usize,
 ) -> usize {
-    // Contexts past a million tokens are not modelled (the hub clamps there).
-    const LONGEST: usize = 1 << 20;
-    let sequences = sequences.max(1) as f64;
-    let fits = |context: usize| kv.bytes(context as u32, 2.0) * sequences <= free as f64;
-    let (mut low, mut high) = (0usize, LONGEST);
-    while low < high {
-        let middle = (low + high).div_ceil(2);
-        if fits(middle) {
-            low = middle;
-        } else {
-            high = middle - 1;
-        }
-    }
-    low
+    cache_budget::context_that_fits(&to_budget_kv_shape(kv), free, sequences)
 }
 
 fn estimate_local_model_weight_bytes(
@@ -442,13 +485,11 @@ fn estimate_local_model_weight_bytes(
     static_fp8_checkpoint: bool,
 ) -> Option<u64> {
     let on_disk_bytes = sum_model_weight_file_bytes(model_path)?;
-    Some(if static_fp8_checkpoint {
-        ((on_disk_bytes as f64) * 1.05).ceil() as u64
-    } else if fp8 {
-        ((on_disk_bytes as f64) * (1.05 / 2.0)).ceil() as u64
-    } else {
-        on_disk_bytes
-    })
+    Some(cache_budget::estimate_local_model_weight_bytes(
+        on_disk_bytes,
+        fp8,
+        static_fp8_checkpoint,
+    ))
 }
 
 fn model_uses_weight_scale_inv_fp8(model_path: &Path) -> bool {
@@ -505,11 +546,10 @@ fn sum_model_weight_file_bytes(model_path: &Path) -> Option<u64> {
 }
 
 pub fn estimate_fp16_kv_cache_bytes(base_cache_config: &KVCacheConfig) -> u64 {
-    base_cache_config
-        .clone()
-        .with_dtype(Dtype::Float16)
-        .with_mode(CacheMode::Standard)
-        .memory_footprint() as u64
+    with_budget_config(
+        base_cache_config,
+        cache_budget::estimate_fp16_kv_cache_bytes,
+    )
 }
 
 pub fn log_cache_selection(selection: &CacheModeSelection, max_seq_len: usize) {
@@ -747,7 +787,7 @@ mod tests {
     fn explicit_cache_mode_override_uses_real_key_and_value_dims() {
         let base = KVCacheConfig::new(40, 4096, 2, 256)
             .with_value_head_dim(128)
-            .with_dtype(Dtype::Float16);
+            .with_dtype(pmetal_runtime::compat::Dtype::Float16);
         let mode = explicit_cache_mode_override(
             &base,
             CacheModeRequest {

@@ -45,6 +45,7 @@
 //!
 //! # Module map
 //!
+//! - `codebook`: Lloyd-Max Beta codebooks.
 //! - `config`: [`TurboQuantConfig`] and friends.
 //! - `math`: codebooks and rotation matrices.
 //! - `quantizer`: [`Quantizer`], the bit-exact packed format.
@@ -58,6 +59,7 @@ use std::sync::Arc;
 
 mod attention;
 mod cache;
+mod codebook;
 mod config;
 mod kernels;
 mod math;

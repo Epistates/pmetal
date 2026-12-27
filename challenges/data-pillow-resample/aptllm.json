@@ -1,0 +1,21 @@
+{
+  "title": "Minimize Pillow/torchvision RGB8 resampler work and allocations",
+  "objective": "Minimize reachable LLVM IR work units and requested heap bytes in the pure-std Pillow-exact and torchvision-exact RGB8 resampler kernel while keeping every output byte identical (0/255 difference) to independent 22-bit Pillow and int16 torchvision reference pipelines across Lanczos, bilinear and bicubic filters, coprime sizes, >20x downscales, upscales, single-axis and degenerate resizes.",
+  "metric": "IR work units and requested heap bytes",
+  "solution": "crates/pmetal-data/src/pillow_kernel.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/data-pillow-resample/check.py",
+    "challenges/data-pillow-resample/probe.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal-data", "revision": "0.10.0" }
+  ],
+  "direction": "min",
+  "criteria": [
+    { "name": "ir_work_units", "direction": "min", "weight": 1, "scale": 500 },
+    { "name": "alloc_bytes", "direction": "min", "weight": 1, "scale": 50000 }
+  ],
+  "evaluate": ["python3", "-I", "-B", "challenges/data-pillow-resample/check.py"],
+  "timeoutMs": 30000
+}

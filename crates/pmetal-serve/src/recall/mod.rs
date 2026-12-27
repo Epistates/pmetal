@@ -19,7 +19,6 @@
 //!   covered by IEEE CRC-32 (`0xEDB88320`), and disk bytes, entry count, and
 //!   n-gram width are strictly bounded both in memory and on load.
 
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -27,81 +26,19 @@ use std::sync::atomic::AtomicU64;
 
 use sha2::{Digest, Sha256};
 
-/// Magic prefix identifying PMetal Recall Store files (`PMRC`).
-pub const RECALL_MAGIC: [u8; 4] = *b"PMRC";
+mod index;
 
-/// Current binary format version.
-pub const RECALL_FORMAT_VERSION: u32 = 1;
-
-/// Fixed binary header size in bytes (`4 + 4 + 32 + 4 + 4 + 4 + 4`).
-pub const RECALL_HEADER_BYTES: usize = 56;
-
-/// Fixed per-entry serialized metadata overhead in bytes (`u16 + u16 + u32 + u64`).
-const ENTRY_HEADER_BYTES: usize = 16;
-
-/// Default maximum serialized disk budget (16 MiB).
-pub const DEFAULT_MAX_DISK_BYTES: usize = 16 * 1024 * 1024;
-
-/// Default maximum distinct n-gram entries retained.
-pub const DEFAULT_MAX_ENTRIES: usize = 32_768;
-
-/// Default shortest indexed n-gram key width (tokens).
-pub const DEFAULT_MIN_NGRAM: usize = 3;
-
-/// Default longest indexed n-gram key width (tokens).
-pub const DEFAULT_MAX_NGRAM: usize = 10;
-
-/// Default maximum continuation tokens stored per entry.
-pub const DEFAULT_MAX_CONTINUATION_TOKENS: usize = 16;
-
-/// Default corroborations required before an entry is drafted.
-pub const DEFAULT_MIN_CORROBORATIONS: u32 = 2;
+pub use index::{
+    DEFAULT_MAX_CONTINUATION_TOKENS, DEFAULT_MAX_DISK_BYTES, DEFAULT_MAX_ENTRIES,
+    DEFAULT_MAX_NGRAM, DEFAULT_MIN_CORROBORATIONS, DEFAULT_MIN_NGRAM, IndexError,
+    RECALL_FORMAT_VERSION, RECALL_HEADER_BYTES, RECALL_MAGIC, RecallConfig, RecallEntry,
+    RecallIndex, crc32_ieee, crc32_ieee_chunks,
+};
 
 const TOKENIZER_IDENTITY_DOMAIN: &[u8] = b"pmetal-recall-tokenizer-identity-v1\0";
 const TOKENIZER_FILES_DOMAIN: &[u8] = b"pmetal-recall-tokenizer-files-v1\0";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-// ---------------------------------------------------------------------------
-// Pure-Rust IEEE CRC-32 (ISO 3309 / HDLC, polynomial 0xEDB88320)
-// ---------------------------------------------------------------------------
-
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0u32;
-    while i < 256 {
-        let mut crc = i;
-        let mut bit = 0;
-        while bit < 8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-            bit += 1;
-        }
-        table[i as usize] = crc;
-        i += 1;
-    }
-    table
-};
-
-/// Compute the IEEE 802.3 CRC-32 checksum over `chunks`.
-pub fn crc32_ieee_chunks(chunks: &[&[u8]]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for chunk in chunks {
-        for &byte in *chunk {
-            let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
-            crc = (crc >> 8) ^ CRC32_TABLE[idx];
-        }
-    }
-    !crc
-}
-
-/// Compute the IEEE 802.3 CRC-32 checksum over `bytes`.
-pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    crc32_ieee_chunks(&[bytes])
-}
 
 // ---------------------------------------------------------------------------
 // Tokenizer-Hash Lock Helpers
@@ -183,14 +120,6 @@ pub fn tokenizer_hash_from_model_dir(model_dir: &Path) -> std::io::Result<[u8; 3
     Ok(out)
 }
 
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 fn encode_hex_32(bytes: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
@@ -256,91 +185,16 @@ pub enum RecallError {
     UnsupportedVersion(u32),
 }
 
-/// Hard caps and drafting parameters for [`RecallStore`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecallConfig {
-    /// Maximum serialized on-disk file size in bytes.
-    pub max_disk_bytes: usize,
-    /// Maximum distinct n-gram entries kept in the store.
-    pub max_entries: usize,
-    /// Minimum n-gram prefix key width in tokens.
-    pub min_ngram: usize,
-    /// Maximum n-gram prefix key width in tokens.
-    pub max_ngram: usize,
-    /// Maximum continuation draft tokens stored per entry.
-    pub max_continuation_tokens: usize,
-    /// Minimum corroboration count required before proposing a continuation.
-    pub min_corroborations: u32,
-}
-
-impl Default for RecallConfig {
-    fn default() -> Self {
-        Self {
-            max_disk_bytes: DEFAULT_MAX_DISK_BYTES,
-            max_entries: DEFAULT_MAX_ENTRIES,
-            min_ngram: DEFAULT_MIN_NGRAM,
-            max_ngram: DEFAULT_MAX_NGRAM,
-            max_continuation_tokens: DEFAULT_MAX_CONTINUATION_TOKENS,
-            min_corroborations: DEFAULT_MIN_CORROBORATIONS,
-        }
-    }
-}
-
-impl RecallConfig {
-    /// Return a sanitized copy with strictly valid non-zero bounds.
-    pub fn normalized(&self) -> Self {
-        let min_ngram = self.min_ngram.clamp(1, u16::MAX as usize);
-        let max_ngram = self.max_ngram.clamp(min_ngram, u16::MAX as usize);
-        let max_continuation_tokens = self.max_continuation_tokens.clamp(1, u16::MAX as usize);
-        let max_disk_bytes = self.max_disk_bytes.max(RECALL_HEADER_BYTES);
-        Self {
-            max_disk_bytes,
-            max_entries: self.max_entries,
-            min_ngram,
-            max_ngram,
-            max_continuation_tokens,
-            min_corroborations: self.min_corroborations.max(1),
-        }
-    }
-}
-
-/// Single persisted n-gram -> continuation record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecallEntry {
-    /// Exact trailing context n-gram token IDs.
-    pub key: Vec<u32>,
-    /// Verbatim continuation token IDs following `key`.
-    pub continuation: Vec<u32>,
-    /// Corroboration count across observed committed token streams.
-    pub count: u32,
-    /// Monotonic access/update tick for deterministic LRU eviction.
-    pub last_tick: u64,
-}
-
-impl RecallEntry {
-    fn serialized_len(&self) -> usize {
-        entry_serialized_bytes(self.key.len(), self.continuation.len())
-    }
-}
-
-fn entry_serialized_bytes(key_len: usize, cont_len: usize) -> usize {
-    ENTRY_HEADER_BYTES
-        .saturating_add(key_len.saturating_mul(4))
-        .saturating_add(cont_len.saturating_mul(4))
-}
-
 // ---------------------------------------------------------------------------
 // RecallStore
 // ---------------------------------------------------------------------------
 
 /// Bounded, tokenizer-locked, CRC-32-protected persistent n-gram recall store.
+///
+/// Thin filesystem wrapper around the pure in-memory [`RecallIndex`].
 #[derive(Debug, Clone)]
 pub struct RecallStore {
-    tokenizer_hash: [u8; 32],
-    config: RecallConfig,
-    entries: HashMap<Vec<u32>, RecallEntry>,
-    payload_bytes: usize,
-    tick: u64,
+    index: RecallIndex,
 }
 
 mod store;

@@ -33,6 +33,7 @@ pub mod fields;
 pub mod format;
 pub mod jobs;
 pub mod logging;
+pub mod lr_math;
 pub mod model_type;
 pub mod paths;
 pub mod safetensors_index;

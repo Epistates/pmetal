@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.10.0] - 2026-12-26
+## [0.10.0] - 2026-12-27
 
 ### Migration
 
@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Parquet, Arrow and CSV readers convert only the rows requested by the caller. JSON dataset wrappers no longer copy the entire array.
 - Streaming reply decoding releases confirmed byte tokens. Slow clients have bounded queues, and cancellation interrupts remote prefill.
 - Training reports retained, excluded and supervised token counts. Long samples can use a separate packing row up to the configured limit.
+- Reduced host memory allocations and overhead across GGUF codecs, cache planning, sequence packing, streaming parsers, distributed scheduling, hub/pickle loading, and media resampling.
 
 ### Fixed
 
@@ -35,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A single JSON chat or preference example keeps its nested messages together.
 - Text stops inside reasoning no longer end the visible HTTP response. Remote prefill checks cache geometry and completeness before installation.
 - The macOS installer, manual instructions and Homebrew template use the archive layout and checksums produced by the release workflow.
+- Excluded transient loss spikes from the adaptive learning-rate trend window so post-cooldown recovery is not skewed upward.
 
 ## [0.9.2] - 2026-12-25
 

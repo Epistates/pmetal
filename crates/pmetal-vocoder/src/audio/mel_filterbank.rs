@@ -156,28 +156,32 @@ pub fn mel_filterbank_values(config: &MelConfig) -> Result<Vec<f32>, MelFilterba
 
     let mel_min = hz_to_mel_f64(fmin, config.htk);
     let mel_max = hz_to_mel_f64(fmax, config.htk);
-    let edges: Vec<f64> = (0..n_mels + 2)
-        .map(|i| {
-            let mel = mel_min + (mel_max - mel_min) * i as f64 / (n_mels + 1) as f64;
-            mel_to_hz_f64(mel, config.htk)
-        })
-        .collect();
-    let bin_hz = |k: usize| k as f64 * f64::from(config.sr) / f64::from(config.n_fft);
+    let mel_span = mel_max - mel_min;
+    let denom = (n_mels + 1) as f64;
+    let edge_hz = |i: usize| mel_to_hz_f64(mel_min + mel_span * i as f64 / denom, config.htk);
+    let df = f64::from(config.sr) / f64::from(config.n_fft);
 
     let mut fb = vec![0.0f32; n_mels * n_freqs];
+    let mut lo = edge_hz(0);
+    let mut mid = edge_hz(1);
     for m in 0..n_mels {
-        let (lo, mid, hi) = (edges[m], edges[m + 1], edges[m + 2]);
+        let hi = edge_hz(m + 2);
         let scale = match config.norm {
             MelNorm::Slaney => 2.0 / (hi - lo),
             MelNorm::None => 1.0,
         };
-        for k in 0..n_freqs {
-            let f = bin_hz(k);
-            let rising = (f - lo) / (mid - lo);
-            let falling = (hi - f) / (hi - mid);
+        let inv_up = 1.0 / (mid - lo);
+        let inv_down = 1.0 / (hi - mid);
+        let row = &mut fb[m * n_freqs..(m + 1) * n_freqs];
+        for (k, slot) in row.iter_mut().enumerate() {
+            let f = k as f64 * df;
+            let rising = (f - lo) * inv_up;
+            let falling = (hi - f) * inv_down;
             let weight = rising.min(falling).max(0.0);
-            fb[m * n_freqs + k] = (f64::from(weight as f32) * scale) as f32;
+            *slot = (f64::from(weight as f32) * scale) as f32;
         }
+        lo = mid;
+        mid = hi;
     }
     Ok(fb)
 }

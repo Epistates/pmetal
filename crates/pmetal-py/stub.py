@@ -15,8 +15,10 @@ Run after ``maturin develop``. ``tests/test_stubs.py`` runs the check.
 from __future__ import annotations
 
 import argparse
+import io
 import sys
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -78,63 +80,178 @@ def options_name(spec: str) -> str:
     return spec.removesuffix("Spec") + "Options"
 
 
+def _escape_doc(text: str) -> str:
+    return text.replace('"""', "'''") if '"""' in text else text
+
+
+def _write_doc(write: Callable[[str], int], text: str, indent: str) -> None:
+    """Write an indented docstring without regex dedent overhead on simple inputs."""
+    if "\n" not in text:
+        write(indent)
+        write('"""')
+        write(text.strip())
+        write('"""\n')
+        return
+    # Compute common leading whitespace margin across non-blank lines (matching textwrap.dedent).
+    lines = text.splitlines()
+    start = 0
+    while start < len(lines) and (not lines[start] or lines[start].isspace()):
+        start += 1
+    end = len(lines)
+    while end > start and (not lines[end - 1] or lines[end - 1].isspace()):
+        end -= 1
+    margin: str | None = None
+    for idx in range(start, end):
+        line = lines[idx]
+        if not line or line.isspace():
+            continue
+        stripped = line.lstrip(" \t")
+        prefix = line[: len(line) - len(stripped)]
+        if margin is None:
+            margin = prefix
+        elif prefix.startswith(margin):
+            pass
+        elif margin.startswith(prefix):
+            margin = prefix
+        else:
+            common = 0
+            limit = min(len(margin), len(prefix))
+            while common < limit and margin[common] == prefix[common]:
+                common += 1
+            margin = margin[:common]
+    trim = len(margin) if margin else 0
+    first = lines[start][trim:].lstrip() if start < end else ""
+    if start + 1 >= end:
+        write(indent)
+        write('"""')
+        write(first.rstrip())
+        write('"""\n')
+        return
+    write(indent)
+    write('"""')
+    write(first)
+    for idx in range(start + 1, end):
+        line = lines[idx]
+        write("\n")
+        if line and not line.isspace():
+            content = line[trim:].rstrip()
+            if content:
+                write(indent)
+                write(content)
+    write("\n")
+    write(indent)
+    write('"""\n')
+
+
+def _write_field_doc(write: Callable[[str], int], info: object) -> None:
+    """Write the attribute docstring text for a field directly to ``write``."""
+    label = info.label.rstrip(".")  # type: ignore[attr-defined]
+    write(_escape_doc(label))
+    write(".")
+    help_text = info.help  # type: ignore[attr-defined]
+    if help_text:
+        write(" ")
+        write(_escape_doc(help_text.rstrip(".")))
+        write(".")
+    flag = info.flag  # type: ignore[attr-defined]
+    if flag:
+        write(" Flag: ``")
+        write(_escape_doc(flag))
+        write("``.")
+    options = info.options  # type: ignore[attr-defined]
+    if options:
+        write(" One of: ")
+        for idx, opt in enumerate(options):
+            if idx:
+                write(", ")
+            write("``")
+            write(_escape_doc(opt))
+            write("``")
+        write(".")
+    minimum = info.minimum  # type: ignore[attr-defined]
+    maximum = info.maximum  # type: ignore[attr-defined]
+    if minimum is not None and maximum is not None:
+        write(f" From {minimum:g} to {maximum:g}.")
+    write(" Default: ``")
+    write(_escape_doc(repr(info.default)))  # type: ignore[attr-defined]
+    write("``.")
+
+
 def doc(text: str, indent: str) -> str:
     """A docstring, indented."""
-    first, *rest = textwrap.dedent(text).strip().splitlines()
-    if not rest:
-        return f'{indent}"""{first}"""\n'
-    body = "\n".join((indent + line).rstrip() for line in rest)
-    return f'{indent}"""{first}\n{body}\n{indent}"""\n'
+    out = io.StringIO()
+    _write_doc(out.write, text, indent)
+    return out.getvalue()
 
 
 def field_doc(info: object) -> str:
     """The attribute docstring of a field."""
-    parts = [info.label.rstrip(".") + "."]  # type: ignore[attr-defined]
-    if info.help:  # type: ignore[attr-defined]
-        parts.append(info.help.rstrip(".") + ".")  # type: ignore[attr-defined]
-    if info.flag:  # type: ignore[attr-defined]
-        parts.append(f"Flag: ``{info.flag}``.")  # type: ignore[attr-defined]
-    if info.options:  # type: ignore[attr-defined]
-        parts.append("One of: " + ", ".join(f"``{o}``" for o in info.options) + ".")  # type: ignore[attr-defined]
-    if info.minimum is not None and info.maximum is not None:  # type: ignore[attr-defined]
-        parts.append(f"From {info.minimum:g} to {info.maximum:g}.")  # type: ignore[attr-defined]
-    parts.append(f"Default: ``{info.default!r}``.")  # type: ignore[attr-defined]
-    return " ".join(parts).replace('"""', "'''")
+    out = io.StringIO()
+    _write_field_doc(out.write, info)
+    return out.getvalue()
 
 
 def spec_stub(name: str, cls: type) -> str:
     """The stub of one spec class, with its options ``TypedDict``."""
     fields = cls.fields()  # type: ignore[attr-defined]
     options = options_name(name)
-    out = ["@type_check_only\n", f"class {options}(TypedDict, total=False):\n"]
-    out.append(f'    """The fields of ``{name}``, as keyword arguments."""\n\n')
+    out = io.StringIO()
+    write = out.write
+    write("@type_check_only\nclass ")
+    write(options)
+    write('(TypedDict, total=False):\n    """The fields of ``')
+    write(name)
+    write('``, as keyword arguments."""\n\n')
     for info in fields:
-        out.append(f"    {info.name}: {info.annotation}\n")
-    out.append("\n")
-    out.append(f"@final\nclass {name}(_Spec):\n")
-    out.append(doc(cls.__doc__ or name, "    "))
-    out.append(f"    def __new__(cls, **options: Unpack[{options}]) -> Self:\n")
-    out.append(
-        doc(
-            """\
-            Args:
-                **options: Any field of the spec; the rest keep their defaults.
-
-            Raises:
-                TypeError: An unknown field, or a value of the wrong type.
-            """,
-            "        ",
-        )
+        write("    ")
+        write(info.name)
+        write(": ")
+        write(info.annotation)
+        write("\n")
+    write("\n@final\nclass ")
+    write(name)
+    write("(_Spec):\n")
+    _write_doc(write, cls.__doc__ or name, "    ")
+    write("    def __new__(cls, **options: Unpack[")
+    write(options)
+    write("]) -> Self:\n")
+    write(
+        '        """Args:\n'
+        "            **options: Any field of the spec; the rest keep their defaults.\n\n"
+        "        Raises:\n"
+        "            TypeError: An unknown field, or a value of the wrong type.\n"
+        '        """\n'
     )
-    out.append(f"    def copy(self, **changes: Unpack[{options}]) -> Self:\n")
-    out.append('        """A copy with the given fields replaced."""\n')
-    out.append(EXTRA_METHODS.get(name, ""))
-    out.append("\n")
+    write("    def copy(self, **changes: Unpack[")
+    write(options)
+    write(']) -> Self:\n        """A copy with the given fields replaced."""\n')
+    extra = EXTRA_METHODS.get(name)
+    if extra:
+        write(extra)
+    write("\n")
     for info in fields:
-        out.append(f"    {info.name}: {info.annotation}\n")
-        out.append(doc(field_doc(info), "    "))
-    out.append("\n")
-    return "".join(out)
+        write("    ")
+        write(info.name)
+        write(": ")
+        write(info.annotation)
+        write("\n")
+        label = info.label  # type: ignore[attr-defined]
+        help_text = info.help  # type: ignore[attr-defined]
+        flag = info.flag  # type: ignore[attr-defined]
+        options = info.options  # type: ignore[attr-defined]
+        if (
+            "\n" not in label
+            and "\n" not in help_text
+            and "\n" not in flag
+            and (not options or all("\n" not in o for o in options))
+        ):
+            write('    """')
+            _write_field_doc(write, info)
+            write('"""\n')
+        else:
+            write(doc(field_doc(info), "    "))
+    write("\n")
+    return out.getvalue()
 
 
 def call_options(name: str, cls: type, positional: tuple[str, ...], used_by: str) -> str:

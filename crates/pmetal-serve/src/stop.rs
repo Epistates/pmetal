@@ -7,6 +7,85 @@
 //! as it is decoded and passes on what is safe to show: the text up to the
 //! first stop sequence, holding back the tail that could still grow into one.
 
+const INLINE_CAP: usize = 24;
+
+#[derive(Debug, Clone)]
+enum Held {
+    Inline { buf: [u8; INLINE_CAP], len: u8 },
+    Heap(String),
+}
+
+impl Default for Held {
+    fn default() -> Self {
+        Self::Inline {
+            buf: [0u8; INLINE_CAP],
+            len: 0,
+        }
+    }
+}
+
+impl Held {
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Heap(s) => s.len(),
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { buf, len } => {
+                std::str::from_utf8(&buf[..usize::from(*len)]).expect("valid UTF-8 tail")
+            }
+            Self::Heap(s) => s.as_str(),
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            Self::Heap(s) => s.clear(),
+        }
+    }
+
+    fn set_inline(&mut self, tail: &str) {
+        let mut buf = [0u8; INLINE_CAP];
+        buf[..tail.len()].copy_from_slice(tail.as_bytes());
+        *self = Self::Inline {
+            buf,
+            len: tail.len() as u8,
+        };
+    }
+
+    fn set_from_owned(&mut self, text: String) {
+        if text.len() <= INLINE_CAP {
+            self.set_inline(&text);
+        } else {
+            *self = Self::Heap(text);
+        }
+    }
+
+    fn take_heap(&mut self) -> String {
+        match std::mem::take(self) {
+            Self::Heap(s) => s,
+            Self::Inline { buf, len } => {
+                let n = usize::from(len);
+                if n == 0 {
+                    String::new()
+                } else {
+                    std::str::from_utf8(&buf[..n])
+                        .expect("valid UTF-8 tail")
+                        .to_owned()
+                }
+            }
+        }
+    }
+}
+
 /// Cuts a stream of text at the first of a set of stop sequences.
 #[derive(Debug, Clone)]
 pub struct StopFilter {
@@ -14,8 +93,8 @@ pub struct StopFilter {
     /// The longest stop sequence's length in bytes.
     longest: usize,
     /// Text received and not yet released: it could be the start of a stop
-    /// sequence.
-    held: String,
+    /// sequence. Short tails live inline to avoid per-chunk heap allocations.
+    held: Held,
     /// The stop sequence that ended the text, once one has.
     matched: Option<usize>,
 }
@@ -38,6 +117,12 @@ pub(crate) fn pending_start(
     })
 }
 
+enum Decision {
+    ReleaseAll,
+    StopAt(usize, usize),
+    HoldFrom(usize),
+}
+
 impl StopFilter {
     /// A filter for `stops`; empty strings are ignored.
     pub fn new(stops: &[String]) -> Self {
@@ -50,7 +135,7 @@ impl StopFilter {
         Self {
             stops,
             longest,
-            held: String::new(),
+            held: Held::default(),
             matched: None,
         }
     }
@@ -67,6 +152,107 @@ impl StopFilter {
         self.matched.map(|index| self.stops[index].as_str())
     }
 
+    fn decide(&self, text: &str, eof: bool) -> Decision {
+        let complete = self
+            .stops
+            .iter()
+            .enumerate()
+            .filter_map(|(index, stop)| text.find(stop.as_str()).map(|at| (at, index)))
+            .min_by_key(|(at, stop)| (*at, std::cmp::Reverse(self.stops[*stop].len())));
+
+        // A complete match can still lose to an earlier partial one, or a
+        // longer one at the same byte. At EOF only complete matches compete.
+        let until = complete.map_or(text.len(), |(at, _)| at + 1);
+        if !eof && let Some(i) = pending_start(text, &self.stops, self.longest, until) {
+            return Decision::HoldFrom(i);
+        }
+        if let Some((at, stop)) = complete {
+            Decision::StopAt(at, stop)
+        } else {
+            Decision::ReleaseAll
+        }
+    }
+
+    fn exact_prefix(text: &str, len: usize) -> String {
+        if len == 0 {
+            String::new()
+        } else {
+            let mut out = String::with_capacity(len);
+            out.push_str(&text[..len]);
+            out
+        }
+    }
+
+    fn release_owned(&mut self, mut text: String, eof: bool, mut spare: String) -> String {
+        match self.decide(&text, eof) {
+            Decision::HoldFrom(i) => {
+                if i == 0 {
+                    self.held.set_from_owned(text);
+                    return String::new();
+                }
+                let kept_len = text.len() - i;
+                if kept_len <= INLINE_CAP {
+                    self.held.set_inline(&text[i..]);
+                    text.truncate(i);
+                    return text;
+                }
+                // A previous prefix and a fresh owned chunk were joined. The
+                // chunk's allocation can now hold the next incomplete suffix.
+                if kept_len <= spare.capacity() {
+                    spare.clear();
+                    spare.push_str(&text[i..]);
+                    text.truncate(i);
+                    self.held = Held::Heap(spare);
+                    return text;
+                }
+                // When most of a chunk is a possible stop, retain the larger
+                // allocation for continued matching and copy the shorter prefix.
+                if i < kept_len {
+                    let released = Self::exact_prefix(&text, i);
+                    text.drain(..i);
+                    self.held = Held::Heap(text);
+                    return released;
+                }
+                let kept = text.split_off(i);
+                self.held = Held::Heap(kept);
+                text
+            }
+            Decision::StopAt(at, stop) => {
+                self.matched = Some(stop);
+                self.held.clear();
+                text.truncate(at);
+                text
+            }
+            Decision::ReleaseAll => {
+                self.held.clear();
+                text
+            }
+        }
+    }
+
+    fn release_borrowed(&mut self, text: &str, eof: bool) -> String {
+        match self.decide(text, eof) {
+            Decision::HoldFrom(i) => {
+                let tail = &text[i..];
+                if tail.len() <= INLINE_CAP {
+                    self.held.set_inline(tail);
+                } else {
+                    self.held = Held::Heap(tail.to_owned());
+                }
+                Self::exact_prefix(text, i)
+            }
+            Decision::StopAt(at, stop) => {
+                self.matched = Some(stop);
+                self.held.clear();
+                Self::exact_prefix(text, at)
+            }
+            Decision::ReleaseAll => {
+                self.held.clear();
+                Self::exact_prefix(text, text.len())
+            }
+        }
+    }
+
     /// Take in `text`; returns the part of the reply that can be shown.
     pub fn push(&mut self, text: &str) -> String {
         if self.stopped() {
@@ -75,65 +261,87 @@ impl StopFilter {
         if self.stops.is_empty() {
             return text.to_owned();
         }
-        self.held.push_str(text);
-        self.release(false, String::new())
+        if self.held.is_empty() {
+            return self.release_borrowed(text, false);
+        }
+        let held_len = self.held.len();
+        if held_len + text.len() <= INLINE_CAP {
+            let mut buf = [0u8; INLINE_CAP];
+            buf[..held_len].copy_from_slice(self.held.as_str().as_bytes());
+            buf[held_len..held_len + text.len()].copy_from_slice(text.as_bytes());
+            let combined = std::str::from_utf8(&buf[..held_len + text.len()]).expect("valid UTF-8");
+            return self.release_borrowed(combined, false);
+        }
+        let mut combined = self.held.take_heap();
+        combined.reserve(text.len());
+        combined.push_str(text);
+        self.release_owned(combined, false, String::new())
     }
 
     /// The assembler already owns the decoded delta. Reuse its storage
     /// unless we need to append it to a prefix held from a previous delta.
-    pub(crate) fn push_owned(&mut self, text: String) -> String {
+    pub(crate) fn push_owned(&mut self, mut text: String) -> String {
         if self.stopped() {
             return String::new();
         }
         if self.stops.is_empty() {
             return text;
         }
-        if !self.held.is_empty() {
-            self.held.push_str(&text);
-            return self.release(false, text);
+        if self.held.is_empty() {
+            return self.release_owned(text, false, String::new());
         }
-        self.held = text;
-        self.release(false, String::new())
-    }
-
-    fn release(&mut self, eof: bool, mut spare: String) -> String {
-        let complete = self
-            .stops
-            .iter()
-            .enumerate()
-            .filter_map(|(index, stop)| self.held.find(stop.as_str()).map(|at| (at, index)))
-            .min_by_key(|(at, stop)| (*at, std::cmp::Reverse(self.stops[*stop].len())));
-
-        // A complete match can still lose to an earlier partial one, or a
-        // longer one at the same byte. At EOF only complete matches compete.
-        let until = complete.map_or(self.held.len(), |(at, _)| at + 1);
-        if !eof && let Some(i) = pending_start(&self.held, &self.stops, self.longest, until) {
-            if i == 0 {
+        let held_len = self.held.len();
+        if held_len + text.len() <= INLINE_CAP {
+            let mut buf = [0u8; INLINE_CAP];
+            buf[..held_len].copy_from_slice(self.held.as_str().as_bytes());
+            buf[held_len..held_len + text.len()].copy_from_slice(text.as_bytes());
+            let combined = std::str::from_utf8(&buf[..held_len + text.len()]).expect("valid UTF-8");
+            let emit_len = match self.decide(combined, false) {
+                Decision::HoldFrom(i) => {
+                    let tail = &combined[i..];
+                    self.held.set_inline(tail);
+                    i
+                }
+                Decision::StopAt(at, stop) => {
+                    self.matched = Some(stop);
+                    self.held.clear();
+                    at
+                }
+                Decision::ReleaseAll => {
+                    self.held.clear();
+                    combined.len()
+                }
+            };
+            if emit_len == 0 {
                 return String::new();
             }
-            // A previous prefix and a fresh owned chunk were joined. The
-            // chunk's allocation can now hold the next incomplete suffix.
-            if self.held.len() - i <= spare.capacity() {
-                spare.clear();
-                spare.push_str(&self.held[i..]);
-                self.held.truncate(i);
-                return std::mem::replace(&mut self.held, spare);
+            if emit_len <= text.capacity() {
+                text.clear();
+                text.push_str(&combined[..emit_len]);
+                return text;
             }
-            // When most of a chunk is a possible stop, retain the larger
-            // allocation for continued matching and copy the shorter prefix.
-            if i < self.held.len() - i {
-                let released = self.held[..i].to_owned();
-                self.held.drain(..i);
-                return released;
+            return Self::exact_prefix(combined, emit_len);
+        }
+        match &self.held {
+            Held::Inline { .. } => {
+                if held_len + text.len() <= text.capacity() {
+                    text.insert_str(0, self.held.as_str());
+                    self.held.clear();
+                    self.release_owned(text, false, String::new())
+                } else {
+                    let mut combined = String::with_capacity(held_len + text.len());
+                    combined.push_str(self.held.as_str());
+                    combined.push_str(&text);
+                    self.held.clear();
+                    self.release_owned(combined, false, text)
+                }
             }
-            let kept = self.held.split_off(i);
-            return std::mem::replace(&mut self.held, kept);
+            Held::Heap(_) => {
+                let mut combined = self.held.take_heap();
+                combined.push_str(&text);
+                self.release_owned(combined, false, text)
+            }
         }
-        if let Some((at, stop)) = complete {
-            self.matched = Some(stop);
-            self.held.truncate(at);
-        }
-        std::mem::take(&mut self.held)
     }
 
     /// Resolve ambiguous matches and release any remaining pre-stop text.
@@ -141,7 +349,19 @@ impl StopFilter {
         if self.held.is_empty() {
             return String::new();
         }
-        self.release(true, String::new())
+        match &self.held {
+            Held::Inline { .. } => {
+                let mut buf = [0u8; INLINE_CAP];
+                let len = self.held.len();
+                buf[..len].copy_from_slice(self.held.as_str().as_bytes());
+                let text = std::str::from_utf8(&buf[..len]).expect("valid UTF-8");
+                self.release_borrowed(text, true)
+            }
+            Held::Heap(_) => {
+                let combined = self.held.take_heap();
+                self.release_owned(combined, true, String::new())
+            }
+        }
     }
 }
 

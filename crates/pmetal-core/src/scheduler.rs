@@ -4,8 +4,8 @@
 //! used across all trainers. Use these instead of implementing schedulers
 //! in individual trainer modules.
 
+use crate::lr_math::{LrKind, ScheduleParams, WsdDecayKind, lr_at_step, warmup_steps_for_ratio};
 use crate::{LrSchedulerType, WsdDecayStyle};
-use std::f64::consts::PI;
 
 /// Learning rate scheduler that computes LR based on training progress.
 ///
@@ -131,71 +131,31 @@ impl LearningRateScheduler {
     /// Get learning rate for a specific step.
     #[must_use]
     pub fn get_lr(&self, step: usize) -> f64 {
-        // Warmup phase
-        if step < self.warmup_steps {
-            let warmup_factor = step as f64 / self.warmup_steps.max(1) as f64;
-            return self.min_lr + (self.base_lr - self.min_lr) * warmup_factor;
-        }
-
-        // Post-warmup phase
-        let decay_steps = self.total_steps.saturating_sub(self.warmup_steps);
-        let current_decay_step = step.saturating_sub(self.warmup_steps);
-
-        if decay_steps == 0 {
-            return self.base_lr;
-        }
-
-        let progress = (current_decay_step as f64 / decay_steps as f64).min(1.0);
-
-        match self.scheduler_type {
-            LrSchedulerType::Constant => self.base_lr,
-
-            LrSchedulerType::Linear => {
-                self.min_lr + (self.base_lr - self.min_lr) * (1.0 - progress)
-            }
-
-            LrSchedulerType::Cosine => {
-                self.min_lr + (self.base_lr - self.min_lr) * 0.5 * (1.0 + (PI * progress).cos())
-            }
-
-            LrSchedulerType::CosineWithRestarts => {
-                // `num_restarts` hard-restarted cosine cycles over the decay
-                // span, then the floor: the same curve as transformers'
-                // `get_cosine_with_hard_restarts_schedule_with_warmup`.
-                if progress >= 1.0 {
-                    return self.min_lr;
-                }
-                let cycle_progress = (self.num_restarts.max(1) as f64 * progress) % 1.0;
-                self.min_lr
-                    + (self.base_lr - self.min_lr) * 0.5 * (1.0 + (PI * cycle_progress).cos())
-            }
-
-            LrSchedulerType::Polynomial => {
-                let power = self.polynomial_power;
-                self.min_lr + (self.base_lr - self.min_lr) * (1.0 - progress).powf(power)
-            }
-
-            LrSchedulerType::Wsd => {
-                // Warmup-Stable-Decay: constant plateau then linear decay-to-zero.
-                // stable_ratio controls how much of post-warmup is at peak LR.
-                let stable_steps = (decay_steps as f64 * self.stable_ratio) as usize;
-                if current_decay_step < stable_steps {
-                    // Stable phase: hold at peak LR
-                    self.base_lr
-                } else {
-                    // Decay phase: linear decay from base_lr to min_lr
-                    let decay_phase_steps = decay_steps.saturating_sub(stable_steps);
-                    let decay_progress = if decay_phase_steps > 0 {
-                        ((current_decay_step - stable_steps) as f64 / decay_phase_steps as f64)
-                            .min(1.0)
-                    } else {
-                        1.0
-                    };
-                    self.min_lr
-                        + (self.base_lr - self.min_lr) * self.wsd_decay_style.factor(decay_progress)
-                }
-            }
-        }
+        let kind = match self.scheduler_type {
+            LrSchedulerType::Constant => LrKind::Constant,
+            LrSchedulerType::Linear => LrKind::Linear,
+            LrSchedulerType::Cosine => LrKind::Cosine,
+            LrSchedulerType::CosineWithRestarts => LrKind::CosineWithRestarts,
+            LrSchedulerType::Polynomial => LrKind::Polynomial,
+            LrSchedulerType::Wsd => LrKind::Wsd,
+        };
+        let wsd_decay = match self.wsd_decay_style {
+            WsdDecayStyle::Linear => WsdDecayKind::Linear,
+            WsdDecayStyle::Cosine => WsdDecayKind::Cosine,
+            WsdDecayStyle::OneMinusSqrt => WsdDecayKind::OneMinusSqrt,
+        };
+        let params = ScheduleParams {
+            base_lr: self.base_lr,
+            min_lr: self.min_lr,
+            total_steps: self.total_steps,
+            warmup_steps: self.warmup_steps,
+            kind,
+            num_restarts: self.num_restarts,
+            stable_ratio: self.stable_ratio,
+            wsd_decay,
+            polynomial_power: self.polynomial_power,
+        };
+        lr_at_step(&params, step)
     }
 
     /// Get learning rate for current step.
@@ -231,7 +191,7 @@ impl LearningRateScheduler {
 /// of the total, rounded up, when the config sets one, else `warmup_steps`.
 pub fn warmup_steps_for(config: &crate::TrainingConfig, total_steps: usize) -> usize {
     match config.warmup_ratio {
-        Some(ratio) => (total_steps as f64 * ratio).ceil() as usize,
+        Some(ratio) => warmup_steps_for_ratio(total_steps, ratio),
         None => config.warmup_steps,
     }
 }
@@ -268,6 +228,7 @@ pub fn total_training_steps(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::PI;
 
     #[test]
     fn test_constant_scheduler() {

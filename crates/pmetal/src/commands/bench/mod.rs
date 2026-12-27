@@ -714,6 +714,7 @@ mod corpus;
 mod gdn;
 mod workload;
 mod workload_analysis;
+mod workload_math;
 
 #[allow(unused_imports)]
 use corpus::*;

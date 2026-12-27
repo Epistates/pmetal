@@ -1,0 +1,24 @@
+{
+  "title": "Minimize GGUF K-quant quantizer IR work without losing quality",
+  "objective": "Minimize deterministic LLVM IR work units across quantize_q{2,3,4,5,6,8}_k (with f32_to_f16 and the reference scale searches they call) while keeping importance-weighted reconstruction error within 5% of the reference quantizers per seed and per format, emitting exact ggml block layouts, matching half::f16::from_f32 bit for bit, and allocating zero heap bytes.",
+  "metric": "Weighted reconstruction MSE, IR work units and allocations",
+  "solution": "crates/pmetal-gguf/src/k_quant_quantize.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/gguf-kquant-quantize/check.py",
+    "challenges/gguf-kquant-quantize/probe.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal-gguf", "revision": "0.10.0" }
+  ],
+  "receiptSchema": "pmetal.challenge_receipt.v1",
+  "direction": "min",
+  "seeds": [11, 23, 37, 53],
+  "criteria": [
+    { "name": "weighted_mse", "direction": "min", "weight": 2, "scale": 0.001, "max": 0.0175 },
+    { "name": "ir_work_units", "direction": "min", "weight": 1, "scale": 500 },
+    { "name": "alloc_bytes", "direction": "min", "weight": 0, "max": 0 }
+  ],
+  "evaluate": ["python3", "-I", "-B", "challenges/gguf-kquant-quantize/check.py"],
+  "timeoutMs": 30000
+}

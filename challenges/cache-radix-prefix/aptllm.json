@@ -1,0 +1,22 @@
+{
+  "title": "Reduce prefix radix index allocations",
+  "objective": "Minimize requested heap bytes in RadixNode insert, remove, entries_at, and find_candidates across a multi-seed, multi-tenant prefix-cache workload while preserving exact lookup, candidate ranking, split/merge structure, and zero leaked bytes.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-cache/src/radix_index.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/cache-radix-prefix/check.py",
+    "challenges/cache-radix-prefix/probe.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal-cache", "revision": "0.10.0" }
+  ],
+  "direction": "min",
+  "seeds": [3, 17, 41, 73],
+  "criteria": [
+    { "name": "alloc_bytes", "direction": "min", "weight": 1, "scale": 50000 },
+    { "name": "live_bytes_leak", "direction": "min", "weight": 0, "max": 0 }
+  ],
+  "evaluate": ["python3", "-I", "-B", "challenges/cache-radix-prefix/check.py"],
+  "timeoutMs": 30000
+}

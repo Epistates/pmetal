@@ -1,0 +1,17 @@
+{
+  "title": "Reduce Python stub generation memory",
+  "objective": "Minimize peak traced Python heap bytes while generating identical type stubs for the 31-spec catalog, including options TypedDicts, multiline docstrings, field attributes, bounds, EXTRA_METHODS, and triple-quote escaping.",
+  "metric": "Peak traced bytes",
+  "solution": "crates/pmetal-py/stub.py",
+  "inputs": [
+    "challenges/py-stub-gen/check.py"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/py-stub-gen/check.py"
+  ],
+  "timeoutMs": 30000
+}

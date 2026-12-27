@@ -19,6 +19,7 @@
 //! distance metric.  The type with the lowest score that still meets `kl_threshold` is selected,
 //! keeping the model as compressed as possible while bounding reconstruction error.
 
+use crate::dynamic_plan::{self, BudgetSlot, Importance};
 use crate::imatrix::IMatrix;
 use crate::types::GgmlType;
 use std::collections::HashMap;
@@ -145,82 +146,12 @@ pub fn compute_logit_kld_metrics(
     quant_logits: &[f32],
     vocab_size: usize,
 ) -> Result<LogitKldMetrics, String> {
-    if vocab_size == 0 {
-        return Err("vocab_size must be positive".to_string());
-    }
-    if ref_logits.len() != quant_logits.len() {
-        return Err(format!(
-            "logit length mismatch: ref={} vs quant={}",
-            ref_logits.len(),
-            quant_logits.len()
-        ));
-    }
-    if ref_logits.is_empty() || !ref_logits.len().is_multiple_of(vocab_size) {
-        return Err(format!(
-            "logit buffer length {} must be a positive multiple of vocab_size {vocab_size}",
-            ref_logits.len()
-        ));
-    }
-
-    let num_positions = ref_logits.len() / vocab_size;
-    let mut sum_kl = 0.0_f64;
-    let mut max_kl = 0.0_f64;
-    let mut flips = 0usize;
-
-    for pos in 0..num_positions {
-        let start = pos * vocab_size;
-        let r_slice = &ref_logits[start..start + vocab_size];
-        let q_slice = &quant_logits[start..start + vocab_size];
-
-        let mut r_max = f64::NEG_INFINITY;
-        let mut q_max = f64::NEG_INFINITY;
-        let mut r_argmax = 0usize;
-        let mut q_argmax = 0usize;
-        for (idx, (&r_raw, &q_raw)) in r_slice.iter().zip(q_slice.iter()).enumerate() {
-            let r = f64::from(r_raw);
-            let q = f64::from(q_raw);
-            if r > r_max {
-                r_max = r;
-                r_argmax = idx;
-            }
-            if q > q_max {
-                q_max = q;
-                q_argmax = idx;
-            }
-        }
-        if !r_max.is_finite() || !q_max.is_finite() {
-            return Err(format!("non-finite logits at position {pos}"));
-        }
-        if r_argmax != q_argmax {
-            flips += 1;
-        }
-
-        let r_sum_exp: f64 = r_slice.iter().map(|&v| (f64::from(v) - r_max).exp()).sum();
-        let q_sum_exp: f64 = q_slice.iter().map(|&v| (f64::from(v) - q_max).exp()).sum();
-        let r_lse = r_max + r_sum_exp.ln();
-        let q_lse = q_max + q_sum_exp.ln();
-
-        let mut kl = 0.0_f64;
-        for (&r_raw, &q_raw) in r_slice.iter().zip(q_slice.iter()) {
-            let log_p = f64::from(r_raw) - r_lse;
-            let log_q = f64::from(q_raw) - q_lse;
-            let p = log_p.exp();
-            if p > 0.0 {
-                kl += p * (log_p - log_q);
-            }
-        }
-        let kl = kl.max(0.0);
-        sum_kl += kl;
-        if kl > max_kl {
-            max_kl = kl;
-        }
-    }
-
+    let m = dynamic_plan::logit_kld(ref_logits, quant_logits, vocab_size)?;
     Ok(LogitKldMetrics {
-        mean_kl: sum_kl / (num_positions as f64),
-        max_kl,
-        top1_flip_rate: (flips as f64) / (num_positions as f64),
-        num_positions,
+        mean_kl: m.mean_kl,
+        max_kl: m.max_kl,
+        top1_flip_rate: m.top1_flip_rate,
+        num_positions: m.num_positions,
     })
 }
 
@@ -245,52 +176,7 @@ fn compute_kl_divergence(
     dequantized: &[f32],
     importance: Option<&Importance<'_>>,
 ) -> f64 {
-    debug_assert_eq!(original.len(), dequantized.len());
-    let n = original.len();
-    if n == 0 {
-        return 0.0;
-    }
-
-    let (mut sq_err, mut sq_orig, mut dot, mut norm_b) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-    for i in 0..n {
-        let w = importance.map_or(1.0, |imp| f64::from(imp.at(i)));
-        let (a, b) = (f64::from(original[i]), f64::from(dequantized[i]));
-        sq_err += w * (a - b) * (a - b);
-        sq_orig += w * a * a;
-        dot += w * a * b;
-        norm_b += w * b * b;
-    }
-
-    // 1. Normalised RMSE
-    let nrmse = if sq_orig > 0.0 {
-        (sq_err / sq_orig).sqrt()
-    } else {
-        0.0
-    };
-    // 2. Cosine distance (1 - cosine_similarity)
-    let cos_sim = if sq_orig > 0.0 && norm_b > 0.0 {
-        dot / (sq_orig.sqrt() * norm_b.sqrt())
-    } else {
-        1.0
-    };
-    nrmse + (1.0 - cos_sim)
-}
-
-/// Per-input-channel importance laid over a tensor of rows of `n_per_row`
-/// values: consecutive groups of `rows_per_slice` rows each use their own
-/// `n_per_row` weights (the experts of a stacked MoE tensor).
-struct Importance<'a> {
-    weights: &'a [f32],
-    n_per_row: usize,
-    rows_per_slice: usize,
-}
-
-impl Importance<'_> {
-    #[inline]
-    fn at(&self, i: usize) -> f32 {
-        let slice = i / self.n_per_row / self.rows_per_slice;
-        self.weights[slice * self.n_per_row + i % self.n_per_row]
-    }
+    dynamic_plan::reconstruction_loss(original, dequantized, importance)
 }
 
 // ---------------------------------------------------------------------------
@@ -408,51 +294,18 @@ impl DynamicQuantizer {
     /// The output head is `output.weight` (GGUF) or `lm_head` (Hugging Face);
     /// `blk.N.attn_output.weight` is an ordinary attention projection.
     fn is_critical_layer(name: &str) -> bool {
-        // Output head
-        if name.contains("lm_head") || name == "output.weight" || name.ends_with(".output.weight") {
-            return true;
-        }
-        // Token embeddings
-        if name.contains("token_embd") || name.contains("embed_tokens") || name.contains("wte") {
-            return true;
-        }
-        // Final layer norm
-        if name.contains("final_norm")
-            || name.contains("ln_f")
-            || name == "output_norm.weight"
-            || name.ends_with(".output_norm.weight")
-        {
-            return true;
-        }
-        false
+        dynamic_plan::is_critical_layer(name)
     }
 
     /// Check if a tensor name indicates an attention layer.
     fn is_attention_layer(name: &str) -> bool {
-        name.contains("q_proj")
-            || name.contains("k_proj")
-            || name.contains("v_proj")
-            || name.contains("o_proj")
-            || name.contains("self_attn")
-            || name.contains("attention")
-            || (name.contains("attn_") && !name.contains("norm"))
+        dynamic_plan::is_attention_layer(name)
     }
 
     /// Extract layer index from tensor name (e.g., "model.layers.5.mlp" -> Some(5)).
+    /// Common patterns: "layers.N.", "layer.N.", "h.N.", "blocks.N.", GGUF "blk.N.".
     fn extract_layer_index(name: &str) -> Option<usize> {
-        // Common patterns: "layers.N.", "layer.N.", "h.N.", "blocks.N.", GGUF "blk.N."
-        let patterns = ["layers.", "layer.", "blk.", "h.", "blocks."];
-        for pattern in patterns {
-            if let Some(idx) = name.find(pattern) {
-                let rest = &name[idx + pattern.len()..];
-                if let Some(end) = rest.find('.') {
-                    if let Ok(n) = rest[..end].parse::<usize>() {
-                        return Some(n);
-                    }
-                }
-            }
-        }
-        None
+        dynamic_plan::extract_layer_index(name)
     }
 
     /// The importance of each input channel of a tensor from the imatrix, as
@@ -515,29 +368,21 @@ impl DynamicQuantizer {
         let mut tensor_scores: HashMap<String, f32> = HashMap::new();
         for (name, values) in &imatrix.data {
             // Sum of squared activations represents total layer importance
-            let total: f32 = values.iter().sum();
+            let total = dynamic_plan::tensor_importance(values);
             tensor_scores.insert(name.clone(), total);
         }
 
         // Sort tensors by importance (descending)
         let mut ranked: Vec<(String, f32)> =
             tensor_scores.iter().map(|(k, v)| (k.clone(), *v)).collect();
-        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        dynamic_plan::sort_by_importance_desc(&mut ranked);
 
         // Find the threshold for top percentile:
         // - `percentile <= 0.0` promotes nothing (`f32::INFINITY`).
         // - `percentile >= 1.0` promotes everything (minimum score).
         // - `0 < percentile < 1` promotes the top `ceil(n * p)` tensors.
-        let p = self.config.importance_percentile;
-        let threshold = if ranked.is_empty() || !p.is_finite() || p <= 0.0 {
-            f32::INFINITY
-        } else if p >= 1.0 {
-            ranked.last().map(|(_, s)| *s).unwrap_or(0.0)
-        } else {
-            let cutoff_idx = ((ranked.len() as f32) * p).ceil() as usize;
-            let idx = cutoff_idx.clamp(1, ranked.len()) - 1;
-            ranked[idx].1
-        };
+        let threshold =
+            dynamic_plan::importance_threshold(&ranked, self.config.importance_percentile);
 
         Some(ImportanceThresholds {
             high_precision_threshold: threshold,
@@ -859,62 +704,38 @@ impl DynamicQuantizer {
         _kl_config: &KlCalibrationConfig,
     ) {
         let total_elements: u64 = sizes.values().sum();
-        if total_elements == 0 {
-            return;
-        }
-        let bits_of = |map: &CalibrationMap| -> f64 {
-            map.iter()
-                .map(|(name, cal)| {
-                    sizes.get(name).copied().unwrap_or(0) as f64 * bits_per_element(cal.quant_type)
-                })
-                .sum()
-        };
         // Tensors the map has no size for are not counted against the budget.
-        let target_bits = f64::from(target_bpw) * total_elements as f64;
-        let mut total_bits = bits_of(map);
-
-        // Deterministic order for ties.
-        let mut names: Vec<String> = map
-            .keys()
-            .filter(|n| !Self::is_critical_layer(n) && sizes.contains_key(*n))
-            .cloned()
+        let mut slots: Vec<BudgetSlot<'_, GgmlType>> = map
+            .iter()
+            .map(|(name, cal)| BudgetSlot {
+                name,
+                elements: sizes.get(name).copied(),
+                choice: cal.quant_type,
+                score: cal.kl_score,
+                candidates: &cal.all_scores,
+            })
             .collect();
-        names.sort();
-
-        while total_bits > target_bits {
-            // (loss increase per bit saved, tensor, new type, new score, bits saved)
-            let mut best: Option<(f64, &str, GgmlType, f64, f64)> = None;
-            for name in &names {
-                let cal = &map[name];
-                let n = sizes[name] as f64;
-                let current = bits_per_element(cal.quant_type);
-                for &(candidate, score) in &cal.all_scores {
-                    let saved = n * (current - bits_per_element(candidate));
-                    if saved <= 0.0 {
-                        continue;
-                    }
-                    let ratio = (score - cal.kl_score).max(0.0) / saved;
-                    if best.is_none_or(|(r, ..)| ratio < r) {
-                        best = Some((ratio, name, candidate, score, saved));
-                    }
-                }
-            }
-            let Some((_, name, candidate, score, saved)) = best else {
-                break;
-            };
-            if let Some(cal) = map.get_mut(name) {
-                cal.quant_type = candidate;
-                cal.kl_score = score;
-            }
-            total_bits -= saved;
+        let Some(outcome) = dynamic_plan::enforce_bpw_budget(
+            &mut slots,
+            total_elements,
+            target_bpw,
+            bits_per_element,
+        ) else {
+            return;
+        };
+        let decisions: Vec<(GgmlType, f64)> = slots.iter().map(|s| (s.choice, s.score)).collect();
+        // `values_mut` visits the unmodified map in the same order `iter` did.
+        for (cal, (quant_type, kl_score)) in map.values_mut().zip(decisions) {
+            cal.quant_type = quant_type;
+            cal.kl_score = kl_score;
         }
 
-        if total_bits > target_bits {
+        if outcome.total_bits > outcome.target_bits {
             tracing::warn!(
                 "BPW budget not met: target={:.2}, achieved={:.2}. \
                  Every tensor is already at its cheapest scored type.",
                 target_bpw,
-                total_bits / total_elements as f64,
+                outcome.total_bits / total_elements as f64,
             );
         }
     }
@@ -923,7 +744,7 @@ impl DynamicQuantizer {
 /// Bits stored per element by a type, block overhead (scales, minimums)
 /// included: `8 * bytes per block / elements per block`.
 fn bits_per_element(dtype: GgmlType) -> f64 {
-    8.0 * dtype.type_size() as f64 / dtype.block_size() as f64
+    dynamic_plan::bits_per_element(dtype.type_size(), dtype.block_size())
 }
 
 /// Summary of quantization decisions for debugging.

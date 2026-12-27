@@ -9,6 +9,16 @@ use pmetal_runtime::compat::{Array, Dtype};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VideoError};
+use crate::unipc_schedule::{self, UniPPlan, UnipcScheduleError, UnipcScheduleParams};
+
+impl From<UnipcScheduleError> for VideoError {
+    fn from(err: UnipcScheduleError) -> Self {
+        match err {
+            UnipcScheduleError::InvalidConfig(msg) => Self::InvalidConfig(msg),
+            UnipcScheduleError::InvalidInput(msg) => Self::InvalidInput(msg),
+        }
+    }
+}
 
 fn default_num_train_timesteps() -> usize {
     1000
@@ -128,81 +138,18 @@ impl UniPCMultistepScheduler {
         num_inference_steps: usize,
         mu: Option<f32>,
     ) -> Result<()> {
-        if !self.config.use_flow_sigmas {
-            return Err(VideoError::InvalidConfig(
-                "Wan UniPC requires use_flow_sigmas=true (beta schedules are unsupported)".into(),
-            ));
-        }
-        let shift = if self.config.use_dynamic_shifting {
-            mu.ok_or_else(|| {
-                VideoError::InvalidInput(
-                    "dynamic UniPC shifting requires mu via set_timesteps_with_mu".into(),
-                )
-            })?
-            .exp()
-        } else {
-            self.config.flow_shift
+        let params = UnipcScheduleParams {
+            num_train_timesteps: self.config.num_train_timesteps,
+            flow_shift: self.config.flow_shift,
+            solver_order: self.config.solver_order,
+            final_sigmas_type: self.config.final_sigmas_type.as_str(),
+            use_flow_sigmas: self.config.use_flow_sigmas,
+            use_dynamic_shifting: self.config.use_dynamic_shifting,
         };
-        if num_inference_steps == 0 {
-            return Err(VideoError::InvalidInput(
-                "num_inference_steps must be >= 1".into(),
-            ));
-        }
-        if self.config.num_train_timesteps < 2
-            || !shift.is_finite()
-            || shift <= 0.0
-            || self.config.solver_order == 0
-        {
-            return Err(VideoError::InvalidConfig(
-                "UniPC requires at least two training timesteps, a finite positive flow_shift and positive solver_order".into(),
-            ));
-        }
-        let n = num_inference_steps;
-        let t_max = self.config.num_train_timesteps as f32;
-        let start = 1.0f32;
-        let end = 1.0f32 / t_max;
-
-        let mut sigmas = Vec::new();
-        sigmas.try_reserve_exact(n.saturating_add(1)).map_err(|e| {
-            VideoError::InvalidInput(format!("cannot allocate {n} UniPC steps: {e}"))
-        })?;
-        for i in 0..n {
-            // Matches np.linspace(1, 1/T, n + 1)[:-1]
-            let s = start + (end - start) * (i as f32) / (n as f32);
-            let shifted = shift * s / ((1.0 - s) + shift * s);
-            sigmas.push(shifted);
-        }
-        if let Some(first) = sigmas.first_mut()
-            && (*first - 1.0).abs() < 1e-6
-        {
-            *first -= 1e-6;
-        }
-        let timesteps: Vec<f32> = sigmas.iter().map(|&s| (s * t_max).round()).collect();
-        // Diffusers repeats the last inference sigma for sigma_min. The
-        // predictor handles that zero-width interval as the identity.
-        let sigma_last = match self.config.final_sigmas_type.as_str() {
-            "sigma_min" => sigmas[n - 1],
-            "zero" => 0.0,
-            other => {
-                return Err(VideoError::InvalidConfig(format!(
-                    "unsupported final_sigmas_type '{other}'"
-                )));
-            }
-        };
-        if sigmas.iter().any(|&s| !(0.0 < s && s < 1.0)) || sigmas.windows(2).any(|s| s[0] <= s[1])
-        {
-            return Err(VideoError::InvalidConfig(
-                "UniPC requires strictly decreasing finite sigmas below one".into(),
-            ));
-        }
-
-        sigmas.push(sigma_last);
-
-        // There can never be more history than inference steps.
-        let order = self.config.solver_order.min(n);
-        self.sigmas = sigmas;
-        self.timesteps = timesteps;
-        self.model_outputs = vec![None; order];
+        let sched = unipc_schedule::build_unipc_schedule(&params, num_inference_steps, mu)?;
+        self.sigmas = sched.sigmas;
+        self.timesteps = sched.timesteps;
+        self.model_outputs = vec![None; sched.history_len];
         self.last_sample = None;
         self.lower_order_nums = 0;
         self.this_order = 1;
@@ -220,75 +167,24 @@ impl UniPCMultistepScheduler {
         &self.sigmas
     }
 
-    fn alpha_sigma(sigma: f64) -> (f64, f64) {
-        (1.0 - sigma, sigma)
-    }
-
+    #[cfg(test)]
     fn lambda_of(sigma: f64) -> f64 {
-        let (alpha, sig) = Self::alpha_sigma(sigma);
-        alpha.ln() - sig.ln()
+        unipc_schedule::lambda_of(sigma)
     }
 
+    #[cfg(test)]
     fn bh_factor(&self, hh: f64) -> Result<f64> {
-        match self.config.solver_type.as_str() {
-            "bh1" => Ok(hh),
-            "bh2" => Ok(hh.exp_m1()),
-            other => Err(VideoError::InvalidConfig(format!(
-                "unsupported UniPC solver_type '{other}'"
-            ))),
-        }
-    }
-
-    fn solve_linear(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Result<Vec<f64>> {
-        let n = b.len();
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        for col in 0..n {
-            let mut piv = col;
-            let mut best = a[col][col].abs();
-            for (r, row) in a.iter().enumerate().skip(col + 1) {
-                let v = row[col].abs();
-                if v > best {
-                    best = v;
-                    piv = r;
-                }
-            }
-            if best < 1e-18 {
-                return Err(VideoError::InvalidInput(
-                    "singular system in UniPC linear solve".into(),
-                ));
-            }
-            if piv != col {
-                a.swap(col, piv);
-                b.swap(col, piv);
-            }
-            let diag = a[col][col];
-            for val in a[col].iter_mut().take(n).skip(col) {
-                *val /= diag;
-            }
-            b[col] /= diag;
-            for r in 0..n {
-                if r == col {
-                    continue;
-                }
-                let factor = a[r][col];
-                if factor != 0.0 {
-                    for j in col..n {
-                        a[r][j] -= factor * a[col][j];
-                    }
-                    b[r] -= factor * b[col];
-                }
-            }
-        }
-        Ok(b)
+        Ok(unipc_schedule::bh_factor(
+            self.config.solver_type.as_str(),
+            hh,
+        )?)
     }
 
     fn convert_model_output(&self, model_output: &Array, sample: &Array) -> Result<Array> {
         let s = sample.as_dtype(Dtype::Float32.as_i32());
         let out = model_output.as_dtype(Dtype::Float32.as_i32());
         let sigma_t = self.sigmas[self.step_index];
-        let (alpha_t, _) = Self::alpha_sigma(f64::from(sigma_t));
+        let (alpha_t, _) = unipc_schedule::alpha_sigma(f64::from(sigma_t));
         let alpha = || Array::from_f32(alpha_t as f32);
         let sigma = || Array::from_f32(sigma_t);
         // For rectified flow, x = alpha*x0 + sigma*epsilon and
@@ -307,54 +203,19 @@ impl UniPCMultistepScheduler {
         }
     }
 
-    // Diffusers' UniP and UniC updates share these coefficients. The
-    // epsilon solver swaps alpha and sigma in both the base and residual.
+    #[cfg(test)]
     fn coefficients(&self, source: f64, target: f64) -> (f64, f64) {
-        if self.config.predict_x0 {
-            (target / source, 1.0 - target)
-        } else {
-            ((1.0 - target) / (1.0 - source), target)
-        }
+        unipc_schedule::coefficients(self.config.predict_x0, source, target)
     }
 
-    /// Compute `hh * phi_{k+1}(hh) = sum_{n=1..} hh^n / (n + k)!` accurately
-    /// for small `|hh|` where `(exp(hh) - 1) / hh - 1` suffers catastrophic cancellation.
+    #[cfg(test)]
     fn h_phi_k_taylor(hh: f64, k: usize) -> f64 {
-        let mut fact = 1.0f64;
-        for m in 2..=k {
-            fact *= m as f64;
-        }
-        let mut term = hh / (fact * (k + 1) as f64);
-        let mut sum = term;
-        for n in 2..=24 {
-            term *= hh / (k + n) as f64;
-            sum += term;
-            if term.abs() <= 1e-16 * sum.abs() {
-                break;
-            }
-        }
-        sum
+        unipc_schedule::h_phi_k_taylor(hh, k)
     }
 
+    #[cfg(test)]
     fn phi_rhs(&self, hh: f64, order: usize, b_h: f64) -> Vec<f64> {
-        let mut b_vec = Vec::with_capacity(order);
-        let mut fact = 1.0f64;
-        if hh.abs() < 1e-2 {
-            for i in 1..=order {
-                let h_phi_k = Self::h_phi_k_taylor(hh, i);
-                b_vec.push(h_phi_k * fact / b_h);
-                fact *= (i + 1) as f64;
-            }
-        } else {
-            let h_phi_1 = hh.exp_m1();
-            let mut h_phi_k = h_phi_1 / hh - 1.0;
-            for i in 1..=order {
-                b_vec.push(h_phi_k * fact / b_h);
-                fact *= (i + 1) as f64;
-                h_phi_k = h_phi_k / hh - 1.0 / fact;
-            }
-        }
-        b_vec
+        unipc_schedule::phi_rhs(hh, order, b_h)
     }
 
     fn uni_c_update(
@@ -369,66 +230,42 @@ impl UniPCMultistepScheduler {
             .last()
             .and_then(|o| o.as_ref())
             .ok_or_else(|| VideoError::InvalidInput("missing m0 in UniC".into()))?;
-        let sigma_t = f64::from(self.sigmas[self.step_index]);
-        let sigma_s0 = f64::from(self.sigmas[self.step_index - 1]);
-        if sigma_t == sigma_s0 {
+        let Some(coeffs) = unipc_schedule::compute_uni_c_coeffs(
+            &self.sigmas,
+            self.step_index,
+            order,
+            self.config.predict_x0,
+            self.config.solver_type.as_str(),
+        )?
+        else {
             return Ok(this_sample.clone());
-        }
-        let (sample_scale, model_scale) = self.coefficients(sigma_s0, sigma_t);
-        let lambda_t = Self::lambda_of(sigma_t);
-        let lambda_s0 = Self::lambda_of(sigma_s0);
-        let h = lambda_t - lambda_s0;
-        if h == 0.0 || !h.is_finite() {
-            return Ok(this_sample.clone());
-        }
-
-        let mut rks = Vec::with_capacity(order);
+        };
         let mut d1s = Vec::with_capacity(order.saturating_sub(1));
         for i in 1..order {
-            let si = self.step_index - (i + 1);
             let mi = self.model_outputs[self.model_outputs.len() - 1 - i]
                 .as_ref()
                 .ok_or_else(|| VideoError::InvalidInput("missing history in UniC".into()))?;
-            let lambda_si = Self::lambda_of(f64::from(self.sigmas[si]));
-            let rk = (lambda_si - lambda_s0) / h;
-            if rk == 0.0 || !rk.is_finite() {
-                return Err(VideoError::InvalidInput(
-                    "degenerate UniPC step ratio rk == 0 in UniC".into(),
-                ));
-            }
-            rks.push(rk);
-            d1s.push(mi.subtract(m0).divide(&Array::from_f32(rk as f32)));
+            d1s.push(
+                mi.subtract(m0)
+                    .divide(&Array::from_f32(coeffs.rks[i - 1] as f32)),
+            );
         }
-        rks.push(1.0);
-
-        let hh = if self.config.predict_x0 { -h } else { h };
-        let h_phi_1 = hh.exp_m1();
-        let b_h = self.bh_factor(hh)?;
-        if b_h == 0.0 || !b_h.is_finite() {
-            return Ok(this_sample.clone());
-        }
-        let mut r_mat: Vec<Vec<f64>> = Vec::with_capacity(order);
-        for i in 1..=order {
-            r_mat.push(rks.iter().map(|&r| r.powi((i - 1) as i32)).collect());
-        }
-        let b_vec = self.phi_rhs(hh, order, b_h);
-        let rhos_c = if order == 1 {
-            vec![0.5]
-        } else {
-            Self::solve_linear(r_mat, b_vec)?
-        };
 
         let x = last_sample.as_dtype(Dtype::Float32.as_i32());
         let x_t_ = x
-            .multiply(&Array::from_f32(sample_scale as f32))
-            .subtract(&m0.multiply(&Array::from_f32((model_scale * h_phi_1) as f32)));
+            .multiply(&Array::from_f32(coeffs.sample_scale as f32))
+            .subtract(&m0.multiply(&Array::from_f32(
+                (coeffs.model_scale * coeffs.h_phi_1) as f32,
+            )));
         let mut corr_res = this_model_output
             .subtract(m0)
-            .multiply(&Array::from_f32(rhos_c[order - 1] as f32));
+            .multiply(&Array::from_f32(coeffs.rhos[order - 1] as f32));
         for (k, d1) in d1s.iter().enumerate() {
-            corr_res = corr_res.add(&d1.multiply(&Array::from_f32(rhos_c[k] as f32)));
+            corr_res = corr_res.add(&d1.multiply(&Array::from_f32(coeffs.rhos[k] as f32)));
         }
-        let res = x_t_.subtract(&corr_res.multiply(&Array::from_f32((model_scale * b_h) as f32)));
+        let res = x_t_.subtract(
+            &corr_res.multiply(&Array::from_f32((coeffs.model_scale * coeffs.b_h) as f32)),
+        );
         Ok(res.as_dtype(this_sample.dtype().as_i32()))
     }
 
@@ -438,89 +275,55 @@ impl UniPCMultistepScheduler {
             .last()
             .and_then(|o| o.as_ref())
             .ok_or_else(|| VideoError::InvalidInput("missing m0 in UniP".into()))?;
-        let sigma_t_raw = f64::from(self.sigmas[self.step_index + 1]);
-        let sigma_s0_raw = f64::from(self.sigmas[self.step_index]);
-
-        if sigma_t_raw == sigma_s0_raw {
-            return Ok(sample.clone());
-        }
-        if sigma_t_raw == 0.0 {
-            // At zero sigma, h diverges. Return the clean sample directly
-            // to avoid the indeterminate product sigma_t * expm1(h).
-            let clean = if self.config.predict_x0 {
-                m0.clone()
-            } else {
-                sample
-                    .as_dtype(Dtype::Float32.as_i32())
-                    .subtract(&m0.multiply(&Array::from_f32(sigma_s0_raw as f32)))
-                    .divide(&Array::from_f32((1.0 - sigma_s0_raw) as f32))
-            };
-            return Ok(clean.as_dtype(sample.dtype().as_i32()));
-        }
-        let sigma_t = sigma_t_raw;
-        let (sample_scale, model_scale) = self.coefficients(sigma_s0_raw, sigma_t);
-        let lambda_t = Self::lambda_of(sigma_t);
-        let lambda_s0 = Self::lambda_of(sigma_s0_raw);
-        let h = lambda_t - lambda_s0;
-        if h == 0.0 || !h.is_finite() {
-            return Ok(sample.clone());
-        }
-
-        let mut rks = Vec::with_capacity(order);
+        let coeffs = match unipc_schedule::compute_uni_p_coeffs(
+            &self.sigmas,
+            self.step_index,
+            order,
+            self.config.predict_x0,
+            self.config.solver_type.as_str(),
+        )? {
+            UniPPlan::Identity => return Ok(sample.clone()),
+            UniPPlan::CleanSample => {
+                let sigma_s0_raw = f64::from(self.sigmas[self.step_index]);
+                let clean = if self.config.predict_x0 {
+                    m0.clone()
+                } else {
+                    sample
+                        .as_dtype(Dtype::Float32.as_i32())
+                        .subtract(&m0.multiply(&Array::from_f32(sigma_s0_raw as f32)))
+                        .divide(&Array::from_f32((1.0 - sigma_s0_raw) as f32))
+                };
+                return Ok(clean.as_dtype(sample.dtype().as_i32()));
+            }
+            UniPPlan::Update(coeffs) => coeffs,
+        };
         let mut d1s = Vec::with_capacity(order.saturating_sub(1));
         for i in 1..order {
-            let si = self.step_index - i;
             let mi = self.model_outputs[self.model_outputs.len() - 1 - i]
                 .as_ref()
                 .ok_or_else(|| VideoError::InvalidInput("missing history in UniP".into()))?;
-            let lambda_si = Self::lambda_of(f64::from(self.sigmas[si]));
-            let rk = (lambda_si - lambda_s0) / h;
-            if rk == 0.0 || !rk.is_finite() {
-                return Err(VideoError::InvalidInput(
-                    "degenerate UniPC step ratio rk == 0 in UniP".into(),
-                ));
-            }
-            rks.push(rk);
-            d1s.push(mi.subtract(m0).divide(&Array::from_f32(rk as f32)));
+            d1s.push(
+                mi.subtract(m0)
+                    .divide(&Array::from_f32(coeffs.rks[i - 1] as f32)),
+            );
         }
-        rks.push(1.0);
-
-        let hh = if self.config.predict_x0 { -h } else { h };
-        let h_phi_1 = hh.exp_m1();
-        let b_h = self.bh_factor(hh)?;
-        if b_h == 0.0 || !b_h.is_finite() {
-            return Ok(sample.clone());
-        }
-        let mut r_mat: Vec<Vec<f64>> = Vec::with_capacity(order);
-        for i in 1..=order {
-            r_mat.push(rks.iter().map(|&r| r.powi((i - 1) as i32)).collect());
-        }
-        let b_vec = self.phi_rhs(hh, order, b_h);
-        let rhos_p = if d1s.is_empty() {
-            Vec::new()
-        } else if order == 2 {
-            vec![0.5]
-        } else {
-            let n_sub = order - 1;
-            let r_sub: Vec<Vec<f64>> = r_mat[..n_sub]
-                .iter()
-                .map(|row| row[..n_sub].to_vec())
-                .collect();
-            Self::solve_linear(r_sub, b_vec[..n_sub].to_vec())?
-        };
 
         let x = sample.as_dtype(Dtype::Float32.as_i32());
         let x_t_ = x
-            .multiply(&Array::from_f32(sample_scale as f32))
-            .subtract(&m0.multiply(&Array::from_f32((model_scale * h_phi_1) as f32)));
+            .multiply(&Array::from_f32(coeffs.sample_scale as f32))
+            .subtract(&m0.multiply(&Array::from_f32(
+                (coeffs.model_scale * coeffs.h_phi_1) as f32,
+            )));
         let out = if d1s.is_empty() {
             x_t_
         } else {
-            let mut pred_res = d1s[0].multiply(&Array::from_f32(rhos_p[0] as f32));
+            let mut pred_res = d1s[0].multiply(&Array::from_f32(coeffs.rhos[0] as f32));
             for (k, d1) in d1s.iter().enumerate().skip(1) {
-                pred_res = pred_res.add(&d1.multiply(&Array::from_f32(rhos_p[k] as f32)));
+                pred_res = pred_res.add(&d1.multiply(&Array::from_f32(coeffs.rhos[k] as f32)));
             }
-            x_t_.subtract(&pred_res.multiply(&Array::from_f32((model_scale * b_h) as f32)))
+            x_t_.subtract(
+                &pred_res.multiply(&Array::from_f32((coeffs.model_scale * coeffs.b_h) as f32)),
+            )
         };
         Ok(out.as_dtype(sample.dtype().as_i32()))
     }

@@ -36,9 +36,11 @@ pub mod jinja_chat;
 pub mod pack_plan;
 #[cfg(feature = "runtime")]
 pub mod packing;
+mod pillow_kernel;
 pub mod pillow_resample;
 #[cfg(feature = "runtime")]
 pub mod qwen_vl_processing;
+mod reasoning_state;
 pub mod rows;
 mod shuffle;
 pub mod stream_format;

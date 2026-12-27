@@ -32,18 +32,73 @@ def catalog():
     return entries
 
 
-def check_result(spec, output):
-    result = json.loads(output)
-    rules = spec.get("criteria")
-    metrics = result["metrics"] if rules else result
-    for rule in rules or [{"name": "score"}]:
+def _check_metrics(rules, metrics, label=""):
+    if not isinstance(metrics, dict):
+        raise ValueError(f"{label}expected metrics object, got {type(metrics).__name__}")
+    expected_keys = {rule["name"] for rule in rules}
+    actual_keys = set(metrics.keys())
+    if actual_keys != expected_keys:
+        raise ValueError(
+            f"{label}metric key mismatch: expected {sorted(expected_keys)}, got {sorted(actual_keys)}"
+        )
+    for rule in rules:
         name = rule["name"]
         value = metrics[name]
         if type(value) not in (int, float) or not math.isfinite(value):
-            raise ValueError(f"invalid {name}: {value!r}")
+            raise ValueError(f"{label}invalid {name}: {value!r}")
         if not rule.get("min", -math.inf) <= value <= rule.get("max", math.inf):
-            raise ValueError(f"{name} outside required limits: {value}")
-    return metrics
+            raise ValueError(f"{label}{name} outside required limits: {value}")
+
+
+def check_result(spec, output):
+    result = json.loads(output)
+    if not isinstance(result, dict):
+        raise ValueError(f"expected JSON object, got {type(result).__name__}")
+    if "receiptSchema" in spec and "receipt" in result:
+        receipt = result["receipt"]
+        if not isinstance(receipt, str):
+            raise ValueError("receipt must be a JSON string")
+        json.loads(receipt)
+    rules = spec.get("criteria")
+    seeds = spec.get("seeds")
+    if seeds is not None:
+        if not rules:
+            raise ValueError("repeated seeds require criteria")
+        samples = result.get("samples")
+        if not isinstance(samples, list):
+            raise ValueError("expected samples list for seeded challenge")
+        if len(samples) != len(seeds):
+            raise ValueError(f"expected {len(seeds)} samples, got {len(samples)}")
+        expected_seeds = set(seeds)
+        seen_seeds = set()
+        by_seed = {}
+        for row in samples:
+            if not isinstance(row, dict) or "seed" not in row or "metrics" not in row:
+                raise ValueError("each sample must contain 'seed' and 'metrics'")
+            seed = row["seed"]
+            if type(seed) is not int or seed not in expected_seeds or seed in seen_seeds:
+                raise ValueError(f"unexpected or duplicate seed: {seed!r}")
+            seen_seeds.add(seed)
+            _check_metrics(rules, row["metrics"], label=f"seed {seed}: ")
+            by_seed[seed] = row["metrics"]
+        means = {
+            rule["name"]: sum(by_seed[s][rule["name"]] for s in seeds) / len(seeds)
+            for rule in rules
+        }
+        _check_metrics(rules, means, label="mean: ")
+        return means
+    if rules:
+        if "metrics" not in result:
+            raise ValueError("expected metrics object")
+        metrics = result["metrics"]
+        _check_metrics(rules, metrics)
+        return metrics
+    if "score" not in result:
+        raise ValueError("expected score")
+    score = result["score"]
+    if type(score) not in (int, float) or not math.isfinite(score):
+        raise ValueError(f"invalid score: {score!r}")
+    return {"score": score}
 
 
 def main():

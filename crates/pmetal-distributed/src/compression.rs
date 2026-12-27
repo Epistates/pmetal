@@ -32,9 +32,11 @@
 //! - Deep Gradient Compression (Lin et al., 2018)
 //! - 1-Bit SGD (Seide et al., 2014)
 
+use crate::compress_codec::{
+    self, SplitMix64, clamp_fraction, fold_error_feedback, update_error_feedback,
+};
 use crate::{DistributedBackend, ReduceOp};
 use anyhow::Result;
-use half::{bf16, f16};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
@@ -125,32 +127,17 @@ impl CompressedGradient {
     /// elements past `original_size`.
     pub fn add_to(&self, out: &mut [f32]) {
         let n = self.original_size.min(out.len());
+        let dst = &mut out[..n];
         match &self.data {
-            CompressedData::Full(v) => out[..n].iter_mut().zip(v).for_each(|(o, x)| *o += x),
+            CompressedData::Full(v) => compress_codec::add_full_to(v, dst),
             CompressedData::Sparse { indices, values } => {
-                for (&idx, &val) in indices.iter().zip(values) {
-                    if let Some(slot) = out[..n].get_mut(idx as usize) {
-                        *slot += val;
-                    }
-                }
+                compress_codec::add_sparse_to(indices, values, dst);
             }
-            CompressedData::FP16(v) => out[..n]
-                .iter_mut()
-                .zip(v)
-                .for_each(|(o, &x)| *o += f16::from_bits(x).to_f32()),
-            CompressedData::BF16(v) => out[..n]
-                .iter_mut()
-                .zip(v)
-                .for_each(|(o, &x)| *o += bf16::from_bits(x).to_f32()),
-            CompressedData::INT8 { data, scale } => out[..n]
-                .iter_mut()
-                .zip(data)
-                .for_each(|(o, &x)| *o += f32::from(x) * scale),
+            CompressedData::FP16(v) => compress_codec::add_fp16_to(v, dst),
+            CompressedData::BF16(v) => compress_codec::add_bf16_to(v, dst),
+            CompressedData::INT8 { data, scale } => compress_codec::add_int8_to(data, *scale, dst),
             CompressedData::OneBit { signs, scale } => {
-                for (i, o) in out[..n].iter_mut().enumerate() {
-                    let positive = signs.get(i / 8).is_some_and(|b| (b >> (i % 8)) & 1 == 1);
-                    *o += if positive { *scale } else { -*scale };
-                }
+                compress_codec::add_onebit_to(signs, *scale, dst);
             }
         }
     }
@@ -160,25 +147,6 @@ impl CompressedGradient {
         let mut out = vec![0.0f32; self.original_size];
         self.add_to(&mut out);
         out
-    }
-}
-
-/// SplitMix64: a small, well-distributed generator, so masks are reproducible
-/// from a seed and differ between ranks given different seeds.
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    /// Uniform in `[0, 1)`.
-    fn next_unit(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
     }
 }
 
@@ -208,19 +176,12 @@ impl GradientCompressor {
     /// its own: ranks that draw the same mask send the same coordinates and
     /// the sum of their sparse gradients is far noisier.
     pub fn with_seed(strategy: CompressionStrategy, use_error_feedback: bool, seed: u64) -> Self {
-        let fraction = |x: f32| {
-            if x.is_finite() {
-                x.clamp(f32::MIN_POSITIVE, 1.0)
-            } else {
-                1.0
-            }
-        };
         let strategy = match strategy {
             CompressionStrategy::TopK { ratio } => CompressionStrategy::TopK {
-                ratio: fraction(ratio),
+                ratio: clamp_fraction(ratio),
             },
             CompressionStrategy::Random { probability } => CompressionStrategy::Random {
-                probability: fraction(probability),
+                probability: clamp_fraction(probability),
             },
             other => other,
         };
@@ -228,7 +189,7 @@ impl GradientCompressor {
             strategy,
             error_feedback: None,
             use_error_feedback,
-            rng: SplitMix64(seed ^ 0x5DEE_CE66_D1CE_4E5B),
+            rng: SplitMix64::new(seed),
         }
     }
 
@@ -252,29 +213,50 @@ impl GradientCompressor {
         // Fold in what earlier steps left behind. A residual for a different
         // tensor length belongs to another buffer; mixing it in would add one
         // parameter's leftovers to another's gradient.
-        let mut working = std::borrow::Cow::Borrowed(gradients);
-        if feedback && let Some(mut error) = self.error_feedback.take() {
-            if error.len() == working.len() {
-                // Reuse the previous residual as the next one. Without feedback
-                // the compressor reads gradients directly, with no dense copy.
-                error.iter_mut().zip(gradients).for_each(|(e, g)| *e += g);
-                working = std::borrow::Cow::Owned(error);
-            } else {
+        let working = if feedback {
+            let (buf, mismatch) = fold_error_feedback(gradients, self.error_feedback.take());
+            if let Some((old_len, new_len)) = mismatch {
                 warn!(
                     "gradient length changed from {} to {}: discarding the error-feedback residual",
-                    error.len(),
-                    working.len()
+                    old_len, new_len
                 );
             }
-        }
+            buf
+        } else {
+            std::borrow::Cow::Borrowed(gradients)
+        };
 
         let data = match &self.strategy {
             CompressionStrategy::None => CompressedData::Full(gradients.to_vec()),
-            CompressionStrategy::TopK { ratio } => Self::compress_topk(&working, *ratio),
-            CompressionStrategy::Random { probability } => {
-                self.compress_random(&working, *probability, !feedback)
+            CompressionStrategy::TopK { ratio } => {
+                let (indices, values) = compress_codec::compress_topk(&working, *ratio);
+                CompressedData::Sparse { indices, values }
             }
-            CompressionStrategy::Quantize(qtype) => Self::quantize(&working, *qtype),
+            CompressionStrategy::Random { probability } => {
+                let (indices, values) = compress_codec::compress_random(
+                    &working,
+                    *probability,
+                    !feedback,
+                    &mut self.rng,
+                );
+                CompressedData::Sparse { indices, values }
+            }
+            CompressionStrategy::Quantize(qtype) => match qtype {
+                QuantizationType::FP16 => {
+                    CompressedData::FP16(compress_codec::compress_fp16(&working))
+                }
+                QuantizationType::BF16 => {
+                    CompressedData::BF16(compress_codec::compress_bf16(&working))
+                }
+                QuantizationType::INT8 => {
+                    let (data, scale) = compress_codec::compress_int8(&working);
+                    CompressedData::INT8 { data, scale }
+                }
+                QuantizationType::OneBit => {
+                    let (signs, scale) = compress_codec::compress_onebit(&working);
+                    CompressedData::OneBit { signs, scale }
+                }
+            },
         };
         let result = CompressedGradient {
             original_size,
@@ -285,9 +267,7 @@ impl GradientCompressor {
         if feedback {
             // What the receiver will reconstruct, subtracted from what we
             // meant to send: the same rule for every method.
-            let mut residual = working.into_owned();
-            let sent = result.to_dense();
-            residual.iter_mut().zip(&sent).for_each(|(r, s)| *r -= s);
+            let residual = update_error_feedback(working, |sent| result.add_to(sent));
             self.error_feedback = Some(residual);
         }
 
@@ -303,119 +283,6 @@ impl GradientCompressor {
     /// Decompress gradients.
     pub fn decompress(&self, compressed: &CompressedGradient) -> Vec<f32> {
         compressed.to_dense()
-    }
-
-    /// Top-K sparsification: the `k` largest magnitudes, ties going to the
-    /// lower index, in O(n) expected time.
-    fn compress_topk(gradients: &[f32], ratio: f32) -> CompressedData {
-        let n = gradients.len();
-        let k = ((n as f64 * f64::from(ratio)) as usize).max(1).min(n);
-        if k == n {
-            return CompressedData::Sparse {
-                indices: (0..n as u32).collect(),
-                values: gradients.to_vec(),
-            };
-        }
-        let mut order: Vec<u32> = (0..n as u32).collect();
-        let by_magnitude = |a: &u32, b: &u32| {
-            let (x, y) = (gradients[*a as usize].abs(), gradients[*b as usize].abs());
-            // Larger first; NaN counts as largest so a poisoned gradient is
-            // sent, not silently dropped; equal magnitudes go lower index first.
-            y.total_cmp(&x).then(a.cmp(b))
-        };
-        order.select_nth_unstable_by(k - 1, by_magnitude);
-        order.truncate(k);
-        order.sort_unstable();
-        let values = order.iter().map(|&i| gradients[i as usize]).collect();
-        CompressedData::Sparse {
-            indices: order,
-            values,
-        }
-    }
-
-    /// Random sparsification. `rescale` makes the kept values `1/p` times
-    /// larger so the expectation is the input; with error feedback the
-    /// residual already restores what was skipped, so it is off.
-    fn compress_random(
-        &mut self,
-        gradients: &[f32],
-        probability: f32,
-        rescale: bool,
-    ) -> CompressedData {
-        let p = f64::from(probability);
-        let factor = if rescale { (1.0 / p) as f32 } else { 1.0 };
-        let mut indices = Vec::new();
-        let mut values = Vec::new();
-        for (i, &val) in gradients.iter().enumerate() {
-            if self.rng.next_unit() < p || !val.is_finite() {
-                indices.push(i as u32);
-                values.push(val * factor);
-            }
-        }
-        CompressedData::Sparse { indices, values }
-    }
-
-    /// Quantize gradients.
-    fn quantize(gradients: &[f32], qtype: QuantizationType) -> CompressedData {
-        match qtype {
-            QuantizationType::FP16 => {
-                // Saturate rather than overflow to infinity.
-                let max = f16::MAX.to_f32();
-                CompressedData::FP16(
-                    gradients
-                        .iter()
-                        .map(|&x| {
-                            f16::from_f32(if x.is_finite() { x.clamp(-max, max) } else { x })
-                                .to_bits()
-                        })
-                        .collect(),
-                )
-            }
-            QuantizationType::BF16 => CompressedData::BF16(
-                gradients
-                    .iter()
-                    .map(|&x| bf16::from_f32(x).to_bits())
-                    .collect(),
-            ),
-            QuantizationType::INT8 => {
-                // `fold(max)` skips NaN; a non-finite input must instead
-                // surface, so the scale carries it to every element.
-                let max_abs = gradients.iter().fold(0.0f32, |a, x| a.max(x.abs()));
-                let poisoned = gradients.iter().any(|x| !x.is_finite());
-                let scale = if poisoned {
-                    f32::NAN
-                } else if max_abs == 0.0 {
-                    1.0
-                } else {
-                    max_abs / 127.0
-                };
-                let data = gradients
-                    .iter()
-                    .map(|&x| (x / scale).round().clamp(-127.0, 127.0) as i8)
-                    .collect();
-                CompressedData::INT8 { data, scale }
-            }
-            QuantizationType::OneBit => {
-                // Mirror INT8: any non-finite input poisons the scale to NaN so
-                // it cannot be silently encoded as -mean_abs or flip signs on -Inf.
-                let poisoned = gradients.iter().any(|x| !x.is_finite());
-                let mut signs = vec![0u8; gradients.len().div_ceil(8)];
-                let scale = if poisoned {
-                    f32::NAN
-                } else {
-                    for (i, &val) in gradients.iter().enumerate() {
-                        if val > 0.0 {
-                            signs[i / 8] |= 1 << (i % 8);
-                        }
-                    }
-                    // A finite mean can have a sum larger than f32::MAX. Accumulate
-                    // in f64 to avoid overflow and stagnation on large gradients.
-                    (gradients.iter().map(|x| f64::from(x.abs())).sum::<f64>()
-                        / gradients.len().max(1) as f64) as f32
-                };
-                CompressedData::OneBit { signs, scale }
-            }
-        }
     }
 
     /// Reset error feedback.

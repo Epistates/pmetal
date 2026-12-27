@@ -1,0 +1,23 @@
+{
+  "title": "Minimize heterogeneous MCDMA striped transfer makespan and planning allocations",
+  "objective": "Minimize simulated multi-link makespan and heap allocations across a 4-seed heterogeneous Thunderbolt 5 MCDMA transfer simulator with link failures and recoveries while preserving exact byte conservation, healthy-link-only scheduling, alignment, all-links-down error handling, and zero heap leaks.",
+  "metric": "Simulated makespan (us) and planning allocations",
+  "solution": "crates/pmetal-distributed/src/mcdma/stripe_plan.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/dist-mcdma-scheduler/check.py",
+    "challenges/dist-mcdma-scheduler/probe.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal-distributed", "revision": "0.10.0" }
+  ],
+  "receiptSchema": "pmetal.challenge_receipt.v1",
+  "seeds": [13, 29, 43, 61],
+  "direction": "min",
+  "criteria": [
+    { "name": "simulated_makespan_us", "direction": "min", "weight": 2, "scale": 1000 },
+    { "name": "alloc_bytes", "direction": "min", "weight": 1, "scale": 10000 }
+  ],
+  "evaluate": ["python3", "-I", "-B", "challenges/dist-mcdma-scheduler/check.py"],
+  "timeoutMs": 30000
+}

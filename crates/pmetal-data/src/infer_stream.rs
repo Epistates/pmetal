@@ -44,16 +44,161 @@ enum Phase {
     Footer,
 }
 
+/// Small inline UTF-8 string buffer that spills to a heap `String` only when needed.
+#[derive(Debug)]
+struct SmallBuf<const N: usize> {
+    inline: [u8; N],
+    len: usize,
+    spill: Option<String>,
+}
+
+impl<const N: usize> SmallBuf<N> {
+    const fn new() -> Self {
+        Self {
+            inline: [0; N],
+            len: 0,
+            spill: None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match &self.spill {
+            Some(s) => s.is_empty(),
+            None => self.len == 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match &self.spill {
+            Some(s) => s.as_str(),
+            // SAFETY-free: we only ever append valid `&str` slices.
+            None => std::str::from_utf8(&self.inline[..self.len]).unwrap_or(""),
+        }
+    }
+
+    fn push_str(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if let Some(buf) = &mut self.spill {
+            buf.push_str(s);
+            return;
+        }
+        if self.len + s.len() <= N {
+            self.inline[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
+            self.len += s.len();
+        } else {
+            let mut buf = String::with_capacity(self.len + s.len());
+            if let Ok(head) = std::str::from_utf8(&self.inline[..self.len]) {
+                buf.push_str(head);
+            }
+            buf.push_str(s);
+            self.len = 0;
+            self.spill = Some(buf);
+        }
+    }
+
+    fn push_str_grow(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if let Some(buf) = &mut self.spill {
+            let need = buf.len() + s.len();
+            if need > buf.capacity() {
+                let next_cap = buf.capacity().saturating_mul(4).max(need);
+                buf.reserve_exact(next_cap - buf.len());
+            }
+            buf.push_str(s);
+            return;
+        }
+        if self.len + s.len() <= N {
+            self.inline[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
+            self.len += s.len();
+        } else {
+            let need = self.len + s.len();
+            let initial_cap = N.saturating_mul(4).max(need);
+            let mut buf = String::with_capacity(initial_cap);
+            if let Ok(head) = std::str::from_utf8(&self.inline[..self.len]) {
+                buf.push_str(head);
+            }
+            buf.push_str(s);
+            self.len = 0;
+            self.spill = Some(buf);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        if let Some(buf) = &mut self.spill {
+            buf.clear();
+        }
+    }
+
+    fn drain_prefix(&mut self, prefix_len: usize) {
+        if prefix_len == 0 {
+            return;
+        }
+        if let Some(buf) = &mut self.spill {
+            buf.drain(..prefix_len);
+            if buf.len() <= N {
+                let b = buf.as_bytes();
+                self.inline[..b.len()].copy_from_slice(b);
+                self.len = b.len();
+                self.spill = None;
+            }
+        } else {
+            let rem = self.len - prefix_len;
+            self.inline.copy_within(prefix_len..self.len, 0);
+            self.len = rem;
+        }
+    }
+}
+
+/// Apply one footer line to `stats`, returning updated `seconds`.
+fn apply_footer_line(line: &str, stats: &mut GenerationStats, seconds: &mut f64) {
+    if let Some(rest) = line.strip_prefix("Generated ") {
+        let mut words = rest.split_whitespace();
+        stats.tokens = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+        *seconds = rest
+            .split(" in ")
+            .nth(1)
+            .and_then(|r| r.split('s').next())
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
+        stats.generating_seconds = *seconds;
+        stats.first_token_seconds = rest
+            .split_once('(')
+            .and_then(|(_, r)| r.split_once("s to the first token"))
+            .and_then(|(s, _)| s.trim().parse::<f64>().ok());
+    } else if let Some(rest) = line.strip_prefix("Decode: ")
+        && let Some(rate) = rest
+            .split_whitespace()
+            .next()
+            .and_then(|w| w.parse::<f64>().ok())
+    {
+        stats.tokens_per_second = rate;
+    }
+}
+
 /// Incremental reader of one generation's standard output.
 #[derive(Debug)]
 pub struct InferStream {
     phase: Phase,
+    /// True once the current banner line can no longer match any start line.
+    banner_skip: bool,
+    /// True once the current footer line cannot match `Generated ` or `Decode: `.
+    footer_skip: bool,
     /// Text received and not yet decided: the banner's current line, or the
     /// tail of the text that might be the start of the footer.
-    pending: String,
+    pending: SmallBuf<24>,
+    /// Current incomplete footer line (parsed incrementally as newlines arrive).
+    footer_line: SmallBuf<96>,
+    /// Accumulated footer statistics.
+    stats: GenerationStats,
+    /// Last parsed `generating_seconds` from a `Generated ` line.
+    seconds: f64,
     /// The text of the generation, with what is pending still out of it.
-    text: String,
-    footer: String,
+    text: SmallBuf<256>,
 }
 
 impl Default for InferStream {
@@ -67,90 +212,293 @@ impl InferStream {
     pub fn new() -> Self {
         Self {
             phase: Phase::Banner,
-            pending: String::new(),
-            text: String::new(),
-            footer: String::new(),
+            banner_skip: false,
+            footer_skip: false,
+            pending: SmallBuf::new(),
+            footer_line: SmallBuf::new(),
+            stats: GenerationStats::default(),
+            seconds: 0.0,
+            text: SmallBuf::new(),
         }
+    }
+
+    /// True if `line` could still become a start line once more characters arrive.
+    fn could_start_text(line: &str) -> bool {
+        START_LINES.iter().any(|&start| {
+            start.starts_with(line)
+                || (line.starts_with(start) && line[start.len()..].chars().all(char::is_whitespace))
+        })
+    }
+
+    /// True if `line` could still be a `Generated ` or `Decode: ` footer line.
+    fn could_be_stat_line(line: &str) -> bool {
+        const PREFIXES: [&str; 2] = ["Generated ", "Decode: "];
+        PREFIXES
+            .iter()
+            .any(|&p| p.starts_with(line) || line.starts_with(p))
     }
 
     /// Take the next piece of standard output. Returns the text to show after
     /// it (everything so far that is certainly the generation's).
     pub fn push(&mut self, chunk: &str) -> &str {
         match self.phase {
-            Phase::Banner => {
-                self.pending.push_str(chunk);
-                // Banner lines end in newlines; the start line is whole when
-                // its newline arrives.
-                while let Some(end) = self.pending.find('\n') {
-                    let line: String = self.pending.drain(..=end).collect();
-                    if START_LINES.contains(&line.trim_end()) {
-                        self.phase = Phase::Text;
-                        let rest = std::mem::take(&mut self.pending);
-                        self.push_text(&rest);
-                        return &self.text;
+            Phase::Banner => self.push_banner(chunk),
+            Phase::Text => self.push_text(chunk),
+            Phase::Footer => self.push_footer(chunk),
+        }
+        self.text.as_str()
+    }
+
+    fn push_banner(&mut self, mut chunk: &str) {
+        while !chunk.is_empty() {
+            let Some(nl) = chunk.find('\n') else {
+                if self.banner_skip {
+                    return;
+                }
+                if self.pending.is_empty() {
+                    if Self::could_start_text(chunk) {
+                        self.pending.push_str(chunk);
+                    } else {
+                        self.banner_skip = true;
+                    }
+                } else {
+                    self.pending.push_str(chunk);
+                    if !Self::could_start_text(self.pending.as_str()) {
+                        self.pending.clear();
+                        self.banner_skip = true;
                     }
                 }
+                return;
+            };
+            let matched = if self.banner_skip {
+                self.banner_skip = false;
+                false
+            } else if self.pending.is_empty() {
+                START_LINES.contains(&chunk[..nl].trim_end())
+            } else {
+                self.pending.push_str(&chunk[..nl]);
+                let ok = START_LINES.contains(&self.pending.as_str().trim_end());
+                self.pending.clear();
+                ok
+            };
+            chunk = &chunk[nl + 1..];
+            if matched {
+                self.phase = Phase::Text;
+                if !chunk.is_empty() {
+                    self.push_text(chunk);
+                }
+                return;
             }
-            Phase::Text => self.push_text(chunk),
-            Phase::Footer => self.footer.push_str(chunk),
         }
-        &self.text
+    }
+
+    fn push_footer(&mut self, mut chunk: &str) {
+        while !chunk.is_empty() {
+            let Some(nl) = chunk.find('\n') else {
+                if self.footer_skip {
+                    return;
+                }
+                if self.footer_line.is_empty() {
+                    if Self::could_be_stat_line(chunk) {
+                        self.footer_line.push_str(chunk);
+                    } else {
+                        self.footer_skip = true;
+                    }
+                } else {
+                    self.footer_line.push_str(chunk);
+                    if !Self::could_be_stat_line(self.footer_line.as_str()) {
+                        self.footer_line.clear();
+                        self.footer_skip = true;
+                    }
+                }
+                return;
+            };
+            if self.footer_skip {
+                self.footer_skip = false;
+            } else if self.footer_line.is_empty() {
+                let line = chunk[..nl].trim_end_matches('\r');
+                apply_footer_line(line, &mut self.stats, &mut self.seconds);
+            } else {
+                self.footer_line.push_str(&chunk[..nl]);
+                let line = self.footer_line.as_str().trim_end_matches('\r');
+                apply_footer_line(line, &mut self.stats, &mut self.seconds);
+                self.footer_line.clear();
+            }
+            chunk = &chunk[nl + 1..];
+        }
+    }
+
+    /// Find `FOOTER` starting within the boundary between `pending` and `chunk`.
+    /// Returns `(start_in_pending, matched_len)`.
+    fn find_boundary_footer(
+        pending: &str,
+        chunk: &str,
+        text_empty: bool,
+    ) -> Option<(usize, usize)> {
+        let p = pending.as_bytes();
+        let c = chunk.as_bytes();
+        let f = FOOTER.as_bytes();
+
+        if text_empty && p.len() < f.len() - 1 {
+            let need = f.len() - 1;
+            if p.len() + c.len() >= need
+                && f[1..].iter().enumerate().all(|(i, &b)| {
+                    let got = if i < p.len() { p[i] } else { c[i - p.len()] };
+                    got == b
+                })
+            {
+                return Some((0, need));
+            }
+        }
+
+        let start_min = p.len().saturating_sub(f.len() - 1);
+        for s in start_min..p.len() {
+            if s + f.len() > p.len() + c.len() {
+                break;
+            }
+            if f.iter().enumerate().all(|(i, &b)| {
+                let pos = s + i;
+                let got = if pos < p.len() {
+                    p[pos]
+                } else {
+                    c[pos - p.len()]
+                };
+                got == b
+            }) {
+                return Some((s, f.len()));
+            }
+        }
+        None
+    }
+
+    fn enter_footer(&mut self, after: &str) {
+        let after = after.trim_start_matches('\n');
+        let after = after.strip_prefix("---\n").unwrap_or(after);
+        self.pending.clear();
+        self.phase = Phase::Footer;
+        if !after.is_empty() {
+            self.push_footer(after);
+        }
+    }
+
+    fn emit_settled(&mut self, data: &str) {
+        let hold = if self.text.is_empty() && FOOTER[1..].starts_with(data) {
+            data.len()
+        } else {
+            footer_prefix_len(data)
+        };
+        let keep_from = data.len() - hold;
+        let trailing_newlines = data[..keep_from]
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\n')
+            .count();
+        let release = keep_from - trailing_newlines;
+        if release > 0 {
+            self.text.push_str_grow(&data[..release]);
+        }
+        if release < data.len() {
+            self.pending.push_str(&data[release..]);
+        }
     }
 
     fn push_text(&mut self, chunk: &str) {
-        self.pending.push_str(chunk);
-        // The footer may be the very first thing (a generation of nothing).
-        let search_from = if self.text.is_empty() {
-            // Treat the start of the text as following a newline.
-            let probe = format!("\n{}", self.pending);
-            probe.find(FOOTER).map(|i| i.saturating_sub(1))
-        } else {
-            self.pending.find(FOOTER)
-        };
-        if let Some(at) = search_from {
-            // Everything before the footer is the text; the newlines the
-            // command prints after it (it ends the line, then a blank one)
-            // are not.
-            let (before, after) = self.pending.split_at(at.min(self.pending.len()));
-            let after = after.trim_start_matches('\n');
-            let after = after.strip_prefix("---\n").unwrap_or(after);
-            self.text.push_str(before.trim_end_matches('\n'));
-            self.footer = after.to_string();
-            self.pending.clear();
-            self.phase = Phase::Footer;
+        if chunk.is_empty() {
             return;
         }
-        // Hold back what could still turn out to be the start of the footer
-        // (including an immediate footer when no text has been emitted yet).
-        let hold = if self.text.is_empty() && FOOTER[1..].starts_with(&self.pending) {
-            self.pending.len()
+        if self.pending.is_empty() {
+            let found = if self.text.is_empty() && chunk.starts_with(&FOOTER[1..]) {
+                Some(0)
+            } else {
+                chunk.find(FOOTER)
+            };
+            if let Some(at) = found {
+                let (before, after) = chunk.split_at(at);
+                self.text.push_str_grow(before.trim_end_matches('\n'));
+                self.enter_footer(after);
+                return;
+            }
+            self.emit_settled(chunk);
+            return;
+        }
+
+        if let Some((at, match_len)) =
+            Self::find_boundary_footer(self.pending.as_str(), chunk, self.text.is_empty())
+        {
+            let p_str = self.pending.as_str();
+            let p_len = p_str.len();
+            self.text.push_str_grow(p_str[..at].trim_end_matches('\n'));
+            let c_start = (at + match_len).saturating_sub(p_len);
+            self.enter_footer(&chunk[c_start..]);
+            return;
+        }
+
+        let only_nl_or_dash = chunk.bytes().all(|b| b == b'\n' || b == b'-');
+        if !only_nl_or_dash {
+            if let Some(at) = chunk.find(FOOTER) {
+                let before = &chunk[..at];
+                let before_trimmed = before.trim_end_matches('\n');
+                if before_trimmed.is_empty() {
+                    self.text
+                        .push_str_grow(self.pending.as_str().trim_end_matches('\n'));
+                } else {
+                    self.text.push_str_grow(self.pending.as_str());
+                    self.text.push_str_grow(before_trimmed);
+                }
+                self.enter_footer(&chunk[at..]);
+                return;
+            }
+            self.text.push_str_grow(self.pending.as_str());
+            self.pending.clear();
+            self.emit_settled(chunk);
+            return;
+        }
+
+        self.pending.push_str(chunk);
+        let p_str = self.pending.as_str();
+        let search_from = if self.text.is_empty() && p_str.starts_with(&FOOTER[1..]) {
+            Some(0)
         } else {
-            footer_prefix_len(&self.pending)
+            p_str.find(FOOTER)
         };
-        let keep_from = self.pending.len() - hold;
-        // Trailing newlines are held too: they are the text's end or its
-        // body, and only the next character says which.
-        let trailing_newlines = self.pending[..keep_from]
+        if let Some(at) = search_from {
+            let at = at.min(p_str.len());
+            self.text.push_str_grow(p_str[..at].trim_end_matches('\n'));
+            let mut tail = SmallBuf::<24>::new();
+            tail.push_str(&p_str[at..]);
+            self.enter_footer(tail.as_str());
+            return;
+        }
+        let hold = if self.text.is_empty() && FOOTER[1..].starts_with(p_str) {
+            p_str.len()
+        } else {
+            footer_prefix_len(p_str)
+        };
+        let keep_from = p_str.len() - hold;
+        let trailing_newlines = p_str[..keep_from]
             .bytes()
             .rev()
-            .take_while(|b| *b == b'\n')
+            .take_while(|&b| b == b'\n')
             .count();
         let release = keep_from - trailing_newlines;
-        self.text.push_str(&self.pending[..release]);
-        self.pending.drain(..release);
+        if release > 0 {
+            self.text.push_str_grow(&p_str[..release]);
+            self.pending.drain_prefix(release);
+        }
     }
 
     /// The text of the generation so far.
     pub fn text(&self) -> &str {
-        &self.text
+        self.text.as_str()
     }
 
     /// The generation has ended (standard output closed): whatever is held
     /// back that is not a footer was text after all.
     pub fn finish(&mut self) -> GenerationStats {
         if self.phase == Phase::Text {
-            let rest = std::mem::take(&mut self.pending);
-            self.text.push_str(rest.trim_end_matches('\n'));
+            self.text
+                .push_str_grow(self.pending.as_str().trim_end_matches('\n'));
+            self.pending.clear();
         }
         self.stats()
     }
@@ -162,35 +510,11 @@ impl InferStream {
 
     /// The statistics, as far as the footer has given them.
     pub fn stats(&self) -> GenerationStats {
-        let mut stats = GenerationStats::default();
-        let mut seconds = 0.0;
-        for line in self.footer.lines() {
-            if let Some(rest) = line.strip_prefix("Generated ") {
-                // `Generated 42 tokens in 1.23s (...)`
-                let mut words = rest.split_whitespace();
-                stats.tokens = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
-                seconds = rest
-                    .split(" in ")
-                    .nth(1)
-                    .and_then(|r| r.split('s').next())
-                    .and_then(|s| s.trim().parse::<f64>().ok())
-                    .unwrap_or(0.0);
-                stats.generating_seconds = seconds;
-                // `(0.20s to the first token)`
-                stats.first_token_seconds = rest
-                    .split_once('(')
-                    .and_then(|(_, r)| r.split_once("s to the first token"))
-                    .and_then(|(s, _)| s.trim().parse::<f64>().ok());
-            } else if let Some(rest) = line.strip_prefix("Decode: ") {
-                // `Decode: 310 tok/s (...)`: the measured decode rate.
-                if let Some(rate) = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|w| w.parse::<f64>().ok())
-                {
-                    stats.tokens_per_second = rate;
-                }
-            }
+        let mut stats = self.stats;
+        let mut seconds = self.seconds;
+        if !self.footer_line.is_empty() {
+            let line = self.footer_line.as_str().trim_end_matches('\r');
+            apply_footer_line(line, &mut stats, &mut seconds);
         }
         if stats.tokens_per_second == 0.0 && seconds > 0.0 {
             stats.tokens_per_second = stats.tokens as f64 / seconds;

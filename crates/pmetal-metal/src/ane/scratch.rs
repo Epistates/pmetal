@@ -10,6 +10,30 @@
 #[derive(Clone, Copy, Debug)]
 pub struct ScratchId(u32);
 
+/// Inline storage capacity for region boundaries (covers all 13 standard
+/// `BackwardScratchIds` regions plus small custom pools without heap alloc).
+const INLINE_REGIONS_CAP: usize = 16;
+
+/// Contiguous region offsets: `offsets[i]..offsets[i + 1]`.
+enum RegionTable {
+    Inline {
+        offsets: [usize; INLINE_REGIONS_CAP + 1],
+    },
+    Heap(Box<[usize]>),
+}
+
+impl RegionTable {
+    #[inline]
+    fn get(&self, idx: usize) -> (usize, usize) {
+        let slice: &[usize] = match self {
+            Self::Inline { offsets } => offsets.as_slice(),
+            Self::Heap(offsets) => offsets.as_ref(),
+        };
+        let off = slice[idx];
+        (off, slice[idx + 1] - off)
+    }
+}
+
 /// Pre-allocated f32 scratch memory for backward pass CPU operations.
 ///
 /// All buffers live in a single contiguous `Vec<f32>`, improving cache
@@ -17,7 +41,7 @@ pub struct ScratchId(u32);
 /// overwritten before use — no zeroing needed between steps.
 pub struct BackwardScratch {
     storage: Vec<f32>,
-    regions: Vec<(usize, usize)>,
+    regions: RegionTable,
 }
 
 impl BackwardScratch {
@@ -25,12 +49,25 @@ impl BackwardScratch {
     pub fn build(entries: &[(&'static str, usize)]) -> Self {
         let total: usize = entries.iter().map(|(_, len)| len).sum();
         let storage = vec![0.0f32; total];
-        let mut regions = Vec::with_capacity(entries.len());
-        let mut offset = 0;
-        for &(_, len) in entries {
-            regions.push((offset, len));
-            offset += len;
-        }
+        let regions = if entries.len() <= INLINE_REGIONS_CAP {
+            let mut offsets = [0usize; INLINE_REGIONS_CAP + 1];
+            let mut offset = 0usize;
+            for (i, &(_, len)) in entries.iter().enumerate() {
+                offsets[i] = offset;
+                offset += len;
+            }
+            offsets[entries.len()] = offset;
+            RegionTable::Inline { offsets }
+        } else {
+            let mut offsets = Vec::with_capacity(entries.len() + 1);
+            let mut offset = 0usize;
+            offsets.push(0);
+            for &(_, len) in entries {
+                offset += len;
+                offsets.push(offset);
+            }
+            RegionTable::Heap(offsets.into_boxed_slice())
+        };
         Self { storage, regions }
     }
 
@@ -51,14 +88,14 @@ impl BackwardScratch {
     /// from the previous step.
     #[inline]
     pub fn get_mut(&mut self, id: ScratchId) -> &mut [f32] {
-        let (offset, len) = self.regions[id.0 as usize];
+        let (offset, len) = self.regions.get(id.0 as usize);
         &mut self.storage[offset..offset + len]
     }
 
     /// Get an immutable slice for a scratch region.
     #[inline]
     pub fn get(&self, id: ScratchId) -> &[f32] {
-        let (offset, len) = self.regions[id.0 as usize];
+        let (offset, len) = self.regions.get(id.0 as usize);
         &self.storage[offset..offset + len]
     }
 
@@ -70,8 +107,8 @@ impl BackwardScratch {
             read.0, write.0,
             "scratch read/write regions must be distinct"
         );
-        let (r_off, r_len) = self.regions[read.0 as usize];
-        let (w_off, w_len) = self.regions[write.0 as usize];
+        let (r_off, r_len) = self.regions.get(read.0 as usize);
+        let (w_off, w_len) = self.regions.get(write.0 as usize);
         if r_off < w_off {
             let (left, right) = self.storage.split_at_mut(w_off);
             (&left[r_off..r_off + r_len], &mut right[..w_len])
@@ -92,9 +129,9 @@ impl BackwardScratch {
     ) -> (&[f32], &[f32], &mut [f32]) {
         assert_ne!(r1.0, write.0, "scratch r1/write regions must be distinct");
         assert_ne!(r2.0, write.0, "scratch r2/write regions must be distinct");
-        let (r1_off, r1_len) = self.regions[r1.0 as usize];
-        let (r2_off, r2_len) = self.regions[r2.0 as usize];
-        let (w_off, w_len) = self.regions[write.0 as usize];
+        let (r1_off, r1_len) = self.regions.get(r1.0 as usize);
+        let (r2_off, r2_len) = self.regions.get(r2.0 as usize);
+        let (w_off, w_len) = self.regions.get(write.0 as usize);
         let w_end = w_off + w_len;
         // Partition storage into `[..w_off]`, `[w_off..w_end]`, `[w_end..]`.
         let (before_w, from_w) = self.storage.split_at_mut(w_off);

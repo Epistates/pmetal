@@ -14,45 +14,6 @@ pub fn output_root() -> PathBuf {
         .join("pmetal-output")
 }
 
-/// Normalize a path component for platform comparison (APFS on macOS is
-/// case-insensitive by default, so `/ETC`, `/system`, or `~/.SSH` alias
-/// `/etc`, `/System`, and `~/.ssh`).
-fn eq_path(a: &Path, b: &Path) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        a == b
-    }
-}
-
-fn starts_with_path(path: &Path, prefix: &Path) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        let mut p_it = path.components();
-        for pref in prefix.components() {
-            let Some(next) = p_it.next() else {
-                return false;
-            };
-            if !next
-                .as_os_str()
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&pref.as_os_str().to_string_lossy())
-            {
-                return false;
-            }
-        }
-        true
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        path.starts_with(prefix)
-    }
-}
-
 /// Directories that are never a place to write into, scan or delete.
 pub fn is_protected(path: &Path) -> Option<&'static str> {
     protected(path)
@@ -60,82 +21,8 @@ pub fn is_protected(path: &Path) -> Option<&'static str> {
 
 /// Directories that are never a place to write into, scan or delete.
 fn protected(path: &Path) -> Option<&'static str> {
-    const SYSTEM: &[&str] = &[
-        "/",
-        "/System",
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/etc",
-        "/private/etc",
-        "/dev",
-        "/cores",
-        "/Library",
-        "/Applications",
-        "/opt",
-    ];
-    for system in SYSTEM {
-        if eq_path(path, Path::new(system)) {
-            return Some("a system directory");
-        }
-    }
-    for system in &[
-        "/System",
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/etc",
-        "/private/etc",
-        "/var/root",
-        "/private/var/root",
-        "/var/db",
-        "/private/var/db",
-        "/var/log",
-        "/private/var/log",
-        "/var/run",
-        "/private/var/run",
-        "/dev",
-        "/cores",
-        "/Library",
-        "/Applications",
-        "/opt",
-    ] {
-        if starts_with_path(path, Path::new(system)) {
-            return Some("a system directory");
-        }
-    }
-    if let Some(home) = dirs::home_dir() {
-        let home_real = home.canonicalize().unwrap_or_else(|_| home.clone());
-        for h in [&home, &home_real] {
-            if eq_path(path, h) {
-                return Some("your home directory itself");
-            }
-            for private in [
-                ".ssh",
-                ".gnupg",
-                ".aws",
-                "Library",
-                ".config",
-                ".cargo",
-                ".kube",
-                ".docker",
-                ".claude",
-                ".zshrc",
-                ".zshenv",
-                ".bashrc",
-                ".bash_profile",
-                ".profile",
-                ".netrc",
-                ".git-credentials",
-                ".npmrc",
-            ] {
-                if starts_with_path(path, &h.join(private)) {
-                    return Some("a directory or file that holds your settings or credentials");
-                }
-            }
-        }
-    }
-    None
+    let home = dirs::home_dir();
+    crate::path_guard::protected_with_home_cased(path, home.as_deref(), cfg!(target_os = "macos"))
 }
 
 /// The absolute location a job may write to for the path `raw` a person

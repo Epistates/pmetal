@@ -11,11 +11,14 @@
 
 #[cfg(feature = "train")]
 mod cqt;
+#[cfg(feature = "train")]
+mod cqt_basis;
 mod decode;
 mod mel;
 pub mod mel_filterbank;
 mod pcm;
 mod resample;
+mod resample_kernel;
 mod stft;
 mod wav;
 

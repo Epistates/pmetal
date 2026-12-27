@@ -98,10 +98,19 @@ pub fn redact_secrets(text: &str) -> Cow<'_, str> {
     if !SECRET_PREFIXES.iter().any(|p| p.occurs_in(text)) {
         return Cow::Borrowed(text);
     }
+    let mut probe = Redactor::default();
+    let mut out_len = 0usize;
+    let mut changed = false;
+    probe.push_with(text, |s| out_len += s.len(), &mut changed);
+    probe.finish_with(|s| out_len += s.len());
+    if !changed {
+        return Cow::Borrowed(text);
+    }
     let mut filter = Redactor::default();
-    let mut out = String::with_capacity(text.len());
-    filter.push(text, &mut out);
-    out.push_str(&filter.finish());
+    let mut out = String::with_capacity(out_len);
+    let mut ignored = false;
+    filter.push_with(text, |s| out.push_str(s), &mut ignored);
+    filter.finish_with(|s| out.push_str(s));
     Cow::Owned(out)
 }
 
@@ -169,15 +178,25 @@ impl Redactor {
 
     /// Push a chunk of sanitized text, appending redacted output to `out`.
     pub fn push(&mut self, text: &str, out: &mut String) {
-        for c in text.chars() {
+        let mut changed = false;
+        self.push_with(text, |s| out.push_str(s), &mut changed);
+    }
+
+    fn push_with(&mut self, text: &str, mut emit: impl FnMut(&str), changed: &mut bool) {
+        let mut flush_start = 0usize;
+        for (idx, c) in text.char_indices() {
             if let Some(prefix_idx) = self.matched {
+                if flush_start < idx {
+                    emit(&text[flush_start..idx]);
+                }
+                flush_start = idx + c.len_utf8();
                 // An HTTP auth scheme may be separated from its token by multiple spaces.
                 if SECRET_PREFIXES[prefix_idx].http_auth
                     && !self.hiding
                     && self.pending_len == 0
                     && matches!(c, ' ' | '\t')
                 {
-                    out.push(c);
+                    emit(&text[idx..flush_start]);
                     continue;
                 }
                 if Self::is_token_char(prefix_idx, c) {
@@ -185,32 +204,49 @@ impl Redactor {
                         self.pending[self.pending_len] = c as u8;
                         self.pending_len += 1;
                         if prefix_idx == PREFIX_SK && self.pending() == "ant-" {
-                            out.push_str(self.pending());
+                            emit(self.pending());
                             self.pending_len = 0;
                             self.matched = Some(PREFIX_SK_ANT);
                         } else if self.pending_len == self.pending.len() {
-                            out.push_str("[REDACTED]");
+                            emit("[REDACTED]");
+                            *changed = true;
                             self.hiding = true;
                             self.pending_len = 0;
                         }
                     }
                     continue;
                 }
-                out.push_str(self.pending());
-                self.pending_len = 0;
+                if self.pending_len > 0 {
+                    emit(self.pending());
+                    self.pending_len = 0;
+                }
                 self.hiding = false;
                 self.matched = None;
+                flush_start = idx;
             }
 
-            out.push(c);
             self.advance_partial(c);
             self.word = c.is_ascii_alphanumeric();
+        }
+        if flush_start < text.len() {
+            emit(&text[flush_start..]);
+        }
+    }
+
+    fn finish_with(&mut self, mut emit: impl FnMut(&str)) {
+        if self.pending_len > 0 {
+            emit(self.pending());
+            self.pending_len = 0;
         }
     }
 
     /// Flush any buffered tail once the input stream ends.
     pub fn finish(self) -> String {
-        self.pending().to_owned()
+        if self.pending_len == 0 {
+            String::new()
+        } else {
+            self.pending().to_owned()
+        }
     }
 }
 
@@ -248,7 +284,14 @@ pub fn redact_argv(argv: &[String]) -> Vec<String> {
             };
             if is_secret_flag(name) {
                 match value {
-                    Some(_) => out.push(format!("--{name}=[REDACTED]")),
+                    Some(_) => {
+                        const SUFFIX: &str = "=[REDACTED]";
+                        let mut redacted = String::with_capacity(2 + name.len() + SUFFIX.len());
+                        redacted.push_str("--");
+                        redacted.push_str(name);
+                        redacted.push_str(SUFFIX);
+                        out.push(redacted);
+                    }
                     None => {
                         out.push(arg.clone());
                         hide_next = true;

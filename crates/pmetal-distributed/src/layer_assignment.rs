@@ -105,29 +105,28 @@ pub fn assign_layers(problem: &LayerProblem<'_>) -> DistributedResult<Vec<Range<
         return config("every node needs a positive, finite speed".into());
     }
 
-    // Prefix sums make any stage's memory and cost O(1).
-    let mut bytes = vec![0u128; layers + 1];
-    let mut cost = vec![0f64; layers + 1];
-    for l in 0..layers {
-        bytes[l + 1] = bytes[l] + u128::from(problem.layer_bytes[l]);
-        cost[l + 1] = cost[l] + problem.layer_cost.map_or(1.0, |c| c[l]);
+    // Fast paths for 1 and 2 nodes avoid allocating DP tables or prefix arrays.
+    if n == 1 {
+        let total = problem.layer_bytes.iter().fold(
+            u128::from(problem.first_stage_bytes) + u128::from(problem.last_stage_bytes),
+            |acc, &b| acc + u128::from(b),
+        );
+        if total <= u128::from(nodes[0].available_ram) {
+            #[allow(clippy::single_range_in_vec_init)]
+            return Ok(vec![0..layers]);
+        }
+        let ram = u128::from(nodes[0].available_ram);
+        return config(format!(
+            "the model's {total} bytes of weights do not fit these {n} nodes in this order \
+             ({ram} bytes in total, and every node must hold at least one layer)"
+        ));
     }
-    let fits = |stage: usize, from: usize, to: usize| -> bool {
-        let mut need = bytes[to] - bytes[from];
-        if stage == 0 {
-            need += u128::from(problem.first_stage_bytes);
-        }
-        if stage == n - 1 {
-            need += u128::from(problem.last_stage_bytes);
-        }
-        need <= u128::from(nodes[stage].available_ram)
-    };
-    let time = |stage: usize, from: usize, to: usize| (cost[to] - cost[from]) / nodes[stage].speed;
 
     // best[s][l]: the best way to give the first `l` layers to the first
     // `s + 1` nodes, as (slowest stage, sum of squared stage times) compared
-    // in that order.
+    // in that order. `f64::NEG_INFINITY` marks unreachable states.
     type Score = (f64, f64);
+    const UNREACHABLE: Score = (f64::NEG_INFINITY, f64::NEG_INFINITY);
     let better = |a: Score, b: Score| {
         let eps = 1e-12 * a.0.abs().max(b.0.abs()).max(1.0);
         if (a.0 - b.0).abs() > eps {
@@ -136,33 +135,272 @@ pub fn assign_layers(problem: &LayerProblem<'_>) -> DistributedResult<Vec<Range<
             a.1 < b.1 - 1e-12 * a.1.abs().max(b.1.abs()).max(1.0)
         }
     };
-    let mut best: Vec<Vec<Option<(Score, usize)>>> = vec![vec![None; layers + 1]; n];
-    for (l, slot) in best[0].iter_mut().enumerate().skip(1) {
-        if fits(0, 0, l) {
-            let t = time(0, 0, l);
-            *slot = Some(((t, t * t), 0));
+
+    if n == 2 {
+        let total_bytes: u128 = problem
+            .layer_bytes
+            .iter()
+            .fold(0u128, |acc, &b| acc + u128::from(b));
+        let total_cost: f64 = match problem.layer_cost {
+            Some(c) => c.iter().sum(),
+            None => layers as f64,
+        };
+        let first_extra = u128::from(problem.first_stage_bytes);
+        let last_extra = u128::from(problem.last_stage_bytes);
+        let ram0 = u128::from(nodes[0].available_ram);
+        let ram1 = u128::from(nodes[1].available_ram);
+        let speed0 = nodes[0].speed;
+        let speed1 = nodes[1].speed;
+
+        let mut left_bytes = 0u128;
+        let mut left_cost = 0.0f64;
+        let mut best: Option<(Score, usize)> = None;
+        for k in 1..layers {
+            left_bytes += u128::from(problem.layer_bytes[k - 1]);
+            left_cost += problem.layer_cost.map_or(1.0, |c| c[k - 1]);
+            if left_bytes + first_extra <= ram0 && (total_bytes - left_bytes) + last_extra <= ram1 {
+                let t0 = left_cost / speed0;
+                let t1 = (total_cost - left_cost) / speed1;
+                let cand = (t0.max(t1), t0 * t0 + t1 * t1);
+                if best.is_none_or(|(cur, _)| better(cand, cur)) {
+                    best = Some((cand, k));
+                }
+            }
+        }
+        return match best {
+            Some((_, k)) => Ok(vec![0..k, k..layers]),
+            None => {
+                let total = total_bytes + first_extra + last_extra;
+                let ram = ram0 + ram1;
+                config(format!(
+                    "the model's {total} bytes of weights do not fit these {n} nodes in this order \
+                     ({ram} bytes in total, and every node must hold at least one layer)"
+                ))
+            }
+        };
+    }
+
+    // Prefix sums make any stage's memory and cost O(1). Use stack arrays for
+    // typical cluster sizes (layers <= 128) and u64 when total bytes fit.
+    const STACK_LAYERS: usize = 128;
+    const STACK_PREFIX: usize = STACK_LAYERS + 1;
+    const STACK_BACKPTRS: usize = 2048;
+
+    #[allow(clippy::large_enum_variant)]
+    enum PrefixBytes {
+        StackU64([u64; STACK_PREFIX]),
+        U64(Vec<u64>),
+        U128(Vec<u128>),
+    }
+    impl PrefixBytes {
+        fn range(&self, from: usize, to: usize) -> u128 {
+            match self {
+                Self::StackU64(p) => u128::from(p[to] - p[from]),
+                Self::U64(p) => u128::from(p[to] - p[from]),
+                Self::U128(p) => p[to] - p[from],
+            }
+        }
+        fn total(&self, layers: usize) -> u128 {
+            match self {
+                Self::StackU64(p) => u128::from(p[layers]),
+                Self::U64(p) => u128::from(p[layers]),
+                Self::U128(p) => p[layers],
+            }
         }
     }
-    for s in 1..n {
-        for l in (s + 1)..=layers {
-            for k in s..l {
-                let Some((prev, _)) = best[s - 1][k] else {
+
+    let fits_u64 = problem
+        .layer_bytes
+        .iter()
+        .try_fold(0u64, |acc, &b| acc.checked_add(b))
+        .is_some();
+    let bytes = if fits_u64 && layers <= STACK_LAYERS {
+        let mut p = [0u64; STACK_PREFIX];
+        let mut acc = 0u64;
+        for (slot, &b) in p[1..=layers].iter_mut().zip(problem.layer_bytes) {
+            acc += b;
+            *slot = acc;
+        }
+        PrefixBytes::StackU64(p)
+    } else if fits_u64 {
+        let mut p = Vec::with_capacity(layers + 1);
+        p.push(0u64);
+        let mut acc = 0u64;
+        for &b in problem.layer_bytes {
+            acc += b;
+            p.push(acc);
+        }
+        PrefixBytes::U64(p)
+    } else {
+        let mut p = Vec::with_capacity(layers + 1);
+        p.push(0u128);
+        let mut acc = 0u128;
+        for &b in problem.layer_bytes {
+            acc += u128::from(b);
+            p.push(acc);
+        }
+        PrefixBytes::U128(p)
+    };
+
+    #[allow(clippy::large_enum_variant)]
+    enum PrefixCost {
+        None,
+        Stack([f64; STACK_PREFIX]),
+        Heap(Vec<f64>),
+    }
+    impl PrefixCost {
+        fn range(&self, from: usize, to: usize) -> f64 {
+            match self {
+                Self::None => (to - from) as f64,
+                Self::Stack(p) => p[to] - p[from],
+                Self::Heap(p) => p[to] - p[from],
+            }
+        }
+    }
+
+    let cost = match problem.layer_cost {
+        None => PrefixCost::None,
+        Some(c) if layers <= STACK_LAYERS => {
+            let mut p = [0.0f64; STACK_PREFIX];
+            let mut acc = 0.0f64;
+            for (slot, &v) in p[1..=layers].iter_mut().zip(c) {
+                acc += v;
+                *slot = acc;
+            }
+            PrefixCost::Stack(p)
+        }
+        Some(c) => {
+            let mut p = Vec::with_capacity(layers + 1);
+            p.push(0.0f64);
+            let mut acc = 0.0f64;
+            for &v in c {
+                acc += v;
+                p.push(acc);
+            }
+            PrefixCost::Heap(p)
+        }
+    };
+
+    let fits = |stage: usize, from: usize, to: usize| -> bool {
+        let mut need = bytes.range(from, to);
+        if stage == 0 {
+            need += u128::from(problem.first_stage_bytes);
+        }
+        if stage == n - 1 {
+            need += u128::from(problem.last_stage_bytes);
+        }
+        need <= u128::from(nodes[stage].available_ram)
+    };
+    let time = |stage: usize, from: usize, to: usize| cost.range(from, to) / nodes[stage].speed;
+
+    // Each stage holds at least 1 layer, so stage s only considers ending layer
+    // l in (s + 1)..=(s + span), where span = layers - n + 1.
+    let span = layers - n + 1;
+    let mut dp_stack = [UNREACHABLE; STACK_LAYERS];
+    let mut dp_heap = Vec::new();
+    let dp: &mut [Score] = if span <= STACK_LAYERS {
+        &mut dp_stack[..span]
+    } else {
+        dp_heap.resize(span, UNREACHABLE);
+        &mut dp_heap[..span]
+    };
+    for (idx, slot) in dp.iter_mut().enumerate() {
+        let l = idx + 1;
+        if fits(0, 0, l) {
+            let t = time(0, 0, l);
+            *slot = (t, t * t);
+        }
+    }
+
+    // Store backpointers only for interior stages (1..n - 1), using a stack
+    // buffer for common cluster sizes and the narrowest integer type otherwise.
+    #[allow(clippy::large_enum_variant)]
+    enum BackPointers {
+        StackU8([u8; STACK_BACKPTRS]),
+        U8(Vec<u8>),
+        U16(Vec<u16>),
+        Usize(Vec<usize>),
+    }
+    impl BackPointers {
+        fn new(len: usize, layers: usize) -> Self {
+            if layers <= u8::MAX as usize && len <= STACK_BACKPTRS {
+                Self::StackU8([0u8; STACK_BACKPTRS])
+            } else if layers <= u8::MAX as usize {
+                Self::U8(vec![0u8; len])
+            } else if layers <= u16::MAX as usize {
+                Self::U16(vec![0u16; len])
+            } else {
+                Self::Usize(vec![0usize; len])
+            }
+        }
+        fn set(&mut self, index: usize, value: usize) {
+            match self {
+                Self::StackU8(v) => v[index] = value as u8,
+                Self::U8(v) => v[index] = value as u8,
+                Self::U16(v) => v[index] = value as u16,
+                Self::Usize(v) => v[index] = value,
+            }
+        }
+        fn get(&self, index: usize) -> usize {
+            match self {
+                Self::StackU8(v) => usize::from(v[index]),
+                Self::U8(v) => usize::from(v[index]),
+                Self::U16(v) => usize::from(v[index]),
+                Self::Usize(v) => v[index],
+            }
+        }
+    }
+
+    let mut parents = BackPointers::new((n - 2) * span, layers);
+    for s in 1..n - 1 {
+        let row_off = (s - 1) * span;
+        // Iterate high-to-low so reads of dp[0..=idx] still see stage s - 1.
+        for idx in (0..span).rev() {
+            let l = s + 1 + idx;
+            let mut cur = UNREACHABLE;
+            let mut cur_k = 0usize;
+            for (k_idx, &prev) in dp.iter().enumerate().take(idx + 1) {
+                if prev.0 == f64::NEG_INFINITY {
                     continue;
-                };
+                }
+                let k = s + k_idx;
                 if !fits(s, k, l) {
                     continue;
                 }
                 let t = time(s, k, l);
                 let candidate = (prev.0.max(t), prev.1 + t * t);
-                if best[s][l].is_none_or(|(cur, _)| better(candidate, cur)) {
-                    best[s][l] = Some((candidate, k));
+                if cur.0 == f64::NEG_INFINITY || better(candidate, cur) {
+                    cur = candidate;
+                    cur_k = k;
                 }
             }
+            dp[idx] = cur;
+            parents.set(row_off + idx, cur_k);
         }
     }
 
-    if best[n - 1][layers].is_none() {
-        let total: u128 = bytes[layers]
+    // Final stage only needs l == layers.
+    let mut best_final = UNREACHABLE;
+    let mut last_k = 0usize;
+    let s = n - 1;
+    for (k_idx, &prev) in dp.iter().enumerate() {
+        if prev.0 == f64::NEG_INFINITY {
+            continue;
+        }
+        let k = s + k_idx;
+        if !fits(s, k, layers) {
+            continue;
+        }
+        let t = time(s, k, layers);
+        let candidate = (prev.0.max(t), prev.1 + t * t);
+        if best_final.0 == f64::NEG_INFINITY || better(candidate, best_final) {
+            best_final = candidate;
+            last_k = k;
+        }
+    }
+
+    if best_final.0 == f64::NEG_INFINITY {
+        let total: u128 = bytes.total(layers)
             + u128::from(problem.first_stage_bytes)
             + u128::from(problem.last_stage_bytes);
         let ram: u128 = nodes.iter().map(|s| u128::from(s.available_ram)).sum();
@@ -175,11 +413,14 @@ pub fn assign_layers(problem: &LayerProblem<'_>) -> DistributedResult<Vec<Range<
     // Walk the choices back to ranges.
     let mut ranges = vec![0..0; n];
     let mut end = layers;
-    for s in (0..n).rev() {
-        let (_, start) = best[s][end].expect("every state on the optimal path was reached");
+    ranges[n - 1] = last_k..end;
+    end = last_k;
+    for s in (1..n - 1).rev() {
+        let start = parents.get((s - 1) * span + (end - (s + 1)));
         ranges[s] = start..end;
         end = start;
     }
+    ranges[0] = 0..end;
     Ok(ranges)
 }
 

@@ -1,0 +1,19 @@
+{
+  "title": "Reduce allocations in GUI protected-path checks",
+  "objective": "Reduce requested heap bytes in path_guard.rs without changing system directory protection, private home path protection, or case-sensitive vs case-insensitive matching.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-gui/src-tauri/src/path_guard.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/gui-protected-paths/check.py",
+    "challenges/gui-protected-paths/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/gui-protected-paths/check.py"
+  ],
+  "timeoutMs": 30000
+}

@@ -8,6 +8,7 @@ mod inference;
 mod jobs;
 mod logging;
 mod models;
+mod path_guard;
 mod paths;
 mod secrets;
 mod settings;

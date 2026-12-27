@@ -1,6 +1,60 @@
 //! Off-subject firing/KL audit and anchor regression gates.
 
+use super::gates_math::{
+    self, AnchorInputs, AnchorThresholds, GateMathError, OffSubjectThresholds, ProbeObservation,
+};
 use super::*;
+
+impl From<GateMathError> for ContinualGuardError {
+    fn from(err: GateMathError) -> Self {
+        match err {
+            GateMathError::InsufficientProbes { provided, required } => {
+                Self::InsufficientProbes { provided, required }
+            }
+            GateMathError::InvalidMetric { metric, detail } => {
+                Self::InvalidMetric { metric, detail }
+            }
+            GateMathError::OffSubjectAuditFailed {
+                max_kl,
+                max_kl_limit,
+                mean_kl,
+                mean_kl_limit,
+                firing_rate,
+                firing_rate_limit,
+                firing_drift,
+                firing_drift_limit,
+                fired_probes,
+                total_probes,
+            } => Self::OffSubjectAuditFailed {
+                max_kl,
+                max_kl_limit,
+                mean_kl,
+                mean_kl_limit,
+                firing_rate,
+                firing_rate_limit,
+                firing_drift,
+                firing_drift_limit,
+                fired_probes,
+                total_probes,
+            },
+            GateMathError::AnchorRegression {
+                sample_count,
+                min_samples,
+                loss_delta,
+                max_loss_increase,
+                accuracy_drop,
+                max_accuracy_drop,
+            } => Self::AnchorRegression {
+                sample_count,
+                min_samples,
+                loss_delta,
+                max_loss_increase,
+                accuracy_drop,
+                max_accuracy_drop,
+            },
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Off-Subject Firing / KL Audit & Anchor Regression Gates
@@ -12,63 +66,7 @@ pub fn kl_divergence_from_logits(
     base_logits: &[f32],
     edited_logits: &[f32],
 ) -> Result<f64, ContinualGuardError> {
-    if base_logits.is_empty() || base_logits.len() != edited_logits.len() {
-        return Err(ContinualGuardError::InvalidMetric {
-            metric: "logits",
-            detail: format!(
-                "non-empty matching logit slices required (got {} vs {})",
-                base_logits.len(),
-                edited_logits.len()
-            ),
-        });
-    }
-    if base_logits.iter().any(|v| !v.is_finite()) || edited_logits.iter().any(|v| !v.is_finite()) {
-        return Err(ContinualGuardError::InvalidMetric {
-            metric: "logits",
-            detail: "non-finite logit value encountered".into(),
-        });
-    }
-
-    let max_b = base_logits
-        .iter()
-        .copied()
-        .map(f64::from)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let max_e = edited_logits
-        .iter()
-        .copied()
-        .map(f64::from)
-        .fold(f64::NEG_INFINITY, f64::max);
-
-    let lse_b = max_b
-        + base_logits
-            .iter()
-            .map(|&v| (f64::from(v) - max_b).exp())
-            .sum::<f64>()
-            .ln();
-    let lse_e = max_e
-        + edited_logits
-            .iter()
-            .map(|&v| (f64::from(v) - max_e).exp())
-            .sum::<f64>()
-            .ln();
-
-    let mut kl = 0.0f64;
-    for (&b, &e) in base_logits.iter().zip(edited_logits.iter()) {
-        let log_p = f64::from(b) - lse_b;
-        let log_q = f64::from(e) - lse_e;
-        let p = log_p.exp();
-        if p > 0.0 {
-            kl += p * (log_p - log_q);
-        }
-    }
-    if !kl.is_finite() {
-        return Err(ContinualGuardError::InvalidMetric {
-            metric: "kl_divergence",
-            detail: "computed non-finite KL divergence".into(),
-        });
-    }
-    Ok(kl.max(0.0))
+    gates_math::kl_divergence_from_logits(base_logits, edited_logits).map_err(Into::into)
 }
 
 /// Evaluation outcome for one off-subject probe prompt.
@@ -106,84 +104,32 @@ pub fn evaluate_off_subject_gate(
     suite: &OffSubjectSuite,
     config: &ContinualGuardConfig,
 ) -> Result<OffSubjectReport, ContinualGuardError> {
-    let required = config.min_off_subject_probes.max(1);
-    let total_probes = suite.outcomes.len();
-    if total_probes < required {
-        return Err(ContinualGuardError::InsufficientProbes {
-            provided: total_probes,
-            required,
-        });
-    }
-    if !suite.baseline_firing_rate.is_finite() || !(0.0..=1.0).contains(&suite.baseline_firing_rate)
-    {
-        return Err(ContinualGuardError::InvalidMetric {
-            metric: "baseline_firing_rate",
-            detail: format!(
-                "must be finite in [0, 1], got {}",
-                suite.baseline_firing_rate
-            ),
-        });
-    }
-
-    let mut max_kl = 0.0f64;
-    let mut sum_kl = 0.0f64;
-    let mut fired_probes = 0usize;
-
-    for probe in &suite.outcomes {
-        if !probe.kl_divergence.is_finite() || probe.kl_divergence < 0.0 {
-            return Err(ContinualGuardError::InvalidMetric {
-                metric: "probe.kl_divergence",
-                detail: format!("probe `{}` had KL {}", probe.probe_id, probe.kl_divergence),
-            });
-        }
-        if !probe.firing_magnitude.is_finite() || probe.firing_magnitude < 0.0 {
-            return Err(ContinualGuardError::InvalidMetric {
-                metric: "probe.firing_magnitude",
-                detail: format!(
-                    "probe `{}` had firing_magnitude {}",
-                    probe.probe_id, probe.firing_magnitude
-                ),
-            });
-        }
-        max_kl = max_kl.max(probe.kl_divergence);
-        sum_kl += probe.kl_divergence;
-        if probe.firing_magnitude > config.firing_magnitude_threshold
-            || probe.kl_divergence > config.firing_kl_threshold
-        {
-            fired_probes += 1;
-        }
-    }
-
-    let mean_kl = sum_kl / total_probes as f64;
-    let firing_rate = fired_probes as f64 / total_probes as f64;
-    let firing_rate_drift = (firing_rate - suite.baseline_firing_rate).max(0.0);
-
-    if max_kl > config.max_probe_kl
-        || mean_kl > config.max_mean_kl
-        || firing_rate > config.max_off_subject_firing_rate
-        || firing_rate_drift > config.max_firing_rate_drift
-    {
-        return Err(ContinualGuardError::OffSubjectAuditFailed {
-            max_kl,
-            max_kl_limit: config.max_probe_kl,
-            mean_kl,
-            mean_kl_limit: config.max_mean_kl,
-            firing_rate,
-            firing_rate_limit: config.max_off_subject_firing_rate,
-            firing_drift: firing_rate_drift,
-            firing_drift_limit: config.max_firing_rate_drift,
-            fired_probes,
-            total_probes,
-        });
-    }
-
+    let thresholds = OffSubjectThresholds {
+        min_off_subject_probes: config.min_off_subject_probes,
+        max_probe_kl: config.max_probe_kl,
+        max_mean_kl: config.max_mean_kl,
+        firing_magnitude_threshold: config.firing_magnitude_threshold,
+        firing_kl_threshold: config.firing_kl_threshold,
+        max_off_subject_firing_rate: config.max_off_subject_firing_rate,
+        max_firing_rate_drift: config.max_firing_rate_drift,
+    };
+    let observations = suite.outcomes.iter().map(|probe| ProbeObservation {
+        probe_id: probe.probe_id.as_str(),
+        kl_divergence: probe.kl_divergence,
+        firing_magnitude: probe.firing_magnitude,
+    });
+    let summary = gates_math::evaluate_off_subject_gate(
+        suite.baseline_firing_rate,
+        observations,
+        &thresholds,
+    )?;
     Ok(OffSubjectReport {
-        total_probes,
-        fired_probes,
-        firing_rate,
-        firing_rate_drift,
-        max_kl,
-        mean_kl,
+        total_probes: summary.total_probes,
+        fired_probes: summary.fired_probes,
+        firing_rate: summary.firing_rate,
+        firing_rate_drift: summary.firing_rate_drift,
+        max_kl: summary.max_kl,
+        mean_kl: summary.mean_kl,
     })
 }
 
@@ -210,49 +156,23 @@ pub fn evaluate_anchor_gate(
     metrics: &AnchorMetrics,
     config: &ContinualGuardConfig,
 ) -> Result<AnchorReport, ContinualGuardError> {
-    for (name, val) in [
-        ("baseline_loss", metrics.baseline_loss),
-        ("post_loss", metrics.post_loss),
-        ("baseline_accuracy", metrics.baseline_accuracy),
-        ("post_accuracy", metrics.post_accuracy),
-    ] {
-        if !val.is_finite() {
-            return Err(ContinualGuardError::InvalidMetric {
-                metric: name,
-                detail: format!("non-finite value {val}"),
-            });
-        }
-    }
-    if !(0.0..=1.0).contains(&metrics.baseline_accuracy)
-        || !(0.0..=1.0).contains(&metrics.post_accuracy)
-    {
-        return Err(ContinualGuardError::InvalidMetric {
-            metric: "anchor_accuracy",
-            detail: "accuracy values must lie in [0.0, 1.0]".into(),
-        });
-    }
-
-    let loss_delta = metrics.post_loss - metrics.baseline_loss;
-    let accuracy_drop = metrics.baseline_accuracy - metrics.post_accuracy;
-
-    if metrics.sample_count < config.min_anchor_samples
-        || loss_delta > config.max_anchor_loss_increase
-        || accuracy_drop > config.max_anchor_accuracy_drop
-    {
-        return Err(ContinualGuardError::AnchorRegression {
-            sample_count: metrics.sample_count,
-            min_samples: config.min_anchor_samples,
-            loss_delta,
-            max_loss_increase: config.max_anchor_loss_increase,
-            accuracy_drop,
-            max_accuracy_drop: config.max_anchor_accuracy_drop,
-        });
-    }
-
-    Ok(AnchorReport {
+    let inputs = AnchorInputs {
         sample_count: metrics.sample_count,
-        loss_delta,
-        accuracy_drop,
+        baseline_loss: metrics.baseline_loss,
+        post_loss: metrics.post_loss,
+        baseline_accuracy: metrics.baseline_accuracy,
+        post_accuracy: metrics.post_accuracy,
+    };
+    let thresholds = AnchorThresholds {
+        min_anchor_samples: config.min_anchor_samples,
+        max_anchor_loss_increase: config.max_anchor_loss_increase,
+        max_anchor_accuracy_drop: config.max_anchor_accuracy_drop,
+    };
+    let summary = gates_math::evaluate_anchor_gate(&inputs, &thresholds)?;
+    Ok(AnchorReport {
+        sample_count: summary.sample_count,
+        loss_delta: summary.loss_delta,
+        accuracy_drop: summary.accuracy_drop,
     })
 }
 

@@ -22,6 +22,7 @@ mod finetune;
 mod model;
 mod repetition;
 mod stream;
+mod word_split;
 mod words;
 
 pub use aligner::{Qwen3ForcedAligner, WordTiming};

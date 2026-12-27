@@ -162,6 +162,23 @@ pub fn read_wav(bytes: &[u8]) -> Result<Wav> {
         )));
     }
 
+    let bytes_per_sample = match (tag, bits) {
+        (FORMAT_PCM, 8) => 1usize,
+        (FORMAT_PCM, 16) => 2,
+        (FORMAT_PCM, 24) => 3,
+        (FORMAT_PCM, 32) | (FORMAT_FLOAT, 32) => 4,
+        _ => {
+            return Err(audio_error(format!(
+                "unsupported sample format (tag {tag}, {bits} bits): expected 8, 16, 24 or \
+                 32-bit PCM, or 32-bit float"
+            )));
+        }
+    };
+    let channels_usize = usize::from(channels);
+    let frame_bytes = bytes_per_sample * channels_usize;
+    let whole_bytes = (data.len() / frame_bytes) * frame_bytes;
+    let data = &data[..whole_bytes];
+
     let samples: Vec<f32> = match (tag, bits) {
         (FORMAT_PCM, 8) => data
             .iter()
@@ -194,17 +211,8 @@ pub fn read_wav(bytes: &[u8]) -> Result<Wav> {
             .iter()
             .map(|c| f32::from_le_bytes(*c))
             .collect(),
-        _ => {
-            return Err(audio_error(format!(
-                "unsupported sample format (tag {tag}, {bits} bits): expected 8, 16, 24 or \
-                 32-bit PCM, or 32-bit float"
-            )));
-        }
+        _ => unreachable!("sample format validated above"),
     };
-    let channels_usize = usize::from(channels);
-    let whole = samples.len() - samples.len() % channels_usize;
-    let mut samples = samples;
-    samples.truncate(whole);
     Ok(Wav {
         sample_rate,
         channels,

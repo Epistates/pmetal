@@ -1,0 +1,17 @@
+{
+  "title": "Reduce CQT basis synthesis allocations",
+  "objective": "Minimize requested heap bytes while building the constant-Q transform basis (per-octave plan, window lengths, normalisation scales, and the complex kernel bank with its transposed matrix) across BigVGAN-v2, speech, and music configs, preserving <=1e-6 parity with an independent f64 reference, unit L1 kernel norms, fail-closed validation, and zero leaked heap bytes.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-vocoder/src/audio/cqt_basis.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/vocoder-cqt-basis/check.py",
+    "challenges/vocoder-cqt-basis/probe.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal-vocoder", "revision": "0.10.0" }
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/vocoder-cqt-basis/check.py"],
+  "timeoutMs": 30000
+}

@@ -1,0 +1,19 @@
+{
+  "title": "Reduce allocations for LoRA target matching and key translation",
+  "objective": "Reduce requested heap bytes across target_match helpers without changing VLM scope toggles, dot-boundary target matching, MoE router/expert exclusion, canonical module spelling, or PEFT/legacy adapter key translation.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-lora/src/target_match.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/lora-target-match/check.py",
+    "challenges/lora-target-match/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/lora-target-match/check.py"
+  ],
+  "timeoutMs": 30000
+}

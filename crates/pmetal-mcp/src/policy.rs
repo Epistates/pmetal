@@ -12,7 +12,9 @@
 //! temporary directory, the model cache, and whatever `PMETAL_MCP_ROOTS` adds
 //! (a `:`-separated list).
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+
+use crate::path_check;
 
 /// The environment variable that adds allowed roots.
 pub const ROOTS_ENV: &str = "PMETAL_MCP_ROOTS";
@@ -49,7 +51,10 @@ impl PathPolicy {
 
     /// A policy with exactly these roots, relative paths resolved against `cwd`.
     pub fn new(cwd: PathBuf, roots: Vec<PathBuf>) -> Self {
-        let roots = roots.into_iter().map(|r| resolve(&r, &cwd)).collect();
+        let roots = roots
+            .into_iter()
+            .map(|r| path_check::resolve(&r, &cwd))
+            .collect();
         Self { roots, cwd }
     }
 
@@ -65,7 +70,7 @@ impl PathPolicy {
         let mut roots = self.roots.clone();
         roots.extend(
             more.into_iter()
-                .map(|r| resolve(&r, &self.cwd))
+                .map(|r| path_check::resolve(&r, &self.cwd))
                 .filter(|r| r.parent().is_some()),
         );
         Self {
@@ -78,90 +83,30 @@ impl PathPolicy {
     ///
     /// `field` names the parameter for the error.
     pub fn check_path(&self, field: &str, raw: &str) -> Result<PathBuf, String> {
-        if raw.is_empty() {
-            return Err(format!("{field}: the path is empty"));
-        }
-        if raw.contains('\0') {
-            return Err(format!("{field}: the path contains a NUL byte"));
-        }
-        let resolved = resolve(&pmetal_core::paths::expand_home(raw), &self.cwd);
-        if self.roots.iter().any(|root| resolved.starts_with(root)) {
-            Ok(resolved)
-        } else {
-            Err(format!(
-                "{field}: {} is outside the directories this server may use ({}). \
-                 Set {ROOTS_ENV} to a `:`-separated list of directories to allow more",
-                resolved.display(),
-                self.roots
-                    .iter()
-                    .map(|r| r.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))
-        }
+        let expanded = pmetal_core::paths::expand_home(raw);
+        path_check::check_path_against_roots(
+            field,
+            raw,
+            &expanded,
+            &self.cwd,
+            &self.roots,
+            ROOTS_ENV,
+        )
     }
 
     /// A model or dataset reference: a Hub ID kept as it is, or a path that is
     /// checked and made absolute.
     pub fn check_reference(&self, field: &str, raw: &str) -> Result<String, String> {
-        if raw.is_empty() {
-            return Err(format!("{field}: the reference is empty"));
-        }
-        if raw.contains('\0') {
-            return Err(format!("{field}: the reference contains a NUL byte"));
-        }
-        if looks_like_path(raw) || self.cwd.join(raw).exists() {
-            return self.check_path(field, raw).map(|p| p.display().to_string());
-        }
-        if is_hub_id(raw) {
-            Ok(raw.to_string())
-        } else {
-            Err(format!(
-                "{field}: `{raw}` is neither a Hugging Face ID (`owner/name`) nor a path that exists"
-            ))
-        }
+        let expanded = pmetal_core::paths::expand_home(raw);
+        path_check::check_reference_against_roots(
+            field,
+            raw,
+            &expanded,
+            &self.cwd,
+            &self.roots,
+            ROOTS_ENV,
+        )
     }
-}
-
-/// Whether `raw` is spelled as a path rather than a Hub ID.
-fn looks_like_path(raw: &str) -> bool {
-    raw.starts_with('/')
-        || raw.starts_with("./")
-        || raw.starts_with("../")
-        || raw.starts_with('~')
-        || raw == "."
-        || raw == ".."
-}
-
-/// `owner/name`, with an optional `:QUANT` selector for one quantization of a
-/// GGUF repository (`org/model-GGUF:Q4_K_M`), of the characters the Hub allows.
-/// `.` and `..` are not names. This is what the `pmetal` commands take as a Hub
-/// model: a string without the owner is read as a path.
-fn is_hub_id(raw: &str) -> bool {
-    let (id, quant) = pmetal_hub::split_quant_selector(raw);
-    let valid = |part: &str| {
-        !part.is_empty()
-            && part != "."
-            && part != ".."
-            && !part.starts_with('-')
-            && part
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    };
-    if raw.contains(':') && quant.is_none() {
-        return false;
-    }
-    if quant.is_some_and(|q| {
-        !q.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-    }) {
-        return false;
-    }
-    let mut parts = id.split('/');
-    matches!(
-        (parts.next(), parts.next(), parts.next()),
-        (Some(owner), Some(name), None) if valid(owner) && valid(name)
-    )
 }
 
 /// The directory a client's root names: a `file://` URI (as MCP roots are), on
@@ -191,44 +136,6 @@ pub fn root_uri_to_path(uri: &str) -> Option<PathBuf> {
     }
     let decoded = String::from_utf8(out).ok()?;
     (!decoded.contains('\0')).then(|| PathBuf::from(decoded))
-}
-
-/// `path` made absolute against `cwd`, with `.` and `..` removed and symlinks
-/// followed as far as the path exists.
-fn resolve(path: &Path, cwd: &Path) -> PathBuf {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
-    };
-    let mut lexical = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::ParentDir => {
-                lexical.pop();
-            }
-            Component::CurDir => {}
-            other => lexical.push(other.as_os_str()),
-        }
-    }
-    // Follow symlinks on the deepest part that exists, then put the rest back:
-    // a link inside an allowed root that points out of it must not pass.
-    let mut existing = lexical.as_path();
-    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
-    loop {
-        if let Ok(real) = existing.canonicalize() {
-            let mut out = real;
-            out.extend(tail.iter().rev());
-            return out;
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                tail.push(name);
-                existing = parent;
-            }
-            _ => return lexical,
-        }
-    }
 }
 
 #[cfg(test)]

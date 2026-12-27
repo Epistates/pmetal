@@ -15,7 +15,11 @@
 //! }
 //! ```
 
-use std::fmt::Write;
+use std::fmt::{self, Write};
+
+/// Inline buffer capacity for zero-realloc construction of typical ANE MIL kernels.
+/// Programs exceeding this threshold spill seamlessly into a heap `String`.
+const INLINE_CAP: usize = 32 * 1024;
 
 /// MIL program header with build info matching the ANE reference.
 /// Note: MIL dict literals require double-brace wrapping: `dict<K,V>({{k1,v1},{k2,v2}})`.
@@ -38,9 +42,104 @@ const CONV_CONST: &str = concat!(
     "        int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n",
 );
 
+struct MilBuf {
+    inline: [u8; INLINE_CAP],
+    inline_len: usize,
+    spilled: Option<String>,
+}
+
+impl MilBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [0u8; INLINE_CAP],
+            inline_len: 0,
+            spilled: None,
+        }
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        if let Some(ref mut buf) = self.spilled {
+            buf.push_str(s);
+            return;
+        }
+        let bytes = s.as_bytes();
+        let new_len = self.inline_len + bytes.len();
+        if new_len <= INLINE_CAP {
+            self.inline[self.inline_len..new_len].copy_from_slice(bytes);
+            self.inline_len = new_len;
+        } else {
+            self.spill_and_push(s);
+        }
+    }
+
+    #[cold]
+    fn spill_and_push(&mut self, s: &str) {
+        let needed = self.inline_len + s.len();
+        let cap = needed.max(INLINE_CAP * 2);
+        let mut buf = String::with_capacity(cap);
+        let prefix = std::str::from_utf8(&self.inline[..self.inline_len])
+            .expect("MIL builder only writes valid UTF-8");
+        buf.push_str(prefix);
+        buf.push_str(s);
+        self.spilled = Some(buf);
+    }
+
+    #[inline]
+    fn push(&mut self, ch: char) {
+        let mut tmp = [0u8; 4];
+        self.push_str(ch.encode_utf8(&mut tmp));
+    }
+
+    fn into_string_with_footer(self, footer_a: &str, outputs: &[&str]) -> String {
+        const FOOTER_END: &str = ");\n}\n";
+        let mut extra = footer_a.len() + FOOTER_END.len();
+        for (i, name) in outputs.iter().enumerate() {
+            if i > 0 {
+                extra += 2;
+            }
+            extra += name.len();
+        }
+        let mut out = if let Some(mut buf) = self.spilled {
+            buf.reserve_exact(extra);
+            buf
+        } else {
+            let mut buf = String::with_capacity(self.inline_len + extra);
+            let prefix = std::str::from_utf8(&self.inline[..self.inline_len])
+                .expect("MIL builder only writes valid UTF-8");
+            buf.push_str(prefix);
+            buf
+        };
+        out.push_str(footer_a);
+        for (i, name) in outputs.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(name);
+        }
+        out.push_str(FOOTER_END);
+        out
+    }
+}
+
+impl Write for MilBuf {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_char(&mut self, c: char) -> fmt::Result {
+        self.push(c);
+        Ok(())
+    }
+}
+
 /// A MIL program under construction.
 pub struct MilProgram {
-    text: String,
+    text: MilBuf,
     var_counter: usize,
 }
 
@@ -49,14 +148,14 @@ impl MilProgram {
     ///
     /// Input is `tensor<fp16, [1, C, 1, S]> x`.
     pub fn new(input_channels: usize, seq_len: usize) -> Self {
-        let mut text = String::with_capacity(8192);
+        let mut text = MilBuf::new();
         text.push_str(MIL_HEADER);
         writeln!(
             text,
             "    func main<ios18>(tensor<fp16, [1, {}, 1, {}]> x) {{",
             input_channels, seq_len
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
         Self {
             text,
             var_counter: 0,
@@ -68,14 +167,14 @@ impl MilProgram {
     /// Input is `tensor<fp32, [1, C, 1, S]> x`. Used for dynamic weight
     /// pipeline where activations + weights are packed in fp32 IOSurfaces.
     pub fn new_fp32(input_channels: usize, spatial: usize) -> Self {
-        let mut text = String::with_capacity(16384);
+        let mut text = MilBuf::new();
         text.push_str(MIL_HEADER);
         writeln!(
             text,
             "    func main<ios18>(tensor<fp32, [1, {}, 1, {}]> x) {{",
             input_channels, spatial
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
         Self {
             text,
             var_counter: 0,
@@ -93,14 +192,19 @@ impl MilProgram {
             inputs.windows(2).all(|w| w[0].0 < w[1].0),
             "inputs must be named in alphabetical order"
         );
-        let mut text = String::with_capacity(65536);
+        let mut text = MilBuf::new();
         text.push_str(MIL_HEADER);
-        let params: Vec<String> = inputs
-            .iter()
-            .map(|(name, shape)| format!("tensor<fp16, {}> {}", format_shape(shape), name))
-            .collect();
-        writeln!(text, "    func main<ios18>({}) {{", params.join(", "))
-            .expect("fmt::Write for String is infallible");
+        text.push_str("    func main<ios18>(");
+        for (i, (name, shape)) in inputs.iter().enumerate() {
+            if i > 0 {
+                text.push_str(", ");
+            }
+            text.push_str("tensor<fp16, ");
+            write_shape(&mut text, shape);
+            text.push_str("> ");
+            text.push_str(name);
+        }
+        text.push_str(") {\n");
         Self {
             text,
             var_counter: 0,
@@ -119,33 +223,41 @@ impl MilProgram {
         data_path: &str,
         scale_path: &str,
     ) {
-        let shape_str = format_shape(shape);
-        let scale_shape = format_shape(&[shape[0], 1, 1, 1]);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
+        self.text.push_str("> ");
+        self.text.push_str(name);
+        self.text
+            .push_str(" = constexpr_blockwise_shift_scale(data=tensor<int8, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {shape_str}> {name} = constexpr_blockwise_shift_scale(data=tensor<int8, {shape_str}>(BLOBFILE(path=string(\"{data_path}\"), offset=uint64(64))), scale=tensor<fp16, {scale_shape}>(BLOBFILE(path=string(\"{scale_path}\"), offset=uint64(64))))[name=string(\"{name}\")];"
+            ">(BLOBFILE(path=string(\"{data_path}\"), offset=uint64(64))), scale=tensor<fp16, [{}, 1, 1, 1]>(BLOBFILE(path=string(\"{scale_path}\"), offset=uint64(64))))[name=string(\"{name}\")];",
+            shape[0]
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit a unary op (`exp`, `abs`, `sqrt`, `silu`, ...).
     pub fn emit_unary(&mut self, op: &str, result_name: &str, shape: &[usize], x: &str) {
-        let shape_str = format_shape(shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {shape_str}> {result_name} = {op}(x={x})[name=string(\"{result_name}\")];"
+            "> {result_name} = {op}(x={x})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit a binary elementwise op (`real_div`, `maximum`, ...).
     pub fn emit_binary(&mut self, op: &str, result_name: &str, shape: &[usize], x: &str, y: &str) {
-        let shape_str = format_shape(shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {shape_str}> {result_name} = {op}(x={x},y={y})[name=string(\"{result_name}\")];"
+            "> {result_name} = {op}(x={x},y={y})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit a reduction (`reduce_max`, `reduce_sum`, ...) over `axes_name`.
@@ -158,12 +270,13 @@ impl MilProgram {
         axes_name: &str,
         keep_dims_name: &str,
     ) {
-        let shape_str = format_shape(shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {shape_str}> {result_name} = {op}(x={input},axes={axes_name},keep_dims={keep_dims_name})[name=string(\"{result_name}\")];"
+            "> {result_name} = {op}(x={input},axes={axes_name},keep_dims={keep_dims_name})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit shared conv constants (pad, strides, dilations, groups).
@@ -176,13 +289,19 @@ impl MilProgram {
     /// The `offset=uint64(64)` points to the blob descriptor header (DEADBEEF magic)
     /// at byte 64, which contains the actual data offset (128) in its own fields.
     pub fn emit_weight_const(&mut self, name: &str, shape: &[usize], blob_path: &str) {
-        let shape_str = format_shape(shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
+        self.text.push_str("> ");
+        self.text.push_str(name);
+        self.text.push_str(" = const()[name=string(\"");
+        self.text.push_str(name);
+        self.text.push_str("\"), val=tensor<fp16, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {}> {} = const()[name=string(\"{}\"), val=tensor<fp16, {}>(BLOBFILE(path=string(\"{}\"), offset=uint64(64)))];",
-            shape_str, name, name, shape_str, blob_path
+            ">(BLOBFILE(path=string(\"{blob_path}\"), offset=uint64(64)))];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit a const scalar value.
@@ -192,18 +311,20 @@ impl MilProgram {
             "        {} {} = const()[name=string(\"{}\"), val={}({})];",
             dtype, name, name, dtype, value
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit a const tensor value (inline, not BLOBFILE).
     pub fn emit_tensor_const(&mut self, name: &str, shape: &[usize], dtype: &str, value: &str) {
-        let shape_str = format_shape_dtype(shape, dtype);
-        writeln!(
-            self.text,
-            "        {} {} = const()[name=string(\"{}\"), val={}({})];",
-            shape_str, name, name, shape_str, value
-        )
-        .expect("fmt::Write for String is infallible");
+        self.text.push_str("        ");
+        write_shape_dtype(&mut self.text, shape, dtype);
+        self.text.push(' ');
+        self.text.push_str(name);
+        self.text.push_str(" = const()[name=string(\"");
+        self.text.push_str(name);
+        self.text.push_str("\"), val=");
+        write_shape_dtype(&mut self.text, shape, dtype);
+        writeln!(self.text, "({value})];").expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit a 1x1 convolution (linear layer on ANE).
@@ -214,46 +335,46 @@ impl MilProgram {
         weight_name: &str,
         input_name: &str,
     ) {
-        let shape_str = format_shape(result_shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, result_shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {}> {} = conv(dilations=dl,groups=gr,pad=pd,pad_type=pt,strides=st,weight={},x={})[name=string(\"{}\")];",
-            shape_str, result_name, weight_name, input_name, result_name
+            "> {result_name} = conv(dilations=dl,groups=gr,pad=pd,pad_type=pt,strides=st,weight={weight_name},x={input_name})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit element-wise multiply.
     pub fn emit_mul(&mut self, result_name: &str, shape: &[usize], x: &str, y: &str) {
-        let shape_str = format_shape(shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {}> {} = mul(x={},y={})[name=string(\"{}\")];",
-            shape_str, result_name, x, y, result_name
+            "> {result_name} = mul(x={x},y={y})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit element-wise add.
     pub fn emit_add(&mut self, result_name: &str, shape: &[usize], x: &str, y: &str) {
-        let shape_str = format_shape(shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {}> {} = add(x={},y={})[name=string(\"{}\")];",
-            shape_str, result_name, x, y, result_name
+            "> {result_name} = add(x={x},y={y})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit element-wise subtract.
     pub fn emit_sub(&mut self, result_name: &str, shape: &[usize], x: &str, y: &str) {
-        let shape_str = format_shape(shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {}> {} = sub(x={},y={})[name=string(\"{}\")];",
-            shape_str, result_name, x, y, result_name
+            "> {result_name} = sub(x={x},y={y})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit reduce_sum along specified axes.
@@ -265,24 +386,24 @@ impl MilProgram {
         axes_name: &str,
         keep_dims_name: &str,
     ) {
-        let shape_str = format_shape(shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {}> {} = reduce_sum(x={},axes={},keep_dims={})[name=string(\"{}\")];",
-            shape_str, result_name, input, axes_name, keep_dims_name, result_name
+            "> {result_name} = reduce_sum(x={input},axes={axes_name},keep_dims={keep_dims_name})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit pow operation.
     pub fn emit_pow(&mut self, result_name: &str, shape: &[usize], x: &str, y: &str) {
-        let shape_str = format_shape(shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {}> {} = pow(x={},y={})[name=string(\"{}\")];",
-            shape_str, result_name, x, y, result_name
+            "> {result_name} = pow(x={x},y={y})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit reshape.
@@ -293,13 +414,13 @@ impl MilProgram {
         shape_var: &str,
         input: &str,
     ) {
-        let shape_str = format_shape(shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {}> {} = reshape(shape={},x={})[name=string(\"{}\")];",
-            shape_str, result_name, shape_var, input, result_name
+            "> {result_name} = reshape(shape={shape_var},x={input})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit transpose.
@@ -310,13 +431,13 @@ impl MilProgram {
         perm_var: &str,
         input: &str,
     ) {
-        let shape_str = format_shape(shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {}> {} = transpose(perm={},x={})[name=string(\"{}\")];",
-            shape_str, result_name, perm_var, input, result_name
+            "> {result_name} = transpose(perm={perm_var},x={input})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit matmul.
@@ -329,13 +450,13 @@ impl MilProgram {
         x: &str,
         y: &str,
     ) {
-        let shape_str = format_shape(shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {}> {} = matmul(transpose_x={},transpose_y={},x={},y={})[name=string(\"{}\")];",
-            shape_str, result_name, transpose_x, transpose_y, x, y, result_name
+            "> {result_name} = matmul(transpose_x={transpose_x},transpose_y={transpose_y},x={x},y={y})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit softmax.
@@ -346,24 +467,24 @@ impl MilProgram {
         axis_var: &str,
         input: &str,
     ) {
-        let shape_str = format_shape(shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {}> {} = softmax(axis={},x={})[name=string(\"{}\")];",
-            shape_str, result_name, axis_var, input, result_name
+            "> {result_name} = softmax(axis={axis_var},x={input})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit sigmoid.
     pub fn emit_sigmoid(&mut self, result_name: &str, shape: &[usize], input: &str) {
-        let shape_str = format_shape(shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {}> {} = sigmoid(x={})[name=string(\"{}\")];",
-            shape_str, result_name, input, result_name
+            "> {result_name} = sigmoid(x={input})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit concat along axis.
@@ -375,14 +496,21 @@ impl MilProgram {
         interleave_var: &str,
         values: &[&str],
     ) {
-        let shape_str = format_shape(shape);
-        let vals = values.join(",");
-        writeln!(
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
+        write!(
             self.text,
-            "        tensor<fp16, {}> {} = concat(axis={},interleave={},values=({}))[name=string(\"{}\")];",
-            shape_str, result_name, axis_var, interleave_var, vals, result_name
+            "> {result_name} = concat(axis={axis_var},interleave={interleave_var},values=("
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
+        for (i, val) in values.iter().enumerate() {
+            if i > 0 {
+                self.text.push(',');
+            }
+            self.text.push_str(val);
+        }
+        writeln!(self.text, "))[name=string(\"{result_name}\")];")
+            .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit slice_by_size.
@@ -394,26 +522,27 @@ impl MilProgram {
         begin_var: &str,
         size_var: &str,
     ) {
-        let shape_str = format_shape(shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {}> {} = slice_by_size(x={},begin={},size={})[name=string(\"{}\")];",
-            shape_str, result_name, input, begin_var, size_var, result_name
+            "> {result_name} = slice_by_size(x={input},begin={begin_var},size={size_var})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit a dtype cast operation.
     ///
     /// `from_dtype` / `to_dtype` are MIL dtype strings like `"fp16"`, `"fp32"`.
     pub fn emit_cast(&mut self, result_name: &str, shape: &[usize], input: &str, to_dtype: &str) {
-        let shape_str = format_shape(shape);
+        write!(self.text, "        tensor<{to_dtype}, ")
+            .expect("fmt::Write for MilBuf is infallible");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<{}, {}> {} = cast(dtype=string(\"{}\"),x={})[name=string(\"{}\")];",
-            to_dtype, shape_str, result_name, to_dtype, input, result_name
+            "> {result_name} = cast(dtype=string(\"{to_dtype}\"),x={input})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit a palettized LUT4 or LUT6 weight constant dequantized on-chip via
@@ -427,13 +556,25 @@ impl MilProgram {
         lut_shape: &[usize],
         lut_path: &str,
     ) {
-        let shape_str = format_shape(shape);
-        let lut_shape_str = format_shape(lut_shape);
+        self.text.push_str("        tensor<fp16, ");
+        write_shape(&mut self.text, shape);
+        write!(
+            self.text,
+            "> {name} = constexpr_lut_to_dense(indices=tensor<{index_dtype}, "
+        )
+        .expect("fmt::Write for MilBuf is infallible");
+        write_shape(&mut self.text, shape);
+        write!(
+            self.text,
+            ">(BLOBFILE(path=string(\"{indices_path}\"), offset=uint64(64))), lut=tensor<fp16, "
+        )
+        .expect("fmt::Write for MilBuf is infallible");
+        write_shape(&mut self.text, lut_shape);
         writeln!(
             self.text,
-            "        tensor<fp16, {shape_str}> {name} = constexpr_lut_to_dense(indices=tensor<{index_dtype}, {shape_str}>(BLOBFILE(path=string(\"{indices_path}\"), offset=uint64(64))), lut=tensor<fp16, {lut_shape_str}>(BLOBFILE(path=string(\"{lut_path}\"), offset=uint64(64))))[name=string(\"{name}\")];"
+            ">(BLOBFILE(path=string(\"{lut_path}\"), offset=uint64(64))))[name=string(\"{name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit an `int32` scalar constant.
@@ -442,7 +583,7 @@ impl MilProgram {
             self.text,
             "        int32 {name} = const()[name=string(\"{name}\"), val=int32({value})];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit a `bool` scalar constant.
@@ -451,20 +592,25 @@ impl MilProgram {
             self.text,
             "        bool {name} = const()[name=string(\"{name}\"), val=bool({value})];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit a 1D `int32` constant tensor (used for `axes` in reductions).
     pub fn emit_int32_1d(&mut self, name: &str, values: &[i32]) {
-        let elems: Vec<String> = values.iter().map(i32::to_string).collect();
-        writeln!(
+        write!(
             self.text,
-            "        tensor<int32, [{}]> {name} = const()[name=string(\"{name}\"), val=tensor<int32, [{}]>([{}])];",
+            "        tensor<int32, [{}]> {name} = const()[name=string(\"{name}\"), val=tensor<int32, [{}]>([",
             values.len(),
-            values.len(),
-            elems.join(",")
+            values.len()
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
+        for (i, v) in values.iter().enumerate() {
+            if i > 0 {
+                self.text.push(',');
+            }
+            write!(self.text, "{v}").expect("fmt::Write for MilBuf is infallible");
+        }
+        self.text.push_str("])];\n");
     }
 
     /// Emit an in-graph `reduce_argmax` producing `int32` winner indices along
@@ -477,12 +623,13 @@ impl MilProgram {
         axis_var: &str,
         keep_dims_var: &str,
     ) {
-        let shape_str = format_shape(shape);
+        self.text.push_str("        tensor<int32, ");
+        write_shape(&mut self.text, shape);
         writeln!(
             self.text,
-            "        tensor<int32, {shape_str}> {result_name} = reduce_argmax(x={input},axis={axis_var},keep_dims={keep_dims_var})[name=string(\"{result_name}\")];"
+            "> {result_name} = reduce_argmax(x={input},axis={axis_var},keep_dims={keep_dims_var})[name=string(\"{result_name}\")];"
         )
-        .expect("fmt::Write for String is infallible");
+        .expect("fmt::Write for MilBuf is infallible");
     }
 
     /// Emit a raw line of MIL text.
@@ -494,36 +641,60 @@ impl MilProgram {
     }
 
     /// Finalize the program with the output variable.
-    pub fn finalize(mut self, output_name: &str) -> String {
-        write!(self.text, "    }} -> ({});\n}}\n", output_name)
-            .expect("fmt::Write for String is infallible");
+    pub fn finalize(self, output_name: &str) -> String {
         self.text
+            .into_string_with_footer("    } -> (", &[output_name])
     }
 
     /// Finalize the program with multiple output variables (tuple output).
-    pub fn finalize_multi(mut self, output_names: &[&str]) -> String {
-        let outs = output_names.join(", ");
-        write!(self.text, "    }} -> ({});\n}}\n", outs)
-            .expect("fmt::Write for String is infallible");
+    pub fn finalize_multi(self, output_names: &[&str]) -> String {
         self.text
+            .into_string_with_footer("    } -> (", output_names)
     }
 
     /// Generate a unique variable name.
     pub fn next_var(&mut self, prefix: &str) -> String {
         self.var_counter += 1;
-        format!("{}_{}", prefix, self.var_counter)
+        let digits = decimal_len(self.var_counter);
+        let mut s = String::with_capacity(prefix.len() + 1 + digits);
+        s.push_str(prefix);
+        s.push('_');
+        write!(s, "{}", self.var_counter).expect("fmt::Write for String is infallible");
+        s
     }
 }
 
-/// Format a shape array as MIL tensor dimension string: `[1, 768, 1, 256]`.
-fn format_shape(shape: &[usize]) -> String {
-    let dims: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
-    format!("[{}]", dims.join(", "))
+#[inline]
+fn decimal_len(mut n: usize) -> usize {
+    let mut len = 1;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
 }
 
-/// Format a shape with dtype: `tensor<fp16, [1, 768, 1, 256]>`.
-fn format_shape_dtype(shape: &[usize], dtype: &str) -> String {
-    format!("tensor<{}, {}>", dtype, format_shape(shape))
+/// Write a shape array as MIL tensor dimension string: `[1, 768, 1, 256]`.
+#[inline]
+fn write_shape(out: &mut MilBuf, shape: &[usize]) {
+    out.push('[');
+    for (i, d) in shape.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write!(out, "{d}").expect("fmt::Write for MilBuf is infallible");
+    }
+    out.push(']');
+}
+
+/// Write a shape with dtype: `tensor<fp16, [1, 768, 1, 256]>`.
+#[inline]
+fn write_shape_dtype(out: &mut MilBuf, shape: &[usize], dtype: &str) {
+    out.push_str("tensor<");
+    out.push_str(dtype);
+    out.push_str(", ");
+    write_shape(out, shape);
+    out.push('>');
 }
 
 #[cfg(test)]

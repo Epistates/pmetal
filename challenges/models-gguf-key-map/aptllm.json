@@ -1,0 +1,17 @@
+{
+  "title": "Reduce allocations in GGUF and Hugging Face tensor-name maps",
+  "objective": "Reduce requested heap bytes in gguf_key_map.rs without changing any GGUF <-> Hugging Face tensor-name mapping, including bias handling, Gemma norm layout, layer-index parsing and pass-through of unknown names.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-models/src/gguf_key_map.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/models-gguf-key-map/check.py",
+    "challenges/models-gguf-key-map/probe.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal-models", "revision": "0.10.0" }
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/models-gguf-key-map/check.py"],
+  "timeoutMs": 30000
+}

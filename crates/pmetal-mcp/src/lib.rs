@@ -21,6 +21,7 @@ pub mod cli_tools;
 pub mod client;
 pub mod jobs;
 pub mod native;
+pub mod path_check;
 pub mod policy;
 pub mod results;
 pub mod schema_check;

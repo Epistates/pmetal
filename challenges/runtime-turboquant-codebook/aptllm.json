@@ -1,0 +1,19 @@
+{
+  "title": "Reduce allocations when building TurboQuant Beta codebooks",
+  "objective": "Reduce requested heap bytes in build_beta_codebook without changing length, symmetry, strict monotonicity, bounds, finiteness, determinism, or Lloyd-Max centroid optimality.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-runtime/src/turboquant/codebook.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/runtime-turboquant-codebook/check.py",
+    "challenges/runtime-turboquant-codebook/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/runtime-turboquant-codebook/check.py"
+  ],
+  "timeoutMs": 30000
+}

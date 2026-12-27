@@ -2,6 +2,8 @@
 """Run serial, offline inference checks against local GGUF and safetensors models."""
 
 import argparse
+import array
+import io
 import json
 import math
 import os
@@ -266,19 +268,90 @@ def inference_command(binary, model):
     return [binary, "infer", "--model", model, "--json", "--seed", "42"]
 
 
+def _sample_range_offsets(rng, span, count):
+    """Match ``rng.sample(range(span), count)`` using compact storage."""
+    if count <= 256:
+        selected = set()
+        selected_add = selected.add
+        randbelow = rng._randbelow
+        out = [0] * count
+        for i in range(count):
+            j = randbelow(span)
+            while j in selected:
+                j = randbelow(span)
+            selected_add(j)
+            out[i] = j
+        return out
+    seen = bytearray((span + 7) >> 3)
+    out = array.array("I", [0]) * count
+    randbelow = rng._randbelow
+    for i in range(count):
+        j = randbelow(span)
+        bidx = j >> 3
+        mask = 1 << (j & 7)
+        while seen[bidx] & mask:
+            j = randbelow(span)
+            bidx = j >> 3
+            mask = 1 << (j & 7)
+        seen[bidx] |= mask
+        out[i] = j
+    return out
+
+
 def retrieval_prompt(records, depth):
     """Keep the same ledger across queries. Sample without replacement."""
     rng = random.Random(42)
-    keys = rng.sample(range(100000, 500000), records)
-    codes = rng.sample(range(500000, 1000000), records)
     index = (records - 1) * depth // 100
-    ledger = "".join(f"{key}={code}\n" for key, code in zip(keys, codes))
-    prompt = (
-        "Each line gives an account number and its access code.\n"
-        f"{ledger}What is the access code for account {keys[index]}? "
+    setsize = 21 + (4 ** math.ceil(math.log(records * 3, 4)) if records > 5 else 0)
+    out = io.StringIO()
+    write = out.write
+    write("Each line gives an account number and its access code.\n")
+    if 400000 <= setsize:
+        keys = rng.sample(range(100000, 500000), records)
+        codes = rng.sample(range(500000, 1000000), records)
+        key = keys[index]
+        answer = codes[index]
+        for k, c in zip(keys, codes):
+            write(f"{k}={c}\n")
+        del keys, codes
+    else:
+        keys = _sample_range_offsets(rng, 400000, records)
+        key = 100000 + keys[index]
+        randbelow = rng._randbelow
+        answer = 0
+        if records <= 256:
+            seen = set()
+            seen_add = seen.add
+            for i in range(records):
+                j = randbelow(500000)
+                while j in seen:
+                    j = randbelow(500000)
+                seen_add(j)
+                code = 500000 + j
+                if i == index:
+                    answer = code
+                write(f"{100000 + keys[i]}={code}\n")
+        else:
+            seen = bytearray((500000 + 7) >> 3)
+            for i in range(records):
+                j = randbelow(500000)
+                bidx = j >> 3
+                mask = 1 << (j & 7)
+                while seen[bidx] & mask:
+                    j = randbelow(500000)
+                    bidx = j >> 3
+                    mask = 1 << (j & 7)
+                seen[bidx] |= mask
+                code = 500000 + j
+                if i == index:
+                    answer = code
+                write(f"{100000 + keys[i]}={code}\n")
+        del seen, keys
+    write(
+        f"What is the access code for account {key}? "
         "Reply with only the six digits."
     )
-    return prompt, str(codes[index]), index
+    return out.getvalue(), str(answer), index
 
 
 def run_retrieval(job, base, env, args, depth):

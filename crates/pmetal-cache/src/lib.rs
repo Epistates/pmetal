@@ -23,6 +23,7 @@ pub mod paged_kv;
 pub mod paged_prefix;
 pub mod prefix_cache;
 pub mod prefix_disk;
+mod radix_index;
 pub mod sparse_kv_store;
 pub mod speculative;
 

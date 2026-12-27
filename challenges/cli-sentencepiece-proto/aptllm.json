@@ -1,0 +1,23 @@
+{
+  "title": "Reduce allocations decoding SentencePiece tokenizer.model protobufs",
+  "objective": "Reduce requested heap bytes in sentencepiece.rs without changing the decoded pieces, scores, kinds, add_dummy_prefix flag, or the error raised for truncated, over-long, unknown-wire-type, non-UTF-8 and empty models.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal/src/commands/gguf_export/sentencepiece.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/cli-sentencepiece-proto/check.py",
+    "challenges/cli-sentencepiece-proto/probe.rs",
+    "challenges/cli-sentencepiece-proto/anyhow_shim.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal", "revision": "0.10.0" }
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/cli-sentencepiece-proto/check.py"
+  ],
+  "timeoutMs": 30000
+}

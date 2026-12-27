@@ -1,0 +1,24 @@
+{
+  "title": "Reduce allocations in the safetensors shard index reader and writer",
+  "objective": "Reduce requested heap bytes in safetensors_index.rs without changing JSON parsing, pretty-printed output, shard path validation, error variants and messages, or dtype bit widths.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-core/src/safetensors_index.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/core-safetensors-index/check.py",
+    "challenges/core-safetensors-index/probe.rs",
+    "challenges/core-safetensors-index/serde_json_shim.rs",
+    "challenges/core-safetensors-index/thiserror_shim.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal-core", "revision": "0.10.0" }
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/core-safetensors-index/check.py"
+  ],
+  "timeoutMs": 30000
+}

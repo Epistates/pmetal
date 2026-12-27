@@ -28,6 +28,7 @@
 
 mod datasets;
 mod gsm8k;
+mod gsm8k_parse;
 mod harness;
 mod ifeval;
 mod model;

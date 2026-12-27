@@ -10,103 +10,16 @@
 //! The controller wraps the base `LearningRateScheduler` and applies adaptive
 //! adjustments on top. It acts as a filter: the scheduled LR is the ceiling,
 //! and adaptive logic can only reduce from there (never increase beyond schedule).
+//!
+//! Every state transition lives in the pure-`std` `crate::adaptive_lr_core`
+//! module; this file keeps the configuration, the control-file protocol and
+//! the `tracing` output.
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
 
-/// An LR adjustment event emitted by the controller.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum LrEvent {
-    /// Normal scheduled LR (no intervention).
-    Scheduled,
-    /// Loss spike detected — LR temporarily reduced.
-    SpikeDetected {
-        scheduled_lr: f64,
-        adjusted_lr: f64,
-        loss: f64,
-        ema_loss: f64,
-        z_score: f64,
-    },
-    /// Loss plateau detected — LR permanently reduced.
-    PlateauReduced {
-        old_lr: f64,
-        new_lr: f64,
-        plateau_steps: usize,
-    },
-    /// Sustained loss increase detected — LR aggressively reduced.
-    DivergenceReduced {
-        old_lr: f64,
-        new_lr: f64,
-        trend_slope: f64,
-    },
-    /// Divergence detected with rollback to best checkpoint.
-    ///
-    /// The training loop should restore model weights from the best snapshot,
-    /// reset optimizer momentum, and continue with the reduced LR.
-    RollbackTriggered {
-        best_step: usize,
-        best_loss: f64,
-        current_loss: f64,
-        new_lr: f64,
-        rollback_count: usize,
-    },
-    /// Too many rollbacks — training should stop and use the best checkpoint.
-    EarlyStop {
-        best_step: usize,
-        best_loss: f64,
-        rollback_count: usize,
-    },
-    /// User manually set LR via control file.
-    ManualOverride { lr: f64 },
-    /// LR restored after temporary spike reduction.
-    SpikeRecovered,
-    /// Loss increased too much during warmup — LR ceiling reduced.
-    WarmupCapped {
-        loss_increase_pct: f64,
-        new_multiplier: f64,
-    },
-    /// External request to save a checkpoint (training continues).
-    ControlCheckpoint,
-    /// External request for graceful stop (save best + checkpoint, then exit).
-    ControlStop,
-}
+use crate::adaptive_lr_core::{AdaptiveLrCore, AdaptiveLrParams, LrControl, Transition};
 
-impl std::fmt::Display for LrEvent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            LrEvent::Scheduled => write!(f, "scheduled"),
-            LrEvent::SpikeDetected {
-                adjusted_lr,
-                z_score,
-                ..
-            } => write!(f, "spike(z={z_score:.1}, lr={adjusted_lr:.2e})"),
-            LrEvent::PlateauReduced { new_lr, .. } => write!(f, "plateau(lr={new_lr:.2e})"),
-            LrEvent::DivergenceReduced { new_lr, .. } => write!(f, "diverge(lr={new_lr:.2e})"),
-            LrEvent::RollbackTriggered {
-                new_lr,
-                rollback_count,
-                ..
-            } => write!(f, "rollback({rollback_count}, lr={new_lr:.2e})"),
-            LrEvent::EarlyStop {
-                rollback_count,
-                best_loss,
-                ..
-            } => write!(f, "early_stop(n={rollback_count}, best={best_loss:.4})"),
-            LrEvent::ManualOverride { lr } => write!(f, "manual(lr={lr:.2e})"),
-            LrEvent::SpikeRecovered => write!(f, "recovered"),
-            LrEvent::WarmupCapped {
-                loss_increase_pct,
-                new_multiplier,
-            } => write!(
-                f,
-                "warmup_cap(+{loss_increase_pct:.1}%, mult={new_multiplier:.3})"
-            ),
-            LrEvent::ControlCheckpoint => write!(f, "control_checkpoint"),
-            LrEvent::ControlStop => write!(f, "control_stop"),
-        }
-    }
-}
+pub use crate::adaptive_lr_core::LrEvent;
 
 /// Configuration for the adaptive LR controller.
 #[derive(Debug, Clone, pmetal_core::ConfigBuilder)]
@@ -272,6 +185,34 @@ impl AdaptiveLrConfig {
             ..Self::default()
         }
     }
+
+    /// The numeric parameters the pure-`std` controller core runs on.
+    fn core_params(&self) -> AdaptiveLrParams {
+        AdaptiveLrParams {
+            enabled: self.enabled,
+            ema_alpha: self.ema_alpha,
+            spike_threshold: self.spike_threshold,
+            spike_cooldown_steps: self.spike_cooldown_steps,
+            spike_reduction_factor: self.spike_reduction_factor,
+            plateau_patience: self.plateau_patience,
+            plateau_factor: self.plateau_factor,
+            plateau_min_delta: self.plateau_min_delta,
+            plateau_max_reductions: self.plateau_max_reductions,
+            divergence_window: self.divergence_window,
+            divergence_factor: self.divergence_factor,
+            divergence_slope_threshold: self.divergence_slope_threshold,
+            divergence_confirmation: self.divergence_confirmation,
+            divergence_cooldown_steps: self.divergence_cooldown_steps,
+            max_divergence_reductions: self.max_divergence_reductions,
+            min_lr: self.min_lr,
+            rollback_enabled: self.rollback_enabled,
+            max_rollbacks: self.max_rollbacks,
+            rollback_lr_factor: self.rollback_lr_factor,
+            warmup_fraction: self.warmup_fraction,
+            warmup_max_loss_increase: self.warmup_max_loss_increase,
+            max_warmup_caps: self.max_warmup_caps,
+        }
+    }
 }
 
 // The command a surface sends to a running job, and how it is written, live in
@@ -308,105 +249,22 @@ pub struct AdaptiveLrState {
 pub struct AdaptiveLrController {
     config: AdaptiveLrConfig,
 
-    // --- Training duration (for warmup_fraction) ---
-    total_steps: usize,
-    /// Computed from warmup_fraction * total_steps. No adaptive logic fires
-    /// before this step (except manual overrides and NaN detection).
-    grace_period_steps: usize,
-
-    // --- EMA loss tracking (spike detection) ---
-    loss_ema: f64,
-    loss_ema_var: f64, // EMA of squared deviation for variance estimation
-    ema_initialized: bool,
-    ema_step_count: usize, // Steps since EMA init, for bias correction
-    warmup_samples: usize, // Steps before EMA is stable enough for detection
-
-    // --- Spike state ---
-    in_spike_cooldown: bool,
-    spike_cooldown_remaining: usize,
-
-    // --- Plateau detection ---
-    best_loss: f64,
-    plateau_counter: usize,
-    plateau_reductions: usize,
-
-    // --- Divergence detection ---
-    loss_window: VecDeque<f64>,
-    /// Consecutive windows with positive slope above threshold.
-    divergence_positive_count: usize,
-    /// Steps remaining in post-divergence cooldown (skip divergence checks).
-    divergence_cooldown_remaining: usize,
-    /// Total divergence reductions applied.
-    divergence_reductions: usize,
-
-    // --- LR multiplier (cumulative adaptive adjustments) ---
-    /// Multiplicative factor applied to scheduled LR.
-    /// Starts at 1.0, reduced by plateau/divergence events.
-    lr_multiplier: f64,
-
-    // --- Best-loss rollback ---
-    /// Best EMA loss observed (for rollback decisions).
-    best_ema_loss: f64,
-    /// Step at which best EMA loss was recorded.
-    best_ema_step: usize,
-    /// Whether a best-loss snapshot is held by the training loop.
-    has_best_snapshot: bool,
-    /// Number of rollbacks performed so far.
-    rollback_count: usize,
-
-    // --- Warmup monitoring ---
-    /// Initial loss captured from the first training step, used as reference
-    /// for warmup divergence detection.
-    warmup_reference_loss: f64,
-    /// Number of warmup LR cap events fired so far.
-    warmup_caps: usize,
+    /// Pure-`std` dynamics: EMA, spike/plateau/divergence/rollback state and
+    /// the cumulative LR multiplier.
+    core: AdaptiveLrCore,
 
     // --- Manual override ---
-    manual_lr: Option<f64>,
     control_file: Option<PathBuf>,
     last_control_poll: usize,
-
-    // --- Telemetry ---
-    last_event: LrEvent,
-    total_spikes: usize,
-    total_plateau_reductions: usize,
-    total_divergence_reductions: usize,
 }
 
 impl AdaptiveLrController {
     /// Create a new adaptive LR controller.
     pub fn new(config: AdaptiveLrConfig) -> Self {
         Self {
-            total_steps: 0,
-            grace_period_steps: 30, // Minimum default; recomputed by set_total_steps()
-            warmup_samples: 30,     // Need 30 loss samples before spike detection activates
-            loss_ema: 0.0,
-            loss_ema_var: 0.0,
-            ema_initialized: false,
-            ema_step_count: 0,
-            in_spike_cooldown: false,
-            spike_cooldown_remaining: 0,
-            best_loss: f64::MAX,
-            plateau_counter: 0,
-            plateau_reductions: 0,
-            loss_window: VecDeque::with_capacity(config.divergence_window + 1),
-            divergence_positive_count: 0,
-            divergence_cooldown_remaining: 0,
-            divergence_reductions: 0,
-            lr_multiplier: 1.0,
-            best_ema_loss: f64::MAX,
-            best_ema_step: 0,
-            has_best_snapshot: false,
-            rollback_count: 0,
-            warmup_reference_loss: 0.0,
-            warmup_caps: 0,
-            manual_lr: None,
+            core: AdaptiveLrCore::new(config.core_params()),
             control_file: None,
             last_control_poll: 0,
-            last_event: LrEvent::Scheduled,
-            total_spikes: 0,
-            total_plateau_reductions: 0,
-            total_divergence_reductions: 0,
             config,
         }
     }
@@ -418,19 +276,13 @@ impl AdaptiveLrController {
     /// from epochs × batches). If not called, the grace period defaults to
     /// `warmup_samples` (30 steps).
     pub fn set_total_steps(&mut self, total_steps: usize) {
-        self.total_steps = total_steps;
-        self.grace_period_steps =
-            (total_steps as f64 * self.config.warmup_fraction).ceil() as usize;
-        // Ensure grace period is at least as long as EMA warmup
-        if self.grace_period_steps < self.warmup_samples {
-            self.grace_period_steps = self.warmup_samples;
-        }
+        self.core.set_total_steps(total_steps);
         tracing::info!(
             "Adaptive LR: grace period = {} steps ({:.0}% of {} total). \
              Warmup monitor: max_increase={:.0}%, max_caps={}. \
              Rollback: {}. Divergence: window={}, threshold={:.4}, \
              confirm={}, cooldown={}, max_reductions={}.",
-            self.grace_period_steps,
+            self.core.grace_period_steps,
             self.config.warmup_fraction * 100.0,
             total_steps,
             self.config.warmup_max_loss_increase * 100.0,
@@ -458,14 +310,11 @@ impl AdaptiveLrController {
     /// Call after `set_total_steps()`. The final grace period is the maximum of
     /// the fraction-based value and the warmup-based value.
     pub fn set_warmup_steps(&mut self, warmup_steps: usize) {
-        let buffer = (warmup_steps / 10).max(10);
-        let warmup_based = warmup_steps + buffer;
-        if warmup_based > self.grace_period_steps {
-            self.grace_period_steps = warmup_based;
+        if let Some(buffer) = self.core.set_warmup_steps(warmup_steps) {
             tracing::info!(
                 "Adaptive LR: grace period extended to {} steps \
                  (LR warmup={}, buffer={}).",
-                self.grace_period_steps,
+                self.core.grace_period_steps,
                 warmup_steps,
                 buffer,
             );
@@ -498,348 +347,148 @@ impl AdaptiveLrController {
             }
         }
 
-        if !self.config.enabled {
-            // Use manual LR if set, otherwise scheduled
-            let lr = self.manual_lr.unwrap_or(scheduled_lr);
-            return (lr, LrEvent::Scheduled);
-        }
+        let (lr, event) = self.core.step(step, loss, scheduled_lr);
+        self.log_transition(step, loss, scheduled_lr, lr, &event);
+        (lr, event)
+    }
 
-        // Guard against NaN/Inf loss — skip adaptive logic to avoid poisoning EMA
-        if !loss.is_finite() {
-            tracing::warn!("Non-finite loss ({loss}) at step {step}, skipping adaptive LR");
-            let base_lr = scheduled_lr * self.lr_multiplier;
-            return (base_lr.max(self.config.min_lr), LrEvent::Scheduled);
-        }
-
-        // If manual LR is set, use it directly (no adaptive logic)
-        if let Some(manual) = self.manual_lr {
-            return (manual, LrEvent::ManualOverride { lr: manual });
-        }
-
-        // 2. Update EMA loss tracking (always, even during grace period).
-        // ZClip principle: exclude spike values from EMA to prevent threshold inflation.
-        // Only apply spike exclusion when we have enough samples for reliable z-score
-        // estimation (ema_step_count > 30). Early on, all losses must flow into EMA.
-        let is_spike_value =
-            if self.ema_initialized && self.warmup_samples == 0 && self.ema_step_count > 30 {
-                let z = self.compute_z_score(loss);
-                z > self.config.spike_threshold
-            } else {
-                false
-            };
-        if !is_spike_value {
-            self.update_ema(loss);
-        }
-
-        // 3. Update loss window for divergence detection
-        self.loss_window.push_back(loss);
-        if self.loss_window.len() > self.config.divergence_window {
-            self.loss_window.pop_front();
-        }
-
-        // Tick divergence cooldown
-        if self.divergence_cooldown_remaining > 0 {
-            self.divergence_cooldown_remaining -= 1;
-        }
-
-        // 3a. Grace period: skip full adaptive logic (spike/plateau/divergence)
-        // but run warmup monitoring to catch runaway loss during LR ramp.
-        if step < self.grace_period_steps {
-            // Capture initial loss reference from the first training step.
-            if self.warmup_reference_loss == 0.0 && loss.is_finite() {
-                self.warmup_reference_loss = loss;
+    /// Emit the `tracing` record for the intervention the core just made.
+    fn log_transition(&self, step: usize, loss: f64, scheduled_lr: f64, lr: f64, event: &LrEvent) {
+        match (self.core.last_transition, event) {
+            (Transition::NonFiniteLoss, _) => {
+                tracing::warn!("Non-finite loss ({loss}) at step {step}, skipping adaptive LR");
             }
-
-            // Warmup divergence monitoring: compare recent loss average to
-            // the initial loss. If loss has increased beyond the threshold,
-            // reduce the LR multiplier to cap the effective peak LR.
-            if self.warmup_reference_loss > 0.0
-                && self.loss_window.len() >= 10
-                && self.warmup_caps < self.config.max_warmup_caps
-            {
-                let n_recent = 5.min(self.loss_window.len());
-                let recent_avg: f64 =
-                    self.loss_window.iter().rev().take(n_recent).sum::<f64>() / n_recent as f64;
-                let relative_increase = (recent_avg - self.warmup_reference_loss)
-                    / self.warmup_reference_loss.abs().max(1e-8);
-
-                if relative_increase > self.config.warmup_max_loss_increase {
-                    self.warmup_caps += 1;
-                    let old_mult = self.lr_multiplier;
-                    self.lr_multiplier *= self.config.divergence_factor;
-
-                    tracing::warn!(
-                        "Warmup divergence: loss +{:.1}% from initial ({:.4} → {:.4}). \
-                         Reducing LR ceiling: multiplier {old_mult:.3} → {:.3} (cap {}/{}).",
-                        relative_increase * 100.0,
-                        self.warmup_reference_loss,
-                        recent_avg,
-                        self.lr_multiplier,
-                        self.warmup_caps,
-                        self.config.max_warmup_caps,
-                    );
-
-                    // Reset reference so next cap needs another threshold-sized increase.
-                    self.warmup_reference_loss = recent_avg;
-                    // Clear window so monitoring pauses until 10 new samples arrive.
-                    self.loss_window.clear();
-
-                    let base_lr = scheduled_lr * self.lr_multiplier;
-                    let event = LrEvent::WarmupCapped {
-                        loss_increase_pct: relative_increase * 100.0,
-                        new_multiplier: self.lr_multiplier,
-                    };
-                    self.last_event = event.clone();
-                    return (base_lr.max(self.config.min_lr), event);
-                }
+            (
+                Transition::WarmupCapped {
+                    reference_loss,
+                    recent_avg,
+                    old_multiplier: old_mult,
+                },
+                LrEvent::WarmupCapped {
+                    loss_increase_pct, ..
+                },
+            ) => {
+                tracing::warn!(
+                    "Warmup divergence: loss +{:.1}% from initial ({:.4} → {:.4}). \
+                     Reducing LR ceiling: multiplier {old_mult:.3} → {:.3} (cap {}/{}).",
+                    loss_increase_pct,
+                    reference_loss,
+                    recent_avg,
+                    self.core.lr_multiplier,
+                    self.core.warmup_caps,
+                    self.config.max_warmup_caps,
+                );
             }
-
-            let base_lr = scheduled_lr * self.lr_multiplier;
-            return (base_lr.max(self.config.min_lr), LrEvent::Scheduled);
-        }
-
-        // 4. Apply adaptive logic (in priority order)
-        let base_lr = scheduled_lr * self.lr_multiplier;
-
-        // 4a. Spike detection (temporary reduction)
-        if self.in_spike_cooldown {
-            self.spike_cooldown_remaining = self.spike_cooldown_remaining.saturating_sub(1);
-            if self.spike_cooldown_remaining == 0 {
-                self.in_spike_cooldown = false;
-                self.last_event = LrEvent::SpikeRecovered;
-                let lr = base_lr.max(self.config.min_lr);
-                return (lr, LrEvent::SpikeRecovered);
-            }
-            let reduced = base_lr * self.config.spike_reduction_factor;
-            let lr = reduced.max(self.config.min_lr);
-            return (lr, self.last_event.clone());
-        }
-
-        if self.ema_initialized && self.warmup_samples == 0 {
-            let z_score = self.compute_z_score(loss);
-
-            // Spike detected
-            if z_score > self.config.spike_threshold {
-                self.in_spike_cooldown = true;
-                self.spike_cooldown_remaining = self.config.spike_cooldown_steps;
-                self.total_spikes += 1;
-
-                let reduced = base_lr * self.config.spike_reduction_factor;
-                let lr = reduced.max(self.config.min_lr);
-
-                let event = LrEvent::SpikeDetected {
-                    scheduled_lr,
-                    adjusted_lr: lr,
-                    loss,
-                    ema_loss: self.loss_ema,
-                    z_score,
-                };
-                self.last_event = event.clone();
-
+            (
+                Transition::SpikeDetected { base_lr },
+                LrEvent::SpikeDetected {
+                    z_score, ema_loss, ..
+                },
+            ) => {
                 tracing::warn!(
                     "Loss spike detected (z={z_score:.2}, loss={loss:.4}, ema={:.4}). \
                      Reducing LR {base_lr:.2e} → {lr:.2e} for {} steps.",
-                    self.loss_ema,
+                    ema_loss,
                     self.config.spike_cooldown_steps
                 );
-
-                return (lr, event);
             }
-
-            // 4b. Divergence detection (permanent reduction, optionally with rollback).
-            // Requires: window full + not in cooldown + not exhausted reductions.
-            if self.loss_window.len() >= self.config.divergence_window
-                && self.divergence_cooldown_remaining == 0
-                && self.divergence_reductions < self.config.max_divergence_reductions
-            {
-                let slope = self.compute_trend_slope();
-                if slope > self.config.divergence_slope_threshold {
-                    // Positive slope — count toward confirmation
-                    self.divergence_positive_count += 1;
-                } else {
-                    // Slope is flat/negative — reset confirmation counter
-                    self.divergence_positive_count = 0;
-                }
-
-                // Only trigger if we've seen sustained upward trend for
-                // `divergence_confirmation` consecutive full windows.
-                if self.divergence_positive_count >= self.config.divergence_confirmation {
-                    let old_mult = self.lr_multiplier;
-                    self.total_divergence_reductions += 1;
-                    self.divergence_reductions += 1;
-                    self.divergence_positive_count = 0;
-                    self.divergence_cooldown_remaining = self.config.divergence_cooldown_steps;
-
-                    // Check rollback eligibility: enabled + have snapshot + not exhausted
-                    if self.config.rollback_enabled && self.has_best_snapshot {
-                        if self.rollback_count >= self.config.max_rollbacks {
-                            // Exhausted rollback budget → early stop
-                            let event = LrEvent::EarlyStop {
-                                best_step: self.best_ema_step,
-                                best_loss: self.best_ema_loss,
-                                rollback_count: self.rollback_count,
-                            };
-                            self.last_event = event.clone();
-
-                            tracing::error!(
-                                "Early stopping: {} rollbacks exhausted. \
-                                 Best loss {:.4} at step {}.",
-                                self.rollback_count,
-                                self.best_ema_loss,
-                                self.best_ema_step,
-                            );
-
-                            self.loss_window.clear();
-
-                            let lr = (scheduled_lr * self.lr_multiplier).max(self.config.min_lr);
-                            return (lr, event);
-                        }
-
-                        // Trigger rollback: reduce LR + signal weight restoration
-                        self.lr_multiplier *= self.config.rollback_lr_factor;
-                        self.rollback_count += 1;
-
-                        let new_lr = (scheduled_lr * self.lr_multiplier).max(self.config.min_lr);
-
-                        let event = LrEvent::RollbackTriggered {
-                            best_step: self.best_ema_step,
-                            best_loss: self.best_ema_loss,
-                            current_loss: self.loss_ema,
-                            new_lr,
-                            rollback_count: self.rollback_count,
-                        };
-                        self.last_event = event.clone();
-
-                        tracing::warn!(
-                            "Rollback #{}: restoring weights from step {} (loss {:.4} → {:.4}). \
-                             LR {:.2e} → {:.2e} (multiplier: {:.3}).",
-                            self.rollback_count,
-                            self.best_ema_step,
-                            self.loss_ema,
-                            self.best_ema_loss,
-                            scheduled_lr * old_mult,
-                            new_lr,
-                            self.lr_multiplier,
-                        );
-
-                        // Reset tracking state post-rollback
-                        self.loss_window.clear();
-                        self.plateau_counter = 0;
-                        self.best_loss = self.best_ema_loss;
-                        self.loss_ema = self.best_ema_loss;
-                        self.loss_ema_var = 0.0;
-                        self.warmup_samples = 10;
-
-                        return (new_lr, event);
-                    }
-
-                    // No rollback — plain divergence reduction
-                    self.lr_multiplier *= self.config.divergence_factor;
-                    let new_lr = (scheduled_lr * self.lr_multiplier).max(self.config.min_lr);
-                    let old_lr = scheduled_lr * old_mult;
-
-                    let event = LrEvent::DivergenceReduced {
-                        old_lr,
-                        new_lr,
-                        trend_slope: slope,
-                    };
-                    self.last_event = event.clone();
-
-                    tracing::warn!(
-                        "Loss divergence detected (slope={slope:.4}, confirmed over {} windows). \
-                         Reducing LR {old_lr:.2e} → {new_lr:.2e} (multiplier: {:.3}, \
-                         reduction {}/{}).",
-                        self.config.divergence_confirmation,
-                        self.lr_multiplier,
-                        self.divergence_reductions,
-                        self.config.max_divergence_reductions,
-                    );
-
-                    // Reset window after intervention
-                    self.loss_window.clear();
-                    self.plateau_counter = 0;
-                    self.best_loss = loss;
-
-                    return (new_lr, event);
-                }
+            (
+                Transition::EarlyStop,
+                LrEvent::EarlyStop {
+                    best_step,
+                    best_loss,
+                    rollback_count,
+                },
+            ) => {
+                tracing::error!(
+                    "Early stopping: {} rollbacks exhausted. \
+                     Best loss {:.4} at step {}.",
+                    rollback_count,
+                    best_loss,
+                    best_step,
+                );
             }
-
-            // 4c. Plateau detection (permanent reduction)
-            if self.plateau_reductions < self.config.plateau_max_reductions {
-                // Scale the minimum-improvement threshold relative to current loss
-                // magnitude so it stays meaningful across different loss regimes
-                // (e.g. 0.1 loss vs 2.0 loss). A fixed absolute delta of 1e-4 is
-                // invisible when loss is 2.0 but very large when loss is 0.05.
-                let relative_min_delta = self.config.plateau_min_delta * self.loss_ema.max(1.0);
-                if loss < self.best_loss - relative_min_delta {
-                    self.best_loss = loss;
-                    self.plateau_counter = 0;
-                } else {
-                    self.plateau_counter += 1;
-
-                    if self.plateau_counter >= self.config.plateau_patience {
-                        let old_mult = self.lr_multiplier;
-                        self.lr_multiplier *= self.config.plateau_factor;
-                        self.plateau_reductions += 1;
-                        self.total_plateau_reductions += 1;
-                        self.plateau_counter = 0;
-
-                        let new_lr = (scheduled_lr * self.lr_multiplier).max(self.config.min_lr);
-                        let old_lr = scheduled_lr * old_mult;
-
-                        let event = LrEvent::PlateauReduced {
-                            old_lr,
-                            new_lr,
-                            plateau_steps: self.config.plateau_patience,
-                        };
-                        self.last_event = event.clone();
-
-                        tracing::info!(
-                            "Loss plateau detected ({} steps without improvement). \
-                             Reducing LR {old_lr:.2e} → {new_lr:.2e} \
-                             (reduction {}/{}).",
-                            self.config.plateau_patience,
-                            self.plateau_reductions,
-                            self.config.plateau_max_reductions,
-                        );
-
-                        return (new_lr, event);
-                    }
-                }
+            (
+                Transition::Rollback {
+                    old_multiplier: old_mult,
+                },
+                LrEvent::RollbackTriggered {
+                    best_step,
+                    best_loss,
+                    current_loss,
+                    new_lr,
+                    rollback_count,
+                },
+            ) => {
+                tracing::warn!(
+                    "Rollback #{}: restoring weights from step {} (loss {:.4} → {:.4}). \
+                     LR {:.2e} → {:.2e} (multiplier: {:.3}).",
+                    rollback_count,
+                    best_step,
+                    current_loss,
+                    best_loss,
+                    scheduled_lr * old_mult,
+                    new_lr,
+                    self.core.lr_multiplier,
+                );
             }
+            (
+                Transition::Divergence,
+                LrEvent::DivergenceReduced {
+                    old_lr,
+                    new_lr,
+                    trend_slope: slope,
+                },
+            ) => {
+                tracing::warn!(
+                    "Loss divergence detected (slope={slope:.4}, confirmed over {} windows). \
+                     Reducing LR {old_lr:.2e} → {new_lr:.2e} (multiplier: {:.3}, \
+                     reduction {}/{}).",
+                    self.config.divergence_confirmation,
+                    self.core.lr_multiplier,
+                    self.core.divergence_reductions,
+                    self.config.max_divergence_reductions,
+                );
+            }
+            (Transition::Plateau, LrEvent::PlateauReduced { old_lr, new_lr, .. }) => {
+                tracing::info!(
+                    "Loss plateau detected ({} steps without improvement). \
+                     Reducing LR {old_lr:.2e} → {new_lr:.2e} \
+                     (reduction {}/{}).",
+                    self.config.plateau_patience,
+                    self.core.plateau_reductions,
+                    self.config.plateau_max_reductions,
+                );
+            }
+            _ => {}
         }
-
-        // 5. No intervention — return scheduled LR with multiplier
-        let lr = base_lr.max(self.config.min_lr);
-        self.last_event = LrEvent::Scheduled;
-        (lr, LrEvent::Scheduled)
     }
 
     /// Get the last LR event.
     pub fn last_event(&self) -> &LrEvent {
-        &self.last_event
+        &self.core.last_event
     }
 
     /// Get cumulative LR multiplier from adaptive reductions.
     pub fn lr_multiplier(&self) -> f64 {
-        self.lr_multiplier
+        self.core.lr_multiplier
     }
 
     /// Get current EMA loss (useful for logging).
     pub fn ema_loss(&self) -> f64 {
-        self.loss_ema
+        self.core.loss_ema
     }
 
     /// Get summary statistics.
     pub fn stats_summary(&self) -> String {
         format!(
             "warmup_caps={}, spikes={}, plateaus={}, divergences={}, rollbacks={}, multiplier={:.3}",
-            self.warmup_caps,
-            self.total_spikes,
-            self.total_plateau_reductions,
-            self.total_divergence_reductions,
-            self.rollback_count,
-            self.lr_multiplier,
+            self.core.warmup_caps,
+            self.core.total_spikes,
+            self.core.total_plateau_reductions,
+            self.core.total_divergence_reductions,
+            self.core.rollback_count,
+            self.core.lr_multiplier,
         )
     }
 
@@ -849,18 +498,7 @@ impl AdaptiveLrController {
     /// or stable). Returns `true` if the EMA loss improved and the training loop
     /// should snapshot the current model weights.
     pub fn should_snapshot_best(&mut self, step: usize) -> bool {
-        if !self.config.rollback_enabled || !self.ema_initialized {
-            return false;
-        }
-
-        if self.loss_ema < self.best_ema_loss {
-            self.best_ema_loss = self.loss_ema;
-            self.best_ema_step = step;
-            self.has_best_snapshot = true;
-            true
-        } else {
-            false
-        }
+        self.core.should_snapshot_best(step)
     }
 
     /// Notify the controller that a rollback was completed by the training loop.
@@ -871,9 +509,9 @@ impl AdaptiveLrController {
         // This is a hook for any additional post-rollback bookkeeping.
         tracing::info!(
             "Rollback complete. Resuming from step {} (loss {:.4}), LR multiplier {:.3}.",
-            self.best_ema_step,
-            self.best_ema_loss,
-            self.lr_multiplier,
+            self.core.best_ema_step,
+            self.core.best_ema_loss,
+            self.core.lr_multiplier,
         );
     }
 
@@ -883,9 +521,7 @@ impl AdaptiveLrController {
     /// Without this call, the controller would not trigger rollbacks until
     /// a new best EMA loss is observed and `should_snapshot_best` returns true.
     pub fn set_has_snapshot(&mut self, best_loss: f64, best_step: usize) {
-        self.has_best_snapshot = true;
-        self.best_ema_loss = best_loss;
-        self.best_ema_step = best_step;
+        self.core.set_has_snapshot(best_loss, best_step);
         tracing::debug!(
             best_loss,
             best_step,
@@ -895,144 +531,69 @@ impl AdaptiveLrController {
 
     /// Get the number of rollbacks performed.
     pub fn rollback_count(&self) -> usize {
-        self.rollback_count
+        self.core.rollback_count
     }
 
     /// Get the best EMA loss seen.
     pub fn best_ema_loss(&self) -> f64 {
-        self.best_ema_loss
+        self.core.best_ema_loss
     }
 
     /// Get the step at which the best EMA loss was observed.
     pub fn best_ema_step(&self) -> usize {
-        self.best_ema_step
+        self.core.best_ema_step
     }
 
     /// Whether a best-loss snapshot is currently tracked.
     pub fn has_best_snapshot(&self) -> bool {
-        self.has_best_snapshot
+        self.core.has_best_snapshot
     }
 
     /// Export serializable controller state for checkpoint persistence.
     pub fn export_state(&self) -> AdaptiveLrState {
+        let core = &self.core;
         AdaptiveLrState {
-            lr_multiplier: self.lr_multiplier,
-            best_ema_loss: self.best_ema_loss,
-            best_ema_step: self.best_ema_step,
-            has_best_snapshot: self.has_best_snapshot,
-            rollback_count: self.rollback_count,
-            plateau_counter: self.plateau_counter,
-            plateau_reductions: self.plateau_reductions,
-            loss_ema: self.loss_ema,
-            loss_ema_var: self.loss_ema_var,
-            ema_initialized: self.ema_initialized,
-            ema_step_count: self.ema_step_count,
-            warmup_samples: self.warmup_samples,
-            best_loss: self.best_loss,
-            divergence_positive_count: self.divergence_positive_count,
-            divergence_cooldown_remaining: self.divergence_cooldown_remaining,
-            divergence_reductions: self.divergence_reductions,
+            lr_multiplier: core.lr_multiplier,
+            best_ema_loss: core.best_ema_loss,
+            best_ema_step: core.best_ema_step,
+            has_best_snapshot: core.has_best_snapshot,
+            rollback_count: core.rollback_count,
+            plateau_counter: core.plateau_counter,
+            plateau_reductions: core.plateau_reductions,
+            loss_ema: core.loss_ema,
+            loss_ema_var: core.loss_ema_var,
+            ema_initialized: core.ema_initialized,
+            ema_step_count: core.ema_step_count,
+            warmup_samples: core.warmup_samples,
+            best_loss: core.best_loss,
+            divergence_positive_count: core.divergence_positive_count,
+            divergence_cooldown_remaining: core.divergence_cooldown_remaining,
+            divergence_reductions: core.divergence_reductions,
         }
     }
 
     /// Restore controller state previously captured by [`Self::export_state`].
     pub fn restore_state(&mut self, state: &AdaptiveLrState) {
-        self.lr_multiplier = state.lr_multiplier;
-        self.best_ema_loss = state.best_ema_loss;
-        self.best_ema_step = state.best_ema_step;
-        self.has_best_snapshot = state.has_best_snapshot;
-        self.rollback_count = state.rollback_count;
-        self.plateau_counter = state.plateau_counter;
-        self.plateau_reductions = state.plateau_reductions;
-        self.loss_ema = state.loss_ema;
-        self.loss_ema_var = state.loss_ema_var;
-        self.ema_initialized = state.ema_initialized;
-        self.ema_step_count = state.ema_step_count;
-        self.warmup_samples = state.warmup_samples;
-        self.best_loss = state.best_loss;
-        self.divergence_positive_count = state.divergence_positive_count;
-        self.divergence_cooldown_remaining = state.divergence_cooldown_remaining;
-        self.divergence_reductions = state.divergence_reductions;
+        let core = &mut self.core;
+        core.lr_multiplier = state.lr_multiplier;
+        core.best_ema_loss = state.best_ema_loss;
+        core.best_ema_step = state.best_ema_step;
+        core.has_best_snapshot = state.has_best_snapshot;
+        core.rollback_count = state.rollback_count;
+        core.plateau_counter = state.plateau_counter;
+        core.plateau_reductions = state.plateau_reductions;
+        core.loss_ema = state.loss_ema;
+        core.loss_ema_var = state.loss_ema_var;
+        core.ema_initialized = state.ema_initialized;
+        core.ema_step_count = state.ema_step_count;
+        core.warmup_samples = state.warmup_samples;
+        core.best_loss = state.best_loss;
+        core.divergence_positive_count = state.divergence_positive_count;
+        core.divergence_cooldown_remaining = state.divergence_cooldown_remaining;
+        core.divergence_reductions = state.divergence_reductions;
     }
 
     // --- Internal methods ---
-
-    fn update_ema(&mut self, loss: f64) {
-        if !self.ema_initialized {
-            self.loss_ema = loss;
-            self.loss_ema_var = 0.0;
-            self.ema_initialized = true;
-            self.ema_step_count = 1;
-            return;
-        }
-
-        if self.warmup_samples > 0 {
-            self.warmup_samples -= 1;
-        }
-
-        self.ema_step_count += 1;
-
-        let alpha = self.config.ema_alpha;
-        let delta = loss - self.loss_ema;
-        self.loss_ema = alpha * self.loss_ema + (1.0 - alpha) * loss;
-        self.loss_ema_var = alpha * self.loss_ema_var + (1.0 - alpha) * delta * delta;
-    }
-
-    fn compute_z_score(&self, loss: f64) -> f64 {
-        // Apply bias correction to the EMA variance estimate.
-        // Raw EMA variance underestimates early (starts from 0, decays toward true var).
-        // Correction: var_corrected = var_raw / (1 - alpha^n)
-        let alpha = self.config.ema_alpha;
-        let bias_correction = 1.0 - alpha.powi(self.ema_step_count as i32);
-        let corrected_var = if bias_correction > 1e-12 {
-            self.loss_ema_var / bias_correction
-        } else {
-            self.loss_ema_var
-        };
-
-        let std_dev = corrected_var.sqrt();
-        if std_dev < 1e-8 {
-            // Variance too small to estimate — use absolute deviation as fallback.
-            // If loss deviates >50% from EMA, treat as extreme (z=10).
-            let abs_dev = (loss - self.loss_ema).abs();
-            let threshold = self.loss_ema.abs().max(0.1) * 0.5;
-            return if abs_dev > threshold { 10.0 } else { 0.0 };
-        }
-        (loss - self.loss_ema) / std_dev
-    }
-
-    /// Compute linear regression slope over the loss window.
-    fn compute_trend_slope(&self) -> f64 {
-        let n = self.loss_window.len() as f64;
-        if n < 3.0 {
-            return 0.0;
-        }
-
-        // Normalize losses by the first value to get relative slope
-        let first = self.loss_window.front().copied().unwrap_or(1.0);
-        let normalizer = first.abs().max(1e-8);
-
-        let mut sum_x = 0.0;
-        let mut sum_y = 0.0;
-        let mut sum_xy = 0.0;
-        let mut sum_xx = 0.0;
-
-        for (i, &loss) in self.loss_window.iter().enumerate() {
-            let x = i as f64;
-            let y = (loss - first) / normalizer; // Relative change
-            sum_x += x;
-            sum_y += y;
-            sum_xy += x * y;
-            sum_xx += x * x;
-        }
-
-        let denom = n * sum_xx - sum_x * sum_x;
-        if denom.abs() < 1e-12 {
-            return 0.0;
-        }
-
-        (n * sum_xy - sum_x * sum_y) / denom
-    }
 
     fn poll_control_file(&mut self) -> Option<LrControlCommand> {
         let path = self.control_file.as_ref()?;
@@ -1060,58 +621,43 @@ impl AdaptiveLrController {
         cmd: LrControlCommand,
         scheduled_lr: f64,
     ) -> (f64, LrEvent) {
-        match cmd {
-            LrControlCommand::SetLr { value } => {
-                let lr = value.max(self.config.min_lr);
-                self.manual_lr = Some(lr);
-                // Reset adaptive state since user is taking control
-                self.plateau_counter = 0;
-                self.in_spike_cooldown = false;
-                let event = LrEvent::ManualOverride { lr };
-                self.last_event = event.clone();
-                tracing::info!("Manual LR override: {lr:.2e}");
-                (lr, event)
-            }
-            LrControlCommand::ReduceLr { factor } => {
+        let control = match cmd {
+            LrControlCommand::SetLr { value } => LrControl::SetLr { value },
+            LrControlCommand::ReduceLr { factor } => LrControl::ReduceLr { factor },
+            LrControlCommand::ResetLr => LrControl::ResetLr,
+            LrControlCommand::SaveCheckpoint => LrControl::SaveCheckpoint,
+            LrControlCommand::GracefulStop => LrControl::GracefulStop,
+        };
+        let (lr, event) = self.core.apply_control(control, scheduled_lr);
+        match control {
+            LrControl::SetLr { .. } => tracing::info!("Manual LR override: {lr:.2e}"),
+            LrControl::ReduceLr { factor } => {
                 let factor = factor.clamp(0.01, 1.0);
-                self.lr_multiplier *= factor;
-                self.manual_lr = None; // Clear manual, use adaptive with new multiplier
-                let lr = (scheduled_lr * self.lr_multiplier).max(self.config.min_lr);
-                let event = LrEvent::ManualOverride { lr };
-                self.last_event = event.clone();
                 tracing::info!("Manual LR reduction: factor={factor}, new lr={lr:.2e}");
-                (lr, event)
             }
-            LrControlCommand::ResetLr => {
-                self.lr_multiplier = 1.0;
-                self.manual_lr = None;
-                self.plateau_counter = 0;
-                self.plateau_reductions = 0;
-                self.in_spike_cooldown = false;
-                self.divergence_positive_count = 0;
-                self.divergence_cooldown_remaining = 0;
-                self.divergence_reductions = 0;
-                self.best_loss = f64::MAX;
-                self.best_ema_loss = f64::MAX;
-                self.best_ema_step = 0;
-                self.has_best_snapshot = false;
-                self.rollback_count = 0;
-                let event = LrEvent::Scheduled;
-                self.last_event = event.clone();
-                tracing::info!("LR reset to schedule: {scheduled_lr:.2e}");
-                (scheduled_lr, event)
-            }
-            LrControlCommand::SaveCheckpoint => {
-                tracing::info!("External checkpoint save requested");
-                let lr = self.manual_lr.unwrap_or(scheduled_lr * self.lr_multiplier);
-                (lr, LrEvent::ControlCheckpoint)
-            }
-            LrControlCommand::GracefulStop => {
-                tracing::info!("External graceful stop requested");
-                let lr = self.manual_lr.unwrap_or(scheduled_lr * self.lr_multiplier);
-                (lr, LrEvent::ControlStop)
-            }
+            LrControl::ResetLr => tracing::info!("LR reset to schedule: {scheduled_lr:.2e}"),
+            LrControl::SaveCheckpoint => tracing::info!("External checkpoint save requested"),
+            LrControl::GracefulStop => tracing::info!("External graceful stop requested"),
         }
+        (lr, event)
+    }
+}
+
+/// Unit tests reach into the controller's dynamics (EMA, plateau counters,
+/// grace period) the way they did before the core was extracted.
+#[cfg(test)]
+impl std::ops::Deref for AdaptiveLrController {
+    type Target = AdaptiveLrCore;
+
+    fn deref(&self) -> &AdaptiveLrCore {
+        &self.core
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for AdaptiveLrController {
+    fn deref_mut(&mut self) -> &mut AdaptiveLrCore {
+        &mut self.core
     }
 }
 

@@ -24,6 +24,8 @@
 //! to start in the state the prompt leaves. The CLI's [`StreamFormatter`]
 //! and the server's `reasoning_content` both read the same splitter.
 
+use crate::reasoning_state::{Glimmer, ReasoningMarkerIds};
+pub use crate::reasoning_state::{ReasoningSplitter, Route};
 use crate::tokenizer::Tokenizer;
 
 /// Names of reasoning-open marker tokens: every one that resolves to an id
@@ -59,134 +61,25 @@ pub const THINKING_LABEL: &str = "[thinking]\n";
 /// answer.
 pub const ANSWER_LABEL: &str = "\n\n[answer]\n";
 
-/// Where a generated token belongs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Route {
-    /// The model's reasoning.
-    Reasoning,
-    /// The answer.
-    Answer,
-    /// Channel markup (a marker, a channel header): shown to nobody.
-    Markup,
-}
-
-/// A channel header being read: tokens after a channel-open marker that
-/// name the channel rather than belong to it.
-#[derive(Debug, Clone, Copy)]
-enum Header {
-    /// Gemma 4 `<|channel>NAME\n`: ends at the newline.
-    Gemma { name: Option<u32>, len: usize },
-    /// gpt-oss `<|start|>ROLE<|channel|>NAME …<|message|>`: ends at
-    /// `<|message|>`. `name` is the first token after `<|channel|>`.
-    Harmony {
-        after_channel: bool,
-        name: Option<u32>,
-    },
-    /// Inkling 2 `<|message_model|>[recipient]<|content_...|>` header.
-    Inkling { len: usize },
-}
-
-/// Longest Gemma 4 channel header read before giving up on its newline.
-const GEMMA_HEADER_MAX_TOKENS: usize = 4;
-/// Longest Inkling 2 message recipient name before giving up on `<|content_...|>`
-const INKLING_HEADER_MAX_TOKENS: usize = 16;
-
-/// Muse Glimmer opens the first header in the prompt. Only explicitly
-/// addressed bodies are visible. Unknown recipients can be tool calls.
-#[derive(Debug, Clone)]
-struct Glimmer {
-    start: u32,
-    message: u32,
-    eom: u32,
-    eot: u32,
-    recipients: [Vec<u32>; 3],
-    header: Vec<u32>,
-    reading_header: bool,
-    body: Route,
-}
-
-impl Glimmer {
-    fn new(tokenizer: &Tokenizer) -> Option<Self> {
-        let id = |name| tokenizer.inner().token_to_id(name);
-        let start = id("<|start|>")?;
-        let message = id("<|message|>")?;
-        let eom = id("<|eom|>")?;
-        let eot = id("<|eot|>")?;
-        Some(Self {
-            start,
-            message,
-            eom,
-            eot,
-            recipients: [
-                tokenizer.encode("assistant to=self").ok()?,
-                tokenizer.encode("assistant to=user").ok()?,
-                tokenizer.encode("assistant to=commentary").ok()?,
-            ],
-            header: Vec::new(),
-            reading_header: false,
-            body: Route::Answer, // Raw completions without chat framing.
-        })
-    }
-
-    fn route(&mut self, token: u32) -> Route {
-        if token == self.start || token == self.eom || token == self.eot {
-            self.header.clear();
-            self.reading_header = token == self.start;
-            self.body = Route::Markup;
-        } else if token == self.message {
-            if self.reading_header {
-                self.body = match self.recipients.iter().position(|ids| *ids == self.header) {
-                    Some(0) => Route::Reasoning,
-                    Some(1 | 2) => Route::Answer,
-                    _ => Route::Markup,
-                };
-                self.reading_header = false;
-            }
-        } else if self.reading_header {
-            // Discard oversized or malformed headers until the next frame.
-            if self
-                .recipients
-                .iter()
-                .any(|ids| ids.len() > self.header.len())
-            {
-                self.header.push(token);
-            } else {
-                self.reading_header = false;
-            }
-        } else {
-            return self.body;
-        }
-        Route::Markup
-    }
-}
-
-/// Sorts a chat model's tokens into reasoning, answer and markup.
-#[derive(Debug, Clone)]
-pub struct ReasoningSplitter {
-    glimmer: Option<Box<Glimmer>>,
-    think_open: Vec<u32>,
-    think_close: Vec<u32>,
-    turn_starts: Vec<u32>,
-    gemma_open: Option<u32>,
-    gemma_close: Option<u32>,
-    gemma_thought: Option<u32>,
-    newline: Option<u32>,
-    harmony_start: Option<u32>,
-    harmony_channel: Option<u32>,
-    harmony_message: Option<u32>,
-    harmony_end: Option<u32>,
-    harmony_analysis: Option<u32>,
-    inkling_model: Option<u32>,
-    inkling_thinking: Option<u32>,
-    inkling_text: Option<u32>,
-    inkling_tool_json: Option<u32>,
-    inkling_tool_text: Option<u32>,
-    inkling_tool_error: Option<u32>,
-    inkling_end: Option<u32>,
-    inkling_eos: Option<u32>,
-    in_reasoning: bool,
-    in_inkling_tool_json: bool,
-    header: Option<Header>,
+/// Resolve Muse Glimmer framing: its frame markers and the encoded recipient
+/// headers. `None` unless the tokenizer has all of them.
+fn glimmer(tokenizer: &Tokenizer) -> Option<Glimmer> {
+    let id = |name| tokenizer.inner().token_to_id(name);
+    let start = id("<|start|>")?;
+    let message = id("<|message|>")?;
+    let eom = id("<|eom|>")?;
+    let eot = id("<|eot|>")?;
+    Some(Glimmer::new(
+        start,
+        message,
+        eom,
+        eot,
+        [
+            tokenizer.encode("assistant to=self").ok()?,
+            tokenizer.encode("assistant to=user").ok()?,
+            tokenizer.encode("assistant to=commentary").ok()?,
+        ],
+    ))
 }
 
 impl ReasoningSplitter {
@@ -200,12 +93,11 @@ impl ReasoningSplitter {
         let inkling_thinking = id("<|content_thinking|>");
         let inkling_end = id("<|end_message|>");
         let inkling_active = inkling_thinking.is_some() && inkling_end.is_some();
-        let splitter = Self {
-            glimmer: harmony_channel
-                .is_none()
-                .then(|| Glimmer::new(tokenizer))
-                .flatten()
-                .map(Box::new),
+        let glimmer = harmony_channel
+            .is_none()
+            .then(|| glimmer(tokenizer))
+            .flatten();
+        let markers = ReasoningMarkerIds {
             think_open: ids(THINK_OPEN_NAMES),
             think_close: ids(THINK_CLOSE_NAMES),
             turn_starts: ids(TURN_START_NAMES),
@@ -234,182 +126,15 @@ impl ReasoningSplitter {
             inkling_eos: inkling_active
                 .then(|| id("<|content_model_end_sampling|>"))
                 .flatten(),
-            in_reasoning: false,
-            in_inkling_tool_json: false,
-            header: None,
         };
         tracing::debug!(
-            think_open = ?splitter.think_open,
-            think_close = ?splitter.think_close,
-            gemma = ?splitter.gemma_open,
-            harmony = ?splitter.harmony_channel,
+            think_open = ?markers.think_open,
+            think_close = ?markers.think_close,
+            gemma = ?markers.gemma_open,
+            harmony = ?markers.harmony_channel,
             "ReasoningSplitter markers"
         );
-        splitter
-    }
-
-    /// Run the prompt through the splitter, so generation starts in the
-    /// state the prompt leaves: inside the reasoning when the chat template
-    /// opened it, in a channel header when it opened one.
-    pub fn prime(&mut self, prompt: &[u32]) {
-        for &token in prompt {
-            self.route(token);
-        }
-    }
-
-    /// Whether the next token belongs to the reasoning (outside any header).
-    pub fn in_reasoning(&self) -> bool {
-        self.in_reasoning && self.header.is_none()
-    }
-
-    /// Glimmer can emit several reasoning messages before the answer.
-    pub fn recipient_message_end(&self) -> Option<u32> {
-        self.glimmer.as_ref().map(|g| g.eom)
-    }
-
-    /// A constrained answer must wait for its recipient header to finish.
-    pub fn awaiting_recipient(&self) -> bool {
-        self.glimmer
-            .as_ref()
-            .is_some_and(|g| g.body == Route::Markup)
-    }
-
-    /// Where `token` belongs, advancing the state.
-    pub fn route(&mut self, token: u32) -> Route {
-        if let Some(g) = &mut self.glimmer {
-            let route = g.route(token);
-            self.in_reasoning = g.body == Route::Reasoning;
-            return route;
-        }
-        if let Some(header) = self.header.as_mut() {
-            match header {
-                Header::Gemma { .. } if Some(token) == self.gemma_close => {
-                    self.in_reasoning = false;
-                    self.header = None;
-                }
-                Header::Gemma { name, len } => {
-                    name.get_or_insert(token);
-                    *len += 1;
-                    if Some(token) == self.newline || *len >= GEMMA_HEADER_MAX_TOKENS {
-                        self.in_reasoning = name.is_some() && *name == self.gemma_thought;
-                        self.header = None;
-                    }
-                }
-                Header::Harmony {
-                    after_channel,
-                    name,
-                } => {
-                    if Some(token) == self.harmony_message {
-                        self.in_reasoning = name.is_some_and(|n| Some(n) == self.harmony_analysis);
-                        self.header = None;
-                    } else if Some(token) == self.harmony_channel {
-                        *after_channel = true;
-                    } else if *after_channel && name.is_none() {
-                        *name = Some(token);
-                    }
-                }
-                Header::Inkling { len } => {
-                    if Some(token) == self.inkling_thinking {
-                        self.in_reasoning = true;
-                        self.in_inkling_tool_json = false;
-                        self.header = None;
-                    } else if Some(token) == self.inkling_text
-                        || Some(token) == self.inkling_tool_text
-                        || Some(token) == self.inkling_tool_error
-                    {
-                        self.in_reasoning = false;
-                        self.in_inkling_tool_json = false;
-                        self.header = None;
-                    } else if Some(token) == self.inkling_tool_json {
-                        self.in_reasoning = false;
-                        self.in_inkling_tool_json = true;
-                        self.header = None;
-                        return Route::Answer;
-                    } else if Some(token) == self.inkling_end || Some(token) == self.inkling_eos {
-                        self.in_reasoning = false;
-                        self.in_inkling_tool_json = false;
-                        self.header = None;
-                    } else {
-                        *len += 1;
-                        if *len >= INKLING_HEADER_MAX_TOKENS {
-                            self.header = None;
-                        }
-                    }
-                }
-            }
-            return Route::Markup;
-        }
-
-        if self.turn_starts.contains(&token) {
-            self.in_reasoning = false;
-            self.in_inkling_tool_json = false;
-            return Route::Markup;
-        }
-        if Some(token) == self.inkling_model {
-            self.in_reasoning = false;
-            self.in_inkling_tool_json = false;
-            self.header = Some(Header::Inkling { len: 0 });
-            return Route::Markup;
-        }
-        if Some(token) == self.inkling_thinking {
-            self.in_reasoning = true;
-            self.in_inkling_tool_json = false;
-            return Route::Markup;
-        }
-        if Some(token) == self.inkling_text
-            || Some(token) == self.inkling_tool_text
-            || Some(token) == self.inkling_tool_error
-        {
-            self.in_reasoning = false;
-            self.in_inkling_tool_json = false;
-            return Route::Markup;
-        }
-        if Some(token) == self.inkling_tool_json {
-            self.in_reasoning = false;
-            self.in_inkling_tool_json = true;
-            return Route::Answer;
-        }
-        if Some(token) == self.inkling_end {
-            self.in_reasoning = false;
-            if self.in_inkling_tool_json {
-                self.in_inkling_tool_json = false;
-                return Route::Answer;
-            }
-            return Route::Markup;
-        }
-        if Some(token) == self.inkling_eos {
-            self.in_reasoning = false;
-            self.in_inkling_tool_json = false;
-            return Route::Markup;
-        }
-        if Some(token) == self.harmony_start || Some(token) == self.harmony_channel {
-            self.in_reasoning = false;
-            self.header = Some(Header::Harmony {
-                after_channel: Some(token) == self.harmony_channel,
-                name: None,
-            });
-            return Route::Markup;
-        }
-        if Some(token) == self.gemma_open {
-            self.header = Some(Header::Gemma { name: None, len: 0 });
-            return Route::Markup;
-        }
-        if self.think_open.contains(&token) {
-            self.in_reasoning = true;
-            return Route::Markup;
-        }
-        if self.think_close.contains(&token)
-            || Some(token) == self.gemma_close
-            || Some(token) == self.harmony_end
-        {
-            self.in_reasoning = false;
-            return Route::Markup;
-        }
-        if self.in_reasoning {
-            Route::Reasoning
-        } else {
-            Route::Answer
-        }
+        Self::from_markers(markers, glimmer)
     }
 }
 

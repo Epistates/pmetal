@@ -7,6 +7,7 @@
 //! phase then has its own filter, and the whole bank is applied as one strided
 //! convolution.
 
+use super::resample_kernel::{build_resample_kernel, resample_output_len};
 use crate::error::{Result, VocoderError};
 use crate::nn::StateDict;
 use pmetal_runtime::compat::{Array, Dtype, ops};
@@ -15,10 +16,6 @@ use pmetal_runtime::compat::{Array, Dtype, ops};
 pub const DEFAULT_LOWPASS_FILTER_WIDTH: i32 = 6;
 /// Default fraction of the Nyquist band that is kept.
 pub const DEFAULT_ROLLOFF: f64 = 0.99;
-
-fn gcd(a: i32, b: i32) -> i32 {
-    if b == 0 { a } else { gcd(b, a % b) }
-}
 
 /// A sample-rate converter between two fixed rates.
 #[derive(Debug)]
@@ -52,67 +49,19 @@ impl Resampler {
         lowpass_filter_width: i32,
         rolloff: f64,
     ) -> Result<Self> {
-        if orig_freq < 1
-            || new_freq < 1
-            || lowpass_filter_width < 1
-            || !(rolloff > 0.0 && rolloff <= 1.0)
-        {
-            return Err(VocoderError::Audio(format!(
-                "invalid resampler settings ({orig_freq} -> {new_freq} Hz, width {lowpass_filter_width}, rolloff {rolloff})"
-            )));
-        }
-        let g = gcd(orig_freq, new_freq);
-        let (orig, new) = (orig_freq / g, new_freq / g);
-
-        // Anti-aliasing cutoff, relative to the lower of the two rates.
-        let base_freq = f64::from(orig.min(new)) * rolloff;
-        let width_f64 = (f64::from(lowpass_filter_width) * f64::from(orig) / base_freq).ceil();
-        if !width_f64.is_finite() || width_f64 < 0.0 || width_f64 > i32::MAX as f64 / 4.0 {
-            return Err(VocoderError::Audio(format!(
-                "resampler filter width overflow for {orig_freq} -> {new_freq} Hz"
-            )));
-        }
-        let width = width_f64 as i32;
-        let taps_i64 = i64::from(width) * 2 + i64::from(orig);
-        let total_elems = taps_i64.checked_mul(i64::from(new)).unwrap_or(i64::MAX);
-        // Cap polyphase filter bank to 16M f32 elements (64 MiB) so coprime
-        // untrusted sample rates cannot trigger multi-GB OOM allocations.
-        const MAX_RESAMPLER_KERNEL_ELEMS: i64 = 16 * 1024 * 1024;
-        if taps_i64 <= 0 || taps_i64 > i32::MAX as i64 || total_elems > MAX_RESAMPLER_KERNEL_ELEMS {
-            return Err(VocoderError::Audio(format!(
-                "resampler filter bank too large for {orig_freq} -> {new_freq} Hz ({new} phases x {taps_i64} taps)"
-            )));
-        }
-        let taps = taps_i64 as usize;
-        let lw = f64::from(lowpass_filter_width);
-        let scale = base_freq / f64::from(orig);
-
-        let mut kernel = Vec::with_capacity(total_elems as usize);
-        for phase in 0..new {
-            // The output phase offset is rounded to float32 first, as torch
-            // computes `arange(0, -new, -1) / new` in its default dtype.
-            let offset = f64::from(-(phase as f32) / new as f32);
-            for k in 0..taps {
-                let idx = (k as f64 - f64::from(width)) / f64::from(orig);
-                let t = ((offset + idx) * base_freq).clamp(-lw, lw);
-                let window = (t * std::f64::consts::PI / lw / 2.0).cos().powi(2);
-                let t = t * std::f64::consts::PI;
-                let sinc = if t == 0.0 { 1.0 } else { t.sin() / t };
-                kernel.push((sinc * window * scale) as f32);
-            }
-        }
+        let kernel = build_resample_kernel(orig_freq, new_freq, lowpass_filter_width, rolloff)
+            .map_err(|e| VocoderError::Audio(e.to_string()))?;
         Ok(Self {
-            orig,
-            new,
-            width,
-            kernel: Array::from_f32_slice(&kernel, &[new, taps as i32, 1]),
+            orig: kernel.orig,
+            new: kernel.new,
+            width: kernel.width,
+            kernel: Array::from_f32_slice(&kernel.values, &[kernel.new, kernel.taps as i32, 1]),
         })
     }
 
     /// Output length for `samples` input samples, `ceil(samples * new / orig)`.
     pub fn output_len(&self, samples: i32) -> i32 {
-        (i64::from(samples) * i64::from(self.new) + i64::from(self.orig) - 1)
-            .div_euclid(i64::from(self.orig)) as i32
+        resample_output_len(samples, self.orig, self.new)
     }
 
     /// The filter bank as float32 values, row-major `[new, 2 * width + orig]`.

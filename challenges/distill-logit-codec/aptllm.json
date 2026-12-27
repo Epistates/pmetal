@@ -1,0 +1,19 @@
+{
+  "title": "Reduce allocations for sharded logit-cache record encoding and decoding",
+  "objective": "Minimize requested heap bytes across binary record encoding, decoding, CRC-32 checksumming, index entry serialization, and per-row affine quantization while preserving byte-exact wire compatibility, quantization math, and corruption/NaN/overflow rejection.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-distill/src/codec.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/distill-logit-codec/check.py",
+    "challenges/distill-logit-codec/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/distill-logit-codec/check.py"
+  ],
+  "timeoutMs": 30000
+}

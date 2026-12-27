@@ -20,26 +20,8 @@
 use pmetal_data::chat_templates::{ChatTemplate, ChatTemplateType, ToolDefinition};
 use serde_json::{Map, Value};
 
-/// How a model family writes its tool calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ToolFormat {
-    /// `<tool_call>` ... `</tool_call>` around a JSON object.
-    Hermes,
-    /// `<tool_call>` ... `</tool_call>` around the `<function=NAME>` XML of
-    /// Qwen 3.5 and Qwen3-Coder (the parser reads either body).
-    QwenXml,
-    /// `<|python_tag|>` before JSON objects, or a reply that is one.
-    Llama3,
-    /// `[TOOL_CALLS]` before a JSON array, or `NAME[ARGS]{...}`.
-    Mistral,
-    /// `<|tool_call>call:NAME{...}<tool_call|>`.
-    Gemma4,
-    /// Harmony messages addressed to `functions.NAME`.
-    Harmony,
-    /// Thinking Machines Inkling 2: `<|content_invoke_tool_json|>{"name":...,"args":{...}}<|end_message|>`.
-    Inkling2,
-}
+pub use crate::tool_stream::ToolFormat;
+use crate::tool_stream::{Segment, ToolScanner};
 
 impl ToolFormat {
     /// The family whose calls this chat template renders and trains on, read
@@ -48,26 +30,8 @@ impl ToolFormat {
     /// no tools.
     pub fn detect(template: &ChatTemplate) -> Option<Self> {
         if let Some(source) = template.jinja_source_for_tools(true) {
-            if source.contains("<|tool_call>") {
-                return Some(Self::Gemma4);
-            }
-            if source.contains("<|content_invoke_tool_json|>") {
-                return Some(Self::Inkling2);
-            }
-            if source.contains("<|channel|>") && source.contains("functions.") {
-                return Some(Self::Harmony);
-            }
-            if source.contains("[TOOL_CALLS]") {
-                return Some(Self::Mistral);
-            }
-            if source.contains("<|python_tag|>") {
-                return Some(Self::Llama3);
-            }
-            if source.contains("<tool_call>") && source.contains("<function=") {
-                return Some(Self::QwenXml);
-            }
-            if source.contains("<tool_call>") {
-                return Some(Self::Hermes);
+            if let Some(format) = Self::detect_source(source) {
+                return Some(format);
             }
         }
         match template.template_type {
@@ -79,38 +43,6 @@ impl ToolFormat {
             ChatTemplateType::ChatMl | ChatTemplateType::Qwen => Some(Self::Hermes),
             _ => None,
         }
-    }
-
-    /// The text that opens a call, when there is one.
-    fn start(self) -> Option<&'static str> {
-        match self {
-            Self::Hermes | Self::QwenXml => Some("<tool_call>"),
-            Self::Llama3 => Some("<|python_tag|>"),
-            Self::Mistral => Some("[TOOL_CALLS]"),
-            Self::Gemma4 => Some("<|tool_call>"),
-            Self::Harmony => Some("<|channel|>commentary to=functions."),
-            Self::Inkling2 => Some("<|content_invoke_tool_json|>"),
-        }
-    }
-
-    /// The text that closes a call; `None` when the call runs to the end of
-    /// the reply.
-    fn end(self) -> Option<&'static str> {
-        match self {
-            Self::Hermes | Self::QwenXml => Some("</tool_call>"),
-            Self::Gemma4 => Some("<tool_call|>"),
-            Self::Harmony => Some("<|call|>"),
-            Self::Inkling2 => Some("<|end_message|>"),
-            Self::Llama3 | Self::Mistral => None,
-        }
-    }
-
-    /// Whether the whole reply being one JSON call object also counts: Llama
-    /// 3.1 is trained to answer a tool request that way, without its
-    /// `<|python_tag|>` marker. The call must name an offered tool; a JSON
-    /// answer that merely has a `name` key is not a call.
-    fn bare_json(self) -> bool {
-        matches!(self, Self::Llama3)
     }
 }
 
@@ -355,11 +287,16 @@ impl IncrementalArgsEmitter {
 /// Splits a reply into text and tool calls as its text arrives.
 #[derive(Debug)]
 pub struct ToolStream {
+    /// Cuts the text into plain text and raw call blocks.
+    scanner: ToolScanner,
+    calls: CallReader,
+}
+
+/// What a [`ToolStream`] makes of the segments its scanner cuts.
+#[derive(Debug)]
+struct CallReader {
     format: ToolFormat,
     tools: ToolSet,
-    /// Text received and not yet decided.
-    buf: String,
-    in_call: bool,
     /// Whitespace between a call and what follows it, held back: a model
     /// writes a newline between calls that is no part of the reply.
     pending_space: String,
@@ -368,42 +305,41 @@ pub struct ToolStream {
     healed_calls: usize,
     /// Whether anything but whitespace has been seen outside a call.
     started: bool,
-    /// Text of the reply from its start, kept while it could still be one
-    /// bare JSON call.
-    maybe_bare: bool,
 }
 
 impl ToolStream {
     pub fn new(format: ToolFormat, tools: ToolSet) -> Self {
         Self {
-            format,
-            tools,
-            buf: String::new(),
-            in_call: false,
-            pending_space: String::new(),
-            calls: 0,
-            healed_calls: 0,
-            started: false,
-            maybe_bare: format.bare_json(),
+            scanner: ToolScanner::new(format),
+            calls: CallReader {
+                format,
+                tools,
+                pending_space: String::new(),
+                calls: 0,
+                healed_calls: 0,
+                started: false,
+            },
         }
     }
 
     /// How many calls have been parsed.
     pub fn calls(&self) -> usize {
-        self.calls
+        self.calls.calls
     }
 
     /// How many parsed calls were repaired from malformed output or coerced
     /// to fit the offered tool schema.
     pub fn healed_calls(&self) -> usize {
-        self.healed_calls
+        self.calls.healed_calls
     }
 
     /// Take in `text`; returns what is now known.
     pub fn push(&mut self, text: &str) -> Vec<ToolEvent> {
-        self.buf.push_str(text);
         let mut events = Vec::new();
-        self.drain(false, &mut events);
+        let calls = &mut self.calls;
+        self.scanner
+            .push(text, |segment| calls.read(segment, &mut events));
+        self.sync_started();
         events
     }
 
@@ -411,108 +347,36 @@ impl ToolStream {
     /// the end of the reply.
     pub fn finish(&mut self) -> Vec<ToolEvent> {
         let mut events = Vec::new();
-        self.drain(true, &mut events);
-        if self.calls == 0 && !self.pending_space.is_empty() {
+        let calls = &mut self.calls;
+        self.scanner
+            .finish(|segment| calls.read(segment, &mut events));
+        self.sync_started();
+        if self.calls.calls == 0 && !self.calls.pending_space.is_empty() {
             // A reply that called nothing keeps its trailing whitespace.
-            events.push(ToolEvent::Text(std::mem::take(&mut self.pending_space)));
+            events.push(ToolEvent::Text(std::mem::take(
+                &mut self.calls.pending_space,
+            )));
         }
         events
     }
 
-    fn drain(&mut self, last: bool, events: &mut Vec<ToolEvent>) {
-        loop {
-            if self.in_call {
-                if !self.drain_call(last, events) {
-                    return;
-                }
-                continue;
-            }
-            // The reply may be a bare JSON call: decided at its first
-            // non-space character, parsed at its end.
-            if self.maybe_bare && !self.started {
-                let trimmed = self.buf.trim_start();
-                match trimmed.chars().next() {
-                    None => return,
-                    Some('{' | '[') => {
-                        if last {
-                            let body = std::mem::take(&mut self.buf);
-                            match self.parse_body(&body, true) {
-                                Some((calls, repaired)) => self.push_calls(calls, repaired, events),
-                                None => events.push(ToolEvent::Text(body)),
-                            }
-                        }
-                        return;
-                    }
-                    Some(_) => self.maybe_bare = false,
-                }
-            }
-            let Some(start) = self.format.start() else {
-                self.flush_text(last, events);
-                return;
-            };
-            match self.buf.find(start) {
-                Some(at) => {
-                    let before: String = self.buf.drain(..at).collect();
-                    self.buf.drain(..start.len());
-                    self.emit_text(before, events);
-                    self.in_call = true;
-                }
-                None => {
-                    // Hold back a tail that could still become the marker.
-                    let keep = if last {
-                        0
-                    } else {
-                        partial_suffix(&self.buf, start)
-                    };
-                    let ready: String = self.buf.drain(..self.buf.len() - keep).collect();
-                    self.emit_text(ready, events);
-                    if last {
-                        let rest = std::mem::take(&mut self.buf);
-                        self.emit_text(rest, events);
-                    }
-                    return;
-                }
-            }
+    /// A reply that has begun is no bare JSON call.
+    fn sync_started(&mut self) {
+        if self.calls.started {
+            self.scanner.mark_started();
         }
     }
+}
 
-    /// Reply text outside any call, for formats with no call marker.
-    fn flush_text(&mut self, last: bool, events: &mut Vec<ToolEvent>) {
-        let text = std::mem::take(&mut self.buf);
-        self.emit_text(text, events);
-        let _ = last;
-    }
-
-    /// Returns whether to go round again.
-    fn drain_call(&mut self, last: bool, events: &mut Vec<ToolEvent>) -> bool {
-        match self.format.end() {
-            Some(end) => match self.buf.find(end) {
-                Some(at) => {
-                    let body: String = self.buf.drain(..at).collect();
-                    self.buf.drain(..end.len());
-                    self.in_call = false;
-                    self.finish_call(&body, events);
-                    true
-                }
-                None if last => {
-                    // Unterminated (the reply ended inside the call): parse
-                    // what there is; if it is no call, it was text.
-                    let body = std::mem::take(&mut self.buf);
-                    self.in_call = false;
-                    self.finish_call(&body, events);
-                    false
-                }
-                None => false,
+impl CallReader {
+    fn read(&mut self, segment: Segment<'_>, events: &mut Vec<ToolEvent>) {
+        match segment {
+            Segment::Text(text) => self.emit_text(text, events),
+            Segment::Block(body) => self.finish_call(body, events),
+            Segment::Bare(body) => match self.parse_body(body, true) {
+                Some((calls, repaired)) => self.push_calls(calls, repaired, events),
+                None => events.push(ToolEvent::Text(body.to_owned())),
             },
-            None => {
-                if !last {
-                    return false;
-                }
-                let body = std::mem::take(&mut self.buf);
-                self.in_call = false;
-                self.finish_call(&body, events);
-                false
-            }
         }
     }
 
@@ -521,8 +385,8 @@ impl ToolStream {
             Some((calls, repaired)) => self.push_calls(calls, repaired, events),
             // Not a call after all: the marker and body were the model's text.
             None => {
-                let start = self.format.start().unwrap_or("");
-                self.emit_text(format!("{start}{body}"), events);
+                let start = self.format.start();
+                self.emit_text(&format!("{start}{body}"), events);
             }
         }
     }
@@ -546,12 +410,12 @@ impl ToolStream {
         }
     }
 
-    fn emit_text(&mut self, text: String, events: &mut Vec<ToolEvent>) {
+    fn emit_text(&mut self, text: &str, events: &mut Vec<ToolEvent>) {
         if text.is_empty() {
             return;
         }
         if text.trim().is_empty() {
-            self.pending_space.push_str(&text);
+            self.pending_space.push_str(text);
             return;
         }
         self.started = true;
@@ -587,20 +451,6 @@ impl ToolStream {
             ToolFormat::Harmony => parse_harmony(body),
         }
     }
-}
-
-/// The length of the longest suffix of `text` that is a proper prefix of
-/// `marker`.
-fn partial_suffix(text: &str, marker: &str) -> usize {
-    let max = marker.len().saturating_sub(1).min(text.len());
-    (1..=max)
-        .rev()
-        .find(|&n| {
-            text.is_char_boundary(text.len() - n)
-                && marker.is_char_boundary(n)
-                && text.ends_with(&marker[..n])
-        })
-        .unwrap_or(0)
 }
 
 /// Attempt to parse `raw` as JSON, falling back to deterministic LLM output

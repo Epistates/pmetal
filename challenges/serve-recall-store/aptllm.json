@@ -1,0 +1,24 @@
+{
+  "title": "Reduce recall index allocations and wire size",
+  "objective": "Minimize requested heap bytes and serialized PMRC wire size across repeated-boilerplate and novel token streams while preserving exact round-trip state, CRC-32 corruption rejection, tokenizer-hash locking, hard caps, and draft parity.",
+  "metric": "Weighted heap bytes and serialized PMRC bytes",
+  "solution": "crates/pmetal-serve/src/recall/index.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/serve-recall-store/check.py",
+    "challenges/serve-recall-store/probe.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal-serve", "revision": "0.10.0" }
+  ],
+  "direction": "min",
+  "seeds": [5, 15, 25, 35],
+  "criteria": [
+    { "name": "alloc_bytes", "direction": "min", "weight": 1, "scale": 50000 },
+    { "name": "serialized_bytes", "direction": "min", "weight": 1, "scale": 10000 },
+    { "name": "accepted_drafts", "direction": "max", "weight": 0, "min": 350 }
+  ],
+  "receiptSchema": "pmetal.challenge_receipt.v1",
+  "evaluate": ["python3", "-I", "-B", "challenges/serve-recall-store/check.py"],
+  "timeoutMs": 30000
+}

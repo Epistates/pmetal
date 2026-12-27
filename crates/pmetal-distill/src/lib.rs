@@ -65,6 +65,7 @@
 //! ```
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
+mod codec;
 mod config;
 mod distill;
 mod error;

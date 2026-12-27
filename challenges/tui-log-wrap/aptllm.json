@@ -1,0 +1,19 @@
+{
+  "title": "Reduce allocations in TUI log buffer and line wrapping",
+  "objective": "Reduce requested heap bytes in log_wrap.rs without changing Unicode column wrapping, scroll-back anchoring, stderr flags, cap eviction, or tail slicing.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal/src/tui/widgets/log_wrap.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/tui-log-wrap/check.py",
+    "challenges/tui-log-wrap/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/tui-log-wrap/check.py"
+  ],
+  "timeoutMs": 30000
+}

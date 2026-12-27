@@ -1,0 +1,19 @@
+{
+  "title": "Reduce UniPC schedule and coefficient allocations",
+  "objective": "Minimize requested heap bytes across build_unipc_schedule, phi_rhs, compute_uni_c_coeffs, and compute_uni_p_coeffs while preserving exact f64 numerical parity, strict monotonicity, boundary guards, and error handling.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-video/src/unipc_schedule.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/video-unipc-schedule/check.py",
+    "challenges/video-unipc-schedule/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/video-unipc-schedule/check.py"
+  ],
+  "timeoutMs": 30000
+}

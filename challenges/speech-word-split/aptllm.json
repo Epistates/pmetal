@@ -1,0 +1,19 @@
+{
+  "title": "Reduce Qwen3 ASR word splitting and timestamp repair allocations",
+  "objective": "Minimize requested heap bytes across pure-std multilingual word splitting (English, Chinese, CJK ideographs, apostrophes, hyphens, en/em/horizontal-bar dashes, punctuation stripping) and monotonic timestamp repair while preserving exact word spans, aligner-read text, tie-breaking, and gap interpolation.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-speech/src/stt/qwen3_asr/word_split.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/speech-word-split/check.py",
+    "challenges/speech-word-split/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/speech-word-split/check.py"
+  ],
+  "timeoutMs": 30000
+}

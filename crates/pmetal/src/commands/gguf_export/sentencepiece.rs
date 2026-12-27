@@ -75,7 +75,9 @@ impl<'a> Reader<'a> {
             0 => Payload::Varint(self.varint()?),
             1 => Payload::Fixed(self.take(8)?),
             2 => {
-                let len = self.varint()? as usize;
+                let len = self.varint()?;
+                let len = usize::try_from(len)
+                    .map_err(|_| anyhow::anyhow!("tokenizer.model is truncated"))?;
                 Payload::Bytes(self.take(len)?)
             }
             5 => Payload::Fixed(self.take(4)?),
@@ -91,16 +93,22 @@ enum Payload<'a> {
     Bytes(&'a [u8]),
 }
 
-fn parse_piece(bytes: &[u8]) -> anyhow::Result<Piece> {
-    let mut piece = Piece {
-        text: String::new(),
+struct PieceRef<'a> {
+    text: &'a str,
+    score: f32,
+    kind: i32,
+}
+
+fn parse_piece_ref(bytes: &[u8]) -> anyhow::Result<PieceRef<'_>> {
+    let mut piece = PieceRef {
+        text: "",
         score: 0.0,
         kind: NORMAL,
     };
     let mut reader = Reader::new(bytes);
     while !reader.done() {
         match reader.field()? {
-            (1, Payload::Bytes(text)) => piece.text = String::from_utf8(text.to_vec())?,
+            (1, Payload::Bytes(text)) => piece.text = std::str::from_utf8(text)?,
             (2, Payload::Fixed(raw)) if raw.len() == 4 => {
                 piece.score = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
             }
@@ -118,29 +126,50 @@ impl SentencePieceModel {
     ///
     /// The bytes are not a protobuf `ModelProto`, or a piece is not UTF-8.
     pub(super) fn parse(bytes: &[u8]) -> anyhow::Result<Self> {
-        let mut model = Self {
-            pieces: Vec::new(),
-            add_dummy_prefix: true,
-        };
+        // Pass 1: validate the full protobuf stream and count pieces without
+        // allocating any piece buffers or strings.
+        let mut piece_count = 0usize;
+        let mut add_dummy_prefix = true;
         let mut reader = Reader::new(bytes);
         while !reader.done() {
             match reader.field()? {
-                (1, Payload::Bytes(piece)) => model.pieces.push(parse_piece(piece)?),
+                (1, Payload::Bytes(piece)) => {
+                    let _ = parse_piece_ref(piece)?;
+                    piece_count += 1;
+                }
                 (3, Payload::Bytes(normalizer)) => {
                     let mut inner = Reader::new(normalizer);
                     while !inner.done() {
                         if let (3, Payload::Varint(flag)) = inner.field()? {
-                            model.add_dummy_prefix = flag != 0;
+                            add_dummy_prefix = flag != 0;
                         }
                     }
                 }
                 _ => {}
             }
         }
-        if model.pieces.is_empty() {
+        if piece_count == 0 {
             anyhow::bail!("tokenizer.model holds no pieces");
         }
-        Ok(model)
+
+        // Pass 2: allocate the exact output vector once and materialize each
+        // validated piece directly from its borrowed UTF-8 slice.
+        let mut pieces = Vec::with_capacity(piece_count);
+        let mut reader = Reader::new(bytes);
+        while !reader.done() {
+            if let (1, Payload::Bytes(piece)) = reader.field()? {
+                let piece = parse_piece_ref(piece)?;
+                pieces.push(Piece {
+                    text: piece.text.to_owned(),
+                    score: piece.score,
+                    kind: piece.kind,
+                });
+            }
+        }
+        Ok(Self {
+            pieces,
+            add_dummy_prefix,
+        })
     }
 }
 

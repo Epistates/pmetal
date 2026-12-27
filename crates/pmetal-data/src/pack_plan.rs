@@ -75,106 +75,514 @@ impl fmt::Display for PackPlanError {
 
 impl std::error::Error for PackPlanError {}
 
-/// Leftmost-fit search over the free space of an open-ended list of rows.
-///
-/// A segment tree of free capacity, grown by doubling, so placing one sample
-/// is `O(log rows)` instead of a scan of every row opened so far.
-struct FirstFitTree {
-    capacity: u32,
-    /// Leaves in the tree, a power of two.
-    leaves: usize,
-    /// `tree[1]` is the maximum free space; leaves start at `tree[leaves]`.
-    tree: Vec<u32>,
+const FF_BLOCK: usize = 32;
+const FF_STACK_BLOCKS: usize = 64; // covers up to 2,048 bins without heap spill
+const BF_BITSET_WORDS: usize = 64; // covers free space 0..4096 on the stack
+const BF_BITSET_MAX_CAP: usize = BF_BITSET_WORDS * 64;
+
+trait RemScalar: Copy + Ord + Default {
+    const ZERO: Self;
+    const MAX_USIZE: usize;
+    fn from_usize(v: usize) -> Self;
+    fn to_usize(self) -> usize;
 }
 
-impl FirstFitTree {
-    fn new(capacity: u32) -> Self {
-        let mut tree = Self {
-            capacity,
-            leaves: 0,
-            tree: Vec::new(),
-        };
-        tree.grow(64);
-        tree
+impl RemScalar for u8 {
+    const ZERO: Self = 0;
+    const MAX_USIZE: usize = u8::MAX as usize;
+    #[inline]
+    fn from_usize(v: usize) -> Self {
+        v as u8
+    }
+    #[inline]
+    fn to_usize(self) -> usize {
+        usize::from(self)
+    }
+}
+
+impl RemScalar for u16 {
+    const ZERO: Self = 0;
+    const MAX_USIZE: usize = u16::MAX as usize;
+    #[inline]
+    fn from_usize(v: usize) -> Self {
+        v as u16
+    }
+    #[inline]
+    fn to_usize(self) -> usize {
+        usize::from(self)
+    }
+}
+
+impl RemScalar for u32 {
+    const ZERO: Self = 0;
+    const MAX_USIZE: usize = u32::MAX as usize;
+    #[inline]
+    fn from_usize(v: usize) -> Self {
+        v as u32
+    }
+    #[inline]
+    fn to_usize(self) -> usize {
+        self as usize
+    }
+}
+
+/// Compact first-fit tracker storing one remaining-capacity value per bin plus
+/// a per-32-bin block maximum kept on the stack for up to 2,048 bins.
+struct CompactFirstFit<T: RemScalar> {
+    cap: usize,
+    rem: Vec<T>,
+    stack_max: [T; FF_STACK_BLOCKS],
+    spill_max: Vec<T>,
+}
+
+impl<T: RemScalar> CompactFirstFit<T> {
+    fn new(cap: usize, est_bins: usize) -> Self {
+        Self {
+            cap,
+            rem: Vec::with_capacity(est_bins),
+            stack_max: [T::ZERO; FF_STACK_BLOCKS],
+            spill_max: Vec::new(),
+        }
     }
 
-    /// Resize to `leaves` leaves, keeping the free space already recorded.
-    /// Every new leaf is an unopened, empty row.
-    fn grow(&mut self, leaves: usize) {
-        let old = std::mem::take(&mut self.tree);
-        let old_leaves = self.leaves;
-        self.leaves = leaves;
-        self.tree = vec![self.capacity; 2 * leaves];
-        if old_leaves > 0 {
-            self.tree[leaves..leaves + old_leaves].copy_from_slice(&old[old_leaves..]);
-        }
-        for node in (1..leaves).rev() {
-            self.tree[node] = self.tree[2 * node].max(self.tree[2 * node + 1]);
+    fn reset(&mut self) {
+        self.rem.clear();
+        self.stack_max.fill(T::ZERO);
+        self.spill_max.clear();
+    }
+
+    #[inline]
+    fn num_blocks(&self) -> usize {
+        self.rem.len().div_ceil(FF_BLOCK)
+    }
+
+    #[inline]
+    fn get_block_max(&self, b: usize) -> T {
+        if b < FF_STACK_BLOCKS {
+            self.stack_max[b]
+        } else {
+            self.spill_max[b - FF_STACK_BLOCKS]
         }
     }
 
-    /// Place `len` tokens in the first row with room, opening one if none has.
-    /// Returns its index.
-    fn place(&mut self, len: u32) -> usize {
-        if self.tree[1] < len {
-            self.grow(self.leaves * 2);
-        }
-        let mut node = 1;
-        while node < self.leaves {
-            node = if self.tree[2 * node] >= len {
-                2 * node
+    #[inline]
+    fn set_block_max(&mut self, b: usize, val: T) {
+        if b < FF_STACK_BLOCKS {
+            self.stack_max[b] = val;
+        } else {
+            let idx = b - FF_STACK_BLOCKS;
+            if idx == self.spill_max.len() {
+                self.spill_max.push(val);
             } else {
-                2 * node + 1
-            };
+                self.spill_max[idx] = val;
+            }
         }
-        self.tree[node] -= len;
-        let row = node - self.leaves;
-        while node > 1 {
-            node /= 2;
-            self.tree[node] = self.tree[2 * node].max(self.tree[2 * node + 1]);
-        }
-        row
     }
+
+    fn place(&mut self, len: usize) -> usize {
+        // When `cap == T::MAX + 1` (only selected when all items are non-zero),
+        // a full-capacity item would wrap to 0 in `T`, and no open bin has full room.
+        if len > T::MAX_USIZE {
+            let row = self.rem.len();
+            self.rem.push(T::ZERO);
+            if row.is_multiple_of(FF_BLOCK) {
+                self.set_block_max(row / FF_BLOCK, T::ZERO);
+            }
+            return row;
+        }
+        let len_t = T::from_usize(len);
+        let blocks = self.num_blocks();
+        let mut found_block = None;
+        for b in 0..blocks {
+            if self.get_block_max(b) >= len_t {
+                found_block = Some(b);
+                break;
+            }
+        }
+        if let Some(b) = found_block {
+            let start = b * FF_BLOCK;
+            let end = (start + FF_BLOCK).min(self.rem.len());
+            let mut row = start;
+            for (offset, &v) in self.rem[start..end].iter().enumerate() {
+                if v >= len_t {
+                    row = start + offset;
+                    break;
+                }
+            }
+            let new_rem = T::from_usize(self.rem[row].to_usize() - len);
+            self.rem[row] = new_rem;
+            let mut bmax = T::ZERO;
+            for &v in &self.rem[start..end] {
+                if v > bmax {
+                    bmax = v;
+                }
+            }
+            self.set_block_max(b, bmax);
+            row
+        } else {
+            let row = self.rem.len();
+            let left = T::from_usize(self.cap - len);
+            self.rem.push(left);
+            let b = row / FF_BLOCK;
+            if row.is_multiple_of(FF_BLOCK) || left > self.get_block_max(b) {
+                self.set_block_max(b, left);
+            }
+            row
+        }
+    }
+}
+
+/// Compact best-fit tracker for capacities up to 4,096 with non-zero item
+/// lengths: one remaining-capacity value per bin plus a 4,096-bit stack
+/// occupancy bitmap (`O(cap/64)` lookup, exact lowest-index tie breaking).
+struct CompactBestFit<T: RemScalar> {
+    cap: usize,
+    words: usize,
+    rem: Vec<T>,
+    bits: [u64; BF_BITSET_WORDS],
+}
+
+impl<T: RemScalar> CompactBestFit<T> {
+    fn new(cap: usize, est_bins: usize) -> Self {
+        Self {
+            cap,
+            words: cap.div_ceil(64).min(BF_BITSET_WORDS),
+            rem: Vec::with_capacity(est_bins),
+            bits: [0u64; BF_BITSET_WORDS],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.rem.clear();
+        self.bits[..self.words].fill(0);
+    }
+
+    #[inline]
+    fn find_room(&self, len: usize) -> Option<usize> {
+        let mut w = len / 64;
+        if w >= self.words {
+            return None;
+        }
+        let mut mask = self.bits[w] & (!0u64 << (len & 63));
+        loop {
+            if mask != 0 {
+                return Some(w * 64 + mask.trailing_zeros() as usize);
+            }
+            w += 1;
+            if w >= self.words {
+                return None;
+            }
+            mask = self.bits[w];
+        }
+    }
+
+    fn place(&mut self, len: usize) -> usize {
+        if let Some(room) = self.find_room(len) {
+            let mut first = 0usize;
+            let mut found = false;
+            let mut has_second = false;
+            for (r, &v) in self.rem.iter().enumerate() {
+                if v.to_usize() == room {
+                    if !found {
+                        first = r;
+                        found = true;
+                    } else {
+                        has_second = true;
+                        break;
+                    }
+                }
+            }
+            if !has_second {
+                self.bits[room / 64] &= !(1u64 << (room & 63));
+            }
+            let left = room - len;
+            self.rem[first] = T::from_usize(left);
+            if left > 0 {
+                self.bits[left / 64] |= 1u64 << (left & 63);
+            }
+            first
+        } else {
+            let row = self.rem.len();
+            let left = self.cap - len;
+            self.rem.push(T::from_usize(left));
+            if left > 0 {
+                self.bits[left / 64] |= 1u64 << (left & 63);
+            }
+            row
+        }
+    }
+}
+
+/// Exact lower bound on bin count: `max(ceil(total / cap), count(len > cap / 2))`.
+fn estimate_bins(total_tokens: u128, gt_half: usize, capacity: usize, item_count: usize) -> usize {
+    if item_count == 0 {
+        return 0;
+    }
+    let cap = u128::from(capacity.max(1) as u64);
+    let area_lb = total_tokens.div_ceil(cap).min(item_count as u128) as usize;
+    area_lb.max(gt_half).max(1)
+}
+
+#[inline]
+fn count_hint(est: usize, item_count: usize) -> usize {
+    (est + est / 8).min(item_count).max(est)
+}
+
+/// Count how many rows next-fit needs on `(index, len)` items.
+fn count_greedy_rows(lens: &[(u32, usize)], capacity: usize) -> usize {
+    let mut rows = 0usize;
+    let mut used = 0usize;
+    let mut has_row = false;
+    for &(_, len) in lens {
+        if has_row && used + len <= capacity {
+            used += len;
+        } else {
+            rows += 1;
+            used = len;
+            has_row = true;
+        }
+    }
+    rows
 }
 
 /// Order-preserving next-fit: start a new row whenever the next item overflows.
 pub(crate) fn plan_greedy(lens: &[(u32, usize)], capacity: usize) -> Vec<Vec<u32>> {
-    let mut rows: Vec<Vec<u32>> = Vec::new();
-    let mut used = 0;
-    for &(index, len) in lens {
-        match rows.last_mut() {
-            Some(row) if used + len <= capacity => {
-                row.push(index);
-                used += len;
-            }
-            _ => {
-                rows.push(vec![index]);
-                used = len;
-            }
+    let row_count = count_greedy_rows(lens, capacity);
+    let mut rows: Vec<Vec<u32>> = Vec::with_capacity(row_count);
+    let mut start = 0usize;
+    while start < lens.len() {
+        let mut used = lens[start].1;
+        let mut end = start + 1;
+        while end < lens.len() && used + lens[end].1 <= capacity {
+            used += lens[end].1;
+            end += 1;
         }
+        let mut row = Vec::with_capacity(end - start);
+        for &(index, _) in &lens[start..end] {
+            row.push(index);
+        }
+        rows.push(row);
+        start = end;
     }
     rows
 }
 
-/// First-fit over `lens` in the given order using a segment tree (`O(n log r)`).
-pub(crate) fn plan_first_fit(lens: &[(u32, usize)], capacity: usize) -> Vec<Vec<u32>> {
-    let mut tree = FirstFitTree::new(capacity as u32);
-    let mut rows: Vec<Vec<u32>> = Vec::new();
-    for &(index, len) in lens {
-        let row = tree.place(len as u32);
-        if row == rows.len() {
-            rows.push(Vec::new());
+/// Pack compact `(len, index)` keys sorted descending by `len`, ascending by `index`.
+#[inline]
+fn pack_sort_key(index: u32, len: u32) -> u64 {
+    (u64::from(u32::MAX - len) << 32) | u64::from(index)
+}
+
+#[inline]
+fn unpack_sort_key(key: u64) -> (u32, u32) {
+    let len = u32::MAX - (key >> 32) as u32;
+    let index = key as u32;
+    (index, len)
+}
+
+/// Two-pass first-fit over `(index, len)` items using `CompactFirstFit<T>`.
+fn first_fit_rows<T: RemScalar>(
+    lens: &[(u32, usize)],
+    capacity: usize,
+    est: usize,
+) -> Vec<Vec<u32>> {
+    let hint = count_hint(est, lens.len());
+    let mut tracker = CompactFirstFit::<T>::new(capacity, hint);
+    if lens.len() <= usize::from(u16::MAX) {
+        let mut counts: Vec<u16> = Vec::with_capacity(hint);
+        for &(_, len) in lens {
+            let row = tracker.place(len);
+            if row == counts.len() {
+                counts.push(1);
+            } else {
+                counts[row] += 1;
+            }
         }
-        rows[row].push(index);
+        let mut rows: Vec<Vec<u32>> = Vec::with_capacity(counts.len());
+        for &c in &counts {
+            rows.push(Vec::with_capacity(usize::from(c)));
+        }
+        drop(counts);
+        tracker.reset();
+        for &(index, len) in lens {
+            let row = tracker.place(len);
+            rows[row].push(index);
+        }
+        rows
+    } else {
+        let mut counts: Vec<u32> = Vec::with_capacity(hint);
+        for &(_, len) in lens {
+            let row = tracker.place(len);
+            if row == counts.len() {
+                counts.push(1);
+            } else {
+                counts[row] += 1;
+            }
+        }
+        let mut rows: Vec<Vec<u32>> = Vec::with_capacity(counts.len());
+        for &c in &counts {
+            rows.push(Vec::with_capacity(c as usize));
+        }
+        drop(counts);
+        tracker.reset();
+        for &(index, len) in lens {
+            let row = tracker.place(len);
+            rows[row].push(index);
+        }
+        rows
     }
-    rows
+}
+
+/// Two-pass best-fit over `(index, len)` items using `CompactBestFit<T>`.
+fn best_fit_rows<T: RemScalar>(
+    lens: &[(u32, usize)],
+    capacity: usize,
+    est: usize,
+) -> Vec<Vec<u32>> {
+    let hint = count_hint(est, lens.len());
+    let mut tracker = CompactBestFit::<T>::new(capacity, hint);
+    if lens.len() <= usize::from(u16::MAX) {
+        let mut counts: Vec<u16> = Vec::with_capacity(hint);
+        for &(_, len) in lens {
+            let row = tracker.place(len);
+            if row == counts.len() {
+                counts.push(1);
+            } else {
+                counts[row] += 1;
+            }
+        }
+        let mut rows: Vec<Vec<u32>> = Vec::with_capacity(counts.len());
+        for &c in &counts {
+            rows.push(Vec::with_capacity(usize::from(c)));
+        }
+        drop(counts);
+        tracker.reset();
+        for &(index, len) in lens {
+            let row = tracker.place(len);
+            rows[row].push(index);
+        }
+        rows
+    } else {
+        let mut counts: Vec<u32> = Vec::with_capacity(hint);
+        for &(_, len) in lens {
+            let row = tracker.place(len);
+            if row == counts.len() {
+                counts.push(1);
+            } else {
+                counts[row] += 1;
+            }
+        }
+        let mut rows: Vec<Vec<u32>> = Vec::with_capacity(counts.len());
+        for &c in &counts {
+            rows.push(Vec::with_capacity(c as usize));
+        }
+        drop(counts);
+        tracker.reset();
+        for &(index, len) in lens {
+            let row = tracker.place(len);
+            rows[row].push(index);
+        }
+        rows
+    }
+}
+
+/// First-fit over `lens` in the given order using a compact block-max tracker.
+pub(crate) fn plan_first_fit(lens: &[(u32, usize)], capacity: usize) -> Vec<Vec<u32>> {
+    if lens.is_empty() {
+        return Vec::new();
+    }
+    let half = capacity / 2;
+    let mut total = 0u128;
+    let mut gt_half = 0usize;
+    let mut all_nonzero = true;
+    for &(_, l) in lens {
+        total += l as u128;
+        if l > half {
+            gt_half += 1;
+        }
+        if l == 0 {
+            all_nonzero = false;
+        }
+    }
+    let est = estimate_bins(total, gt_half, capacity, lens.len());
+    if capacity <= usize::from(u8::MAX) || (capacity == usize::from(u8::MAX) + 1 && all_nonzero) {
+        first_fit_rows::<u8>(lens, capacity, est)
+    } else if capacity <= usize::from(u16::MAX)
+        || (capacity == usize::from(u16::MAX) + 1 && all_nonzero)
+    {
+        first_fit_rows::<u16>(lens, capacity, est)
+    } else {
+        first_fit_rows::<u32>(lens, capacity, est)
+    }
 }
 
 /// Best-fit over `lens` in the given order: pick the row with the least free
 /// space that still holds the item, breaking ties by lowest row index.
 pub(crate) fn plan_best_fit(lens: &[(u32, usize)], capacity: usize) -> Vec<Vec<u32>> {
+    if lens.is_empty() {
+        return Vec::new();
+    }
+    let half = capacity / 2;
+    let mut total = 0u128;
+    let mut gt_half = 0usize;
+    let mut all_nonzero = true;
+    for &(_, l) in lens {
+        total += l as u128;
+        if l > half {
+            gt_half += 1;
+        }
+        if l == 0 {
+            all_nonzero = false;
+        }
+    }
+    let est = estimate_bins(total, gt_half, capacity, lens.len());
+    if all_nonzero && capacity <= BF_BITSET_MAX_CAP {
+        return if capacity <= usize::from(u8::MAX) + 1 {
+            best_fit_rows::<u8>(lens, capacity, est)
+        } else {
+            best_fit_rows::<u16>(lens, capacity, est)
+        };
+    }
+
+    if capacity <= u32::MAX as usize && lens.len() <= u32::MAX as usize {
+        let cap32 = capacity as u32;
+        let mut free: BTreeSet<u64> = BTreeSet::new();
+        let hint = count_hint(est, lens.len());
+        let mut assigned = Vec::with_capacity(lens.len());
+        let mut counts: Vec<u32> = Vec::with_capacity(hint);
+        for &(_, len) in lens {
+            let len32 = len as u32;
+            let fit = free.range((u64::from(len32) << 32)..).next().copied();
+            let (left, row) = match fit {
+                Some(entry) => {
+                    free.remove(&entry);
+                    let room = (entry >> 32) as u32;
+                    let row = entry as u32;
+                    counts[row as usize] += 1;
+                    (room - len32, row)
+                }
+                None => {
+                    let row = counts.len() as u32;
+                    counts.push(1);
+                    (cap32 - len32, row)
+                }
+            };
+            assigned.push(row);
+            if left > 0 {
+                free.insert((u64::from(left) << 32) | u64::from(row));
+            }
+        }
+        let mut rows: Vec<Vec<u32>> = Vec::with_capacity(counts.len());
+        for &c in &counts {
+            rows.push(Vec::with_capacity(c as usize));
+        }
+        for (&(index, _), row) in lens.iter().zip(assigned) {
+            rows[row as usize].push(index);
+        }
+        return rows;
+    }
+
     let mut rows: Vec<Vec<u32>> = Vec::new();
-    // (free space, row) of every row with any left.
     let mut free: BTreeSet<(usize, usize)> = BTreeSet::new();
     for &(index, len) in lens {
         let fit = free.range((len, 0)..).next().copied();
@@ -196,6 +604,280 @@ pub(crate) fn plan_best_fit(lens: &[(u32, usize)], capacity: usize) -> Vec<Vec<u
     rows
 }
 
+/// Count per-bin item counts for a sorted `u16` index slice using a compact tracker.
+fn count_sorted_indices_ff<T: RemScalar>(
+    indices: &[u16],
+    lengths: &[usize],
+    cap: usize,
+    limit: usize,
+    est: usize,
+) -> (CompactFirstFit<T>, Vec<u16>) {
+    let hint = count_hint(est, indices.len());
+    let mut tracker = CompactFirstFit::<T>::new(limit, hint);
+    let mut counts: Vec<u16> = Vec::with_capacity(hint);
+    for &idx in indices {
+        let len = lengths[usize::from(idx)].min(cap);
+        let row = tracker.place(len);
+        if row == counts.len() {
+            counts.push(1);
+        } else {
+            counts[row] += 1;
+        }
+    }
+    (tracker, counts)
+}
+
+fn fill_sorted_indices_ff<T: RemScalar>(
+    indices: &[u16],
+    lengths: &[usize],
+    cap: usize,
+    tracker: &mut CompactFirstFit<T>,
+    bins: &mut [PackedBin],
+) {
+    tracker.reset();
+    for &idx in indices {
+        let len = lengths[usize::from(idx)].min(cap);
+        let row = tracker.place(len);
+        bins[row].items.push(u32::from(idx));
+        bins[row].total_tokens += len;
+    }
+}
+
+fn count_sorted_indices_bf<T: RemScalar>(
+    indices: &[u16],
+    lengths: &[usize],
+    cap: usize,
+    limit: usize,
+    est: usize,
+) -> (CompactBestFit<T>, Vec<u16>) {
+    let hint = count_hint(est, indices.len());
+    let mut tracker = CompactBestFit::<T>::new(limit, hint);
+    let mut counts: Vec<u16> = Vec::with_capacity(hint);
+    for &idx in indices {
+        let len = lengths[usize::from(idx)].min(cap);
+        let row = tracker.place(len);
+        if row == counts.len() {
+            counts.push(1);
+        } else {
+            counts[row] += 1;
+        }
+    }
+    (tracker, counts)
+}
+
+fn fill_sorted_indices_bf<T: RemScalar>(
+    indices: &[u16],
+    lengths: &[usize],
+    cap: usize,
+    tracker: &mut CompactBestFit<T>,
+    bins: &mut [PackedBin],
+) {
+    tracker.reset();
+    for &idx in indices {
+        let len = lengths[usize::from(idx)].min(cap);
+        let row = tracker.place(len);
+        bins[row].items.push(u32::from(idx));
+        bins[row].total_tokens += len;
+    }
+}
+
+enum GroupTracker {
+    Empty,
+    FfU8(CompactFirstFit<u8>),
+    FfU16(CompactFirstFit<u16>),
+    FfU32(CompactFirstFit<u32>),
+    BfU8(CompactBestFit<u8>),
+    BfU16(CompactBestFit<u16>),
+}
+
+impl GroupTracker {
+    fn count(
+        indices: &[u16],
+        lengths: &[usize],
+        cap: usize,
+        limit: usize,
+        est: usize,
+        algorithm: PackPlanAlgorithm,
+    ) -> (Self, Vec<u16>) {
+        if indices.is_empty() {
+            return (Self::Empty, Vec::new());
+        }
+        match algorithm {
+            PackPlanAlgorithm::FirstFitDecreasing => {
+                if limit <= usize::from(u8::MAX) + 1 {
+                    let (t, c) = count_sorted_indices_ff::<u8>(indices, lengths, cap, limit, est);
+                    (Self::FfU8(t), c)
+                } else if limit <= usize::from(u16::MAX) + 1 {
+                    let (t, c) = count_sorted_indices_ff::<u16>(indices, lengths, cap, limit, est);
+                    (Self::FfU16(t), c)
+                } else {
+                    let (t, c) = count_sorted_indices_ff::<u32>(indices, lengths, cap, limit, est);
+                    (Self::FfU32(t), c)
+                }
+            }
+            PackPlanAlgorithm::BestFitDecreasing => {
+                if limit <= usize::from(u8::MAX) + 1 {
+                    let (t, c) = count_sorted_indices_bf::<u8>(indices, lengths, cap, limit, est);
+                    (Self::BfU8(t), c)
+                } else {
+                    let (t, c) = count_sorted_indices_bf::<u16>(indices, lengths, cap, limit, est);
+                    (Self::BfU16(t), c)
+                }
+            }
+            PackPlanAlgorithm::Greedy => unreachable!("greedy uses slice fast path"),
+        }
+    }
+
+    fn fill(&mut self, indices: &[u16], lengths: &[usize], cap: usize, bins: &mut [PackedBin]) {
+        match self {
+            Self::Empty => {}
+            Self::FfU8(t) => fill_sorted_indices_ff(indices, lengths, cap, t, bins),
+            Self::FfU16(t) => fill_sorted_indices_ff(indices, lengths, cap, t, bins),
+            Self::FfU32(t) => fill_sorted_indices_ff(indices, lengths, cap, t, bins),
+            Self::BfU8(t) => fill_sorted_indices_bf(indices, lengths, cap, t, bins),
+            Self::BfU16(t) => fill_sorted_indices_bf(indices, lengths, cap, t, bins),
+        }
+    }
+}
+
+/// Assign sorted `u64` keys in place (fallback for `lengths.len() > u16::MAX`
+/// or `BestFitDecreasing` with `limit > BF_BITSET_MAX_CAP`).
+fn assign_keys_in_place(
+    keys: &mut [u64],
+    total_tokens: u128,
+    gt_half: usize,
+    limit: u32,
+    algorithm: PackPlanAlgorithm,
+) -> Vec<u32> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let est = estimate_bins(total_tokens, gt_half, limit as usize, keys.len());
+    let mut counts: Vec<u32> = Vec::with_capacity(count_hint(est, keys.len()));
+    match algorithm {
+        PackPlanAlgorithm::FirstFitDecreasing => {
+            let mut tree = CompactFirstFit::<u32>::new(limit as usize, count_hint(est, keys.len()));
+            for slot in keys.iter_mut() {
+                let (index, len) = unpack_sort_key(*slot);
+                let row = tree.place(len as usize);
+                if row == counts.len() {
+                    counts.push(1);
+                } else {
+                    counts[row] += 1;
+                }
+                *slot = (u64::from(row as u32) << 32) | u64::from(index);
+            }
+        }
+        PackPlanAlgorithm::BestFitDecreasing => {
+            let mut free: BTreeSet<u64> = BTreeSet::new();
+            for slot in keys.iter_mut() {
+                let (index, len) = unpack_sort_key(*slot);
+                let key_lo = u64::from(len) << 32;
+                let fit = free.range(key_lo..).next().copied();
+                let (left, row) = match fit {
+                    Some(entry) => {
+                        free.remove(&entry);
+                        let room = (entry >> 32) as u32;
+                        let row = entry as u32;
+                        counts[row as usize] += 1;
+                        (room - len, row)
+                    }
+                    None => {
+                        let row = counts.len() as u32;
+                        counts.push(1);
+                        (limit - len, row)
+                    }
+                };
+                if left > 0 {
+                    free.insert((u64::from(left) << 32) | u64::from(row));
+                }
+                *slot = (u64::from(row) << 32) | u64::from(index);
+            }
+        }
+        PackPlanAlgorithm::Greedy => unreachable!("greedy uses slice fast path"),
+    }
+    counts
+}
+
+/// Count greedy bins over a filtered slice without allocating item buffers.
+fn count_greedy_slice(
+    lengths: &[usize],
+    min_length: usize,
+    width: usize,
+    cap: usize,
+    overflow: bool,
+) -> usize {
+    let mut rows = 0usize;
+    let mut used = 0usize;
+    let mut has_row = false;
+    let limit = if overflow { cap } else { width };
+    for &len in lengths {
+        if len < min_length {
+            continue;
+        }
+        let capped = len.min(cap);
+        if (capped > width) != overflow {
+            continue;
+        }
+        if has_row && used + capped <= limit {
+            used += capped;
+        } else {
+            rows += 1;
+            used = capped;
+            has_row = true;
+        }
+    }
+    rows
+}
+
+/// Emit exact-sized greedy `PackedBin`s directly from `lengths`.
+fn emit_greedy_slice(
+    lengths: &[usize],
+    min_length: usize,
+    width: usize,
+    cap: usize,
+    overflow: bool,
+    out: &mut Vec<PackedBin>,
+) {
+    let limit = if overflow { cap } else { width };
+    let mut start = 0usize;
+    while start < lengths.len() {
+        let len = lengths[start];
+        if len < min_length || (len.min(cap) > width) != overflow {
+            start += 1;
+            continue;
+        }
+        let mut used = len.min(cap);
+        let mut count = 1usize;
+        let mut end = start + 1;
+        while end < lengths.len() {
+            let next = lengths[end];
+            if next >= min_length {
+                let capped = next.min(cap);
+                if (capped > width) == overflow {
+                    if used + capped > limit {
+                        break;
+                    }
+                    used += capped;
+                    count += 1;
+                }
+            }
+            end += 1;
+        }
+        let mut items = Vec::with_capacity(count);
+        for (idx, &raw) in lengths[start..end].iter().enumerate() {
+            if raw >= min_length && (raw.min(cap) > width) == overflow {
+                items.push((start + idx) as u32);
+            }
+        }
+        out.push(PackedBin {
+            items,
+            total_tokens: used,
+        });
+        start = end;
+    }
+}
+
 /// Plan packed bins from raw sequence lengths.
 ///
 /// Sequences shorter than `min_length.max(1)` are dropped and sequences longer
@@ -210,21 +892,191 @@ pub fn plan_bins(
     min_length: usize,
     algorithm: PackPlanAlgorithm,
 ) -> Result<PackPlan, PackPlanError> {
-    let RowPlan {
-        rows,
-        truncated,
-        dropped,
-    } = plan_rows(lengths.iter().copied(), width, cap, min_length, algorithm)?;
-    let bins = rows
-        .into_iter()
-        .map(|items| {
-            let total_tokens = items.iter().map(|&i| lengths[i as usize].min(cap)).sum();
-            PackedBin {
-                items,
-                total_tokens,
+    if width == 0 || width > u32::MAX as usize {
+        return Err(PackPlanError::InvalidMaxLength(width));
+    }
+    if lengths.len() > u32::MAX as usize {
+        return Err(PackPlanError::TooManySamples(lengths.len()));
+    }
+    if cap == 0 || cap > u32::MAX as usize {
+        return Err(PackPlanError::InvalidMaxSeqLength);
+    }
+
+    let min_length = min_length.max(1);
+    let half_w = width / 2;
+    let half_c = cap / 2;
+    let mut truncated = 0usize;
+    let mut dropped = 0usize;
+    let mut normal_count = 0usize;
+    let mut overflow_count = 0usize;
+    let mut normal_tokens = 0u128;
+    let mut overflow_tokens = 0u128;
+    let mut normal_gt_half = 0usize;
+    let mut overflow_gt_half = 0usize;
+
+    for &len in lengths {
+        if len < min_length {
+            dropped += 1;
+            continue;
+        }
+        if len > cap {
+            truncated += 1;
+        }
+        let capped = len.min(cap);
+        if capped > width {
+            overflow_count += 1;
+            overflow_tokens += capped as u128;
+            if capped > half_c {
+                overflow_gt_half += 1;
             }
-        })
-        .collect();
+        } else {
+            normal_count += 1;
+            normal_tokens += capped as u128;
+            if capped > half_w {
+                normal_gt_half += 1;
+            }
+        }
+    }
+
+    let bins = if algorithm == PackPlanAlgorithm::Greedy {
+        let n_rows = if normal_count > 0 {
+            count_greedy_slice(lengths, min_length, width, cap, false)
+        } else {
+            0
+        };
+        let o_rows = if overflow_count > 0 {
+            count_greedy_slice(lengths, min_length, width, cap, true)
+        } else {
+            0
+        };
+        let mut bins = Vec::with_capacity(n_rows + o_rows);
+        if normal_count > 0 {
+            emit_greedy_slice(lengths, min_length, width, cap, false, &mut bins);
+        }
+        if overflow_count > 0 {
+            emit_greedy_slice(lengths, min_length, width, cap, true, &mut bins);
+        }
+        bins
+    } else if lengths.len() <= usize::from(u16::MAX)
+        && (algorithm == PackPlanAlgorithm::FirstFitDecreasing || cap <= BF_BITSET_MAX_CAP)
+    {
+        let mut normal_idx: Vec<u16> = Vec::with_capacity(normal_count);
+        let mut overflow_idx: Vec<u16> = Vec::with_capacity(overflow_count);
+        for (index, &len) in lengths.iter().enumerate() {
+            if len < min_length {
+                continue;
+            }
+            let capped = len.min(cap);
+            if capped > width {
+                overflow_idx.push(index as u16);
+            } else {
+                normal_idx.push(index as u16);
+            }
+        }
+        normal_idx.sort_unstable_by(|&a, &b| {
+            lengths[usize::from(b)]
+                .min(cap)
+                .cmp(&lengths[usize::from(a)].min(cap))
+                .then_with(|| a.cmp(&b))
+        });
+        overflow_idx.sort_unstable_by(|&a, &b| {
+            lengths[usize::from(b)]
+                .min(cap)
+                .cmp(&lengths[usize::from(a)].min(cap))
+                .then_with(|| a.cmp(&b))
+        });
+
+        let normal_est = estimate_bins(normal_tokens, normal_gt_half, width, normal_count);
+        let overflow_est = estimate_bins(overflow_tokens, overflow_gt_half, cap, overflow_count);
+
+        let (mut normal_tracker, normal_counts) =
+            GroupTracker::count(&normal_idx, lengths, cap, width, normal_est, algorithm);
+        let (mut overflow_tracker, overflow_counts) =
+            GroupTracker::count(&overflow_idx, lengths, cap, cap, overflow_est, algorithm);
+
+        let mut bins = Vec::with_capacity(normal_counts.len() + overflow_counts.len());
+        for &c in &normal_counts {
+            bins.push(PackedBin {
+                items: Vec::with_capacity(usize::from(c)),
+                total_tokens: 0,
+            });
+        }
+        let overflow_base = normal_counts.len();
+        for &c in &overflow_counts {
+            bins.push(PackedBin {
+                items: Vec::with_capacity(usize::from(c)),
+                total_tokens: 0,
+            });
+        }
+        drop(normal_counts);
+        drop(overflow_counts);
+
+        normal_tracker.fill(&normal_idx, lengths, cap, &mut bins[..overflow_base]);
+        overflow_tracker.fill(&overflow_idx, lengths, cap, &mut bins[overflow_base..]);
+        bins
+    } else {
+        let mut normal_keys = Vec::with_capacity(normal_count);
+        let mut overflow_keys = Vec::with_capacity(overflow_count);
+        for (index, &len) in lengths.iter().enumerate() {
+            if len < min_length {
+                continue;
+            }
+            let capped = len.min(cap) as u32;
+            let key = pack_sort_key(index as u32, capped);
+            if capped as usize > width {
+                overflow_keys.push(key);
+            } else {
+                normal_keys.push(key);
+            }
+        }
+        normal_keys.sort_unstable();
+        overflow_keys.sort_unstable();
+
+        let normal_counts = assign_keys_in_place(
+            &mut normal_keys,
+            normal_tokens,
+            normal_gt_half,
+            width as u32,
+            algorithm,
+        );
+        let overflow_counts = assign_keys_in_place(
+            &mut overflow_keys,
+            overflow_tokens,
+            overflow_gt_half,
+            cap as u32,
+            algorithm,
+        );
+
+        let mut bins = Vec::with_capacity(normal_counts.len() + overflow_counts.len());
+        for &c in &normal_counts {
+            bins.push(PackedBin {
+                items: Vec::with_capacity(c as usize),
+                total_tokens: 0,
+            });
+        }
+        let overflow_base = bins.len();
+        for &c in &overflow_counts {
+            bins.push(PackedBin {
+                items: Vec::with_capacity(c as usize),
+                total_tokens: 0,
+            });
+        }
+        for assigned in normal_keys {
+            let row = (assigned >> 32) as usize;
+            let index = assigned as u32;
+            let bin = &mut bins[row];
+            bin.items.push(index);
+            bin.total_tokens += lengths[index as usize].min(cap);
+        }
+        for assigned in overflow_keys {
+            let row = overflow_base + (assigned >> 32) as usize;
+            let index = assigned as u32;
+            let bin = &mut bins[row];
+            bin.items.push(index);
+            bin.total_tokens += lengths[index as usize].min(cap);
+        }
+        bins
+    };
 
     Ok(PackPlan {
         bins,
@@ -278,7 +1130,6 @@ pub(crate) fn plan_rows(
         }
     }
 
-    // Break ties by input index to preserve order without allocating sort scratch.
     let longest_first = |items: &mut Vec<(u32, usize)>| {
         items.sort_unstable_by_key(|&(index, len)| (std::cmp::Reverse(len), index));
     };
@@ -296,8 +1147,6 @@ pub(crate) fn plan_rows(
 
     let mut rows = pack_with_algo(lens, width);
     if !overflow_lens.is_empty() {
-        // Bin-pack overflow sequences together up to `cap` instead of
-        // emitting singleton rows for every sequence longer than `width`.
         rows.extend(pack_with_algo(overflow_lens, cap));
     }
 

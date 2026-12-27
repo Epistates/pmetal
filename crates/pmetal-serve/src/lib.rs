@@ -42,6 +42,7 @@ pub mod admission;
 pub mod anthropic;
 pub mod assemble;
 pub mod auth_scope;
+mod batch_plan;
 #[cfg(feature = "distributed")]
 pub mod cluster;
 pub mod continuous_batch;
@@ -76,6 +77,7 @@ pub mod stop;
 pub mod structured;
 pub mod telemetry;
 pub mod tool_loop_guard;
+mod tool_stream;
 pub mod tools;
 #[cfg(feature = "speech")]
 pub mod transcription;

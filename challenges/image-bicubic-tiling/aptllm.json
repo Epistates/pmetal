@@ -1,0 +1,21 @@
+{
+  "title": "Minimize image bicubic tiling math IR and allocations",
+  "objective": "Minimize reachable LLVM IR work units and requested heap bytes across tile_positions, pad_to_min_tile_rgb, bicubic_resize_channels_f32_seq, and boundary_aware_window while preserving exact tile geometry, zero-copy unpadded borrowing, <=1e-6 f32 bicubic and Hanning window parity against independent f64 references, partition-of-unity overlap blending, and zero leaked heap bytes.",
+  "metric": "IR work units and heap bytes",
+  "solution": "crates/pmetal-image/src/tiling_math.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/image-bicubic-tiling/check.py",
+    "challenges/image-bicubic-tiling/probe.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal-image", "revision": "0.10.0" }
+  ],
+  "direction": "min",
+  "criteria": [
+    { "name": "ir_work_units", "direction": "min", "weight": 1, "scale": 300 },
+    { "name": "alloc_bytes", "direction": "min", "weight": 1, "scale": 50000 }
+  ],
+  "evaluate": ["python3", "-I", "-B", "challenges/image-bicubic-tiling/check.py"],
+  "timeoutMs": 30000
+}

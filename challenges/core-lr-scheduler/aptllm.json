@@ -1,0 +1,14 @@
+{
+  "title": "Minimize LR scheduler math IR work",
+  "objective": "Minimize deterministic LLVM IR work units for lr_at_step and warmup_steps_for_ratio while preserving exact f64 parity (<= 1e-12) across all 6 schedule types, all 3 WSD decay styles, boundary/edge inputs, and zero heap allocations.",
+  "metric": "Reachable LLVM IR work units",
+  "solution": "crates/pmetal-core/src/lr_math.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/core-lr-scheduler/check.py",
+    "challenges/core-lr-scheduler/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/core-lr-scheduler/check.py"],
+  "timeoutMs": 30000
+}

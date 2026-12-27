@@ -10,6 +10,7 @@ use super::crypto::{
     McdmaBootstrapHello, McdmaBootstrapInitiator, McdmaSession, accept_mcdma_bootstrap,
 };
 use super::fabric::{McdmaDeviceSpec, McdmaFabricQos, validate_bonded_devices};
+use super::stripe_plan::{self, StripePlanError};
 use super::{MCDMA_DEFAULT_STRIPE_BYTES, MCDMA_MAX_LINKS, MCDMA_MAX_STRIPE_BYTES, MCDMA_MIN_LINKS};
 
 /// Per-link state tracked by [`StripedChunkScheduler`].
@@ -38,6 +39,17 @@ pub struct StripeAssignment {
     pub len: usize,
 }
 
+impl From<stripe_plan::StripeAssignment> for StripeAssignment {
+    fn from(a: stripe_plan::StripeAssignment) -> Self {
+        Self {
+            stripe_idx: a.stripe_idx,
+            link_idx: a.link_idx,
+            offset: a.offset,
+            len: a.len,
+        }
+    }
+}
+
 /// Complete striped transfer plan across healthy bonded links.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StripePlan {
@@ -49,17 +61,38 @@ pub struct StripePlan {
     pub active_links: usize,
 }
 
+impl From<stripe_plan::StripePlan> for StripePlan {
+    fn from(p: stripe_plan::StripePlan) -> Self {
+        Self {
+            stripes: p.stripes.into_iter().map(Into::into).collect(),
+            total_bytes: p.total_bytes,
+            active_links: p.active_links,
+        }
+    }
+}
+
 /// Round-robin striped chunk scheduler across `1..=8` bonded `rdma_en*` links.
 #[derive(Debug, Clone)]
 pub struct StripedChunkScheduler {
+    planner: stripe_plan::StripedChunkScheduler,
     slots: Vec<McdmaLinkSlot>,
-    next_cursor: usize,
 }
 
 impl StripedChunkScheduler {
     /// Construct a scheduler for `1..=8` validated `rdma_en*` devices.
     pub fn new(devices: Vec<McdmaDeviceSpec>) -> DistributedResult<Self> {
         validate_bonded_devices(&devices)?;
+        let pure_slots = devices
+            .iter()
+            .enumerate()
+            .map(|(link_idx, device)| stripe_plan::McdmaLinkSlot {
+                link_idx,
+                mtu: device.mtu,
+                link_speed_gbps: device.link_speed_gbps,
+                healthy: true,
+                bytes_scheduled: 0,
+            })
+            .collect();
         let slots = devices
             .into_iter()
             .enumerate()
@@ -71,19 +104,19 @@ impl StripedChunkScheduler {
             })
             .collect();
         Ok(Self {
+            planner: stripe_plan::StripedChunkScheduler::new(pure_slots),
             slots,
-            next_cursor: 0,
         })
     }
 
     /// Total configured links (`1..=8`).
     pub fn total_links(&self) -> usize {
-        self.slots.len()
+        self.planner.total_links()
     }
 
     /// Number of currently healthy links.
     pub fn healthy_link_count(&self) -> usize {
-        self.slots.iter().filter(|s| s.healthy).count()
+        self.planner.healthy_link_count()
     }
 
     /// Inspect link slots and per-link scheduled byte totals.
@@ -93,6 +126,7 @@ impl StripedChunkScheduler {
 
     /// Mark link `link_idx` failed so future stripes and failovers skip it.
     pub fn mark_link_failed(&mut self, link_idx: usize) {
+        self.planner.mark_link_failed(link_idx);
         if let Some(slot) = self.slots.get_mut(link_idx) {
             slot.healthy = false;
         }
@@ -100,6 +134,7 @@ impl StripedChunkScheduler {
 
     /// Mark a previously failed link healthy again after recovery validation.
     pub fn mark_link_recovered(&mut self, link_idx: usize) {
+        self.planner.mark_link_recovered(link_idx);
         if let Some(slot) = self.slots.get_mut(link_idx) {
             slot.healthy = true;
         }
@@ -107,18 +142,7 @@ impl StripedChunkScheduler {
 
     /// Pick the next healthy link index other than `exclude` (for mid-transfer failover).
     pub fn next_healthy_link(&mut self, exclude: Option<usize>) -> Option<usize> {
-        let n = self.slots.len();
-        for step in 0..n {
-            let idx = (self.next_cursor + step) % n;
-            if exclude == Some(idx) {
-                continue;
-            }
-            if self.slots[idx].healthy {
-                self.next_cursor = (idx + 1) % n;
-                return Some(idx);
-            }
-        }
-        None
+        self.planner.next_healthy_link(exclude)
     }
 
     /// Partition `total_bytes` into stripes of up to `stripe_bytes` (clamped to
@@ -128,62 +152,19 @@ impl StripedChunkScheduler {
         total_bytes: usize,
         stripe_bytes: usize,
     ) -> DistributedResult<StripePlan> {
-        let healthy_indices: Vec<usize> = self
-            .slots
-            .iter()
-            .filter(|s| s.healthy)
-            .map(|s| s.link_idx)
-            .collect();
-        if healthy_indices.is_empty() {
-            return Err(DistributedError::Protocol(
-                "all MCDMA bonded links are down; cannot schedule stripes".into(),
-            ));
+        let plan = self
+            .planner
+            .plan(total_bytes, stripe_bytes)
+            .map_err(|err| match err {
+                StripePlanError::AllLinksDown | StripePlanError::StripeCountOverflow => {
+                    DistributedError::Protocol(err.to_string())
+                }
+            })?;
+        for (dst, src) in self.slots.iter_mut().zip(self.planner.slots()) {
+            dst.healthy = src.healthy;
+            dst.bytes_scheduled = src.bytes_scheduled;
         }
-
-        let chunk_sz = stripe_bytes.clamp(1, MCDMA_MAX_STRIPE_BYTES);
-        if total_bytes == 0 {
-            let link_idx = healthy_indices[self.next_cursor % healthy_indices.len()];
-            self.next_cursor = (self.next_cursor + 1) % healthy_indices.len();
-            return Ok(StripePlan {
-                stripes: vec![StripeAssignment {
-                    stripe_idx: 0,
-                    link_idx,
-                    offset: 0,
-                    len: 0,
-                }],
-                total_bytes: 0,
-                active_links: healthy_indices.len(),
-            });
-        }
-
-        let count = total_bytes.div_ceil(chunk_sz);
-        let mut stripes = Vec::with_capacity(count);
-        let mut offset = 0usize;
-        let mut stripe_idx = 0u32;
-        while offset < total_bytes {
-            let len = (total_bytes - offset).min(chunk_sz);
-            let link_idx = healthy_indices[self.next_cursor % healthy_indices.len()];
-            self.next_cursor = (self.next_cursor + 1) % healthy_indices.len();
-            self.slots[link_idx].bytes_scheduled = self.slots[link_idx]
-                .bytes_scheduled
-                .saturating_add(len as u64);
-            stripes.push(StripeAssignment {
-                stripe_idx,
-                link_idx,
-                offset,
-                len,
-            });
-            offset += len;
-            stripe_idx = stripe_idx
-                .checked_add(1)
-                .ok_or_else(|| DistributedError::Protocol("MCDMA stripe count overflow".into()))?;
-        }
-
-        Ok(StripePlan {
-            stripes,
-            total_bytes,
-            active_links: healthy_indices.len(),
-        })
+        Ok(plan.into())
     }
 }
 

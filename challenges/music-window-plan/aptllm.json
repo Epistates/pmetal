@@ -1,0 +1,19 @@
+{
+  "title": "Plan streaming music windows without allocation",
+  "objective": "Minimize requested heap bytes across WindowPlanner window scheduling, seed stepping, and sample bound computation while preserving exact seam, overlap, hold, and sample-count invariants.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-music/src/window_plan.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/music-window-plan/check.py",
+    "challenges/music-window-plan/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/music-window-plan/check.py"
+  ],
+  "timeoutMs": 30000
+}

@@ -26,6 +26,7 @@ pub mod pipeline;
 pub mod scheduler;
 pub mod transformer;
 pub mod umt5;
+pub mod unipc_schedule;
 pub mod vae;
 
 pub use config::{

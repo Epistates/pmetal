@@ -16,6 +16,9 @@ const SEARCH_SECONDS: f64 = 5.0;
 /// The window over which loudness is summed, in seconds.
 const WINDOW_SECONDS: f64 = 0.1;
 
+/// Maximum chunk ranges buffered on the stack before spilling to the heap.
+const STACK_CHUNKS: usize = 64;
+
 /// The chunks of `audio` (`rate` Hz) no longer than `max_seconds`, as sample
 /// ranges that join back into the whole: each cut is the quietest sample of
 /// the quietest 100 ms within 5 s of the limit, as the reference's
@@ -27,7 +30,9 @@ pub(crate) fn split(audio: &[f32], rate: usize, max_seconds: f64) -> Vec<Range<u
     }
     let max_len = (max_seconds * rate as f64) as usize;
     let expand = (SEARCH_SECONDS * rate as f64) as usize;
-    let mut chunks = Vec::new();
+    let mut stack = [(0usize, 0usize); STACK_CHUNKS];
+    let mut stack_len = 0usize;
+    let mut overflow: Option<Vec<Range<usize>>> = None;
     let mut start = 0;
     while total - start > max_len {
         let cut = start + max_len;
@@ -35,68 +40,131 @@ pub(crate) fn split(audio: &[f32], rate: usize, max_seconds: f64) -> Vec<Range<u
         let right = total.min(cut);
         let boundary = quietest(audio, left..right, rate).unwrap_or(cut);
         let boundary = boundary.max(start + 1).min(total);
-        chunks.push(start..boundary);
+        let range = start..boundary;
+        if let Some(vec) = overflow.as_mut() {
+            vec.push(range);
+        } else if stack_len < STACK_CHUNKS {
+            stack[stack_len] = (range.start, range.end);
+            stack_len += 1;
+        } else {
+            let mut vec = Vec::with_capacity((total / max_len + 2).max(STACK_CHUNKS + 2));
+            for &(s, e) in &stack {
+                vec.push(s..e);
+            }
+            vec.push(range);
+            overflow = Some(vec);
+        }
         start = boundary;
     }
-    chunks.push(start..total);
-    chunks
+    if let Some(mut vec) = overflow {
+        vec.push(start..total);
+        vec
+    } else {
+        let mut chunks = Vec::with_capacity(stack_len + 1);
+        for &(s, e) in &stack[..stack_len] {
+            chunks.push(s..e);
+        }
+        chunks.push(start..total);
+        chunks
+    }
 }
 
-/// Two-stack sliding-window sum of `(non_finite_count, finite_abs_sum)`.
+/// Exact fixed-point accumulator over the entire finite `f32` magnitude range.
 ///
-/// Uses zero subtractions, runs in `O(n)` worst-case time and `O(window)`
-/// memory, avoids `NaN`/`Inf` poisoning, and prevents catastrophic cancellation
-/// after large finite spikes leave the window.
-struct SlidingLoudness {
-    back: Vec<(usize, f64)>,
-    front: Vec<(usize, f64)>,
-    back_nf: usize,
-    back_sum: f64,
+/// Limb 0 bit 0 represents `2^-149` (smallest positive `f32` subnormal). Six
+/// `u64` limbs span 384 bits, covering all finite `f32` values up to bit 277
+/// with 107 bits of headroom against overflow. Supports `O(1)` exact add/sub
+/// with zero heap allocation, zero cancellation, and zero `NaN`/`Inf` poisoning.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ExactAbsSum {
+    limbs: [u64; 6],
+    non_finite: usize,
 }
 
-impl SlidingLoudness {
-    fn with_capacity(window: usize) -> Self {
+impl ExactAbsSum {
+    const fn zero() -> Self {
         Self {
-            back: Vec::with_capacity(window),
-            front: Vec::with_capacity(window),
-            back_nf: 0,
-            back_sum: 0.0,
+            limbs: [0; 6],
+            non_finite: 0,
         }
     }
 
     #[inline]
-    fn push(&mut self, sample: f32) {
-        let abs = f64::from(sample).abs();
-        let (nf, val) = if abs.is_finite() {
-            (0usize, abs)
-        } else {
-            (1usize, 0.0)
-        };
-        self.back.push((nf, val));
-        self.back_nf += nf;
-        self.back_sum += val;
-    }
-
-    #[inline]
-    fn pop(&mut self) {
-        if self.front.is_empty() {
-            let mut cum_nf = 0usize;
-            let mut cum_sum = 0.0f64;
-            while let Some((nf, val)) = self.back.pop() {
-                cum_nf += nf;
-                cum_sum += val;
-                self.front.push((cum_nf, cum_sum));
+    fn decode_f32_abs(sample: f32) -> Option<(u64, usize, usize)> {
+        let bits = sample.to_bits() & 0x7fff_ffff;
+        let exp = (bits >> 23) as usize;
+        if exp == 0xff {
+            return None; // NaN or Inf
+        }
+        let frac = bits & 0x007f_ffff;
+        if exp == 0 {
+            if frac == 0 {
+                return Some((0, 0, 0));
             }
-            self.back_nf = 0;
-            self.back_sum = 0.0;
+            Some((u64::from(frac), 0, 0))
+        } else {
+            let shift = exp - 1;
+            Some((u64::from(frac | 0x0080_0000), shift / 64, shift % 64))
         }
-        self.front.pop();
     }
 
     #[inline]
-    fn aggregate(&self) -> (usize, f64) {
-        let (front_nf, front_sum) = self.front.last().copied().unwrap_or((0, 0.0));
-        (front_nf + self.back_nf, front_sum + self.back_sum)
+    fn add(&mut self, sample: f32) {
+        let Some((mant, limb, bit)) = Self::decode_f32_abs(sample) else {
+            self.non_finite += 1;
+            return;
+        };
+        if mant == 0 {
+            return;
+        }
+        let lo = mant << bit;
+        let hi = if bit == 0 { 0 } else { mant >> (64 - bit) };
+        let (sum0, c0) = self.limbs[limb].overflowing_add(lo);
+        self.limbs[limb] = sum0;
+        let mut carry = u64::from(c0) + hi;
+        let mut i = limb + 1;
+        while carry != 0 && i < 6 {
+            let (s, c) = self.limbs[i].overflowing_add(carry);
+            self.limbs[i] = s;
+            carry = u64::from(c);
+            i += 1;
+        }
+    }
+
+    #[inline]
+    fn sub(&mut self, sample: f32) {
+        let Some((mant, limb, bit)) = Self::decode_f32_abs(sample) else {
+            self.non_finite -= 1;
+            return;
+        };
+        if mant == 0 {
+            return;
+        }
+        let lo = mant << bit;
+        let hi = if bit == 0 { 0 } else { mant >> (64 - bit) };
+        let (diff0, b0) = self.limbs[limb].overflowing_sub(lo);
+        self.limbs[limb] = diff0;
+        let mut borrow = u64::from(b0) + hi;
+        let mut i = limb + 1;
+        while borrow != 0 && i < 6 {
+            let (d, b) = self.limbs[i].overflowing_sub(borrow);
+            self.limbs[i] = d;
+            borrow = u64::from(b);
+            i += 1;
+        }
+    }
+
+    #[inline]
+    fn is_less_than(&self, other: &Self) -> bool {
+        if self.non_finite != other.non_finite {
+            return self.non_finite < other.non_finite;
+        }
+        for i in (0..6).rev() {
+            if self.limbs[i] != other.limbs[i] {
+                return self.limbs[i] < other.limbs[i];
+            }
+        }
+        false
     }
 }
 
@@ -110,17 +178,17 @@ pub(crate) fn quietest(audio: &[f32], range: Range<usize>, rate: usize) -> Optio
     }
     let left = range.start;
     let samples = &audio[range];
-    let mut agg = SlidingLoudness::with_capacity(window);
+    let mut agg = ExactAbsSum::zero();
     for &s in &samples[..window] {
-        agg.push(s);
+        agg.add(s);
     }
-    let (mut quiet, mut at) = (agg.aggregate(), 0usize);
+    let mut quiet = agg;
+    let mut at = 0usize;
     for (offset, &s) in samples[window..].iter().enumerate() {
-        agg.pop();
-        agg.push(s);
-        let cur = agg.aggregate();
-        if cur < quiet {
-            quiet = cur;
+        agg.sub(samples[offset]);
+        agg.add(s);
+        if agg.is_less_than(&quiet) {
+            quiet = agg;
             at = offset + 1;
         }
     }
@@ -157,9 +225,16 @@ pub(crate) fn chunk_samples(
     rate: usize,
     split: bool,
 ) -> Vec<f32> {
-    let mut samples = audio[range].to_vec();
-    let min_len = (MIN_CHUNK_SECONDS * rate as f64) as usize;
-    if split && samples.len() < min_len {
+    let slice = &audio[range];
+    let min_len = if split {
+        (MIN_CHUNK_SECONDS * rate as f64) as usize
+    } else {
+        0
+    };
+    let cap = slice.len().max(min_len);
+    let mut samples = Vec::with_capacity(cap);
+    samples.extend_from_slice(slice);
+    if samples.len() < min_len {
         samples.resize(min_len, 0.0);
     }
     samples
@@ -210,16 +285,29 @@ fn unspaced(c: char) -> bool {
 /// side of the join is written without spaces (Chinese, Japanese). The
 /// reference joins with nothing, which runs English sentences together.
 pub(crate) fn join(texts: &[String]) -> String {
-    let mut joined = String::new();
+    let mut cap = 0usize;
+    let mut prev_last: Option<char> = None;
     for text in texts.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
-        let spaced = match (joined.chars().last(), text.chars().next()) {
-            (Some(a), Some(b)) => !unspaced(a) && !unspaced(b),
-            _ => false,
-        };
-        if spaced {
+        if let (Some(a), Some(b)) = (prev_last, text.chars().next())
+            && !unspaced(a)
+            && !unspaced(b)
+        {
+            cap += 1;
+        }
+        cap += text.len();
+        prev_last = text.chars().last();
+    }
+    let mut joined = String::with_capacity(cap);
+    let mut last_char: Option<char> = None;
+    for text in texts.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+        if let (Some(a), Some(b)) = (last_char, text.chars().next())
+            && !unspaced(a)
+            && !unspaced(b)
+        {
             joined.push(' ');
         }
         joined.push_str(text);
+        last_char = text.chars().last();
     }
     joined
 }
@@ -227,13 +315,32 @@ pub(crate) fn join(texts: &[String]) -> String {
 /// The chunks' languages as one: in order, consecutive repeats and unknowns
 /// dropped, comma-separated (`Chinese,English`), as the reference merges them.
 pub(crate) fn merge_languages(languages: &[Option<String>]) -> Option<String> {
-    let mut merged: Vec<&str> = Vec::new();
+    let mut cap = 0usize;
+    let mut prev: Option<&str> = None;
     for language in languages.iter().flatten().map(|l| l.trim()) {
-        if !language.is_empty() && merged.last() != Some(&language) {
-            merged.push(language);
+        if !language.is_empty() && prev != Some(language) {
+            if prev.is_some() {
+                cap += 1;
+            }
+            cap += language.len();
+            prev = Some(language);
         }
     }
-    (!merged.is_empty()).then(|| merged.join(","))
+    if cap == 0 {
+        return None;
+    }
+    let mut out = String::with_capacity(cap);
+    let mut last: Option<&str> = None;
+    for language in languages.iter().flatten().map(|l| l.trim()) {
+        if !language.is_empty() && last != Some(language) {
+            if last.is_some() {
+                out.push(',');
+            }
+            out.push_str(language);
+            last = Some(language);
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]

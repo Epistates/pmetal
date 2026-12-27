@@ -1,0 +1,19 @@
+{
+  "title": "Reduce allocations in MCP path and Hub ID policy checks",
+  "objective": "Reduce requested heap bytes in path_check.rs without changing path normalization, symlink escape rejection, root containment, NUL/empty handling, or Hub ID validation.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-mcp/src/path_check.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/mcp-path-policy/check.py",
+    "challenges/mcp-path-policy/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/mcp-path-policy/check.py"
+  ],
+  "timeoutMs": 30000
+}

@@ -3,8 +3,6 @@
 //! Zero external dependencies so this module compiles standalone under
 //! `rustc --edition 2021`.
 
-use std::collections::{HashMap, HashSet};
-
 /// Default bounded ring-buffer capacity for [`IndexedSuffixDrafter`] (8,192 tokens).
 pub const PLD_RING_CAPACITY: usize = 8_192;
 
@@ -22,9 +20,6 @@ pub const PLD_BACKOFF_MAX_ROUNDS: usize = 256;
 
 /// Upper bound on linked occurrence chain traversal per width to guarantee O(1) draft latency.
 const MAX_CHAIN_WALK: usize = 64;
-
-/// Sentinel indicating no prior occurrence in the linked occurrence index.
-const NO_POS: u64 = u64::MAX;
 
 /// Tuning parameters for [`PromptLookupDrafter`] and PLD streaming decode.
 #[derive(Debug, Clone, Copy)]
@@ -80,21 +75,71 @@ impl PldConfig {
     }
 }
 
+#[inline]
+fn hash_3gram(a: u32, b: u32, c: u32) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = (h ^ u64::from(a)).wrapping_mul(0x0100_0000_01b3);
+    h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    h = (h ^ u64::from(c)).wrapping_mul(0x0100_0000_01b3);
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
 /// Fraction of 3-grams in `tokens` that repeat at least once (`0.0..=1.0`).
 ///
 /// Code editing, RAG, and multi-turn agent prompts exhibit strong n-gram reuse;
 /// creative writing and one-off novel prompts sit near `0.0`.
 pub fn prompt_3gram_repetition_score(tokens: &[u32]) -> f32 {
+    const STACK_MAX_GRAMS: usize = 1_024;
+    const STACK_SLOTS: usize = 2_048;
+
     if tokens.len() < 4 {
         return 0.0;
     }
     let total = tokens.len() - 2;
-    let mut seen: HashSet<[u32; 3]> = HashSet::with_capacity(total);
     let mut repeated = 0usize;
-    for win in tokens.windows(3) {
-        let gram = [win[0], win[1], win[2]];
-        if !seen.insert(gram) {
-            repeated += 1;
+
+    if total <= STACK_MAX_GRAMS {
+        let mut table = [0u16; STACK_SLOTS];
+        let mask = STACK_SLOTS - 1;
+        for i in 0..total {
+            let (a, b, c) = (tokens[i], tokens[i + 1], tokens[i + 2]);
+            let mut slot = hash_3gram(a, b, c) as usize & mask;
+            loop {
+                let entry = table[slot];
+                if entry == 0 {
+                    table[slot] = (i + 1) as u16;
+                    break;
+                }
+                let j = usize::from(entry - 1);
+                if tokens[j] == a && tokens[j + 1] == b && tokens[j + 2] == c {
+                    repeated += 1;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+    } else {
+        let table_len = total.saturating_mul(2).next_power_of_two();
+        let mut table = vec![0usize; table_len];
+        let mask = table_len - 1;
+        for i in 0..total {
+            let (a, b, c) = (tokens[i], tokens[i + 1], tokens[i + 2]);
+            let mut slot = hash_3gram(a, b, c) as usize & mask;
+            loop {
+                let entry = table[slot];
+                if entry == 0 {
+                    table[slot] = i + 1;
+                    break;
+                }
+                let j = entry - 1;
+                if tokens[j] == a && tokens[j + 1] == b && tokens[j + 2] == c {
+                    repeated += 1;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
         }
     }
     repeated as f32 / total as f32
@@ -168,11 +213,80 @@ fn hash_ngram_iter(tokens: impl Iterator<Item = u32>) -> u64 {
     h ^ (h >> 31)
 }
 
+/// Bit-packed flat index backing [`IndexedSuffixDrafter`].
+///
+/// Stores entries at the exact minimum bit width (`1..=16`) inside a tight
+/// byte slice when `max_value <= u16::MAX` (covering the default 8,192-slot ring
+/// with 14-bit heads and 13-bit distances), falling back to `Vec<u32>` above.
+#[derive(Debug, Clone)]
+enum CompactLinks {
+    Packed { bits: u8, mask: u32, data: Vec<u8> },
+    U32(Vec<u32>),
+}
+
+impl CompactLinks {
+    fn new(max_value: usize, len: usize) -> Self {
+        if max_value <= u16::MAX as usize {
+            let bits = (usize::BITS - max_value.max(1).leading_zeros()) as u8;
+            let mask = (1u32 << bits) - 1;
+            let byte_len = len.saturating_mul(usize::from(bits)).div_ceil(8);
+            Self::Packed {
+                bits,
+                mask,
+                data: vec![0; byte_len],
+            }
+        } else {
+            Self::U32(vec![0; len])
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> usize {
+        match self {
+            Self::Packed { bits, mask, data } => {
+                let bit = idx * usize::from(*bits);
+                let byte = bit >> 3;
+                let shift = (bit & 7) as u32;
+                let mut word = u32::from(data[byte]);
+                if shift + u32::from(*bits) > 8 {
+                    word |= u32::from(data[byte + 1]) << 8;
+                }
+                if shift + u32::from(*bits) > 16 {
+                    word |= u32::from(data[byte + 2]) << 16;
+                }
+                ((word >> shift) & *mask) as usize
+            }
+            Self::U32(v) => v[idx] as usize,
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize, val: usize) {
+        match self {
+            Self::Packed { bits, mask, data } => {
+                let bit = idx * usize::from(*bits);
+                let byte = bit >> 3;
+                let shift = (bit & 7) as u32;
+                let m = *mask << shift;
+                let v = ((val as u32) & *mask) << shift;
+                data[byte] = (data[byte] & !(m as u8)) | (v as u8);
+                if shift + u32::from(*bits) > 8 {
+                    data[byte + 1] = (data[byte + 1] & !((m >> 8) as u8)) | ((v >> 8) as u8);
+                }
+                if shift + u32::from(*bits) > 16 {
+                    data[byte + 2] = (data[byte + 2] & !((m >> 16) as u8)) | ((v >> 16) as u8);
+                }
+            }
+            Self::U32(v) => v[idx] = val as u32,
+        }
+    }
+}
+
 /// Bounded ring-buffer **Indexed Verbatim Suffix Drafter**.
 ///
 /// Maintains only **committed** tokens in a fixed-capacity ring buffer
-/// (default [`PLD_RING_CAPACITY`] = 8,192) paired with a per-width linked
-/// occurrence index over [`PLD_NGRAM_WIDTHS`] (`10 / 5 / 4 / 3`-grams).
+/// (default [`PLD_RING_CAPACITY`] = 8,192) paired with a flat, fixed-memory
+/// per-width occurrence index over [`PLD_NGRAM_WIDTHS`] (`10 / 5 / 4 / 3`-grams).
 /// Drafts are proposed longest-width first only when the matching n-gram is
 /// corroborated by at least `min_corroborations` prior live occurrences
 /// (default [`PLD_MIN_CORROBORATIONS`] = 2), isolating drafted-but-unverified
@@ -183,10 +297,12 @@ pub struct IndexedSuffixDrafter {
     min_corroborations: usize,
     ring: Vec<u32>,
     total_written: u64,
-    /// Per-width map `ngram_hash -> latest exclusive end position (u64)`.
-    heads: [HashMap<u64, u64>; PLD_NGRAM_WIDTHS.len()],
-    /// Per-width ring-aligned linked list `prev[w_idx][slot] -> prior exclusive end pos`.
-    prev: [Vec<u64>; PLD_NGRAM_WIDTHS.len()],
+    bucket_mask: usize,
+    bucket_count: usize,
+    /// Flat per-width direct-mapped head table storing `slot + 1` (`0` = empty).
+    heads: CompactLinks,
+    /// Flat per-width ring-aligned backward distance to prior occurrence (`0` = none).
+    prev: CompactLinks,
 }
 
 impl Default for IndexedSuffixDrafter {
@@ -204,15 +320,17 @@ impl IndexedSuffixDrafter {
     /// Create a new drafter with explicit ring capacity and corroboration threshold.
     pub fn with_params(capacity: usize, min_corroborations: usize) -> Self {
         let cap = capacity.max(PLD_NGRAM_WIDTHS[0] + 1);
-        let prev = std::array::from_fn(|_| vec![NO_POS; cap]);
-        let heads = std::array::from_fn(|_| HashMap::new());
+        let bucket_count = cap.next_power_of_two();
+        let widths = PLD_NGRAM_WIDTHS.len();
         Self {
             capacity: cap,
             min_corroborations: min_corroborations.max(1),
             ring: vec![0; cap],
             total_written: 0,
-            heads,
-            prev,
+            bucket_mask: bucket_count - 1,
+            bucket_count,
+            heads: CompactLinks::new(cap, widths * bucket_count),
+            prev: CompactLinks::new(cap.saturating_sub(3), widths * cap),
         }
     }
 
@@ -261,26 +379,31 @@ impl IndexedSuffixDrafter {
         self.total_written = end;
 
         let live = self.live_len();
-        let oldest_live = end.saturating_sub(self.capacity as u64);
-        let cap_prune_limit = self.capacity.saturating_mul(2);
+        let cap = self.capacity;
 
         for (w_idx, &width) in PLD_NGRAM_WIDTHS.iter().enumerate() {
+            let prev_base = w_idx * cap;
             if live < width {
-                self.prev[w_idx][slot] = NO_POS;
+                self.prev.set(prev_base + slot, 0);
                 continue;
             }
             let start = end - width as u64;
-            let key = hash_ngram_iter(
-                (start..end).map(|p| self.ring[(p % self.capacity as u64) as usize]),
-            );
-            let prev_end = self.heads[w_idx].insert(key, end).unwrap_or(NO_POS);
-            self.prev[w_idx][slot] = prev_end;
-
-            // Keep bucket maps strictly bounded under arbitrarily long streams.
-            if self.heads[w_idx].len() > cap_prune_limit {
-                let min_live_end = oldest_live + width as u64;
-                self.heads[w_idx].retain(|_, &mut head_end| head_end >= min_live_end);
-            }
+            let key = hash_ngram_iter((start..end).map(|p| self.ring[(p % cap as u64) as usize]));
+            let head_idx = w_idx * self.bucket_count + (key as usize & self.bucket_mask);
+            let old_slot_plus_1 = self.heads.get(head_idx);
+            self.heads.set(head_idx, slot + 1);
+            let dist = if old_slot_plus_1 == 0 {
+                0
+            } else {
+                let old_slot = old_slot_plus_1 - 1;
+                let d = if slot >= old_slot {
+                    slot - old_slot
+                } else {
+                    slot + cap - old_slot
+                };
+                if d == 0 || d > live - width { 0 } else { d }
+            };
+            self.prev.set(prev_base + slot, dist);
         }
     }
 
@@ -308,7 +431,9 @@ impl IndexedSuffixDrafter {
         }
         let end = self.total_written;
         let live = self.live_len();
-        let oldest_live = end.saturating_sub(self.capacity as u64);
+        let cap = self.capacity;
+        let oldest_live = end.saturating_sub(cap as u64);
+        let cur_slot = self.slot(end - 1);
 
         for (w_idx, &width) in PLD_NGRAM_WIDTHS.iter().enumerate() {
             if live <= width {
@@ -316,18 +441,31 @@ impl IndexedSuffixDrafter {
             }
             let suffix_start = end - width as u64;
             let key = hash_ngram_iter((suffix_start..end).map(|p| self.token_at(p)));
-            let Some(&(mut occ_end)) = self.heads[w_idx].get(&key) else {
+            let head_idx = w_idx * self.bucket_count + (key as usize & self.bucket_mask);
+            let head_slot_plus_1 = self.heads.get(head_idx);
+            if head_slot_plus_1 == 0 {
                 continue;
+            }
+            let head_slot = head_slot_plus_1 - 1;
+            let d = if cur_slot >= head_slot {
+                cur_slot - head_slot
+            } else {
+                cur_slot + cap - head_slot
             };
+            if d >= live {
+                continue;
+            }
             let min_live_end = oldest_live + width as u64;
+            let mut occ_end = end - d as u64;
+            let prev_base = w_idx * cap;
             let mut best_end: Option<u64> = None;
             let mut matches = 0usize;
 
             for _ in 0..MAX_CHAIN_WALK {
-                if occ_end == NO_POS || occ_end < min_live_end || occ_end > end {
+                if occ_end < min_live_end || occ_end > end {
                     break;
                 }
-                let next_occ = self.prev[w_idx][self.slot(occ_end - 1)];
+                let step = self.prev.get(prev_base + self.slot(occ_end - 1));
                 if occ_end < end {
                     let occ_start = occ_end - width as u64;
                     let exact = (0..width as u64).all(|off| {
@@ -343,22 +481,22 @@ impl IndexedSuffixDrafter {
                         }
                     }
                 }
-                // Guard against any corrupted/non-monotonic link.
-                if next_occ >= occ_end {
+                if step == 0 || occ_end <= step as u64 {
                     break;
                 }
-                occ_end = next_occ;
+                occ_end -= step as u64;
             }
 
-            if matches >= self.min_corroborations {
-                if let Some(match_end) = best_end {
-                    let avail = (end - match_end).min(budget as u64) as usize;
-                    if avail > 0 {
-                        let draft: Vec<u32> = (0..avail as u64)
-                            .map(|off| self.token_at(match_end + off))
-                            .collect();
-                        return Some((width, draft));
+            if matches >= self.min_corroborations
+                && let Some(match_end) = best_end
+            {
+                let avail = (end - match_end).min(budget as u64) as usize;
+                if avail > 0 {
+                    let mut draft = Vec::with_capacity(avail);
+                    for off in 0..avail as u64 {
+                        draft.push(self.token_at(match_end + off));
                     }
+                    return Some((width, draft));
                 }
             }
         }

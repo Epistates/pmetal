@@ -29,6 +29,7 @@ pub mod postprocess;
 pub mod scheduler;
 pub mod text_encoders;
 pub mod tiling;
+mod tiling_math;
 pub mod vae;
 pub mod video;
 pub mod weights;

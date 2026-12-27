@@ -1,43 +1,9 @@
 //! The words a forced aligner times, and the repair of the times it gives.
 
+pub(crate) use super::word_split::{Word, fix_timestamps, words};
+#[cfg_attr(not(feature = "japanese-word-timings"), allow(unused_imports))]
+use super::word_split::{extract_kept, is_cjk};
 use crate::error::Result;
-use regex::Regex;
-use std::sync::LazyLock;
-
-/// Letters, digits and apostrophes: what the aligner reads of a word.
-static KEPT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[\p{L}\p{N}']+").expect("a valid pattern"));
-
-/// What separates words: whitespace, and the dashes that join two words in
-/// running text (en, em, the horizontal bar) where a hyphen makes one word.
-static SEPARATOR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[\s\u{2013}\u{2014}\u{2015}]+").expect("a valid pattern"));
-
-/// A CJK ideograph, which the aligner times on its own.
-fn is_cjk(c: char) -> bool {
-    matches!(
-        u32::from(c),
-        0x4E00..=0x9FFF
-            | 0x3400..=0x4DBF
-            | 0x2_0000..=0x2_A6DF
-            | 0x2_A700..=0x2_B73F
-            | 0x2_B740..=0x2_B81F
-            | 0x2_B820..=0x2_CEAF
-            | 0xF900..=0xFAFF
-    )
-}
-
-/// A word of a transcript.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Word {
-    /// As written, without the punctuation around it: `state-of-the-art`.
-    pub(crate) written: String,
-    /// As the aligner reads it, kept to letters, digits and apostrophes
-    /// (`stateoftheart`), in the pieces it times: the word whole, or a
-    /// Japanese number's digits, or a Korean word's morphemes. The word runs
-    /// from its first piece's start to its last piece's end.
-    pub(crate) pieces: Vec<String>,
-}
 
 /// The words of `text`, spoken in `language` (Qwen3-ASR's name for it), as
 /// the aligner times them: Japanese as UniDic splits it, Korean at its
@@ -49,50 +15,6 @@ pub(crate) fn words_in(text: &str, language: Option<&str>) -> Result<Vec<Word>> 
         Some("korean") => korean(text),
         _ => Ok(words(text)),
     }
-}
-
-/// The words of `text`, for a language written with spaces (and Chinese),
-/// as the reference splits them: at whitespace, every CJK ideograph a word
-/// of its own. Unlike the reference, en and em dashes separate words too,
-/// where it times `right—quite` as one word, `rightquite`.
-pub(crate) fn words(text: &str) -> Vec<Word> {
-    let mut words = Vec::new();
-    for segment in SEPARATOR.split(text) {
-        let kept: Vec<_> = KEPT.find_iter(segment).collect();
-        let (Some(first), Some(last)) = (kept.first(), kept.last()) else {
-            continue;
-        };
-        let read: String = kept.iter().map(|m| m.as_str()).collect();
-        if !read.chars().any(is_cjk) {
-            words.push(Word {
-                written: segment[first.start()..last.end()].to_owned(),
-                pieces: vec![read],
-            });
-            continue;
-        }
-        // Each ideograph alone; the runs between them as they read.
-        let mut run = String::new();
-        let mut push = |word: String| {
-            words.push(Word {
-                written: word.clone(),
-                pieces: vec![word],
-            })
-        };
-        for c in read.chars() {
-            if is_cjk(c) {
-                if !run.is_empty() {
-                    push(std::mem::take(&mut run));
-                }
-                push(c.to_string());
-            } else {
-                run.push(c);
-            }
-        }
-        if !run.is_empty() {
-            push(run);
-        }
-    }
-    words
 }
 
 /// What a dictionary's token holds, for joining tokens back into words.
@@ -146,17 +68,14 @@ fn join_tokens(text: &str, tokens: &[std::ops::Range<usize>]) -> Vec<Word> {
     let mut apostrophes = String::new();
     for range in tokens {
         let token = &text[range.clone()];
-        let kept: Vec<_> = KEPT.find_iter(token).collect();
-        let (Some(first), Some(last)) = (kept.first(), kept.last()) else {
+        let Some((written, read)) = extract_kept(token) else {
             open = None;
             continue;
         };
-        let read: String = kept.iter().map(|m| m.as_str()).collect();
         if read.chars().all(|c| c == '\'') {
             apostrophes.push_str(&read);
             continue;
         }
-        let written = &token[first.start()..last.end()];
         let kind = kind(&read);
         match (open, words.last_mut()) {
             (Some((open_kind, end)), Some(word))
@@ -257,69 +176,6 @@ fn korean(_: &str) -> Result<Vec<Word>> {
          whose dictionary splits Korean words into the morphemes they are timed by"
             .into(),
     ))
-}
-
-/// Repair times (ms) that run backwards, as the reference does: the longest
-/// non-decreasing run stands; a gap of one or two times takes its nearer
-/// standing neighbour (the earlier on a tie), a longer gap is spread evenly
-/// between its neighbours. Whole milliseconds, truncated.
-pub(crate) fn fix_timestamps(times: &[f64]) -> Vec<i64> {
-    let n = times.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    // The longest non-decreasing subsequence, the earliest on ties.
-    let mut length = vec![1usize; n];
-    let mut parent = vec![usize::MAX; n];
-    for i in 1..n {
-        for j in 0..i {
-            if times[j] <= times[i] && length[j] + 1 > length[i] {
-                length[i] = length[j] + 1;
-                parent[i] = j;
-            }
-        }
-    }
-    let longest = *length.iter().max().expect("not empty");
-    let mut at = length.iter().position(|&l| l == longest).expect("present");
-    let mut standing = vec![false; n];
-    loop {
-        standing[at] = true;
-        match parent[at] {
-            usize::MAX => break,
-            p => at = p,
-        }
-    }
-
-    let mut fixed = times.to_vec();
-    let mut i = 0;
-    while i < n {
-        if standing[i] {
-            i += 1;
-            continue;
-        }
-        let j = (i..n).find(|&k| standing[k]).unwrap_or(n);
-        let left = (0..i).rev().find(|&k| standing[k]).map(|k| fixed[k]);
-        let right = (j..n).find(|&k| standing[k]).map(|k| fixed[k]);
-        let gap = j - i;
-        for (k, time) in fixed.iter_mut().enumerate().take(j).skip(i) {
-            *time = match (left, right) {
-                (Some(l), Some(r)) if gap <= 2 => {
-                    if k + 1 - i <= j - k {
-                        l
-                    } else {
-                        r
-                    }
-                }
-                (Some(l), Some(r)) => l + (r - l) / (gap + 1) as f64 * (k - i + 1) as f64,
-                (Some(l), None) => l,
-                (None, Some(r)) => r,
-                // Every time stands in a run of at least one.
-                (None, None) => *time,
-            };
-        }
-        i = j;
-    }
-    fixed.into_iter().map(|t| t as i64).collect()
 }
 
 #[cfg(test)]

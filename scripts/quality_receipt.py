@@ -29,16 +29,74 @@ from typing import Any
 
 
 RECEIPT_SCHEMA = "pmetal.quality_receipt.v1"
+_CANONICAL_ENCODER = json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=False)
+_ENCODE_STR = json.JSONEncoder(allow_nan=False).encode
+
+
+def _update_canonical_json(
+    update: Any, value: Any, *, skip_key: str | None = None, depth: int = 0
+) -> None:
+    """Stream canonical UTF-8 JSON directly into a hashlib updater with near-zero scratch."""
+    t = type(value)
+    if value is None:
+        update(b"null")
+    elif t is bool:
+        update(b"true" if value else b"false")
+    elif t is int:
+        update(str(value).encode("ascii"))
+    elif t is float:
+        if not math.isfinite(value):
+            raise ValueError("Out of range float values are not JSON compliant")
+        update(repr(value).encode("ascii"))
+    elif t is str:
+        update(_ENCODE_STR(value).encode("utf-8"))
+    elif t is list or t is tuple:
+        if depth > 64:
+            update(_CANONICAL_ENCODER.encode(value).encode("utf-8"))
+            return
+        update(b"[")
+        first = True
+        for item in value:
+            if first:
+                first = False
+            else:
+                update(b",")
+            _update_canonical_json(update, item, depth=depth + 1)
+        update(b"]")
+    elif t is dict:
+        if depth > 64:
+            update(_CANONICAL_ENCODER.encode(value).encode("utf-8"))
+            return
+        update(b"{")
+        first = True
+        for key in sorted(value):
+            if skip_key is not None and key == skip_key:
+                continue
+            if type(key) is not str:
+                update(_CANONICAL_ENCODER.encode(value).encode("utf-8"))
+                return
+            if first:
+                first = False
+            else:
+                update(b",")
+            update(_ENCODE_STR(key).encode("utf-8"))
+            update(b":")
+            _update_canonical_json(update, value[key], depth=depth + 1)
+        update(b"}")
+    else:
+        update(_CANONICAL_ENCODER.encode(value).encode("utf-8"))
 
 
 def canonical_json_bytes(payload: dict[str, Any]) -> bytes:
     """Serialize a dict deterministically for SHA-256 digesting."""
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return _CANONICAL_ENCODER.encode(payload).encode("utf-8")
 
 
 def compute_digest(payload_without_digest: dict[str, Any]) -> str:
     """Return lowercase hex SHA-256 over the canonical JSON representation."""
-    return hashlib.sha256(canonical_json_bytes(payload_without_digest)).hexdigest()
+    digest = hashlib.sha256()
+    _update_canonical_json(digest.update, payload_without_digest)
+    return digest.hexdigest()
 
 
 def softmax(logits: list[float]) -> list[float]:
@@ -48,7 +106,9 @@ def softmax(logits: list[float]) -> list[float]:
     m = max(logits)
     exps = [math.exp(x - m) for x in logits]
     denom = sum(exps)
-    return [e / denom for e in exps]
+    for i, e in enumerate(exps):
+        exps[i] = e / denom
+    return exps
 
 
 def kl_divergence_from_probs(p: list[float], q: list[float], eps: float = 1e-12) -> float:
@@ -64,6 +124,47 @@ def kl_divergence_from_probs(p: list[float], q: list[float], eps: float = 1e-12)
     return total
 
 
+def _row_kl_and_top1(ref: list[float], cand: list[float]) -> tuple[float, int]:
+    """Compute KL divergence and argmax agreement for one row pair without log-prob lists."""
+    n = len(ref)
+    if n < 2 or n != len(cand):
+        raise ValueError("expected aligned finite full-vocabulary logits")
+    isfinite = math.isfinite
+    exp = math.exp
+    ref_peak = ref[0]
+    cand_peak = cand[0]
+    if type(ref_peak) not in (float, int) or not isfinite(ref_peak):
+        raise ValueError("expected aligned finite full-vocabulary logits")
+    if type(cand_peak) not in (float, int) or not isfinite(cand_peak):
+        raise ValueError("expected aligned finite full-vocabulary logits")
+    ref_top = 0
+    cand_top = 0
+    for i in range(1, n):
+        r = ref[i]
+        c = cand[i]
+        if type(r) not in (float, int) or not isfinite(r) or type(c) not in (float, int) or not isfinite(c):
+            raise ValueError("expected aligned finite full-vocabulary logits")
+        if r > ref_peak:
+            ref_peak = r
+            ref_top = i
+        if c > cand_peak:
+            cand_peak = c
+            cand_top = i
+    # Work in log space so underflow in q cannot hide a large error.
+    r_logz = math.log(math.fsum(exp(x - ref_peak) for x in ref))
+    c_logz = math.log(math.fsum(exp(x - cand_peak) for x in cand))
+    r_shift = ref_peak + r_logz
+    c_shift = cand_peak + c_logz
+    distance = math.fsum(
+        exp(a) * (a - (c - c_shift))
+        for r, c in zip(ref, cand)
+        for a in (r - r_shift,)
+    )
+    if not isfinite(distance):
+        raise ValueError("non-finite KL divergence")
+    return max(0.0, distance), int(ref_top == cand_top)
+
+
 def kl_and_top1_from_logits(
     ref_rows: list[list[float]], cand_rows: list[list[float]]
 ) -> tuple[float, float]:
@@ -73,25 +174,9 @@ def kl_and_top1_from_logits(
     kl_sum = 0.0
     agree = 0
     for ref, cand in zip(ref_rows, cand_rows):
-        if (len(ref) < 2 or len(ref) != len(cand)
-                or any(type(x) not in (float, int) or not math.isfinite(x)
-                       for row in (ref, cand) for x in row)):
-            raise ValueError("expected aligned finite full-vocabulary logits")
-        # Work in log space so underflow in q cannot hide a large error.
-        def log_probs(row):
-            peak = max(row)
-            z = math.log(math.fsum(math.exp(x - peak) for x in row))
-            return [x - peak - z for x in row]
-
-        lp, lq = log_probs(ref), log_probs(cand)
-        distance = math.fsum(math.exp(a) * (a - b) for a, b in zip(lp, lq))
-        if not math.isfinite(distance):
-            raise ValueError("non-finite KL divergence")
-        kl_sum += max(0.0, distance)
-        ref_top = max(range(len(ref)), key=ref.__getitem__)
-        cand_top = max(range(len(cand)), key=cand.__getitem__)
-        if ref_top == cand_top:
-            agree += 1
+        row_kl, row_agree = _row_kl_and_top1(ref, cand)
+        kl_sum += row_kl
+        agree += row_agree
     n = len(ref_rows)
     return kl_sum / n, agree / n
 
@@ -111,17 +196,26 @@ def build_quality_receipt(
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Construct a quality receipt dictionary with pass/fail gates."""
-    values = [
-        kl_divergence,
-        top1_agreement,
-        tool_call_logit_margin,
-        needle_recall,
-    ]
-    if not all(math.isfinite(v) for v in [*values, max_kl, min_top1, min_tool_margin, min_needle_recall]):
+    isfinite = math.isfinite
+    if not (
+        isfinite(kl_divergence)
+        and isfinite(top1_agreement)
+        and isfinite(tool_call_logit_margin)
+        and isfinite(needle_recall)
+        and isfinite(max_kl)
+        and isfinite(min_top1)
+        and isfinite(min_tool_margin)
+        and isfinite(min_needle_recall)
+    ):
         raise ValueError("quality metrics must all be finite")
 
-    if min(kl_divergence, max_kl) < 0 or not all(
-        0 <= v <= 1 for v in (needle_recall, top1_agreement, min_top1, min_needle_recall)
+    if (
+        kl_divergence < 0
+        or max_kl < 0
+        or not (0 <= needle_recall <= 1)
+        or not (0 <= top1_agreement <= 1)
+        or not (0 <= min_top1 <= 1)
+        or not (0 <= min_needle_recall <= 1)
     ):
         raise ValueError("negative KL or agreement/recall outside [0,1]")
 
@@ -158,10 +252,8 @@ def build_quality_receipt(
     if metadata:
         body["metadata"] = metadata
 
-    digest = compute_digest(body)
-    receipt = dict(body)
-    receipt["receipt_sha256"] = digest
-    return receipt
+    body["receipt_sha256"] = compute_digest(body)
+    return body
 
 
 def score_evidence(path, name, model_id, quant_mode, **thresholds):
@@ -174,7 +266,8 @@ def score_evidence(path, name, model_id, quant_mode, **thresholds):
     margin = math.inf
     vocab = None
     seen = set()
-    with path.open("rb") as stream:
+    # Cap read buffering so small JSONL files do not reserve a full filesystem block (128 KiB+ on APFS).
+    with path.open("rb", buffering=4096) as stream:
         for line in stream:
             digest.update(line)
             item = json.loads(line)
@@ -196,7 +289,7 @@ def score_evidence(path, name, model_id, quant_mode, **thresholds):
                     vocab = len(ref)
                 if len(ref) != vocab:
                     raise ValueError("vocabulary changed")
-                divergence, same = kl_and_top1_from_logits([ref], [cand])
+                divergence, same = _row_kl_and_top1(ref, cand)
                 positions += 1
                 kl += divergence
                 agreement += same
@@ -205,10 +298,16 @@ def score_evidence(path, name, model_id, quant_mode, **thresholds):
                     if type(target) is not int or not 0 <= target < vocab:
                         raise ValueError("invalid tool token ID")
                     tools += 1
-                    margin = min(margin, cand[target] - max(
-                        value for i, value in enumerate(cand) if i != target))
+                    other_max = -math.inf
+                    for i, value in enumerate(cand):
+                        if i != target and value > other_max:
+                            other_max = value
+                    row_margin = cand[target] - other_max
+                    if row_margin < margin:
+                        margin = row_margin
             else:
                 raise ValueError("unknown evidence row kind")
+    del seen
     if not (positions and needles and tools):
         raise ValueError("need logits, tool targets and retrieval cases")
     receipt = build_quality_receipt(
@@ -238,8 +337,9 @@ def verify_receipt(receipt: dict[str, Any]) -> bool:
     expected = receipt.get("receipt_sha256")
     if not isinstance(expected, str) or len(expected) != 64:
         return False
-    body = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
-    return compute_digest(body) == expected
+    digest = hashlib.sha256()
+    _update_canonical_json(digest.update, receipt, skip_key="receipt_sha256")
+    return digest.hexdigest() == expected
 
 
 def run_self_test() -> int:

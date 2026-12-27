@@ -1,0 +1,19 @@
+{
+  "title": "Reduce allocations for Hub file selection",
+  "objective": "Reduce requested heap bytes in select_plan without changing weight-format priority, sharded weight selection, companion filtering, or path-traversal rejection.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-hub/src/select_plan.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/hub-select-plan/check.py",
+    "challenges/hub-select-plan/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/hub-select-plan/check.py"
+  ],
+  "timeoutMs": 30000
+}

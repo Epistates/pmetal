@@ -1,0 +1,21 @@
+{
+  "title": "Minimize polyphase sinc resampling kernel work",
+  "objective": "Minimize requested heap bytes and reachable LLVM IR work units of the Hann-windowed polyphase sinc kernel generator and output-length helper across standard sample-rate ratios, while preserving <=1e-6 parity with an independent f64 reference, exact ceil(samples * new / orig) lengths, fail-closed validation, and zero leaked heap bytes.",
+  "metric": "Heap bytes and IR work units",
+  "solution": "crates/pmetal-vocoder/src/audio/resample_kernel.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/vocoder-sinc-resample/check.py",
+    "challenges/vocoder-sinc-resample/probe.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal-vocoder", "revision": "0.10.0" }
+  ],
+  "direction": "min",
+  "criteria": [
+    { "name": "alloc_bytes", "direction": "min", "weight": 1, "scale": 10000 },
+    { "name": "ir_work_units", "direction": "min", "weight": 1, "scale": 300 }
+  ],
+  "evaluate": ["python3", "-I", "-B", "challenges/vocoder-sinc-resample/check.py"],
+  "timeoutMs": 30000
+}

@@ -1,0 +1,19 @@
+{
+  "title": "Reduce allocations for continuous-batch planning",
+  "objective": "Reduce requested heap bytes in BatchPlanner across enqueue, admission, overtake-barrier, chunked prefill, decode, cancel, and retire traces without changing block budgets, fairness barriers, serial prefill, or slot lifecycle transitions.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-serve/src/batch_plan.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/serve-batch-plan/check.py",
+    "challenges/serve-batch-plan/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/serve-batch-plan/check.py"
+  ],
+  "timeoutMs": 30000
+}

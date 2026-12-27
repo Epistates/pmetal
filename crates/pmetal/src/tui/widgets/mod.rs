@@ -6,6 +6,7 @@ mod header;
 pub mod input_field;
 pub mod key_value;
 mod log_view;
+mod log_wrap;
 mod status;
 
 pub use footer::Footer;

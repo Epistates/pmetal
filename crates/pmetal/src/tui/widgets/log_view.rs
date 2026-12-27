@@ -1,24 +1,16 @@
 //! A job's log: bounded, scrollable, wrapped to the panel it is drawn in.
 
-use std::collections::VecDeque;
-
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Widget};
 
+use super::log_wrap::LogBuffer;
+pub use super::log_wrap::LogEntry;
 use crate::tui::theme::THEME;
 
 /// Lines kept when no other cap is given.
 pub const DEFAULT_CAP: usize = 5_000;
-
-/// One line of a log.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LogEntry {
-    pub text: String,
-    /// It came from standard error.
-    pub stderr: bool,
-}
 
 /// A capped log with a scroll position.
 ///
@@ -28,95 +20,66 @@ pub struct LogEntry {
 /// than the panel are wrapped, not cut.
 #[derive(Debug)]
 pub struct LogView {
-    lines: VecDeque<LogEntry>,
-    cap: usize,
-    /// Rows scrolled back from the newest; 0 follows the log.
-    back: usize,
-    /// Lines dropped from the front to stay under the cap.
-    dropped: u64,
-    /// The width the log was last drawn at, to know how many rows a new line
-    /// adds while the reader is scrolled back.
-    width: usize,
+    buf: LogBuffer,
 }
 
 impl LogView {
     /// A log that keeps at most `cap` lines.
     pub fn new(cap: usize) -> Self {
         Self {
-            lines: VecDeque::new(),
-            cap: cap.max(1),
-            back: 0,
-            dropped: 0,
-            width: 80,
+            buf: LogBuffer::new(cap),
         }
     }
 
     pub fn push(&mut self, text: impl Into<String>, stderr: bool) {
-        let text = text.into();
-        if self.back > 0 {
-            // Hold the reader's place: what they are looking at moves up by
-            // the rows the new line adds.
-            self.back += wrap(&text, self.width).len();
-        }
-        self.lines.push_back(LogEntry { text, stderr });
-        while self.lines.len() > self.cap {
-            self.lines.pop_front();
-            self.dropped += 1;
-        }
+        self.buf.push(text, stderr);
     }
 
     pub fn clear(&mut self) {
-        self.lines.clear();
-        self.back = 0;
-        self.dropped = 0;
+        self.buf.clear();
     }
 
     pub fn len(&self) -> usize {
-        self.lines.len()
+        self.buf.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
+        self.buf.is_empty()
     }
 
     /// The lines, oldest first.
     pub fn lines(&self) -> impl Iterator<Item = &LogEntry> {
-        self.lines.iter()
+        self.buf.lines()
     }
 
     /// The last `n` lines' text, oldest first.
     pub fn tail_text(&self, n: usize) -> Vec<&str> {
-        let skip = self.lines.len().saturating_sub(n);
-        self.lines
-            .iter()
-            .skip(skip)
-            .map(|l| l.text.as_str())
-            .collect()
+        self.buf.tail_text(n)
     }
 
     pub fn scroll_up(&mut self, rows: usize) {
-        self.back = self.back.saturating_add(rows);
+        self.buf.scroll_up(rows);
     }
 
     pub fn scroll_down(&mut self, rows: usize) {
-        self.back = self.back.saturating_sub(rows);
+        self.buf.scroll_down(rows);
     }
 
     /// Back to the newest line, following the log again.
     pub fn follow(&mut self) {
-        self.back = 0;
+        self.buf.follow();
     }
 
     pub fn is_following(&self) -> bool {
-        self.back == 0
+        self.buf.is_following()
     }
 
     /// Draw the log in a bordered panel titled `title`.
     pub fn render(&mut self, area: Rect, buf: &mut Buffer, title: &str) {
-        let title = if self.back > 0 {
+        let title = if self.buf.is_scrolled_back() {
             format!(" {title} (scrolled back; End: latest) ")
-        } else if self.dropped > 0 {
-            format!(" {title} ({} older lines dropped) ", self.dropped)
+        } else if self.buf.dropped() > 0 {
+            format!(" {title} ({} older lines dropped) ", self.buf.dropped())
         } else {
             format!(" {title} ")
         };
@@ -130,8 +93,9 @@ impl LogView {
         if inner.width < 3 || inner.height == 0 {
             return;
         }
-        self.width = inner.width.saturating_sub(1) as usize;
-        let rows = self.rows_for(self.width, inner.height as usize);
+        let width = inner.width.saturating_sub(1) as usize;
+        self.buf.set_width(width);
+        let rows = self.rows_for(width, inner.height as usize);
         let lines: Vec<Line<'_>> = rows
             .into_iter()
             .map(|(text, stderr)| {
@@ -145,55 +109,13 @@ impl LogView {
     /// The `height` rows to show, each line wrapped to `width` columns, with
     /// the scroll position applied and clamped to what exists.
     fn rows_for(&mut self, width: usize, height: usize) -> Vec<(String, bool)> {
-        // Walk back from the newest line until there are enough rows to fill
-        // the panel at this scroll position.
-        let want = height + self.back;
-        let mut rows_newest_first: Vec<(String, bool)> = Vec::new();
-        for entry in self.lines.iter().rev() {
-            let mut wrapped = wrap(&entry.text, width);
-            wrapped.reverse();
-            rows_newest_first.extend(wrapped.into_iter().map(|row| (row, entry.stderr)));
-            if rows_newest_first.len() >= want {
-                break;
-            }
-        }
-        let available = rows_newest_first.len();
-        // Nothing earlier to scroll to: the scroll stops where the log starts.
-        self.back = self.back.min(available.saturating_sub(height));
-        let start = self.back;
-        let mut shown: Vec<(String, bool)> = rows_newest_first
-            .into_iter()
-            .skip(start)
-            .take(height)
-            .collect();
-        shown.reverse();
-        shown
+        self.buf.rows_for(width, height)
     }
-}
-
-/// `text` cut into rows of at most `width` columns (always at least one row).
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    if width == 0 {
-        return vec![String::new()];
-    }
-    let mut rows = Vec::new();
-    let mut row = String::new();
-    let mut used = 0;
-    for c in text.chars() {
-        let w = Span::raw(c.to_string()).width();
-        if used + w > width && !row.is_empty() {
-            rows.push(std::mem::take(&mut row));
-            used = 0;
-        }
-        row.push(c);
-        used += w;
-    }
-    rows.push(row);
-    rows
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::log_wrap::wrap;
     use super::*;
 
     fn log_of(lines: &[&str]) -> LogView {

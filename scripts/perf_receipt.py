@@ -33,16 +33,97 @@ from typing import Any
 
 
 RECEIPT_SCHEMA = "pmetal.perf_receipt.v3"
+_CANONICAL_ENCODER = json.JSONEncoder(allow_nan=False, sort_keys=True, separators=(",", ":"))
+_ENCODE_STR = json.JSONEncoder(allow_nan=False).encode
+
+
+def _update_canonical_json(
+    update: Any, value: Any, *, skip_key: str | None = None, depth: int = 0
+) -> None:
+    """Stream canonical UTF-8 JSON directly into a hashlib updater with near-zero scratch."""
+    t = type(value)
+    if value is None:
+        update(b"null")
+    elif t is bool:
+        update(b"true" if value else b"false")
+    elif t is int:
+        update(str(value).encode("ascii"))
+    elif t is float:
+        if not math.isfinite(value):
+            raise ValueError("Out of range float values are not JSON compliant")
+        update(repr(value).encode("ascii"))
+    elif t is str:
+        update(_ENCODE_STR(value).encode("utf-8"))
+    elif t is list or t is tuple:
+        if depth > 64:
+            update(_CANONICAL_ENCODER.encode(value).encode("utf-8"))
+            return
+        update(b"[")
+        first = True
+        for item in value:
+            if first:
+                first = False
+            else:
+                update(b",")
+            _update_canonical_json(update, item, depth=depth + 1)
+        update(b"]")
+    elif t is dict:
+        if depth > 64:
+            update(_CANONICAL_ENCODER.encode(value).encode("utf-8"))
+            return
+        update(b"{")
+        first = True
+        for key in sorted(value):
+            if skip_key is not None and key == skip_key:
+                continue
+            if type(key) is not str:
+                update(_CANONICAL_ENCODER.encode(value).encode("utf-8"))
+                return
+            if first:
+                first = False
+            else:
+                update(b",")
+            update(_ENCODE_STR(key).encode("utf-8"))
+            update(b":")
+            _update_canonical_json(update, value[key], depth=depth + 1)
+        update(b"}")
+    else:
+        update(_CANONICAL_ENCODER.encode(value).encode("utf-8"))
+
+
+def _validate_json_value(value: Any, depth: int = 0) -> None:
+    """Verify JSON-serializability with finite numbers without allocating JSON text."""
+    t = type(value)
+    if value is None or t is bool or t is int or t is str:
+        return
+    if t is float:
+        if not math.isfinite(value):
+            raise ValueError("Out of range float values are not JSON compliant")
+        return
+    if (t is list or t is tuple) and depth <= 64:
+        for item in value:
+            _validate_json_value(item, depth + 1)
+        return
+    if t is dict and depth <= 64:
+        for key, item in value.items():
+            if type(key) is not str:
+                _CANONICAL_ENCODER.encode(value)
+                return
+            _validate_json_value(item, depth + 1)
+        return
+    _CANONICAL_ENCODER.encode(value)
 
 
 def canonical_json_bytes(payload: dict[str, Any]) -> bytes:
     """Serialize a dict deterministically for SHA-256 digesting."""
-    return json.dumps(payload, allow_nan=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return _CANONICAL_ENCODER.encode(payload).encode("utf-8")
 
 
 def compute_digest(payload_without_digest: dict[str, Any]) -> str:
     """Return lowercase hex SHA-256 over the canonical JSON representation."""
-    return hashlib.sha256(canonical_json_bytes(payload_without_digest)).hexdigest()
+    digest = hashlib.sha256()
+    _update_canonical_json(digest.update, payload_without_digest)
+    return digest.hexdigest()
 
 
 def percentile(values: list[float], q: float) -> float:
@@ -237,7 +318,7 @@ def normalize_trace(data: dict[str, Any]) -> dict[str, Any]:
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             raise ValueError(f"invalid timing for {key}")
         trace[key] = value
-    canonical_json_bytes(trace)
+    _validate_json_value(trace)
     return trace
 
 
@@ -343,6 +424,46 @@ def paired_interval(a, b):
     return {"block_ratios": ratios, "median": percentile(ratios, 0.5), "ci95": interval}
 
 
+def _check_matching_trace(data: dict[str, Any], prev: dict[str, Any], slot: str) -> None:
+    """Validate a repeat trial trace against the normalized warm-up trace without copying."""
+    if not isinstance(data, dict):
+        raise ValueError("expected one JSON object")
+    for k, v in prev.items():
+        if k.endswith("seconds"):
+            continue
+        if k == "settings":
+            settings = data.get("settings")
+            if not isinstance(settings, dict) or len(settings) != len(v):
+                raise ValueError(f"non-deterministic output or configuration for {slot}")
+            for sk, sv in v.items():
+                if sk == "stop_tokens":
+                    stops = settings.get("stop_tokens")
+                    if (
+                        not isinstance(stops, list)
+                        or any(type(i) is not int or not 0 <= i < 2**32 for i in stops)
+                    ):
+                        raise ValueError("missing or invalid stop token IDs")
+                    if len(stops) == len(sv):
+                        if stops != sv and set(stops) != set(sv):
+                            raise ValueError(f"non-deterministic output or configuration for {slot}")
+                    elif set(stops) != set(sv):
+                        raise ValueError(f"non-deterministic output or configuration for {slot}")
+                elif sk not in settings or settings[sk] != sv or isinstance(settings[sk], bool) != isinstance(sv, bool):
+                    raise ValueError(f"non-deterministic output or configuration for {slot}")
+        elif k in ("prompt_token_ids", "generated_token_ids"):
+            ids = data.get(k)
+            if not isinstance(ids, list) or ids != v or any(type(i) is not int for i in ids):
+                raise ValueError(f"non-deterministic output or configuration for {slot}")
+        elif k not in data or data[k] != v or isinstance(data[k], bool) != isinstance(v, bool):
+            raise ValueError(f"non-deterministic output or configuration for {slot}")
+    if "snapshot_sha256" in data and "snapshot_sha256" not in prev:
+        raise ValueError(f"non-deterministic output or configuration for {slot}")
+    for key in ("seconds", "time_to_first_token_seconds", "model_load_seconds"):
+        value = data.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"invalid timing for {key}")
+
+
 def score_trials(name, trials, min_speedup, **kwargs):
     if len(trials) < 6 or (len(trials) - 2) % 4:
         raise ValueError("expected two warm-ups and complete ABBA blocks")
@@ -356,11 +477,13 @@ def score_trials(name, trials, min_speedup, **kwargs):
         elapsed = row["elapsed_ms"]
         if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed <= 0:
             raise ValueError("invalid trial duration")
-        trace = normalize_trace(row["trace"])
-        identity = {k: v for k, v in trace.items() if not k.endswith("seconds")}
-        if identities.setdefault(slot, identity) != identity:
-            raise ValueError(f"non-deterministic output or configuration for {slot}")
-        hashes[slot] = compute_digest({"ids": trace["generated_token_ids"]})
+        prev = identities.get(slot)
+        if prev is None:
+            trace = normalize_trace(row["trace"])
+            identities[slot] = trace
+            hashes[slot] = compute_digest({"ids": trace["generated_token_ids"]})
+        else:
+            _check_matching_trace(row["trace"], prev, slot)
         if i >= 2:
             times[slot].append(elapsed)
     if identities["A"].get("snapshot_sha256") != identities["B"].get("snapshot_sha256"):
@@ -385,7 +508,12 @@ def build_receipt(
     trials: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Summarize measurements. Manual imports cannot qualify for publication."""
-    if any(not math.isfinite(t) or t <= 0 for t in [*baseline_ms, *candidate_ms, min_speedup]):
+    if (
+        not math.isfinite(min_speedup)
+        or min_speedup <= 0
+        or any(not math.isfinite(t) or t <= 0 for t in baseline_ms)
+        or any(not math.isfinite(t) or t <= 0 for t in candidate_ms)
+    ):
         raise ValueError("all timing samples must be strictly positive")
 
     base_stats = summarize_samples(baseline_ms)
@@ -438,15 +566,24 @@ def build_receipt(
     if trials is not None:
         body["trials"] = trials
         for phase in ("time_to_first_token_seconds", "seconds", "model_load_seconds"):
-            sides = [[row["trace"][phase] for row in trials[2:] if row["slot"] == slot]
-                     for slot in ("A", "B")]
-            body["comparison"][phase] = (paired_interval(*sides)
-                                          if all(min(side) > 0 for side in sides) else None)
+            side_a: list[float] = []
+            side_b: list[float] = []
+            positive = True
+            for row in trials[2:]:
+                val = row["trace"][phase]
+                if val <= 0:
+                    positive = False
+                    break
+                if row["slot"] == "A":
+                    side_a.append(val)
+                else:
+                    side_b.append(val)
+            body["comparison"][phase] = (
+                paired_interval(side_a, side_b) if positive and side_a and side_b else None
+            )
 
-    digest = compute_digest(body)
-    receipt = dict(body)
-    receipt["receipt_sha256"] = digest
-    return receipt
+    body["receipt_sha256"] = compute_digest(body)
+    return body
 
 
 def verify_receipt(receipt: dict[str, Any]) -> bool:
@@ -454,8 +591,9 @@ def verify_receipt(receipt: dict[str, Any]) -> bool:
     expected = receipt.get("receipt_sha256")
     if not isinstance(expected, str) or len(expected) != 64:
         return False
-    body = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
-    return compute_digest(body) == expected
+    digest = hashlib.sha256()
+    _update_canonical_json(digest.update, receipt, skip_key="receipt_sha256")
+    return digest.hexdigest() == expected
 
 
 def qualifies(receipt):

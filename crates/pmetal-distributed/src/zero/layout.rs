@@ -40,18 +40,21 @@ impl ZeroLayout {
                 "rank {rank} outside a world of {world_size}"
             )));
         }
-        let mut sorted: Vec<&(String, usize)> = params.iter().collect();
-        sorted.sort_by(|a, b| a.0.cmp(&b.0));
-        if let Some(pair) = sorted.windows(2).find(|w| w[0].0 == w[1].0) {
+        let mut entries = Vec::with_capacity(params.len());
+        for (name, len) in params {
+            entries.push((name.clone(), 0..*len));
+        }
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if let Some(pair) = entries.windows(2).find(|w| w[0].0 == w[1].0) {
             return Err(DistributedError::Config(format!(
                 "parameter {:?} listed twice",
                 pair[0].0
             )));
         }
-        let mut entries = Vec::with_capacity(sorted.len());
         let mut at = 0;
-        for (name, len) in sorted {
-            entries.push((name.clone(), at..at + len));
+        for (_, range) in &mut entries {
+            let len = range.end;
+            *range = at..at + len;
             at += len;
         }
         Ok(Self {
@@ -79,9 +82,18 @@ impl ZeroLayout {
 
     /// Which rank owns flat element `index`.
     pub fn owner_of(&self, index: usize) -> usize {
-        (0..self.world_size)
-            .find(|&r| self.shard_range_of(r).contains(&index))
-            .unwrap_or(self.world_size - 1)
+        let base = self.total / self.world_size;
+        let extra = self.total % self.world_size;
+        let split = extra * (base + 1);
+        if index < split {
+            index / (base + 1)
+        } else {
+            (index - split)
+                .checked_div(base)
+                .map_or(self.world_size - 1, |q| {
+                    (extra + q).min(self.world_size - 1)
+                })
+        }
     }
 
     /// Parameter names in layout order, with their ranges in the flat vector.
@@ -92,9 +104,9 @@ impl ZeroLayout {
     /// The range of parameter `name` in the flat vector.
     pub fn range_of(&self, name: &str) -> Option<Range<usize>> {
         self.entries
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, r)| r.clone())
+            .binary_search_by(|(n, _)| n.as_str().cmp(name))
+            .ok()
+            .map(|i| self.entries[i].1.clone())
     }
 
     /// Copy parameter values into one flat vector in layout order. Every

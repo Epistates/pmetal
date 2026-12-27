@@ -1,0 +1,21 @@
+{
+  "title": "Minimize KV cache budget and selection policy LLVM IR work units",
+  "objective": "Minimize reachable LLVM IR work units across pure-std KV cache sizing, weight byte estimation, context-length binary search, and cache-mode selection math while maintaining exact parity across 250+ dense/GQA/MLA/hybrid/sliding/TurboQuant model+RAM+context configurations and allocating zero heap bytes.",
+  "metric": "IR work units and allocations",
+  "solution": "crates/pmetal-models/src/cache_budget.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/models-cache-policy/check.py",
+    "challenges/models-cache-policy/probe.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal-models", "revision": "0.10.0" }
+  ],
+  "direction": "min",
+  "criteria": [
+    { "name": "ir_work_units", "direction": "min", "weight": 1 },
+    { "name": "alloc_bytes", "direction": "min", "weight": 0, "max": 0 }
+  ],
+  "evaluate": ["python3", "-I", "-B", "challenges/models-cache-policy/check.py"],
+  "timeoutMs": 30000
+}

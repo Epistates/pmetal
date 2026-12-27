@@ -44,6 +44,7 @@
 #[cfg(feature = "ane")]
 mod ane_worker;
 pub mod architectures;
+mod cache_budget;
 pub mod cache_policy;
 pub mod calibration;
 pub(crate) mod checkpointing;
@@ -67,6 +68,7 @@ pub mod fp8_utils;
 pub mod gemma4_mtp;
 pub mod generation;
 pub mod gguf_expert_stream;
+pub mod gguf_key_map;
 pub mod isq;
 pub mod layer_stream;
 pub mod loader;

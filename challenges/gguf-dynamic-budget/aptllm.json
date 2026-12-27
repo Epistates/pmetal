@@ -1,0 +1,22 @@
+{
+  "title": "Minimize dynamic quantization planner heap allocations",
+  "objective": "Minimize heap bytes requested by dynamic_plan.rs (logit KL divergence, reconstruction loss, importance ranking and thresholds, tensor-name classification, and BPW budget enforcement) while keeping exact discrete parity, zero live leaks, and KL-type metric error within 1e-6 of the f64 reference oracle across all seeds.",
+  "metric": "Requested heap bytes and max KL error",
+  "solution": "crates/pmetal-gguf/src/dynamic_plan.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/gguf-dynamic-budget/check.py",
+    "challenges/gguf-dynamic-budget/probe.rs"
+  ],
+  "subjects": [
+    { "kind": "project", "id": "pmetal-gguf", "revision": "0.10.0" }
+  ],
+  "direction": "min",
+  "seeds": [7, 19, 31, 47],
+  "criteria": [
+    { "name": "alloc_bytes", "direction": "min", "weight": 1, "scale": 10000 },
+    { "name": "max_kld_err", "direction": "min", "weight": 0, "max": 1e-6 }
+  ],
+  "evaluate": ["python3", "-I", "-B", "challenges/gguf-dynamic-budget/check.py"],
+  "timeoutMs": 30000
+}

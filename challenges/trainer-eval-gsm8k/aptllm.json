@@ -1,0 +1,19 @@
+{
+  "title": "Reduce allocations for GSM8K answer parsing and matching",
+  "objective": "Minimize requested heap bytes across strict_answer, flexible_answer, exact_match, and truncate_at while preserving exact regex matching, normalization order, Unicode lowercasing, stop truncation, and invalid markers.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-trainer/src/eval/gsm8k_parse.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/trainer-eval-gsm8k/check.py",
+    "challenges/trainer-eval-gsm8k/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/trainer-eval-gsm8k/check.py"
+  ],
+  "timeoutMs": 30000
+}

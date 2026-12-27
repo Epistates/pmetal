@@ -25,6 +25,7 @@
 mod crypto;
 mod fabric;
 mod scheduler;
+mod stripe_plan;
 
 pub use crypto::{
     DecodedStripe, McdmaBootstrapHello, McdmaBootstrapInitiator, McdmaSession,
@@ -39,11 +40,9 @@ pub use scheduler::{
     McdmaTransferReport, StripeAssignment, StripePlan, StripedChunkScheduler,
 };
 
-/// Minimum bonded TB5 RDMA links supported by MCDMA.
-pub const MCDMA_MIN_LINKS: usize = 1;
-
-/// Maximum bonded TB5 RDMA links supported by MCDMA.
-pub const MCDMA_MAX_LINKS: usize = 8;
+pub use stripe_plan::{
+    MCDMA_DEFAULT_STRIPE_BYTES, MCDMA_MAX_LINKS, MCDMA_MAX_STRIPE_BYTES, MCDMA_MIN_LINKS,
+};
 
 /// Minimum supported RDMA link MTU in bytes.
 pub const MCDMA_MIN_MTU: u32 = 1024;
@@ -53,13 +52,6 @@ pub const MCDMA_DEFAULT_MTU: u32 = 4096;
 
 /// Maximum supported RDMA / jumbo link MTU in bytes.
 pub const MCDMA_MAX_MTU: u32 = 9000;
-
-/// Default stripe size (in bytes) per bonded link scheduling slice.
-/// Bounded below Noise's 65,535-byte AEAD message limit (`65_535 - 16 = 65_519`).
-pub const MCDMA_DEFAULT_STRIPE_BYTES: usize = 32 * 1024;
-
-/// Maximum plaintext bytes in a single AEAD-sealed MCDMA stripe.
-pub const MCDMA_MAX_STRIPE_BYTES: usize = 65_519;
 
 /// Environment variable selecting the MCDMA fabric QoS policy / service level.
 pub const MCDMA_FABRIC_QOS_ENV: &str = "MCDMA_FABRIC_QOS";

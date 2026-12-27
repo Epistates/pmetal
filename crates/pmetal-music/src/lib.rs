@@ -27,6 +27,7 @@ pub mod lm;
 pub mod pipeline;
 pub mod sampling;
 pub mod timeline;
+pub mod window_plan;
 
 pub use config::{
     AudioDecoderConfig, DitConfig, DitSamplerDefaults, DitSamplerKind, MusicPipelineConfig,

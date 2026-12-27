@@ -44,6 +44,7 @@
 pub mod orchestrator;
 
 pub mod adaptive_lr;
+mod adaptive_lr_core;
 pub mod ane_reward;
 pub mod callbacks;
 pub mod checkpoint;
