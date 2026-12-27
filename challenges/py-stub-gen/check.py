@@ -63,9 +63,9 @@ class FieldInfo:
     name: str
     annotation: str
     label: str
-    help: str
-    flag: str
-    options: tuple[str, ...]
+    help: str | None
+    flag: str | None
+    options: tuple[str, ...] | None
     minimum: float | int | None
     maximum: float | int | None
     default: object
@@ -110,7 +110,12 @@ def build_catalog() -> list[tuple[str, type]]:
         fields: list[FieldInfo] = []
         for fidx in range(field_count):
             ann = annotations[(idx + fidx) % len(annotations)]
-            opts = option_sets[(idx + fidx) % len(option_sets)] if fidx % 4 == 0 else ()
+            if fidx % 4 == 0:
+                opts: tuple[str, ...] | None = option_sets[(idx + fidx) % len(option_sets)]
+            elif fidx % 4 == 2:
+                opts = None
+            else:
+                opts = ()
             has_both_bounds = fidx % 5 == 0
             only_min = fidx % 11 == 3
             only_max = fidx % 13 == 5
@@ -125,7 +130,13 @@ def build_catalog() -> list[tuple[str, type]]:
                 minimum, maximum = None, None
 
             label = f"Field {fidx} for {spec_name}" + ("." if fidx % 2 == 0 else "")
-            if fidx % 3 == 0:
+            if fidx == 3:
+                label = f"  {label}"
+            if fidx % 11 == 7:
+                help_text: str | None = f"Line one for {spec_name}.\nLine two details."
+            elif fidx % 6 == 2:
+                help_text = None
+            elif fidx % 3 == 0:
                 help_text = (
                     f'Controls behavior {fidx} of {spec_name} with """triple""" quotes'
                     + ("." if fidx % 6 == 0 else "")
@@ -135,7 +146,12 @@ def build_catalog() -> list[tuple[str, type]]:
             else:
                 help_text = ""
 
-            flag = f"--{spec_name.lower().removesuffix('spec')}-f{fidx}" if fidx % 2 == 0 else ""
+            if fidx % 2 == 0:
+                flag: str | None = f"--{spec_name.lower().removesuffix('spec')}-f{fidx}"
+            elif fidx % 4 == 1:
+                flag = None
+            else:
+                flag = ""
 
             if ann == "bool":
                 default: object = fidx % 2 == 0
@@ -293,6 +309,19 @@ def main() -> None:
         ),
         FieldInfo("min_only", "int", "Min only.", "", "--min", (), 1, None, 1),
         FieldInfo("max_only", "int", "Max only.", "", "--max", (), None, 9, 9),
+        FieldInfo("none_meta", "str | None", "None meta", None, None, None, None, None, None),
+        FieldInfo("leading_ws", "int", "  Indented label", None, None, (), None, None, 0),
+        FieldInfo(
+            "multiline_help",
+            "str",
+            "Multiline",
+            "First line.\nSecond line.",
+            "--multi",
+            ("a", "b"),
+            None,
+            None,
+            "a",
+        ),
     ]
     expected_fields = [ref_field_doc(info) for info in field_cases]
 

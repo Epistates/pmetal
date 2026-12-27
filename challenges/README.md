@@ -165,7 +165,7 @@ targets for further micro-optimization.
 | [`retrieval-prompt`](./retrieval-prompt/README.md) | `scripts` | `scripts/inference_sweep.py` | Peak traced bytes (`min`) | `~414,283` (base `~2,582,465`) | Open |
 | [`perf-receipt-scoring`](./perf-receipt-scoring/README.md) | `scripts` | `scripts/perf_receipt.py` | Peak traced memory bytes (`min`) | `~944,801` (base `~947,627`) | Open |
 | [`quality-receipt-scoring`](./quality-receipt-scoring/README.md) | `scripts` | `scripts/quality_receipt.py` | Peak traced memory bytes (`min`) | `~92,154` (base `~347,306`) | Open |
-| [`py-stub-gen`](./py-stub-gen/README.md) | `pmetal-py` | `crates/pmetal-py/stub.py` | Peak traced bytes (`min`) | `~10,988` (base `~25,196`) | Open |
+| [`py-stub-gen`](./py-stub-gen/README.md) | `pmetal-py` | `crates/pmetal-py/stub.py` | Peak traced bytes (`min`) | `~11,099` (base `~25,196`) | Open |
 
 > Every challenge directory holds its tracked `aptllm.json`, `check.py`,
 > `README.md`, and (for Rust challenges) `probe.rs` (plus any local stub listed
