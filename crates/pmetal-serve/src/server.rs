@@ -206,18 +206,17 @@ pub(crate) fn build_router_for_with_state(
             config.adapter_roots.clone(),
         )
     } else if !config.startup_adapters.is_empty()
-        && std::env::var(crate::adapters::ADAPTER_ROOTS_ENV)
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        && std::env::var_os(crate::adapters::ADAPTER_ROOTS_ENV)
+            .filter(|s| !s.is_empty())
             .is_none()
     {
         let mut roots = crate::adapters::default_adapter_roots();
         for (_, path) in &config.startup_adapters {
-            if let Some(parent) = path.parent() {
-                roots.push(parent.to_path_buf());
+            roots.push(if path.is_file() {
+                path.parent().unwrap_or(path).to_path_buf()
             } else {
-                roots.push(path.clone());
-            }
+                path.clone()
+            });
         }
         crate::adapters::AdapterRegistry::with_allowed_roots(config.max_adapters, roots)
     } else {
@@ -1018,16 +1017,16 @@ fn configure_engine_adapters(
         .map_err(|e| anyhow::anyhow!("configuring max adapters: {e}"))?;
     let base_model = engine.model_id().to_owned();
     for (name, path) in startup_adapters {
-        state
+        let path = state
             .adapters
             .precheck_register(name, path, &base_model)
             .map_err(|e| anyhow::anyhow!("startup adapter '{name}': {e}"))?;
         let meta = engine
-            .load_adapter(name, path)
+            .load_adapter(name, &path)
             .map_err(|e| anyhow::anyhow!("loading startup adapter '{name}': {e}"))?;
         let info = state
             .adapters
-            .register_loaded(name.clone(), path.clone(), base_model.clone(), meta)
+            .register_loaded(name.clone(), path, base_model.clone(), meta)
             .map_err(|e| anyhow::anyhow!("registering startup adapter '{name}': {e}"))?;
         tracing::info!(
             adapter = %info.name,

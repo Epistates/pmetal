@@ -33,6 +33,7 @@ pub mod image_processing;
 pub mod infer_stream;
 pub mod inference_config;
 pub mod jinja_chat;
+pub mod pack_plan;
 #[cfg(feature = "runtime")]
 pub mod packing;
 pub mod pillow_resample;
@@ -49,6 +50,7 @@ pub use dataloader::*;
 pub use dataset::*;
 #[cfg(feature = "runtime")]
 pub use image_processing::*;
+pub use pack_plan::{PackPlan, PackPlanAlgorithm, PackPlanError, PackedBin, cu_seqlens, plan_bins};
 #[cfg(feature = "runtime")]
 pub use packing::*;
 #[cfg(not(feature = "runtime"))]

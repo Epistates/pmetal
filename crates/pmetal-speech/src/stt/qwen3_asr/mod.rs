@@ -195,6 +195,8 @@ impl AsrModel {
                 .argmax(-1);
             next.async_eval_ref();
             let id = token.item_u32();
+            pmetal_runtime::check_unobserved_error()
+                .map_err(pmetal_runtime::compat::Exception::from)?;
             if stop.contains(&id) {
                 break;
             }
@@ -284,7 +286,10 @@ impl AsrModel {
                 .argmax(-1);
             next.async_eval_ref();
             let ids = token.as_dtype(Dtype::Uint32);
-            for (row, &id) in ids.as_slice::<u32>().iter().enumerate() {
+            let id_slice = ids.as_slice::<u32>();
+            pmetal_runtime::check_unobserved_error()
+                .map_err(pmetal_runtime::compat::Exception::from)?;
+            for (row, &id) in id_slice.iter().enumerate() {
                 if done[row] {
                     continue;
                 }

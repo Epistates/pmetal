@@ -48,6 +48,25 @@ use crate::{
 pub trait TeacherModel {
     /// Run a forward pass and return logits `[batch, seq, vocab]`.
     fn forward_teacher(&mut self, input_ids: &Array) -> Result<Array, Exception>;
+
+    /// Run a multimodal forward pass and return logits `[batch, seq, vocab]`.
+    ///
+    /// Defaults to an explicit error when `pixel_values` is `Some` so an RLKD
+    /// teacher never silently computes text-only distillation logits against
+    /// an image-conditioned policy.
+    fn forward_teacher_with_images(
+        &mut self,
+        input_ids: &Array,
+        pixel_values: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        if pixel_values.is_some() {
+            return Err(Exception::custom(
+                "RLKD teacher model does not implement multimodal forward_teacher_with_images; \
+                 refusing text-only distillation against an image-conditioned policy",
+            ));
+        }
+        self.forward_teacher(input_ids)
+    }
 }
 
 /// Impl for `DynamicModel` — the canonical frozen inference model type.
@@ -57,12 +76,32 @@ impl TeacherModel for pmetal_models::DynamicModel {
     fn forward_teacher(&mut self, input_ids: &Array) -> Result<Array, Exception> {
         self.forward(input_ids, None)
     }
+
+    fn forward_teacher_with_images(
+        &mut self,
+        input_ids: &Array,
+        pixel_values: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        match pixel_values {
+            Some(cross_states) => self.forward_with_cross_states(input_ids, None, cross_states),
+            None => self.forward(input_ids, None),
+        }
+    }
 }
 
 /// Impl for `DynamicLoraModel` — allows using a fine-tuned LoRA model as teacher.
 impl TeacherModel for pmetal_lora::DynamicLoraModel {
     fn forward_teacher(&mut self, input_ids: &Array) -> Result<Array, Exception> {
         self.forward(input_ids, None)
+            .map_err(|e| Exception::custom(e.to_string()))
+    }
+
+    fn forward_teacher_with_images(
+        &mut self,
+        input_ids: &Array,
+        pixel_values: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        self.forward_with_images(input_ids, None, pixel_values)
             .map_err(|e| Exception::custom(e.to_string()))
     }
 }
@@ -112,6 +151,16 @@ impl<T: TrainableModel> TeacherModel for TrainableTeacher<T> {
     fn forward_teacher(&mut self, input_ids: &Array) -> Result<Array, Exception> {
         self.0
             .forward(input_ids, None)
+            .map_err(|e| Exception::custom(e.to_string()))
+    }
+
+    fn forward_teacher_with_images(
+        &mut self,
+        input_ids: &Array,
+        pixel_values: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        self.0
+            .forward_with_images(input_ids, None, pixel_values)
             .map_err(|e| Exception::custom(e.to_string()))
     }
 }

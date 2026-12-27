@@ -330,6 +330,7 @@ pub struct VideoPipeEncoder {
     child: Child,
     stdin: Option<std::process::ChildStdin>,
     stderr_thread: Option<JoinHandle<String>>,
+    finished: bool,
 }
 
 impl VideoPipeEncoder {
@@ -433,6 +434,7 @@ impl VideoPipeEncoder {
             child,
             stdin,
             stderr_thread,
+            finished: false,
         })
     }
 
@@ -454,6 +456,7 @@ impl VideoPipeEncoder {
             .child
             .wait()
             .map_err(|e| ImageError::VideoIo(format!("failed waiting for ffmpeg encoder: {e}")))?;
+        self.finished = true;
         let stderr = self
             .stderr_thread
             .take()
@@ -466,6 +469,20 @@ impl VideoPipeEncoder {
             )));
         }
         Ok(())
+    }
+}
+
+impl Drop for VideoPipeEncoder {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1078,5 +1095,45 @@ mod tests {
                 .enumerate()
                 .all(|(i, &(idx, tot))| idx == i + 1 && tot == Some(10))
         );
+    }
+
+    #[test]
+    fn video_pipe_encoder_drop_kills_and_reaps_child_process() {
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 60"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sleep child");
+        let pid = child.id();
+        let stdin = child.stdin.take();
+        let stderr_thread = Some(spawn_stderr_drain(child.stderr.take()));
+        let enc = VideoPipeEncoder {
+            child,
+            stdin,
+            stderr_thread,
+            finished: false,
+        };
+        drop(enc);
+
+        // Give the kernel a moment to finish reaping, then confirm the PID is gone
+        // (neither alive nor left as a zombie).
+        let mut alive = true;
+        for _ in 0..20 {
+            let ok = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(!alive, "VideoPipeEncoder::drop leaked child pid {pid}");
     }
 }

@@ -243,9 +243,10 @@ impl RepoHandle {
     }
 
     /// Download exactly `paths` of `commit` into the cache, concurrently; the
-    /// snapshot directory, and the mark that it is still being filled. The
-    /// caller checks what arrived and then calls [`InProgress::finish`]; until
-    /// then cache lookups skip the snapshot.
+    /// snapshot directory, and the lock/marker guard that it is still being
+    /// filled. The caller checks what arrived (and runs any post-download
+    /// conversion) before calling [`InProgress::finish`]; until then cache
+    /// lookups skip the snapshot and other downloaders cannot acquire it.
     pub(crate) async fn download_snapshot(
         &self,
         commit: &str,

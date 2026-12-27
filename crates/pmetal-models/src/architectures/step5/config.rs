@@ -9,7 +9,7 @@ use crate::impl_model_config;
 /// Step-5-Preview model configuration (`model_type: "step5"`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Step5Config {
-    /// Model type identifier (`"step5"`, `"step5_text"`, `"step5_preview"`).
+    /// Model type identifier (`"step5"`, `"step5_text"`).
     #[serde(default = "default_model_type")]
     pub model_type: String,
     /// Vocabulary size.
@@ -274,19 +274,18 @@ impl Step5Config {
         Ok(Some(set))
     }
 
-    /// Whether `layer_idx` uses sparse MoE.
-    pub fn use_moe_at(&self, layer_idx: usize) -> bool {
-        if self.num_experts <= 0 {
-            return false;
-        }
-        let idx = layer_idx as i32;
-        if self.mlp_only_layers.contains(&idx) {
-            return false;
-        }
-        if let Ok(Some(set)) = self.parsed_moe_layer_set() {
-            return set.contains(&idx);
-        }
-        idx >= self.first_k_dense_replace
+    /// Whether `layer_idx` uses sparse MoE, surfacing `moe_layers_enum` parse errors.
+    pub fn try_use_moe_at(&self, layer_idx: usize) -> Result<bool, Exception> {
+        let layers = self.parsed_moe_layer_set()?;
+        let idx = i32::try_from(layer_idx)
+            .map_err(|_| Exception::custom("step5: layer index overflow"))?;
+        Ok(self.is_moe_layer(idx, layers.as_ref()))
+    }
+
+    fn is_moe_layer(&self, idx: i32, explicit: Option<&HashSet<i32>>) -> bool {
+        self.num_experts > 0
+            && !self.mlp_only_layers.contains(&idx)
+            && explicit.map_or(idx >= self.first_k_dense_replace, |set| set.contains(&idx))
     }
 
     pub fn validate(&self) -> Result<(), Exception> {
@@ -302,7 +301,7 @@ impl Step5Config {
                 self.num_attention_heads
             )));
         }
-        let _ = self.parsed_moe_layer_set()?;
+        let moe_layers = self.parsed_moe_layer_set()?;
         if let Some(ref types) = self.layer_types {
             if types.len() != self.num_hidden_layers as usize {
                 return Err(Exception::custom(format!(
@@ -331,7 +330,8 @@ impl Step5Config {
                 "step5: sliding_window must be > 0, got {w}"
             )));
         }
-        let has_moe = (0..self.num_hidden_layers as usize).any(|i| self.use_moe_at(i));
+        let has_moe = self.num_experts > 0
+            && (0..self.num_hidden_layers).any(|i| self.is_moe_layer(i, moe_layers.as_ref()));
         if has_moe && (self.num_experts_per_tok < 1 || self.num_experts_per_tok > self.num_experts)
         {
             return Err(Exception::custom(format!(

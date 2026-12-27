@@ -406,6 +406,7 @@ impl<S: StreamedLayerSource> StreamedLoraTrainer<S> {
 
             let keys_ref = &keys;
             let frozen_ref = &frozen;
+            let forward_err: std::cell::RefCell<Option<Exception>> = std::cell::RefCell::new(None);
             let (vjp_scalar, grads) = value_and_grad(
                 |args: &[Array]| {
                     let h = &args[0];
@@ -414,8 +415,13 @@ impl<S: StreamedLayerSource> StreamedLoraTrainer<S> {
                         local_adapters.insert(key.clone(), args[1 + idx].clone());
                     }
                     let dy = &args[1 + keys_ref.len()];
-                    let out = S::forward_layer(frozen_ref, &local_adapters, h)
-                        .expect("streamed layer forward inside VJP");
+                    let out = match S::forward_layer(frozen_ref, &local_adapters, h) {
+                        Ok(out) => out,
+                        Err(err) => {
+                            *forward_err.borrow_mut() = Some(err);
+                            return Array::from_f32(0.0);
+                        }
+                    };
                     // Scalar inner product <out, dy> differentiates to exact VJP:
                     // d<out, dy>/d(h, adapters) = (J_h^T dy, J_adapters^T dy).
                     out.multiply(dy).sum_all()
@@ -423,6 +429,10 @@ impl<S: StreamedLayerSource> StreamedLoraTrainer<S> {
                 &diff_args,
                 std::slice::from_ref(&upstream_grad),
             );
+            if let Some(err) = forward_err.into_inner() {
+                drop(frozen);
+                return Err(err);
+            }
             // Evaluate all layer gradients before dropping the frozen layer slab!
             vjp_scalar.eval();
             for g in &grads {
@@ -488,10 +498,13 @@ impl StreamedDecoderGeometry {
             .map_err(|err| Exception::custom(err.reason.to_owned()))?;
         let non_default_rope = ["rope_scaling", "rope_parameters"].iter().any(|key| {
             cfg.get(*key).filter(|v| !v.is_null()).is_some_and(|rope| {
-                rope.get("rope_type")
-                    .or_else(|| rope.get("type"))
-                    .and_then(|t| t.as_str())
-                    != Some("default")
+                if !rope.is_object() {
+                    return true;
+                }
+                match rope.get("rope_type").or_else(|| rope.get("type")) {
+                    None | Some(serde_json::Value::Null) => false,
+                    Some(v) => v.as_str() != Some("default"),
+                }
             })
         });
         if !arch.is_some_and(|a| matches!(a.id, "Llama" | "Qwen2" | "Qwen3" | "Mistral"))
@@ -1251,6 +1264,94 @@ mod tests {
         assert!(
             losses.last().unwrap() < losses.first().unwrap(),
             "expected loss to decrease across streamed SGD steps: {losses:?}"
+        );
+    }
+
+    #[test]
+    fn decoder_geometry_accepts_rope_parameters_without_rope_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_cfg = serde_json::json!({
+            "model_type": "qwen3",
+            "architectures": ["Qwen3ForCausalLM"],
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "vocab_size": 128,
+            "rms_norm_eps": 1e-6,
+            "hidden_act": "silu",
+            "rope_parameters": {
+                "rope_theta": 1000000.0
+            }
+        });
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_string_pretty(&base_cfg).unwrap(),
+        )
+        .unwrap();
+        let geom = StreamedDecoderGeometry::from_model_dir(dir.path(), 2.0)
+            .expect("rope_parameters without rope_type should default to \"default\"");
+        assert_eq!(geom.hidden_size, 64);
+
+        let mut scaled_cfg = base_cfg;
+        scaled_cfg["rope_parameters"]["rope_type"] = serde_json::json!("linear");
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_string_pretty(&scaled_cfg).unwrap(),
+        )
+        .unwrap();
+        assert!(StreamedDecoderGeometry::from_model_dir(dir.path(), 2.0).is_err());
+    }
+
+    #[test]
+    fn streamed_step_propagates_forward_error_inside_vjp() {
+        struct FailOnSecondSource {
+            forwards: std::cell::Cell<usize>,
+        }
+        impl StreamedLayerSource for FailOnSecondSource {
+            type FrozenLayer = std::rc::Rc<std::cell::Cell<usize>>;
+            fn num_layers(&self) -> usize {
+                1
+            }
+            fn load_layer(&mut self, _layer_idx: usize) -> Result<Self::FrozenLayer, Exception> {
+                let n = self.forwards.get() + 1;
+                self.forwards.set(n);
+                Ok(std::rc::Rc::new(std::cell::Cell::new(n)))
+            }
+            fn forward_layer(
+                frozen: &Self::FrozenLayer,
+                _adapters: &FlattenedModuleParam,
+                hidden: &Array,
+            ) -> Result<Array, Exception> {
+                if frozen.get() >= 2 {
+                    return Err(Exception::custom("simulated vjp layer failure"));
+                }
+                Ok(hidden.clone())
+            }
+        }
+
+        let x = Array::from_f32_slice(&[1.0, 2.0], &[1, 2, 1]);
+        let mut adapters = FlattenedModuleParam::new();
+        adapters.insert(Rc::from("lora_a"), Array::from_f32_slice(&[1.0], &[1, 1]));
+        let mut trainer = StreamedLoraTrainer::new(
+            FailOnSecondSource {
+                forwards: std::cell::Cell::new(0),
+            },
+            vec![adapters],
+        )
+        .unwrap();
+        let err = trainer
+            .step(
+                &x,
+                |h| h.square().mean(None),
+                |_idx, _params, _grads| Ok(()),
+            )
+            .expect_err("VJP forward error must propagate as Err instead of panicking");
+        assert!(
+            err.to_string().contains("simulated vjp layer failure"),
+            "unexpected error: {err}"
         );
     }
 }

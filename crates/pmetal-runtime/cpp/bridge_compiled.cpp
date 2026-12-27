@@ -12,6 +12,12 @@
 
 using namespace mlx::core;
 
+static inline uint32_t float_bits(float v) noexcept {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
 // Heap-allocate and intentionally leak shapeless compiled functions.
 // Function-local static CompiledFn objects destruct at program exit via
 // __cxa_atexit, calling compile_erase() into libmlx.dylib's CompilerCache.
@@ -421,11 +427,13 @@ void mlx_inline_compiled_attn_layer_fixed(
     bool gated
 ) {
     struct Key {
-        int batch, cache_len, n_heads, n_kv, head_dim, rope_dims;
+        int batch, cache_len, n_heads, n_kv, head_dim, rope_dims, dtype;
         int gated, has_freqs, has_gain;
         // The trace bakes these in too, so two models that share a geometry
         // but not a RoPE base or norm epsilon must not share an entry.
-        float scale, rope_base, rope_scale, q_norm_eps, k_norm_eps;
+        // Stored as raw IEEE-754 bits so -0.0 != +0.0 and NaN == NaN.
+        uint32_t scale_bits, rope_base_bits, rope_scale_bits;
+        uint32_t q_norm_eps_bits, k_norm_eps_bits;
         bool operator==(const Key&) const = default;
     };
     static CompiledTraceCache<Key> cache;
@@ -433,12 +441,14 @@ void mlx_inline_compiled_attn_layer_fixed(
     try {
         int batch = as_arr(normed).shape(0);
         int cache_len = as_arr(cache_keys_in).shape(2);
+        int dtype = static_cast<int>(as_arr(normed).dtype().val());
         int has_freqs = rope_freqs != nullptr ? 1 : 0;
         int has_gain = rope_gain != nullptr ? 1 : 0;
 
-        const Key key{batch, cache_len, n_heads, n_kv, head_dim, rope_dims,
+        const Key key{batch, cache_len, n_heads, n_kv, head_dim, rope_dims, dtype,
                       static_cast<int>(gated), has_freqs, has_gain,
-                      scale, rope_base, rope_scale, q_norm_eps, k_norm_eps};
+                      float_bits(scale), float_bits(rope_base), float_bits(rope_scale),
+                      float_bits(q_norm_eps), float_bits(k_norm_eps)};
         auto compiled = cache.get_or_compile(
             key,
             [NH = n_heads, NKV = n_kv, HD = head_dim, RD = rope_dims, L = cache_len,
@@ -702,9 +712,11 @@ void mlx_inline_compiled_attn_layer_qweight_fixed(
     bool gated
 ) {
     struct Key {
-        int batch, cache_len, n_heads, n_kv, head_dim, rope_dims;
+        int batch, cache_len, n_heads, n_kv, head_dim, rope_dims, dtype;
         int gated, has_freqs, has_gain;
-        float scale, rope_base, rope_scale, q_norm_eps, k_norm_eps;
+        // Stored as raw IEEE-754 bits so -0.0 != +0.0 and NaN == NaN.
+        uint32_t scale_bits, rope_base_bits, rope_scale_bits;
+        uint32_t q_norm_eps_bits, k_norm_eps_bits;
         QProjSig q_sig, k_sig, v_sig, o_sig;
         bool operator==(const Key&) const = default;
     };
@@ -713,6 +725,7 @@ void mlx_inline_compiled_attn_layer_qweight_fixed(
     try {
         int batch = as_arr(normed).shape(0);
         int cache_len = as_arr(cache_keys_in).shape(2);
+        int dtype = static_cast<int>(as_arr(normed).dtype().val());
         int has_freqs = rope_freqs != nullptr ? 1 : 0;
         int has_gain = rope_gain != nullptr ? 1 : 0;
         QProjSig q_sig = qproj_sig(q_w);
@@ -720,9 +733,10 @@ void mlx_inline_compiled_attn_layer_qweight_fixed(
         QProjSig v_sig = qproj_sig(v_w);
         QProjSig o_sig = qproj_sig(o_w);
 
-        const Key key{batch, cache_len, n_heads, n_kv, head_dim, rope_dims,
+        const Key key{batch, cache_len, n_heads, n_kv, head_dim, rope_dims, dtype,
                       static_cast<int>(gated), has_freqs, has_gain,
-                      scale, rope_base, rope_scale, q_norm_eps, k_norm_eps,
+                      float_bits(scale), float_bits(rope_base), float_bits(rope_scale),
+                      float_bits(q_norm_eps), float_bits(k_norm_eps),
                       q_sig, k_sig, v_sig, o_sig};
         auto compiled = cache.get_or_compile(
             key,

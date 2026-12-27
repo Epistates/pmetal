@@ -38,6 +38,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
+pub use crate::hungarian::{hungarian, hungarian_max_weight};
 use crate::{Result, TensorLoader};
 use pmetal_runtime::compat::{Array, Dtype, ops};
 use regex::Regex;
@@ -267,11 +268,11 @@ pub fn align_experts(loaders: &[&dyn TensorLoader]) -> Result<MoeAlignment> {
     for (&layer, experts) in &by_layer {
         let mut rows = Vec::with_capacity(experts.len());
         for &e in experts {
-            let fp_name = find_fingerprint_name(layer, e, &base_names);
-            let fp_name = match fp_name {
-                Some(n) => n,
-                None => return Ok(alignment), // give up cleanly — treat all as identity
-            };
+            let fp_name = find_fingerprint_name(layer, e, &base_names).ok_or_else(|| {
+                crate::MergeError::ModelLoad(format!(
+                    "MoE alignment failed: missing fingerprint tensor for base layer {layer} expert {e}"
+                ))
+            })?;
             rows.push(fingerprint_row(loaders[0].load_tensor(&fp_name)?));
         }
         let mat = stack_fingerprints(&rows);
@@ -292,25 +293,21 @@ pub fn align_experts(loaders: &[&dyn TensorLoader]) -> Result<MoeAlignment> {
                 continue;
             }
             let mut rows = Vec::with_capacity(n);
-            let mut had_all = true;
             for &e in experts {
-                let fp_name = match find_fingerprint_name(layer, e, &names) {
-                    Some(s) => s,
-                    None => {
-                        had_all = false;
-                        break;
-                    }
-                };
+                let fp_name = find_fingerprint_name(layer, e, &names).ok_or_else(|| {
+                    crate::MergeError::ModelLoad(format!(
+                        "MoE alignment failed: missing fingerprint tensor for model {m_idx} layer {layer} expert {e}"
+                    ))
+                })?;
                 rows.push(fingerprint_row(loader.load_tensor(&fp_name)?));
-            }
-            if !had_all {
-                // Layer can't be aligned — leave identity.
-                continue;
             }
             let cand_mat = stack_fingerprints(&rows);
             if base_mat.dim(1) != cand_mat.dim(1) {
-                // Incompatible expert dimensions — leave identity.
-                continue;
+                return Err(crate::MergeError::ModelLoad(format!(
+                    "MoE alignment failed: layer {layer} expert fingerprint dim mismatch ({} vs {}) for model {m_idx}",
+                    base_mat.dim(1),
+                    cand_mat.dim(1)
+                )));
             }
 
             // Cost matrix: -cosine_sim via one `[N, D] @ [D, N]` GPU matmul.
@@ -342,88 +339,6 @@ pub fn align_experts(loaders: &[&dyn TensorLoader]) -> Result<MoeAlignment> {
     }
 
     Ok(alignment)
-}
-
-/// Hungarian algorithm (textbook O(N³)) for square cost matrix
-/// minimization. Returns `assignment[row] = col`.
-fn hungarian(cost: &[Vec<f32>]) -> Vec<usize> {
-    let n = cost.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    debug_assert!(cost.iter().all(|r| r.len() == n));
-
-    // Use Jonker-Volgenant-style implementation with arrays of size n+1
-    // to handle one-based indexing common in textbook formulations.
-    let inf = f32::INFINITY;
-    let mut u = vec![0.0_f32; n + 1];
-    let mut v = vec![0.0_f32; n + 1];
-    let mut p = vec![0_usize; n + 1]; // p[j] = row assigned to col j
-    let mut way = vec![0_usize; n + 1];
-
-    for i in 1..=n {
-        p[0] = i;
-        let mut j0 = 0_usize;
-        let mut minv = vec![inf; n + 1];
-        let mut used = vec![false; n + 1];
-        loop {
-            used[j0] = true;
-            let i0 = p[j0];
-            let mut delta = inf;
-            let mut j1 = 0_usize;
-            for j in 1..=n {
-                if !used[j] {
-                    let c = cost[i0 - 1][j - 1];
-                    let cur = if c.is_finite() {
-                        c - u[i0] - v[j]
-                    } else {
-                        // Treat NaN / non-finite costs as large finite penalties
-                        // so the inner loop always makes progress and terminates.
-                        1.0e30_f32
-                    };
-                    if cur < minv[j] {
-                        minv[j] = cur;
-                        way[j] = j0;
-                    }
-                    if minv[j] < delta || j1 == 0 {
-                        delta = minv[j];
-                        j1 = j;
-                    }
-                }
-            }
-            if j1 == 0 {
-                break;
-            }
-            for j in 0..=n {
-                if used[j] {
-                    u[p[j]] += delta;
-                    v[j] -= delta;
-                } else {
-                    minv[j] -= delta;
-                }
-            }
-            j0 = j1;
-            if p[j0] == 0 {
-                break;
-            }
-        }
-        loop {
-            let j1 = way[j0];
-            p[j0] = p[j1];
-            j0 = j1;
-            if j0 == 0 {
-                break;
-            }
-        }
-    }
-
-    let mut assignment = vec![0_usize; n];
-    for j in 1..=n {
-        if p[j] != 0 {
-            assignment[p[j] - 1] = j - 1;
-        }
-    }
-    assignment
 }
 
 #[cfg(test)]
@@ -566,5 +481,84 @@ mod tests {
             non_router,
         );
         assert_eq!(same.to_f32_vec(3).unwrap(), vec![1.0, 2.0, 3.0]);
+    }
+
+    struct MockLoader {
+        tensors: HashMap<String, pmetal_runtime::compat::Array>,
+    }
+
+    impl TensorLoader for MockLoader {
+        fn tensor_names(&self) -> Vec<String> {
+            let mut names: Vec<String> = self.tensors.keys().cloned().collect();
+            names.sort();
+            names
+        }
+
+        fn has_tensor(&self, name: &str) -> bool {
+            self.tensors.contains_key(name)
+        }
+
+        fn load_tensor(&self, name: &str) -> Result<pmetal_runtime::compat::Array> {
+            self.tensors
+                .get(name)
+                .cloned()
+                .ok_or_else(|| crate::MergeError::TensorNotFound(name.to_string()))
+        }
+
+        fn tensor_shape(&self, name: &str) -> Result<Vec<usize>> {
+            let arr = self
+                .tensors
+                .get(name)
+                .ok_or_else(|| crate::MergeError::TensorNotFound(name.to_string()))?;
+            Ok(arr.shape().iter().map(|&d| d as usize).collect())
+        }
+
+        fn tensor_dtype(&self, name: &str) -> Result<safetensors::Dtype> {
+            if self.tensors.contains_key(name) {
+                Ok(safetensors::Dtype::F32)
+            } else {
+                Err(crate::MergeError::TensorNotFound(name.to_string()))
+            }
+        }
+    }
+
+    #[test]
+    fn align_experts_errors_on_missing_fingerprint_tensor() {
+        use pmetal_runtime::compat::Array;
+
+        let mut base = HashMap::new();
+        base.insert(
+            "model.layers.0.mlp.experts.0.gate_proj.weight".to_string(),
+            Array::from_f32_slice(&[1.0, 0.0], &[1, 2]),
+        );
+        base.insert(
+            "model.layers.0.mlp.experts.1.gate_proj.weight".to_string(),
+            Array::from_f32_slice(&[0.0, 1.0], &[1, 2]),
+        );
+
+        // Missing base fingerprint tensor (non-fingerprint suffix only).
+        let mut base_missing = HashMap::new();
+        base_missing.insert(
+            "model.layers.0.mlp.experts.0.bias".to_string(),
+            Array::from_f32_slice(&[1.0, 0.0], &[2]),
+        );
+        let l_base_missing = MockLoader {
+            tensors: base_missing,
+        };
+        let l_base = MockLoader { tensors: base };
+        let err = align_experts(&[&l_base_missing, &l_base]).unwrap_err();
+        assert!(err.to_string().contains("missing fingerprint"), "{err}");
+
+        // Candidate model missing expert 1's fingerprint tensor must also fail closed.
+        let mut cand_missing = HashMap::new();
+        cand_missing.insert(
+            "model.layers.0.mlp.experts.0.gate_proj.weight".to_string(),
+            Array::from_f32_slice(&[1.0, 0.0], &[1, 2]),
+        );
+        let l_cand_missing = MockLoader {
+            tensors: cand_missing,
+        };
+        let err = align_experts(&[&l_base, &l_cand_missing]).unwrap_err();
+        assert!(err.to_string().contains("missing fingerprint"), "{err}");
     }
 }

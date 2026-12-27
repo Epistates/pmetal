@@ -706,10 +706,10 @@ pub async fn register_adapter(
     state.security.check_admin(&headers)?;
     let _op_guard = state.adapter_ops.lock().await;
     let engine = Arc::clone(state.llm()?);
-    state
-        .adapters
-        .precheck_register(&req.name, &req.path, engine.model_id())?;
-    let canonical_path = state.adapters.resolve_adapter_path(&req.path)?;
+    let canonical_path =
+        state
+            .adapters
+            .precheck_register(&req.name, &req.path, engine.model_id())?;
     let name_for_load = req.name.clone();
     let path_for_load = canonical_path.clone();
     let engine_for_load = Arc::clone(&engine);

@@ -533,14 +533,8 @@ impl PmetalMcpServer {
                                  PMETAL_API_KEY; send it as `Authorization: Bearer <api_key>`.",
                             );
                         }
-                        let mut payload = serde_json::to_value(&started)
-                            .map_err(|e| McpError::internal(e.to_string()))?;
-                        if let Some(key) = minted_api_key
-                            && let Some(obj) = payload.as_object_mut()
-                        {
-                            obj.insert("api_key".into(), Value::String(key));
-                        }
-                        structured(&payload)
+                        started.api_key = minted_api_key;
+                        structured(&started)
                     }
                     Mode::Blocking => {
                         let mut argv = vec![plan.subcommand];
@@ -909,5 +903,33 @@ mod security_tests {
         }
 
         server.shutdown().await;
+    }
+
+    #[test]
+    fn job_started_schema_accepts_api_key_and_logs_tail_is_capped() {
+        let mut started = JobStarted::new("job-1", "serve", None);
+        started.api_key = Some("pmetal_deadbeef".into());
+        let value = serde_json::to_value(&started).unwrap();
+        let schema = crate::results::job_started_schema();
+        assert!(
+            crate::schema_check::check_value("start_serve", &schema, &value).is_ok(),
+            "JobStarted with api_key must satisfy job_started_schema: {value} vs {schema}"
+        );
+
+        let without_key = serde_json::to_value(JobStarted::new("job-2", "train", None)).unwrap();
+        assert!(without_key.get("api_key").is_none());
+        assert!(
+            crate::schema_check::check_value("start_train", &schema, &without_key).is_ok(),
+            "JobStarted without api_key must satisfy job_started_schema"
+        );
+
+        let logs_tool = native::definitions()
+            .into_iter()
+            .find(|t| t.name == "job_logs")
+            .expect("job_logs tool must exist");
+        let logs_schema = serde_json::to_value(&logs_tool.input_schema).unwrap();
+        let tail = &logs_schema["properties"]["tail"];
+        assert_eq!(tail["minimum"].as_u64(), Some(1));
+        assert_eq!(tail["maximum"].as_u64(), Some(1000));
     }
 }

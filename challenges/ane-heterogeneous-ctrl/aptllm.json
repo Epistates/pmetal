@@ -1,0 +1,14 @@
+{
+  "title": "Minimize heterogeneous GPU+ANE draft-verify wall time",
+  "objective": "Minimize simulated speculative decoding wall-clock microseconds across multi-regime GPU target + ANE draft acceptance traces while preserving draft-horizon bounds, telemetry consistency, latency-overhead capping, and zero heap allocation.",
+  "metric": "Simulated wall-clock microseconds",
+  "solution": "crates/pmetal-metal/src/ane/heterogeneous.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/ane-heterogeneous-ctrl/check.py",
+    "challenges/ane-heterogeneous-ctrl/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/ane-heterogeneous-ctrl/check.py"],
+  "timeoutMs": 30000
+}

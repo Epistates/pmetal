@@ -19,6 +19,8 @@ const MAX_PENDING: usize = crate::log::MAX_LINE_BYTES * 4;
 pub struct Tail {
     path: PathBuf,
     offset: u64,
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
     pending: Vec<u8>,
     skipping: bool,
 }
@@ -29,6 +31,8 @@ impl Tail {
         Self {
             path: path.into(),
             offset: 0,
+            #[cfg(unix)]
+            identity: None,
             pending: Vec::new(),
             skipping: false,
         }
@@ -42,6 +46,10 @@ impl Tail {
     /// Start over from the beginning of the file, forgetting a half-read line.
     pub fn rewind(&mut self) {
         self.offset = 0;
+        #[cfg(unix)]
+        {
+            self.identity = None;
+        }
         self.skipping = false;
         self.pending.clear();
     }
@@ -86,9 +94,23 @@ impl Tail {
 
     async fn read_new(&mut self) -> std::io::Result<(Vec<u8>, bool)> {
         let mut file = tokio::fs::File::open(&self.path).await?;
-        let len = file.metadata().await?.len();
+        let meta = file.metadata().await?;
+        let len = meta.len();
+        #[cfg(unix)]
+        let file_id = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(unix)]
+        if self.identity.is_some_and(|prev| prev != file_id) {
+            self.rewind();
+        }
         if len < self.offset {
             self.rewind();
+        }
+        #[cfg(unix)]
+        {
+            self.identity = Some(file_id);
         }
         if len == self.offset {
             return Ok((Vec::new(), true));
@@ -157,6 +179,27 @@ mod tests {
         assert_eq!(tail.poll(false).await, ["aaaa", "bbbb"]);
         std::fs::write(&path, "c\n").unwrap();
         assert_eq!(tail.poll(false).await, ["c"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn atomic_replace_with_same_or_larger_file_rewinds_to_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.jsonl");
+        let tmp = dir.path().join("m.jsonl.tmp");
+        std::fs::write(&path, "aaaa\nbbbb\n").unwrap();
+        let mut tail = Tail::new(&path);
+        assert_eq!(tail.poll(false).await, ["aaaa", "bbbb"]);
+
+        // Same-length atomic replacement (different inode/dev).
+        std::fs::write(&tmp, "cccc\ndddd\n").unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        assert_eq!(tail.poll(false).await, ["cccc", "dddd"]);
+
+        // Larger atomic replacement also rewinds cleanly from offset 0.
+        std::fs::write(&tmp, "eeee\nffff\ngggg\n").unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        assert_eq!(tail.poll(false).await, ["eeee", "ffff", "gggg"]);
     }
 
     #[tokio::test]

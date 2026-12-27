@@ -1,0 +1,14 @@
+{
+  "title": "Reduce Qwen3 ASR chunking allocations",
+  "objective": "Minimize requested heap bytes across audio chunk splitting, quietest-boundary search, padding, normalization, transcript joining, and language merging while preserving exact cut positions, spike immunity, and NaN/Inf handling.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-speech/src/stt/qwen3_asr/chunks.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/qwen3-asr-chunks/check.py",
+    "challenges/qwen3-asr-chunks/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/qwen3-asr-chunks/check.py"],
+  "timeoutMs": 30000
+}

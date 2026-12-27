@@ -56,6 +56,19 @@ const SHARD_HEADER_LEN: usize = 48;
 const SHARD_INDEX_ENTRY_LEN: usize = 24;
 const SHARD_FILE_PREFIX: &str = "shard_";
 const SHARD_FILE_EXT: &str = "pmcache";
+const WRITER_LOCK_FILE: &str = ".writer.lock";
+
+fn unique_tmp_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{stem}.{}.{seq}.{ext}", std::process::id()))
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
 
 const RECORD_TAG_FULL: u8 = 1;
 const RECORD_TAG_TOPK_SPARSE: u8 = 2;
@@ -439,6 +452,7 @@ fn discover_shard_files(cache_dir: &Path) -> Result<Vec<(u32, PathBuf)>> {
 /// index tables, and IEEE CRC-32 checksums on header, index, and every record.
 pub struct ShardedLogitCacheWriter {
     cache_dir: PathBuf,
+    _lock_file: File,
     max_shard_bytes: u64,
     next_shard_id: u32,
     pending_buf: Vec<u8>,
@@ -450,9 +464,27 @@ pub struct ShardedLogitCacheWriter {
 impl ShardedLogitCacheWriter {
     /// Create a writer targeting `cache_dir`, continuing after any existing
     /// `shard_XXXXXX.pmcache` shard IDs so previous shards are never clobbered.
+    ///
+    /// Acquires an exclusive non-blocking advisory lock on `.writer.lock` for
+    /// the lifetime of the writer so concurrent writers cannot overwrite each
+    /// other's shards.
     pub fn new(cache_dir: impl AsRef<Path>) -> Result<Self> {
         let cache_dir = cache_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&cache_dir)?;
+        let lock_path = cache_dir.join(WRITER_LOCK_FILE);
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        lock_file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => DistillError::LogitCache(format!(
+                "logit cache {} is already locked by another active writer",
+                cache_dir.display()
+            )),
+            std::fs::TryLockError::Error(io) => DistillError::Io(io),
+        })?;
         let existing = discover_shard_files(&cache_dir)?;
         let next_shard_id = existing
             .last()
@@ -460,6 +492,7 @@ impl ShardedLogitCacheWriter {
             .unwrap_or(0);
         Ok(Self {
             cache_dir,
+            _lock_file: lock_file,
             max_shard_bytes: DEFAULT_MAX_SHARD_BYTES,
             next_shard_id,
             pending_buf: Vec::new(),
@@ -558,10 +591,11 @@ impl ShardedLogitCacheWriter {
         let final_path = self
             .cache_dir
             .join(format!("{SHARD_FILE_PREFIX}{shard_id:06}.{SHARD_FILE_EXT}"));
-        let tmp_path = self.cache_dir.join(format!(
-            ".{SHARD_FILE_PREFIX}{shard_id:06}.{}.tmp",
-            std::process::id()
-        ));
+        let tmp_path = unique_tmp_path(
+            &self.cache_dir,
+            &format!(".{SHARD_FILE_PREFIX}{shard_id:06}"),
+            "tmp",
+        );
 
         let write_res = (|| -> Result<()> {
             let file = File::create(&tmp_path)?;
@@ -573,6 +607,7 @@ impl ShardedLogitCacheWriter {
             let inner = writer.into_inner().map_err(|e| e.into_error())?;
             inner.sync_all()?;
             std::fs::rename(&tmp_path, &final_path)?;
+            sync_dir(&self.cache_dir)?;
             Ok(())
         })();
         if write_res.is_err() {
@@ -909,7 +944,15 @@ impl LogitCache {
         let metadata_path = cache_dir.join("metadata.json");
         let mut metadata = if metadata_path.exists() {
             let file = File::open(&metadata_path)?;
-            serde_json::from_reader(file).map_err(DistillError::json)?
+            let meta: CacheMetadata = serde_json::from_reader(file).map_err(DistillError::json)?;
+            let requested = compression_name(&compression);
+            if meta.compression != requested || meta.top_k != top_k {
+                return Err(DistillError::LogitCache(format!(
+                    "requested {requested} (k={top_k}), cached {} (k={})",
+                    meta.compression, meta.top_k
+                )));
+            }
+            meta
         } else {
             CacheMetadata {
                 compression: compression_name(&compression).to_string(),
@@ -932,6 +975,11 @@ impl LogitCache {
             && let Some(&last) = reader.index.keys().max()
             && last >= metadata.num_sequences
         {
+            if let Some(missing) = (0..=last).find(|id| !reader.index.contains_key(id)) {
+                return Err(DistillError::LogitCache(format!(
+                    "cannot recover cache shards: missing sequence ID {missing} in 0..={last}"
+                )));
+            }
             let record = reader.read_compressed(last)?;
             use CompressedLogits::*;
             let shape = match &record {
@@ -1256,14 +1304,13 @@ impl LogitCache {
     pub fn save_metadata(&self) -> Result<()> {
         self.flush()?;
         let metadata_path = self.cache_dir.join("metadata.json");
-        let tmp_path = self
-            .cache_dir
-            .join(format!("metadata.{}.json.tmp", std::process::id()));
+        let tmp_path = unique_tmp_path(&self.cache_dir, "metadata", "json.tmp");
         let write_result = (|| -> Result<()> {
             let mut file = File::create(&tmp_path)?;
             serde_json::to_writer_pretty(&mut file, &self.metadata).map_err(DistillError::json)?;
             file.sync_all()?;
             std::fs::rename(&tmp_path, &metadata_path)?;
+            sync_dir(&self.cache_dir)?;
             Ok(())
         })();
         if write_result.is_err() {
@@ -2469,7 +2516,7 @@ mod tests {
                 .validate_encoding(&CompressionMethod::TopK, 4)
                 .is_err()
         );
-        assert!(open(4).bind_inputs(inputs.clone()).is_err());
+        assert!(LogitCache::new(dir.path(), CompressionMethod::TopK, 4).is_err());
         let logits = Array::from_slice(&[1f32, 2., 3., 4.], &[1, 1, 4]);
         reopened.cache_sequence(0, &logits).unwrap();
         reopened.flush().unwrap();
@@ -2479,6 +2526,7 @@ mod tests {
         assert_eq!(recovered.metadata().num_sequences, 1);
         assert_eq!(recovered.metadata().vocab_size, 4);
         assert!(recovered.has_sequence(0));
+        drop(recovered);
         let mut changed = inputs.clone();
         changed.dataset_sha256 = "reordered".into();
         assert!(open(3).bind_inputs(changed).is_err());
@@ -2909,5 +2957,83 @@ mod tests {
         let sparse = loaded.load_sequence_sparse(0).unwrap();
         assert_eq!(sparse.shape(), &[2, 2]);
         assert_eq!(sparse.values().as_slice::<f32>(), &[5.0, 4.0, 9.0, 8.0]);
+    }
+
+    #[test]
+    fn writer_lock_rejects_concurrent_writer_until_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = ShardedLogitCacheWriter::new(dir.path()).unwrap();
+        let err = ShardedLogitCacheWriter::new(dir.path()).err().unwrap();
+        assert!(err.to_string().contains("locked"), "{err}");
+        drop(writer);
+        let _reacquired = ShardedLogitCacheWriter::new(dir.path()).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn logit_cache_rejects_encoding_mismatch_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = LogitCache::new(dir.path(), CompressionMethod::TopK, 8).unwrap();
+        cache.save_metadata().unwrap();
+        drop(cache);
+
+        let err = LogitCache::new(dir.path(), CompressionMethod::Sampled, 8)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("requested sampled"), "{err}");
+
+        let err_k = LogitCache::new(dir.path(), CompressionMethod::TopK, 4)
+            .err()
+            .unwrap();
+        assert!(err_k.to_string().contains("k=4"), "{err_k}");
+    }
+
+    #[test]
+    #[serial]
+    fn logit_cache_recovery_rejects_missing_intermediate_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = TeacherInputs {
+            teacher: std::collections::BTreeMap::new(),
+            tokenizer: std::collections::BTreeMap::new(),
+            dataset_sha256: "ds".to_string(),
+            max_seq_len: 4,
+            temperature_bits: 1.0_f32.to_bits(),
+        };
+        let meta = CacheMetadata {
+            inputs: Some(inputs),
+            num_sequences: 0,
+            compression: "top_k".to_string(),
+            top_k: 2,
+            vocab_size: 4,
+            max_seq_len: 4,
+            model: "m".to_string(),
+            sampling_temperature: 1.0,
+        };
+        std::fs::write(
+            dir.path().join("metadata.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let mut writer = ShardedLogitCacheWriter::new(dir.path())
+            .unwrap()
+            .with_max_shard_bytes(128);
+        let rec = CompressedLogits::TopKSparse {
+            values: vec![4.0, 3.0],
+            indices: vec![1, 2],
+            k: 2,
+            shape: vec![1, 4],
+        };
+        writer.write_sequence(0, &rec).unwrap();
+        let shard0 = writer.flush_shard().unwrap().unwrap();
+        writer.write_sequence(1, &rec).unwrap();
+        let _shard1 = writer.flush_shard().unwrap().unwrap();
+        drop(writer);
+
+        std::fs::remove_file(shard0).unwrap();
+        let err = LogitCache::new(dir.path(), CompressionMethod::TopK, 2)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("missing sequence ID 0"), "{err}");
     }
 }

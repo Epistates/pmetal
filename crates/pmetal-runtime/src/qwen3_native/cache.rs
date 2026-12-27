@@ -126,24 +126,18 @@ impl NativeCache {
     }
 
     /// Create cache with optional TurboQuant KV compression.
+    ///
+    /// TurboQuant states are keyed by `(dk, dv)` so architectures with
+    /// heterogeneous attention head dimensions get matching rotation tables
+    /// and codebooks while layers sharing geometry reuse the same `Arc`.
     pub fn new_with_turboquant(
         weights: &NativeWeights,
         tq_config: Option<crate::turboquant::TurboQuantConfig>,
     ) -> Self {
         let mut gdn_caches = Vec::new();
         let mut kv_caches = Vec::new();
-
-        // Build shared TurboQuant state if enabled
-        let tq_state = tq_config.map(|cfg| {
-            // Use the first attention layer's head_dim for key/value dims
-            let head_dim = weights
-                .layers
-                .iter()
-                .find(|lw| !lw.is_linear)
-                .map(|lw| lw.attn_head_dim as usize)
-                .unwrap_or(128);
-            crate::native_common::kv_cache::build_shared_turboquant_state(head_dim, head_dim, cfg)
-        });
+        let mut tq_states = std::collections::HashMap::new();
+        let mut primary_tq_state: Option<std::sync::Arc<crate::turboquant::TurboQuantState>> = None;
 
         for lw in &weights.layers {
             if lw.is_linear {
@@ -152,8 +146,14 @@ impl NativeCache {
                     ssm_state: None,
                 });
             } else {
-                let tq_cache = tq_config.zip(tq_state.as_ref()).map(|(cfg, state)| {
-                    crate::native_common::kv_cache::new_turboquant_layer_cache(cfg, state)
+                let tq_cache = tq_config.map(|cfg| {
+                    let dk = lw.attn_head_dim.max(1) as usize;
+                    let dv = dk;
+                    let state = tq_state_for_dims(&mut tq_states, dk, dv, cfg);
+                    if primary_tq_state.is_none() {
+                        primary_tq_state = Some(std::sync::Arc::clone(&state));
+                    }
+                    crate::native_common::kv_cache::new_turboquant_layer_cache(cfg, &state)
                 });
                 kv_caches.push(KvLayerCache {
                     keys: None,
@@ -175,7 +175,7 @@ impl NativeCache {
             gdn_caches,
             kv_caches,
             rope_offset: 0,
-            turboquant_state: tq_state,
+            turboquant_state: primary_tq_state,
         }
     }
 
@@ -252,5 +252,46 @@ impl std::fmt::Debug for NativeCache {
             .field("attn_layers", &self.kv_caches.len())
             .field("rope_offset", &self.rope_offset)
             .finish()
+    }
+}
+
+fn tq_state_for_dims(
+    states: &mut std::collections::HashMap<
+        (usize, usize),
+        std::sync::Arc<crate::turboquant::TurboQuantState>,
+    >,
+    dk: usize,
+    dv: usize,
+    cfg: crate::turboquant::TurboQuantConfig,
+) -> std::sync::Arc<crate::turboquant::TurboQuantState> {
+    std::sync::Arc::clone(states.entry((dk, dv)).or_insert_with(|| {
+        crate::native_common::kv_cache::build_shared_turboquant_state(dk, dv, cfg)
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turboquant_states_are_keyed_by_key_and_value_head_dims() {
+        let cfg = crate::turboquant::TurboQuantConfig::uniform(4, 4);
+        let mut states = std::collections::HashMap::new();
+
+        let s128_a = tq_state_for_dims(&mut states, 128, 128, cfg);
+        let s256 = tq_state_for_dims(&mut states, 256, 256, cfg);
+        let s128_b = tq_state_for_dims(&mut states, 128, 128, cfg);
+        let s_asym = tq_state_for_dims(&mut states, 128, 256, cfg);
+
+        assert_eq!(states.len(), 3);
+        assert!(std::sync::Arc::ptr_eq(&s128_a, &s128_b));
+        assert!(!std::sync::Arc::ptr_eq(&s128_a, &s256));
+        assert!(!std::sync::Arc::ptr_eq(&s128_a, &s_asym));
+        assert_eq!(s128_a.keys().dim(), 128);
+        assert_eq!(s128_a.values().dim(), 128);
+        assert_eq!(s256.keys().dim(), 256);
+        assert_eq!(s256.values().dim(), 256);
+        assert_eq!(s_asym.keys().dim(), 128);
+        assert_eq!(s_asym.values().dim(), 256);
     }
 }

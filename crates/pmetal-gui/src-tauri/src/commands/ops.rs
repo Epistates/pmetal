@@ -56,7 +56,12 @@ pub async fn verify_model_checkpoint(
     }
     let out = run_pmetal_subcommand(
         &state,
-        vec!["verify".into(), trimmed.to_string(), "--json".into()],
+        vec![
+            "verify".into(),
+            "--json".into(),
+            "--".into(),
+            trimmed.to_string(),
+        ],
         60,
     )
     .await?;
@@ -125,21 +130,25 @@ pub struct DatasetToolRequest {
     pub detailed: Option<bool>,
 }
 
+fn validate_dataset_input(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let expanded = pmetal::core::paths::expand_home(trimmed);
+    let canonical = crate::paths::really(&expanded);
+    if (expanded.is_absolute() || expanded.exists() || canonical.is_absolute())
+        && let Some(why) =
+            crate::paths::is_protected(&expanded).or_else(|| crate::paths::is_protected(&canonical))
+    {
+        return Err(AppError::new(format!("`{trimmed}` is {why}.")));
+    }
+    Ok(trimmed.to_string())
+}
+
 #[tauri::command]
 pub async fn run_dataset_tool(
     state: State<'_, AppState>,
     request: DatasetToolRequest,
 ) -> Result<String> {
-    let validate_input = |raw: &str| -> Result<String> {
-        let trimmed = raw.trim();
-        let expanded = pmetal::core::paths::expand_home(trimmed);
-        if (expanded.is_absolute() || expanded.exists())
-            && let Some(why) = crate::paths::is_protected(&expanded)
-        {
-            return Err(AppError::new(format!("`{trimmed}` is {why}.")));
-        }
-        Ok(trimmed.to_string())
-    };
+    let validate_input = validate_dataset_input;
     let mut args = vec!["dataset".to_string()];
     match request.action.trim() {
         "analyze" => {
@@ -470,4 +479,30 @@ pub(super) async fn probe_local_serve_impl(
         content_type,
         body: String::from_utf8_lossy(&buf).into_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_dataset_input_rejects_symlink_to_protected_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let safe_file = dir.path().join("data.jsonl");
+        std::fs::write(&safe_file, "{}\n").unwrap();
+        assert_eq!(
+            validate_dataset_input(&safe_file.display().to_string()).unwrap(),
+            safe_file.display().to_string()
+        );
+
+        let link = dir.path().join("escape");
+        std::os::unix::fs::symlink("/etc", &link).unwrap();
+        let err = validate_dataset_input(&link.display().to_string())
+            .expect_err("symlink to /etc must be rejected");
+        assert!(
+            err.to_string().contains("system directory"),
+            "unexpected error: {err}"
+        );
+    }
 }

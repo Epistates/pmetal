@@ -278,6 +278,29 @@ impl AdaptiveLrConfig {
 // `pmetal-core` so the TUI, the GUI and the MCP server share one definition.
 pub use pmetal_core::LrControlCommand;
 
+/// Serializable snapshot of [`AdaptiveLrController`] dynamics persisted
+/// inside checkpoints so resumed runs keep their LR multiplier, rollback
+/// budget, plateau counter, and EMA loss baseline.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AdaptiveLrState {
+    pub lr_multiplier: f64,
+    pub best_ema_loss: f64,
+    pub best_ema_step: usize,
+    pub has_best_snapshot: bool,
+    pub rollback_count: usize,
+    pub plateau_counter: usize,
+    pub plateau_reductions: usize,
+    pub loss_ema: f64,
+    pub loss_ema_var: f64,
+    pub ema_initialized: bool,
+    pub ema_step_count: usize,
+    pub warmup_samples: usize,
+    pub best_loss: f64,
+    pub divergence_positive_count: usize,
+    pub divergence_cooldown_remaining: usize,
+    pub divergence_reductions: usize,
+}
+
 /// The adaptive LR controller.
 ///
 /// Sits between the base scheduler and the optimizer, applying reactive
@@ -883,6 +906,53 @@ impl AdaptiveLrController {
     /// Get the step at which the best EMA loss was observed.
     pub fn best_ema_step(&self) -> usize {
         self.best_ema_step
+    }
+
+    /// Whether a best-loss snapshot is currently tracked.
+    pub fn has_best_snapshot(&self) -> bool {
+        self.has_best_snapshot
+    }
+
+    /// Export serializable controller state for checkpoint persistence.
+    pub fn export_state(&self) -> AdaptiveLrState {
+        AdaptiveLrState {
+            lr_multiplier: self.lr_multiplier,
+            best_ema_loss: self.best_ema_loss,
+            best_ema_step: self.best_ema_step,
+            has_best_snapshot: self.has_best_snapshot,
+            rollback_count: self.rollback_count,
+            plateau_counter: self.plateau_counter,
+            plateau_reductions: self.plateau_reductions,
+            loss_ema: self.loss_ema,
+            loss_ema_var: self.loss_ema_var,
+            ema_initialized: self.ema_initialized,
+            ema_step_count: self.ema_step_count,
+            warmup_samples: self.warmup_samples,
+            best_loss: self.best_loss,
+            divergence_positive_count: self.divergence_positive_count,
+            divergence_cooldown_remaining: self.divergence_cooldown_remaining,
+            divergence_reductions: self.divergence_reductions,
+        }
+    }
+
+    /// Restore controller state previously captured by [`Self::export_state`].
+    pub fn restore_state(&mut self, state: &AdaptiveLrState) {
+        self.lr_multiplier = state.lr_multiplier;
+        self.best_ema_loss = state.best_ema_loss;
+        self.best_ema_step = state.best_ema_step;
+        self.has_best_snapshot = state.has_best_snapshot;
+        self.rollback_count = state.rollback_count;
+        self.plateau_counter = state.plateau_counter;
+        self.plateau_reductions = state.plateau_reductions;
+        self.loss_ema = state.loss_ema;
+        self.loss_ema_var = state.loss_ema_var;
+        self.ema_initialized = state.ema_initialized;
+        self.ema_step_count = state.ema_step_count;
+        self.warmup_samples = state.warmup_samples;
+        self.best_loss = state.best_loss;
+        self.divergence_positive_count = state.divergence_positive_count;
+        self.divergence_cooldown_remaining = state.divergence_cooldown_remaining;
+        self.divergence_reductions = state.divergence_reductions;
     }
 
     // --- Internal methods ---

@@ -147,26 +147,63 @@ pub(crate) fn snapshot_dir(cache_root: &Path, folder: &str, sha: &str) -> PathBu
 
 /// The name of the file that marks a snapshot a download is still working on.
 const IN_PROGRESS_MARKER: &str = ".pmetal-incomplete";
+/// Persistent advisory lockfile held for the lifetime of an [`InProgress`] guard.
+/// Never unlinked, so concurrent downloaders always coordinate on the same inode.
+const IN_PROGRESS_LOCK: &str = ".pmetal-incomplete.lock";
 
-/// A snapshot a download has begun and not yet checked. The marker is written
-/// before the first byte moves and removed by [`finish`](Self::finish) once
-/// every file has been verified, so a snapshot left half-filled by an error,
-/// a crash or a killed process is never taken for a finished one: lookups skip
-/// it, and the next download fills it in.
-pub(crate) struct InProgress(PathBuf);
+/// A snapshot a download has begun and not yet checked. Holds an advisory
+/// cross-process exclusive file lock alongside `.pmetal-incomplete`. The marker
+/// is written before the first byte moves and removed by [`finish`](Self::finish)
+/// only after every file has been verified and any post-download conversion has
+/// succeeded, so a snapshot left half-filled by an error, a crash or a killed
+/// process is never taken for a finished one: lookups skip it, and the next
+/// download fills it in.
+///
+/// Dropping `InProgress` without calling [`finish`](Self::finish) releases the
+/// advisory lock so a subsequent retry can take over, while leaving
+/// `.pmetal-incomplete` on disk.
+pub(crate) struct InProgress {
+    marker: PathBuf,
+    _lock: std::fs::File,
+}
 
 impl InProgress {
-    /// Mark `snapshot` as being downloaded.
+    /// Acquire the exclusive snapshot lock and mark `snapshot` as being downloaded.
     pub(crate) fn begin(snapshot: &Path) -> std::io::Result<Self> {
         std::fs::create_dir_all(snapshot)?;
+        let lock_path = snapshot.join(IN_PROGRESS_LOCK);
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!(
+                        "snapshot {} is already being downloaded by another process or task",
+                        snapshot.display()
+                    ),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
         let marker = snapshot.join(IN_PROGRESS_MARKER);
-        std::fs::write(&marker, b"")?;
-        Ok(Self(marker))
+        std::fs::write(&marker, format!("{}\n", std::process::id()))?;
+        Ok(Self {
+            marker,
+            _lock: lock_file,
+        })
     }
 
-    /// The download is complete and verified: clear the mark.
+    /// The download (and any post-download conversion) is complete and
+    /// verified: clear the mark and release the lock.
     pub(crate) fn finish(self) {
-        let _ = std::fs::remove_file(self.0);
+        let _ = std::fs::remove_file(&self.marker);
+        // `_lock` drops here, releasing the advisory file lock.
     }
 }
 
@@ -487,6 +524,26 @@ mod tests {
         assert!(find_cached_model_in(root.path(), "o/m", None).is_none());
         assert!(find_cached_model_in(root.path(), "o/m", Some(SHA_A)).is_none());
         mark.finish();
+        assert_eq!(find_cached_model_in(root.path(), "o/m", None), Some(snap));
+    }
+
+    #[test]
+    fn in_progress_holds_an_exclusive_lock_and_keeps_marker_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let snap = put_model(root.path(), SHA_A, true);
+        let first = InProgress::begin(&snap).unwrap();
+        let err = InProgress::begin(&snap)
+            .err()
+            .expect("second begin must block");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        drop(first);
+        // Dropping without finish keeps the marker so cache lookups still skip it.
+        assert!(snap.join(IN_PROGRESS_MARKER).exists());
+        assert!(find_cached_model_in(root.path(), "o/m", None).is_none());
+        // The advisory lock was released on drop, so a retry can take over and finish.
+        let retry = InProgress::begin(&snap).unwrap();
+        retry.finish();
+        assert!(!snap.join(IN_PROGRESS_MARKER).exists());
         assert_eq!(find_cached_model_in(root.path(), "o/m", None), Some(snap));
     }
 

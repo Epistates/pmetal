@@ -89,6 +89,7 @@ crates/pmetal-gui/src-tauri/binaries/
 .mcp.json
 .claude/
 .strategy/
+.aptllm/
 .worktrees/
 
 *.gputrace

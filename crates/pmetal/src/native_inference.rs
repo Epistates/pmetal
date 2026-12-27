@@ -1,9 +1,9 @@
 //! Native inference — all models through the pmetal-runtime native engines.
 //!
 //! Each architecture has its own `run_{arch}` function that owns the full
-//! pipeline: load config → load weights → prefill → decode.  The module is
-//! intentionally self-contained; the only external dependencies are
-//! `pmetal_runtime` and `serde_json`.
+//! pipeline: load config → load weights → prefill → decode. Engine selection
+//! and architecture detection delegate to `pmetal-models` (when the `models`
+//! feature is enabled) and `pmetal-core`'s canonical registry.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -130,14 +130,18 @@ pub struct EngineRequest {
     pub pld: bool,
     /// Thinking token budget processor (`--thinking-budget`).
     pub thinking_budget: bool,
+    /// In-situ quantization (`--isq`) mutates the dynamic model graph.
+    pub isq_active: bool,
+    /// Automatic or explicit layer streaming (`--auto-layers` / `--resident-layers`).
+    pub layer_offload: bool,
 }
 
 /// Choose the engine for the checkpoint in `model_path`: the architecture's
 /// native engine whenever [`detect_arch`] recognises it, and the shared model
 /// for any other architecture, when `PMETAL_DISABLE_NATIVE_BRIDGE` is set, or
 /// when the run asks for something only the shared model does (a LoRA
-/// adapter, FP8 weights, expert offload or a Gemma 4 draft model). The speeds
-/// measured on both are in `docs/cli/infer.md`.
+/// adapter, FP8 weights, expert offload, a Gemma 4 draft model, ISQ, or layer
+/// offloading). The speeds measured on both are in `docs/cli/infer.md`.
 pub fn select_engine(model_path: &Path, request: &EngineRequest) -> EngineChoice {
     let shared = |reason: &str| EngineChoice {
         engine: Engine::Shared,
@@ -173,6 +177,12 @@ pub fn select_engine(model_path: &Path, request: &EngineRequest) -> EngineChoice
     if request.thinking_budget {
         return shared("thinking budget processor runs on the shared model");
     }
+    if request.isq_active {
+        return shared("in-situ quantization (ISQ) runs on the shared model");
+    }
+    if request.layer_offload {
+        return shared("layer offloading runs on the shared model");
+    }
     let arch = detect_arch(model_path);
     if (request.ple_model
         || request.ple_offload != pmetal_runtime::disk_embedding::PleOffloadMode::Auto)
@@ -196,29 +206,95 @@ pub fn select_engine(model_path: &Path, request: &EngineRequest) -> EngineChoice
 // Architecture detection
 // ============================================================================
 
-/// Detect architecture from `config.json`.
+/// Detect the native engine architecture from `config.json`.
 ///
-/// Checks `text_config.model_type` first (multi-modal configs), then falls
-/// back to the top-level `model_type` field.
+/// Uses the checkpoint's effective `model_type` (via
+/// `pmetal_models::dispatcher::config_value` and
+/// `ModelArchitecture::resolve_config` when the `models` feature is enabled),
+/// preserving wrapper types rather than picking a nested language tower, and
+/// stripping bundled `*_mtp` suffixes.
 pub fn detect_arch(model_path: &Path) -> Option<NativeArch> {
     let data = std::fs::read_to_string(model_path.join("config.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&data).ok()?;
-
-    // The checkpoint's own type, not the language tower a wrapper nests
-    // (Kimi-K2.5 wraps a `kimi_k2` tower and a vision model, and is neither),
-    // with a bundled `*_mtp` head read as its target.
-    let mt = pmetal_core::model_type::effective_model_type(&v)?;
-
-    match mt.as_str() {
-        "qwen3" | "qwen3dense" | "qwen3_moe" => Some(NativeArch::Qwen3),
-        "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" | "qwen3_6"
-        | "qwen3_6_text" | "qwen3_6_moe" | "qwen3_6_moe_text" => Some(NativeArch::Qwen3_5),
-        "llama4" | "llama4_text" => Some(NativeArch::Llama4),
-        "deepseek_v3" => Some(NativeArch::DeepSeek),
-        "gpt_oss" => Some(NativeArch::GptOss),
-        "gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text" => {
-            Some(NativeArch::Gemma4)
+    #[cfg(feature = "models")]
+    {
+        use pmetal_models::dispatcher::{ModelArchitecture, config_value};
+        let v = config_value(&data).ok()?;
+        let mt = pmetal_core::model_type::effective_model_type(&v);
+        if mt.as_deref() == Some("qwen3dense") {
+            return Some(NativeArch::Qwen3);
         }
+        let arch = ModelArchitecture::resolve_config(&v).ok()?;
+        native_arch_for_model(arch, mt.as_deref(), &v)
+    }
+    #[cfg(not(feature = "models"))]
+    {
+        let v: serde_json::Value = serde_json::from_str(&data).ok()?;
+        let mt = pmetal_core::model_type::effective_model_type(&v)?;
+        if mt == "qwen3dense" {
+            return Some(NativeArch::Qwen3);
+        }
+        let archs = pmetal_core::model_type::config_architectures(&v);
+        let spec = pmetal_core::model_type::resolve_architecture(&mt, &archs).ok()??;
+        native_arch_for_spec_id(spec.id, Some(&mt), &v)
+    }
+}
+
+#[cfg(feature = "models")]
+fn native_arch_for_model(
+    arch: pmetal_models::dispatcher::ModelArchitecture,
+    mt: Option<&str>,
+    v: &serde_json::Value,
+) -> Option<NativeArch> {
+    use pmetal_models::dispatcher::ModelArchitecture;
+    match arch {
+        ModelArchitecture::Qwen3 | ModelArchitecture::Qwen3MoE => {
+            if mt.is_some_and(|s| s.contains("_vl")) {
+                None
+            } else {
+                Some(NativeArch::Qwen3)
+            }
+        }
+        ModelArchitecture::Qwen3Next => Some(NativeArch::Qwen3_5),
+        ModelArchitecture::Llama4 => Some(NativeArch::Llama4),
+        ModelArchitecture::DeepSeek => {
+            // deepseek_native supports dense-MLA V3 only (rejects V3.2 sparse indexer).
+            if mt == Some("deepseek_v3") && pmetal_core::model_type::index_topk(v).is_none() {
+                Some(NativeArch::DeepSeek)
+            } else {
+                None
+            }
+        }
+        ModelArchitecture::GptOss => Some(NativeArch::GptOss),
+        ModelArchitecture::Gemma4 => Some(NativeArch::Gemma4),
+        _ => None,
+    }
+}
+
+#[cfg(not(feature = "models"))]
+fn native_arch_for_spec_id(
+    spec_id: &str,
+    mt: Option<&str>,
+    v: &serde_json::Value,
+) -> Option<NativeArch> {
+    match spec_id {
+        "Qwen3" | "Qwen3MoE" => {
+            if mt.is_some_and(|s| s.contains("_vl")) {
+                None
+            } else {
+                Some(NativeArch::Qwen3)
+            }
+        }
+        "Qwen3Next" => Some(NativeArch::Qwen3_5),
+        "Llama4" => Some(NativeArch::Llama4),
+        "DeepSeek" => {
+            if mt == Some("deepseek_v3") && pmetal_core::model_type::index_topk(v).is_none() {
+                Some(NativeArch::DeepSeek)
+            } else {
+                None
+            }
+        }
+        "GptOss" => Some(NativeArch::GptOss),
+        "Gemma4" => Some(NativeArch::Gemma4),
         _ => None,
     }
 }
@@ -414,14 +490,20 @@ pub fn run_native_inference_with_ple(
     let arch = detect_arch(model_path)
         .ok_or_else(|| "unsupported architecture for native inference".to_string())?;
 
-    ensure_native_runtime_metal_available()?;
-
     if turboquant.is_some() && !arch.supports_turboquant() {
         return Err(format!(
             "TurboQuant native cache is not yet supported for {}",
             arch.label()
         ));
     }
+    if quant_config.is_some() && !arch.supports_quantized_kv_cache() {
+        return Err(format!(
+            "Quantized KV cache is not supported for {} native inference",
+            arch.label()
+        ));
+    }
+
+    ensure_native_runtime_metal_available()?;
 
     match arch {
         NativeArch::Qwen3 | NativeArch::Qwen3_5 => run_qwen3(
@@ -432,7 +514,10 @@ pub fn run_native_inference_with_ple(
             turboquant,
             quant_config,
             &mut on_token,
-            pmetal_runtime::qwen3_native::prefill_first_token,
+            |weights, cache, ids, params| {
+                pmetal_runtime::qwen3_native::try_prefill_first_token(weights, cache, ids, params)
+                    .map_err(|e| e.to_string())
+            },
         ),
         NativeArch::Llama4 => run_llama4(
             model_path,
@@ -527,26 +612,24 @@ pub fn run_native_multimodal_inference_ext(
         move |weights, cache, ids, params| {
             // One pass: the merged embeddings and their 3-D positions cover the
             // whole prompt, so it is not split into chunks.
-            pmetal_runtime::decode::prefill_first_token_chunked(
+            if ids.is_empty() {
+                return Err("prefill needs at least one token".to_string());
+            }
+            let mut sampler = pmetal_runtime::decode::DecodeSampler::new(params, ids);
+            let prompt = pmetal_runtime::decode::prompt_tokens_to_input(ids);
+            let text = qwen3_native::embed_tokens(weights, &prompt);
+            let embeddings = encoded
+                .merge(&text, &prompt_ids, &multimodal)
+                .map_err(|e| e.to_string())?;
+            let last_logits = qwen3_native::forward_embeddings_last(
                 weights,
+                &embeddings,
+                &tables,
+                encoded.positions.next_position,
                 cache,
-                ids,
-                params,
-                ids.len(),
-                |weights, prompt, cache| {
-                    let text = qwen3_native::embed_tokens(weights, prompt);
-                    let embeddings = encoded
-                        .merge(&text, &prompt_ids, &multimodal)
-                        .expect("media token counts were checked by the vision encode");
-                    qwen3_native::forward_embeddings_last(
-                        weights,
-                        &embeddings,
-                        &tables,
-                        encoded.positions.next_position,
-                        cache,
-                    )
-                },
-            )
+            );
+            let token = sampler.sample(&last_logits);
+            Ok((token.try_item_u32().map_err(|e| e.to_string())?, sampler))
         },
     )?;
     Ok(NativeGenerationOutput {
@@ -559,45 +642,56 @@ pub fn run_native_multimodal_inference_ext(
 // Shared helper
 // ============================================================================
 
+type BridgeTail = Result<(Vec<u32>, Option<pmetal_runtime::decode::DecodeMetrics>), String>;
+
 fn finish_with_bridge_generate(
     prompt: &[u32],
     first_tok: u32,
     max_tokens: usize,
     load_time: Duration,
     on_token: &mut dyn FnMut(u32) -> bool,
-    generate_tail: impl FnOnce(
-        &mut dyn FnMut(u32) -> bool,
-    ) -> (Vec<u32>, Option<pmetal_runtime::decode::DecodeMetrics>),
-) -> NativeGenerationOutput {
+    generate_tail: impl FnOnce(&mut dyn FnMut(u32) -> bool) -> BridgeTail,
+) -> Result<NativeGenerationOutput, String> {
+    if max_tokens == 0 {
+        return Ok(NativeGenerationOutput {
+            token_ids: prompt.to_vec(),
+            num_generated: 0,
+            stopped_by_token: false,
+            stopped_by_length: true,
+            decode_metrics: None,
+            load_time,
+        });
+    }
+
     let prompt_len = prompt.len();
     let mut all_tokens = prompt.to_vec();
     all_tokens.push(first_tok);
 
     if !on_token(first_tok) {
-        return NativeGenerationOutput {
+        return Ok(NativeGenerationOutput {
             token_ids: all_tokens,
             num_generated: 1,
             stopped_by_token: true,
             stopped_by_length: false,
             decode_metrics: None,
             load_time,
-        };
+        });
     }
 
     let remaining = max_tokens.saturating_sub(1);
-    let (generated_tail, decode_metrics) = generate_tail(on_token);
+    let (generated_tail, decode_metrics) = generate_tail(on_token)?;
     let stopped_by_token = generated_tail.len() < remaining;
     all_tokens.extend(generated_tail);
     let num_generated = all_tokens.len() - prompt_len;
 
-    NativeGenerationOutput {
+    Ok(NativeGenerationOutput {
         token_ids: all_tokens,
         num_generated,
         stopped_by_token,
         stopped_by_length: !stopped_by_token && num_generated >= max_tokens,
         decode_metrics,
         load_time,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -616,7 +710,7 @@ fn run_bridge_inference<Config, Weights, Cache>(
         &mut Cache,
         &[u32],
         pmetal_runtime::decode::SamplingParams,
-    ) -> (u32, pmetal_runtime::decode::DecodeSampler),
+    ) -> Result<(u32, pmetal_runtime::decode::DecodeSampler), String>,
     generate: impl Fn(
         &Weights,
         &Config,
@@ -625,7 +719,7 @@ fn run_bridge_inference<Config, Weights, Cache>(
         usize,
         pmetal_runtime::decode::DecodeSampler,
         &mut dyn FnMut(u32) -> bool,
-    ) -> (Vec<u32>, Option<pmetal_runtime::decode::DecodeMetrics>),
+    ) -> BridgeTail,
 ) -> Result<NativeGenerationOutput, String> {
     let started = Instant::now();
     let config = load_config(model_path).map_err(|e| e.to_string())?;
@@ -642,9 +736,9 @@ fn run_bridge_inference<Config, Weights, Cache>(
     );
 
     let mut cache = build_cache(&weights, &config);
-    let (first_tok, sampler) = prefill_first_token(&weights, &mut cache, input_ids, params);
+    let (first_tok, sampler) = prefill_first_token(&weights, &mut cache, input_ids, params)?;
 
-    Ok(finish_with_bridge_generate(
+    finish_with_bridge_generate(
         input_ids,
         first_tok,
         max_tokens,
@@ -661,7 +755,7 @@ fn run_bridge_inference<Config, Weights, Cache>(
                 on_token,
             )
         },
-    ))
+    )
 }
 
 fn trial_metrics(
@@ -727,7 +821,7 @@ fn run_qwen3(
         &mut pmetal_runtime::qwen3_native::NativeCache,
         &[u32],
         pmetal_runtime::decode::SamplingParams,
-    ) -> (u32, pmetal_runtime::decode::DecodeSampler),
+    ) -> Result<(u32, pmetal_runtime::decode::DecodeSampler), String>,
 ) -> Result<NativeGenerationOutput, String> {
     use pmetal_runtime::qwen3_native;
 
@@ -755,7 +849,8 @@ fn run_qwen3(
         |weights, _| build_qwen3_cache_with_quant(weights, turboquant, quant_config),
         prefill_first_token,
         |weights, _config, cache, first_tok, remaining, sampler, on_token| {
-            qwen3_native::generate(weights, cache, first_tok, remaining, sampler, on_token)
+            qwen3_native::try_generate(weights, cache, first_tok, remaining, sampler, on_token)
+                .map_err(|e| e.to_string())
         },
     )
 }
@@ -845,11 +940,15 @@ fn run_gemma4(
         },
         move |path, config| gemma4_native::load_model_with_options(path, config, &ple_options),
         gemma4_native::build_cache,
-        gemma4_native::prefill_first_token,
+        |weights, cache, ids, params| {
+            Ok(gemma4_native::prefill_first_token(
+                weights, cache, ids, params,
+            ))
+        },
         |weights, config, cache, first_tok, remaining, sampler, on_token| {
-            gemma4_native::generate(
+            Ok(gemma4_native::generate(
                 weights, config, cache, first_tok, remaining, sampler, on_token,
-            )
+            ))
         },
     )
 }
@@ -1000,9 +1099,15 @@ fn run_llama4(
         },
         llama4_native::load_model,
         move |weights, _| build_llama4_cache(weights, turboquant, quant_config),
-        llama4_native::prefill_first_token,
+        |weights, cache, ids, params| {
+            Ok(llama4_native::prefill_first_token(
+                weights, cache, ids, params,
+            ))
+        },
         |weights, _config, cache, first_tok, remaining, sampler, on_token| {
-            llama4_native::generate(weights, cache, first_tok, remaining, sampler, on_token)
+            Ok(llama4_native::generate(
+                weights, cache, first_tok, remaining, sampler, on_token,
+            ))
         },
     )
 }
@@ -1057,9 +1162,15 @@ fn run_deepseek(
         },
         deepseek_native::load_model,
         move |weights, _| deepseek_native::NativeCache::new_with_quant(weights, quant_config),
-        deepseek_native::prefill_first_token,
+        |weights, cache, ids, params| {
+            Ok(deepseek_native::prefill_first_token(
+                weights, cache, ids, params,
+            ))
+        },
         |weights, _config, cache, first_tok, remaining, sampler, on_token| {
-            deepseek_native::generate(weights, cache, first_tok, remaining, sampler, on_token)
+            Ok(deepseek_native::generate(
+                weights, cache, first_tok, remaining, sampler, on_token,
+            ))
         },
     )
 }
@@ -1105,9 +1216,15 @@ fn run_gpt_oss(
                 gpt_oss_native::NativeCache::new_with_quant(weights, quant_config)
             }
         },
-        gpt_oss_native::prefill_first_token,
+        |weights, cache, ids, params| {
+            Ok(gpt_oss_native::prefill_first_token(
+                weights, cache, ids, params,
+            ))
+        },
         |weights, _config, cache, first_tok, remaining, sampler, on_token| {
-            gpt_oss_native::generate(weights, cache, first_tok, remaining, sampler, on_token)
+            Ok(gpt_oss_native::generate(
+                weights, cache, first_tok, remaining, sampler, on_token,
+            ))
         },
     )
 }

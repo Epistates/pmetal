@@ -91,6 +91,8 @@ pub struct TrainState {
     pub optimizer: Option<OptimizerState>,
     /// The data loader's position, for this rank.
     pub loader: Option<LoaderState>,
+    /// Adaptive LR controller state for exact resume across rollbacks and reductions.
+    pub adaptive_lr: Option<crate::adaptive_lr::AdaptiveLrState>,
 }
 
 /// The optimizer's tensors, beside the weights.
@@ -108,6 +110,9 @@ struct TrainStateJson {
     optimizer_scalars: std::collections::BTreeMap<String, f64>,
     /// The data loader's position.
     loader: Option<LoaderState>,
+    /// Adaptive LR controller state (optional for backward compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adaptive_lr: Option<crate::adaptive_lr::AdaptiveLrState>,
 }
 
 /// Schema version recorded in transactional checkpoint `COMMIT` markers.
@@ -276,6 +281,7 @@ impl TrainState {
             optimizer_kind: None,
             optimizer_scalars: Default::default(),
             loader: self.loader,
+            adaptive_lr: self.adaptive_lr.clone(),
         };
         if let Some(state) = &self.optimizer {
             json.optimizer_kind = Some(state.kind.clone());
@@ -336,6 +342,7 @@ impl TrainState {
         Ok(Some(Self {
             optimizer,
             loader: json.loader,
+            adaptive_lr: json.adaptive_lr,
         }))
     }
 }

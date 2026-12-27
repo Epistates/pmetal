@@ -34,7 +34,11 @@ impl GlimmerTokens {
     /// Read the optional video ID independently so malformed video metadata
     /// cannot disable still images.
     pub fn from_config(config: &Value) -> Option<Self> {
-        if !config["vision_config"].is_object() || config["model_type"] == "muse_glimmer_text" {
+        if !config["vision_config"].is_object()
+            || config["model_type"]
+                .as_str()
+                .is_some_and(|t| canonical_model_type(t) == "muse_glimmer_text")
+        {
             return None;
         }
         let id = |key: &str| u32::try_from(config[key].as_u64()?).ok();
@@ -1838,6 +1842,26 @@ mod tests {
         }
         cfg["image_token_id"] = serde_json::json!(4294967296u64);
         assert!(GlimmerTokens::from_config(&cfg).is_none());
+    }
+
+    #[test]
+    fn glimmer_tokens_ignores_text_model_type_case_insensitively() {
+        for mt in [
+            "muse_glimmer_text",
+            "Muse_Glimmer_Text",
+            "MUSE_GLIMMER_TEXT",
+        ] {
+            let cfg = serde_json::json!({
+                "model_type": mt,
+                "vision_config": {},
+                "image_token_id": 30,
+                "video_token_id": 31,
+            });
+            assert!(
+                GlimmerTokens::from_config(&cfg).is_none(),
+                "{mt} must be treated as text-only"
+            );
+        }
     }
 
     #[test]

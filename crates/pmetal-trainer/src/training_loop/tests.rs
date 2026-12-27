@@ -1761,3 +1761,192 @@ fn the_loop_trains_the_parameter_groups_the_config_describes() {
     );
     pmetal_runtime::check_unobserved_error().expect("no runtime op failed");
 }
+
+#[test]
+fn loss_and_grads_routes_images_through_forward_with_images_when_cce_enabled() {
+    struct VisionSpy {
+        inner: AdaptedModel,
+        forward_with_images_calls: usize,
+        forward_hidden_calls: usize,
+    }
+
+    impl ModuleParameters for VisionSpy {
+        fn num_parameters(&self) -> usize {
+            self.inner.num_parameters()
+        }
+        fn parameters(&self) -> pmetal_runtime::compat::ModuleParamRef<'_> {
+            self.inner.parameters()
+        }
+        fn parameters_mut(&mut self) -> pmetal_runtime::compat::ModuleParamMut<'_> {
+            self.inner.parameters_mut()
+        }
+        fn trainable_parameters(&self) -> pmetal_runtime::compat::ModuleParamRef<'_> {
+            self.inner.trainable_parameters()
+        }
+    }
+
+    impl TrainableModel for VisionSpy {
+        fn forward(
+            &mut self,
+            input_ids: &Array,
+            mask: Option<&Array>,
+        ) -> std::result::Result<Array, pmetal_lora::LoraError> {
+            TrainableModel::forward(&mut self.inner, input_ids, mask)
+        }
+        fn forward_with_images(
+            &mut self,
+            input_ids: &Array,
+            mask: Option<&Array>,
+            pixel_values: Option<&Array>,
+        ) -> std::result::Result<Array, pmetal_lora::LoraError> {
+            assert!(pixel_values.is_some(), "expected pixel_values to be passed");
+            self.forward_with_images_calls += 1;
+            // Intentionally delegate to inner text forward for logits so the test
+            // works with a small Llama spy without cross-attention layers.
+            TrainableModel::forward(&mut self.inner, input_ids, mask)
+        }
+        fn forward_hidden(
+            &mut self,
+            input_ids: &Array,
+            mask: Option<&Array>,
+        ) -> Option<std::result::Result<Array, pmetal_lora::LoraError>> {
+            self.forward_hidden_calls += 1;
+            Some(self.inner.forward_hidden(input_ids, mask))
+        }
+        fn num_trainable_params(&self) -> usize {
+            self.inner.num_trainable_params()
+        }
+        fn lora_parameters(&self) -> FlattenedModuleParam {
+            self.inner.lora_parameters()
+        }
+        fn set_lora_parameters(&mut self, params: &FlattenedModuleParam) {
+            self.inner.set_lora_parameters(params)
+        }
+        fn save_lora_weights(
+            &self,
+            path: impl AsRef<std::path::Path>,
+        ) -> std::result::Result<(), pmetal_lora::LoraError> {
+            self.inner.save_lora_weights(path)
+        }
+        fn load_lora_weights(
+            &mut self,
+            path: impl AsRef<std::path::Path>,
+        ) -> std::result::Result<(), pmetal_lora::LoraError> {
+            self.inner.load_lora_weights(path)
+        }
+    }
+
+    let mut spy = VisionSpy {
+        inner: seeded_model(123),
+        forward_with_images_calls: 0,
+        forward_hidden_calls: 0,
+    };
+    let mut batch = row_batch(&[1, 2, 3, 4], &[-100, 2, 3, 4]);
+    batch.pixel_values = Some(Array::ones_f32(&[1, 3, 4, 4]));
+    let spec = LossSpec {
+        cut_cross_entropy: true,
+        ..plain_spec()
+    };
+
+    let out = loss_and_grads(&mut spy, BatchView::Padded(&batch), &spec).unwrap();
+    out.loss_sum.eval();
+    assert_eq!(spy.forward_with_images_calls, 1);
+    assert_eq!(
+        spy.forward_hidden_calls, 0,
+        "CCE must not drop pixel_values by calling text-only forward_hidden"
+    );
+    assert!(out.loss_sum.item_f32().is_finite());
+}
+
+#[test]
+fn loss_and_grads_guards_seq_len_one_and_all_ignored_labels() {
+    let mut model = seeded_model(7);
+    for use_cce in [false, true] {
+        let spec = LossSpec {
+            cut_cross_entropy: use_cce,
+            ..plain_spec()
+        };
+        // seq_len == 1 must not slice [B, 0, V] or emit NaN.
+        let short = row_batch(&[42], &[42]);
+        let out_short = loss_and_grads(&mut model, BatchView::Padded(&short), &spec).unwrap();
+        assert_eq!(scalar(&out_short.count), 0.0);
+        assert_eq!(scalar(&out_short.loss_sum), 0.0);
+        assert!(out_short.grads.is_empty());
+
+        // All -100 labels must not emit NaN even with CCE enabled.
+        let ignored = row_batch(&[1, 2, 3, 4], &[-100, -100, -100, -100]);
+        let out_ignored = loss_and_grads(&mut model, BatchView::Padded(&ignored), &spec).unwrap();
+        assert_eq!(scalar(&out_ignored.count), 0.0);
+        assert_eq!(scalar(&out_ignored.loss_sum), 0.0);
+        assert!(out_ignored.grads.is_empty());
+    }
+}
+
+#[test]
+fn build_source_preserves_explicit_pack_max_seq_len_on_single_sequence_fallback() {
+    let model = small_model();
+    let samples: Vec<Sample> = (0..4)
+        .map(|i| Sample::new((0..2048).map(|j| ((i + j) % 256) as u32).collect()))
+        .collect();
+    let dataset = Arc::new(TrainingDataset::from_samples(samples));
+
+    let mut config = epoch_based_config();
+    config.use_sequence_packing = true;
+    config.dataloader.max_seq_len = 4096;
+    config.dataloader.batch_size = 1;
+    config.pack_max_seq_len = Some(1024);
+
+    let loop_ = TrainingLoop::new(config).unwrap();
+    let mut source = loop_.build_source(&model, dataset).unwrap();
+    let batch = source.next().unwrap().expect("expected at least one batch");
+    match batch.view() {
+        BatchView::Padded(b) => assert!(
+            b.seq_len <= 1024,
+            "padded fallback exceeded pack_max_seq_len=1024: got {}",
+            b.seq_len
+        ),
+        BatchView::Packed(p) => assert!(
+            p.total_tokens <= 1024,
+            "packed batch exceeded pack_max_seq_len=1024: got {}",
+            p.total_tokens
+        ),
+    }
+}
+
+#[test]
+fn adaptive_lr_state_round_trips_through_train_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctrl = crate::adaptive_lr::AdaptiveLrController::new(
+        crate::adaptive_lr::AdaptiveLrConfig::for_lora(),
+    );
+    let saved = crate::adaptive_lr::AdaptiveLrState {
+        lr_multiplier: 0.5,
+        best_ema_loss: 1.25,
+        best_ema_step: 42,
+        has_best_snapshot: true,
+        rollback_count: 1,
+        plateau_counter: 7,
+        plateau_reductions: 1,
+        loss_ema: 1.8,
+        loss_ema_var: 0.04,
+        ema_initialized: true,
+        ema_step_count: 50,
+        warmup_samples: 0,
+        best_loss: 1.25,
+        divergence_positive_count: 1,
+        divergence_cooldown_remaining: 3,
+        divergence_reductions: 1,
+    };
+    ctrl.restore_state(&saved);
+    let state = crate::checkpoint::TrainState {
+        optimizer: None,
+        loader: None,
+        adaptive_lr: Some(ctrl.export_state()),
+    };
+    state.write(dir.path()).unwrap();
+
+    let loaded = crate::checkpoint::TrainState::load(dir.path())
+        .unwrap()
+        .expect("train state should exist");
+    assert_eq!(loaded.adaptive_lr, Some(saved));
+}

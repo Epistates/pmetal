@@ -186,6 +186,13 @@ impl AppState {
         }
     }
 
+    /// Append a startup or diagnostic note shown to the user in config.
+    pub fn add_note(&self, note: String) {
+        if let Ok(mut notes) = self.notes.lock() {
+            notes.push(note);
+        }
+    }
+
     /// Initialize MLX Metal library + diagnostics off the main thread once.
     pub async fn ensure_gpu_ready(&self, app: &tauri::AppHandle, show_error_dialog: bool) {
         let app = app.clone();

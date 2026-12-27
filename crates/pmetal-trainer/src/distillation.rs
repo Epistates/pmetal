@@ -1202,6 +1202,7 @@ impl DistillationTrainer {
                         let state = crate::checkpoint::TrainState {
                             optimizer: Some(optimizer.export_state()),
                             loader: Some(dataloader.state()),
+                            adaptive_lr: None,
                         };
                         let save_res = manager.save_checkpoint_with_state(
                             &lora_params,

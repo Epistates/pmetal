@@ -57,6 +57,7 @@
 mod config;
 mod consensus;
 mod error;
+pub mod hungarian;
 mod loader;
 pub mod lora_merge;
 mod mapped;

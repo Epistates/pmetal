@@ -5,13 +5,14 @@
 // AudioToolbox is a C API: every call below crosses it.
 #![allow(unsafe_code)]
 
-use super::wav::{Wav, read_wav};
+use super::wav::{Wav, read_wav, wav_header_frames};
 use crate::error::{Result, VocoderError};
 use objc2_audio_toolbox::{
     AudioFileClose, AudioFileID, AudioFileOpenWithCallbacks, AudioFileTypeID, ExtAudioFileDispose,
     ExtAudioFileGetProperty, ExtAudioFileRead, ExtAudioFileRef, ExtAudioFileSetProperty,
     ExtAudioFileWrapAudioFileID, kAudioFileAAC_ADTSType, kAudioFileMP3Type,
-    kExtAudioFileProperty_ClientDataFormat, kExtAudioFileProperty_FileDataFormat,
+    kAudioFilePositionError, kExtAudioFileProperty_ClientDataFormat,
+    kExtAudioFileProperty_FileDataFormat,
 };
 use objc2_core_audio_types::{
     AudioBuffer, AudioBufferList, AudioStreamBasicDescription, kAudioFormatFlagIsFloat,
@@ -43,6 +44,14 @@ pub fn read_audio(bytes: &[u8], max_seconds: f64) -> Result<Wav> {
         )));
     }
     let wav = if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        if let Some((frames, sample_rate)) = wav_header_frames(bytes)? {
+            let seconds = frames as f64 / f64::from(sample_rate.max(1));
+            if seconds > max_seconds {
+                return Err(audio_error(format!(
+                    "the audio runs longer than {max_seconds:.0} s"
+                )));
+            }
+        }
         read_wav(bytes)?
     } else {
         decode(bytes, max_seconds)?
@@ -61,6 +70,8 @@ struct Source<'a> {
     bytes: &'a [u8],
 }
 
+// `objc2-audio-toolbox` defines `AudioFile_ReadProc` / `AudioFile_GetSizeProc` as
+// `extern "C-unwind"`; both callbacks below are strictly panic-free and never unwind.
 unsafe extern "C-unwind" fn read_bytes(
     client: NonNull<c_void>,
     position: i64,
@@ -68,6 +79,11 @@ unsafe extern "C-unwind" fn read_bytes(
     buffer: NonNull<c_void>,
     actual: NonNull<u32>,
 ) -> i32 {
+    if position < 0 {
+        // SAFETY: AudioToolbox supplies a valid `actual` out-pointer.
+        unsafe { actual.write(0) };
+        return kAudioFilePositionError;
+    }
     // SAFETY: `client` is the `Source` `decode` passed, alive for the call.
     let source = unsafe { client.cast::<Source<'_>>().as_ref() };
     let start = usize::try_from(position)
@@ -161,6 +177,16 @@ fn open<'a>(source: &'a Source<'a>) -> Result<File<'a>> {
     Err(status_error(last, "not an audio file macOS reads"))
 }
 
+fn max_frames_for(max_seconds: f64, rate: f64) -> Result<usize> {
+    let raw = (max_seconds * rate).ceil();
+    if !raw.is_finite() || raw < 0.0 || raw >= usize::MAX as f64 {
+        return Err(audio_error(format!(
+            "max_seconds ({max_seconds}) overflows frame count at {rate} Hz"
+        )));
+    }
+    Ok(raw as usize)
+}
+
 fn decode(bytes: &[u8], max_seconds: f64) -> Result<Wav> {
     let source = Source { bytes };
     let file = open(&source)?;
@@ -243,7 +269,8 @@ fn decode(bytes: &[u8], max_seconds: f64) -> Result<Wav> {
         "decoding the audio to float samples",
     )?;
 
-    let max_frames = (max_seconds * rate).ceil() as usize;
+    let max_frames = max_frames_for(max_seconds, rate)?;
+    let channels_usize = channels as usize;
     let mut samples = Vec::new();
     let mut block = vec![0f32; block_samples];
     loop {
@@ -275,15 +302,23 @@ fn decode(bytes: &[u8], max_seconds: f64) -> Result<Wav> {
                 "AudioToolbox returned {frames} frames exceeding buffer capacity {BLOCK_FRAMES}"
             )));
         }
-        let expected_samples = (frames as usize) * (channels as usize);
+        let expected_samples = (frames as usize) * channels_usize;
         let reported_bytes = list.mBuffers[0].mDataByteSize as usize;
         let written_samples = expected_samples.min(reported_bytes / 4).min(block.len());
-        samples.extend_from_slice(&block[..written_samples]);
-        if samples.len() / channels as usize > max_frames {
+        let aligned_samples = written_samples - (written_samples % channels_usize);
+        if aligned_samples == 0 {
+            return Err(audio_error(
+                "AudioToolbox returned a partial or empty audio frame",
+            ));
+        }
+        let current_frames = samples.len() / channels_usize;
+        let new_frames = aligned_samples / channels_usize;
+        if current_frames.saturating_add(new_frames) > max_frames {
             return Err(audio_error(format!(
                 "the audio runs longer than {max_seconds:.0} s"
             )));
         }
+        samples.extend_from_slice(&block[..aligned_samples]);
     }
     drop(reader);
     drop(file);
@@ -308,5 +343,60 @@ mod security_tests {
         assert!(read_audio(b"RIFF0000WAVE", f64::INFINITY).is_err());
         assert!(read_audio(b"RIFF0000WAVE", 0.0).is_err());
         assert!(read_audio(b"RIFF0000WAVE", -5.0).is_err());
+    }
+
+    #[test]
+    fn read_audio_refuses_oversized_wav_from_header_before_decode() {
+        // Construct a 1-second 2-channel 16-bit PCM WAV (unsupported-format error
+        // would fire in read_wav if header duration weren't checked first; verify
+        // valid oversized WAV returns duration error immediately).
+        let rate = 8_000u32;
+        let channels = 2u16;
+        let data = vec![0u8; (rate as usize) * usize::from(channels) * 2];
+        let mut wav = Vec::with_capacity(44 + data.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
+        wav.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+
+        let err = read_audio(&wav, 0.1).unwrap_err().to_string();
+        assert!(err.contains("longer than"), "{err}");
+        assert!(read_audio(&wav, 1.5).is_ok());
+    }
+
+    #[test]
+    fn read_bytes_returns_position_error_on_negative_seek() {
+        let source = Source { bytes: b"abcdef" };
+        let mut buf = [0u8; 4];
+        let mut actual = 99u32;
+        // SAFETY: all pointers refer to live stack variables matching their types.
+        let status = unsafe {
+            read_bytes(
+                NonNull::from(&source).cast(),
+                -1,
+                buf.len() as u32,
+                NonNull::from(&mut buf).cast(),
+                NonNull::from(&mut actual),
+            )
+        };
+        assert_eq!(status, kAudioFilePositionError);
+        assert_eq!(status, -40);
+        assert_eq!(actual, 0);
+    }
+
+    #[test]
+    fn max_frames_for_guards_overflow() {
+        assert!(max_frames_for(f64::MAX, 48_000.0).is_err());
+        assert!(max_frames_for(1e20, 48_000.0).is_err());
+        assert_eq!(max_frames_for(1.25, 16_000.0).unwrap(), 20_000);
     }
 }

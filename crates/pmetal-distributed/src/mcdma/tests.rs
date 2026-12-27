@@ -201,3 +201,59 @@ fn bad_auth_bootstrap_and_tampered_stripe_are_rejected() {
     assert_eq!(auto_report.transfer_id, 4);
     assert_eq!(ep_b.recv_striped(4, payload.len()).unwrap(), payload);
 }
+
+#[test]
+fn mcdma_session_rejects_nonce_reuse_and_replays_while_allowing_out_of_order_stripes() {
+    let secret = ClusterSecret::generate();
+    let fabric = FakeMcdmaFabric::new(4).unwrap();
+    let (ep_a, ep_b) = fabric
+        .bootstrap_endpoints(&secret, &secret, McdmaFabricQos::BestEffort, 4096)
+        .unwrap();
+
+    // 1. Duplicate (transfer_id, stripe_idx) on seal_stripe is rejected even across epochs/payloads.
+    let f0 = ep_a.session.seal_stripe(1, 7, 0, 4, 0, b"s0").unwrap();
+    let dup_err = ep_a
+        .session
+        .seal_stripe(1, 7, 0, 4, 0, b"s0-again")
+        .unwrap_err();
+    assert!(
+        dup_err.to_string().contains("nonce reuse"),
+        "unexpected error: {dup_err}"
+    );
+    let dup_epoch_err = ep_a
+        .session
+        .seal_stripe(2, 7, 0, 4, 0, b"s0-epoch2")
+        .unwrap_err();
+    assert!(
+        dup_epoch_err.to_string().contains("nonce reuse"),
+        "unexpected error: {dup_epoch_err}"
+    );
+
+    // 2. Out-of-order multi-link stripes within the active transfer window are accepted.
+    let f1 = ep_a.session.seal_stripe(1, 7, 1, 4, 2, b"s1").unwrap();
+    let f2 = ep_a.session.seal_stripe(1, 7, 2, 4, 4, b"s2").unwrap();
+    let f3 = ep_a.session.seal_stripe(1, 7, 3, 4, 6, b"s3").unwrap();
+    assert_eq!(ep_b.session.open_stripe(&f3, 1).unwrap().payload, b"s3");
+    assert_eq!(ep_b.session.open_stripe(&f0, 1).unwrap().payload, b"s0");
+    assert_eq!(ep_b.session.open_stripe(&f2, 1).unwrap().payload, b"s2");
+    assert_eq!(ep_b.session.open_stripe(&f1, 1).unwrap().payload, b"s1");
+
+    // 3. Replaying any already-accepted frame within the active epoch is rejected.
+    for frame in [&f0, &f1, &f2, &f3] {
+        let replay_err = ep_b.session.open_stripe(frame, 1).unwrap_err();
+        assert!(
+            matches!(replay_err, DistributedError::Auth(_)),
+            "expected Auth replay rejection, got {replay_err:?}"
+        );
+    }
+
+    // 4. Transfer far behind the high-water mark falls outside the bounded replay window.
+    let old = ep_a.session.seal_stripe(1, 0, 0, 1, 0, b"old").unwrap();
+    let far = ep_a.session.seal_stripe(1, 2000, 0, 1, 0, b"far").unwrap();
+    assert_eq!(ep_b.session.open_stripe(&far, 1).unwrap().payload, b"far");
+    let old_err = ep_b.session.open_stripe(&old, 1).unwrap_err();
+    assert!(
+        matches!(old_err, DistributedError::Auth(_)),
+        "expected Auth out-of-window rejection, got {old_err:?}"
+    );
+}

@@ -80,6 +80,48 @@ pub fn generate_pipelined<W, C>(
     )
 }
 
+/// Checked counterpart to [`generate_pipelined`]: propagates async evaluation
+/// submission, initial eval, and scalar token readback errors without emitting
+/// placeholder tokens.
+#[allow(clippy::too_many_arguments)]
+pub fn try_generate_pipelined<W, C>(
+    tag: &str,
+
+    weights: &W,
+    cache: &mut C,
+    first_token: u32,
+    max_tokens: usize,
+    mut sampler: DecodeSampler,
+    prepare_cache: impl FnMut(&mut C),
+    mut forward_step: impl FnMut(&W, &InlineArray, &mut C) -> InlineArray,
+    on_token: impl FnMut(u32) -> bool,
+) -> crate::RuntimeResult<(Vec<u32>, Option<DecodeMetrics>)> {
+    if max_tokens == 0 {
+        return Ok((Vec::new(), None));
+    }
+    let primed = crate::decode::prepare_generation_sample(
+        weights,
+        cache,
+        first_token,
+        &mut sampler,
+        true,
+        prepare_cache,
+        &mut forward_step,
+    );
+    primed.current_y.try_async_eval_ref()?;
+    crate::decode::try_generate_from_primed_sample(
+        tag,
+        weights,
+        cache,
+        primed,
+        max_tokens,
+        sampler,
+        true,
+        on_token,
+        forward_step,
+    )
+}
+
 /// Run one timed benchmark trial splitting prompt prefill (+ first-token prime)
 /// from steady-state decode generation, capturing peak GPU memory.
 #[allow(clippy::too_many_arguments)]

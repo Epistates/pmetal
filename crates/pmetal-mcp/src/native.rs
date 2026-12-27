@@ -688,8 +688,8 @@ async fn job_status(core: &Core, args: Value) -> McpResult<neutral::CallToolResu
 struct LogsArgs {
     /// Job ID returned when the job was started.
     job_id: String,
-    /// Most recent lines to return (default 50).
-    #[schemars(range(min = 1, max = 10000))]
+    /// Most recent lines to return (default 50, max 1000).
+    #[schemars(range(min = 1, max = 1000))]
     tail: Option<u32>,
     /// Only lines after this position: pass the `next_since` of an earlier call
     /// to read what a job has printed since.
@@ -705,9 +705,11 @@ struct Logs {
 
 async fn job_logs(core: &Core, args: Value) -> McpResult<neutral::CallToolResult> {
     let args: LogsArgs = parse(args)?;
-    let page = core
-        .jobs
-        .get_logs(&args.job_id, args.tail.unwrap_or(50) as usize, args.since)?;
+    let page = core.jobs.get_logs(
+        &args.job_id,
+        args.tail.unwrap_or(50).clamp(1, 1000) as usize,
+        args.since,
+    )?;
     structured(&Logs {
         job_id: args.job_id,
         page,

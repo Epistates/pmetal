@@ -223,15 +223,20 @@ impl TrainingLoop {
 
     /// The source `dataset` is trained from: packed rows when asked for and
     /// possible, else padded batches.
-    fn build_source<M: TrainableModel>(
+    pub(crate) fn build_source<M: TrainableModel>(
         &self,
         model: &M,
         dataset: Arc<TrainingDataset>,
     ) -> Result<BatchSource> {
-        let padded =
-            |dataset: Arc<TrainingDataset>| BatchSource::padded(dataset, &self.config.dataloader);
+        let padded = |dataset: Arc<TrainingDataset>, cap: Option<usize>| {
+            let mut dl = self.config.dataloader.clone();
+            if let Some(pack_cap) = cap {
+                dl.max_seq_len = dl.max_seq_len.min(pack_cap);
+            }
+            BatchSource::padded(dataset, &dl)
+        };
         if !self.config.use_sequence_packing {
-            return Ok(padded(dataset));
+            return Ok(padded(dataset, None));
         }
         // A gated delta net carries its state from one packed sequence into
         // the next: the block-diagonal mask only reaches attention, so the
@@ -244,7 +249,7 @@ impl TrainingLoop {
                  state across packed sequence boundaries, which the attention mask cannot \
                  stop and they cannot reset. Training on unpacked batches."
             );
-            return Ok(padded(dataset));
+            return Ok(padded(dataset, None));
         }
         let (source, stats) = BatchSource::packed(
             &dataset,
@@ -270,7 +275,7 @@ impl TrainingLoop {
                 "Sequence packing produced only single-sequence rows; training on unpacked \
                  batches"
             );
-            return Ok(padded(dataset));
+            return Ok(padded(dataset, self.config.pack_max_seq_len));
         }
         // The block-diagonal mask keeps one packed sequence from attending to
         // another; a model that drops the position IDs additionally runs the
@@ -348,13 +353,25 @@ impl TrainingLoop {
         self.step = metadata.step;
         self.epoch = metadata.epoch;
         self.running_loss = metadata.running_loss;
+        let saved_adaptive_lr = state.as_ref().and_then(|s| s.adaptive_lr.clone());
         self.pending_resume = state;
+        if let (Some(ctrl), Some(ctrl_state)) =
+            (self.adaptive_lr.as_mut(), saved_adaptive_lr.as_ref())
+        {
+            ctrl.restore_state(ctrl_state);
+            self.adaptive_lr_override = None;
+        }
 
         // Restore the persisted best-loss snapshot so rollback works after resume.
         if let Some(snapshot) = crate::checkpoint::load_best_snapshot(manager.checkpoint_dir()) {
             self.best_lora_snapshot = Some(snapshot);
             if let Some(ctrl) = self.adaptive_lr.as_mut() {
-                ctrl.set_has_snapshot(metadata.running_loss, metadata.step);
+                if saved_adaptive_lr.is_none() {
+                    // Legacy checkpoint fallback (no persisted AdaptiveLrState).
+                    ctrl.set_has_snapshot(metadata.running_loss, metadata.step);
+                } else if !ctrl.has_best_snapshot() {
+                    ctrl.set_has_snapshot(ctrl.best_ema_loss(), ctrl.best_ema_step());
+                }
             }
             tracing::info!("Restored best snapshot from disk for rollback-on-resume");
         }
@@ -698,6 +715,10 @@ impl TrainingLoop {
                         zero.reset_state();
                         zero.set_learning_rate(rollback_lr);
                     }
+                    #[cfg(feature = "distributed")]
+                    if let Some(ref mut diloco) = self.diloco {
+                        diloco.reset_state();
+                    }
                 }
                 Ok(false)
             }
@@ -804,6 +825,7 @@ impl TrainingLoop {
         let state = TrainState {
             optimizer: Some(run.optimizer.export_state()),
             loader: Some(run.source.state()),
+            adaptive_lr: self.adaptive_lr.as_ref().map(|c| c.export_state()),
         };
         let saved =
             self.save_checkpoint_with_state(run.model, manager, is_best, eval_loss, Some(state));

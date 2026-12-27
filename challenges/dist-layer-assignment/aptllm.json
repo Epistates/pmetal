@@ -1,0 +1,15 @@
+{
+  "title": "Reduce distributed layer assignment DP allocations",
+  "objective": "Minimize requested heap bytes across heterogeneous pipeline-parallel DP layer assignment while preserving exact RAM limits, contiguous coverage, optimal slowest-stage time, and evenness tie-breaking.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-distributed/src/layer_assignment.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "crates/pmetal-distributed/src/apportion.rs",
+    "challenges/dist-layer-assignment/check.py",
+    "challenges/dist-layer-assignment/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/dist-layer-assignment/check.py"],
+  "timeoutMs": 30000
+}

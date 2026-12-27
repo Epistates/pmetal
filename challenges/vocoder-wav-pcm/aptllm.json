@@ -1,0 +1,14 @@
+{
+  "title": "Reduce WAV PCM and float decode allocations",
+  "objective": "Minimize requested heap bytes across wav_header_frames, read_wav (8/16/24/32-bit PCM, 32-bit float, FORMAT_EXTENSIBLE), and mono mixdown while preserving bit-exact samples and error rejection.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-vocoder/src/audio/wav.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/vocoder-wav-pcm/check.py",
+    "challenges/vocoder-wav-pcm/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/vocoder-wav-pcm/check.py"],
+  "timeoutMs": 30000
+}

@@ -1,0 +1,14 @@
+{
+  "title": "Reduce largest-remainder apportionment allocations",
+  "objective": "Minimize requested heap bytes in largest_remainder while preserving exact u128 sums, zero-weight handling, and lower-index tie-breaking.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-distributed/src/apportion.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/dist-apportion/check.py",
+    "challenges/dist-apportion/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/dist-apportion/check.py"],
+  "timeoutMs": 30000
+}

@@ -21,18 +21,48 @@ use crate::pipeline::{
 };
 
 /// Native Apple Silicon Lightricks LTX-Video pipeline (T2V & I2V).
+///
+/// Note: I2V first-frame conditioning currently uses
+/// [`LtxVae3D::encode_first_frame_approx`], which applies `encoder.conv_in` +
+/// RMSNorm + SiLU + spatial pooling rather than the full causal 3D VAE encoder.
 pub struct LtxVideoPipeline {
     bundle_dir: PathBuf,
     config: WanPipelineConfig,
+    scheduler_config: FlowMatchEulerDiscreteConfig,
     text_encoder: Option<T5EncoderModel>,
     transformer: Option<LtxTransformer3D>,
     vae: Option<LtxVae3D>,
+}
+
+fn load_ltx_scheduler_config(bundle_dir: &Path) -> Result<FlowMatchEulerDiscreteConfig> {
+    let path = bundle_dir.join("scheduler").join("scheduler_config.json");
+    if path.is_file() {
+        crate::config::read_json::<FlowMatchEulerDiscreteConfig>(&path)
+    } else {
+        Ok(FlowMatchEulerDiscreteConfig::default())
+    }
+}
+
+fn clamp_first_frame(
+    latents: &Array,
+    cond_first: &Array,
+    lat_f: usize,
+    frame_tokens: usize,
+    seq_len: usize,
+) -> Array {
+    if lat_f > 1 {
+        let rest = ops::slice_axis(latents, 1, frame_tokens as i32, seq_len as i32);
+        ops::concatenate_axis(&[cond_first, &rest], 1)
+    } else {
+        cond_first.clone()
+    }
 }
 
 impl LtxVideoPipeline {
     /// Prepare an LTX-Video Diffusers bundle directory (`text_encoder/`, `transformer/`, `vae/`).
     pub fn from_dir(dir: impl AsRef<Path>, config: WanPipelineConfig) -> Result<Self> {
         let bundle_dir = dir.as_ref().to_path_buf();
+        let scheduler_config = load_ltx_scheduler_config(&bundle_dir)?;
         if !config.staged {
             let te_dir = bundle_dir.join("text_encoder");
             let tok = bundle_dir.join("tokenizer").join("tokenizer.json");
@@ -54,6 +84,7 @@ impl LtxVideoPipeline {
             return Ok(Self {
                 bundle_dir,
                 config,
+                scheduler_config,
                 text_encoder,
                 transformer,
                 vae,
@@ -62,6 +93,7 @@ impl LtxVideoPipeline {
         Ok(Self {
             bundle_dir,
             config,
+            scheduler_config,
             text_encoder: None,
             transformer: None,
             vae: None,
@@ -80,6 +112,7 @@ impl LtxVideoPipeline {
                 staged: false,
                 ..WanPipelineConfig::default()
             },
+            scheduler_config: FlowMatchEulerDiscreteConfig::default(),
             text_encoder: Some(text_encoder),
             transformer: Some(transformer),
             vae: Some(vae),
@@ -209,49 +242,17 @@ impl LtxVideoPipeline {
         }
 
         let noise_vec = deterministic_gaussian_noise(seq_len * c_lat, request.seed);
-        let mut latents = Array::from_f32_slice(&noise_vec, &[1, seq_len as i32, c_lat as i32]);
+        let init_latents = Array::from_f32_slice(&noise_vec, &[1, seq_len as i32, c_lat as i32]);
 
-        let mut sched =
-            FlowMatchEulerDiscreteScheduler::new(FlowMatchEulerDiscreteConfig::default());
-        sched.set_timesteps(request.num_inference_steps, None)?;
-        let total = sched.timesteps().len();
-
-        if let Some(cb) = on_event.as_deref_mut() {
-            cb(VideoEvent::Stage(VideoStage::DenoisingHighNoise));
-        }
-
-        for (step_idx, &sigma) in sched.timesteps().to_vec().iter().enumerate() {
-            if let Some(ref c0) = cond_first
-                && lat_f > 1
-            {
-                let rest = ops::slice_axis(&latents, 1, (lat_h * lat_w) as i32, seq_len as i32);
-                latents = ops::concatenate_axis(&[c0, &rest], 1);
-            }
-
-            let dit = self.transformer.as_ref().expect("loaded");
-            let ts = Array::from_f32_slice(&[sigma], &[1]);
-            let v_cond = dit.forward(&latents, pos_emb, &ts, [lat_f, lat_h, lat_w]);
-            let velocity = if let Some(ne) = neg_emb
-                && request.guidance_scale > 1.0
-            {
-                let v_uncond = dit.forward(&latents, ne, &ts, [lat_f, lat_h, lat_w]);
-                let scale = Array::from_f32(request.guidance_scale);
-                v_uncond.add(&v_cond.subtract(&v_uncond).multiply(&scale))
-            } else {
-                v_cond
-            };
-            latents = sched.step(&velocity, step_idx, &latents)?;
-            latents.eval();
-
-            if let Some(cb) = on_event.as_deref_mut() {
-                cb(VideoEvent::Step {
-                    step: step_idx + 1,
-                    total_steps: total,
-                    timestep: sigma,
-                    expert: 1,
-                });
-            }
-        }
+        let latents = self.denoise_latents(
+            request,
+            pos_emb,
+            neg_emb,
+            init_latents,
+            cond_first.as_ref(),
+            [lat_f, lat_h, lat_w],
+            on_event.as_deref_mut(),
+        )?;
 
         if self.config.staged {
             self.transformer = None;
@@ -294,6 +295,68 @@ impl LtxVideoPipeline {
             seed: request.seed,
             elapsed_secs: start.elapsed().as_secs_f64(),
         })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn denoise_latents<'cb>(
+        &self,
+        request: &WanRequest,
+        pos_emb: &Array,
+        neg_emb: Option<&Array>,
+        mut latents: Array,
+        cond_first: Option<&Array>,
+        [lat_f, lat_h, lat_w]: [usize; 3],
+        mut on_event: Option<&mut (dyn FnMut(VideoEvent) + 'cb)>,
+    ) -> Result<Array> {
+        let frame_tokens = lat_h * lat_w;
+        let seq_len = lat_f * frame_tokens;
+        let mut sched = FlowMatchEulerDiscreteScheduler::new(self.scheduler_config.clone());
+        let mu = self
+            .scheduler_config
+            .use_dynamic_shifting
+            .then(|| pmetal_image::calculate_dynamic_shift(seq_len, &self.scheduler_config));
+        sched.set_timesteps(request.num_inference_steps, mu)?;
+        let total = sched.timesteps().len();
+
+        if let Some(cb) = on_event.as_deref_mut() {
+            cb(VideoEvent::Stage(VideoStage::DenoisingHighNoise));
+        }
+
+        for (step_idx, &sigma) in sched.timesteps().to_vec().iter().enumerate() {
+            if let Some(c0) = cond_first {
+                latents = clamp_first_frame(&latents, c0, lat_f, frame_tokens, seq_len);
+            }
+
+            let dit = self.transformer.as_ref().expect("loaded");
+            let ts = Array::from_f32_slice(&[sigma], &[1]);
+            let v_cond = dit.forward(&latents, pos_emb, &ts, [lat_f, lat_h, lat_w]);
+            let velocity = if let Some(ne) = neg_emb
+                && request.guidance_scale > 1.0
+            {
+                let v_uncond = dit.forward(&latents, ne, &ts, [lat_f, lat_h, lat_w]);
+                let scale = Array::from_f32(request.guidance_scale);
+                v_uncond.add(&v_cond.subtract(&v_uncond).multiply(&scale))
+            } else {
+                v_cond
+            };
+            latents = sched.step(&velocity, step_idx, &latents)?;
+            latents.eval();
+
+            if let Some(cb) = on_event.as_deref_mut() {
+                cb(VideoEvent::Step {
+                    step: step_idx + 1,
+                    total_steps: total,
+                    timestep: sigma,
+                    expert: 1,
+                });
+            }
+        }
+
+        // Re-clamp frame 0 after the final Euler step (matching WanVideoPipeline).
+        if let Some(c0) = cond_first {
+            latents = clamp_first_frame(&latents, c0, lat_f, frame_tokens, seq_len);
+            latents.eval();
+        }
+        Ok(latents)
     }
 }
 
@@ -469,5 +532,225 @@ mod tests {
             .unwrap();
         assert_eq!(report.variant, WanVariant::LtxVideo);
         assert!(out_gif.is_file());
+    }
+
+    #[test]
+    fn load_ltx_scheduler_config_reads_file_and_falls_back_to_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_cfg = load_ltx_scheduler_config(dir.path()).unwrap();
+        assert_eq!(default_cfg.shift, 1.0);
+        assert!(!default_cfg.use_dynamic_shifting);
+
+        let sched_dir = dir.path().join("scheduler");
+        std::fs::create_dir_all(&sched_dir).unwrap();
+        std::fs::write(
+            sched_dir.join("scheduler_config.json"),
+            r#"{"num_train_timesteps": 1000, "shift": 3.0, "use_dynamic_shifting": false}"#,
+        )
+        .unwrap();
+        let loaded = load_ltx_scheduler_config(dir.path()).unwrap();
+        assert_eq!(loaded.shift, 3.0);
+
+        let mut s_default = FlowMatchEulerDiscreteScheduler::new(default_cfg);
+        let mut s_loaded = FlowMatchEulerDiscreteScheduler::new(loaded);
+        s_default.set_timesteps(4, None).unwrap();
+        s_loaded.set_timesteps(4, None).unwrap();
+        assert_ne!(s_default.sigmas(), s_loaded.sigmas());
+    }
+
+    #[test]
+    fn denoise_latents_preserves_frame_zero_conditioning_after_final_step() {
+        let t5_cfg = T5Config {
+            model_type: Some("t5".to_string()),
+            vocab_size: 8,
+            d_model: 8,
+            d_kv: 4,
+            d_ff: 12,
+            num_layers: 1,
+            num_heads: 2,
+            relative_attention_num_buckets: 4,
+            relative_attention_max_distance: 8,
+            layer_norm_epsilon: 1e-6,
+            dense_act_fn: "gelu_new".to_string(),
+            feed_forward_proj: Some("gated-gelu".to_string()),
+            is_gated_act: true,
+            pad_token_id: 0,
+            eos_token_id: 1,
+        };
+        let mut t5_w = HashMap::new();
+        t5_w.insert(
+            "shared.weight".into(),
+            Array::ones(&[8, 8], Dtype::Float32.as_i32()),
+        );
+        for k in ["q", "k", "v", "o"] {
+            t5_w.insert(
+                format!("encoder.block.0.layer.0.SelfAttention.{k}.weight"),
+                Array::zeros(&[8, 8], Dtype::Float32.as_i32()),
+            );
+        }
+        t5_w.insert(
+            "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight".into(),
+            Array::zeros(&[4, 2], Dtype::Float32.as_i32()),
+        );
+        t5_w.insert(
+            "encoder.block.0.layer.0.layer_norm.weight".into(),
+            Array::ones(&[8], Dtype::Float32.as_i32()),
+        );
+        t5_w.insert(
+            "encoder.block.0.layer.1.layer_norm.weight".into(),
+            Array::ones(&[8], Dtype::Float32.as_i32()),
+        );
+        t5_w.insert(
+            "encoder.block.0.layer.1.DenseReluDense.wi_0.weight".into(),
+            Array::zeros(&[12, 8], Dtype::Float32.as_i32()),
+        );
+        t5_w.insert(
+            "encoder.block.0.layer.1.DenseReluDense.wi_1.weight".into(),
+            Array::zeros(&[12, 8], Dtype::Float32.as_i32()),
+        );
+        t5_w.insert(
+            "encoder.block.0.layer.1.DenseReluDense.wo.weight".into(),
+            Array::zeros(&[8, 12], Dtype::Float32.as_i32()),
+        );
+        t5_w.insert(
+            "encoder.final_layer_norm.weight".into(),
+            Array::ones(&[8], Dtype::Float32.as_i32()),
+        );
+        let t5 = T5EncoderModel::from_tensors(
+            t5_cfg,
+            &mut t5_w,
+            None,
+            Dtype::Float32,
+            pmetal_image::QuantizationMode::None,
+        )
+        .unwrap();
+
+        let dit_cfg = LtxTransformerConfig {
+            in_channels: 4,
+            out_channels: 4,
+            num_attention_heads: 2,
+            attention_head_dim: 2,
+            num_layers: 1,
+            caption_channels: 8,
+            cross_attention_dim: 4,
+            norm_eps: 1e-6,
+        };
+        let d = dit_cfg.inner_dim() as i32; // 4
+        let mut dw = HashMap::new();
+        let insert_lin = |m: &mut HashMap<String, Array>, p: &str, r: i32, c: i32, bias: f32| {
+            m.insert(
+                format!("{p}.weight"),
+                Array::zeros(&[r, c], Dtype::Float32.as_i32()),
+            );
+            m.insert(
+                format!("{p}.bias"),
+                Array::full(&[r], bias, Dtype::Float32.as_i32()),
+            );
+        };
+        insert_lin(&mut dw, "proj_in", d, 4, 0.0);
+        insert_lin(&mut dw, "caption_projection.linear_1", 4, 8, 0.0);
+        insert_lin(&mut dw, "caption_projection.linear_2", 4, 4, 0.0);
+        insert_lin(
+            &mut dw,
+            "time_embed.emb.timestep_embedder.linear_1",
+            d,
+            256,
+            0.0,
+        );
+        insert_lin(
+            &mut dw,
+            "time_embed.emb.timestep_embedder.linear_2",
+            d,
+            d,
+            0.0,
+        );
+        insert_lin(&mut dw, "time_embed.linear", 6 * d, d, 0.0);
+        dw.insert(
+            "transformer_blocks.0.scale_shift_table".into(),
+            Array::zeros(&[6, d], Dtype::Float32.as_i32()),
+        );
+        for attn in ["attn1", "attn2"] {
+            let p = format!("transformer_blocks.0.{attn}");
+            insert_lin(&mut dw, &format!("{p}.to_q"), d, d, 0.0);
+            insert_lin(&mut dw, &format!("{p}.to_k"), d, d, 0.0);
+            insert_lin(&mut dw, &format!("{p}.to_v"), d, d, 0.0);
+            insert_lin(&mut dw, &format!("{p}.to_out.0"), d, d, 0.0);
+        }
+        insert_lin(&mut dw, "transformer_blocks.0.ff.net.0.proj", 4 * d, d, 0.0);
+        insert_lin(&mut dw, "transformer_blocks.0.ff.net.2", d, 4 * d, 0.0);
+        dw.insert(
+            "scale_shift_table".into(),
+            Array::zeros(&[2, d], Dtype::Float32.as_i32()),
+        );
+        // Non-zero bias guarantees non-zero velocity so frame 0 would drift if unclamped.
+        insert_lin(&mut dw, "proj_out", 4, d, 2.5);
+        let dit = LtxTransformer3D::from_tensors(
+            dit_cfg,
+            &mut dw,
+            Dtype::Float32,
+            pmetal_image::QuantizationMode::None,
+        )
+        .unwrap();
+
+        let vae_cfg = LtxVaeConfig {
+            in_channels: 3,
+            out_channels: 3,
+            latent_channels: 4,
+            block_out_channels: vec![4],
+            layers_per_block: vec![1],
+            patch_size: 1,
+            spatio_temporal_scaling: vec![false],
+            latents_mean: None,
+            latents_std: None,
+            norm_eps: 1e-6,
+        };
+        let mut vw = HashMap::new();
+        vw.insert(
+            "decoder.conv_in.weight".into(),
+            Array::zeros(&[4, 4, 1, 1, 1], Dtype::Float32.as_i32()),
+        );
+        vw.insert(
+            "decoder.conv_out.weight".into(),
+            Array::zeros(&[3, 4, 1, 1, 1], Dtype::Float32.as_i32()),
+        );
+        let vae = LtxVae3D::from_tensors(vae_cfg, &mut vw, Dtype::Float32).unwrap();
+
+        let pipe = LtxVideoPipeline::from_parts(t5, dit, vae);
+        let pos = Array::zeros(&[1, 2, 8], Dtype::Float32.as_i32());
+        let mut req = WanRequest::new("test");
+        req.num_inference_steps = 2;
+        req.guidance_scale = 1.0;
+
+        let lat_f = 2usize;
+        let lat_h = 2usize;
+        let lat_w = 2usize;
+        let frame_tokens = lat_h * lat_w;
+        let init = Array::zeros(
+            &[1, (lat_f * frame_tokens) as i32, 4],
+            Dtype::Float32.as_i32(),
+        );
+        let cond_vals: Vec<f32> = (0..(frame_tokens * 4))
+            .map(|i| 0.25 * (i as f32 + 1.0))
+            .collect();
+        let cond_first = Array::from_f32_slice(&cond_vals, &[1, frame_tokens as i32, 4]);
+
+        let out = pipe
+            .denoise_latents(
+                &req,
+                &pos,
+                None,
+                init,
+                Some(&cond_first),
+                [lat_f, lat_h, lat_w],
+                None,
+            )
+            .unwrap();
+        out.eval();
+        let f0 = ops::slice_axis(&out, 1, 0, frame_tokens as i32);
+        let f1 = ops::slice_axis(&out, 1, frame_tokens as i32, (lat_f * frame_tokens) as i32);
+        f0.eval();
+        f1.eval();
+        assert_eq!(f0.as_slice::<f32>(), cond_vals.as_slice());
+        assert!(f1.as_slice::<f32>().iter().any(|&v| v.abs() > 1e-3));
     }
 }

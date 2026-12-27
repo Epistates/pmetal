@@ -1,6 +1,5 @@
 //! Adaptive cache sizing, Markov routing prediction, and bounded async SSD prefetch for MoE.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -267,151 +266,7 @@ fn scaled_pct(value: u64, pct: u64) -> u64 {
     ((u128::from(value) * u128::from(pct)) / 100) as u64
 }
 
-/// Bounded first-order Markov predictor for `layer -> layer + 1` expert co-activation.
-#[derive(Debug, Clone)]
-pub struct MarkovExpertPredictor {
-    max_layers: usize,
-    max_sources: usize,
-    max_targets: usize,
-    transitions: HashMap<usize, HashMap<usize, HashMap<usize, u64>>>,
-    last_active: HashMap<usize, Vec<usize>>,
-    last_layer: Option<usize>,
-}
-
-impl Default for MarkovExpertPredictor {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl MarkovExpertPredictor {
-    pub fn new() -> Self {
-        Self::with_bounds(256, 256, 16)
-    }
-
-    pub fn with_bounds(max_layers: usize, max_sources: usize, max_targets: usize) -> Self {
-        Self {
-            max_layers: max_layers.max(1),
-            max_sources: max_sources.max(1),
-            max_targets: max_targets.max(1),
-            transitions: HashMap::new(),
-            last_active: HashMap::new(),
-            last_layer: None,
-        }
-    }
-
-    /// Record active experts at `layer_idx`, updating `layer - 1 -> layer` transitions.
-    pub fn record_route(&mut self, layer_idx: usize, active_experts: &[usize]) {
-        let mut unique = Vec::with_capacity(active_experts.len().min(32));
-        for &e in active_experts {
-            if !unique.contains(&e) {
-                unique.push(e);
-            }
-            if unique.len() >= 32 {
-                break;
-            }
-        }
-        if unique.is_empty() {
-            return;
-        }
-        if let Some(prev_layer) = self.last_layer
-            && prev_layer.checked_add(1) == Some(layer_idx)
-            && let Some(prev_experts) = self.last_active.get(&prev_layer).cloned()
-        {
-            self.record_transition(prev_layer, &prev_experts, &unique);
-        }
-        if self.last_active.contains_key(&layer_idx) || self.last_active.len() < self.max_layers {
-            self.last_active.insert(layer_idx, unique);
-        }
-        self.last_layer = Some(layer_idx);
-    }
-
-    fn record_transition(&mut self, src_layer: usize, srcs: &[usize], dsts: &[usize]) {
-        if !self.transitions.contains_key(&src_layer) && self.transitions.len() >= self.max_layers {
-            return;
-        }
-        let table = self.transitions.entry(src_layer).or_default();
-        for &src in srcs {
-            if !table.contains_key(&src)
-                && table.len() >= self.max_sources
-                && let Some(v) = table
-                    .iter()
-                    .min_by_key(|&(&id, t)| (t.values().copied().sum::<u64>(), id))
-                    .map(|(&id, _)| id)
-            {
-                table.remove(&v);
-            }
-            let targets = table.entry(src).or_default();
-            for &dst in dsts {
-                if let Some(c) = targets.get_mut(&dst) {
-                    *c = c.saturating_add(1);
-                } else if targets.len() < self.max_targets {
-                    targets.insert(dst, 1);
-                } else if let Some((&v, &vc)) = targets
-                    .iter()
-                    .min_by_key(|&(&id, &c)| (c, std::cmp::Reverse(id)))
-                {
-                    if vc <= 1 {
-                        targets.remove(&v);
-                        targets.insert(dst, 1);
-                    } else if let Some(e) = targets.get_mut(&v) {
-                        *e = e.saturating_sub(1);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Predict the `top_k` most likely active experts for `layer_idx + 1`.
-    pub fn predict_next_layer(&self, layer_idx: usize, top_k: usize) -> Vec<usize> {
-        self.last_active.get(&layer_idx).map_or_else(Vec::new, |a| {
-            self.predict_next_layer_from(layer_idx, a, top_k)
-        })
-    }
-
-    /// Predict the `top_k` next-layer experts conditioned on explicit `active_experts`.
-    pub fn predict_next_layer_from(
-        &self,
-        layer_idx: usize,
-        active_experts: &[usize],
-        top_k: usize,
-    ) -> Vec<usize> {
-        let Some(table) = (top_k > 0)
-            .then(|| self.transitions.get(&layer_idx))
-            .flatten()
-        else {
-            return Vec::new();
-        };
-        let mut scores: HashMap<usize, u64> = HashMap::new();
-        for targets in active_experts.iter().filter_map(|s| table.get(s)) {
-            add_scores(&mut scores, targets);
-        }
-        if scores.is_empty() {
-            for targets in table.values() {
-                add_scores(&mut scores, targets);
-            }
-        }
-        let mut ranked: Vec<(usize, u64)> = scores.into_iter().collect();
-        ranked.sort_by_key(|&(e, s)| (std::cmp::Reverse(s), e));
-        ranked.into_iter().take(top_k).map(|(e, _)| e).collect()
-    }
-
-    pub fn tracked_sources(&self, layer_idx: usize) -> usize {
-        self.transitions.get(&layer_idx).map_or(0, HashMap::len)
-    }
-    pub fn tracked_transitions(&self, layer_idx: usize) -> usize {
-        self.transitions
-            .get(&layer_idx)
-            .map_or(0, |m| m.values().map(HashMap::len).sum())
-    }
-}
-
-fn add_scores(scores: &mut HashMap<usize, u64>, targets: &HashMap<usize, u64>) {
-    for (&dst, &c) in targets {
-        let entry = scores.entry(dst).or_insert(0);
-        *entry = entry.saturating_add(c);
-    }
-}
+pub use crate::expert_markov::MarkovExpertPredictor;
 
 /// Completed prefetched expert payload for a single MoE layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -435,7 +290,7 @@ impl PrefetchedExpertSlab {
 }
 
 type PrefetchLoader =
-    Box<dyn FnOnce(usize, &[usize]) -> std::io::Result<PrefetchedExpertSlab> + Send>;
+    Box<dyn FnOnce(usize, &[usize], &AtomicBool) -> std::io::Result<PrefetchedExpertSlab> + Send>;
 
 struct PrefetchJob {
     slot: usize,
@@ -495,8 +350,12 @@ impl AsyncExpertPrefetcher {
             while let Ok(job) = rx.recv() {
                 let res = (!job.cancelled.load(Ordering::Acquire))
                     .then(|| {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.loader)(job.layer_idx, &job.experts)))
-                            .ok().and_then(Result::ok).filter(|s| s.layer_idx == job.layer_idx)
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            (job.loader)(job.layer_idx, &job.experts, &job.cancelled)
+                        }))
+                        .ok()
+                        .and_then(Result::ok)
+                        .filter(|s| s.layer_idx == job.layer_idx)
                     })
                     .flatten();
                 let mut g = w_state.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -518,7 +377,9 @@ impl AsyncExpertPrefetcher {
     /// Submit a non-blocking prefetch request into the ping-pong slot pair.
     pub fn submit_prefetch<F>(&self, layer_idx: usize, experts: Vec<usize>, loader: F) -> bool
     where
-        F: FnOnce(usize, &[usize]) -> std::io::Result<PrefetchedExpertSlab> + Send + 'static,
+        F: FnOnce(usize, &[usize], &AtomicBool) -> std::io::Result<PrefetchedExpertSlab>
+            + Send
+            + 'static,
     {
         if experts.is_empty() {
             return false;
@@ -759,34 +620,11 @@ mod tests {
     }
 
     #[test]
-    fn markov_predictor_converges_and_bounds_memory() {
-        let mut pred = MarkovExpertPredictor::with_bounds(4, 3, 2);
-        for _ in 0..8 {
-            pred.record_route(0, &[1, 2]);
-            pred.record_route(1, &[5, 7]);
-        }
-        pred.record_route(0, &[1]);
-        pred.record_route(1, &[9]);
-        assert_eq!(pred.predict_next_layer_from(0, &[1, 2], 2), vec![5, 7]);
-        assert_eq!(pred.predict_next_layer(0, 2), vec![5, 7]);
-        for layer in 0..10 {
-            for e in 0..32 {
-                pred.record_route(layer, &[e]);
-                pred.record_route(layer + 1, &[e + 100, e + 200, e + 300]);
-            }
-        }
-        assert!(pred.transitions.len() <= 4);
-        for layer in 0..10 {
-            assert!(pred.tracked_sources(layer) <= 3 && pred.tracked_transitions(layer) <= 6);
-        }
-    }
-
-    #[test]
     fn async_prefetcher_hit_miss_cancel_and_drop() {
         let pf = AsyncExpertPrefetcher::new().unwrap();
         assert!(pf.take_prefetched(3).is_none());
         assert!(
-            pf.submit_prefetch(2, vec![4, 9], |l, ex| Ok(PrefetchedExpertSlab {
+            pf.submit_prefetch(2, vec![4, 9], |l, ex, _| Ok(PrefetchedExpertSlab {
                 layer_idx: l,
                 experts: ex.to_vec(),
                 expert_size: 8,
@@ -802,7 +640,7 @@ mod tests {
         assert!(slab.contains_all(&[4, 9]) && pf.take_prefetched(2).is_none());
         let (started, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
         let (s_bg, r_bg) = (Arc::clone(&started), Arc::clone(&release));
-        assert!(pf.submit_prefetch(7, vec![1], move |l, ex| {
+        assert!(pf.submit_prefetch(7, vec![1], move |l, ex, _| {
             s_bg.wait();
             r_bg.wait();
             Ok(PrefetchedExpertSlab {
@@ -817,5 +655,52 @@ mod tests {
         release.wait();
         assert!(pf.take_prefetched(7).is_none());
         drop(pf);
+    }
+
+    #[test]
+    fn async_prefetcher_cooperatively_cancels_remaining_expert_reads() {
+        let pf = AsyncExpertPrefetcher::new().unwrap();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+
+        let reads_bg = Arc::clone(&reads);
+        let s_bg = Arc::clone(&started);
+        let r_bg = Arc::clone(&release);
+        let experts: Vec<usize> = (0..16).collect();
+        assert!(
+            pf.submit_prefetch(9, experts, move |layer_idx, ex, cancelled| {
+                let mut bytes = Vec::with_capacity(ex.len() * 4);
+                for (i, &e) in ex.iter().enumerate() {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "prefetch cancelled",
+                        ));
+                    }
+                    reads_bg.fetch_add(1, Ordering::Relaxed);
+                    bytes.extend_from_slice(&(e as u32).to_le_bytes());
+                    if i == 1 {
+                        s_bg.wait();
+                        r_bg.wait();
+                    }
+                }
+                Ok(PrefetchedExpertSlab {
+                    layer_idx,
+                    experts: ex.to_vec(),
+                    expert_size: 4,
+                    bytes,
+                })
+            })
+        );
+
+        started.wait();
+        let (slab, late) = pf.take_at_demand(9);
+        assert!(slab.is_none());
+        assert_eq!(late, 16);
+        release.wait();
+        drop(pf);
+
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
     }
 }

@@ -2,7 +2,9 @@
 
 use crate::decode::{DecodeSampler, SamplingParams};
 use crate::inline_array as bridge;
-use crate::native_common::generate::{generate_pipelined, run_benchmark_with_prefill};
+use crate::native_common::generate::{
+    generate_pipelined, run_benchmark_with_prefill, try_generate_pipelined,
+};
 
 use super::cache::NativeCache;
 use super::forward::{forward_step, prefill_last_logits};
@@ -20,11 +22,20 @@ pub fn prefill_first_token(
     input_ids: &[u32],
     params: SamplingParams,
 ) -> (u32, DecodeSampler) {
+    try_prefill_first_token(weights, cache, input_ids, params).expect("Qwen prefill failed")
+}
+
+/// Prefill and read the first token without substituting a token on device failure.
+pub fn try_prefill_first_token(
+    weights: &NativeWeights,
+    cache: &mut NativeCache,
+    input_ids: &[u32],
+    params: SamplingParams,
+) -> crate::RuntimeResult<(u32, DecodeSampler)> {
     let mut sampler = DecodeSampler::new(params, input_ids);
     let logits = prefill_last_logits(weights, cache, input_ids, prefill_chunk(cache));
     let token = sampler.sample(&logits);
-    token.eval();
-    (token.item_u32(), sampler)
+    Ok((token.try_item_u32()?, sampler))
 }
 
 /// Tokens per prefill pass for `cache`: [`PREFILL_CHUNK`](crate::decode::PREFILL_CHUNK),
@@ -123,6 +134,29 @@ pub fn generate(
     generate_pipelined(
         "NATIVE",
         weights.model_dtype,
+        weights,
+        cache,
+        first_token,
+        max_tokens,
+        sampler,
+        |c| prepare_generation_cache(c, max_tokens, weights.model_dtype),
+        forward_step,
+        on_token,
+    )
+}
+
+/// Checked counterpart to [`generate`]: propagates async eval submission,
+/// initial eval, and token readback errors without emitting placeholder tokens.
+pub fn try_generate(
+    weights: &NativeWeights,
+    cache: &mut NativeCache,
+    first_token: u32,
+    max_tokens: usize,
+    sampler: DecodeSampler,
+    on_token: impl FnMut(u32) -> bool,
+) -> crate::RuntimeResult<(Vec<u32>, Option<crate::decode::DecodeMetrics>)> {
+    try_generate_pipelined(
+        "NATIVE",
         weights,
         cache,
         first_token,

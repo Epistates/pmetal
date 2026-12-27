@@ -947,7 +947,8 @@ impl PrefixDiskTier {
                             if s.version == SIDECAR_VERSION
                                 && !s.tokens.is_empty()
                                 && s.digest == digest
-                                && Self::entry_digest(&s.tokens, &s.kv_config) == digest =>
+                                && Self::entry_digest(&s.tokens, &s.kv_config)
+                                    .is_ok_and(|d| d == digest) =>
                         {
                             s
                         }
@@ -1072,21 +1073,27 @@ impl PrefixDiskTier {
         self.current_bytes = 0;
     }
 
-    pub(crate) fn entry_digest(tokens: &[u32], kv_fp: &KvConfigFingerprint) -> String {
+    /// Compute a length-prefixed SHA-256 digest over `tokens` and the JSON
+    /// encoding of `kv_fp`. Fails closed if `kv_fp` cannot be serialized.
+    pub(crate) fn entry_digest(
+        tokens: &[u32],
+        kv_fp: &KvConfigFingerprint,
+    ) -> Result<String, serde_json::Error> {
+        let cfg_bytes = serde_json::to_vec(kv_fp)?;
         let mut hasher = Sha256::new();
+        hasher.update((tokens.len() as u64).to_le_bytes());
         for &tok in tokens {
             hasher.update(tok.to_le_bytes());
         }
-        if let Ok(cfg_bytes) = serde_json::to_vec(kv_fp) {
-            hasher.update(cfg_bytes);
-        }
+        hasher.update((cfg_bytes.len() as u64).to_le_bytes());
+        hasher.update(&cfg_bytes);
         let sum = hasher.finalize();
         let mut hex = String::with_capacity(64);
         for b in sum {
             use std::fmt::Write as _;
             let _ = write!(&mut hex, "{b:02x}");
         }
-        hex
+        Ok(hex)
     }
 
     /// Persist a RAM entry onto disk when evicted. Fails softly on unsupported cache
@@ -1109,7 +1116,13 @@ impl PrefixDiskTier {
             model_namespace,
             mamba_layers_opt,
         );
-        let digest = Self::entry_digest(tokens, &kv_fp);
+        let Ok(digest) = Self::entry_digest(tokens, &kv_fp) else {
+            tracing::warn!(
+                target: "pmetal_cache::prefix_disk",
+                "skipping disk prefix store: failed to serialize KvConfigFingerprint"
+            );
+            return;
+        };
         if self
             .async_writer
             .as_ref()
@@ -1430,4 +1443,27 @@ pub(crate) fn is_prefix_eligible(tokens: &[u32], mark_positions: &[usize]) -> bo
         || mark_positions
             .first()
             .is_some_and(|&pos| pos < tokens.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_digest_is_length_prefixed_and_deterministic() {
+        let cfg_a = crate::kv_cache::KVCacheConfig::new(2, 128, 2, 16);
+        let cfg_b = crate::kv_cache::KVCacheConfig::new(2, 256, 2, 16);
+        let fp_a = KvConfigFingerprint::from_config_with(&cfg_a, "model-a", None);
+        let fp_b = KvConfigFingerprint::from_config_with(&cfg_b, "model-a", None);
+
+        let d1 = PrefixDiskTier::entry_digest(&[1, 2, 3], &fp_a).unwrap();
+        let d2 = PrefixDiskTier::entry_digest(&[1, 2, 3], &fp_a).unwrap();
+        let d_tok = PrefixDiskTier::entry_digest(&[1, 2, 3, 4], &fp_a).unwrap();
+        let d_fp = PrefixDiskTier::entry_digest(&[1, 2, 3], &fp_b).unwrap();
+
+        assert_eq!(d1.len(), 64);
+        assert_eq!(d1, d2);
+        assert_ne!(d1, d_tok);
+        assert_ne!(d1, d_fp);
+    }
 }

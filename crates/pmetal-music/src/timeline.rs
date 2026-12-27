@@ -56,7 +56,10 @@ pub struct MusicTimeline {
     emitted_frames: usize,
     emitted_samples: usize,
     window_index: usize,
+    /// Committed frames `[0..emitted_frames]`.
     latent: Option<Array>,
+    /// Withheld trailing frames `[emitted_frames..last_window_end]`.
+    hold_latent: Option<Array>,
 }
 
 impl MusicTimeline {
@@ -71,6 +74,7 @@ impl MusicTimeline {
             emitted_samples: 0,
             window_index: 0,
             latent: None,
+            hold_latent: None,
         }
     }
 
@@ -113,6 +117,7 @@ impl MusicTimeline {
         forked.emitted_samples = self.emitted_samples;
         forked.window_index = self.window_index;
         forked.latent = self.latent.clone();
+        forked.hold_latent = self.hold_latent.clone();
         forked
     }
 
@@ -167,9 +172,15 @@ impl MusicTimeline {
         let lat = self.latent.as_ref().ok_or_else(|| {
             MusicError::Pipeline("timeline missing latent state for overlap reference".into())
         })?;
-        let end = lat.dim(0);
-        let start = (end as usize).saturating_sub(spec.overlap) as i32;
-        Ok(lat.slice(&[start, 0], &[end, 128]))
+        let committed_len = lat.dim(0) as usize;
+        let end = spec.start + spec.overlap;
+        if end > committed_len {
+            return Err(MusicError::Pipeline(format!(
+                "overlap reference range [{}, {end}) exceeds committed frames ({committed_len})",
+                spec.start
+            )));
+        }
+        Ok(lat.slice(&[spec.start as i32, 0], &[end as i32, 128]))
     }
 
     /// Accept the denoised window latent `[end - start, 128]` and return
@@ -194,24 +205,42 @@ impl MusicTimeline {
             return Ok(None);
         }
 
-        // Replace overlapping tail of `self.latent` with the newly blended window prefix
-        // and extend with newly synthesized frames `[overlap..expected]`.
-        let new_tail = window_latent.clone();
-        let combined = match self.latent.take() {
-            Some(prev) => {
-                let prev_len = prev.dim(0) as usize;
-                let keep_len = prev_len.saturating_sub(spec.overlap);
-                if keep_len > 0 {
-                    let keep = prev.slice(&[0, 0], &[keep_len as i32, 128]);
-                    ops::concatenate_axis(&[&keep, &new_tail], 0)
-                } else {
-                    new_tail
-                }
-            }
-            None => new_tail,
+        let committed_len = self.latent.as_ref().map_or(0, |l| l.dim(0) as usize);
+        if spec.start + spec.overlap != committed_len || spec.start > committed_len {
+            return Err(MusicError::Pipeline(format!(
+                "window start/overlap mismatch: start={}, overlap={}, committed={committed_len}",
+                spec.start, spec.overlap
+            )));
+        }
+
+        // Splice the newly committed frames `[0..commit_end]` at `spec.start`,
+        // keeping held tail frames `[commit_end..expected]` separate so overlap
+        // references and future splices never shift by `+hold` or duplicate frames.
+        let new_committed = if commit_end == expected {
+            window_latent.clone()
+        } else {
+            window_latent.slice(&[0, 0], &[commit_end as i32, 128])
         };
-        combined.eval();
-        self.latent = Some(combined.clone());
+        let new_hold = if spec.hold > 0 {
+            Some(window_latent.slice(&[commit_end as i32, 0], &[expected as i32, 128]))
+        } else {
+            None
+        };
+
+        let prev = self.latent.take();
+        let committed = match prev.as_ref() {
+            Some(p) if spec.start > 0 => {
+                let keep = p.slice(&[0, 0], &[spec.start as i32, 128]);
+                ops::concatenate_axis(&[&keep, &new_committed], 0)
+            }
+            _ => new_committed,
+        };
+        committed.eval();
+        if let Some(ref hold) = new_hold {
+            hold.eval();
+        }
+        self.latent = Some(committed);
+        self.hold_latent = new_hold;
         self.emitted_frames = spec.start + commit_end;
         self.window_index += 1;
 
@@ -227,12 +256,19 @@ impl MusicTimeline {
         }
 
         // Decode suffix covering `self.emitted_samples..publish_end` using a shared
-        // pre-split tail context slice of `combined` aligned to latent frames.
-        let combined_frames = combined.dim(0) as usize;
+        // pre-split tail context slice ending at `spec.end` (including held tail
+        // frames as right-hand decoder context).
         let first_needed_frame = self.emitted_samples / SAMPLES_PER_FRAME;
         let ctx_start_frame = first_needed_frame.saturating_sub(32);
-        let decode_slice =
-            combined.slice(&[ctx_start_frame as i32, 0], &[combined_frames as i32, 128]);
+        let decode_slice = if ctx_start_frame >= spec.start {
+            let local_start = (ctx_start_frame - spec.start) as i32;
+            window_latent.slice(&[local_start, 0], &[expected as i32, 128])
+        } else if let Some(ref p) = prev {
+            let prefix = p.slice(&[ctx_start_frame as i32, 0], &[spec.start as i32, 128]);
+            ops::concatenate_axis(&[&prefix, window_latent], 0)
+        } else {
+            window_latent.clone()
+        };
         let local_start_sample = self.emitted_samples - ctx_start_frame * SAMPLES_PER_FRAME;
         let local_end_sample = publish_end - ctx_start_frame * SAMPLES_PER_FRAME;
         let pcm = decode(&decode_slice, local_start_sample)?;
@@ -250,7 +286,18 @@ impl MusicTimeline {
 
     /// Consume the accumulated full-song latents if available.
     pub fn take_latent(&mut self) -> Option<Array> {
-        self.latent.take()
+        let committed = self.latent.take();
+        let hold = self.hold_latent.take();
+        match (committed, hold) {
+            (Some(c), Some(h)) => {
+                let full = ops::concatenate_axis(&[&c, &h], 0);
+                full.eval();
+                Some(full)
+            }
+            (Some(c), None) => Some(c),
+            (None, Some(h)) => Some(h),
+            (None, None) => None,
+        }
     }
 }
 
@@ -318,5 +365,72 @@ mod tests {
         assert_eq!(tl.emitted_samples(), 868 * SAMPLES_PER_FRAME);
         assert_eq!(pcm0.dim(0) + pcm1.dim(0), (868 * SAMPLES_PER_FRAME) as i32);
         assert!(tl.next_window().is_none());
+    }
+
+    #[test]
+    fn timeline_overlap_reference_and_splice_preserve_exact_frame_indices() {
+        let redo = 16;
+        let total_frames = 2000usize;
+        let mut tl = MusicTimeline::new(redo, 99);
+        tl.push_tokens(&(0..total_frames as i32).collect::<Vec<_>>());
+        tl.finish();
+
+        let make_window_latent = |start: usize, end: usize| -> Array {
+            let mut data = vec![0.0f32; (end - start) * 128];
+            for local in 0..(end - start) {
+                let frame_idx = (start + local) as f32;
+                data[local * 128] = frame_idx;
+            }
+            Array::from_f32_slice(&data, &[(end - start) as i32, 128])
+        };
+
+        let mut windows = 0usize;
+        let mut total_pcm = 0usize;
+        while let Some(spec) = tl.next_window() {
+            windows += 1;
+            let ref_lat = tl.reference(&spec).expect("reference");
+            ref_lat.eval();
+            assert_eq!(ref_lat.dim(0) as usize, spec.overlap);
+            if spec.overlap > 0 {
+                let ref_slice = ref_lat.as_slice::<f32>();
+                assert_eq!(ref_slice[0], spec.start as f32);
+                assert_eq!(
+                    ref_slice[(spec.overlap - 1) * 128],
+                    (spec.start + spec.overlap - 1) as f32
+                );
+            }
+
+            let win_lat = make_window_latent(spec.start, spec.end);
+            let pcm = tl
+                .accept(&spec, &win_lat, &|lat, start_sample| {
+                    let total = (lat.dim(0) as usize) * SAMPLES_PER_FRAME;
+                    Ok(Array::zeros_f32(&[(total - start_sample) as i32, 2]))
+                })
+                .expect("accept")
+                .expect("pcm chunk");
+            total_pcm += pcm.dim(0) as usize;
+
+            let expected_committed = spec.end - spec.hold;
+            assert_eq!(tl.emitted_frames(), expected_committed);
+            let committed = tl.latent.as_ref().expect("committed latent");
+            assert_eq!(committed.dim(0) as usize, expected_committed);
+        }
+
+        assert_eq!(windows, 4);
+        assert_eq!(tl.emitted_frames(), total_frames);
+        assert_eq!(tl.emitted_samples(), total_frames * SAMPLES_PER_FRAME);
+        assert_eq!(total_pcm, total_frames * SAMPLES_PER_FRAME);
+
+        let full = tl.take_latent().expect("full latent");
+        full.eval();
+        assert_eq!(full.dim(0) as usize, total_frames);
+        let full_slice = full.as_slice::<f32>();
+        for frame in 0..total_frames {
+            assert_eq!(
+                full_slice[frame * 128],
+                frame as f32,
+                "frame index mismatch at {frame}"
+            );
+        }
     }
 }

@@ -68,7 +68,7 @@ jobs:
       actions: read
       contents: read
     steps:
-      - name: Require successful main CI for the tagged commit
+      - name: Require successful main CI, Python, and fuzz workflows for the tagged commit
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
@@ -76,8 +76,10 @@ jobs:
           set -euo pipefail
           sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
           [[ "$sha" == "$GITHUB_SHA" ]]
-          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$sha&per_page=1" --jq '.workflow_runs[0].conclusion')
-          [[ "$runs" == success ]] || { echo "::error::Main CI must pass for $sha before release"; exit 1; }
+          for wf in ci.yml python.yml fuzz.yml; do
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/runs?branch=main&event=push&head_sha=$sha&per_page=1" --jq '.workflow_runs[0].conclusion')
+            [[ "$runs" == success ]] || { echo "::error::$wf must pass for $sha before release (got: ${runs:-missing})"; exit 1; }
+          done
       - name: Confirm release preflight
         run: echo "Preflight complete"
 
@@ -549,7 +551,7 @@ jobs:
             APP_PATH=$(find "$BUNDLE_DIR/macos" -name "*.app" -type d | head -n 1)
             if [ -n "$APP_PATH" ]; then
               APP_NAME=$(basename "$APP_PATH")
-              DEST_NAME="PMetal-${VERSION}-aarch64-apple-darwin.tar.gz"
+              DEST_NAME="PMetal-${VERSION}-aarch64-apple-darwin-app.tar.gz"
               tar -czf "artifacts/$DEST_NAME" -C "$(dirname "$APP_PATH")" "$APP_NAME"
               (cd artifacts && shasum -a 256 "$DEST_NAME" > "$DEST_NAME.sha256")
               echo "Packaged: $DEST_NAME"
@@ -701,21 +703,34 @@ jobs:
 
       - name: Prepare release assets
         run: |
-          mkdir -p final-release
-          find release-artifacts -type f \( -name "*.tar.gz" -o -name "*.dmg" -o -name "*.sha256" -o -name "*.whl" -o -name "mlx.metallib" \) -exec cp {} final-release/ \;
-
-          echo "Release contents:"
-          ls -lah final-release/
-
-          # Generate combined checksums
-          cd final-release
+          set -euo pipefail
+          mkdir final-release
           shopt -s nullglob
-          sha256_inputs=(./*.tar.gz ./*.dmg ./*.whl)
-          if (( ${#sha256_inputs[@]} > 0 )); then
-            sha256sum "${sha256_inputs[@]}" > SHA256SUMS
-          else
-            : > SHA256SUMS
+          for file in release-artifacts/*/{*.tar.gz,*.dmg,*.sha256,*.whl,mlx.metallib}; do
+            [[ -f "$file" && -s "$file" ]] || { echo "::error::Invalid artifact $file"; exit 1; }
+            dest="final-release/$(basename "$file")"
+            if [[ -e "$dest" ]]; then
+              echo "::error::Duplicate release artifact basename: $dest (from $file)"
+              exit 1
+            fi
+            cp "$file" "$dest"
+          done
+
+          cd final-release
+          cli=(pmetal-*-aarch64-apple-darwin.tar.gz)
+          gui=(PMetal-*.dmg PMetal-*-app.tar.gz)
+          wheel=(*-abi3-*.whl)
+          if (( ${#cli[@]} != 1 || ${#gui[@]} == 0 || ${#wheel[@]} != 1 )) || [[ ! -s mlx.metallib ]]; then
+            echo "::error::Expected CLI, GUI, ABI3 wheel and MLX library"
+            exit 1
           fi
+          for asset in "${cli[@]}" "${gui[@]}" mlx.metallib; do
+            sha256sum "$asset" | cmp - "$asset.sha256" || {
+              echo "::error::Missing or incorrect checksum for $asset"
+              exit 1
+            }
+          done
+          sha256sum ./*.tar.gz ./*.dmg ./*.whl ./mlx.metallib > SHA256SUMS
           cat SHA256SUMS
 
       - name: Attest SLSA build provenance
@@ -751,7 +766,7 @@ jobs:
             | Asset | Description |
             |-------|-------------|
             | `pmetal-*-aarch64-apple-darwin.tar.gz` | CLI binary + mlx.metallib (Apple Silicon) |
-            | `PMetal-*-aarch64-apple-darwin-*.dmg` | Desktop GUI app (Apple Silicon) |
+            | `PMetal-*-aarch64-apple-darwin-*.dmg` or `PMetal-*-app.tar.gz` | Desktop GUI app (Apple Silicon) |
             | `pmetal-*-macosx_14_0_arm64.whl` | Python wheel (`pip install`, Apple Silicon) |
             | `mlx.metallib` | MLX Metal shader library (standalone) |
 

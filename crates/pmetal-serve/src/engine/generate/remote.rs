@@ -7,27 +7,76 @@ use pmetal_distributed::{
     KvWireCodec, PrefillJobRequest,
 };
 
+/// Hard ceiling on cumulative buffered wire bytes per disaggregated KV transfer.
+pub(super) const DEFAULT_MAX_INFLIGHT_KV_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
 pub(super) struct Transfer {
     codec: KvWireCodec,
     tokens: usize,
+    buffered_bytes: usize,
+    max_bytes: usize,
     chunks: Vec<KvLayerChunk>,
+}
+
+/// Upper bound on wire bytes for a standard KV transfer of `tokens` tokens
+/// matching `config` and `codec`.
+pub(super) fn max_transfer_bytes(
+    config: &KVCacheConfig,
+    tokens: usize,
+    codec: KvWireCodec,
+) -> Option<usize> {
+    let mut total = 0usize;
+    for i in 0..config.num_layers {
+        let (heads, key, value) = config.layer_shape(i);
+        if heads == 0 {
+            continue;
+        }
+        let elems = tokens
+            .checked_mul(heads)?
+            .checked_mul(key.checked_add(value)?)?;
+        let layer_max = match codec {
+            // Raw F32 is 4 bytes/elem; worker may negotiate SymmetricInt8 (up to 5 bytes/elem at group_size=1).
+            KvWireCodec::Raw => elems.checked_mul(5)?,
+            KvWireCodec::SymmetricInt8 { group_size } if group_size > 0 => {
+                elems.checked_add(elems.div_ceil(group_size as usize).checked_mul(4)?)?
+            }
+            _ => elems.checked_mul(4)?,
+        };
+        total = total.checked_add(layer_max)?;
+    }
+    Some(total)
+}
+
+fn prepare_transfer(
+    header: &KvStreamHeader,
+    req: &PrefillJobRequest,
+    max_layers: usize,
+    max_bytes: usize,
+) -> Result<(Transfer, usize), String> {
+    validate_header(header, req, max_layers)?;
+    let expected = header.num_layers as usize;
+    Ok((
+        Transfer {
+            codec: header.codec,
+            tokens: req.token_ids.len(),
+            buffered_bytes: 0,
+            max_bytes,
+            chunks: Vec::with_capacity(expected),
+        },
+        expected,
+    ))
 }
 
 pub(super) async fn receive(
     addr: std::net::SocketAddr,
     req: &PrefillJobRequest,
+    max_layers: usize,
+    max_bytes: usize,
 ) -> Result<Transfer, String> {
     let mut stream = DisaggregatedDecodeClient::request_prefill(addr, req)
         .await
         .map_err(|e| format!("disaggregated prefill connect failed ({addr}): {e}"))?;
-    let header = &stream.header;
-    validate_header(header, req)?;
-    let expected = header.num_layers as usize;
-    let mut transfer = Transfer {
-        codec: header.codec,
-        tokens: req.token_ids.len(),
-        chunks: Vec::with_capacity(expected),
-    };
+    let (mut transfer, expected) = prepare_transfer(&stream.header, req, max_layers, max_bytes)?;
     loop {
         let message = stream
             .next_message()
@@ -39,12 +88,26 @@ pub(super) async fn receive(
     }
 }
 
-fn validate_header(header: &KvStreamHeader, req: &PrefillJobRequest) -> Result<(), String> {
+fn validate_header(
+    header: &KvStreamHeader,
+    req: &PrefillJobRequest,
+    max_layers: usize,
+) -> Result<(), String> {
     if header.request_id != req.request_id
         || header.model_id != req.model_id
         || header.start_pos != req.start_pos
     {
         return Err("disaggregated prefill response does not match request".into());
+    }
+    // Validate layer count against local model geometry before allocating any buffer.
+    let valid_layers = usize::try_from(header.num_layers)
+        .ok()
+        .is_some_and(|n| n > 0 && n <= max_layers);
+    if !valid_layers {
+        return Err(format!(
+            "disaggregated prefill num_layers {} outside valid range 1..={max_layers}",
+            header.num_layers
+        ));
     }
     // The worker may negotiate its default codec when Raw was requested.
     if header.layout != KvLayout::StandardKv
@@ -57,6 +120,23 @@ fn validate_header(header: &KvStreamHeader, req: &PrefillJobRequest) -> Result<(
 }
 
 impl Transfer {
+    fn chunk_bytes(chunk: &KvLayerChunk) -> Option<usize> {
+        let k_scales = chunk
+            .k_scales
+            .len()
+            .checked_mul(std::mem::size_of::<f32>())?;
+        let v_scales = chunk
+            .v_scales
+            .len()
+            .checked_mul(std::mem::size_of::<f32>())?;
+        chunk
+            .keys
+            .len()
+            .checked_add(chunk.values.len())?
+            .checked_add(k_scales)?
+            .checked_add(v_scales)
+    }
+
     fn accept(
         &mut self,
         message: Option<KvStreamMessage>,
@@ -67,6 +147,19 @@ impl Transfer {
                 if self.chunks.len() >= expected || chunk.num_tokens as usize != self.tokens {
                     return Err("unexpected layer or token count in remote prefill".into());
                 }
+                let bytes = Self::chunk_bytes(&chunk)
+                    .ok_or_else(|| "remote prefill chunk size overflow".to_string())?;
+                let next_total = self
+                    .buffered_bytes
+                    .checked_add(bytes)
+                    .ok_or_else(|| "remote prefill buffered byte overflow".to_string())?;
+                if next_total > self.max_bytes {
+                    return Err(format!(
+                        "disaggregated prefill buffered bytes {next_total} exceed budget {}",
+                        self.max_bytes
+                    ));
+                }
+                self.buffered_bytes = next_total;
                 self.chunks.push(chunk);
                 Ok(false)
             }
@@ -208,6 +301,8 @@ mod tests {
         Transfer {
             codec: KvWireCodec::Raw,
             tokens: 2,
+            buffered_bytes: 0,
+            max_bytes: usize::MAX,
             chunks: vec![KvLayerChunk {
                 layer_idx: 0,
                 num_tokens: 2,
@@ -257,7 +352,7 @@ mod tests {
             layout: KvLayout::StandardKv,
             dtype: KvDtype::F32,
         };
-        validate_header(&header, &req).unwrap();
+        validate_header(&header, &req, 4).unwrap();
         for bad in [
             KvStreamHeader {
                 request_id: "2".into(),
@@ -272,6 +367,18 @@ mod tests {
                 ..header.clone()
             },
             KvStreamHeader {
+                num_layers: 0,
+                ..header.clone()
+            },
+            KvStreamHeader {
+                num_layers: 5,
+                ..header.clone()
+            },
+            KvStreamHeader {
+                num_layers: u32::MAX,
+                ..header.clone()
+            },
+            KvStreamHeader {
                 layout: KvLayout::MlaLatent,
                 ..header.clone()
             },
@@ -280,8 +387,47 @@ mod tests {
                 ..header.clone()
             },
         ] {
-            assert!(validate_header(&bad, &req).is_err());
+            assert!(validate_header(&bad, &req, 4).is_err());
         }
+        assert!(
+            prepare_transfer(
+                &KvStreamHeader {
+                    num_layers: u32::MAX,
+                    ..header
+                },
+                &req,
+                4,
+                1024,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn reject_oversized_aggregate_chunks_before_buffering() {
+        let mut chunk = raw().chunks.pop().unwrap();
+        // 16 + 16 = 32 bytes per chunk; budget allows exactly one chunk.
+        let mut t = Transfer {
+            codec: KvWireCodec::Raw,
+            tokens: 2,
+            buffered_bytes: 0,
+            max_bytes: 32,
+            chunks: Vec::new(),
+        };
+        assert!(
+            !t.accept(Some(KvStreamMessage::KvLayer(chunk.clone())), 2)
+                .unwrap()
+        );
+        assert_eq!(t.chunks.len(), 1);
+        assert_eq!(t.buffered_bytes, 32);
+
+        chunk.layer_idx = 1;
+        let err = t
+            .accept(Some(KvStreamMessage::KvLayer(chunk)), 2)
+            .unwrap_err();
+        assert!(err.contains("exceed budget"), "unexpected error: {err}");
+        assert_eq!(t.chunks.len(), 1);
+        assert_eq!(t.buffered_bytes, 32);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use std::io::{BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,10 @@ pub const MAX_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// Maximum output capture cap (1 MiB).
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Grace period for draining stdout/stderr pipes after the child exits or is
+/// killed on timeout, preventing `setsid()`-detached grandchildren from hanging
+/// the caller (mirrors `supervisor::DRAIN_GRACE`).
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 /// Errors raised while configuring or running a sandboxed command.
 #[derive(Debug, Error)]
@@ -252,29 +257,57 @@ pub fn run_bash(script: &str, policy: &SandboxPolicy) -> Result<SandboxOutput, S
     run_wrapped("/bin/bash", &args, policy, scratch.path())
 }
 
-fn read_bounded<R: Read>(reader: R, cap: usize) -> (Vec<u8>, bool) {
+type PipeCapture = Arc<Mutex<(Vec<u8>, bool)>>;
+
+fn read_bounded_into<R: Read>(reader: R, cap: usize, shared: &Mutex<(Vec<u8>, bool)>) {
     let mut reader = BufReader::new(reader);
-    let mut out = Vec::new();
     let mut buf = [0u8; 4096];
-    let mut truncated = false;
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let (out, truncated) = &mut *guard;
                 if out.len() < cap {
                     let take = (cap - out.len()).min(n);
                     out.extend_from_slice(&buf[..take]);
                     if take < n {
-                        truncated = true;
+                        *truncated = true;
                     }
                 } else {
-                    truncated = true;
+                    *truncated = true;
                 }
             }
             Err(_) => break,
         }
     }
-    (out, truncated)
+}
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    cap: usize,
+) -> (PipeCapture, mpsc::Receiver<()>) {
+    let buf = Arc::new(Mutex::new((Vec::new(), false)));
+    let (done_tx, done_rx) = mpsc::channel();
+    let shared = Arc::clone(&buf);
+    thread::spawn(move || {
+        if let Some(reader) = pipe {
+            read_bounded_into(reader, cap, &shared);
+        }
+        let _ = done_tx.send(());
+    });
+    (buf, done_rx)
+}
+
+fn drain_bounded(
+    buf: &PipeCapture,
+    done: &mpsc::Receiver<()>,
+    deadline: Instant,
+) -> (Vec<u8>, bool) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let _ = done.recv_timeout(remaining);
+    let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *guard)
 }
 
 fn run_wrapped(
@@ -312,16 +345,8 @@ fn run_wrapped(
     let mut child: Child = cmd.spawn()?;
     let pid = child.id();
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_handle = thread::spawn(move || match stdout_pipe {
-        Some(p) => read_bounded(p, output_cap),
-        None => (Vec::new(), false),
-    });
-    let stderr_handle = thread::spawn(move || match stderr_pipe {
-        Some(p) => read_bounded(p, output_cap),
-        None => (Vec::new(), false),
-    });
+    let (stdout_buf, stdout_done) = spawn_bounded_reader(child.stdout.take(), output_cap);
+    let (stderr_buf, stderr_done) = spawn_bounded_reader(child.stderr.take(), output_cap);
 
     let mut timed_out = false;
     let status = loop {
@@ -336,8 +361,9 @@ fn run_wrapped(
         thread::sleep(Duration::from_millis(15));
     };
 
-    let (stdout_bytes, out_trunc) = stdout_handle.join().unwrap_or_default();
-    let (stderr_bytes, err_trunc) = stderr_handle.join().unwrap_or_default();
+    let drain_deadline = Instant::now() + DRAIN_GRACE;
+    let (stdout_bytes, out_trunc) = drain_bounded(&stdout_buf, &stdout_done, drain_deadline);
+    let (stderr_bytes, err_trunc) = drain_bounded(&stderr_buf, &stderr_done, drain_deadline);
     let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     Ok(SandboxOutput {
@@ -473,5 +499,29 @@ mod tests {
         assert_eq!(capped.exit_code, Some(0));
         assert!(capped.truncated);
         assert_eq!(capped.stdout.len(), 1024);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn detached_setsid_grandchild_cannot_hang_run_bash() {
+        let start = Instant::now();
+        let out = run_bash(
+            "echo before-detach; python3 -c 'import os,time; os.setsid() if os.fork()==0 else os._exit(0); time.sleep(8)'",
+            &SandboxPolicy {
+                timeout: Duration::from_millis(200),
+                ..SandboxPolicy::default()
+            },
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "run_bash hung for {elapsed:?} waiting on detached grandchild"
+        );
+        assert!(
+            out.stdout.contains("before-detach"),
+            "expected pre-detach stdout to survive drain, got {:?}",
+            out.stdout
+        );
     }
 }

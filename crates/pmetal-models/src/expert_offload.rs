@@ -1566,27 +1566,49 @@ impl OffloadedExperts {
                         .file_for_layer(next_layer)
                         .cloned()
                         .is_some_and(|file| {
-                            pf.submit_prefetch(next_layer, predicted, move |l, ex| {
-                                prefetch_packed_experts(&file, l, ex, expert_size, num_experts)
+                            pf.submit_prefetch(next_layer, predicted, move |l, ex, cancelled| {
+                                prefetch_packed_experts(
+                                    &file,
+                                    l,
+                                    ex,
+                                    expert_size,
+                                    num_experts,
+                                    cancelled,
+                                )
                             })
                         }),
                     ExpertSource::Shards(src) => {
                         let src = src.clone();
-                        pf.submit_prefetch(next_layer, predicted, move |layer_idx, experts| {
-                            let mut bytes = vec![0; experts.len() * expert_size];
-                            let slots: Vec<_> = experts.iter().copied().enumerate().collect();
-                            // SAFETY: each enumerated slot has one full writable record until read_slots returns.
-                            #[allow(unsafe_code)]
-                            unsafe {
-                                src.read_slots(layer_idx, &slots, bytes.as_mut_ptr())?
-                            };
-                            Ok(PrefetchedExpertSlab {
-                                layer_idx,
-                                experts: experts.to_vec(),
-                                expert_size,
-                                bytes,
-                            })
-                        })
+                        pf.submit_prefetch(
+                            next_layer,
+                            predicted,
+                            move |layer_idx, experts, cancelled| {
+                                let mut bytes = vec![0; experts.len() * expert_size];
+                                for (slot, expert_idx) in experts.iter().copied().enumerate() {
+                                    if cancelled.load(Ordering::Acquire) {
+                                        return Err(std::io::Error::new(
+                                            std::io::ErrorKind::Interrupted,
+                                            "prefetch cancelled",
+                                        ));
+                                    }
+                                    // SAFETY: each enumerated slot has one full writable record until read_slots returns.
+                                    #[allow(unsafe_code)]
+                                    unsafe {
+                                        src.read_slots(
+                                            layer_idx,
+                                            &[(slot, expert_idx)],
+                                            bytes.as_mut_ptr(),
+                                        )?
+                                    };
+                                }
+                                Ok(PrefetchedExpertSlab {
+                                    layer_idx,
+                                    experts: experts.to_vec(),
+                                    expert_size,
+                                    bytes,
+                                })
+                            },
+                        )
                     }
                     ExpertSource::Gguf(_) => false,
                 };
@@ -1789,6 +1811,7 @@ fn prefetch_packed_experts(
     experts: &[usize],
     expert_size: usize,
     num_experts: usize,
+    cancelled: &std::sync::atomic::AtomicBool,
 ) -> std::io::Result<PrefetchedExpertSlab> {
     let valid: Vec<usize> = experts
         .iter()
@@ -1800,6 +1823,12 @@ fn prefetch_packed_experts(
     })?;
     let mut bytes = vec![0u8; total];
     for (i, &expert_idx) in valid.iter().enumerate() {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "prefetch cancelled",
+            ));
+        }
         let offset = (expert_idx as u64)
             .checked_mul(expert_size as u64)
             .ok_or_else(|| {

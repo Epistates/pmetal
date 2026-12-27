@@ -1082,9 +1082,18 @@ fn merge_and_write_tensor(
         });
     }
 
-    if low_memory {
+    const AUTO_TILE_DELTA_BYTES: usize = 256 * 1024 * 1024;
+    let delta_bytes = rows.saturating_mul(cols).saturating_mul(8);
+    let use_tiled = low_memory || delta_bytes > AUTO_TILE_DELTA_BYTES;
+
+    if use_tiled {
         // Tiled path — only `tile_size` rows of B (or A columns) live at once.
-        let tile_size = tile_size.max(1);
+        let tile_size = if low_memory {
+            tile_size.max(1)
+        } else {
+            let max_rows = (64 * 1024 * 1024) / cols.max(1).saturating_mul(8).max(1);
+            tile_size.max(1).min(max_rows.max(1))
+        };
         let mut start = 0usize;
         while start < rows {
             let end = (start + tile_size).min(rows);

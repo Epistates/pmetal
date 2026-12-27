@@ -1,0 +1,14 @@
+{
+  "title": "Reduce ZeRO flat parameter layout allocations",
+  "objective": "Minimize requested heap bytes across ZeroLayout construction, ownership lookups, flatten, and unflatten for 1k parameters across 8 ranks while preserving exact sorted-range bijection and error rejection.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-distributed/src/zero/layout.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/dist-zero-layout/check.py",
+    "challenges/dist-zero-layout/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/dist-zero-layout/check.py"],
+  "timeoutMs": 30000
+}

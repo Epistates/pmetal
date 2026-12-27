@@ -396,20 +396,24 @@ impl GradientCompressor {
                 CompressedData::INT8 { data, scale }
             }
             QuantizationType::OneBit => {
-                // A finite mean can have a sum larger than f32::MAX. Accumulate
-                // in f64 to avoid overflow and stagnation on large gradients.
-                let mean_abs = (gradients.iter().map(|x| f64::from(x.abs())).sum::<f64>()
-                    / gradients.len().max(1) as f64) as f32;
+                // Mirror INT8: any non-finite input poisons the scale to NaN so
+                // it cannot be silently encoded as -mean_abs or flip signs on -Inf.
+                let poisoned = gradients.iter().any(|x| !x.is_finite());
                 let mut signs = vec![0u8; gradients.len().div_ceil(8)];
-                for (i, &val) in gradients.iter().enumerate() {
-                    if val > 0.0 {
-                        signs[i / 8] |= 1 << (i % 8);
+                let scale = if poisoned {
+                    f32::NAN
+                } else {
+                    for (i, &val) in gradients.iter().enumerate() {
+                        if val > 0.0 {
+                            signs[i / 8] |= 1 << (i % 8);
+                        }
                     }
-                }
-                CompressedData::OneBit {
-                    signs,
-                    scale: mean_abs,
-                }
+                    // A finite mean can have a sum larger than f32::MAX. Accumulate
+                    // in f64 to avoid overflow and stagnation on large gradients.
+                    (gradients.iter().map(|x| f64::from(x.abs())).sum::<f64>()
+                        / gradients.len().max(1) as f64) as f32
+                };
+                CompressedData::OneBit { signs, scale }
             }
         }
     }

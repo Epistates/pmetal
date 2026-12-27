@@ -344,6 +344,15 @@ audit-deps *ARGS:
 
 # ─── Benchmarks ─────────────────────────────────────────────────────
 
+# Run all standalone AptLLM Tier-1 challenge checkers (no workspace build required)
+check-challenges:
+    #!/usr/bin/env zsh
+    set -euo pipefail
+    for script in challenges/*/check.py; do
+        echo "=== $script ==="
+        python3 -I -B "$script"
+    done
+
 # Run all pmetal-metal benchmarks
 bench-metal:
     cargo bench -p pmetal-metal

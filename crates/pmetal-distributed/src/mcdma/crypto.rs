@@ -1,3 +1,6 @@
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Mutex;
+
 use crate::error::{DistributedError, DistributedResult};
 use crate::link_recovery::LinkEpoch;
 use crate::secret::ClusterSecret;
@@ -18,6 +21,149 @@ const MCDMA_STRIPE_MAGIC: [u8; 4] = *b"PMMC";
 const NOISE_TAG_LEN: usize = 16;
 const NOISE_MAX_MSG: usize = 65_535;
 const STRIPE_HEADER_LEN: usize = 4 + 8 + 8 + 4 + 4 + 4 + 4 + 16 + 32; // 84 bytes
+const MAX_SENT_NONCES: usize = 1 << 20;
+const MAX_REPLAY_TRANSFERS: u64 = 1024;
+const REPLAY_STRIPE_WORDS: usize = 16; // 1024-bit sliding stripe window per transfer
+const REPLAY_STRIPE_WINDOW: u32 = (REPLAY_STRIPE_WORDS as u32) * 64;
+
+#[derive(Debug, Clone)]
+struct TransferReplayState {
+    epoch: u64,
+    max_stripe: u32,
+    bitmap: [u64; REPLAY_STRIPE_WORDS],
+}
+
+impl TransferReplayState {
+    fn new(epoch: u64, stripe_idx: u32) -> Self {
+        let mut bitmap = [0u64; REPLAY_STRIPE_WORDS];
+        bitmap[0] = 1;
+        Self {
+            epoch,
+            max_stripe: stripe_idx,
+            bitmap,
+        }
+    }
+
+    fn shift_left(&mut self, shift: u32) {
+        if shift == 0 {
+            return;
+        }
+        if shift >= REPLAY_STRIPE_WINDOW {
+            self.bitmap = [0u64; REPLAY_STRIPE_WORDS];
+            return;
+        }
+        let word_shift = (shift / 64) as usize;
+        let bit_shift = shift % 64;
+        for i in (0..REPLAY_STRIPE_WORDS).rev() {
+            if i < word_shift {
+                self.bitmap[i] = 0;
+            } else {
+                let mut val = self.bitmap[i - word_shift] << bit_shift;
+                if bit_shift > 0 && i > word_shift {
+                    val |= self.bitmap[i - word_shift - 1] >> (64 - bit_shift);
+                }
+                self.bitmap[i] = val;
+            }
+        }
+    }
+
+    fn check(&self, stripe_idx: u32) -> DistributedResult<()> {
+        if stripe_idx > self.max_stripe {
+            return Ok(());
+        }
+        let diff = self.max_stripe - stripe_idx;
+        if diff >= REPLAY_STRIPE_WINDOW {
+            return Err(DistributedError::Auth(format!(
+                "MCDMA stripe {stripe_idx} fell outside replay window (max {})",
+                self.max_stripe
+            )));
+        }
+        let word = (diff / 64) as usize;
+        let bit = diff % 64;
+        if (self.bitmap[word] & (1u64 << bit)) != 0 {
+            return Err(DistributedError::Auth(format!(
+                "MCDMA stripe replay detected (stripe_idx {stripe_idx})"
+            )));
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, epoch: u64, stripe_idx: u32) {
+        self.epoch = self.epoch.max(epoch);
+        if stripe_idx > self.max_stripe {
+            let shift = stripe_idx - self.max_stripe;
+            self.shift_left(shift);
+            self.max_stripe = stripe_idx;
+            self.bitmap[0] |= 1;
+        } else {
+            let diff = self.max_stripe - stripe_idx;
+            if diff < REPLAY_STRIPE_WINDOW {
+                self.bitmap[(diff / 64) as usize] |= 1u64 << (diff % 64);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct StripeReplayWindow {
+    pruned_epoch: u64,
+    highest_transfer_id: Option<u64>,
+    transfers: BTreeMap<u64, TransferReplayState>,
+}
+
+impl StripeReplayWindow {
+    fn prune_epoch(&mut self, min_epoch: u64) {
+        if min_epoch > self.pruned_epoch {
+            self.transfers.retain(|_, state| state.epoch >= min_epoch);
+            self.pruned_epoch = min_epoch;
+        }
+    }
+
+    fn check(
+        &mut self,
+        min_epoch: u64,
+        transfer_id: u64,
+        stripe_idx: u32,
+    ) -> DistributedResult<()> {
+        self.prune_epoch(min_epoch);
+        if let Some(hi) = self.highest_transfer_id
+            && hi >= MAX_REPLAY_TRANSFERS
+            && transfer_id < hi - (MAX_REPLAY_TRANSFERS - 1)
+        {
+            return Err(DistributedError::Auth(format!(
+                "MCDMA transfer {transfer_id} fell outside replay window (highest {hi})"
+            )));
+        }
+        if let Some(state) = self.transfers.get(&transfer_id) {
+            state.check(stripe_idx)?;
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, epoch: u64, transfer_id: u64, stripe_idx: u32) {
+        if let Some(state) = self.transfers.get_mut(&transfer_id) {
+            state.record(epoch, stripe_idx);
+        } else {
+            self.transfers
+                .insert(transfer_id, TransferReplayState::new(epoch, stripe_idx));
+        }
+        let hi = match self.highest_transfer_id {
+            Some(prev) => prev.max(transfer_id),
+            None => transfer_id,
+        };
+        self.highest_transfer_id = Some(hi);
+        if hi >= MAX_REPLAY_TRANSFERS {
+            let cutoff = hi - (MAX_REPLAY_TRANSFERS - 1);
+            while let Some((&oldest, _)) = self.transfers.first_key_value() {
+                if oldest < cutoff {
+                    self.transfers.pop_first();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
 
 /// Authenticated peer descriptor exchanged inside the Noise `NNpsk0` handshake.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -143,6 +289,8 @@ pub struct McdmaSession {
     mac_key: [u8; 32],
     local_hello: McdmaBootstrapHello,
     peer_hello: McdmaBootstrapHello,
+    sent_nonces: Mutex<HashSet<u64>>,
+    replay: Mutex<StripeReplayWindow>,
 }
 
 impl std::fmt::Debug for McdmaSession {
@@ -215,6 +363,20 @@ impl McdmaSession {
             )));
         }
         let nonce = Self::stripe_nonce(transfer_id, stripe_idx)?;
+        {
+            let mut sent = self.sent_nonces.lock().unwrap_or_else(|e| e.into_inner());
+            if sent.contains(&nonce) {
+                return Err(DistributedError::Protocol(format!(
+                    "MCDMA nonce reuse rejected for (transfer_id={transfer_id}, stripe_idx={stripe_idx})"
+                )));
+            }
+            if sent.len() >= MAX_SENT_NONCES {
+                return Err(DistributedError::Protocol(
+                    "MCDMA session nonce tracking capacity exhausted; re-bootstrap session".into(),
+                ));
+            }
+            sent.insert(nonce);
+        }
         let mut ct = vec![0u8; plain.len() + NOISE_TAG_LEN];
         let ct_len = self
             .transport
@@ -323,6 +485,10 @@ impl McdmaSession {
         ]) as usize;
 
         let nonce = Self::stripe_nonce(transfer_id, stripe_idx)?;
+        {
+            let mut replay = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+            replay.check(min_epoch, transfer_id, stripe_idx)?;
+        }
         let mut plain = vec![0u8; ct.len()];
         let n = self
             .transport
@@ -338,6 +504,10 @@ impl McdmaSession {
             return Err(DistributedError::Protocol(format!(
                 "MCDMA stripe plaintext length mismatch: declared {declared_plain_len}, decrypted {n}"
             )));
+        }
+        {
+            let mut replay = self.replay.lock().unwrap_or_else(|e| e.into_inner());
+            replay.record(epoch, transfer_id, stripe_idx);
         }
 
         Ok(DecodedStripe {
@@ -409,6 +579,8 @@ impl McdmaBootstrapInitiator {
             mac_key,
             local_hello: self.local_hello,
             peer_hello,
+            sent_nonces: Mutex::new(HashSet::new()),
+            replay: Mutex::new(StripeReplayWindow::default()),
         })
     }
 }
@@ -454,6 +626,8 @@ pub fn accept_mcdma_bootstrap(
             mac_key,
             local_hello,
             peer_hello,
+            sent_nonces: Mutex::new(HashSet::new()),
+            replay: Mutex::new(StripeReplayWindow::default()),
         },
     ))
 }

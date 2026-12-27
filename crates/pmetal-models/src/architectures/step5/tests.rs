@@ -59,12 +59,20 @@ fn parses_step5_preview_config_with_sliding_window_and_moe_layers_enum() {
     cfg.validate().unwrap();
     assert_eq!(cfg.num_experts, 64);
     assert_eq!(cfg.num_experts_per_tok, 6);
-    assert!(!cfg.use_moe_at(0));
-    assert!(!cfg.use_moe_at(1));
-    assert!(cfg.use_moe_at(2));
+    assert!(!cfg.try_use_moe_at(0).unwrap());
+    assert!(!cfg.try_use_moe_at(1).unwrap());
+    assert!(cfg.try_use_moe_at(2).unwrap());
     assert_eq!(cfg.sliding_window_for(0), Some(4096));
     assert_eq!(cfg.sliding_window_for(1), Some(4096));
     assert_eq!(cfg.sliding_window_for(2), None); // (2 + 1) % 3 == 0 -> full attention
+}
+
+#[test]
+fn invalid_moe_layers_enum_surfaces_error() {
+    let mut cfg = tiny_step5_config();
+    cfg.moe_layers_enum = Some("0,bad".to_string());
+    assert!(cfg.try_use_moe_at(0).is_err());
+    assert!(cfg.validate().is_err());
 }
 
 #[test]

@@ -1,0 +1,14 @@
+{
+  "title": "Reduce Hungarian assignment heap allocations",
+  "objective": "Minimize requested heap bytes across hungarian and hungarian_max_weight on square, negative, tie-heavy, and sparse non-finite cost matrices (N=4..64) while preserving exact bijection, optimality, and non-finite penalty semantics.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-merge/src/hungarian.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/merge-hungarian-align/check.py",
+    "challenges/merge-hungarian-align/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/merge-hungarian-align/check.py"],
+  "timeoutMs": 30000
+}

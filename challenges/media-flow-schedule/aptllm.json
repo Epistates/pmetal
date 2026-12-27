@@ -1,0 +1,14 @@
+{
+  "title": "Reduce flow-matching schedule heap allocations",
+  "objective": "Minimize requested heap bytes across calculate_dynamic_shift, resolve_effective_shift, and build_flow_schedule for diverse step counts, resolutions, and shifts while preserving exact analytical sigmas, timesteps, strict monotonicity, endpoints, and fail-closed errors.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-image/src/flow_schedule.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/media-flow-schedule/check.py",
+    "challenges/media-flow-schedule/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/media-flow-schedule/check.py"],
+  "timeoutMs": 30000
+}

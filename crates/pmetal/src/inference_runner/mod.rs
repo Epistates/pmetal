@@ -683,6 +683,12 @@ impl InferenceRunner {
                 "No bundled Qwen MTP weights found. Supply a compatible --mtp-model checkpoint or omit --mtp.",
             ));
         }
+        if config.auto_layers && config.resident_layers.is_some() {
+            return Err(Exception::custom(
+                "choose either --auto-layers or --resident-layers",
+            ));
+        }
+        let layer_offload = config.auto_layers || config.resident_layers.is_some();
         let engine_request = crate::native_inference::EngineRequest {
             lora: config.lora_path.is_some(),
             fp8: config.fp8,
@@ -694,13 +700,9 @@ impl InferenceRunner {
             loop_layers: config.loop_layers.is_some(),
             pld: config.pld,
             thinking_budget: config.thinking_budget.is_some(),
+            isq_active: config.isq.is_active(),
+            layer_offload,
         };
-        if config.auto_layers && config.resident_layers.is_some() {
-            return Err(Exception::custom(
-                "choose either --auto-layers or --resident-layers",
-            ));
-        }
-        let layer_offload = config.auto_layers || config.resident_layers.is_some();
         if layer_offload
             && ((has_media && detected_arch != Some(ModelArchitecture::MuseGlimmer))
                 || mtp_requested
@@ -720,14 +722,11 @@ impl InferenceRunner {
                 "isq requires a resident dynamic model without FP8 or LoRA",
             ));
         }
-        // Native-only runners have no mutable weight graph for ISQ.
-        let native_bridge_info = if config.isq.is_active()
-            || layer_offload
-            || has_media
-                && matches!(
-                    detected_arch,
-                    Some(ModelArchitecture::Gemma4 | ModelArchitecture::Qwen4Exp)
-                ) {
+        let native_bridge_info = if has_media
+            && matches!(
+                detected_arch,
+                Some(ModelArchitecture::Gemma4 | ModelArchitecture::Qwen4Exp)
+            ) {
             None
         } else {
             crate::native_inference::load_native_runtime_info(model_path, &engine_request)

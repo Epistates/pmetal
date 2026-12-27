@@ -1,0 +1,14 @@
+{
+  "title": "Minimize GGUF MXFP4/UE4M3 codec IR work",
+  "objective": "Minimize deterministic LLVM IR instruction count for e8m0_to_fp32_half, ue4m3_to_fp32, fp32_to_ue4m3, and best_index_mxfp4 while preserving bit-exact scale conversion, E4M3FN exp=15 clamping, tie-breaking, and zero heap allocations.",
+  "metric": "Reachable LLVM IR work units",
+  "solution": "crates/pmetal-gguf/src/fp4.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/gguf-fp4-codec/check.py",
+    "challenges/gguf-fp4-codec/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/gguf-fp4-codec/check.py"],
+  "timeoutMs": 30000
+}

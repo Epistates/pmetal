@@ -146,12 +146,19 @@ impl InferenceEngine {
     ///
     /// `context_length_exceeded` when the prompt alone fills the context.
     pub fn room_after(&self, prompt_len: usize) -> ServeResult<usize> {
+        Self::room_after_in_context(prompt_len, self.effective_context_limit())
+    }
+
+    fn effective_context_limit(&self) -> usize {
         // The ANE engine is compiled for a context of at most
         // `--ane-max-seq-len` tokens.
-        let context = match self.backend {
+        match self.backend {
             PreferredGenerationBackend::Ane => self.context_tokens.min(self.ane_max_seq_len),
             PreferredGenerationBackend::Gpu => self.context_tokens,
-        };
+        }
+    }
+
+    pub(crate) fn room_after_in_context(prompt_len: usize, context: usize) -> ServeResult<usize> {
         if prompt_len >= context {
             return Err(ServeError::ContextLength(format!(
                 "This model's maximum context length is {context} tokens. However, your messages \
@@ -326,18 +333,23 @@ impl InferenceEngine {
             Vision::Glimmer(tokens) => {
                 let tokens = *tokens;
                 let path = self.model_path.clone();
-                let (text, items) = tokio::task::spawn_blocking(move || {
-                    use pmetal_data::glimmer_image::GlimmerMedia;
-                    let items = crate::media::decode_glimmer_media(&sources, &path, tokens)?;
-                    let expanded = GlimmerMedia::expand(&text, &items)
+                let (text, plan) = tokio::task::spawn_blocking(move || {
+                    let plan = crate::media::plan_glimmer_media(&sources, &path, tokens)?;
+                    let expanded = plan
+                        .expand(&text)
                         .map_err(|e| ServeError::BadRequest(e.to_string()))?;
-                    Ok::<_, ServeError>((expanded, items))
+                    Ok::<_, ServeError>((expanded, plan))
                 })
                 .await
                 .map_err(|e| ServeError::Internal(e.to_string()))??;
                 let ids = self.tokenize(&text)?;
-                pmetal_data::glimmer_image::GlimmerMedia::validate_prompt(&items, tokens, &ids)
-                    .map_err(|e| ServeError::BadRequest(e.to_string()))?;
+                // Check token layout and context budget BEFORE decoding any selected RGB pixels.
+                let plan = plan.admit(tokens, &ids, self.effective_context_limit())?;
+                let items = tokio::task::spawn_blocking(move || {
+                    crate::media::decode_glimmer_selected(plan)
+                })
+                .await
+                .map_err(|e| ServeError::Internal(e.to_string()))??;
                 (ids, PromptMedia::Glimmer { items })
             }
             Vision::Inkling2 { processor } => {

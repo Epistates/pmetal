@@ -262,6 +262,8 @@ impl WhisperAsr {
                 .reshape(&[self.model.config.vocab_size as i32])
                 .as_dtype(Dtype::Float32.as_i32());
             step_logits.eval();
+            pmetal_runtime::check_unobserved_error()
+                .map_err(pmetal_runtime::compat::Exception::from)?;
             let slice = step_logits.as_slice::<f32>();
             let mut best_id = 0u32;
             let mut best_val = f32::NEG_INFINITY;

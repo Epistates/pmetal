@@ -1,0 +1,18 @@
+{
+  "title": "Minimize ANE FP16 preflight scan cost",
+  "objective": "Minimize element inspections and heap allocations in analyze_fp16_compatibility and weight scaling while preserving NaN/Inf detection and exact fp16-friendly alpha rounding.",
+  "metric": "Scan work and allocations",
+  "solution": "crates/pmetal-metal/src/ane/fp16_preflight.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/ane-fp16-preflight/check.py",
+    "challenges/ane-fp16-preflight/probe.rs"
+  ],
+  "direction": "min",
+  "criteria": [
+    { "name": "alloc_bytes", "direction": "min", "weight": 1, "max": 0 },
+    { "name": "max_rel_err", "direction": "min", "weight": 0, "max": 1e-6 }
+  ],
+  "evaluate": ["python3", "-I", "-B", "challenges/ane-fp16-preflight/check.py"],
+  "timeoutMs": 30000
+}

@@ -1996,8 +1996,29 @@ impl DFlashTarget for DynamicModel {
         if rejected == 0 {
             return Ok(());
         }
-        if let Self::Qwen4Exp(model) = self {
-            if let (Some(mamba), Some(snaps)) = (mamba_cache.as_deref_mut(), mamba_snapshots) {
+        if let (Some(mamba), Some(snaps)) = (mamba_cache.as_deref_mut(), mamba_snapshots) {
+            // Hybrid architectures without `GdnVerifyInputs` capture (Qwen4Exp,
+            // Lfm2, Lfm2Moe, Lfm3, MiniMaxM3, or any stateful hybrid target
+            // whose capture produced no GDN inputs) must restore the pre-verify
+            // snapshot, roll back the entire verify block in KVCache, and replay
+            // the accepted prefix so recurrent/conv state stays synced with KV.
+            let needs_snapshot_replay = matches!(
+                self,
+                Self::Qwen4Exp(_)
+                    | Self::Lfm2(_)
+                    | Self::Lfm2Moe(_)
+                    | Self::Lfm3(_)
+                    | Self::MiniMaxM3(_)
+            ) || (accepted_inputs > 0
+                && capture.gdn_inputs.is_empty()
+                && snaps.iter().enumerate().any(|(i, s)| {
+                    s.conv_state.is_some()
+                        || s.ssm_state.is_some()
+                        || mamba
+                            .get(i)
+                            .is_some_and(|e| e.conv_state.is_some() || e.ssm_state.is_some())
+                }));
+            if needs_snapshot_replay {
                 for (layer_idx, entry_snap) in snaps.iter().enumerate() {
                     if let Some(entry) = mamba.get_mut(layer_idx) {
                         entry.restore(entry_snap);
@@ -2006,12 +2027,13 @@ impl DFlashTarget for DynamicModel {
                 let removed = kv_cache.rollback(block.len());
                 if removed != block.len() {
                     return Err(Exception::custom(format!(
-                        "DFlash Qwen4Exp rollback expected {} tokens, got {removed}",
+                        "DFlash {:?} rollback expected {} tokens, got {removed}",
+                        self.architecture(),
                         block.len()
                     )));
                 }
                 if accepted_inputs > 0 {
-                    let _ = model.forward_with_cache_last(
+                    let _ = self.forward_with_hybrid_cache_last(
                         &array_from_row(&block[..accepted_inputs]),
                         None,
                         Some(kv_cache),
@@ -2471,6 +2493,127 @@ mod tests {
         assert!(
             tree.metrics.total_drafted > 0,
             "tree verify must propose draft tree nodes instead of bypassing ddtree"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn dynamic_model_lfm3_partial_rejection_matches_sequential_forward() {
+        use crate::architectures::lfm3::{Lfm3Config, Lfm3ForCausalLM};
+
+        let cfg = Lfm3Config {
+            model_type: "lfm3".to_string(),
+            vocab_size: 32,
+            hidden_size: 16,
+            intermediate_size: 32,
+            num_hidden_layers: 3,
+            num_attention_heads: 4,
+            num_key_value_heads: Some(2),
+            head_dim: Some(4),
+            max_position_embeddings: 64,
+            norm_eps: 1e-5,
+            tie_word_embeddings: true,
+            conv_bias: false,
+            conv_l_cache: 3,
+            layer_types: Some(vec![
+                "conv".to_string(),
+                "sliding_attention".to_string(),
+                "full_attention".to_string(),
+            ]),
+            sliding_window: Some(8),
+            use_sandwich_norm: true,
+            rope_parameters: None,
+            rope_theta: Some(10_000.0),
+        };
+        let mut target = DynamicModel::Lfm3(Lfm3ForCausalLM::new(cfg).unwrap());
+
+        let prompt = [1u32, 3, 5];
+        let block = [7u32, 9, 11, 13];
+        let accepted_inputs = 2usize;
+        let next_tok = [15u32];
+
+        // Ground truth: prefill prompt, advance only accepted_inputs, then next_tok.
+        let mut ref_kv = target.make_kv_cache(32);
+        let mut ref_mamba = target.make_mamba_cache().unwrap();
+        let _ = target
+            .forward_with_hybrid_cache_last(
+                &array_from_row(&prompt),
+                None,
+                Some(&mut ref_kv),
+                Some(&mut ref_mamba),
+            )
+            .unwrap();
+        let _ = target
+            .forward_with_hybrid_cache_last(
+                &array_from_row(&block[..accepted_inputs]),
+                None,
+                Some(&mut ref_kv),
+                Some(&mut ref_mamba),
+            )
+            .unwrap();
+        let mut expected = target
+            .forward_with_hybrid_cache_last(
+                &array_from_row(&next_tok),
+                None,
+                Some(&mut ref_kv),
+                Some(&mut ref_mamba),
+            )
+            .unwrap();
+        expected.eval();
+
+        // Speculative path: prefill prompt, verify full block, rollback partial reject, then next_tok.
+        let mut kv = target.make_kv_cache(32);
+        let mut mamba = target.make_mamba_cache().unwrap();
+        let _ = target
+            .forward_with_hybrid_cache_last(
+                &array_from_row(&prompt),
+                None,
+                Some(&mut kv),
+                Some(&mut mamba),
+            )
+            .unwrap();
+        let snaps = mamba.snapshot();
+        let mut capture = SpecCapture::with_layers(vec![]);
+        let _ = target
+            .forward_with_capture(
+                &array_from_row(&block),
+                None,
+                Some(&mut kv),
+                Some(&mut mamba),
+                &mut capture,
+            )
+            .unwrap();
+        target
+            .rollback_hybrid_rejected(
+                &mut kv,
+                Some(&mut mamba),
+                Some(&snaps),
+                &mut capture,
+                &block,
+                accepted_inputs,
+            )
+            .unwrap();
+        assert_eq!(kv.seq_len(), prompt.len() + accepted_inputs);
+        let mut got = target
+            .forward_with_hybrid_cache_last(
+                &array_from_row(&next_tok),
+                None,
+                Some(&mut kv),
+                Some(&mut mamba),
+            )
+            .unwrap();
+        got.eval();
+
+        let exp_vals = expected.to_f32_vec(32).unwrap();
+        let got_vals = got.to_f32_vec(32).unwrap();
+        let max_diff = exp_vals
+            .iter()
+            .zip(&got_vals)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "Lfm3 partial rejection desynced recurrent/KV state: max_diff={max_diff}"
         );
     }
 }

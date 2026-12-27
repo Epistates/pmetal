@@ -1,0 +1,14 @@
+{
+  "title": "Reduce PLD suffix index allocations",
+  "objective": "Minimize requested heap bytes across IndexedSuffixDrafter, PromptLookupDrafter, prompt_3gram_repetition_score, should_enable_pld_for_prompt, and PldBackoff while preserving exact longest-first suffix matches, corroboration rules, ring eviction, repetition scores, and exponential backoff.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-models/src/pld_index.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/pld-suffix-index/check.py",
+    "challenges/pld-suffix-index/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/pld-suffix-index/check.py"],
+  "timeoutMs": 30000
+}

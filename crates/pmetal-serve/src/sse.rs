@@ -8,6 +8,17 @@
 
 use std::sync::Arc;
 
+/// Start looking for a confirmed prefix after this many tokens ending in U+FFFD.
+const MAX_FFFD_HOLD_TOKENS: usize = 8;
+
+/// Maximum number of tokens buffered in a `HarmonyDecoder` header before
+/// discarding the oversized message.
+const MAX_HARMONY_HEADER_TOKENS: usize = 256;
+
+/// Maximum bytes buffered in a `HarmonyDecoder` function call body before
+/// discarding the oversized message.
+const MAX_HARMONY_CALL_TEXT_BYTES: usize = 256 * 1024;
+
 /// Stateful decoder that turns a per-token event stream into UTF-8-safe
 /// text deltas.
 ///
@@ -55,7 +66,7 @@ pub struct IncrementalDecoder<Aux = ()> {
     context_len: usize,
     raw_bytes: bool,
     /// Per-token aux payloads waiting for their emission boundary.
-    pending_aux: Vec<Aux>,
+    pending_aux: Vec<(usize, Aux)>,
 }
 
 impl<Aux> IncrementalDecoder<Aux> {
@@ -92,15 +103,26 @@ impl<Aux> IncrementalDecoder<Aux> {
     /// mid-codepoint, returns an empty string + empty Vec — the aux is
     /// queued and will drain on a later boundary.
     fn push_with_aux(&mut self, token_id: u32, aux: Option<Aux>) -> (String, Vec<Aux>) {
+        let index = self.buffer.len() - self.context_len;
         self.buffer.push(token_id);
         if let Some(value) = aux {
-            self.pending_aux.push(value);
+            self.pending_aux.push((index, value));
         }
         let text = self.consume_newly_decoded(false);
         if text.is_empty() {
             (text, Vec::new())
         } else {
-            (text, std::mem::take(&mut self.pending_aux))
+            let emitted = index + 1 - (self.buffer.len() - self.context_len);
+            let split = self.pending_aux.partition_point(|(i, _)| *i < emitted);
+            let ready = self
+                .pending_aux
+                .drain(..split)
+                .map(|(_, value)| value)
+                .collect();
+            for (i, _) in &mut self.pending_aux {
+                *i -= emitted;
+            }
+            (text, ready)
         }
     }
 
@@ -117,7 +139,7 @@ impl<Aux> IncrementalDecoder<Aux> {
     /// terminal Done event so no payload is silently dropped.
     pub fn flush_aux(&mut self) -> (String, Vec<Aux>) {
         let text = self.consume_newly_decoded(true);
-        let aux = std::mem::take(&mut self.pending_aux);
+        let aux = self.pending_aux.drain(..).map(|(_, value)| value).collect();
         (text, aux)
     }
 
@@ -131,8 +153,7 @@ impl<Aux> IncrementalDecoder<Aux> {
     }
 
     /// The text the window adds to what was emitted, advancing the window
-    /// past it. A window that ends in a partial codepoint (U+FFFD) adds
-    /// nothing until `flush`.
+    /// past it. Hold any potentially incomplete trailing codepoint until confirmed.
     fn consume_newly_decoded(&mut self, flush: bool) -> String {
         if self.context_len == self.buffer.len() {
             return String::new();
@@ -143,22 +164,45 @@ impl<Aux> IncrementalDecoder<Aux> {
             self.decode(&self.buffer[..self.context_len]).len()
         };
         let mut window = self.decode(&self.buffer);
-        if window.len() <= emitted_len
-            || !window.is_char_boundary(emitted_len)
-            || (!flush && window.ends_with('\u{fffd}'))
-        {
+        let pending_tokens = self.buffer.len() - self.context_len;
+        if window.len() <= emitted_len || !window.is_char_boundary(emitted_len) {
             return String::new();
         }
-        // Raw byte decoders need no prior context after a complete character.
-        // A trailing replacement character still waits for more bytes above.
+        let mut end = self.buffer.len();
+        if !flush && window.ends_with('\u{fffd}') {
+            if pending_tokens < MAX_FFFD_HOLD_TOKENS {
+                return String::new();
+            }
+            // The last replacement may still be the start of a multibyte
+            // character. Keep at least four tokens of lookahead. Only emit
+            // at a token boundary whose decoded prefix is already confirmed.
+            let mut confirmed = false;
+            for tail in 4..=7 {
+                let split = self.buffer.len() - tail;
+                let prefix = self.decode(&self.buffer[..split]);
+                if prefix.len() > emitted_len
+                    && prefix.len() < window.len()
+                    && window.starts_with(&prefix)
+                    && (!self.raw_bytes
+                        || self.decode(&self.buffer[split..]) == window[prefix.len()..])
+                {
+                    end = split;
+                    window.truncate(prefix.len());
+                    confirmed = true;
+                    break;
+                }
+            }
+            if !confirmed {
+                return String::new();
+            }
+        }
         if self.raw_bytes {
-            self.buffer.clear();
+            self.buffer.drain(..end);
             return window;
         }
-        // Keep exactly the tokens behind this emission for the next step.
-        // Reuse both the token allocation and the decoded string.
+        // Keep the emitted tokens as decoder context, followed by any tail.
         self.buffer.drain(..self.context_len);
-        self.context_len = self.buffer.len();
+        self.context_len = end - self.context_len;
         window.drain(..emitted_len);
         window
     }
@@ -273,6 +317,8 @@ enum HarmonyState {
     Header,
     /// Inside a message's body.
     Body,
+    /// Oversized metadata or tool arguments must never become an answer.
+    Discard,
     /// After a message's end, before the next.
     Between,
 }
@@ -379,7 +425,14 @@ impl<Aux> HarmonyDecoder<Aux> {
                 delta.content = trim_channel_start(text, &mut self.answer_started);
                 delta.aux = aux;
             }
-            HarmonyBody::Call(_) => self.call_text.push_str(&text),
+            HarmonyBody::Call(_) => {
+                if self.call_text.len().saturating_add(text.len()) > MAX_HARMONY_CALL_TEXT_BYTES {
+                    self.call_text.clear();
+                    self.state = HarmonyState::Discard;
+                } else {
+                    self.call_text.push_str(&text);
+                }
+            }
             HarmonyBody::Ignored => {}
         }
     }
@@ -414,6 +467,10 @@ impl<Aux> HarmonyDecoder<Aux> {
             self.end_message(&mut delta);
             self.header.clear();
             self.state = HarmonyState::Header;
+        } else if self.state == HarmonyState::Discard {
+            if self.ends.contains(&token) {
+                self.state = HarmonyState::Between;
+            }
         } else if Some(token) == self.message {
             let header = std::mem::take(&mut self.header);
             let kind = if self.state == HarmonyState::Header {
@@ -428,13 +485,19 @@ impl<Aux> HarmonyDecoder<Aux> {
             self.state = HarmonyState::Between;
         } else {
             match self.state {
-                HarmonyState::Header => self.header.push(token),
+                HarmonyState::Header => {
+                    self.header.push(token);
+                    if self.header.len() > MAX_HARMONY_HEADER_TOKENS {
+                        self.header.clear();
+                        self.state = HarmonyState::Discard;
+                    }
+                }
                 HarmonyState::Fresh => {
                     self.open_body(HarmonyBody::Content);
                     self.feed(token, aux, &mut delta);
                 }
                 HarmonyState::Body => self.feed(token, aux, &mut delta),
-                HarmonyState::Role | HarmonyState::Between => {}
+                HarmonyState::Role | HarmonyState::Between | HarmonyState::Discard => {}
             }
         }
         delta
@@ -712,5 +775,101 @@ mod tests {
         let mut keeping: IncrementalDecoder =
             IncrementalDecoder::new(Arc::clone(&tok)).keeping_special_tokens(true);
         assert_eq!(keeping.push(special), "<tool_call>");
+    }
+
+    #[test]
+    fn contextual_decoder_does_not_stall_on_repeated_replacement_tokens() {
+        let tok = Arc::new(byte_level_bpe(&[], &[], None));
+        let mut decoder: IncrementalDecoder = IncrementalDecoder::new(Arc::clone(&tok));
+        decoder.raw_bytes = false;
+        let bad = byte_token(&tok, 0xff);
+        let mut emitted = String::new();
+        for _ in 0..32 {
+            emitted.push_str(&decoder.push(bad));
+            assert!(
+                decoder.buffer.len() - decoder.context_len < MAX_FFFD_HOLD_TOKENS,
+                "pending replacement tokens grew unbounded"
+            );
+        }
+        assert!(
+            !emitted.is_empty(),
+            "contextual decoder stalled forever on literal U+FFFD tokens"
+        );
+        emitted.push_str(&decoder.flush());
+        assert_eq!(emitted.chars().count(), 32);
+    }
+
+    #[test]
+    fn repeated_replacements_preserve_partial_utf8_and_aux() {
+        let tok = Arc::new(byte_level_bpe(&[], &[], None));
+        for raw in [false, true] {
+            let mut decoder = IncrementalDecoder::new(Arc::clone(&tok));
+            decoder.raw_bytes = raw;
+            let bytes = [vec![0xff; 7], "🦀".as_bytes().to_vec()].concat();
+            let mut text = String::new();
+            let mut payloads = Vec::new();
+            for (i, byte) in bytes.into_iter().enumerate() {
+                let (part, aux) = decoder.push_with_aux(byte_token(&tok, byte), Some(i));
+                if i < 10 {
+                    assert!(aux.iter().all(|&index| index < 7));
+                }
+                text.push_str(&part);
+                payloads.extend(aux);
+            }
+            assert_eq!(text, "�".repeat(7) + "🦀");
+            assert_eq!(payloads, (0..11).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn harmony_decoder_bounds_unterminated_header_and_call_text() {
+        let tok = Arc::new(byte_level_bpe(
+            &[],
+            &["<|start|>", "<|channel|>", "<|message|>", "<|call|>"],
+            None,
+        ));
+        let channel = tok.inner().token_to_id("<|channel|>").unwrap();
+        let message = tok.inner().token_to_id("<|message|>").unwrap();
+        let a_tok = byte_token(&tok, b'a');
+
+        // Unterminated header caps at MAX_HARMONY_HEADER_TOKENS.
+        let mut dec: HarmonyDecoder = HarmonyDecoder::new(Arc::clone(&tok));
+        let _ = dec.push_with_aux(channel, None);
+        let mut content = String::new();
+        for _ in 0..(MAX_HARMONY_HEADER_TOKENS + 64) {
+            content.push_str(&dec.push_with_aux(a_tok, None).content);
+            assert!(dec.header.len() <= MAX_HARMONY_HEADER_TOKENS);
+        }
+        content.push_str(&dec.flush_aux().content);
+        assert!(content.is_empty());
+        assert!(dec.push_with_aux(message, None).content.is_empty());
+        assert!(dec.push_with_aux(a_tok, None).content.is_empty());
+
+        // Unterminated call body caps at MAX_HARMONY_CALL_TEXT_BYTES.
+        let mut dec: HarmonyDecoder = HarmonyDecoder::new(Arc::clone(&tok));
+        let _ = dec.push_with_aux(channel, None);
+        for id in tok.encode("commentary to=functions.huge").unwrap() {
+            let _ = dec.push_with_aux(id, None);
+        }
+        let _ = dec.push_with_aux(message, None);
+        let mut leaked = String::new();
+        let mut calls = 0usize;
+        for _ in 0..(MAX_HARMONY_CALL_TEXT_BYTES + 16) {
+            let delta = dec.push_with_aux(a_tok, None);
+            leaked.push_str(&delta.content);
+            calls += delta.calls.len();
+            assert!(dec.call_text.len() <= MAX_HARMONY_CALL_TEXT_BYTES);
+        }
+        let tail = dec.flush_aux();
+        leaked.push_str(&tail.content);
+        calls += tail.calls.len();
+        assert_eq!(calls, 0);
+        assert!(leaked.is_empty());
+        let _ = dec.push_with_aux(channel, None);
+        for id in tok.encode("final").unwrap() {
+            let _ = dec.push_with_aux(id, None);
+        }
+        let _ = dec.push_with_aux(message, None);
+        assert_eq!(dec.push_with_aux(a_tok, None).content, "a");
     }
 }

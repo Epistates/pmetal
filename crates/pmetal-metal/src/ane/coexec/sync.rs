@@ -1,11 +1,11 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{msg_send, sel};
-use objc2_metal::{MTLCommandBuffer, MTLDevice};
+use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLDevice};
 
 use crate::ane::iosurface::IoSurface;
 use crate::buffer::MetalBuffer;
@@ -31,6 +31,8 @@ pub struct CoExecSurface {
     cols: usize,
     /// Number of elements per column (spatial axis `S` of `[C, S]`).
     inner_dim: usize,
+    /// Set if a handoff timed out so callers cannot silently reuse this surface.
+    poisoned: AtomicBool,
 }
 
 impl CoExecSurface {
@@ -60,7 +62,28 @@ impl CoExecSurface {
             surface,
             cols,
             inner_dim,
+            poisoned: AtomicBool::new(false),
         })
+    }
+
+    /// Whether this surface was quarantined after a GPU handoff timeout.
+    #[inline]
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_poisoned(&self) {
+        self.poisoned.store(true, Ordering::Release);
+    }
+
+    fn ensure_not_poisoned(&self) -> Result<()> {
+        if self.is_poisoned() {
+            return Err(MetalError::ExecutionFailed(
+                "CoExecSurface quarantined after GPU handoff timeout".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// Number of logical columns (`C`).
@@ -100,6 +123,7 @@ impl CoExecSurface {
 
     /// Write full `[cols, inner_dim]` `f32` matrix into the shared surface.
     pub fn write_all_f32(&self, data: &[f32]) -> Result<()> {
+        self.ensure_not_poisoned()?;
         let expected = self.logical_len();
         if data.len() != expected {
             return Err(MetalError::BufferSizeMismatch {
@@ -127,6 +151,7 @@ impl CoExecSurface {
 
     /// Read a single [`ColumnSlice`] of `[slice.len, inner_dim]` `f32` elements.
     pub fn read_slice_f32(&self, slice: &ColumnSlice, dst: &mut [f32]) -> Result<()> {
+        self.ensure_not_poisoned()?;
         if slice.end() > self.cols {
             return Err(MetalError::InvalidConfig(format!(
                 "slice {:?} exceeds CoExecSurface cols {}",
@@ -150,6 +175,7 @@ impl CoExecSurface {
 
     /// Write a single [`ColumnSlice`] of `[slice.len, inner_dim]` `f32` elements.
     pub fn write_slice_f32(&self, slice: &ColumnSlice, data: &[f32]) -> Result<()> {
+        self.ensure_not_poisoned()?;
         if slice.end() > self.cols {
             return Err(MetalError::InvalidConfig(format!(
                 "slice {:?} exceeds CoExecSurface cols {}",
@@ -404,6 +430,17 @@ impl CoExecFence {
     ) -> Result<()> {
         if gpu_event_encoded && let Some(ref ev) = self.shared_event {
             if !ev.wait_until_signaled(ticket, timeout) {
+                // Drain any committed/scheduled GPU command buffer before
+                // returning ownership to the CPU so shared IOSurface memory
+                // cannot be mutated or reclaimed while the GPU accesses it.
+                if let Some(cb) = cb
+                    && matches!(
+                        cb.status(),
+                        MTLCommandBufferStatus::Committed | MTLCommandBufferStatus::Scheduled
+                    )
+                {
+                    cb.waitUntilCompleted();
+                }
                 return Err(MetalError::GpuTimeout {
                     operation_id: ticket,
                     timeout,

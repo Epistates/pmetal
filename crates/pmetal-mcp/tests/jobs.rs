@@ -103,11 +103,18 @@ async fn memory_stays_bounded_for_a_job_that_never_stops_printing() {
     );
     let id = start(&h).await;
     h.wait_for_job(&id, |s| state(s) == "completed").await;
+    // The MCP page limit and the supervisor's retention limit are independent.
+    let err = h
+        .call_err("job_logs", json!({"job_id": id, "tail": 1001}))
+        .await;
+    assert!(err.contains("1000"), "{err}");
     let logs = h
-        .call_ok("job_logs", json!({"job_id": id, "tail": 10000}))
+        .call_ok("job_logs", json!({"job_id": id, "tail": 1000}))
         .await;
     let lines = logs["lines"].as_array().unwrap();
-    assert!(lines.len() <= 10_000);
+    assert_eq!(lines.len(), 1_000);
+    assert_eq!(lines.first().unwrap(), "line 11000");
+    assert_eq!(logs["dropped_lines"], 2_001);
     // The long line was cut where it was kept, and the oldest lines were dropped.
     assert!(lines.iter().all(|l| l.as_str().unwrap().len() < 20_000));
     assert_eq!(lines.last().unwrap(), "line 11999");

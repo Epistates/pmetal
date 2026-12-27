@@ -537,9 +537,10 @@ impl KVCacheConfig {
     }
 
     /// Charge each admitted token for all dense layers. The maximum cost
-    /// occurs before any local layer starts evicting old entries.
+    /// occurs before any local layer starts evicting old entries or
+    /// TurboQuant begins packing tokens beyond its dense sink+recent ring.
     pub fn admission_bytes_per_token(&self) -> usize {
-        if self.layer_windows().is_some() {
+        if self.layer_windows().is_some() || matches!(self.mode, CacheMode::TurboQuant { .. }) {
             (0..self.num_layers)
                 .map(|i| {
                     let (heads, k, v) = self.layer_shape(i);

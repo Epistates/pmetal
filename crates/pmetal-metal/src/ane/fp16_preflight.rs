@@ -106,12 +106,27 @@ pub fn analyze_fp16_compatibility(
     }
 }
 
-/// Round `alpha` downward to the nearest 1/64 step in `(0, 1]` so multiplying
-/// weights introduces minimal fp16 rounding noise.
+/// Round `alpha` downward to an FP16-friendly binary fraction in `(0, 1]`.
+///
+/// For `raw >= 1/64`, snaps down to the nearest `1/64` step. For smaller
+/// values (extreme peaks), rounds down to an exact binary power `2^-k` down to
+/// the FP16 normal minimum `2^-14`, stepping further down if needed to preserve
+/// `peak * alpha <= safe_ceiling`.
 fn quantize_alpha_fp16_friendly(raw: f32) -> f32 {
-    let clamped = raw.clamp(1.0 / 64.0, 1.0);
-    let steps = (clamped * 64.0).floor().max(1.0);
-    (steps / 64.0).min(1.0)
+    if raw >= 1.0 / 64.0 {
+        let clamped = raw.min(1.0);
+        let steps = (clamped * 64.0).floor().max(1.0);
+        return (steps / 64.0).min(1.0);
+    }
+    if !raw.is_finite() || raw <= 0.0 {
+        return 2.0f32.powi(-14);
+    }
+    let exp = raw.log2().floor() as i32;
+    let mut alpha = 2.0f32.powi(exp.min(-7));
+    while alpha > raw && alpha > f32::MIN_POSITIVE {
+        alpha *= 0.5;
+    }
+    alpha
 }
 
 /// Apply Gemma-style zero-overhead residual scaling in place:
@@ -276,6 +291,45 @@ mod tests {
         let n_scaled = norm(&h_scaled, scaled_rms_eps(eps, alpha));
         for (&a, &b) in n_orig.iter().zip(&n_scaled) {
             assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+    }
+
+    trait Pow2Scale {
+        fn has_power_of_two_scale(self) -> bool;
+    }
+
+    impl Pow2Scale for f32 {
+        fn has_power_of_two_scale(self) -> bool {
+            // Normal finite IEEE-754 f32 with zero mantissa bits is an exact 2^k.
+            self.is_normal() && (self.to_bits() & 0x007f_ffff) == 0
+        }
+    }
+
+    #[test]
+    fn extreme_peaks_round_down_to_power_of_two_preserving_safe_ceiling() {
+        let w = [1.0f32];
+        for peak in [5_000_000.0f32, 50_000_000.0, 1_000_000_000.0] {
+            let report = analyze_fp16_compatibility(&[&w], Some(peak), DEFAULT_FP16_SAFE_CEILING);
+            assert!(report.needs_scaling);
+            assert!(report.recommended_alpha > 0.0 && report.recommended_alpha < 1.0 / 64.0);
+            assert!(
+                report.recommended_alpha.has_power_of_two_scale(),
+                "expected exact binary power for peak={peak}, got {}",
+                report.recommended_alpha
+            );
+            assert!(
+                peak * report.recommended_alpha <= DEFAULT_FP16_SAFE_CEILING,
+                "peak={peak} * alpha={} exceeds safe ceiling {}",
+                report.recommended_alpha,
+                DEFAULT_FP16_SAFE_CEILING
+            );
+            // Must not over-shrink by more than 2x vs exact ratio.
+            let exact = DEFAULT_FP16_SAFE_CEILING / peak;
+            assert!(
+                report.recommended_alpha * 2.0 > exact,
+                "alpha={} too small for exact={exact}",
+                report.recommended_alpha
+            );
         }
     }
 }

@@ -529,6 +529,12 @@ const REFUSALS: &[Refusal] = &[
         classes: &["step3p5forcausallm", "step5forconditionalgeneration"],
     },
     Refusal {
+        family: "Step-5-Preview",
+        reason: "requires unimplemented mechanisms: head-wise gates, per-layer RoPE, sparse attention, router bias, and clipped SwiGLU",
+        model_types: &["step5_preview"],
+        classes: &[],
+    },
+    Refusal {
         family: "OLMo",
         reason: "the OLMo dense decoders are not implemented (OLMoE is supported)",
         model_types: &["olmo", "olmo2", "olmo3"],
@@ -1494,7 +1500,7 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
         id: "Step5",
         display_name: "Step 5",
         profile_family: "Step 5",
-        model_types: &["step5", "step5_text", "step5_preview"],
+        model_types: &["step5", "step5_text"],
         classes: &["step5forcausallm"],
         keeps_quantized_packed: true,
         supports_moe_offload: true,
@@ -1787,12 +1793,27 @@ mod tests {
             );
             assert!(unsupported_family(mt, &[]).is_none());
         }
-        // Multimodal variants remain explicitly refused.
-        for refused in ["lfm2_vl", "step5_vl"] {
+        // Multimodal and unsupported preview variants remain explicitly refused.
+        for refused in ["lfm2_vl", "step5_vl", "step5_preview"] {
             assert!(
                 unsupported_family(refused, &[]).is_some(),
                 "{refused} must remain refused"
             );
         }
+        let preview = unsupported_family("step5_preview", &[]).unwrap();
+        for mechanism in [
+            "head-wise gates",
+            "per-layer RoPE",
+            "sparse attention",
+            "router bias",
+            "clipped SwiGLU",
+        ] {
+            assert!(
+                preview.reason.contains(mechanism),
+                "step5_preview refusal missing {mechanism:?}: {}",
+                preview.reason
+            );
+        }
+        assert!(architecture_spec_for_model_type("step5_preview").is_none());
     }
 }

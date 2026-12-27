@@ -55,6 +55,64 @@ fn le_u32(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
+/// Read a WAVE file's `(frames, sample_rate)` from its `fmt ` and `data` chunk
+/// headers without decoding sample bytes.
+///
+/// Returns `Ok(None)` when the header omits `fmt `/`data` or uses an unsupported
+/// format so [`read_wav`] can emit its full diagnostic error.
+pub(crate) fn wav_header_frames(bytes: &[u8]) -> Result<Option<(usize, u32)>> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(audio_error("not a RIFF/WAVE file"));
+    }
+    let mut format: Option<(u16, u16, u32, u16)> = None;
+    let mut data_len: Option<usize> = None;
+    let mut at = 12;
+    while at + 8 <= bytes.len() {
+        let id = &bytes[at..at + 4];
+        let size = le_u32(bytes, at + 4) as usize;
+        let body = at + 8;
+        let end = body.saturating_add(size).min(bytes.len());
+        if id == b"fmt " {
+            if end - body < 16 {
+                return Err(audio_error("the fmt chunk is shorter than 16 bytes"));
+            }
+            let mut tag = le_u16(bytes, body);
+            if tag == FORMAT_EXTENSIBLE {
+                if end - body < 26 {
+                    return Err(audio_error(
+                        "an extensible fmt chunk without its sub-format",
+                    ));
+                }
+                tag = le_u16(bytes, body + 24);
+            }
+            format = Some((
+                tag,
+                le_u16(bytes, body + 2),
+                le_u32(bytes, body + 4),
+                le_u16(bytes, body + 14),
+            ));
+        } else if id == b"data" {
+            data_len = Some(end - body);
+        }
+        at = body.saturating_add(size).saturating_add(size & 1);
+    }
+    let (Some((tag, channels, sample_rate, bits)), Some(data_len)) = (format, data_len) else {
+        return Ok(None);
+    };
+    if channels == 0 || sample_rate == 0 {
+        return Ok(None);
+    }
+    let bytes_per_sample = match (tag, bits) {
+        (FORMAT_PCM, 8) => 1usize,
+        (FORMAT_PCM, 16) => 2,
+        (FORMAT_PCM, 24) => 3,
+        (FORMAT_PCM, 32) | (FORMAT_FLOAT, 32) => 4,
+        _ => return Ok(None),
+    };
+    let frames = data_len / bytes_per_sample / usize::from(channels);
+    Ok(Some((frames, sample_rate)))
+}
+
 /// Decode a WAVE file.
 pub fn read_wav(bytes: &[u8]) -> Result<Wav> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {

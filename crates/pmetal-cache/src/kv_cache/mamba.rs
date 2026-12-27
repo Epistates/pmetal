@@ -448,11 +448,13 @@ impl MambaCacheEntry {
     /// Rewind this GDN layer to the state after `accepted_tokens` of the
     /// captured verify inputs, using the pre-verify snapshot as the base.
     ///
-    /// * If `verify_inputs` is `None` the layer is restored verbatim —
-    ///   appropriate for pure-attention layers that never contributed GDN
-    ///   state during verify.
     /// * If `accepted_tokens == 0` the layer is restored verbatim even when
-    ///   verify inputs are supplied — no replay is needed.
+    ///   verify inputs are `None` — no replay is needed.
+    /// * If `verify_inputs` is `None` and `accepted_tokens > 0`:
+    ///   - Pure-attention layers with no conv or SSM state in either `self` or
+    ///     `snapshot` are restored verbatim.
+    ///   - Stateful layers return an error rather than silently restoring the
+    ///     `t = 0` snapshot while `KVCache` stays ahead.
     /// * Otherwise the SSM state is replayed forward from
     ///   `snapshot.ssm_state` through the first `accepted_tokens` entries of
     ///   `verify_inputs.{keys,values,g,beta}`, and the conv state is rebuilt
@@ -464,14 +466,25 @@ impl MambaCacheEntry {
         verify_inputs: Option<&GdnVerifyInputs>,
         accepted_tokens: usize,
     ) -> Result<(), Exception> {
-        let Some(inputs) = verify_inputs else {
-            self.restore(snapshot);
-            return Ok(());
-        };
         if accepted_tokens == 0 {
             self.restore(snapshot);
             return Ok(());
         }
+        let Some(inputs) = verify_inputs else {
+            let has_state = self.conv_state.is_some()
+                || self.ssm_state.is_some()
+                || snapshot.conv_state.is_some()
+                || snapshot.ssm_state.is_some();
+            if has_state {
+                return Err(Exception::custom(
+                    "MambaCacheEntry::rewind: verify_inputs is None for a stateful layer \
+                     with accepted_tokens > 0; refusing to silently restore t=0 snapshot \
+                     while KVCache stays ahead",
+                ));
+            }
+            self.restore(snapshot);
+            return Ok(());
+        };
 
         let verify_len = inputs.keys.dim(1) as usize;
         let t = accepted_tokens.min(verify_len);
@@ -627,5 +640,27 @@ mod tests {
             restored_conv.as_slice::<f32>(),
             &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
         );
+    }
+
+    #[test]
+    fn rewind_without_verify_inputs_rejects_stateful_nonzero_accept() {
+        let mut entry = MambaCacheEntry {
+            conv_state: Some(ops::ones(&[1, 2, 2], Dtype::Float32)),
+            ssm_state: Some(ops::zeros(&[1, 1, 2, 2], Dtype::Float32)),
+        };
+        let snap = entry.snapshot();
+
+        // Non-zero accept with no verify inputs must error on a stateful layer
+        // instead of silently resetting to t=0 while KVCache stays ahead.
+        let err = entry.rewind(&snap, None, 1).unwrap_err();
+        assert!(err.to_string().contains("verify_inputs is None"), "{err}");
+
+        // accepted_tokens == 0 still restores cleanly without verify inputs.
+        entry.rewind(&snap, None, 0).unwrap();
+
+        // Pure-attention layers with empty state continue to rewind cleanly.
+        let mut empty = MambaCacheEntry::default();
+        let empty_snap = empty.snapshot();
+        empty.rewind(&empty_snap, None, 3).unwrap();
     }
 }

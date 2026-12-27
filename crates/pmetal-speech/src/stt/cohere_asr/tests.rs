@@ -494,12 +494,27 @@ fn ctc_forced_alignment_handles_adjacent_repeats_and_merging() {
     for (t, &cls) in prefer.iter().enumerate() {
         lp[t * v + cls] = -0.01;
     }
-    let path = forced_align(&lp, frames, v, &[1, 1, 2], blank);
+    let path = forced_align(&lp, frames, v, &[1, 1, 2], blank).expect("valid forced_align");
     let spans = merge_tokens(&path, blank);
     assert_eq!(spans.len(), 3, "path={path:?}");
     assert_eq!(spans[0], (0, 2));
     assert_eq!(spans[1], (3, 4));
     assert_eq!(spans[2], (4, 6));
+}
+
+#[test]
+fn ctc_forced_alignment_validates_bounds_and_allocation_cap() {
+    let lp = vec![-1.0f32; 4 * 3];
+    assert!(forced_align(&lp, 4, 3, &[3], 0).is_err());
+    assert!(forced_align(&lp, 4, 3, &[1], 3).is_err());
+    assert!(forced_align(&[], 4, 3, &[1], 0).is_err());
+    assert!(forced_align(&lp, 4, 0, &[0], 0).is_err());
+    // Overflowing frame * state product must error instead of panicking or OOMing.
+    assert!(forced_align(&lp, usize::MAX, 1, &[0], 0).is_err());
+    // Exceeds MAX_ALIGN_CELLS cap.
+    let huge_targets = vec![0usize; 2000];
+    let short_lp = vec![0.0f32; 20_000];
+    assert!(forced_align(&short_lp, 20_000, 1, &huge_targets, 0).is_err());
 }
 
 #[test]

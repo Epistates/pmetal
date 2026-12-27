@@ -221,7 +221,15 @@ impl AneGpuCoExecutor {
             });
 
         let ane_duration = ane_res?;
-        let gpu_duration = gpu_res?;
+        let gpu_duration = match gpu_res {
+            Ok(d) => d,
+            Err(err @ MetalError::GpuTimeout { .. }) => {
+                input.mark_poisoned();
+                output.mark_poisoned();
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
 
         Ok(CoExecReport {
             plan,

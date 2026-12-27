@@ -27,7 +27,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -297,6 +297,7 @@ pub fn extract_layer_index(key: &str) -> Option<usize> {
 
 struct PrefetchRequest {
     manifest_idx: usize,
+    cancelled: Arc<AtomicBool>,
     reply_tx: mpsc::Sender<Result<StreamedLayerWeights, Exception>>,
 }
 
@@ -310,7 +311,8 @@ pub struct SafetensorsLayerStreamer {
     io_layers: Arc<AtomicU64>,
     io_bytes: Arc<AtomicU64>,
     io_us: Arc<AtomicU64>,
-    prefetch_tx: mpsc::Sender<PrefetchRequest>,
+    shutdown: Arc<AtomicBool>,
+    prefetch_tx: mpsc::SyncSender<PrefetchRequest>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -480,7 +482,8 @@ impl SafetensorsLayerStreamer {
         let io_bytes = Arc::new(AtomicU64::new(0));
         let io_us = Arc::new(AtomicU64::new(0));
 
-        let (prefetch_tx, prefetch_rx) = mpsc::channel::<PrefetchRequest>();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (prefetch_tx, prefetch_rx) = mpsc::sync_channel::<PrefetchRequest>(2);
         // Immutable manifests stay shared across prefetches. Only the slot
         // travels through the channel, avoiding copies of every name and shape.
         let worker_manifests = Arc::clone(&layers);
@@ -488,6 +491,7 @@ impl SafetensorsLayerStreamer {
         let worker_layers = Arc::clone(&io_layers);
         let worker_bytes = Arc::clone(&io_bytes);
         let worker_us = Arc::clone(&io_us);
+        let worker_shutdown = Arc::clone(&shutdown);
 
         let worker = std::thread::Builder::new()
             .name("pmetal-layer-prefetch".into())
@@ -498,6 +502,14 @@ impl SafetensorsLayerStreamer {
                 let mut slots = [None, None];
                 let mut slot = 0;
                 while let Ok(req) = prefetch_rx.recv() {
+                    if worker_shutdown.load(Ordering::Acquire)
+                        || req.cancelled.load(Ordering::Acquire)
+                    {
+                        let _ = req
+                            .reply_tx
+                            .send(Err(Exception::custom("layer prefetch cancelled")));
+                        continue;
+                    }
                     slot ^= 1;
                     let res = load_layer_zero_copy(
                         &worker_shards,
@@ -506,6 +518,8 @@ impl SafetensorsLayerStreamer {
                         &worker_bytes,
                         &worker_us,
                         &mut slots[slot],
+                        Some(&req.cancelled),
+                        Some(&worker_shutdown),
                     );
                     let _ = req.reply_tx.send(res);
                 }
@@ -519,6 +533,7 @@ impl SafetensorsLayerStreamer {
             io_layers,
             io_bytes,
             io_us,
+            shutdown,
             prefetch_tx,
             worker: Some(worker),
         })
@@ -629,6 +644,8 @@ impl SafetensorsLayerStreamer {
             &self.io_bytes,
             &self.io_us,
             &mut None,
+            None,
+            None,
         )
         .map(|w| w.tensors)
     }
@@ -655,6 +672,8 @@ impl SafetensorsLayerStreamer {
             &self.io_bytes,
             &self.io_us,
             &mut None,
+            None,
+            None,
         )
     }
 
@@ -663,14 +682,17 @@ impl SafetensorsLayerStreamer {
     /// ready to execute `layer_idx`.
     pub fn prefetch_layer(&self, layer_idx: usize) -> Result<PrefetchedLayer, Exception> {
         let manifest_idx = self.manifest_index(layer_idx)?;
+        let cancelled = Arc::new(AtomicBool::new(false));
         let (reply_tx, reply_rx) = mpsc::channel();
         self.prefetch_tx
             .send(PrefetchRequest {
                 manifest_idx,
+                cancelled: Arc::clone(&cancelled),
                 reply_tx,
             })
             .map_err(|_| Exception::custom("layer prefetch worker stopped"))?;
         Ok(PrefetchedLayer {
+            cancelled,
             reply_rx: Mutex::new(reply_rx),
         })
     }
@@ -687,8 +709,9 @@ impl SafetensorsLayerStreamer {
 
 impl Drop for SafetensorsLayerStreamer {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
         // Close sender so the worker exits cleanly before joining.
-        let (dummy_tx, _) = mpsc::channel();
+        let (dummy_tx, _) = mpsc::sync_channel(0);
         let _ = std::mem::replace(&mut self.prefetch_tx, dummy_tx);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -698,17 +721,30 @@ impl Drop for SafetensorsLayerStreamer {
 
 /// Handle for an in-flight asynchronous layer prefetch.
 pub struct PrefetchedLayer {
+    cancelled: Arc<AtomicBool>,
     reply_rx: Mutex<mpsc::Receiver<Result<StreamedLayerWeights, Exception>>>,
 }
 
 impl PrefetchedLayer {
+    /// Cooperatively cancel this prefetch if it has not finished yet.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
     /// Block until the prefetched layer's zero-copy MLX arrays are ready.
     pub fn wait(self) -> Result<StreamedLayerWeights, Exception> {
-        self.reply_rx
-            .into_inner()
-            .map_err(|_| Exception::custom("prefetch receiver poisoned"))?
-            .recv()
+        let rx = self
+            .reply_rx
+            .lock()
+            .map_err(|_| Exception::custom("prefetch receiver poisoned"))?;
+        rx.recv()
             .map_err(|_| Exception::custom("prefetch worker dropped reply"))?
+    }
+}
+
+impl Drop for PrefetchedLayer {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
     }
 }
 
@@ -725,6 +761,7 @@ fn read_exact_at(file: &File, dst: &mut [u8], offset: u64) -> std::io::Result<()
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_layer_zero_copy(
     shards: &[Arc<File>],
     manifest: &LayerManifest,
@@ -732,7 +769,13 @@ fn load_layer_zero_copy(
     io_bytes: &AtomicU64,
     io_us_counter: &AtomicU64,
     slot: &mut Option<Arc<PageAlignedSlab>>,
+    cancelled: Option<&AtomicBool>,
+    shutdown: Option<&AtomicBool>,
 ) -> Result<StreamedLayerWeights, Exception> {
+    let is_cancelled = || {
+        cancelled.is_some_and(|c| c.load(Ordering::Acquire))
+            || shutdown.is_some_and(|s| s.load(Ordering::Acquire))
+    };
     let started = Instant::now();
     // Place each tensor at its own 16 KB page boundary inside one slab so
     // every tensor can be wrapped directly by `Array::from_external` with zero
@@ -761,6 +804,9 @@ fn load_layer_zero_copy(
 
     let mut bytes_read = 0usize;
     for (t, &dst_offset) in manifest.tensors.iter().zip(&offsets) {
+        if is_cancelled() {
+            return Err(Exception::custom("layer prefetch cancelled"));
+        }
         let dst = &mut slab.as_mut_slice()[dst_offset..dst_offset + t.byte_len];
         read_exact_at(&shards[t.shard_idx], dst, t.file_offset).map_err(|e| {
             Exception::custom(format!(

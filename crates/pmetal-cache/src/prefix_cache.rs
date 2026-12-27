@@ -290,11 +290,13 @@ impl PrefixCache {
         cache_salt: u64,
         media_digest: Option<[u8; 32]>,
     ) -> String {
-        let mut ns = if cache_salt == 0 {
-            model_namespace.to_owned()
-        } else {
-            format!("{model_namespace}|salt={cache_salt:016x}")
-        };
+        // Length-prefix `model_namespace` so delimiters inside an adapter/repo
+        // identifier (e.g. `a|salt=0000000000000001`) cannot collide with
+        // another namespace's salted or media-scoped disk key.
+        let mut ns = format!(
+            "ns{}:{model_namespace}|salt={cache_salt:016x}",
+            model_namespace.len()
+        );
         if let Some(digest) = media_digest {
             use std::fmt::Write as _;
             ns.push_str("|media=");
@@ -2244,5 +2246,18 @@ mod tests {
         assert_eq!(promoted_b.prefix_len, 6);
         let (k0, _) = promoted_b.restored_cache.get(0).unwrap();
         assert_eq!(crate::test_utils::to_f32_vec_eval(&k0)[0], 2.0);
+    }
+
+    #[test]
+    fn disk_namespace_for_prevents_delimiter_collisions() {
+        let a_salted = PrefixCache::disk_namespace_for("a", 1, None);
+        let forged_salt = PrefixCache::disk_namespace_for("a|salt=0000000000000001", 0, None);
+        assert_ne!(a_salted, forged_salt);
+
+        let digest = [0x11u8; 32];
+        let a_media = PrefixCache::disk_namespace_for("a", 0, Some(digest));
+        let forged_media_ns = format!("a|salt=0000000000000000|media={}", "11".repeat(32));
+        let forged_media = PrefixCache::disk_namespace_for(&forged_media_ns, 0, None);
+        assert_ne!(a_media, forged_media);
     }
 }

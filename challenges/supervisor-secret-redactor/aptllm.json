@@ -1,0 +1,14 @@
+{
+  "title": "Reduce supervisor secret redactor allocations",
+  "objective": "Minimize requested heap bytes across clean log lines (preserving zero-copy Cow::Borrowed), arbitrary 1..7-byte chunked secret streams across all credential prefixes, and case-insensitive/plural redact_argv flags while guaranteeing zero leaked secrets and exact oracle parity.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-supervisor/src/redact.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/supervisor-secret-redactor/check.py",
+    "challenges/supervisor-secret-redactor/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/supervisor-secret-redactor/check.py"],
+  "timeoutMs": 30000
+}

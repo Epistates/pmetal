@@ -88,17 +88,20 @@ impl LogBuffer {
     /// The last `tail` lines at or after sequence `since`.
     pub(crate) fn page(&self, tail: usize, since: u64) -> LogPage {
         let first_kept = self.first_seq().unwrap_or(self.next_seq);
-        let wanted: Vec<&LogLine> = self.lines.iter().filter(|l| l.seq >= since).collect();
-        let start = wanted.len().saturating_sub(tail);
+        // Eviction removes a prefix, so retained sequence numbers are contiguous.
+        // Seek straight to the page instead of collecting the whole ring per poll.
+        let available = self.next_seq.saturating_sub(since.max(first_kept));
+        let count = tail.min(available as usize);
+        let page = self.lines.range(self.lines.len() - count..);
         LogPage {
-            lines: wanted[start..]
-                .iter()
+            lines: page
+                .clone()
                 .map(|l| match l.stream {
                     Stream::Stdout => l.text.clone(),
                     Stream::Stderr => format!("[stderr] {}", l.text),
                 })
                 .collect(),
-            entries: wanted[start..].iter().map(|l| (*l).clone()).collect(),
+            entries: page.cloned().collect(),
             total_lines: self.next_seq,
             next_since: self.next_seq,
             dropped_lines: first_kept.saturating_sub(since),
@@ -259,6 +262,11 @@ mod tests {
         let later = buf.page(10, page.next_since);
         assert!(later.lines.is_empty());
         assert_eq!(later.dropped_lines, 0);
+        let recent = buf.page(10, page.next_since - 2);
+        assert_eq!(recent.lines, ["line 10003", "line 10004"]);
+        assert_eq!(recent.entries[0].seq, 10003);
+        assert!(buf.page(usize::MAX, u64::MAX).lines.is_empty());
+        assert!(buf.page(0, 0).lines.is_empty());
     }
 
     fn lines_of(max: usize, pieces: &[&[u8]]) -> Vec<String> {

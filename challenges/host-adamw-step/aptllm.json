@@ -1,0 +1,18 @@
+{
+  "title": "Minimize host AdamW step numerical drift",
+  "objective": "Minimize maximum absolute error versus an f64 PyTorch AdamW reference across 200 steps and huge step counts while allocating zero heap bytes.",
+  "metric": "Weighted error and allocations",
+  "solution": "crates/pmetal-core/src/adamw.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/host-adamw-step/check.py",
+    "challenges/host-adamw-step/probe.rs"
+  ],
+  "direction": "min",
+  "criteria": [
+    { "name": "max_abs_err", "direction": "min", "weight": 1, "scale": 1e-6, "max": 1e-5 },
+    { "name": "alloc_bytes", "direction": "min", "weight": 0, "max": 0 }
+  ],
+  "evaluate": ["python3", "-I", "-B", "challenges/host-adamw-step/check.py"],
+  "timeoutMs": 30000
+}

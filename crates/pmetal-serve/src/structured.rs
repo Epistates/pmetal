@@ -387,13 +387,82 @@ impl GrammarProcessor {
         let Ok(next_mask) = self.matcher.compute_mask() else {
             return false;
         };
-        let mut any_non_eos = false;
-        next_mask.iter_set_entries(|id| {
-            if !self.eos.contains(&(id as u32)) {
-                any_non_eos = true;
+        let limit = next_mask.len();
+        let words = next_mask.as_slice();
+        let full_words = (limit / 32).min(words.len());
+        for (word_idx, &raw_word) in words[..full_words].iter().enumerate() {
+            let mut word = raw_word;
+            let base = word_idx * 32;
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                let id = (base + bit) as u32;
+                if !self.eos.contains(&id) {
+                    return false;
+                }
+                word &= word - 1;
             }
-        });
-        !any_non_eos
+        }
+        let tail_bits = limit % 32;
+        if tail_bits > 0 && full_words < words.len() {
+            let tail_mask = (1u32 << tail_bits) - 1;
+            let mut word = words[full_words] & tail_mask;
+            let base = full_words * 32;
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                let id = (base + bit) as u32;
+                if !self.eos.contains(&id) {
+                    return false;
+                }
+                word &= word - 1;
+            }
+        }
+        true
+    }
+}
+
+/// Fill `mask_buf` with `0.0` for every allowed token in `mask` strictly below
+/// `mask.len().min(width)` and `f32::NEG_INFINITY` elsewhere, reusing
+/// `mask_buf`'s backing allocation when `width` is unchanged.
+fn fill_mask_buf(mask: &SimpleVob, width: usize, mask_buf: &mut Vec<f32>) {
+    if mask_buf.len() != width {
+        mask_buf.resize(width, f32::NEG_INFINITY);
+    }
+    mask_buf.fill(f32::NEG_INFINITY);
+
+    let limit = mask.len().min(width);
+    if limit == 0 {
+        return;
+    }
+
+    let words = mask.as_slice();
+    let full_words = (limit / 32).min(words.len());
+    for (word_idx, &raw_word) in words[..full_words].iter().enumerate() {
+        if raw_word == 0 {
+            continue;
+        }
+        let base = word_idx * 32;
+        if raw_word == u32::MAX {
+            mask_buf[base..base + 32].fill(0.0);
+            continue;
+        }
+        let mut word = raw_word;
+        while word != 0 {
+            let bit = word.trailing_zeros() as usize;
+            mask_buf[base + bit] = 0.0;
+            word &= word - 1;
+        }
+    }
+
+    let tail_bits = limit % 32;
+    if tail_bits > 0 && full_words < words.len() {
+        let tail_mask = (1u32 << tail_bits) - 1;
+        let mut word = words[full_words] & tail_mask;
+        let base = full_words * 32;
+        while word != 0 {
+            let bit = word.trailing_zeros() as usize;
+            mask_buf[base + bit] = 0.0;
+            word &= word - 1;
+        }
     }
 }
 
@@ -404,16 +473,7 @@ impl LogitsProcessor for GrammarProcessor {
             return logits;
         };
         let width = logits.dim(-1).max(0) as usize;
-        if self.mask_buf.len() != width {
-            self.mask_buf.resize(width, f32::NEG_INFINITY);
-        } else {
-            self.mask_buf.fill(f32::NEG_INFINITY);
-        }
-        mask.iter_set_entries(|token| {
-            if let Some(slot) = self.mask_buf.get_mut(token) {
-                *slot = 0.0;
-            }
-        });
+        fill_mask_buf(&mask, width, &mut self.mask_buf);
         logits.add(&InlineArray::from_f32_slice(
             &self.mask_buf,
             &[1, width as i32],
@@ -1297,5 +1357,135 @@ mod tests {
                 .item_f32(),
             0.0
         );
+    }
+
+    #[test]
+    fn packed_mask_fill_matches_naive_bit_scan_and_reuses_buffer() {
+        fn naive_fill(mask: &SimpleVob, width: usize) -> Vec<f32> {
+            let mut out = vec![f32::NEG_INFINITY; width];
+            let limit = mask.len().min(width);
+            for (tok, slot) in out.iter_mut().enumerate().take(limit) {
+                if mask.is_allowed(tok as u32) {
+                    *slot = 0.0;
+                }
+            }
+            out
+        }
+
+        fn assert_bit_exact(got: &[f32], expected: &[f32], label: &str) {
+            assert_eq!(got.len(), expected.len(), "{label}: length mismatch");
+            for (idx, (&a, &b)) in got.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{label}: mismatch at token {idx} (got {a}, expected {b})"
+                );
+            }
+        }
+
+        let mut buf = Vec::new();
+        for vocab in [0usize, 1, 7, 31, 32, 33, 63, 64, 65, 95, 96, 97, 130] {
+            // Empty mask.
+            let empty = SimpleVob::alloc(vocab);
+            fill_mask_buf(&empty, vocab, &mut buf);
+            assert_bit_exact(
+                &buf,
+                &naive_fill(&empty, vocab),
+                &format!("empty v={vocab}"),
+            );
+
+            // Full mask (exercises u32::MAX fast path and tail mask).
+            let full = SimpleVob::alloc_ones(vocab);
+            fill_mask_buf(&full, vocab, &mut buf);
+            assert_bit_exact(&buf, &naive_fill(&full, vocab), &format!("full v={vocab}"));
+
+            // Boundary single-bit masks.
+            let mut boundary = SimpleVob::alloc(vocab);
+            for bit in [0usize, 31, 32, vocab.saturating_sub(1)] {
+                if bit < vocab {
+                    boundary.allow_token(bit as u32);
+                }
+            }
+            fill_mask_buf(&boundary, vocab, &mut buf);
+            assert_bit_exact(
+                &buf,
+                &naive_fill(&boundary, vocab),
+                &format!("boundary v={vocab}"),
+            );
+
+            // Mixed full word, zero word, sparse word, and tail bits.
+            let mut mixed = SimpleVob::alloc(vocab);
+            for tok in 0..vocab {
+                let word = tok / 32;
+                let allow = match word {
+                    0 => true,
+                    1 => false,
+                    _ => tok % 3 == 0 || tok % 7 == 1,
+                };
+                if allow {
+                    mixed.allow_token(tok as u32);
+                }
+            }
+            fill_mask_buf(&mixed, vocab, &mut buf);
+            assert_bit_exact(
+                &buf,
+                &naive_fill(&mixed, vocab),
+                &format!("mixed v={vocab}"),
+            );
+        }
+
+        // Mismatched mask.len() vs logit width (both wider and narrower, non-multiples of 32).
+        let wide_mask = SimpleVob::alloc_ones(67);
+        fill_mask_buf(&wide_mask, 33, &mut buf);
+        assert_bit_exact(&buf, &naive_fill(&wide_mask, 33), "mask wider than width");
+
+        fill_mask_buf(&wide_mask, 100, &mut buf);
+        assert_bit_exact(
+            &buf,
+            &naive_fill(&wide_mask, 100),
+            "mask narrower than width",
+        );
+
+        // Consecutive tokens at constant width must reuse the exact allocation without stale bits.
+        let width = 97usize;
+        let full = SimpleVob::alloc_ones(width);
+        fill_mask_buf(&full, width, &mut buf);
+        let warmed_ptr = buf.as_ptr();
+        let warmed_cap = buf.capacity();
+
+        let empty = SimpleVob::alloc(width);
+        let mut only_first = SimpleVob::alloc(width);
+        only_first.allow_token(0);
+        let mut only_last = SimpleVob::alloc(width);
+        only_last.allow_token((width - 1) as u32);
+        let mut sparse = SimpleVob::alloc(width);
+        for tok in [5u32, 31, 32, 63, 64, 95] {
+            sparse.allow_token(tok);
+        }
+
+        for (step, mask) in [&empty, &only_first, &full, &sparse, &only_last, &empty]
+            .into_iter()
+            .enumerate()
+        {
+            fill_mask_buf(mask, width, &mut buf);
+            assert_eq!(buf.as_ptr(), warmed_ptr, "step {step} reallocated mask_buf");
+            assert_eq!(
+                buf.capacity(),
+                warmed_cap,
+                "step {step} changed mask_buf capacity"
+            );
+            assert_bit_exact(
+                &buf,
+                &naive_fill(mask, width),
+                &format!("reuse step {step}"),
+            );
+        }
+
+        // Shrinking then growing width must not leave stale 0.0 values in the prefix.
+        fill_mask_buf(&full, 97, &mut buf);
+        fill_mask_buf(&only_last, 33, &mut buf);
+        assert_bit_exact(&buf, &naive_fill(&only_last, 33), "shrink width");
+        fill_mask_buf(&empty, 100, &mut buf);
+        assert_bit_exact(&buf, &naive_fill(&empty, 100), "grow width");
     }
 }

@@ -20,12 +20,14 @@ use crate::generator::BigVGAN;
 use crate::loss::{
     GeneratorLossConfig, MultiScaleMelLoss, discriminator_loss, generator_loss, mel_l1_loss,
 };
+use crate::nn::StateDict;
 use pmetal_runtime::compat::optimizers::{AdamW, AdamWBuilder, Optimizer};
-use pmetal_runtime::compat::{Array, Exception, FlattenedModuleParam, nn, ops};
+use pmetal_runtime::compat::{Array, Dtype, Exception, FlattenedModuleParam, nn, ops};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Training hyper-parameters; the field names are the reference
 /// `config.json`'s, so a release's file deserialises as is.
@@ -399,51 +401,144 @@ impl GanTrainer {
         entries.push(("steps".to_owned(), counter_array(self.steps)));
 
         let borrowed: Vec<(&str, &Array)> = entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        let path = path
+        let tmp_path = temp_checkpoint_path(path);
+        let tmp_str = tmp_path
             .to_str()
-            .ok_or_else(|| VocoderError::WeightLoad("non-UTF-8 path".into()))?;
-        Array::save_safetensors(path, &borrowed)
-            .map_err(|e| VocoderError::WeightLoad(e.to_string()))
+            .ok_or_else(|| VocoderError::WeightLoad("non-UTF-8 temp checkpoint path".into()))?;
+        if let Err(e) = Array::save_safetensors(tmp_str, &borrowed) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(VocoderError::WeightLoad(e.to_string()));
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(VocoderError::WeightLoad(format!(
+                "failed to rename checkpoint temp file to {}: {e}",
+                path.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Restore a checkpoint written by [`save_checkpoint`](Self::save_checkpoint):
     /// the networks, the optimizers' state and the step count, so training
     /// continues exactly where it stopped.
+    ///
+    /// All checkpoint metadata, optimizer state dictionaries, and network tensor
+    /// layouts/shapes are validated before mutating live weights or optimizers.
     pub fn load_checkpoint(&mut self, path: &Path) -> Result<()> {
         let mut sd = crate::checkpoint::load_state_dict(path, None)?;
-        let steps = counter_value(&sd.take("steps")?);
+        let steps = counter_value(&sd.take("steps")?)?;
 
-        self.generator
-            .load_state_dict(sd.split_prefix("generator"))?;
-        let mut mpd = sd.split_prefix("mpd");
-        self.discriminator.mpd.load_state(&mut mpd, "")?;
-        mpd.finish()?;
-        let mut mrd = sd.split_prefix("mrd");
-        self.discriminator.spectral.load_state(&mut mrd, "")?;
-        mrd.finish()?;
+        let gen_sd = sd.split_prefix("generator");
+        let mut mpd_sd = sd.split_prefix("mpd");
+        let mut mrd_sd = sd.split_prefix("mrd");
 
-        for (tag, optimizer) in [("optim_g", &mut self.opt_g), ("optim_d", &mut self.opt_d)] {
-            let step_count = counter_value(&sd.take(&format!("{tag}.step"))?);
+        let mut restored_optims = Vec::with_capacity(2);
+        for tag in ["optim_g", "optim_d"] {
+            let step_count = counter_value(&sd.take(&format!("{tag}.step"))?)?;
             let moments_m = sd.split_prefix(&format!("{tag}.m"));
             let mut moments_v = sd.split_prefix(&format!("{tag}.v"));
-            let mut state: HashMap<Rc<str>, (Array, Array)> = HashMap::new();
+            if moments_m.len() != moments_v.len() {
+                return Err(VocoderError::WeightLoad(format!(
+                    "{tag} optimizer moment mismatch: {} `m` tensors vs {} `v` tensors",
+                    moments_m.len(),
+                    moments_v.len()
+                )));
+            }
+            let mut state: HashMap<Rc<str>, (Array, Array)> =
+                HashMap::with_capacity(moments_m.len());
             for key in moments_m.keys().cloned().collect::<Vec<_>>() {
                 let m = moments_m
                     .get(&key)
                     .cloned()
                     .expect("the key was just listed");
                 let v = moments_v.take(&key)?;
+                if m.shape() != v.shape() {
+                    return Err(VocoderError::WeightLoad(format!(
+                        "{tag} optimizer moment shape mismatch for `{key}`: {:?} vs {:?}",
+                        m.shape(),
+                        v.shape()
+                    )));
+                }
                 state.insert(Rc::from(key.as_str()), (m, v));
             }
-            optimizer.restore_state(step_count, state);
+            moments_v.finish()?;
+            restored_optims.push((step_count, state));
         }
-        // Everything must have found a home.
+
+        // Reject any unexpected top-level keys before touching live weights.
         sd.finish()?;
+
+        // Validate generator, MPD, and MRD key sets and shapes before mutating.
+        let expected_gen = self.generator.state_dict();
+        validate_state_dict_layout("generator", &gen_sd, &expected_gen)?;
+        let mut expected_mpd = Vec::new();
+        self.discriminator.mpd.save_state("", &mut expected_mpd);
+        validate_state_dict_layout("mpd", &mpd_sd, &expected_mpd)?;
+        let mut expected_mrd = Vec::new();
+        self.discriminator
+            .spectral
+            .save_state("", &mut expected_mrd);
+        validate_state_dict_layout("mrd", &mrd_sd, &expected_mrd)?;
+
+        // All validation passed; commit state updates.
+        self.generator.load_state_dict(gen_sd)?;
+        self.discriminator.mpd.load_state(&mut mpd_sd, "")?;
+        mpd_sd.finish()?;
+        self.discriminator.spectral.load_state(&mut mrd_sd, "")?;
+        mrd_sd.finish()?;
+
+        let mut optim_iter = restored_optims.into_iter();
+        if let Some((step_count, state)) = optim_iter.next() {
+            self.opt_g.restore_state(step_count, state);
+        }
+        if let Some((step_count, state)) = optim_iter.next() {
+            self.opt_d.restore_state(step_count, state);
+        }
         self.steps = steps;
         // The weights changed: refresh the activations' view of them.
         self.generator.prepare_for_training();
         Ok(())
     }
+}
+
+fn temp_checkpoint_path(path: &Path) -> PathBuf {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("checkpoint.safetensors");
+    path.with_file_name(format!(".{name}.{pid}.{seq}.tmp.safetensors"))
+}
+
+fn validate_state_dict_layout(
+    tag: &str,
+    sd: &StateDict,
+    expected: &[(String, Array)],
+) -> Result<()> {
+    for (raw_key, expected_arr) in expected {
+        let key = raw_key.strip_prefix('.').unwrap_or(raw_key.as_str());
+        let actual = sd.get(key).ok_or_else(|| {
+            VocoderError::WeightLoad(format!("checkpoint is missing `{tag}.{key}`"))
+        })?;
+        if actual.shape() != expected_arr.shape() {
+            return Err(VocoderError::WeightLoad(format!(
+                "`{tag}.{key}` has shape {:?}, expected {:?}",
+                actual.shape(),
+                expected_arr.shape()
+            )));
+        }
+    }
+    if sd.len() != expected.len() {
+        return Err(VocoderError::WeightLoad(format!(
+            "`{tag}` checkpoint has {} tensors, expected {}",
+            sd.len(),
+            expected.len()
+        )));
+    }
+    Ok(())
 }
 
 /// A counter as an array of three 24-bit limbs held in float32 (each exactly
@@ -454,10 +549,30 @@ fn counter_array(v: u64) -> Array {
     Array::from_f32_slice(&limbs, &[3])
 }
 
-fn counter_value(a: &Array) -> u64 {
-    a.as_slice::<f32>()
-        .iter()
-        .fold(0u64, |acc, &limb| (acc << 24) | limb as u64)
+fn counter_value(a: &Array) -> Result<u64> {
+    if a.dtype() != Dtype::Float32 {
+        return Err(VocoderError::WeightLoad(format!(
+            "checkpoint counter must be float32, got {:?}",
+            a.dtype()
+        )));
+    }
+    if a.shape() != [3] {
+        return Err(VocoderError::WeightLoad(format!(
+            "checkpoint counter must have shape [3], got {:?}",
+            a.shape()
+        )));
+    }
+    let max_limb = (1u64 << 24) as f32;
+    let mut acc = 0u64;
+    for &limb in a.as_slice::<f32>() {
+        if !limb.is_finite() || limb < 0.0 || limb >= max_limb || limb.fract() != 0.0 {
+            return Err(VocoderError::WeightLoad(format!(
+                "invalid checkpoint counter limb value: {limb}"
+            )));
+        }
+        acc = (acc << 24) | (limb as u64);
+    }
+    Ok(acc)
 }
 
 #[cfg(test)]
@@ -524,7 +639,25 @@ mod tests {
             3_000_000_000,
             u64::MAX >> 16,
         ] {
-            assert_eq!(counter_value(&counter_array(v)), v);
+            assert_eq!(counter_value(&counter_array(v)).unwrap(), v);
         }
+    }
+
+    #[test]
+    fn counter_value_rejects_bad_dtype_shape_and_limbs() {
+        let wrong_dtype = Array::from_slice(&[0i32, 0, 1], &[3]);
+        assert!(counter_value(&wrong_dtype).is_err());
+
+        let wrong_shape = Array::from_f32_slice(&[0.0, 1.0], &[2]);
+        assert!(counter_value(&wrong_shape).is_err());
+
+        let bad_limb = Array::from_f32_slice(&[0.0, 0.0, f32::NAN], &[3]);
+        assert!(counter_value(&bad_limb).is_err());
+
+        let frac_limb = Array::from_f32_slice(&[0.0, 0.0, 1.5], &[3]);
+        assert!(counter_value(&frac_limb).is_err());
+
+        let neg_limb = Array::from_f32_slice(&[0.0, 0.0, -1.0], &[3]);
+        assert!(counter_value(&neg_limb).is_err());
     }
 }

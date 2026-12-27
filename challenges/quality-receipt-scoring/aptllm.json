@@ -1,0 +1,12 @@
+{
+  "title": "Reduce quality receipt scoring peak memory",
+  "objective": "Minimize tracemalloc peak allocated bytes across quality_receipt.py self-test, softmax, KL/top-1 scoring on random and extreme [-1000, 1000] logits, NaN/Inf fail-closed validation, canonical digest sealing, and score_evidence JSONL replay while matching an independent Decimal KL oracle (max_err <= 1e-10).",
+  "metric": "tracemalloc peak bytes",
+  "solution": "scripts/quality_receipt.py",
+  "inputs": [
+    "challenges/quality-receipt-scoring/check.py"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/quality-receipt-scoring/check.py"],
+  "timeoutMs": 30000
+}

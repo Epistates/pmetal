@@ -220,6 +220,36 @@ impl GlimmerVideoProcessor {
         fps: Option<f64>,
         mut decode: impl FnMut(usize, T) -> Result<GlimmerFrame, Exception>,
     ) -> Result<GlimmerMedia, Exception> {
+        let (sampled, times) = self.select(frames, fps)?;
+        GlimmerMedia::new(
+            sampled.map(|(i, frame)| decode(i, frame)),
+            self.max_video_frame_tokens,
+            Some(times),
+        )
+    }
+
+    /// Select compressed frames using the same indices as file-backed inference.
+    /// The original frame index is retained for decode diagnostics.
+    pub fn plan_video<T>(
+        &self,
+        frames: Vec<T>,
+        fps: Option<f64>,
+        dimensions: impl Fn(&T) -> (u32, u32),
+    ) -> Result<GlimmerMedia<(usize, T)>, Exception> {
+        let (sampled, times) = self.select(frames, fps)?;
+        GlimmerMedia::from_headers(
+            sampled,
+            self.max_video_frame_tokens,
+            Some(times),
+            |(_, frame)| dimensions(frame),
+        )
+    }
+
+    fn select<T>(
+        &self,
+        frames: Vec<T>,
+        fps: Option<f64>,
+    ) -> Result<(impl Iterator<Item = (usize, T)> + use<T>, Vec<f64>), Exception> {
         let rate = fps.unwrap_or(24.);
         let n = frames.len();
         if n == 0 || !rate.is_finite() || rate <= 0. || !((n - 1) as f64 / rate).is_finite() {
@@ -256,22 +286,22 @@ impl GlimmerVideoProcessor {
             .map(|&i| i as f64 / rate)
             .collect();
         let mut selected = indices.into_iter().peekable();
-        let sampled = frames.into_iter().enumerate().filter_map(|(i, f)| {
+        let sampled = frames.into_iter().enumerate().filter_map(move |(i, f)| {
             if selected.peek() == Some(&i) {
                 selected.next();
-                Some(decode(i, f))
+                Some((i, f))
             } else {
                 None
             }
         });
-        GlimmerMedia::new(sampled, self.max_video_frame_tokens, Some(timestamps))
+        Ok((sampled, timestamps))
     }
 }
 
 /// A single still or sampled clip. No device arrays are created until encoding.
 #[derive(Debug, Clone)]
-pub struct GlimmerMedia {
-    frames: Vec<GlimmerFrame>,
+pub struct GlimmerMedia<T = GlimmerFrame> {
+    frames: Vec<T>,
     timestamps: Option<Vec<f64>>,
     dimensions: (u32, u32),
     grid: (u32, u32),
@@ -301,22 +331,7 @@ impl GlimmerMedia {
                     "Glimmer frames must have equal dimensions",
                 ));
             }
-            // Downsize decoded frames as they arrive, before retaining the next
-            // one. File-backed CLI frames remain lazy until the encoder batch.
-            let target = (cols * 28, rows * 28);
-            let frame = match frame {
-                GlimmerFrame::Pixels(rgb)
-                    if u64::from(target.0) * u64::from(target.1) < u64::from(w) * u64::from(h) =>
-                {
-                    GlimmerFrame::Pixels(resize_rgb8(
-                        &rgb,
-                        target.0,
-                        target.1,
-                        ResampleFilter::Lanczos,
-                    ))
-                }
-                other => other,
-            };
+            let frame = Self::prepare_frame(frame, original, (rows, cols));
             frames.push(frame);
         }
         let (dimensions, grid) =
@@ -328,6 +343,95 @@ impl GlimmerMedia {
             grid,
         })
     }
+
+    fn prepare_frame(
+        frame: GlimmerFrame,
+        (w, h): (u32, u32),
+        (rows, cols): (u32, u32),
+    ) -> GlimmerFrame {
+        // Downsize decoded frames as they arrive, before retaining the next
+        // one. File-backed CLI frames remain lazy until the encoder batch.
+        let target = (cols * 28, rows * 28);
+        match frame {
+            GlimmerFrame::Pixels(rgb)
+                if u64::from(target.0) * u64::from(target.1) < u64::from(w) * u64::from(h) =>
+            {
+                GlimmerFrame::Pixels(resize_rgb8(
+                    &rgb,
+                    target.0,
+                    target.1,
+                    ResampleFilter::Lanczos,
+                ))
+            }
+            other => other,
+        }
+    }
+}
+
+impl<T> GlimmerMedia<T> {
+    /// Plan a still from its encoded header, without processing RGB pixels.
+    pub fn plan_image(frame: T, dimensions: (u32, u32)) -> Result<Self, Exception> {
+        Self::from_headers([frame], 4096, None, |_| dimensions)
+    }
+
+    fn from_headers(
+        source: impl IntoIterator<Item = T>,
+        cap: u32,
+        timestamps: Option<Vec<f64>>,
+        size: impl Fn(&T) -> (u32, u32),
+    ) -> Result<Self, Exception> {
+        let frames: Vec<_> = source.into_iter().collect();
+        let first = frames
+            .first()
+            .ok_or_else(|| Exception::custom("missing Glimmer frame"))?;
+        let dimensions = size(first);
+        if frames.iter().skip(1).any(|frame| size(frame) != dimensions) {
+            return Err(Exception::custom(
+                "Glimmer frames must have equal dimensions",
+            ));
+        }
+        let grid = grid(dimensions.1, dimensions.0, cap)?;
+        Ok(Self {
+            frames,
+            timestamps,
+            dimensions,
+            grid,
+        })
+    }
+
+    /// Number of source frames retained by the sampling plan.
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Decode each selected frame once and verify the original header dimensions.
+    /// Downsize it immediately to keep only one full-size RGB image live.
+    pub fn decode_pixels(
+        self,
+        mut decode: impl FnMut(T) -> Result<RgbImage, Exception>,
+    ) -> Result<GlimmerMedia, Exception> {
+        let mut frames = Vec::with_capacity(self.frames.len());
+        for frame in self.frames {
+            let pixels = decode(frame)?;
+            if pixels.dimensions() != self.dimensions {
+                return Err(Exception::custom(
+                    "Glimmer frame dimensions changed during decoding",
+                ));
+            }
+            frames.push(GlimmerMedia::prepare_frame(
+                GlimmerFrame::Pixels(pixels),
+                self.dimensions,
+                self.grid,
+            ));
+        }
+        Ok(GlimmerMedia {
+            frames,
+            timestamps: self.timestamps,
+            dimensions: self.dimensions,
+            grid: self.grid,
+        })
+    }
+
     /// Check tokenizer output against the planned groups before loading weights.
     pub fn validate_prompt(
         items: &[Self],
@@ -384,6 +488,9 @@ impl GlimmerMedia {
             .step_by(size)
             .map(move |i| size.min(self.groups() - i) * self.tokens_per_group())
     }
+}
+
+impl GlimmerMedia {
     fn load_frame(&self, i: usize) -> Result<Cow<'_, RgbImage>, Exception> {
         let frame = &self.frames[i];
         let pixels = frame.pixels()?;
@@ -442,6 +549,9 @@ impl GlimmerMedia {
             .transpose()?;
         Ok(GlimmerImage::pair(&a, b.as_deref(), self.grid))
     }
+}
+
+impl<T> GlimmerMedia<T> {
     /// Expand the checkpoint's template markers in media order, including frame timestamps.
     pub fn expand(text: &str, media: &[Self]) -> Result<String, Exception> {
         const IMAGE: &str = "<|patch|>";

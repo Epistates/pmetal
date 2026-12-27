@@ -1,0 +1,14 @@
+{
+  "title": "Reduce mel filterbank and Hann window allocations",
+  "objective": "Minimize requested heap bytes across hz_to_mel, mel_to_hz, hann_window, and Slaney/HTK mel_filterbank_values for speech and music configs while preserving exact f64 Slaney area normalization, round-trip accuracy, monotonicity, and fail-closed validation.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-vocoder/src/audio/mel_filterbank.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/vocoder-mel-filterbank/check.py",
+    "challenges/vocoder-mel-filterbank/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/vocoder-mel-filterbank/check.py"],
+  "timeoutMs": 30000
+}

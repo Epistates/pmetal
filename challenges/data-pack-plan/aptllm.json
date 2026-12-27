@@ -1,0 +1,14 @@
+{
+  "title": "Reduce sequence packing planner allocations",
+  "objective": "Minimize requested heap bytes across greedy, FFD, BFD, and bimodal overflow bin-packing plus cu_seqlens offset construction while preserving exact bin assignments, zero drops beyond min_length, capping/truncation counts, overflow packing up to cap, and exact cumulative offsets.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-data/src/pack_plan.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/data-pack-plan/check.py",
+    "challenges/data-pack-plan/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/data-pack-plan/check.py"],
+  "timeoutMs": 30000
+}

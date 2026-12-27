@@ -22,6 +22,9 @@ pub struct JobStarted {
     /// Where the job writes its results, when it has an output location.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    /// Auto-minted bearer API key when `start_serve` generated one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
     pub message: String,
 }
 
@@ -32,6 +35,7 @@ impl JobStarted {
             command: command.to_string(),
             status: "running".to_string(),
             output,
+            api_key: None,
             message: format!(
                 "Job started. Use job_status with job_id '{job_id}' to monitor progress."
             ),

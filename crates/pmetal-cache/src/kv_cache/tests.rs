@@ -1108,3 +1108,66 @@ fn turboquant_uses_the_rotation_tables_for_each_head_width() {
         assert_eq!(to_f32_vec_eval(&v), to_f32_vec_eval(&ref_v));
     }
 }
+
+#[test]
+fn turboquant_admission_bytes_per_token_covers_short_dense_prompt() {
+    let tq = TurboQuantConfig::uniform(4, 4)
+        .with_sink_tokens(4)
+        .with_recent_window(Some(512));
+    let cfg = KVCacheConfig::new(2, 65_536, 4, 128)
+        .with_dtype(Dtype::Bfloat16)
+        .with_turboquant_config(tq);
+
+    // Dense rate: 2 layers * 4 heads * (128 + 128) * 2 bytes = 4096 bytes/token.
+    let dense_per_token = 2 * 4 * (128 + 128) * Dtype::Bfloat16.size_in_bytes();
+    assert_eq!(cfg.admission_bytes_per_token(), dense_per_token);
+
+    let old_amortized = cfg.memory_footprint().div_ceil(65_536);
+    assert!(
+        cfg.admission_bytes_per_token() > old_amortized * 3,
+        "admission {} must not amortize dense ring across max_seq_len (amortized={old_amortized})",
+        cfg.admission_bytes_per_token()
+    );
+
+    let mut cache = KVCache::new(cfg.clone());
+    for layer in 0..2 {
+        let x = ops::ones(&[1, 4, 512, 128], Dtype::Bfloat16);
+        let _ = cache.update_and_fetch(layer, &x, &x).unwrap();
+    }
+    // Actual storage for 512 tokens includes the full dense ring (plus eviction
+    // slack), proving per-token admission must charge the dense rate rather than
+    // the long-context amortized rate.
+    assert!(
+        cache.memory_usage() >= 512 * dense_per_token,
+        "expected dense storage >= {}, got {}",
+        512 * dense_per_token,
+        cache.memory_usage()
+    );
+    assert_eq!(cfg.admission_bytes_per_token() * 512, 512 * dense_per_token);
+}
+
+#[test]
+fn rollback_uses_lockstep_minimum_on_quantized_and_turboquant_layers() {
+    let q_cfg = KVCacheConfig::new(2, 128, 2, 32).with_mode(CacheMode::Quantized {
+        bits: 8,
+        group_size: 32,
+    });
+    let mut q_cache = KVCache::new(q_cfg);
+    let k8 = patterned_tensor(1, 2, 8, 32, 1.0);
+    let k4 = patterned_tensor(1, 2, 4, 32, 2.0);
+    let _ = q_cache.update_and_fetch(0, &k8, &k8).unwrap();
+    let _ = q_cache.update_and_fetch(1, &k4, &k4).unwrap();
+    assert_eq!(q_cache.rollback(6), 4);
+    assert_eq!(q_cache.total_tokens(), 4);
+
+    let tq_cfg = KVCacheConfig::new(2, 128, 2, 32).with_turboquant_config(
+        TurboQuantConfig::uniform(4, 4)
+            .with_sink_tokens(2)
+            .with_recent_window(Some(8)),
+    );
+    let mut tq_cache = KVCache::new(tq_cfg);
+    let _ = tq_cache.update_and_fetch(0, &k8, &k8).unwrap();
+    let _ = tq_cache.update_and_fetch(1, &k4, &k4).unwrap();
+    assert_eq!(tq_cache.rollback(6), 4);
+    assert_eq!(tq_cache.total_tokens(), 4);
+}

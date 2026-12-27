@@ -25,7 +25,7 @@ use objc2_metal::{
 };
 use pmetal_core::sync::{read_locked, write_locked};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -313,7 +313,6 @@ struct SendResidencySet(Retained<ProtocolObject<dyn MTLResidencySet>>);
 unsafe impl Send for SendResidencySet {}
 
 struct ResidentEntry {
-    ptr_id: usize,
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     bytes: u64,
 }
@@ -335,9 +334,141 @@ struct WakeState {
     dirty: bool,
 }
 
+struct LruNode<V> {
+    key: usize,
+    value: Option<V>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// O(1) indexed LRU map keyed by `usize` buffer identity.
+///
+/// `head` is the least-recently-used eviction victim; `tail` is the
+/// most-recently-used entry.
+struct IndexedLru<V> {
+    nodes: Vec<LruNode<V>>,
+    free: Vec<usize>,
+    index: HashMap<usize, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl<V> IndexedLru<V> {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            free: Vec::new(),
+            index: HashMap::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let prev = self.nodes[idx].prev.take();
+        let next = self.nodes[idx].next.take();
+        match prev {
+            Some(p) => self.nodes[p].next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].prev = prev,
+            None => self.tail = prev,
+        }
+    }
+
+    fn push_tail(&mut self, idx: usize) {
+        self.nodes[idx].prev = self.tail;
+        self.nodes[idx].next = None;
+        match self.tail {
+            Some(old_tail) => self.nodes[old_tail].next = Some(idx),
+            None => self.head = Some(idx),
+        }
+        self.tail = Some(idx);
+    }
+
+    fn touch(&mut self, key: usize) -> bool {
+        let Some(&idx) = self.index.get(&key) else {
+            return false;
+        };
+        if self.tail != Some(idx) {
+            self.unlink(idx);
+            self.push_tail(idx);
+        }
+        true
+    }
+
+    fn insert(&mut self, key: usize, value: V) {
+        if let Some(&idx) = self.index.get(&key) {
+            self.nodes[idx].value = Some(value);
+            if self.tail != Some(idx) {
+                self.unlink(idx);
+                self.push_tail(idx);
+            }
+            return;
+        }
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = LruNode {
+                key,
+                value: Some(value),
+                prev: None,
+                next: None,
+            };
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(LruNode {
+                key,
+                value: Some(value),
+                prev: None,
+                next: None,
+            });
+            slot
+        };
+        self.push_tail(idx);
+        self.index.insert(key, idx);
+    }
+
+    fn remove(&mut self, key: usize) -> Option<V> {
+        let idx = self.index.remove(&key)?;
+        self.unlink(idx);
+        let value = self.nodes[idx].value.take();
+        self.free.push(idx);
+        value
+    }
+
+    fn pop_front(&mut self) -> Option<V> {
+        let idx = self.head?;
+        self.unlink(idx);
+        let key = self.nodes[idx].key;
+        self.index.remove(&key);
+        let value = self.nodes[idx].value.take();
+        self.free.push(idx);
+        value
+    }
+
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.free.clear();
+        self.index.clear();
+        self.head = None;
+        self.tail = None;
+    }
+}
+
 struct ResidencyState {
     set: SendResidencySet,
-    entries: VecDeque<ResidentEntry>,
+    entries: IndexedLru<ResidentEntry>,
     /// Pointer IDs temporarily unpinned by idle volatility shedding so
     /// [`MetalContext::restore_buffers_non_volatile`] can re-pin them.
     shed_resident: HashSet<usize>,
@@ -407,7 +538,7 @@ impl ResidencyGuard {
                 Self {
                     state: Arc::new(Mutex::new(Some(ResidencyState {
                         set: SendResidencySet(set),
-                        entries: VecDeque::new(),
+                        entries: IndexedLru::new(),
                         shed_resident: HashSet::new(),
                         dirty: false,
                         resident_requested: false,
@@ -686,7 +817,7 @@ impl ResidencyGuard {
                 return false;
             };
             st.shed_resident.remove(&ptr_id);
-            if st.entries.iter().any(|e| e.ptr_id == ptr_id) {
+            if st.entries.touch(ptr_id) {
                 return true;
             }
             if st.budget_bytes > 0 && buf_len > st.budget_bytes {
@@ -715,11 +846,13 @@ impl ResidencyGuard {
                 let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(buffer);
                 st.set.0.addAllocation(alloc);
             });
-            st.entries.push_back(ResidentEntry {
+            st.entries.insert(
                 ptr_id,
-                buffer: Message::retain(buffer),
-                bytes: buf_len,
-            });
+                ResidentEntry {
+                    buffer: Message::retain(buffer),
+                    bytes: buf_len,
+                },
+            );
             st.tracked_bytes = st.tracked_bytes.saturating_add(buf_len);
             if st.tracked_bytes > st.peak_tracked_bytes {
                 st.peak_tracked_bytes = st.tracked_bytes;
@@ -746,11 +879,10 @@ impl ResidencyGuard {
                 return;
             };
             st.shed_resident.remove(&ptr_id);
-            let Some(pos) = st.entries.iter().position(|e| e.ptr_id == ptr_id) else {
+            let Some(removed) = st.entries.remove(ptr_id) else {
                 return;
             };
-            let removed = st.entries.remove(pos);
-            let removed_bytes = removed.map_or(buffer.length() as u64, |e| e.bytes);
+            let removed_bytes = removed.bytes;
             objc2::rc::autoreleasepool(|_| {
                 let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(buffer);
                 st.set.0.removeAllocation(alloc);
@@ -777,11 +909,10 @@ impl ResidencyGuard {
         let Some(ref mut st) = *guard else {
             return false;
         };
-        let Some(pos) = st.entries.iter().position(|e| e.ptr_id == ptr_id) else {
+        let Some(removed) = st.entries.remove(ptr_id) else {
             return false;
         };
-        let removed = st.entries.remove(pos);
-        let removed_bytes = removed.map_or(buffer.length() as u64, |e| e.bytes);
+        let removed_bytes = removed.bytes;
         objc2::rc::autoreleasepool(|_| {
             let alloc: &ProtocolObject<dyn MTLAllocation> = ProtocolObject::from_ref(buffer);
             st.set.0.removeAllocation(alloc);
@@ -2277,6 +2408,48 @@ mod tests {
         ctx.flush_residency();
         assert_eq!(ctx.residency_stats().tracked_count, 0);
         assert_eq!(ctx.residency_stats().tracked_bytes, 0);
+    }
+
+    #[test]
+    fn indexed_lru_promotes_on_touch_and_evicts_in_o1_order() {
+        let mut lru = IndexedLru::new();
+        assert!(lru.is_empty());
+        assert_eq!(lru.pop_front(), None);
+
+        lru.insert(1, "a");
+        lru.insert(2, "b");
+        lru.insert(3, "c");
+        assert_eq!(lru.len(), 3);
+
+        // Touching head promotes it behind tail: order becomes [2, 3, 1].
+        assert!(lru.touch(1));
+        assert!(!lru.touch(99));
+
+        // Remove middle node (3): order becomes [2, 1].
+        assert_eq!(lru.remove(3), Some("c"));
+        assert_eq!(lru.remove(3), None);
+        assert_eq!(lru.len(), 2);
+
+        // Slot reuse via free list.
+        lru.insert(4, "d"); // order: [2, 1, 4]
+        assert_eq!(lru.len(), 3);
+
+        // Evict in LRU order.
+        assert_eq!(lru.pop_front(), Some("b"));
+        assert_eq!(lru.pop_front(), Some("a"));
+        assert_eq!(lru.pop_front(), Some("d"));
+        assert_eq!(lru.pop_front(), None);
+        assert!(lru.is_empty());
+
+        // Single-element remove & clear.
+        lru.insert(10, "x");
+        assert_eq!(lru.remove(10), Some("x"));
+        assert!(lru.is_empty());
+        lru.insert(11, "y");
+        lru.insert(12, "z");
+        lru.clear();
+        assert!(lru.is_empty());
+        assert_eq!(lru.pop_front(), None);
     }
 
     #[test]

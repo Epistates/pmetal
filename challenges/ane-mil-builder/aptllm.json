@@ -1,0 +1,14 @@
+{
+  "title": "Reduce ANE MIL builder allocations",
+  "objective": "Minimize requested heap bytes while emitting byte-for-byte identical MIL 1.3 programs for single-input, fp32, and multi-input Apple Neural Engine graphs.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-metal/src/ane/mil.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/ane-mil-builder/check.py",
+    "challenges/ane-mil-builder/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/ane-mil-builder/check.py"],
+  "timeoutMs": 30000
+}

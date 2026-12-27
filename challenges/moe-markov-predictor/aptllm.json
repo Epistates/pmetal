@@ -1,0 +1,14 @@
+{
+  "title": "Reduce MoE Markov predictor allocations",
+  "objective": "Minimize requested heap bytes across multi-layer MoE routing traces (record_route, predict_next_layer, predict_next_layer_from, bounds, and evictions) while preserving exact transition counts, eviction tie-breaking, fallback predictions, and top-k rankings.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-models/src/expert_markov.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/moe-markov-predictor/check.py",
+    "challenges/moe-markov-predictor/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/moe-markov-predictor/check.py"],
+  "timeoutMs": 30000
+}

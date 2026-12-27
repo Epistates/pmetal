@@ -234,6 +234,8 @@ pub(crate) fn generate(
     let mut frames = Vec::new();
     loop {
         let code = first.item_u32();
+        pmetal_runtime::check_unobserved_error()
+            .map_err(pmetal_runtime::compat::Exception::from)?;
         // `drawn` counts this frame's first code, so at the limit it is one past.
         if code == t.codec_eos_token_id || drawn > sampling.max_frames {
             break;
@@ -263,6 +265,8 @@ pub(crate) fn generate(
         drawn += 1;
         first.async_eval_ref();
         let frame = codes.as_dtype(Dtype::Uint32).as_slice::<u32>().to_vec();
+        pmetal_runtime::check_unobserved_error()
+            .map_err(pmetal_runtime::compat::Exception::from)?;
         let stop = on_frame(&frame).is_break();
         frames.push(frame);
         if stop {
@@ -384,6 +388,8 @@ pub(crate) fn generate_batch(
     let mut drawn = 1;
     loop {
         let firsts = first.as_dtype(Dtype::Uint32).as_slice::<u32>().to_vec();
+        pmetal_runtime::check_unobserved_error()
+            .map_err(pmetal_runtime::compat::Exception::from)?;
         for (row, &code) in firsts.iter().enumerate() {
             // `drawn` counts this frame's first code, so at the limit it is one past.
             if code == t.codec_eos_token_id || drawn > clips[row].sampling.max_frames {
@@ -450,6 +456,8 @@ pub(crate) fn generate_batch(
         first.async_eval_ref();
         let codes = codes.as_dtype(Dtype::Uint32);
         let codes = codes.as_slice::<u32>();
+        pmetal_runtime::check_unobserved_error()
+            .map_err(pmetal_runtime::compat::Exception::from)?;
         for row in 0..rows {
             if done[row] {
                 continue;

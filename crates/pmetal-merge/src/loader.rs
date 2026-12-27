@@ -468,27 +468,55 @@ pub fn detect_tied_embeddings(
     model_dir: &std::path::Path,
     available_names: &std::collections::HashSet<String>,
 ) -> Option<(String, String)> {
-    // Read `tie_word_embeddings` from config.json. Absent / false → no tie.
+    // Read `tie_word_embeddings` from config.json (top-level or nested
+    // `text_config` for multimodal wrappers). Absent / false → no tie.
     let cfg_path = model_dir.join("config.json");
     let raw = std::fs::read_to_string(&cfg_path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let tied = value
         .get("tie_word_embeddings")
         .and_then(|v| v.as_bool())
+        .or_else(|| {
+            value
+                .get("text_config")
+                .and_then(|t| t.get("tie_word_embeddings"))
+                .and_then(|v| v.as_bool())
+        })
         .unwrap_or(false);
     if !tied {
         return None;
     }
 
-    // Common variants. We bias toward the form HF saves under.
-    let embed = available_names
-        .iter()
-        .find(|n| n.ends_with("embed_tokens.weight"))
-        .cloned();
-    let head = available_names
-        .iter()
-        .find(|n| n.ends_with("lm_head.weight"))
-        .cloned();
+    // Deterministically pick canonical language keys instead of relying on
+    // HashSet iteration order.
+    let select_canonical = |preferred: &[&str], suffix: &str| -> Option<String> {
+        for &exact in preferred {
+            if available_names.contains(exact) {
+                return Some(exact.to_string());
+            }
+        }
+        available_names
+            .iter()
+            .filter(|n| n.ends_with(suffix))
+            .min()
+            .cloned()
+    };
+
+    let embed = select_canonical(
+        &[
+            "model.embed_tokens.weight",
+            "model.language_model.embed_tokens.weight",
+        ],
+        "embed_tokens.weight",
+    );
+    let head = select_canonical(
+        &[
+            "lm_head.weight",
+            "model.lm_head.weight",
+            "model.language_model.lm_head.weight",
+        ],
+        "lm_head.weight",
+    );
 
     match (embed, head) {
         (Some(e), Some(h)) => {
@@ -1517,5 +1545,46 @@ mod tests {
         }
         copy_side_files(src.path(), dst.path()).unwrap();
         assert_eq!(list(dst.path()), vec!["config.json", "tokenizer.json"]);
+    }
+
+    #[test]
+    fn detect_tied_embeddings_reads_nested_text_config_deterministically() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"vlm","text_config":{"tie_word_embeddings":true}}"#,
+        )
+        .unwrap();
+
+        // Repeat with freshly built HashSets (different random HashState seeds)
+        // containing both vision and canonical language embeddings.
+        for _ in 0..64 {
+            let mut names = std::collections::HashSet::new();
+            names.insert("vision.embed_tokens.weight".to_string());
+            names.insert("model.embed_tokens.weight".to_string());
+            names.insert("model.language_model.embed_tokens.weight".to_string());
+            names.insert("vision.lm_head.weight".to_string());
+            names.insert("lm_head.weight".to_string());
+            assert_eq!(
+                detect_tied_embeddings(dir.path(), &names),
+                Some((
+                    "model.embed_tokens.weight".to_string(),
+                    "lm_head.weight".to_string(),
+                ))
+            );
+        }
+
+        // Multimodal language_model prefix wins over vision prefix.
+        let mut names = std::collections::HashSet::new();
+        names.insert("vision.embed_tokens.weight".to_string());
+        names.insert("model.language_model.embed_tokens.weight".to_string());
+        names.insert("lm_head.weight".to_string());
+        assert_eq!(
+            detect_tied_embeddings(dir.path(), &names),
+            Some((
+                "model.language_model.embed_tokens.weight".to_string(),
+                "lm_head.weight".to_string(),
+            ))
+        );
     }
 }

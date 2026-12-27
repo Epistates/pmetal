@@ -4,10 +4,37 @@
 //! and `acemusic/options.py` byte for byte.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
+
+static STAR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\[\s*\*\s*\]$").expect("regex"));
+static LYRIC_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:\[\d{1,2}:\d{2}\]\s*)*(?:\[[^]]+\]\s*)+$").expect("regex"));
+static FIELD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^([a-z_]+):(.*)$").expect("regex"));
+static DUR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^(duration:\s*).*$").expect("regex"));
+static ABC_HEADER_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^K:[^\n]*\n").expect("regex"));
+static ABC_EXCLUDED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^\s*(?:%|[A-Za-z]:).*?$|"[^"\n]*"|%[^\n]*"#).expect("regex")
+});
+static ABC_BAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\|(?:\||\]|:)?|:\|").expect("regex"));
+static ABC_NOTE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Ga-gzZ]").expect("regex"));
+static ABC_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^K:\s*([A-G])([#b]?)(m|min|minor|maj|major)?\s*$").expect("regex")
+});
+static ABC_METRE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^M:\s*(\d+)/(\d+)\s*$").expect("regex"));
+static ABC_TEMPO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^Q:\s*(\d+)/(\d+)\s*=\s*(\d+(?:\.\d+)?)\s*$").expect("regex")
+});
+static BRACKET_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[[^\]]*\]").expect("regex"));
 
 use crate::error::{MusicError, Result};
 
@@ -78,11 +105,9 @@ pub fn is_instrumental_lyric(lyrics: &str) -> bool {
     if strip_line_marks(lyrics).is_empty() {
         return true;
     }
-    let star_re = Regex::new(r"^\[\s*\*\s*\]$").expect("regex");
-    let tag_re = Regex::new(r"^(?:\[\d{1,2}:\d{2}\]\s*)*(?:\[[^]]+\]\s*)+$").expect("regex");
     for line in lyrics.lines() {
         let stripped = strip_line_marks(line);
-        if stripped.is_empty() || star_re.is_match(stripped) || tag_re.is_match(stripped) {
+        if stripped.is_empty() || STAR_RE.is_match(stripped) || LYRIC_TAG_RE.is_match(stripped) {
             continue;
         }
         return false;
@@ -347,8 +372,7 @@ pub fn automatic_code_generation_budget(
 /// Check if a written plan departs from any user-given field (`bpm`, `keyscale`, `timesignature`, `duration`).
 /// If so, returns the cut prefix with the first mismatching/missing field overwritten so the LM continues from it.
 pub fn given_plan_prefix(text: &str, given: &BTreeMap<&'static str, String>) -> Option<String> {
-    let field_re = Regex::new(r"(?m)^([a-z_]+):(.*)$").expect("regex");
-    let fields: Vec<(usize, String, String)> = field_re
+    let fields: Vec<(usize, String, String)> = FIELD_RE
         .captures_iter(text)
         .filter_map(|cap| {
             let m = cap.get(0)?;
@@ -397,9 +421,8 @@ pub fn given_plan_prefix(text: &str, given: &BTreeMap<&'static str, String>) -> 
 pub fn replace_cot_duration(cot_text: &str, duration_seconds: f64) -> Result<String> {
     code_generation_budget(duration_seconds, MAX_CODE_NEW_TOKENS)?;
     let val = format!("{}", duration_seconds);
-    let dur_re = Regex::new(r"(?m)^(duration:\s*).*$").expect("regex");
-    if dur_re.is_match(cot_text) {
-        Ok(dur_re
+    if DUR_RE.is_match(cot_text) {
+        Ok(DUR_RE
             .replace(cot_text, format!("${{1}}{val}"))
             .into_owned())
     } else if let Some(end) = cot_text.find("</think>") {
@@ -412,20 +435,16 @@ pub fn replace_cot_duration(cot_text: &str, duration_seconds: f64) -> Result<Str
 
 /// Recover an incomplete ABC score through its last complete barline after `K:`.
 pub fn completed_abc_prefix(text: &str) -> String {
-    let header_re = Regex::new(r"(?m)^K:[^\n]*\n").expect("regex");
-    let Some(header) = header_re.find(text) else {
+    let Some(header) = ABC_HEADER_RE.find(text) else {
         return String::new();
     };
     let body = &text[header.end()..];
-    let excluded = Regex::new(r#"(?m)^\s*(?:%|[A-Za-z]:).*?$|"[^"\n]*"|%[^\n]*"#).expect("regex");
     let notation =
-        excluded.replace_all(body, |caps: &regex::Captures<'_>| " ".repeat(caps[0].len()));
-    let bar_re = Regex::new(r"\|(?:\||\]|:)?|:\|").expect("regex");
-    let Some(last_bar) = bar_re.find_iter(&notation).last() else {
+        ABC_EXCLUDED_RE.replace_all(body, |caps: &regex::Captures<'_>| " ".repeat(caps[0].len()));
+    let Some(last_bar) = ABC_BAR_RE.find_iter(&notation).last() else {
         return String::new();
     };
-    let note_re = Regex::new(r"[A-Ga-gzZ]").expect("regex");
-    if !note_re.is_match(&notation[..last_bar.end()]) {
+    if !ABC_NOTE_RE.is_match(&notation[..last_bar.end()]) {
         return String::new();
     }
     text[..header.end() + last_bar.end()].to_string()
@@ -434,9 +453,7 @@ pub fn completed_abc_prefix(text: &str) -> String {
 /// Extract key, time signature, and BPM headers from an ABC score (for cover mode).
 pub fn score_metas(abc: &str) -> PlanMetadata {
     let mut meta = PlanMetadata::default();
-    let key_re =
-        Regex::new(r"(?m)^K:\s*([A-G])([#b]?)(m|min|minor|maj|major)?\s*$").expect("regex");
-    if let Some(cap) = key_re.captures(abc) {
+    if let Some(cap) = ABC_KEY_RE.captures(abc) {
         let mode = match cap.get(3).map(|m| m.as_str()) {
             Some("m" | "min" | "minor") => "minor",
             _ => "major",
@@ -444,12 +461,10 @@ pub fn score_metas(abc: &str) -> PlanMetadata {
         let acc = cap.get(2).map_or("", |m| m.as_str()).replace('b', "♭");
         meta.keyscale = Some(format!("{}{} {mode}", &cap[1], acc));
     }
-    let metre_re = Regex::new(r"(?m)^M:\s*(\d+)/(\d+)\s*$").expect("regex");
-    if let Some(cap) = metre_re.captures(abc) {
+    if let Some(cap) = ABC_METRE_RE.captures(abc) {
         meta.timesignature = Some(cap[1].to_string());
     }
-    let tempo_re = Regex::new(r"(?m)^Q:\s*(\d+)/(\d+)\s*=\s*(\d+(?:\.\d+)?)\s*$").expect("regex");
-    if let Some(cap) = tempo_re.captures(abc)
+    if let Some(cap) = ABC_TEMPO_RE.captures(abc)
         && let (Ok(num), Ok(den), Ok(q)) = (
             cap[1].parse::<f64>(),
             cap[2].parse::<f64>(),
@@ -492,8 +507,7 @@ fn meta_text(val: Option<&str>) -> &str {
 /// Determine the DiT language string: `"zxx"` for instrumental, else the planned code,
 /// falling back to script heuristics (`zh`, `ja`, `ko`, `ru`, `ar`, `he`, `el`, `hi`, or `"en"`).
 pub fn dit_language(planned: Option<&str>, lyrics: &str) -> String {
-    let tag_re = Regex::new(r"\[[^\]]*\]").expect("regex");
-    let words = tag_re.replace_all(lyrics, " ");
+    let words = BRACKET_TAG_RE.replace_all(lyrics, " ");
     let trimmed = words.trim();
     if trimmed.is_empty() {
         return "zxx".to_string();

@@ -189,3 +189,55 @@ fn concurrent_coexec_shared_event_and_cpu_fence_fallback_parity() {
         );
     }
 }
+
+#[test]
+fn wait_for_handoff_drains_inflight_cb_on_timeout_and_quarantines_surface() {
+    use objc2_metal::{MTLCommandBufferStatus, MTLCommandQueue};
+
+    let ctx = MetalContext::global().expect("MetalContext initialization");
+    let fence = CoExecFence::new(&ctx, SyncPreference::Auto);
+    if fence.mode() != SyncMode::SharedEvent {
+        return;
+    }
+
+    // Commit a benign command buffer without encoding a signal for `unsignaled`.
+    let unsignaled = 999_999u64;
+    let cb = ctx.command_queue().commandBuffer().unwrap();
+    let blit = cb.blitCommandEncoder().unwrap();
+    blit.endEncoding();
+    cb.commit();
+
+    let err = fence
+        .wait_for_handoff(unsignaled, Duration::from_millis(5), Some(&cb), true)
+        .expect_err("unsignaled ticket must time out");
+    assert!(matches!(
+        err,
+        MetalError::GpuTimeout {
+            operation_id: 999_999,
+            ..
+        }
+    ));
+    assert!(
+        matches!(
+            cb.status(),
+            MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+        ),
+        "in-flight command buffer must be drained before returning timeout, got {:?}",
+        cb.status()
+    );
+
+    let surface = CoExecSurface::new_f32(&ctx, 16, 8, false).unwrap();
+    assert!(!surface.is_poisoned());
+    surface.mark_poisoned();
+    assert!(surface.is_poisoned());
+    assert!(surface.write_all_f32(&vec![0.0; 16 * 8]).is_err());
+    let slice = ColumnSlice {
+        slice_index: 0,
+        start: 0,
+        len: 4,
+        target: CoExecBackend::Gpu,
+    };
+    assert!(surface.write_slice_f32(&slice, &[0.0; 4 * 8]).is_err());
+    let mut dst = vec![0.0; 4 * 8];
+    assert!(surface.read_slice_f32(&slice, &mut dst).is_err());
+}

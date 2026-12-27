@@ -91,6 +91,16 @@ impl InlineArray {
         unsafe { mlx_inline_async_eval_arr(&self.raw) }
     }
 
+    /// [`async_eval_ref`](Self::async_eval_ref), returning any bridge-side
+    /// exception as a Rust error.
+    pub fn try_async_eval_ref(&self) -> RuntimeResult<()> {
+        crate::expect_runtime_errors(|| {
+            let prior = crate::error::peek_last_error();
+            unsafe { mlx_inline_async_eval_arr(&self.raw) }
+            EvalToken::new(prior).into_result()
+        })
+    }
+
     // ── Slice access (requires prior eval) ───────────────────────────────
 
     /// Borrow the array's elements as a flat slice, in row-major order.

@@ -1,0 +1,954 @@
+//! Full safetensors model loader (`DynamicModel::load_with_options`).
+
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::architectures::*;
+use crate::loader::{
+    Exemption, LoadPolicy, ParamSnapshot, Qwen3NextLoadOptions, load_encoder_weights,
+    load_generic_weights_with, load_qwen3_next_weights_with_options, load_weights,
+};
+use crate::weight_format::WeightFormat;
+use pmetal_runtime::compat::{Array, Exception};
+
+use super::config::{
+    gemma_text_key, has_vision_config, parse_gemma_config, resolve_architecture, unwrap_text_config,
+};
+use super::load_helpers::{
+    eval_module_parameters_batched, load_checked, load_qwen_dense_or_vl,
+    load_with_stacked_experts_filtered, load_with_stacked_experts_filtered_vl,
+};
+use super::{DynamicModel, DynamicModelLoadOptions, ModelArchitecture};
+
+impl DynamicModel {
+    /// Load a model from a directory with caller-controlled load behavior.
+    pub fn load_with_options(
+        model_dir: impl AsRef<Path>,
+        options: DynamicModelLoadOptions,
+    ) -> Result<Self, Exception> {
+        let model_dir = model_dir.as_ref();
+
+        // GGUF checkpoints carry their config in metadata, not a config.json.
+        // A `.gguf` file path, or a directory whose only weights are GGUF,
+        // routes to the GGUF loader. `WeightFormat::detect` prefers safetensors
+        // when both are present, so canonical HF dirs fall through unchanged.
+        if matches!(WeightFormat::detect(model_dir), Some(WeightFormat::Gguf)) {
+            return Self::load_gguf(model_dir, options);
+        }
+
+        let config_path = model_dir.join("config.json");
+        if !config_path.exists() {
+            return Err(Exception::custom(format!(
+                "Config file not found: {:?}",
+                config_path
+            )));
+        }
+        let config_content = std::fs::read_to_string(&config_path)
+            .map_err(|e| Exception::custom(format!("{}", e)))?;
+        let arch = resolve_architecture(&config_content)?;
+        if options.keep_quantized
+            && !arch.keeps_quantized_packed()
+            && crate::loader::is_mlx_quantized(model_dir)
+        {
+            tracing::warn!(
+                architecture = %arch,
+                "keep_quantized: this architecture's loader unpacks an MLX-quantized checkpoint \
+                 to dense weights, which take several times the memory and read several times \
+                 the bytes per token"
+            );
+        }
+
+        let moe_routing = options.moe_routing;
+        let looped_depth = options.looped_depth.clone();
+        let isq = options.isq;
+        let mut model: Self = match arch {
+            ModelArchitecture::Llama => simple_load!(
+                LlamaConfig,
+                LlamaForCausalLM::new,
+                &config_content,
+                model_dir,
+                Llama,
+                options
+            ),
+            ModelArchitecture::Llama4 => {
+                let effective = unwrap_text_config(&config_content)?;
+                let config: Llama4TextConfig =
+                    json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.num_local_experts > 0;
+                let mut model = Llama4ForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::Llama4
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.feed_forward.experts.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                // The fused experts are in transformers' layout, which an MLX
+                // conversion does not use, so they are dense either way; the
+                // projections and tables of a quantized checkpoint stay packed.
+                crate::loader::load_prepared_filtered(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    &[],
+                    |key| !(skip_routed_experts && key.contains(".feed_forward.experts.")),
+                    |weights, packed| {
+                        packed.rename(|module| {
+                            crate::architectures::llama4::sanitize_key(&format!("{module}.weight"))
+                                .and_then(|key| key.strip_suffix(".weight").map(str::to_owned))
+                                .unwrap_or_else(|| module.to_string())
+                        })?;
+                        Ok(crate::architectures::llama4::sanitize_checkpoint(weights))
+                    },
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Llama4(model))
+            }
+            ModelArchitecture::Qwen2 => {
+                let has_vision = has_vision_config(&config_content);
+                let effective = unwrap_text_config(&config_content)?;
+                let config: Qwen2Config =
+                    json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
+                let mut model = Qwen2ForCausalLM::new(config)?;
+                load_qwen_dense_or_vl(arch, &mut model, model_dir, &options, has_vision)?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Qwen2(model))
+            }
+            ModelArchitecture::Qwen3 => {
+                let has_vision = has_vision_config(&config_content);
+                let effective = unwrap_text_config(&config_content)?;
+                let config: Qwen3Config =
+                    json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
+                let mut model = Qwen3ForCausalLM::new_for_loading(config)?;
+                load_qwen_dense_or_vl(arch, &mut model, model_dir, &options, has_vision)?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Qwen3(model))
+            }
+            // The parameter tree is the checkpoint's layout with each layer's
+            // experts stacked: a released checkpoint's expert-per-key tensors
+            // and transformers 5's fused `gate_up_proj` are stacked at load,
+            // an MLX conversion's `mlp.switch_mlp` is held as it is.
+            ModelArchitecture::Qwen3MoE => {
+                let has_vision = has_vision_config(&config_content);
+                let effective = unwrap_text_config(&config_content)?;
+                let config: Qwen3MoEConfig =
+                    json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts = options.prefer_expert_offload && config.num_experts > 0;
+                let mut model = Qwen3MoE::new(config)?;
+                let mut policy = ModelArchitecture::Qwen3MoE
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if has_vision {
+                    for pat in [
+                        "visual.*",
+                        "model.visual.*",
+                        "vision_tower.*",
+                        "model.vision_tower.*",
+                    ] {
+                        policy.unused_tensors.push(Exemption::new(
+                            pat,
+                            "vision tower tensors are loaded separately by Qwen3_5Vision",
+                        ));
+                    }
+                }
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_with_stacked_experts_filtered_vl(
+                    "qwen3_moe",
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                    has_vision,
+                )?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Qwen3MoE(model))
+            }
+            ModelArchitecture::Mixtral => {
+                let config: MixtralConfig = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.num_local_experts > 0;
+                let mut model = MixtralForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::Mixtral
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.block_sparse_moe.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_with_stacked_experts_filtered(
+                    "mixtral",
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Mixtral(model))
+            }
+            ModelArchitecture::Olmoe => {
+                let config: OlmoeConfig = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts = options.prefer_expert_offload && config.num_experts > 0;
+                let mut model = OlmoeForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::Olmoe
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_with_stacked_experts_filtered(
+                    "olmoe",
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Olmoe(model))
+            }
+            ModelArchitecture::Glm4Moe => {
+                let config: Glm4MoeConfig = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts = options.prefer_expert_offload && config.num_experts() > 0;
+                let mut model = Glm4MoeForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::Glm4Moe
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_with_stacked_experts_filtered(
+                    "glm4_moe",
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Glm4Moe(model))
+            }
+            ModelArchitecture::Gemma => {
+                let config = parse_gemma_config(&config_content)?;
+                let mut model = GemmaForCausalLM::new(config)?;
+                // With `keep_quantized`, an MLX-quantized checkpoint's projections
+                // and embedding table come back still packed. Their words stand
+                // in the tensors under the name the loader looks for, and
+                // `PackedLinears::install` gives them their scales.
+                // The model's tree holds the layers under `gemma1` or `gemma2`
+                // (`model.layers.gemma2.3.…`), which a checkpoint does not name.
+                let layer_kind = if model.model.layers.gemma1.is_some() {
+                    "gemma1"
+                } else {
+                    "gemma2"
+                };
+                let paths = options.keep_quantized.then(|| {
+                    let mut paths: Vec<String> = crate::loader::packable_paths(&mut model)
+                        .into_iter()
+                        .map(|p| p.replace(&format!("layers.{layer_kind}."), "layers."))
+                        .collect();
+                    // The HF multimodal wrapper nests the text tower one level
+                    // deeper than the model's tree does.
+                    let nested: Vec<String> = paths
+                        .iter()
+                        .filter_map(|p| p.strip_prefix("model."))
+                        .map(|rest| format!("model.language_model.{rest}"))
+                        .collect();
+                    paths.extend(nested);
+                    paths
+                });
+                let (mut weights, mut packed) =
+                    crate::loader::load_weights_keeping_packed(model_dir, paths.as_deref())
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                weights.extend(packed.words());
+                // Drop the vision and audio towers (pmetal runs the language
+                // stack) and bring the text tower's names to the model's.
+                let weights_effective: std::collections::HashMap<String, Array> = weights
+                    .into_iter()
+                    .filter_map(|(key, value)| Some((gemma_text_key(&key)?, value)))
+                    .collect();
+                packed
+                    .rename(|module| {
+                        let module = gemma_text_key(&format!("{module}.weight"))
+                            .and_then(|key| key.strip_suffix(".weight").map(str::to_owned))
+                            .unwrap_or_else(|| module.to_string());
+                        // `model.layers.3.…` is `model.layers.gemma2.3.…` in the tree.
+                        match module.strip_prefix("model.layers.") {
+                            Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => {
+                                format!("model.layers.{layer_kind}.{rest}")
+                            }
+                            _ => module,
+                        }
+                    })
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                load_checked(&mut model, model_dir, &LoadPolicy::strict(), |model| {
+                    crate::loader::load_gemma_weights(model, &weights_effective)
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                    if !packed.is_empty() {
+                        let count = packed
+                            .install(model)
+                            .map_err(|e| Exception::custom(e.to_string()))?;
+                        tracing::info!("{count} projections and tables stay packed");
+                    }
+                    Ok(())
+                })?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Gemma(model))
+            }
+            ModelArchitecture::Mistral => simple_load!(
+                MistralConfig,
+                MistralForCausalLM::new,
+                &config_content,
+                model_dir,
+                Mistral,
+                options
+            ),
+            // Phi cannot use `simple_load!`: Phi-3 fuses q/k/v into a single
+            // `self_attn.qkv_proj`, which the generic name-matching loader has
+            // no parameter for and therefore discards without a word.
+            ModelArchitecture::Phi => {
+                Self::load_phi_variant(&config_content, model_dir, false, options.keep_quantized)
+            }
+            ModelArchitecture::Phi4 => {
+                Self::load_phi_variant(&config_content, model_dir, true, options.keep_quantized)
+            }
+            // The parameter tree is the checkpoint's layout (router and
+            // `e_score_correction_bias` under `mlp.gate`, `mlp.shared_experts`)
+            // with each layer's experts stacked, which is how a released
+            // expert-per-key checkpoint is held (`stack_experts`) and how an
+            // MLX conversion stores them (`mlp.switch_mlp`). The tensors of a
+            // multi-token-prediction layer the config does not enable have no
+            // parameter and are left unread.
+            ModelArchitecture::DeepSeek => {
+                let config = DeepSeekConfig::from_config_json(&config_content)?;
+                let mut policy = LoadPolicy::strict().keeping_quantized(options.keep_quantized);
+                // V3 ships its multi-token-prediction layers after the trunk, as
+                // `model.layers.{num_hidden_layers + i}.*`. They are a separate
+                // draft head, not part of the model that decodes.
+                for i in 0..config.num_nextn_predict_layers.max(0) {
+                    policy.unused_tensors.push(Exemption::owned(
+                        format!("model.layers.{}.*", config.num_hidden_layers + i),
+                        "a multi-token-prediction layer: a draft head, not part of the trunk",
+                    ));
+                }
+                // Only V3's bias-corrected routing selects on the bias; V2
+                // checkpoints do not carry one and the router never reads it.
+                if config.routing().method != pmetal_runtime::deepseek_native::TopkMethod::NoauxTc {
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.gate.e_score_correction_bias",
+                        "this routing method selects experts on the scores alone, with no bias",
+                    ));
+                }
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.n_routed_experts.unwrap_or(0) > 0;
+                let mut model = DeepSeek::new(config)?;
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_with_stacked_experts_filtered(
+                    "deepseek",
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::DeepSeek(model))
+            }
+            ModelArchitecture::Cohere => simple_load!(
+                CohereConfig,
+                CohereForCausalLM::new,
+                &config_content,
+                model_dir,
+                Cohere,
+                options
+            ),
+            // All of the checkpoint or none of it: see `load_granite_weights`.
+            ModelArchitecture::Granite => {
+                let config = GraniteConfig::from_config_json(&config_content)?;
+                let skip_routed_experts = options.prefer_expert_offload && config.num_experts() > 0;
+                let mut model = GraniteForCausalLM::new(config)?;
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                }
+                let report =
+                    crate::architectures::granite_hybrid::load_granite_weights_with_options(
+                        &mut model,
+                        model_dir,
+                        options.keep_quantized,
+                        skip_routed_experts,
+                    )?;
+                tracing::debug!(
+                    "Granite weight load: {} loaded, {} ignored by design",
+                    report.loaded,
+                    report.ignored.len()
+                );
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Granite(model))
+            }
+            // The parameter tree is the checkpoint's layout with each MoE
+            // layer's experts stacked and the convolutions in the runtime's
+            // layout; see `nemotron_h::assign_nemotron_h_weights`.
+            ModelArchitecture::NemotronH => {
+                let config: NemotronHConfig = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.n_routed_experts.unwrap_or(0) > 0;
+                let mut model = NemotronHForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::NemotronH
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mixer.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                crate::architectures::nemotron_h::load_nemotron_h_weights_with_options(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::NemotronH(model))
+            }
+            ModelArchitecture::Qwen3Next => {
+                let config = Qwen3NextConfig::from_config_json(&config_content)?;
+                let skip_routed_experts = options.prefer_expert_offload && config.num_experts > 0;
+                let routed_expert_mode = if skip_routed_experts {
+                    Qwen3NextRoutedExpertMode::Placeholder
+                } else {
+                    Qwen3NextRoutedExpertMode::Resident
+                };
+                let mut model = Qwen3NextForCausalLM::new_with_routed_expert_mode(
+                    config.clone(),
+                    routed_expert_mode,
+                )?;
+                let load_options = Qwen3NextLoadOptions {
+                    skip_routed_experts,
+                    keep_quantized: options.keep_quantized,
+                    ..Default::default()
+                };
+                load_qwen3_next_weights_with_options(&mut model, model_dir, &config, load_options)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let loop_dir = model_dir.join("loop");
+                if loop_dir.join("config.json").is_file() {
+                    model.load_ace_loop(&loop_dir, None)?;
+                }
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Qwen3Next(model))
+            }
+            ModelArchitecture::Qwen4Exp => {
+                let mut config = Qwen4ExpConfig::from_json(&unwrap_text_config(&config_content)?)?;
+                if options.ple_offload == pmetal_runtime::disk_embedding::PleOffloadMode::Disable {
+                    config.ple_layer_ids.clear();
+                }
+                let skip_routed_experts = options.prefer_expert_offload;
+                let mut model = Qwen4ExpForCausalLM::new_for_loading(
+                    config,
+                    if skip_routed_experts {
+                        Qwen3NextRoutedExpertMode::Placeholder
+                    } else {
+                        Qwen3NextRoutedExpertMode::Resident
+                    },
+                )?;
+                let ngram_rows_on_disk = match options.ple_offload {
+                    pmetal_runtime::disk_embedding::PleOffloadMode::On => true,
+                    pmetal_runtime::disk_embedding::PleOffloadMode::Off
+                    | pmetal_runtime::disk_embedding::PleOffloadMode::Disable => false,
+                    pmetal_runtime::disk_embedding::PleOffloadMode::Auto | _ => {
+                        model.config.ngram_table_bytes()
+                            > Qwen4ExpLoadOptions::RESIDENT_NGRAM_LIMIT_BYTES
+                    }
+                };
+                let load_options = Qwen4ExpLoadOptions {
+                    skip_routed_experts,
+                    ngram_rows_on_disk,
+                    // NVFP4 experts stay packed.
+                    unpack_quantized_experts: false,
+                    keep_quantized: options.keep_quantized,
+                    ple_dir: options.ple_model_dir,
+                    ple_offload: Some(options.ple_offload),
+                };
+                let report = load_qwen4_exp_weights(&mut model, model_dir, load_options)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                tracing::info!(
+                    ngram_rows_on_disk = ngram_rows_on_disk,
+                    "Qwen4-Exp weight load: {} loaded, {} skipped by design (vision tower, MTP)",
+                    report.loaded,
+                    report.skipped.len()
+                );
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Qwen4Exp(model))
+            }
+            ModelArchitecture::Inkling2 => {
+                let cfg = Inkling2Config::from_config_json(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let text_cfg = cfg.text_config.unwrap_or_default();
+                let mut model = Inkling2ForCausalLM::new(text_cfg)?;
+                load_inkling2_weights_with_options(
+                    &mut model,
+                    model_dir,
+                    options.prefer_expert_offload,
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                model.eval()?;
+                Ok(Self::Inkling2(model))
+            }
+            ModelArchitecture::MuseGlimmer => {
+                let config: MuseGlimmerConfig =
+                    json5::from_str(&unwrap_text_config(&config_content)?)
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                let mut model = MuseGlimmerForCausalLM::new(config)?;
+                let policy = ModelArchitecture::MuseGlimmer
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                model
+                    .load_weights(model_dir, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Ok(Self::MuseGlimmer(model))
+            }
+            ModelArchitecture::Nanbeige => simple_load!(
+                NanbeigeConfig,
+                NanbeigeForCausalLM::new,
+                &config_content,
+                model_dir,
+                Nanbeige,
+                options
+            ),
+            ModelArchitecture::Lfm3 => {
+                let config: Lfm3Config = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let mut model = Lfm3ForCausalLM::new(config)?;
+                let policy = ModelArchitecture::Lfm3
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                load_lfm3_weights(&mut model, model_dir, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Lfm3(model))
+            }
+            ModelArchitecture::MiniCpm5MoE => {
+                let config: MiniCpm5MoeConfig = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.n_routed_experts > 0;
+                let mut model = MiniCpm5MoeForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::MiniCpm5MoE
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_minicpm5_moe_weights_with_options(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::MiniCpm5MoE(model))
+            }
+            ModelArchitecture::Lfm2 => {
+                let mut model =
+                    Lfm2MoeForCausalLM::new(Lfm2MoeConfig::from_dense_json(&config_content)?)?;
+                let policy = ModelArchitecture::Lfm2
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                load_lfm2_moe_weights_with_options(&mut model, model_dir, &policy, false)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Lfm2(model))
+            }
+            ModelArchitecture::Lfm2Moe => {
+                let config: Lfm2MoeConfig = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts = options.prefer_expert_offload && config.num_experts > 0;
+                let mut model = Lfm2MoeForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::Lfm2Moe
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.feed_forward.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_lfm2_moe_weights_with_options(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Lfm2Moe(model))
+            }
+            ModelArchitecture::Flint => {
+                let config: FlintConfig = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts = options.prefer_expert_offload && config.num_experts > 0;
+                let mut model = FlintForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::Flint
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_flint_weights_with_options(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Flint(model))
+            }
+            ModelArchitecture::MiniMaxM3 => {
+                let effective = unwrap_text_config(&config_content)?;
+                let config: MiniMaxM3Config =
+                    json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.num_local_experts > 0;
+                let mut model = MiniMaxM3ForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::MiniMaxM3
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_minimax_m3_weights_with_options(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::MiniMaxM3(model))
+            }
+            ModelArchitecture::Step5 => {
+                let effective = unwrap_text_config(&config_content)?;
+                let config: Step5Config =
+                    json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
+                let skip_routed_experts = options.prefer_expert_offload && config.num_experts > 0;
+                let mut model = Step5ForCausalLM::new(config)?;
+                let mut policy = ModelArchitecture::Step5
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                load_step5_weights_with_options(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    skip_routed_experts,
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Step5(model))
+            }
+            ModelArchitecture::GptOss => {
+                let config: GptOssConfig = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let mut model = GptOssForCausalLM::new(config)?;
+                // The release (MXFP4) and transformers' own layout ship the
+                // experts fused; a per-expert `Linear` checkpoint takes the
+                // generic loader.
+                let policy = ModelArchitecture::GptOss
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                let snapshot = ParamSnapshot::of(&model);
+                if model.load_fused_checkpoint_with(model_dir, options.keep_quantized)? {
+                    snapshot
+                        .require_complete(&model, &policy, Vec::new())
+                        .map_err(|e| {
+                            Exception::custom(e.with_quantization_hint(model_dir).to_string())
+                        })?;
+                } else {
+                    load_generic_weights_with(&mut model, model_dir, &policy)
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                }
+                eval_module_parameters_batched(&model)?;
+                let mut model = Self::GptOss(model);
+                model.init_post_load_fast_paths()?;
+                Ok(model)
+            }
+            ModelArchitecture::Gemma4 => {
+                let effective = unwrap_text_config(&config_content)?;
+                let config: crate::architectures::gemma4::Gemma4Config =
+                    json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
+                // A layer that shares another's keys and values reads them from
+                // its source and has no K/V projections of its own; checkpoints
+                // omit them, and the layer never reads them.
+                let mut policy = ModelArchitecture::Gemma4.load_policy();
+                for layer in config.first_kv_shared_layer_idx()..config.num_hidden_layers as usize {
+                    for tensor in ["k_proj.weight", "v_proj.weight", "k_norm.weight"] {
+                        policy.unloaded_params.push(Exemption::owned(
+                            format!("model.layers.{layer}.self_attn.{tensor}"),
+                            "a KV-shared layer reads its source layer's keys and values",
+                        ));
+                    }
+                }
+                let ple_dir = options.ple_model_dir.as_deref().unwrap_or(model_dir);
+                let ple_candidates = [
+                    "model.embed_tokens_per_layer".to_string(),
+                    "model.language_model.embed_tokens_per_layer".to_string(),
+                    "language_model.model.embed_tokens_per_layer".to_string(),
+                ];
+                let stream_ple_from_disk = if config.uses_per_layer_inputs() {
+                    match options.ple_offload {
+                        pmetal_runtime::disk_embedding::PleOffloadMode::On => true,
+                        pmetal_runtime::disk_embedding::PleOffloadMode::Off
+                        | pmetal_runtime::disk_embedding::PleOffloadMode::Disable => false,
+                        pmetal_runtime::disk_embedding::PleOffloadMode::Auto | _ => {
+                            pmetal_runtime::disk_embedding::DiskEmbeddingTable::estimate_safetensors_single_bytes(
+                                ple_dir,
+                                &ple_candidates,
+                            )
+                            .map_err(|e| Exception::custom(e.to_string()))?
+                            .unwrap_or(0)
+                                > pmetal_runtime::disk_embedding::DEFAULT_PLE_OFFLOAD_LIMIT_BYTES
+                        }
+                    }
+                } else {
+                    false
+                };
+                if stream_ple_from_disk {
+                    policy.unloaded_params.push(Exemption::new(
+                        "model.per_layer_inputs.embed_tokens.weight",
+                        "PLE embedding table is streamed from NVMe/SSD",
+                    ));
+                }
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.enable_moe_block.unwrap_or(false);
+                if skip_routed_experts {
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.moe.experts.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                let mut model = crate::architectures::gemma4::Gemma4ForCausalLM::new(config)?;
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                }
+                // With `keep_quantized`, an MLX-quantized checkpoint's
+                // projections, tables and experts come back still packed.
+                let (weights, packed) = crate::loader::read_gemma4_checkpoint_with(
+                    &mut model,
+                    model_dir,
+                    options.keep_quantized,
+                    options.ple_model_dir.as_deref(),
+                    stream_ple_from_disk,
+                    skip_routed_experts,
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                if stream_ple_from_disk
+                    && let Some(ref mut per_layer) = model.model.per_layer_inputs
+                {
+                    let out_dtype = weights
+                        .iter()
+                        .find(|(k, _)| k.ends_with(".norm.weight") && !k.contains("layers."))
+                        .map(|(_, w)| w.dtype())
+                        .unwrap_or_else(|| model.model.norm.weight.as_ref().dtype());
+                    let table = pmetal_runtime::disk_embedding::DiskEmbeddingTable::open_safetensors_single(
+                        ple_dir,
+                        &ple_candidates,
+                        out_dtype,
+                        pmetal_runtime::gemma4_native::normalize_checkpoint_key,
+                    )
+                    .map_err(|e| Exception::custom(e.to_string()))?
+                    .ok_or_else(|| {
+                        Exception::custom(format!(
+                            "Gemma 4: missing model.embed_tokens_per_layer.weight in {}",
+                            ple_dir.display()
+                        ))
+                    })?;
+                    tracing::info!(
+                        rows = table.rows(),
+                        dim = table.dim,
+                        encoding = ?table.encoding,
+                        source = %ple_dir.display(),
+                        "Gemma 4: streaming embed_tokens_per_layer from NVMe/SSD"
+                    );
+                    per_layer.set_disk_embed_tokens(Arc::new(table));
+                }
+                let report = load_checked(&mut model, model_dir, &policy, |model| {
+                    let report = crate::architectures::gemma4::load_gemma4_weights(model, &weights)
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                    crate::loader::install_gemma4_packed(model, packed)
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                    Ok(report)
+                })?;
+                if !report.skipped.is_empty() {
+                    tracing::info!(
+                        "Gemma 4 weight load: {} loaded, {} skipped (first: {:?})",
+                        report.loaded,
+                        report.skipped.len(),
+                        report.skipped.first()
+                    );
+                }
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Gemma4(model))
+            }
+            ModelArchitecture::Bert => {
+                let mut model = EncoderModel::from_config_str(&config_content)?;
+                // `transformers` spells the encoder's parameters differently
+                // from the model (`encoder.layer.0.attention.self.query` for
+                // `layers.0.attention.query`); the loader maps them, and fails
+                // unless the checkpoint and the model account for each other.
+                let weights =
+                    load_weights(model_dir).map_err(|e| Exception::custom(e.to_string()))?;
+                load_encoder_weights(&mut model, weights).map_err(|e| {
+                    Exception::custom(e.with_quantization_hint(model_dir).to_string())
+                })?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Bert(model))
+            }
+            ModelArchitecture::DiffusionGemma => {
+                // DiffusionGemma nests the text tower under `text_config` and
+                // carries `canvas_length` at the top level; the parser folds
+                // both into the text config. The checkpoint ties the encoder
+                // trunk, decoder trunk, and `lm_head` to a single physical
+                // copy of each tensor, so a bespoke remapper resolves every
+                // trunk slot before the per-tower loaders run.
+                let config = crate::architectures::diffusion_gemma::parse_diffusion_gemma_config(
+                    &config_content,
+                )?;
+                let mut model = DiffusionGemmaForBlockDiffusion::new(config)?;
+                // Multimodal checkpoints carry a `vision_config`; attach the
+                // vision tower + projector so `load_diffusion_gemma_weights`
+                // populates `vision_tower.*` / `embed_vision.*`. Text-only
+                // checkpoints leave the encoder byte-identical.
+                if let Some((vision_config, image_token_id)) =
+                    crate::architectures::diffusion_gemma::parse_diffusion_gemma_vision_config(
+                        &config_content,
+                    )?
+                {
+                    model.attach_vision(&vision_config, image_token_id)?;
+                }
+                let weights = crate::loader::load_weights(model_dir)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let report = load_checked(
+                    &mut model,
+                    model_dir,
+                    &ModelArchitecture::DiffusionGemma.load_policy(),
+                    |model| {
+                        crate::architectures::diffusion_gemma::load_diffusion_gemma_weights(
+                            model, &weights,
+                        )
+                    },
+                )?;
+                if !report.skipped.is_empty() {
+                    tracing::info!(
+                        "DiffusionGemma weight load: {} loaded, {} skipped (first: {:?})",
+                        report.loaded,
+                        report.skipped.len(),
+                        report.skipped.first()
+                    );
+                }
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::DiffusionGemma(model))
+            }
+            ModelArchitecture::Mllama => {
+                // Mllama's checkpoint layout needs a hand-written loader: the
+                // patch-embedding convolution has to be transposed to MLX's
+                // NHWC weight order, and the text decoder lives under a
+                // `language_model.model.` prefix that the generic loader can't
+                // express. `load_mllama_weights` also accepts the newer
+                // `model.{vision,language}_model.` layout.
+                let config: MllamaConfig = json5::from_str(&config_content)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let mut model = MllamaForConditionalGeneration::new(config)?;
+                let weights = crate::loader::load_weights(model_dir)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let report = load_checked(
+                    &mut model,
+                    model_dir,
+                    &ModelArchitecture::Mllama.load_policy(),
+                    |model| crate::architectures::mllama::load_mllama_weights(model, &weights),
+                )?;
+                if !report.skipped.is_empty() {
+                    tracing::info!(
+                        "Mllama weight load: {} loaded, {} skipped (first: {:?})",
+                        report.loaded,
+                        report.skipped.len(),
+                        report.skipped.first()
+                    );
+                }
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Mllama(model))
+            }
+        }?;
+        if moe_routing.is_active() {
+            model.set_moe_routing_override(moe_routing)?;
+        }
+        if let Some(loop_cfg) = looped_depth {
+            model.set_looped_depth(loop_cfg)?;
+        }
+        if isq.is_active() {
+            let report = crate::isq::apply_isq(&mut model, isq, None)?;
+            tracing::info!(
+                requested = %report.requested_mode,
+                resolved = %report.resolved_mode,
+                quantized_layers = report.quantized_layers,
+                protected_layers = report.protected_layers,
+                skipped_layers = report.skipped_layers,
+                bytes_before = report.bytes_before,
+                bytes_after = report.bytes_after,
+                "Applied in-situ quantization"
+            );
+        }
+        Ok(model)
+    }
+}

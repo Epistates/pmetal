@@ -120,8 +120,13 @@ impl InferStream {
             self.phase = Phase::Footer;
             return;
         }
-        // Hold back what could still turn out to be the start of the footer.
-        let hold = footer_prefix_len(&self.pending);
+        // Hold back what could still turn out to be the start of the footer
+        // (including an immediate footer when no text has been emitted yet).
+        let hold = if self.text.is_empty() && FOOTER[1..].starts_with(&self.pending) {
+            self.pending.len()
+        } else {
+            footer_prefix_len(&self.pending)
+        };
         let keep_from = self.pending.len() - hold;
         // Trailing newlines are held too: they are the text's end or its
         // body, and only the next character says which.

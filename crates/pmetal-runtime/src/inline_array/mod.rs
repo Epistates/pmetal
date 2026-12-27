@@ -12,6 +12,7 @@ mod dtype;
 pub use dtype::{ArrayElement, AsDtype, IntoDtype, RuntimeScalar, bf16, f16};
 
 mod diagnostics;
+pub(crate) use diagnostics::set_max_mb_per_buffer;
 pub use diagnostics::{
     DeviceInfo, GenerationStream, ThreadStreams, WiredLimit, cache_limit, clear_cache,
     default_cache_limit, device_info, disable_compile, enable_compile, eval_and_detach_many,

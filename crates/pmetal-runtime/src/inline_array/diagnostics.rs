@@ -154,29 +154,65 @@ pub fn set_wired_limit_max() -> usize {
     }
 }
 
+/// Set `MLX_MAX_MB_PER_BUFFER` through MLX's thread-safe config API instead
+/// of mutating process environment variables at runtime.
+pub(crate) fn set_max_mb_per_buffer(mb: i32) -> bool {
+    // SAFETY: C++ catches exceptions and guards against unsupported MLX builds.
+    unsafe { mlx_inline_set_max_mb_per_buffer(mb) != 0 }
+}
+
+struct WiredLimitState {
+    depth: usize,
+    baseline: usize,
+}
+
+static WIRED_LIMIT_STATE: std::sync::Mutex<WiredLimitState> =
+    std::sync::Mutex::new(WiredLimitState {
+        depth: 0,
+        baseline: 0,
+    });
+
 /// The wired memory limit at the device's maximum recommended working set
-/// size for as long as the value lives, then back to what it was.
+/// size for as long as the value lives, then back to what it was before the
+/// first active guard entered.
 ///
 /// Wired buffers stay resident, which keeps Metal from paging a model's
 /// weights and KV cache out between decode steps. A generation holds one for
-/// its duration. Guards nest; each restores the limit it found.
+/// its duration. Guards nest and overlap safely (including FIFO drop order);
+/// the baseline limit is restored only when the last active guard drops.
 #[must_use = "the limit is raised only while this lives"]
 pub struct WiredLimit {
-    previous: usize,
+    _private: (),
 }
 
 impl WiredLimit {
     /// Raise the wired limit to the device's maximum recommended size.
     pub fn max() -> Self {
-        Self {
-            previous: set_wired_limit_max(),
+        let mut state = WIRED_LIMIT_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.depth == 0 {
+            state.baseline = set_wired_limit_max();
         }
+        state.depth = state
+            .depth
+            .checked_add(1)
+            .expect("WiredLimit refcount overflow");
+        Self { _private: () }
     }
 }
 
 impl Drop for WiredLimit {
     fn drop(&mut self) {
-        set_wired_limit(self.previous);
+        let mut state = WIRED_LIMIT_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        debug_assert!(state.depth > 0, "WiredLimit refcount underflow");
+        state.depth = state.depth.saturating_sub(1);
+        if state.depth == 0 {
+            set_wired_limit(state.baseline);
+            state.baseline = 0;
+        }
     }
 }
 
@@ -593,6 +629,36 @@ mod tests {
         }
         let restored = set_wired_limit(found);
         assert_eq!(restored, 1 << 30, "the guard restored the limit it found");
+        crate::check_unobserved_error().expect("no bridge op failed");
+    }
+
+    /// Overlapping guards dropped in FIFO order keep the limit raised until
+    /// the last active guard drops, then restore the saved baseline.
+    #[test]
+    #[serial_test::serial(wired_limit)]
+    fn fifo_dropped_wired_limit_guards_keep_max_until_last_drops() {
+        let found = set_wired_limit(1 << 30);
+        let first = WiredLimit::max();
+        let during = set_wired_limit(get_max_recommended_size());
+        assert!(during >= 1 << 30, "raised: {during}");
+        let second = WiredLimit::max();
+
+        // Dropping the first guard while the second is still alive must not
+        // clobber the raised wired limit.
+        drop(first);
+        assert_eq!(
+            set_wired_limit(get_max_recommended_size()),
+            during,
+            "FIFO drop of first guard must keep wired limit raised"
+        );
+
+        drop(second);
+        let restored = set_wired_limit(found);
+        assert_eq!(
+            restored,
+            1 << 30,
+            "last guard drop must restore original baseline"
+        );
         crate::check_unobserved_error().expect("no bridge op failed");
     }
 }

@@ -77,7 +77,8 @@ void quant_gemv_q4_metal4(
         const uint g0 = col_base / group_size;
         const uint g7 = (col_base + 7u) / group_size;
 
-        if (col_base + 8u <= K && g0 == g7) {
+        // col_base < K for each packed word. Adding the width can wrap near UINT_MAX.
+        if (K - col_base >= 8u && g0 == g7) {
             const float scale = float(s_row[g0]);
             const float bias = float(b_row[g0]);
             const float4 w_lo = float4(
@@ -170,7 +171,8 @@ void quant_gemv_q8_metal4(
         const uint g0 = col_base / group_size;
         const uint g3 = (col_base + 3u) / group_size;
 
-        if (col_base + 4u <= K && g0 == g3) {
+        // col_base < K for each packed word. Adding the width can wrap near UINT_MAX.
+        if (K - col_base >= 4u && g0 == g3) {
             const float scale = float(s_row[g0]);
             const float bias = float(b_row[g0]);
             const float4 wv = float4(

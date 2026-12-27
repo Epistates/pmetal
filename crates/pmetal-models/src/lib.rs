@@ -60,6 +60,7 @@ pub mod dispatcher;
 pub mod exlr8;
 pub mod expert_io;
 pub mod expert_layout;
+pub mod expert_markov;
 pub mod expert_offload;
 pub mod expert_prefetch;
 pub mod fp8_utils;
@@ -83,6 +84,7 @@ pub mod native {
 pub mod ollama;
 pub mod pack_experts;
 pub mod pld;
+pub mod pld_index;
 pub mod pooling;
 pub mod projection;
 pub mod qwen3_next_mtp_engine;

@@ -263,21 +263,37 @@ impl KVCache {
         }
         let current_seq = self.seq_len();
         let trimmed = if let Some(ref mut q_layers) = self.quantized_layers {
-            let trimmed = n.min(current_seq);
+            let trimmed = q_layers
+                .iter()
+                .filter(|layer| !layer.is_empty())
+                .map(AffineLayer::len)
+                .fold(n.min(current_seq), usize::min);
             if trimmed == 0 {
                 return 0;
             }
-            for cache in q_layers {
-                cache.rollback(trimmed);
+            for cache in q_layers.iter_mut().filter(|layer| !layer.is_empty()) {
+                let removed = cache.rollback(trimmed);
+                debug_assert_eq!(
+                    removed, trimmed,
+                    "quantized KV layer rollback diverged from lockstep count"
+                );
             }
             trimmed
         } else if let Some(ref mut tq_layers) = self.turboquant_layers {
-            let trimmed = n.min(current_seq);
+            let trimmed = tq_layers
+                .iter()
+                .filter(|layer| !layer.is_empty())
+                .map(TurboLayer::len)
+                .fold(n.min(current_seq), usize::min);
             if trimmed == 0 {
                 return 0;
             }
-            for cache in tq_layers {
-                cache.truncate(trimmed);
+            for cache in tq_layers.iter_mut().filter(|layer| !layer.is_empty()) {
+                let removed = cache.truncate(trimmed);
+                debug_assert_eq!(
+                    removed, trimmed,
+                    "TurboQuant KV layer truncate diverged from lockstep count"
+                );
             }
             trimmed
         } else {

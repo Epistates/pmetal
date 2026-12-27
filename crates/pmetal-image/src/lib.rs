@@ -17,6 +17,7 @@
 #![warn(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod error;
+pub mod flow_schedule;
 pub mod flux_dit;
 pub mod flux_pipeline;
 pub mod gguf;

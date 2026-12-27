@@ -175,19 +175,12 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 ///
 /// If [`ADAPTER_ROOTS_ENV`] (`PMETAL_ADAPTER_ROOTS`) is set and non-empty, only
 /// those directories are allowed. Otherwise defaults safely to the HuggingFace
-/// model cache, PMetal cache, `~/.pmetal`, the current working directory (when
-/// not `/`), and the system temporary directory.
+/// model cache, PMetal cache, `~/.pmetal`, and the working directory unless
+/// it is the home or filesystem root.
 pub fn default_adapter_roots() -> Vec<PathBuf> {
-    if let Ok(env_roots) = std::env::var(ADAPTER_ROOTS_ENV) {
-        let parsed: Vec<PathBuf> = env_roots
-            .split(':')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .collect();
-        if !parsed.is_empty() {
-            return normalize_roots(parsed);
-        }
+    if let Some(value) = std::env::var_os(ADAPTER_ROOTS_ENV).filter(|v| !v.is_empty()) {
+        // A malformed explicit allowlist must never enable the default roots.
+        return normalize_roots(std::env::split_paths(&value));
     }
     let mut roots = Vec::new();
     roots.push(pmetal_hub::cache_dir());
@@ -213,7 +206,6 @@ pub fn default_adapter_roots() -> Vec<PathBuf> {
             roots.push(cwd);
         }
     }
-    roots.push(std::env::temp_dir());
     normalize_roots(roots)
 }
 
@@ -299,21 +291,72 @@ impl AdapterRegistry {
         if !self.is_within_allowed_roots(&canonical) {
             return Err(reject("canonical path escapes allowed adapter roots"));
         }
-        if canonical.is_dir() {
-            for candidate in [
-                "adapter_model.safetensors",
-                "lora_weights.safetensors",
-                "adapter_config.json",
-            ] {
-                let child = canonical.join(candidate);
-                if child.symlink_metadata().is_ok() {
-                    let child_canon = match std::fs::canonicalize(&child) {
-                        Ok(p) => p,
-                        Err(_) => return Err(reject("adapter child entry broken or unreadable")),
-                    };
-                    if !self.is_within_allowed_roots(&child_canon) {
-                        return Err(reject("symlink inside adapter dir escapes allowed roots"));
+        let check_file = |file: &Path| -> ServeResult<bool> {
+            match file.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(_) => return Err(reject("cannot inspect adapter entry")),
+                Ok(_) => {}
+            }
+            let real = file
+                .canonicalize()
+                .map_err(|_| reject("unreadable adapter entry"))?;
+            if !self.is_within_allowed_roots(&real) || !real.is_file() {
+                return Err(reject(
+                    "invalid adapter file or target outside allowed roots",
+                ));
+            }
+            Ok(true)
+        };
+        let dir = if canonical.is_dir() {
+            for name in ["adapter_model.safetensors", "lora_weights.safetensors"] {
+                check_file(&canonical.join(name))?;
+            }
+            canonical.as_path()
+        } else if canonical.is_file() {
+            canonical
+                .parent()
+                .ok_or_else(|| reject("no adapter directory"))?
+        } else {
+            return Err(reject("expected a directory or regular file"));
+        };
+        // The loader also reads sibling metadata for direct weight-file requests.
+        check_file(&dir.join("adapter_config.json"))?;
+        let manifest = dir.join("modules.json");
+        if (canonical.is_dir()
+            || matches!(
+                canonical.file_name().and_then(|s| s.to_str()),
+                Some("adapter_model.safetensors" | "lora_weights.safetensors")
+            ))
+            && check_file(&manifest)?
+        {
+            check_file(&dir.join("sentence_bert_config.json"))?;
+            let modules: Vec<serde_json::Value> = std::fs::File::open(manifest)
+                .ok()
+                .and_then(|f| serde_json::from_reader(std::io::BufReader::new(f)).ok())
+                .ok_or_else(|| reject("invalid embedding module manifest"))?;
+            for module in modules {
+                let subdir = module["path"]
+                    .as_str()
+                    .ok_or_else(|| reject("missing module path"))?;
+                if Path::new(subdir)
+                    .components()
+                    .any(|c| !matches!(c, Component::Normal(_)))
+                {
+                    return Err(reject("invalid embedding module path"));
+                }
+                let module_dir = dir.join(subdir);
+                match module["type"].as_str().and_then(|s| s.rsplit('.').next()) {
+                    Some("Transformer") => {
+                        check_file(&module_dir.join("sentence_bert_config.json"))?;
                     }
+                    Some("Pooling") => {
+                        check_file(&module_dir.join("config.json"))?;
+                    }
+                    Some("Dense") => {
+                        check_file(&module_dir.join("config.json"))?;
+                        check_file(&module_dir.join("model.safetensors"))?;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -356,7 +399,12 @@ impl AdapterRegistry {
     /// Pre-validate registration inputs before loading weights on the model
     /// thread (checks name syntax, base-model collision, duplicate name, and
     /// canonical root containment).
-    pub fn precheck_register(&self, name: &str, path: &Path, base_model: &str) -> ServeResult<()> {
+    pub fn precheck_register(
+        &self,
+        name: &str,
+        path: &Path,
+        base_model: &str,
+    ) -> ServeResult<PathBuf> {
         Self::validate_name(name)?;
         if name == base_model {
             return Err(ServeError::invalid(
@@ -364,7 +412,7 @@ impl AdapterRegistry {
                 format!("adapter name '{name}' conflicts with the base model id"),
             ));
         }
-        let _ = self.resolve_adapter_path(path)?;
+        let canonical = self.resolve_adapter_path(path)?;
         let guard = self.adapters.read().map_err(|_| ServeError::Busy)?;
         if guard.contains_key(name) {
             return Err(ServeError::invalid(
@@ -381,7 +429,7 @@ impl AdapterRegistry {
                 ),
             ));
         }
-        Ok(())
+        Ok(canonical)
     }
 
     /// Register a validated LoRA adapter directory or weights file (metadata
@@ -698,15 +746,19 @@ struct LowRankDelta {
     target_dtype: i32,
 }
 
+/// Maximum number of projections evaluated simultaneously while fusing an
+/// adapter into the base model, bounding transient FP32 intermediate memory.
+const ACTIVATE_CHUNK_SIZE: usize = 8;
+
 impl LowRankDelta {
-    fn apply_to_base(&self, base_weight: &Array) -> Array {
+    fn apply_to_base_f32(&self, base_weight: &Array) -> Array {
         let f32_dtype = pmetal_runtime::compat::Dtype::Float32.as_i32();
         let b_f32 = self.lora_b.as_dtype(f32_dtype);
         let a_f32 = self.lora_a.as_dtype(f32_dtype);
         let base_f32 = base_weight.as_dtype(f32_dtype);
         // Native 2D `[out, r] @ [r, in]` and 3D `[E, out, r] @ [E, r, in]` batched matmul.
         let v = base_f32.add(&b_f32.matmul(&a_f32).multiply(&Array::from_f32(self.scale)));
-        let merged = if let Some(ref mag) = self.magnitude {
+        if let Some(ref mag) = self.magnitude {
             let mag_f32 = mag.as_dtype(f32_dtype);
             let norm = v
                 .square()
@@ -721,8 +773,23 @@ impl LowRankDelta {
             mag_bcast.multiply(&v.divide(&norm))
         } else {
             v
-        };
-        merged.as_dtype(self.target_dtype)
+        }
+    }
+}
+
+fn rollback_activated(
+    params: &mut BTreeMap<String, &mut Array>,
+    base_snapshots: &mut HashMap<String, Array>,
+    activated_keys: &[String],
+    newly_snapshotted: &[String],
+) {
+    for key in activated_keys {
+        if let (Some(slot), Some(base)) = (params.get_mut(key), base_snapshots.get(key)) {
+            **slot = base.clone();
+        }
+    }
+    for key in newly_snapshotted {
+        base_snapshots.remove(key);
     }
 }
 
@@ -993,6 +1060,8 @@ impl AdapterRuntime {
         }
         self.loaded.remove(name);
         self.revisions.remove(name);
+        self.base_snapshots
+            .retain(|key, _| self.loaded.values().any(|deltas| deltas.contains_key(key)));
         Ok(())
     }
 
@@ -1021,44 +1090,88 @@ impl AdapterRuntime {
         // to their bit-exact base snapshots.
         self.restore_base_weights(model, prefix_cache)?;
 
-        // Step 2: if switching to an adapter, validate all target keys and
-        // materialize every `base + delta` tensor BEFORE mutating any model
-        // parameter so a mid-loop error never leaves partially fused weights.
+        // Step 2: if switching to an adapter, fuse projections in bounded
+        // chunks of at most `ACTIVATE_CHUNK_SIZE`, evaluating and casting back
+        // to original dtype inside each chunk so FP32 intermediates are freed
+        // promptly. If any chunk fails, roll back every projection already
+        // fused via `base_snapshots` so no partially fused weights remain.
         if let Some(target_name) = target {
             let deltas = self
                 .loaded
                 .get(target_name)
                 .ok_or_else(|| ServeError::ModelNotFound(target_name.to_owned()))?;
             let mut params = model.flatten_params_mut();
-            let mut staged: Vec<(String, Array, Option<Array>)> = Vec::with_capacity(deltas.len());
-            for (key, delta) in deltas {
-                let Some(weight_slot) = params.get(key) else {
-                    return Err(ServeError::Internal(format!(
-                        "base parameter '{key}' disappeared while activating adapter '{target_name}'"
-                    )));
-                };
-                let (base, new_snapshot) = if let Some(existing) = self.base_snapshots.get(key) {
-                    (existing.clone(), None)
-                } else {
-                    let snap = (**weight_slot).clone();
-                    (snap.clone(), Some(snap))
-                };
-                let merged = delta.apply_to_base(&base);
-                staged.push((key.clone(), merged, new_snapshot));
-            }
-            for (_, merged, _) in &staged {
-                merged.try_eval().map_err(|e| {
-                    ServeError::Internal(format!(
-                        "failed to evaluate merged adapter '{target_name}': {e}"
-                    ))
-                })?;
-            }
-            for (key, merged, new_snapshot) in staged {
-                if let Some(snap) = new_snapshot {
-                    self.base_snapshots.insert(key.clone(), snap);
+            let mut keys: Vec<&String> = deltas.keys().collect();
+            keys.sort_unstable();
+            let mut activated_keys: Vec<String> = Vec::with_capacity(keys.len());
+            let mut newly_snapshotted: Vec<String> = Vec::new();
+            let base_snapshots = &mut self.base_snapshots;
+
+            for chunk_keys in keys.chunks(ACTIVATE_CHUNK_SIZE) {
+                let mut staged: Vec<(String, Array, i32, Option<Array>)> =
+                    Vec::with_capacity(chunk_keys.len());
+                for &key in chunk_keys {
+                    let Some(weight_slot) = params.get(key) else {
+                        rollback_activated(
+                            &mut params,
+                            base_snapshots,
+                            &activated_keys,
+                            &newly_snapshotted,
+                        );
+                        return Err(ServeError::Internal(format!(
+                            "base parameter '{key}' disappeared while activating adapter '{target_name}'"
+                        )));
+                    };
+                    let delta = &deltas[key];
+                    let (base, new_snapshot) = if let Some(existing) = base_snapshots.get(key) {
+                        (existing.clone(), None)
+                    } else {
+                        let snap = (**weight_slot).clone();
+                        (snap.clone(), Some(snap))
+                    };
+                    let merged_f32 = delta.apply_to_base_f32(&base);
+                    staged.push((key.clone(), merged_f32, delta.target_dtype, new_snapshot));
                 }
-                if let Some(weight_slot) = params.get_mut(&key) {
-                    **weight_slot = merged;
+
+                let mut cast_staged: Vec<(String, Array, Option<Array>)> =
+                    Vec::with_capacity(staged.len());
+                for (key, merged_f32, target_dtype, new_snapshot) in staged {
+                    if let Err(e) = merged_f32.try_eval() {
+                        rollback_activated(
+                            &mut params,
+                            base_snapshots,
+                            &activated_keys,
+                            &newly_snapshotted,
+                        );
+                        return Err(ServeError::Internal(format!(
+                            "failed to evaluate merged adapter '{target_name}': {e}"
+                        )));
+                    }
+                    let merged = merged_f32.as_dtype(target_dtype);
+                    drop(merged_f32);
+                    if let Err(e) = merged.try_eval() {
+                        rollback_activated(
+                            &mut params,
+                            base_snapshots,
+                            &activated_keys,
+                            &newly_snapshotted,
+                        );
+                        return Err(ServeError::Internal(format!(
+                            "failed to cast merged adapter '{target_name}' for '{key}': {e}"
+                        )));
+                    }
+                    cast_staged.push((key, merged, new_snapshot));
+                }
+
+                for (key, merged, new_snapshot) in cast_staged {
+                    if let Some(snap) = new_snapshot {
+                        base_snapshots.insert(key.clone(), snap);
+                        newly_snapshotted.push(key.clone());
+                    }
+                    if let Some(weight_slot) = params.get_mut(&key) {
+                        **weight_slot = merged;
+                    }
+                    activated_keys.push(key);
                 }
             }
             if let Ok(mut guard) = prefix_cache.lock() {
@@ -1118,7 +1231,7 @@ mod tests {
         )
         .unwrap();
 
-        let registry = AdapterRegistry::new();
+        let registry = AdapterRegistry::with_allowed_roots(4, vec![dir.path().to_owned()]);
         let info = registry
             .register("sql-lora", dir.path(), "qwen3-4b")
             .unwrap();
@@ -1160,7 +1273,7 @@ mod tests {
     #[test]
     fn invalid_adapter_names_and_missing_paths_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let registry = AdapterRegistry::new();
+        let registry = AdapterRegistry::with_allowed_roots(4, vec![dir.path().to_owned()]);
 
         for bad in ["", "../escape", "/leading", "trailing/", "has space"] {
             assert!(
@@ -1254,6 +1367,27 @@ mod tests {
                 .describe()
                 .message;
             assert_eq!(err, UNIFORM_ADAPTER_PATH_ERR);
+        }
+
+        #[cfg(unix)]
+        {
+            let weights = inside_adapter.join("adapter_model.safetensors");
+            std::fs::write(&weights, b"fixture").unwrap();
+            std::fs::write(
+                inside_adapter.join("modules.json"),
+                r#"[{"path":"head","type":"Dense"}]"#,
+            )
+            .unwrap();
+            std::fs::create_dir(inside_adapter.join("head")).unwrap();
+            std::os::unix::fs::symlink(
+                outside_adapter.join("adapter_model.safetensors"),
+                inside_adapter.join("head/model.safetensors"),
+            )
+            .unwrap();
+            for path in [&inside_adapter, &weights] {
+                let err = registry.resolve_adapter_path(path).unwrap_err();
+                assert_eq!(err.describe().message, UNIFORM_ADAPTER_PATH_ERR);
+            }
         }
 
         // 5. Filesystem root `/` is ignored and cannot disable containment.
@@ -1407,9 +1541,14 @@ mod tests {
             );
         }
 
-        // Unload must restore bit-exact base weights.
+        // Unload must restore bit-exact base weights and drop unused base snapshots.
         rt.unload_adapter("dora-moe", &mut model, &pcache, false)
             .unwrap();
+        assert!(
+            rt.base_snapshots.is_empty(),
+            "base_snapshots leaked {} entries after unloading all adapters",
+            rt.base_snapshots.len()
+        );
         {
             let flat = model.flatten_params_mut();
             let got_q = &*flat[q_key];
@@ -1425,5 +1564,372 @@ mod tests {
                 "base MoE experts not restored bit-exact"
             );
         }
+    }
+
+    #[test]
+    fn unload_adapter_retains_shared_snapshots_until_last_adapter_unloaded() {
+        use pmetal_models::architectures::qwen3_moe::{Qwen3MoE, Qwen3MoEConfig};
+
+        let cfg = Qwen3MoEConfig {
+            vocab_size: 32,
+            hidden_size: 8,
+            intermediate_size: 16,
+            moe_intermediate_size: Some(12),
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            num_key_value_heads: Some(2),
+            head_dim: 4,
+            num_experts: 2,
+            num_experts_per_tok: 1,
+            ..Default::default()
+        };
+        let mut model = DynamicModel::Qwen3MoE(Qwen3MoE::new(cfg).unwrap());
+        let pcache = Mutex::new(PrefixCache::new(16, 4));
+        let q_key = "model.layers.0.self_attn.q_proj.weight";
+        let k_key = "model.layers.0.self_attn.k_proj.weight";
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        for dir in [&dir_a, &dir_b] {
+            std::fs::write(
+                dir.path().join("adapter_config.json"),
+                r#"{"r": 2, "lora_alpha": 4.0}"#,
+            )
+            .unwrap();
+        }
+        let a = Array::from_f32_slice(&[0.1_f32; 2 * 8], &[2, 8]);
+        let b = Array::from_f32_slice(&[0.2_f32; 8 * 2], &[8, 2]);
+        Array::save_safetensors(
+            dir_a
+                .path()
+                .join("adapter_model.safetensors")
+                .to_str()
+                .unwrap(),
+            &[
+                (
+                    "base_model.model.layers.0.self_attn.q_proj.lora_A.weight",
+                    &a,
+                ),
+                (
+                    "base_model.model.layers.0.self_attn.q_proj.lora_B.weight",
+                    &b,
+                ),
+                (
+                    "base_model.model.layers.0.self_attn.k_proj.lora_A.weight",
+                    &a,
+                ),
+                (
+                    "base_model.model.layers.0.self_attn.k_proj.lora_B.weight",
+                    &b,
+                ),
+            ],
+        )
+        .unwrap();
+        Array::save_safetensors(
+            dir_b
+                .path()
+                .join("adapter_model.safetensors")
+                .to_str()
+                .unwrap(),
+            &[
+                (
+                    "base_model.model.layers.0.self_attn.q_proj.lora_A.weight",
+                    &a,
+                ),
+                (
+                    "base_model.model.layers.0.self_attn.q_proj.lora_B.weight",
+                    &b,
+                ),
+            ],
+        )
+        .unwrap();
+
+        let mut rt = AdapterRuntime::new();
+        rt.load_adapter("a", dir_a.path(), &mut model).unwrap();
+        rt.load_adapter("b", dir_b.path(), &mut model).unwrap();
+        rt.activate(Some("a"), &mut model, &pcache, false).unwrap();
+        assert!(rt.base_snapshots.contains_key(q_key));
+        assert!(rt.base_snapshots.contains_key(k_key));
+
+        rt.unload_adapter("a", &mut model, &pcache, false).unwrap();
+        assert!(rt.base_snapshots.contains_key(q_key));
+        assert!(!rt.base_snapshots.contains_key(k_key));
+
+        rt.unload_adapter("b", &mut model, &pcache, false).unwrap();
+        assert!(rt.base_snapshots.is_empty());
+    }
+
+    #[test]
+    fn chunked_activation_rolls_back_prior_chunks_and_preserves_shared_snapshots() {
+        use pmetal_models::architectures::qwen3_moe::{Qwen3MoE, Qwen3MoEConfig};
+
+        let cfg = Qwen3MoEConfig {
+            vocab_size: 32,
+            hidden_size: 8,
+            intermediate_size: 16,
+            moe_intermediate_size: Some(12),
+            num_hidden_layers: 2,
+            num_attention_heads: 2,
+            num_key_value_heads: Some(2),
+            head_dim: 4,
+            num_experts: 3,
+            num_experts_per_tok: 2,
+            ..Default::default()
+        };
+        let mut model = DynamicModel::Qwen3MoE(Qwen3MoE::new(cfg).unwrap());
+        let pcache = Mutex::new(PrefixCache::new(16, 4));
+
+        // 10 real projections (> ACTIVATE_CHUNK_SIZE == 8) so chunk 0 commits 8
+        // projections and chunk 1 fails on the injected missing layer-99 key.
+        let keys = [
+            "model.layers.0.mlp.switch_mlp.gate_proj.weight",
+            "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.o_proj.weight",
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.v_proj.weight",
+            "model.layers.1.mlp.switch_mlp.gate_proj.weight",
+            "model.layers.1.self_attn.k_proj.weight",
+            "model.layers.1.self_attn.o_proj.weight",
+            "model.layers.1.self_attn.q_proj.weight",
+            "model.layers.1.self_attn.v_proj.weight",
+        ];
+        let shared_key = "model.layers.0.self_attn.k_proj.weight";
+
+        let orig: HashMap<&str, Array> = {
+            let flat = model.flatten_params_mut();
+            keys.iter()
+                .map(|&k| {
+                    let w = (*flat[k]).clone();
+                    w.eval();
+                    (k, w)
+                })
+                .collect()
+        };
+
+        let dir_shared = tempfile::tempdir().unwrap();
+        let dir_chunked = tempfile::tempdir().unwrap();
+        for dir in [&dir_shared, &dir_chunked] {
+            std::fs::write(
+                dir.path().join("adapter_config.json"),
+                r#"{"r": 2, "lora_alpha": 4.0}"#,
+            )
+            .unwrap();
+        }
+        let a = Array::from_f32_slice(&[0.1_f32; 2 * 8], &[2, 8]);
+        let b = Array::from_f32_slice(&[0.25_f32; 8 * 2], &[8, 2]);
+        let e_a = Array::from_f32_slice(&[0.1_f32; 3 * 2 * 8], &[3, 2, 8]);
+        let e_b = Array::from_f32_slice(&[0.2_f32; 3 * 12 * 2], &[3, 12, 2]);
+
+        Array::save_safetensors(
+            dir_shared
+                .path()
+                .join("adapter_model.safetensors")
+                .to_str()
+                .unwrap(),
+            &[
+                (
+                    "base_model.model.layers.0.self_attn.k_proj.lora_A.weight",
+                    &a,
+                ),
+                (
+                    "base_model.model.layers.0.self_attn.k_proj.lora_B.weight",
+                    &b,
+                ),
+            ],
+        )
+        .unwrap();
+        Array::save_safetensors(
+            dir_chunked
+                .path()
+                .join("adapter_model.safetensors")
+                .to_str()
+                .unwrap(),
+            &[
+                (
+                    "base_model.model.layers.0.mlp.switch_mlp.gate_proj.lora_A.weight",
+                    &e_a,
+                ),
+                (
+                    "base_model.model.layers.0.mlp.switch_mlp.gate_proj.lora_B.weight",
+                    &e_b,
+                ),
+                (
+                    "base_model.model.layers.0.self_attn.k_proj.lora_A.weight",
+                    &a,
+                ),
+                (
+                    "base_model.model.layers.0.self_attn.k_proj.lora_B.weight",
+                    &b,
+                ),
+                (
+                    "base_model.model.layers.0.self_attn.o_proj.lora_A.weight",
+                    &a,
+                ),
+                (
+                    "base_model.model.layers.0.self_attn.o_proj.lora_B.weight",
+                    &b,
+                ),
+                (
+                    "base_model.model.layers.0.self_attn.q_proj.lora_A.weight",
+                    &a,
+                ),
+                (
+                    "base_model.model.layers.0.self_attn.q_proj.lora_B.weight",
+                    &b,
+                ),
+                (
+                    "base_model.model.layers.0.self_attn.v_proj.lora_A.weight",
+                    &a,
+                ),
+                (
+                    "base_model.model.layers.0.self_attn.v_proj.lora_B.weight",
+                    &b,
+                ),
+                (
+                    "base_model.model.layers.1.mlp.switch_mlp.gate_proj.lora_A.weight",
+                    &e_a,
+                ),
+                (
+                    "base_model.model.layers.1.mlp.switch_mlp.gate_proj.lora_B.weight",
+                    &e_b,
+                ),
+                (
+                    "base_model.model.layers.1.self_attn.k_proj.lora_A.weight",
+                    &a,
+                ),
+                (
+                    "base_model.model.layers.1.self_attn.k_proj.lora_B.weight",
+                    &b,
+                ),
+                (
+                    "base_model.model.layers.1.self_attn.o_proj.lora_A.weight",
+                    &a,
+                ),
+                (
+                    "base_model.model.layers.1.self_attn.o_proj.lora_B.weight",
+                    &b,
+                ),
+                (
+                    "base_model.model.layers.1.self_attn.q_proj.lora_A.weight",
+                    &a,
+                ),
+                (
+                    "base_model.model.layers.1.self_attn.q_proj.lora_B.weight",
+                    &b,
+                ),
+                (
+                    "base_model.model.layers.1.self_attn.v_proj.lora_A.weight",
+                    &a,
+                ),
+                (
+                    "base_model.model.layers.1.self_attn.v_proj.lora_B.weight",
+                    &b,
+                ),
+            ],
+        )
+        .unwrap();
+
+        let mut rt = AdapterRuntime::new();
+        rt.load_adapter("shared", dir_shared.path(), &mut model)
+            .unwrap();
+        let meta = rt
+            .load_adapter("chunked", dir_chunked.path(), &mut model)
+            .unwrap();
+        assert_eq!(meta.matched_tensors, keys.len());
+
+        // Seed `base_snapshots` with `shared_key`, then return to base weights.
+        rt.activate(Some("shared"), &mut model, &pcache, false)
+            .unwrap();
+        rt.activate(None, &mut model, &pcache, false).unwrap();
+        assert_eq!(rt.base_snapshots.len(), 1);
+        assert!(rt.base_snapshots.contains_key(shared_key));
+
+        // Inject a missing key that sorts into chunk 1 (after the first 8 keys).
+        let missing_key = "model.layers.99.self_attn.q_proj.weight";
+        rt.loaded.get_mut("chunked").unwrap().insert(
+            missing_key.to_owned(),
+            LowRankDelta {
+                lora_a: a.clone(),
+                lora_b: b.clone(),
+                magnitude: None,
+                scale: 2.0,
+                target_dtype: pmetal_runtime::compat::Dtype::Float32.as_i32(),
+            },
+        );
+
+        let err = rt
+            .activate(Some("chunked"), &mut model, &pcache, false)
+            .unwrap_err();
+        assert!(
+            matches!(&err, ServeError::Internal(msg) if msg.contains(missing_key)),
+            "unexpected error: {err:?}"
+        );
+        assert!(rt.active_name().is_none());
+        assert!(!pcache.lock().unwrap().model_namespace().contains("|dyn="));
+
+        // Rollback must restore every chunk-0 projection bit-exact and retain
+        // only the pre-existing shared snapshot.
+        assert_eq!(rt.base_snapshots.len(), 1);
+        assert!(rt.base_snapshots.contains_key(shared_key));
+        {
+            let flat = model.flatten_params_mut();
+            for &key in &keys {
+                let diff = flat[key].subtract(&orig[key]).abs().max(None);
+                diff.eval();
+                assert_eq!(diff.item_f32(), 0.0, "rollback left '{key}' modified");
+            }
+        }
+
+        // Removing the missing key allows a clean multi-chunk activation.
+        rt.loaded
+            .get_mut("chunked")
+            .unwrap()
+            .remove(missing_key)
+            .unwrap();
+        assert!(
+            rt.activate(Some("chunked"), &mut model, &pcache, false)
+                .unwrap()
+        );
+        assert_eq!(rt.base_snapshots.len(), keys.len());
+        let expected_q = orig["model.layers.0.self_attn.q_proj.weight"]
+            .as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32())
+            .add(&b.matmul(&a).multiply(&Array::from_f32(2.0)))
+            .as_dtype(orig["model.layers.0.self_attn.q_proj.weight"].dtype_raw());
+        let expected_e = orig["model.layers.1.mlp.switch_mlp.gate_proj.weight"]
+            .as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32())
+            .add(&e_b.matmul(&e_a).multiply(&Array::from_f32(2.0)))
+            .as_dtype(orig["model.layers.1.mlp.switch_mlp.gate_proj.weight"].dtype_raw());
+        {
+            let flat = model.flatten_params_mut();
+            let q_diff = flat["model.layers.0.self_attn.q_proj.weight"]
+                .subtract(&expected_q)
+                .abs()
+                .max(None);
+            let e_diff = flat["model.layers.1.mlp.switch_mlp.gate_proj.weight"]
+                .subtract(&expected_e)
+                .abs()
+                .max(None);
+            q_diff.eval();
+            e_diff.eval();
+            assert!(q_diff.item_f32() < 1e-5);
+            assert!(e_diff.item_f32() < 1e-5);
+        }
+
+        // Unloading `chunked` restores all base weights and preserves Wave 2A GC.
+        rt.unload_adapter("chunked", &mut model, &pcache, false)
+            .unwrap();
+        assert_eq!(rt.base_snapshots.len(), 1);
+        assert!(rt.base_snapshots.contains_key(shared_key));
+        {
+            let flat = model.flatten_params_mut();
+            for &key in &keys {
+                let diff = flat[key].subtract(&orig[key]).abs().max(None);
+                diff.eval();
+                assert_eq!(diff.item_f32(), 0.0, "unload left '{key}' modified");
+            }
+        }
+        rt.unload_adapter("shared", &mut model, &pcache, false)
+            .unwrap();
+        assert!(rt.base_snapshots.is_empty());
     }
 }

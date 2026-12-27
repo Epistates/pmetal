@@ -236,6 +236,15 @@ class Receipts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 quality.build_quality_receipt("invalid", 0, bad, 1, 1)
 
+    def test_quality_canonical_json_rejects_non_finite_metadata(self):
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                quality.canonical_json_bytes({"metadata": {"x": bad}})
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                quality.build_quality_receipt(
+                    "bad_meta", 0.01, 0.99, 1.0, 1.0, metadata={"x": bad}
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

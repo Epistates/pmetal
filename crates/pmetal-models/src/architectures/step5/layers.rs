@@ -285,7 +285,7 @@ pub(super) fn build_step5_layer(
     layer_idx: usize,
 ) -> Result<Step5DecoderLayer, Exception> {
     let attn = build_step5_attention(config, layer_idx)?;
-    let mlp = if config.use_moe_at(layer_idx) {
+    let mlp = if config.try_use_moe_at(layer_idx)? {
         Step5FeedForward::MoE(Step5MoeBlock::new(config)?)
     } else {
         Step5FeedForward::Dense(SwiGluMlp::new_dims(

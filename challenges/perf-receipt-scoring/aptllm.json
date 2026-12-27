@@ -1,0 +1,12 @@
+{
+  "title": "Reduce perf receipt scoring memory overhead",
+  "objective": "Minimize peak traced Python heap bytes across perf_receipt.py self-tests and 26-trial ABBA qualification verification while preserving exact SHA-256 digests, parity checks, quiet-host gates, and tamper rejection.",
+  "metric": "Peak traced memory bytes",
+  "solution": "scripts/perf_receipt.py",
+  "inputs": [
+    "challenges/perf-receipt-scoring/check.py"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/perf-receipt-scoring/check.py"],
+  "timeoutMs": 30000
+}

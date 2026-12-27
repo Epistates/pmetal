@@ -619,7 +619,11 @@ impl TrainingLoop {
             return lr;
         }
 
-        self.get_scheduled_lr()
+        let scheduled = self.get_scheduled_lr();
+        match &self.adaptive_lr {
+            Some(ctrl) => (f64::from(scheduled) * ctrl.lr_multiplier()) as f32,
+            None => scheduled,
+        }
     }
 
     /// Get the base scheduled LR (ignoring adaptive adjustments).

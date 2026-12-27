@@ -423,6 +423,9 @@ pub struct InferenceEngine {
     /// Lock-free mirror of continuous-batching `(active_slots, pending_depth, max_slots)`
     /// updated on enqueue, tick, enable, and disable so HTTP callers never block on `pump`.
     continuous_depth: Arc<ContinuousDepthCounters>,
+    /// Tracks admitted batched requests that have not yet been enqueued on the
+    /// model thread, closing the `continuous_depth == (0, 0)` adapter-switch race.
+    adapter_reservation: Arc<Mutex<AdapterReservation>>,
     /// How the engine drafts, when it does.
     speculation: Mutex<Option<SpeculationInfo>>,
     /// Mirror of the currently active LoRA adapter on the model thread (`None`
@@ -572,29 +575,79 @@ struct ContinuousDepthCounters {
 
 impl ContinuousDepthCounters {
     fn update(&self, active: usize, pending: usize) {
-        self.active.store(active, Ordering::Relaxed);
-        self.pending.store(pending, Ordering::Relaxed);
+        self.active.store(active, Ordering::Release);
+        self.pending.store(pending, Ordering::Release);
     }
 
     fn set_capacity(&self, capacity: usize) {
-        self.capacity.store(capacity, Ordering::Relaxed);
+        self.capacity.store(capacity, Ordering::Release);
     }
 
     fn clear(&self) {
-        self.active.store(0, Ordering::Relaxed);
-        self.pending.store(0, Ordering::Relaxed);
-        self.capacity.store(0, Ordering::Relaxed);
+        self.active.store(0, Ordering::Release);
+        self.pending.store(0, Ordering::Release);
+        self.capacity.store(0, Ordering::Release);
     }
 
     fn depth(&self) -> (usize, usize) {
         (
-            self.active.load(Ordering::Relaxed),
-            self.pending.load(Ordering::Relaxed),
+            self.active.load(Ordering::Acquire),
+            self.pending.load(Ordering::Acquire),
         )
     }
 
     fn capacity(&self) -> usize {
-        self.capacity.load(Ordering::Relaxed)
+        self.capacity.load(Ordering::Acquire)
+    }
+}
+
+/// Pending adapter pin held between synchronous admission in
+/// `generate_batched_with_salt` and enqueueing on the model thread.
+///
+/// Lock order: `continuous` -> `adapter_reservation` (leaf) -> `active_adapter` (leaf).
+/// Neither leaf lock is ever held while blocking on the model thread.
+#[derive(Debug, Default)]
+pub(super) struct AdapterReservation {
+    adapter: Option<String>,
+    count: usize,
+}
+
+impl AdapterReservation {
+    pub(super) fn allows(&self, requested: Option<&str>) -> bool {
+        self.count == 0 || self.adapter.as_deref() == requested
+    }
+
+    pub(super) fn acquire(&mut self, requested: Option<&str>) {
+        if self.count == 0 {
+            self.adapter = requested.map(str::to_owned);
+        }
+        self.count += 1;
+    }
+
+    fn release(&mut self) {
+        debug_assert!(self.count > 0, "adapter reservation underflow");
+        self.count = self.count.saturating_sub(1);
+        if self.count == 0 {
+            self.adapter = None;
+        }
+    }
+}
+
+/// RAII guard releasing one pending [`AdapterReservation`] slot on drop.
+pub(super) struct AdapterReservationGuard {
+    reservation: Arc<Mutex<AdapterReservation>>,
+}
+
+impl AdapterReservationGuard {
+    pub(super) fn new(reservation: Arc<Mutex<AdapterReservation>>) -> Self {
+        Self { reservation }
+    }
+}
+
+impl Drop for AdapterReservationGuard {
+    fn drop(&mut self) {
+        let mut guard = self.reservation.lock().unwrap_or_else(|e| e.into_inner());
+        guard.release();
     }
 }
 

@@ -33,7 +33,7 @@ RECEIPT_SCHEMA = "pmetal.quality_receipt.v1"
 
 def canonical_json_bytes(payload: dict[str, Any]) -> bytes:
     """Serialize a dict deterministically for SHA-256 digesting."""
-    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
 def compute_digest(payload_without_digest: dict[str, Any]) -> str:

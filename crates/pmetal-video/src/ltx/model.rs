@@ -819,9 +819,13 @@ impl LtxVae3D {
     /// Encode a single first-frame RGB tensor `[B, 1, H, W, 3]` into latent space
     /// `[B, 1, H_lat, W_lat, C_lat]` for I2V conditioning.
     ///
-    /// Uses the loaded `encoder.conv_in` 3D causal convolution followed by RMS
-    /// normalization and SiLU when present, falling back to spatial pooling only
-    /// when encoder weights are absent.
+    /// **Approximation:** This does *not* run the full causal 3D LTX VAE encoder.
+    /// It applies only the loaded `encoder.conv_in` 3D causal convolution followed
+    /// by RMS normalization and SiLU (or falls back to raw RGB pooling when encoder
+    /// weights are absent), then spatially downsamples and slices/repeats channels
+    /// to match `latent_channels`. Real LTX-Video I2V checkpoints therefore receive
+    /// approximate rather than exact VAE-latent conditioning until a full 3D causal
+    /// encoder is implemented.
     pub fn encode_first_frame_approx(&self, frame_ndhwc: &Array, lat_h: i32, lat_w: i32) -> Array {
         let b = frame_ndhwc.dim(0);
         let lat_c = (self.config.latent_channels as i32).max(1);

@@ -866,6 +866,7 @@ fn save_optimizer_state<O: StatefulOptimizer>(dir: &Path, optimizer: &O) -> Resu
     TrainState {
         optimizer: Some(state),
         loader: None,
+        adaptive_lr: None,
     }
     .write(dir)
     .map_err(|e| Exception::custom(e.to_string()))

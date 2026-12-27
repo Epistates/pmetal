@@ -1,0 +1,14 @@
+{
+  "title": "Minimize ANE backward scratch pool bytes and allocation overhead",
+  "objective": "Minimize total BackwardScratch size_bytes() plus requested heap allocation bytes across realistic transformer geometries while keeping a single contiguous buffer, disjoint non-overlapping borrows across all BackwardScratchIds, overwrite independence, zero hot-path allocations, and panic guards.",
+  "metric": "Scratch size bytes plus requested heap bytes",
+  "solution": "crates/pmetal-metal/src/ane/scratch.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/ane-backward-scratch/check.py",
+    "challenges/ane-backward-scratch/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/ane-backward-scratch/check.py"],
+  "timeoutMs": 30000
+}

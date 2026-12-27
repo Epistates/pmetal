@@ -228,7 +228,13 @@ impl GrpoTrainer {
         // model at zero extra VRAM cost.
         let ref_per_token_logps = match ref_model {
             Some(ref_m) if self.config.beta > 0.0 => {
-                let ref_logps =
+                let ref_logps = if pixel_values.is_some() {
+                    let ref_logits =
+                        ref_m.forward_with_images(&input_ids, pixel_values.as_ref())?;
+                    let (logps, _) =
+                        self.compute_per_token_logps(&ref_logits, &labels, temperature)?;
+                    logps
+                } else {
                     match ref_m.shifted_per_token_logps_cce(&input_ids, &labels, temperature)? {
                         Some((logps, _)) => logps,
                         None => {
@@ -237,7 +243,8 @@ impl GrpoTrainer {
                                 self.compute_per_token_logps(&ref_logits, &labels, temperature)?;
                             logps
                         }
-                    };
+                    }
+                };
                 ref_logps.eval();
                 Some(ref_logps)
             }
@@ -283,7 +290,9 @@ impl GrpoTrainer {
         // a constant of every update.
         let teacher_logits = match teacher.as_deref_mut() {
             Some(term) => {
-                let logits = term.model.forward_teacher(&input_ids)?;
+                let logits = term
+                    .model
+                    .forward_teacher_with_images(&input_ids, pixel_values.as_ref())?;
                 logits.eval();
                 Some(logits)
             }

@@ -72,10 +72,15 @@ async fn exercise_adapter_lifecycle(batched: bool) {
             )
             .unwrap();
     }
-    let (router, _model_dir) = tiny.router(&ServeConfig::default());
+    let adapter_dir = tempfile::tempdir().unwrap();
+    let empty_dir = tempfile::tempdir().unwrap();
+    let mut config = ServeConfig::default();
+    config
+        .adapter_roots
+        .extend([adapter_dir.path().to_owned(), empty_dir.path().to_owned()]);
+    let (router, _model_dir) = tiny.router(&config);
 
     // 1. A directory without .safetensors weights must be rejected (no fake adapters).
-    let empty_dir = tempfile::tempdir().unwrap();
     std::fs::write(
         empty_dir.path().join("adapter_config.json"),
         r#"{"r": 4, "lora_alpha": 8}"#,
@@ -127,7 +132,6 @@ async fn exercise_adapter_lifecycle(batched: bool) {
         .to_string();
 
     // 3. Register a real LoRA adapter with non-zero weights.
-    let adapter_dir = tempfile::tempdir().unwrap();
     write_real_lora_adapter(adapter_dir.path(), 1.5);
 
     let created = post(
@@ -321,9 +325,10 @@ async fn embedding_adapter_selects_and_releases_its_own_dense_head() {
         )
         .unwrap();
     }
-    let (router, _dir) =
-        tiny_with(256, |dir| write_head(dir, [1., 0.])).router(&ServeConfig::default());
     let adapter = tempfile::tempdir().unwrap();
+    let mut config = ServeConfig::default();
+    config.adapter_roots.push(adapter.path().to_owned());
+    let (router, _dir) = tiny_with(256, |dir| write_head(dir, [1., 0.])).router(&config);
     write_real_lora_adapter(adapter.path(), 0.1);
     write_head(adapter.path(), [0., 1.]);
     let created = post(

@@ -43,14 +43,16 @@
 //!
 //! - [FlashAttention variable length](https://github.com/Dao-AILab/flash-attention)
 
-use std::collections::BTreeSet;
-
 use pmetal_core::{PMetalError, Result};
 use pmetal_runtime::compat::{Array, Exception, ops as mlx_ops};
 use rayon::prelude::*;
 
 use super::{IGNORE_INDEX, Sample};
 use crate::dataloader::{LoaderState, epoch_order};
+pub use crate::pack_plan::{
+    PackPlan, PackPlanAlgorithm, PackPlanError, PackedBin, cu_seqlens, plan_bins,
+};
+use crate::pack_plan::{RowPlan, plan_rows};
 
 /// A packed batch containing multiple concatenated sequences.
 #[derive(Debug, Clone)]
@@ -632,135 +634,6 @@ impl PackingStats {
     }
 }
 
-/// Which samples go in which row.
-struct Plan {
-    /// Sample indices of each row, in the order they are laid out.
-    rows: Vec<Vec<u32>>,
-    truncated: usize,
-    dropped: usize,
-}
-
-/// Leftmost-fit search over the free space of an open-ended list of rows.
-///
-/// A segment tree of free capacity, grown by doubling, so placing one sample
-/// is `O(log rows)` instead of a scan of every row opened so far.
-struct FirstFitTree {
-    capacity: u32,
-    /// Leaves in the tree, a power of two.
-    leaves: usize,
-    /// `tree[1]` is the maximum free space; leaves start at `tree[leaves]`.
-    tree: Vec<u32>,
-}
-
-impl FirstFitTree {
-    fn new(capacity: u32) -> Self {
-        let mut tree = Self {
-            capacity,
-            leaves: 0,
-            tree: Vec::new(),
-        };
-        tree.grow(64);
-        tree
-    }
-
-    /// Resize to `leaves` leaves, keeping the free space already recorded.
-    /// Every new leaf is an unopened, empty row.
-    fn grow(&mut self, leaves: usize) {
-        let old = std::mem::take(&mut self.tree);
-        let old_leaves = self.leaves;
-        self.leaves = leaves;
-        self.tree = vec![self.capacity; 2 * leaves];
-        if old_leaves > 0 {
-            self.tree[leaves..leaves + old_leaves].copy_from_slice(&old[old_leaves..]);
-        }
-        for node in (1..leaves).rev() {
-            self.tree[node] = self.tree[2 * node].max(self.tree[2 * node + 1]);
-        }
-    }
-
-    /// Place `len` tokens in the first row with room, opening one if none has.
-    /// Returns its index.
-    fn place(&mut self, len: u32) -> usize {
-        if self.tree[1] < len {
-            self.grow(self.leaves * 2);
-        }
-        let mut node = 1;
-        while node < self.leaves {
-            node = if self.tree[2 * node] >= len {
-                2 * node
-            } else {
-                2 * node + 1
-            };
-        }
-        self.tree[node] -= len;
-        let row = node - self.leaves;
-        while node > 1 {
-            node /= 2;
-            self.tree[node] = self.tree[2 * node].max(self.tree[2 * node + 1]);
-        }
-        row
-    }
-}
-
-/// Order-preserving next-fit: a new row whenever the next sample overflows.
-fn plan_greedy(lens: &[(u32, usize)], capacity: usize) -> Vec<Vec<u32>> {
-    let mut rows: Vec<Vec<u32>> = Vec::new();
-    let mut used = 0;
-    for &(index, len) in lens {
-        match rows.last_mut() {
-            Some(row) if used + len <= capacity => {
-                row.push(index);
-                used += len;
-            }
-            _ => {
-                rows.push(vec![index]);
-                used = len;
-            }
-        }
-    }
-    rows
-}
-
-/// First-fit over `lens` in the given order.
-fn plan_first_fit(lens: &[(u32, usize)], capacity: usize) -> Vec<Vec<u32>> {
-    let mut tree = FirstFitTree::new(capacity as u32);
-    let mut rows: Vec<Vec<u32>> = Vec::new();
-    for &(index, len) in lens {
-        let row = tree.place(len as u32);
-        if row == rows.len() {
-            rows.push(Vec::new());
-        }
-        rows[row].push(index);
-    }
-    rows
-}
-
-/// Best-fit over `lens` in the given order: the row with the least free space
-/// that still holds the sample, the lowest-numbered among ties.
-fn plan_best_fit(lens: &[(u32, usize)], capacity: usize) -> Vec<Vec<u32>> {
-    let mut rows: Vec<Vec<u32>> = Vec::new();
-    // (free space, row) of every row with any left.
-    let mut free: BTreeSet<(usize, usize)> = BTreeSet::new();
-    for &(index, len) in lens {
-        let fit = free.range((len, 0)..).next().copied();
-        let (left, row) = match fit {
-            Some((room, row)) => {
-                free.remove(&(room, row));
-                rows[row].push(index);
-                (room - len, row)
-            }
-            None => {
-                rows.push(vec![index]);
-                (capacity - len, rows.len() - 1)
-            }
-        };
-        if left > 0 {
-            free.insert((left, row));
-        }
-    }
-    rows
-}
-
 /// Sequence packer for creating packed batches.
 pub struct SequencePacker {
     config: PackerConfig,
@@ -811,7 +684,7 @@ impl SequencePacker {
     }
 
     /// Decide which sample goes in which row, touching lengths only.
-    fn plan(&self, samples: &[Sample], width: usize) -> Result<Plan> {
+    fn plan(&self, samples: &[Sample], width: usize) -> Result<RowPlan> {
         let config = &self.config;
         if config.max_length == 0 || config.max_length > u32::MAX as usize {
             return Err(PMetalError::InvalidArgument(format!(
@@ -833,47 +706,14 @@ impl SequencePacker {
                 "packing max_seq_length must be >= 1".to_string(),
             ));
         }
-        let min_length = config.min_length.max(1);
-        let (mut truncated, mut dropped) = (0, 0);
-        let mut overflow = Vec::new();
-        let mut lens: Vec<(u32, usize)> = Vec::with_capacity(samples.len());
-        for (index, sample) in samples.iter().enumerate() {
-            let len = sample.input_ids.len();
-            if len < min_length {
-                dropped += 1;
-                continue;
-            }
-            if len > cap {
-                truncated += 1;
-            }
-            if len.min(cap) > width {
-                overflow.push(vec![index as u32]);
-            } else {
-                lens.push((index as u32, len.min(cap)));
-            }
-        }
-
-        // Stable, so equal lengths keep the dataset's order.
-        let longest_first = |lens: &mut Vec<(u32, usize)>| {
-            lens.sort_by_key(|&(_, len)| std::cmp::Reverse(len));
+        let lengths = samples.iter().map(|s| s.input_ids.len());
+        let algorithm = match config.algorithm {
+            PackingAlgorithm::Greedy => PackPlanAlgorithm::Greedy,
+            PackingAlgorithm::FirstFitDecreasing => PackPlanAlgorithm::FirstFitDecreasing,
+            PackingAlgorithm::BestFitDecreasing => PackPlanAlgorithm::BestFitDecreasing,
         };
-        let mut rows = match config.algorithm {
-            PackingAlgorithm::Greedy => plan_greedy(&lens, width),
-            PackingAlgorithm::FirstFitDecreasing => {
-                longest_first(&mut lens);
-                plan_first_fit(&lens, width)
-            }
-            PackingAlgorithm::BestFitDecreasing => {
-                longest_first(&mut lens);
-                plan_best_fit(&lens, width)
-            }
-        };
-        rows.extend(overflow);
-        Ok(Plan {
-            rows,
-            truncated,
-            dropped,
-        })
+        plan_rows(lengths, width, cap, config.min_length, algorithm)
+            .map_err(|e| PMetalError::InvalidArgument(e.to_string()))
     }
 
     fn create_packed_batch(&self, samples: &[Sample], row: &[u32]) -> Result<PackedBatch> {
@@ -894,12 +734,12 @@ impl SequencePacker {
             return Err(overflow("total tokens"));
         }
 
+        let cu_seqlens = cu_seqlens(&lens, padding).map_err(|_| overflow("total tokens"))?;
+
         let mut input_ids = Vec::with_capacity(total);
         let mut position_ids = Vec::with_capacity(total);
         let mut labels = Vec::with_capacity(total);
         let mut seq_lengths = Vec::with_capacity(docs.len() + 1);
-        let mut cu_seqlens = Vec::with_capacity(docs.len() + 2);
-        cu_seqlens.push(0u32);
 
         for (doc, &len) in docs.iter().zip(&lens) {
             input_ids.extend_from_slice(&doc.input_ids[..len]);
@@ -916,7 +756,6 @@ impl SequencePacker {
                 None => labels.extend(doc.input_ids[..len].iter().map(|&t| i64::from(t))),
             }
             seq_lengths.push(len as u32);
-            cu_seqlens.push(*cu_seqlens.last().unwrap_or(&0) + len as u32);
         }
 
         if padding > 0 {
@@ -924,7 +763,6 @@ impl SequencePacker {
             position_ids.extend(0..padding as u32);
             labels.resize(total, IGNORE_INDEX);
             seq_lengths.push(padding as u32);
-            cu_seqlens.push(total as u32);
         }
 
         let mut batch = PackedBatch {
@@ -1102,8 +940,8 @@ impl PackedDataLoader {
         Self::with_row_width(samples, config, width, shuffle, seed)
     }
 
-    /// Pack short documents to a preferred width. Longer documents get their
-    /// own rows and are clipped only at the configured sequence limit.
+    /// Pack short documents to a preferred width. Longer documents share
+    /// overflow rows up to the configured sequence limit.
     pub fn with_row_width(
         samples: &[Sample],
         config: PackerConfig,
@@ -1263,6 +1101,7 @@ pub fn compute_pack_seq_len(sequence_lengths: &[usize], model_max_seq_len: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pack_plan::{plan_best_fit, plan_first_fit};
 
     fn make_sample(ids: Vec<u32>, labels: Option<Vec<i64>>) -> Sample {
         Sample {
@@ -2138,5 +1977,67 @@ mod tests {
         pmetal_runtime::check_unobserved_error().expect("no bridge op failed");
         assert_eq!(dev.as_slice::<f32>(), dense.as_slice());
         assert_eq!(dev_win.as_slice::<f32>(), dense_win.as_slice());
+    }
+
+    #[test]
+    fn bimodal_overflow_sequences_are_bin_packed_up_to_cap() {
+        let mut samples = Vec::new();
+        // 4 short samples that fit at row width 256.
+        for i in 0..4 {
+            samples.push(make_sample(vec![(i + 1) as u32; 100], None));
+        }
+        // 4 overflow samples (len = 1800 > width = 256, len <= cap = 4096):
+        // should pack 2 per row (3600 <= 4096), yielding 2 overflow rows instead of 4.
+        for i in 0..4 {
+            samples.push(make_sample(vec![(i + 10) as u32; 1800], None));
+        }
+        let cfg = PackerConfig::with_max_length(4096)
+            .with_max_seq_length(4096)
+            .mask_boundaries(true);
+        let packer = SequencePacker::new(cfg);
+        let (batches, stats) = packer.pack_at_width(&samples, 256).unwrap();
+
+        let original_tokens: usize = samples.iter().map(|s| s.input_ids.len()).sum();
+        assert_eq!(stats.original_tokens, original_tokens);
+        assert_eq!(stats.total_tokens, original_tokens);
+        assert_eq!(stats.truncated_sequences, 0);
+        assert_eq!(stats.dropped_sequences, 0);
+        assert_eq!(stats.num_sequences, samples.len());
+        assert!(
+            batches.iter().all(|b| b.real_tokens() <= 4096),
+            "no row may exceed cap"
+        );
+        // 2 short rows (2x100=200 each) + 2 overflow rows (2x1800=3600 each) = 4 rows.
+        assert_eq!(
+            batches.len(),
+            4,
+            "expected 4 packed rows, got {}",
+            batches.len()
+        );
+        assert_eq!(
+            stats.total_capacity,
+            2 * 256 + 2 * 3600,
+            "unexpected total_capacity: {}",
+            stats.total_capacity
+        );
+        // Every multi-document batch must mask the first token of each subsequent document.
+        for batch in &batches {
+            assert!(batch.num_sequences >= 2);
+            let mut offset = 0usize;
+            for (doc_idx, &len) in batch
+                .seq_lengths
+                .iter()
+                .take(batch.num_sequences)
+                .enumerate()
+            {
+                if doc_idx > 0 {
+                    assert_eq!(
+                        batch.labels[offset], IGNORE_INDEX,
+                        "document boundary at {offset} must be masked"
+                    );
+                }
+                offset += len as usize;
+            }
+        }
     }
 }

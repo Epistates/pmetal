@@ -1,0 +1,14 @@
+{
+  "title": "Reduce inference stream parser allocations",
+  "objective": "Minimize requested heap bytes across incremental 1..19B chunked banner, thinking, answer, and statistics footer parsing while preserving exact streaming text parity, partial-marker suppression, truncation recovery, and GenerationStats accuracy.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-data/src/infer_stream.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/data-infer-stream/check.py",
+    "challenges/data-infer-stream/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/data-infer-stream/check.py"],
+  "timeoutMs": 30000
+}

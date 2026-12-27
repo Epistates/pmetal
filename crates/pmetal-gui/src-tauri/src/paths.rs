@@ -174,7 +174,7 @@ pub fn resolve_output(raw: &str, root: &Path) -> Result<PathBuf, String> {
 
 /// The deepest ancestor of `path` that exists, canonicalized, with the
 /// remainder put back: where `path` really is, even though it is not made yet.
-fn really(path: &Path) -> PathBuf {
+pub(crate) fn really(path: &Path) -> PathBuf {
     let mut tail = Vec::new();
     let mut current = path;
     loop {

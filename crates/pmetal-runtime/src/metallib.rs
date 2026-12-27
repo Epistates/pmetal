@@ -136,10 +136,12 @@ impl Cache {
                 Some(path)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(_) => {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 let _ = std::fs::remove_file(&path);
                 None
             }
+            // Preserve healthy cache entries on transient I/O or permission errors.
+            Err(_) => None,
         }
     }
 
@@ -264,19 +266,40 @@ pub fn locate_with_roots(
     cache: Option<&Cache>,
     built: Option<&Path>,
     candidates: &[PathBuf],
+    on_reject: impl FnMut(&Path, &io::Error),
+) -> Option<Located> {
+    let override_path = std::env::var_os(OVERRIDE_VAR)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
+    locate_with_override(
+        override_path.as_deref(),
+        sha256,
+        cache,
+        built,
+        candidates,
+        on_reject,
+    )
+}
+
+fn locate_with_override(
+    override_path: Option<&Path>,
+    sha256: Option<&str>,
+    cache: Option<&Cache>,
+    built: Option<&Path>,
+    candidates: &[PathBuf],
     mut on_reject: impl FnMut(&Path, &io::Error),
 ) -> Option<Located> {
-    // An override that names nothing is a mistake worth hearing about too.
-    if let Some(path) = std::env::var_os(OVERRIDE_VAR).filter(|p| !p.is_empty()) {
-        let path = PathBuf::from(path);
-        match validate_metallib(&path) {
+    // A rejected override must be reported. Continue to a verified copy so
+    // MLX never has to rely on an invalid path left by bridge initialization.
+    if let Some(path) = override_path {
+        match validate_metallib(path) {
             Ok(()) => {
                 return Some(Located {
-                    path,
+                    path: path.to_owned(),
                     source: Source::Override,
                 });
             }
-            Err(e) => on_reject(&path, &e),
+            Err(e) => on_reject(path, &e),
         }
     }
 
@@ -486,5 +509,58 @@ mod tests {
         assert!(!legacy.exists());
         assert!(!abandoned.exists());
         assert!(unrelated.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_get_preserves_entry_on_permission_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_tmp, cache) = scratch();
+        let good = fake_metallib(4096, 7);
+        let sha = sha256_hex(&good);
+        let path = cache.install(&good, &sha).unwrap();
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root bypasses POSIX read permission bits; skip if open still succeeds.
+        if std::fs::File::open(&path).is_ok() {
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+            return;
+        }
+        let got = cache.get(&sha);
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+
+        assert_eq!(got, None);
+        assert!(
+            path.exists(),
+            "transient permission error must not unlink cached metallib"
+        );
+        assert_eq!(cache.get(&sha), Some(path));
+    }
+
+    #[test]
+    fn invalid_override_warns_and_uses_verified_cache() {
+        let (tmp, cache) = scratch();
+        let good = fake_metallib(4096, 8);
+        let sha = sha256_hex(&good);
+        let cached = cache.install(&good, &sha).unwrap();
+        let packaged = tmp.path().join("mlx.metallib");
+        std::fs::write(&packaged, &good).unwrap();
+        let bad_override = tmp.path().join("missing-or-bad.metallib");
+
+        let mut rejected = Vec::new();
+        let found = locate_with_override(
+            Some(&bad_override),
+            Some(&sha),
+            Some(&cache),
+            Some(&packaged),
+            std::slice::from_ref(&packaged),
+            |path, _| rejected.push(path.to_owned()),
+        );
+
+        let found = found.expect("verified cache entry");
+        assert_eq!(found.source, Source::Cache);
+        assert_eq!(found.path, cached);
+        assert_eq!(rejected, vec![bad_override]);
     }
 }

@@ -258,6 +258,7 @@ impl InferenceEngine {
             paged_prefix_counters: Arc::new(PagedPrefixCounters::default()),
             continuous: Mutex::new(None),
             continuous_depth,
+            adapter_reservation: Arc::new(Mutex::new(AdapterReservation::default())),
             speculation: Mutex::new(None),
             active_adapter: Arc::new(Mutex::new(None)),
             model_meta,
@@ -653,9 +654,32 @@ impl InferenceEngine {
                 "continuous batching not enabled; call enable_continuous_batching first".into(),
             )
         })?;
+        // Reject conflicting adapter switches synchronously before returning a
+        // stream handle so HTTP handlers fail cleanly instead of committing
+        // 200 SSE headers and failing mid-stream on the model thread.
+        // Check both the active/queued pump state AND any pending reservation
+        // from concurrent requests admitted while `continuous_depth == (0, 0)`.
+        // Lock order: `continuous` -> `adapter_reservation` -> `active_adapter`.
+        let mut reservation = self
+            .adapter_reservation
+            .lock()
+            .map_err(|_| ServeError::Busy)?;
+        let (active_slots, pending_depth) = self.continuous_depth.depth();
+        if active_slots > 0 || pending_depth > 0 {
+            let active = self.active_adapter.lock().map_err(|_| ServeError::Busy)?;
+            if active.as_deref() != params.adapter.as_deref() {
+                return Err(ServeError::Busy);
+            }
+        }
+        if !reservation.allows(params.adapter.as_deref()) {
+            return Err(ServeError::Busy);
+        }
         let permit = Arc::clone(permits)
             .try_acquire_owned()
             .map_err(|_| ServeError::Busy)?;
+        reservation.acquire(params.adapter.as_deref());
+        let reservation_guard = AdapterReservationGuard::new(Arc::clone(&self.adapter_reservation));
+        drop(reservation);
         let submitted = std::time::Instant::now();
 
         let gen_config = self.build_generation_config(&params);
@@ -692,6 +716,10 @@ impl InferenceEngine {
         // the model thread too; queueing the job also wakes the scheduler.
         self.model
             .submit(move |state| {
+                // Keep the pending adapter reservation alive until this closure
+                // exits (after `continuous_depth.update(...)` on success, or on
+                // disconnect / error / early return).
+                let _adapter_reservation = reservation_guard;
                 if tx.is_closed() {
                     return;
                 }
@@ -920,5 +948,236 @@ impl InferenceEngine {
         self.vocab
             .get_or_init(|| crate::vocab::ByteVocab::from_tokenizer(&self.tokenizer).map(Arc::new))
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pmetal_models::architectures::llama::{LlamaConfig, LlamaForCausalLM};
+    use tokenizers_legacy::models::wordlevel::WordLevel;
+    use tokenizers_legacy::pre_tokenizers::whitespace::Whitespace;
+
+    fn tiny_tokenizer() -> pmetal_data::Tokenizer {
+        let model = WordLevel::builder()
+            .vocab(
+                [
+                    ("<unk>".to_string(), 0),
+                    ("alpha".to_string(), 1),
+                    ("beta".to_string(), 2),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unk_token("<unk>".to_string())
+            .build()
+            .expect("wordlevel");
+        let mut tokenizer = tokenizers_legacy::Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(Whitespace));
+        let json = tokenizer.to_string(false).expect("serialize tokenizer");
+        pmetal_data::Tokenizer::from_bytes(json.as_bytes()).expect("wrapper tokenizer")
+    }
+
+    fn tiny_llama_config() -> LlamaConfig {
+        LlamaConfig {
+            vocab_size: 64,
+            hidden_size: 32,
+            intermediate_size: 64,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: Some(2),
+            head_dim: Some(8),
+            max_position_embeddings: 64,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10000.0,
+            rope_scaling: None,
+            hidden_act: "silu".to_string(),
+            tie_word_embeddings: true,
+            ..Default::default()
+        }
+    }
+
+    fn params_with_adapter(adapter: Option<&str>) -> SamplingParams {
+        SamplingParams {
+            max_tokens: 2,
+            temperature: 0.0,
+            adapter: adapter.map(str::to_owned),
+            ..SamplingParams::default()
+        }
+    }
+
+    #[test]
+    fn generate_batched_with_salt_rejects_conflicting_adapter_synchronously() {
+        let model_dir = tempfile::tempdir().unwrap();
+        let engine = InferenceEngine::new_with_backend(
+            || {
+                Ok(DynamicModel::Llama(LlamaForCausalLM::new(
+                    tiny_llama_config(),
+                )?))
+            },
+            tiny_tokenizer(),
+            "tiny-llama".into(),
+            model_dir.path(),
+            64,
+            false,
+            1024,
+        )
+        .unwrap();
+        engine
+            .enable_continuous_batching_auto(crate::continuous_batch::BatcherConfig {
+                max_queue_depth: 2,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Block the model thread so this test proves rejection is synchronous
+        // on the caller thread and never waits for or fails mid-stream on the
+        // model thread.
+        let (release, gate) = std::sync::mpsc::channel();
+        engine
+            .model
+            .submit(move |_| {
+                let _ = gate.recv_timeout(std::time::Duration::from_secs(10));
+            })
+            .unwrap();
+
+        *engine.active_adapter.lock().unwrap() = Some("adapter-a".to_owned());
+        engine.continuous_depth.update(1, 0);
+
+        // Conflicting adapter and base-model requests must fail synchronously
+        // with `ServeError::Busy` without consuming queue permits.
+        assert!(matches!(
+            engine.generate_batched_with_salt(&[1], params_with_adapter(Some("adapter-b")), 0),
+            Err(ServeError::Busy)
+        ));
+        assert!(matches!(
+            engine.generate_batched_with_salt(&[1], params_with_adapter(None), 0),
+            Err(ServeError::Busy)
+        ));
+        let available = engine
+            .continuous
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .available_permits();
+        assert_eq!(available, 2, "rejected adapter-busy calls leaked permits");
+
+        // Same adapter may join the active batch synchronously.
+        let same_rx = engine
+            .generate_batched_with_salt(&[1], params_with_adapter(Some("adapter-a")), 0)
+            .expect("matching adapter should join active batch");
+        drop(same_rx);
+
+        // Even if the pump drains before the queued same-adapter request runs,
+        // its pending reservation still blocks a conflicting adapter switch.
+        engine.continuous_depth.update(0, 0);
+        assert!(matches!(
+            engine.generate_batched_with_salt(&[1], params_with_adapter(Some("adapter-b")), 0),
+            Err(ServeError::Busy)
+        ));
+
+        // Release and drain the cancelled same-adapter submission so its RAII
+        // reservation guard drops; switching adapters is now accepted synchronously.
+        release.send(()).unwrap();
+        engine.model.call(|_| ()).unwrap();
+        let switch_rx = engine
+            .generate_batched_with_salt(&[1], params_with_adapter(Some("adapter-b")), 0)
+            .expect("drained pump should accept adapter switch");
+        drop(switch_rx);
+        engine.model.call(|_| ()).unwrap();
+    }
+
+    #[test]
+    fn generate_batched_with_salt_reserves_adapter_when_pump_is_empty() {
+        let model_dir = tempfile::tempdir().unwrap();
+        let engine = InferenceEngine::new_with_backend(
+            || {
+                Ok(DynamicModel::Llama(LlamaForCausalLM::new(
+                    tiny_llama_config(),
+                )?))
+            },
+            tiny_tokenizer(),
+            "tiny-llama".into(),
+            model_dir.path(),
+            64,
+            false,
+            1024,
+        )
+        .unwrap();
+        engine
+            .enable_continuous_batching_auto(crate::continuous_batch::BatcherConfig {
+                max_queue_depth: 2,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Block the model thread while `continuous_depth == (0, 0)` and no
+        // adapter is active yet.
+        let (release, gate) = std::sync::mpsc::channel();
+        engine
+            .model
+            .submit(move |_| {
+                let _ = gate.recv_timeout(std::time::Duration::from_secs(10));
+            })
+            .unwrap();
+        assert_eq!(engine.continuous_depth.depth(), (0, 0));
+
+        // First request pins `adapter-a` before the model thread runs.
+        let rx_a1 = engine
+            .generate_batched_with_salt(&[1], params_with_adapter(Some("adapter-a")), 0)
+            .expect("first adapter-a request should reserve slot");
+
+        // Concurrent mismatched-adapter and base-model requests must fail
+        // synchronously with `ServeError::Busy` without burning a permit.
+        assert!(matches!(
+            engine.generate_batched_with_salt(&[1], params_with_adapter(Some("adapter-b")), 0),
+            Err(ServeError::Busy)
+        ));
+        assert!(matches!(
+            engine.generate_batched_with_salt(&[1], params_with_adapter(None), 0),
+            Err(ServeError::Busy)
+        ));
+        let available = engine
+            .continuous
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .available_permits();
+        assert_eq!(available, 1, "rejected requests leaked queue permits");
+
+        // A second matching-adapter request may join the pending reservation.
+        let rx_a2 = engine
+            .generate_batched_with_salt(&[1], params_with_adapter(Some("adapter-a")), 0)
+            .expect("matching adapter-a request should share reservation");
+
+        // Cancel both pending requests, unblock the model thread, and drain so
+        // both RAII reservation guards and permits release cleanly.
+        drop(rx_a1);
+        drop(rx_a2);
+        release.send(()).unwrap();
+        engine.model.call(|_| ()).unwrap();
+
+        {
+            let res = engine.adapter_reservation.lock().unwrap();
+            assert_eq!(res.count, 0);
+            assert!(res.adapter.is_none());
+        }
+        let available = engine
+            .continuous
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .available_permits();
+        assert_eq!(available, 2, "cancelled requests leaked queue permits");
+
+        // With the reservation released, `adapter-b` is now permitted.
+        let rx_b = engine
+            .generate_batched_with_salt(&[1], params_with_adapter(Some("adapter-b")), 0)
+            .expect("adapter-b should be allowed once reservation releases");
+        drop(rx_b);
+        engine.model.call(|_| ()).unwrap();
     }
 }

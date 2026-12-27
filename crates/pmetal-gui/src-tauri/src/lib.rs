@@ -25,6 +25,34 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 /// Downloads that may transfer at once.
 const DOWNLOADS_AT_ONCE: usize = 3;
 
+/// Return a warning message when `path --version` reports a version different
+/// from this GUI build's `expected` version.
+fn check_cli_version_skew(path: &std::path::Path, expected: &str) -> Option<String> {
+    let out = std::process::Command::new(path)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let reported = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let version = reported
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or(reported.as_str());
+    if version == expected {
+        return None;
+    }
+    Some(format!(
+        "CLI version skew: '{}' reports '{reported}', expected 'pmetal {expected}'. \
+         Flags or event schemas may mismatch until both match.",
+        path.display()
+    ))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let log_path = logging::init("gui");
@@ -42,9 +70,14 @@ pub fn run() {
         }),
     );
     let located = pmetal_supervisor::locate_pmetal_binary_with_source();
+    let mut version_skew_note = None;
     match &located {
         Ok((path, _)) => {
-            tracing::info!(path = %path.display(), "using the pmetal command-line tool")
+            tracing::info!(path = %path.display(), "using the pmetal command-line tool");
+            if let Some(warning) = check_cli_version_skew(path, env!("CARGO_PKG_VERSION")) {
+                tracing::warn!("{warning}");
+                version_skew_note = Some(warning);
+            }
         }
         Err(reason) => tracing::error!("{reason}"),
     }
@@ -54,6 +87,9 @@ pub fn run() {
         located,
         downloads,
     );
+    if let Some(warning) = version_skew_note {
+        state.add_note(warning);
+    }
     logging::install_panic_hook(
         log_path,
         vec![

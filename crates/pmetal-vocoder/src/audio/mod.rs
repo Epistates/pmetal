@@ -13,6 +13,7 @@
 mod cqt;
 mod decode;
 mod mel;
+pub mod mel_filterbank;
 mod pcm;
 mod resample;
 mod stft;

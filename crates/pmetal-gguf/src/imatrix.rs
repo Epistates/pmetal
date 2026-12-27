@@ -124,15 +124,11 @@ impl IMatrix {
             let bytes = model
                 .tensor_data(name)
                 .map_err(|e| PMetalError::Serialization(format!("imatrix GGUF: {e}")))?;
-            Ok(bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect())
+            decode_f32_bytes(name, bytes)
         };
 
         let mut out = Self::new();
+        let mut seen_bases = std::collections::HashSet::new();
         let names: Vec<String> = model.tensor_names().map(String::from).collect();
         for tensor in &names {
             let Some(name) = tensor
@@ -141,6 +137,11 @@ impl IMatrix {
             else {
                 continue;
             };
+            if !seen_bases.insert(name.to_string()) {
+                return Err(PMetalError::InvalidArgument(format!(
+                    "imatrix GGUF has duplicate .in_sum2/.sums entries for {name}"
+                )));
+            }
             let sums = to_f32(tensor)?;
             let counts = to_f32(&format!("{name}.counts"))?;
             if counts.is_empty() || sums.len() % counts.len() != 0 {
@@ -153,7 +154,17 @@ impl IMatrix {
             let per_expert = sums.len() / counts.len();
             let mut values = Vec::with_capacity(sums.len());
             for (e, count) in counts.iter().enumerate() {
-                let inv = if *count > 0.0 { 1.0 / count } else { 0.0 };
+                let inv = if *count > 0.0 {
+                    let inv = 1.0 / count;
+                    if !inv.is_finite() {
+                        return Err(PMetalError::InvalidArgument(format!(
+                            "imatrix tensor {tensor} has count {count} whose reciprocal overflows to {inv}"
+                        )));
+                    }
+                    inv
+                } else {
+                    0.0
+                };
                 values.extend(
                     sums[e * per_expert..(e + 1) * per_expert]
                         .iter()
@@ -477,6 +488,22 @@ impl IMatrix {
             }
         })
     }
+}
+
+/// Decode little-endian F32 tensor bytes, rejecting unaligned trailing bytes.
+fn decode_f32_bytes(name: &str, bytes: &[u8]) -> Result<Vec<f32>> {
+    if bytes.len() % 4 != 0 {
+        return Err(PMetalError::InvalidArgument(format!(
+            "imatrix tensor {name} has unaligned F32 byte length {} (not divisible by 4)",
+            bytes.len()
+        )));
+    }
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect())
 }
 
 #[cfg(test)]
@@ -820,5 +847,49 @@ mod tests {
         );
         assert_eq!(m.last_chunk, Some(7));
         assert_eq!(m.dataset_name.as_deref(), Some("calib.txt"));
+    }
+
+    #[test]
+    fn gguf_imatrix_rejects_duplicate_keys_and_subnormal_counts_and_unaligned_bytes() {
+        use crate::{GgmlType, GgufBuilder, MetadataValue};
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Subnormal positive count whose reciprocal overflows to infinity.
+        {
+            let mut b = GgufBuilder::with_model("imatrix", "m");
+            b.add_metadata("general.type", MetadataValue::String("imatrix".into()));
+            b.add_f32_tensor("blk.0.w.in_sum2", vec![1, 2], vec![1.0, 2.0]);
+            b.add_f32_tensor("blk.0.w.counts", vec![1, 1], vec![1e-44_f32]);
+            let path = dir.path().join("subnormal.gguf");
+            b.write_file(&path).unwrap();
+            let err = IMatrix::load_gguf(&path).unwrap_err();
+            assert!(err.to_string().contains("overflows"), "{err}");
+        }
+
+        // 2. Duplicate `.in_sum2` and `.sums` entries for the same base matrix.
+        {
+            let mut b = GgufBuilder::with_model("imatrix", "m");
+            b.add_metadata("general.type", MetadataValue::String("imatrix".into()));
+            b.add_f32_tensor("blk.0.w.in_sum2", vec![1, 2], vec![1.0, 2.0]);
+            b.add_f32_tensor("blk.0.w.sums", vec![1, 2], vec![3.0, 4.0]);
+            b.add_f32_tensor("blk.0.w.counts", vec![1, 1], vec![1.0]);
+            let path = dir.path().join("dup.gguf");
+            b.write_file(&path).unwrap();
+            let err = IMatrix::load_gguf(&path).unwrap_err();
+            assert!(err.to_string().contains("duplicate"), "{err}");
+        }
+
+        // 3. Unaligned F32 tensor byte length (not divisible by 4).
+        let err = decode_f32_bytes("blk.0.w.in_sum2", &[0u8; 5]).unwrap_err();
+        assert!(err.to_string().contains("unaligned"), "{err}");
+        let valid = decode_f32_bytes("blk.0.w.in_sum2", &1.5_f32.to_le_bytes()).unwrap();
+        assert_eq!(valid, vec![1.5]);
+        // Also verify GgufBuilder rejects mismatched raw byte length for F32.
+        let mut b = GgufBuilder::with_model("imatrix", "m");
+        b.add_metadata("general.type", MetadataValue::String("imatrix".into()));
+        b.add_raw_tensor("blk.0.w.in_sum2", vec![1, 1], GgmlType::F32, vec![0u8; 5]);
+        b.add_f32_tensor("blk.0.w.counts", vec![1, 1], vec![1.0]);
+        let path = dir.path().join("unaligned.gguf");
+        assert!(b.write_file(&path).is_err());
     }
 }

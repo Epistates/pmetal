@@ -71,8 +71,13 @@ jobs:
           cargo fmt --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml -- --check
           cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
-      - name: Verify streaming stop semantics and report requested bytes
-        run: python3 -I -B challenges/stream-stop/check.py
+      - name: Verify standalone challenge oracles
+        run: |
+          set -euo pipefail
+          for manifest in challenges/*/aptllm.json; do
+            echo "Checking ${manifest%/*}"
+            python3 -I -B "${manifest%/*}/check.py"
+          done
 
       - name: Check lockfiles
         run: |
@@ -120,8 +125,10 @@ jobs:
             puts "Validated #{files.size} GitHub Actions YAML files"
           '
           actionlint
-          shellcheck scripts/*.sh packaging/*.sh
-          bash -n scripts/*.sh
+          shellcheck scripts/*.sh scripts/epichord/*.sh packaging/*.sh
+          for script in scripts/*.sh scripts/epichord/*.sh packaging/*.sh; do
+            bash -n "$script"
+          done
           python3 -m py_compile scripts/audit-lockfiles.py scripts/retrieval_eval.py
           python3 -m unittest discover -s scripts -p 'test_*.py'
           python3 scripts/perf_receipt.py --self-test

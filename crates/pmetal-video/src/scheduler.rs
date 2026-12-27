@@ -317,6 +317,46 @@ impl UniPCMultistepScheduler {
         }
     }
 
+    /// Compute `hh * phi_{k+1}(hh) = sum_{n=1..} hh^n / (n + k)!` accurately
+    /// for small `|hh|` where `(exp(hh) - 1) / hh - 1` suffers catastrophic cancellation.
+    fn h_phi_k_taylor(hh: f64, k: usize) -> f64 {
+        let mut fact = 1.0f64;
+        for m in 2..=k {
+            fact *= m as f64;
+        }
+        let mut term = hh / (fact * (k + 1) as f64);
+        let mut sum = term;
+        for n in 2..=24 {
+            term *= hh / (k + n) as f64;
+            sum += term;
+            if term.abs() <= 1e-16 * sum.abs() {
+                break;
+            }
+        }
+        sum
+    }
+
+    fn phi_rhs(&self, hh: f64, order: usize, b_h: f64) -> Vec<f64> {
+        let mut b_vec = Vec::with_capacity(order);
+        let mut fact = 1.0f64;
+        if hh.abs() < 1e-2 {
+            for i in 1..=order {
+                let h_phi_k = Self::h_phi_k_taylor(hh, i);
+                b_vec.push(h_phi_k * fact / b_h);
+                fact *= (i + 1) as f64;
+            }
+        } else {
+            let h_phi_1 = hh.exp_m1();
+            let mut h_phi_k = h_phi_1 / hh - 1.0;
+            for i in 1..=order {
+                b_vec.push(h_phi_k * fact / b_h);
+                fact *= (i + 1) as f64;
+                h_phi_k = h_phi_k / hh - 1.0 / fact;
+            }
+        }
+        b_vec
+    }
+
     fn uni_c_update(
         &self,
         this_model_output: &Array,
@@ -331,10 +371,16 @@ impl UniPCMultistepScheduler {
             .ok_or_else(|| VideoError::InvalidInput("missing m0 in UniC".into()))?;
         let sigma_t = f64::from(self.sigmas[self.step_index]);
         let sigma_s0 = f64::from(self.sigmas[self.step_index - 1]);
+        if sigma_t == sigma_s0 {
+            return Ok(this_sample.clone());
+        }
         let (sample_scale, model_scale) = self.coefficients(sigma_s0, sigma_t);
         let lambda_t = Self::lambda_of(sigma_t);
         let lambda_s0 = Self::lambda_of(sigma_s0);
         let h = lambda_t - lambda_s0;
+        if h == 0.0 || !h.is_finite() {
+            return Ok(this_sample.clone());
+        }
 
         let mut rks = Vec::with_capacity(order);
         let mut d1s = Vec::with_capacity(order.saturating_sub(1));
@@ -345,6 +391,11 @@ impl UniPCMultistepScheduler {
                 .ok_or_else(|| VideoError::InvalidInput("missing history in UniC".into()))?;
             let lambda_si = Self::lambda_of(f64::from(self.sigmas[si]));
             let rk = (lambda_si - lambda_s0) / h;
+            if rk == 0.0 || !rk.is_finite() {
+                return Err(VideoError::InvalidInput(
+                    "degenerate UniPC step ratio rk == 0 in UniC".into(),
+                ));
+            }
             rks.push(rk);
             d1s.push(mi.subtract(m0).divide(&Array::from_f32(rk as f32)));
         }
@@ -352,17 +403,15 @@ impl UniPCMultistepScheduler {
 
         let hh = if self.config.predict_x0 { -h } else { h };
         let h_phi_1 = hh.exp_m1();
-        let mut h_phi_k = h_phi_1 / hh - 1.0;
         let b_h = self.bh_factor(hh)?;
+        if b_h == 0.0 || !b_h.is_finite() {
+            return Ok(this_sample.clone());
+        }
         let mut r_mat: Vec<Vec<f64>> = Vec::with_capacity(order);
-        let mut b_vec = Vec::with_capacity(order);
-        let mut fact = 1.0f64;
         for i in 1..=order {
             r_mat.push(rks.iter().map(|&r| r.powi((i - 1) as i32)).collect());
-            b_vec.push(h_phi_k * fact / b_h);
-            fact *= (i + 1) as f64;
-            h_phi_k = h_phi_k / hh - 1.0 / fact;
         }
+        let b_vec = self.phi_rhs(hh, order, b_h);
         let rhos_c = if order == 1 {
             vec![0.5]
         } else {
@@ -413,6 +462,9 @@ impl UniPCMultistepScheduler {
         let lambda_t = Self::lambda_of(sigma_t);
         let lambda_s0 = Self::lambda_of(sigma_s0_raw);
         let h = lambda_t - lambda_s0;
+        if h == 0.0 || !h.is_finite() {
+            return Ok(sample.clone());
+        }
 
         let mut rks = Vec::with_capacity(order);
         let mut d1s = Vec::with_capacity(order.saturating_sub(1));
@@ -423,6 +475,11 @@ impl UniPCMultistepScheduler {
                 .ok_or_else(|| VideoError::InvalidInput("missing history in UniP".into()))?;
             let lambda_si = Self::lambda_of(f64::from(self.sigmas[si]));
             let rk = (lambda_si - lambda_s0) / h;
+            if rk == 0.0 || !rk.is_finite() {
+                return Err(VideoError::InvalidInput(
+                    "degenerate UniPC step ratio rk == 0 in UniP".into(),
+                ));
+            }
             rks.push(rk);
             d1s.push(mi.subtract(m0).divide(&Array::from_f32(rk as f32)));
         }
@@ -430,17 +487,15 @@ impl UniPCMultistepScheduler {
 
         let hh = if self.config.predict_x0 { -h } else { h };
         let h_phi_1 = hh.exp_m1();
-        let mut h_phi_k = h_phi_1 / hh - 1.0;
         let b_h = self.bh_factor(hh)?;
+        if b_h == 0.0 || !b_h.is_finite() {
+            return Ok(sample.clone());
+        }
         let mut r_mat: Vec<Vec<f64>> = Vec::with_capacity(order);
-        let mut b_vec = Vec::with_capacity(order);
-        let mut fact = 1.0f64;
         for i in 1..=order {
             r_mat.push(rks.iter().map(|&r| r.powi((i - 1) as i32)).collect());
-            b_vec.push(h_phi_k * fact / b_h);
-            fact *= (i + 1) as f64;
-            h_phi_k = h_phi_k / hh - 1.0 / fact;
         }
+        let b_vec = self.phi_rhs(hh, order, b_h);
         let rhos_p = if d1s.is_empty() {
             Vec::new()
         } else if order == 2 {
@@ -837,5 +892,44 @@ mod tests {
         for (g, w) in got.iter().zip(&want) {
             assert!((g - w).abs() < 1e-3, "got {g} vs want {w}");
         }
+    }
+
+    #[test]
+    fn unipc_uni_c_guards_equal_sigmas_and_tiny_hh_taylor() {
+        let mut sched = UniPCMultistepScheduler::new(UniPCMultistepConfig {
+            solver_order: 2,
+            ..Default::default()
+        });
+        sched.sigmas = vec![0.5, 0.5, 0.25];
+        sched.timesteps = vec![500.0, 500.0];
+        sched.model_outputs = vec![
+            Some(Array::from_f32_slice(&[1.0], &[1])),
+            Some(Array::from_f32_slice(&[0.5], &[1])),
+        ];
+        sched.step_index = 1;
+        let sample = Array::from_f32_slice(&[0.75], &[1]);
+        let last = Array::from_f32_slice(&[0.8], &[1]);
+        let m_now = Array::from_f32_slice(&[0.4], &[1]);
+        let out = sched.uni_c_update(&m_now, &last, &sample, 2).unwrap();
+        out.eval();
+        assert_eq!(out.as_slice::<f32>(), &[0.75]);
+
+        // Zero rk guard (repeated earlier sigma in history).
+        sched.sigmas = vec![0.6, 0.6, 0.4];
+        sched.step_index = 2;
+        assert!(sched.uni_c_update(&m_now, &last, &sample, 2).is_err());
+
+        // Tiny |hh| Taylor expansion matches analytic limits without cancellation.
+        let hh = 1e-8_f64;
+        let p1 = UniPCMultistepScheduler::h_phi_k_taylor(hh, 1);
+        let p2 = UniPCMultistepScheduler::h_phi_k_taylor(hh, 2);
+        let p3 = UniPCMultistepScheduler::h_phi_k_taylor(hh, 3);
+        assert!((p1 - (hh / 2.0 + hh * hh / 6.0)).abs() < 1e-22);
+        assert!((p2 - (hh / 6.0 + hh * hh / 24.0)).abs() < 1e-22);
+        assert!((p3 - (hh / 24.0 + hh * hh / 120.0)).abs() < 1e-22);
+        let rhs = sched.phi_rhs(hh, 3, hh.exp_m1());
+        assert!((rhs[0] - 0.5).abs() < 1e-7);
+        assert!((rhs[1] - 1.0 / 3.0).abs() < 1e-7);
+        assert!((rhs[2] - 0.25).abs() < 1e-7);
     }
 }

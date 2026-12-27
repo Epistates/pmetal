@@ -204,6 +204,23 @@ pub(crate) fn write_frames(
     Ok((num_frames, width, height))
 }
 
+fn effective_cfg_enabled(guidance_scale: f32, guidance_scale_2: Option<f32>) -> bool {
+    guidance_scale > 1.0 || guidance_scale_2.is_some_and(|g| g > 1.0)
+}
+
+fn expert_guidance_scale(
+    target_expert: u8,
+    guidance_scale: f32,
+    guidance_scale_2: Option<f32>,
+) -> Option<f32> {
+    let scale = if target_expert == 2 {
+        guidance_scale_2.unwrap_or(guidance_scale)
+    } else {
+        guidance_scale
+    };
+    (scale > 1.0).then_some(scale)
+}
+
 /// Unified Apple Silicon Wan2.1 / Wan2.2 video generation pipeline.
 pub struct WanVideoPipeline {
     bundle_dir: PathBuf,
@@ -374,7 +391,7 @@ impl WanVideoPipeline {
             cb(VideoEvent::Stage(VideoStage::EncodingText));
         }
         let max_seq = request.max_sequence_length.clamp(1, 512);
-        let do_cfg = request.guidance_scale > 1.0;
+        let do_cfg = effective_cfg_enabled(request.guidance_scale, request.guidance_scale_2);
         let (pos_embeds, neg_embeds) = {
             if self.umt5.is_none() {
                 self.umt5 = Some(self.load_umt5()?);
@@ -591,12 +608,14 @@ impl WanVideoPipeline {
             };
 
             let mut pred = dit.forward_ndhwc(&latent_input, &ts_arr, &pos_embeds)?;
-            if do_cfg && let Some(ref neg) = neg_embeds {
-                let scale = if target_expert == 2 {
-                    request.guidance_scale_2.unwrap_or(request.guidance_scale)
-                } else {
-                    request.guidance_scale
-                };
+            if do_cfg
+                && let Some(ref neg) = neg_embeds
+                && let Some(scale) = expert_guidance_scale(
+                    target_expert,
+                    request.guidance_scale,
+                    request.guidance_scale_2,
+                )
+            {
                 let uncond = dit.forward_ndhwc(&latent_input, &ts_arr, neg)?;
                 pred = uncond.add(&pred.subtract(&uncond).multiply(&Array::from_f32(scale)));
             }
@@ -668,5 +687,23 @@ impl WanVideoPipeline {
             seed: request.seed,
             elapsed_secs: start.elapsed().as_secs_f64(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cfg_enables_when_only_guidance_scale_2_exceeds_one() {
+        assert!(!effective_cfg_enabled(1.0, None));
+        assert!(!effective_cfg_enabled(1.0, Some(1.0)));
+        assert!(effective_cfg_enabled(1.0, Some(4.0)));
+        assert!(effective_cfg_enabled(3.5, Some(1.0)));
+        assert_eq!(expert_guidance_scale(1, 1.0, Some(4.0)), None);
+        assert_eq!(expert_guidance_scale(2, 1.0, Some(4.0)), Some(4.0));
+        assert_eq!(expert_guidance_scale(1, 3.5, Some(1.0)), Some(3.5));
+        assert_eq!(expert_guidance_scale(2, 3.5, Some(1.0)), None);
+        assert_eq!(expert_guidance_scale(2, 3.5, None), Some(3.5));
     }
 }

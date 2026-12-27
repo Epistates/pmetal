@@ -140,6 +140,15 @@ pub fn quantize_tensor(
     n_per_row: usize,
     importance: Option<&[f32]>,
 ) -> Result<Vec<u8>> {
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    if n_per_row == 0 || data.len() % n_per_row != 0 {
+        return Err(PMetalError::Quantization(format!(
+            "{} values do not divide into rows of {n_per_row}",
+            data.len()
+        )));
+    }
     match dtype {
         GgmlType::F32 => return Ok(data.iter().flat_map(|f| f.to_le_bytes()).collect()),
         GgmlType::F16 => {
@@ -160,15 +169,6 @@ pub fn quantize_tensor(
         PMetalError::Quantization(format!("Quantization to {dtype:?} is not supported"))
     })?;
 
-    if data.is_empty() {
-        return Ok(Vec::new());
-    }
-    if n_per_row == 0 || data.len() % n_per_row != 0 {
-        return Err(PMetalError::Quantization(format!(
-            "{} values do not divide into rows of {n_per_row}",
-            data.len()
-        )));
-    }
     if n_per_row % block_size != 0 {
         return Err(PMetalError::Quantization(format!(
             "rows of {n_per_row} values are not a whole number of {dtype:?} blocks ({block_size} values)"
@@ -1396,6 +1396,17 @@ mod tests {
                 back[256..].iter().all(|v| v.is_finite()),
                 "{dtype:?}: second-half dequantization produced non-finite values"
             );
+        }
+    }
+
+    #[test]
+    fn float_quantize_tensor_validates_n_per_row() {
+        let data = [1.0f32, 2.0, 3.0, 4.0, 5.0];
+        for dtype in [GgmlType::F32, GgmlType::F16, GgmlType::Bf16] {
+            assert!(quantize_tensor(&data, dtype, 0, None).is_err());
+            assert!(quantize_tensor(&data, dtype, 4, None).is_err());
+            assert!(quantize_tensor(&data, dtype, 5, None).is_ok());
+            assert!(quantize_tensor(&[], dtype, 0, None).unwrap().is_empty());
         }
     }
 }

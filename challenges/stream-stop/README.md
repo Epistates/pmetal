@@ -5,22 +5,29 @@ PMetal's reply assembler owns each decoded delta. Optimize the filter in
 which stop wins and how end of stream resolves incomplete matches.
 
 Run from the repo root with the pinned Rust toolchain and Python 3 installed.
-The standalone check needs no models, network, account or Cargo build.
+The standalone check needs no models, network, GPU, account, or Cargo build.
 
 ```sh
 python3 -I -B challenges/stream-stop/check.py
 cargo test --locked --profile ci -p pmetal-serve --lib -- --test-threads=1
 ```
 
-For paired comparisons use AptLLM CLI 0.4.0 and Node 24. Review both revisions
-before running them. Keep the inputs fixed and replace the base below with
-your trusted starting revision when developing a new change.
+AptLLM is an **external CLI** with **zero PMetal manifest dependency** (nothing
+is added to `Cargo.toml`, `pyproject.toml`, or `pmetal-gui/package.json`).
+Install the latest `@aptllm/cli` per
+https://github.com/aptllm/aptllm-cli#install. Review both revisions before
+running paired comparisons, keep the inputs fixed, and replace the base below
+with your trusted starting revision when developing a new change.
 
 ```sh
+aptllm --challenge stream-stop guide
 aptllm --challenge stream-stop check
 aptllm --challenge stream-stop baseline
-aptllm --challenge stream-stop compare --base 4cd86040f40135af7e0ce6c5ec36c1a16f302cc7 --repeat 3
+aptllm --challenge stream-stop compare --base HEAD --dry-run
+aptllm --challenge stream-stop compare --base HEAD --repeat 3 --progress
 ```
+
+## Metric & oracle
 
 Lower is better. The single-threaded probe counts requested heap bytes inside
 push and finish, including the full requested size of reallocations. Input
@@ -31,9 +38,22 @@ tested here. Check the fingerprint, changed inputs and every pair before
 reporting results. CI gates semantics only. Compare bytes on the same target
 and compiler and verify latency separately on a quiet host.
 
-On arm64 macOS with Rust 1.101.0 the base above requested 4,757 bytes in
-each of three pairs. The current owned path requested 997 in each. The three new
-challenge files were absent at base and supplied to both revisions.
+## Optimization ideas
+
+- Avoid reallocating or cloning the owned `String` when no stop prefix is active
+  and the entire delta can pass straight through.
+- Reuse the internal pending-suffix scratch buffer across partial-match windows
+  instead of clearing/dropping and reallocating it.
+- Short-circuit multi-stop matching using a precomputed byte/length table or
+  Aho-Corasick-style prefix check without allocating during `push_owned`.
+- Keep `cargo test -p pmetal-serve --lib` green after edits.
+
+## Recorded reference comparison
+
+On arm64 macOS with Rust 1.101.0 the base `4cd86040f40135af7e0ce6c5ec36c1a16f302cc7`
+requested 4,757 bytes in each of three pairs. The current owned path requested
+997 in each. The three new challenge files were absent at base and supplied to
+both revisions.
 Benchmark `9d274373468903731b224c886921fedb9ce3298661475d65f85ab38e29eed295`.
 Candidate SHA-256 `1bdfcbf25c8cdbaa5ef861bb4a0181ab40e48256a8f87ac45d7d05a639b6812f`.
 

@@ -166,6 +166,29 @@ fn a_non_finite_gradient_poisons_int8_rather_than_vanishing() {
     assert!(out.iter().all(|x| x.is_nan()), "{out:?}");
 }
 
+#[test]
+fn a_non_finite_gradient_poisons_one_bit_rather_than_encoding_sign() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut compressor = GradientCompressor::new(
+            CompressionStrategy::Quantize(QuantizationType::OneBit),
+            false,
+        );
+        let compressed = compressor.compress(&[1.0, bad, -1.0]);
+        match &compressed.data {
+            CompressedData::OneBit { signs, scale } => {
+                assert!(scale.is_nan(), "bad={bad}: expected NaN scale, got {scale}");
+                assert!(
+                    signs.iter().all(|&b| b == 0),
+                    "bad={bad}: signs must be cleared when poisoned: {signs:?}"
+                );
+            }
+            other => panic!("expected OneBit, got {other:?}"),
+        }
+        let out = compressed.to_dense();
+        assert!(out.iter().all(|x| x.is_nan()), "bad={bad}: {out:?}");
+    }
+}
+
 /// The error-feedback invariant, for every method: what has been transmitted
 /// plus what is still owed equals what was fed in.
 #[test]

@@ -231,6 +231,9 @@ pub(crate) fn map_to_ctc_labels(
     Ok(words)
 }
 
+/// Upper bound on the CTC Viterbi backpointer table (`num_frames * num_states` bytes).
+const MAX_ALIGN_CELLS: usize = 64 * 1024 * 1024;
+
 /// CTC Viterbi forced alignment matching `torchaudio.functional.forced_align`.
 ///
 /// `log_probs` is row-major `[num_frames, vocab_size]`.
@@ -240,16 +243,53 @@ pub(crate) fn forced_align(
     vocab_size: usize,
     targets: &[usize],
     blank: usize,
-) -> Vec<usize> {
+) -> Result<Vec<usize>> {
     if num_frames == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
+    }
+    if vocab_size == 0 {
+        return Err(SpeechError::Request(
+            "forced_align requires vocab_size > 0".into(),
+        ));
+    }
+    if blank >= vocab_size {
+        return Err(SpeechError::Request(format!(
+            "forced_align blank token {blank} out of bounds for vocab_size {vocab_size}"
+        )));
+    }
+    let expected_lp = num_frames
+        .checked_mul(vocab_size)
+        .ok_or_else(|| SpeechError::Request("forced_align log_probs dimensions overflow".into()))?;
+    if log_probs.len() < expected_lp {
+        return Err(SpeechError::Request(format!(
+            "forced_align log_probs too short: got {}, need at least {expected_lp}",
+            log_probs.len()
+        )));
     }
     if targets.is_empty() {
-        return vec![blank; num_frames];
+        return Ok(vec![blank; num_frames]);
+    }
+    for (idx, &t) in targets.iter().enumerate() {
+        if t >= vocab_size {
+            return Err(SpeechError::Request(format!(
+                "forced_align target[{idx}]={t} out of bounds for vocab_size {vocab_size}"
+            )));
+        }
     }
 
     let l = targets.len();
-    let num_states = 2 * l + 1;
+    let num_states = l
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| SpeechError::Request("forced_align state count overflow".into()))?;
+    let cells = num_frames
+        .checked_mul(num_states)
+        .ok_or_else(|| SpeechError::Request("forced_align DP table size overflow".into()))?;
+    if cells > MAX_ALIGN_CELLS {
+        return Err(SpeechError::Request(format!(
+            "forced_align DP table ({cells} bytes) exceeds cap ({MAX_ALIGN_CELLS} bytes)"
+        )));
+    }
     let mut state_tok = Vec::with_capacity(num_states);
     for &t in targets {
         state_tok.push(blank);
@@ -260,7 +300,7 @@ pub(crate) fn forced_align(
     let neg_inf = f64::NEG_INFINITY;
     let mut prev = vec![neg_inf; num_states];
     let mut curr = vec![neg_inf; num_states];
-    let mut back = vec![0u8; num_frames * num_states];
+    let mut back = vec![0u8; cells];
 
     prev[0] = f64::from(log_probs[blank]);
     prev[1] = f64::from(log_probs[targets[0]]);
@@ -303,7 +343,7 @@ pub(crate) fn forced_align(
         let step = back[t * num_states + state] as usize;
         state = state.saturating_sub(step);
     }
-    path
+    Ok(path)
 }
 
 /// Merge consecutive identical non-blank frame labels into `(start, end)` spans,
@@ -689,7 +729,7 @@ pub(crate) fn align_single_chunk(
         (lp_base, num_frames)
     };
 
-    let frame_labels = forced_align(&lp, effective_frames, vocab_size, &labels, blank_id);
+    let frame_labels = forced_align(&lp, effective_frames, vocab_size, &labels, blank_id)?;
     let step = sub / split;
     let label_spans: Vec<(usize, usize)> = merge_tokens(&frame_labels, blank_id)
         .into_iter()
@@ -858,7 +898,7 @@ pub(crate) fn align_across_chunks(
             local_vocab,
             &local_targets,
             local_blank,
-        );
+        )?;
         let frame_labels: Vec<usize> = local_frame_labels
             .into_iter()
             .map(|li| classes[li])

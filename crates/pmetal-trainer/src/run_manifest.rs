@@ -155,23 +155,38 @@ pub struct RunManifest {
 }
 
 impl RunManifest {
-    /// Write `run_manifest.json` atomically inside `output_dir` via a temp file
-    /// and rename so readers never observe a truncated manifest.
+    /// Write `run_manifest.json` atomically inside `output_dir` via a unique
+    /// temp file, fsync, rename, and parent directory fsync so concurrent
+    /// writers never collide and readers never observe a truncated manifest.
     pub fn write_atomic(&self, output_dir: &Path) -> io::Result<PathBuf> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
         fs::create_dir_all(output_dir)?;
         let final_path = output_dir.join(RUN_MANIFEST_FILENAME);
-        let tmp_path = output_dir.join(format!("{RUN_MANIFEST_FILENAME}.tmp"));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = output_dir.join(format!(
+            ".{RUN_MANIFEST_FILENAME}.{}.{seq}.tmp",
+            std::process::id()
+        ));
 
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(json.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        drop(file);
-
-        fs::rename(&tmp_path, &final_path)?;
+        let write_res = (|| -> io::Result<()> {
+            let mut file = File::create(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &final_path)?;
+            File::open(output_dir)?.sync_all()?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            return write_res.map(|()| final_path);
+        }
         Ok(final_path)
     }
 
@@ -230,19 +245,18 @@ fn digest_hex(hasher: Sha256) -> String {
     hex
 }
 
-/// Extract `model_type` (or first `architectures` entry) from `model_dir/config.json`.
+/// Extract canonical `model_type` (including nested `text_config.model_type`
+/// for VLMs) or first `architectures` entry from `model_dir/config.json`.
 pub fn detect_architecture(model_dir: &Path) -> Option<String> {
     let text = fs::read_to_string(model_dir.join("config.json")).ok()?;
     let val: serde_json::Value = serde_json::from_str(&text).ok()?;
-    val.get("model_type")
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            val.get("architectures")
-                .and_then(|a| a.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|v| v.as_str())
-        })
-        .map(ToOwned::to_owned)
+    pmetal_core::model_type::effective_model_type(&val).or_else(|| {
+        val.get("architectures")
+            .and_then(|a| a.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+    })
 }
 
 /// Build a [`ModelManifest`] from a resolved model directory and run parameters.
@@ -283,9 +297,12 @@ pub fn build_dataset_manifest(
 
 /// Hash the exact ordered input to the loader, including supervision masks.
 /// Prefix every variable-length field with its length so sample boundaries
-/// and missing vs explicit labels cannot alias.
+/// and missing vs explicit labels cannot alias. Image file digests are memoized
+/// by path so shared multi-turn VLM images are read once.
 pub fn dataset_identity(dataset: &pmetal_data::TrainingDataset) -> io::Result<String> {
     let mut h = Sha256::new();
+    let mut image_digests: std::collections::HashMap<&Path, String> =
+        std::collections::HashMap::new();
     h.update(b"pmetal.dataset.v1");
     h.update(dataset.len().to_le_bytes());
     for sample in dataset.samples() {
@@ -303,7 +320,14 @@ pub fn dataset_identity(dataset: &pmetal_data::TrainingDataset) -> io::Result<St
         let images = sample.images.as_deref().unwrap_or_default();
         h.update(images.len().to_le_bytes());
         for path in images {
-            h.update(required_digest(path)?);
+            let digest = match image_digests.get(path.as_path()) {
+                Some(cached) => cached.as_str(),
+                None => {
+                    let computed = required_digest(path)?;
+                    image_digests.entry(path.as_path()).or_insert(computed)
+                }
+            };
+            h.update(digest);
         }
     }
     Ok(digest_hex(h))
@@ -534,5 +558,49 @@ mod tests {
 
         let loaded = RunManifest::read(&out_dir).unwrap();
         assert_eq!(loaded, manifest);
+    }
+
+    #[test]
+    fn detect_architecture_preserves_wrapper_and_falls_back_to_nested_model_type() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.json"),
+            r#"{"model_type":"qwen3_vl","text_config":{"model_type":"qwen3_vl_text"}}"#,
+        )
+        .unwrap();
+        assert_eq!(detect_architecture(dir.path()).as_deref(), Some("qwen3_vl"));
+
+        fs::write(
+            dir.path().join("config.json"),
+            r#"{"text_config":{"model_type":"qwen3_vl_text"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_architecture(dir.path()).as_deref(),
+            Some("qwen3_vl_text")
+        );
+    }
+
+    #[test]
+    fn dataset_identity_memoizes_shared_images_and_tracks_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("shared.png");
+        fs::write(&img, b"fake-image-bytes-v1").unwrap();
+
+        let make_ds = || {
+            let mut s1 = pmetal_data::Sample::new(vec![1, 2, 3]);
+            s1.images = Some(vec![img.clone()]);
+            let mut s2 = pmetal_data::Sample::new(vec![4, 5, 6]);
+            s2.images = Some(vec![img.clone()]);
+            pmetal_data::TrainingDataset::from_samples(vec![s1, s2])
+        };
+
+        let d1 = dataset_identity(&make_ds()).unwrap();
+        let d2 = dataset_identity(&make_ds()).unwrap();
+        assert_eq!(d1, d2);
+
+        fs::write(&img, b"fake-image-bytes-v2").unwrap();
+        let d3 = dataset_identity(&make_ds()).unwrap();
+        assert_ne!(d1, d3);
     }
 }

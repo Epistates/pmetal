@@ -14,7 +14,8 @@ cp "$here"/licenses/* "$dest/licenses/"
 install -m 755 "$CARGO_TARGET_DIR/install/bin/epichord" "$dest/epichord"
 install -m 644 "$MLX_RS_METAL_PATH/mlx.metallib" "$dest/mlx.metallib"
 install -m 644 "$dest/mlx.metallib" "$CARGO_TARGET_DIR/install/bin/mlx.metallib"
-if otool -L "$dest/epichord" | grep -q 'libmlx.*dylib'; then
+linked=$(otool -L "$dest/epichord")
+if grep -q 'libmlx.*dylib' <<<"$linked"; then
     echo 'Epichord must link MLX statically' >&2
     exit 1
 fi

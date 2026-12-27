@@ -40,6 +40,7 @@ fn fix_pattern_repeats(s: &[char], threshold: usize) -> Vec<char> {
     let mut out = Vec::with_capacity(n);
     let mut i = 0;
     while i <= n - min_repeat_chars {
+        let mut collapsed = None;
         for k in 1..=MAX_PATTERN {
             if i + k * threshold > n {
                 break;
@@ -52,15 +53,21 @@ fn fix_pattern_repeats(s: &[char], threshold: usize) -> Vec<char> {
                 while end + k <= n && &s[end..end + k] == pattern {
                     end += k;
                 }
-                out.extend_from_slice(pattern);
-                out.extend(fix_pattern_repeats(&s[end..], threshold));
-                return out;
+                collapsed = Some((pattern, end));
+                break;
             }
         }
-        out.push(s[i]);
-        i += 1;
+        if let Some((pattern, end)) = collapsed {
+            out.extend_from_slice(pattern);
+            i = end;
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
     }
-    out.extend_from_slice(&s[i..]);
+    if i < n {
+        out.extend_from_slice(&s[i..]);
+    }
     out
 }
 
@@ -87,5 +94,21 @@ mod tests {
         for (text, expected) in cases {
             assert_eq!(fix_repetitions(text), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn many_distinct_repeat_blocks_do_not_overflow_stack() {
+        let mut input = String::new();
+        let mut expected = String::new();
+        for idx in 0..5_000usize {
+            let pat = format!("p{idx:04}_");
+            for _ in 0..20 {
+                input.push_str(&pat);
+            }
+            input.push(' ');
+            expected.push_str(&pat);
+            expected.push(' ');
+        }
+        assert_eq!(fix_repetitions(&input), expected);
     }
 }

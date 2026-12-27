@@ -65,6 +65,25 @@ pub trait ReferenceLogpsModel:
     ) -> std::result::Result<Option<(Array, Array)>, Exception> {
         Ok(None)
     }
+
+    /// Run a multimodal forward pass returning logits `[B, S, V]`.
+    ///
+    /// Defaults to an explicit error when `pixel_values` is `Some` so a
+    /// separate reference model never silently computes text-only KL against
+    /// an image-conditioned policy.
+    fn forward_with_images(
+        &mut self,
+        input_ids: &Array,
+        pixel_values: Option<&Array>,
+    ) -> std::result::Result<Array, Exception> {
+        if pixel_values.is_some() {
+            return Err(Exception::custom(
+                "GRPO reference model does not implement multimodal forward_with_images; \
+                 refusing text-only KL against an image-conditioned policy",
+            ));
+        }
+        Module::forward(self, input_ids.clone())
+    }
 }
 
 impl ReferenceLogpsModel for pmetal_models::DynamicModel {
@@ -79,6 +98,17 @@ impl ReferenceLogpsModel for pmetal_models::DynamicModel {
         };
         let hidden = self.forward_hidden(input_ids, None)?;
         head.shifted_per_token_logps(&hidden, labels, temperature)
+    }
+
+    fn forward_with_images(
+        &mut self,
+        input_ids: &Array,
+        pixel_values: Option<&Array>,
+    ) -> std::result::Result<Array, Exception> {
+        match pixel_values {
+            Some(cross_states) => self.forward_with_cross_states(input_ids, None, cross_states),
+            None => self.forward(input_ids, None),
+        }
     }
 }
 

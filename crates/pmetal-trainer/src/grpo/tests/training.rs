@@ -608,3 +608,253 @@ fn ref_model_uses_cce_logps_and_trains_policy() {
     assert_eq!(trainer.step, 1);
     assert_ne!(before, after, "GRPO step must update policy weights");
 }
+
+#[test]
+#[serial]
+fn grpo_vlm_calls_multimodal_ref_and_teacher_and_default_refuses_images() {
+    use crate::rlkd::TeacherModel;
+    use pmetal_runtime::compat::module::{Module, ModuleParameters};
+    use std::cell::Cell;
+
+    // 1. Default ReferenceLogpsModel and TeacherModel impls must refuse pixel_values.
+    #[derive(Debug)]
+    struct TextOnlyRef {
+        vocab: i32,
+    }
+    impl ModuleParameters for TextOnlyRef {
+        fn num_parameters(&self) -> usize {
+            0
+        }
+        fn parameters(&self) -> pmetal_runtime::compat::ModuleParamRef<'_> {
+            Default::default()
+        }
+        fn parameters_mut(&mut self) -> pmetal_runtime::compat::ModuleParamMut<'_> {
+            Default::default()
+        }
+        fn trainable_parameters(&self) -> pmetal_runtime::compat::ModuleParamRef<'_> {
+            Default::default()
+        }
+    }
+    impl Module<Array> for TextOnlyRef {
+        type Error = Exception;
+        type Output = Array;
+        fn forward(&mut self, input: Array) -> std::result::Result<Array, Exception> {
+            Ok(Array::zeros_f32(&[input.dim(0), input.dim(1), self.vocab]))
+        }
+        fn training_mode(&mut self, _: bool) {}
+    }
+    impl ReferenceLogpsModel for TextOnlyRef {}
+
+    struct TextOnlyTeacher {
+        vocab: i32,
+    }
+    impl crate::rlkd::TeacherModel for TextOnlyTeacher {
+        fn forward_teacher(&mut self, input_ids: &Array) -> std::result::Result<Array, Exception> {
+            Ok(Array::zeros_f32(&[
+                input_ids.dim(0),
+                input_ids.dim(1),
+                self.vocab,
+            ]))
+        }
+    }
+
+    let ids = Array::from_i32_slice_shaped(&[1, 2, 3], &[1, 3]);
+    let img = Array::ones_f32(&[1, 3, 2, 2]);
+    assert!(
+        TextOnlyRef { vocab: 64 }
+            .forward_with_images(&ids, Some(&img))
+            .is_err(),
+        "default ReferenceLogpsModel::forward_with_images must refuse images"
+    );
+    assert!(
+        TextOnlyTeacher { vocab: 64 }
+            .forward_teacher_with_images(&ids, Some(&img))
+            .is_err(),
+        "default TeacherModel::forward_teacher_with_images must refuse images"
+    );
+
+    // 2. Vision-aware ref_model and teacher receive pixel_values and affect KL / distill_loss.
+    #[derive(Debug)]
+    struct VisionRef {
+        vocab: i32,
+        image_calls: Cell<usize>,
+    }
+    impl ModuleParameters for VisionRef {
+        fn num_parameters(&self) -> usize {
+            0
+        }
+        fn parameters(&self) -> pmetal_runtime::compat::ModuleParamRef<'_> {
+            Default::default()
+        }
+        fn parameters_mut(&mut self) -> pmetal_runtime::compat::ModuleParamMut<'_> {
+            Default::default()
+        }
+        fn trainable_parameters(&self) -> pmetal_runtime::compat::ModuleParamRef<'_> {
+            Default::default()
+        }
+    }
+    impl Module<Array> for VisionRef {
+        type Error = Exception;
+        type Output = Array;
+        fn forward(&mut self, input: Array) -> std::result::Result<Array, Exception> {
+            Ok(Array::zeros_f32(&[input.dim(0), input.dim(1), self.vocab]))
+        }
+        fn training_mode(&mut self, _: bool) {}
+    }
+    impl ReferenceLogpsModel for VisionRef {
+        fn forward_with_images(
+            &mut self,
+            input_ids: &Array,
+            pixel_values: Option<&Array>,
+        ) -> std::result::Result<Array, Exception> {
+            let pixels = pixel_values.expect("expected pixel_values");
+            self.image_calls.set(self.image_calls.get() + 1);
+            let mean = pixels.mean(None);
+            let base = Array::zeros_f32(&[input_ids.dim(0), input_ids.dim(1), self.vocab]);
+            // Skew token 0 logit by image mean so different images yield distinct ref log-probs.
+            let mut bump = vec![0.0_f32; self.vocab as usize];
+            bump[3] = 1.0;
+            let bump_arr = Array::from_f32_slice(&bump, &[1, 1, self.vocab]).multiply(&mean);
+            Ok(base.add(&bump_arr))
+        }
+    }
+
+    struct VisionTeacher {
+        vocab: i32,
+        image_calls: Cell<usize>,
+    }
+    impl crate::rlkd::TeacherModel for VisionTeacher {
+        fn forward_teacher(&mut self, _input_ids: &Array) -> std::result::Result<Array, Exception> {
+            panic!("text-only forward_teacher must not be called when pixel_values is Some");
+        }
+        fn forward_teacher_with_images(
+            &mut self,
+            input_ids: &Array,
+            pixel_values: Option<&Array>,
+        ) -> std::result::Result<Array, Exception> {
+            let pixels = pixel_values.expect("expected pixel_values");
+            self.image_calls.set(self.image_calls.get() + 1);
+            let mean = pixels.mean(None);
+            let base = Array::zeros_f32(&[input_ids.dim(0), input_ids.dim(1), self.vocab]);
+            let mut bump = vec![0.0_f32; self.vocab as usize];
+            bump[4] = 1.0;
+            let bump_arr = Array::from_f32_slice(&bump, &[1, 1, self.vocab]).multiply(&mean);
+            Ok(base.add(&bump_arr))
+        }
+    }
+
+    struct VlmPolicySpy(pmetal_lora::AdaptedModel);
+    impl ModuleParameters for VlmPolicySpy {
+        fn num_parameters(&self) -> usize {
+            self.0.num_parameters()
+        }
+        fn parameters(&self) -> pmetal_runtime::compat::ModuleParamRef<'_> {
+            self.0.parameters()
+        }
+        fn parameters_mut(&mut self) -> pmetal_runtime::compat::ModuleParamMut<'_> {
+            self.0.parameters_mut()
+        }
+        fn trainable_parameters(&self) -> pmetal_runtime::compat::ModuleParamRef<'_> {
+            self.0.trainable_parameters()
+        }
+    }
+    impl TrainableModel for VlmPolicySpy {
+        fn forward(
+            &mut self,
+            input_ids: &Array,
+            mask: Option<&Array>,
+        ) -> std::result::Result<Array, pmetal_lora::LoraError> {
+            TrainableModel::forward(&mut self.0, input_ids, mask)
+        }
+        fn forward_with_images(
+            &mut self,
+            input_ids: &Array,
+            mask: Option<&Array>,
+            _pixel_values: Option<&Array>,
+        ) -> std::result::Result<Array, pmetal_lora::LoraError> {
+            TrainableModel::forward(&mut self.0, input_ids, mask)
+        }
+        fn num_trainable_params(&self) -> usize {
+            self.0.num_trainable_params()
+        }
+        fn lora_parameters(&self) -> FlattenedModuleParam {
+            self.0.lora_parameters()
+        }
+        fn set_lora_parameters(&mut self, params: &FlattenedModuleParam) {
+            self.0.set_lora_parameters(params)
+        }
+        fn save_lora_weights(
+            &self,
+            path: impl AsRef<std::path::Path>,
+        ) -> std::result::Result<(), pmetal_lora::LoraError> {
+            self.0.save_lora_weights(path)
+        }
+        fn load_lora_weights(
+            &mut self,
+            path: impl AsRef<std::path::Path>,
+        ) -> std::result::Result<(), pmetal_lora::LoraError> {
+            self.0.load_lora_weights(path)
+        }
+    }
+
+    let run_with_pixel_val = |val: f32| -> GrpoIterationStats {
+        let mut policy = VlmPolicySpy(small_policy());
+        let mut ref_model = VisionRef {
+            vocab: 64,
+            image_calls: Cell::new(0),
+        };
+        let mut teacher_model = VisionTeacher {
+            vocab: 64,
+            image_calls: Cell::new(0),
+        };
+        let mut term = TeacherTerm::new(&mut teacher_model, |_, _| 0.5, 1.0, false);
+        let mut trainer = make_trainer(GrpoConfig {
+            num_generations: 2,
+            beta: 0.2,
+            vlm_mode: true,
+            ..GrpoConfig::default()
+        });
+        let mut optimizer = crate::TrainOptimizer::from_config(&trainer.training_config);
+        let group = CompletionGroup {
+            prompt_ids: vec![1, 2],
+            completion_ids: vec![vec![3, 4], vec![4, 5]],
+            rewards: vec![1.0, 0.0],
+            stopped_by_length: vec![false, false],
+            completion_masks: None,
+            pixel_values: Some(vec![Array::full(
+                &[1, 3, 2, 2],
+                val,
+                pmetal_runtime::compat::Dtype::Float32,
+            )]),
+        };
+        let stats = trainer
+            .train_step_with_teacher(
+                &mut policy,
+                Some(&mut ref_model),
+                &[group],
+                &mut optimizer,
+                &mut |_, _| {},
+                &mut term,
+            )
+            .unwrap();
+        drop(term);
+        assert_eq!(ref_model.image_calls.get(), 1);
+        assert_eq!(teacher_model.image_calls.get(), 1);
+        stats
+    };
+
+    let s0 = run_with_pixel_val(0.0);
+    let s1 = run_with_pixel_val(5.0);
+    assert!(
+        (s0.kl - s1.kl).abs() > 1e-4,
+        "expected KL to depend on pixel_values: {} vs {}",
+        s0.kl,
+        s1.kl
+    );
+    assert!(
+        (s0.distill_loss - s1.distill_loss).abs() > 1e-4,
+        "expected distill_loss to depend on pixel_values: {} vs {}",
+        s0.distill_loss,
+        s1.distill_loss
+    );
+}

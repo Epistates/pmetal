@@ -38,7 +38,7 @@ use std::collections::{HashMap, VecDeque};
 
 use base64::Engine as _;
 use pmetal_data::chat_templates::{ContentPart, Message};
-use pmetal_data::glimmer_image::{GlimmerFrame, GlimmerMedia, GlimmerVideoProcessor};
+use pmetal_data::glimmer_image::{GlimmerMedia, GlimmerTokens, GlimmerVideoProcessor};
 use pmetal_data::qwen_vl_processing::{RgbImage, VideoFrames, decode_image};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -497,6 +497,8 @@ pub const MAX_MEDIA_ITEMS: usize = 512;
 /// An image's bytes and what its header says of its size.
 struct Encoded {
     bytes: Vec<u8>,
+    width: u32,
+    height: u32,
     pixels: u64,
 }
 
@@ -530,7 +532,12 @@ fn read_header(payload: &str, what: &str) -> ServeResult<Encoded> {
             ),
         ));
     }
-    Ok(Encoded { bytes, pixels })
+    Ok(Encoded {
+        bytes,
+        width,
+        height,
+        pixels,
+    })
 }
 
 enum EncodedMedia {
@@ -613,40 +620,117 @@ pub fn decode_media(sources: &[MediaSource]) -> ServeResult<Vec<DecodedMedia>> {
         .collect()
 }
 
-/// Apply the same request limits to every source frame, including frames
-/// discarded by temporal sampling. Only selected frames need RGB buffers.
-pub(crate) fn decode_glimmer_media(
+/// Header-only media for context validation. Each selected frame retains
+/// its original source index for diagnostics during decoding.
+pub(crate) struct GlimmerMediaPlan(Vec<GlimmerMedia<(usize, Encoded)>>);
+
+impl GlimmerMediaPlan {
+    pub(crate) fn expand(&self, text: &str) -> Result<String, pmetal_runtime::compat::Exception> {
+        GlimmerMedia::expand(text, &self.0)
+    }
+    /// Only an admitted plan can enter the blocking pixel decoder.
+    pub(crate) fn admit(
+        self,
+        tokens: GlimmerTokens,
+        ids: &[u32],
+        context: usize,
+    ) -> ServeResult<AdmittedGlimmerMedia> {
+        GlimmerMedia::validate_prompt(&self.0, tokens, ids)
+            .map_err(|e| ServeError::BadRequest(e.to_string()))?;
+        crate::engine::InferenceEngine::room_after_in_context(ids.len(), context)?;
+        Ok(AdmittedGlimmerMedia(self))
+    }
+    #[cfg(test)]
+    fn selected_frame_count(&self) -> usize {
+        self.0.iter().map(GlimmerMedia::frame_count).sum()
+    }
+}
+
+/// Phase 1: validate every source header and request limit, select video frame
+/// indices, and retain compressed bytes only for selected frames without
+/// decoding any RGB pixels.
+pub(crate) fn plan_glimmer_media(
     sources: &[MediaSource],
     path: &std::path::Path,
-    tokens: pmetal_data::glimmer_image::GlimmerTokens,
-) -> ServeResult<Vec<GlimmerMedia>> {
-    use pmetal_runtime::compat::Exception;
-    let processor = sources
+    tokens: GlimmerTokens,
+) -> ServeResult<GlimmerMediaPlan> {
+    let has_video = sources
         .iter()
-        .any(|s| matches!(s, MediaSource::Video { .. }))
+        .any(|s| matches!(s, MediaSource::Video { .. }));
+    let processor = has_video
         .then(|| GlimmerVideoProcessor::for_video(path, tokens))
         .transpose()
         .map_err(|e| bad("video", e))?;
-    checked_media(sources)?
+    let mut items = Vec::with_capacity(sources.len());
+    for source in checked_media(sources)? {
+        let item = match source {
+            EncodedMedia::Image(index, encoded) => {
+                let dims = (encoded.width, encoded.height);
+                GlimmerMedia::plan_image((index, encoded), dims)
+                    .map_err(|e| bad(&format!("image {index}"), e))?
+            }
+            EncodedMedia::Video(index, raw, fps) => processor
+                .as_ref()
+                .expect("checked video sources")
+                .plan_video(raw, fps, |frame| (frame.width, frame.height))
+                .map_err(|e| bad(&format!("video {index}"), e))?,
+        };
+        items.push(item);
+    }
+    Ok(GlimmerMediaPlan(items))
+}
+
+pub(crate) struct AdmittedGlimmerMedia(GlimmerMediaPlan);
+
+/// Phase 2: decode RGB pixel buffers only for the frames selected by
+/// [`plan_glimmer_media`].
+pub(crate) fn decode_glimmer_selected(
+    plan: AdmittedGlimmerMedia,
+) -> ServeResult<Vec<GlimmerMedia>> {
+    decode_glimmer_selected_with(plan.0, |b| decode_image(b).map_err(|e| e.to_string()))
+}
+
+fn decode_glimmer_selected_with(
+    plan: GlimmerMediaPlan,
+    mut decode: impl FnMut(&[u8]) -> Result<RgbImage, String>,
+) -> ServeResult<Vec<GlimmerMedia>> {
+    use pmetal_runtime::compat::Exception;
+    let (mut images, mut videos) = (0, 0);
+    plan.0
         .into_iter()
-        .map(|source| match source {
-            EncodedMedia::Image(i, image) => {
-                let at = format!("image {i}");
-                let pixels = decode_image(&image.bytes).map_err(|e| bad(&at, e))?;
-                GlimmerMedia::image(GlimmerFrame::Pixels(pixels)).map_err(|e| bad(&at, e))
-            }
-            EncodedMedia::Video(i, raw, fps) => {
-                let at = format!("video {i}");
-                let proc = processor.as_ref().expect("checked video sources");
-                proc.sample_map(raw, fps, |index, frame| {
-                    decode_image(&frame.bytes)
-                        .map(GlimmerFrame::Pixels)
-                        .map_err(|e| Exception::custom(format!("frame {index}: {e}")))
+        .map(|item| {
+            let video = item.is_video();
+            let (kind, index) = if video {
+                videos += 1;
+                ("video", videos)
+            } else {
+                images += 1;
+                ("image", images)
+            };
+            item.decode_pixels(|(frame_idx, frame)| {
+                decode(&frame.bytes).map_err(|e| {
+                    if video {
+                        Exception::custom(format!("frame {frame_idx}: {e}"))
+                    } else {
+                        Exception::custom(e)
+                    }
                 })
-                .map_err(|e| bad(&at, e))
-            }
+            })
+            .map_err(|e| bad(&format!("{kind} {index}"), e))
         })
         .collect()
+}
+
+/// Apply the same request limits to every source frame, including frames
+/// discarded by temporal sampling. Only selected frames need RGB buffers.
+#[cfg(test)]
+pub(crate) fn decode_glimmer_media(
+    sources: &[MediaSource],
+    path: &std::path::Path,
+    tokens: GlimmerTokens,
+) -> ServeResult<Vec<GlimmerMedia>> {
+    let plan = plan_glimmer_media(sources, path, tokens)?;
+    decode_glimmer_selected(AdmittedGlimmerMedia(plan))
 }
 
 #[cfg(test)]
@@ -933,6 +1017,71 @@ mod tests {
             matches!(decode_glimmer_media(&[video(vec![image; MAX_MEDIA_ITEMS + 1])], dir.path(),tokens),
             Err(ServeError::BadRequest(msg)) if msg.contains("the most is 512"))
         );
+    }
+
+    #[test]
+    fn glimmer_plan_rejects_over_context_with_zero_rgb_decodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid =
+            include_str!("../../pmetal-models/tests/fixtures/glimmer-vision/processor_config.json");
+        std::fs::write(dir.path().join("processor_config.json"), valid).unwrap();
+        let tokens = pmetal_data::glimmer_image::GlimmerTokens {
+            image: 30,
+            video: Some(31),
+        };
+        let image = png_base64(28, 28);
+        let sources = [
+            MediaSource::Image(image.clone()),
+            MediaSource::Video {
+                frames: vec![image; 48],
+                fps: Some(24.),
+            },
+        ];
+
+        let plan = plan_glimmer_media(&sources, dir.path(), tokens).unwrap();
+        let expanded = plan.expand("<|patch|><|video|>").unwrap();
+        let expected_selected = plan.selected_frame_count();
+        assert_eq!(expected_selected, 5); // 1 still + 4 sampled video frames
+
+        // Confirm header-only expansion matches full GlimmerMedia::expand verbatim.
+        let full_items = decode_glimmer_media(&sources, dir.path(), tokens).unwrap();
+        assert_eq!(
+            expanded,
+            GlimmerMedia::expand("<|patch|><|video|>", &full_items).unwrap()
+        );
+
+        // One ID per media placeholder. Real prompts also carry text.
+        let mut ids = vec![tokens.image; expanded.matches("<|patch|>").count()];
+        ids.extend(std::iter::repeat_n(
+            tokens.video.unwrap(),
+            expanded.matches("<|video|>").count(),
+        ));
+        let decoded = std::cell::Cell::new(0);
+        let gate = |plan: GlimmerMediaPlan, context| {
+            let admitted = plan.admit(tokens, &ids, context)?;
+            decode_glimmer_selected_with(admitted.0, |bytes| {
+                decoded.set(decoded.get() + 1);
+                decode_image(bytes).map_err(|e| e.to_string())
+            })
+        };
+        assert!(matches!(
+            gate(plan, ids.len()),
+            Err(ServeError::ContextLength(_))
+        ));
+        assert_eq!(decoded.get(), 0);
+        let plan_ok = plan_glimmer_media(&sources, dir.path(), tokens).unwrap();
+        let items = gate(plan_ok, ids.len() + 1).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(decoded.get(), expected_selected);
+    }
+
+    #[test]
+    fn glimmer_rejects_pixels_that_disagree_with_planned_dimensions() {
+        let plan = GlimmerMedia::plan_image((), (28, 28)).unwrap();
+        let err = plan
+            .decode_pixels(|()| Ok(RgbImage::new(56, 28)))
+            .unwrap_err();
+        assert!(err.to_string().contains("dimensions changed"));
     }
 
     #[test]

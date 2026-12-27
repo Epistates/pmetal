@@ -52,6 +52,7 @@ mod history;
 mod launch;
 mod log;
 mod metrics;
+pub mod redact;
 pub mod sandbox;
 mod supervisor;
 mod tail;

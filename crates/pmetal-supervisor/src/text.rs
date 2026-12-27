@@ -3,114 +3,7 @@
 
 use std::borrow::Cow;
 
-/// Hide anything in `text` that looks like a credential: Hugging Face tokens
-/// (`hf_…`) and bearer tokens. A job's output is shown to people and models,
-/// and a token must not reach either.
-pub fn redact_secrets(text: &str) -> Cow<'_, str> {
-    if !text.contains("hf_") && !text.contains("Bearer ") && !text.contains("bearer ") {
-        return Cow::Borrowed(text);
-    }
-    let mut filter = Redactor::default();
-    let mut out = String::with_capacity(text.len());
-    filter.push(text, &mut out);
-    out.push_str(&filter.pending);
-    Cow::Owned(out)
-}
-
-/// Prefixes can be shown immediately. Only the first seven characters
-/// following a prefix have to wait for the credential length decision.
-#[derive(Default)]
-struct Redactor {
-    prefix: &'static str,
-    seen: usize,
-    word: bool,
-    pending: String,
-    hiding: bool,
-}
-
-impl Redactor {
-    fn push(&mut self, text: &str, out: &mut String) {
-        for c in text.chars() {
-            if !self.prefix.is_empty() && self.seen == self.prefix.len() {
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '=') {
-                    if !self.hiding {
-                        self.pending.push(c);
-                        if self.pending.len() == 8 {
-                            out.push_str("[REDACTED]");
-                            self.hiding = true;
-                            self.pending.clear();
-                        }
-                    }
-                    continue;
-                }
-                out.push_str(&self.pending);
-                self.pending.clear();
-                self.hiding = false;
-                self.prefix = "";
-                self.seen = 0;
-            }
-
-            out.push(c);
-            if self
-                .prefix
-                .as_bytes()
-                .get(self.seen)
-                .is_some_and(|&b| c == char::from(b))
-            {
-                self.seen += 1;
-            } else {
-                self.prefix = match c {
-                    'h' if !self.word => "hf_",
-                    'B' => "Bearer ",
-                    'b' => "bearer ",
-                    _ => "",
-                };
-                self.seen = usize::from(!self.prefix.is_empty());
-            }
-            self.word = c.is_ascii_alphanumeric();
-        }
-    }
-}
-
-/// Words in a flag's name that say its value is a credential.
-const SECRET_FLAG_WORDS: &[&str] = &["key", "token", "secret", "password", "passwd"];
-
-/// `argv` as it may be shown: the value of a credential flag (`--api-key k`,
-/// `--hf-token=t`) hidden, and any token inside another argument redacted.
-pub fn redact_argv(argv: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(argv.len());
-    let mut hide_next = false;
-    for arg in argv {
-        if hide_next {
-            hide_next = false;
-            out.push("[REDACTED]".to_string());
-            continue;
-        }
-        if let Some(flag) = arg.strip_prefix("--") {
-            let (name, value) = match flag.split_once('=') {
-                Some((name, value)) => (name, Some(value)),
-                None => (flag, None),
-            };
-            if is_secret_flag(name) {
-                match value {
-                    Some(_) => out.push(format!("--{name}=[REDACTED]")),
-                    None => {
-                        out.push(arg.clone());
-                        hide_next = true;
-                    }
-                }
-                continue;
-            }
-        }
-        out.push(redact_secrets(arg).into_owned());
-    }
-    out
-}
-
-fn is_secret_flag(name: &str) -> bool {
-    name.split(['-', '_'])
-        .any(|word| SECRET_FLAG_WORDS.contains(&word))
-}
+pub use crate::redact::{Redactor, redact_argv, redact_secrets};
 
 /// Make one line of output safe to show in a terminal and to store.
 ///
@@ -163,7 +56,7 @@ impl DeltaFilter {
     }
 
     pub(crate) fn finish(self) -> String {
-        self.secrets.pending
+        self.secrets.finish()
     }
 }
 
@@ -282,5 +175,92 @@ mod tests {
             "red\tline\r\n"
         );
         assert_eq!(DeltaFilter::default().push("bel\u{7}\u{8}ok"), "belok");
+    }
+
+    #[test]
+    fn extended_secret_prefixes_redact_across_splits_and_leave_decoys() {
+        let cases = [
+            ("sk-1234567890abcdef", "sk-[REDACTED]"),
+            ("sk-ant-1234567890", "sk-ant-[REDACTED]"),
+            ("ghp_abcdefghijklmno", "ghp_[REDACTED]"),
+            ("github_pat_11ABCDEFGH22", "github_pat_[REDACTED]"),
+            ("AKIAIOSFODNN7EXAMPLE", "AKIA[REDACTED]"),
+            ("xoxb-1234567890-abc", "xoxb-[REDACTED]"),
+            (
+                "Authorization: Basic dXNlcjpw+YX/z==",
+                "Authorization: Basic [REDACTED]",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact_secrets(input), expected, "whole: {input}");
+            for (i, _) in input.char_indices() {
+                let mut filter = DeltaFilter::default();
+                let mut out = filter.push(&input[..i]);
+                out += &filter.push(&input[i..]);
+                out += &filter.finish();
+                assert_eq!(out, expected, "split {i} on {input}");
+            }
+        }
+
+        // Benign decoys and short tails stay untouched via Borrowed fast path where possible.
+        for benign in [
+            "task-1234567890",
+            "disk-usage-report",
+            "ask-anything-now",
+            "myghp_abcdefghijklmno",
+            "BACKIAIOSFODNN7EXAMPLE",
+            "sk-short",
+            "Basic ok",
+            "loss=0.123 epoch=4",
+        ] {
+            let got = redact_secrets(benign);
+            assert_eq!(got, benign, "decoy mutated: {benign}");
+        }
+        assert!(matches!(
+            redact_secrets("plain clean log"),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn secret_flag_redaction_is_case_insensitive_and_covers_variants() {
+        let argv: Vec<String> = [
+            "serve",
+            "--API-KEY",
+            "super-secret-1",
+            "--HF-TOKEN=hf_AbCdEfGhIjKlMnOpQrSt",
+            "--api-keys",
+            "k1,k2",
+            "--auth",
+            "bearer-val",
+            "--credential=cred-val",
+            "--credentials",
+            "creds-val",
+            "--max-tokens",
+            "128",
+            "--note",
+            "ghp_abcdefghijklmno",
+        ]
+        .map(String::from)
+        .to_vec();
+        let shown = redact_argv(&argv).join(" ");
+        for secret in [
+            "super-secret-1",
+            "AbCdEfGh",
+            "k1,k2",
+            "bearer-val",
+            "cred-val",
+            "creds-val",
+            "abcdefghijklmno",
+        ] {
+            assert!(!shown.contains(secret), "leaked {secret}: {shown}");
+        }
+        assert!(shown.contains("--API-KEY [REDACTED]"), "{shown}");
+        assert!(shown.contains("--HF-TOKEN=[REDACTED]"), "{shown}");
+        assert!(shown.contains("--api-keys [REDACTED]"), "{shown}");
+        assert!(shown.contains("--auth [REDACTED]"), "{shown}");
+        assert!(shown.contains("--credential=[REDACTED]"), "{shown}");
+        assert!(shown.contains("--credentials [REDACTED]"), "{shown}");
+        assert!(shown.contains("--max-tokens 128"), "{shown}");
     }
 }

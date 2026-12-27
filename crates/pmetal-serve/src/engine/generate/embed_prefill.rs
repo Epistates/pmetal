@@ -3,6 +3,64 @@
 #[allow(unused_imports)]
 use super::super::*;
 
+/// Maximum prompt tokens processed in a single forward pass during
+/// disaggregated KV prefill to avoid GPU watchdog stalls on long prompts.
+#[cfg(feature = "distributed")]
+const PREFILL_CHUNK_TOKENS: usize = 2048;
+
+/// Validate that a serialized KV layer's K and V tensors are 4D
+/// `[1, n_kv_heads, num_tokens, head_dim]` with matching geometry and full
+/// prompt token coverage (matching `remote.rs`'s strict contract).
+#[cfg(feature = "distributed")]
+fn validate_kv_chunk_shapes(
+    layer_idx: usize,
+    expected_tokens: usize,
+    k_shape: &[i32],
+    v_shape: &[i32],
+) -> ServeResult<(u32, u32, u32)> {
+    if k_shape.len() != 4 || v_shape.len() != 4 {
+        return Err(ServeError::unsupported(
+            "kv_layout",
+            format!(
+                "disaggregated KV layer {layer_idx} expected 4D [batch, heads, tokens, dim] tensors, got K={k_shape:?} V={v_shape:?}"
+            ),
+        ));
+    }
+    if k_shape[0] != 1 || v_shape[0] != 1 {
+        return Err(ServeError::unsupported(
+            "kv_layout",
+            format!(
+                "disaggregated KV layer {layer_idx} expected batch size 1, got K={k_shape:?} V={v_shape:?}"
+            ),
+        ));
+    }
+    let (k_heads, k_tokens, k_dim) = (k_shape[1], k_shape[2], k_shape[3]);
+    let (v_heads, v_tokens, v_dim) = (v_shape[1], v_shape[2], v_shape[3]);
+    if k_heads <= 0 || k_tokens <= 0 || k_dim <= 0 {
+        return Err(ServeError::unsupported(
+            "kv_layout",
+            format!("disaggregated KV layer {layer_idx} has non-positive dimensions K={k_shape:?}"),
+        ));
+    }
+    if k_heads != v_heads || k_tokens != v_tokens || k_dim != v_dim {
+        return Err(ServeError::unsupported(
+            "kv_layout",
+            format!(
+                "disaggregated KV layer {layer_idx} does not support mismatched K/V shapes: K={k_shape:?} V={v_shape:?}"
+            ),
+        ));
+    }
+    if k_tokens as usize != expected_tokens {
+        return Err(ServeError::unsupported(
+            "kv_layout",
+            format!(
+                "disaggregated KV layer {layer_idx} cached {k_tokens} tokens, expected {expected_tokens} (windowed/truncated KV layers are not yet supported)"
+            ),
+        ));
+    }
+    Ok((k_heads as u32, k_tokens as u32, k_dim as u32))
+}
+
 impl InferenceEngine {
     fn gpu_request(&self, prompt: &PreparedPrompt, params: SamplingParams) -> GpuRequest {
         GpuRequest {
@@ -308,8 +366,10 @@ impl InferenceEngine {
         }
         let request_id = request_id.to_owned();
         let model_id = self.model_id.clone();
+        let model_path = self.model_path.clone();
+        let cache_request = self.cache_request;
         let tokens = input_ids.to_vec();
-        let max_seq = (tokens.len() + 1).max(16);
+        let max_seq = tokens.len().saturating_add(1).max(16);
         let prefix_cache = Arc::clone(&self.prefix_cache);
         let active_mirror = Arc::clone(&self.active_adapter);
         let (reply, answer) = tokio::sync::oneshot::channel();
@@ -325,28 +385,45 @@ impl InferenceEngine {
                 )> {
                     state.activate_adapter(None, &prefix_cache, &active_mirror)?;
                     let started = Instant::now();
-                    let mut cache = state.model.create_cache(max_seq);
-                    let mut mamba = state.model.create_mamba_cache();
+                    let (mut cache, mut mamba) = Self::create_request_caches(
+                        &state.model,
+                        &model_path,
+                        max_seq,
+                        cache_request,
+                    );
                     if mamba.is_some() {
                         return Err(ServeError::unsupported(
                             "model",
                             "disaggregated KV prefill does not yet serialize hybrid recurrent/Mamba state",
                         ));
                     }
-                    let ids_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-                    let ids = Array::from_slice(&ids_i32, &[1, ids_i32.len() as i32]);
-                    let logits = state
-                        .model
-                        .forward_with_hybrid_cache(
-                            &ids,
-                            None,
-                            Some(&mut cache),
-                            mamba.as_mut(),
-                        )
-                        .map_err(ServeError::Model)?;
-                    logits.try_eval().map_err(|e| {
-                        ServeError::Model(pmetal_runtime::compat::Exception::custom(e.to_string()))
-                    })?;
+                    let total_chunks = tokens.len().div_ceil(PREFILL_CHUNK_TOKENS);
+                    for (chunk_idx, chunk_tokens) in
+                        tokens.chunks(PREFILL_CHUNK_TOKENS).enumerate()
+                    {
+                        if reply.is_closed() {
+                            return Err(ServeError::Internal("prefill cancelled".into()));
+                        }
+                        let ids_i32: Vec<i32> = chunk_tokens.iter().map(|&t| t as i32).collect();
+                        let ids = Array::from_slice(&ids_i32, &[1, ids_i32.len() as i32]);
+                        let logits = state
+                            .model
+                            .forward_with_hybrid_cache(
+                                &ids,
+                                None,
+                                Some(&mut cache),
+                                mamba.as_mut(),
+                            )
+                            .map_err(ServeError::Model)?;
+                        logits.try_eval().map_err(|e| {
+                            ServeError::Model(pmetal_runtime::compat::Exception::custom(
+                                e.to_string(),
+                            ))
+                        })?;
+                        if chunk_idx + 1 < total_chunks {
+                            pmetal_runtime::inline_array::clear_cache();
+                        }
+                    }
 
                     let num_layers = cache.config().num_layers;
                     let mut chunks = Vec::with_capacity(num_layers);
@@ -365,12 +442,12 @@ impl InferenceEngine {
                         v_f32.try_eval().map_err(|e| {
                             ServeError::Internal(format!("eval V layer {layer_idx}: {e}"))
                         })?;
-                        let shape = k_f32.shape();
-                        let (n_kv_heads, num_tokens, head_dim) = if shape.len() == 4 {
-                            (shape[1] as u32, shape[2] as u32, shape[3] as u32)
-                        } else {
-                            (1, tokens.len() as u32, (k_f32.size() / tokens.len().max(1)) as u32)
-                        };
+                        let (n_kv_heads, num_tokens, head_dim) = validate_kv_chunk_shapes(
+                            layer_idx,
+                            tokens.len(),
+                            k_f32.shape(),
+                            v_f32.shape(),
+                        )?;
                         let k_slice = k_f32.as_slice::<f32>();
                         let v_slice = v_f32.as_slice::<f32>();
                         let (keys, values, k_scales, v_scales) = match codec {
@@ -520,6 +597,37 @@ impl InferenceEngine {
             let model_id = self.model_id.clone();
             let prefix_tokens = request.input_ids[..request.input_ids.len() - 1].to_vec();
             tokio::spawn(async move {
+                let model_for_cfg = model.clone();
+                let max_seq_len = ctx.max_seq_len;
+                let prefix_len = prefix_tokens.len();
+                let limits = tokio::task::spawn_blocking(move || {
+                    model_for_cfg
+                        .call(move |state| {
+                            let cfg = state.model.decode_cache_config(max_seq_len);
+                            let max_bytes =
+                                super::remote::max_transfer_bytes(&cfg, prefix_len, kv_codec);
+                            (cfg.num_layers, max_bytes)
+                        })
+                        .map_err(|_| "model thread exited before remote prefill".to_string())
+                })
+                .await
+                .map_err(|e| format!("failed to query KV cache config: {e}"));
+                let (max_layers, max_bytes) = match limits {
+                    Ok(Ok((layers, Some(bytes)))) => (
+                        layers,
+                        bytes.min(super::remote::DEFAULT_MAX_INFLIGHT_KV_BYTES),
+                    ),
+                    Ok(Ok((_, None))) => {
+                        let _ = tx.try_send(TokenEvent::Error(
+                            "remote prefill KV byte budget overflow".into(),
+                        ));
+                        return;
+                    }
+                    Ok(Err(error)) | Err(error) => {
+                        let _ = tx.try_send(TokenEvent::Error(error));
+                        return;
+                    }
+                };
                 let req = pmetal_distributed::PrefillJobRequest {
                     request_id: uuid::Uuid::new_v4().to_string(),
                     model_id,
@@ -531,7 +639,7 @@ impl InferenceEngine {
                 let transfer = tokio::select! {
                     biased;
                     _ = tx.closed() => return,
-                    result = super::remote::receive(prefill_addr, &req) => match result {
+                    result = super::remote::receive(prefill_addr, &req, max_layers, max_bytes) => match result {
                         Ok(transfer) => transfer,
                         Err(error) => {
                             let _ = tx.try_send(TokenEvent::Error(error));
@@ -576,5 +684,40 @@ impl InferenceEngine {
             tracing::error!("the model thread has exited");
         }
         rx
+    }
+}
+
+#[cfg(all(test, feature = "distributed"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_kv_chunk_shapes_rejects_mismatched_and_invalid_geometry() {
+        assert_eq!(
+            validate_kv_chunk_shapes(0, 12, &[1, 4, 12, 64], &[1, 4, 12, 64]).unwrap(),
+            (4, 12, 64)
+        );
+        // Mismatched head_dim, n_kv_heads, and num_tokens must fail closed with Unsupported.
+        for (k, v) in [
+            (&[1, 4, 12, 64][..], &[1, 4, 12, 32][..]),
+            (&[1, 4, 12, 64][..], &[1, 2, 12, 64][..]),
+            (&[1, 4, 12, 64][..], &[1, 4, 11, 64][..]),
+            (&[1, 4, 11, 64][..], &[1, 4, 11, 64][..]),
+            (&[2, 4, 12, 64][..], &[2, 4, 12, 64][..]),
+            (&[4, 12, 64][..], &[4, 12, 64][..]),
+            (&[1, 4, 12, 0][..], &[1, 4, 12, 0][..]),
+        ] {
+            assert!(
+                matches!(
+                    validate_kv_chunk_shapes(3, 12, k, v),
+                    Err(ServeError::Invalid {
+                        param: Some(ref p),
+                        code: Some("unsupported_parameter"),
+                        ..
+                    }) if p == "kv_layout"
+                ),
+                "expected unsupported kv_layout error for K={k:?} V={v:?}"
+            );
+        }
     }
 }

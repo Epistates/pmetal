@@ -65,6 +65,9 @@ pub(crate) struct MicroOutput {
 /// The number of labels at positions `1..` that are not ignored: the tokens a
 /// causal language-model loss scores. An f32 scalar, outside any gradient.
 pub(crate) fn counted_tokens(labels: &Array) -> Array {
+    if labels.dim(1) < 2 {
+        return Array::from_f32(0.0).stop_gradient();
+    }
     labels
         .index((.., 1..))
         .ne(&Array::from_int(IGNORE_INDEX))
@@ -99,6 +102,9 @@ pub(crate) fn compute_cce_loss<M: TrainableModel>(
         .lm_head()
         .ok_or_else(|| Exception::custom("cut cross-entropy: the model has no LM head to use"))?;
     let seq_len = hidden_states.dim(1);
+    if seq_len < 2 {
+        return Ok(Array::from_f32(0.0));
+    }
     let shift_hidden = hidden_states.index((.., ..seq_len - 1, ..));
     let shift_labels = labels.index((.., 1..)).reshape(&[-1]);
     head.cut_cross_entropy(&shift_hidden, &shift_labels, loss)
@@ -183,7 +189,22 @@ pub(crate) fn loss_and_grads<M: TrainableModel>(
         labels,
         forward,
     } = inputs(batch)?;
+    if input_ids.dim(1) < 2 {
+        return Ok(MicroOutput {
+            loss_sum: Array::from_f32(0.0),
+            count: Array::from_f32(0.0),
+            grads: FlattenedModuleParam::new(),
+        });
+    }
     let count = counted_tokens(&labels);
+    count.eval();
+    if count.item_f32() <= 0.0 {
+        return Ok(MicroOutput {
+            loss_sum: Array::from_f32(0.0),
+            count,
+            grads: FlattenedModuleParam::new(),
+        });
+    }
     let ce = spec.cross_entropy();
     let cce = spec.cce_loss();
     let use_cce = spec.cut_cross_entropy;
@@ -194,11 +215,27 @@ pub(crate) fn loss_and_grads<M: TrainableModel>(
      -> std::result::Result<Array, Exception> {
         let to_exception = |e: pmetal_lora::LoraError| Exception::custom(e.to_string());
         if use_cce {
+            if let ForwardKind::Images(pixels) = &forward {
+                // Image batches must condition on `pixel_values`; route them
+                // through the vision forward + CE instead of text-only
+                // `forward_hidden`.
+                let logits = model
+                    .forward_with_images(input_ids, None, Some(pixels))
+                    .map_err(to_exception)?;
+                let seq_len = logits.dim(1);
+                if seq_len < 2 {
+                    return Ok(Array::from_f32(0.0));
+                }
+                let shift_logits = logits.index((.., ..seq_len - 1, ..));
+                let shift_labels = labels.index((.., 1..));
+                return Ok(ce.sum_and_count(&shift_logits, &shift_labels).0);
+            }
             let hidden = match &forward {
-                ForwardKind::Text | ForwardKind::Images(_) => model.forward_hidden(input_ids, None),
+                ForwardKind::Text => model.forward_hidden(input_ids, None),
                 ForwardKind::Packed { mask, positions } => {
                     model.forward_hidden_with_positions(input_ids, mask.as_ref(), positions)
                 }
+                ForwardKind::Images(_) => unreachable!("handled above"),
             };
             // The head's loss is a mean; times the count it is the sum.
             return Ok(compute_cce_loss(model, hidden, labels, cce)?.multiply(&loss_count));
@@ -212,6 +249,9 @@ pub(crate) fn loss_and_grads<M: TrainableModel>(
         }
         .map_err(to_exception)?;
         let seq_len = logits.dim(1);
+        if seq_len < 2 {
+            return Ok(Array::from_f32(0.0));
+        }
         let shift_logits = logits.index((.., ..seq_len - 1, ..));
         let shift_labels = labels.index((.., 1..));
         Ok(ce.sum_and_count(&shift_logits, &shift_labels).0)

@@ -22,14 +22,20 @@ pub struct ScopedKeyEntry {
     pub id: Option<String>,
 }
 
-/// Verify that `path` is a regular file with safe permissions.
+/// Verify that `path` is a regular file (never a symlink) with safe permissions.
 ///
-/// On Unix, rejects any file with group or world permission bits (`mode & 0o077 != 0`,
-/// requiring `chmod 600` or stricter such as `0400`).
+/// On Unix, rejects any symlink and any file with group or world permission bits
+/// (`mode & 0o077 != 0`, requiring `chmod 600` or stricter such as `0400`).
 pub fn check_keys_file_permissions(path: &Path) -> Result<(), String> {
-    let meta = std::fs::metadata(path)
+    let meta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("cannot stat API keys file `{}`: {e}", path.display()))?;
-    if !meta.is_file() {
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "API keys path `{}` is a symlink; symlinks are refused for security",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
         return Err(format!(
             "API keys path `{}` is not a regular file",
             path.display()
@@ -219,7 +225,7 @@ pub fn load_keys_file(path: &Path) -> Result<Vec<ScopedKeyEntry>, String> {
 struct KeyStoreSnapshot {
     static_entries: Vec<ScopedKeyEntry>,
     file_entries: Vec<ScopedKeyEntry>,
-    /// Whether outer authentication is active (standard keys or keys file configured).
+    /// Whether outer authentication is active (standard keys, admin keys, or keys file configured).
     auth_enabled: bool,
     /// Whether admin endpoints strictly require a key carrying [`ApiKeyScope::ADMIN`]
     /// (true when `admin_api_keys` / `PMETAL_ADMIN_API_KEY` or a scoped keys file is configured).
@@ -247,7 +253,9 @@ impl ApiKeyStore {
         keys_file: Option<PathBuf>,
     ) -> (Self, Option<String>) {
         let explicit_admin_policy = !admin_keys.is_empty() || keys_file.is_some();
-        let auth_enabled = !api_keys.is_empty() || keys_file.is_some();
+        // Fail closed when only admin keys are configured so inference/read/switch
+        // routes are never left unauthenticated.
+        let auth_enabled = !api_keys.is_empty() || !admin_keys.is_empty() || keys_file.is_some();
 
         let mut static_entries = Vec::with_capacity(api_keys.len() + admin_keys.len());
         let regular_scope = if explicit_admin_policy {
@@ -471,9 +479,15 @@ pub fn required_scope(method: &Method, path: &str) -> ApiKeyScope {
         return ApiKeyScope::INFERENCE;
     }
 
-    // Any unmatched or future read path defaults to `READ` so unknown routes
-    // still require authentication and answer 404 only for valid callers.
-    ApiKeyScope::READ
+    // Fail closed for unmatched mutating or non-read methods so future/unknown
+    // write routes cannot be invoked by read-only keys. Safe read methods
+    // (`GET`/`HEAD`) default to `READ` so unknown paths answer 404 only for
+    // authenticated callers.
+    if matches!(*method, Method::GET | Method::HEAD) {
+        ApiKeyScope::READ
+    } else {
+        ApiKeyScope::ADMIN
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -535,5 +549,82 @@ pub fn spawn_sighup_reloader(
     {
         let _ = (path, &mut shutdown_rx);
         None
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn keys_file_rejects_symlinks_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real_keys.txt");
+        let link = dir.path().join("keys_link.txt");
+        std::fs::write(&target, "sk-real:read\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = check_keys_file_permissions(&link).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert!(load_keys_file(&link).is_err());
+
+        let (store, load_err) = ApiKeyStore::from_parts(&[], &[], Some(link));
+        assert!(load_err.is_some());
+        assert!(store.is_auth_enabled());
+        assert!(store.authenticate("sk-real").is_none());
+    }
+
+    #[test]
+    fn required_scope_fails_closed_for_unmatched_mutating_methods() {
+        for method in [
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::TRACE,
+        ] {
+            assert_eq!(
+                required_scope(&method, "/v1/future-endpoint"),
+                ApiKeyScope::ADMIN,
+                "method {method} on unknown path must require ADMIN"
+            );
+        }
+        assert_eq!(required_scope(&Method::POST, "/admin"), ApiKeyScope::ADMIN);
+        assert_eq!(
+            required_scope(&Method::PUT, "/v1/adapters/sql"),
+            ApiKeyScope::ADMIN
+        );
+        assert_eq!(
+            required_scope(&Method::GET, "/v1/unknown"),
+            ApiKeyScope::READ
+        );
+        assert_eq!(
+            required_scope(&Method::HEAD, "/v1/unknown"),
+            ApiKeyScope::READ
+        );
+        assert_eq!(
+            required_scope(&Method::OPTIONS, "/v1/unknown"),
+            ApiKeyScope::NONE
+        );
+    }
+
+    #[test]
+    fn from_parts_admin_only_enables_auth_and_fails_closed() {
+        let (store, err) = ApiKeyStore::from_parts(&[], &["sk-admin-only".to_owned()], None);
+        assert!(err.is_none());
+        assert!(store.is_auth_enabled());
+        assert!(store.has_explicit_admin_policy());
+        let auth = store.authenticate("sk-admin-only").unwrap();
+        assert_eq!(auth.scopes, ApiKeyScope::ALL);
+        assert!(store.authenticate("sk-other").is_none());
+
+        let (open_store, open_err) = ApiKeyStore::from_parts(&[], &[], None);
+        assert!(open_err.is_none());
+        assert!(!open_store.is_auth_enabled());
+        assert!(!open_store.has_explicit_admin_policy());
     }
 }

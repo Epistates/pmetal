@@ -24,7 +24,7 @@ use pmetal_runtime::compat::{
 use crate::init::{Quantizer, initialise};
 use crate::peft::{
     ADAPTER_WEIGHTS, LEGACY_ADAPTER_WEIGHTS, PEFT_PREFIX, find_adapter_weights, hf_module_name,
-    peft_tensor_name, write_adapter_config,
+    peft_tensor_name,
 };
 use crate::{
     LoraError, PackedBase, QLoraConfig, load_safetensors_map, quantize_base, save_safetensors_map,
@@ -640,26 +640,89 @@ impl AdaptedModel {
 
     /// Write an adapter directory PEFT can load: `adapter_model.safetensors`
     /// and `adapter_config.json`, which names `base_model` when it is known.
+    ///
+    /// Both files are staged via unique sibling temporary files, fsynced, and
+    /// atomically renamed into place followed by a directory fsync so a crash
+    /// mid-save cannot leave a truncated adapter artifact.
     pub fn save_adapter(
         &self,
         dir: impl AsRef<Path>,
         base_model: Option<&str>,
     ) -> Result<(), LoraError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
         let dir = dir.as_ref();
         std::fs::create_dir_all(dir)
             .map_err(|e| LoraError::Io(format!("{}: {e}", dir.display())))?;
-        self.save_lora_weights(dir.join(ADAPTER_WEIGHTS))?;
+        let pid = std::process::id();
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+
+        let weights_final = dir.join(ADAPTER_WEIGHTS);
+        // Preserve `.safetensors` extension so MLX's writer accepts the path.
+        let weights_tmp = dir.join(format!(".adapter_model.{pid}.{seq}.tmp.safetensors"));
+        let weights_res = (|| -> Result<(), LoraError> {
+            self.save_lora_weights(&weights_tmp)?;
+            std::fs::File::open(&weights_tmp)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| LoraError::Io(format!("{}: {e}", weights_tmp.display())))?;
+            std::fs::rename(&weights_tmp, &weights_final).map_err(|e| {
+                LoraError::Io(format!(
+                    "rename {} -> {}: {e}",
+                    weights_tmp.display(),
+                    weights_final.display()
+                ))
+            })?;
+            Ok(())
+        })();
+        if weights_res.is_err() {
+            let _ = std::fs::remove_file(&weights_tmp);
+            return weights_res;
+        }
+
         let targets = self.adapter_target_modules();
-        if let DynamicModel::Bert(encoder) = &self.model {
-            let task = if encoder.classifier_metadata().is_some() {
+        let task = if let DynamicModel::Bert(encoder) = &self.model {
+            if encoder.classifier_metadata().is_some() {
                 "SEQ_CLS"
             } else {
                 "FEATURE_EXTRACTION"
-            };
-            crate::peft::write_task_config(dir, &self.config, &targets, base_model, task)
+            }
         } else {
-            write_adapter_config(dir, &self.config, &targets, base_model)
+            "CAUSAL_LM"
+        };
+        let mut settings = crate::peft::peft_config(&self.config, &targets, base_model);
+        settings["task_type"] = task.into();
+        let config_text =
+            serde_json::to_string_pretty(&settings).map_err(|e| LoraError::Io(e.to_string()))?;
+        let config_final = dir.join(crate::peft::ADAPTER_CONFIG);
+        let config_tmp = dir.join(format!(".adapter_config.{pid}.{seq}.json.tmp"));
+        let config_res = (|| -> Result<(), LoraError> {
+            use std::io::Write as _;
+            let mut file = std::fs::File::create(&config_tmp)
+                .map_err(|e| LoraError::Io(format!("{}: {e}", config_tmp.display())))?;
+            file.write_all(config_text.as_bytes())
+                .map_err(|e| LoraError::Io(format!("{}: {e}", config_tmp.display())))?;
+            file.sync_all()
+                .map_err(|e| LoraError::Io(format!("{}: {e}", config_tmp.display())))?;
+            drop(file);
+            std::fs::rename(&config_tmp, &config_final).map_err(|e| {
+                LoraError::Io(format!(
+                    "rename {} -> {}: {e}",
+                    config_tmp.display(),
+                    config_final.display()
+                ))
+            })?;
+            Ok(())
+        })();
+        if config_res.is_err() {
+            let _ = std::fs::remove_file(&config_tmp);
+            return config_res;
         }
+
+        std::fs::File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| LoraError::Io(format!("sync dir {}: {e}", dir.display())))?;
+        Ok(())
     }
 
     /// Read adapters back: a PEFT adapter directory or weights file, or one in

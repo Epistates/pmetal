@@ -1696,10 +1696,34 @@ pub fn prime_generation<Weights, Cache>(
     sampler: &mut DecodeSampler,
     reset_peak_memory: bool,
     log_session: bool,
+    prepare_cache: impl FnMut(&mut Cache),
+    forward_step: impl FnMut(&Weights, &InlineArray, &mut Cache) -> InlineArray,
+) -> PrimedSample {
+    let _ = (tag, model_dtype, log_session);
+    let primed = prepare_generation_sample(
+        weights,
+        cache,
+        first_token,
+        sampler,
+        reset_peak_memory,
+        prepare_cache,
+        forward_step,
+    );
+    primed.current_y.async_eval_ref();
+    primed
+}
+
+/// Build the first decode graph. The caller submits it on the session's
+/// stream, choosing checked or unchecked submission.
+pub(crate) fn prepare_generation_sample<Weights, Cache>(
+    weights: &Weights,
+    cache: &mut Cache,
+    first_token: u32,
+    sampler: &mut DecodeSampler,
+    reset_peak_memory: bool,
     mut prepare_cache: impl FnMut(&mut Cache),
     mut forward_step: impl FnMut(&Weights, &InlineArray, &mut Cache) -> InlineArray,
 ) -> PrimedSample {
-    let _ = (tag, model_dtype, log_session);
     if reset_peak_memory {
         crate::inline_array::reset_peak_memory();
     }
@@ -1717,7 +1741,6 @@ pub fn prime_generation<Weights, Cache>(
     let logits = forward_step(weights, &input_token, cache);
     let logits_2d = logits.squeeze(1);
     let current_y = sampler.sample(&logits_2d);
-    current_y.async_eval_ref();
     PrimedSample { session, current_y }
 }
 
@@ -1765,13 +1788,87 @@ fn decode_from_primed_sample<Weights, Cache>(
     cache: &mut Cache,
     primed: PrimedSample,
     max_tokens: usize,
+    sampler: DecodeSampler,
+    log_stats: bool,
+    on_token: impl FnMut(u32) -> bool,
+    forward_step: impl FnMut(&Weights, &InlineArray, &mut Cache) -> InlineArray,
+    now: impl FnMut() -> std::time::Instant,
+    mut read: impl FnMut(&InlineArray) -> u32,
+) -> (Vec<u32>, Option<DecodeMetrics>) {
+    try_decode_from_primed_sample(
+        tag,
+        weights,
+        cache,
+        primed,
+        max_tokens,
+        sampler,
+        log_stats,
+        on_token,
+        forward_step,
+        now,
+        |y| {
+            y.async_eval_ref();
+            Ok(())
+        },
+        |y| {
+            y.eval();
+            Ok(())
+        },
+        |y| Ok(read(y)),
+    )
+    .expect("infallible decode callbacks")
+}
+
+/// Checked counterpart to [`generate_from_primed_sample`]: verifies async
+/// evaluation submission, initial evaluation, and every token readback,
+/// returning `Err` immediately on failure without emitting a placeholder `0`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_generate_from_primed_sample<Weights, Cache>(
+    tag: &str,
+    weights: &Weights,
+    cache: &mut Cache,
+    primed: PrimedSample,
+    max_tokens: usize,
+    sampler: DecodeSampler,
+    log_stats: bool,
+    on_token: impl FnMut(u32) -> bool,
+    forward_step: impl FnMut(&Weights, &InlineArray, &mut Cache) -> InlineArray,
+) -> crate::RuntimeResult<(Vec<u32>, Option<DecodeMetrics>)> {
+    try_decode_from_primed_sample(
+        tag,
+        weights,
+        cache,
+        primed,
+        max_tokens,
+        sampler,
+        log_stats,
+        on_token,
+        forward_step,
+        std::time::Instant::now,
+        InlineArray::try_async_eval_ref,
+        InlineArray::try_eval,
+        InlineArray::try_item_u32,
+    )
+}
+
+/// [`try_generate_from_primed_sample`]'s loop with clock, eval, and readback
+/// seams for deterministic unit tests.
+#[allow(clippy::too_many_arguments)]
+fn try_decode_from_primed_sample<Weights, Cache>(
+    tag: &str,
+    weights: &Weights,
+    cache: &mut Cache,
+    primed: PrimedSample,
+    max_tokens: usize,
     mut sampler: DecodeSampler,
     log_stats: bool,
     mut on_token: impl FnMut(u32) -> bool,
     mut forward_step: impl FnMut(&Weights, &InlineArray, &mut Cache) -> InlineArray,
     mut now: impl FnMut() -> std::time::Instant,
-    mut read: impl FnMut(&InlineArray) -> u32,
-) -> (Vec<u32>, Option<DecodeMetrics>) {
+    mut async_submit: impl FnMut(&InlineArray) -> crate::RuntimeResult<()>,
+    mut sync_eval: impl FnMut(&InlineArray) -> crate::RuntimeResult<()>,
+    mut try_read: impl FnMut(&InlineArray) -> crate::RuntimeResult<u32>,
+) -> crate::RuntimeResult<(Vec<u32>, Option<DecodeMetrics>)> {
     // Keep the handed-off session alive on the generation stream until the loop
     // finishes, whichever way it exits. `_session` is declared after `current_y`
     // so Rust drops `_session` first (synchronizing the stream and restoring
@@ -1783,29 +1880,27 @@ fn decode_from_primed_sample<Weights, Cache>(
     let mut step_times = Vec::new();
 
     for step in 0..max_tokens {
-        // A step runs from here to its token's readback, which waits for the
-        // GPU, and leaves out `on_token`, so a slow consumer does not count.
-        let t_step = now();
+        let t_step = log_stats.then(&mut now);
         let next_y = if step + 1 < max_tokens {
             let next_input = current_y.reshape(&[1, 1]);
             let next_logits = forward_step(weights, &next_input, cache);
             let next_logits_2d = next_logits.squeeze(1);
-            // Queued behind `current_y` without reading it back: the
-            // sampler's penalties take it in on the GPU.
             let next_y = sampler.sample(&next_logits_2d);
 
             trace_decode_graph(tag, step, &next_logits_2d, &next_y);
-            next_y.async_eval_ref();
+            async_submit(&next_y)?;
             Some(next_y)
         } else {
             None
         };
 
         if step == 0 {
-            current_y.eval();
+            sync_eval(&current_y)?;
         }
-        let token_val = read(&current_y);
-        step_times.push(now().duration_since(t_step));
+        let token_val = try_read(&current_y)?;
+        if let Some(start) = t_step {
+            step_times.push(now().duration_since(start));
+        }
 
         tokens.push(token_val);
         if !on_token(token_val) {
@@ -1827,10 +1922,7 @@ fn decode_from_primed_sample<Weights, Cache>(
         None
     };
 
-    // Dropping the session waits for the stream and restores the default
-    // one: the caller's weights and cache are dropped on the main stream, not
-    // the generation stream, which Metal's teardown would race.
-    (tokens, metrics)
+    Ok((tokens, metrics))
 }
 
 #[cfg(test)]
@@ -1929,6 +2021,113 @@ mod tests {
         assert_eq!(m.measured_steps, 3);
         assert!((m.avg_step_ms - 10.0).abs() < 1e-9, "avg {}", m.avg_step_ms);
         assert!((m.p50_step_ms - 10.0).abs() < 1e-9, "p50 {}", m.p50_step_ms);
+    }
+
+    #[test]
+    fn try_decode_returns_err_without_emitting_placeholder_token_zero() {
+        let mut emitted = Vec::new();
+        let mut reads = 0usize;
+        let res = try_decode_from_primed_sample(
+            "TEST",
+            &(),
+            &mut (),
+            PrimedSample {
+                session: GenerationSession::enter(),
+                current_y: InlineArray::from_i32(7).reshape(&[1]),
+            },
+            4,
+            DecodeSampler::new(SamplingParams::new(0.0), &[]),
+            false,
+            |tok| {
+                emitted.push(tok);
+                true
+            },
+            |_, _, _| InlineArray::from_f32_slice(&[0.0, 1.0, 3.0, 2.0], &[1, 1, 4]),
+            std::time::Instant::now,
+            InlineArray::try_async_eval_ref,
+            InlineArray::try_eval,
+            |y| {
+                let idx = reads;
+                reads += 1;
+                if idx == 1 {
+                    // Inject a real C++ bridge error (non-scalar readback) after token 0.
+                    let bad = InlineArray::from_f32_slice(&[1.0, 2.0], &[2]);
+                    bad.try_item_u32()
+                } else {
+                    y.try_item_u32()
+                }
+            },
+        );
+        assert!(res.is_err(), "expected bridge error to propagate");
+        assert_eq!(emitted, vec![7], "must not emit placeholder token 0");
+        crate::check_unobserved_error().expect("error was observed and cleared");
+    }
+
+    #[test]
+    fn try_decode_propagates_async_submit_and_initial_eval_errors() {
+        let mut emitted = Vec::new();
+        let res = try_decode_from_primed_sample(
+            "TEST",
+            &(),
+            &mut (),
+            PrimedSample {
+                session: GenerationSession::enter(),
+                current_y: InlineArray::from_i32(5).reshape(&[1]),
+            },
+            3,
+            DecodeSampler::new(SamplingParams::new(0.0), &[]),
+            false,
+            |tok| {
+                emitted.push(tok);
+                true
+            },
+            |_, _, _| InlineArray::from_f32_slice(&[0.0, 1.0, 3.0, 2.0], &[1, 1, 4]),
+            std::time::Instant::now,
+            |_| {
+                Err(crate::RuntimeError::CxxException(
+                    "async submit failed".into(),
+                ))
+            },
+            InlineArray::try_eval,
+            InlineArray::try_item_u32,
+        );
+        assert!(res.is_err());
+        assert!(
+            emitted.is_empty(),
+            "must not emit any token on async submit failure"
+        );
+
+        let mut emitted = Vec::new();
+        let res = try_decode_from_primed_sample(
+            "TEST",
+            &(),
+            &mut (),
+            PrimedSample {
+                session: GenerationSession::enter(),
+                current_y: InlineArray::from_i32(5).reshape(&[1]),
+            },
+            1,
+            DecodeSampler::new(SamplingParams::new(0.0), &[]),
+            false,
+            |tok| {
+                emitted.push(tok);
+                true
+            },
+            |_, _, _| InlineArray::from_f32_slice(&[0.0, 1.0, 3.0, 2.0], &[1, 1, 4]),
+            std::time::Instant::now,
+            InlineArray::try_async_eval_ref,
+            |_| {
+                Err(crate::RuntimeError::CxxException(
+                    "initial eval failed".into(),
+                ))
+            },
+            InlineArray::try_item_u32,
+        );
+        assert!(res.is_err());
+        assert!(
+            emitted.is_empty(),
+            "must not emit any token on initial eval failure"
+        );
     }
 
     /// n tokens span n - 1 intervals from the first to the last.

@@ -301,3 +301,105 @@ fn benchmark_decode_rate_excludes_the_prefill_token() {
     assert_eq!(rates.generation_tps, 21.0);
     assert_eq!(super::trial_metrics(trial(0.0), 100, 1).generation_tps, 0.0);
 }
+
+#[test]
+fn select_engine_routes_isq_and_layer_offload_to_shared_model() {
+    let dir = write_temp_config(r#"{"model_type":"qwen3"}"#);
+    for (request, why) in [
+        (
+            EngineRequest {
+                isq_active: true,
+                ..EngineRequest::default()
+            },
+            "ISQ",
+        ),
+        (
+            EngineRequest {
+                layer_offload: true,
+                ..EngineRequest::default()
+            },
+            "layer offloading",
+        ),
+    ] {
+        let choice = select_engine(dir.path(), &request);
+        assert_eq!(choice.engine, Engine::Shared, "{why}");
+        assert!(choice.reason.contains(why), "{}", choice.reason);
+    }
+}
+
+#[test]
+fn gemma4_rejects_quantized_kv_cache_in_run_native_inference_with_ple() {
+    let dir = write_temp_config(r#"{"model_type":"gemma4_text"}"#);
+    let qcfg = pmetal_runtime::qwen3_native::QuantCacheConfig {
+        bits: 8,
+        group_size: 64,
+        mixed_bit: None,
+        qjl: false,
+    };
+    let err = super::run_native_inference_with_ple(
+        dir.path(),
+        &[1, 2],
+        4,
+        pmetal_runtime::decode::SamplingParams::new(0.0),
+        None,
+        Some(qcfg),
+        pmetal_runtime::gemma4_native::Gemma4NativeLoadOptions::default(),
+        |_| true,
+    )
+    .err()
+    .expect("Gemma4 must reject quantized KV cache");
+    assert!(
+        err.contains("Quantized KV cache") && err.contains("Gemma4"),
+        "{err}"
+    );
+}
+
+#[test]
+fn finish_with_bridge_generate_returns_zero_tokens_when_max_tokens_is_zero() {
+    let mut called = false;
+    let out = super::finish_with_bridge_generate(
+        &[10, 20],
+        99,
+        0,
+        std::time::Duration::from_millis(5),
+        &mut |_| {
+            called = true;
+            true
+        },
+        |_| panic!("generate_tail must not run when max_tokens == 0"),
+    )
+    .unwrap();
+    assert!(!called, "on_token must not be called when max_tokens == 0");
+    assert_eq!(out.num_generated, 0);
+    assert_eq!(out.token_ids, vec![10, 20]);
+    assert!(!out.stopped_by_token);
+    assert!(out.stopped_by_length);
+}
+
+#[test]
+fn detect_arch_skips_deepseek_v32_sparse_and_vl_wrappers() {
+    let v32 = write_temp_config(r#"{"model_type":"deepseek_v3","index_topk":2048}"#);
+    assert_eq!(detect_arch(v32.path()), None);
+    let vl = write_temp_config(r#"{"model_type":"qwen3_vl"}"#);
+    assert_eq!(detect_arch(vl.path()), None);
+    let qwen3dense = write_temp_config(r#"{"model_type":"qwen3dense"}"#);
+    assert_eq!(detect_arch(qwen3dense.path()), Some(NativeArch::Qwen3));
+}
+
+#[test]
+fn decode_failure_reaches_the_caller_without_a_placeholder_token() {
+    let mut emitted = Vec::new();
+    let result = super::finish_with_bridge_generate(
+        &[10, 20],
+        99,
+        3,
+        std::time::Duration::ZERO,
+        &mut |id| {
+            emitted.push(id);
+            true
+        },
+        |_| Err("readback failed".into()),
+    );
+    assert_eq!(result.err().as_deref(), Some("readback failed"));
+    assert_eq!(emitted, [99]);
+}

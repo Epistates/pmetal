@@ -139,8 +139,35 @@ pub async fn download_model(
 /// the snapshot directory (see [`crate::torch`]), so the directory returned
 /// always holds weights that load.
 pub async fn download_model_with(model_id: &str, options: &DownloadOptions) -> Result<PathBuf> {
-    let snapshot = fetch_model(model_id, options).await?;
-    ensure_loadable(snapshot).await
+    let (snapshot, pending) = fetch_model(model_id, options).await?;
+    // Keep the snapshot lock and `.pmetal-incomplete` marker active throughout
+    // PyTorch->safetensors conversion; only publish the ref and remove the
+    // marker once the snapshot is genuinely loadable.
+    let snapshot = ensure_loadable(snapshot).await?;
+    if let Some(pending) = pending {
+        pending.finish();
+    }
+    Ok(snapshot)
+}
+
+struct PendingSnapshot {
+    in_progress: crate::cache::InProgress,
+    cache_root: PathBuf,
+    repo_folder: String,
+    ref_name: Option<String>,
+    commit: String,
+    model_id: String,
+}
+
+impl PendingSnapshot {
+    fn finish(self) {
+        if let Some(name) = self.ref_name {
+            if let Err(e) = write_ref(&self.cache_root, &self.repo_folder, &name, &self.commit) {
+                tracing::warn!("Could not record {name} for {}: {e}", self.model_id);
+            }
+        }
+        self.in_progress.finish();
+    }
 }
 
 /// If `snapshot` holds PyTorch pickles and no safetensors, write the
@@ -169,18 +196,22 @@ async fn ensure_loadable(snapshot: PathBuf) -> Result<PathBuf> {
     }
 }
 
-async fn fetch_model(model_id: &str, options: &DownloadOptions) -> Result<PathBuf> {
+async fn fetch_model(
+    model_id: &str,
+    options: &DownloadOptions,
+) -> Result<(PathBuf, Option<PendingSnapshot>)> {
     crate::repo::validate_repo_id(model_id)?;
     let cache_root = options.hub.resolved_cache_dir();
     let revision = options.revision.as_deref();
 
     if options.hub.is_offline() {
-        return cached_or_offline_error(&cache_root, model_id, revision, options);
+        return cached_or_offline_error(&cache_root, model_id, revision, options)
+            .map(|p| (p, None));
     }
     if options.cache_may_answer() {
         if let Some(path) = find_cached_model_in(&cache_root, model_id, revision) {
             tracing::info!("Model {model_id} found in cache: {}", path.display());
-            return Ok(path);
+            return Ok((path, None));
         }
     }
 
@@ -192,7 +223,7 @@ async fn fetch_model(model_id: &str, options: &DownloadOptions) -> Result<PathBu
             // beats failing.
             if let Some(path) = find_cached_model_in(&cache_root, model_id, revision) {
                 tracing::warn!("The Hub is unreachable ({e}); using the cached copy of {model_id}");
-                return Ok(path);
+                return Ok((path, None));
             }
             return Err(e);
         }
@@ -218,35 +249,72 @@ async fn fetch_model(model_id: &str, options: &DownloadOptions) -> Result<PathBu
     if let SelectedWeights::Gguf { .. } = plan.model.weights {
         ensure_gguf_config(&snapshot, &plan.model);
     }
-    // A model directory is checked as one (every shard present, every file the
-    // length its header promises) when its weights sit at the top level; a
-    // repository that keeps them in component folders has been checked file by
-    // file against the Hub's sizes above.
-    if plan.model.weight_files().all(|f| !f.path.contains('/')) {
-        let report = verify_model_dir(&snapshot);
+    verify_downloaded_weights(&snapshot, &plan.model, model_id)?;
+
+    // Ref publication and marker removal wait until `ensure_loadable` finishes.
+    let ref_name = match revision {
+        Some(r) if is_commit_sha(r) => None,
+        Some(r) => Some(r.to_owned()),
+        None => Some("main".to_owned()),
+    };
+    Ok((
+        snapshot,
+        Some(PendingSnapshot {
+            in_progress,
+            cache_root,
+            repo_folder: repo.folder(),
+            ref_name,
+            commit: plan.commit,
+            model_id: model_id.to_owned(),
+        }),
+    ))
+}
+
+fn verify_downloaded_weights(snapshot: &Path, model: &ModelPlan, model_id: &str) -> Result<()> {
+    if model.weight_files().all(|f| !f.path.contains('/')) {
+        let report = verify_model_dir(snapshot);
         if !report.is_complete() {
             return Err(PMetalError::Hub(format!(
                 "downloaded {model_id} but the result is not a complete model: {}",
                 report.problems.join("; ")
             )));
         }
+        return Ok(());
     }
+    verify_nested_weight_headers(snapshot, model, model_id)
+}
 
-    // Everything is here and checked. Name the revision in the cache, as the
-    // Hub's own tools do, so the next lookup (including an offline one) finds
-    // this commit by name, and let lookups see the snapshot.
-    let ref_name = match revision {
-        Some(r) if is_commit_sha(r) => None,
-        Some(r) => Some(r),
-        None => Some("main"),
-    };
-    if let Some(name) = ref_name {
-        if let Err(e) = write_ref(&cache_root, &repo.folder(), name, &plan.commit) {
-            tracing::warn!("Could not record {name} for {model_id}: {e}");
+/// Verify safetensors and GGUF headers even when weight files live inside
+/// subdirectories (e.g. `weights/model.safetensors` or component folders).
+fn verify_nested_weight_headers(snapshot: &Path, model: &ModelPlan, model_id: &str) -> Result<()> {
+    let mut problems = Vec::new();
+    let mut opened_gguf_sets = std::collections::HashSet::new();
+    for file in model.weight_files() {
+        let path = snapshot.join(&file.path);
+        if file.path.ends_with(".safetensors") {
+            if let Err(e) = crate::tensors::summarize_safetensors(&path) {
+                discard_cached_file(snapshot, &path);
+                problems.push(format!("{}: {e}", file.path));
+            }
+        } else if file.path.ends_with(".gguf") {
+            let entry = pmetal_gguf::first_shard_path(&path).unwrap_or_else(|| path.clone());
+            if !opened_gguf_sets.insert(entry.clone()) {
+                continue;
+            }
+            if let Err(e) = pmetal_gguf::GgufModel::open(&entry) {
+                discard_cached_file(snapshot, &path);
+                problems.push(format!("{}: {e}", file.path));
+            }
         }
     }
-    in_progress.finish();
-    Ok(snapshot)
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(PMetalError::Hub(format!(
+            "downloaded {model_id} but weight header verification failed: {}",
+            problems.into_iter().take(10).collect::<Vec<_>>().join("; ")
+        )))
+    }
 }
 
 /// Download an ACE-Music multi-component bundle, fetching only the requested LM
@@ -472,7 +540,7 @@ pub(crate) fn check_downloaded(
             // an error page, a bit flipped on disk) must not stay in the cache:
             // later calls would take it for the file and never fetch it again.
             if path.exists() {
-                discard_cached_file(&path);
+                discard_cached_file(snapshot, &path);
             }
             problems.push(problem);
         }
@@ -487,31 +555,64 @@ pub(crate) fn check_downloaded(
     }
 }
 
-/// Remove a bad file from a cache snapshot: the snapshot's link and, when the
-/// link leads into the repository's `blobs/` directory, the blob it points at,
-/// so the next download fetches the file again.
-fn discard_cached_file(path: &Path) {
-    let blob = std::fs::read_link(path).ok().map(|target| {
-        if target.is_absolute() {
-            target
-        } else {
-            path.parent().unwrap_or(Path::new(".")).join(target)
-        }
-    });
-    let _ = std::fs::remove_file(path);
-    if let Some(blob) = blob {
-        let in_blobs = blob
-            .parent()
-            .and_then(|p| p.file_name())
-            .is_some_and(|name| name == "blobs");
-        if in_blobs {
-            let _ = std::fs::remove_file(blob);
+fn blob_referenced_by_any_snapshot(snapshots: &Path, blob: &Path) -> bool {
+    for entry in walkdir::WalkDir::new(snapshots).follow_links(false) {
+        let Ok(entry) = entry else {
+            // If any entry cannot be inspected, keep the blob.
+            return true;
+        };
+        if entry.file_type().is_symlink() {
+            match entry.path().canonicalize() {
+                Ok(target) if target != blob => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return true,
+            }
         }
     }
-    tracing::warn!(
-        "Discarded {} from the cache; it will be fetched again",
-        path.display()
-    );
+    false
+}
+
+/// Remove a bad file from a cache snapshot: the snapshot's link and, when the
+/// link leads into the repository's `blobs/` directory and no sibling snapshot
+/// still links to that blob, the blob it points at, so the next download
+/// fetches the file again without destroying another snapshot.
+fn discard_cached_file(snapshot: &Path, path: &Path) {
+    // Follow directory components, but unlink only the snapshot entry itself.
+    // An intermediate symlink must never turn cleanup into an external delete.
+    let (Ok(root), Some(parent)) = (snapshot.canonicalize(), path.parent()) else {
+        return;
+    };
+    if !parent
+        .canonicalize()
+        .is_ok_and(|dir| dir.starts_with(&root))
+    {
+        tracing::warn!(path = %path.display(), "Skipping cleanup outside the snapshot");
+        return;
+    }
+    let blob = path
+        .is_symlink()
+        .then(|| path.canonicalize().ok())
+        .flatten();
+    if let Err(error) = std::fs::remove_file(path) {
+        tracing::warn!(path = %path.display(), %error, "Could not discard cached file");
+        return;
+    }
+    tracing::warn!(path = %path.display(), "Discarded invalid snapshot entry");
+
+    // Derive the only eligible blob directory from the owning snapshot.
+    // A target in another repository may also have a parent named "blobs".
+    if let Some(blob) = blob
+        && let Some(snapshots) = root.parent()
+        && snapshots
+            .file_name()
+            .is_some_and(|name| name == "snapshots")
+        && let Some(repo) = snapshots.parent()
+        && blob.parent() == Some(repo.join("blobs").as_path())
+        && !blob_referenced_by_any_snapshot(snapshots, &blob)
+        && let Err(error) = std::fs::remove_file(&blob)
+    {
+        tracing::warn!(path = %blob.display(), %error, "Could not discard unreferenced blob");
+    }
 }
 
 /// SHA-256 of a file, as lowercase hex.
@@ -841,5 +942,95 @@ mod tests {
         let options =
             DownloadOptions::new(None, Some(&SecretString::new("hf_secret_value_0123456789")));
         assert!(!format!("{options:?}").contains("hf_secret_value"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discard_cached_file_keeps_blob_referenced_by_sibling_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("models--o--m");
+        let blobs = repo.join("blobs");
+        let snap1 = repo.join("snapshots/1111111111111111111111111111111111111111");
+        let snap2 = repo.join("snapshots/2222222222222222222222222222222222222222");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::create_dir_all(&snap1).unwrap();
+        std::fs::create_dir_all(&snap2).unwrap();
+
+        let shared_blob = blobs.join("deadbeef");
+        std::fs::write(&shared_blob, b"shared weights").unwrap();
+        let link1 = snap1.join("model.safetensors");
+        let link2 = snap2.join("model.safetensors");
+        std::os::unix::fs::symlink("../../blobs/deadbeef", &link1).unwrap();
+        std::os::unix::fs::symlink("../../blobs/deadbeef", &link2).unwrap();
+
+        // Removing link1 must keep the blob because link2 still references it.
+        discard_cached_file(&snap1, &link1);
+        assert!(!link1.exists());
+        assert!(shared_blob.exists(), "shared blob must not be unlinked");
+        assert!(link2.exists() && std::fs::read(&link2).unwrap() == b"shared weights");
+
+        // Removing the last remaining symlink should unlink the blob too.
+        discard_cached_file(&snap2, &link2);
+        assert!(!link2.exists());
+        assert!(!shared_blob.exists(), "unreferenced blob should be removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_cleanup_is_confined_to_the_owning_repository() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let snapshot = root.path().join("first/snapshots/revision");
+        let other = root.path().join("second/blobs");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let external = other.join("weights");
+        std::fs::write(&external, b"other model").unwrap();
+
+        let link = snapshot.join("weights");
+        symlink(&external, &link).unwrap();
+        discard_cached_file(&snapshot, &link);
+        assert!(!link.is_symlink());
+        assert_eq!(std::fs::read(&external).unwrap(), b"other model");
+
+        let nested = snapshot.join("component");
+        symlink(&other, &nested).unwrap();
+        discard_cached_file(&snapshot, &nested.join("weights"));
+        assert_eq!(std::fs::read(&external).unwrap(), b"other model");
+    }
+
+    #[test]
+    fn verify_downloaded_weights_checks_nested_safetensors_and_gguf_headers() {
+        let dir = snapshot_with(&[
+            ("weights/model.safetensors", b"not a valid safetensors file"),
+            ("config.json", b"{}"),
+        ]);
+        let st_file = listed("weights/model.safetensors", 28, None);
+        let plan_st = ModelPlan {
+            weights: SelectedWeights::Safetensors,
+            files: vec![st_file],
+        };
+        let err = verify_downloaded_weights(dir.path(), &plan_st, "o/m")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("weights/model.safetensors"), "{err}");
+        assert!(
+            !dir.path().join("weights/model.safetensors").exists(),
+            "corrupt nested safetensors should be discarded"
+        );
+
+        let gguf_dir = snapshot_with(&[("gguf/bad.gguf", b"not a gguf header")]);
+        let gguf_file = listed("gguf/bad.gguf", 17, None);
+        let plan_gguf = ModelPlan {
+            weights: SelectedWeights::Gguf {
+                quant: "Q4_K_M".into(),
+            },
+            files: vec![gguf_file],
+        };
+        let err = verify_downloaded_weights(gguf_dir.path(), &plan_gguf, "o/m")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("gguf/bad.gguf"), "{err}");
+        assert!(!gguf_dir.path().join("gguf/bad.gguf").exists());
     }
 }

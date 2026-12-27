@@ -520,6 +520,25 @@ impl DiLoCoSync {
         self.config.sync_every
     }
 
+    /// Outer learning rate used by DiLoCo synchronization.
+    pub fn outer_lr(&self) -> f32 {
+        self.config.outer_lr
+    }
+
+    /// Outer Nesterov momentum used by DiLoCo synchronization.
+    pub fn outer_momentum(&self) -> f32 {
+        self.config.outer_momentum
+    }
+
+    /// Reset DiLoCo anchor weights, inner step counter, and outer momentum
+    /// (e.g. after an adaptive-LR rollback to a previous snapshot).
+    pub fn reset_state(&mut self) {
+        self.diloco = None;
+        if let Some(ref mut compressor) = self.compressor {
+            compressor.reset_error_feedback();
+        }
+    }
+
     /// Completed DiLoCo synchronization rounds.
     pub fn rounds(&self) -> u64 {
         self.diloco.as_ref().map_or(0, DiLoCo::rounds)

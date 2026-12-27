@@ -272,6 +272,36 @@ pub(super) fn run_lora_path(
             object.remove(key);
         }
     }
+    let distributed_identity = {
+        #[cfg(feature = "distributed")]
+        {
+            match &distributed_sync {
+                None => serde_json::json!({"mode": "none"}),
+                Some(crate::distributed_bridge::DistributedMode::Ddp(s)) => serde_json::json!({
+                    "mode": "ddp",
+                    "rank": s.rank(),
+                    "world_size": s.world_size(),
+                }),
+                Some(crate::distributed_bridge::DistributedMode::Zero(s)) => serde_json::json!({
+                    "mode": format!("{:?}", s.stage()).to_lowercase(),
+                    "rank": s.rank(),
+                    "world_size": s.world_size(),
+                }),
+                Some(crate::distributed_bridge::DistributedMode::DiLoCo(s)) => serde_json::json!({
+                    "mode": "diloco",
+                    "rank": s.rank(),
+                    "world_size": s.world_size(),
+                    "sync_every": s.sync_every(),
+                    "outer_lr": s.outer_lr(),
+                    "outer_momentum": s.outer_momentum(),
+                }),
+            }
+        }
+        #[cfg(not(feature = "distributed"))]
+        {
+            serde_json::json!({"mode": "none"})
+        }
+    };
     let identity = serde_json::json!({
         "schema":"pmetal.resume.v1",
         "model":crate::run_manifest::checkpoint_inputs(model_path)?,
@@ -283,6 +313,7 @@ pub(super) fn run_lora_path(
         "qlora":config.qlora.as_ref().map(|q|(format!("{:?}",q.scheme),q.block_size,q.double_quant)),
         "qat":config.qat.as_ref().map(|q|(&q.scheme,q.group_size,q.delay_fraction)),
         "loader":[loader.batch_size,loader.max_seq_len,loader.rank,loader.world_size],
+        "distributed":distributed_identity,
         "shuffle":loader.shuffle,"seed":loader.seed,"pad":loader.pad_token_id,"drop_last":loader.drop_last,
         "packing":training_loop_config.use_sequence_packing,"row_limit":training_loop_config.pack_max_seq_len,
         "cce":training_loop_config.use_cut_cross_entropy,"checkpointing":effective_grad_ckpt,
@@ -552,10 +583,14 @@ pub(super) fn run_streamed_lora_path(
             let labels = batch.labels;
             let count = counted_tokens(&labels);
             count.eval();
-            anyhow::ensure!(
-                count.item_f32() > 0.0,
-                "streamed batch has no supervised targets"
-            );
+            if batch.input_ids.dim(1) < 2 || count.item_f32() <= 0.0 {
+                tracing::warn!(
+                    step,
+                    seq_len = batch.input_ids.dim(1),
+                    "Skipping streamed micro-batch with no supervised targets"
+                );
+                continue;
+            }
             let mut gradients = FlattenedModuleParam::new();
 
             let stats = trainer
@@ -623,6 +658,7 @@ pub(super) fn run_streamed_lora_path(
                 let state = TrainState {
                     loader: Some(dataloader.state()),
                     optimizer: Some(optimizer.export_state()),
+                    adaptive_lr: None,
                 };
                 optimizer.eval_weights(&mut trainer);
                 let saved = checkpoint_manager.save_checkpoint_with_state(

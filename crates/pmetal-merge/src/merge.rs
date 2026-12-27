@@ -141,26 +141,16 @@ pub fn run_merge(config: &MergeConfig) -> Result<PathBuf> {
         for l in &loaders {
             all_loaders.push(l);
         }
-        match crate::moe_align::align_experts(&all_loaders) {
-            Ok(a) => {
-                info!(
-                    "MoE alignment computed: {} layer entries across {} models",
-                    a.permutations
-                        .iter()
-                        .map(|p| p.per_layer.len())
-                        .sum::<usize>(),
-                    a.permutations.len()
-                );
-                Some(a)
-            }
-            Err(e) => {
-                warn!(
-                    "MoE alignment failed: {}; falling back to name-only merge",
-                    e
-                );
-                None
-            }
-        }
+        let a = crate::moe_align::align_experts(&all_loaders)?;
+        info!(
+            "MoE alignment computed: {} layer entries across {} models",
+            a.permutations
+                .iter()
+                .map(|p| p.per_layer.len())
+                .sum::<usize>(),
+            a.permutations.len()
+        );
+        Some(a)
     } else {
         None
     };
@@ -923,35 +913,25 @@ pub fn run_merge_sliced(config: &MergeConfig) -> Result<PathBuf> {
                 moe_merge_caveat()
             );
         }
-        let slice_alignment = if slice_moe_present
-            && config.align_moe_experts
-            && src_loaders.len() > 1
-        {
-            let mut all_loaders: Vec<&dyn TensorLoader> = Vec::with_capacity(src_loaders.len() + 1);
-            if let Some(b) = base_loader {
-                all_loaders.push(b);
-            }
-            for l in &src_loaders {
-                all_loaders.push(l);
-            }
-            match crate::moe_align::align_experts(&all_loaders) {
-                Ok(a) => {
-                    info!(
-                        "slice[{slice_idx}]: MoE alignment computed across {} models",
-                        a.permutations.len()
-                    );
-                    Some(a)
+        let slice_alignment =
+            if slice_moe_present && config.align_moe_experts && src_loaders.len() > 1 {
+                let mut all_loaders: Vec<&dyn TensorLoader> =
+                    Vec::with_capacity(src_loaders.len() + 1);
+                if let Some(b) = base_loader {
+                    all_loaders.push(b);
                 }
-                Err(e) => {
-                    warn!(
-                        "slice[{slice_idx}]: MoE alignment failed: {e}; falling back to name-only merge"
-                    );
-                    None
+                for l in &src_loaders {
+                    all_loaders.push(l);
                 }
-            }
-        } else {
-            None
-        };
+                let a = crate::moe_align::align_experts(&all_loaders)?;
+                info!(
+                    "slice[{slice_idx}]: MoE alignment computed across {} models",
+                    a.permutations.len()
+                );
+                Some(a)
+            } else {
+                None
+            };
         let base_offset = usize::from(base_loader.is_some());
 
         let mut slice_tensor_count = 0usize;

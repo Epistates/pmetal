@@ -1,0 +1,14 @@
+{
+  "title": "Reduce paged KV pool planning allocations",
+  "objective": "Minimize requested heap bytes across exact-LRU KV block pool planning, warm-up, pin/unpin, and history invalidation while preserving exact slot assignments, eviction order, pinning, and exhaustion behavior.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-cache/src/paged_kv.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/paged-kv-pool/check.py",
+    "challenges/paged-kv-pool/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/paged-kv-pool/check.py"],
+  "timeoutMs": 30000
+}

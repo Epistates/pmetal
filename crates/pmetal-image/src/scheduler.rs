@@ -5,6 +5,7 @@ use pmetal_runtime::compat::Array;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ImageError, Result};
+use crate::flow_schedule::{DynamicShiftParams, build_flow_schedule, resolve_effective_shift};
 
 fn default_num_train_timesteps() -> usize {
     1000
@@ -67,10 +68,15 @@ impl Default for FlowMatchEulerDiscreteConfig {
 
 /// Compute Diffusers resolution-dependent log-SNR shift `mu`.
 pub fn calculate_dynamic_shift(image_seq_len: usize, cfg: &FlowMatchEulerDiscreteConfig) -> f32 {
-    let denom = (cfg.max_image_seq_len.saturating_sub(cfg.base_image_seq_len)).max(1) as f32;
-    let m = (cfg.max_shift - cfg.base_shift) / denom;
-    let b = cfg.base_shift - m * (cfg.base_image_seq_len as f32);
-    (image_seq_len as f32) * m + b
+    crate::flow_schedule::calculate_dynamic_shift(
+        image_seq_len,
+        &DynamicShiftParams {
+            base_shift: cfg.base_shift,
+            max_shift: cfg.max_shift,
+            base_image_seq_len: cfg.base_image_seq_len,
+            max_image_seq_len: cfg.max_image_seq_len,
+        },
+    )
 }
 
 /// Rectified-flow Euler discrete scheduler for multi-step latent denoising.
@@ -98,59 +104,20 @@ impl FlowMatchEulerDiscreteScheduler {
 
     /// Configure the active inference schedule for `num_inference_steps` (and optional `mu` shift).
     pub fn set_timesteps(&mut self, num_inference_steps: usize, mu: Option<f32>) -> Result<()> {
-        if num_inference_steps == 0 {
-            return Err(ImageError::InvalidInput(
-                "num_inference_steps must be positive".to_string(),
-            ));
-        }
-
-        let max_t = self.config.num_train_timesteps as f32;
-        let min_sigma = 1.0 / max_t;
-        let shift = if self.config.use_dynamic_shifting {
-            mu.unwrap_or(self.config.base_shift).exp()
-        } else {
-            self.config.shift
-        };
-        if max_t == 0.0 || !shift.is_finite() || shift <= 0.0 {
-            return Err(ImageError::InvalidInput(
-                "training timestep count and effective shift must be finite and positive".into(),
-            ));
-        }
-        let mut sigmas = Vec::new();
-        sigmas
-            .try_reserve_exact(num_inference_steps.saturating_add(1))
-            .map_err(|e| {
-                ImageError::InvalidInput(format!(
-                    "cannot allocate {num_inference_steps} Euler steps: {e}"
-                ))
-            })?;
-        for i in 0..num_inference_steps {
-            let frac = if num_inference_steps == 1 {
-                0.0
-            } else {
-                i as f32 / (num_inference_steps - 1) as f32
-            };
-            let t_norm = 1.0 - frac * (1.0 - min_sigma);
-            // Static and exponential shifting have the same rational form.
-            let numerator = shift * t_norm;
-            let shifted = numerator / ((1.0 - t_norm) + numerator);
-            if !shifted.is_finite()
-                || shifted <= 0.0
-                || sigmas.last().is_some_and(|&prev| prev <= shifted)
-            {
-                return Err(ImageError::InvalidInput(
-                    "Euler sigmas must decrease strictly to zero".into(),
-                ));
-            }
-            sigmas.push(shifted);
-        }
-        sigmas.push(0.0);
-
-        self.timesteps = sigmas[..num_inference_steps]
-            .iter()
-            .map(|&s| s * max_t)
-            .collect();
-        self.sigmas = sigmas;
+        let effective_shift = resolve_effective_shift(
+            self.config.shift,
+            self.config.use_dynamic_shifting,
+            self.config.base_shift,
+            mu,
+        );
+        let schedule = build_flow_schedule(
+            num_inference_steps,
+            self.config.num_train_timesteps,
+            effective_shift,
+        )
+        .map_err(|e| ImageError::InvalidInput(e.to_string()))?;
+        self.timesteps = schedule.timesteps;
+        self.sigmas = schedule.sigmas;
         Ok(())
     }
 

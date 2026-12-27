@@ -28,6 +28,9 @@ void mlx_inline_release_thread_streams(void);
 // ── Memory management ────────────────────────────────────────────────────
 // Matches Python's mx.metal.clear_cache(), mx.metal.set_cache_limit().
 void mlx_inline_clear_cache(void);
+// Set MLX_MAX_MB_PER_BUFFER via mlx::core::config::update without mutating
+// process environment. Returns 1 when applied, 0 if unsupported or invalid.
+int mlx_inline_set_max_mb_per_buffer(int mb);
 
 // ── Metallib path override ───────────────────────────────────────────────
 // Forward to mlx::core::metal::set_metallib_path (upstream API since MLX

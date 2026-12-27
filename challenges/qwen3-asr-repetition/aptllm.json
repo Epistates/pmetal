@@ -1,0 +1,14 @@
+{
+  "title": "Reduce ASR repetition cleanup allocations",
+  "objective": "Minimize requested heap bytes while collapsing character runs (>20) and repeated patterns (1..=20 chars, >=20 repeats) identically to the reference.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-speech/src/stt/qwen3_asr/repetition.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/qwen3-asr-repetition/check.py",
+    "challenges/qwen3-asr-repetition/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": ["python3", "-I", "-B", "challenges/qwen3-asr-repetition/check.py"],
+  "timeoutMs": 30000
+}

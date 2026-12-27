@@ -42,6 +42,64 @@ pub(crate) fn split(audio: &[f32], rate: usize, max_seconds: f64) -> Vec<Range<u
     chunks
 }
 
+/// Two-stack sliding-window sum of `(non_finite_count, finite_abs_sum)`.
+///
+/// Uses zero subtractions, runs in `O(n)` worst-case time and `O(window)`
+/// memory, avoids `NaN`/`Inf` poisoning, and prevents catastrophic cancellation
+/// after large finite spikes leave the window.
+struct SlidingLoudness {
+    back: Vec<(usize, f64)>,
+    front: Vec<(usize, f64)>,
+    back_nf: usize,
+    back_sum: f64,
+}
+
+impl SlidingLoudness {
+    fn with_capacity(window: usize) -> Self {
+        Self {
+            back: Vec::with_capacity(window),
+            front: Vec::with_capacity(window),
+            back_nf: 0,
+            back_sum: 0.0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, sample: f32) {
+        let abs = f64::from(sample).abs();
+        let (nf, val) = if abs.is_finite() {
+            (0usize, abs)
+        } else {
+            (1usize, 0.0)
+        };
+        self.back.push((nf, val));
+        self.back_nf += nf;
+        self.back_sum += val;
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        if self.front.is_empty() {
+            let mut cum_nf = 0usize;
+            let mut cum_sum = 0.0f64;
+            while let Some((nf, val)) = self.back.pop() {
+                cum_nf += nf;
+                cum_sum += val;
+                self.front.push((cum_nf, cum_sum));
+            }
+            self.back_nf = 0;
+            self.back_sum = 0.0;
+        }
+        self.front.pop();
+    }
+
+    #[inline]
+    fn aggregate(&self) -> (usize, f64) {
+        let (front_nf, front_sum) = self.front.last().copied().unwrap_or((0, 0.0));
+        (front_nf + self.back_nf, front_sum + self.back_sum)
+    }
+}
+
 /// The quietest moment of `audio[range]` (`rate` Hz): the first quietest
 /// sample of its first quietest 100 ms, as the reference cuts. `None` when
 /// the range is no longer than that window.
@@ -51,24 +109,34 @@ pub(crate) fn quietest(audio: &[f32], range: Range<usize>, rate: usize) -> Optio
         return None;
     }
     let left = range.start;
-    let loudness: Vec<f64> = audio[range].iter().map(|s| f64::from(s.abs())).collect();
-    // The first quietest window, by a running sum.
-    let mut sum: f64 = loudness[..window].iter().sum();
-    let (mut quiet, mut at) = (sum, 0);
-    for i in 1..=loudness.len() - window {
-        sum += loudness[i + window - 1] - loudness[i - 1];
-        if sum < quiet {
-            (quiet, at) = (sum, i);
+    let samples = &audio[range];
+    let mut agg = SlidingLoudness::with_capacity(window);
+    for &s in &samples[..window] {
+        agg.push(s);
+    }
+    let (mut quiet, mut at) = (agg.aggregate(), 0usize);
+    for (offset, &s) in samples[window..].iter().enumerate() {
+        agg.pop();
+        agg.push(s);
+        let cur = agg.aggregate();
+        if cur < quiet {
+            quiet = cur;
+            at = offset + 1;
         }
     }
-    // Its first quietest sample.
-    let inner = loudness[at..at + window]
+    // Its first quietest sample (finite values strictly preferred over NaN/Inf).
+    let inner = samples[at..at + window]
         .iter()
         .enumerate()
-        .fold(
-            (0, f64::INFINITY),
-            |best, (i, &v)| if v < best.1 { (i, v) } else { best },
-        )
+        .fold((0usize, (true, f64::INFINITY)), |best, (i, &s)| {
+            let v = f64::from(s).abs();
+            let key = if v.is_finite() {
+                (false, v)
+            } else {
+                (true, f64::INFINITY)
+            };
+            if key < best.1 { (i, key) } else { best }
+        })
         .0;
     Some(left + at + inner)
 }
@@ -170,7 +238,7 @@ pub(crate) fn merge_languages(languages: &[Option<String>]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{chunk_samples, join, merge_languages, normalized, split};
+    use super::{chunk_samples, join, merge_languages, normalized, quietest, split};
 
     #[test]
     fn a_recording_within_the_limit_is_one_chunk() {
@@ -231,5 +299,35 @@ mod tests {
             Some("Chinese,English".into())
         );
         assert_eq!(merge_languages(&langs(&[None])), None);
+    }
+
+    #[test]
+    fn quietest_ignores_nan_inf_and_avoids_spike_cancellation() {
+        // rate=40 -> window=4 samples.
+        let mut with_nan = vec![0.5f32; 20];
+        with_nan[0] = f32::NAN;
+        with_nan[1] = f32::INFINITY;
+        with_nan[16] = 0.0;
+        with_nan[17] = 0.0;
+        with_nan[18] = 0.0;
+        with_nan[19] = 0.0;
+        assert_eq!(quietest(&with_nan, 0..with_nan.len(), 40), Some(16));
+
+        // Large finite spike leaving the window must not cancel out smaller tail differences.
+        let mut with_spike = vec![0.5f32; 20];
+        with_spike[0] = 1e20;
+        with_spike[16] = 0.1;
+        with_spike[17] = 0.1;
+        with_spike[18] = 0.05;
+        with_spike[19] = 0.1;
+        assert_eq!(quietest(&with_spike, 0..with_spike.len(), 40), Some(18));
+
+        // Window full of NaNs must lose to a real finite silent tail.
+        let mut nan_window = vec![0.5f32; 16];
+        for s in &mut nan_window[0..4] {
+            *s = f32::NAN;
+        }
+        nan_window[12..16].fill(0.0);
+        assert_eq!(quietest(&nan_window, 0..nan_window.len(), 40), Some(12));
     }
 }

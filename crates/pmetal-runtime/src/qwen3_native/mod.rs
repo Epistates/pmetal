@@ -44,7 +44,10 @@ pub use forward::{
     forward_step_last, forward_step_tree_verify, forward_step_with_capture, lm_head,
     prefill_last_logits, rollback_cache, try_forward_step_tree_verify, try_rollback_cache,
 };
-pub use generate::{benchmark_trial, generate, prefill_chunk, prefill_first_token};
+pub use generate::{
+    benchmark_trial, generate, prefill_chunk, prefill_first_token, try_generate,
+    try_prefill_first_token,
+};
 pub use load::load_model;
 pub use speculative::{GdnReplay, GdnTreeReplay, commit_tree_gdn, rewind_verify};
 pub use weights::{
