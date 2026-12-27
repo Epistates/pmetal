@@ -1,0 +1,19 @@
+{
+  "title": "Reduce allocations for streamed job output",
+  "objective": "Reduce requested heap bytes in LineAssembler and Utf8Stream without changing line boundaries, truncation, invalid UTF-8 handling or partial character buffering.",
+  "metric": "Requested heap bytes",
+  "solution": "crates/pmetal-supervisor/src/log/stream.rs",
+  "inputs": [
+    "rust-toolchain.toml",
+    "challenges/supervisor-log-stream/check.py",
+    "challenges/supervisor-log-stream/probe.rs"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/supervisor-log-stream/check.py"
+  ],
+  "timeoutMs": 30000
+}

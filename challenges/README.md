@@ -1,19 +1,49 @@
-# PMetal Autoresearch & Contributor Challenges
+# Optimize PMetal
 
-PMetal includes **25 standalone Tier-1 challenges** for contributors and coding
-agents. Each challenge
+Choose a small piece of production code, measure it, then improve it while
+keeping its outputs correct. There are **27 offline challenges**. Three run
+with Python 3.11+ alone. The other 24 also need the Rust toolchain pinned in
+`rust-toolchain.toml` and a host linker. No model downloads, Apple hardware,
+GPU, Cargo build, account or AptLLM installation are required. Install the
+toolchain before going offline.
 
-- runs offline in seconds with **zero model weights, zero GPU, zero network,
-  and zero Cargo build** (`python3 -I -B challenges/<name>/check.py`).
-- checks behavior against a reference or invariants. Allocation probes also
-  check retained bytes where applicable.
-- has **zero AptLLM dependencies** in any PMetal manifest (`Cargo.toml`,
-  `pyproject.toml`, or `crates/pmetal-gui/package.json`). Scoring is driven by
-  the external `@aptllm/cli` tool — always target the latest release.
+## Your first contribution
 
----
+From a trusted checkout, try the Python prompt challenge.
 
-## Install the external AptLLM CLI
+```sh
+python3 challenges/run.py retrieval-prompt
+```
+
+The runner prints the editable file, metric and score. Open
+[`retrieval_prompt`](../scripts/inference_sweep.py), reduce intermediate
+allocations, then run the same command again. A lower peak byte count is better
+if the output still matches the reference. Read the
+[challenge rules](retrieval-prompt/README.md) before editing.
+
+| If you like working on | Try |
+| --- | --- |
+| Python and text | [Long-context prompts](retrieval-prompt/README.md) |
+| Rust and streaming | [Job output](supervisor-log-stream/README.md) or [stop sequences](stream-stop/README.md) |
+| Training algorithms | [Sequence packing](data-pack-plan/README.md) |
+| Model inference | [MoE prediction](moe-markov-predictor/README.md) or [paged KV storage](paged-kv-pool/README.md) |
+| Numerical work | [AdamW](host-adamw-step/README.md) or [FP4 conversion](gguf-fp4-codec/README.md) |
+
+```sh
+python3 challenges/run.py --list
+python3 challenges/run.py --search audio
+python3 challenges/run.py --python-only
+python3 challenges/run.py supervisor-log-stream stream-stop
+python3 challenges/run.py --all
+```
+
+Include your before and after scores, platform, toolchain versions, and a
+short explanation of the change in your pull request. Keep the checker,
+fixtures and reference unchanged. Improvements should generalize to new inputs.
+Run the owning crate's tests when you have a Mac. If you cannot run those,
+describe what you verified locally so maintainers can cover hardware tests.
+
+## Optional paired comparisons with AptLLM
 
 See [`aptllm/aptllm-cli#install`](https://github.com/aptllm/aptllm-cli#install)
 for platform notes. This tested example for
@@ -37,11 +67,11 @@ Update both the version and digest when upgrading. Linux users can replace
 
 ---
 
-## Live Tier-1 Challenges (25 Offline Micro-Benchmarks)
+## Live Tier-1 Challenges (27 Offline Micro-Benchmarks)
 
 Rust challenges pin `rust-toolchain.toml` (`1.101.0`, Rust edition `2024`) and
 compile standalone via `rustc --edition=2024 -O` inside a temporary directory.
-Python challenges run pure stdlib under `python3 -I -B`. All 25 challenges use
+Python challenges run pure stdlib under `python3 -I -B`. All 27 challenges use
 array-form `evaluate` in `aptllm.json`. Baselines are reference values for
 individual probes. Allocation counts can vary with hash seeds and platform.
 Use a quiet host and the end-to-end tracks below to measure runtime gains.
@@ -73,6 +103,7 @@ Use a quiet host and the end-to-end tracks below to measure runtime gains.
 | Challenge | Crate / Area | Editable File | Metric & Direction | Baseline | Status |
 | --- | --- | --- | --- | --- | --- |
 | [`stream-stop`](./stream-stop/README.md) | `pmetal-serve` | `crates/pmetal-serve/src/stop.rs` | Requested heap bytes (`min`) | `997` (base `4,757`) | Existing |
+| [`supervisor-log-stream`](./supervisor-log-stream/README.md) | `pmetal-supervisor` | `crates/pmetal-supervisor/src/log/stream.rs` | Requested heap bytes (`min`) | `520,163` | New |
 | [`supervisor-secret-redactor`](./supervisor-secret-redactor/README.md) | `pmetal-supervisor` | `crates/pmetal-supervisor/src/redact.rs` | Requested heap bytes (`min`) | `47,893` | New |
 | [`dist-apportion`](./dist-apportion/README.md) | `pmetal-distributed` | `crates/pmetal-distributed/src/apportion.rs` | Requested heap bytes (`min`) | `422,496` | Existing |
 | [`dist-layer-assignment`](./dist-layer-assignment/README.md) | `pmetal-distributed` | `crates/pmetal-distributed/src/layer_assignment.rs` | Requested heap bytes (`min`) | `261,184` | New |
@@ -93,6 +124,7 @@ Use a quiet host and the end-to-end tracks below to measure runtime gains.
 
 | Challenge | Crate / Area | Editable File | Metric & Direction | Baseline | Status |
 | --- | --- | --- | --- | --- | --- |
+| [`retrieval-prompt`](./retrieval-prompt/README.md) | `scripts` | `scripts/inference_sweep.py` | Peak traced bytes (`min`) | `~2,582,465` | New |
 | [`perf-receipt-scoring`](./perf-receipt-scoring/README.md) | `scripts` | `scripts/perf_receipt.py` | Peak traced memory bytes (`min`) | `~947,627` | New |
 | [`quality-receipt-scoring`](./quality-receipt-scoring/README.md) | `scripts` | `scripts/quality_receipt.py` | Peak traced memory bytes (`min`) | `~347,306` | New |
 
@@ -111,23 +143,23 @@ Use a quiet host and the end-to-end tracks below to measure runtime gains.
 Run any challenge directly from the repo root:
 
 ```sh
-python3 -I -B challenges/<name>/check.py
+python3 -I -B challenges/stream-stop/check.py
 ```
 
 ### AptLLM Loop
 
 ```sh
-# 1. Discover and validate all 25 challenges
+# 1. Discover and validate all challenges
 aptllm list
 aptllm check --all
 aptllm baseline --all
 
 # 2. Inspect one challenge's exact contract, editable file, and oracle rules
-aptllm --challenge <name> guide
+aptllm --challenge stream-stop guide
 
 # 3. Preview and run a paired comparison against HEAD after editing ONLY the solution file
-aptllm --challenge <name> compare --base HEAD --dry-run
-aptllm --challenge <name> compare --base HEAD --repeat 3 --progress
+aptllm --challenge stream-stop compare --base HEAD --dry-run
+aptllm --challenge stream-stop compare --base HEAD --repeat 3 --progress
 ```
 
 ### Contributor Hygiene
@@ -145,9 +177,23 @@ aptllm --challenge <name> compare --base HEAD --repeat 3 --progress
 
 ---
 
+## Add a challenge
+
+1. Pick a production function that can run offline. Start from
+   [retrieval-prompt](retrieval-prompt/) for Python or
+   [supervisor-log-stream](supervisor-log-stream/) for Rust.
+2. Point `solution` at the production file. List the checker, probe and every
+   fixed input in `inputs`. Keep the Python evaluator isolated with `-I -B`.
+3. Check semantics independently, including boundary cases. Count work or
+   memory outside the oracle. Print a single JSON score or named metrics with
+   explicit limits. Avoid ranking wall time on shared hosts.
+4. Document the metric, constraints and owning tests. Update this catalog and
+   run `python3 challenges/run.py --all`. If installed, run `aptllm check --all`
+   and `aptllm baseline --all` too.
+
 ## Local Tier-2 & Tier-3 Tracks
 
-Beyond these 25 standalone Tier-1 micro-benchmarks, PMetal defines two heavier
+Beyond these standalone Tier-1 micro-benchmarks, PMetal defines two heavier
 local tracks that are kept out of single-file offline CI discovery:
 
 - **Tier-2 (multi-file / crate-scoped algorithmic tracks)**: Cargo-backed

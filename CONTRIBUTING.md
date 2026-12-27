@@ -8,7 +8,22 @@ By participating in this project, you agree to maintain a respectful and inclusi
 
 ## Getting Started
 
-### Prerequisites
+### Optimize a component on any platform
+
+The [optimization challenges](challenges/README.md) run independently of the
+Apple Silicon runtime. Use Python 3.11+ to start with the standard library.
+
+```sh
+python3 challenges/run.py --python-only
+python3 challenges/run.py --search inference
+```
+
+The Rust challenges also need `rustc` and a linker. Each challenge identifies
+the production file, a correctness check and a measurable objective. You can
+submit a pull request without a Mac. Include your measurements and state which
+hardware checks remain for CI or maintainers.
+
+### Prerequisites for a full PMetal build
 
 - **macOS 14 or later on Apple Silicon**: PMetal targets Apple Silicon exclusively
 - **Rust**: install via [rustup](https://rustup.rs/). The repository pins its toolchain in `rust-toolchain.toml` (rustup installs it on first use); the minimum supported Rust version for library users is 1.95

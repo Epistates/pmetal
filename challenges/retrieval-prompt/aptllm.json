@@ -1,0 +1,17 @@
+{
+  "title": "Reduce long-context prompt memory",
+  "objective": "Reduce peak Python heap use while preserving the exact seeded ledger, prompt, expected answer and query position across context sizes and depths.",
+  "metric": "Peak traced bytes",
+  "solution": "scripts/inference_sweep.py",
+  "inputs": [
+    "challenges/retrieval-prompt/check.py"
+  ],
+  "direction": "min",
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "challenges/retrieval-prompt/check.py"
+  ],
+  "timeoutMs": 30000
+}

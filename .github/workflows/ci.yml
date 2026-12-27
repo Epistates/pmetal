@@ -72,12 +72,7 @@ jobs:
           cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
       - name: Verify standalone challenge oracles
-        run: |
-          set -euo pipefail
-          for manifest in challenges/*/aptllm.json; do
-            echo "Checking ${manifest%/*}"
-            python3 -I -B "${manifest%/*}/check.py"
-          done
+        run: python3 -I -B challenges/run.py --all
 
       - name: Check lockfiles
         run: |

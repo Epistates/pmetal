@@ -479,6 +479,10 @@ Cargo features of the umbrella crate (defaults: `cli`, `dashboard`, `trainer`, `
 
 ## Development
 
+[Optimize PMetal with an offline challenge](challenges/README.md). Try
+`python3 challenges/run.py retrieval-prompt` with Python 3.11+ on a computer
+without Apple Silicon, or explore the catalog with `python3 challenges/run.py --list`.
+
 ```bash
 just test         # workspace tests, single-threaded for Metal
 just preflight    # everything CI runs
