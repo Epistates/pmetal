@@ -241,9 +241,10 @@ def spec_stub(name: str, cls: type) -> str:
         options = info.options  # type: ignore[attr-defined]
         if (
             "\n" not in label
-            and "\n" not in help_text
-            and "\n" not in flag
+            and (not help_text or "\n" not in help_text)
+            and (not flag or "\n" not in flag)
             and (not options or all("\n" not in o for o in options))
+            and not label[:1].isspace()
         ):
             write('    """')
             _write_field_doc(write, info)
