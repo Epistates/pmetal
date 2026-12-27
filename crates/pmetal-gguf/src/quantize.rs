@@ -143,6 +143,11 @@ pub fn quantize_tensor(
     n_per_row: usize,
     importance: Option<&[f32]>,
 ) -> Result<Vec<u8>> {
+    if !can_quantize(dtype) {
+        return Err(PMetalError::Quantization(format!(
+            "Quantization to {dtype:?} is not supported"
+        )));
+    }
     if data.is_empty() {
         return Ok(Vec::new());
     }
@@ -1057,6 +1062,25 @@ mod tests {
             assert!(quantize_tensor(&data, dtype, 4, None).is_err());
             assert!(quantize_tensor(&data, dtype, 5, None).is_ok());
             assert!(quantize_tensor(&[], dtype, 0, None).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn unsupported_dtype_is_rejected_even_when_empty() {
+        for id in 0..48u32 {
+            let Ok(dtype) = GgmlType::try_from(id) else {
+                continue;
+            };
+            if !can_quantize(dtype) {
+                assert!(
+                    quantize_tensor(&[], dtype, 1, None).is_err(),
+                    "{dtype:?} should be rejected for empty slice with n_per_row=1"
+                );
+                assert!(
+                    quantize_tensor(&[], dtype, 0, None).is_err(),
+                    "{dtype:?} should be rejected for empty slice with n_per_row=0"
+                );
+            }
         }
     }
 }
