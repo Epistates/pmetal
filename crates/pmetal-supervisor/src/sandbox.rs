@@ -7,19 +7,25 @@
 //!   permitted by [`SandboxPolicy`].
 //! - Only an isolated per-invocation scratch directory (`HOME` / `TMPDIR`) is
 //!   writable by default.
+//! - `/dev` is restricted to `/dev/{null,zero,urandom,random,fd}`.
 //! - Sensitive environment variables (`HF_TOKEN`, API keys, SSH sockets, etc.)
 //!   are stripped via `env_clear()` before launch.
-//! - Child processes run in their own process group and are terminated via
-//!   [`crate::kill_group`] when the execution timeout expires.
+//! - Configurable `setrlimit` caps (`RLIMIT_NPROC`, `RLIMIT_AS`,
+//!   `RLIMIT_FSIZE`, `RLIMIT_NOFILE`, `RLIMIT_CPU`) are applied in `pre_exec`.
+//! - Child processes run in their own process group, are guarded by a
+//!   kill-on-drop handle, and pipes are drained with non-blocking `poll()` so
+//!   `setsid()`-detached grandchildren never leak OS threads or pipe FDs.
 
-use std::io::{BufReader, Read};
+use std::io::Read;
+use std::os::fd::AsFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use rustix::process::{Resource, Rlimit, setrlimit};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -31,10 +37,16 @@ pub const MAX_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// Maximum output capture cap (1 MiB).
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Default maximum writable file size inside the sandbox (64 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Default maximum open file descriptors inside the sandbox.
+pub const DEFAULT_MAX_OPEN_FILES: u64 = 256;
 /// Grace period for draining stdout/stderr pipes after the child exits or is
 /// killed on timeout, preventing `setsid()`-detached grandchildren from hanging
 /// the caller (mirrors `supervisor::DRAIN_GRACE`).
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// Poll slice while waiting for the child process to exit.
+const POLL_SLICE: Duration = Duration::from_millis(15);
 
 /// Errors raised while configuring or running a sandboxed command.
 #[derive(Debug, Error)]
@@ -55,6 +67,38 @@ pub enum SandboxError {
     Unavailable(String),
 }
 
+/// Optional POSIX resource limits applied in `pre_exec` before executing a
+/// sandboxed command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceLimits {
+    /// `RLIMIT_NPROC`: maximum processes for the effective UID.
+    /// Defaults to `None` because on macOS `RLIMIT_NPROC` counts across the
+    /// entire user session (not just the sandbox).
+    pub max_processes: Option<u64>,
+    /// `RLIMIT_AS`: maximum virtual address space in bytes.
+    /// Defaults to `None` because dyld / Python reservations on arm64 vary.
+    pub address_space_bytes: Option<u64>,
+    /// `RLIMIT_FSIZE`: maximum size of any created file in bytes.
+    pub file_size_bytes: Option<u64>,
+    /// `RLIMIT_NOFILE`: maximum number of open file descriptors.
+    pub open_files: Option<u64>,
+    /// `RLIMIT_CPU`: maximum CPU seconds. When `None`, derived from
+    /// `SandboxPolicy::timeout.as_secs().saturating_add(5)`.
+    pub cpu_seconds: Option<u64>,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_processes: None,
+            address_space_bytes: None,
+            file_size_bytes: Some(DEFAULT_MAX_FILE_BYTES),
+            open_files: Some(DEFAULT_MAX_OPEN_FILES),
+            cpu_seconds: None,
+        }
+    }
+}
+
 /// Execution constraints for [`run_python`], [`run_bash`], and
 /// [`wrap_command_args`].
 #[derive(Debug, Clone)]
@@ -70,6 +114,8 @@ pub struct SandboxPolicy {
     pub timeout: Duration,
     /// Per-stream byte cap for captured `stdout` and `stderr`.
     pub max_output_bytes: usize,
+    /// POSIX resource limits applied in `pre_exec`.
+    pub rlimits: ResourceLimits,
 }
 
 impl Default for SandboxPolicy {
@@ -80,6 +126,7 @@ impl Default for SandboxPolicy {
             write_paths: Vec::new(),
             timeout: DEFAULT_TIMEOUT,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            rlimits: ResourceLimits::default(),
         }
     }
 }
@@ -141,17 +188,21 @@ pub fn build_sbpl_profile(
            (global-name \"com.apple.system.notification_center\")\n\
            (global-name \"com.apple.system.opendirectoryd.libinfo\")\n\
            (global-name \"com.apple.system.opendirectoryd.membership\")\n\
-           (global-name \"com.apple.cfprefsd.daemon\")\n\
-           (global-name \"com.apple.cfprefsd.agent\")\n\
            (global-name \"com.apple.bsd.dirhelper\"))\n\
          (allow file-map-executable)\n\
-         (allow file-read-metadata)\n\
          (allow file-read*\n\
            (literal \"/\")\n\
            (literal \"/var\")\n\
            (literal \"/etc\")\n\
            (literal \"/tmp\")\n\
            (literal \"/private\")\n\
+           (literal \"/private/var\")\n\
+           (literal \"/private/tmp\")\n\
+           (literal \"/dev/null\")\n\
+           (literal \"/dev/zero\")\n\
+           (literal \"/dev/urandom\")\n\
+           (literal \"/dev/random\")\n\
+           (subpath \"/dev/fd\")\n\
            (subpath \"/usr\")\n\
            (subpath \"/bin\")\n\
            (subpath \"/System\")\n\
@@ -163,9 +214,38 @@ pub fn build_sbpl_profile(
            (subpath \"/private/var/db/timezone\")\n\
            (subpath \"/private/var/db/dyld\")\n\
            (subpath \"/private/etc\")\n\
-           (subpath \"/Applications/Xcode.app/Contents/Developer\")\n\
-           (subpath \"/dev\"))\n\
-         (allow file-read* file-write*\n\
+           (subpath \"/Applications/Xcode.app/Contents/Developer\"))\n\
+         (allow file-read-metadata\n\
+           (literal \"/\")\n\
+           (literal \"/opt\")\n\
+           (literal \"/var\")\n\
+           (literal \"/etc\")\n\
+           (literal \"/tmp\")\n\
+           (literal \"/private\")\n\
+           (literal \"/private/var\")\n\
+           (literal \"/private/tmp\")\n\
+           (subpath \"/usr\")\n\
+           (subpath \"/bin\")\n\
+           (subpath \"/System\")\n\
+           (subpath \"/Library/Frameworks\")\n\
+           (subpath \"/Library/Python\")\n\
+           (subpath \"/opt/homebrew\")\n\
+           (subpath \"/private/etc\")\n\
+           (subpath \"/private/var/db/dyld\")\n",
+    );
+    rules.push_str(&format!("  (subpath \"{scratch}\")\n"));
+    for path in &policy.write_paths {
+        let valid = validate_sbpl_path(path)?;
+        rules.push_str(&format!("  (subpath \"{valid}\")\n"));
+    }
+    for path in &policy.read_paths {
+        let valid = validate_sbpl_path(path)?;
+        rules.push_str(&format!("  (subpath \"{valid}\")\n"));
+    }
+    rules.push_str(")\n");
+
+    rules.push_str(
+        "(allow file-read* file-write*\n\
            (literal \"/dev/null\")\n\
            (literal \"/dev/zero\")\n",
     );
@@ -257,57 +337,178 @@ pub fn run_bash(script: &str, policy: &SandboxPolicy) -> Result<SandboxOutput, S
     run_wrapped("/bin/bash", &args, policy, scratch.path())
 }
 
-type PipeCapture = Arc<Mutex<(Vec<u8>, bool)>>;
+/// Kill-on-drop guard for a spawned sandboxed process group.
+struct ChildGuard {
+    child: Child,
+    pid: u32,
+    reaped: bool,
+}
 
-fn read_bounded_into<R: Read>(reader: R, cap: usize, shared: &Mutex<(Vec<u8>, bool)>) {
-    let mut reader = BufReader::new(reader);
-    let mut buf = [0u8; 4096];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-                let (out, truncated) = &mut *guard;
-                if out.len() < cap {
-                    let take = (cap - out.len()).min(n);
-                    out.extend_from_slice(&buf[..take]);
-                    if take < n {
-                        *truncated = true;
-                    }
-                } else {
-                    *truncated = true;
-                }
-            }
-            Err(_) => break,
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        let pid = child.id();
+        Self {
+            child,
+            pid,
+            reaped: false,
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let res = self.child.try_wait()?;
+        if res.is_some() {
+            self.reaped = true;
+        }
+        Ok(res)
+    }
+
+    fn kill_and_wait(&mut self) -> Option<ExitStatus> {
+        if !self.reaped {
+            let _ = crate::kill_group(self.pid);
+            let status = self.child.wait().ok();
+            self.reaped = true;
+            status
+        } else {
+            None
         }
     }
 }
 
-fn spawn_bounded_reader<R: Read + Send + 'static>(
-    pipe: Option<R>,
-    cap: usize,
-) -> (PipeCapture, mpsc::Receiver<()>) {
-    let buf = Arc::new(Mutex::new((Vec::new(), false)));
-    let (done_tx, done_rx) = mpsc::channel();
-    let shared = Arc::clone(&buf);
-    thread::spawn(move || {
-        if let Some(reader) = pipe {
-            read_bounded_into(reader, cap, &shared);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = crate::kill_group(self.pid);
+            let _ = self.child.wait();
+            self.reaped = true;
+        } else {
+            let _ = crate::group::kill_group_only(self.pid);
         }
-        let _ = done_tx.send(());
-    });
-    (buf, done_rx)
+    }
 }
 
-fn drain_bounded(
-    buf: &PipeCapture,
-    done: &mpsc::Receiver<()>,
-    deadline: Instant,
-) -> (Vec<u8>, bool) {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let _ = done.recv_timeout(remaining);
-    let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
-    std::mem::take(&mut *guard)
+fn set_nonblocking<F: AsFd>(fd: &F) -> std::io::Result<()> {
+    let flags = fcntl_getfl(fd).map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    fcntl_setfl(fd, flags | OFlags::NONBLOCK)
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+}
+
+struct PipeState {
+    bytes: Vec<u8>,
+    truncated: bool,
+    eof: bool,
+    cap: usize,
+}
+
+impl PipeState {
+    fn new(cap: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            truncated: false,
+            eof: false,
+            cap,
+        }
+    }
+
+    fn drain_available<R: Read>(&mut self, reader: &mut R) {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    self.eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    if self.bytes.len() < self.cap {
+                        let take = (self.cap - self.bytes.len()).min(n);
+                        self.bytes.extend_from_slice(&buf[..take]);
+                        if take < n {
+                            self.truncated = true;
+                        }
+                    } else {
+                        self.truncated = true;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.eof = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn apply_rlimits(limits: &[(Resource, u64)]) -> std::io::Result<()> {
+    for &(resource, value) in limits {
+        let rlim = Rlimit {
+            current: Some(value),
+            maximum: Some(value),
+        };
+        setrlimit(resource, rlim)
+            .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
+    }
+    Ok(())
+}
+
+fn collect_rlimits(policy: &SandboxPolicy, timeout: Duration) -> Vec<(Resource, u64)> {
+    let mut out = Vec::with_capacity(5);
+    let cpu_secs = policy
+        .rlimits
+        .cpu_seconds
+        .unwrap_or_else(|| timeout.as_secs().saturating_add(5));
+    out.push((Resource::Cpu, cpu_secs));
+    if let Some(fsize) = policy.rlimits.file_size_bytes {
+        out.push((Resource::Fsize, fsize));
+    }
+    if let Some(nofile) = policy.rlimits.open_files {
+        out.push((Resource::Nofile, nofile));
+    }
+    if let Some(as_bytes) = policy.rlimits.address_space_bytes {
+        out.push((Resource::As, as_bytes));
+    }
+    if let Some(nproc) = policy.rlimits.max_processes {
+        out.push((Resource::Nproc, nproc));
+    }
+    out
+}
+
+fn poll_pipes(
+    stdout: &mut Option<ChildStdout>,
+    stderr: &mut Option<ChildStderr>,
+    out_state: &mut PipeState,
+    err_state: &mut PipeState,
+    wait: Duration,
+) {
+    let (out_ready, err_ready) = {
+        let mut fds = Vec::with_capacity(2);
+        let out_idx = stdout.as_ref().filter(|_| !out_state.eof).map(|fd| {
+            let idx = fds.len();
+            fds.push(PollFd::new(fd, PollFlags::IN));
+            idx
+        });
+        let err_idx = stderr.as_ref().filter(|_| !err_state.eof).map(|fd| {
+            let idx = fds.len();
+            fds.push(PollFd::new(fd, PollFlags::IN));
+            idx
+        });
+        if fds.is_empty() {
+            return;
+        }
+        let ts = Timespec::try_from(wait).ok();
+        let _ = poll(&mut fds, ts.as_ref());
+        let mask = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
+        (
+            out_idx.is_some_and(|i| fds[i].revents().intersects(mask)),
+            err_idx.is_some_and(|i| fds[i].revents().intersects(mask)),
+        )
+    };
+    if out_ready && let Some(r) = stdout.as_mut() {
+        out_state.drain_available(r);
+    }
+    if err_ready && let Some(r) = stderr.as_mut() {
+        err_state.drain_available(r);
+    }
 }
 
 fn run_wrapped(
@@ -322,6 +523,7 @@ fn run_wrapped(
         .unwrap_or_else(|_| scratch_dir.to_path_buf());
     let timeout = policy.timeout.clamp(Duration::from_millis(50), MAX_TIMEOUT);
     let output_cap = policy.max_output_bytes.clamp(1024, MAX_OUTPUT_BYTES);
+    let rlimits = collect_rlimits(policy, timeout);
 
     let mut cmd = Command::new(&launcher);
     cmd.args(&launcher_args)
@@ -341,41 +543,83 @@ fn run_wrapped(
         .stderr(Stdio::piped())
         .process_group(0);
 
+    // SAFETY: `rlimits` is a pre-allocated slice of `(Resource, u64)` captured
+    // before `fork()`. Inside `pre_exec`, `apply_rlimits` only calls the
+    // async-signal-safe `setrlimit(2)` syscall without allocating, locking, or
+    // panicking.
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(move || apply_rlimits(&rlimits));
+    }
+
     let start = Instant::now();
-    let mut child: Child = cmd.spawn()?;
-    let pid = child.id();
+    let mut guard = ChildGuard::new(cmd.spawn()?);
+    let mut stdout = guard.child.stdout.take();
+    let mut stderr = guard.child.stderr.take();
+    if let Some(ref s) = stdout {
+        set_nonblocking(s)?;
+    }
+    if let Some(ref s) = stderr {
+        set_nonblocking(s)?;
+    }
 
-    let (stdout_buf, stdout_done) = spawn_bounded_reader(child.stdout.take(), output_cap);
-    let (stderr_buf, stderr_done) = spawn_bounded_reader(child.stderr.take(), output_cap);
-
+    let mut out_state = PipeState::new(output_cap);
+    let mut err_state = PipeState::new(output_cap);
     let mut timed_out = false;
     let status = loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = guard.try_wait()? {
             break Some(status);
         }
-        if start.elapsed() >= timeout {
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
             timed_out = true;
-            let _ = crate::kill_group(pid);
-            break child.wait().ok();
+            break guard.kill_and_wait();
         }
-        thread::sleep(Duration::from_millis(15));
+        let remaining = timeout.saturating_sub(elapsed).min(POLL_SLICE);
+        if !out_state.eof || !err_state.eof {
+            poll_pipes(
+                &mut stdout,
+                &mut stderr,
+                &mut out_state,
+                &mut err_state,
+                remaining,
+            );
+        } else {
+            std::thread::sleep(remaining);
+        }
     };
 
+    // Drain any remaining buffered output without blocking indefinitely on
+    // `setsid()`-detached grandchildren holding stdout/stderr open.
     let drain_deadline = Instant::now() + DRAIN_GRACE;
-    let (stdout_bytes, out_trunc) = drain_bounded(&stdout_buf, &stdout_done, drain_deadline);
-    let (stderr_bytes, err_trunc) = drain_bounded(&stderr_buf, &stderr_done, drain_deadline);
+    while (!out_state.eof || !err_state.eof) && Instant::now() < drain_deadline {
+        let remaining = drain_deadline
+            .saturating_duration_since(Instant::now())
+            .min(POLL_SLICE);
+        poll_pipes(
+            &mut stdout,
+            &mut stderr,
+            &mut out_state,
+            &mut err_state,
+            remaining,
+        );
+    }
+    // Explicitly drop pipe FDs right away (no leaked reader threads or FDs).
+    drop(stdout);
+    drop(stderr);
+
     let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     Ok(SandboxOutput {
-        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        stdout: String::from_utf8_lossy(&out_state.bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&err_state.bytes).into_owned(),
         exit_code: if timed_out {
             None
         } else {
             status.and_then(|s| s.code())
         },
         timed_out,
-        truncated: out_trunc || err_trunc,
+        truncated: out_state.truncated || err_state.truncated,
         duration_ms,
     })
 }
@@ -385,13 +629,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sbpl_profile_denies_network_by_default_and_rejects_injection() {
+    fn sbpl_profile_is_hardened_and_rejects_injection() {
         let dir = tempfile::tempdir().unwrap();
         let policy = SandboxPolicy::default();
         let sbpl = build_sbpl_profile(&policy, dir.path()).unwrap();
         assert!(sbpl.contains("(deny default)"));
         assert!(!sbpl.contains("(allow network*)"));
         assert!(!sbpl.contains("(allow mach-lookup)\n"));
+        assert!(!sbpl.contains("(allow file-read-metadata)\n"));
+        assert!(!sbpl.contains("com.apple.cfprefsd"));
+        assert!(!sbpl.contains("(subpath \"/dev\")"));
+        assert!(sbpl.contains("(literal \"/dev/urandom\")"));
+        assert!(sbpl.contains("(subpath \"/dev/fd\")"));
         assert!(!sbpl.contains("(subpath \"/Library\")"));
         assert!(!sbpl.contains("(subpath \"/private/var/run\")"));
 
@@ -422,9 +671,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn seatbelt_executes_python_and_bash_and_blocks_outside_writes_and_secrets() {
-        // Test Python execution + env scrubbing against a variable guaranteed
-        // to exist in the parent process (not in run_wrapped's minimal allowlist),
-        // so the assertion would fail if env_clear() were removed.
         let allowlist = [
             "PATH",
             "HOME",
@@ -499,6 +745,20 @@ mod tests {
         assert_eq!(capped.exit_code, Some(0));
         assert!(capped.truncated);
         assert_eq!(capped.stdout.len(), 1024);
+
+        // Configurable RLIMIT_FSIZE rejects writes larger than the limit.
+        let fsize_limited = run_python(
+            "f = open('big.bin', 'wb'); f.write(b'x' * 65536); f.flush()",
+            &SandboxPolicy {
+                rlimits: ResourceLimits {
+                    file_size_bytes: Some(1024),
+                    ..ResourceLimits::default()
+                },
+                ..SandboxPolicy::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(fsize_limited.exit_code, Some(0));
     }
 
     #[cfg(target_os = "macos")]

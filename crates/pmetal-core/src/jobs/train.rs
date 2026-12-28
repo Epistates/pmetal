@@ -874,6 +874,40 @@ impl TrainSpec {
             });
         }
         errs.extend(self.full_finetune_errors());
+        if let Err(msg) = self.lora_init.parse::<crate::LoraInit>() {
+            errs.push(FieldError::new("lora_init", msg));
+        }
+        // Only run cross-field ConfigValidator checks when a config file is not
+        // supplying or overriding fields (otherwise the merged config is validated).
+        if self.config_path.is_none() {
+            match self.training_config() {
+                Ok(cfg) => {
+                    if let Err(e) = crate::ConfigValidator::validate(&cfg) {
+                        errs.push(FieldError::new("training", e.to_string()));
+                    }
+                }
+                Err(msg) => errs.push(FieldError::new("training", msg)),
+            }
+            if !self.full_finetune {
+                match self.try_lora_config() {
+                    Ok(cfg) => {
+                        if let Err(e) = crate::ConfigValidator::validate(&cfg) {
+                            errs.push(FieldError::new("lora", e.to_string()));
+                        }
+                    }
+                    Err(msg) => errs.push(FieldError::new("lora_init", msg)),
+                }
+            }
+            match self.distributed_config() {
+                Ok(Some(cfg)) => {
+                    if let Err(e) = crate::ConfigValidator::validate(&cfg) {
+                        errs.push(FieldError::new("distributed", e.to_string()));
+                    }
+                }
+                Ok(None) => {}
+                Err(msg) => errs.push(FieldError::new("distributed", msg)),
+            }
+        }
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
 
@@ -935,24 +969,46 @@ impl TrainSpec {
         errs
     }
 
-    /// The adapter this spec asks for. Every surface that runs a spec builds
-    /// its `LoraConfig` here, so a field (`dora`, `rslora`, `lora_dropout`)
-    /// cannot be honoured by one surface and dropped by another.
-    pub fn lora_config(&self) -> LoraConfig {
-        LoraConfig {
+    /// The adapter this spec asks for, returning an error if `lora_init` is not
+    /// a recognized initialization mode.
+    pub fn try_lora_config(&self) -> Result<LoraConfig, String> {
+        let init_lora_weights = self.lora_init.parse::<crate::LoraInit>()?;
+        Ok(LoraConfig {
             r: self.lora_r,
             alpha: self.lora_alpha,
             dropout: self.lora_dropout,
             use_rslora: self.rslora,
             use_dora: self.dora,
             target_modules: self.lora_targets.clone(),
-            init_lora_weights: self.lora_init.parse().unwrap_or_default(),
+            init_lora_weights,
             loraplus_lr_ratio: self.loraplus_lr_ratio,
             tune_vision: self.tune_vision,
             tune_projector: self.tune_projector,
             tune_language: self.tune_language,
             ..Default::default()
-        }
+        })
+    }
+
+    /// The adapter this spec asks for. Every surface that runs a spec builds
+    /// its `LoraConfig` here, so a field (`dora`, `rslora`, `lora_dropout`)
+    /// cannot be honoured by one surface and dropped by another.
+    ///
+    /// Call [`normalize`](Self::normalize) or [`try_lora_config`](Self::try_lora_config)
+    /// to catch invalid `lora_init` strings explicitly.
+    pub fn lora_config(&self) -> LoraConfig {
+        self.try_lora_config().unwrap_or_else(|_| LoraConfig {
+            r: self.lora_r,
+            alpha: self.lora_alpha,
+            dropout: self.lora_dropout,
+            use_rslora: self.rslora,
+            use_dora: self.dora,
+            target_modules: self.lora_targets.clone(),
+            loraplus_lr_ratio: self.loraplus_lr_ratio,
+            tune_vision: self.tune_vision,
+            tune_projector: self.tune_projector,
+            tune_language: self.tune_language,
+            ..Default::default()
+        })
     }
 
     /// The optimisation settings this spec asks for. An optimizer or schedule
@@ -1572,5 +1628,41 @@ mod tests {
                 "lora.{key} has no flag in FILE_KEYS"
             );
         }
+    }
+
+    #[test]
+    fn normalize_validates_lora_init_and_config_validator_invariants() {
+        let mut bad_init = TrainSpec {
+            model: "m".into(),
+            dataset: "d".into(),
+            lora_init: "bogus_mode".into(),
+            ..Default::default()
+        };
+        assert!(bad_init.try_lora_config().is_err());
+        let errs = bad_init.normalize().unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.field == "lora_init"),
+            "expected lora_init error, got {errs:?}"
+        );
+
+        let mut bad_warmup = TrainSpec {
+            model: "m".into(),
+            dataset: "d".into(),
+            warmup_steps: 10,
+            warmup_ratio: Some(0.1),
+            ..Default::default()
+        };
+        let errs = bad_warmup.normalize().unwrap_err();
+        assert!(
+            errs.iter().any(|e| e.field == "training"),
+            "expected ConfigValidator training error, got {errs:?}"
+        );
+
+        let mut ok = TrainSpec {
+            model: "m".into(),
+            dataset: "d".into(),
+            ..Default::default()
+        };
+        assert!(ok.normalize().is_ok(), "{:?}", ok.normalize());
     }
 }

@@ -839,7 +839,7 @@ pub struct ServeSpec {
         label = "Max Pool Models",
         group = "Serving",
         argv = "--max-models",
-        default = "2",
+        default_int = 2,
         min = 1,
         max = 16,
         help = "Maximum resident LLMs kept in the dynamic LRU pool before eviction"
@@ -1028,6 +1028,9 @@ impl ServeSpec {
             &mut self.stt_model,
             &mut self.stt_aligner,
             &mut self.image_model,
+            &mut self.image_gen_model,
+            &mut self.music_model,
+            &mut self.video_model,
             &mut self.lora,
             &mut self.draft_model,
             &mut self.mtp_model,
@@ -1578,5 +1581,26 @@ mod tests {
             .position(|a| a == "--allowed-controls")
             .expect("--allowed-controls emitted");
         assert_eq!(argv[idx + 1], "laugh,whisper");
+
+        let mut blank_media = ServeSpec {
+            model: "m".into(),
+            image_gen_model: Some("   ".into()),
+            music_model: Some("".into()),
+            video_model: Some("\t ".into()),
+            ..Default::default()
+        };
+        assert!(blank_media.normalize().is_ok());
+        assert!(blank_media.image_gen_model.is_none());
+        assert!(blank_media.music_model.is_none());
+        assert!(blank_media.video_model.is_none());
+
+        let max_models_desc = ServeSpec::field_descriptors()
+            .iter()
+            .find(|d| d.name == "max_models")
+            .unwrap();
+        assert!(matches!(
+            max_models_desc.default,
+            crate::DefaultValue::Int(2)
+        ));
     }
 }

@@ -1,0 +1,5 @@
+error: `skip_descriptor` cannot be combined with `min`, `max`, `required`, `enum_options`, or `visible_when`
+ --> tests/ui/skip_descriptor_with_min.rs:6:11
+  |
+6 |     #[job(skip_descriptor, min = 1)]
+  |           ^^^^^^^^^^^^^^^

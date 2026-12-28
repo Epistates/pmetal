@@ -213,6 +213,16 @@ pub trait JobFields: Sized {
 /// The placeholder texts a picker shows for "nothing chosen".
 const UNSET_PLACEHOLDERS: &[&str] = &["(not selected)", "(none)", "(auto-detect)"];
 
+/// Parse a whole number into a JSON integer, supporting `u64` values above
+/// `i64::MAX` (e.g. random seeds) as well as signed `i64` values.
+fn parse_json_int(text: &str) -> Option<serde_json::Number> {
+    if let Ok(n) = text.parse::<i64>() {
+        Some(n.into())
+    } else {
+        text.parse::<u64>().ok().map(Into::into)
+    }
+}
+
 /// A boolean as a form shows it.
 fn parse_toggle(text: &str) -> Option<bool> {
     match text.to_ascii_lowercase().as_str() {
@@ -255,10 +265,18 @@ fn field_value(d: &FieldDescriptor, raw: &str) -> Result<Option<serde_json::Valu
                     .map(Value::Number)
                     .ok_or_else(|| err("must be a finite number".to_string()))
             }
-            FieldKind::Integer { .. } => text
-                .parse::<i64>()
-                .map(|n| Value::Number(n.into()))
-                .map_err(|_| err(format!("'{text}' is not a whole number"))),
+            FieldKind::Integer { .. } => parse_json_int(text)
+                .map(Value::Number)
+                .ok_or_else(|| err(format!("'{text}' is not a whole number"))),
+            FieldKind::Enum { options } => {
+                if !options.is_empty() && options.iter().all(|o| parse_json_int(o).is_some()) {
+                    parse_json_int(text)
+                        .map(Value::Number)
+                        .ok_or_else(|| err(format!("'{text}' is not a whole number")))
+                } else {
+                    Ok(Value::String(text.to_string()))
+                }
+            }
             FieldKind::Toggle => parse_toggle(text)
                 .map(Value::Bool)
                 .ok_or_else(|| err(format!("'{text}' is not on or off"))),
@@ -349,4 +367,55 @@ where
         let field = e.path().to_string();
         vec![FieldError::new(field, e.inner().to_string())]
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desc(kind: FieldKind) -> FieldDescriptor {
+        FieldDescriptor {
+            name: "f",
+            label: "F",
+            help: None,
+            group: "G",
+            kind,
+            default: DefaultValue::None,
+            required: false,
+            argv: None,
+            argv_optional: true,
+            shape: FieldShape::Scalar,
+            accepts: None,
+            widget: None,
+            visible_when: None,
+        }
+    }
+
+    #[test]
+    fn integer_enum_emits_json_number_and_u64_seed_above_i64_max_parses() {
+        let d_enum = desc(FieldKind::Enum {
+            options: &["0", "4", "8"],
+        });
+        assert_eq!(
+            field_value(&d_enum, "4").unwrap(),
+            Some(serde_json::json!(4))
+        );
+        assert!(field_value(&d_enum, "abc").is_err());
+
+        let d_str_enum = desc(FieldKind::Enum {
+            options: &["none", "nf4"],
+        });
+        assert_eq!(
+            field_value(&d_str_enum, "nf4").unwrap(),
+            Some(serde_json::json!("nf4"))
+        );
+
+        let big_seed = (i64::MAX as u64) + 12345;
+        let d_int = desc(FieldKind::Integer {
+            min: 0,
+            max: i64::MAX,
+        });
+        let parsed = field_value(&d_int, &big_seed.to_string()).unwrap();
+        assert_eq!(parsed, Some(serde_json::json!(big_seed)));
+    }
 }

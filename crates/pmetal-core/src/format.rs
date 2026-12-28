@@ -13,18 +13,13 @@ pub fn human_memory(bytes: u64) -> String {
 }
 
 fn scaled(bytes: u64, base: f64) -> String {
-    let value = bytes as f64;
-    let (kb, mb, gb, tb) = (base, base * base, base.powi(3), base.powi(4));
-    if value >= tb {
-        format!("{:.2} TB", value / tb)
-    } else if value >= gb {
-        format!("{:.1} GB", value / gb)
-    } else if value >= mb {
-        format!("{:.0} MB", value / mb)
-    } else if value >= kb {
-        format!("{:.0} KB", value / kb)
-    } else {
-        format!("{bytes} B")
+    let (value, idx) = crate::util::scale_bytes(bytes, base);
+    match idx {
+        0 => format!("{bytes} B"),
+        1 => format!("{value:.0} KB"),
+        2 => format!("{value:.0} MB"),
+        3 => format!("{value:.1} GB"),
+        _ => format!("{value:.2} TB"),
     }
 }
 

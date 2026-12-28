@@ -443,3 +443,106 @@ fn hyphen_prefixed_values_use_equals_across_string_and_list_forms() {
         ]
     );
 }
+
+#[derive(JobSpec)]
+#[spec(kind = "Train", subcommand = "f32-edge")]
+struct F32Boundaries {
+    #[job(
+        label = "Strength",
+        group = "G",
+        argv = "--strength",
+        min = 0.01,
+        max = 0.99,
+        default_float = 0.01
+    )]
+    strength: f32,
+    #[job(
+        label = "Weight",
+        group = "G",
+        argv = "--weight",
+        always,
+        default_int = 1
+    )]
+    weight: u32,
+    #[job(label = "OptDef", group = "G", argv = "--opt-def")]
+    opt_def: Option<String>,
+    #[cfg(not(target_os = "none"))]
+    #[job(label = "EnabledCfg", group = "G", argv = "--enabled-cfg", flag)]
+    enabled_cfg: bool,
+    #[cfg(target_os = "none")]
+    #[job(label = "DisabledCfg", group = "G", argv = "--disabled-cfg", flag)]
+    disabled_cfg: bool,
+}
+
+impl Default for F32Boundaries {
+    fn default() -> Self {
+        Self {
+            strength: 0.01,
+            weight: 1,
+            opt_def: Some("keep".into()),
+            #[cfg(not(target_os = "none"))]
+            enabled_cfg: false,
+            #[cfg(target_os = "none")]
+            disabled_cfg: false,
+        }
+    }
+}
+
+#[test]
+fn f32_exact_boundaries_option_defaults_argv_optional_and_cfg_work() {
+    // 0.01_f32 widens to 0.009999999776482582_f64 < 0.01_f64; f32-precision
+    // bounds must accept it cleanly.
+    let s = F32Boundaries::default();
+    assert!(
+        s.validate_descriptors().is_empty(),
+        "strength={:?} ({:#010x}) min_f32={:#010x} errs={:?}",
+        s.strength,
+        s.strength.to_bits(),
+        (0.01_f64 as f32).to_bits(),
+        s.validate_descriptors()
+    );
+    assert!(
+        F32Boundaries {
+            strength: 0.99,
+            ..F32Boundaries::default()
+        }
+        .validate_descriptors()
+        .is_empty()
+    );
+    assert!(
+        !F32Boundaries {
+            strength: 0.005,
+            ..F32Boundaries::default()
+        }
+        .validate_descriptors()
+        .is_empty()
+    );
+
+    // `argv_optional` is `!always`.
+    let d = F32Boundaries::field_descriptors();
+    assert!(
+        d.iter()
+            .find(|f| f.name == "strength")
+            .unwrap()
+            .argv_optional
+    );
+    assert!(!d.iter().find(|f| f.name == "weight").unwrap().argv_optional);
+
+    // Option<T> equal to `Default::default()` is suppressed in `to_argv()`;
+    // changed `Some(...)` is emitted.
+    assert_eq!(s.to_argv(), ["--weight", "1"]);
+    assert_eq!(
+        F32Boundaries {
+            opt_def: Some("changed".into()),
+            ..F32Boundaries::default()
+        }
+        .to_argv(),
+        ["--weight", "1", "--opt-def", "changed"]
+    );
+
+    // `#[cfg(...)]` attributes propagate to descriptors and `argv_flags()`.
+    assert!(F32Boundaries::argv_flags().contains(&"--enabled-cfg"));
+    assert!(!F32Boundaries::argv_flags().contains(&"--disabled-cfg"));
+    assert!(d.iter().any(|f| f.name == "enabled_cfg"));
+    assert!(!d.iter().any(|f| f.name == "disabled_cfg"));
+}

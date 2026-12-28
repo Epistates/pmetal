@@ -574,13 +574,15 @@ fn build_llm_profile(
         "GGUF Model".to_string()
     };
 
-    let mut jobs = vec![
-        "serve",
-        "train",
-        "grpo",
-        "rlkd",
-        "preference",
-        "distill",
+    let supports_lora =
+        matched_spec.is_some_and(|spec| spec.supports_lora) || (!matched && is_gguf);
+    let mut jobs = vec!["serve"];
+    if supports_lora {
+        jobs.extend(["train", "grpo", "rlkd", "preference", "distill"]);
+    } else {
+        caps.sft = false;
+    }
+    jobs.extend([
         "eval",
         "bench",
         "bench_workload",
@@ -589,7 +591,7 @@ fn build_llm_profile(
         "merge",
         "tokenize",
         "ollama_modelfile",
-    ];
+    ]);
     if caps.moe {
         jobs.push("pack_experts");
     }
@@ -759,7 +761,7 @@ pub fn inspect_model_dir(
             };
         }
 
-        if class_name.contains("wan") || dir.join("transformer").join("config.json").is_file() {
+        if class_name.contains("wan") {
             let expand = idx
                 .get("expand_timesteps")
                 .and_then(Value::as_bool)
@@ -1223,19 +1225,42 @@ pub fn inspect_model_id(id: &str) -> ModelProfile {
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("mistral3") || lower.contains("mistral-small-3") || lower.contains("devstral")
+    let refused_hint = if lower.contains("mistral3")
+        || lower.contains("mistral-small-3")
+        || lower.contains("devstral")
     {
-        if let Some(refused) = declined_family(&serde_json::json!({ "model_type": "mistral3" })) {
-            return ModelProfile {
-                category: ModelCategory::Refused,
-                family: refused.family.to_string(),
-                architecture: Some("mistral3".to_string()),
-                supported_jobs: Vec::new(),
-                capabilities: ModelCapabilities::default(),
-                unsupported_reason: Some(refused.reason.to_string()),
-                ..ModelProfile::default()
-            };
-        }
+        Some("mistral3")
+    } else {
+        let normalized = lower.replace(['-', '/'], "_");
+        crate::model_type::refused_model_types()
+            .find(|(_, mt)| {
+                // Skip short generic tokens (`t5`, `qwen`, `bart`, ...) that
+                // commonly appear as substrings of unrelated supported IDs.
+                mt.len() >= 6
+                    && !crate::model_type::is_supported_non_llm(mt, &[])
+                    && normalized
+                        .split('_')
+                        .collect::<Vec<_>>()
+                        .windows(mt.split('_').count())
+                        .any(|w| {
+                            let mut parts = mt.split('_');
+                            w.iter().all(|seg| parts.next() == Some(*seg))
+                        })
+            })
+            .map(|(_, mt)| mt)
+    };
+    if let Some(hint) = refused_hint
+        && let Some(refused) = declined_family(&serde_json::json!({ "model_type": hint }))
+    {
+        return ModelProfile {
+            category: ModelCategory::Refused,
+            family: refused.family.to_string(),
+            architecture: Some(hint.to_string()),
+            supported_jobs: Vec::new(),
+            capabilities: ModelCapabilities::default(),
+            unsupported_reason: Some(refused.reason.to_string()),
+            ..ModelProfile::default()
+        };
     }
 
     if lower.contains("kokoro") {
@@ -1533,6 +1558,21 @@ pub fn inspect_model_id(id: &str) -> ModelProfile {
         };
     }
 
+    if lower.contains("qwen3-embedding") || lower.contains("qwen3_embedding") {
+        return ModelProfile {
+            category: ModelCategory::Embedding,
+            family: "Qwen3 Embedding".to_string(),
+            architecture: Some("qwen3_embedding".to_string()),
+            supported_jobs: s(&["embed_train", "serve"]),
+            capabilities: ModelCapabilities {
+                serve: true,
+                embedding: true,
+                ..ModelCapabilities::default()
+            },
+            ..ModelProfile::default()
+        };
+    }
+
     if lower.contains("embed")
         || lower.contains("bge-")
         || lower.contains("e5-")
@@ -1610,12 +1650,24 @@ pub fn profile_matches_accepts(profile: &ModelProfile, accepts: Option<&str>) ->
             ModelCategory::Llm | ModelCategory::Vlm | ModelCategory::Decision
         ),
         "quantizable" => matches!(cat, ModelCategory::Llm | ModelCategory::Vlm) && caps.gguf_export,
-        _ => true,
+        // Fail closed on unknown `accepts` role tokens.
+        _ => false,
     }
 }
 
 /// Evaluate a [`crate::FieldDescriptor::visible_when`] expression against current
 /// form values and an optional active [`ModelProfile`].
+///
+/// Grammar:
+/// ```text
+/// expr    := or_expr EOF
+/// or_expr := and_expr ("||" and_expr)*
+/// and_expr := unary ("&&" unary)*
+/// unary   := "!" unary | primary
+/// primary := "(" or_expr ")" | atom
+/// ```
+///
+/// Malformed expressions and unknown `model.*` capability keys fail closed (`false`).
 pub fn evaluate_visible_when(
     expr: Option<&str>,
     values: &std::collections::HashMap<String, String>,
@@ -1624,81 +1676,118 @@ pub fn evaluate_visible_when(
     let Some(raw) = expr.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    eval_or(raw, values, profile)
+    let mut parser = VisibleWhenParser {
+        input: raw,
+        pos: 0,
+        values,
+        profile,
+    };
+    let Some(result) = parser.parse_or() else {
+        return false;
+    };
+    parser.skip_ws();
+    if parser.pos != parser.input.len() {
+        return false;
+    }
+    result
 }
 
-fn split_top_level<'a>(expr: &'a str, op: &str) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    let bytes = expr.as_bytes();
-    let mut depth = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == q && (i == 0 || bytes[i - 1] != b'\\') {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if b == b'(' {
-            depth += 1;
-        } else if b == b')' {
-            depth = depth.saturating_sub(1);
-        } else if depth == 0 && expr[i..].starts_with(op) {
-            let seg = expr[start..i].trim();
-            if !seg.is_empty() {
-                out.push(seg);
-            }
-            i += op.len();
-            start = i;
-            continue;
-        }
-        i += 1;
-    }
-    let tail = expr[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
-    }
-    out
+struct VisibleWhenParser<'a> {
+    input: &'a str,
+    pos: usize,
+    values: &'a std::collections::HashMap<String, String>,
+    profile: Option<&'a ModelProfile>,
 }
 
-fn strip_outer_parens(expr: &str) -> &str {
-    let trimmed = expr.trim();
-    if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
-        return trimmed;
+impl<'a> VisibleWhenParser<'a> {
+    fn rest(&self) -> &'a str {
+        &self.input[self.pos..]
     }
-    let bytes = trimmed.as_bytes();
-    let mut depth = 0usize;
-    let mut quote: Option<u8> = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        if let Some(q) = quote {
-            if b == q && (i == 0 || bytes[i - 1] != b'\\') {
-                quote = None;
-            }
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            quote = Some(b);
-            continue;
-        }
-        if b == b'(' {
-            depth += 1;
-        } else if b == b')' {
-            depth -= 1;
-            if depth == 0 && i + 1 < bytes.len() {
-                return trimmed;
-            }
+
+    fn skip_ws(&mut self) {
+        let rest = self.rest();
+        let trimmed = rest.trim_start();
+        self.pos += rest.len() - trimmed.len();
+    }
+
+    fn eat(&mut self, token: &str) -> bool {
+        self.skip_ws();
+        if self.rest().starts_with(token) {
+            self.pos += token.len();
+            true
+        } else {
+            false
         }
     }
-    trimmed[1..trimmed.len() - 1].trim()
+
+    fn parse_or(&mut self) -> Option<bool> {
+        let mut lhs = self.parse_and()?;
+        while self.eat("||") {
+            let rhs = self.parse_and()?;
+            lhs = lhs || rhs;
+        }
+        Some(lhs)
+    }
+
+    fn parse_and(&mut self) -> Option<bool> {
+        let mut lhs = self.parse_unary()?;
+        while self.eat("&&") {
+            let rhs = self.parse_unary()?;
+            lhs = lhs && rhs;
+        }
+        Some(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Option<bool> {
+        self.skip_ws();
+        let rest = self.rest();
+        if rest.starts_with('!') && !rest.starts_with("!=") {
+            self.pos += 1;
+            return Some(!self.parse_unary()?);
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Option<bool> {
+        self.skip_ws();
+        if self.eat("(") {
+            let val = self.parse_or()?;
+            if !self.eat(")") {
+                return None;
+            }
+            return Some(val);
+        }
+        let start = self.pos;
+        let bytes = self.input.as_bytes();
+        let mut quote: Option<u8> = None;
+        while self.pos < bytes.len() {
+            let b = bytes[self.pos];
+            if let Some(q) = quote {
+                if b == q && (self.pos == 0 || bytes[self.pos - 1] != b'\\') {
+                    quote = None;
+                }
+                self.pos += 1;
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                quote = Some(b);
+                self.pos += 1;
+                continue;
+            }
+            if b == b')' || self.rest().starts_with("&&") || self.rest().starts_with("||") {
+                break;
+            }
+            self.pos += 1;
+        }
+        if quote.is_some() {
+            return None;
+        }
+        let atom = self.input[start..self.pos].trim();
+        if atom.is_empty() {
+            return None;
+        }
+        Some(eval_atom(atom, self.values, self.profile))
+    }
 }
 
 fn unquote_literal(s: &str) -> &str {
@@ -1710,32 +1799,6 @@ fn unquote_literal(s: &str) -> &str {
     } else {
         s
     }
-}
-
-fn eval_or(
-    expr: &str,
-    values: &std::collections::HashMap<String, String>,
-    profile: Option<&ModelProfile>,
-) -> bool {
-    let s = strip_outer_parens(expr);
-    let branches = split_top_level(s, "||");
-    if branches.len() > 1 {
-        return branches.iter().any(|b| eval_and(b, values, profile));
-    }
-    eval_and(s, values, profile)
-}
-
-fn eval_and(
-    expr: &str,
-    values: &std::collections::HashMap<String, String>,
-    profile: Option<&ModelProfile>,
-) -> bool {
-    let s = strip_outer_parens(expr);
-    let parts = split_top_level(s, "&&");
-    if parts.len() > 1 {
-        return parts.iter().all(|p| eval_or(p, values, profile));
-    }
-    eval_atom(s, values, profile)
 }
 
 fn model_capability_flag(caps: &ModelCapabilities, prop: &str) -> bool {
@@ -1777,7 +1840,8 @@ fn model_capability_flag(caps: &ModelCapabilities, prop: &str) -> bool {
         "requires_image_cond" => caps.requires_image_cond,
         "supports_last_image" => caps.supports_last_image,
         "dual_guidance" => caps.dual_guidance,
-        _ => true,
+        // Fail closed on unknown `model.*` capability keys.
+        _ => false,
     }
 }
 
@@ -1810,9 +1874,6 @@ fn eval_atom(
             return true;
         };
         return model_capability_flag(&p.capabilities, prop.trim());
-    }
-    if let Some(rest) = atom.strip_prefix('!') {
-        return !eval_atom(rest, values, profile);
     }
     let val = values
         .get(atom)
@@ -2108,5 +2169,103 @@ mod tests {
                 assert!(profile.capabilities.moe, "{}: expected moe=true", spec.id);
             }
         }
+    }
+
+    #[test]
+    fn non_lora_architectures_do_not_advertise_lora_training_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        for mt in ["muse_glimmer_text", "lfm2"] {
+            std::fs::write(
+                tmp.path().join("config.json"),
+                serde_json::json!({ "model_type": mt }).to_string(),
+            )
+            .unwrap();
+            let profile = inspect_model_dir(tmp.path(), false, Some("SafeTensors"), false, None);
+            assert!(!profile.capabilities.sft, "{mt} must set sft=false");
+            for job in ["train", "grpo", "rlkd", "preference", "distill"] {
+                assert!(
+                    !profile.supported_jobs.iter().any(|j| j == job),
+                    "{mt} must not advertise LoRA job {job}: {:?}",
+                    profile.supported_jobs
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diffusers_wan_requires_explicit_class_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("transformer")).unwrap();
+        std::fs::write(
+            tmp.path().join("transformer").join("config.json"),
+            r#"{"in_channels": 16}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("model_index.json"),
+            r#"{"_class_name": "SomeCustomDiffusersPipeline"}"#,
+        )
+        .unwrap();
+        let profile = inspect_model_dir(tmp.path(), false, Some("SafeTensors"), false, None);
+        assert_ne!(
+            profile.capabilities.video_variant,
+            Some(VideoVariant::Wan22Ti2v5b)
+        );
+        assert_ne!(profile.category, ModelCategory::Video);
+    }
+
+    #[test]
+    fn inspect_model_id_distinguishes_embedders_and_checks_refusals() {
+        // `embedding_gemma2` is explicitly refused in `REFUSALS` and must not
+        // fall through to the generic `bert` embedder heuristic.
+        let eg = inspect_model_id("google/embedding_gemma2-300m");
+        assert_eq!(eg.category, ModelCategory::Refused);
+        assert_eq!(eg.architecture.as_deref(), Some("embedding_gemma2"));
+
+        let qe = inspect_model_id("Qwen/Qwen3-Embedding-0.6B");
+        assert_eq!(qe.category, ModelCategory::Embedding);
+        assert_eq!(qe.architecture.as_deref(), Some("qwen3_embedding"));
+
+        let refused = inspect_model_id("deepseek-ai/deepseek_v4-preview");
+        assert_eq!(refused.category, ModelCategory::Refused);
+    }
+
+    #[test]
+    fn accepts_and_visible_when_fail_closed_and_support_negation() {
+        let profile = ModelProfile {
+            category: ModelCategory::Llm,
+            capabilities: ModelCapabilities {
+                moe: true,
+                ..ModelCapabilities::default()
+            },
+            ..ModelProfile::default()
+        };
+        assert!(!profile_matches_accepts(&profile, Some("unknown_role_xyz")));
+        assert!(profile_matches_accepts(&profile, Some("moe")));
+
+        let mut vals = std::collections::HashMap::new();
+        vals.insert("mode".to_string(), "fast".to_string());
+        vals.insert("flag".to_string(), "true".to_string());
+
+        assert!(!evaluate_visible_when(
+            Some("model.nonexistent_flag"),
+            &vals,
+            Some(&profile)
+        ));
+        assert!(!evaluate_visible_when(
+            Some("!(model.moe && flag == true)"),
+            &vals,
+            Some(&profile)
+        ));
+        assert!(evaluate_visible_when(
+            Some("!(mode == slow || !flag)"),
+            &vals,
+            Some(&profile)
+        ));
+        assert!(!evaluate_visible_when(
+            Some("(flag == true"),
+            &vals,
+            Some(&profile)
+        ));
     }
 }
