@@ -205,7 +205,7 @@ void mlx_inline_gdn_metal_state_update(
             auto g_4d = reshape(g_t, {B, Hv, 1, 1});
             auto decayed = multiply(state, g_4d);
             auto k_4d = reshape(k_t, {B, Hv, 1, Dk});
-            auto kv_mem = sum(multiply(decayed, k_4d), {-1}, false);
+            auto kv_mem = sum(multiply(decayed, k_4d), -1, false);
             auto beta_3d = reshape(beta_t, {B, Hv, 1});
             auto delta = multiply(subtract(v_t, kv_mem), beta_3d);
             auto delta_4d = reshape(delta, {B, Hv, Dv, 1});
@@ -290,13 +290,13 @@ void mlx_inline_gdn_metal_step(
             auto g_4d = reshape(g_t, {B,Hv,1,1});
             auto decayed = multiply(state, g_4d);
             auto k_4d = reshape(k_t, {B,Hv,1,Dk});
-            auto kv_mem = sum(multiply(decayed, k_4d), {-1}, false);
+            auto kv_mem = sum(multiply(decayed, k_4d), -1, false);
             auto beta_3d = reshape(beta_t, {B,Hv,1});
             auto delta = multiply(subtract(v_t, kv_mem), beta_3d);
             auto delta_4d = reshape(delta, {B,Hv,Dv,1});
             state = add(decayed, multiply(k_4d, delta_4d));
             auto q_4d = reshape(q_t, {B,Hv,1,Dk});
-            ys.push_back(astype(sum(multiply(state, q_4d), {-1}, false), q_ref.dtype()));
+            ys.push_back(astype(sum(multiply(state, q_4d), -1, false), q_ref.dtype()));
         }
         auto y = (T == 1) ? reshape(ys[0], {B,1,Hv,Dv}) : stack(ys, 1);
         new (dst_y->buf) array(y);

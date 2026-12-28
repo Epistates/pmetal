@@ -160,7 +160,7 @@ impl KvShape {
 
     /// Cache size in bytes at `context` tokens, `bytes_per_element` per value.
     ///
-    /// Sliding-window layers include [`WINDOW_SLACK`] (bounded by `window` and
+    /// Sliding-window layers include `WINDOW_SLACK` (bounded by `window` and
     /// `context`) to match the real ring-buffer trim cadence in `pmetal-cache`.
     pub fn bytes(&self, context: u32, bytes_per_element: f64) -> f64 {
         let per_token = self.elements_per_token as f64 * bytes_per_element;

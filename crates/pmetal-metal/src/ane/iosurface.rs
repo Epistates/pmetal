@@ -303,7 +303,7 @@ impl IoSurface {
     ///
     /// # Safety
     ///
-    /// Because the returned [`MetalBuffer`] outlives `&self` without holding
+    /// Because the returned [`crate::buffer::MetalBuffer`] outlives `&self` without holding
     /// `self.access`, callers must ensure:
     /// - No conflicting mutable CPU access occurs through `IoSurface` accessors
     ///   (`write_*`, `with_fp16_mut`) while the returned buffer is read or

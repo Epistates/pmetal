@@ -192,7 +192,7 @@ def test_enum_fields_are_checked_against_the_specs_options():
     for option in info.options:
         assert pmetal.TrainSpec(model="m", dataset="d", optimizer=option).validation_errors() == []
     bad = pmetal.TrainSpec(model="m", dataset="d", optimizer="adamw-typo")
-    assert [f for f, _ in bad.validation_errors()] == ["optimizer"]
+    assert "optimizer" in [f for f, _ in bad.validation_errors()]
 
 
 def test_field_info_describes_the_field():

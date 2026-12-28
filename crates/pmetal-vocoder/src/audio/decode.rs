@@ -34,7 +34,7 @@ fn audio_error(message: impl Into<String>) -> VocoderError {
 
 /// Decode `bytes`, a file in any format macOS reads, into interleaved float
 /// samples at the file's own rate and channel count: a WAVE file with
-/// [`read_wav`], anything else with AudioToolbox. Audio longer than
+/// [`super::wav::read_wav`], anything else with AudioToolbox. Audio longer than
 /// `max_seconds` is refused as it decodes, so a small compressed file can't
 /// grow into more memory than the caller allows.
 pub fn read_audio(bytes: &[u8], max_seconds: f64) -> Result<Wav> {

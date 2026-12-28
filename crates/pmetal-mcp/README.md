@@ -80,7 +80,7 @@ Additional server limits and timeouts: `PMETAL_MCP_MAX_JOBS` (concurrent backgro
 `PMETAL_MCP_MAX_BLOCKING` (concurrent blocking tool calls), `PMETAL_MCP_TIMEOUT_SECS`
 (per-call blocking timeout), and `PMETAL_MCP_CHAT_TIMEOUT_SECS` (`chat` timeout).
 
-MCP resources and prompts exposed alongside the 62 tools:
+MCP resources and prompts exposed alongside the 68 tools:
 - **Resources**: `pmetal://device`, `pmetal://jobs`, `pmetal://jobs/{job_id}`, `pmetal://jobs/{job_id}/logs`
 - **Prompts**: `finetune`, `evaluate_adapter`, `export_for_ollama`
 

@@ -124,7 +124,7 @@ class FakeHub:
                         data = p.read_bytes()
                         entry: dict[str, object] = {
                             "type": "file",
-                            "oid": hashlib.sha1(data).hexdigest(),
+                            "oid": hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest(),
                             "size": len(data),
                             "path": str(p.relative_to(directory)),
                         }

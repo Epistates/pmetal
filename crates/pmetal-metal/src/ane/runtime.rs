@@ -726,7 +726,7 @@ impl AneModel {
         locked(&self.staging).request_cache.request_len()
     }
 
-    /// Build a request and evaluate the model safely over live [`IoSurface`] handles.
+    /// Build a request and evaluate the model safely over live [`crate::ane::iosurface::IoSurface`] handles.
     pub fn evaluate(
         &self,
         inputs: &[&crate::ane::iosurface::IoSurface],
@@ -738,7 +738,7 @@ impl AneModel {
         unsafe { self.evaluate_inner(&in_ptrs, &out_ptrs, false) }.map(|_| ())
     }
 
-    /// Evaluate the model safely over live [`IoSurface`] handles and collect
+    /// Evaluate the model safely over live [`crate::ane::iosurface::IoSurface`] handles and collect
     /// hardware performance stats.
     ///
     /// Falls back gracefully (returning `hw_execution_time_ns == 0`) if the

@@ -82,14 +82,6 @@ bridge_extern! {
         offset_arr: *const RawBuf,
     );
     pub(super) fn mlx_inline_cached_causal(dst: *mut RawBuf, q: *const RawBuf, k: *const RawBuf, v: *const RawBuf, scale: f32);
-    pub(super) fn mlx_inline_sdpa(
-        dst: *mut RawBuf,
-        q: *const RawBuf,
-        k: *const RawBuf,
-        v: *const RawBuf,
-        scale: f32,
-        mode: *const std::ffi::c_char,
-    );
     pub(super) fn mlx_inline_sdpa_window(
         dst: *mut RawBuf,
         q: *const RawBuf,
