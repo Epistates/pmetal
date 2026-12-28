@@ -12,12 +12,18 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod error;
 pub mod finetune;
+pub mod omni;
 mod qwen3;
 pub mod stt;
 pub mod tts;
 
 pub use error::{Result, SpeechError};
 pub use finetune::{FinetuneOptions, FinetuneReport};
+pub use omni::{
+    Code2WavBackend, OmniForwardInput, OmniPipelineOutput, OmniTalker, OmniTalkerConfig,
+    OmniTextConfig, OmniThinker, OmniThinkerConfig, OmniThinkerOutput, Qwen3OmniConfig,
+    Qwen3OmniPipeline,
+};
 pub use stt::{
     AlignmentResult, AsrModelKind, CohereAsr, CohereTranscribeOptions, FishAudioEncoder,
     FishAudioEncoderConfig, FishAudioEncoderStream, FishAudioFrontend, FishFrontendConfig,

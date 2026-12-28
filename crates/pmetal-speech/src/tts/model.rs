@@ -40,7 +40,7 @@ pub(crate) struct TextProjection {
 impl_module_params!(TextProjection; linear_fc1, linear_fc2);
 
 impl TextProjection {
-    fn forward(&self, x: &Array) -> Array {
+    pub(crate) fn forward(&self, x: &Array) -> Array {
         self.linear_fc2.forward(&self.linear_fc1.forward(x).silu())
     }
 }
@@ -106,23 +106,7 @@ impl Qwen3TtsWeights {
                     linear_fc2: linear(t.text_hidden_size, t.hidden_size, true)?,
                 },
                 codec_head: linear(t.hidden_size, t.vocab_size, false)?,
-                code_predictor: CodePredictor {
-                    model: PredictorModel {
-                        layers: (0..p.num_hidden_layers)
-                            .map(|_| Qwen3Layer::new(&predictor_decoder, false))
-                            .collect::<std::result::Result<_, _>>()?,
-                        norm: rms_norm(p.hidden_size, p.rms_norm_eps)?,
-                        codec_embedding: (0..groups)
-                            .map(|_| nn::Embedding::new(p.vocab_size, t.hidden_size))
-                            .collect::<std::result::Result<_, _>>()?,
-                    },
-                    lm_head: (0..groups)
-                        .map(|_| linear(p.hidden_size, p.vocab_size, false))
-                        .collect::<Result<_>>()?,
-                    small_to_mtp_projection: (p.hidden_size != t.hidden_size)
-                        .then(|| linear(t.hidden_size, p.hidden_size, true))
-                        .transpose()?,
-                },
+                code_predictor: CodePredictor::new(&predictor_decoder, p, t.hidden_size, groups)?,
             },
             speaker_encoder: match (config.kind()?, &config.speaker_encoder_config) {
                 (TtsModelKind::Base, Some(encoder)) => Some(SpeakerEncoder::new(encoder)?),
@@ -266,17 +250,53 @@ impl Talker {
 }
 
 impl CodePredictor {
-    /// A fresh cache for one frame.
-    pub(crate) fn new_cache(&self, config: &Qwen3TtsConfig, dtype: Dtype) -> KVCache {
-        let decoder = config.predictor_decoder();
-        let groups = config.talker_config.num_code_groups as usize;
+    /// Build a multi-codebook predictor attached to a talker of width
+    /// `talker_hidden` predicting `groups` residual codebooks (`1..num_code_groups`).
+    pub(crate) fn new(
+        predictor_decoder: &pmetal_models::architectures::qwen3::Qwen3Config,
+        config: &super::config::CodePredictorConfig,
+        talker_hidden: i32,
+        groups: i32,
+    ) -> Result<Self> {
+        Ok(Self {
+            model: PredictorModel {
+                layers: (0..config.num_hidden_layers)
+                    .map(|_| Qwen3Layer::new(predictor_decoder, false))
+                    .collect::<std::result::Result<_, _>>()?,
+                norm: rms_norm(config.hidden_size, config.rms_norm_eps)?,
+                codec_embedding: (0..groups)
+                    .map(|_| nn::Embedding::new(config.vocab_size, talker_hidden))
+                    .collect::<std::result::Result<_, _>>()?,
+            },
+            lm_head: (0..groups)
+                .map(|_| linear(config.hidden_size, config.vocab_size, false))
+                .collect::<Result<_>>()?,
+            small_to_mtp_projection: (config.hidden_size != talker_hidden)
+                .then(|| linear(talker_hidden, config.hidden_size, true))
+                .transpose()?,
+        })
+    }
+
+    /// A fresh cache for one frame from a decoder shape and codebook count.
+    pub(crate) fn new_cache_for(
+        decoder: &pmetal_models::architectures::qwen3::Qwen3Config,
+        num_code_groups: usize,
+        dtype: Dtype,
+    ) -> KVCache {
         cache_for(
             decoder.num_hidden_layers,
             decoder.num_kv_heads(),
             decoder.get_head_dim(),
-            groups + 1,
+            num_code_groups + 1,
             dtype,
         )
+    }
+
+    /// A fresh cache for one frame.
+    pub(crate) fn new_cache(&self, config: &Qwen3TtsConfig, dtype: Dtype) -> KVCache {
+        let decoder = config.predictor_decoder();
+        let groups = config.talker_config.num_code_groups as usize;
+        Self::new_cache_for(&decoder, groups, dtype)
     }
 
     /// Run `embeds` (`[b, n, talker hidden]`) after what `cache` holds and
