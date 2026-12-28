@@ -1873,12 +1873,20 @@ fn loss_and_grads_guards_seq_len_one_and_all_ignored_labels() {
         assert_eq!(scalar(&out_short.loss_sum), 0.0);
         assert!(out_short.grads.is_empty());
 
-        // All -100 labels must not emit NaN even with CCE enabled.
+        // All -100 labels must not emit NaN even with CCE enabled. Without a
+        // pre-forward synchronous `count.eval()` stall, any returned gradients
+        // must be finite and identically zero.
         let ignored = row_batch(&[1, 2, 3, 4], &[-100, -100, -100, -100]);
         let out_ignored = loss_and_grads(&mut model, BatchView::Padded(&ignored), &spec).unwrap();
         assert_eq!(scalar(&out_ignored.count), 0.0);
         assert_eq!(scalar(&out_ignored.loss_sum), 0.0);
-        assert!(out_ignored.grads.is_empty());
+        for (name, grad) in &out_ignored.grads {
+            let max_abs = grad.abs().max(None).item_f32();
+            assert!(
+                max_abs == 0.0,
+                "expected zero gradient for all-ignored batch on `{name}`, got max_abs={max_abs}"
+            );
+        }
     }
 }
 
@@ -1939,9 +1947,8 @@ fn adaptive_lr_state_round_trips_through_train_state() {
     };
     ctrl.restore_state(&saved);
     let state = crate::checkpoint::TrainState {
-        optimizer: None,
-        loader: None,
         adaptive_lr: Some(ctrl.export_state()),
+        ..crate::checkpoint::TrainState::default()
     };
     state.write(dir.path()).unwrap();
 

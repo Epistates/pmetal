@@ -157,8 +157,27 @@ pub struct Distiller {
 
 impl Distiller {
     /// Create a new distiller with default settings.
+    ///
+    /// Note: `LossType::Taid` is accepted here so callers such as
+    /// `pmetal-trainer::DistillationTrainer::new` can extract its config into a
+    /// stateful [`TaidDistiller`](crate::TaidDistiller). Calling
+    /// [`compute_loss`](Self::compute_loss) on a TAID `Distiller` fails fast.
+    /// Use [`new_stateless`](Self::new_stateless) to reject `LossType::Taid` at
+    /// construction time.
     pub fn new(config: DistillConfig) -> Result<Self> {
         DistillerBuilder::new().with_config(config).build()
+    }
+
+    /// Create a stateless [`Distiller`], failing fast at construction time if
+    /// `config` selects stateful `LossType::Taid`.
+    pub fn new_stateless(config: DistillConfig) -> Result<Self> {
+        if matches!(config.loss.loss_type, LossType::Taid { .. }) {
+            return Err(DistillError::InvalidConfig(
+                "LossType::Taid is stateful; use TaidDistiller or DistillationTrainer instead of Distiller"
+                    .to_string(),
+            ));
+        }
+        Self::new(config)
     }
 
     /// Compute distillation loss for a batch.

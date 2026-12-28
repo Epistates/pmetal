@@ -145,8 +145,9 @@ pub(crate) fn pissa(w: &Array, rank: i32, scale: f32, niter: i32) -> Result<Fact
     Ok(Factors { a, b, base })
 }
 
-/// OLoRA: `W = QR`, `B = Q[:, :r]`, `A = R[:r]`, and the base keeps
-/// `W − s·B·A`. Needs `rank ≤ min(out, in)`.
+/// OLoRA: `W = QR`, `B = Q[:, :r] / √s`, `A = R[:r] / √s`, and the base keeps
+/// `W − s·B·A` (= `W − Q_r·R_r`, matching `pissa`/`balanced_factors`).
+/// Needs `rank ≤ min(out, in)` and finite positive `scale`.
 pub(crate) fn olora(w: &Array, rank: i32, scale: f32) -> Result<Factors, LoraError> {
     let (m, n) = (w.dim(0), w.dim(1));
     if rank <= 0 || rank > m.min(n) {
@@ -154,11 +155,17 @@ pub(crate) fn olora(w: &Array, rank: i32, scale: f32) -> Result<Factors, LoraErr
             "rank {rank} does not fit a {m}x{n} weight"
         )));
     }
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(LoraError::InvalidState(format!(
+            "LoRA scaling must be finite and positive for OLoRA initialization, got {scale}"
+        )));
+    }
     let w = f32_of(w);
     let (q, r) = w.qr();
     settle("qr", &[&q, &r])?;
-    let b = q.slice(&[0, 0], &[m, rank]);
-    let a = r.slice(&[0, 0], &[rank, n]);
+    let inv_sqrt_scale = 1.0 / scale.sqrt();
+    let b = q.slice(&[0, 0], &[m, rank]).mul_scalar(inv_sqrt_scale);
+    let a = r.slice(&[0, 0], &[rank, n]).mul_scalar(inv_sqrt_scale);
     let base = w.subtract(&b.matmul(&a).mul_scalar(scale));
     Ok(Factors { a, b, base })
 }
@@ -354,8 +361,9 @@ mod tests {
         assert!(relative_error(&approx, &exact) < 5e-3);
     }
 
-    /// OLoRA, by its definition (Büyükakyüz, 2024): `W = QR`, `B = Q[:, :r]`,
-    /// `A = R[:r]`, base `W − s·B·A`.
+    /// OLoRA, by its definition (Büyükakyüz, 2024), scaled by `1/√s` so that
+    /// `s·B·A = Q_r·R_r` independently of `scale`: `W = QR`,
+    /// `B = Q[:, :r] / √s`, `A = R[:r] / √s`, base `W − s·B·A`.
     #[test]
     fn olora_takes_the_first_columns_of_q_and_rows_of_r() {
         let (w, _) = decaying(48, 64, 0.9);
@@ -365,11 +373,11 @@ mod tests {
         let rebuilt = f.base.add(&f.b.matmul(&f.a).mul_scalar(scale));
         assert!(relative_error(&rebuilt, &w) < 1e-5);
 
-        // `B` has orthonormal columns and `A` is upper triangular.
+        // `B` has orthogonal columns of norm `1/√scale` and `A` is upper triangular.
         let g = values(&f.b.t().matmul(&f.b));
         for i in 0..rank as usize {
             for j in 0..rank as usize {
-                let expect = if i == j { 1.0 } else { 0.0 };
+                let expect = if i == j { 1.0 / scale } else { 0.0 };
                 assert!((g[i * rank as usize + j] - expect).abs() < 1e-4);
             }
         }
@@ -381,6 +389,14 @@ mod tests {
             }
         }
         assert!(a.iter().any(|x| x.abs() > 1e-3), "A is zero");
+
+        // Changing `scale` must leave the subtracted rank-r factor `s·B·A` unchanged.
+        let f2 = olora(&w, rank, 4.0).unwrap();
+        drain();
+        let eff1 = f.b.matmul(&f.a).mul_scalar(scale);
+        let eff2 = f2.b.matmul(&f2.a).mul_scalar(4.0);
+        assert!(relative_error(&eff1, &eff2) < 1e-5);
+        assert!(relative_error(&f.base, &f2.base) < 1e-5);
     }
 
     #[test]

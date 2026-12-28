@@ -150,6 +150,7 @@ fn a_sampled_cache_round_trips() {
         .unwrap();
     cache.set_metadata("m".into(), vocab, seq);
     cache.save_metadata().unwrap();
+    drop(cache);
 
     let cache = LogitCache::load(dir.path()).unwrap();
     let targets = cache.load_sequence_sampled(0).unwrap();
@@ -312,6 +313,7 @@ fn the_distiller_with_sampled_targets_equals_the_dense_distiller() {
         .unwrap();
     cache.set_metadata("m".into(), vocab, seq);
     cache.save_metadata().unwrap();
+    drop(cache);
     let cache = LogitCache::load(dir.path()).unwrap();
     let targets = cache.load_sequence_sampled(0).unwrap();
     let dense = cache.load_sequence(0).unwrap();

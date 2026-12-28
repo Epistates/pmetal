@@ -658,7 +658,8 @@ pub(super) fn run_streamed_lora_path(
                 let state = TrainState {
                     loader: Some(dataloader.state()),
                     optimizer: Some(optimizer.export_state()),
-                    adaptive_lr: None,
+                    rng_seed: Some(config.seed),
+                    ..TrainState::default()
                 };
                 optimizer.eval_weights(&mut trainer);
                 let saved = checkpoint_manager.save_checkpoint_with_state(

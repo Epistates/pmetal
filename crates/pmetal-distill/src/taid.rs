@@ -116,6 +116,10 @@ pub struct TaidConfig {
 
     /// Label value marking positions the hard-label loss ignores.
     pub ignore_index: i32,
+
+    /// Softmax temperature applied to both teacher and student logits in TAID
+    /// (default `1.0`).
+    pub temperature: f32,
 }
 
 impl Default for TaidConfig {
@@ -128,8 +132,20 @@ impl Default for TaidConfig {
             epsilon: 1e-8,
             hard_target_weight: 0.0,
             ignore_index: -100,
+            temperature: 1.0,
         }
     }
+}
+
+/// Serializable checkpoint state for [`TaidDistiller`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TaidState {
+    /// Current interpolation parameter `t`.
+    pub t: f64,
+    /// Current momentum `m_n`.
+    pub momentum: f64,
+    /// Previous step's TAID objective `J_{n-1}`.
+    pub previous_objective: Option<f64>,
 }
 
 impl TaidConfig {
@@ -168,6 +184,12 @@ impl TaidConfig {
         self
     }
 
+    /// Set the softmax temperature applied to teacher and student logits.
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = temperature;
+        self
+    }
+
     /// Validate the configuration.
     pub fn validate(&self) -> TaidResult<()> {
         let in_unit = |x: f64| x.is_finite() && (0.0..=1.0).contains(&x);
@@ -192,6 +214,11 @@ impl TaidConfig {
         if !in_unit(self.hard_target_weight) {
             return Err(TaidError::Config(
                 "hard_target_weight must be in [0, 1]".into(),
+            ));
+        }
+        if !self.temperature.is_finite() || self.temperature <= 0.0 {
+            return Err(TaidError::Config(
+                "temperature must be finite and positive".into(),
             ));
         }
         Ok(())
@@ -229,6 +256,27 @@ impl TaidDistiller {
     /// The momentum `m_n` of the improvement signal.
     pub fn momentum(&self) -> f64 {
         self.momentum
+    }
+
+    /// Snapshot the mutable TAID schedule state for checkpointing.
+    pub fn state(&self) -> TaidState {
+        TaidState {
+            t: self.t,
+            momentum: self.momentum,
+            previous_objective: self.previous_objective,
+        }
+    }
+
+    /// Restore a previously snapshotted [`TaidState`], clamping `t` into
+    /// `[t_start, t_end]` for safety.
+    pub fn restore_state(&mut self, state: &TaidState) {
+        if state.t.is_finite() {
+            self.t = state.t.clamp(self.config.t_start, self.config.t_end);
+        }
+        if state.momentum.is_finite() {
+            self.momentum = state.momentum;
+        }
+        self.previous_objective = state.previous_objective.filter(|v| v.is_finite());
     }
 
     /// The linear floor `t_linear` after `step` of `total_steps` steps.
@@ -278,7 +326,7 @@ impl TaidDistiller {
         let mixed = student
             .multiply(&Array::from_f32(1.0 - t))
             .add(&teacher.multiply(&Array::from_f32(t)));
-        tempered_log_probs(&mixed, 1.0)
+        tempered_log_probs(&mixed, self.config.temperature)
     }
 
     /// Compute the TAID loss at the current `t`.
@@ -306,7 +354,7 @@ impl TaidDistiller {
         }
 
         let log_p_t = self.intermediate_log_probs(teacher_logits, student_logits);
-        let log_q = tempered_log_probs(student_logits, 1.0);
+        let log_q = tempered_log_probs(student_logits, self.config.temperature);
         let per_token = kl_from_log_probs(&log_p_t, &log_q);
         let distillation = reduce_per_token(&per_token, weights)?;
 
@@ -379,8 +427,25 @@ mod tests {
             TaidConfig::default().with_beta(1.0),
             TaidConfig::default().with_alpha(-1.0),
             TaidConfig::default().with_hard_target_weight(2.0),
+            TaidConfig::default().with_temperature(0.0),
+            TaidConfig::default().with_temperature(f32::NAN),
         ] {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn state_round_trips_through_json() {
+        let mut d = TaidDistiller::new(TaidConfig::default()).unwrap();
+        d.observe(1.5, 1, 10);
+        d.observe(1.2, 2, 10);
+        let saved = d.state();
+        let json = serde_json::to_string(&saved).unwrap();
+        let parsed: TaidState = serde_json::from_str(&json).unwrap();
+        let mut restored = TaidDistiller::new(TaidConfig::default()).unwrap();
+        restored.restore_state(&parsed);
+        assert_eq!(restored.state(), saved);
+        assert!((restored.t() - d.t()).abs() < 1e-12);
+        assert!((restored.momentum() - d.momentum()).abs() < 1e-12);
     }
 }

@@ -39,6 +39,10 @@ mod trainable;
 pub use adapted::{AdaptedModel, FullFineTune};
 pub use dynamic::*;
 pub use lora::*;
+pub use peft::{
+    AdapterHandle, AdapterOptions, DORA_EPS, LoraSide, dora_row_norms, dora_scale_factor,
+    parse_lora_tensor_name, peft_spec_from_json, resolve_peft_param_key,
+};
 pub use pmetal_runtime::compat::{
     AffineQuantScheme, CodebookQuantScheme, Int4SymmetricScheme, Mxfp4QuantScheme, Nf4QuantScheme,
     Nvfp4QuantScheme, QatState, QuantScheme, builtin_quant_scheme,
