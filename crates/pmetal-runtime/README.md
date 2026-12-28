@@ -134,9 +134,7 @@ assert_eq!(prod.shape(), &[2, 2]);
 | `logits_processor` | `LogitsProcessor`, `LogitBias`, `AllowedTokens` |
 | `turboquant`, `turboquant_dispatch` | The TurboQuant KV cache and its attention dispatch |
 | `mlx_quant` | MLX-format weight quantization |
-| `native` | Unified facade over the 5 native inference engines (`qwen3`, `gemma4`, `deepseek`, `gpt_oss`, `llama4`) and shared native plumbing (gated behind `native-models`) |
-| `qwen3_native`, `gemma4_native`, `deepseek_native`, `gpt_oss_native`, `llama4_native` | Direct crate-root native engine modules (`native-models`) |
-| `native_checkpoint`, `native_common`, `native_loader`, `native_moe` | Shared native checkpointing, helpers, safetensors/quant loader, and MoE routing (`native-models`) |
+| `native_common`, `native_loader`, `native_moe`, `native_weight` | Shared KV-cache, safetensors/quant loader, MoE routing, and weight wrappers (the 5 native LLM engines now live in `pmetal-native-models`) |
 | `native_weight` | Core quantized/dense weight abstractions (`LayerWeight`, `QuantParams`, `EmbeddingWeight`) |
 | `gdn_chunk_kernel`, `hadamard`, `qsa_kernel` | Custom Metal/CPU kernel helpers (chunked Gated DeltaNet recurrence, Walsh-Hadamard transform, quantized self-attention) |
 | `optimizer`, `training` | `AdamW`, `ParamClass`, `ParamSet`, and parameter groups over `InlineArray`s; language-model loss and gradient clipping |
@@ -163,7 +161,7 @@ cargo run --release -p pmetal-runtime --example native_generate -- --help
 |---------|---------|-------------|
 | `metal` | yes | The Metal backend and its compiled kernels |
 | `accelerate` | yes | Apple's Accelerate framework for the CPU paths |
-| `native-models` | yes | The 5 compiled native model engines (`pub mod native`, `qwen3_native`, `gemma4_native`, `deepseek_native`, `gpt_oss_native`, `llama4_native`). Disable via `--no-default-features --features accelerate,metal` for a pure tensor-runtime build |
+| `native-models` | no | Deprecated no-op kept for backwards compatibility; the 5 compiled native model engines moved to the `pmetal-native-models` crate |
 | `strict-errors` | no | Tests only: an op whose C++ side throws panics at that op, naming it, instead of returning a placeholder; also seeds a thread's random key from its name, so a test does not take its inputs from the clock. Every workspace crate turns it on in its own `[dev-dependencies]` |
 
 ## Building

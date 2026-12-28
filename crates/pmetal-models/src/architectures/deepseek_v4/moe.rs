@@ -2,7 +2,7 @@
 //!
 //! - Supports `sqrtsoftplus` (`sqrt(softplus(x))`, numerically stable in `Float32`),
 //!   `sigmoid`, and `softmax` scoring (`sigmoid`/`softmax` delegate to
-//!   [`pmetal_runtime::deepseek_native::DeepseekRouting`]).
+//!   [`pmetal_native_models::deepseek_native::DeepseekRouting`]).
 //! - Supports `noaux_tc` (`e_score_correction_bias`), group-limited top-k,
 //!   `norm_topk_prob`, and `routed_scaling_factor`.
 //! - Supports deterministic `hash_moe` bootstrap routing via `tid2eid`.
@@ -10,7 +10,7 @@
 //!   gather matmuls and SSD/NVMe expert offloading.
 
 use pmetal_runtime::compat::{Array, Buffer, Dtype, Exception, ops, random};
-use pmetal_runtime::deepseek_native::{DeepseekRouting, TopkMethod};
+use pmetal_native_models::deepseek_native::{DeepseekRouting, TopkMethod};
 use pmetal_runtime::impl_module_params;
 
 use crate::common::mlp::SwiGluMlp;

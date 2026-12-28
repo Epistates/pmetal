@@ -11,7 +11,7 @@ use crate::moe_routing::MoeRoutingOverride;
 use super::attention::{MiniMaxM3Attention, MiniMaxM3LightningAttention};
 use super::config::MiniMaxM3Config;
 use super::sparse::{BlockIndexer, centered, init_centered};
-use pmetal_runtime::gpt_oss_native::glu;
+use pmetal_native_models::gpt_oss_native::glu;
 
 fn dense(m: &mut SwiGluMlp, x: &Array, act: Option<(f32, f32)>) -> Result<Array, Exception> {
     let Some((alpha, limit)) = act else {

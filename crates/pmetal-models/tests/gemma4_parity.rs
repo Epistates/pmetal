@@ -232,10 +232,10 @@ fn native_checkpoint(
     weights_fixture: &str,
 ) -> (
     tempfile::TempDir,
-    pmetal_runtime::gemma4_native::Gemma4Config,
-    pmetal_runtime::gemma4_native::NativeWeights,
+    pmetal_native_models::gemma4_native::Gemma4Config,
+    pmetal_native_models::gemma4_native::NativeWeights,
 ) {
-    use pmetal_runtime::gemma4_native;
+    use pmetal_native_models::gemma4_native;
 
     // The native loader reads a checkpoint directory, not a tensor map.
     let dir = tempfile::tempdir().expect("temp dir");
@@ -283,7 +283,7 @@ fn gemma4_native_moe_chunked_prefill_matches_transformers() {
 #[test]
 fn gemma4_native_cached_decode_past_the_window_matches_transformers() {
     use pmetal_runtime::decode::prefill_last_logits;
-    use pmetal_runtime::gemma4_native::{self, forward_step_last};
+    use pmetal_native_models::gemma4_native::{self, forward_step_last};
 
     let (_dir, config, weights) = native_checkpoint(
         shared_synthetic_config_json(),
@@ -364,7 +364,7 @@ fn gemma4_native_cached_decode_past_the_window_matches_transformers() {
 #[test]
 fn gemma4_native_prefill_stays_in_the_models_dtype() {
     use pmetal_runtime::compat::Dtype;
-    use pmetal_runtime::gemma4_native;
+    use pmetal_native_models::gemma4_native;
 
     let bf16 = Dtype::Bfloat16.as_i32();
     for (label, config_json, weights_fixture, reference) in [
@@ -429,7 +429,7 @@ fn gemma4_native_prefill_stays_in_the_models_dtype() {
 #[serial_test::serial]
 fn gemma4_native_prefill_memory_is_bounded_by_the_pass() {
     use pmetal_runtime::decode::{SamplingParams, prefill_first_token};
-    use pmetal_runtime::gemma4_native::{self, forward_step};
+    use pmetal_native_models::gemma4_native::{self, forward_step};
     use pmetal_runtime::inline_array::{clear_cache, get_peak_memory, reset_peak_memory};
 
     let (_dir, config, weights) =
@@ -474,7 +474,7 @@ fn run_native_chunked_prefill(
     reference_fixture: &str,
 ) {
     use pmetal_runtime::decode::prefill_last_logits;
-    use pmetal_runtime::gemma4_native::{self, forward_step_last};
+    use pmetal_native_models::gemma4_native::{self, forward_step_last};
 
     let (_dir, config, weights) = native_checkpoint(config_json, weights_fixture);
     let ref_shard = load_shard(&fixture_path(reference_fixture));
@@ -529,7 +529,7 @@ fn run_native_synthetic_parity(
     weights_fixture: &str,
     reference_fixture: &str,
 ) {
-    use pmetal_runtime::gemma4_native;
+    use pmetal_native_models::gemma4_native;
 
     let (_dir, config, weights) = native_checkpoint(config_json, weights_fixture);
     let mut cache = gemma4_native::build_cache(&weights, &config);

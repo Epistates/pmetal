@@ -82,7 +82,7 @@ fn native_greedy(engine: NativeEngine, dir: &Path, prompt: &[u32]) -> Vec<u32> {
     let greedy = || SamplingParams::new(0.0);
     let (first, rest) = match engine {
         NativeEngine::Qwen3 => {
-            use pmetal_runtime::qwen3_native as e;
+            use pmetal_native_models::qwen3_native as e;
             let config = e::load_config(dir).expect("config");
             let weights = e::load_model(dir, &config).expect("weights");
             let mut cache = e::NativeCache::new_empty(&weights);
@@ -91,7 +91,7 @@ fn native_greedy(engine: NativeEngine, dir: &Path, prompt: &[u32]) -> Vec<u32> {
             (first, rest)
         }
         NativeEngine::Gemma4 => {
-            use pmetal_runtime::gemma4_native as e;
+            use pmetal_native_models::gemma4_native as e;
             let config = e::load_config(dir).expect("config");
             let weights = e::load_model(dir, &config).expect("weights");
             let mut cache = e::build_cache(&weights, &config);
@@ -108,7 +108,7 @@ fn native_greedy(engine: NativeEngine, dir: &Path, prompt: &[u32]) -> Vec<u32> {
             (first, rest)
         }
         NativeEngine::Llama4 => {
-            use pmetal_runtime::llama4_native as e;
+            use pmetal_native_models::llama4_native as e;
             let config = e::load_config(dir).expect("config");
             let weights = e::load_model(dir, &config).expect("weights");
             let mut cache = e::NativeCache::new_empty(&weights);
@@ -117,7 +117,7 @@ fn native_greedy(engine: NativeEngine, dir: &Path, prompt: &[u32]) -> Vec<u32> {
             (first, rest)
         }
         NativeEngine::DeepSeek => {
-            use pmetal_runtime::deepseek_native as e;
+            use pmetal_native_models::deepseek_native as e;
             let config = e::load_config(dir).expect("config");
             let weights = e::load_model(dir, &config).expect("weights");
             let mut cache = e::NativeCache::new_empty(&weights);
@@ -126,7 +126,7 @@ fn native_greedy(engine: NativeEngine, dir: &Path, prompt: &[u32]) -> Vec<u32> {
             (first, rest)
         }
         NativeEngine::GptOss => {
-            use pmetal_runtime::gpt_oss_native as e;
+            use pmetal_native_models::gpt_oss_native as e;
             let config = e::load_config(dir).expect("config");
             let weights = e::load_model(dir, &config).expect("weights");
             let mut cache = e::NativeCache::new_empty(&weights);

@@ -20,7 +20,7 @@ use pmetal_runtime::compat::{
     VisitLinears, nn, ops,
 };
 use pmetal_runtime::decode::last_token_hidden;
-use pmetal_runtime::deepseek_native::{DeepseekRouting, ScoringFunc, TopkMethod};
+use pmetal_native_models::deepseek_native::{DeepseekRouting, ScoringFunc, TopkMethod};
 use pmetal_runtime::impl_module_params;
 use pmetal_runtime::nn::{
     AttentionMaskType, FusedAttentionConfig, fused_sdpa,

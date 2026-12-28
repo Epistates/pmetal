@@ -21,9 +21,9 @@
 //! variant was anti-top-k (selects the k *smallest*) and has been removed —
 //! see the `sign_flipped_argpartition_is_anti_topk` test below. DeepSeek's
 //! router (bias-corrected, group-limited) is
-//! [`DeepseekRouting`](pmetal_runtime::deepseek_native::DeepseekRouting), one
+//! [`DeepseekRouting`](pmetal_native_models::deepseek_native::DeepseekRouting), one
 //! implementation for the shared path and the native engine; GPT-OSS's (softmax
-//! over the chosen logits) is `pmetal_runtime::gpt_oss_native::route_logits`.
+//! over the chosen logits) is `pmetal_native_models::gpt_oss_native::route_logits`.
 
 use pmetal_runtime::compat::{Array, Exception};
 use pmetal_runtime::native_moe;

@@ -70,11 +70,11 @@ trait NativeDecoder {
     fn decode(&self, prompt: &[u32], tokens: usize) -> Decode;
 }
 
-struct Gemma4(pmetal_runtime::gemma4_native::NativeWeights);
+struct Gemma4(pmetal_native_models::gemma4_native::NativeWeights);
 
 impl NativeDecoder for Gemma4 {
     fn decode(&self, prompt: &[u32], tokens: usize) -> Decode {
-        use pmetal_runtime::gemma4_native as g;
+        use pmetal_native_models::gemma4_native as g;
         let mut cache = g::build_cache(&self.0, &self.0.config);
         let mut arrivals = Arrivals::default();
         let (first, sampler) =
@@ -101,11 +101,11 @@ impl NativeDecoder for Gemma4 {
     }
 }
 
-struct Qwen3(pmetal_runtime::qwen3_native::NativeWeights);
+struct Qwen3(pmetal_native_models::qwen3_native::NativeWeights);
 
 impl NativeDecoder for Qwen3 {
     fn decode(&self, prompt: &[u32], tokens: usize) -> Decode {
-        use pmetal_runtime::qwen3_native as q;
+        use pmetal_native_models::qwen3_native as q;
         let mut cache = q::NativeCache::new_empty(&self.0);
         let mut arrivals = Arrivals::default();
         let (first, sampler) =
@@ -127,15 +127,15 @@ impl NativeDecoder for Qwen3 {
 fn load_native(dir: &Path, arch: NativeArch) -> Box<dyn NativeDecoder> {
     match arch {
         NativeArch::Gemma4 => {
-            let config = pmetal_runtime::gemma4_native::load_config(dir).expect("config");
+            let config = pmetal_native_models::gemma4_native::load_config(dir).expect("config");
             Box::new(Gemma4(
-                pmetal_runtime::gemma4_native::load_model(dir, &config).expect("weights"),
+                pmetal_native_models::gemma4_native::load_model(dir, &config).expect("weights"),
             ))
         }
         NativeArch::Qwen3 | NativeArch::Qwen3_5 => {
-            let config = pmetal_runtime::qwen3_native::load_config(dir).expect("config");
+            let config = pmetal_native_models::qwen3_native::load_config(dir).expect("config");
             Box::new(Qwen3(
-                pmetal_runtime::qwen3_native::load_model(dir, &config).expect("weights"),
+                pmetal_native_models::qwen3_native::load_model(dir, &config).expect("weights"),
             ))
         }
         other => panic!("{} has no decoder in this test yet", other.label()),

@@ -211,7 +211,7 @@ impl ExportArch {
                 // The language model only: a multimodal checkpoint's towers
                 // have no place in a text GGUF.
                 let Some(text_name) =
-                    pmetal_runtime::gemma4_native::normalize_checkpoint_key(hf_name)
+                    pmetal_native_models::gemma4_native::normalize_checkpoint_key(hf_name)
                 else {
                     return Ok(None);
                 };

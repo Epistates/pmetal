@@ -479,7 +479,7 @@ pub struct InferenceGenState {
     qwen_mtp_config: Option<Qwen3NextMtpConfig>,
     native_turboquant: Option<TurboQuantConfig>,
     /// Zero-overhead affine KV cache quantization config for native path
-    native_quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
+    native_quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
     /// Model directory path — used for native InlineArray weight loading.
     model_path: PathBuf,
     /// Optional donor PLE checkpoint path for native Gemma 4 loading.
@@ -1158,7 +1158,7 @@ impl InferenceRunner {
                             "--kv-qjl is not supported with mixed-bit presets; ignoring"
                         );
                     }
-                    Some(pmetal_runtime::qwen3_native::QuantCacheConfig {
+                    Some(pmetal_native_models::qwen3_native::QuantCacheConfig {
                         bits: mb.regular_bits,
                         group_size: 64,
                         mixed_bit: Some(mb),
@@ -1174,7 +1174,7 @@ impl InferenceRunner {
                                     "--kv-qjl is only effective for Q2-Q3; ignoring for Q{bits}"
                                 );
                             }
-                            Some(pmetal_runtime::qwen3_native::QuantCacheConfig {
+                            Some(pmetal_native_models::qwen3_native::QuantCacheConfig {
                                 bits,
                                 group_size: group_size as i32,
                                 mixed_bit: None,
@@ -1186,7 +1186,7 @@ impl InferenceRunner {
                 };
                 let loaded_model = if !has_media && !mtp_requested && benchmark.is_none() {
                     let mut ple_options =
-                        pmetal_runtime::gemma4_native::Gemma4NativeLoadOptions::default();
+                        pmetal_native_models::gemma4_native::Gemma4NativeLoadOptions::default();
                     ple_options.ple_model_dir = config.ple_model_path.clone();
                     ple_options.ple_offload = config.ple_offload;
                     let (native_weights, _load_time) =
@@ -1829,7 +1829,7 @@ impl InferenceGenState {
                 )
             } else if self.images.is_empty() && self.videos.is_empty() {
                 let mut ple_options =
-                    pmetal_runtime::gemma4_native::Gemma4NativeLoadOptions::default();
+                    pmetal_native_models::gemma4_native::Gemma4NativeLoadOptions::default();
                 ple_options.ple_model_dir = self.ple_model_path.clone();
                 ple_options.ple_offload = self.ple_offload;
                 crate::native_inference::run_native_inference_with_ple(
@@ -2676,7 +2676,7 @@ fn native_cache_mode_supported(
 fn mixed_bit_config_from_preset(
     preset: Option<&str>,
     info: crate::native_inference::NativeRuntimeInfo,
-) -> Option<pmetal_runtime::qwen3_native::MixedBitConfig> {
+) -> Option<pmetal_native_models::qwen3_native::MixedBitConfig> {
     let preset = preset?;
     let (outlier_bits, regular_bits) = match preset {
         "q2_5" => (3u8, 2u8),
@@ -2707,7 +2707,7 @@ fn mixed_bit_config_from_preset(
         regular_bits,
         "Enabling TurboQuant v2 mixed-bit KV cache"
     );
-    Some(pmetal_runtime::qwen3_native::MixedBitConfig {
+    Some(pmetal_native_models::qwen3_native::MixedBitConfig {
         outlier_count,
         outlier_bits,
         regular_bits,

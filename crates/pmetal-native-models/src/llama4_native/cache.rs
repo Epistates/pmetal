@@ -1,0 +1,138 @@
+//! Per-layer + full-model KV caches. Supports bf16 pre-allocated buffers,
+//! the zero-overhead affine-quantized variant shared with `qwen3_native`, and
+//! TurboQuant compression on every layer.
+
+use pmetal_runtime::InlineArray;
+use pmetal_runtime::inline_array as bridge;
+
+use super::weights::NativeWeights;
+
+/// Per-layer KV cache using pre-allocated buffers with O(1) slice_set updates.
+///
+/// iRoPE invariant: this cache stores the *full* KV history regardless of
+/// `lw.use_rope`. Local layers read a chunk slice or apply a chunk
+/// mask during prefill. Global (NoPE) layers see every prior token.
+#[derive(Clone)]
+pub struct KvLayerCache {
+    pub keys: Option<InlineArray>,   // [B, H, MAX_T, D]
+    pub values: Option<InlineArray>, // [B, H, MAX_T, D]
+    pub offset: i32,                 // valid tokens in the cache
+    /// TurboQuant compressed cache. When set, takes precedence over the bf16 /
+    /// affine paths. Chunk-mask prefill paths still dequantize+SDPA inline.
+    pub turboquant: Option<pmetal_runtime::turboquant::QuantizedKvCache>,
+    /// Zero-overhead affine-quantized cache (uniform bit width).
+    pub quantized_keys: Option<crate::qwen3_native::QuantizedTuple>,
+    pub quantized_values: Option<crate::qwen3_native::QuantizedTuple>,
+    pub quant_config: Option<crate::qwen3_native::QuantCacheConfig>,
+}
+
+/// Full model cache.
+#[derive(Clone)]
+pub struct NativeCache {
+    /// One entry per layer (both local and global — all are KV caches for Llama 4).
+    pub kv_caches: Vec<KvLayerCache>,
+    /// Global position offset (number of tokens processed so far).
+    pub rope_offset: i32,
+    /// Shared TurboQuant runtime state. Built once when TurboQuant is enabled.
+    pub turboquant_state: Option<std::sync::Arc<pmetal_runtime::turboquant::TurboQuantState>>,
+}
+
+impl NativeCache {
+    /// Return a cheap branch of this cache for prefix reuse.
+    ///
+    /// `InlineArray` and TurboQuant cache clones are MLX reference bumps, not
+    /// deep copies. Mutating the fork appends new cache buffers through normal
+    /// slice_set/append paths, so stored prefixes can be reused across requests
+    /// without duplicating the prefill tensors up front.
+    pub fn fork(&self) -> Self {
+        self.clone()
+    }
+
+    /// Evaluate and detach all cache arrays. Must be called after prefill and
+    /// before decode to sever the prefill computation graph.
+    pub fn eval_and_detach_states(&mut self) {
+        let mut to_eval: Vec<&mut InlineArray> = Vec::new();
+        for c in &mut self.kv_caches {
+            pmetal_runtime::native_common::kv_cache::collect_kv_layer_state(
+                &mut c.keys,
+                &mut c.values,
+                c.offset,
+                true,
+                [c.quantized_keys.as_mut(), c.quantized_values.as_mut()]
+                    .into_iter()
+                    .flatten(),
+                c.turboquant.as_mut(),
+                &mut to_eval,
+            );
+        }
+        bridge::eval_and_detach_many(&mut to_eval);
+    }
+
+    /// Create a fresh, empty cache for the given weight set.
+    pub fn new_empty(weights: &NativeWeights) -> Self {
+        Self::new_with_quant(weights, None)
+    }
+
+    /// Create a cache with optional zero-overhead affine KV quantization.
+    pub fn new_with_quant(
+        weights: &NativeWeights,
+        quant_config: Option<crate::qwen3_native::QuantCacheConfig>,
+    ) -> Self {
+        Self::new_with_caches(weights, quant_config, None)
+    }
+
+    /// Create a cache with TurboQuant compression on every layer.
+    pub fn new_with_turboquant(
+        weights: &NativeWeights,
+        tq_config: Option<pmetal_runtime::turboquant::TurboQuantConfig>,
+    ) -> Self {
+        Self::new_with_caches(weights, None, tq_config)
+    }
+
+    fn new_with_caches(
+        weights: &NativeWeights,
+        quant_config: Option<crate::qwen3_native::QuantCacheConfig>,
+        tq_config: Option<pmetal_runtime::turboquant::TurboQuantConfig>,
+    ) -> Self {
+        let tq_state = tq_config.map(|cfg| {
+            // Llama 4 uses a uniform head_dim across all attention layers.
+            let head_dim = weights
+                .layers
+                .first()
+                .map(|lw| lw.head_dim as usize)
+                .unwrap_or(128);
+            pmetal_runtime::native_common::kv_cache::build_shared_turboquant_state(head_dim, head_dim, cfg)
+        });
+
+        let kv_caches = weights
+            .layers
+            .iter()
+            .map(|_| KvLayerCache {
+                keys: None,
+                values: None,
+                offset: 0,
+                turboquant: tq_config.zip(tq_state.as_ref()).map(|(cfg, state)| {
+                    pmetal_runtime::native_common::kv_cache::new_turboquant_layer_cache(cfg, state)
+                }),
+                quantized_keys: None,
+                quantized_values: None,
+                quant_config,
+            })
+            .collect();
+
+        NativeCache {
+            kv_caches,
+            rope_offset: 0,
+            turboquant_state: tq_state,
+        }
+    }
+}
+
+impl std::fmt::Debug for NativeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeCache")
+            .field("layers", &self.kv_caches.len())
+            .field("rope_offset", &self.rope_offset)
+            .finish()
+    }
+}

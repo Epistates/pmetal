@@ -15,7 +15,7 @@ use pmetal_runtime::compat::{
 };
 use pmetal_runtime::decode::last_token_hidden;
 use pmetal_runtime::impl_module_params;
-use pmetal_runtime::llama4_native::route_logits;
+use pmetal_native_models::llama4_native::route_logits;
 use pmetal_runtime::native_moe;
 use pmetal_runtime::native_weight::LayerWeight;
 

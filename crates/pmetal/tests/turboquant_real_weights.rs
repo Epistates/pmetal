@@ -20,7 +20,7 @@
 use std::path::PathBuf;
 
 use pmetal_runtime::InlineArray;
-use pmetal_runtime::qwen3_native::{self, NativeCache, NativeWeights};
+use pmetal_native_models::qwen3_native::{self, NativeCache, NativeWeights};
 use pmetal_runtime::turboquant::TurboQuantConfig;
 
 const TEXT_TOKENS: usize = 1_600;

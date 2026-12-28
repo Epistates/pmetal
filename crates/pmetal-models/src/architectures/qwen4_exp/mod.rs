@@ -3473,7 +3473,7 @@ fn assign_qwen4_exp_tensors_inner(
     // plain RMSNorms) and promotes them to f32 doing it; keep the checkpoint's
     // dtype so a bf16 model's attention stays bf16.
     for (key, dtype) in dtypes {
-        let renamed = pmetal_runtime::qwen3_native::family::canonical_checkpoint_key(&key);
+        let renamed = pmetal_native_models::qwen3_native::family::canonical_checkpoint_key(&key);
         if let Some(w) = weights.get_mut(&renamed) {
             *w = w.as_dtype(dtype);
         }
@@ -3635,7 +3635,7 @@ pub fn load_qwen4_exp_weights(
     packed_linears.absorb(&mut mlx_packed);
 
     let canonical_module = |module: &str| {
-        let key = pmetal_runtime::qwen3_native::family::canonical_checkpoint_key(&format!(
+        let key = pmetal_native_models::qwen3_native::family::canonical_checkpoint_key(&format!(
             "{module}.weight"
         ));
         key.strip_suffix(".weight").unwrap_or(&key).to_string()
@@ -3686,7 +3686,7 @@ pub fn load_qwen4_exp_weights(
             let mut canon_donor: HashMap<String, Array> =
                 HashMap::with_capacity(donor_weights.len());
             for (k, v) in donor_weights {
-                let ck = pmetal_runtime::qwen3_native::family::canonical_checkpoint_key(&k);
+                let ck = pmetal_native_models::qwen3_native::family::canonical_checkpoint_key(&k);
                 canon_donor.insert(ck, v);
             }
             let mut overridden_modules: HashSet<String> =
@@ -3698,7 +3698,7 @@ pub fn load_qwen4_exp_weights(
             }
             packed_linears.retain_modules(|m| !overridden_modules.contains(m));
             weights.retain(|k, _| {
-                let ck = pmetal_runtime::qwen3_native::family::canonical_checkpoint_key(k);
+                let ck = pmetal_native_models::qwen3_native::family::canonical_checkpoint_key(k);
                 !canon_donor.contains_key(&ck)
                     && !ck
                         .strip_suffix(".weight")

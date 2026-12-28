@@ -67,7 +67,7 @@ fn here_and_elsewhere(run: fn(Option<u64>, bool) -> Vec<u32>) {
 }
 
 fn native(seed: Option<u64>, disturb: bool) -> Vec<u32> {
-    use pmetal_runtime::qwen3_native::{NativeCache, generate, load_config, load_model};
+    use pmetal_native_models::qwen3_native::{NativeCache, generate, load_config, load_model};
     let dir = checkpoint();
     let config = load_config(dir.path()).expect("config");
     let weights = load_model(dir.path(), &config).expect("weights");
@@ -77,7 +77,7 @@ fn native(seed: Option<u64>, disturb: bool) -> Vec<u32> {
     };
     let mut cache = NativeCache::new_empty(&weights);
     let (first, sampler) =
-        pmetal_runtime::qwen3_native::prefill_first_token(&weights, &mut cache, &PROMPT, params);
+        pmetal_native_models::qwen3_native::prefill_first_token(&weights, &mut cache, &PROMPT, params);
     if disturb {
         draw_unseeded();
     }

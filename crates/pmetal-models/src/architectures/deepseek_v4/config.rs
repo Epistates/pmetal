@@ -11,7 +11,7 @@
 //!   hashed n-gram Engram tables, `hash_moe` bootstrap routing, and MTP.
 
 use pmetal_runtime::compat::Exception;
-use pmetal_runtime::deepseek_native::{ScoringFunc, TopkMethod};
+use pmetal_native_models::deepseek_native::{ScoringFunc, TopkMethod};
 use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
 use serde::{Deserialize, Serialize};
 
@@ -90,7 +90,7 @@ pub enum DeepSeekV4ScoringFunc {
 
 impl DeepSeekV4ScoringFunc {
     /// Convert to [`ScoringFunc`] when delegating sigmoid/softmax routing to
-    /// [`pmetal_runtime::deepseek_native::DeepseekRouting`].
+    /// [`pmetal_native_models::deepseek_native::DeepseekRouting`].
     pub fn as_native(self) -> Option<ScoringFunc> {
         match self {
             Self::Sigmoid => Some(ScoringFunc::Sigmoid),

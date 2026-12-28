@@ -1,6 +1,6 @@
 use pmetal_cache::kv_cache::KVCache;
 use pmetal_runtime::compat::{Array, Exception, Module, nn};
-use pmetal_runtime::gpt_oss_native::glu;
+use pmetal_native_models::gpt_oss_native::glu;
 use pmetal_runtime::impl_module_params;
 
 use crate::architectures::moe_common::{

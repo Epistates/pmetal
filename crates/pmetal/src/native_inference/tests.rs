@@ -330,7 +330,7 @@ fn select_engine_routes_isq_and_layer_offload_to_shared_model() {
 #[test]
 fn gemma4_rejects_quantized_kv_cache_in_run_native_inference_with_ple() {
     let dir = write_temp_config(r#"{"model_type":"gemma4_text"}"#);
-    let qcfg = pmetal_runtime::qwen3_native::QuantCacheConfig {
+    let qcfg = pmetal_native_models::qwen3_native::QuantCacheConfig {
         bits: 8,
         group_size: 64,
         mixed_bit: None,
@@ -343,7 +343,7 @@ fn gemma4_rejects_quantized_kv_cache_in_run_native_inference_with_ple() {
         pmetal_runtime::decode::SamplingParams::new(0.0),
         None,
         Some(qcfg),
-        pmetal_runtime::gemma4_native::Gemma4NativeLoadOptions::default(),
+        pmetal_native_models::gemma4_native::Gemma4NativeLoadOptions::default(),
         |_| true,
     )
     .err()

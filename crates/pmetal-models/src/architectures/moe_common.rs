@@ -2,13 +2,13 @@
 //!
 //! Unifies routing overrides (`top_k`, `norm_rescale`, `residency_bias`),
 //! `e_score_correction_bias` support, sigmoid / grouped top-k (`n_group`,
-//! `topk_group`) delegation to [`pmetal_runtime::deepseek_native::DeepseekRouting`],
+//! `topk_group`) delegation to [`pmetal_native_models::deepseek_native::DeepseekRouting`],
 //! dtype-safe `routed_scaling_factor`, and `Dense`/`MoE` enum parameter traits
 //! across `step5`, `flint`, `minimax_m3`, `minicpm5_moe`, `glm4_moe`, and
 //! `lfm2_moe`.
 
 use pmetal_runtime::compat::{Array, Dtype, Exception, Param, nn};
-use pmetal_runtime::deepseek_native::{DeepseekRouting, ScoringFunc, TopkMethod};
+use pmetal_native_models::deepseek_native::{DeepseekRouting, ScoringFunc, TopkMethod};
 use pmetal_runtime::impl_module_params;
 
 use crate::common::SwiGluMlp;
@@ -261,7 +261,7 @@ impl MoeRouterHelper {
                 .map(|b| b.as_dtype(f32_dtype));
 
             // Grouped sigmoid routing (GLM-4.5/4.6/4.7, DeepSeek V3, MiniCPM5-MoE)
-            // shares `pmetal_runtime::deepseek_native::DeepseekRouting` directly.
+            // shares `pmetal_native_models::deepseek_native::DeepseekRouting` directly.
             let has_residency = residency_bias > 0.0 && resident_mask.is_some();
             if self.n_group > 1 && !has_residency {
                 let routing = DeepseekRouting {

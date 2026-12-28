@@ -5,8 +5,8 @@
 //! strictly along its ancestor chain (`parents[t]`, topological order with
 //! `parents[0] == -1`). These kernels evaluate the entire tree in one Metal
 //! dispatch while storing branch intermediate GDN states in threadgroup SRAM,
-//! leaving the pre-tree cache untouched until [`crate::qwen3_native::commit_tree_gdn`]
-//! advances only along the accepted path.
+//! leaving the pre-tree cache untouched until the caller commits only along the
+//! accepted path.
 
 use crate::InlineArray;
 use crate::compat::{Dtype, ops};
@@ -181,7 +181,7 @@ fn validate_tree_parents(parents: &[i32], n: usize, op: &str) -> RuntimeResult<(
 /// * `weight`: `[cd, ck, 1]` depthwise conv weights
 /// * `parents`: `[n]` int32 topological parent indices (`parents[0] == -1`,
 ///   `0 <= parents[i] < i` for `i > 0`)
-pub(crate) fn conv1d_tree_silu(
+pub fn conv1d_tree_silu(
     conv_state: &InlineArray,
     qkv: &InlineArray,
     weight: &InlineArray,
@@ -322,7 +322,7 @@ fn conv1d_tree_silu_fallback(
 /// * `beta`: `[1, N, Hv]`
 /// * `state_in`: `[1, Hv, Dv, Dk]`
 /// * `parents`: `[N]` int32 (`parents[0] == -1`, `0 <= parents[i] < i`)
-pub(crate) fn gdn_tree_verify(
+pub fn gdn_tree_verify(
     q: &InlineArray,
     k: &InlineArray,
     v: &InlineArray,

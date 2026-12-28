@@ -1,0 +1,40 @@
+[package]
+name = "pmetal-native-models"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://epistates.github.io/pmetal/pmetal_native_models/"
+description = "Compiled fast-path native LLM inference engines (Qwen3/3.5, Gemma 4, DeepSeek, GPT-OSS, Llama 4) over pmetal-runtime"
+readme = "README.md"
+keywords = ["llm", "inference", "apple-silicon", "mlx", "metal"]
+categories = ["science", "hardware-support"]
+
+[dependencies]
+pmetal-runtime = { workspace = true }
+half = { workspace = true }
+rand = { workspace = true }
+safetensors = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+pmetal-runtime = { workspace = true, features = ["strict-errors"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
+
+[[example]]
+name = "native_generate"
+
+[[example]]
+name = "native_prefill_bench"
+
+[[example]]
+name = "native_qwen35"
+
+[package.metadata.docs.rs]
+targets = ["aarch64-apple-darwin"]

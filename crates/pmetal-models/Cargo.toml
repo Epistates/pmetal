@@ -17,6 +17,7 @@ exclude = ["tests/"]
 
 [dependencies]
 pmetal-runtime = { workspace = true }
+pmetal-native-models = { workspace = true }
 pmetal-core = { workspace = true, features = ["torch"] }
 pmetal-data = { workspace = true, default-features = false, features = ["runtime"] }
 pmetal-gguf = { workspace = true }

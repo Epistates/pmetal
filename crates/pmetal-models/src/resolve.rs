@@ -493,7 +493,7 @@ mod tests {
     /// the same types.
     #[test]
     fn the_native_qwen35_engine_and_the_dispatcher_name_the_same_types() {
-        use pmetal_runtime::qwen3_native::family::is_qwen35_family;
+        use pmetal_native_models::qwen3_native::family::is_qwen35_family;
         for &(name, arch) in supported_model_types() {
             assert_eq!(
                 is_qwen35_family(name),

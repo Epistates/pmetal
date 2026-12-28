@@ -59,7 +59,7 @@ const SOURCE: &str = r#"
     for (uint i = 0; i < 32; ++i) next_state[base+i] = mem[i];
 "#;
 
-pub(crate) fn prefill(
+pub fn prefill(
     q: &InlineArray,
     k: &InlineArray,
     v: &InlineArray,

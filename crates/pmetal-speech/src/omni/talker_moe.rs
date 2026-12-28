@@ -1,6 +1,6 @@
 //! Omni Talker decoder supporting both dense (`Qwen3Layer`) and MoE
 //! (`Qwen3MoEDecoderLayer`) backbones, Thinker-to-Talker projection, and
-//! multi-codebook residual prediction via [`CodePredictor`].
+//! multi-codebook residual prediction via `CodePredictor`.
 
 use super::config::OmniTalkerConfig;
 use crate::error::{Result, SpeechError};
@@ -51,7 +51,7 @@ impl OmniTalkerLayer {
 /// The Omni Talker: projects Thinker hidden states and text embeddings into the
 /// speech decoder width, runs dense or MoE transformer layers to emit the
 /// first RVQ codebook logits, and predicts remaining codebooks with
-/// [`CodePredictor`].
+/// `CodePredictor`.
 #[derive(Debug)]
 pub struct OmniTalker {
     /// Talker decoder layers (dense or MoE).
@@ -146,7 +146,7 @@ impl OmniTalker {
         )
     }
 
-    /// Allocate a fresh KV cache for a single frame of [`CodePredictor`].
+    /// Allocate a fresh KV cache for a single frame of `CodePredictor`.
     pub fn new_predictor_cache(&self, dtype: Dtype) -> KVCache {
         let decoder = self.config.predictor_decoder_config();
         CodePredictor::new_cache_for(&decoder, self.config.num_code_groups as usize, dtype)

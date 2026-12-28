@@ -5678,6 +5678,7 @@ dependencies = [
  "pmetal-metal",
  "pmetal-models",
  "pmetal-music",
+ "pmetal-native-models",
  "pmetal-runtime",
  "pmetal-serve",
  "pmetal-speech",
@@ -5974,6 +5975,7 @@ dependencies = [
  "pmetal-data",
  "pmetal-gguf",
  "pmetal-metal",
+ "pmetal-native-models",
  "pmetal-runtime",
  "safetensors",
  "serde",
@@ -6004,6 +6006,20 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tokenizers 1.0.1",
+ "tracing",
+]
+
+[[package]]
+name = "pmetal-native-models"
+version = "0.10.0"
+dependencies = [
+ "half",
+ "pmetal-runtime",
+ "rand 0.10.5",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tracing",
 ]
 

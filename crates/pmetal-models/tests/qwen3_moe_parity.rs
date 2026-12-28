@@ -27,7 +27,7 @@ use pmetal_cache::test_utils::{
 };
 use pmetal_runtime::compat::{Array, ops::slice_axis};
 use pmetal_runtime::decode::{prefill_last_logits, prompt_tokens_to_input};
-use pmetal_runtime::qwen3_native::{
+use pmetal_native_models::qwen3_native::{
     NativeCache, forward_step, forward_step_last, load_config, load_model,
 };
 use serial_test::serial;

@@ -967,7 +967,8 @@ mod tests {
             "vision_tower.encoder.layers.0.self_attn.q_proj": {"group_size": 64, "bits": 8},
         });
         let q = MlxQuantization::from_json(&block, |p| {
-            crate::gemma4_native::normalize_checkpoint_key(p)
+            p.strip_prefix("language_model.")
+                .map(str::to_owned)
         })
         .expect("block parses");
 

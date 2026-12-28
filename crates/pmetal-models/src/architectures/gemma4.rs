@@ -346,12 +346,12 @@ impl Gemma4Config {
     }
 
     /// Layer `layer_idx`'s rotation, resolved the way the native engine
-    /// resolves it ([`pmetal_runtime::gemma4_native::gemma4_layer_rope`]):
+    /// resolves it ([`pmetal_native_models::gemma4_native::gemma4_layer_rope`]):
     /// an unsupported `rope_type` is an error naming it.
     pub fn layer_rope(
         &self,
         layer_idx: usize,
-    ) -> Result<pmetal_runtime::gemma4_native::Gemma4LayerRope, Exception> {
+    ) -> Result<pmetal_native_models::gemma4_native::Gemma4LayerRope, Exception> {
         let is_full = self.is_full_attention(layer_idx);
         let (default_base, default_frac) = if is_full {
             (default_rope_theta_global(), 0.25)
@@ -365,7 +365,7 @@ impl Gemma4Config {
                 &rp.sliding_attention
             }
         });
-        pmetal_runtime::gemma4_native::gemma4_layer_rope(
+        pmetal_native_models::gemma4_native::gemma4_layer_rope(
             self.layer_head_dim(layer_idx),
             cfg.and_then(|c| c.rope_type.as_deref()),
             cfg.and_then(|c| c.rope_theta).unwrap_or(default_base),
@@ -2239,7 +2239,7 @@ fn fuse_stacked_experts(weights: &mut HashMap<String, Array>) {
 ///
 /// Keys arrive in any of the released layouts and are normalised onto the bare
 /// `model.*` text tower by
-/// [`pmetal_runtime::gemma4_native::normalize_checkpoint_key`]; vision and
+/// [`pmetal_native_models::gemma4_native::normalize_checkpoint_key`]; vision and
 /// audio weights are skipped. Experts may be fused (`gate_up_proj`) or stacked
 /// per projection (`switch_glu`).
 ///
@@ -2254,12 +2254,12 @@ pub fn load_gemma4_weights(
     let mut report = LoadReport::default();
 
     // Strip the multimodal prefix + skip vision / audio tower entries. The
-    // rule lives in `pmetal_runtime::gemma4_native` so the native engine and
+    // rule lives in `pmetal_native_models::gemma4_native` so the native engine and
     // this loader accept exactly the same set of checkpoints.
     let mut normalized: HashMap<String, Array> = raw_weights
         .iter()
         .filter_map(|(key, value)| {
-            pmetal_runtime::gemma4_native::normalize_checkpoint_key(key)
+            pmetal_native_models::gemma4_native::normalize_checkpoint_key(key)
                 .map(|stripped| (stripped, value.clone()))
         })
         .collect();

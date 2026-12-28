@@ -26,7 +26,7 @@ use pmetal_cache::test_utils::{cosine_similarity_flat, max_abs_diff, max_abs_val
 use pmetal_models::DynamicModel;
 use pmetal_runtime::compat::{Array, Dtype, ops::slice_axis};
 use pmetal_runtime::decode::prompt_tokens_to_input;
-use pmetal_runtime::qwen3_native::{NativeCache, forward_step_last, load_config, load_model};
+use pmetal_native_models::qwen3_native::{NativeCache, forward_step_last, load_config, load_model};
 
 const PROMPT: [u32; 16] = [
     785, 6722, 315, 9625, 374, 12095, 13, 576, 6722, 315, 9856, 374, 19846, 13, 576, 6722,

@@ -25,7 +25,7 @@ pub(super) fn qwen_vl_text_key(key: &str) -> Option<String> {
     {
         return None;
     }
-    Some(pmetal_runtime::qwen3_native::family::canonical_checkpoint_key(key))
+    Some(pmetal_native_models::qwen3_native::family::canonical_checkpoint_key(key))
 }
 
 pub(super) fn has_vision_config(config_content: &str) -> bool {

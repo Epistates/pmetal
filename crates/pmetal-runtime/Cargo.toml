@@ -15,11 +15,11 @@ links = "pmetal_runtime"
 
 [features]
 experimental-plugins = []
-default = ["accelerate", "metal", "native-models"]
+default = ["accelerate", "metal"]
 accelerate = []
 metal = []
-# Compiled fast-path native LLM engines (Qwen3, Gemma 4, DeepSeek, GPT-OSS, Llama 4).
-# Pure tensor-runtime consumers can disable this via `--no-default-features --features accelerate,metal`.
+# Deprecated no-op kept for backwards CLI/feature compatibility; the compiled
+# native LLM engines now live in the dedicated `pmetal-native-models` crate.
 native-models = []
 # Tests only: a bridge op whose C++ side throws panics the calling thread at
 # that op, naming it, instead of handing back a placeholder array for the
@@ -65,18 +65,6 @@ sha2 = { workspace = true }
 # quantization modules remain `unsafe`-free by construction.
 [lints]
 workspace = true
-
-[[example]]
-name = "native_generate"
-required-features = ["native-models"]
-
-[[example]]
-name = "native_prefill_bench"
-required-features = ["native-models"]
-
-[[example]]
-name = "native_qwen35"
-required-features = ["native-models"]
 
 [[test]]
 name = "integration"

@@ -84,7 +84,13 @@ pub mod offload_plan;
 /// GPT-OSS, Llama 4) exposed alongside `architectures` / `DynamicModel` so
 /// `pmetal-models` serves as the single canonical model-layer entry point.
 pub mod native {
-    pub use pmetal_runtime::native::*;
+    pub use pmetal_native_models::{
+        checkpoint, deepseek, gemma4, generate, gpt_oss, llama4, qwen3,
+    };
+    pub use pmetal_runtime::{
+        native_common as common, native_loader as loader, native_moe as moe,
+        native_weight as weight,
+    };
 }
 pub mod ollama;
 pub mod pack_experts;

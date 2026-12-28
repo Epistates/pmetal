@@ -148,7 +148,7 @@ fn dynamic_qwen3_yarn_matches_transformers() {
 fn native_qwen3_yarn_chunked_prefill_matches_transformers() {
     use pmetal_cache::test_utils::to_f32_vec_eval;
     use pmetal_runtime::decode::{prefill_last_logits, prompt_tokens_to_input};
-    use pmetal_runtime::qwen3_native::{NativeCache, forward_step_last, load_config, load_model};
+    use pmetal_native_models::qwen3_native::{NativeCache, forward_step_last, load_config, load_model};
 
     let fx = checkpoint();
     let config = load_config(fx.path()).expect("native config parses");
@@ -195,7 +195,7 @@ fn native_qwen3_yarn_chunked_prefill_matches_transformers() {
 #[test]
 #[serial]
 fn native_qwen3_yarn_matches_transformers() {
-    use pmetal_runtime::qwen3_native::{NativeCache, forward_step_hidden, load_config, load_model};
+    use pmetal_native_models::qwen3_native::{NativeCache, forward_step_hidden, load_config, load_model};
 
     let fx = checkpoint();
     let config = load_config(fx.path()).expect("native config parses");

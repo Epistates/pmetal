@@ -63,10 +63,8 @@ mod codebook_kernel;
 pub mod exlr8_kernel;
 pub mod external_linear;
 pub mod gdn_chunk_kernel;
-#[cfg(feature = "native-models")]
-mod gdn_packed;
-#[cfg(feature = "native-models")]
-pub(crate) mod gdn_tree_kernel;
+pub mod gdn_packed;
+pub mod gdn_tree_kernel;
 pub mod hadamard;
 pub mod lora_bgmv_kernel;
 pub mod ngram_hash_kernel;
@@ -93,39 +91,9 @@ pub mod turboquant_dispatch;
 pub mod native_weight;
 pub use native_weight::{EmbeddingWeight, LayerWeight, QuantParams};
 
-#[cfg(feature = "native-models")]
-pub mod native_checkpoint;
 pub mod native_common;
 pub mod native_loader;
-#[cfg(feature = "native-models")]
 pub mod native_moe;
-
-#[cfg(feature = "native-models")]
-pub mod deepseek_native;
-#[cfg(feature = "native-models")]
-pub mod gemma4_native;
-#[cfg(feature = "native-models")]
-pub mod gpt_oss_native;
-#[cfg(feature = "native-models")]
-pub mod llama4_native;
-#[cfg(feature = "native-models")]
-pub mod qwen3_native;
-
-/// Unified facade grouping all compiled fast-path native inference engines and
-/// shared weight/cache helpers under one namespace (`pmetal_runtime::native::*`).
-#[cfg(feature = "native-models")]
-pub mod native {
-    pub use crate::deepseek_native as deepseek;
-    pub use crate::gemma4_native as gemma4;
-    pub use crate::gpt_oss_native as gpt_oss;
-    pub use crate::llama4_native as llama4;
-    pub use crate::native_checkpoint as checkpoint;
-    pub use crate::native_common as common;
-    pub use crate::native_loader as loader;
-    pub use crate::native_moe as moe;
-    pub use crate::native_weight as weight;
-    pub use crate::qwen3_native as qwen3;
-}
 
 #[cfg(test)]
 mod f64_reference;

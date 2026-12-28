@@ -81,7 +81,6 @@ bridge_extern! {
         scale: f32,
         offset_arr: *const RawBuf,
     );
-    #[cfg(feature = "native-models")]
     pub(super) fn mlx_inline_cached_causal(dst: *mut RawBuf, q: *const RawBuf, k: *const RawBuf, v: *const RawBuf, scale: f32);
     pub(super) fn mlx_inline_sdpa_window(
         dst: *mut RawBuf,

@@ -2,7 +2,7 @@
 //! hybrid KDA + MLA + MoE models (with optional Block AttnRes and MoonViT).
 
 use pmetal_runtime::compat::Exception;
-use pmetal_runtime::deepseek_native::{ScoringFunc, TopkMethod};
+use pmetal_native_models::deepseek_native::{ScoringFunc, TopkMethod};
 use serde::{Deserialize, Serialize};
 
 use crate::architectures::deepseek::DeepSeekConfig;

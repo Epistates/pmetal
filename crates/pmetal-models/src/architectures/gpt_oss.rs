@@ -29,7 +29,7 @@ use pmetal_runtime::impl_module_params;
 use crate::checkpointing::checkpointed_layer;
 use crate::common::windowed_mask;
 use crate::fp8_utils::dequantize_fp8_weight_for_compute;
-use pmetal_runtime::gpt_oss_native::{GptOssExperts, glu, route_logits};
+use pmetal_native_models::gpt_oss_native::{GptOssExperts, glu, route_logits};
 use pmetal_runtime::native_weight::LayerWeight;
 
 /// gpt-oss's GLU slope, `gate · σ(1.702 · gate)`.
@@ -274,7 +274,7 @@ impl GptOssConfig {
         let rope_scaling = match &self.rope_scaling {
             Some(rs) => serde_json::to_value(rs)
                 .map_err(|e| Exception::custom(format!("gpt_oss rope_scaling: {e}")))?,
-            None => pmetal_runtime::gpt_oss_native::default_rope_scaling(),
+            None => pmetal_native_models::gpt_oss_native::default_rope_scaling(),
         };
         crate::common::rotary_embedding(
             &self.model_type,

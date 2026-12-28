@@ -33,9 +33,9 @@ distributed = ["dep:pmetal-distributed", "pmetal-distributed/tensor-parallel", "
 # Runtime-dependent crates
 runtime = ["dep:pmetal-runtime", "core", "metal"]
 cache = ["dep:pmetal-cache", "runtime"]
-models = ["dep:pmetal-models", "core", "gguf", "metal", "runtime", "cache"]
-# Native-only: inference through pmetal-runtime alone, without pmetal-cache or pmetal-models
-native-only = ["runtime"]
+models = ["dep:pmetal-models", "dep:pmetal-native-models", "core", "gguf", "metal", "runtime", "cache"]
+# Native-only: inference through pmetal-runtime + pmetal-native-models alone, without pmetal-cache or pmetal-models
+native-only = ["runtime", "dep:pmetal-native-models"]
 lora = ["dep:pmetal-lora", "core", "gguf", "metal", "runtime", "cache", "models"]
 data = ["dep:pmetal-data", "core", "runtime"]
 trainer = ["dep:pmetal-trainer", "core", "runtime", "cache", "metal", "lora", "models", "data", "distill"]
@@ -99,6 +99,7 @@ pmetal-hub = { workspace = true, optional = true }
 pmetal-distributed = { workspace = true, optional = true }
 pmetal-cache = { workspace = true, optional = true }
 pmetal-models = { workspace = true, optional = true }
+pmetal-native-models = { workspace = true, optional = true }
 pmetal-runtime = { workspace = true, optional = true }
 pmetal-lora = { workspace = true, optional = true }
 pmetal-data = { workspace = true, optional = true }

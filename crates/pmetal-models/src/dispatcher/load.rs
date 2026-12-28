@@ -535,7 +535,7 @@ impl DynamicModel {
                 }
                 // Only V3's bias-corrected routing selects on the bias; V2
                 // checkpoints do not carry one and the router never reads it.
-                if config.routing().method != pmetal_runtime::deepseek_native::TopkMethod::NoauxTc {
+                if config.routing().method != pmetal_native_models::deepseek_native::TopkMethod::NoauxTc {
                     policy.unloaded_params.push(Exemption::new(
                         "*.mlp.gate.e_score_correction_bias",
                         "this routing method selects experts on the scores alone, with no bias",
@@ -1241,7 +1241,7 @@ impl DynamicModel {
                         ple_dir,
                         &ple_candidates,
                         out_dtype,
-                        pmetal_runtime::gemma4_native::normalize_checkpoint_key,
+                        pmetal_native_models::gemma4_native::normalize_checkpoint_key,
                     )
                     .map_err(|e| Exception::custom(e.to_string()))?
                     .ok_or_else(|| {

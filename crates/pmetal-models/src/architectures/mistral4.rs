@@ -4,11 +4,11 @@
 //! and Mistral-Large-4-style (cross-layer KV/index sharing + Pixtral vision):
 //! - Unwraps `text_config` + `vision_config` (`PixtralVisionConfig`) +
 //!   `spatial_merge_size` + `image_token_index` + `projector_hidden_act`
-//! - Uses [`DeepSeekAttention`] (MLA + optional [`DeepseekSparseIndexer`] +
+//! - Uses [`DeepSeekAttention`] (MLA + optional [`crate::architectures::deepseek::DeepseekSparseIndexer`] +
 //!   optional cross-layer KV/index sharing + YaRN / `llama_4_scaling_beta`
 //!   attention temperature scaling), or [`GqaAttention`] fallback when
 //!   `kv_lora_rank` is absent
-//! - Uses [`DeepSeekMoE`] (`SwitchMlp`, [`impl_moe_offloadable!`]) + optional
+//! - Uses [`DeepSeekMoE`] (`SwitchMlp`, `impl_moe_offloadable!`) + optional
 //!   dense prefix layers
 //! - Lazily attaches [`PixtralVisionModel`] and [`Mistral3MultiModalProjector`]
 //!   reused directly from `pixtral_vision.rs`.
@@ -19,7 +19,7 @@ use pmetal_cache::kv_cache::{KVCache, KVCacheConfig};
 use pmetal_runtime::compat::{
     Array, Exception, ModuleParamMut, ModuleParamRef, ModuleParameters, VisitLinears, nn,
 };
-use pmetal_runtime::deepseek_native::{ScoringFunc, TopkMethod};
+use pmetal_native_models::deepseek_native::{ScoringFunc, TopkMethod};
 use pmetal_runtime::impl_module_params;
 use pmetal_runtime::rope::RopeConfig;
 use serde::{Deserialize, Serialize};

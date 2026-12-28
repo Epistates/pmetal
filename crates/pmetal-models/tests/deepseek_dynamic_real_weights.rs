@@ -28,7 +28,7 @@ use pmetal_models::architectures::deepseek::{DeepSeek, DeepSeekConfig};
 use pmetal_models::loader::experts::stack_experts;
 use pmetal_models::loader::load_weights;
 use pmetal_runtime::compat::{Array, Dtype, ModuleParametersExt};
-use pmetal_runtime::deepseek_native::{NativeCache, forward_step, load_config, load_model};
+use pmetal_native_models::deepseek_native::{NativeCache, forward_step, load_config, load_model};
 use serial_test::serial;
 
 fn drain(op: &str) {

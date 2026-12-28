@@ -360,7 +360,7 @@ pub fn load_native_runtime_info(
     let info = match arch {
         NativeArch::Qwen3 => {
             let config =
-                pmetal_runtime::qwen3_native::load_config(model_path).map_err(|e| e.to_string())?;
+                pmetal_native_models::qwen3_native::load_config(model_path).map_err(|e| e.to_string())?;
             NativeRuntimeInfo::uniform(
                 arch,
                 config.num_hidden_layers as usize,
@@ -372,7 +372,7 @@ pub fn load_native_runtime_info(
         }
         NativeArch::Qwen3_5 => {
             let config =
-                pmetal_runtime::qwen3_native::load_config(model_path).map_err(|e| e.to_string())?;
+                pmetal_native_models::qwen3_native::load_config(model_path).map_err(|e| e.to_string())?;
             let total_layers = config.num_hidden_layers as usize;
             let attn_layers = (0..total_layers)
                 .filter(|&i| !config.is_linear_layer(i))
@@ -394,7 +394,7 @@ pub fn load_native_runtime_info(
             }
         }
         NativeArch::Llama4 => {
-            let config = pmetal_runtime::llama4_native::load_config(model_path)
+            let config = pmetal_native_models::llama4_native::load_config(model_path)
                 .map_err(|e| e.to_string())?;
             NativeRuntimeInfo::uniform(
                 arch,
@@ -406,7 +406,7 @@ pub fn load_native_runtime_info(
             )
         }
         NativeArch::DeepSeek => {
-            let config = pmetal_runtime::deepseek_native::load_config(model_path)
+            let config = pmetal_native_models::deepseek_native::load_config(model_path)
                 .map_err(|e| e.to_string())?;
             // MLA caches the compressed latent `[B, 1, T, kv_lora_rank]` and
             // positional key `[B, 1, T, qk_rope_head_dim]`, not expanded MHA K/V.
@@ -420,7 +420,7 @@ pub fn load_native_runtime_info(
             )
         }
         NativeArch::GptOss => {
-            let config = pmetal_runtime::gpt_oss_native::load_config(model_path)
+            let config = pmetal_native_models::gpt_oss_native::load_config(model_path)
                 .map_err(|e| e.to_string())?;
             NativeRuntimeInfo::uniform(
                 arch,
@@ -433,7 +433,7 @@ pub fn load_native_runtime_info(
             )
         }
         NativeArch::Gemma4 => {
-            let config = pmetal_runtime::gemma4_native::load_config(model_path)
+            let config = pmetal_native_models::gemma4_native::load_config(model_path)
                 .map_err(|e| e.to_string())?;
             let total_layers = config.num_hidden_layers as usize;
             let full_layers = (0..total_layers)
@@ -508,32 +508,32 @@ pub struct BenchmarkTrialMetrics {
 #[allow(clippy::large_enum_variant)]
 pub enum LoadedNativeModel {
     Qwen3 {
-        config: pmetal_runtime::qwen3_native::Qwen3Config,
-        weights: pmetal_runtime::qwen3_native::NativeWeights,
+        config: pmetal_native_models::qwen3_native::Qwen3Config,
+        weights: pmetal_native_models::qwen3_native::NativeWeights,
     },
     Llama4 {
-        config: pmetal_runtime::llama4_native::Llama4Config,
-        weights: pmetal_runtime::llama4_native::NativeWeights,
+        config: pmetal_native_models::llama4_native::Llama4Config,
+        weights: pmetal_native_models::llama4_native::NativeWeights,
     },
     DeepSeek {
-        config: pmetal_runtime::deepseek_native::DeepSeekConfig,
-        weights: pmetal_runtime::deepseek_native::NativeWeights,
+        config: pmetal_native_models::deepseek_native::DeepSeekConfig,
+        weights: pmetal_native_models::deepseek_native::NativeWeights,
     },
     GptOss {
-        config: pmetal_runtime::gpt_oss_native::GptOssConfig,
-        weights: pmetal_runtime::gpt_oss_native::NativeWeights,
+        config: pmetal_native_models::gpt_oss_native::GptOssConfig,
+        weights: pmetal_native_models::gpt_oss_native::NativeWeights,
     },
     Gemma4 {
-        config: pmetal_runtime::gemma4_native::Gemma4Config,
-        weights: pmetal_runtime::gemma4_native::NativeWeights,
+        config: pmetal_native_models::gemma4_native::Gemma4Config,
+        weights: pmetal_native_models::gemma4_native::NativeWeights,
     },
 }
 
 /// Load native engine weights once for reuse across multiple turns.
 pub fn load_native_model(
     model_path: &Path,
-    quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
-    ple_options: pmetal_runtime::gemma4_native::Gemma4NativeLoadOptions,
+    quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
+    ple_options: pmetal_native_models::gemma4_native::Gemma4NativeLoadOptions,
 ) -> Result<(LoadedNativeModel, Duration), String> {
     let arch = detect_arch(model_path)
         .ok_or_else(|| "unsupported architecture for native inference".to_string())?;
@@ -548,36 +548,36 @@ pub fn load_native_model(
     let loaded = match arch {
         NativeArch::Qwen3 | NativeArch::Qwen3_5 => {
             let config =
-                pmetal_runtime::qwen3_native::load_config(model_path).map_err(|e| e.to_string())?;
+                pmetal_native_models::qwen3_native::load_config(model_path).map_err(|e| e.to_string())?;
             let weights =
                 load_qwen3_weights(model_path, &config, quant_config).map_err(|e| e.to_string())?;
             LoadedNativeModel::Qwen3 { config, weights }
         }
         NativeArch::Llama4 => {
-            let config = pmetal_runtime::llama4_native::load_config(model_path)
+            let config = pmetal_native_models::llama4_native::load_config(model_path)
                 .map_err(|e| e.to_string())?;
-            let weights = pmetal_runtime::llama4_native::load_model(model_path, &config)
+            let weights = pmetal_native_models::llama4_native::load_model(model_path, &config)
                 .map_err(|e| e.to_string())?;
             LoadedNativeModel::Llama4 { config, weights }
         }
         NativeArch::DeepSeek => {
-            let config = pmetal_runtime::deepseek_native::load_config(model_path)
+            let config = pmetal_native_models::deepseek_native::load_config(model_path)
                 .map_err(|e| e.to_string())?;
-            let weights = pmetal_runtime::deepseek_native::load_model(model_path, &config)
+            let weights = pmetal_native_models::deepseek_native::load_model(model_path, &config)
                 .map_err(|e| e.to_string())?;
             LoadedNativeModel::DeepSeek { config, weights }
         }
         NativeArch::GptOss => {
-            let config = pmetal_runtime::gpt_oss_native::load_config(model_path)
+            let config = pmetal_native_models::gpt_oss_native::load_config(model_path)
                 .map_err(|e| e.to_string())?;
-            let weights = pmetal_runtime::gpt_oss_native::load_model(model_path, &config)
+            let weights = pmetal_native_models::gpt_oss_native::load_model(model_path, &config)
                 .map_err(|e| e.to_string())?;
             LoadedNativeModel::GptOss { config, weights }
         }
         NativeArch::Gemma4 => {
-            let config = pmetal_runtime::gemma4_native::load_config(model_path)
+            let config = pmetal_native_models::gemma4_native::load_config(model_path)
                 .map_err(|e| e.to_string())?;
-            let weights = pmetal_runtime::gemma4_native::load_model_with_options(
+            let weights = pmetal_native_models::gemma4_native::load_model_with_options(
                 model_path,
                 &config,
                 &ple_options,
@@ -605,13 +605,13 @@ pub fn run_loaded_native_inference(
     max_tokens: usize,
     params: pmetal_runtime::decode::SamplingParams,
     turboquant: Option<TurboQuantConfig>,
-    quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
+    quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
     mut on_token: impl FnMut(u32) -> bool,
 ) -> Result<NativeGenerationOutput, String> {
     match model {
         LoadedNativeModel::Qwen3 { weights, .. } => {
             let mut cache = build_qwen3_cache_with_quant(weights, turboquant, quant_config);
-            let (first_tok, sampler) = pmetal_runtime::qwen3_native::try_prefill_first_token(
+            let (first_tok, sampler) = pmetal_native_models::qwen3_native::try_prefill_first_token(
                 weights, &mut cache, input_ids, params,
             )
             .map_err(|e| e.to_string())?;
@@ -622,7 +622,7 @@ pub fn run_loaded_native_inference(
                 Duration::ZERO,
                 &mut on_token,
                 |cb| {
-                    pmetal_runtime::qwen3_native::try_generate(
+                    pmetal_native_models::qwen3_native::try_generate(
                         weights,
                         &mut cache,
                         first_tok,
@@ -636,7 +636,7 @@ pub fn run_loaded_native_inference(
         }
         LoadedNativeModel::Llama4 { weights, .. } => {
             let mut cache = build_llama4_cache(weights, turboquant, quant_config);
-            let (first_tok, sampler) = pmetal_runtime::llama4_native::prefill_first_token(
+            let (first_tok, sampler) = pmetal_native_models::llama4_native::prefill_first_token(
                 weights, &mut cache, input_ids, params,
             );
             finish_with_bridge_generate(
@@ -646,7 +646,7 @@ pub fn run_loaded_native_inference(
                 Duration::ZERO,
                 &mut on_token,
                 |cb| {
-                    pmetal_runtime::llama4_native::try_generate(
+                    pmetal_native_models::llama4_native::try_generate(
                         weights,
                         &mut cache,
                         first_tok,
@@ -663,8 +663,8 @@ pub fn run_loaded_native_inference(
                 return Err("TurboQuant native cache is not yet supported for DeepSeek".to_string());
             }
             let mut cache =
-                pmetal_runtime::deepseek_native::NativeCache::new_with_quant(weights, quant_config);
-            let (first_tok, sampler) = pmetal_runtime::deepseek_native::prefill_first_token(
+                pmetal_native_models::deepseek_native::NativeCache::new_with_quant(weights, quant_config);
+            let (first_tok, sampler) = pmetal_native_models::deepseek_native::prefill_first_token(
                 weights, &mut cache, input_ids, params,
             );
             finish_with_bridge_generate(
@@ -674,7 +674,7 @@ pub fn run_loaded_native_inference(
                 Duration::ZERO,
                 &mut on_token,
                 |cb| {
-                    pmetal_runtime::deepseek_native::try_generate(
+                    pmetal_native_models::deepseek_native::try_generate(
                         weights,
                         &mut cache,
                         first_tok,
@@ -688,11 +688,11 @@ pub fn run_loaded_native_inference(
         }
         LoadedNativeModel::GptOss { weights, .. } => {
             let mut cache = if let Some(tq) = turboquant {
-                pmetal_runtime::gpt_oss_native::NativeCache::new_with_turboquant(weights, tq)
+                pmetal_native_models::gpt_oss_native::NativeCache::new_with_turboquant(weights, tq)
             } else {
-                pmetal_runtime::gpt_oss_native::NativeCache::new_with_quant(weights, quant_config)
+                pmetal_native_models::gpt_oss_native::NativeCache::new_with_quant(weights, quant_config)
             };
-            let (first_tok, sampler) = pmetal_runtime::gpt_oss_native::prefill_first_token(
+            let (first_tok, sampler) = pmetal_native_models::gpt_oss_native::prefill_first_token(
                 weights, &mut cache, input_ids, params,
             );
             finish_with_bridge_generate(
@@ -702,7 +702,7 @@ pub fn run_loaded_native_inference(
                 Duration::ZERO,
                 &mut on_token,
                 |cb| {
-                    pmetal_runtime::gpt_oss_native::try_generate(
+                    pmetal_native_models::gpt_oss_native::try_generate(
                         weights,
                         &mut cache,
                         first_tok,
@@ -723,8 +723,8 @@ pub fn run_loaded_native_inference(
                     "Quantized KV cache is not supported for Gemma4 native inference".to_string(),
                 );
             }
-            let mut cache = pmetal_runtime::gemma4_native::build_cache(weights, config);
-            let (first_tok, sampler) = pmetal_runtime::gemma4_native::prefill_first_token(
+            let mut cache = pmetal_native_models::gemma4_native::build_cache(weights, config);
+            let (first_tok, sampler) = pmetal_native_models::gemma4_native::prefill_first_token(
                 weights, &mut cache, input_ids, params,
             );
             finish_with_bridge_generate(
@@ -734,7 +734,7 @@ pub fn run_loaded_native_inference(
                 Duration::ZERO,
                 &mut on_token,
                 |cb| {
-                    pmetal_runtime::gemma4_native::try_generate(
+                    pmetal_native_models::gemma4_native::try_generate(
                         weights,
                         config,
                         &mut cache,
@@ -782,7 +782,7 @@ pub fn run_native_inference_ext(
     max_tokens: usize,
     params: pmetal_runtime::decode::SamplingParams,
     turboquant: Option<TurboQuantConfig>,
-    quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
+    quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
     on_token: impl FnMut(u32) -> bool,
 ) -> Result<NativeGenerationOutput, String> {
     run_native_inference_with_ple(
@@ -792,7 +792,7 @@ pub fn run_native_inference_ext(
         params,
         turboquant,
         quant_config,
-        pmetal_runtime::gemma4_native::Gemma4NativeLoadOptions::default(),
+        pmetal_native_models::gemma4_native::Gemma4NativeLoadOptions::default(),
         on_token,
     )
 }
@@ -805,8 +805,8 @@ pub fn run_native_inference_with_ple(
     max_tokens: usize,
     params: pmetal_runtime::decode::SamplingParams,
     turboquant: Option<TurboQuantConfig>,
-    quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
-    ple_options: pmetal_runtime::gemma4_native::Gemma4NativeLoadOptions,
+    quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
+    ple_options: pmetal_native_models::gemma4_native::Gemma4NativeLoadOptions,
     mut on_token: impl FnMut(u32) -> bool,
 ) -> Result<NativeGenerationOutput, String> {
     let arch = detect_arch(model_path)
@@ -837,7 +837,7 @@ pub fn run_native_inference_with_ple(
             quant_config,
             &mut on_token,
             |weights, cache, ids, params| {
-                pmetal_runtime::qwen3_native::try_prefill_first_token(weights, cache, ids, params)
+                pmetal_native_models::qwen3_native::try_prefill_first_token(weights, cache, ids, params)
                     .map_err(|e| e.to_string())
             },
         ),
@@ -896,11 +896,11 @@ pub fn run_native_multimodal_inference_ext(
     max_tokens: usize,
     params: pmetal_runtime::decode::SamplingParams,
     turboquant: Option<TurboQuantConfig>,
-    quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
+    quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
     mut on_token: impl FnMut(u32) -> bool,
 ) -> Result<NativeGenerationOutput, String> {
     use pmetal_models::architectures::qwen3_5_vision::Qwen3_5Vision;
-    use pmetal_runtime::qwen3_native;
+    use pmetal_native_models::qwen3_native;
 
     if detect_arch(model_path) != Some(NativeArch::Qwen3_5) {
         return Err("images need a Qwen3.5-family model".into());
@@ -1144,16 +1144,16 @@ fn run_qwen3(
     max_tokens: usize,
     params: pmetal_runtime::decode::SamplingParams,
     turboquant: Option<TurboQuantConfig>,
-    quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
+    quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
     on_token: &mut dyn FnMut(u32) -> bool,
     prefill_first_token: impl Fn(
-        &pmetal_runtime::qwen3_native::NativeWeights,
-        &mut pmetal_runtime::qwen3_native::NativeCache,
+        &pmetal_native_models::qwen3_native::NativeWeights,
+        &mut pmetal_native_models::qwen3_native::NativeCache,
         &[u32],
         pmetal_runtime::decode::SamplingParams,
     ) -> Result<(u32, pmetal_runtime::decode::DecodeSampler), String>,
 ) -> Result<NativeGenerationOutput, String> {
-    use pmetal_runtime::qwen3_native;
+    use pmetal_native_models::qwen3_native;
 
     run_bridge_inference(
         model_path,
@@ -1190,10 +1190,10 @@ fn run_qwen3(
 /// and the QJL matrix are absorbed into them at load.
 fn load_qwen3_weights(
     path: &Path,
-    config: &pmetal_runtime::qwen3_native::Qwen3Config,
-    quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
-) -> Result<pmetal_runtime::qwen3_native::NativeWeights, pmetal_runtime::RuntimeError> {
-    use pmetal_runtime::qwen3_native;
+    config: &pmetal_native_models::qwen3_native::Qwen3Config,
+    quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
+) -> Result<pmetal_native_models::qwen3_native::NativeWeights, pmetal_runtime::RuntimeError> {
+    use pmetal_native_models::qwen3_native;
 
     let mut weights = qwen3_native::load_model(path, config)?;
     // Apply Hadamard preconditioning when affine KV cache quantization is enabled.
@@ -1219,15 +1219,15 @@ fn load_qwen3_weights(
 }
 
 fn build_qwen3_cache_with_quant(
-    weights: &pmetal_runtime::qwen3_native::NativeWeights,
+    weights: &pmetal_native_models::qwen3_native::NativeWeights,
     turboquant: Option<TurboQuantConfig>,
-    quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
-) -> pmetal_runtime::qwen3_native::NativeCache {
+    quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
+) -> pmetal_native_models::qwen3_native::NativeCache {
     let mut cache = match turboquant {
         Some(config) => {
-            pmetal_runtime::qwen3_native::NativeCache::new_with_turboquant(weights, Some(config))
+            pmetal_native_models::qwen3_native::NativeCache::new_with_turboquant(weights, Some(config))
         }
-        None => pmetal_runtime::qwen3_native::NativeCache::new_empty(weights),
+        None => pmetal_native_models::qwen3_native::NativeCache::new_empty(weights),
     };
     // Apply zero-overhead affine quantization config to all KV layers
     if let Some(qcfg) = quant_config {
@@ -1247,10 +1247,10 @@ fn run_gemma4(
     input_ids: &[u32],
     max_tokens: usize,
     params: pmetal_runtime::decode::SamplingParams,
-    ple_options: pmetal_runtime::gemma4_native::Gemma4NativeLoadOptions,
+    ple_options: pmetal_native_models::gemma4_native::Gemma4NativeLoadOptions,
     on_token: &mut dyn FnMut(u32) -> bool,
 ) -> Result<NativeGenerationOutput, String> {
-    use pmetal_runtime::gemma4_native;
+    use pmetal_native_models::gemma4_native;
 
     run_bridge_inference(
         model_path,
@@ -1294,10 +1294,10 @@ pub fn benchmark_native(
     prompt_ids: &[u32],
     generation_tokens: usize,
     turboquant: Option<TurboQuantConfig>,
-    quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
+    quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
     num_trials: usize,
 ) -> Result<Vec<BenchmarkTrialMetrics>, String> {
-    use pmetal_runtime::qwen3_native;
+    use pmetal_native_models::qwen3_native;
 
     check_benchmark_workload(prompt_ids.len(), generation_tokens)?;
     ensure_native_runtime_metal_available()?;
@@ -1330,7 +1330,7 @@ pub fn benchmark_native(
             })
         }
         NativeArch::Llama4 => {
-            use pmetal_runtime::llama4_native;
+            use pmetal_native_models::llama4_native;
             let config = llama4_native::load_config(model_path).map_err(|e| e.to_string())?;
             let weights =
                 llama4_native::load_model(model_path, &config).map_err(|e| e.to_string())?;
@@ -1344,7 +1344,7 @@ pub fn benchmark_native(
             })
         }
         NativeArch::DeepSeek => {
-            use pmetal_runtime::deepseek_native;
+            use pmetal_native_models::deepseek_native;
             let config = deepseek_native::load_config(model_path).map_err(|e| e.to_string())?;
             let weights =
                 deepseek_native::load_model(model_path, &config).map_err(|e| e.to_string())?;
@@ -1358,7 +1358,7 @@ pub fn benchmark_native(
             })
         }
         NativeArch::GptOss => {
-            use pmetal_runtime::gpt_oss_native;
+            use pmetal_native_models::gpt_oss_native;
             let config = gpt_oss_native::load_config(model_path).map_err(|e| e.to_string())?;
             let weights =
                 gpt_oss_native::load_model(model_path, &config).map_err(|e| e.to_string())?;
@@ -1377,7 +1377,7 @@ pub fn benchmark_native(
             })
         }
         NativeArch::Gemma4 => {
-            use pmetal_runtime::gemma4_native;
+            use pmetal_native_models::gemma4_native;
             let config = gemma4_native::load_config(model_path).map_err(|e| e.to_string())?;
             let weights =
                 gemma4_native::load_model(model_path, &config).map_err(|e| e.to_string())?;
@@ -1409,10 +1409,10 @@ fn run_llama4(
     max_tokens: usize,
     params: pmetal_runtime::decode::SamplingParams,
     turboquant: Option<TurboQuantConfig>,
-    quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
+    quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
     on_token: &mut dyn FnMut(u32) -> bool,
 ) -> Result<NativeGenerationOutput, String> {
-    use pmetal_runtime::llama4_native;
+    use pmetal_native_models::llama4_native;
 
     run_bridge_inference(
         model_path,
@@ -1443,11 +1443,11 @@ fn run_llama4(
 }
 
 fn build_llama4_cache(
-    weights: &pmetal_runtime::llama4_native::NativeWeights,
+    weights: &pmetal_native_models::llama4_native::NativeWeights,
     turboquant: Option<TurboQuantConfig>,
-    quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
-) -> pmetal_runtime::llama4_native::NativeCache {
-    use pmetal_runtime::llama4_native;
+    quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
+) -> pmetal_native_models::llama4_native::NativeCache {
+    use pmetal_native_models::llama4_native;
     let mut cache = match turboquant {
         Some(cfg) => llama4_native::NativeCache::new_with_turboquant(weights, Some(cfg)),
         None => llama4_native::NativeCache::new_empty(weights),
@@ -1469,10 +1469,10 @@ fn run_deepseek(
     input_ids: &[u32],
     max_tokens: usize,
     params: pmetal_runtime::decode::SamplingParams,
-    quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
+    quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
     on_token: &mut dyn FnMut(u32) -> bool,
 ) -> Result<NativeGenerationOutput, String> {
-    use pmetal_runtime::deepseek_native;
+    use pmetal_native_models::deepseek_native;
 
     run_bridge_inference(
         model_path,
@@ -1514,10 +1514,10 @@ fn run_gpt_oss(
     max_tokens: usize,
     params: pmetal_runtime::decode::SamplingParams,
     turboquant: Option<TurboQuantConfig>,
-    quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
+    quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
     on_token: &mut dyn FnMut(u32) -> bool,
 ) -> Result<NativeGenerationOutput, String> {
-    use pmetal_runtime::gpt_oss_native;
+    use pmetal_native_models::gpt_oss_native;
 
     run_bridge_inference(
         model_path,

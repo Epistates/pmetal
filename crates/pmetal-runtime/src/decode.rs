@@ -1783,7 +1783,7 @@ pub fn prime_generation<Weights, Cache>(
 
 /// Build the first decode graph. The caller submits it on the session's
 /// stream, choosing checked or unchecked submission.
-pub(crate) fn prepare_generation_sample<Weights, Cache>(
+pub fn prepare_generation_sample<Weights, Cache>(
     weights: &Weights,
     cache: &mut Cache,
     first_token: u32,

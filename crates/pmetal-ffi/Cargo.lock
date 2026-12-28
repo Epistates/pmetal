@@ -1969,12 +1969,26 @@ dependencies = [
  "pmetal-data",
  "pmetal-gguf",
  "pmetal-metal",
+ "pmetal-native-models",
  "pmetal-runtime",
  "safetensors",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "pmetal-native-models"
+version = "0.10.0"
+dependencies = [
+ "half",
+ "pmetal-runtime",
+ "rand 0.10.5",
+ "safetensors",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 

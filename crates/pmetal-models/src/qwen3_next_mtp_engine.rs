@@ -16,7 +16,7 @@ use pmetal_runtime::compat::{
     ops::{concatenate_axis, slice_axis},
 };
 use pmetal_runtime::decode::{last_token_hidden, last_token_logits, prompt_tokens_to_input};
-use pmetal_runtime::qwen3_native::{self, GdnReplay, NativeCache, NativeWeights};
+use pmetal_native_models::qwen3_native::{self, GdnReplay, NativeCache, NativeWeights};
 
 use crate::{
     architectures::{

@@ -1,7 +1,7 @@
 //! End-to-end Qwen3-Omni / Qwen2.5-Omni multimodal pipeline.
 //!
 //! Composes:
-//! - Audio frontend: [`LogMel`] (16 kHz, 128-bin) -> [`AudioEncoder`]
+//! - Audio frontend: [`LogMel`] (16 kHz, 128-bin) -> `AudioEncoder`
 //!   (`thinker.audio_tower`) -> scattered at `audio_token_id`.
 //! - Vision frontend: [`Qwen3_5VisionModel`] (`thinker.visual`) with DeepStack
 //!   -> scattered at `image_token_id` / `video_token_id`.

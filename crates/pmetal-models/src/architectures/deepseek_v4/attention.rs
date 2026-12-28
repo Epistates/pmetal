@@ -17,7 +17,7 @@
 
 use pmetal_cache::kv_cache::KVCache;
 use pmetal_runtime::compat::{Array, Dtype, Exception, nn, ops};
-use pmetal_runtime::deepseek_native::{ScoringFunc, TopkMethod};
+use pmetal_native_models::deepseek_native::{ScoringFunc, TopkMethod};
 use pmetal_runtime::impl_module_params;
 use pmetal_runtime::nn::{
     AttentionMaskType, FusedAttentionConfig, create_sliding_window_mask, fused_sdpa,

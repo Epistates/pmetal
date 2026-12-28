@@ -706,7 +706,7 @@ mod tests {
             n_shared_experts: Some(1),
             num_experts_per_tok: 2,
             scoring_func: DeepSeekV4ScoringFunc::Sigmoid,
-            topk_method: pmetal_runtime::deepseek_native::TopkMethod::NoauxTc,
+            topk_method: pmetal_native_models::deepseek_native::TopkMethod::NoauxTc,
             first_k_dense_replace: 1,
             tie_word_embeddings: true,
             ..DeepSeekV4Config::default()
@@ -749,7 +749,7 @@ mod tests {
             n_shared_experts: Some(1),
             num_experts_per_tok: 2,
             scoring_func: DeepSeekV4ScoringFunc::Sqrtsoftplus,
-            topk_method: pmetal_runtime::deepseek_native::TopkMethod::NoauxTc,
+            topk_method: pmetal_native_models::deepseek_native::TopkMethod::NoauxTc,
             first_k_dense_replace: 0,
             use_hash_moe: true,
             hash_moe_layers: vec![0],

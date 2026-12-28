@@ -132,7 +132,7 @@ pub fn load_qwen3_next_weights_with_options(
     // packed modules BEFORE installing onto SwitchMlp so VLM MoE checkpoints
     // match canonical `model.layers.{layer}.mlp.switch_mlp.{proj}`.
     packed_linears.rename(|module| {
-        let key = pmetal_runtime::qwen3_native::family::canonical_checkpoint_key(&format!(
+        let key = pmetal_native_models::qwen3_native::family::canonical_checkpoint_key(&format!(
             "{module}.weight"
         ));
         key.strip_suffix(".weight").unwrap_or(&key).to_string()
@@ -304,7 +304,7 @@ pub(crate) fn read_gemma4_checkpoint_with(
     let drop_base_ple_embed = stream_ple_from_disk || ple_model_dir.is_some();
     let (mut weights, mut packed) =
         super::load_weights_keeping_packed_filtered(model_dir, paths.as_deref(), |key| {
-            let Some(norm) = pmetal_runtime::gemma4_native::normalize_checkpoint_key(key) else {
+            let Some(norm) = pmetal_native_models::gemma4_native::normalize_checkpoint_key(key) else {
                 return true;
             };
             if drop_base_ple_embed && norm.starts_with("model.embed_tokens_per_layer.") {
@@ -319,7 +319,7 @@ pub(crate) fn read_gemma4_checkpoint_with(
     if let Some(donor_dir) = ple_model_dir {
         let (donor_raw, mut donor_packed) =
             super::load_weights_keeping_packed_filtered(donor_dir, paths.as_deref(), |key| {
-                let Some(norm) = pmetal_runtime::gemma4_native::normalize_checkpoint_key(key)
+                let Some(norm) = pmetal_native_models::gemma4_native::normalize_checkpoint_key(key)
                 else {
                     return false;
                 };
@@ -334,7 +334,7 @@ pub(crate) fn read_gemma4_checkpoint_with(
         let normalize_map = |map: HashMap<String, Array>| -> HashMap<String, Array> {
             let mut out = HashMap::with_capacity(map.len());
             for (k, v) in map {
-                if let Some(norm) = pmetal_runtime::gemma4_native::normalize_checkpoint_key(&k) {
+                if let Some(norm) = pmetal_native_models::gemma4_native::normalize_checkpoint_key(&k) {
                     out.insert(norm, v);
                 }
             }
@@ -343,7 +343,7 @@ pub(crate) fn read_gemma4_checkpoint_with(
         weights = normalize_map(weights);
         let donor_weights = normalize_map(donor_raw);
         let normalize_module = |m: &str| {
-            pmetal_runtime::gemma4_native::normalize_checkpoint_key(m)
+            pmetal_native_models::gemma4_native::normalize_checkpoint_key(m)
                 .unwrap_or_else(|| m.to_string())
         };
         packed.rename(normalize_module)?;
