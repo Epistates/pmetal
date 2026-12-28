@@ -53,6 +53,7 @@ mod dynamic_plan;
 mod fp4;
 pub mod imatrix;
 mod iq_dequant;
+mod iq_encode;
 mod iq_grids;
 pub mod iq_quants;
 mod k_quant_dequant;
