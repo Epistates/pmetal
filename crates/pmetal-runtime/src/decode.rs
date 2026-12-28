@@ -1155,6 +1155,34 @@ pub fn quantized_sdpa_kv(
     value_bits: i32,
     sinks: Option<&InlineArray>,
 ) -> InlineArray {
+    quantized_sdpa_kv_with_mask(
+        queries, q_keys, q_values, scale, query_len, n_q_heads, n_kv_heads, group_size, key_bits,
+        value_bits, sinks, None, None,
+    )
+}
+
+/// [`quantized_sdpa_kv`] with an optional custom attention mask and Gemma-style
+/// logit softcapping (`cap * tanh(scores / cap)` applied before masking).
+///
+/// Handles 5D GQA reshape `[B, n_kv_heads, n_repeats, L, D]` when
+/// `n_q_heads > n_kv_heads`, broadcasting 2D `[ql, kl]` or 4D
+/// `[B|1, 1|n_q_heads, ql, kl]` additive or boolean masks cleanly.
+#[allow(clippy::too_many_arguments)]
+pub fn quantized_sdpa_kv_with_mask(
+    queries: &InlineArray,
+    q_keys: (&InlineArray, &InlineArray, &InlineArray),
+    q_values: (&InlineArray, &InlineArray, &InlineArray),
+    scale: f32,
+    query_len: i32,
+    n_q_heads: i32,
+    n_kv_heads: i32,
+    group_size: i32,
+    key_bits: i32,
+    value_bits: i32,
+    sinks: Option<&InlineArray>,
+    mask: Option<&InlineArray>,
+    logit_softcap: Option<f32>,
+) -> InlineArray {
     let b = queries.dim(0);
     let l = queries.dim(2);
     let d = queries.dim(3);
@@ -1198,8 +1226,46 @@ pub fn quantized_sdpa_kv(
         key_bits,
     );
 
-    // Apply causal mask for prefill, no mask for decode
-    let scores = if query_len > 1 {
+    // Apply logit softcapping before masking (matches Gemma 2/4 attention semantics).
+    let scores = match logit_softcap {
+        Some(cap) if cap > 0.0 && cap.is_finite() => {
+            let score_dt = scores.dtype_raw();
+            let f32_dt = crate::compat::Dtype::Float32.as_i32();
+            let sf = scores
+                .as_dtype(f32_dt)
+                .div_scalar(cap)
+                .tanh()
+                .mul_scalar(cap);
+            sf.as_dtype(score_dt)
+        }
+        _ => scores,
+    };
+
+    // Apply explicit mask when provided, else causal mask for prefill (`query_len > 1`).
+    let scores = if let Some(custom_mask) = mask {
+        let kl = scores.dim(-1);
+        let ql = scores.dim(-2);
+        let m = if n_repeats > 1 {
+            match custom_mask.ndim() {
+                2 => custom_mask.reshape(&[1, 1, 1, ql, kl]),
+                4 if custom_mask.dim(1) == 1 => {
+                    custom_mask.reshape(&[custom_mask.dim(0), 1, 1, ql, kl])
+                }
+                4 if custom_mask.dim(1) == n_q_heads => {
+                    custom_mask.reshape(&[custom_mask.dim(0), n_kv_heads, n_repeats, ql, kl])
+                }
+                _ => custom_mask.clone(),
+            }
+        } else {
+            custom_mask.clone()
+        };
+        if m.dtype() == crate::compat::Dtype::Bool {
+            let neg_inf = InlineArray::from_f32(f32::NEG_INFINITY).as_dtype(scores.dtype_raw());
+            m.where_cond(&scores, &neg_inf)
+        } else {
+            scores.add(&m.as_dtype(scores.dtype_raw()))
+        }
+    } else if query_len > 1 {
         // Build causal mask: q_indices[:, None] >= k_indices[None]
         let kl = scores.dim(-1); // total KV length
         let ql = scores.dim(-2); // query length

@@ -340,3 +340,324 @@ fn decode_attention_launch(
     )?;
     Ok(out.reshape(&[batch as i32, q_heads as i32, 1, value_dim as i32]))
 }
+
+/// Per-batch-row metadata for ragged batched TurboQuant decode attention.
+///
+/// Matches the `batch_meta [B, 6] i32` layout consumed by
+/// `turboquant_attention_partials` when `params[15] = HAS_BATCH_META != 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurboQuantBatchRow {
+    pub n_cold: i32,
+    pub n_sink: i32,
+    pub ring_start: i32,
+    pub ring_len: i32,
+    pub cold_first: i32,
+    pub dense_first: i32,
+}
+
+impl TurboQuantBatchRow {
+    /// Convert rows into a contiguous `[B, 6]` `Int32` tensor.
+    pub fn pack(rows: &[Self]) -> InlineArray {
+        let mut flat = Vec::with_capacity(rows.len() * 6);
+        for r in rows {
+            flat.extend_from_slice(&[
+                r.n_cold,
+                r.n_sink,
+                r.ring_start,
+                r.ring_len,
+                r.cold_first,
+                r.dense_first,
+            ]);
+        }
+        InlineArray::from_i32_slice_shaped(&flat, &[rows.len() as i32, 6])
+    }
+}
+
+/// Raw operand bundle for [`batched_decode_attention`].
+pub struct BatchedDecodeArgs<'a> {
+    pub queries: &'a InlineArray,
+    pub scale: f32,
+    pub k_packed: &'a InlineArray,
+    pub k_scale: &'a InlineArray,
+    pub v_packed: &'a InlineArray,
+    pub v_scale: &'a InlineArray,
+    pub dense_k: &'a InlineArray,
+    pub dense_v: &'a InlineArray,
+    pub keys: &'a Quantizer,
+    pub values: &'a Quantizer,
+    pub cold_capacity: usize,
+    pub dense_capacity: usize,
+    pub ring_capacity: usize,
+    pub batch_rows: &'a [TurboQuantBatchRow],
+    pub center: Option<&'a InlineArray>,
+    pub sink_logits: Option<&'a InlineArray>,
+    pub q_heads: usize,
+    pub kv_heads: usize,
+    pub dim: usize,
+    pub value_dim: usize,
+}
+
+/// Batched decode attention over ragged per-row TurboQuant KV slots.
+///
+/// Launches `turboquant_attention_partials` with `params[15] = 1` and
+/// `batch_meta [B, 6] i32`, emitting neutral `(-INFINITY, 0, 0)` partials for
+/// any block where a row's `t_begin >= t_end`.
+pub fn batched_decode_attention(args: &BatchedDecodeArgs<'_>) -> RuntimeResult<InlineArray> {
+    let batch = args.batch_rows.len();
+    if batch == 0 {
+        return Ok(InlineArray::zeros(
+            &[0, args.q_heads as i32, 1, args.value_dim as i32],
+            args.queries.dtype_raw(),
+        ));
+    }
+    if args.kv_heads == 0 || args.q_heads % args.kv_heads != 0 {
+        return Err(RuntimeError::Config(format!(
+            "TurboQuant batched: {} query heads is not a multiple of {} KV heads",
+            args.q_heads, args.kv_heads
+        )));
+    }
+    let groups = args.q_heads / args.kv_heads;
+    let n_rows = batch * args.q_heads;
+    let n_kv_rows = batch * args.kv_heads;
+
+    let max_cold = args
+        .batch_rows
+        .iter()
+        .map(|r| (r.n_cold - r.cold_first).max(0) as usize)
+        .max()
+        .unwrap_or(0);
+    let max_dense = args
+        .batch_rows
+        .iter()
+        .map(|r| (r.n_sink + r.ring_len - r.dense_first).max(0) as usize)
+        .max()
+        .unwrap_or(0);
+    let plan = plan_blocks(max_cold, max_dense, n_kv_rows);
+    let total_blocks = plan.total_blocks.max(1);
+
+    let q_rows = args
+        .queries
+        .reshape(&[n_rows as i32, args.dim as i32]);
+    let q_rot = args.keys.rotate(&q_rows);
+    let batch_meta = TurboQuantBatchRow::pack(args.batch_rows);
+
+    let mut params = [0i32; param::COUNT];
+    params[param::COLD_TOKENS] = max_cold as i32;
+    params[param::SINK_TOKENS] = 0;
+    params[param::RING_CAPACITY] = args.ring_capacity.max(1) as i32;
+    params[param::RING_START] = 0;
+    params[param::RING_LENGTH] = max_dense as i32;
+    params[param::TOKENS_PER_BLOCK] = plan.tokens_per_block as i32;
+    params[param::COLD_BLOCKS] = plan.cold_blocks as i32;
+    params[param::SCALE_BITS] = (args.scale * std::f32::consts::LOG2_E).to_bits() as i32;
+    params[param::COLD_CAPACITY] = args.cold_capacity as i32;
+    params[param::DENSE_CAPACITY] = args.dense_capacity as i32;
+    params[param::TOTAL_BLOCKS] = total_blocks as i32;
+    params[param::HAS_SINK_LOGITS] = i32::from(args.sink_logits.is_some());
+    params[param::COLD_FIRST] = 0;
+    params[param::DENSE_FIRST] = 0;
+    params[param::HAS_CENTER] = i32::from(args.center.is_some());
+    params[param::HAS_BATCH_META] = 1;
+    let params = InlineArray::from_i32_slice(&params);
+
+    let no_centre;
+    let centre = match args.center {
+        Some(c) => c,
+        None => {
+            no_centre = InlineArray::zeros(&[1], Dtype::Float32.as_i32());
+            &no_centre
+        }
+    };
+    let no_sinks;
+    let sink_logits = match args.sink_logits {
+        Some(s) => s,
+        None => {
+            no_sinks = InlineArray::zeros(&[1], Dtype::Float32.as_i32());
+            &no_sinks
+        }
+    };
+
+    let partials = kernels::attention_partials_batched(
+        &PartialsArgs {
+            q: &q_rows,
+            q_rot: &q_rot,
+            k_packed: args.k_packed,
+            k_scale: args.k_scale,
+            v_packed: args.v_packed,
+            v_scale: args.v_scale,
+            cb_k: args.keys.codebook_array(),
+            cb_v: args.values.codebook_array(),
+            dense_k: args.dense_k,
+            dense_v: args.dense_v,
+            params: &params,
+            center: centre,
+            dim: args.dim,
+            value_dim: args.value_dim,
+            key_bits: args.keys.bits(),
+            value_bits: args.values.bits(),
+            kv_heads: args.kv_heads,
+            groups,
+            n_rows,
+            n_kv_rows,
+            n_blocks: total_blocks,
+        },
+        &batch_meta,
+    )?;
+
+    let out = kernels::attention_merge(
+        &partials,
+        args.values.rotation_array(),
+        sink_logits,
+        &params,
+        args.value_dim,
+        args.q_heads,
+        n_rows,
+        total_blocks,
+        args.queries.dtype_raw(),
+    )?;
+    Ok(out.reshape(&[batch as i32, args.q_heads as i32, 1, args.value_dim as i32]))
+}
+
+#[cfg(test)]
+mod batched_tests {
+    use super::*;
+
+    #[test]
+    fn batched_decode_matches_per_row_ragged_cold_and_dense() {
+        let (dim, vdim, kv_heads, q_heads) = (32usize, 32usize, 2usize, 4usize);
+        let scale = (dim as f32).sqrt().recip();
+        let keys = Quantizer::new(dim, 4);
+        let values = Quantizer::new(vdim, 4);
+
+        // Batch of 3 rows with ragged cold + dense lengths (row 1 has 0 cold tokens).
+        let rows = [
+            TurboQuantBatchRow {
+                n_cold: 24,
+                n_sink: 2,
+                ring_start: 1,
+                ring_len: 5,
+                cold_first: 0,
+                dense_first: 0,
+            },
+            TurboQuantBatchRow {
+                n_cold: 0,
+                n_sink: 2,
+                ring_start: 0,
+                ring_len: 4,
+                cold_first: 0,
+                dense_first: 0,
+            },
+            TurboQuantBatchRow {
+                n_cold: 16,
+                n_sink: 2,
+                ring_start: 3,
+                ring_len: 7,
+                cold_first: 4,
+                dense_first: 1,
+            },
+        ];
+        let b = rows.len();
+        let cold_cap = 32usize;
+        let ring_cap = 16usize;
+        let dense_cap = 2 + ring_cap;
+        let words_k = super::super::quantizer::words_per_row(dim, keys.bits());
+        let words_v = super::super::quantizer::words_per_row(vdim, values.bits());
+
+        let synth = |n: usize, seed: f32| -> Vec<f32> {
+            (0..n).map(|i| ((i as f32 * 0.19 + seed).sin()) * 0.4).collect()
+        };
+
+        let raw_k = InlineArray::from_slice(&synth(b * kv_heads * cold_cap * dim, 0.3), &[(b * kv_heads * cold_cap) as i32, dim as i32]);
+        let raw_v = InlineArray::from_slice(&synth(b * kv_heads * cold_cap * vdim, 0.7), &[(b * kv_heads * cold_cap) as i32, vdim as i32]);
+        let ek = keys.encode(&raw_k).unwrap();
+        let ev = values.encode(&raw_v).unwrap();
+        let k_packed = ek.packed.reshape(&[(b * kv_heads) as i32, cold_cap as i32, words_k as i32]);
+        let k_scale = ek.scales.reshape(&[(b * kv_heads) as i32, cold_cap as i32]);
+        let v_packed = ev.packed.reshape(&[(b * kv_heads) as i32, cold_cap as i32, words_v as i32]);
+        let v_scale = ev.scales.reshape(&[(b * kv_heads) as i32, cold_cap as i32]);
+
+        let dense_k = InlineArray::from_slice(
+            &synth(b * kv_heads * dense_cap * dim, 1.1),
+            &[(b * kv_heads) as i32, dense_cap as i32, dim as i32],
+        );
+        let dense_v = InlineArray::from_slice(
+            &synth(b * kv_heads * dense_cap * vdim, 1.5),
+            &[(b * kv_heads) as i32, dense_cap as i32, vdim as i32],
+        );
+        let queries = InlineArray::from_slice(
+            &synth(b * q_heads * dim, 2.1),
+            &[b as i32, q_heads as i32, 1, dim as i32],
+        );
+
+        let batched = batched_decode_attention(&BatchedDecodeArgs {
+            queries: &queries,
+            scale,
+            k_packed: &k_packed,
+            k_scale: &k_scale,
+            v_packed: &v_packed,
+            v_scale: &v_scale,
+            dense_k: &dense_k,
+            dense_v: &dense_v,
+            keys: &keys,
+            values: &values,
+            cold_capacity: cold_cap,
+            dense_capacity: dense_cap,
+            ring_capacity: ring_cap,
+            batch_rows: &rows,
+            center: None,
+            sink_logits: None,
+            q_heads,
+            kv_heads,
+            dim,
+            value_dim: vdim,
+        })
+        .unwrap();
+        batched.eval();
+        assert_eq!(batched.shape(), [b as i32, q_heads as i32, 1, vdim as i32]);
+
+        // Compare each row against launching that row solo with HAS_BATCH_META=0.
+        for (bi, row) in rows.iter().enumerate() {
+            let kv_lo = (bi * kv_heads) as i32;
+            let kv_hi = ((bi + 1) * kv_heads) as i32;
+            let q_i = queries.slice(&[bi as i32, 0, 0, 0], &[(bi + 1) as i32, q_heads as i32, 1, dim as i32]);
+            let kp_i = k_packed.slice(&[kv_lo, 0, 0], &[kv_hi, cold_cap as i32, words_k as i32]);
+            let ks_i = k_scale.slice(&[kv_lo, 0], &[kv_hi, cold_cap as i32]);
+            let vp_i = v_packed.slice(&[kv_lo, 0, 0], &[kv_hi, cold_cap as i32, words_v as i32]);
+            let vs_i = v_scale.slice(&[kv_lo, 0], &[kv_hi, cold_cap as i32]);
+            let dk_i = dense_k.slice(&[kv_lo, 0, 0], &[kv_hi, dense_cap as i32, dim as i32]);
+            let dv_i = dense_v.slice(&[kv_lo, 0, 0], &[kv_hi, dense_cap as i32, vdim as i32]);
+
+            let solo = batched_decode_attention(&BatchedDecodeArgs {
+                queries: &q_i,
+                scale,
+                k_packed: &kp_i,
+                k_scale: &ks_i,
+                v_packed: &vp_i,
+                v_scale: &vs_i,
+                dense_k: &dk_i,
+                dense_v: &dv_i,
+                keys: &keys,
+                values: &values,
+                cold_capacity: cold_cap,
+                dense_capacity: dense_cap,
+                ring_capacity: ring_cap,
+                batch_rows: &[*row],
+                center: None,
+                sink_logits: None,
+                q_heads,
+                kv_heads,
+                dim,
+                value_dim: vdim,
+            })
+            .unwrap();
+            let got_i = batched.slice(&[bi as i32, 0, 0, 0], &[(bi + 1) as i32, q_heads as i32, 1, vdim as i32]);
+            let diff = got_i.subtract(&solo).abs().max(None);
+            diff.eval();
+            assert!(
+                diff.item::<f32>() < 1e-5,
+                "row {bi} mismatch: {}",
+                diff.item::<f32>()
+            );
+        }
+    }
+}

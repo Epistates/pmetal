@@ -24,11 +24,14 @@ const SOFTCAP_SDPA_DECODE_SOURCE: &str = r#"
     uint lane = thread_position_in_threadgroup.x;
     uint h = thread_position_in_grid.y;
     uint b = thread_position_in_grid.z;
-    uint H = uint(Hk) * uint(Group);
+    uint H = uint(q_shape[1]);
     if (h >= H) {
         return;
     }
-    uint hk = h / uint(Group);
+    uint Hk = uint(k_shape[1]);
+    uint Group = H / Hk;
+    int Window = iparams[0];
+    uint hk = h / Group;
     int lk = k_shape[2];
     if (lk <= 0) {
         return;
@@ -96,13 +99,17 @@ const SOFTCAP_SDPA_SPLIT_SOURCE: &str = r#"
     uint lane = thread_position_in_threadgroup.x;
     uint h = thread_position_in_grid.y;
     uint bz = thread_position_in_grid.z;
-    uint H = uint(Hk) * uint(Group);
+    uint H = uint(q_shape[1]);
     if (h >= H) {
         return;
     }
+    uint Hk = uint(k_shape[1]);
+    uint Group = H / Hk;
+    int Window = iparams[0];
+    int Splits = iparams[1];
     uint b = bz / uint(Splits);
     uint split_idx = bz % uint(Splits);
-    uint hk = h / uint(Group);
+    uint hk = h / Group;
     int lk = k_shape[2];
 
     int window_start = (Window > 0 && lk > Window) ? (lk - Window) : 0;
@@ -185,7 +192,8 @@ const SOFTCAP_SDPA_REDUCE_SOURCE: &str = r#"
     uint lane = thread_position_in_threadgroup.x;
     uint h = thread_position_in_grid.y;
     uint b = thread_position_in_grid.z;
-    uint H = uint(Hk) * uint(Group);
+    uint H = uint(partial_m_shape[1]);
+    int Splits = partial_m_shape[2];
     if (h >= H) {
         return;
     }
@@ -237,7 +245,11 @@ const SOFTCAP_SDPA_PREFILL_SOURCE: &str = r#"
     int q_block_start = int(threadgroup_position_in_grid.y) * BQ;
     int sg_q_start = q_block_start + int(sg) * 8;
     uint bh = thread_position_in_grid.z;
-    uint H = uint(Hk) * uint(Group);
+    uint H = uint(q_shape[1]);
+    uint Hk = uint(k_shape[1]);
+    uint Group = H / Hk;
+    int Causal = iparams[0];
+    int Window = iparams[1];
 
     int b_count = q_shape[0];
     int lq = q_shape[2];
@@ -247,7 +259,7 @@ const SOFTCAP_SDPA_PREFILL_SOURCE: &str = r#"
     }
     uint b = bh / H;
     uint h = bh % H;
-    uint hk = h / uint(Group);
+    uint hk = h / Group;
 
     float scale = params[0];
     float cap = params[1];
@@ -441,7 +453,7 @@ fn softcap_sdpa_decode_kernel() -> &'static MetalKernel {
     KERNEL.get_or_init(|| {
         MetalKernel::new(
             "pmetal_sdpa_softcap_decode_strided",
-            &["q", "k", "v", "params"],
+            &["q", "k", "v", "params", "iparams"],
             &["out"],
             SOFTCAP_SDPA_DECODE_SOURCE,
             HEADER,
@@ -456,7 +468,7 @@ fn softcap_sdpa_split_kernel() -> &'static MetalKernel {
     KERNEL.get_or_init(|| {
         MetalKernel::new(
             "pmetal_sdpa_softcap_decode_split",
-            &["q", "k", "v", "params"],
+            &["q", "k", "v", "params", "iparams"],
             &["partial_out", "partial_m", "partial_l"],
             SOFTCAP_SDPA_SPLIT_SOURCE,
             HEADER,
@@ -485,7 +497,7 @@ fn softcap_sdpa_prefill_kernel() -> &'static MetalKernel {
     KERNEL.get_or_init(|| {
         MetalKernel::new(
             "pmetal_sdpa_softcap_prefill",
-            &["q", "k", "v", "params"],
+            &["q", "k", "v", "params", "iparams"],
             &["out"],
             SOFTCAP_SDPA_PREFILL_SOURCE,
             PREFILL_HEADER,
@@ -595,9 +607,7 @@ pub(crate) fn sdpa_softcap_decode(
     let b = queries.dim(0);
     let h = queries.dim(1);
     let d = queries.dim(3);
-    let hk = keys.dim(1);
     let lk = keys.dim(2);
-    let group = h / hk;
     let dtype = queries.dtype();
     let window_arg = window.filter(|&w| w > 0).unwrap_or(0);
     let effective_len = if window_arg > 0 {
@@ -610,11 +620,12 @@ pub(crate) fn sdpa_softcap_decode(
 
     if effective_len >= SPLIT_K_THRESHOLD {
         let splits = ((effective_len + 255) / 256).clamp(2, 32);
+        let iparams = Array::from_i32_slice(&[window_arg, splits]);
         let partial_out_shape = [b, h, splits, d];
         let partial_ml_shape = [b, h, splits];
         let split_outputs = softcap_sdpa_split_kernel()
             .call(
-                &[queries, keys, values, &params],
+                &[queries, keys, values, &params, &iparams],
                 &[
                     (&partial_out_shape[..], Dtype::Float32),
                     (&partial_ml_shape[..], Dtype::Float32),
@@ -622,14 +633,7 @@ pub(crate) fn sdpa_softcap_decode(
                 ],
                 [32, h, b * splits],
                 [32, 1, 1],
-                &[
-                    ("T", TemplateArg::Dtype(dtype)),
-                    ("D", TemplateArg::Int(d)),
-                    ("Hk", TemplateArg::Int(hk)),
-                    ("Group", TemplateArg::Int(group)),
-                    ("Window", TemplateArg::Int(window_arg)),
-                    ("Splits", TemplateArg::Int(splits)),
-                ],
+                &[("T", TemplateArg::Dtype(dtype)), ("D", TemplateArg::Int(d))],
             )
             .map_err(|e| Exception::custom(e.to_string()))?;
 
@@ -639,13 +643,7 @@ pub(crate) fn sdpa_softcap_decode(
                 &[(&out_shape[..], dtype)],
                 [32, h, b],
                 [32, 1, 1],
-                &[
-                    ("T", TemplateArg::Dtype(dtype)),
-                    ("D", TemplateArg::Int(d)),
-                    ("Hk", TemplateArg::Int(hk)),
-                    ("Group", TemplateArg::Int(group)),
-                    ("Splits", TemplateArg::Int(splits)),
-                ],
+                &[("T", TemplateArg::Dtype(dtype)), ("D", TemplateArg::Int(d))],
             )
             .map_err(|e| Exception::custom(e.to_string()))?;
 
@@ -654,19 +652,14 @@ pub(crate) fn sdpa_softcap_decode(
             .expect("pmetal_sdpa_softcap_decode_reduce returns one output"));
     }
 
+    let iparams = Array::from_i32_slice(&[window_arg]);
     let mut outputs = softcap_sdpa_decode_kernel()
         .call(
-            &[queries, keys, values, &params],
+            &[queries, keys, values, &params, &iparams],
             &[(&out_shape[..], dtype)],
             [32, h, b],
             [32, 1, 1],
-            &[
-                ("T", TemplateArg::Dtype(dtype)),
-                ("D", TemplateArg::Int(d)),
-                ("Hk", TemplateArg::Int(hk)),
-                ("Group", TemplateArg::Int(group)),
-                ("Window", TemplateArg::Int(window_arg)),
-            ],
+            &[("T", TemplateArg::Dtype(dtype)), ("D", TemplateArg::Int(d))],
         )
         .map_err(|e| Exception::custom(e.to_string()))?;
 
@@ -700,29 +693,21 @@ pub(crate) fn sdpa_softcap_prefill(
     let h = queries.dim(1);
     let lq = queries.dim(2);
     let d = queries.dim(3);
-    let hk = keys.dim(1);
-    let group = h / hk;
     let dtype = queries.dtype();
     let window_arg = window.unwrap_or(0);
     let causal_arg = i32::from(causal || window_arg > 0);
     let params = Array::from_slice(&[scale, cap], &[2]);
+    let iparams = Array::from_i32_slice(&[causal_arg, window_arg]);
     let out_shape = [b, h, lq, d];
     let n_q_blocks = (lq + PREFILL_BQ - 1) / PREFILL_BQ;
 
     let mut outputs = softcap_sdpa_prefill_kernel()
         .call(
-            &[queries, keys, values, &params],
+            &[queries, keys, values, &params, &iparams],
             &[(&out_shape[..], dtype)],
             [32, n_q_blocks * 2, b * h],
             [32, 2, 1],
-            &[
-                ("T", TemplateArg::Dtype(dtype)),
-                ("D", TemplateArg::Int(d)),
-                ("Hk", TemplateArg::Int(hk)),
-                ("Group", TemplateArg::Int(group)),
-                ("Causal", TemplateArg::Int(causal_arg)),
-                ("Window", TemplateArg::Int(window_arg)),
-            ],
+            &[("T", TemplateArg::Dtype(dtype)), ("D", TemplateArg::Int(d))],
         )
         .map_err(|e| Exception::custom(e.to_string()))?;
 

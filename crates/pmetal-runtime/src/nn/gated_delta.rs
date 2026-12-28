@@ -610,165 +610,133 @@ fn gated_delta_chunk_ops_impl(
         (q.clone(), k.clone(), v.clone(), g, beta)
     };
 
-    // Transpose to [B, H, T, D] for batched matmul
-    let q = q.transpose_axes(&[0, 2, 1, 3]); // [B, H, T_padded, Dk]
-    let k = k.transpose_axes(&[0, 2, 1, 3]); // [B, H, T_padded, Dk]
-    let v = v.transpose_axes(&[0, 2, 1, 3]); // [B, H, T_padded, Dv]
-    let g = g.transpose_axes(&[0, 2, 1]); // [B, H, T_padded]
-    let beta = beta.transpose_axes(&[0, 2, 1]); // [B, H, T_padded]
+    // Transpose to [B, H, T_padded, D] and chunk into [B, H, N, C, ...]
+    let q = q
+        .transpose_axes(&[0, 2, 1, 3])
+        .reshape(&[b, h, n_chunks, c, dk]); // [B, H, N, C, Dk]
+    let k = k
+        .transpose_axes(&[0, 2, 1, 3])
+        .reshape(&[b, h, n_chunks, c, dk]); // [B, H, N, C, Dk]
+    let v = v
+        .transpose_axes(&[0, 2, 1, 3])
+        .reshape(&[b, h, n_chunks, c, dv]); // [B, H, N, C, Dv]
+    let g = g.transpose_axes(&[0, 2, 1]).reshape(&[b, h, n_chunks, c]); // [B, H, N, C]
+    let beta = beta
+        .transpose_axes(&[0, 2, 1])
+        .reshape(&[b, h, n_chunks, c]); // [B, H, N, C]
 
-    // Identity matrix for WY factorization (reused across chunks)
-    let eye = ops::eye(c, Dtype::Float32); // [C, C]
-    let bh = b * h;
-
-    // ========================================================================
-    // Phase 1: Precompute per-chunk data (state-independent) and collect
-    //          (I+A) matrices for batched tri_inv.
-    // ========================================================================
-    struct ChunkPrecomp {
-        q_c: Array,            // [B, H, C, Dk]
-        k_c: Array,            // [B, H, C, Dk]
-        beta_v: Array,         // [B, H, C, Dv]
-        beta_gamma_row: Array, // [B, H, 1, C]
-        gamma_init: Array,     // [B, H, C]
-        gamma_total: Array,    // [B, H]
-        gamma_last: Array,     // [B, H, C]
-        qk_decay: Array,       // [B, H, C, C]
-    }
-
-    let mut chunks: Vec<ChunkPrecomp> = Vec::with_capacity(n_chunks as usize);
-    let mut i_plus_a_list: Vec<Array> = Vec::with_capacity(n_chunks as usize);
-
-    for ci in 0..n_chunks {
-        let start = ci * c;
-        let end = start + c;
-
-        // Extract chunk data via slice
-        let q_c = q.slice(&[0, 0, start, 0], &[b, h, end, q.dim(3)]); // [B, H, C, Dk]
-        let k_c = k.slice(&[0, 0, start, 0], &[b, h, end, k.dim(3)]); // [B, H, C, Dk]
-        let v_c = v.slice(&[0, 0, start, 0], &[b, h, end, v.dim(3)]); // [B, H, C, Dv]
-        let g_c = g.slice(&[0, 0, start], &[b, h, end]); // [B, H, C]
-        let beta_c = beta.slice(&[0, 0, start], &[b, h, end]); // [B, H, C]
-
-        // Decay matrix: clamp log result (not exp-space input) to prevent -inf/NaN in f16
-        let log_g_c = g_c.log(); // [B, H, C]
-        let log_g_c = ops::maximum(&log_g_c, &Array::from_f32(-30.0)); // Clamp log-space
-        let cs = log_g_c.cumsum(-1); // [B, H, C]
-        let decay_c = chunk_decay_matrix(&log_g_c)?; // [B, H, C, C]
-
-        let gamma_init = cs.exp(); // [B, H, C]
-
-        let cs_last = cs.slice(&[0, 0, c - 1], &[b, h, c]).squeeze(-1); // [B, H]
-        let gamma_total = cs_last.exp(); // [B, H]
-
-        let cs_last_exp = ops::expand_dims(&cs_last, -1); // [B, H, 1]
-        let gamma_last = cs_last_exp.subtract(&cs).exp(); // [B, H, C]
-
-        // WY factorization: build (I + A) matrix
-        let k_c_t = k_c.transpose_axes(&[0, 1, 3, 2]); // [B, H, Dk, C]
-        let kk_t = ops::matmul(&k_c, &k_c_t); // [B, H, C, C]
-        let beta_col = ops::expand_dims(&beta_c, -1); // [B, H, C, 1]
-        let a_mat = ops::tril(&beta_col.multiply(&decay_c).multiply(&kk_t), -1);
-        let i_plus_a = a_mat.add(&eye); // [B, H, C, C]
-
-        // Precompute beta*v and beta*gamma_init (both state-independent)
-        let beta_v = beta_col.multiply(&v_c); // [B, H, C, Dv]
-        let beta_gamma = beta_c.multiply(&gamma_init); // [B, H, C]
-        let beta_gamma_row = ops::expand_dims(&beta_gamma, -2); // [B, H, 1, C]
-
-        // Precompute intra-chunk decay-weighted QK^T
-        let qk_t = ops::matmul(&q_c, &k_c_t); // [B, H, C, C]
-        let qk_decay = ops::tril(&decay_c.multiply(&qk_t), 0); // [B, H, C, C]
-
-        // Flatten (I+A) to [B*H, C, C] for batched tri_inv
-        i_plus_a_list.push(i_plus_a.reshape(&[bh, c, c]));
-
-        chunks.push(ChunkPrecomp {
-            q_c,
-            k_c,
-            beta_v,
-            beta_gamma_row,
-            gamma_init,
-            gamma_total,
-            gamma_last,
-            qk_decay,
-        });
-    }
+    let eye_c = ops::eye(c, Dtype::Float32); // [C, C]
 
     // ========================================================================
-    // Phase 2: Single batched tri_inv call (1 CPU sync instead of N).
+    // Phase 1 (batched across all N chunks): decay matrices, WY system,
+    //          and state-independent factors.
     // ========================================================================
-    let i_plus_a_refs: Vec<&Array> = i_plus_a_list.iter().collect();
-    let batched_ipa = ops::concatenate_axis(&i_plus_a_refs, 0); // [N*B*H, C, C]
-    let batched_inv = unit_lower_inverse(&batched_ipa);
+    let log_g = ops::maximum(&g.log(), &Array::from_f32(-30.0)); // [B, H, N, C]
+    let cs = log_g.cumsum(-1); // [B, H, N, C]
+    let decay = chunk_decay_matrix(&log_g)?; // [B, H, N, C, C]
 
-    // Split back per-chunk and precompute delta_v, t_inv_bg
-    struct ChunkInvData {
-        delta_v: Array,  // [B, H, C, Dv]  = T_inv @ beta_v
-        t_inv_bg: Array, // [B, H, C, C]   = T_inv * beta_gamma_row
-    }
+    let gamma_init = cs.exp(); // [B, H, N, C]
+    let cs_last = cs.slice(&[0, 0, 0, c - 1], &[b, h, n_chunks, c]); // [B, H, N, 1]
+    let gamma_total = cs_last.exp(); // [B, H, N, 1]
+    let gamma_last = cs_last.subtract(&cs).exp(); // [B, H, N, C]
 
-    let mut inv_data: Vec<ChunkInvData> = Vec::with_capacity(n_chunks as usize);
-    for ci in 0..n_chunks {
-        let ci = ci as usize;
-        let start = (ci as i32) * bh;
-        let end = start + bh;
-        let inv_c_dim = batched_inv.dim(1);
-        let t_inv = batched_inv
-            .slice(&[start, 0, 0], &[end, inv_c_dim, inv_c_dim])
-            .reshape(&[b, h, c, c]); // [B, H, C, C]
+    let k_t = k.transpose_axes(&[0, 1, 2, 4, 3]); // [B, H, N, Dk, C]
+    let kk_t = ops::matmul(&k, &k_t); // [B, H, N, C, C]
+    let beta_col = ops::expand_dims(&beta, -1); // [B, H, N, C, 1]
+    let a_mat = ops::tril(&beta_col.multiply(&decay).multiply(&kk_t), -1);
+    let i_plus_a = a_mat.add(&eye_c); // [B, H, N, C, C]
 
-        let delta_v = ops::matmul(&t_inv, &chunks[ci].beta_v); // [B, H, C, Dv]
-        let t_inv_bg = t_inv.multiply(&chunks[ci].beta_gamma_row); // [B, H, C, C]
-
-        inv_data.push(ChunkInvData { delta_v, t_inv_bg });
-    }
+    let beta_v = beta_col.multiply(&v); // [B, H, N, C, Dv]
+    let beta_gamma_row = ops::expand_dims(&beta.multiply(&gamma_init), -2); // [B, H, N, 1, C]
+    let k_last = ops::expand_dims(&gamma_last, -1).multiply(&k); // [B, H, N, C, Dk]
+    let q_scaled = ops::expand_dims(&gamma_init, -1).multiply(&q); // [B, H, N, C, Dk]
+    let qk_decay = ops::tril(&decay.multiply(&ops::matmul(&q, &k_t)), 0); // [B, H, N, C, C]
 
     // ========================================================================
-    // Phase 3: State-dependent sequential loop (N steps, no CPU syncs).
+    // Phase 2 (batched across all N chunks): WY inverse, u, w.
     // ========================================================================
-    let mut state = state.clone(); // [B, H, Dv, Dk]
-    let mut y_chunks = Vec::with_capacity(n_chunks as usize);
+    let t_inv = unit_lower_inverse(&i_plus_a); // [B, H, N, C, C]
+    let u = ops::matmul(&t_inv, &beta_v); // [B, H, N, C, Dv]
+    let w = ops::matmul(&t_inv.multiply(&beta_gamma_row), &k); // [B, H, N, C, Dk]
 
-    for ci in 0..n_chunks as usize {
-        let chunk = &chunks[ci];
-        let inv = &inv_data[ci];
+    // ========================================================================
+    // Phase 3: Compute incoming state S_c for every chunk and final state S_N.
+    //
+    // Stage 2 (gated): O(log N) Blelloch work-efficient parallel scan over
+    //   M_c = gamma_total_c * I - w_c^T @ k_last_c   [B, H, N, Dk, Dk]
+    //   B_c = u_c^T @ k_last_c                       [B, H, N, Dv, Dk]
+    // where S_{c+1} = S_c @ M_c + B_c.
+    //
+    // Stage 1 (default): sequential 2 matmuls/chunk:
+    //   v_new_c = u_c - w_c @ S_c^T
+    //   S_{c+1} = gamma_total_c * S_c + v_new_c^T @ k_last_c
+    // ========================================================================
+    let use_blelloch = n_chunks >= 8
+        && dk <= 128
+        && (b as i64 * h as i64 * n_chunks as i64 * dk as i64 * dk as i64) <= 64_000_000;
 
-        // State-dependent terms
-        let state_t = state.transpose_axes(&[0, 1, 3, 2]); // [B, H, Dk, Dv]
-        let ks = ops::matmul(&chunk.k_c, &state_t); // [B, H, C, Dv]
+    let (s_in_all, v_new_all, final_state) = if use_blelloch {
+        let eye_dk = ops::eye(dk, Dtype::Float32); // [Dk, Dk]
+        let w_t = w.transpose_axes(&[0, 1, 2, 4, 3]); // [B, H, N, Dk, C]
+        let u_t = u.transpose_axes(&[0, 1, 2, 4, 3]); // [B, H, N, Dv, C]
+        let gamma_exp = ops::expand_dims(&gamma_total, -1); // [B, H, N, 1, 1]
+        let m_all = gamma_exp
+            .multiply(&eye_dk)
+            .subtract(&ops::matmul(&w_t, &k_last)); // [B, H, N, Dk, Dk]
+        let b_all = ops::matmul(&u_t, &k_last); // [B, H, N, Dv, Dk]
 
-        // delta = T_inv @ beta_v - T_inv_bg @ (K @ S^T)
-        let delta_s = ops::matmul(&inv.t_inv_bg, &ks); // [B, H, C, Dv]
-        let delta = inv.delta_v.subtract(&delta_s); // [B, H, C, Dv]
+        let (s_in_all, final_state) = blelloch_affine_scan(state, &m_all, &b_all, &eye_dk);
+        let s_in_t = s_in_all.transpose_axes(&[0, 1, 2, 4, 3]); // [B, H, N, Dk, Dv]
+        let v_new_all = u.subtract(&ops::matmul(&w, &s_in_t)); // [B, H, N, C, Dv]
+        (s_in_all, v_new_all, final_state)
+    } else {
+        let mut cur_state = state.clone(); // [B, H, Dv, Dk]
+        let mut s_in_list = Vec::with_capacity(n_chunks as usize);
+        let mut v_new_list = Vec::with_capacity(n_chunks as usize);
 
-        // Inter-chunk output: y_inter = Γ_init * (Q @ S^T)
-        let qs = ops::matmul(&chunk.q_c, &state_t); // [B, H, C, Dv]
-        let gamma_init_exp = ops::expand_dims(&chunk.gamma_init, -1); // [B, H, C, 1]
-        let y_inter = gamma_init_exp.multiply(&qs); // [B, H, C, Dv]
+        for ci in 0..n_chunks {
+            let next_ci = ci + 1;
+            let u_c = u
+                .slice(&[0, 0, ci, 0, 0], &[b, h, next_ci, c, dv])
+                .squeeze(2); // [B, H, C, Dv]
+            let w_c = w
+                .slice(&[0, 0, ci, 0, 0], &[b, h, next_ci, c, dk])
+                .squeeze(2); // [B, H, C, Dk]
+            let k_last_c = k_last
+                .slice(&[0, 0, ci, 0, 0], &[b, h, next_ci, c, dk])
+                .squeeze(2); // [B, H, C, Dk]
+            let gt_c = gamma_total
+                .slice(&[0, 0, ci, 0], &[b, h, next_ci, 1])
+                .reshape(&[b, h, 1, 1]);
 
-        // Intra-chunk output: y_intra = qk_decay @ δ
-        let y_intra = ops::matmul(&chunk.qk_decay, &delta); // [B, H, C, Dv]
+            s_in_list.push(cur_state.clone());
 
-        y_chunks.push(y_inter.add(&y_intra)); // [B, H, C, Dv]
+            let state_t = cur_state.transpose_axes(&[0, 1, 3, 2]); // [B, H, Dk, Dv]
+            let v_new_c = u_c.subtract(&ops::matmul(&w_c, &state_t)); // [B, H, C, Dv]
+            let v_new_t = v_new_c.transpose_axes(&[0, 1, 3, 2]); // [B, H, Dv, C]
+            cur_state = gt_c
+                .multiply(&cur_state)
+                .add(&ops::matmul(&v_new_t, &k_last_c));
 
-        // State propagation: S_{c+1} = Γ_total * S_c + (Γ_last * δ)^T @ K
-        let gamma_last_exp = ops::expand_dims(&chunk.gamma_last, -1); // [B, H, C, 1]
-        let delta_weighted = gamma_last_exp.multiply(&delta); // [B, H, C, Dv]
-        let dw_t = delta_weighted.transpose_axes(&[0, 1, 3, 2]); // [B, H, Dv, C]
-        let state_update = ops::matmul(&dw_t, &chunk.k_c); // [B, H, Dv, Dk]
+            v_new_list.push(v_new_c);
+        }
 
-        let gamma_total_exp = chunk.gamma_total.reshape(&[b, h, 1, 1]);
-        state = gamma_total_exp.multiply(&state).add(&state_update);
-    }
+        let s_in_all = ops::stack_axis(&s_in_list, 2); // [B, H, N, Dv, Dk]
+        let v_new_all = ops::stack_axis(&v_new_list, 2); // [B, H, N, C, Dv]
+        (s_in_all, v_new_all, cur_state)
+    };
 
-    // Concatenate chunk outputs: [B, H, T_padded, Dv]
-    let y_refs: Vec<&Array> = y_chunks.iter().collect();
-    let y = ops::concatenate_axis(&y_refs, 2);
+    // ========================================================================
+    // Phase 4 (batched across all N chunks): inter-chunk and intra-chunk output.
+    // ========================================================================
+    let s_in_t = s_in_all.transpose_axes(&[0, 1, 2, 4, 3]); // [B, H, N, Dk, Dv]
+    let y_inter = ops::matmul(&q_scaled, &s_in_t); // [B, H, N, C, Dv]
+    let y_intra = ops::matmul(&qk_decay, &v_new_all); // [B, H, N, C, Dv]
+    let y = y_inter.add(&y_intra).reshape(&[b, h, t_padded, dv]);
 
     // Trim padding
     let y = if pad_len > 0 {
-        y.slice(&[0, 0, 0, 0], &[b, h, t, y.dim(3)])
+        y.slice(&[0, 0, 0, 0], &[b, h, t, dv])
     } else {
         y
     };
@@ -776,7 +744,85 @@ fn gated_delta_chunk_ops_impl(
     // Transpose back to [B, T, H, Dv]
     let y = y.transpose_axes(&[0, 2, 1, 3]);
 
-    Ok((y, state))
+    Ok((y, final_state))
+}
+
+/// Work-efficient `O(N)` work, `O(log N)` depth Blelloch parallel exclusive
+/// prefix scan for the affine state recurrence:
+///
+/// ```text
+/// S_{c+1} = S_c @ M_c + B_c    (c = 0..N)
+/// ```
+///
+/// Returns `(S_in, S_N)` where `S_in` has shape `[B, H, N, Dv, Dk]` containing
+/// `[S_0, S_1, ..., S_{N-1}]` and `S_N` has shape `[B, H, Dv, Dk]`.
+fn blelloch_affine_scan(s_init: &Array, m: &Array, b_term: &Array, eye_dk: &Array) -> (Array, Array) {
+    let b = m.dim(0);
+    let h = m.dim(1);
+    let n = m.dim(2);
+    let dk = m.dim(3);
+    let dv = b_term.dim(3);
+
+    // Pad chunk axis up to next power of 2 with identity (I, 0).
+    let p = (n as usize).next_power_of_two() as i32;
+    let (mut m_cur, mut b_cur) = if p > n {
+        let pad = p - n;
+        let m_pad = ops::broadcast_to(eye_dk, &[b, h, pad, dk, dk]);
+        let b_pad = ops::zeros(&[b, h, pad, dv, dk], Dtype::Float32);
+        (
+            ops::concatenate_axis(&[m, &m_pad], 2),
+            ops::concatenate_axis(&[b_term, &b_pad], 2),
+        )
+    } else {
+        (m.clone(), b_term.clone())
+    };
+
+    // Upsweep: reduce adjacent pairs, saving left children for the downsweep.
+    let mut left_children: Vec<(Array, Array)> = Vec::new();
+    let mut cur_len = p;
+    while cur_len > 1 {
+        let half = cur_len / 2;
+        let m_even = m_cur
+            .reshape(&[b, h, half, 2, dk, dk])
+            .slice(&[0, 0, 0, 0, 0, 0], &[b, h, half, 1, dk, dk])
+            .squeeze(3);
+        let m_odd = m_cur
+            .reshape(&[b, h, half, 2, dk, dk])
+            .slice(&[0, 0, 0, 1, 0, 0], &[b, h, half, 2, dk, dk])
+            .squeeze(3);
+        let b_even = b_cur
+            .reshape(&[b, h, half, 2, dv, dk])
+            .slice(&[0, 0, 0, 0, 0, 0], &[b, h, half, 1, dv, dk])
+            .squeeze(3);
+        let b_odd = b_cur
+            .reshape(&[b, h, half, 2, dv, dk])
+            .slice(&[0, 0, 0, 1, 0, 0], &[b, h, half, 2, dv, dk])
+            .squeeze(3);
+
+        m_cur = ops::matmul(&m_even, &m_odd);
+        b_cur = ops::matmul(&b_even, &m_odd).add(&b_odd);
+        left_children.push((m_even, b_even));
+        cur_len = half;
+    }
+
+    // Final state after all chunks (identity padding leaves the root exact).
+    let s_root = ops::expand_dims(s_init, 2); // [B, H, 1, Dv, Dk]
+    let final_state = ops::matmul(&s_root, &m_cur).add(&b_cur).squeeze(2); // [B, H, Dv, Dk]
+
+    // Downsweep: propagate incoming states S directly (avoids M-M matmuls).
+    let mut s_cur = s_root; // [B, H, 1, Dv, Dk]
+    while let Some((m_left, b_left)) = left_children.pop() {
+        let s_right = ops::matmul(&s_cur, &m_left).add(&b_left);
+        let cur_half = s_cur.dim(2);
+        s_cur = ops::stack_axis(&[s_cur, s_right], 3).reshape(&[b, h, cur_half * 2, dv, dk]);
+    }
+
+    let s_in_all = if p > n {
+        s_cur.slice(&[0, 0, 0, 0, 0], &[b, h, n, dv, dk])
+    } else {
+        s_cur
+    };
+    (s_in_all, final_state)
 }
 
 // ============================================================================
