@@ -582,6 +582,72 @@ impl CohereModel {
         })
     }
 
+    /// Construct with 1-element placeholder parameters for low-peak-RAM loading.
+    pub fn new_for_loading(config: CohereConfig) -> Result<Self, Exception> {
+        let embed_tokens = crate::common::placeholder_embedding();
+        let n_heads = config.num_attention_heads;
+        let n_kv_heads = config.num_key_value_heads;
+        let head_dim = config.head_dim;
+        let scale = (head_dim as f32).sqrt().recip();
+        let rotary = config.rotary()?;
+        let placeholder_head_ln = |eps: f32| HeadLayerNorm {
+            weight: Array::ones_f32(&[1, 1]),
+            eps,
+        };
+        let layers = (0..config.num_hidden_layers)
+            .map(|i| {
+                let layer_idx = i as usize;
+                let (q_norm, k_norm) = if config.use_qk_norm {
+                    (
+                        Some(placeholder_head_ln(config.layer_norm_eps)),
+                        Some(placeholder_head_ln(config.layer_norm_eps)),
+                    )
+                } else {
+                    (None, None)
+                };
+                CohereDecoderLayer {
+                    layer_idx,
+                    self_attn: CohereAttention {
+                        layer_idx,
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        scale,
+                        rotary: rotary.clone(),
+                        use_rope: config.uses_rope(layer_idx),
+                        sliding_window: config
+                            .is_local_layer(layer_idx)
+                            .then_some(config.sliding_window)
+                            .flatten(),
+                        q_proj: nn::Linear::placeholder(),
+                        k_proj: nn::Linear::placeholder(),
+                        v_proj: nn::Linear::placeholder(),
+                        o_proj: nn::Linear::placeholder(),
+                        q_norm,
+                        k_norm,
+                    },
+                    mlp: CohereMLP {
+                        gate_proj: nn::Linear::placeholder(),
+                        up_proj: nn::Linear::placeholder(),
+                        down_proj: nn::Linear::placeholder(),
+                    },
+                    input_layernorm: crate::common::placeholder_layer_norm(
+                        config.layer_norm_eps,
+                        false,
+                    ),
+                }
+            })
+            .collect();
+        let norm = crate::common::placeholder_layer_norm(config.layer_norm_eps, false);
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            norm,
+            grad_checkpoint: false,
+        })
+    }
+
     pub fn forward(
         &mut self,
         input_ids: &Array,
@@ -670,6 +736,17 @@ impl CohereForCausalLM {
         )?;
         let model = CohereModel::new(config.clone())?;
 
+        Ok(Self {
+            config,
+            model,
+            lm_head,
+        })
+    }
+
+    /// Construct with placeholder weights for low-peak-RAM loading.
+    pub fn new_for_loading(config: CohereConfig) -> Result<Self, Exception> {
+        let lm_head = (!config.tie_word_embeddings).then(nn::Linear::placeholder);
+        let model = CohereModel::new_for_loading(config.clone())?;
         Ok(Self {
             config,
             model,

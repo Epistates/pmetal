@@ -512,6 +512,56 @@ impl PhiModel {
         })
     }
 
+    /// Construct with 1-element placeholder parameters for low-peak-RAM loading.
+    pub fn new_for_loading(config: PhiConfig) -> Result<Self, Exception> {
+        let embed_tokens = crate::common::placeholder_embedding();
+        let head_dim = config.head_dim();
+        let rotary = config.rotary()?;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let placeholder_phi_norm = |eps: f32| PhiRMSNorm {
+            weight: pmetal_runtime::compat::Param::new(Array::ones_f32(&[1])),
+            eps,
+        };
+        let qkv_ph = || {
+            Linear::from_weight(
+                Array::zeros_f32(&[1, 1]),
+                config.qkv_bias.then(|| Array::zeros_f32(&[1])),
+            )
+        };
+        let layers = (0..config.num_hidden_layers)
+            .map(|_| PhiDecoderLayer {
+                self_attn: PhiAttention {
+                    q_proj: qkv_ph(),
+                    k_proj: qkv_ph(),
+                    v_proj: qkv_ph(),
+                    o_proj: Linear::placeholder(),
+                    n_heads: config.num_attention_heads,
+                    n_kv_heads: config.num_key_value_heads,
+                    head_dim,
+                    scale,
+                    rotary: rotary.clone(),
+                    sliding_window: config.sliding_window,
+                },
+                mlp: PhiMLP {
+                    gate_up_proj: Linear::placeholder(),
+                    down_proj: Linear::placeholder(),
+                    activation: config.hidden_act,
+                    intermediate_size: config.intermediate_size,
+                },
+                input_layernorm: placeholder_phi_norm(config.rms_norm_eps),
+                post_attention_layernorm: placeholder_phi_norm(config.rms_norm_eps),
+            })
+            .collect();
+        let norm = placeholder_phi_norm(config.rms_norm_eps);
+        Ok(Self {
+            embed_tokens,
+            layers,
+            norm,
+            config,
+            grad_checkpoint: false,
+        })
+    }
+
     impl_model_forwards!();
 
     /// Forward pass with optional hidden-state capture for DFlash
@@ -563,6 +613,13 @@ impl PhiForCausalLM {
             config.tie_word_embeddings,
         )?;
         let model = PhiModel::new(config)?;
+        Ok(Self { model, lm_head })
+    }
+
+    /// Construct with placeholder weights for low-peak-RAM loading.
+    pub fn new_for_loading(config: PhiConfig) -> Result<Self, Exception> {
+        let lm_head = (!config.tie_word_embeddings).then(Linear::placeholder);
+        let model = PhiModel::new_for_loading(config)?;
         Ok(Self { model, lm_head })
     }
 

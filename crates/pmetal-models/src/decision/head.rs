@@ -364,6 +364,24 @@ impl JointSchemaHead {
         record: &EncodedRecord,
         output_embedding: &Array,
     ) -> Result<Vec<Array>, DecisionError> {
+        self.forward_with_gather(hidden_states, record, |lexical_ids| {
+            Ok(output_embedding.take_axis(lexical_ids, 0))
+        })
+    }
+
+    /// Variant of [`forward`](Self::forward) that resolves only the requested
+    /// lexical token IDs on the fly, allowing quantized backbones to slice and
+    /// dequantize only `lexical_ids` rows instead of holding a dense
+    /// `[vocab, hidden]` matrix.
+    pub fn forward_with_gather<F>(
+        &self,
+        hidden_states: &Array,
+        record: &EncodedRecord,
+        mut gather_rows: F,
+    ) -> Result<Vec<Array>, DecisionError>
+    where
+        F: FnMut(&Array) -> Result<Array, Exception>,
+    {
         let dtype = self.dtype();
         let hidden = if hidden_states.ndim() == 3 {
             hidden_states.squeeze(0)
@@ -418,8 +436,7 @@ impl JointSchemaHead {
             lexical_spans.push((cursor, cursor + end - start));
             cursor += end - start;
         }
-        let lexical_rows = output_embedding
-            .take_axis(&Array::from_i32_slice(&lexical_ids), 0)
+        let lexical_rows = gather_rows(&Array::from_i32_slice(&lexical_ids))?
             .as_dtype(dtype.as_i32());
         let lexical = span_means(&lexical_spans, lexical_ids.len(), dtype)?.matmul(&lexical_rows);
 

@@ -55,6 +55,27 @@ pub fn build_layer_norm(dims: i32, eps: f32, bias: bool) -> Result<nn::LayerNorm
     nn::LayerNormBuilder::new(dims).eps(eps).bias(bias).build()
 }
 
+/// Construct a 1-element placeholder [`nn::LayerNorm`] to be replaced by a weight loader.
+#[inline]
+pub fn placeholder_layer_norm(eps: f32, bias: bool) -> nn::LayerNorm {
+    nn::LayerNorm {
+        dimensions: 1,
+        weight: Param::new(Some(Array::ones_f32(&[1]))),
+        bias: Param::new(bias.then(|| Array::zeros_f32(&[1]))),
+        eps,
+    }
+}
+
+/// Construct a 1x1 placeholder [`nn::Embedding`] to be replaced by a weight loader.
+#[inline]
+pub fn placeholder_embedding() -> nn::Embedding {
+    nn::Embedding {
+        weight: Param::new(Array::zeros_f32(&[1, 1])),
+        neftune_alpha: None,
+        quant: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

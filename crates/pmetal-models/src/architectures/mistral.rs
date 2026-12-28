@@ -312,6 +312,44 @@ impl MistralModel {
         })
     }
 
+    /// Construct with 1-element placeholder parameters for low-peak-RAM loading.
+    pub fn new_for_loading(config: MistralConfig) -> Result<Self, Exception> {
+        let embed_tokens = crate::common::placeholder_embedding();
+        let n_heads = config.num_attention_heads;
+        let n_kv_heads = config.num_kv_heads();
+        let head_dim = config.get_head_dim();
+        let scale = (head_dim as f32).sqrt().recip();
+        let rotary = config.rotary()?;
+        let layers = (0..config.num_hidden_layers)
+            .map(|_| MistralDecoderLayer {
+                self_attn: MistralAttention {
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    scale,
+                    sliding_window: config.sliding_window,
+                    rotary: rotary.clone(),
+                    q_proj: nn::Linear::placeholder(),
+                    k_proj: nn::Linear::placeholder(),
+                    v_proj: nn::Linear::placeholder(),
+                    o_proj: nn::Linear::placeholder(),
+                },
+                mlp: SwiGluMlp::new_for_loading(),
+                input_layernorm: crate::common::placeholder_rms_norm(config.rms_norm_eps),
+                post_attention_layernorm: crate::common::placeholder_rms_norm(config.rms_norm_eps),
+            })
+            .collect();
+        let norm = crate::common::placeholder_rms_norm(config.rms_norm_eps);
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            norm,
+            grad_checkpoint: false,
+            stream: None,
+        })
+    }
+
     impl_model_forwards!();
 
     /// Forward pass with optional hidden-state capture for DFlash
@@ -368,6 +406,13 @@ impl MistralForCausalLM {
             config.tie_word_embeddings,
         )?;
         let model = MistralModel::new(config)?;
+        Ok(Self { model, lm_head })
+    }
+
+    /// Construct with placeholder weights for low-peak-RAM loading.
+    pub fn new_for_loading(config: MistralConfig) -> Result<Self, Exception> {
+        let lm_head = (!config.tie_word_embeddings).then(nn::Linear::placeholder);
+        let model = MistralModel::new_for_loading(config)?;
         Ok(Self { model, lm_head })
     }
 

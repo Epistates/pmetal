@@ -40,27 +40,24 @@ const NAMESPACE_PROBE_KEYS: usize = 8;
 /// Returns `None` when the names already line up, when nothing explains them,
 /// or when two prefixes explain them equally well — which leaves the mismatch
 /// for [`LoadReport`] to report rather than papering over it with a guess.
-fn detect_namespace_prefix(
+fn detect_namespace_prefix_from_keys<'a>(
     params: &BTreeMap<String, &mut Array>,
-    loaded: &HashMap<String, Array>,
+    keys: impl IntoIterator<Item = &'a String>,
 ) -> Option<String> {
+    let key_vec: Vec<&String> = keys.into_iter().collect();
     let explains = |prefix: &str| -> usize {
-        loaded
-            .keys()
+        key_vec
+            .iter()
             .filter(|key| params.contains_key(&format!("{prefix}{key}")))
             .count()
     };
 
     let already = explains("");
-    if already == loaded.len() {
+    if already == key_vec.len() {
         return None;
     }
 
-    // A candidate is whatever the parameter tree puts in front of a checkpoint
-    // key. A handful of probes surfaces every prefix in play; scoring then runs
-    // each candidate against the whole checkpoint, so one stray key among the
-    // probes cannot veto a prefix that explains all the rest.
-    let mut probes: Vec<&String> = loaded.keys().collect();
+    let mut probes: Vec<&String> = key_vec.clone();
     probes.sort_unstable();
     probes.truncate(NAMESPACE_PROBE_KEYS);
 
@@ -82,14 +79,18 @@ fn detect_namespace_prefix(
     ranked.sort_unstable();
 
     match ranked.pop() {
-        // A prefix that explains no more than the bare names is not a shift,
-        // and two prefixes explaining equally much is a coin flip that would
-        // silently half-load the model.
         Some((best, prefix)) if best > already && !ranked.iter().any(|(n, _)| *n == best) => {
             Some(prefix)
         }
         _ => None,
     }
+}
+
+fn detect_namespace_prefix(
+    params: &BTreeMap<String, &mut Array>,
+    loaded: &HashMap<String, Array>,
+) -> Option<String> {
+    detect_namespace_prefix_from_keys(params, loaded.keys())
 }
 
 /// Assign every checkpoint tensor whose name matches a parameter path,
@@ -192,6 +193,156 @@ pub(crate) fn packable_paths<M: pmetal_runtime::compat::VisitLinears>(
     model.visit_embeddings_mut("", &mut |path, _| paths.push(path.to_string()));
     model.visit_experts_mut("", 0, &mut |path, _, _| paths.push(path.to_string()));
     paths
+}
+
+/// Load a dense safetensors checkpoint shard-by-shard, applying
+/// [`StreamingIsqQuantizer`](crate::isq::StreamingIsqQuantizer) in-flight right
+/// after each shard is assigned so peak memory never hits the full dense size.
+///
+/// Returns `Ok(None)` when it falls back to [`load_generic_weights_with`]
+/// (non-safetensors checkpoint or already pre-quantized MLX checkpoint).
+pub fn load_generic_weights_streaming_isq<
+    M: ModuleParameters + ModuleParametersExt + pmetal_runtime::compat::VisitLinears,
+>(
+    model: &mut M,
+    model_dir: impl AsRef<Path>,
+    policy: &LoadPolicy,
+    isq_mode: crate::isq::IsqMode,
+    working_set_bytes: Option<u64>,
+    output_projection_path: Option<String>,
+) -> Result<Option<crate::isq::IsqReport>, LoadError> {
+    let model_dir = model_dir.as_ref();
+    let checkpoint = super::Checkpoint::open(model_dir)?;
+    if !checkpoint.is_safetensors() || super::is_mlx_quantized(model_dir) {
+        load_generic_weights_with(model, model_dir, policy)?;
+        return Ok(None);
+    }
+
+    let meta = checkpoint.inspect_metadata()?;
+    let num_layers = meta
+        .tensors
+        .keys()
+        .filter_map(|k| {
+            let mut segments = k.split('.');
+            while let Some(seg) = segments.next() {
+                if matches!(seg, "layers" | "blocks" | "h")
+                    && let Some(next) = segments.next()
+                    && let Ok(idx) = next.parse::<usize>()
+                {
+                    return Some(idx);
+                }
+            }
+            None
+        })
+        .max()
+        .map_or(0, |idx| idx.saturating_add(1));
+
+    let mut quantizer = crate::isq::StreamingIsqQuantizer::new(
+        isq_mode,
+        num_layers,
+        meta.total_bytes,
+        working_set_bytes,
+        output_projection_path,
+    );
+    if !quantizer.resolved_mode().is_active() {
+        load_generic_weights_with(model, model_dir, policy)?;
+        return Ok(Some(quantizer.into_report()));
+    }
+
+    let snapshot = ParamSnapshot::of(model);
+    let prefix = {
+        let params = model.flatten_params_mut();
+        detect_namespace_prefix_from_keys(&params, meta.tensors.keys())
+    };
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut total_loaded = 0usize;
+    let mut all_skipped: Vec<String> = Vec::new();
+    let mut quant_err: Option<LoadError> = None;
+
+    checkpoint.for_each_shard(
+        |_| true,
+        |shard| {
+            let mut shard_assigned: HashSet<String> = HashSet::with_capacity(shard.len());
+            {
+                let mut params = model.flatten_params_mut();
+                let (absolute, relative): (Vec<_>, Vec<_>) = shard
+                    .into_iter()
+                    .partition(|(key, _)| params.contains_key(key));
+                for (key, value) in absolute {
+                    if let Some(param) = params.get_mut(&key) {
+                        **param = value;
+                        total_loaded += 1;
+                        taken.insert(key.clone());
+                        shard_assigned.insert(key);
+                    }
+                }
+                for (key, value) in relative {
+                    let target = prefix.as_ref().map(|p| format!("{p}{key}"));
+                    match target {
+                        Some(name) if !taken.contains(&name) => match params.get_mut(&name) {
+                            Some(param) => {
+                                **param = value;
+                                total_loaded += 1;
+                                taken.insert(name.clone());
+                                shard_assigned.insert(name);
+                            }
+                            None => all_skipped.push(key),
+                        },
+                        _ => all_skipped.push(key),
+                    }
+                }
+            }
+
+            // Quantize every newly assigned linear & expert immediately and
+            // evaluate its packed buffers before freeing the shard cache.
+            model.visit_linears_mut("", &mut |proj_path, linear| {
+                if quant_err.is_some() {
+                    return;
+                }
+                let weight_key = format!("{proj_path}.weight");
+                if !shard_assigned.contains(&weight_key) {
+                    return;
+                }
+                if let Err(err) = quantizer.quantize_linear_in_place(proj_path, linear) {
+                    quant_err = Some(LoadError::Mlx(err.to_string()));
+                }
+            });
+            if quant_err.is_none() {
+                model.visit_experts_mut("", 1, &mut |expert_path, _, expert| {
+                    if quant_err.is_some() {
+                        return;
+                    }
+                    let weight_key = format!("{expert_path}.weight");
+                    if !shard_assigned.contains(&weight_key) {
+                        return;
+                    }
+                    if let Err(err) = quantizer.quantize_expert_in_place(expert_path, expert) {
+                        quant_err = Some(LoadError::Mlx(err.to_string()));
+                    }
+                });
+            }
+            if let Some(err) = quant_err.take() {
+                return Err(err);
+            }
+            pmetal_runtime::inline_array::clear_cache();
+            Ok(())
+        },
+    )?;
+
+    let mut unconsumed = policy.unconsumed(&all_skipped);
+    unconsumed.retain(|key| !tied_head_is_unused(model, key));
+    snapshot
+        .require_complete(model, policy, unconsumed)
+        .map_err(|e| e.with_quantization_hint(model_dir))?;
+    eval_loaded_parameters(model)?;
+
+    let report = LoadReport {
+        loaded: total_loaded,
+        skipped: all_skipped,
+        ..LoadReport::default()
+    };
+    report.log_summary(model_dir);
+    Ok(Some(quantizer.into_report()))
 }
 
 /// Load generic weights using safetensors.

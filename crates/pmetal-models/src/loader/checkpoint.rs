@@ -82,6 +82,21 @@ fn no_weights(dir: &Path) -> LoadError {
     ))
 }
 
+/// Header-only metadata for one tensor inside a safetensors checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TensorHeaderMeta {
+    pub dtype: String,
+    pub shape: Vec<usize>,
+    pub nbytes: u64,
+}
+
+/// Header-only metadata aggregated across all shards of a checkpoint.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CheckpointMetadata {
+    pub tensors: HashMap<String, TensorHeaderMeta>,
+    pub total_bytes: u64,
+}
+
 impl Checkpoint {
     /// Find the weights in `model_dir`: safetensors if there are any, else a
     /// PyTorch checkpoint.
@@ -108,19 +123,55 @@ impl Checkpoint {
         Err(no_weights(model_dir))
     }
 
-    /// Read the tensors `keep` accepts. A sharded checkpoint opens only the
-    /// shards that hold one.
-    pub(crate) fn read(
+    /// Whether this checkpoint is stored as safetensors (single or sharded).
+    pub(crate) fn is_safetensors(&self) -> bool {
+        self.format == FileFormat::Safetensors
+    }
+
+    /// Read only the safetensors JSON headers (never tensor payloads) across
+    /// all shards in the checkpoint.
+    pub(crate) fn inspect_metadata(&self) -> Result<CheckpointMetadata, LoadError> {
+        if self.format != FileFormat::Safetensors {
+            return Err(LoadError::SafeTensors(
+                "inspect_metadata only supports safetensors checkpoints".to_string(),
+            ));
+        }
+        let mut meta = CheckpointMetadata::default();
+        let shard_paths: Vec<PathBuf> = match &self.layout {
+            Layout::Single(path) => vec![path.clone()],
+            Layout::Sharded(index) => {
+                let mut shards: Vec<&String> = index.weight_map.values().collect();
+                shards.sort_unstable();
+                shards.dedup();
+                shards
+                    .into_iter()
+                    .map(|shard| validate_shard_path(&self.dir, shard))
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        for path in shard_paths {
+            read_safetensors_header(&path, &mut meta)?;
+        }
+        Ok(meta)
+    }
+
+    /// Stream tensors one shard at a time in sorted shard order.
+    ///
+    /// Each shard is filtered by `keep`, materialized in bounded batches (for
+    /// safetensors), handed to `on_shard`, and dropped before the next shard is
+    /// read so peak memory stays bounded by roughly one shard plus live state.
+    pub(crate) fn for_each_shard(
         &self,
         mut keep: impl FnMut(&str) -> bool,
-    ) -> Result<HashMap<String, Array>, LoadError> {
+        mut on_shard: impl FnMut(HashMap<String, Array>) -> Result<(), LoadError>,
+    ) -> Result<(), LoadError> {
         match &self.layout {
             Layout::Single(path) => {
-                let filtered: HashMap<String, Array> = read_file(path, self.format, keep)?;
+                let filtered = read_file(path, self.format, keep)?;
                 if self.format == FileFormat::Safetensors {
                     eval_loaded_safetensors(filtered.values())?;
                 }
-                Ok(filtered)
+                on_shard(filtered)
             }
             Layout::Sharded(index) => {
                 let wanted: HashSet<&str> = index
@@ -135,27 +186,93 @@ impl Checkpoint {
                     .filter(|(key, _)| wanted.contains(key.as_str()))
                     .map(|(_, shard)| shard)
                     .collect();
-                // Read shards sequentially on disk rather than in HashSet order.
                 shards.sort_unstable();
                 shards.dedup();
 
-                let mut tensors = HashMap::new();
                 for shard in shards {
                     let path = validate_shard_path(&self.dir, shard)?;
-                    let filtered: HashMap<String, Array> = read_file(&path, self.format, |key| {
+                    let filtered = read_file(&path, self.format, |key| {
                         wanted.contains(key) && index.shard_of(key) == Some(shard.as_str())
                     })?;
-                    // Materialize raw Load ops shard-by-shard on MLX's CPU stream
-                    // so slow external storage never stalls a Metal GPU command buffer.
                     if self.format == FileFormat::Safetensors {
                         eval_loaded_safetensors(filtered.values())?;
                     }
-                    tensors.extend(filtered);
+                    on_shard(filtered)?;
                 }
-                Ok(tensors)
+                Ok(())
             }
         }
     }
+
+    /// Read the tensors `keep` accepts. A sharded checkpoint opens only the
+    /// shards that hold one.
+    pub(crate) fn read(
+        &self,
+        keep: impl FnMut(&str) -> bool,
+    ) -> Result<HashMap<String, Array>, LoadError> {
+        let mut tensors = HashMap::new();
+        self.for_each_shard(keep, |shard| {
+            tensors.extend(shard);
+            Ok(())
+        })?;
+        Ok(tensors)
+    }
+}
+
+fn read_safetensors_header(path: &Path, out: &mut CheckpointMetadata) -> Result<(), LoadError> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(LoadError::Io)?;
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf).map_err(LoadError::Io)?;
+    let header_len = u64::from_le_bytes(len_buf);
+    if header_len > 256 * 1024 * 1024 {
+        return Err(LoadError::SafeTensors(format!(
+            "{}: safetensors header exceeds 256 MiB ({header_len} bytes)",
+            path.display()
+        )));
+    }
+    let mut header_bytes = vec![0u8; header_len as usize];
+    file.read_exact(&mut header_bytes).map_err(LoadError::Io)?;
+    let value: serde_json::Value = serde_json::from_slice(&header_bytes)
+        .map_err(|e| LoadError::SafeTensors(format!("{}: invalid header JSON: {e}", path.display())))?;
+    let Some(obj) = value.as_object() else {
+        return Err(LoadError::SafeTensors(format!(
+            "{}: safetensors header is not a JSON object",
+            path.display()
+        )));
+    };
+    for (name, info) in obj {
+        if name == "__metadata__" {
+            continue;
+        }
+        let dtype = info["dtype"].as_str().unwrap_or("").to_string();
+        let shape: Vec<usize> = info["shape"]
+            .as_array()
+            .map(|dims| {
+                dims.iter()
+                    .filter_map(|d| d.as_u64().map(|v| v as usize))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let nbytes = info["data_offsets"]
+            .as_array()
+            .and_then(|pair| {
+                let start = pair.first()?.as_u64()?;
+                let end = pair.get(1)?.as_u64()?;
+                Some(end.saturating_sub(start))
+            })
+            .unwrap_or(0);
+        out.total_bytes = out.total_bytes.saturating_add(nbytes);
+        out.tensors.insert(
+            name.clone(),
+            TensorHeaderMeta {
+                dtype,
+                shape,
+                nbytes,
+            },
+        );
+    }
+    Ok(())
 }
 
 const SAFETENSORS_EVAL_MAX_BYTES: usize = 256 * 1024 * 1024;

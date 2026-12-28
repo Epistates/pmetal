@@ -171,6 +171,7 @@ impl ModelLoadPolicy {
             moe_routing: self.moe_routing,
             looped_depth: self.looped_depth.clone(),
             isq: self.isq,
+            isq_working_set_bytes: self.memory_budget_bytes,
         }
     }
 }
@@ -190,6 +191,7 @@ mod tests {
         let opts = policy.to_dynamic_load_options();
         assert!(!opts.keep_quantized);
         assert_eq!(opts.isq, IsqMode::Q4);
+        assert_eq!(opts.isq_working_set_bytes, Some(16 << 30));
         assert!(opts.prefer_expert_offload);
         assert_eq!(policy.memory_budget_bytes, Some(16 << 30));
         assert!(policy.use_ane);

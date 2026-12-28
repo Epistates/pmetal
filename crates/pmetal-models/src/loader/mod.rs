@@ -26,7 +26,10 @@ pub mod experts;
 mod families;
 mod quant;
 
-pub use assign::{assign_weights, load_generic_weights, load_generic_weights_with};
+pub use assign::{
+    assign_weights, load_generic_weights, load_generic_weights_streaming_isq,
+    load_generic_weights_with,
+};
 pub use audit::{Exemption, LoadPolicy, NEVER_PARAMETERS, ParamSnapshot};
 pub use checkpoint::load_safetensors_file;
 pub use encoder::*;
