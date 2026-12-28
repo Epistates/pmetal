@@ -155,6 +155,14 @@ mod tests {
             "/bin/sh",
             "~/.ssh",
             "~/.ssh/keys",
+            "~/.pmetal",
+            "~/.pmetal/mcp.json",
+            "~/.huggingface",
+            "~/.huggingface/token",
+            "~/.env",
+            "~/.pypirc",
+            "~/.zsh_history",
+            "~/.bash_history",
             "~",
         ] {
             assert!(resolve_output(bad, &root()).is_err(), "{bad} was accepted");

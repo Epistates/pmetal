@@ -327,7 +327,8 @@ pub async fn list_mcp_configs() -> Result<serde_json::Value> {
     let path = dirs::home_dir()
         .map(|h| h.join(".pmetal/mcp.json"))
         .unwrap_or_else(|| std::path::PathBuf::from(".pmetal/mcp.json"));
-    if !path.is_file() {
+    let is_file = tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file());
+    if !is_file {
         return Ok(serde_json::json!({
             "path": path.display().to_string(),
             "exists": false,
@@ -377,14 +378,26 @@ pub struct LocalServeResponse {
 
 pub(super) const MAX_LOCAL_SERVE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
+pub(super) fn ensure_managed_serve_port(jobs: &crate::jobs::JobHub, port: u16) -> Result<()> {
+    let managed = jobs.active_serve_ports();
+    if managed.contains(&port) {
+        return Ok(());
+    }
+    Err(AppError::new(format!(
+        "Port {port} is not owned by an active PMetal-managed server."
+    )))
+}
+
 #[tauri::command]
 pub async fn probe_local_serve(
+    state: State<'_, AppState>,
     port: u16,
     path: String,
     method: Option<String>,
     body: Option<String>,
     api_key: Option<String>,
 ) -> Result<LocalServeResponse> {
+    ensure_managed_serve_port(&state.jobs, port)?;
     probe_local_serve_impl(port, path, method, body, api_key).await
 }
 

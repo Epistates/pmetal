@@ -25,8 +25,29 @@ pub struct ToolExecResult {
 /// Execute one of the three built-in chat tools (`python`, `bash`,
 /// `web_search`). Python and Bash run inside Apple Seatbelt with network
 /// disabled and secrets stripped; web search uses DuckDuckGo + SSRF checks.
+///
+/// Requires `approved == true` AND a valid single-use, expiring backend-issued
+/// `approval_token` bound to `(tool, arguments)`.
 #[tauri::command]
 pub async fn run_sandboxed_tool(
+    state: State<'_, AppState>,
+    tool: String,
+    arguments: serde_json::Value,
+    approval_token: Option<String>,
+    approved: Option<bool>,
+) -> Result<ToolExecResult> {
+    if approved != Some(true) {
+        return Err(AppError::new(
+            "Tool execution denied: explicit approval is required.",
+        ));
+    }
+    state
+        .tool_approvals
+        .consume(approval_token.as_deref(), &tool, &arguments)?;
+    run_sandboxed_tool_impl(tool, arguments).await
+}
+
+pub(super) async fn run_sandboxed_tool_impl(
     tool: String,
     arguments: serde_json::Value,
 ) -> Result<ToolExecResult> {

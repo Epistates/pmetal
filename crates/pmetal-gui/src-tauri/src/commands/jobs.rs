@@ -54,9 +54,10 @@ pub async fn start_job(
     values: BTreeMap<String, String>,
 ) -> std::result::Result<JobView, StartFailure> {
     let token = state.token_for_hub().await;
-    state
-        .jobs
-        .start(&kind, &values, token.as_ref())
+    let jobs = state.jobs.clone();
+    tokio::task::spawn_blocking(move || jobs.start(&kind, &values, token.as_ref()))
+        .await
+        .map_err(|e| StartFailure::from(StartError::Message(AppError::new(e.to_string()))))?
         .map_err(StartFailure::from)
 }
 

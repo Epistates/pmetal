@@ -48,36 +48,34 @@ pub async fn allow_asset_file(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<()> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::new("No file path provided."));
-    }
-    let expanded = pmetal::core::paths::expand_home(trimmed);
-    if let Some(reason) = crate::paths::is_protected(&expanded) {
-        return Err(AppError::new(format!("Refusing to expose {reason}.")));
-    }
-    let canonical = std::fs::canonicalize(&expanded)
-        .map_err(|e| AppError::new(format!("Could not access `{trimmed}`: {e}")))?;
-    if let Some(reason) = crate::paths::is_protected(&canonical) {
-        return Err(AppError::new(format!("Refusing to expose {reason}.")));
-    }
-    let mut allowed = vec![
-        state.paths.output_root.clone(),
-        state.paths.hub_cache.clone(),
-    ];
-    let cfg = state.config().await;
-    for dir in cfg.custom_model_dirs {
-        allowed.push(pmetal::core::paths::expand_home(&dir));
-    }
-    let inside_allowed = allowed.iter().any(|root| {
-        root.canonicalize()
-            .is_ok_and(|r| canonical == r || canonical.starts_with(&r))
-    });
-    if !inside_allowed {
-        return Err(AppError::new(
-            "Media preview is only permitted for files inside PMetal outputs or model caches.",
-        ));
-    }
+    let allowed = state.allowed_asset_roots().await;
+    let canonical = tokio::task::spawn_blocking(move || {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::new("No file path provided."));
+        }
+        let expanded = pmetal::core::paths::expand_home(trimmed);
+        if let Some(reason) = crate::paths::is_protected(&expanded) {
+            return Err(AppError::new(format!("Refusing to expose {reason}.")));
+        }
+        let canonical = std::fs::canonicalize(&expanded)
+            .map_err(|e| AppError::new(format!("Could not access `{trimmed}`: {e}")))?;
+        if let Some(reason) = crate::paths::is_protected(&canonical) {
+            return Err(AppError::new(format!("Refusing to expose {reason}.")));
+        }
+        let inside_allowed = allowed.iter().any(|root| {
+            root.canonicalize()
+                .is_ok_and(|r| canonical == r || canonical.starts_with(&r))
+        });
+        if !inside_allowed {
+            return Err(AppError::new(
+                "Media preview is only permitted for files inside PMetal outputs or model caches.",
+            ));
+        }
+        Ok(canonical)
+    })
+    .await
+    .map_err(|e| AppError::new(e.to_string()))??;
     app.asset_protocol_scope()
         .allow_file(&canonical)
         .map_err(|e| AppError::new(format!("Could not allow asset file: {e}")))?;
@@ -86,27 +84,31 @@ pub async fn allow_asset_file(
 
 #[tauri::command]
 pub async fn reveal_output_path(state: State<'_, AppState>, path: String) -> Result<()> {
-    let expanded = pmetal::core::paths::expand_home(path.trim());
-    if let Some(reason) = crate::paths::is_protected(&expanded) {
-        return Err(AppError::new(format!("Refusing to open {reason}.")));
-    }
-    let canonical = std::fs::canonicalize(&expanded)
-        .map_err(|e| AppError::new(format!("Could not locate `{}`: {e}", path.trim())))?;
-    let in_output = state
-        .paths
-        .output_root
-        .canonicalize()
-        .is_ok_and(|root| canonical == root || canonical.starts_with(root));
-    let in_hub = state
-        .paths
-        .hub_cache
-        .canonicalize()
-        .is_ok_and(|root| canonical == root || canonical.starts_with(root));
-    if !in_output && !in_hub {
-        return Err(AppError::new(
-            "Reveal in Finder is limited to PMetal outputs and model caches.",
-        ));
-    }
+    let output_root = state.paths.output_root.clone();
+    let hub_cache = state.paths.hub_cache.clone();
+    let canonical = tokio::task::spawn_blocking(move || {
+        let trimmed = path.trim();
+        let expanded = pmetal::core::paths::expand_home(trimmed);
+        if let Some(reason) = crate::paths::is_protected(&expanded) {
+            return Err(AppError::new(format!("Refusing to open {reason}.")));
+        }
+        let canonical = std::fs::canonicalize(&expanded)
+            .map_err(|e| AppError::new(format!("Could not locate `{trimmed}`: {e}")))?;
+        let in_output = output_root
+            .canonicalize()
+            .is_ok_and(|root| canonical == root || canonical.starts_with(root));
+        let in_hub = hub_cache
+            .canonicalize()
+            .is_ok_and(|root| canonical == root || canonical.starts_with(root));
+        if !in_output && !in_hub {
+            return Err(AppError::new(
+                "Reveal in Finder is limited to PMetal outputs and model caches.",
+            ));
+        }
+        Ok(canonical)
+    })
+    .await
+    .map_err(|e| AppError::new(e.to_string()))??;
     #[cfg(target_os = "macos")]
     {
         let mut cmd = tokio::process::Command::new("/usr/bin/open");

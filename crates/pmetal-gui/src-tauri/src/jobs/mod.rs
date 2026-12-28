@@ -240,6 +240,79 @@ impl JobHub {
         &self.shared.supervisor
     }
 
+    /// Run a CLI probe (e.g. `pmetal --version` / `pmetal speak --help`) with a strict timeout
+    /// so a hung binary cannot block job start or config reads.
+    fn run_cli_probe(binary: &std::path::Path, args: &[&str], timeout: Duration) -> Option<String> {
+        let mut child = std::process::Command::new(binary)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return None;
+                    }
+                    let mut out = String::new();
+                    if let Some(mut stdout) = child.stdout.take() {
+                        use std::io::Read;
+                        let _ = stdout.read_to_string(&mut out);
+                    }
+                    return Some(out);
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Ports currently owned by active `JobHub`-managed `pmetal serve` instances.
+    pub fn active_serve_ports(&self) -> Vec<u16> {
+        let meta = locked(&self.shared.meta);
+        let mut ports = Vec::new();
+        for (id, m) in meta.iter() {
+            if m.kind != "serve" {
+                continue;
+            }
+            let active = self
+                .shared
+                .supervisor
+                .summary(id)
+                .is_ok_and(|s| s.status.is_active());
+            if !active {
+                continue;
+            }
+            if let Some(url) = m.serve_url.as_deref()
+                && let Some(port) = url
+                    .rsplit(':')
+                    .next()
+                    .and_then(|s| s.split('/').next())
+                    .and_then(|s| s.parse::<u16>().ok())
+                && !ports.contains(&port)
+            {
+                ports.push(port);
+            }
+            if let Some(port_str) = m.exclusive.as_deref().and_then(|e| e.strip_prefix("port:"))
+                && let Ok(port) = port_str.parse::<u16>()
+                && !ports.contains(&port)
+            {
+                ports.push(port);
+            }
+        }
+        ports
+    }
+
     /// Start `kind` from the text entered in its form. `token` is given to the
     /// job as `HF_TOKEN`.
     pub fn start(
@@ -269,15 +342,8 @@ impl JobHub {
         if matches!(kind, "speak" | "transcribe")
             && values.get("epichord").is_some_and(|v| v == "true")
         {
-            let supported = std::process::Command::new(binary)
-                .args([kind, "--help"])
-                .output()
-                .is_ok_and(|out| {
-                    out.status.success()
-                        && String::from_utf8_lossy(&out.stdout)
-                            .split_whitespace()
-                            .any(|arg| arg == "--epichord")
-                });
+            let supported = Self::run_cli_probe(binary, &[kind, "--help"], Duration::from_secs(5))
+                .is_some_and(|out| out.split_whitespace().any(|arg| arg == "--epichord"));
             if !supported {
                 return Err(StartError::Message(AppError::new(format!(
                     "{} does not advertise {kind} --epichord. Disable Use Epichord or set PMETAL_BIN to an updated CLI and restart.",

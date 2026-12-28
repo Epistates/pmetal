@@ -74,13 +74,18 @@ describe('api invoke wrappers', () => {
     });
   });
 
-  test('runSandboxedTool forwards tool name and arguments', async () => {
+  test('runSandboxedTool forwards tool name, arguments, and approval token', async () => {
     mockHandler = () => ({ tool: 'python', ok: true, content: '42' });
-    const res = await api.runSandboxedTool('python', { code: 'print(42)' });
+    const res = await api.runSandboxedTool('python', { code: 'print(42)' }, 'tok-123', true);
     expect(res.ok).toBe(true);
     expect(invoked[0]).toEqual({
       cmd: 'run_sandboxed_tool',
-      args: { tool: 'python', arguments: { code: 'print(42)' } },
+      args: {
+        tool: 'python',
+        arguments: { code: 'print(42)' },
+        approvalToken: 'tok-123',
+        approved: true,
+      },
     });
   });
 });
