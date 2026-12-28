@@ -1168,7 +1168,7 @@ dependencies = [
  "serde_derive",
  "serde_json",
  "tinytemplate",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -2943,7 +2943,7 @@ dependencies = [
  "jni-sys 0.3.1",
  "log",
  "thiserror 1.0.69",
- "walkdir 2.5.1",
+ "walkdir",
  "windows-sys 0.45.0",
 ]
 
@@ -4326,7 +4326,7 @@ name = "pmetal-core"
 version = "0.10.0"
 dependencies = [
  "chrono",
- "dirs 7.0.0",
+ "dirs 6.0.0",
  "pmetal-core-derive",
  "secrecy",
  "serde",
@@ -4397,7 +4397,7 @@ version = "0.10.0"
 dependencies = [
  "apple-native-keyring-store",
  "chrono",
- "dirs 7.0.0",
+ "dirs 6.0.0",
  "keyring-core",
  "pmetal",
  "pmetal-runtime",
@@ -4418,7 +4418,7 @@ dependencies = [
 name = "pmetal-hub"
 version = "0.10.0"
 dependencies = [
- "dirs 7.0.0",
+ "dirs 6.0.0",
  "futures",
  "hf-hub",
  "memmap2",
@@ -4432,7 +4432,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tracing",
- "walkdir 3.1.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -4440,7 +4440,7 @@ name = "pmetal-metal"
 version = "0.10.0"
 dependencies = [
  "block2",
- "dirs 7.0.0",
+ "dirs 6.0.0",
  "dispatch2",
  "half",
  "objc2",
@@ -4476,7 +4476,7 @@ version = "0.10.0"
 dependencies = [
  "anstream",
  "chrono",
- "dirs 7.0.0",
+ "dirs 6.0.0",
  "pmetal-core",
  "rustix",
  "serde",
@@ -5966,7 +5966,7 @@ dependencies = [
  "strsim",
  "tauri-utils",
  "tauri-winres",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -5990,7 +5990,7 @@ dependencies = [
  "tauri-utils",
  "thiserror 2.0.24",
  "uuid",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -6020,7 +6020,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tauri-utils",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -6149,7 +6149,7 @@ dependencies = [
  "url",
  "urlpattern",
  "uuid",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -6929,18 +6929,6 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
-]
-
-[[package]]
-name = "walkdir"
-version = "3.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
-dependencies = [
- "cc",
- "libc",
- "same-file",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
