@@ -14,13 +14,14 @@ use pmetal_hub::{
     DeviceSpec, DownloadOptions, HubOptions, ProgressCallback, TransferProgress, UploadOptions,
     Verification, WeightFormat,
 };
-use pyo3::exceptions::{PyFileNotFoundError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use tokio::sync::Notify;
 
-use crate::error::{config_err, pmetal_to_pyerr};
+use crate::error::{config_err, file_not_found_err, pmetal_to_pyerr};
 use crate::json::to_py;
-use crate::runtime::{block_on_interruptible, block_on_interruptible_with};
+use crate::runtime::{block_on_interruptible, block_on_interruptible_notified};
 
 /// The connection settings every Hub call takes.
 #[derive(Default, Clone)]
@@ -68,7 +69,7 @@ pub fn resolve_model(py: Python<'_>, reference: &str, hub: &HubArgs) -> PyResult
             .and_then(|e| e.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
     if !dir.is_dir() && !is_gguf_file {
-        return Err(PyFileNotFoundError::new_err(format!(
+        return Err(file_not_found_err(format!(
             "{reference}: not a model directory or .gguf file, and not a Hub id (org/name)"
         )));
     }
@@ -103,12 +104,15 @@ fn verification(name: &str) -> PyResult<Verification> {
 struct ProgressBridge {
     callback: ProgressCallback,
     failure: Arc<Mutex<Option<PyErr>>>,
+    wake: Arc<Notify>,
 }
 
 impl ProgressBridge {
     fn new(callable: Py<PyAny>) -> Self {
         let failure: Arc<Mutex<Option<PyErr>>> = Arc::default();
+        let wake = Arc::new(Notify::new());
         let slot = failure.clone();
+        let notify = wake.clone();
         let callback: ProgressCallback = Arc::new(move |p: &TransferProgress| {
             if slot.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                 return;
@@ -117,10 +121,15 @@ impl ProgressBridge {
                 let result = progress_dict(py, p).and_then(|d| callable.bind(py).call1((d,)));
                 if let Err(e) = result {
                     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                    notify.notify_one();
                 }
             });
         });
-        Self { callback, failure }
+        Self {
+            callback,
+            failure,
+            wake,
+        }
     }
 
     fn poll(&self) -> impl FnMut() -> Option<PyErr> + use<> {
@@ -220,7 +229,10 @@ pub fn download_model(
     let id = id.to_string();
     let future = async move { pmetal_hub::download_model_with(&id, &options).await };
     let path = match &bridge {
-        Some(bridge) => block_on_interruptible_with(py, future, bridge.poll())?,
+        Some(bridge) => {
+            let mut poll = bridge.poll();
+            block_on_interruptible_notified(py, future, Some(bridge.wake.clone()), &mut poll)?
+        }
         None => block_on_interruptible(py, future)?,
     };
     if let Some(bridge) = &bridge {
@@ -680,7 +692,10 @@ pub fn upload_model(
     let future =
         async move { pmetal_hub::upload_model(&path, &repo, secret.as_ref(), &options).await };
     let report = match &bridge {
-        Some(bridge) => block_on_interruptible_with(py, future, bridge.poll())?,
+        Some(bridge) => {
+            let mut poll = bridge.poll();
+            block_on_interruptible_notified(py, future, Some(bridge.wake.clone()), &mut poll)?
+        }
         None => block_on_interruptible(py, future)?,
     };
     if let Some(bridge) = &bridge {

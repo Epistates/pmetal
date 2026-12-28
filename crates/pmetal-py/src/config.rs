@@ -289,44 +289,64 @@ pub enum PyModelArchitecture {
     Step5,
 }
 
-impl From<pmetal_models::ModelArchitecture> for PyModelArchitecture {
-    fn from(a: pmetal_models::ModelArchitecture) -> Self {
+impl TryFrom<pmetal_models::ModelArchitecture> for PyModelArchitecture {
+    type Error = String;
+
+    fn try_from(a: pmetal_models::ModelArchitecture) -> Result<Self, Self::Error> {
         use pmetal_models::ModelArchitecture as A;
         match a {
-            A::Llama => Self::Llama,
-            A::Llama4 => Self::Llama4,
-            A::Qwen2 => Self::Qwen2,
-            A::Qwen3 => Self::Qwen3,
-            A::Qwen3MoE => Self::Qwen3MoE,
-            A::Gemma => Self::Gemma,
-            A::Mistral => Self::Mistral,
-            A::Phi => Self::Phi,
-            A::Phi4 => Self::Phi4,
-            A::DeepSeek => Self::DeepSeek,
-            A::Cohere => Self::Cohere,
-            A::Granite => Self::Granite,
-            A::NemotronH => Self::NemotronH,
-            A::Qwen3Next => Self::Qwen3Next,
-            A::GptOss => Self::GptOss,
-            A::Gemma4 => Self::Gemma4,
-            A::Bert => Self::Bert,
-            A::DiffusionGemma => Self::DiffusionGemma,
-            A::Mllama => Self::Mllama,
-            A::Qwen4Exp => Self::Qwen4Exp,
-            A::Inkling2 => Self::Inkling2,
-            A::MuseGlimmer => Self::MuseGlimmer,
-            A::Nanbeige => Self::Nanbeige,
-            A::Lfm3 => Self::Lfm3,
-            A::MiniCpm5MoE => Self::MiniCpm5MoE,
-            A::Mixtral => Self::Mixtral,
-            A::Olmoe => Self::Olmoe,
-            A::Glm4Moe => Self::Glm4Moe,
-            A::Lfm2 => Self::Lfm2,
-            A::Lfm2Moe => Self::Lfm2Moe,
-            A::Flint => Self::Flint,
-            A::MiniMaxM3 => Self::MiniMaxM3,
-            A::Step5 => Self::Step5,
-            other => unreachable!("unhandled ModelArchitecture variant: {other:?}"),
+            A::Llama => Ok(Self::Llama),
+            A::Llama4 => Ok(Self::Llama4),
+            A::Qwen2 => Ok(Self::Qwen2),
+            A::Qwen3 => Ok(Self::Qwen3),
+            A::Qwen3MoE => Ok(Self::Qwen3MoE),
+            A::Gemma => Ok(Self::Gemma),
+            A::Mistral => Ok(Self::Mistral),
+            A::Phi => Ok(Self::Phi),
+            A::Phi4 => Ok(Self::Phi4),
+            A::DeepSeek => Ok(Self::DeepSeek),
+            A::Cohere => Ok(Self::Cohere),
+            A::Granite => Ok(Self::Granite),
+            A::NemotronH => Ok(Self::NemotronH),
+            A::Qwen3Next => Ok(Self::Qwen3Next),
+            A::GptOss => Ok(Self::GptOss),
+            A::Gemma4 => Ok(Self::Gemma4),
+            A::Bert => Ok(Self::Bert),
+            A::DiffusionGemma => Ok(Self::DiffusionGemma),
+            A::Mllama => Ok(Self::Mllama),
+            A::Qwen4Exp => Ok(Self::Qwen4Exp),
+            A::Inkling2 => Ok(Self::Inkling2),
+            A::MuseGlimmer => Ok(Self::MuseGlimmer),
+            A::Nanbeige => Ok(Self::Nanbeige),
+            A::Lfm3 => Ok(Self::Lfm3),
+            A::MiniCpm5MoE => Ok(Self::MiniCpm5MoE),
+            A::Mixtral => Ok(Self::Mixtral),
+            A::Olmoe => Ok(Self::Olmoe),
+            A::Glm4Moe => Ok(Self::Glm4Moe),
+            A::Lfm2 => Ok(Self::Lfm2),
+            A::Lfm2Moe => Ok(Self::Lfm2Moe),
+            A::Flint => Ok(Self::Flint),
+            A::MiniMaxM3 => Ok(Self::MiniMaxM3),
+            A::Step5 => Ok(Self::Step5),
+            // `ModelArchitecture` is `#[non_exhaustive]` across crate boundaries.
+            other => Err(format!(
+                "architecture {other:?} is not yet exposed by pmetal Python bindings"
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_model_architecture_converts_without_panic() {
+        for arch in pmetal_models::ModelArchitecture::ALL {
+            assert!(
+                PyModelArchitecture::try_from(arch).is_ok(),
+                "missing PyModelArchitecture mapping for {arch:?}"
+            );
         }
     }
 }

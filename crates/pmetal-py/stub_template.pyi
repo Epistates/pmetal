@@ -5,7 +5,7 @@ job specs: edit the template or the Rust, never this file.
 """
 
 import os
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from types import TracebackType
 from typing import Any, ClassVar, Literal, Self, TypedDict, Unpack, final, type_check_only
 
@@ -77,6 +77,12 @@ class OutOfMemoryError(PMetalError, MemoryError):
 
 class CancelledError(PMetalError):
     """The operation was cancelled."""
+
+class IoError(PMetalError, OSError):
+    """An I/O error raised by pmetal (also an ``OSError``)."""
+
+class UnsupportedOperationError(PMetalError, NotImplementedError):
+    """The requested operation is not implemented (also a ``NotImplementedError``)."""
 
 # --------------------------------------------------------------------------
 # Job specs
@@ -457,11 +463,48 @@ class Tokenizer:
     def __len__(self) -> int: ...
 
 @final
-class TextStream(Iterator[str]):
+class ExternalBuffer:
+    """An immutable, zero-copy view over an evaluated, row-contiguous unified-memory buffer.
+
+    Implements the read-only Python buffer protocol (``memoryview(buf)``) and
+    DLPack (``__dlpack__``, ``__dlpack_device__``) without copying tensor data.
+    """
+
+    @staticmethod
+    def from_f32(values: Sequence[float], shape: Sequence[int]) -> ExternalBuffer:
+        """Create an evaluated contiguous float32 buffer from Python values and shape."""
+    @property
+    def shape(self) -> list[int]:
+        """Tensor shape."""
+    @property
+    def dtype(self) -> str:
+        """Element dtype name (e.g. ``"f32"``, ``"f16"``, ``"bf16"``)."""
+    @property
+    def nbytes(self) -> int:
+        """Total logical size in bytes."""
+    @property
+    def byte_offset(self) -> int:
+        """Byte offset inside the backing allocation."""
+    @property
+    def has_metal_buffer(self) -> bool:
+        """Whether a Metal buffer handle backs this view."""
+    def to_bytes(self) -> bytes:
+        """Return a copied ``bytes`` object of the buffer's contents."""
+    def __dlpack_device__(self) -> tuple[int, int]:
+        """DLPack device tuple ``(device_type, device_id)``."""
+    def __dlpack__(self, *, stream: Any = None) -> Any:
+        """Export a zero-copy DLPack ``"dltensor"`` capsule."""
+    def __buffer__(self, flags: int, /) -> memoryview: ...
+    def __release_buffer__(self, buffer: memoryview, /) -> None: ...
+
+@final
+class TextStream(Iterator[str], AsyncIterator[str]):
     """The pieces of one streamed generation."""
 
     def __iter__(self) -> Self: ...
     def __next__(self) -> str: ...
+    def __aiter__(self) -> Self: ...
+    def __anext__(self) -> Any: ...
     def close(self) -> None:
         """End the generation; the iterator then yields nothing more."""
     def __enter__(self) -> Self: ...
@@ -471,6 +514,13 @@ class TextStream(Iterator[str]):
         exc: BaseException | None = None,
         tb: TracebackType | None = None,
     ) -> None: ...
+    def __aenter__(self) -> Any: ...
+    def __aexit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc: BaseException | None = None,
+        tb: TracebackType | None = None,
+    ) -> Any: ...
 
 @final
 class Model:
@@ -491,6 +541,13 @@ class Model:
         *,
         revision: str | None = None,
         token: str | None = None,
+        isq: str | None = None,
+        kv_quant: int | None = None,
+        kv_k_bits: int | None = None,
+        kv_v_bits: int | None = None,
+        kv_group_size: int | None = None,
+        lora: str | os.PathLike[str] | None = None,
+        prefix_cache: bool = False,
     ) -> Model:
         """Load a model from a local directory or a Hub id.
 
@@ -500,11 +557,30 @@ class Model:
             fp8: Quantize the weights to FP8 as they load (about half the memory).
             revision: Branch, tag or commit of a Hub model.
             token: Hub access token; ``HF_TOKEN`` or ``hf auth login`` when None.
+            isq: Optional in-situ quantization mode.
+            kv_quant: Uniform KV-cache quantization bits (2, 3, 4, 5, 6, 8; 0 or None disables).
+            kv_k_bits: Asymmetric key cache quantization bits.
+            kv_v_bits: Asymmetric value cache quantization bits.
+            kv_group_size: Group size for quantized KV caches (default 64).
+            lora: Optional LoRA adapter directory or safetensors file to merge on load.
+            prefix_cache: Enable in-memory KV prefix reuse on pure-attention models.
 
         Raises:
             HubError: The download failed.
             ModelLoadError: The checkpoint did not load.
         """
+    @property
+    def closed(self) -> bool:
+        """Whether ``close()`` has been called on this model."""
+    def close(self) -> None:
+        """Release the model thread and its unified memory. Repeated calls are safe."""
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc: BaseException | None = None,
+        tb: TracebackType | None = None,
+    ) -> None: ...
     def generate(
         self,
         prompt: str,
@@ -568,8 +644,27 @@ class Model:
     ) -> TextStream:
         """Like ``generate``, but yields the text piece by piece as it is produced.
 
-        Closing the iterator (or dropping it) ends the generation.
+        Closing the iterator (or dropping it) ends the generation. Supports both
+        synchronous and asynchronous iteration.
         """
+    def astream(
+        self,
+        prompt: str,
+        config: GenerationConfig | None = None,
+        *,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_k: int | None = None,
+        top_p: float | None = None,
+        min_p: float | None = None,
+        repetition_penalty: float | None = None,
+        frequency_penalty: float | None = None,
+        presence_penalty: float | None = None,
+        seed: int | None = None,
+        stop_tokens: Sequence[int] | None = None,
+        logit_bias: Mapping[int, float] | None = None,
+    ) -> TextStream:
+        """Async-iterable alias for ``stream``: yields text pieces via ``async for``."""
     @property
     def tokenizer(self) -> Tokenizer:
         """The model's tokenizer."""
@@ -610,6 +705,18 @@ class DFlashGenerator:
     @property
     def block_size(self) -> int:
         """The draft's block size: the most tokens one verify step can accept."""
+    @property
+    def closed(self) -> bool:
+        """Whether ``close()`` has been called on this generator."""
+    def close(self) -> None:
+        """Release the target and draft models and their unified memory. Repeated calls are safe."""
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc: BaseException | None = None,
+        tb: TracebackType | None = None,
+    ) -> None: ...
     def generate(
         self,
         prompt_ids: Sequence[int],
@@ -705,6 +812,8 @@ class _Job:
     def metrics(self) -> dict[str, Any]: ...
     def completion(self) -> dict[str, Any] | None: ...
     def raise_callback_error(self) -> None: ...
+    def _wait_done_async(self) -> Any: ...
+    def _wait_event_async(self, since: int = 0) -> Any: ...
 
 def _start_job(
     binary: str | os.PathLike[str],

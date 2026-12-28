@@ -163,32 +163,153 @@ def test_from_pretrained_loads_local_tokenizer(tiny_model: Path) -> None:
     assert tok.vocab_size > 0
 
 
-def test_generate_uses_model_load_or_infer_for_adapter(tmp_path: Path) -> None:
-    model, _ = FastLanguageModel.from_pretrained("Qwen/Qwen3-0.6B", load_tokenizer=False)
+def test_generate_keeps_base_and_lora_models_resident_and_respects_isq(tmp_path: Path) -> None:
+    model, _ = FastLanguageModel.from_pretrained("Qwen/Qwen3-0.6B", isq="q4", load_tokenizer=False)
 
     fake_model = mock.MagicMock()
     fake_model.generate.return_value = "base output"
+    fake_model.tokenizer.decode.return_value = "decoded prompt"
     with mock.patch("pmetal.fast.Model.load", return_value=fake_model) as mock_load:
         out = model.generate("hello", max_tokens=16, temperature=0.0, seed=7)
         assert out == "base output"
-        mock_load.assert_called_once_with("Qwen/Qwen3-0.6B")
+        mock_load.assert_called_once_with("Qwen/Qwen3-0.6B", isq="q4")
         assert fake_model.generate.call_args.args[0] == "hello"
 
+        # HF-style max_new_tokens + input_ids reuses the resident model.
+        out2 = model.generate(input_ids=[[1, 2, 3]], max_new_tokens=12, do_sample=False)
+        assert out2 == "base output"
+        mock_load.assert_called_once()
+        fake_model.tokenizer.decode.assert_called_once_with([1, 2, 3])
+        cfg2 = fake_model.generate.call_args.args[1]
+        assert cfg2.max_tokens == 12
+        assert cfg2.temperature == 0.0
+
+    # Attaching an adapter reloads once with lora + isq and stays resident.
     adapter = str(tmp_path / "adapter_model.safetensors")
     model.adapter_path = adapter
-    with mock.patch("pmetal.fast.infer", return_value="lora output") as mock_infer:
-        out = model.generate("hello", max_tokens=16, temperature=0.5, top_p=0.9, top_k=20, seed=3)
-        assert out == "lora output"
-        mock_infer.assert_called_once_with(
-            "Qwen/Qwen3-0.6B",
-            "hello",
-            lora=adapter,
-            max_tokens=16,
-            temperature=0.5,
-            top_p=0.9,
-            top_k=20,
-            seed=3,
+    fake_lora = mock.MagicMock()
+    fake_lora.generate.return_value = "lora output"
+    with mock.patch("pmetal.fast.Model.load", return_value=fake_lora) as mock_load:
+        assert model.generate("hello", max_tokens=16, temperature=0.5, top_p=0.9, top_k=20, seed=3) == "lora output"
+        assert model.generate("world", max_tokens=8, temperature=0.0) == "lora output"
+        mock_load.assert_called_once_with("Qwen/Qwen3-0.6B", isq="q4", lora=adapter)
+        fake_model.close.assert_called_once()
+
+    model.close()
+    fake_lora.close.assert_called_once()
+
+
+def test_from_pretrained_hub_options_do_not_leak_to_train_spec(tmp_path: Path) -> None:
+    fake_dir = tmp_path / "cached"
+    fake_dir.mkdir()
+    with (
+        mock.patch("pmetal.pmetal.download_model", return_value=str(fake_dir)) as mock_dl,
+        mock.patch("pmetal.fast.Tokenizer.from_pretrained", return_value=mock.MagicMock()),
+    ):
+        handle, _ = FastLanguageModel.from_pretrained(
+            "org/repo",
+            token="hf_secret",
+            revision="main",
+            local_files_only=False,
+            cache_dir=tmp_path,
         )
+        mock_dl.assert_called_once_with(
+            "org/repo",
+            revision="main",
+            token="hf_secret",
+            offline=None,
+            cache_dir=tmp_path,
+        )
+        spec = handle.to_train_spec("train.jsonl")
+        assert spec.model == "org/repo"
+
+    with (
+        mock.patch("pmetal.pmetal.download_model", return_value=str(fake_dir)) as mock_dl,
+        mock.patch("pmetal.fast.Tokenizer.from_pretrained", return_value=mock.MagicMock()),
+    ):
+        FastLanguageModel.from_pretrained("org/repo", local_files_only=True)
+        mock_dl.assert_called_once_with(
+            "org/repo",
+            revision=None,
+            token=None,
+            offline=True,
+            cache_dir=None,
+        )
+
+
+def test_trl_trainer_kwargs_vision_flags_and_staged_cleanup(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    model, _ = FastVisionModel.from_pretrained("Qwen/Qwen3.5-4B", load_tokenizer=False)
+    peft_cfg = SimpleNamespace(
+        r=12,
+        lora_alpha=24,
+        lora_dropout=0.1,
+        use_rslora=True,
+        use_dora=False,
+        target_modules=("q_proj", "v_proj"),
+    )
+    tok = object()
+    rows = [{"prompt": "Q", "completion": "A"}]
+    out_dir = tmp_path / "sft_cleanup"
+    trainer = SFTTrainer(
+        model=model,
+        train_dataset=rows,
+        args=SFTConfig(output_dir=str(out_dir)),
+        processing_class=tok,
+        formatting_func=lambda r: f"{r['prompt']} -> {r['completion']}",
+        dataset_text_field="body",
+        peft_config=peft_cfg,
+    )
+    assert trainer.tokenizer is tok
+    assert model.lora_r == 12
+    assert model.lora_alpha == 24.0
+    assert model.use_rslora is True
+    assert model.target_modules == ["q_proj", "v_proj"]
+
+    with mock.patch("pmetal.fast.Trainer") as mock_trainer:
+        mock_trainer.return_value.train.return_value = mock.sentinel.res
+        assert trainer.train() is mock.sentinel.res
+    assert not (out_dir / ".pmetal_train.jsonl").exists()
+
+    # Attention/MLP module flag wiring on FastVisionModel
+    attn_only, _ = FastVisionModel.from_pretrained("Qwen/Qwen3.5-4B", load_tokenizer=False)
+    FastVisionModel.get_peft_model(attn_only, finetune_attention_modules=True, finetune_mlp_modules=False)
+    assert attn_only.target_modules == ["q_proj", "k_proj", "v_proj", "o_proj"]
+
+    mlp_only, _ = FastVisionModel.from_pretrained("Qwen/Qwen3.5-4B", load_tokenizer=False)
+    FastVisionModel.get_peft_model(mlp_only, finetune_attention_modules=False, finetune_mlp_modules=True)
+    assert mlp_only.target_modules == ["gate_proj", "up_proj", "down_proj"]
+
+    neither, _ = FastVisionModel.from_pretrained("Qwen/Qwen3.5-4B", load_tokenizer=False)
+    with pytest.raises(ValueError, match="finetune_attention_modules"):
+        FastVisionModel.get_peft_model(neither, finetune_attention_modules=False, finetune_mlp_modules=False)
+
+    # Image generate() routes through InferSpec via run()
+    with mock.patch("pmetal.fast.run") as mock_run:
+        mock_run.return_value = SimpleNamespace(stdout="a cat sitting")
+        out = attn_only.generate("Describe this image", image=tmp_path / "cat.png", max_new_tokens=32)
+        assert out == "a cat sitting"
+        (spec,) = mock_run.call_args.args
+        assert isinstance(spec, pmetal.InferSpec)
+        assert spec.image == [str(tmp_path / "cat.png")]
+        assert spec.max_tokens == 32
+
+    # GRPOTrainer cleans up staged dataset even when training fails.
+    grpo_out = tmp_path / "grpo_cleanup"
+    grpo_trainer = GRPOTrainer(
+        model=model,
+        train_dataset=[{"prompt": "hi"}],
+        args=GRPOConfig(output_dir=str(grpo_out)),
+        processing_class=tok,
+    )
+    assert grpo_trainer.tokenizer is tok
+    with (
+        mock.patch("pmetal.fast.GrpoTrainer", side_effect=RuntimeError("boom")),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        grpo_trainer.train()
+    assert not (grpo_out / ".pmetal_grpo_train.jsonl").exists()
 
 
 def test_fast_vision_model_and_in_memory_dataset_staging(tmp_path: Path) -> None:

@@ -8,7 +8,7 @@ use pmetal_data::chat_templates::ChatTemplate;
 use pmetal_data::jinja_chat::{JinjaMessage, JinjaRenderOptions, render_chat_template};
 use pyo3::prelude::*;
 
-use crate::error::tokenizer_err;
+use crate::error::{file_not_found_err, tokenizer_err};
 use crate::hub::{HubArgs, resolve_model};
 
 /// A model's tokenizer.
@@ -62,7 +62,7 @@ impl PyTokenizer {
 /// `vocab.json`+`merges.txt`, or a GGUF file with an embedded tokenizer).
 pub(crate) fn load_from_dir(path: &std::path::Path) -> PyResult<Tokenizer> {
     if !path.exists() {
-        return Err(pyo3::exceptions::PyFileNotFoundError::new_err(format!(
+        return Err(file_not_found_err(format!(
             "{}: no such model path",
             path.display()
         )));
@@ -72,10 +72,7 @@ pub(crate) fn load_from_dir(path: &std::path::Path) -> PyResult<Tokenizer> {
             && !path.join("tokenizer.json").is_file()
             && !path.join("vocab.json").is_file()
         {
-            pyo3::exceptions::PyFileNotFoundError::new_err(format!(
-                "{}: no tokenizer.json ({e})",
-                path.display()
-            ))
+            file_not_found_err(format!("{}: no tokenizer.json ({e})", path.display()))
         } else {
             tokenizer_err(format!("{}: {e}", path.display()))
         }
@@ -88,7 +85,7 @@ impl PyTokenizer {
     #[staticmethod]
     fn from_file(path: std::path::PathBuf) -> PyResult<Self> {
         if !path.is_file() {
-            return Err(pyo3::exceptions::PyFileNotFoundError::new_err(format!(
+            return Err(file_not_found_err(format!(
                 "{}: no such tokenizer file",
                 path.display()
             )));

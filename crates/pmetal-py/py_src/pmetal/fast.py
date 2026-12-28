@@ -47,8 +47,13 @@ from .pmetal import (
     Trainer,
     TrainResult,
     TrainSpec,
-    infer,
 )
+
+# Standard attention and MLP projection names for FastVisionModel module flags.
+_ATTENTION_MODULES: tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "o_proj")
+_MLP_MODULES: tuple[str, ...] = ("gate_proj", "up_proj", "down_proj")
+# Hub/loader-only kwargs that must never leak into TrainSpec(**kwargs).
+_NON_TRAIN_OPTIONS: frozenset[str] = frozenset({"token", "revision", "local_files_only", "cache_dir", "isq"})
 
 # Map common Unsloth/GGUF quantization method aliases to PMetal QuantizeSpec methods.
 _GGUF_QUANT_ALIASES: dict[str, str] = {
@@ -249,10 +254,18 @@ def _resolve_gradient_checkpointing(value: bool | str) -> bool:
     return bool(value)
 
 
-def _stage_dataset(dataset: str | Path | Iterable[Mapping[str, Any]] | Any, output_dir: str | Path, name: str) -> str:
-    """Normalize a dataset path, HF ``Dataset``, or in-memory rows to a JSONL file path."""
+def _stage_dataset_managed(
+    dataset: str | Path | Iterable[Mapping[str, Any]] | Any,
+    output_dir: str | Path,
+    name: str,
+) -> tuple[str, Path | None]:
+    """Normalize a dataset to a JSONL path, returning ``(path, temp_path)``.
+
+    ``temp_path`` is set when this call created a temporary ``.pmetal_*.jsonl``
+    file that the caller should remove once training finishes.
+    """
     if isinstance(dataset, (str, Path)):
-        return str(dataset)
+        return str(dataset), None
 
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
@@ -262,7 +275,7 @@ def _stage_dataset(dataset: str | Path | Iterable[Mapping[str, Any]] | Any, outp
     to_json = getattr(dataset, "to_json", None)
     if callable(to_json):
         to_json(str(staged))
-        return str(staged)
+        return str(staged), staged
 
     if isinstance(dataset, Iterable):
         with staged.open("w", encoding="utf-8") as fh:
@@ -270,12 +283,115 @@ def _stage_dataset(dataset: str | Path | Iterable[Mapping[str, Any]] | Any, outp
                 if not isinstance(row, Mapping):
                     raise TypeError(f"Expected mapping rows in {name} dataset, got {type(row).__name__}")
                 fh.write(json.dumps(dict(row), ensure_ascii=False) + "\n")
-        return str(staged)
+        return str(staged), staged
 
     raise TypeError(
         f"Unsupported {name} dataset type {type(dataset).__name__}: expected str, Path, "
         "HuggingFace Dataset (.to_json), or iterable of dicts"
     )
+
+
+def _stage_dataset(
+    dataset: str | Path | Iterable[Mapping[str, Any]] | Any,
+    output_dir: str | Path,
+    name: str,
+) -> str:
+    """Normalize a dataset path, HF ``Dataset``, or in-memory rows to a JSONL file path."""
+    path, _ = _stage_dataset_managed(dataset, output_dir, name)
+    return path
+
+
+def _cleanup_staged(paths: Sequence[Path | None]) -> None:
+    for path in paths:
+        if path is not None:
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+
+
+def _apply_peft_config(model: FastLanguageModel, peft_config: Any) -> FastLanguageModel:
+    """Copy standard PEFT ``LoraConfig`` attributes onto ``model``."""
+    if peft_config is None:
+        return model
+    kwargs: dict[str, Any] = {}
+    for src, dst in (
+        ("r", "r"),
+        ("lora_alpha", "lora_alpha"),
+        ("lora_dropout", "lora_dropout"),
+        ("use_rslora", "use_rslora"),
+        ("use_dora", "use_dora"),
+    ):
+        val = getattr(peft_config, src, None)
+        if val is not None:
+            kwargs[dst] = val
+    target_modules = getattr(peft_config, "target_modules", None)
+    if target_modules is not None:
+        if isinstance(target_modules, str):
+            kwargs["target_modules"] = [target_modules]
+        elif isinstance(target_modules, Iterable):
+            kwargs["target_modules"] = list(target_modules)
+    if kwargs:
+        return FastLanguageModel.get_peft_model(model, **kwargs)
+    return model
+
+
+def _iter_dataset_rows(dataset: str | Path | Iterable[Mapping[str, Any]] | Any) -> Iterable[Mapping[str, Any]]:
+    if isinstance(dataset, (str, Path)):
+        with Path(dataset).open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    yield json.loads(line)
+        return
+    for row in dataset:
+        if not isinstance(row, Mapping):
+            raise TypeError(f"Expected mapping rows in dataset, got {type(row).__name__}")
+        yield row
+
+
+def _prepare_dataset(
+    dataset: str | Path | Iterable[Mapping[str, Any]] | Any,
+    *,
+    formatting_func: Callable[..., Any] | None = None,
+    dataset_text_field: str | None = None,
+) -> Any:
+    """Apply ``formatting_func`` or ``dataset_text_field`` when formatting rows."""
+    if formatting_func is None and (dataset_text_field is None or isinstance(dataset, (str, Path))):
+        return dataset
+    out_rows: list[dict[str, Any]] = []
+    for row in _iter_dataset_rows(dataset):
+        if formatting_func is not None:
+            formatted = formatting_func(row)
+            if isinstance(formatted, str):
+                out_rows.append({"text": formatted})
+            elif isinstance(formatted, Mapping):
+                out_rows.append(dict(formatted))
+            elif isinstance(formatted, Iterable):
+                for item in formatted:
+                    if isinstance(item, str):
+                        out_rows.append({"text": item})
+                    elif isinstance(item, Mapping):
+                        out_rows.append(dict(item))
+                    else:
+                        raise TypeError(f"formatting_func yielded unsupported item type {type(item).__name__}")
+            else:
+                raise TypeError(f"formatting_func returned unsupported type {type(formatted).__name__}")
+        elif dataset_text_field is not None:
+            mapped = dict(row)
+            if dataset_text_field in mapped and "text" not in mapped:
+                mapped["text"] = mapped[dataset_text_field]
+            out_rows.append(mapped)
+    return out_rows
+
+
+def _extract_input_ids(input_ids: Any) -> list[int]:
+    """Normalize a 1D or batch-1 2D token-id sequence/tensor into ``list[int]``."""
+    tolist = getattr(input_ids, "tolist", None)
+    raw = tolist() if callable(tolist) else input_ids
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        if len(raw) == 1 and isinstance(raw[0], Sequence) and not isinstance(raw[0], (str, bytes)):
+            raw = raw[0]
+        return [int(tok) for tok in raw]
+    raise TypeError(f"Unsupported input_ids type {type(input_ids).__name__}")
 
 
 class FastLanguageModel:
@@ -305,6 +421,10 @@ class FastLanguageModel:
         gradient_checkpointing: bool = True,
         seed: int = 42,
         adapter_path: str | None = None,
+        revision: str | None = None,
+        token: str | None = None,
+        local_files_only: bool = False,
+        cache_dir: str | Path | None = None,
         extra_train_options: dict[str, Any] | None = None,
     ) -> None:
         self.model_name = model_name
@@ -323,9 +443,15 @@ class FastLanguageModel:
         self.gradient_checkpointing = gradient_checkpointing
         self.seed = seed
         self.adapter_path = adapter_path
-        self.extra_train_options: dict[str, Any] = dict(extra_train_options or {})
+        self.revision = revision
+        self.token = token
+        self.local_files_only = bool(local_files_only)
+        self.cache_dir: str | None = str(cache_dir) if cache_dir is not None else None
+        filtered = {k: v for k, v in (extra_train_options or {}).items() if k not in _NON_TRAIN_OPTIONS}
+        self.extra_train_options: dict[str, Any] = filtered
         self._inference_mode = False
         self._loaded_model: Model | None = None
+        self._loaded_key: tuple[Any, ...] | None = None
         self._tokenizer: Tokenizer | None = None
 
     @classmethod
@@ -343,12 +469,17 @@ class FastLanguageModel:
         qat_delay: float = 0.0,
         auto_fit: bool = False,
         load_tokenizer: bool = True,
+        token: str | None = None,
+        revision: str | None = None,
+        local_files_only: bool = False,
+        cache_dir: str | Path | None = None,
         **extra_train_options: Any,
     ) -> tuple[FastLanguageModel, Tokenizer | None]:
         """Configure a model handle and optionally load its tokenizer.
 
         Mirrors ``unsloth.FastLanguageModel.from_pretrained`` while routing
-        directly to PMetal's native Apple Silicon Metal/MLX backend.
+        directly to PMetal's native Apple Silicon Metal/MLX backend. Allows
+        online Hub downloads unless ``local_files_only=True``.
         """
         _ = dtype  # PMetal automatically selects optimal BF16/FP16 on Apple Silicon
         resolved_quant = _resolve_quantization(load_in_4bit, load_in_8bit, quantization)
@@ -360,6 +491,10 @@ class FastLanguageModel:
             qat=qat,
             qat_delay=qat_delay,
             auto_fit=auto_fit,
+            revision=revision,
+            token=token,
+            local_files_only=local_files_only,
+            cache_dir=cache_dir,
             extra_train_options=extra_train_options,
         )
         tokenizer: Tokenizer | None = None
@@ -369,7 +504,13 @@ class FastLanguageModel:
                 from .pmetal import PMetalError, download_model
 
                 with contextlib.suppress(PMetalError, OSError):
-                    cached = download_model(model_name, offline=True)
+                    cached = download_model(
+                        model_name,
+                        revision=revision,
+                        token=token,
+                        offline=True if local_files_only else None,
+                        cache_dir=cache_dir,
+                    )
                     model_path = Path(cached)
             if model_path.is_dir():
                 tokenizer = Tokenizer.from_pretrained(str(model_path))
@@ -420,11 +561,26 @@ class FastLanguageModel:
         model._inference_mode = True
         return model
 
+    def close(self) -> None:
+        """Release any resident inference model and its unified memory."""
+        if self._loaded_model is not None:
+            close_fn = getattr(self._loaded_model, "close", None)
+            if callable(close_fn):
+                close_fn()
+            self._loaded_model = None
+        self._loaded_key = None
+
+    def __enter__(self) -> FastLanguageModel:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
     @classmethod
     def for_training(cls, model: FastLanguageModel) -> FastLanguageModel:
         """Switch ``model`` back to training mode and release cached inference weights."""
         model._inference_mode = False
-        model._loaded_model = None
+        model.close()
         return model
 
     def to_train_spec(self, dataset: str, **overrides: Any) -> TrainSpec:
@@ -527,18 +683,25 @@ class FastLanguageModel:
     ) -> TrainResult:
         """Run SFT / LoRA / QLoRA / QAT fine-tuning in-process."""
         out_dir = overrides.get("output_dir", "./output")
-        staged = _stage_dataset(dataset, out_dir, "train")
-        if "eval_dataset" in overrides and overrides["eval_dataset"] is not None:
-            overrides["eval_dataset"] = _stage_dataset(overrides["eval_dataset"], out_dir, "eval")
-        spec = self.to_train_spec(staged, **overrides)
-        trainer = Trainer(spec)
-        if callbacks:
-            for cb in callbacks:
-                trainer.add_callback(cb)
-        result = trainer.train()
-        self.adapter_path = _resolve_adapter_path(spec.output_dir)
-        self._loaded_model = None
-        return result
+        temp_files: list[Path | None] = []
+        try:
+            staged, temp_train = _stage_dataset_managed(dataset, out_dir, "train")
+            temp_files.append(temp_train)
+            if "eval_dataset" in overrides and overrides["eval_dataset"] is not None:
+                eval_staged, temp_eval = _stage_dataset_managed(overrides["eval_dataset"], out_dir, "eval")
+                temp_files.append(temp_eval)
+                overrides["eval_dataset"] = eval_staged
+            spec = self.to_train_spec(staged, **overrides)
+            trainer = Trainer(spec)
+            if callbacks:
+                for cb in callbacks:
+                    trainer.add_callback(cb)
+            result = trainer.train()
+            self.adapter_path = _resolve_adapter_path(spec.output_dir)
+            self.close()
+            return result
+        finally:
+            _cleanup_staged(temp_files)
 
     def grpo(
         self,
@@ -551,45 +714,78 @@ class FastLanguageModel:
     ) -> GrpoResult:
         """Run GRPO / DAPO / GSPO reasoning reinforcement learning in-process."""
         out_dir = overrides.get("output_dir", "./output/grpo")
-        staged = _stage_dataset(dataset, out_dir, "grpo_train")
-        spec = self.to_grpo_spec(staged, **overrides)
-        result = GrpoTrainer(spec, reward_funcs, reward_weights, callbacks).train()
-        self.adapter_path = _resolve_adapter_path(spec.output_dir)
-        self._loaded_model = None
-        return result
+        temp_files: list[Path | None] = []
+        try:
+            staged, temp_train = _stage_dataset_managed(dataset, out_dir, "grpo_train")
+            temp_files.append(temp_train)
+            spec = self.to_grpo_spec(staged, **overrides)
+            result = GrpoTrainer(spec, reward_funcs, reward_weights, callbacks).train()
+            self.adapter_path = _resolve_adapter_path(spec.output_dir)
+            self.close()
+            return result
+        finally:
+            _cleanup_staged(temp_files)
+
+    def _ensure_loaded_model(self) -> Model:
+        effective_isq = None if self.isq in (None, "off", "none") else self.isq
+        key = (self.model_name, self.adapter_path, effective_isq, self.revision, self.token)
+        if self._loaded_model is None or self._loaded_key != key:
+            self.close()
+            load_kwargs: dict[str, Any] = {}
+            if effective_isq is not None:
+                load_kwargs["isq"] = effective_isq
+            if self.adapter_path is not None:
+                load_kwargs["lora"] = self.adapter_path
+            if self.revision is not None:
+                load_kwargs["revision"] = self.revision
+            if self.token is not None:
+                load_kwargs["token"] = self.token
+            self._loaded_model = Model.load(self.model_name, **load_kwargs)
+            self._loaded_key = key
+        return self._loaded_model
 
     def generate(
         self,
-        prompt: str,
+        prompt: str | None = None,
         *,
-        max_tokens: int = 256,
+        input_ids: Sequence[int] | Any | None = None,
+        max_tokens: int | None = None,
+        max_new_tokens: int | None = None,
         temperature: float = 0.7,
         top_p: float = 0.9,
         top_k: int = 40,
+        do_sample: bool | None = None,
+        repetition_penalty: float | None = None,
+        stop_tokens: Sequence[int] | None = None,
         seed: int | None = None,
     ) -> str:
-        """Generate text using PMetal's native Apple Silicon inference engine."""
-        if self.adapter_path is not None:
-            return infer(
-                self.model_name,
-                prompt,
-                lora=self.adapter_path,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
-                seed=seed,
-            )
-        if self._loaded_model is None:
-            self._loaded_model = Model.load(self.model_name)
+        """Generate text using PMetal's native Apple Silicon inference engine.
+
+        Keeps both base and LoRA-adapted models resident across calls and
+        respects ``self.isq``. Accepts HuggingFace-style ``max_new_tokens`` and
+        ``input_ids`` arguments in addition to ``prompt`` and ``max_tokens``.
+        """
+        if prompt is None and input_ids is None:
+            raise ValueError("either prompt or input_ids must be provided")
+        resolved_max_tokens = (
+            max_new_tokens if max_new_tokens is not None else (max_tokens if max_tokens is not None else 256)
+        )
+        resolved_temp = 0.0 if do_sample is False else temperature
+        model = self._ensure_loaded_model()
+        if prompt is None:
+            ids = _extract_input_ids(input_ids)
+            tok = self._tokenizer if self._tokenizer is not None else model.tokenizer
+            prompt = tok.decode(ids)
         cfg = GenerationConfig(
-            max_tokens=max_tokens,
-            temperature=temperature,
+            max_tokens=resolved_max_tokens,
+            temperature=resolved_temp,
             top_p=top_p,
             top_k=top_k,
+            repetition_penalty=repetition_penalty,
+            stop_tokens=stop_tokens,
             seed=seed,
         )
-        return self._loaded_model.generate(prompt, cfg)
+        return model.generate(prompt, cfg)
 
     def save_pretrained(self, save_directory: str | Path) -> Path:
         """Copy trained adapter weights (and adjacent config/manifest) to ``save_directory``."""
@@ -743,25 +939,55 @@ class SFTTrainer:
         eval_dataset: str | Path | Iterable[Mapping[str, Any]] | Any | None = None,
         args: SFTConfig | None = None,
         callbacks: Sequence[object] | None = None,
+        tokenizer: Any = None,
+        processing_class: Any = None,
+        formatting_func: Callable[..., Any] | None = None,
+        dataset_text_field: str | None = None,
+        peft_config: Any = None,
     ) -> None:
-        self.model = model
+        self.model = _apply_peft_config(model, peft_config)
         self.train_dataset = train_dataset
         self.eval_dataset = eval_dataset
         self.args = args or SFTConfig()
         self.callbacks = callbacks
+        self.processing_class = processing_class
+        self.tokenizer = tokenizer if tokenizer is not None else processing_class
+        self.formatting_func = formatting_func
+        self.dataset_text_field = dataset_text_field
+        self.peft_config = peft_config
+
+    def _prepared_datasets(self) -> tuple[Any, Any, dict[str, Any]]:
+        overrides = self.args.to_train_overrides()
+        train_ds = _prepare_dataset(
+            self.train_dataset,
+            formatting_func=self.formatting_func,
+            dataset_text_field=self.dataset_text_field,
+        )
+        eval_ds = (
+            _prepare_dataset(
+                self.eval_dataset,
+                formatting_func=self.formatting_func,
+                dataset_text_field=self.dataset_text_field,
+            )
+            if self.eval_dataset is not None
+            else None
+        )
+        if self.dataset_text_field is not None and isinstance(train_ds, (str, Path)):
+            overrides.setdefault("text_column", self.dataset_text_field)
+        return train_ds, eval_ds, overrides
 
     def to_spec(self) -> TrainSpec:
-        overrides = self.args.to_train_overrides()
-        staged_train = _stage_dataset(self.train_dataset, self.args.output_dir, "train")
-        if self.eval_dataset is not None:
-            overrides["eval_dataset"] = _stage_dataset(self.eval_dataset, self.args.output_dir, "eval")
+        train_ds, eval_ds, overrides = self._prepared_datasets()
+        staged_train = _stage_dataset(train_ds, self.args.output_dir, "train")
+        if eval_ds is not None:
+            overrides["eval_dataset"] = _stage_dataset(eval_ds, self.args.output_dir, "eval")
         return self.model.to_train_spec(staged_train, **overrides)
 
     def train(self) -> TrainResult:
-        overrides = self.args.to_train_overrides()
-        if self.eval_dataset is not None:
-            overrides["eval_dataset"] = self.eval_dataset
-        return self.model.train(self.train_dataset, callbacks=self.callbacks, **overrides)
+        train_ds, eval_ds, overrides = self._prepared_datasets()
+        if eval_ds is not None:
+            overrides["eval_dataset"] = eval_ds
+        return self.model.train(train_ds, callbacks=self.callbacks, **overrides)
 
 
 class FastVisionModel(FastLanguageModel):
@@ -787,7 +1013,15 @@ class FastVisionModel(FastLanguageModel):
         **extra_train_options: Any,
     ) -> FastLanguageModel:
         """Attach VLM LoRA hyperparameters matching ``unsloth.FastVisionModel.get_peft_model``."""
-        _ = (finetune_attention_modules, finetune_mlp_modules)
+        if target_modules is None and not (finetune_attention_modules and finetune_mlp_modules):
+            selected: list[str] = []
+            if finetune_attention_modules:
+                selected.extend(_ATTENTION_MODULES)
+            if finetune_mlp_modules:
+                selected.extend(_MLP_MODULES)
+            if not selected:
+                raise ValueError("at least one of finetune_attention_modules or finetune_mlp_modules must be True")
+            target_modules = selected
         extra_train_options = dict(extra_train_options)
         if finetune_vision_layers:
             extra_train_options.setdefault("tune_vision", True)
@@ -805,6 +1039,64 @@ class FastVisionModel(FastLanguageModel):
             target_modules=target_modules,
             **extra_train_options,
         )
+
+    def generate(
+        self,
+        prompt: str | None = None,
+        *,
+        image: str | Path | None = None,
+        images: Sequence[str | Path] | None = None,
+        input_ids: Sequence[int] | Any | None = None,
+        max_tokens: int | None = None,
+        max_new_tokens: int | None = None,
+        temperature: float = 0.7,
+        top_p: float = 0.9,
+        top_k: int = 40,
+        do_sample: bool | None = None,
+        repetition_penalty: float | None = None,
+        stop_tokens: Sequence[int] | None = None,
+        seed: int | None = None,
+    ) -> str:
+        """Generate text, routing image-conditioned requests through ``InferSpec``."""
+        image_paths: list[str] = []
+        if image is not None:
+            image_paths.append(str(image))
+        if images is not None:
+            image_paths.extend(str(p) for p in images)
+        if not image_paths:
+            return super().generate(
+                prompt,
+                input_ids=input_ids,
+                max_tokens=max_tokens,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                do_sample=do_sample,
+                repetition_penalty=repetition_penalty,
+                stop_tokens=stop_tokens,
+                seed=seed,
+            )
+        resolved_max_tokens = (
+            max_new_tokens if max_new_tokens is not None else (max_tokens if max_tokens is not None else 256)
+        )
+        resolved_temp = 0.0 if do_sample is False else temperature
+        overrides: dict[str, Any] = {
+            "image": image_paths,
+            "max_tokens": resolved_max_tokens,
+            "temperature": resolved_temp,
+            "top_p": top_p,
+            "top_k": top_k,
+        }
+        if repetition_penalty is not None:
+            overrides["repetition_penalty"] = repetition_penalty
+        if stop_tokens is not None:
+            overrides["stop_token"] = list(stop_tokens)
+        if seed is not None:
+            overrides["seed"] = seed
+        spec = self.to_infer_spec(prompt or "", **overrides)
+        result = run(spec)
+        return result.stdout
 
 
 FastModel = FastLanguageModel
@@ -862,21 +1154,32 @@ class GRPOTrainer:
         reward_weights: Sequence[float] | None = None,
         args: GRPOConfig | None = None,
         callbacks: Sequence[object] | None = None,
+        tokenizer: Any = None,
+        processing_class: Any = None,
+        formatting_func: Callable[..., Any] | None = None,
+        peft_config: Any = None,
     ) -> None:
-        self.model = model
+        self.model = _apply_peft_config(model, peft_config)
         self.train_dataset = train_dataset
         self.reward_funcs = reward_funcs
         self.reward_weights = reward_weights
         self.args = args or GRPOConfig()
         self.callbacks = callbacks
+        self.processing_class = processing_class
+        self.tokenizer = tokenizer if tokenizer is not None else processing_class
+        self.formatting_func = formatting_func
+        self.peft_config = peft_config
+
+    def _prepared_dataset(self) -> Any:
+        return _prepare_dataset(self.train_dataset, formatting_func=self.formatting_func)
 
     def to_spec(self) -> GrpoSpec:
-        staged = _stage_dataset(self.train_dataset, self.args.output_dir, "grpo_train")
+        staged = _stage_dataset(self._prepared_dataset(), self.args.output_dir, "grpo_train")
         return self.model.to_grpo_spec(staged, **self.args.to_grpo_overrides())
 
     def train(self) -> GrpoResult:
         return self.model.grpo(
-            self.train_dataset,
+            self._prepared_dataset(),
             reward_funcs=self.reward_funcs,
             reward_weights=self.reward_weights,
             callbacks=self.callbacks,

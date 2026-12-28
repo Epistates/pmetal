@@ -93,19 +93,30 @@ def training() -> None:
     )
     grpo_fast_spec: pmetal.GrpoSpec = grpo_fast.to_spec()
     fast_out: str = fast_model.generate("Hello", max_tokens=8, temperature=0.0)
-    print(fast_tok, sft_spec, grpo_fast_spec, fast_out)
+    fast_hf_out: str = fast_model.generate(input_ids=[[1, 2, 3]], max_new_tokens=8, do_sample=False)
+    print(fast_tok, sft_spec, grpo_fast_spec, fast_out, fast_hf_out)
 
 
 def inference() -> None:
-    model = pmetal.Model.load("Qwen/Qwen3-0.6B", fp8=False)
+    model = pmetal.Model.load(
+        "Qwen/Qwen3-0.6B", fp8=False, isq="q4", kv_quant=8, lora="adapter", prefix_cache=True
+    )
     text: str = model.generate("Hello", max_tokens=16, temperature=0.0, seed=1, logit_bias={1: -100.0})
     config = pmetal.GenerationConfig(temperature=0.7, top_p=0.9)
     model.generate("Hello", config, max_tokens=8)
     for piece in model.stream("Once upon a time", max_tokens=32):
         print(piece, end="")
+    astream = model.astream("Once upon a time", max_tokens=32)
+    print(astream)
     with model.stream("x") as stream:
         first: str = next(stream)
         print(first)
+    is_closed: bool = model.closed
+    model.close()
+    print(is_closed)
+    buf = pmetal.ExternalBuffer.from_f32([1.0, 2.0, 3.0, 4.0], [2, 2])
+    dev: tuple[int, int] = buf.__dlpack_device__()
+    print(buf.shape, buf.dtype, buf.nbytes, buf.byte_offset, buf.has_metal_buffer, dev, memoryview(buf))
     arch: pmetal.ModelArchitecture = model.architecture
     tokenizer: pmetal.Tokenizer = model.tokenizer
     ids: list[int] = tokenizer.encode(text)
@@ -117,7 +128,8 @@ def inference() -> None:
     tokens, metrics = gen.generate(ids, max_new_tokens=32, temperature=0.7, seed=3)
     n: int = len(tokens)
     rate: object = metrics["acceptance_rate"]
-    print(n, rate, gen.block_size)
+    print(n, rate, gen.block_size, gen.closed)
+    gen.close()
 
     quick: str = pmetal.infer("m", "p", temperature=0.0, max_tokens=8, mtp=True)
     detailed: pmetal.InferResult = pmetal.infer_with_metrics("m", "p", seed=1)
@@ -178,5 +190,9 @@ def errors() -> None:
     except pmetal.JobFailedError as e:
         code: int = e.returncode
         print(code, e.stderr)
+    except pmetal.IoError as e:
+        print(e)
+    except pmetal.UnsupportedOperationError as e:
+        print(e)
     except pmetal.PMetalError as e:
         print(e)

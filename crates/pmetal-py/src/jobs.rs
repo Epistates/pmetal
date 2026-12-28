@@ -22,11 +22,12 @@ use pmetal_supervisor::{
 };
 use pyo3::prelude::*;
 use serde_json::Value;
+use tokio::sync::Notify;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::error::config_err;
+use crate::error::{config_err, os_err};
 use crate::json::{to_py, value_of};
-use crate::runtime::runtime;
+use crate::runtime::{resolve_future, runtime};
 
 /// The most of a job's standard output kept whole (for `JobResult.json()`).
 const MAX_STDOUT: usize = 64 * 1024 * 1024;
@@ -35,11 +36,17 @@ const MAX_STDERR: usize = 64 * 1024;
 /// How often a waiting thread looks for Ctrl-C.
 const SIGNAL_POLL: Duration = Duration::from_millis(50);
 
+/// A live job tracked for clean interpreter shutdown.
+struct LiveJob {
+    supervisor: Supervisor,
+    collector: Option<tokio::task::JoinHandle<()>>,
+}
+
 /// The jobs running, for the interpreter's exit. A job a program started and
 /// let go of keeps running; one still running when the program ends is stopped.
-static LIVE: Mutex<Option<HashMap<JobId, Supervisor>>> = Mutex::new(None);
+static LIVE: Mutex<Option<HashMap<JobId, LiveJob>>> = Mutex::new(None);
 
-fn live<R>(f: impl FnOnce(&mut HashMap<JobId, Supervisor>) -> R) -> R {
+fn live<R>(f: impl FnOnce(&mut HashMap<JobId, LiveJob>) -> R) -> R {
     f(locked(&LIVE).get_or_insert_with(HashMap::new))
 }
 
@@ -61,6 +68,8 @@ struct Core {
     on_event: Option<Py<PyAny>>,
     failure: Mutex<Option<PyErr>>,
     finished: (Mutex<bool>, Condvar),
+    event_notify: Notify,
+    done_notify: Notify,
     /// Holds the `--log-events` file; removed when the job is gone.
     _events_dir: Option<Scratch>,
 }
@@ -89,6 +98,7 @@ impl Core {
             return;
         };
         locked(&self.events).push(value.clone());
+        self.event_notify.notify_waiters();
         let Some(callback) = &self.on_event else {
             return;
         };
@@ -108,6 +118,8 @@ impl Core {
         live(|jobs| jobs.remove(&self.id));
         *locked(&self.finished.0) = true;
         self.finished.1.notify_all();
+        self.event_notify.notify_waiters();
+        self.done_notify.notify_waiters();
     }
 
     fn is_finished(&self) -> bool {
@@ -341,6 +353,68 @@ impl PyJob {
             None => Ok(()),
         }
     }
+
+    /// Return an `asyncio.Future` that resolves when the job finishes.
+    fn _wait_done_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let loop_obj = py.import("asyncio")?.call_method0("get_running_loop")?;
+        let fut = loop_obj.call_method0("create_future")?;
+        if self.core.is_finished() {
+            fut.call_method1("set_result", (true,))?;
+            return Ok(fut);
+        }
+        let rt = runtime()?;
+        let core = self.core.clone();
+        let event_loop = loop_obj.unbind();
+        let future = fut.clone().unbind();
+        rt.spawn(async move {
+            let notified = core.done_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !core.is_finished() {
+                notified.await;
+            }
+            let val = Python::attach(|py| {
+                true.into_pyobject(py)
+                    .map(|b| b.to_owned().into_any().unbind())
+            });
+            let Ok(val) = val;
+            resolve_future(&event_loop, &future, Ok(val));
+        });
+        Ok(fut)
+    }
+
+    /// Return an `asyncio.Future` that resolves when at least one event past
+    /// `since` is available or the job finishes.
+    #[pyo3(signature = (since=0))]
+    fn _wait_event_async<'py>(&self, py: Python<'py>, since: usize) -> PyResult<Bound<'py, PyAny>> {
+        let loop_obj = py.import("asyncio")?.call_method0("get_running_loop")?;
+        let fut = loop_obj.call_method0("create_future")?;
+        if self.core.is_finished() || locked(&self.core.events).len() > since {
+            fut.call_method1("set_result", (self.core.is_finished(),))?;
+            return Ok(fut);
+        }
+        let rt = runtime()?;
+        let core = self.core.clone();
+        let event_loop = loop_obj.unbind();
+        let future = fut.clone().unbind();
+        rt.spawn(async move {
+            let notified = core.event_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !core.is_finished() && locked(&core.events).len() <= since {
+                notified.await;
+            }
+            let finished = core.is_finished();
+            let val = Python::attach(|py| {
+                finished
+                    .into_pyobject(py)
+                    .map(|b| b.to_owned().into_any().unbind())
+            });
+            let Ok(val) = val;
+            resolve_future(&event_loop, &future, Ok(val));
+        });
+        Ok(fut)
+    }
 }
 
 impl PyJob {
@@ -419,7 +493,7 @@ pub fn _start_job(
                 deltas: true,
                 ..JobRequest::default()
             })
-            .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))?
+            .map_err(|e| os_err(e.to_string()))?
     };
     let core = Arc::new(Core {
         supervisor: supervisor.clone(),
@@ -433,24 +507,52 @@ pub fn _start_job(
         on_event,
         failure: Mutex::new(None),
         finished: (Mutex::new(false), Condvar::new()),
+        event_notify: Notify::new(),
+        done_notify: Notify::new(),
         _events_dir: events_dir,
     });
-    live(|jobs| jobs.insert(id, supervisor));
-    rt.spawn(collect(core.clone(), receiver));
+    live(|jobs| {
+        jobs.insert(
+            id.clone(),
+            LiveJob {
+                supervisor,
+                collector: None,
+            },
+        );
+    });
+    let handle = rt.spawn(collect(core.clone(), receiver));
+    live(|jobs| {
+        if let Some(entry) = jobs.get_mut(&id) {
+            entry.collector = Some(handle);
+        }
+    });
     Ok(PyJob { core })
 }
 
 /// Stop every job still running, for the interpreter's exit: none outlives the
-/// program that started it. Releases the GIL while waiting for subprocesses.
+/// program that started it. Clears `LIVE`, shuts down all supervisors, and
+/// awaits collector tasks cleanly with the GIL released.
 #[pyfunction]
 pub fn _stop_all_jobs(py: Python<'_>) {
+    let entries: Vec<LiveJob> = live(|jobs| std::mem::take(jobs).into_values().collect());
+    if entries.is_empty() {
+        return;
+    }
     let Ok(rt) = runtime() else {
         return;
     };
-    let supervisors: Vec<Supervisor> = live(|jobs| jobs.values().cloned().collect());
     py.detach(|| {
-        for supervisor in supervisors {
-            rt.block_on(supervisor.shutdown());
-        }
+        rt.block_on(async move {
+            let mut collectors = Vec::with_capacity(entries.len());
+            for entry in entries {
+                entry.supervisor.shutdown().await;
+                if let Some(collector) = entry.collector {
+                    collectors.push(collector);
+                }
+            }
+            for collector in collectors {
+                let _ = tokio::time::timeout(Duration::from_secs(2), collector).await;
+            }
+        });
     });
 }

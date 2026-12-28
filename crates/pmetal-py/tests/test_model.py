@@ -257,6 +257,92 @@ def test_an_empty_prompt_is_a_value_error(model):
         model.generate("")
 
 
+def test_model_close_and_context_manager(tiny_model):
+    with pmetal.Model.load(tiny_model) as m:
+        assert not m.closed
+        assert m.generate("the cat", max_tokens=4, temperature=0.0)
+    assert m.closed
+    m.close()  # idempotent
+    with pytest.raises(ValueError, match="closed"):
+        m.generate("the cat", max_tokens=4)
+
+
+def test_model_load_options_isq_kv_quant_and_prefix_cache(tiny_model):
+    with pmetal.Model.load(tiny_model, kv_quant=8, prefix_cache=True) as m:
+        first = m.generate("the cat", max_tokens=8, temperature=0.0)
+        second = m.generate("the cat", max_tokens=8, temperature=0.0)
+        assert first == second
+
+    with pmetal.Model.load(tiny_model, kv_k_bits=8, kv_v_bits=4, kv_group_size=32) as m:
+        assert m.generate("the cat", max_tokens=6, temperature=0.0)
+
+    with pytest.raises(pmetal.ConfigError):
+        pmetal.Model.load(tiny_model, kv_quant=7)
+    with pytest.raises(pmetal.ConfigError):
+        pmetal.Model.load(tiny_model, isq="bogus-mode")
+    with pytest.raises(pmetal.ConfigError):
+        pmetal.Model.load(tiny_model, fp8=True, isq="q4")
+
+
+def test_model_astream_yields_same_text_as_generate(model):
+    import asyncio
+
+    kwargs = {"max_tokens": 24, "seed": 9, "temperature": 1.0}
+    whole = model.generate("the cat", **kwargs)
+
+    async def collect():
+        pieces: list[str] = []
+        async with model.astream("the cat", **kwargs) as stream:
+            async for piece in stream:
+                pieces.append(piece)
+        return "".join(pieces)
+
+    assert asyncio.run(collect()) == whole
+
+
+def test_text_stream_concurrent_next_is_safe(model):
+    stream = model.stream("the cat", max_tokens=32, temperature=0.0)
+    pieces: list[str] = []
+    lock = threading.Lock()
+
+    def pull() -> None:
+        while True:
+            try:
+                piece = next(stream)
+            except StopIteration:
+                return
+            with lock:
+                pieces.append(piece)
+
+    threads = [threading.Thread(target=pull) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    expected = model.generate("the cat", max_tokens=32, temperature=0.0)
+    assert "".join(pieces) == expected
+
+
+def test_external_buffer_zero_copy_memoryview_and_dlpack():
+    import struct
+
+    values = [1.5, -2.25, 3.0, 4.5]
+    buf = pmetal.ExternalBuffer.from_f32(values, [2, 2])
+    assert buf.shape == [2, 2]
+    assert buf.dtype == "f32"
+    assert buf.nbytes == 16
+    assert buf.__dlpack_device__() == (1, 0)
+
+    mv = memoryview(buf)
+    assert mv.readonly
+    assert list(mv.shape) == [2, 2]
+    assert struct.unpack("<4f", mv.tobytes()) == tuple(values)
+    assert struct.unpack("<4f", buf.to_bytes()) == tuple(values)
+
+    capsule = buf.__dlpack__()
+    assert type(capsule).__name__ == "PyCapsule"
+
+
 @pytest.mark.real_model
 def test_a_real_model_generates_sensible_text():
     model = pmetal.Model.load(os.environ["PMETAL_TEST_MODEL_DIR"])
