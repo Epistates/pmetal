@@ -322,7 +322,6 @@ mod tests {
         for model_type in [
             "qwen3_omni_moe",
             "qwen2_moe",
-            "mistral3",
             "mistral_custom",
             "deepseek_v4",
             "deepseek_v41",
@@ -340,7 +339,6 @@ mod tests {
         }
         for class in [
             "Qwen3OmniMoeForConditionalGeneration",
-            "Mistral3ForConditionalGeneration",
             "LlavaLlamaForCausalLM",
             "MemTQwen3_5MoeForCausalLM",
             "Phi3VForCausalLM",
@@ -386,12 +384,11 @@ mod tests {
 
     #[test]
     fn a_refused_family_is_named_with_its_model_type_and_the_supported_list() {
-        let err =
-            ModelArchitecture::resolve("pixtral", &archs(&["PixtralForConditionalGeneration"]))
-                .expect_err("refused");
+        let err = ModelArchitecture::resolve("llava", &archs(&["LlavaForConditionalGeneration"]))
+            .expect_err("refused");
         let text = err.to_string();
-        assert!(text.contains("\"pixtral\""), "{text}");
-        assert!(text.contains("Pixtral"), "{text}");
+        assert!(text.contains("\"llava\""), "{text}");
+        assert!(text.contains("LLaVA"), "{text}");
         assert!(text.contains("not supported yet"), "{text}");
         assert!(text.contains("Supported families:"), "{text}");
         assert!(text.contains("Llama [llama]"), "{text}");
@@ -419,10 +416,12 @@ mod tests {
 
     #[test]
     fn the_model_type_decides_over_the_class_names() {
-        // Kimi K2 declares the DeepSeek-V3 class and is not DeepSeek-V3.
+        // Kimi K2 text routes to DeepSeek MLA+MoE trunk.
         let kimi = json!({"model_type": "kimi_k2", "architectures": ["DeepseekV3ForCausalLM"]});
-        let err = ModelArchitecture::resolve_config(&kimi).expect_err("refused");
-        assert_eq!(err.family, Some("Kimi K2 / K3"));
+        assert_eq!(
+            ModelArchitecture::resolve_config(&kimi).unwrap(),
+            ModelArchitecture::DeepSeek
+        );
         // A wrapper is its own type, not the tower inside it.
         let wrapped = json!({
             "model_type": "kimi_k25",

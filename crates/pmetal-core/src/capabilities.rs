@@ -1225,12 +1225,7 @@ pub fn inspect_model_id(id: &str) -> ModelProfile {
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    let refused_hint = if lower.contains("mistral3")
-        || lower.contains("mistral-small-3")
-        || lower.contains("devstral")
-    {
-        Some("mistral3")
-    } else {
+    let refused_hint = {
         let normalized = lower.replace(['-', '/'], "_");
         crate::model_type::refused_model_types()
             .find(|(_, mt)| {
@@ -2047,7 +2042,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(
             tmp.path().join("config.json"),
-            r#"{"model_type":"pixtral","architectures":["PixtralVisionModel"]}"#,
+            r#"{"model_type":"llava","architectures":["LlavaForConditionalGeneration"]}"#,
         )
         .unwrap();
         let profile = inspect_model_dir(tmp.path(), false, Some("SafeTensors"), false, None);

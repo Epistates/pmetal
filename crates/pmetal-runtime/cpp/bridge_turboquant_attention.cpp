@@ -665,19 +665,10 @@ static const char* TURBOQUANT_MIXED_ATTENTION_PARTIALS_SOURCE = R"(
 
                 // Outlier key channels [0 .. kDOut).
                 {
-                    const device uint* row = k_packed_out + tok_out * kWkOut;
+                    auto row = k_packed_out + tok_out * kWkOut;
                     uint wv[kWkOut];
-                    const device packed_uint4* row4 = (const device packed_uint4*)row;
                     #pragma clang loop unroll(full)
-                    for (uint w = 0u; w + 4u <= kWkOut; w += 4u) {
-                        const packed_uint4 v4 = row4[w / 4u];
-                        wv[w] = v4[0];
-                        wv[w + 1u] = v4[1];
-                        wv[w + 2u] = v4[2];
-                        wv[w + 3u] = v4[3];
-                    }
-                    #pragma clang loop unroll(full)
-                    for (uint w = (kWkOut / 4u) * 4u; w < kWkOut; ++w) {
+                    for (uint w = 0u; w < kWkOut; ++w) {
                         wv[w] = row[w];
                     }
                     #pragma clang loop unroll(full)
@@ -703,19 +694,10 @@ static const char* TURBOQUANT_MIXED_ATTENTION_PARTIALS_SOURCE = R"(
 
                 // Regular key channels [kDOut .. kD).
                 {
-                    const device uint* row = k_packed_reg + tok_reg * kWkReg;
+                    auto row = k_packed_reg + tok_reg * kWkReg;
                     uint wv[kWkReg];
-                    const device packed_uint4* row4 = (const device packed_uint4*)row;
                     #pragma clang loop unroll(full)
-                    for (uint w = 0u; w + 4u <= kWkReg; w += 4u) {
-                        const packed_uint4 v4 = row4[w / 4u];
-                        wv[w] = v4[0];
-                        wv[w + 1u] = v4[1];
-                        wv[w + 2u] = v4[2];
-                        wv[w + 3u] = v4[3];
-                    }
-                    #pragma clang loop unroll(full)
-                    for (uint w = (kWkReg / 4u) * 4u; w < kWkReg; ++w) {
+                    for (uint w = 0u; w < kWkReg; ++w) {
                         wv[w] = row[w];
                     }
                     #pragma clang loop unroll(full)
@@ -794,8 +776,8 @@ static const char* TURBOQUANT_MIXED_ATTENTION_PARTIALS_SOURCE = R"(
             if (cold) {
                 const ulong tok_out = (ulong)kv * cap_cold_out + (uint)tj;
                 const ulong tok_reg = (ulong)kv * cap_cold_reg + (uint)tj;
-                const device uint* vrow_out = v_packed_out + tok_out * kWvOut;
-                const device uint* vrow_reg = v_packed_reg + tok_reg * kWvReg;
+                auto vrow_out = v_packed_out + tok_out * kWvOut;
+                auto vrow_reg = v_packed_reg + tok_reg * kWvReg;
                 for (uint i = 0u; i < kVpl; ++i) {
                     const uint d = lane * kVpl + i;
                     if (d < kDvOut) {

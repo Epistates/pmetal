@@ -583,7 +583,7 @@ impl DynamicModel {
             // as plain RoPE and disagree with the model's own serial decode;
             // `BatchedGqaAttnCfg::for_rotary` refuses if one slips through.
             Self::Llama(m) => m.has_scalar_rope(),
-            Self::Mistral(m) => m.config().sliding_window.is_none() && m.has_scalar_rope(),
+            Self::Mistral(m) => !m.config().has_sliding_window() && m.has_scalar_rope(),
             Self::Qwen2(m) => !m.config().use_sliding_window && m.has_scalar_rope(),
             Self::Qwen3(m) => !m.config.use_sliding_window && m.has_scalar_rope(),
             // Qwen3-MoE reuses the GQA attention block (with qk-norm); the

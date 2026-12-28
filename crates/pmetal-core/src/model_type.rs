@@ -208,32 +208,20 @@ const REFUSALS: &[Refusal] = &[
     },
     // Mistral.
     Refusal {
-        family: "Mistral3 / Ministral / Mistral 4",
-        reason: "it is the Mistral3 / Mistral 4 multimodal wrapper (a Pixtral vision tower and a \
-                 projector around a Mistral, Ministral or Mistral 4 decoder), whose language \
-                 weights sit under a different prefix or use a sparse indexer; none of that is \
+        family: "Mistral 4",
+        reason: "it is the Mistral 4 multimodal wrapper using a sparse indexer that is not \
                  implemented",
-        model_types: &[
-            "mistral3",
-            "ministral",
-            "ministral3",
-            "mistral4",
-            "mistral_large4",
-        ],
+        model_types: &["mistral4", "mistral_large4"],
         classes: &[
-            "mistral3forconditionalgeneration",
-            "mistral3model",
-            "ministral3forcausallm",
             "mistral4forcausallm",
             "mistrallarge4forconditionalgeneration",
             "lightonocrforconditionalgeneration",
         ],
     },
     Refusal {
-        family: "Pixtral and LLaVA",
+        family: "LLaVA",
         reason: VISION_WRAPPER,
         model_types: &[
-            "pixtral",
             "llava",
             "llava_next",
             "llava_next_video",
@@ -243,7 +231,6 @@ const REFUSALS: &[Refusal] = &[
             "llavaforconditionalgeneration",
             "llavallamaforcausallm",
             "llavanextforconditionalgeneration",
-            "pixtralvisionmodel",
         ],
     },
     Refusal {
@@ -327,10 +314,10 @@ const REFUSALS: &[Refusal] = &[
     },
     // Kimi.
     Refusal {
-        family: "Kimi K2 / K3",
+        family: "Kimi K2.5 / K3",
         reason: "its checkpoints are a vision-language wrapper or a trillion-parameter \
                  mixture-of-experts that pmetal has not validated; it is not wired up",
-        model_types: &["kimi_k2", "kimi_k25", "kimi_k3", "kimi_k31", "kimi_vl"],
+        model_types: &["kimi_k25", "kimi_k3", "kimi_k31", "kimi_vl"],
         classes: &[
             "kimik25forconditionalgeneration",
             "kimik3forconditionalgeneration",
@@ -1042,7 +1029,7 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
         classes: &["llama4forcausallm", "llama4forconditionalgeneration"],
         keeps_quantized_packed: true,
         supports_moe_offload: true,
-        supports_vision: false,
+        supports_vision: true,
         supports_lora: true,
         capabilities: ArchitectureCapabilities::causal_llm().with_moe(true),
     },
@@ -1147,7 +1134,7 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
         ],
         keeps_quantized_packed: true,
         supports_moe_offload: false,
-        supports_vision: false,
+        supports_vision: true,
         supports_lora: true,
         capabilities: ArchitectureCapabilities::causal_llm().with_ane(true),
     },
@@ -1155,11 +1142,18 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
         id: "Mistral",
         display_name: "Mistral",
         profile_family: "Mistral",
-        model_types: &["mistral"],
-        classes: &["mistralforcausallm"],
+        model_types: &["mistral", "mistral3", "ministral", "ministral3", "pixtral"],
+        classes: &[
+            "mistralforcausallm",
+            "mistral3forconditionalgeneration",
+            "mistral3model",
+            "ministral3forcausallm",
+            "pixtralforconditionalgeneration",
+            "pixtralvisionmodel",
+        ],
         keeps_quantized_packed: true,
         supports_moe_offload: false,
-        supports_vision: false,
+        supports_vision: true,
         supports_lora: true,
         capabilities: ArchitectureCapabilities::causal_llm().with_ane(true),
     },
@@ -1201,12 +1195,15 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
             "deepseek2",
             // GLM-5 DSA shares DeepSeek-V3 MLA + Lightning Indexer + group-routed MoE.
             "glm_moe_dsa",
+            // Kimi K2 text uses DeepSeek-V3 MLA + MoE trunk.
+            "kimi_k2",
         ],
         classes: &[
             "deepseekv2forcausallm",
             "deepseekv3forcausallm",
             "deepseekv32forcausallm",
             "glmmoedsaforcausallm",
+            "kimik2forcausallm",
         ],
         keeps_quantized_packed: true,
         supports_moe_offload: true,
@@ -1659,18 +1656,25 @@ mod tests {
 
     #[test]
     fn a_refusal_names_its_family_by_type_or_by_class() {
-        let by_type = unsupported_family("pixtral", &[]).expect("refused");
-        assert_eq!(by_type.family, "Pixtral and LLaVA");
+        let by_type = unsupported_family("llava", &[]).expect("refused");
+        assert_eq!(by_type.family, "LLaVA");
         let by_class = unsupported_family("a_custom_type", &["DeepseekV41ForCausalLM".to_string()])
             .expect("refused");
         assert_eq!(by_class.family, "DeepSeek V4 / V4.1");
         assert!(unsupported_family("llama", &["LlamaForCausalLM".to_string()]).is_none());
+        // Supported aliases no longer appear in REFUSALS.
+        for supported in ["kimi_k2", "mistral3", "ministral", "ministral3", "pixtral"] {
+            assert!(
+                unsupported_family(supported, &[]).is_none(),
+                "{supported} should be supported"
+            );
+        }
         // A refused type wins over a supported-looking class.
         assert_eq!(
-            unsupported_family("kimi_k2", &["DeepseekV3ForCausalLM".to_string()])
+            unsupported_family("kimi_k25", &["DeepseekV3ForCausalLM".to_string()])
                 .expect("refused")
                 .family,
-            "Kimi K2 / K3"
+            "Kimi K2.5 / K3"
         );
     }
 
@@ -1697,8 +1701,8 @@ mod tests {
             ("lfm3_vl", "LFM2 / LFM3 multimodal"),
             ("lfm3_omni", "LFM2 / LFM3 multimodal"),
             ("lfm3_audio", "LFM2 / LFM3 multimodal"),
-            ("kimi_k31", "Kimi K2 / K3"),
-            ("mistral_large4", "Mistral3 / Ministral / Mistral 4"),
+            ("kimi_k31", "Kimi K2.5 / K3"),
+            ("mistral_large4", "Mistral 4"),
             ("granite_docling", "Granite vision"),
             ("granite_docling_text", "Granite vision"),
             ("bailing_moe_v3_vl", "Ling / Ring (Bailing)"),
@@ -1904,7 +1908,9 @@ mod tests {
                 "{mt} must still be refused for causal-LLM routing"
             );
         }
-        assert!(declined_family(&json!({ "model_type": "mistral3" })).is_some());
+        assert!(declined_family(&json!({ "model_type": "mistral4" })).is_some());
+        assert!(declined_family(&json!({ "model_type": "mistral3" })).is_none());
+        assert!(declined_family(&json!({ "model_type": "kimi_k2" })).is_none());
         assert!(declined_family(&json!({ "model_type": "fish_omni" })).is_none());
     }
 }

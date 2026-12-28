@@ -227,7 +227,10 @@ impl ModelArchitecture {
                 let parsed = parse_gemma_config(config_content)?;
                 serde_json::to_value(&parsed).map_err(|e| Exception::custom(e.to_string()))
             }
-            Self::Mistral => round_trip!(MistralConfig, config_content),
+            Self::Mistral => {
+                let parsed = parse_mistral_config(config_content)?;
+                serde_json::to_value(&parsed).map_err(|e| Exception::custom(e.to_string()))
+            }
             Self::Phi | Self::Phi4 => round_trip!(PhiConfig, config_content),
             Self::DeepSeek => {
                 serde_json::to_value(DeepSeekConfig::from_config_json(config_content)?)
@@ -399,6 +402,9 @@ pub fn parse_gemma_config(config_content: &str) -> Result<GemmaConfig, Exception
             })
             .unwrap_or(&stated),
     };
+    let vision_cfg = root.get("vision_config").filter(|v| v.is_object()).cloned();
+    let image_token_index = root.get("image_token_index").cloned();
+    let mm_tokens_per_image = root.get("mm_tokens_per_image").cloned();
     let mut text = if root.get("hidden_size").is_none() && root.get("text_config").is_some() {
         root["text_config"].take()
     } else {
@@ -409,6 +415,15 @@ pub fn parse_gemma_config(config_content: &str) -> Result<GemmaConfig, Exception
         .ok_or_else(|| Exception::custom("expected a Gemma text configuration object"))?;
     if !model_type.is_empty() {
         obj.insert("model_type".into(), model_type.into());
+    }
+    if let Some(vc) = vision_cfg {
+        obj.entry("vision_config").or_insert(vc);
+    }
+    if let Some(idx) = image_token_index {
+        obj.entry("image_token_index").or_insert(idx);
+    }
+    if let Some(toks) = mm_tokens_per_image {
+        obj.entry("mm_tokens_per_image").or_insert(toks);
     }
     // Upstream uses hidden_activation. Converted checkpoints can also
     // carry the old hidden_act alias. Serde rejects both together.
@@ -454,4 +469,35 @@ pub fn parse_gemma_config(config_content: &str) -> Result<GemmaConfig, Exception
         ));
     }
     Ok(config)
+}
+
+/// Parse a Mistral / Ministral 3 / Mistral 3 / Pixtral configuration,
+/// unwrapping `text_config` when wrapped while preserving `vision_config`,
+/// `image_token_index`, and `spatial_merge_size`.
+pub fn parse_mistral_config(config_content: &str) -> Result<MistralConfig, Exception> {
+    let mut root = config_value(config_content)?;
+    let vision_cfg = root.get("vision_config").filter(|v| v.is_object()).cloned();
+    let image_token_index = root.get("image_token_index").cloned();
+    let spatial_merge_size = root.get("spatial_merge_size").cloned();
+    let tie = root.get("tie_word_embeddings").cloned();
+    let mut text = if root.get("hidden_size").is_none() && root.get("text_config").is_some() {
+        root["text_config"].take()
+    } else {
+        root
+    };
+    if let Some(obj) = text.as_object_mut() {
+        if let Some(vc) = vision_cfg {
+            obj.entry("vision_config").or_insert(vc);
+        }
+        if let Some(idx) = image_token_index {
+            obj.entry("image_token_index").or_insert(idx);
+        }
+        if let Some(m) = spatial_merge_size {
+            obj.entry("spatial_merge_size").or_insert(m);
+        }
+        if let Some(t) = tie {
+            obj.entry("tie_word_embeddings").or_insert(t);
+        }
+    }
+    serde_json::from_value(text).map_err(|e| Exception::custom(e.to_string()))
 }
