@@ -32,6 +32,11 @@ pub enum ClusterSubcommand {
     /// (The model integration is wired separately in the inference engine.)
     PipelineBench(PipelineBenchArgs),
 
+    /// Run real layer-sharded multi-Mac inference (pipeline-parallel, and
+    /// optionally hybrid JACCL tensor-parallel inside each stage) using
+    /// `DynamicModelStageExecutor` and `HybridJacclPpOrchestrator`.
+    Infer(InferArgs),
+
     /// Create the cluster secret. Every link between ranks is authenticated
     /// and encrypted with keys derived from it, so every machine in the
     /// cluster needs the same one and no other machine can join.
@@ -297,6 +302,56 @@ pub struct PipelineBenchArgs {
     pub vocab: usize,
 
     /// Output as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct InferArgs {
+    /// Local checkpoint directory (must contain `config.json` and `.safetensors`).
+    #[arg(short, long = "model")]
+    pub model: std::path::PathBuf,
+
+    /// Prompt text tokenized and driven from rank 0 (ignored on worker ranks).
+    #[arg(short, long = "prompt", default_value = "Hello")]
+    pub prompt: String,
+
+    /// Maximum number of new tokens to generate.
+    #[arg(long = "max-tokens", default_value_t = 64)]
+    pub max_tokens: usize,
+
+    /// Sampling temperature (omit or `<= 0` for greedy argmax).
+    #[arg(long = "temperature")]
+    pub temperature: Option<f32>,
+
+    /// Nucleus (top-p) sampling threshold.
+    #[arg(long = "top-p")]
+    pub top_p: Option<f32>,
+
+    /// Optional deterministic RNG seed for sampling.
+    #[arg(long = "seed")]
+    pub seed: Option<u64>,
+
+    /// Intra-stage JACCL tensor-parallel clique size (`1` for pure PP).
+    #[arg(long = "tp-size", default_value_t = 1)]
+    pub tp_size: usize,
+
+    /// Activation wire dtype (`f16`, `bf16`, or `f32`).
+    #[arg(long = "wire-dtype", default_value = "f16", value_parser = ["f16", "bf16", "f32"])]
+    pub wire_dtype: String,
+
+    #[command(flatten)]
+    pub discovery: ClusterDiscoveryArgs,
+
+    /// Activation TCP port (next/prev ring).
+    #[arg(long = "activation-port", default_value = "52417")]
+    pub activation_port: u16,
+
+    /// Result-loopback port (last-rank → first-rank tokens).
+    #[arg(long = "result-port", default_value = "52418")]
+    pub result_port: u16,
+
+    /// Output final result as JSON instead of streaming tokens to stdout.
     #[arg(long)]
     pub json: bool,
 }

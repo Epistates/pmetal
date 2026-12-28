@@ -911,19 +911,20 @@ impl InferenceRunner {
         // the interactive inference path follows the same load ordering as the
         // stable benchmark flow. LoRA still tokenizes first because its loader
         // needs the final max_seq_len up front.
-        let mut preloaded_model = if config.skip_model_load {
+        let (mut preloaded_model, mut preloaded_isq_report) = if config.skip_model_load {
             tracing::info!("External backend active (e.g. --ane) — skipping GPU model load");
-            None
+            (None, None)
         } else if native_bridge_candidate {
             tracing::info!("Bridge-native path detected — skipping shared model load");
-            None
+            (None, None)
         } else if config.lora_path.is_none()
             && !config.auto_layers
             && !matches!(multimodal, Some(RunnerMedia::Glimmer(..)))
         {
-            Some(load_standard_model_for_inference(model_path, &config)?)
+            let (m, report) = load_standard_model_for_inference(model_path, &config)?;
+            (Some(m), report)
         } else {
-            None
+            (None, None)
         };
 
         // 6. Apply chat template + tokenize
@@ -1050,10 +1051,9 @@ impl InferenceRunner {
             } else {
                 GlimmerMedia::validate_prompt(items, *tokens, &input_ids)?;
                 let features = GlimmerVision::load(model_path)?.encode_media(items)?;
-                (
-                    load_standard_model_for_inference(model_path, &config)?,
-                    features,
-                )
+                let (decoder, report) = load_standard_model_for_inference(model_path, &config)?;
+                preloaded_isq_report = report;
+                (decoder, features)
             };
             preloaded_model = Some(decoder);
             Some(features)
@@ -1209,10 +1209,13 @@ impl InferenceRunner {
                     arch = native_info.arch.label(),
                     "Bridge-native path does not support the selected cache mode; using shared model path"
                 );
-                let m = match preloaded_model.take() {
-                    Some(model) => model,
+                let (m, fallback_report) = match preloaded_model.take() {
+                    Some(model) => (model, preloaded_isq_report.take()),
                     None => load_standard_model_for_inference(model_path, &config)?,
                 };
+                if let Some(report) = fallback_report {
+                    isq_report = Some(report);
+                }
 
                 let base_cache_config = m.create_cache(max_seq_len).config().clone();
                 tracing::info!(tokens = max_seq_len, "Base KV cache created");
@@ -1287,7 +1290,12 @@ impl InferenceRunner {
                     .take()
                     .ok_or_else(|| Exception::custom("missing preloaded model"))?
             };
-            if config.isq.is_active() {
+            if let Some(report) = preloaded_isq_report.take() {
+                if report.requested_mode.is_active() {
+                    tracing::info!(?report, "Applied streaming in-situ quantization");
+                    isq_report = Some(report);
+                }
+            } else if config.isq.is_active() {
                 let report = pmetal_models::isq::apply_isq(&mut m, config.isq, None)?;
                 tracing::info!(?report, "Applied in-situ quantization");
                 isq_report = Some(report);
@@ -2506,13 +2514,13 @@ pub fn dense_layer_budget(target_gib: Option<f64>) -> Result<u64, Exception> {
 fn load_standard_model_for_inference(
     model_path: &Path,
     config: &InferenceRunnerConfig,
-) -> Result<DynamicModel, Exception> {
+) -> Result<(DynamicModel, Option<pmetal_models::isq::IsqReport>), Exception> {
     if let Some(n) = config.resident_layers {
         tracing::info!(
             resident_layers = n,
             "Streaming decoder layers from safetensors"
         );
-        return DynamicModel::load_layer_streamed(model_path, n);
+        return DynamicModel::load_layer_streamed(model_path, n).map(|m| (m, None));
     }
     tracing::info!("Loading dynamic model");
     let looped_depth = config
@@ -2525,9 +2533,17 @@ fn load_standard_model_for_inference(
     } else {
         pmetal_models::ModelPlacement::Resident
     };
+    // Run streaming ISQ during load when FP8 is not also requested (FP8
+    // conversion runs below and requires dense source weights first).
+    let stream_isq = if config.fp8 {
+        pmetal_models::isq::IsqMode::Off
+    } else {
+        config.isq
+    };
     let policy = pmetal_models::ModelLoadPolicy::new()
         // Explicit conversions need dense source weights.
         .keep_quantized(!config.fp8 && !config.isq.is_active())
+        .with_isq(stream_isq)
         .with_placement(placement)
         .with_ple_offload(config.ple_offload)
         .with_moe_routing(config.moe_routing);
@@ -2539,7 +2555,8 @@ fn load_standard_model_for_inference(
         Some(ld) => policy.with_looped_depth(ld),
         None => policy,
     };
-    let mut model = DynamicModel::load_with_options(model_path, policy.to_dynamic_load_options())?;
+    let (mut model, isq_report) =
+        DynamicModel::load_with_options_and_report(model_path, policy.to_dynamic_load_options())?;
     tracing::info!(arch = %model.architecture(), "Model loaded");
 
     if config.fp8 {
@@ -2594,7 +2611,7 @@ fn load_standard_model_for_inference(
         ));
     }
 
-    Ok(model)
+    Ok((model, isq_report))
 }
 
 fn native_bridge_base_cache_config(

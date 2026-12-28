@@ -28,7 +28,7 @@ gguf = ["dep:pmetal-gguf", "core"]
 metal = ["dep:pmetal-metal", "core"]
 hub = ["dep:pmetal-hub", "core"]
 supervisor = ["dep:pmetal-supervisor", "core"]
-distributed = ["dep:pmetal-distributed", "pmetal-trainer?/distributed", "pmetal-serve?/distributed"]
+distributed = ["dep:pmetal-distributed", "pmetal-distributed/tensor-parallel", "pmetal-trainer?/distributed", "pmetal-serve?/distributed"]
 
 # Runtime-dependent crates
 runtime = ["dep:pmetal-runtime", "core", "metal"]
@@ -61,13 +61,18 @@ full = [
     "distill", "merge", "vocoder", "speech", "image", "music", "video", "ane",
 ]
 
+# Skip gzip-embedding `mlx.metallib` inside the `pmetal` binary (used by
+# `pmetal-py` when building a shared-MLX wheel). Default and standalone
+# release CLI builds keep embedding enabled.
+no-embed-metallib = []
+
 # CLI: adds the pmetal binary + all CLI-specific dependencies
 cli = [
     "core", "gguf", "metal", "hub", "runtime", "cache", "models", "data",
     "dep:clap", "dep:clap_complete", "dep:tokio",
     "dep:serde", "dep:serde-saphyr", "dep:indicatif", "dep:anyhow",
     "dep:safetensors", "dep:dirs",
-    "dep:rand", "dep:regex", "dep:tempfile", "dep:tokenizers-legacy",
+    "dep:rand", "dep:regex", "dep:tempfile",
     "dep:walkdir", "dep:flate2", "dep:libc", "dep:sha2",
 ]
 
@@ -127,7 +132,6 @@ dirs = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
-tokenizers-legacy = { workspace = true, optional = true }
 walkdir = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
