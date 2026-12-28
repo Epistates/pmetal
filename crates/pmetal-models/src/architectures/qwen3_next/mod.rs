@@ -1132,7 +1132,7 @@ impl Qwen3NextAttention {
         positions: Option<&Array>,
         offset: i32,
     ) -> Result<(Array, Array), Exception> {
-        if let Some(positions) = positions.filter(|p| p.ndim() == 2) {
+        if let Some(positions) = positions.filter(|p| p.ndim() == 2 && p.dim(0) == 3) {
             let tables = MropeTables::new(positions, &self.rope, self.mrope_section);
             return Ok((tables.apply(queries), tables.apply(keys)));
         }

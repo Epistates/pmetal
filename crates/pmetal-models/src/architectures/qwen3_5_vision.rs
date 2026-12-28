@@ -553,20 +553,71 @@ impl Qwen3_5VisionModel {
     }
 
     /// Install weights keyed relative to the tower (`patch_embed.proj.weight`,
-    /// `blocks.0.attn.qkv.weight`, ...). Every tensor must be present with
-    /// its expected shape and every given tensor must be consumed.
+    /// `blocks.0.attn.qkv.weight`, ...). Supports both floating-point and
+    /// MLX-affine-quantized vision linears (`*.scales` / `*.biases`). Every
+    /// tensor must be present with its expected shape and every given tensor
+    /// must be consumed.
     pub fn load_weights(&mut self, mut weights: HashMap<String, Array>) -> Result<(), Exception> {
-        if let Some(key) = weights
-            .keys()
-            .find(|k| k.ends_with(".scales") || k.ends_with(".weight_scale_inv"))
-        {
-            return Err(Exception::custom(format!(
-                "quantized vision tensors ({key}) are not supported; the vision tower loads \
-                 from a bf16/f16/f32 checkpoint"
-            )));
-        }
         let c = self.config.clone();
         let h = c.hidden_size as i32;
+        // Pre-unpack any quantized vision linear tensors (e.g. MLX 4/8-bit
+        // `.weight` + `.scales` + optional `.biases`) using standard MLX
+        // affine dequantization when group_size can be inferred.
+        let quant_bases: Vec<String> = weights
+            .keys()
+            .filter_map(|k| k.strip_suffix(".scales").map(str::to_string))
+            .collect();
+        for base in quant_bases {
+            let w_key = format!("{base}.weight");
+            let s_key = format!("{base}.scales");
+            let b_key = format!("{base}.biases");
+            let (Some(w), Some(scales)) = (weights.remove(&w_key), weights.remove(&s_key)) else {
+                return Err(Exception::custom(format!(
+                    "vision tower: incomplete quantized tensor group for {base}"
+                )));
+            };
+            let biases = weights.remove(&b_key);
+            if w.ndim() != 2 || scales.ndim() != 2 || scales.dim(1) <= 0 {
+                return Err(Exception::custom(format!(
+                    "vision tower: unsupported quantized shape for {base}: w={:?}, s={:?}",
+                    w.shape(),
+                    scales.shape()
+                )));
+            }
+            let packed_cols = w.dim(1) as i64;
+            let num_groups = scales.dim(1) as i64;
+            // Infer bits and group_size from standard MLX uint32 packing:
+            // packed_cols = in_features * bits / 32, num_groups = in_features / group_size
+            let mut resolved = None;
+            for bits in [4i32, 8, 6, 2, 3] {
+                if (packed_cols * 32) % i64::from(bits) == 0 {
+                    let in_features = (packed_cols * 32) / i64::from(bits);
+                    if in_features % num_groups == 0 {
+                        let gs = (in_features / num_groups) as i32;
+                        if matches!(gs, 32 | 64 | 128) {
+                            resolved = Some((gs, bits));
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some((group_size, bits)) = resolved else {
+                return Err(Exception::custom(format!(
+                    "vision tower: could not infer (group_size, bits) for {base}: w={:?}, s={:?}",
+                    w.shape(),
+                    scales.shape()
+                )));
+            };
+            let biases_arr =
+                biases.unwrap_or_else(|| Array::zeros(scales.shape(), scales.dtype().as_i32()));
+            let unpacked = w.dequantize(&scales, &biases_arr, group_size, bits);
+            weights.insert(w_key, unpacked);
+        }
+        if let Some(key) = weights.keys().find(|k| k.ends_with(".weight_scale_inv")) {
+            return Err(Exception::custom(format!(
+                "quantized FP8 vision tensor ({key}) requires block-scale dequantization"
+            )));
+        }
         let validate = |key: &str, array: Array, shape: &[i32]| -> Result<Array, Exception> {
             if !matches!(
                 array.dtype(),

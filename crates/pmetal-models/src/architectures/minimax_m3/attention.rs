@@ -11,6 +11,49 @@ use super::config::MiniMaxM3Config;
 
 const LIGHTNING_CHUNK_SIZE: usize = 64;
 
+/// Cached per-chunk static geometric decay tensors for a Lightning Attention layer.
+#[derive(Debug, Clone)]
+struct LightningDecayCache {
+    chunk_len: usize,
+    decay_mat: Array,
+    q_decay: Array,
+    k_decay: Array,
+    chunk_decay: Array,
+}
+
+impl LightningDecayCache {
+    fn build(slopes: &[f32], chunk_len: usize) -> Self {
+        let n_heads = slopes.len();
+        let c = chunk_len;
+        let mut decay_mat_vals = vec![0.0f32; n_heads * c * c];
+        let mut q_decay_vals = vec![0.0f32; n_heads * c];
+        let mut k_decay_vals = vec![0.0f32; n_heads * c];
+        let mut chunk_decay_vals = vec![0.0f32; n_heads];
+
+        for (h, &slope) in slopes.iter().enumerate() {
+            chunk_decay_vals[h] = (-slope * (c as f32)).exp();
+            let h_mat = h * c * c;
+            let h_vec = h * c;
+            for i in 0..c {
+                q_decay_vals[h_vec + i] = (-slope * ((i + 1) as f32)).exp();
+                k_decay_vals[h_vec + i] = (-slope * ((c - 1 - i) as f32)).exp();
+                for j in 0..=i {
+                    decay_mat_vals[h_mat + i * c + j] = (-slope * ((i - j) as f32)).exp();
+                }
+            }
+        }
+        let h_i32 = n_heads as i32;
+        let c_i32 = c as i32;
+        Self {
+            chunk_len: c,
+            decay_mat: Array::from_f32_slice(&decay_mat_vals, &[1, h_i32, c_i32, c_i32]),
+            q_decay: Array::from_f32_slice(&q_decay_vals, &[1, h_i32, c_i32, 1]),
+            k_decay: Array::from_f32_slice(&k_decay_vals, &[1, h_i32, c_i32, 1]),
+            chunk_decay: Array::from_f32_slice(&chunk_decay_vals, &[1, h_i32, 1, 1]),
+        }
+    }
+}
+
 /// Causal Lightning Attention with per-head geometric decay, QK RMSNorm, SiLU
 /// feature map, per-head output RMSNorm, and sigmoid output gate (`g_proj`).
 #[derive(Debug, Clone)]
@@ -28,6 +71,9 @@ pub struct MiniMaxM3LightningAttention {
     pub head_dim: i32,
     pub scale: f32,
     pub slopes: Vec<f32>,
+    decay_1: Array,
+    full_chunk_decay: LightningDecayCache,
+    tail_chunk_decay: Option<LightningDecayCache>,
 }
 impl_module_params!(
     MiniMaxM3LightningAttention;
@@ -75,6 +121,9 @@ impl MiniMaxM3LightningAttention {
                 (base * layer_factor) as f32
             })
             .collect();
+        let decay_1_vals: Vec<f32> = slopes.iter().map(|&s| (-s).exp()).collect();
+        let decay_1 = Array::from_f32_slice(&decay_1_vals, &[1, n_heads, 1, 1]);
+        let full_chunk_decay = LightningDecayCache::build(&slopes, LIGHTNING_CHUNK_SIZE);
 
         Ok(Self {
             q_proj,
@@ -90,6 +139,9 @@ impl MiniMaxM3LightningAttention {
             head_dim,
             scale: (head_dim as f32).sqrt().recip(),
             slopes,
+            decay_1,
+            full_chunk_decay,
+            tail_chunk_decay: None,
         })
     }
 
@@ -158,14 +210,11 @@ impl MiniMaxM3LightningAttention {
         };
 
         let attn_out_f32 = if seq_len == 1 {
-            let decay_1_vals: Vec<f32> = self.slopes.iter().map(|&s| (-s).exp()).collect();
-            let decay_1 = Array::from_f32_slice(&decay_1_vals, &[1, self.n_heads, 1, 1]);
             let kv = k_f32.swap_axes(-1, -2).matmul(&v_f32);
-            state = state.multiply(&decay_1).add(&kv);
+            state = state.multiply(&self.decay_1).add(&kv);
             q_f32.matmul(&state)
         } else {
             let seq_usize = seq_len as usize;
-            let n_heads_usize = self.n_heads as usize;
             let mut chunk_outs = Vec::with_capacity(seq_usize.div_ceil(LIGHTNING_CHUNK_SIZE));
 
             let mut start = 0usize;
@@ -176,40 +225,30 @@ impl MiniMaxM3LightningAttention {
                 let kc = ops::slice_axis(&k_f32, 2, start as i32, end as i32);
                 let vc = ops::slice_axis(&v_f32, 2, start as i32, end as i32);
 
-                let mut decay_mat_vals = vec![0.0f32; n_heads_usize * c * c];
-                let mut q_decay_vals = vec![0.0f32; n_heads_usize * c];
-                let mut k_decay_vals = vec![0.0f32; n_heads_usize * c];
-                let mut chunk_decay_vals = vec![0.0f32; n_heads_usize];
-
-                for (h, &slope) in self.slopes.iter().enumerate() {
-                    chunk_decay_vals[h] = (-slope * (c as f32)).exp();
-                    let h_mat = h * c * c;
-                    let h_vec = h * c;
-                    for i in 0..c {
-                        q_decay_vals[h_vec + i] = (-slope * ((i + 1) as f32)).exp();
-                        k_decay_vals[h_vec + i] = (-slope * ((c - 1 - i) as f32)).exp();
-                        for j in 0..=i {
-                            decay_mat_vals[h_mat + i * c + j] = (-slope * ((i - j) as f32)).exp();
-                        }
+                let cached = if c == LIGHTNING_CHUNK_SIZE {
+                    &self.full_chunk_decay
+                } else {
+                    let needs_rebuild = self
+                        .tail_chunk_decay
+                        .as_ref()
+                        .is_none_or(|t| t.chunk_len != c);
+                    if needs_rebuild {
+                        self.tail_chunk_decay = Some(LightningDecayCache::build(&self.slopes, c));
                     }
-                }
-
-                let decay_mat =
-                    Array::from_f32_slice(&decay_mat_vals, &[1, self.n_heads, c as i32, c as i32]);
-                let q_decay = Array::from_f32_slice(&q_decay_vals, &[1, self.n_heads, c as i32, 1]);
-                let k_decay = Array::from_f32_slice(&k_decay_vals, &[1, self.n_heads, c as i32, 1]);
-                let chunk_decay =
-                    Array::from_f32_slice(&chunk_decay_vals, &[1, self.n_heads, 1, 1]);
+                    self.tail_chunk_decay
+                        .as_ref()
+                        .ok_or_else(|| Exception::custom("minimax_m3: missing tail decay cache"))?
+                };
 
                 let intra = qc
                     .matmul(&kc.swap_axes(-1, -2))
-                    .multiply(&decay_mat)
+                    .multiply(&cached.decay_mat)
                     .matmul(&vc);
-                let inter = qc.multiply(&q_decay).matmul(&state);
+                let inter = qc.multiply(&cached.q_decay).matmul(&state);
                 chunk_outs.push(intra.add(&inter));
 
-                let kv = kc.multiply(&k_decay).swap_axes(-1, -2).matmul(&vc);
-                state = state.multiply(&chunk_decay).add(&kv);
+                let kv = kc.multiply(&cached.k_decay).swap_axes(-1, -2).matmul(&vc);
+                state = state.multiply(&cached.chunk_decay).add(&kv);
 
                 start = end;
             }

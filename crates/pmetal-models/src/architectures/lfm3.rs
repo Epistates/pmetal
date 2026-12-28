@@ -14,14 +14,17 @@ use std::path::Path;
 
 use pmetal_cache::kv_cache::{KVCache, KVCacheConfig, MambaCache, MambaCacheEntry};
 use pmetal_cache::speculative::SpecCapture;
-use pmetal_runtime::compat::{Array, Dtype, Exception, Module, nn, ops};
+use pmetal_runtime::compat::{Array, Exception, Module, nn, ops};
 use pmetal_runtime::decode::last_token_hidden;
 use pmetal_runtime::impl_module_params;
-use pmetal_runtime::nn::{AttentionMaskType, FusedAttentionConfig, fused_sdpa};
+use pmetal_runtime::nn::{
+    AttentionMaskType, FusedAttentionConfig, fused_sdpa,
+    rope::{RopePositions, rope_with_periods},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::checkpointing::checkpointed_layer;
-use crate::common::{build_lm_head, project_lm_head};
+use crate::common::{build_lm_head, project_lm_head, windowed_mask};
 use crate::loader::{LoadError, LoadPolicy, load_prepared};
 use crate::{impl_causal_lm_model, impl_model_config};
 
@@ -297,6 +300,9 @@ impl_model_config!(Lfm3Config {
 pub struct Lfm3RotaryEmbedding {
     /// Precomputed inverse frequencies `[head_dim / 2]` in `Float32`.
     pub inv_freq: Array,
+    /// Precomputed periods `[head_dim / 2]` in `Float32` for fused `rope_with_periods`.
+    /// Unrotated tail entries are `f32::INFINITY` (`1 / inf == 0`).
+    pub periods: Array,
     /// Linear position scaling divisor (`1.0` for default RoPE).
     pub linear_scale: f32,
     pub head_dim: i32,
@@ -310,68 +316,56 @@ impl Lfm3RotaryEmbedding {
         let rope_angles = (rotated_dims / 2).min(half_dim);
 
         let mut freqs = vec![0.0f32; half_dim];
-        for (i, slot) in freqs.iter_mut().take(rope_angles).enumerate() {
+        let mut periods = vec![f32::INFINITY; half_dim];
+        for i in 0..rope_angles {
             let exp = (2 * i) as f64 / head_dim as f64;
-            *slot = (1.0f64 / theta.powf(exp)) as f32;
+            let p = theta.powf(exp);
+            freqs[i] = (1.0f64 / p) as f32;
+            periods[i] = p as f32;
         }
         Self {
             inv_freq: Array::from_f32_slice(&freqs, &[half_dim as i32]),
+            periods: Array::from_f32_slice(&periods, &[half_dim as i32]),
             linear_scale: linear_scale as f32,
             head_dim,
         }
     }
 
-    /// Apply zero-tail RoPE in float32 to `q` and `k` (`[B, H, L, D]`), returning
-    /// arrays in their original dtypes.
+    /// Apply zero-tail RoPE via fused `rope_with_periods`, preserving the
+    /// full-width `rotate_half` pairing and original activation dtype.
     pub fn apply(
         &self,
         q: &Array,
         k: &Array,
         positions: &Array,
     ) -> Result<(Array, Array), Exception> {
-        let half_dim = self.head_dim / 2;
-        let pos_f32 = match positions.ndim() {
-            1 => positions
-                .as_dtype(Dtype::Float32.as_i32())
-                .reshape(&[1, positions.dim(0), 1]),
-            2 => positions.as_dtype(Dtype::Float32.as_i32()).reshape(&[
-                positions.dim(0),
-                positions.dim(1),
-                1,
-            ]),
-            other => {
-                return Err(Exception::custom(format!(
-                    "Lfm3RotaryEmbedding: expected 1D or 2D positions, got {other}D"
-                )));
-            }
-        };
-        let pos_f32 = if (self.linear_scale - 1.0).abs() > f32::EPSILON {
-            pos_f32.divide(&Array::from_f32(self.linear_scale))
+        let scale = if (self.linear_scale - 1.0).abs() > f32::EPSILON {
+            self.linear_scale.recip()
         } else {
-            pos_f32
+            1.0
         };
+        let rope_pos = RopePositions::Explicit(positions);
+        let q_rot = rope_with_periods(q, rope_pos, &self.periods, self.head_dim, false, scale)?;
+        let k_rot = rope_with_periods(k, rope_pos, &self.periods, self.head_dim, false, scale)?;
+        Ok((q_rot, k_rot))
+    }
 
-        let inv_freq = self.inv_freq.reshape(&[1, 1, half_dim]);
-        let freqs = pos_f32.multiply(&inv_freq);
-        let emb = ops::concatenate_axis(&[&freqs, &freqs], -1);
-        let cos = emb.cos().expand_dims(1);
-        let sin = emb.sin().expand_dims(1);
-
-        let rotate = |x: &Array| -> Array {
-            let x_dtype = x.dtype_raw();
-            let xf = x.as_dtype(Dtype::Float32.as_i32());
-            let first = ops::slice_axis(&xf, -1, 0, half_dim);
-            let second = ops::slice_axis(&xf, -1, half_dim, self.head_dim);
-            let rotated_half = ops::concatenate_axis(&[&second.negative(), &first], -1);
-            let out = xf.multiply(&cos).add(&rotated_half.multiply(&sin));
-            if x_dtype == Dtype::Float32.as_i32() {
-                out
-            } else {
-                out.as_dtype(x_dtype)
-            }
+    /// Fast fused path for contiguous positions starting at `offset`.
+    pub fn apply_with_offset(
+        &self,
+        q: &Array,
+        k: &Array,
+        offset: i32,
+    ) -> Result<(Array, Array), Exception> {
+        let scale = if (self.linear_scale - 1.0).abs() > f32::EPSILON {
+            self.linear_scale.recip()
+        } else {
+            1.0
         };
-
-        Ok((rotate(q), rotate(k)))
+        let rope_pos = RopePositions::Offset(offset);
+        let q_rot = rope_with_periods(q, rope_pos, &self.periods, self.head_dim, false, scale)?;
+        let k_rot = rope_with_periods(k, rope_pos, &self.periods, self.head_dim, false, scale)?;
+        Ok((q_rot, k_rot))
     }
 }
 
@@ -569,15 +563,10 @@ impl Lfm3Attention {
         let offset = cache
             .as_ref()
             .map_or(0, |(c, layer)| c.rope_offset_for(*layer));
-        let owned_pos;
-        let pos = match positions {
-            Some(p) => p,
-            None => {
-                owned_pos = ops::arange_range(offset, offset + seq_len);
-                &owned_pos
-            }
+        let (q, k) = match positions {
+            Some(p) => self.rotary.apply(&q, &k, p)?,
+            None => self.rotary.apply_with_offset(&q, &k, offset)?,
         };
-        let (q, k) = self.rotary.apply(&q, &k, pos)?;
 
         if mask.is_none()
             && let Some((c, layer_idx)) = cache.as_mut()
@@ -616,10 +605,14 @@ impl Lfm3Attention {
         };
 
         let key_len = k.dim(2);
+        // Intersect sliding_window with any caller-provided mask (e.g. packed block-diagonal).
+        let windowed = windowed_mask(mask, self.sliding_window, seq_len, key_len)?;
+        let effective_mask = windowed.as_ref().or(mask);
         let attn_config = FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
             .with_scale(self.scale)
-            .with_mask_type(self.attention_mask_type(seq_len, key_len, mask));
-        let attn_out = fused_sdpa(&q, &k, &v, &attn_config, mask)?.transpose_axes(&[0, 2, 1, 3]);
+            .with_mask_type(self.attention_mask_type(seq_len, key_len, effective_mask));
+        let attn_out =
+            fused_sdpa(&q, &k, &v, &attn_config, effective_mask)?.transpose_axes(&[0, 2, 1, 3]);
 
         let gate = nn::sigmoid(&Module::forward(&mut self.gate_proj, x)?).reshape(&[
             batch,
@@ -815,7 +808,7 @@ impl Lfm3Model {
             let layer_conv = mamba_cache
                 .as_deref_mut()
                 .and_then(|mc| mc.get_mut(layer_idx));
-            hidden = if use_ckpt && layer.self_attn.is_some() {
+            hidden = if use_ckpt {
                 checkpointed_layer(layer, &hidden, mask, positions, |l, x, m, p| {
                     l.forward_with_caches(x, m, None, None, p)
                 })?

@@ -527,9 +527,10 @@ impl Gemma4VisionPatchEmbedder {
         padding_positions: &Array,
     ) -> Array {
         // Gemma 4 scales pixels in model code instead of normalising the input.
+        let dt = pixel_values.dtype().as_i32();
         let px = pixel_values
-            .multiply(&Array::from_f32(2.0))
-            .subtract(&Array::from_f32(1.0));
+            .multiply(&Array::from_f32(2.0).as_dtype(dt))
+            .subtract(&Array::from_f32(1.0).as_dtype(dt));
         let hidden = self.input_proj.forward(&px);
         hidden.add(&self.position_embeddings(position_ids, padding_positions))
     }
@@ -628,7 +629,8 @@ impl Gemma4VisionPooler {
         };
 
         // √hidden scaling in fp32 (can exceed the fp16 range).
-        hidden = hidden.multiply(&Array::from_f32(self.root_hidden_size));
+        hidden = hidden
+            .multiply(&Array::from_f32(self.root_hidden_size).as_dtype(hidden.dtype().as_i32()));
         Ok((hidden, mask))
     }
 }

@@ -78,9 +78,10 @@ impl BlockIndexer {
         }))
     }
 
-    // Mask future keys before max pooling. The current block is always
-    // included in the budget, including when the last block is incomplete.
-    fn select(&self, q: &Array, k: &Array, start: i32) -> (Array, Array) {
+    // Mask future keys (and any external packed-sequence mask) before max
+    // pooling. The current block is always included in the budget, including
+    // when the last block is incomplete.
+    fn select(&self, q: &Array, k: &Array, start: i32, ext_mask: Option<&Array>) -> (Array, Array) {
         let (b, h, l, s) = (q.dim(0), self.heads, q.dim(2), k.dim(2));
         let qpos = ops::arange_from(start, start + l).reshape(&[l, 1]);
         let causal = ops::less_equal(&ops::arange_n(s), &qpos);
@@ -88,6 +89,10 @@ impl BlockIndexer {
             .as_type::<f32>()
             .matmul(&k.as_type::<f32>().transpose_axes(&[0, 1, 3, 2]));
         let scores = ops::where_fn(&causal, &scores, &Array::from_f32(f32::NEG_INFINITY));
+        let scores = match ext_mask {
+            Some(m) => scores.add(&m.as_dtype(Dtype::Float32.as_i32())),
+            None => scores,
+        };
         let n = s / self.block;
         let end = n * self.block;
         let full = scores
@@ -121,7 +126,17 @@ impl BlockIndexer {
         (ids, causal)
     }
 
-    fn attend(&self, q: &Array, k: &Array, v: &Array, iq: &Array, ik: &Array, scale: f32) -> Array {
+    #[allow(clippy::too_many_arguments)]
+    fn attend(
+        &self,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        iq: &Array,
+        ik: &Array,
+        scale: f32,
+        ext_mask: Option<&Array>,
+    ) -> Array {
         let (b, h, l, d, s) = (q.dim(0), self.heads, q.dim(2), q.dim(3), k.dim(2));
         let groups = q.dim(1) / h;
         let width = self.budget * self.block;
@@ -139,10 +154,19 @@ impl BlockIndexer {
             let query = rows(q).reshape(&[b * h, groups, len, d]);
             let keys = prefix(k).reshape(&[b * h, 1, end, d]);
             let values = prefix(v).reshape(&[b * h, 1, end, d]);
+            let mask_slice = ext_mask.map(|m| match m.ndim() {
+                2 => m.slice(&[i, 0], &[i + len, end]),
+                3 => m.slice(&[0, i, 0], &[m.dim(0), i + len, end]),
+                _ => m.slice(&[0, 0, i, 0], &[m.dim(0), m.dim(1), i + len, end]),
+            });
             let y = if end <= width {
-                query.sdpa(&keys, &values, scale, if len == 1 { "" } else { "causal" })
+                if let Some(ref ms) = mask_slice {
+                    query.sdpa_with_mask(&keys, &values, scale, Some(ms))
+                } else {
+                    query.sdpa(&keys, &values, scale, if len == 1 { "" } else { "causal" })
+                }
             } else {
-                let (ids, causal) = self.select(&rows(iq), &prefix(ik), start);
+                let (ids, causal) = self.select(&rows(iq), &prefix(ik), start, mask_slice.as_ref());
                 if len == 1 {
                     // Gather selected keys only. Out-of-range tail slots
                     // are redirected to a safe key and hidden from softmax.
@@ -159,7 +183,24 @@ impl BlockIndexer {
                         1,
                     ]);
                     let gather = |x: &Array| ops::take_along_axis(x, &safe, 2);
-                    query.sdpa_with_mask(&gather(&keys), &gather(&values), scale, Some(&valid))
+                    let final_mask = match mask_slice {
+                        Some(ref ms) => {
+                            let ms_gathered = ops::take_along_axis(
+                                &ms.broadcast_to(&[b * h, 1, 1, end]),
+                                &safe.reshape(&[b * h, 1, 1, width]),
+                                -1,
+                            );
+                            let base = ops::where_fn(
+                                &valid,
+                                &Array::from_f32(0.0).as_dtype(ms_gathered.dtype_raw()),
+                                &Array::from_f32(f32::NEG_INFINITY)
+                                    .as_dtype(ms_gathered.dtype_raw()),
+                            );
+                            base.add(&ms_gathered)
+                        }
+                        None => valid,
+                    };
+                    query.sdpa_with_mask(&gather(&keys), &gather(&values), scale, Some(&final_mask))
                 } else {
                     let n = (end - 1) / self.block + 1;
                     let keep = ops::put_along_axis(
@@ -170,7 +211,17 @@ impl BlockIndexer {
                     );
                     let keep = ops::repeat_axis(keep, self.block, -1)
                         .slice(&[0, 0, 0, 0], &[b, h, len, end]);
-                    let mask = ops::logical_and(&keep, &causal).reshape(&[b * h, 1, len, end]);
+                    let keep_causal =
+                        ops::logical_and(&keep, &causal).reshape(&[b * h, 1, len, end]);
+                    let mask = match mask_slice {
+                        Some(ref ms) => {
+                            let zero = Array::from_f32(0.0).as_dtype(ms.dtype_raw());
+                            let neg_inf =
+                                Array::from_f32(f32::NEG_INFINITY).as_dtype(ms.dtype_raw());
+                            ops::where_fn(&keep_causal, &zero, &neg_inf).add(ms)
+                        }
+                        None => keep_causal,
+                    };
                     query.sdpa_with_mask(&keys, &values, scale, Some(&mask))
                 }
             };
@@ -184,6 +235,7 @@ impl BlockIndexer {
         &mut self,
         a: &mut GqaAttention,
         x: &Array,
+        mask: Option<&Array>,
         mut cache: Option<(&mut KVCache, usize)>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
@@ -196,6 +248,19 @@ impl BlockIndexer {
             return Err(Exception::custom(
                 "MiniMax sparse attention requires aligned dense attention and index cache slots",
             ));
+        }
+        if let Some(ext) = mask {
+            if !matches!(
+                ext.dtype(),
+                Dtype::Float16 | Dtype::Bfloat16 | Dtype::Float32 | Dtype::Bool
+            ) || !matches!(ext.ndim(), 2..=4)
+            {
+                return Err(Exception::custom(format!(
+                    "MiniMax sparse attention: unsupported mask dtype {:?} / shape {:?}",
+                    ext.dtype(),
+                    ext.shape()
+                )));
+            }
         }
         let pos = RopePositions::resolve(positions, offset);
         let (b, l) = (x.dim(0), x.dim(1));
@@ -245,8 +310,12 @@ impl BlockIndexer {
         };
         let y = if k.dim(2) <= self.budget * self.block {
             // Still materialize index keys for subsequent generation steps.
-            q.sdpa(&k, &v, a.scale, if l == 1 { "" } else { "causal" })
-                .depends_on(&ik)
+            if let Some(ext) = mask {
+                q.sdpa_with_mask(&k, &v, a.scale, Some(ext)).depends_on(&ik)
+            } else {
+                q.sdpa(&k, &v, a.scale, if l == 1 { "" } else { "causal" })
+                    .depends_on(&ik)
+            }
         } else {
             let iq = project(
                 &mut self.index_q_proj,
@@ -257,7 +326,7 @@ impl BlockIndexer {
                 pos,
                 &a.rotary,
             )?;
-            self.attend(&q, &k, &v, &iq, &ik, a.scale)
+            self.attend(&q, &k, &v, &iq, &ik, a.scale, mask)
         };
         Module::forward(
             &mut a.o_proj,

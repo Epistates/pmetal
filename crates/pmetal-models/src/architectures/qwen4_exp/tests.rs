@@ -214,8 +214,14 @@ fn config_refuses_math_it_does_not_implement() {
         serde_json::json!({"output_gate_type": "tanh"}),
         "gate activation",
     );
+    // YaRN scaling is now supported; unknown rope_type values remain refused.
+    let mut yarn_json = base.clone();
+    yarn_json["rope_parameters"] =
+        serde_json::json!({"rope_type": "yarn", "rope_theta": 1e7, "factor": 4.0});
+    let yarn_cfg = Qwen4ExpConfig::from_json(&yarn_json.to_string()).expect("yarn should load");
+    assert!(yarn_cfg.rope().unwrap().theta > 1e7);
     refuses(
-        serde_json::json!({"rope_parameters": {"rope_type": "yarn", "rope_theta": 1e7}}),
+        serde_json::json!({"rope_parameters": {"rope_type": "bogus_rope", "rope_theta": 1e7}}),
         "rope_type",
     );
     refuses(

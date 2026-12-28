@@ -766,7 +766,20 @@ impl GptOssMoE {
         })
     }
 
+    fn needs_direct_dispatch(&self) -> bool {
+        self.fused.is_none()
+            && (pmetal_runtime::nn::training::is_training()
+                || self.experts.iter().any(|e| {
+                    [&e.gate_proj, &e.up_proj, &e.down_proj]
+                        .iter()
+                        .any(|l| l.adapter.is_some() || l.quant.is_some() || l.qat.is_some())
+                }))
+    }
+
     fn ensure_stacked(&mut self) -> Result<(), Exception> {
+        if self.needs_direct_dispatch() {
+            return Ok(());
+        }
         let signature = self.current_signature();
         let needs_refresh = self
             .stacked
@@ -814,26 +827,32 @@ impl GptOssMoE {
         route_logits(&self.gate.forward(hidden_flat), self.top_k as i32)
     }
 
-    #[cfg(test)]
-    fn forward_reference(&mut self, x: &Array) -> Result<Array, Exception> {
-        let shape = x.shape();
+    /// Adapter-aware, quantized-safe, and autograd-safe per-expert dispatch.
+    ///
+    /// Routes through `nn::Linear::forward` on each active expert so LoRA/DoRA
+    /// adapters, QLoRA quantized weights, QAT fake-quant, and full fine-tuning
+    /// gradients are never bypassed by raw `linear.weight.as_ref()` stacking.
+    /// Router weights stay differentiable MLX arrays (only integer indices are
+    /// read to group active tokens per expert).
+    fn forward_per_expert(&mut self, x: &Array) -> Result<Array, Exception> {
+        let shape = x.shape().to_vec();
         let batch_seq: i32 = shape[..shape.len() - 1].iter().product();
         let hidden_size = shape[shape.len() - 1];
         let hidden_flat = x.reshape(&[batch_seq, hidden_size]);
         let (top_indices, normalized_weights) = self.route_topk(&hidden_flat);
+        let weights_flat = normalized_weights
+            .as_dtype(hidden_flat.dtype().as_i32())
+            .reshape(&[-1]);
 
         top_indices.eval();
-        normalized_weights.eval();
         let expert_indices: Vec<i32> = top_indices.as_slice().to_vec();
-        let expert_weights: Vec<f32> = normalized_weights.as_slice().to_vec();
-        let mut assignments: Vec<Vec<(usize, f32)>> = vec![Vec::new(); self.experts.len()];
+        let mut assignments: Vec<Vec<(i32, i32)>> = vec![Vec::new(); self.experts.len()];
         for token_idx in 0..batch_seq as usize {
             for slot in 0..self.top_k {
                 let flat_idx = token_idx * self.top_k + slot;
                 let expert_id = expert_indices[flat_idx] as usize;
-                let weight = expert_weights[flat_idx];
                 if expert_id < self.experts.len() {
-                    assignments[expert_id].push((token_idx, weight));
+                    assignments[expert_id].push((token_idx as i32, flat_idx as i32));
                 }
             }
         }
@@ -846,18 +865,15 @@ impl GptOssMoE {
             if expert_assignments.is_empty() {
                 continue;
             }
-            let token_indices: Vec<i32> = expert_assignments
-                .iter()
-                .map(|&(idx, _)| idx as i32)
-                .collect();
-            let weights: Vec<f32> = expert_assignments
-                .iter()
-                .map(|&(_, weight)| weight)
-                .collect();
+            let token_indices: Vec<i32> = expert_assignments.iter().map(|&(t, _)| t).collect();
+            let slot_indices: Vec<i32> = expert_assignments.iter().map(|&(_, s)| s).collect();
 
             let idx_array = Array::from_slice(&token_indices, &[token_indices.len() as i32]);
-            let weight_array = Array::from_slice(&weights, &[weights.len() as i32, 1]);
+            let slot_array = Array::from_slice(&slot_indices, &[slot_indices.len() as i32]);
             let expert_input = hidden_flat.take_axis(&idx_array, 0);
+            let weight_array = weights_flat
+                .take_axis(&slot_array, 0)
+                .reshape(&[token_indices.len() as i32, 1]);
             let expert_out = self.experts[expert_idx].forward(&expert_input)?;
             let weighted = expert_out.multiply(&weight_array);
             let updates = weighted.reshape(&[token_indices.len() as i32, 1, hidden_size]);
@@ -866,21 +882,30 @@ impl GptOssMoE {
             );
         }
 
-        let mut output_shape = shape.to_vec();
-        output_shape[shape.len() - 1] = hidden_size;
+        let mut output_shape = shape;
+        let last_dim = output_shape.len() - 1;
+        output_shape[last_dim] = hidden_size;
         Ok(output.reshape(&output_shape))
+    }
+
+    #[cfg(test)]
+    fn forward_reference(&mut self, x: &Array) -> Result<Array, Exception> {
+        self.forward_per_expert(x)
     }
 
     /// Forward pass through MoE.
     pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
         let _ = self.router_aux_loss_coef;
+        if self.needs_direct_dispatch() {
+            return self.forward_per_expert(x);
+        }
         if self.fused.is_none() {
             self.ensure_stacked()?;
         }
         let experts = match (&self.fused, &self.stacked) {
             (Some(fused), _) => fused,
             (None, Some(stacked)) => &stacked.experts,
-            (None, None) => unreachable!("ensure_stacked builds the stack"),
+            (None, None) => return self.forward_per_expert(x),
         };
 
         let shape = x.shape().to_vec();
@@ -1689,5 +1714,60 @@ mod tests {
             max_diff.item::<f32>() < 1e-4,
             "gpt-oss full model drifted after stacked init"
         );
+    }
+
+    #[test]
+    #[serial]
+    fn test_gpt_oss_moe_quantized_and_training_bypass_raw_stack() {
+        let config = tiny_gpt_oss_config();
+        let mut moe = GptOssMoE::new(
+            config.hidden_size,
+            config.intermediate_size,
+            config.num_local_experts,
+            config.num_experts_per_tok(),
+            config.swiglu_limit,
+            config.router_aux_loss_coef,
+        )
+        .unwrap();
+        let x = pmetal_runtime::compat::random::uniform_range(
+            -1.0,
+            1.0,
+            &[1, 4, config.hidden_size],
+            pmetal_runtime::compat::Dtype::Float32,
+        );
+        // Quantize one expert projection — `forward` must take adapter/quant-safe
+        // per-expert dispatch instead of stacking raw packed weights.
+        moe.experts[0]
+            .gate_proj
+            .quantize(pmetal_runtime::native_weight::QuantParams {
+                group_size: 32,
+                bits: 8,
+                mode: pmetal_runtime::QuantizedMode::Affine,
+            })
+            .unwrap();
+        assert!(moe.needs_direct_dispatch());
+        let out = moe.forward(&x).unwrap();
+        out.eval().unwrap();
+        assert!(!moe.has_stacked_moe());
+        assert_eq!(out.shape(), &[1, 4, config.hidden_size]);
+        assert!(out.as_slice::<f32>().iter().all(|v| v.is_finite()));
+
+        // Training mode must also bypass cached stacked weights.
+        let mut train_moe = GptOssMoE::new(
+            config.hidden_size,
+            config.intermediate_size,
+            config.num_local_experts,
+            config.num_experts_per_tok(),
+            config.swiglu_limit,
+            config.router_aux_loss_coef,
+        )
+        .unwrap();
+        let tout = pmetal_runtime::nn::training::with_training_mode(|| {
+            assert!(train_moe.needs_direct_dispatch());
+            train_moe.forward(&x)
+        })
+        .unwrap();
+        tout.eval().unwrap();
+        assert!(!train_moe.has_stacked_moe());
     }
 }

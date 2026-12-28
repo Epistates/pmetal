@@ -137,7 +137,60 @@ impl ModuleParameters for Inkling2DecoderLayer {
     }
 
     fn trainable_parameters(&self) -> ModuleParamRef<'_> {
-        self.parameters()
+        let mut out = ModuleParamRef::new();
+        if let Some(ai) = &self.attention_input {
+            let m = ai.trainable_parameters();
+            if !m.is_empty() {
+                out.insert("attention_input".into(), NestedValue::Map(m));
+            }
+        }
+        let m = self.mlp_input.trainable_parameters();
+        if !m.is_empty() {
+            out.insert("mlp_input".into(), NestedValue::Map(m));
+        }
+        let m = self.q_input_layernorm.trainable_parameters();
+        if !m.is_empty() {
+            out.insert("q_input_layernorm".into(), NestedValue::Map(m));
+        }
+        if let Some(kn) = &self.k_input_layernorm {
+            let m = kn.trainable_parameters();
+            if !m.is_empty() {
+                out.insert("k_input_layernorm".into(), NestedValue::Map(m));
+            }
+        }
+        if let Some(vn) = &self.v_input_layernorm {
+            let m = vn.trainable_parameters();
+            if !m.is_empty() {
+                out.insert("v_input_layernorm".into(), NestedValue::Map(m));
+            }
+        }
+        let m = self.self_attn.trainable_parameters();
+        if !m.is_empty() {
+            out.insert("self_attn".into(), NestedValue::Map(m));
+        }
+        let m = self.post_attention_convolution.trainable_parameters();
+        if !m.is_empty() {
+            out.insert("post_attention_convolution".into(), NestedValue::Map(m));
+        }
+        let m = self.post_attention_layernorm.trainable_parameters();
+        if !m.is_empty() {
+            out.insert("post_attention_layernorm".into(), NestedValue::Map(m));
+        }
+        let m = self.mlp.trainable_parameters();
+        if !m.is_empty() {
+            out.insert("mlp".into(), NestedValue::Map(m));
+        }
+        let m = self.post_mlp_convolution.trainable_parameters();
+        if !m.is_empty() {
+            out.insert("post_mlp_convolution".into(), NestedValue::Map(m));
+        }
+        if let Some(mg) = &self.message_gates {
+            let m = mg.trainable_parameters();
+            if !m.is_empty() {
+                out.insert("message_gates".into(), NestedValue::Map(m));
+            }
+        }
+        out
     }
 
     fn parameters_mut(&mut self) -> ModuleParamMut<'_> {
@@ -240,11 +293,51 @@ impl ModuleParameters for Inkling2DecoderLayer {
     }
 
     fn all_frozen(&self) -> Option<bool> {
-        Some(false)
+        let mut seen = false;
+        let checks = [
+            self.attention_input.as_ref().and_then(|m| m.all_frozen()),
+            self.mlp_input.all_frozen(),
+            self.q_input_layernorm.all_frozen(),
+            self.k_input_layernorm.as_ref().and_then(|m| m.all_frozen()),
+            self.v_input_layernorm.as_ref().and_then(|m| m.all_frozen()),
+            self.self_attn.all_frozen(),
+            self.post_attention_convolution.all_frozen(),
+            self.post_attention_layernorm.all_frozen(),
+            self.mlp.all_frozen(),
+            self.post_mlp_convolution.all_frozen(),
+            self.message_gates.as_ref().and_then(|m| m.all_frozen()),
+        ];
+        for c in checks.into_iter().flatten() {
+            seen = true;
+            if !c {
+                return Some(false);
+            }
+        }
+        seen.then_some(true)
     }
 
     fn any_frozen(&self) -> Option<bool> {
-        Some(false)
+        let mut seen = false;
+        let checks = [
+            self.attention_input.as_ref().and_then(|m| m.any_frozen()),
+            self.mlp_input.any_frozen(),
+            self.q_input_layernorm.any_frozen(),
+            self.k_input_layernorm.as_ref().and_then(|m| m.any_frozen()),
+            self.v_input_layernorm.as_ref().and_then(|m| m.any_frozen()),
+            self.self_attn.any_frozen(),
+            self.post_attention_convolution.any_frozen(),
+            self.post_attention_layernorm.any_frozen(),
+            self.mlp.any_frozen(),
+            self.post_mlp_convolution.any_frozen(),
+            self.message_gates.as_ref().and_then(|m| m.any_frozen()),
+        ];
+        for c in checks.into_iter().flatten() {
+            seen = true;
+            if c {
+                return Some(true);
+            }
+        }
+        seen.then_some(false)
     }
 }
 
@@ -803,16 +896,46 @@ impl Inkling2ForCausalLM {
         self.lm_head.weight.as_ref().clone()
     }
 
-    /// Allocate a [`KVCache`] sized for all logical layers (physical + extra loop passes).
+    /// Allocate a [`KVCache`] sized for all logical layers (physical + extra loop passes),
+    /// honoring heterogeneous `swa_num_key_value_heads` / `swa_head_dim` and per-layer
+    /// sliding windows.
     pub fn create_cache(&self, max_seq_len: usize) -> KVCache {
+        let physical = self.config.physical_num_layers();
         let num_layers = self.config.total_num_hidden_layers();
+        let loop_sched = self.config.loop_schedule();
+        let phys_of = |slot: usize| -> usize {
+            if slot < physical {
+                slot
+            } else if let Some((start, end, _, _)) = loop_sched {
+                let len = end.saturating_sub(start).max(1);
+                start + ((slot - physical) % len)
+            } else {
+                slot % physical.max(1)
+            }
+        };
+        let cfg_ref = &self.config;
+        let swa = (self.config.sliding_window_size > 0)
+            .then_some(self.config.sliding_window_size as usize);
         let cfg = KVCacheConfig::new(
             num_layers,
             max_seq_len,
             self.config.num_key_value_heads as usize,
             self.config.head_dim as usize,
         )
-        .with_dtype(Dtype::Bfloat16);
+        .with_dtype(Dtype::Bfloat16)
+        .with_layer_shapes(|slot| {
+            let p = phys_of(slot);
+            let (_, n_kv, hd) = cfg_ref.layer_attention_dims(p);
+            (n_kv as usize, hd as usize, hd as usize)
+        })
+        .with_layer_windows(|slot| {
+            let p = phys_of(slot);
+            if cfg_ref.is_sliding_layer(p) {
+                swa
+            } else {
+                None
+            }
+        });
         KVCache::new(cfg)
     }
 
@@ -1349,5 +1472,53 @@ mod tests {
             let diff = max_abs_diff(&ref_step, &step_logits);
             assert!(diff < 1e-4, "decode step pos={pos} mismatch: {diff}");
         }
+    }
+
+    #[test]
+    fn inkling2_freeze_semantics_experts_exposure_and_heterogeneous_cache() {
+        let cfg = Inkling2TextConfig {
+            vocab_size: 64,
+            unpadded_vocab_size: 64,
+            hidden_size: 32,
+            intermediate_size: 16,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 8,
+            swa_num_attention_heads: Some(4),
+            swa_num_key_value_heads: Some(1),
+            swa_head_dim: Some(16),
+            sliding_window_size: 8,
+            layer_types: Some(vec![
+                "hybrid_sliding".to_string(),
+                "hybrid_full".to_string(),
+            ]),
+            n_routed_experts: 4,
+            num_experts_per_tok: 2,
+            ..Default::default()
+        };
+
+        let mut model = Inkling2ForCausalLM::new(cfg).unwrap();
+        // Heterogeneous KV cache shapes & sliding window wired per layer.
+        let cache = model.create_cache(32);
+        assert_eq!(cache.config().layer_shape(0), (1, 16, 16));
+        assert_eq!(cache.config().sliding_window_for(0), Some(8));
+        assert_eq!(cache.config().layer_shape(1), (2, 8, 8));
+        assert_eq!(cache.config().sliding_window_for(1), None);
+
+        // Experts are exposed in ModuleParameters (and kept frozen).
+        let moe_params = model.model.layers[0].mlp.parameters();
+        assert!(moe_params.contains_key("experts"));
+        assert!(moe_params.contains_key("gate"));
+
+        // Freeze semantics respect actual frozen state.
+        let layer = &mut model.model.layers[0];
+        assert_eq!(layer.all_frozen(), Some(false));
+        assert_eq!(layer.any_frozen(), Some(true)); // frozen experts
+        assert!(!layer.trainable_parameters().is_empty());
+        layer.freeze_parameters(true);
+        assert_eq!(layer.all_frozen(), Some(true));
+        assert_eq!(layer.any_frozen(), Some(true));
+        assert!(layer.trainable_parameters().is_empty());
     }
 }

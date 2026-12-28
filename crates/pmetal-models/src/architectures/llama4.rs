@@ -631,6 +631,9 @@ impl Llama4Attention {
         causal: bool,
     ) -> Option<Array> {
         let chunk = self.attention_chunk_size;
+        if chunk <= 0 {
+            return None;
+        }
         let f32_dtype = Dtype::Float32.as_i32();
         let q = match positions {
             RopePositions::Offset(offset) => {
@@ -786,10 +789,61 @@ impl Llama4Attention {
             _ => (k, v),
         };
 
+        // Chunked prefill fast path: when positions are contiguous and no
+        // external mask is supplied, split Q/K/V along chunk boundaries so
+        // every chunk runs mask-free Flash SDPA (avoiding O(L^2) mask tensors
+        // that hit gigabytes at long context).
+        if self.uses_rope
+            && !chunk_read
+            && mask.is_none()
+            && self.attention_chunk_size > 0
+            && let RopePositions::Offset(base_offset) = rope_positions
+            && base_offset + seq_len > self.attention_chunk_size
+        {
+            let chunk = self.attention_chunk_size;
+            let kv_total = k.dim(2);
+            let kv_base = if cached { 0 } else { base_offset };
+            let mut parts = Vec::new();
+            let mut q_pos = 0;
+            while q_pos < seq_len {
+                let abs_start = base_offset + q_pos;
+                let chunk_id = abs_start / chunk;
+                let chunk_abs_start = chunk_id * chunk;
+                let chunk_abs_end = chunk_abs_start + chunk;
+                let q_take = (chunk_abs_end - abs_start).min(seq_len - q_pos);
+                let k_start = (chunk_abs_start - kv_base).max(0);
+                let k_end = ((abs_start + q_take) - kv_base).min(kv_total);
+
+                let qc = ops::slice_axis(&q, 2, q_pos, q_pos + q_take);
+                let kc = ops::slice_axis(&k, 2, k_start, k_end);
+                let vc = ops::slice_axis(&v, 2, k_start, k_end);
+                let mask_type = if k_end - k_start == q_take {
+                    if q_take == 1 {
+                        AttentionMaskType::None
+                    } else {
+                        AttentionMaskType::Causal
+                    }
+                } else {
+                    AttentionMaskType::Causal
+                };
+                let attn_cfg =
+                    FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
+                        .with_scale(self.scale)
+                        .with_mask_type(mask_type);
+                parts.push(fused_sdpa(&qc, &kc, &vc, &attn_cfg, None)?);
+                q_pos += q_take;
+            }
+            let refs: Vec<&Array> = parts.iter().collect();
+            let output = ops::concatenate_axis(&refs, 2)
+                .transpose_axes(&[0, 2, 1, 3])
+                .reshape(&[batch, seq_len, -1]);
+            return Module::forward(&mut self.o_proj, &output);
+        }
+
         // RoPE layers attend within their chunk of `attention_chunk_size`
         // positions (transformers' `create_chunked_causal_mask`, the
         // reference's `block_pos == 0`).
-        let chunk_mask = if self.uses_rope && !chunk_read {
+        let chunk_mask = if self.uses_rope && !chunk_read && self.attention_chunk_size > 0 {
             self.chunk_mask(
                 rope_positions,
                 seq_len,
