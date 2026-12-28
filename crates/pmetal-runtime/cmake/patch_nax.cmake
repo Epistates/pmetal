@@ -1,0 +1,52 @@
+# Unlock MLX 0.33 NAX JIT preamble generation when building on Metal 4 /
+# macOS SDK >= 26.2 with a lower binary deployment target (e.g. macOS 14.0).
+#
+# In MLX 0.33, `mlx/backend/metal/CMakeLists.txt` guards `make_jit_source(*_nax)`
+# behind:
+#   MLX_METAL_VERSION >= 400
+#   AND MACOS_SDK_VERSION >= 26.2
+#   AND CMAKE_OSX_DEPLOYMENT_TARGET >= 26.2
+# Otherwise it defines `-DMLX_METAL_NO_NAX`, permanently disabling NAX even on
+# M5+ Macs running macOS 26.2+.
+#
+# Under MLX_METAL_JIT=ON, NAX preambles are only preprocessed at build time by
+# the C preprocessor and compiled on demand at runtime. The runtime guard in
+# `mlx/backend/metal/device.cpp` (`__builtin_available(macOS 26.2, ...)` and
+# GPU architecture generation check `>= 17`/`18`) remains completely intact, so
+# removing only the `CMAKE_OSX_DEPLOYMENT_TARGET` clause keeps older macOS
+# binaries safe while enabling NAX on supported hardware/OS.
+
+if(NOT MLX_BUILD_METAL OR NOT MLX_METAL_JIT)
+  return()
+endif()
+
+if(NOT DEFINED MLX_DIR OR "${MLX_DIR}" STREQUAL "")
+  message(FATAL_ERROR "patch_nax.cmake requires -DMLX_DIR=<mlx-source-dir>")
+endif()
+
+set(_metal_cmake "${MLX_DIR}/mlx/backend/metal/CMakeLists.txt")
+if(NOT EXISTS "${_metal_cmake}")
+  message(WARNING "patch_nax.cmake: ${_metal_cmake} not found; skipping")
+  return()
+endif()
+
+set(_needle "  if(MLX_METAL_VERSION GREATER_EQUAL 400
+     AND MACOS_SDK_VERSION VERSION_GREATER_EQUAL 26.2
+     AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_GREATER_EQUAL 26.2)")
+set(_replacement "  if(MLX_METAL_VERSION GREATER_EQUAL 400
+     AND MACOS_SDK_VERSION VERSION_GREATER_EQUAL 26.2)")
+
+file(READ "${_metal_cmake}" _content)
+string(FIND "${_content}" "${_needle}" _found_idx)
+if(NOT _found_idx EQUAL -1)
+  string(REPLACE "${_needle}" "${_replacement}" _patched "${_content}")
+  file(WRITE "${_metal_cmake}" "${_patched}")
+  message(STATUS "patch_nax.cmake: unlocked NAX JIT preambles in ${_metal_cmake}")
+else()
+  string(FIND "${_content}" "${_replacement}" _already_idx)
+  if(NOT _already_idx EQUAL -1)
+    message(STATUS "patch_nax.cmake: ${_metal_cmake} already patched")
+  else()
+    message(WARNING "patch_nax.cmake: expected NAX guard not found in ${_metal_cmake}; check MLX version bump")
+  endif()
+endif()

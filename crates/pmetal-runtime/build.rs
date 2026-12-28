@@ -193,6 +193,15 @@ fn prepare_cmake_source() -> PathBuf {
     std::fs::write(staged.join("CMakeLists.txt"), cmake_content)
         .expect("Failed to write staged CMakeLists.txt");
 
+    // Stage patch_nax.cmake alongside CMakeLists.txt so FetchContent's
+    // PATCH_COMMAND resolves `${CMAKE_CURRENT_SOURCE_DIR}/patch_nax.cmake`.
+    let patch_src =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("cmake/patch_nax.cmake");
+    let patch_content =
+        std::fs::read_to_string(&patch_src).expect("Failed to read cmake/patch_nax.cmake");
+    std::fs::write(staged.join("patch_nax.cmake"), patch_content)
+        .expect("Failed to write staged patch_nax.cmake");
+
     staged
 }
 
@@ -236,8 +245,10 @@ fn mlx_fingerprint() -> String {
     // libmlx.dylib), so it has to be part of the key or a cached prefix from
     // the other mode gets reused.
     let static_mlx = mlx_static_requested() as u8;
-    // The CMake recipe also pins Metal-cpp independently of MLX.
-    let recipe = sha256_hex(include_bytes!("cmake/CMakeLists.txt"));
+    // The CMake recipe also pins Metal-cpp and NAX patch logic independently of MLX.
+    let mut recipe_bytes = include_bytes!("cmake/CMakeLists.txt").to_vec();
+    recipe_bytes.extend_from_slice(include_bytes!("cmake/patch_nax.cmake"));
+    let recipe = sha256_hex(&recipe_bytes);
     format!(
         "{tag};target={target};macos_deployment={deployment};metal={metal};accelerate={accelerate};static={static_mlx};os={os};recipe={recipe}",
         tag = BUNDLED_MLX_GIT_TAG
@@ -951,6 +962,7 @@ fn build_and_link() {
     // ── Rerun triggers ──
     emit_cpp_dir_reruns(&manifest_dir.join("cpp"));
     println!("cargo:rerun-if-changed=cmake/CMakeLists.txt");
+    println!("cargo:rerun-if-changed=cmake/patch_nax.cmake");
     println!("cargo:rerun-if-env-changed=TOOLCHAINS");
     println!("cargo:rerun-if-env-changed=PMETAL_MLX_PREFIX");
     println!("cargo:rerun-if-env-changed=PMETAL_MLX_LIB_DIR");
