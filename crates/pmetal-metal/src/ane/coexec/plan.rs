@@ -153,6 +153,20 @@ impl ColumnSlice {
     pub fn byte_len_f32(&self, inner_dim: usize) -> usize {
         self.element_len(inner_dim) * std::mem::size_of::<f32>()
     }
+
+    /// Starting byte offset in an `f16`/`u16` buffer of shape `[total_cols, inner_dim]`.
+    #[inline]
+    #[must_use]
+    pub fn byte_offset_f16(&self, inner_dim: usize) -> usize {
+        self.element_offset(inner_dim) * std::mem::size_of::<u16>()
+    }
+
+    /// Byte length of this slice in an `f16`/`u16` buffer of shape `[total_cols, inner_dim]`.
+    #[inline]
+    #[must_use]
+    pub fn byte_len_f16(&self, inner_dim: usize) -> usize {
+        self.element_len(inner_dim) * std::mem::size_of::<u16>()
+    }
 }
 
 /// Deterministic, gap-free partition of `0..total_cols` across ANE and GPU slices.

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{msg_send, sel};
-use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLDevice};
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLDevice};
 
 use crate::ane::iosurface::IoSurface;
 use crate::buffer::MetalBuffer;
@@ -14,17 +14,22 @@ use crate::error::{MetalError, Result};
 
 use super::plan::{ColumnSlice, SyncMode, SyncPreference};
 
+enum CoExecBuffer {
+    F32(MetalBuffer<f32>),
+    F16(MetalBuffer<u16>),
+}
+
 /// Zero-copy unified-memory matrix shared between ANE ([`IoSurface`]) and Metal
-/// GPU ([`MetalBuffer<f32>`]).
+/// GPU ([`MetalBuffer<f32>`] or [`MetalBuffer<u16>`] for `f16` bits).
 ///
 /// The backing allocation is page-aligned (`APPLE_PAGE_SIZE`, 16 KiB) so even
 /// small or odd matrix dimensions (`total_cols = 1`, `127`, `129`, etc.) wrap
 /// cleanly via [`IoSurface::as_metal_buffer_no_copy`] with identical virtual
 /// addresses on both sides.
 pub struct CoExecSurface {
-    /// Zero-copy `MetalBuffer<f32>` wrapping `surface`.
+    /// Zero-copy `MetalBuffer` wrapping `surface`.
     /// Declared before `surface` so Metal releases its handle first on drop.
-    buffer: MetalBuffer<f32>,
+    buffer: CoExecBuffer,
     /// Underlying page-aligned `IOSurface` passed to ANE kernels.
     surface: IoSurface,
     /// Number of columns (channel axis `C` of `[C, S]`).
@@ -64,13 +69,66 @@ impl CoExecSurface {
         // poison quarantine across all callers.
         let buffer = unsafe { surface.as_metal_buffer_no_copy::<f32>(ctx, read_only)? };
         Ok(Self {
-            buffer,
+            buffer: CoExecBuffer::F32(buffer),
             surface,
             cols,
             inner_dim,
             read_only,
             poisoned: AtomicBool::new(false),
         })
+    }
+
+    /// Allocate a zero-copy 16-KiB page-aligned `[cols, inner_dim]` `f16`
+    /// (backed by `MetalBuffer<u16>`) shared surface.
+    pub fn new_f16(
+        ctx: &MetalContext,
+        cols: usize,
+        inner_dim: usize,
+        read_only: bool,
+    ) -> Result<Self> {
+        let logical_elems = cols.checked_mul(inner_dim).ok_or_else(|| {
+            MetalError::InvalidConfig(format!(
+                "CoExecSurface shape overflow: {cols} x {inner_dim}"
+            ))
+        })?;
+        let logical_bytes = logical_elems
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or_else(|| {
+                MetalError::InvalidConfig(format!(
+                    "CoExecSurface byte size overflow: {logical_elems} f16 elements"
+                ))
+            })?;
+        let surface = IoSurface::new_page_aligned(logical_bytes.max(std::mem::size_of::<u16>()))?;
+        #[allow(unsafe_code)]
+        // SAFETY: `CoExecSurface` owns both `buffer` and `surface` and enforces
+        // disjoint ANE/GPU column slices plus handoff synchronization and
+        // poison quarantine across all callers.
+        let buffer = unsafe { surface.as_metal_buffer_no_copy::<u16>(ctx, read_only)? };
+        Ok(Self {
+            buffer: CoExecBuffer::F16(buffer),
+            surface,
+            cols,
+            inner_dim,
+            read_only,
+            poisoned: AtomicBool::new(false),
+        })
+    }
+
+    /// Whether this surface stores `f16`/`u16` elements.
+    #[inline]
+    #[must_use]
+    pub fn is_f16(&self) -> bool {
+        matches!(self.buffer, CoExecBuffer::F16(_))
+    }
+
+    /// Element width in bytes (`4` for `f32`, `2` for `f16`).
+    #[inline]
+    #[must_use]
+    pub fn elem_bytes(&self) -> usize {
+        match self.buffer {
+            CoExecBuffer::F32(_) => std::mem::size_of::<f32>(),
+            CoExecBuffer::F16(_) => std::mem::size_of::<u16>(),
+        }
     }
 
     /// Whether this surface was quarantined after a GPU handoff timeout.
@@ -102,6 +160,24 @@ impl CoExecSurface {
         Ok(())
     }
 
+    fn ensure_f32(&self) -> Result<()> {
+        if !matches!(self.buffer, CoExecBuffer::F32(_)) {
+            return Err(MetalError::UnsupportedDtype(
+                "CoExecSurface is f16; cannot perform f32 access".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_f16(&self) -> Result<()> {
+        if !matches!(self.buffer, CoExecBuffer::F16(_)) {
+            return Err(MetalError::UnsupportedDtype(
+                "CoExecSurface is f32; cannot perform f16 access".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Number of logical columns (`C`).
     #[inline]
     #[must_use]
@@ -116,7 +192,7 @@ impl CoExecSurface {
         self.inner_dim
     }
 
-    /// Total logical `f32` elements (`cols * inner_dim`).
+    /// Total logical elements (`cols * inner_dim`).
     #[inline]
     #[must_use]
     pub fn logical_len(&self) -> usize {
@@ -131,16 +207,57 @@ impl CoExecSurface {
     }
 
     /// Borrow the zero-copy `MetalBuffer<f32>` sharing the exact same memory.
+    ///
+    /// # Panics
+    /// Panics if called on an `f16` surface created via [`Self::new_f16`]. Use
+    /// [`Self::metal_buffer_f32`], [`Self::metal_buffer_f16`], or
+    /// [`Self::raw_metal_buffer`] when the dtype is dynamic.
     #[inline]
     #[must_use]
     pub fn metal_buffer(&self) -> &MetalBuffer<f32> {
-        &self.buffer
+        match &self.buffer {
+            CoExecBuffer::F32(buf) => buf,
+            CoExecBuffer::F16(_) => {
+                panic!("CoExecSurface::metal_buffer called on f16 surface; use metal_buffer_f16 or raw_metal_buffer")
+            }
+        }
+    }
+
+    /// Borrow the zero-copy `MetalBuffer<f32>` if this is an `f32` surface.
+    #[inline]
+    #[must_use]
+    pub fn metal_buffer_f32(&self) -> Option<&MetalBuffer<f32>> {
+        match &self.buffer {
+            CoExecBuffer::F32(buf) => Some(buf),
+            CoExecBuffer::F16(_) => None,
+        }
+    }
+
+    /// Borrow the zero-copy `MetalBuffer<u16>` if this is an `f16` surface.
+    #[inline]
+    #[must_use]
+    pub fn metal_buffer_f16(&self) -> Option<&MetalBuffer<u16>> {
+        match &self.buffer {
+            CoExecBuffer::F32(_) => None,
+            CoExecBuffer::F16(buf) => Some(buf),
+        }
+    }
+
+    /// Borrow the underlying untyped `MTLBuffer` regardless of element dtype.
+    #[inline]
+    #[must_use]
+    pub fn raw_metal_buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        match &self.buffer {
+            CoExecBuffer::F32(buf) => buf.metal_buffer(),
+            CoExecBuffer::F16(buf) => buf.metal_buffer(),
+        }
     }
 
     /// Write full `[cols, inner_dim]` `f32` matrix into the shared surface.
     pub fn write_all_f32(&self, data: &[f32]) -> Result<()> {
         self.ensure_not_poisoned()?;
         self.ensure_writable()?;
+        self.ensure_f32()?;
         let expected = self.logical_len();
         if data.len() != expected {
             return Err(MetalError::BufferSizeMismatch {
@@ -158,6 +275,7 @@ impl CoExecSurface {
     /// Read full `[cols, inner_dim]` `f32` matrix out of the shared surface.
     pub fn read_all_f32(&self) -> Result<Vec<f32>> {
         self.ensure_not_poisoned()?;
+        self.ensure_f32()?;
         let expected = self.logical_len();
         let mut out = vec![0.0f32; expected];
         if expected > 0 {
@@ -167,9 +285,44 @@ impl CoExecSurface {
         Ok(out)
     }
 
+    /// Write full `[cols, inner_dim]` raw `f16` bits (`u16`) into the shared surface.
+    pub fn write_all_f16(&self, data: &[u16]) -> Result<()> {
+        self.ensure_not_poisoned()?;
+        self.ensure_writable()?;
+        self.ensure_f16()?;
+        let expected = self.logical_len();
+        if data.len() != expected {
+            return Err(MetalError::BufferSizeMismatch {
+                expected,
+                actual: data.len(),
+            });
+        }
+        if expected > 0 {
+            self.surface.with_fp16_mut(|dst| {
+                dst[..expected].copy_from_slice(data);
+            });
+        }
+        Ok(())
+    }
+
+    /// Read full `[cols, inner_dim]` raw `f16` bits (`u16`) out of the shared surface.
+    pub fn read_all_f16(&self) -> Result<Vec<u16>> {
+        self.ensure_not_poisoned()?;
+        self.ensure_f16()?;
+        let expected = self.logical_len();
+        let mut out = vec![0u16; expected];
+        if expected > 0 {
+            self.surface.with_fp16(|src| {
+                out.copy_from_slice(&src[..expected]);
+            });
+        }
+        Ok(out)
+    }
+
     /// Read a single [`ColumnSlice`] of `[slice.len, inner_dim]` `f32` elements.
     pub fn read_slice_f32(&self, slice: &ColumnSlice, dst: &mut [f32]) -> Result<()> {
         self.ensure_not_poisoned()?;
+        self.ensure_f32()?;
         if slice.end() > self.cols {
             return Err(MetalError::InvalidConfig(format!(
                 "slice {:?} exceeds CoExecSurface cols {}",
@@ -195,6 +348,7 @@ impl CoExecSurface {
     pub fn write_slice_f32(&self, slice: &ColumnSlice, data: &[f32]) -> Result<()> {
         self.ensure_not_poisoned()?;
         self.ensure_writable()?;
+        self.ensure_f32()?;
         if slice.end() > self.cols {
             return Err(MetalError::InvalidConfig(format!(
                 "slice {:?} exceeds CoExecSurface cols {}",
@@ -212,6 +366,61 @@ impl CoExecSurface {
         if expected > 0 {
             self.surface
                 .write_f32_at(slice.start, data, slice.len, self.inner_dim);
+        }
+        Ok(())
+    }
+
+    /// Read a single [`ColumnSlice`] of `[slice.len, inner_dim]` raw `f16` bits (`u16`).
+    pub fn read_slice_f16(&self, slice: &ColumnSlice, dst: &mut [u16]) -> Result<()> {
+        self.ensure_not_poisoned()?;
+        self.ensure_f16()?;
+        if slice.end() > self.cols {
+            return Err(MetalError::InvalidConfig(format!(
+                "slice {:?} exceeds CoExecSurface cols {}",
+                slice.range(),
+                self.cols
+            )));
+        }
+        let expected = slice.element_len(self.inner_dim);
+        if dst.len() != expected {
+            return Err(MetalError::BufferSizeMismatch {
+                expected,
+                actual: dst.len(),
+            });
+        }
+        if expected > 0 {
+            let offset = slice.element_offset(self.inner_dim);
+            self.surface.with_fp16(|src| {
+                dst.copy_from_slice(&src[offset..offset + expected]);
+            });
+        }
+        Ok(())
+    }
+
+    /// Write a single [`ColumnSlice`] of `[slice.len, inner_dim]` raw `f16` bits (`u16`).
+    pub fn write_slice_f16(&self, slice: &ColumnSlice, data: &[u16]) -> Result<()> {
+        self.ensure_not_poisoned()?;
+        self.ensure_writable()?;
+        self.ensure_f16()?;
+        if slice.end() > self.cols {
+            return Err(MetalError::InvalidConfig(format!(
+                "slice {:?} exceeds CoExecSurface cols {}",
+                slice.range(),
+                self.cols
+            )));
+        }
+        let expected = slice.element_len(self.inner_dim);
+        if data.len() != expected {
+            return Err(MetalError::BufferSizeMismatch {
+                expected,
+                actual: data.len(),
+            });
+        }
+        if expected > 0 {
+            let offset = slice.element_offset(self.inner_dim);
+            self.surface.with_fp16_mut(|dst| {
+                dst[offset..offset + expected].copy_from_slice(data);
+            });
         }
         Ok(())
     }

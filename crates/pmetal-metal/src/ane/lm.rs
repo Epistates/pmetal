@@ -10,15 +10,202 @@
 //! prompt goes through `width` tokens at a time.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
+use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder};
+
 use crate::ane::checkpoint::{self, Checkpoint};
+use crate::ane::coexec::{
+    AneGpuCoExecutor, CoExecConfig, CoExecSurface, DEFAULT_MIN_ANE_WIDTH,
+};
 use crate::ane::extend::{
     ExtendConfig, ExtendModel, LayerWeights, WeightFormat, gen_lm_head, lm_head_pieces,
 };
 use crate::ane::iosurface::IoSurface;
 use crate::ane::runtime::{AneModel, AneRuntime};
+use crate::buffer::{BufferUsage, MetalBuffer};
+use crate::context::MetalContext;
 use crate::error::{MetalError, Result};
+use crate::kernels::metal4_ops::{Metal4Matmul, Metal4MatmulDtype};
+
+/// Minimum prompt length before opt-in ANE+GPU co-execution activates.
+pub const COEXEC_MIN_PROMPT_LEN: usize = 64;
+
+/// Return whether ANE+GPU co-execution should run for the given request shape.
+#[inline]
+#[must_use]
+pub fn should_use_gpu_coexec(enable_gpu_coexec: bool, prompt_len: usize, total_cols: usize) -> bool {
+    enable_gpu_coexec
+        && prompt_len >= COEXEC_MIN_PROMPT_LEN
+        && total_cols >= DEFAULT_MIN_ANE_WIDTH
+}
+
+/// Manages reusable zero-copy `f16` co-execution surfaces, quarantine/reallocation
+/// of poisoned surfaces, and clean downgrade to pure ANE on any GPU error.
+struct CoExecSurfaceGuard {
+    executor: AneGpuCoExecutor,
+    input_surface: Option<CoExecSurface>,
+    output_surface: Option<CoExecSurface>,
+    downgraded: bool,
+    quarantined_count: usize,
+}
+
+impl CoExecSurfaceGuard {
+    fn new(executor: AneGpuCoExecutor) -> Self {
+        Self {
+            executor,
+            input_surface: None,
+            output_surface: None,
+            downgraded: false,
+            quarantined_count: 0,
+        }
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        !self.downgraded
+    }
+
+    fn ensure_surfaces(
+        &mut self,
+        input_cols: usize,
+        output_cols: usize,
+        inner_dim: usize,
+    ) -> Result<(&CoExecSurface, &CoExecSurface)> {
+        let need_input = match &self.input_surface {
+            Some(s) if !s.is_poisoned() && s.cols() == input_cols && s.inner_dim() == inner_dim => {
+                false
+            }
+            Some(s) => {
+                if s.is_poisoned() {
+                    self.quarantined_count += 1;
+                }
+                true
+            }
+            None => true,
+        };
+        if need_input {
+            self.input_surface = None;
+            self.input_surface = Some(
+                self.executor
+                    .alloc_shared_surface_f16(input_cols, inner_dim, false)?,
+            );
+        }
+
+        let need_output = match &self.output_surface {
+            Some(s)
+                if !s.is_poisoned() && s.cols() == output_cols && s.inner_dim() == inner_dim =>
+            {
+                false
+            }
+            Some(s) => {
+                if s.is_poisoned() {
+                    self.quarantined_count += 1;
+                }
+                true
+            }
+            None => true,
+        };
+        if need_output {
+            self.output_surface = None;
+            self.output_surface = Some(
+                self.executor
+                    .alloc_shared_surface_f16(output_cols, inner_dim, false)?,
+            );
+        }
+
+        let inp = self.input_surface.as_ref().ok_or_else(|| {
+            MetalError::ExecutionFailed("coexec input surface allocation missing".to_string())
+        })?;
+        let out = self.output_surface.as_ref().ok_or_else(|| {
+            MetalError::ExecutionFailed("coexec output surface allocation missing".to_string())
+        })?;
+        Ok((inp, out))
+    }
+
+    fn quarantine_and_downgrade(&mut self, err: &MetalError) {
+        let had_poisoned = self.input_surface.as_ref().is_some_and(CoExecSurface::is_poisoned)
+            || self.output_surface.as_ref().is_some_and(CoExecSurface::is_poisoned);
+        if had_poisoned || matches!(err, MetalError::GpuTimeout { .. }) {
+            self.quarantined_count += 1;
+        }
+        // Drop poisoned/stale surfaces immediately so they can never be reused.
+        self.input_surface = None;
+        self.output_surface = None;
+        self.downgraded = true;
+        tracing::warn!(
+            error = %err,
+            quarantined_count = self.quarantined_count,
+            "ANE+GPU co-execution failed; quarantined surfaces and downgraded to pure ANE"
+        );
+    }
+}
+
+struct GpuCoExecState {
+    guard: CoExecSurfaceGuard,
+    matmul: Metal4Matmul,
+    head_weight: MetalBuffer<half::f16>,
+    normed_input: MetalBuffer<half::f16>,
+    final_norm: Vec<f32>,
+}
+
+impl GpuCoExecState {
+    fn try_new(
+        vocab: usize,
+        dim: usize,
+        width: usize,
+        final_norm: &[f32],
+        head_weight_f32: &[f32],
+    ) -> Option<Self> {
+        let ctx = match MetalContext::global() {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                tracing::warn!(error = %err, "MetalContext unavailable; keeping pure ANE execution");
+                return None;
+            }
+        };
+        let matmul = match Metal4Matmul::new(Arc::clone(&ctx), Metal4MatmulDtype::F16) {
+            Ok(op) => op,
+            Err(err) => {
+                tracing::info!(error = %err, "Metal4Matmul unavailable; keeping pure ANE execution");
+                return None;
+            }
+        };
+        let head_f16: Vec<half::f16> = head_weight_f32
+            .iter()
+            .map(|&v| half::f16::from_f32(v))
+            .collect();
+        let head_weight = match MetalBuffer::from_slice(&ctx, &head_f16, BufferUsage::GpuReadOnly) {
+            Ok(buf) => buf,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to allocate GPU LM-head weights; keeping pure ANE");
+                return None;
+            }
+        };
+        let normed_input = match MetalBuffer::zeros(&ctx, width * dim, BufferUsage::Shared) {
+            Ok(buf) => buf,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to allocate coexec input buffer; keeping pure ANE");
+                return None;
+            }
+        };
+        let cfg = CoExecConfig::tuned_for_shape(vocab, width);
+        let executor = AneGpuCoExecutor::new(ctx, cfg);
+        let mut guard = CoExecSurfaceGuard::new(executor);
+        if let Err(err) = guard.ensure_surfaces(dim, vocab, width) {
+            tracing::warn!(error = %err, "failed to allocate coexec f16 surfaces; keeping pure ANE");
+            return None;
+        }
+        Some(Self {
+            guard,
+            matmul,
+            head_weight,
+            normed_input,
+            final_norm: final_norm.to_vec(),
+        })
+    }
+}
 
 /// How to build an [`AneLm`].
 #[derive(Debug, Clone)]
@@ -45,6 +232,13 @@ pub struct AneLmOptions {
     /// Adaptively tune the speculative draft horizon `K` using
     /// [`crate::ane::heterogeneous::AdaptiveDraftController`].
     pub adaptive_draft: bool,
+    /// Opt-in concurrent ANE + Metal GPU co-execution for long prefills
+    /// (`prompt_len >= 64 && total_cols >= DEFAULT_MIN_ANE_WIDTH`).
+    ///
+    /// Defaults to `false` (pure ANE execution unchanged). On
+    /// `MetalError::GpuTimeout` or any `MetalError`, poisoned surfaces are
+    /// quarantined/dropped and execution downgrades cleanly to pure ANE.
+    pub enable_gpu_coexec: bool,
 }
 
 impl Default for AneLmOptions {
@@ -57,6 +251,7 @@ impl Default for AneLmOptions {
             taps: Vec::new(),
             fp16_preflight: true,
             adaptive_draft: true,
+            enable_gpu_coexec: false,
         }
     }
 }
@@ -214,6 +409,10 @@ pub struct AneLm {
     last_n: usize,
     /// Whether speculative generation dynamically tunes draft horizon `K`.
     adaptive_draft: bool,
+    /// Optional opt-in ANE + Metal GPU co-execution state for long prefills.
+    coexec: Option<GpuCoExecState>,
+    /// Active prompt length during `generate()` prefill (`0` outside prefill).
+    active_prefill_len: usize,
 }
 
 /// Chunked in-graph ANE argmax LM head built from
@@ -517,6 +716,11 @@ impl AneLm {
         let embed: Vec<half::f16> = embed_f32.iter().map(|&v| half::f16::from_f32(v)).collect();
         drop(embed_f32);
         let rt = AneRuntime::global()?;
+        let coexec = if should_use_gpu_coexec(opts.enable_gpu_coexec, COEXEC_MIN_PROMPT_LEN, vocab) {
+            GpuCoExecState::try_new(vocab, d, opts.width, &final_norm, &head_weight)
+        } else {
+            None
+        };
         let head_kernel = gen_lm_head(&cfg, &final_norm, &head_weight, vocab)?;
         drop(head_weight);
         let head = rt.compile(head_kernel.mil_text.as_bytes(), Some(&head_kernel.weights))?;
@@ -587,6 +791,8 @@ impl AneLm {
             taps: opts.taps.clone(),
             last_n: 0,
             adaptive_draft: opts.adaptive_draft,
+            coexec,
+            active_prefill_len: 0,
         })
     }
 
@@ -679,7 +885,156 @@ impl AneLm {
         // into the LM head without CPU readback, re-padding, or write-back.
         let hidden_surface = self.layers.extend_to_surface(&x, n)?;
         let outputs: Vec<&IoSurface> = self.head_out.iter().collect();
-        self.head.evaluate(&[hidden_surface], &outputs)?;
+
+        let use_coexec = n == self.cfg.width
+            && self
+                .coexec
+                .as_ref()
+                .is_some_and(|c| c.guard.is_active())
+            && should_use_gpu_coexec(true, self.active_prefill_len, self.vocab);
+
+        if use_coexec {
+            let (dim, width, vocab, eps) = (self.cfg.dim, self.cfg.width, self.vocab, self.cfg.rms_norm_eps);
+            let head = &self.head;
+            let head_out = &self.head_out;
+            let mut ran_ane = false;
+
+            let coexec_res: Result<()> = (|| {
+                let coexec = self.coexec.as_mut().ok_or_else(|| {
+                    MetalError::ExecutionFailed("coexec state unavailable".to_string())
+                })?;
+
+                // Prepare RMSNormed [width, dim] f16 activations for the GPU LM-head slice.
+                let mut hidden_bits = vec![0u16; dim * width];
+                hidden_surface.with_fp16(|bits| {
+                    hidden_bits.copy_from_slice(&bits[..dim * width]);
+                });
+                let normed_slice = coexec.normed_input.as_mut_slice();
+                for t in 0..width {
+                    let mut sum_sq = 0.0f32;
+                    for c in 0..dim {
+                        let v = half::f16::from_bits(hidden_bits[c * width + t]).to_f32();
+                        sum_sq += v * v;
+                    }
+                    let inv_rms = 1.0f32 / (sum_sq / dim as f32 + eps).sqrt();
+                    for c in 0..dim {
+                        let v = half::f16::from_bits(hidden_bits[c * width + t]).to_f32();
+                        normed_slice[t * dim + c] =
+                            half::f16::from_f32(v * inv_rms * coexec.final_norm[c]);
+                    }
+                }
+
+                coexec.guard.ensure_surfaces(dim, vocab, width)?;
+                let in_surf = coexec.guard.input_surface.as_ref().ok_or_else(|| {
+                    MetalError::ExecutionFailed(
+                        "coexec input surface allocation missing".to_string(),
+                    )
+                })?;
+                let out_surf = coexec.guard.output_surface.as_ref().ok_or_else(|| {
+                    MetalError::ExecutionFailed(
+                        "coexec output surface allocation missing".to_string(),
+                    )
+                })?;
+                let matmul = &coexec.matmul;
+                let head_weight = &coexec.head_weight;
+                let normed_input = &coexec.normed_input;
+
+                let ane_done = std::sync::atomic::AtomicBool::new(false);
+                let ane_done_ref = &ane_done;
+                let report = coexec.guard.executor.execute_output_sliced(
+                    in_surf,
+                    out_surf,
+                    |_inp, _out, _ane_slices| {
+                        head.evaluate(&[hidden_surface], &outputs)?;
+                        ane_done_ref.store(true, std::sync::atomic::Ordering::Release);
+                        Ok(())
+                    },
+                    |_ctx, cb, _inp, out, gpu_slices| {
+                        let encoder = cb
+                            .computeCommandEncoder()
+                            .ok_or(MetalError::EncoderCreation)?;
+                        for slice in gpu_slices {
+                            let m = slice.len;
+                            let n_cols = width;
+                            let k = dim;
+                            let a_byte_offset = slice
+                                .start
+                                .checked_mul(k)
+                                .and_then(|e| e.checked_mul(std::mem::size_of::<half::f16>()))
+                                .ok_or_else(|| {
+                                    MetalError::InvalidConfig(
+                                        "coexec LM-head weight offset overflow".to_string(),
+                                    )
+                                })?;
+                            let c_byte_offset = slice.byte_offset_f16(width);
+                            #[allow(unsafe_code)]
+                            // SAFETY: `head_weight` is `[vocab, dim]` f16, `normed_input` is
+                            // `[width, dim]` f16, and `out` is `[vocab, width]` f16; offsets
+                            // and element counts are validated inside `encode_raw_buffers_on_encoder`.
+                            unsafe {
+                                matmul.encode_raw_buffers_on_encoder(
+                                    &encoder,
+                                    Metal4MatmulDtype::F16,
+                                    head_weight.metal_buffer(),
+                                    a_byte_offset,
+                                    m * k,
+                                    normed_input.metal_buffer(),
+                                    0,
+                                    n_cols * k,
+                                    out.raw_metal_buffer(),
+                                    c_byte_offset,
+                                    m * n_cols,
+                                    m,
+                                    n_cols,
+                                    k,
+                                    1.0,
+                                    0.0,
+                                )?;
+                            }
+                        }
+                        encoder.endEncoding();
+                        Ok(())
+                    },
+                );
+                ran_ane = ane_done.load(std::sync::atomic::Ordering::Acquire);
+                let report = report?;
+
+                // Merge GPU-computed slices into the matching `head_out` piece surfaces.
+                if let Some(gpu_buf) = out_surf.metal_buffer_f16() {
+                    let gpu_bits = gpu_buf.as_slice();
+                    let pieces = lm_head_pieces(vocab, dim);
+                    for slice in report.plan.gpu_slices() {
+                        for (piece_idx, &(piece_start, piece_rows)) in pieces.iter().enumerate() {
+                            let piece_end = piece_start + piece_rows;
+                            let ov_start = slice.start.max(piece_start);
+                            let ov_end = slice.end().min(piece_end);
+                            if ov_start < ov_end {
+                                let src_off = ov_start * width;
+                                let dst_off = (ov_start - piece_start) * width;
+                                let len = (ov_end - ov_start) * width;
+                                head_out[piece_idx].with_fp16_mut(|dst| {
+                                    dst[dst_off..dst_off + len]
+                                        .copy_from_slice(&gpu_bits[src_off..src_off + len]);
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })();
+
+            if let Err(err) = coexec_res {
+                if let Some(coexec) = self.coexec.as_mut() {
+                    coexec.guard.quarantine_and_downgrade(&err);
+                }
+                if !ran_ane {
+                    self.head.evaluate(&[hidden_surface], &outputs)?;
+                }
+            }
+        } else {
+            self.head.evaluate(&[hidden_surface], &outputs)?;
+        }
+
         self.last_n = n;
         Ok(self.logits())
     }
@@ -735,6 +1090,8 @@ trait Pass {
     fn adaptive_draft(&self) -> bool {
         false
     }
+    /// Hint the upcoming prefill prompt length (`0` once prefill ends).
+    fn set_prefill_len(&mut self, _prompt_len: usize) {}
     /// Run `tokens` at the next positions, keeping their logits for
     /// [`row`](Self::row) and tapped output for [`tapped`](Self::tapped).
     fn run(&mut self, tokens: &[u32]) -> Result<()>;
@@ -762,6 +1119,9 @@ impl Pass for AneLm {
     }
     fn adaptive_draft(&self) -> bool {
         self.adaptive_draft
+    }
+    fn set_prefill_len(&mut self, prompt_len: usize) {
+        self.active_prefill_len = prompt_len;
     }
     fn run(&mut self, tokens: &[u32]) -> Result<()> {
         self.step(tokens).map(|_| ())
@@ -817,15 +1177,21 @@ fn generate_loop<P: Pass>(
     let started = Instant::now();
     let chunks: Vec<&[u32]> = prompt.chunks(pass.width()).collect();
     let mut next = 0;
-    for (i, chunk) in chunks.iter().enumerate() {
-        pass.run(chunk)?;
-        if i + 1 == chunks.len() {
-            next = sampler.sample(&pass.row(chunk.len() - 1))?;
+    pass.set_prefill_len(prompt.len());
+    let prefill_res: Result<()> = (|| {
+        for (i, chunk) in chunks.iter().enumerate() {
+            pass.run(chunk)?;
+            if i + 1 == chunks.len() {
+                next = sampler.sample(&pass.row(chunk.len() - 1))?;
+            }
+            if tapping {
+                drafter.observe(&pass.tapped(0..chunk.len()), chunk.len())?;
+            }
         }
-        if tapping {
-            drafter.observe(&pass.tapped(0..chunk.len()), chunk.len())?;
-        }
-    }
+        Ok(())
+    })();
+    pass.set_prefill_len(0);
+    prefill_res?;
     stats.prefill_secs = started.elapsed().as_secs_f64();
 
     let started = Instant::now();
@@ -1540,5 +1906,68 @@ mod tests {
         assert_eq!(head_tensor(false, true).unwrap(), "lm_head.weight");
         let err = head_tensor(false, false).unwrap_err().to_string();
         assert!(err.contains("lm_head.weight"), "{err}");
+    }
+
+    #[test]
+    fn gpu_coexec_option_defaults_false_and_enforces_thresholds() {
+        let opts = AneLmOptions::default();
+        assert!(!opts.enable_gpu_coexec);
+        assert!(!should_use_gpu_coexec(false, 128, 1024));
+        assert!(!should_use_gpu_coexec(true, COEXEC_MIN_PROMPT_LEN - 1, 1024));
+        assert!(!should_use_gpu_coexec(
+            true,
+            COEXEC_MIN_PROMPT_LEN,
+            DEFAULT_MIN_ANE_WIDTH - 1
+        ));
+        assert!(should_use_gpu_coexec(
+            true,
+            COEXEC_MIN_PROMPT_LEN,
+            DEFAULT_MIN_ANE_WIDTH
+        ));
+    }
+
+    #[test]
+    fn gpu_coexec_guard_quarantines_poisoned_surfaces_and_downgrades() {
+        let ctx = MetalContext::global().expect("MetalContext initialization");
+        let exec = AneGpuCoExecutor::with_default_config(ctx);
+        let mut guard = CoExecSurfaceGuard::new(exec);
+        assert!(guard.is_active());
+        assert_eq!(guard.quarantined_count, 0);
+
+        {
+            let (inp, out) = guard.ensure_surfaces(64, 128, 16).unwrap();
+            assert!(inp.is_f16() && out.is_f16());
+            assert_eq!(inp.cols(), 64);
+            assert_eq!(out.cols(), 128);
+            assert_eq!(inp.inner_dim(), 16);
+            inp.mark_poisoned();
+        }
+
+        // Poisoned surface is dropped and reallocated cleanly.
+        {
+            let (inp, out) = guard.ensure_surfaces(64, 128, 16).unwrap();
+            assert!(!inp.is_poisoned());
+            assert!(!out.is_poisoned());
+            assert_eq!(guard.quarantined_count, 1);
+        }
+
+        // GpuTimeout quarantines surfaces and downgrades to pure ANE.
+        guard.quarantine_and_downgrade(&MetalError::GpuTimeout {
+            operation_id: 42,
+            timeout: std::time::Duration::from_millis(5),
+        });
+        assert!(!guard.is_active());
+        assert!(guard.input_surface.is_none());
+        assert!(guard.output_surface.is_none());
+        assert_eq!(guard.quarantined_count, 2);
+
+        // Any other MetalError also downgrades cleanly without panicking.
+        let ctx2 = MetalContext::global().expect("MetalContext initialization");
+        let mut guard2 = CoExecSurfaceGuard::new(AneGpuCoExecutor::with_default_config(ctx2));
+        guard2.ensure_surfaces(32, 64, 16).unwrap();
+        guard2.quarantine_and_downgrade(&MetalError::ExecutionFailed("simulated".into()));
+        assert!(!guard2.is_active());
+        assert!(guard2.input_surface.is_none());
+        assert!(guard2.output_surface.is_none());
     }
 }

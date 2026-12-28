@@ -194,44 +194,59 @@ fn checked_mul_elems_and_bytes(
     Ok((elems, bytes))
 }
 
-fn check_buffer_capacity(
+fn check_buffer_range(
+    label: &str,
     actual_elems: usize,
-    actual_bytes: usize,
+    buf_len_bytes: usize,
+    byte_offset: usize,
     required_elems: usize,
     required_bytes: usize,
     elem_bytes: usize,
 ) -> Result<()> {
+    if !byte_offset.is_multiple_of(elem_bytes) {
+        return Err(MetalError::InvalidConfig(format!(
+            "{label} byte_offset {byte_offset} is not aligned to {elem_bytes}-byte elements"
+        )));
+    }
     if actual_elems < required_elems {
         return Err(MetalError::BufferSizeMismatch {
             expected: required_bytes,
             actual: actual_elems.saturating_mul(elem_bytes),
         });
     }
-    if actual_bytes < required_bytes {
+    let end_bytes = byte_offset.checked_add(required_bytes).ok_or_else(|| {
+        MetalError::InvalidConfig(format!(
+            "{label} byte range overflow: offset={byte_offset} + required={required_bytes}"
+        ))
+    })?;
+    if end_bytes > buf_len_bytes {
         return Err(MetalError::BufferSizeMismatch {
             expected: required_bytes,
-            actual: actual_bytes,
+            actual: buf_len_bytes.saturating_sub(byte_offset),
         });
     }
     Ok(())
 }
 
-/// Validate dimensions, buffer capacities, and compute the dispatch geometry for
-/// `matmul_{f16,bf16}_metal4`.
+/// Validate dimensions, buffer byte offsets and capacities, and compute the
+/// dispatch geometry for `matmul_{f16,bf16}_metal4`.
 ///
 /// Returns `Ok(None)` when `m == 0 || n == 0` (no output elements exist).
 /// When `k == 0` with `m > 0 && n > 0`, returns a valid dispatch spec because
 /// `matmul_f16_metal4.metal` explicitly handles `K == 0` (writing `0` when
 /// `beta == 0.0`, or `beta * C` when `beta != 0.0`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn validate_matmul_dispatch(
+pub(crate) fn validate_matmul_dispatch_offsets(
     dtype: Metal4MatmulDtype,
     a_elems: usize,
     a_bytes: usize,
+    a_offset: usize,
     b_elems: usize,
     b_bytes: usize,
+    b_offset: usize,
     c_elems: usize,
     c_bytes: usize,
+    c_offset: usize,
     m: usize,
     n: usize,
     k: usize,
@@ -254,9 +269,33 @@ pub(crate) fn validate_matmul_dispatch(
     let (nk, nk_bytes) = checked_mul_elems_and_bytes("Metal4Matmul B", n, k, elem_bytes)?;
     let (mn, mn_bytes) = checked_mul_elems_and_bytes("Metal4Matmul C", m, n, elem_bytes)?;
 
-    check_buffer_capacity(a_elems, a_bytes, mk, mk_bytes, elem_bytes)?;
-    check_buffer_capacity(b_elems, b_bytes, nk, nk_bytes, elem_bytes)?;
-    check_buffer_capacity(c_elems, c_bytes, mn, mn_bytes, elem_bytes)?;
+    check_buffer_range(
+        "Metal4Matmul A",
+        a_elems,
+        a_bytes,
+        a_offset,
+        mk,
+        mk_bytes,
+        elem_bytes,
+    )?;
+    check_buffer_range(
+        "Metal4Matmul B",
+        b_elems,
+        b_bytes,
+        b_offset,
+        nk,
+        nk_bytes,
+        elem_bytes,
+    )?;
+    check_buffer_range(
+        "Metal4Matmul C",
+        c_elems,
+        c_bytes,
+        c_offset,
+        mn,
+        mn_bytes,
+        elem_bytes,
+    )?;
 
     let params = MatmulMetal4Params {
         m: m as u32,
@@ -284,25 +323,53 @@ pub(crate) fn validate_matmul_dispatch(
     }))
 }
 
-/// Validate dimensions, buffer capacities, and compute the dispatch geometry for
-/// `quant_gemv_q{4,8}_metal4`.
+/// Validate dimensions, buffer capacities (at offset 0), and compute the
+/// dispatch geometry for `matmul_{f16,bf16}_metal4`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_matmul_dispatch(
+    dtype: Metal4MatmulDtype,
+    a_elems: usize,
+    a_bytes: usize,
+    b_elems: usize,
+    b_bytes: usize,
+    c_elems: usize,
+    c_bytes: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    beta: f32,
+) -> Result<Option<MatmulDispatchSpec>> {
+    validate_matmul_dispatch_offsets(
+        dtype, a_elems, a_bytes, 0, b_elems, b_bytes, 0, c_elems, c_bytes, 0, m, n, k, alpha, beta,
+    )
+}
+
+/// Validate dimensions, buffer byte offsets and capacities, and compute the
+/// dispatch geometry for `quant_gemv_q{4,8}_metal4`.
 ///
 /// Rejects `group_size == 0`. Returns `Ok(None)` when `m == 0 || n == 0`.
 /// When `k == 0` with `m > 0 && n > 0`, returns a valid dispatch spec because
 /// `quant_gemv_metal4.metal` zeroes `Y` without reading `X`, `W`, `scales`, or `biases`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn validate_quant_gemv_dispatch(
+pub(crate) fn validate_quant_gemv_dispatch_offsets(
     bits: Metal4QuantBits,
     x_elems: usize,
     x_bytes: usize,
+    x_offset: usize,
     w_elems: usize,
     w_bytes: usize,
+    w_offset: usize,
     scales_elems: usize,
     scales_bytes: usize,
+    scales_offset: usize,
     biases_elems: usize,
     biases_bytes: usize,
+    biases_offset: usize,
     y_elems: usize,
     y_bytes: usize,
+    y_offset: usize,
     m: usize,
     n: usize,
     k: usize,
@@ -339,11 +406,58 @@ pub(crate) fn validate_quant_gemv_dispatch(
         checked_mul_elems_and_bytes("Metal4QuantGemv scales/biases", n, num_groups, half_bytes)?;
     let (req_y, req_y_bytes) = checked_mul_elems_and_bytes("Metal4QuantGemv Y", m, n, half_bytes)?;
 
-    check_buffer_capacity(x_elems, x_bytes, req_x, req_x_bytes, half_bytes)?;
-    check_buffer_capacity(w_elems, w_bytes, req_w, req_w_bytes, word_bytes)?;
-    check_buffer_capacity(scales_elems, scales_bytes, req_sb, req_sb_bytes, half_bytes)?;
-    check_buffer_capacity(biases_elems, biases_bytes, req_sb, req_sb_bytes, half_bytes)?;
-    check_buffer_capacity(y_elems, y_bytes, req_y, req_y_bytes, half_bytes)?;
+    // `quant_gemv_metal4.metal` enables vectorized `half4` loads on X whenever `K % 4 == 0`.
+    if k > 0 && k.is_multiple_of(4) && !x_offset.is_multiple_of(half_bytes * 4) {
+        return Err(MetalError::InvalidConfig(format!(
+            "Metal4QuantGemv X byte_offset {x_offset} must be 8-byte aligned when k={k} is a multiple of 4"
+        )));
+    }
+
+    check_buffer_range(
+        "Metal4QuantGemv X",
+        x_elems,
+        x_bytes,
+        x_offset,
+        req_x,
+        req_x_bytes,
+        half_bytes,
+    )?;
+    check_buffer_range(
+        "Metal4QuantGemv W",
+        w_elems,
+        w_bytes,
+        w_offset,
+        req_w,
+        req_w_bytes,
+        word_bytes,
+    )?;
+    check_buffer_range(
+        "Metal4QuantGemv scales",
+        scales_elems,
+        scales_bytes,
+        scales_offset,
+        req_sb,
+        req_sb_bytes,
+        half_bytes,
+    )?;
+    check_buffer_range(
+        "Metal4QuantGemv biases",
+        biases_elems,
+        biases_bytes,
+        biases_offset,
+        req_sb,
+        req_sb_bytes,
+        half_bytes,
+    )?;
+    check_buffer_range(
+        "Metal4QuantGemv Y",
+        y_elems,
+        y_bytes,
+        y_offset,
+        req_y,
+        req_y_bytes,
+        half_bytes,
+    )?;
 
     let params = QuantGemvMetal4Params {
         m: m as u32,
@@ -368,6 +482,51 @@ pub(crate) fn validate_quant_gemv_dispatch(
         grid,
         threadgroup,
     }))
+}
+
+/// Validate dimensions, buffer capacities (at offset 0), and compute the
+/// dispatch geometry for `quant_gemv_q{4,8}_metal4`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_quant_gemv_dispatch(
+    bits: Metal4QuantBits,
+    x_elems: usize,
+    x_bytes: usize,
+    w_elems: usize,
+    w_bytes: usize,
+    scales_elems: usize,
+    scales_bytes: usize,
+    biases_elems: usize,
+    biases_bytes: usize,
+    y_elems: usize,
+    y_bytes: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    group_size: usize,
+) -> Result<Option<QuantGemvDispatchSpec>> {
+    validate_quant_gemv_dispatch_offsets(
+        bits,
+        x_elems,
+        x_bytes,
+        0,
+        w_elems,
+        w_bytes,
+        0,
+        scales_elems,
+        scales_bytes,
+        0,
+        biases_elems,
+        biases_bytes,
+        0,
+        y_elems,
+        y_bytes,
+        0,
+        m,
+        n,
+        k,
+        group_size,
+    )
 }
 
 fn require_mpp(ctx: &MetalContext, kernel_name: &str) -> Result<()> {
@@ -438,10 +597,13 @@ impl Metal4Matmul {
         self.encode_buffers(
             batch,
             a.metal_buffer(),
+            0,
             a.len(),
             b.metal_buffer(),
+            0,
             b.len(),
             c.metal_buffer(),
+            0,
             c.len(),
             m,
             n,
@@ -474,10 +636,13 @@ impl Metal4Matmul {
         self.encode_buffers(
             batch,
             a.metal_buffer(),
+            0,
             a.len(),
             b.metal_buffer(),
+            0,
             b.len(),
             c.metal_buffer(),
+            0,
             c.len(),
             m,
             n,
@@ -487,15 +652,32 @@ impl Metal4Matmul {
         )
     }
 
+    /// Encode `C = alpha * A @ B^T + beta * C` using raw Metal buffers and
+    /// explicit byte offsets into `batch`.
+    ///
+    /// Each `*_byte_offset` is validated with checked arithmetic against
+    /// `buf.length()`, element alignment, and `*_elems`.
+    ///
+    /// # Safety
+    /// - Buffers must hold valid elements matching `dtype` (uninitialized/NaN
+    ///   `c` is allowed only when `beta == 0.0`).
+    /// - `a`/`b` must not alias `c` in a way that violates shader read/write
+    ///   semantics (disjoint ranges inside one buffer are valid).
+    /// - Callers must keep the backing buffers valid and synchronized until the
+    ///   command buffer completes.
     #[allow(clippy::too_many_arguments)]
-    fn encode_buffers(
+    pub unsafe fn queue_raw_buffers(
         &self,
         batch: &mut BatchedCommandBuffer,
+        dtype: Metal4MatmulDtype,
         a: &ProtocolObject<dyn MTLBuffer>,
+        a_byte_offset: usize,
         a_elems: usize,
         b: &ProtocolObject<dyn MTLBuffer>,
+        b_byte_offset: usize,
         b_elems: usize,
         c: &ProtocolObject<dyn MTLBuffer>,
+        c_byte_offset: usize,
         c_elems: usize,
         m: usize,
         n: usize,
@@ -503,14 +685,68 @@ impl Metal4Matmul {
         alpha: f32,
         beta: f32,
     ) -> Result<()> {
-        let Some(spec) = validate_matmul_dispatch(
+        if dtype != self.dtype {
+            return Err(MetalError::UnsupportedDtype(format!(
+                "Metal4Matmul configured for {:?}, cannot dispatch {dtype:?} raw buffers",
+                self.dtype
+            )));
+        }
+        self.encode_buffers(
+            batch,
+            a,
+            a_byte_offset,
+            a_elems,
+            b,
+            b_byte_offset,
+            b_elems,
+            c,
+            c_byte_offset,
+            c_elems,
+            m,
+            n,
+            k,
+            alpha,
+            beta,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn encode_raw_buffers_on_encoder(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        dtype: Metal4MatmulDtype,
+        a: &ProtocolObject<dyn MTLBuffer>,
+        a_byte_offset: usize,
+        a_elems: usize,
+        b: &ProtocolObject<dyn MTLBuffer>,
+        b_byte_offset: usize,
+        b_elems: usize,
+        c: &ProtocolObject<dyn MTLBuffer>,
+        c_byte_offset: usize,
+        c_elems: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<bool> {
+        if dtype != self.dtype {
+            return Err(MetalError::UnsupportedDtype(format!(
+                "Metal4Matmul configured for {:?}, cannot dispatch {dtype:?} raw buffers",
+                self.dtype
+            )));
+        }
+        let Some(spec) = validate_matmul_dispatch_offsets(
             self.dtype,
             a_elems,
             a.length(),
+            a_byte_offset,
             b_elems,
             b.length(),
+            b_byte_offset,
             c_elems,
             c.length(),
+            c_byte_offset,
             m,
             n,
             k,
@@ -518,26 +754,71 @@ impl Metal4Matmul {
             beta,
         )?
         else {
-            return Ok(());
+            return Ok(false);
         };
 
-        let encoder = batch.encoder_mut()?;
         encoder.setComputePipelineState(&self.pipeline);
 
         // SAFETY:
         // - Buffer indices 0..=3 match `matmul_{f16,bf16}_metal4` in `metal4/matmul_f16_metal4.metal`.
-        // - Buffer capacities were verified by `validate_matmul_dispatch`.
+        // - Buffer byte offsets, alignments, and capacities were verified by `validate_matmul_dispatch_offsets`.
         // - `spec.params` is `#[repr(C)]` and layout-checked via `msl_layout!`; Metal copies its bytes.
         unsafe {
-            encoder.setBuffer_offset_atIndex(Some(a), 0, 0);
-            encoder.setBuffer_offset_atIndex(Some(b), 0, 1);
-            encoder.setBuffer_offset_atIndex(Some(c), 0, 2);
+            encoder.setBuffer_offset_atIndex(Some(a), a_byte_offset, 0);
+            encoder.setBuffer_offset_atIndex(Some(b), b_byte_offset, 1);
+            encoder.setBuffer_offset_atIndex(Some(c), c_byte_offset, 2);
             let params_ptr = NonNull::from(&spec.params).cast();
             encoder.setBytes_length_atIndex(params_ptr, mem::size_of::<MatmulMetal4Params>(), 3);
         }
 
         encoder.dispatchThreadgroups_threadsPerThreadgroup(spec.grid, spec.threadgroup);
-        batch.add_dispatch();
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_buffers(
+        &self,
+        batch: &mut BatchedCommandBuffer,
+        a: &ProtocolObject<dyn MTLBuffer>,
+        a_byte_offset: usize,
+        a_elems: usize,
+        b: &ProtocolObject<dyn MTLBuffer>,
+        b_byte_offset: usize,
+        b_elems: usize,
+        c: &ProtocolObject<dyn MTLBuffer>,
+        c_byte_offset: usize,
+        c_elems: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        let encoder = batch.encoder_mut()?;
+        // SAFETY: `encode_buffers` is only called from typed wrappers or `unsafe fn queue_raw_buffers`.
+        let dispatched = unsafe {
+            self.encode_raw_buffers_on_encoder(
+                encoder,
+                self.dtype,
+                a,
+                a_byte_offset,
+                a_elems,
+                b,
+                b_byte_offset,
+                b_elems,
+                c,
+                c_byte_offset,
+                c_elems,
+                m,
+                n,
+                k,
+                alpha,
+                beta,
+            )?
+        };
+        if dispatched {
+            batch.add_dispatch();
+        }
         Ok(())
     }
 }
@@ -593,18 +874,139 @@ impl Metal4QuantGemv {
         k: usize,
         group_size: usize,
     ) -> Result<()> {
-        let Some(spec) = validate_quant_gemv_dispatch(
-            self.bits,
+        self.encode_gemv_buffers(
+            batch,
+            x.metal_buffer(),
+            0,
             x.len(),
-            x.metal_buffer().length(),
+            w.metal_buffer(),
+            0,
             w.len(),
-            w.metal_buffer().length(),
+            scales.metal_buffer(),
+            0,
             scales.len(),
-            scales.metal_buffer().length(),
+            biases.metal_buffer(),
+            0,
             biases.len(),
-            biases.metal_buffer().length(),
+            y.metal_buffer(),
+            0,
             y.len(),
-            y.metal_buffer().length(),
+            m,
+            n,
+            k,
+            group_size,
+        )
+    }
+
+    /// Encode `Y = X @ dequant(W)^T` using raw Metal buffers and explicit byte
+    /// offsets into `batch`.
+    ///
+    /// Each `*_byte_offset` is validated with checked arithmetic against
+    /// `buf.length()`, element alignment (including 8-byte `half4` alignment
+    /// on `x` when `k > 0 && k % 4 == 0`), and `*_elems`.
+    ///
+    /// # Safety
+    /// - `x`, `scales`, `biases`, and `y` must hold valid `f16` elements and
+    ///   `w` must hold valid packed `u32` weights matching `bits`.
+    /// - Output range in `y` must not overlap input ranges.
+    /// - Callers must keep the backing buffers valid and synchronized until the
+    ///   command buffer completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn queue_gemv_raw_buffers(
+        &self,
+        batch: &mut BatchedCommandBuffer,
+        bits: Metal4QuantBits,
+        x: &ProtocolObject<dyn MTLBuffer>,
+        x_byte_offset: usize,
+        x_elems: usize,
+        w: &ProtocolObject<dyn MTLBuffer>,
+        w_byte_offset: usize,
+        w_elems: usize,
+        scales: &ProtocolObject<dyn MTLBuffer>,
+        scales_byte_offset: usize,
+        scales_elems: usize,
+        biases: &ProtocolObject<dyn MTLBuffer>,
+        biases_byte_offset: usize,
+        biases_elems: usize,
+        y: &ProtocolObject<dyn MTLBuffer>,
+        y_byte_offset: usize,
+        y_elems: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        group_size: usize,
+    ) -> Result<()> {
+        if bits != self.bits {
+            return Err(MetalError::UnsupportedDtype(format!(
+                "Metal4QuantGemv configured for {:?}, cannot dispatch {bits:?} raw buffers",
+                self.bits
+            )));
+        }
+        self.encode_gemv_buffers(
+            batch,
+            x,
+            x_byte_offset,
+            x_elems,
+            w,
+            w_byte_offset,
+            w_elems,
+            scales,
+            scales_byte_offset,
+            scales_elems,
+            biases,
+            biases_byte_offset,
+            biases_elems,
+            y,
+            y_byte_offset,
+            y_elems,
+            m,
+            n,
+            k,
+            group_size,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_gemv_buffers(
+        &self,
+        batch: &mut BatchedCommandBuffer,
+        x: &ProtocolObject<dyn MTLBuffer>,
+        x_byte_offset: usize,
+        x_elems: usize,
+        w: &ProtocolObject<dyn MTLBuffer>,
+        w_byte_offset: usize,
+        w_elems: usize,
+        scales: &ProtocolObject<dyn MTLBuffer>,
+        scales_byte_offset: usize,
+        scales_elems: usize,
+        biases: &ProtocolObject<dyn MTLBuffer>,
+        biases_byte_offset: usize,
+        biases_elems: usize,
+        y: &ProtocolObject<dyn MTLBuffer>,
+        y_byte_offset: usize,
+        y_elems: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        group_size: usize,
+    ) -> Result<()> {
+        let Some(spec) = validate_quant_gemv_dispatch_offsets(
+            self.bits,
+            x_elems,
+            x.length(),
+            x_byte_offset,
+            w_elems,
+            w.length(),
+            w_byte_offset,
+            scales_elems,
+            scales.length(),
+            scales_byte_offset,
+            biases_elems,
+            biases.length(),
+            biases_byte_offset,
+            y_elems,
+            y.length(),
+            y_byte_offset,
             m,
             n,
             k,
@@ -619,14 +1021,14 @@ impl Metal4QuantGemv {
 
         // SAFETY:
         // - Buffer indices 0..=5 match `quant_gemv_q{4,8}_metal4` in `metal4/quant_gemv_metal4.metal`.
-        // - Buffer capacities were verified by `validate_quant_gemv_dispatch`.
+        // - Buffer byte offsets, alignments, and capacities were verified by `validate_quant_gemv_dispatch_offsets`.
         // - `spec.params` is `#[repr(C)]` and layout-checked via `msl_layout!`; Metal copies its bytes.
         unsafe {
-            encoder.setBuffer_offset_atIndex(Some(x.metal_buffer()), 0, 0);
-            encoder.setBuffer_offset_atIndex(Some(w.metal_buffer()), 0, 1);
-            encoder.setBuffer_offset_atIndex(Some(scales.metal_buffer()), 0, 2);
-            encoder.setBuffer_offset_atIndex(Some(biases.metal_buffer()), 0, 3);
-            encoder.setBuffer_offset_atIndex(Some(y.metal_buffer()), 0, 4);
+            encoder.setBuffer_offset_atIndex(Some(x), x_byte_offset, 0);
+            encoder.setBuffer_offset_atIndex(Some(w), w_byte_offset, 1);
+            encoder.setBuffer_offset_atIndex(Some(scales), scales_byte_offset, 2);
+            encoder.setBuffer_offset_atIndex(Some(biases), biases_byte_offset, 3);
+            encoder.setBuffer_offset_atIndex(Some(y), y_byte_offset, 4);
             let params_ptr = NonNull::from(&spec.params).cast();
             encoder.setBytes_length_atIndex(params_ptr, mem::size_of::<QuantGemvMetal4Params>(), 5);
         }
@@ -1155,6 +1557,253 @@ mod tests {
                 actual: 38
             }
         ));
+    }
+
+    #[test]
+    fn matmul_checked_byte_offset_validation() {
+        // Valid non-zero offsets fitting exactly in the physical buffers.
+        let spec = validate_matmul_dispatch_offsets(
+            Metal4MatmulDtype::F16,
+            16,
+            64 + 32,
+            64,
+            16,
+            128 + 32,
+            128,
+            16,
+            256 + 32,
+            256,
+            4,
+            4,
+            4,
+            1.0,
+            0.0,
+        )
+        .unwrap()
+        .expect("valid non-zero offsets must succeed");
+        assert_eq!(spec.params.m, 4);
+        assert_eq!(spec.params.n, 4);
+        assert_eq!(spec.params.k, 4);
+
+        // Out-of-bounds offset: buffer fits 32 bytes alone, but offset 16 leaves only 24.
+        let oob = validate_matmul_dispatch_offsets(
+            Metal4MatmulDtype::F16,
+            16,
+            40,
+            16,
+            16,
+            32,
+            0,
+            16,
+            32,
+            0,
+            4,
+            4,
+            4,
+            1.0,
+            0.0,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            oob,
+            MetalError::BufferSizeMismatch {
+                expected: 32,
+                actual: 24
+            }
+        ));
+
+        // Overflowing offset + required bytes is rejected cleanly.
+        let ovf = validate_matmul_dispatch_offsets(
+            Metal4MatmulDtype::Bf16,
+            16,
+            usize::MAX,
+            usize::MAX - 16,
+            16,
+            32,
+            0,
+            16,
+            32,
+            0,
+            4,
+            4,
+            4,
+            1.0,
+            0.0,
+        )
+        .unwrap_err();
+        assert!(matches!(ovf, MetalError::InvalidConfig(_)));
+
+        // Unaligned byte offset for f16/bf16 is rejected.
+        let unaligned = validate_matmul_dispatch_offsets(
+            Metal4MatmulDtype::F16,
+            16,
+            64,
+            1,
+            16,
+            32,
+            0,
+            16,
+            32,
+            0,
+            4,
+            4,
+            4,
+            1.0,
+            0.0,
+        )
+        .unwrap_err();
+        assert!(matches!(unaligned, MetalError::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn quant_gemv_checked_byte_offset_validation() {
+        let m = 4;
+        let n = 4;
+        let k = 16;
+        let gs = 8;
+        let packed_k = 2; // Q4: ceil(16 / 8)
+        let num_groups = 2; // ceil(16 / 8)
+        let req_x = m * k; // 64 f16 = 128 B
+        let req_w = n * packed_k; // 8 u32 = 32 B
+        let req_sb = n * num_groups; // 8 f16 = 16 B
+        let req_y = m * n; // 16 f16 = 32 B
+
+        // Valid non-zero aligned offsets.
+        let spec = validate_quant_gemv_dispatch_offsets(
+            Metal4QuantBits::Q4,
+            req_x,
+            16 + req_x * 2,
+            16,
+            req_w,
+            16 + req_w * 4,
+            16,
+            req_sb,
+            8 + req_sb * 2,
+            8,
+            req_sb,
+            8 + req_sb * 2,
+            8,
+            req_y,
+            16 + req_y * 2,
+            16,
+            m,
+            n,
+            k,
+            gs,
+        )
+        .unwrap()
+        .expect("valid non-zero offsets must succeed");
+        assert_eq!(spec.params.k, 16);
+
+        // Out-of-bounds offset on Y.
+        let oob = validate_quant_gemv_dispatch_offsets(
+            Metal4QuantBits::Q4,
+            req_x,
+            req_x * 2,
+            0,
+            req_w,
+            req_w * 4,
+            0,
+            req_sb,
+            req_sb * 2,
+            0,
+            req_sb,
+            req_sb * 2,
+            0,
+            req_y,
+            16 + req_y * 2 - 2,
+            16,
+            m,
+            n,
+            k,
+            gs,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            oob,
+            MetalError::BufferSizeMismatch {
+                expected: 32,
+                actual: 30
+            }
+        ));
+
+        // Overflowing offset + required bytes on W.
+        let ovf = validate_quant_gemv_dispatch_offsets(
+            Metal4QuantBits::Q4,
+            req_x,
+            req_x * 2,
+            0,
+            req_w,
+            usize::MAX,
+            usize::MAX - 15,
+            req_sb,
+            req_sb * 2,
+            0,
+            req_sb,
+            req_sb * 2,
+            0,
+            req_y,
+            req_y * 2,
+            0,
+            m,
+            n,
+            k,
+            gs,
+        )
+        .unwrap_err();
+        assert!(matches!(ovf, MetalError::InvalidConfig(_)));
+
+        // Unaligned X offset when k is a multiple of 4 (shader uses half4 loads).
+        let unaligned_x = validate_quant_gemv_dispatch_offsets(
+            Metal4QuantBits::Q4,
+            req_x,
+            4 + req_x * 2,
+            4,
+            req_w,
+            req_w * 4,
+            0,
+            req_sb,
+            req_sb * 2,
+            0,
+            req_sb,
+            req_sb * 2,
+            0,
+            req_y,
+            req_y * 2,
+            0,
+            m,
+            n,
+            k,
+            gs,
+        )
+        .unwrap_err();
+        assert!(matches!(unaligned_x, MetalError::InvalidConfig(_)));
+
+        // Unaligned W offset (not a multiple of 4 bytes).
+        let unaligned_w = validate_quant_gemv_dispatch_offsets(
+            Metal4QuantBits::Q4,
+            req_x,
+            req_x * 2,
+            0,
+            req_w,
+            2 + req_w * 4,
+            2,
+            req_sb,
+            req_sb * 2,
+            0,
+            req_sb,
+            req_sb * 2,
+            0,
+            req_y,
+            req_y * 2,
+            0,
+            m,
+            n,
+            k,
+            gs,
+        )
+        .unwrap_err();
+        assert!(matches!(unaligned_w, MetalError::InvalidConfig(_)));
     }
 
     #[test]
