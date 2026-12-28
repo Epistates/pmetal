@@ -267,6 +267,18 @@ pub fn apply_isq(
     mode: IsqMode,
     working_set_bytes: Option<u64>,
 ) -> Result<IsqReport, Exception> {
+    apply_isq_with_imatrix(model, mode, working_set_bytes, None)
+}
+
+/// Variant of [`apply_isq`] that optionally incorporates calibration importance
+/// statistics from [`crate::calibration::collect_imatrix`] to keep high-energy
+/// layers at higher precision (`8`-bit) when quantizing below `8` bits.
+pub fn apply_isq_with_imatrix(
+    model: &mut DynamicModel,
+    mode: IsqMode,
+    working_set_bytes: Option<u64>,
+    imatrix: Option<&pmetal_gguf::imatrix::IMatrix>,
+) -> Result<IsqReport, Exception> {
     let bytes_before = estimate_model_weight_bytes(model);
     if !mode.is_active() {
         return Ok(unchanged_report(mode, mode, bytes_before));
@@ -289,6 +301,26 @@ pub fn apply_isq(
     let num_layers = detect_num_layers(model);
     let policy = DynamicQuantPolicy::new(num_layers, output_path);
 
+    // Precompute p90 mean-squared activation energy across measured tensors
+    // when calibration statistics are supplied so outlier-heavy layers promote
+    // to 8-bit affine precision instead of losing accuracy at 4-bit.
+    let high_importance_threshold = imatrix.and_then(|im| {
+        let mut energies: Vec<f64> = im
+            .data
+            .keys()
+            .filter_map(|name| {
+                let mean = im.mean_importance(name)? as f64;
+                mean.is_finite().then_some(mean)
+            })
+            .collect();
+        if energies.is_empty() {
+            return None;
+        }
+        energies.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p90_idx = (energies.len() * 9 / 10).min(energies.len() - 1);
+        Some(energies[p90_idx])
+    });
+
     let mut quantized_layers = 0usize;
     let mut protected_layers = 0usize;
     let mut skipped_layers = 0usize;
@@ -304,10 +336,21 @@ pub fn apply_isq(
             skipped_layers += 1;
             return;
         }
-        let Some(params) = policy.params_for(resolved_mode, proj_path) else {
+        let Some(mut params) = policy.params_for(resolved_mode, proj_path) else {
             protected_layers += 1;
             return;
         };
+        if let (Some(im), Some(threshold)) = (imatrix, high_importance_threshold)
+            && params.bits < 8
+        {
+            let gguf_key =
+                crate::weight_format::WeightLoader::hf_to_gguf_name(&format!("{proj_path}.weight"));
+            if let Some(mean) = im.mean_importance(&gguf_key)
+                && (mean as f64) >= threshold
+            {
+                params = affine_params(8);
+            }
+        }
         if linear.weight.value.ndim() != 2 {
             skipped_layers += 1;
             return;
@@ -342,6 +385,72 @@ pub fn apply_isq(
         }
     });
 
+    // Quantize routed MoE expert stacks via `visit_experts_mut` so MoE models
+    // do not leave their dominant parameters dense under ISQ.
+    if quant_err.is_none() {
+        model.visit_experts_mut("", 1, &mut |expert_path, _, expert| {
+            if quant_err.is_some() {
+                return;
+            }
+            if expert.quant.is_some() {
+                skipped_layers += 1;
+                return;
+            }
+            let Some(params) = policy.params_for(resolved_mode, expert_path) else {
+                protected_layers += 1;
+                return;
+            };
+            let Some((_, out_dim, in_dim)) = expert.stack_shape() else {
+                skipped_layers += 1;
+                return;
+            };
+            if out_dim <= 0
+                || in_dim <= 0
+                || params.group_size <= 0
+                || in_dim % params.group_size != 0
+            {
+                skipped_layers += 1;
+                return;
+            }
+            let orig_dtype = expert.weight.dtype();
+            let mut batch_eval = Vec::new();
+            let (packed, scales, biases) = match params.mode {
+                QuantizedMode::Affine => {
+                    let (w, s, b) = expert
+                        .weight
+                        .quantize_weights(params.group_size, params.bits);
+                    (w, s, Some(b))
+                }
+                mode => {
+                    let (w, s) =
+                        expert
+                            .weight
+                            .quantize_weights_mode(params.group_size, params.bits, mode);
+                    (w, s, None)
+                }
+            };
+            batch_eval.push(packed.clone());
+            batch_eval.push(scales.clone());
+            if let Some(ref b) = biases {
+                batch_eval.push(b.clone());
+            }
+            if let Err(err) = pmetal_runtime::compat::transforms::eval(batch_eval.iter()) {
+                quant_err = Some(err);
+                return;
+            }
+            expert.weight = packed;
+            expert.quant = Some(Box::new(pmetal_runtime::compat::LinearQuant {
+                scales,
+                biases,
+                params,
+                dtype: orig_dtype,
+                tensor_scale: None,
+                codebook: None,
+            }));
+            quantized_layers += 1;
+        });
+    }
+
     if let Some(err) = quant_err {
         return Err(err);
     }
@@ -359,6 +468,94 @@ pub fn apply_isq(
         bytes_before,
         bytes_after,
     })
+}
+
+/// Incremental streaming ISQ state used to quantize linear weights as they
+/// arrive during checkpoint loading, avoiding full dense OOM peaks.
+#[derive(Debug, Clone)]
+pub struct StreamingIsqQuantizer {
+    mode: IsqMode,
+    policy: DynamicQuantPolicy,
+    quantized: usize,
+    protected: usize,
+    skipped: usize,
+}
+
+impl StreamingIsqQuantizer {
+    /// Create a streaming quantizer for a checkpoint with `num_layers` layers
+    /// and estimated total dense weight size `estimated_dense_bytes`.
+    pub fn new(
+        requested: IsqMode,
+        num_layers: usize,
+        estimated_dense_bytes: u64,
+        working_set_bytes: Option<u64>,
+        output_projection_path: Option<String>,
+    ) -> Self {
+        let mode = if requested == IsqMode::Auto {
+            let ws = working_set_bytes
+                .or_else(default_working_set_bytes)
+                .unwrap_or(0);
+            resolve_auto_isq(estimated_dense_bytes, ws)
+        } else {
+            requested
+        };
+        Self {
+            mode,
+            policy: DynamicQuantPolicy::new(num_layers, output_projection_path),
+            quantized: 0,
+            protected: 0,
+            skipped: 0,
+        }
+    }
+
+    /// Resolved quantization mode after `IsqMode::Auto` selection.
+    pub fn resolved_mode(&self) -> IsqMode {
+        self.mode
+    }
+
+    /// Quantize a single linear in-place and immediately evaluate its packed
+    /// buffers so the source dense tensor can be dropped.
+    pub fn quantize_linear_in_place(
+        &mut self,
+        proj_path: &str,
+        linear: &mut pmetal_runtime::compat::nn::Linear,
+    ) -> Result<bool, Exception> {
+        if !self.mode.is_active() || linear.quant.is_some() {
+            self.skipped += 1;
+            return Ok(false);
+        }
+        let Some(params) = self.policy.params_for(self.mode, proj_path) else {
+            self.protected += 1;
+            return Ok(false);
+        };
+        let (out_dim, in_dim) = linear.shape();
+        if linear.weight.value.ndim() != 2
+            || out_dim <= 0
+            || in_dim <= 0
+            || params.group_size <= 0
+            || in_dim % params.group_size != 0
+        {
+            self.skipped += 1;
+            return Ok(false);
+        }
+        linear.quantize(params)?;
+        let arrays: Vec<&Array> = linear
+            .parameters()
+            .into_values()
+            .filter_map(|v| match v {
+                NestedValue::Value(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        pmetal_runtime::compat::transforms::eval(arrays)?;
+        self.quantized += 1;
+        Ok(true)
+    }
+
+    /// Summary counts accumulated across streamed linears: `(quantized, protected, skipped)`.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        (self.quantized, self.protected, self.skipped)
+    }
 }
 
 fn unchanged_report(requested_mode: IsqMode, resolved_mode: IsqMode, bytes: u64) -> IsqReport {

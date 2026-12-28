@@ -138,44 +138,14 @@ impl ShardReader {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let mut file =
             fs::File::open(path).with_context(|| format!("Failed to open {}", path.display()))?;
-        let mut header_len_bytes = [0u8; 8];
-        file.read_exact(&mut header_len_bytes).with_context(|| {
-            format!("Failed to read safetensors header from {}", path.display())
-        })?;
-        let header_len_u64 = u64::from_le_bytes(header_len_bytes);
-        const MAX_SAFETENSORS_HEADER_BYTES: u64 = 128 * 1024 * 1024;
-        if header_len_u64 > MAX_SAFETENSORS_HEADER_BYTES {
-            bail!(
-                "Safetensors header in {} is {} bytes, exceeding safety limit ({} bytes)",
-                path.display(),
-                header_len_u64,
-                MAX_SAFETENSORS_HEADER_BYTES
-            );
-        }
-        let header_len = header_len_u64 as usize;
-
-        let mut header_bytes = vec![0u8; header_len];
-        file.read_exact(&mut header_bytes).with_context(|| {
-            format!(
-                "Failed to read safetensors JSON header from {}",
-                path.display()
-            )
-        })?;
-        // `Metadata` is the header type the `safetensors` crate itself parses
-        // (with its `__metadata__` entry and tensor table), so the header's
-        // shape is the crate's, not a copy of it here. `read_metadata` wants
-        // the whole file mapped; a shard of this size is read by seeks.
-        let metadata: safetensors::tensor::Metadata = serde_json::from_slice(&header_bytes)
+        let (data_offset, metadata) = pmetal_runtime::safetensors_header::read(&mut file)
             .with_context(|| {
-                format!(
-                    "Failed to parse safetensors JSON header from {}",
-                    path.display()
-                )
+                format!("Failed to read safetensors header from {}", path.display())
             })?;
 
         Ok(Self {
             file,
-            data_offset: 8 + header_len as u64,
+            data_offset,
             tensors: metadata
                 .tensors()
                 .into_iter()

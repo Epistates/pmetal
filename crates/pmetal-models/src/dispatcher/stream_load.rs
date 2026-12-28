@@ -89,19 +89,19 @@ impl DynamicModel {
         }
         let (model, reader) = Self::open_dense_decoder(dir)?;
         let cache = model.decode_cache_config(context);
-        // Use the unquantized cache layout, even if a later policy selects
-        // compressed KV. The lazy model template has F32 parameters.
-        let mut kv = 0u64;
-        for i in 0..cache.num_layers {
-            let (heads, k, v) = cache.layer_shape(i);
-            let len = cache.sliding_window_for(i).unwrap_or(context).min(context);
-            let bytes = [heads, len, sequences, 4]
-                .into_iter()
-                .try_fold(k as u64 + v as u64, |n, m| n.checked_mul(m as u64));
-            kv = bytes
-                .and_then(|n| n.checked_add(kv))
-                .ok_or_else(|| Exception::custom("decoder KV budget overflow"))?;
-        }
+        // Use the model's compute dtype (2 bytes for BF16/FP16, 4 for FP32)
+        // instead of unconditionally assuming F32 (which overestimated KV 2x).
+        let dtype_bytes = match model.compute_dtype() {
+            pmetal_runtime::compat::Dtype::Float32 => 4u64,
+            _ => 2u64,
+        };
+        let kv = crate::memory_budget::MemoryBudget::kv_bytes_for_config(
+            &cache,
+            context,
+            sequences,
+            dtype_bytes,
+        )
+        .ok_or_else(|| Exception::custom("decoder KV budget overflow"))?;
         let vision = if reserve_vision && matches!(model, Self::MuseGlimmer(_)) {
             let raw = std::fs::read_to_string(dir.join("config.json"))
                 .map_err(|e| Exception::custom(e.to_string()))?;

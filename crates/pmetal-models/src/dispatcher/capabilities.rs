@@ -235,6 +235,11 @@ impl DynamicModel {
             Self::Gemma(m) => (1.0, m.model.config.final_logit_softcapping),
             Self::Gemma4(m) => (1.0, m.config.final_logit_softcapping),
             Self::Inkling2(m) => (1.0, Some(m.config.final_logit_softcapping)),
+            // `softcap(logits * output_multiplier, final_logit_softcapping)`.
+            Self::MuseGlimmer(m) => (
+                m.model.config.output_multiplier,
+                Some(m.model.config.final_logit_softcapping),
+            ),
             Self::Bert(_) | Self::DiffusionGemma(_) => return None,
             _ => (1.0, None),
         };

@@ -191,7 +191,7 @@ where
     // buffer with multi-width (10/5/4/3) linked occurrence index and 2-occurrence
     // corroboration, plus exponential backoff (2..=256 rounds) instead of a
     // permanent acceptance-rate cutoff.
-    let mut drafter = IndexedSuffixDrafter::default();
+    let mut drafter = IndexedSuffixDrafter::with_config(pld_config);
     drafter.extend_committed(&tokens);
     let mut backoff = PldBackoff::new();
     let mut adaptive = AdaptiveDraftBudget::new(pld_config.max_draft_tokens, pld_config.draft_cost);

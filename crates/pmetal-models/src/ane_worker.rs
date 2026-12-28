@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -38,16 +39,58 @@ const DRAFT_QUANT: pmetal_runtime::native_weight::QuantParams =
         mode: pmetal_runtime::QuantizedMode::Affine,
     };
 
+/// Maximum number of compiled ANE engines kept warm simultaneously.
+const MAX_CACHED_ANE_ENGINES: usize = 2;
+
 /// A model on the ANE, and the DFlash drafter (on the GPU) reading its
 /// hidden states, if it has one.
 struct AneEngine {
     lm: AneLm,
     drafter: Option<(PathBuf, DFlashDrafter)>,
     weights: WeightFormat,
+    last_used: u64,
 }
 
-/// The ANE thread's models, by checkpoint.
-type Engines = HashMap<PathBuf, AneEngine>;
+/// The ANE thread's models, bounded LRU by checkpoint path.
+struct Engines {
+    map: HashMap<PathBuf, AneEngine>,
+    clock: u64,
+}
+
+impl Engines {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    fn touch(&mut self, path: &Path) {
+        self.clock = self.clock.wrapping_add(1);
+        if let Some(entry) = self.map.get_mut(path) {
+            entry.last_used = self.clock;
+        }
+    }
+
+    fn evict_lru_if_full(&mut self, incoming: &Path) {
+        if self.map.contains_key(incoming) || self.map.len() < MAX_CACHED_ANE_ENGINES {
+            return;
+        }
+        if let Some(victim) = self
+            .map
+            .iter()
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(k, _)| k.clone())
+        {
+            tracing::info!(evicted = %victim.display(), "Evicting LRU ANE engine to bound memory");
+            self.map.remove(&victim);
+        }
+    }
+}
 
 /// One generation on the ANE.
 pub(crate) struct AneRequest {
@@ -93,12 +136,16 @@ pub(crate) fn generate(
     mut on_token: impl FnMut(u32) -> bool,
 ) -> Result<AneOutput> {
     let (events, from_worker) = mpsc::channel::<Event>();
-    let (answers, from_caller) = mpsc::channel::<bool>();
+    let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+    let worker_cancelled = std::sync::Arc::clone(&cancelled);
     ane_thread()?
         .submit(move |engines| {
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run(engines, &request, |token| {
-                    events.send(Event::Token(token)).is_ok() && from_caller.recv().unwrap_or(false)
+                    if worker_cancelled.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    events.send(Event::Token(token)).is_ok()
                 })
             }));
             let result = ran.unwrap_or_else(|_| {
@@ -116,9 +163,9 @@ pub(crate) fn generate(
     for event in from_worker {
         match event {
             Event::Token(token) => {
-                // The worker is waiting on the answer; if it has gone, the
-                // next receive says so.
-                let _ = answers.send(on_token(token));
+                if !on_token(token) {
+                    cancelled.store(true, Ordering::Release);
+                }
             }
             Event::Done(result) => return result,
         }
@@ -192,14 +239,15 @@ fn engine_for<'a>(
     context: usize,
     weights: WeightFormat,
 ) -> Result<&'a mut AneEngine> {
-    let fits = engines.get(model_path).is_some_and(|engine| {
+    let fits = engines.map.get(model_path).is_some_and(|engine| {
         engine.lm.capacity() >= context
             && engine.weights == weights
             && engine.drafter.as_ref().map(|(path, _)| path.as_path()) == draft_path
     });
     if !fits {
         // Free the old model's ANE memory before compiling the new one.
-        engines.remove(model_path);
+        engines.map.remove(model_path);
+        engines.evict_lru_if_full(model_path);
         // The drafter decides which layers the ANE programs output.
         let drafter = draft_path
             .map(|path| {
@@ -225,14 +273,19 @@ fn engine_for<'a>(
             ..AneLmOptions::default()
         };
         let lm = AneLm::load(model_path, &opts)?;
-        engines.insert(
+        engines.clock = engines.clock.wrapping_add(1);
+        let last_used = engines.clock;
+        engines.map.insert(
             model_path.to_path_buf(),
             AneEngine {
                 lm,
                 drafter,
                 weights,
+                last_used,
             },
         );
+    } else {
+        engines.touch(model_path);
     }
-    Ok(engines.get_mut(model_path).expect("inserted above"))
+    Ok(engines.map.get_mut(model_path).expect("inserted above"))
 }

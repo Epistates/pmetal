@@ -301,6 +301,43 @@ struct PrefetchRequest {
     reply_tx: mpsc::Sender<Result<StreamedLayerWeights, Exception>>,
 }
 
+/// Reusable pool of page-aligned slabs so streamed layer reads avoid calling
+/// `alloc_zeroed` on every layer transition.
+#[derive(Default)]
+struct LayerSlabPool {
+    free: Mutex<Vec<PageAlignedSlab>>,
+}
+
+impl LayerSlabPool {
+    fn acquire(&self, min_bytes: usize) -> std::io::Result<PageAlignedSlab> {
+        let capacity = min_bytes.max(PAGE_SIZE).next_multiple_of(PAGE_SIZE);
+        let reused = {
+            let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            let best = free
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.capacity >= capacity)
+                .min_by_key(|(_, s)| s.capacity)
+                .map(|(i, _)| i);
+            best.map(|i| free.swap_remove(i))
+        };
+        match reused {
+            Some(slab) => Ok(slab),
+            None => PageAlignedSlab::allocate(capacity),
+        }
+    }
+
+    fn release(&self, slab: PageAlignedSlab) {
+        const MAX_RETAINED: usize = 4;
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        free.push(slab);
+        if free.len() > MAX_RETAINED {
+            free.sort_by_key(|s| std::cmp::Reverse(s.capacity));
+            free.truncate(MAX_RETAINED);
+        }
+    }
+}
+
 /// Direct-safetensors layer streamer with reusable 16 KB page-aligned zero-copy
 /// slabs and a persistent background prefetcher thread.
 pub struct SafetensorsLayerStreamer {
@@ -311,6 +348,8 @@ pub struct SafetensorsLayerStreamer {
     io_layers: Arc<AtomicU64>,
     io_bytes: Arc<AtomicU64>,
     io_us: Arc<AtomicU64>,
+    io_pool: Arc<crate::expert_io::ExpertIoPool>,
+    slab_pool: Arc<LayerSlabPool>,
     shutdown: Arc<AtomicBool>,
     prefetch_tx: mpsc::SyncSender<PrefetchRequest>,
     worker: Option<JoinHandle<()>>,
@@ -349,6 +388,8 @@ pub(crate) fn stream_shards(dir: &Path) -> std::io::Result<Vec<StreamShard>> {
         let path = crate::loader::validate_shard_path(dir, name)
             .map_err(|e| Error::new(ErrorKind::InvalidData, e.to_string()))?;
         let mut file = File::open(&path)?;
+        // Avoid evicting active KV/model weights from unified memory via page-cache churn.
+        crate::expert_io::set_file_nocache(&file);
         let (data_offset, header) = pmetal_runtime::safetensors_header::read(&mut file)
             .map_err(|e| Error::new(e.kind(), format!("{}: {e}", path.display())))?;
         let tensors: Vec<_> = header
@@ -481,6 +522,8 @@ impl SafetensorsLayerStreamer {
         let io_layers = Arc::new(AtomicU64::new(0));
         let io_bytes = Arc::new(AtomicU64::new(0));
         let io_us = Arc::new(AtomicU64::new(0));
+        let io_pool = Arc::new(crate::expert_io::ExpertIoPool::new());
+        let slab_pool = Arc::new(LayerSlabPool::default());
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let (prefetch_tx, prefetch_rx) = mpsc::sync_channel::<PrefetchRequest>(2);
@@ -491,6 +534,8 @@ impl SafetensorsLayerStreamer {
         let worker_layers = Arc::clone(&io_layers);
         let worker_bytes = Arc::clone(&io_bytes);
         let worker_us = Arc::clone(&io_us);
+        let worker_io_pool = Arc::clone(&io_pool);
+        let worker_slab_pool = Arc::clone(&slab_pool);
         let worker_shutdown = Arc::clone(&shutdown);
 
         let worker = std::thread::Builder::new()
@@ -517,9 +562,12 @@ impl SafetensorsLayerStreamer {
                         &worker_layers,
                         &worker_bytes,
                         &worker_us,
+                        &worker_io_pool,
+                        &worker_slab_pool,
                         &mut slots[slot],
                         Some(&req.cancelled),
                         Some(&worker_shutdown),
+                        crate::expert_io::IoPriority::Prefetch,
                     );
                     let _ = req.reply_tx.send(res);
                 }
@@ -533,6 +581,8 @@ impl SafetensorsLayerStreamer {
             io_layers,
             io_bytes,
             io_us,
+            io_pool,
+            slab_pool,
             shutdown,
             prefetch_tx,
             worker: Some(worker),
@@ -643,9 +693,12 @@ impl SafetensorsLayerStreamer {
             &self.io_layers,
             &self.io_bytes,
             &self.io_us,
+            &self.io_pool,
+            &self.slab_pool,
             &mut None,
             None,
             None,
+            crate::expert_io::IoPriority::Demand,
         )
         .map(|w| w.tensors)
     }
@@ -671,9 +724,12 @@ impl SafetensorsLayerStreamer {
             &self.io_layers,
             &self.io_bytes,
             &self.io_us,
+            &self.io_pool,
+            &self.slab_pool,
             &mut None,
             None,
             None,
+            crate::expert_io::IoPriority::Demand,
         )
     }
 
@@ -768,9 +824,12 @@ fn load_layer_zero_copy(
     io_layers: &AtomicU64,
     io_bytes: &AtomicU64,
     io_us_counter: &AtomicU64,
+    io_pool: &crate::expert_io::ExpertIoPool,
+    slab_pool: &LayerSlabPool,
     slot: &mut Option<Arc<PageAlignedSlab>>,
     cancelled: Option<&AtomicBool>,
     shutdown: Option<&AtomicBool>,
+    priority: crate::expert_io::IoPriority,
 ) -> Result<StreamedLayerWeights, Exception> {
     let is_cancelled = || {
         cancelled.is_some_and(|c| c.load(Ordering::Acquire))
@@ -798,15 +857,41 @@ fn load_layer_zero_copy(
         .filter(|s| s.capacity >= cursor)
     {
         Some(s) => s,
-        None => PageAlignedSlab::allocate(cursor)
+        None => slab_pool
+            .acquire(cursor)
             .map_err(|e| Exception::custom(format!("allocate layer slab: {e}")))?,
     };
 
+    if is_cancelled() {
+        slab_pool.release(slab);
+        return Err(Exception::custom("layer prefetch cancelled"));
+    }
+
     let mut bytes_read = 0usize;
-    for (t, &dst_offset) in manifest.tensors.iter().zip(&offsets) {
-        if is_cancelled() {
-            return Err(Exception::custom("layer prefetch cancelled"));
+    if manifest.tensors.len() > 1 {
+        let base_addr = slab.ptr.as_ptr() as usize;
+        let mut requests = Vec::with_capacity(manifest.tensors.len());
+        for (t, &dst_offset) in manifest.tensors.iter().zip(&offsets) {
+            let dst_addr = base_addr
+                .checked_add(dst_offset)
+                .ok_or_else(|| Exception::custom("layer slab address overflow"))?;
+            requests.push(crate::expert_io::IoReadRequest {
+                file: Arc::clone(&shards[t.shard_idx]),
+                offset: t.file_offset,
+                dst_addr,
+                size: t.byte_len,
+            });
+            bytes_read = bytes_read.saturating_add(t.byte_len);
         }
+        // SAFETY: each tensor sits at a disjoint 16 KB page-aligned offset within
+        // `slab.capacity`, and `finish()` completes before `slab` is wrapped or returned.
+        #[allow(unsafe_code)]
+        let handle = unsafe { io_pool.submit_scatter_reads_with_priority(&requests, priority) }
+            .map_err(|e| Exception::custom(format!("submit layer preads: {e}")))?;
+        handle
+            .finish()
+            .map_err(|e| Exception::custom(format!("parallel layer pread failed: {e}")))?;
+    } else if let Some((t, &dst_offset)) = manifest.tensors.iter().zip(&offsets).next() {
         let dst = &mut slab.as_mut_slice()[dst_offset..dst_offset + t.byte_len];
         read_exact_at(&shards[t.shard_idx], dst, t.file_offset).map_err(|e| {
             Exception::custom(format!(
@@ -814,7 +899,7 @@ fn load_layer_zero_copy(
                 t.name, t.file_offset, t.byte_len
             ))
         })?;
-        bytes_read += t.byte_len;
+        bytes_read = t.byte_len;
     }
 
     let slab = Arc::new(slab);
