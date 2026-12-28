@@ -178,14 +178,27 @@ impl MusicRng {
         self.rng.random::<f32>()
     }
 
-    /// Sample one index from a normalized 1-D probability distribution `[V]`.
-    pub fn sample_1d(&mut self, probs: &Array) -> Result<i32, Exception> {
+    /// Sample one index from a normalized 1-D probability distribution `[V]`,
+    /// returning a GPU-resident `[1]` `Int32` array without synchronizing.
+    pub fn sample_1d_async(&mut self, probs: &Array) -> Array {
         let u = self.next_f32();
+        let max_idx = (probs.dim(-1) - 1).max(0);
         let cdf = ops::cumsum(&probs.as_dtype(Dtype::Float32.as_i32()), -1);
         let idx = cdf
             .less(&Array::from_f32(u))
             .as_dtype(Dtype::Int32.as_i32())
-            .sum_axis(-1, false);
+            .sum_axis(-1, false)
+            .reshape(&[1]);
+        ops::clip(
+            &idx,
+            Some(&Array::from_i32(0)),
+            Some(&Array::from_i32(max_idx)),
+        )
+    }
+
+    /// Sample one index from a normalized 1-D probability distribution `[V]`.
+    pub fn sample_1d(&mut self, probs: &Array) -> Result<i32, Exception> {
+        let idx = self.sample_1d_async(probs);
         idx.eval();
         let val = idx.item::<i32>();
         let max_idx = (probs.dim(-1) - 1).max(0);

@@ -12,13 +12,13 @@
 //!   `decoder_istft_overlap_add`, chunked at `128` frames / `32` overlap.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 
 use pmetal_runtime::compat::{Array, Dtype, fft, ops};
+use pmetal_runtime::inline_array::try_load_safetensors_shard;
 use pmetal_runtime::{MetalKernel, TemplateArg};
+use pmetal_vocoder::audio::istft_overlap_add;
 
 use crate::config::AudioDecoderConfig;
 use crate::error::{MusicError, Result};
@@ -33,7 +33,7 @@ uint f = (idx / x_shape[3]) % x_shape[2];
 float xv = static_cast<float>(x[idx]);
 float a = static_cast<float>(alpha[f]);
 float ib = static_cast<float>(inv_beta[f]);
-float s = metal::sin(xv * a);
+float s = metal::precise::sin(xv * a);
 out[idx] = static_cast<T>(xv + s * s * ib);
 "#;
 
@@ -67,54 +67,6 @@ uint src_idx = (((b * T_in + t_in) * F_in + f_in) * P) + src_c;
 out[idx] = inp[src_idx];
 "#;
 
-const ISTFT_OLA_KERNEL_SRC: &str = r#"
-// Inputs:
-//   frames: [C, F, NFFT] float32 time-domain frames from irfft
-//   window: [NFFT] float32 Hann window
-// Output:
-//   out: [OUT_LEN, C] float32 centered overlap-add waveform
-uint s = thread_position_in_grid.x;
-uint ch = thread_position_in_grid.y;
-uint out_len = uint(OUT_LEN);
-uint C = frames_shape[0];
-if (s >= out_len || ch >= C) return;
-
-uint F = frames_shape[1];
-int u = int(s) + (NFFT / 2);
-int k_start = (u >= NFFT) ? ((u - NFFT) / HOP + 1) : 0;
-int k_end = u / HOP;
-if (k_end >= int(F)) k_end = int(F) - 1;
-
-float num = 0.0f;
-float den = 0.0f;
-uint ch_base = ch * F * uint(NFFT);
-for (int k = k_start; k <= k_end; ++k) {
-    int tau = u - k * HOP;
-    if (tau >= 0 && tau < NFFT) {
-        float w = window[tau];
-        float y = frames[ch_base + uint(k) * uint(NFFT) + uint(tau)];
-        num += y * w;
-        den += w * w;
-    }
-}
-out[s * C + ch] = (den > 1e-11f) ? (num / den) : 0.0f;
-"#;
-
-fn snake_kernel() -> Result<&'static MetalKernel> {
-    static K: OnceLock<MetalKernel> = OnceLock::new();
-    if let Some(k) = K.get() {
-        return Ok(k);
-    }
-    let created = MetalKernel::new(
-        "ace_music_snake_per_frequency_v1",
-        &["x", "alpha", "inv_beta"],
-        &["out"],
-        SNAKE_KERNEL_SRC,
-        "",
-    )?;
-    Ok(K.get_or_init(|| created))
-}
-
 fn interleave_kernel() -> Result<&'static MetalKernel> {
     static K: OnceLock<MetalKernel> = OnceLock::new();
     if let Some(k) = K.get() {
@@ -130,16 +82,16 @@ fn interleave_kernel() -> Result<&'static MetalKernel> {
     Ok(K.get_or_init(|| created))
 }
 
-fn istft_ola_kernel() -> Result<&'static MetalKernel> {
+fn snake_kernel() -> Result<&'static MetalKernel> {
     static K: OnceLock<MetalKernel> = OnceLock::new();
     if let Some(k) = K.get() {
         return Ok(k);
     }
     let created = MetalKernel::new(
-        "ace_music_istft_overlap_add_v1",
-        &["frames", "window"],
+        "ace_music_snake_per_frequency_v1",
+        &["x", "alpha", "inv_beta"],
         &["out"],
-        ISTFT_OLA_KERNEL_SRC,
+        SNAKE_KERNEL_SRC,
         "",
     )?;
     Ok(K.get_or_init(|| created))
@@ -522,10 +474,11 @@ impl AceMusicAudioDecoder {
             .transpose_axes(&[0, 1, 3, 2]);
         let z = self.pre_split_block.forward(&z)?;
         let halves = ops::split(&z, 2, -1);
-        let left = self.decode_branch(&halves[0])?;
-        let right = self.decode_branch(&halves[1])?;
-        // Each branch has shape [1, T*4, 2048, 2]; concat on batch -> [2, T*4, 2048, 2].
-        let stereo = ops::concatenate_axis(&[&left, &right], 0).as_dtype(Dtype::Float32.as_i32());
+        // Batch stereo L/R into [2, T, 8, 512] so both channels share every GPU launch.
+        let lr_batch = ops::concatenate_axis(&[&halves[0], &halves[1]], 0);
+        let stereo = self
+            .decode_branch(&lr_batch)?
+            .as_dtype(Dtype::Float32.as_i32());
 
         let n_stft_frames = stereo.dim(1);
         let n_bins = stereo.dim(2); // 2048
@@ -546,6 +499,7 @@ impl AceMusicAudioDecoder {
             self.config.hop_size,
             out_len,
         )
+        .map_err(|e| MusicError::Decoder(format!("ISTFT overlap-add failed: {e}")))
     }
 
     fn decode_branch(&self, z_in: &Array) -> Result<Array> {
@@ -615,33 +569,6 @@ fn interleave_frequency_phases(
         [total, 1, 1],
         [256, 1, 1],
         &[("ST", TemplateArg::Int(s_t)), ("SF", TemplateArg::Int(s_f))],
-    )?;
-    Ok(outs.into_iter().next().expect("1 output"))
-}
-
-fn istft_overlap_add(
-    frames: &Array,
-    window: &Array,
-    nfft: i32,
-    hop: i32,
-    out_len: i32,
-) -> Result<Array> {
-    let ch = frames.dim(0);
-    let out_shape = [out_len, ch];
-    if out_len <= 0 {
-        return Ok(Array::zeros_f32(&out_shape));
-    }
-    let kernel = istft_ola_kernel()?;
-    let outs = kernel.call(
-        &[frames, window],
-        &[(&out_shape, Dtype::Float32)],
-        [out_len, ch, 1],
-        [256, 1, 1],
-        &[
-            ("NFFT", TemplateArg::Int(nfft)),
-            ("HOP", TemplateArg::Int(hop)),
-            ("OUT_LEN", TemplateArg::Int(out_len)),
-        ],
     )?;
     Ok(outs.into_iter().next().expect("1 output"))
 }
@@ -727,25 +654,10 @@ fn complex_from_real_imag(re: &Array, im: &Array) -> Result<Array> {
 }
 
 fn load_safetensors_all(path: &Path) -> Result<HashMap<String, Array>> {
-    let mut f = File::open(path)?;
-    let mut len_buf = [0u8; 8];
-    f.read_exact(&mut len_buf)?;
-    let hdr_len = u64::from_le_bytes(len_buf) as usize;
-    let mut hdr = vec![0u8; hdr_len];
-    f.read_exact(&mut hdr)?;
-    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&hdr)?;
     let path_str = path.to_string_lossy();
-    let mut out = HashMap::with_capacity(map.len());
-    for key in map.keys() {
-        if key == "__metadata__" {
-            continue;
-        }
-        let arr = Array::try_load_safetensors(&path_str, key).map_err(|e| {
-            MusicError::Decoder(format!("load tensor `{key}` from {}: {e}", path.display()))
-        })?;
-        out.insert(key.clone(), arr);
-    }
-    Ok(out)
+    let entries = try_load_safetensors_shard(&path_str)
+        .map_err(|e| MusicError::Decoder(format!("load shard {}: {e}", path.display())))?;
+    Ok(entries.into_iter().collect())
 }
 
 fn periodic_hann_window(n: usize) -> Vec<f32> {
@@ -910,5 +822,125 @@ mod tests {
                 s[2 * i + 1]
             );
         }
+    }
+
+    #[test]
+    fn snake_per_frequency_uses_precise_sin_and_supports_batch_2() {
+        // Test large arguments where fast metal::sin degrades vs metal::precise::sin.
+        let x_vals = [
+            1000.0f32, -500.25, 0.3, 1234.5, 2000.75, -1500.0, 0.0, 777.125,
+        ];
+        let alpha_vals = [1.25f32, 0.75];
+        let inv_beta_vals = [0.5f32, 2.0];
+        let x = Array::from_f32_slice(&x_vals, &[2, 2, 2, 1]);
+        let alpha = Array::from_f32_slice(&alpha_vals, &[2]);
+        let inv_beta = Array::from_f32_slice(&inv_beta_vals, &[2]);
+        let out = snake_2d_per_freq(&x, &alpha, &inv_beta).unwrap();
+        out.eval();
+        let got = out.as_slice::<f32>();
+        for (idx, &g) in got.iter().enumerate() {
+            let f = idx % 2;
+            let xv = x_vals[idx] as f64;
+            let s = (xv * alpha_vals[f] as f64).sin();
+            let want = (xv + s * s * inv_beta_vals[f] as f64) as f32;
+            assert!(
+                (g - want).abs() < 1e-3,
+                "snake mismatch at {idx}: got {g} want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn decoder_batch_2_stereo_matches_separate_branches() {
+        let mut weights = HashMap::new();
+        let c_in = 4i32;
+        let c_out = 4i32;
+        let f_in = 3i32;
+        let stride = (2, 2);
+        weights.insert("b.act.alpha".into(), Array::ones(&[f_in], Dtype::Float32));
+        weights.insert(
+            "b.act.inverse_beta".into(),
+            Array::ones(&[f_in], Dtype::Float32),
+        );
+        weights.insert(
+            "b.conv1.weight".into(),
+            Array::from_f32_slice(
+                &(0..(c_out * 3 * 3 * c_in))
+                    .map(|i| ((i as f32) * 0.11).sin() * 0.2)
+                    .collect::<Vec<_>>(),
+                &[c_out, 3, 3, c_in],
+            ),
+        );
+        weights.insert(
+            "b.conv1.bias".into(),
+            Array::zeros(&[c_out], Dtype::Float32),
+        );
+        weights.insert(
+            "b.transposed_conv.weight".into(),
+            Array::from_f32_slice(
+                &(0..(c_out * 4 * 4 * c_out))
+                    .map(|i| ((i as f32) * 0.07).cos() * 0.2)
+                    .collect::<Vec<_>>(),
+                &[c_out, 4, 4, c_out],
+            ),
+        );
+        weights.insert(
+            "b.transposed_conv.bias".into(),
+            Array::zeros(&[c_out], Dtype::Float32),
+        );
+        weights.insert(
+            "b.projection.weight".into(),
+            Array::from_f32_slice(
+                &(0..(c_out * c_in))
+                    .map(|i| ((i as f32) * 0.19).sin() * 0.2)
+                    .collect::<Vec<_>>(),
+                &[c_out, c_in],
+            ),
+        );
+        weights.insert(
+            "b.projection.bias".into(),
+            Array::zeros(&[c_out], Dtype::Float32),
+        );
+
+        let block = DecoderBlock2d::load("b", stride, &mut weights, false).unwrap();
+        let l = Array::from_f32_slice(
+            &(0..(2 * f_in * c_in))
+                .map(|i| ((i as f32) * 0.23).sin())
+                .collect::<Vec<_>>(),
+            &[1, 2, f_in, c_in],
+        );
+        let r = Array::from_f32_slice(
+            &(0..(2 * f_in * c_in))
+                .map(|i| ((i as f32) * 0.31).cos())
+                .collect::<Vec<_>>(),
+            &[1, 2, f_in, c_in],
+        );
+        let out_l = block.forward(&l).unwrap();
+        let out_r = block.forward(&r).unwrap();
+        let seq = ops::concatenate_axis(&[&out_l, &out_r], 0);
+        let batched = block.forward(&ops::concatenate_axis(&[&l, &r], 0)).unwrap();
+        seq.eval();
+        batched.eval();
+        assert_eq!(batched.shape(), seq.shape());
+        for (i, (&a, &b)) in batched
+            .as_slice::<f32>()
+            .iter()
+            .zip(seq.as_slice::<f32>())
+            .enumerate()
+        {
+            assert!((a - b).abs() < 1e-5, "batch-2 mismatch at {i}: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn load_safetensors_all_rejects_unbounded_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bogus.safetensors");
+        // Advertise a 10 GiB header on a 16-byte file.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(10u64 << 30).to_le_bytes());
+        bytes.extend_from_slice(b"{}      ");
+        std::fs::write(&path, bytes).unwrap();
+        assert!(load_safetensors_all(&path).is_err());
     }
 }

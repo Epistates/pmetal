@@ -230,15 +230,24 @@ impl TransformerLayer {
         })
     }
 
-    /// `x` `[batch, n, hidden]` at positions `0..n`, under `mask`.
-    fn forward(&self, x: &Array, c: &CodecEncoderConfig, mask: &Array) -> Array {
+    /// `x` `[batch, n, hidden]` at positions `offset..offset + n`, attending
+    /// over optional `cache` (last `sliding_window - 1` RoPE-rotated K/V pairs)
+    /// under `mask`.
+    fn forward_cached(
+        &self,
+        x: &Array,
+        c: &CodecEncoderConfig,
+        offset: i32,
+        cache: &mut Option<(Array, Array)>,
+        mask: &Array,
+    ) -> Array {
         let (batch, n) = (x.dim(0), x.dim(1));
         let heads = c.num_attention_heads;
         let split = |t: Array| {
             t.reshape(&[batch, n, heads, c.head_dim])
                 .transpose_axes(&[0, 2, 1, 3])
         };
-        let rope = |t: &Array| fast::rope(t, c.head_dim, false, c.rope_theta, 1.0, 0);
+        let rope = |t: &Array| fast::rope(t, c.head_dim, false, c.rope_theta, 1.0, offset);
         let h = x.layer_norm(
             Some(&self.input_norm.0),
             Some(&self.input_norm.1),
@@ -247,10 +256,25 @@ impl TransformerLayer {
         let q = rope(&split(self.q_proj.forward(&h)));
         let k = rope(&split(self.k_proj.forward(&h)));
         let v = split(self.v_proj.forward(&h));
+        let (keys, values) = match cache.take() {
+            Some((pk, pv)) => (
+                ops::concatenate_axis(&[&pk, &k], 2),
+                ops::concatenate_axis(&[&pv, &v], 2),
+            ),
+            None => (k, v),
+        };
         let scale = (c.head_dim as f32).powf(-0.5);
-        let attn = fast::scaled_dot_product_attention_masked(&q, &k, &v, scale, Some(mask))
+        let attn = fast::scaled_dot_product_attention_masked(&q, &keys, &values, scale, Some(mask))
             .transpose_axes(&[0, 2, 1, 3])
             .reshape(&[batch, n, heads * c.head_dim]);
+        let keep = (c.sliding_window - 1).max(0).min(keys.dim(2));
+        if keep > 0 {
+            let total_k = keys.dim(2);
+            *cache = Some((
+                ops::slice_axis(&keys, 2, total_k - keep, total_k),
+                ops::slice_axis(&values, 2, total_k - keep, total_k),
+            ));
+        }
         let x = x.add(&self.o_proj.forward(&attn).multiply(&self.attn_scale));
         let h = x.layer_norm(Some(&self.post_norm.0), Some(&self.post_norm.1), c.norm_eps);
         let h = self.fc2.forward(&nn::gelu(&self.fc1.forward(&h)));
@@ -437,14 +461,23 @@ impl Qwen3TtsCodecEncoder {
         Self::from_state_dict(config, encoder).map(Some)
     }
 
-    /// The codes of mono 24 kHz `audio`: `[frames][books]`, one frame per
-    /// [`SAMPLES_PER_FRAME`] samples in the release (the last frame whole),
-    /// `books` of the semantic and acoustic codebooks in that order.
-    pub fn encode(&self, audio: &[f32], books: usize) -> Result<Vec<Vec<u32>>> {
-        let c = &self.config;
-        if audio.is_empty() {
-            return Ok(Vec::new());
+    /// Exact causal left receptive field (in audio samples) of the SEANet
+    /// convolution stack (`stem` -> `stages` -> `last`).
+    fn conv_left_context_samples(&self) -> usize {
+        let mut rf = (self.last.kernel - 1).max(0) as usize;
+        for (blocks, down) in self.stages.iter().rev() {
+            rf = rf * (down.stride.max(1) as usize) + (down.kernel - down.stride).max(0) as usize;
+            for block in blocks.iter().rev() {
+                rf += (block.widen.kernel - 1).max(0) as usize;
+                rf += (block.narrow.kernel - 1).max(0) as usize;
+            }
         }
+        rf = rf * (self.stem.stride.max(1) as usize)
+            + (self.stem.kernel - self.stem.stride).max(0) as usize;
+        rf
+    }
+
+    fn run_conv_stack(&self, audio: &[f32]) -> Result<Array> {
         let x = Array::from_f32_slice(audio, &[1, audio.len() as i32, 1]);
         let mut h = self.stem.forward(&x)?;
         for (blocks, down) in &self.stages {
@@ -453,28 +486,159 @@ impl Qwen3TtsCodecEncoder {
             }
             h = down.forward(&elu(&h))?;
         }
-        h = self.last.forward(&elu(&h))?;
-        let mask = window_mask(h.dim(1), 0, c.sliding_window).as_dtype(h.dtype());
-        for layer in &self.transformer {
-            h = layer.forward(&h, c, &mask);
-        }
-        let h = self.downsample.forward(&h)?;
+        self.last.forward(&elu(&h))
+    }
+
+    fn quantize_chunk(&self, h: &Array, books: usize) -> Result<Vec<Vec<u32>>> {
+        let c = &self.config;
         let frames = h.dim(1);
-        let h = h.reshape(&[frames, c.hidden_size]);
-        let semantic_books = c.num_semantic_quantizers as usize;
-        let mut codes = self.semantic.encode(&h, books.min(semantic_books));
-        if books > semantic_books {
-            codes.extend(self.acoustic.encode(&h, books - semantic_books));
+        if frames == 0 {
+            return Ok(Vec::new());
         }
-        let codes = ops::stack_axis(&codes, 1).as_dtype(Dtype::Uint32);
-        let flat = codes.as_slice::<u32>();
-        // Samples a frame spans: the stages' strides, then the downsampling's 2.
-        let per_frame = c.upsampling_ratios.iter().product::<i32>() as usize * 2;
-        let kept = audio.len().div_ceil(per_frame).min(frames as usize);
-        let per_frame = codes.dim(1) as usize;
-        Ok(flat[..kept * per_frame]
-            .chunks(per_frame)
-            .map(<[u32]>::to_vec)
-            .collect())
+        let flat_h = h.reshape(&[frames, c.hidden_size]);
+        let semantic_books = c.num_semantic_quantizers as usize;
+        let mut codes = self.semantic.encode(&flat_h, books.min(semantic_books));
+        if books > semantic_books {
+            codes.extend(self.acoustic.encode(&flat_h, books - semantic_books));
+        }
+        let stacked = ops::stack_axis(&codes, 1).as_dtype(Dtype::Uint32);
+        let width = stacked.dim(1) as usize;
+        let flat = stacked.as_slice::<u32>();
+        Ok(flat.chunks(width).map(<[u32]>::to_vec).collect())
+    }
+
+    /// Encode mono 24 kHz `audio` with an explicit transformer chunk size
+    /// (in pre-downsample frames). Chunked passes carry exact causal conv
+    /// context and sliding-window KV caches so output matches a single pass
+    /// while keeping memory bounded on long recordings.
+    pub fn encode_chunked(
+        &self,
+        audio: &[f32],
+        books: usize,
+        chunk_frames: usize,
+    ) -> Result<Vec<Vec<u32>>> {
+        let c = &self.config;
+        if audio.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stack_stride = c.upsampling_ratios.iter().product::<i32>().max(1) as usize;
+        let per_frame = stack_stride * 2;
+        let total_pre_frames = audio.len().div_ceil(stack_stride);
+        let kept = audio.len().div_ceil(per_frame);
+
+        // Ensure chunk size is an even positive number so the stride-2 downsample
+        // convolution aligns cleanly across chunk boundaries.
+        let step = chunk_frames.max(2) & !1;
+        if total_pre_frames <= step {
+            let mut h = self.run_conv_stack(audio)?;
+            let mask = window_mask(h.dim(1), 0, c.sliding_window).as_dtype(h.dtype());
+            for layer in &self.transformer {
+                h = layer.forward_cached(&h, c, 0, &mut None, &mask);
+            }
+            let h = self.downsample.forward(&h)?;
+            let mut codes = self.quantize_chunk(&h, books)?;
+            codes.truncate(kept.min(codes.len()));
+            return Ok(codes);
+        }
+
+        let left_frames = self.conv_left_context_samples().div_ceil(stack_stride);
+        let ds_pad = (self.downsample.kernel - self.downsample.stride).max(0) as usize;
+        let mut caches: Vec<Option<(Array, Array)>> = vec![None; self.transformer.len()];
+        let mut ds_tail: Option<Array> = None;
+        let mut all_codes: Vec<Vec<u32>> = Vec::with_capacity(kept);
+
+        let mut frame_pos = 0usize;
+        while frame_pos < total_pre_frames {
+            let is_last = frame_pos + step >= total_pre_frames;
+            let frame_end = total_pre_frames.min(frame_pos + step);
+            let ctx_start_frame = frame_pos.saturating_sub(left_frames);
+            let drop_frames = (frame_pos - ctx_start_frame) as i32;
+
+            let sample_start = ctx_start_frame * stack_stride;
+            let sample_end = if is_last {
+                audio.len()
+            } else {
+                (frame_end * stack_stride).min(audio.len())
+            };
+            let h_full = self.run_conv_stack(&audio[sample_start..sample_end])?;
+            let valid_len = (frame_end - frame_pos) as i32;
+            let mut h = if drop_frames > 0 {
+                let end_idx = (drop_frames + valid_len).min(h_full.dim(1));
+                ops::slice_axis(&h_full, 1, drop_frames, end_idx)
+            } else if h_full.dim(1) > valid_len {
+                ops::slice_axis(&h_full, 1, 0, valid_len)
+            } else {
+                h_full
+            };
+            let n = h.dim(1);
+            let cached = caches
+                .first()
+                .and_then(|opt| opt.as_ref().map(|(k, _)| k.dim(2)))
+                .unwrap_or(0);
+            let mask = window_mask(n, cached, c.sliding_window).as_dtype(h.dtype());
+            for (layer, cache) in self.transformer.iter().zip(&mut caches) {
+                h = layer.forward_cached(&h, c, frame_pos as i32, cache, &mask);
+            }
+            h.eval();
+
+            // Causal stride-2 downsample: first chunk uses edge replicate padding;
+            // subsequent chunks prepend the exact previous `ds_pad` frames.
+            let ds_out = if let Some(prev) = ds_tail.take() {
+                let combined = ops::concatenate_axis(&[&prev, &h], 1);
+                let out_arr = if is_last {
+                    let len = combined.dim(1);
+                    let k = self.downsample.kernel;
+                    let s = self.downsample.stride;
+                    let out_frames = (len - k + s - 1).div_euclid(s) + 1;
+                    let extra = (out_frames - 1) * s + k - len;
+                    let padded = if extra > 0 {
+                        let mode = if self.downsample.replicate {
+                            ops::PadMode::Edge
+                        } else {
+                            ops::PadMode::Constant
+                        };
+                        ops::pad(&combined, &[(0, 0), (0, extra), (0, 0)], Some(mode), None)
+                    } else {
+                        combined
+                    };
+                    self.downsample.conv.forward(&padded)?
+                } else {
+                    self.downsample.conv.forward(&combined)?
+                };
+                if !is_last && ds_pad > 0 {
+                    let t_len = h.dim(1);
+                    let keep = (ds_pad as i32).min(t_len);
+                    let tail = ops::slice_axis(&h, 1, t_len - keep, t_len);
+                    tail.eval();
+                    ds_tail = Some(tail);
+                }
+                out_arr
+            } else {
+                if !is_last && ds_pad > 0 {
+                    let t_len = h.dim(1);
+                    let keep = (ds_pad as i32).min(t_len);
+                    let tail = ops::slice_axis(&h, 1, t_len - keep, t_len);
+                    tail.eval();
+                    ds_tail = Some(tail);
+                }
+                self.downsample.forward(&h)?
+            };
+            let chunk_codes = self.quantize_chunk(&ds_out, books)?;
+            all_codes.extend(chunk_codes);
+            frame_pos = frame_end;
+        }
+        all_codes.truncate(kept.min(all_codes.len()));
+        Ok(all_codes)
+    }
+
+    /// The codes of mono 24 kHz `audio`: `[frames][books]`, one frame per
+    /// [`SAMPLES_PER_FRAME`] samples in the release (the last frame whole),
+    /// `books` of the semantic and acoustic codebooks in that order.
+    ///
+    /// Automatically chunks recordings longer than `sliding_window` frames so
+    /// transformer attention memory stays bounded.
+    pub fn encode(&self, audio: &[f32], books: usize) -> Result<Vec<Vec<u32>>> {
+        let chunk = self.config.sliding_window.max(2) as usize;
+        self.encode_chunked(audio, books, chunk)
     }
 }

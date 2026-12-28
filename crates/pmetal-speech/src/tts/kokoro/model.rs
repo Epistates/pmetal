@@ -4,48 +4,52 @@
 //! Uses channels-last [`pmetal_vocoder::nn::{Conv1d, ConvTranspose1d, StateDict, overlap_add}`]
 //! so both `weight_v`/`weight_g` and fused `weight` checkpoints load identically.
 
+use pmetal_runtime::CompiledFn;
 use pmetal_runtime::compat::nn::{self, Linear};
 use pmetal_runtime::compat::{Array, Dtype, ops, random};
-use pmetal_vocoder::nn::{Conv1d, Conv1dConfig, ConvTranspose1d, StateDict, overlap_add};
+use pmetal_vocoder::audio::{PadMode, StftConfig, Window, istft, stft};
+use pmetal_vocoder::nn::{Conv1d, Conv1dConfig, ConvTranspose1d, StateDict};
+use std::sync::Mutex;
 
 use super::config::{IstftNetConfig, KokoroConfig, PlbertConfig};
 use crate::error::{Result, SpeechError};
 
-fn cast_f32(arr: &Array) -> Array {
-    if arr.dtype() == Dtype::Float32 {
+fn cast_dtype(arr: &Array, dtype: Dtype) -> Array {
+    if arr.dtype() == dtype {
         arr.clone()
     } else {
-        arr.as_dtype(Dtype::Float32.as_i32())
+        arr.as_dtype(dtype.as_i32())
     }
 }
 
-fn take_f32(sd: &mut StateDict, key: &str) -> Result<Array> {
+fn cast_f32(arr: &Array) -> Array {
+    cast_dtype(arr, Dtype::Float32)
+}
+
+/// Take a weight preserving checkpoint precision (e.g. `Bfloat16` or `Float32`).
+fn take_weight(sd: &mut StateDict, key: &str) -> Result<Array> {
     sd.take(key)
-        .map(|a| {
-            let f = cast_f32(&a);
-            f.eval();
-            f
+        .inspect(|a| {
+            a.eval();
         })
         .map_err(|_| SpeechError::Load(format!("Kokoro checkpoint missing '{key}'")))
 }
 
-fn take_opt_f32(sd: &mut StateDict, key: &str) -> Option<Array> {
+fn take_opt_weight(sd: &mut StateDict, key: &str) -> Option<Array> {
     sd.contains(key)
         .then(|| sd.take(key).ok())
         .flatten()
-        .map(|a| {
-            let f = cast_f32(&a);
-            f.eval();
-            f
+        .inspect(|a| {
+            a.eval();
         })
 }
 
 fn load_linear(sd: &mut StateDict, prefix: &str, with_bias: bool) -> Result<Linear> {
-    let w = take_f32(sd, &format!("{prefix}.weight"))?;
+    let w = take_weight(sd, &format!("{prefix}.weight"))?;
     let b = if with_bias {
-        Some(take_f32(sd, &format!("{prefix}.bias"))?)
+        Some(take_weight(sd, &format!("{prefix}.bias"))?)
     } else {
-        take_opt_f32(sd, &format!("{prefix}.bias"))
+        take_opt_weight(sd, &format!("{prefix}.bias"))
     };
     Ok(Linear::from_weight(w, b))
 }
@@ -77,28 +81,35 @@ fn load_conv1d(
 }
 
 fn layer_norm_1d(x: &Array, gamma: &Array, beta: &Array, eps: f32) -> Array {
+    let out_dtype = x.dtype();
     let xf = cast_f32(x);
     let mean = xf.mean_axis(-1, true);
     let diff = xf.subtract(&mean);
     let var = diff.square().mean_axis(-1, true);
     let inv = var.add(&Array::from_f32(eps)).sqrt();
-    diff.divide(&inv).multiply(gamma).add(beta)
+    cast_dtype(&diff.divide(&inv), out_dtype)
+        .multiply(&cast_dtype(gamma, out_dtype))
+        .add(&cast_dtype(beta, out_dtype))
 }
 
 fn leaky_relu(x: &Array, slope: f32) -> Array {
+    let dt = x.dtype();
+    let neg_one = cast_dtype(&Array::from_f32(-1.0), dt);
+    let neg_slope = cast_dtype(&Array::from_f32(-slope), dt);
     let pos = nn::relu(x);
-    let neg = nn::relu(&x.multiply(&Array::from_f32(-1.0))).multiply(&Array::from_f32(-slope));
+    let neg = nn::relu(&x.multiply(&neg_one)).multiply(&neg_slope);
     pos.add(&neg)
 }
 
 /// Plain InstanceNorm1d along time (`axis = 1`) for `[B, T, C]`, no affine params.
 fn instance_norm_time(x: &Array, eps: f32) -> Array {
+    let out_dtype = x.dtype();
     let xf = cast_f32(x);
     let mean = xf.mean_axis(1, true);
     let diff = xf.subtract(&mean);
     let var = diff.square().mean_axis(1, true);
     let inv = var.add(&Array::from_f32(eps)).sqrt();
-    diff.divide(&inv)
+    cast_dtype(&diff.divide(&inv), out_dtype)
 }
 
 #[derive(Debug)]
@@ -115,12 +126,14 @@ impl AdaIn1d {
 
     /// `x`: `[B, T, C]`, `style`: `[B, style_dim]` -> `[B, T, C]`.
     fn forward(&self, x: &Array, style: &Array) -> Array {
-        let h = self.fc.forward(style);
+        let dt = self.fc.weight.value.dtype();
+        let h = self.fc.forward(&cast_dtype(style, dt));
         let c = x.dim(2);
         let gamma = ops::slice_axis(&h, 1, 0, c).reshape(&[-1, 1, c]);
         let beta = ops::slice_axis(&h, 1, c, 2 * c).reshape(&[-1, 1, c]);
-        let norm = instance_norm_time(x, 1e-5);
-        norm.multiply(&gamma.add(&Array::from_f32(1.0))).add(&beta)
+        let norm = cast_dtype(&instance_norm_time(x, 1e-5), dt);
+        let one = cast_dtype(&Array::from_f32(1.0), dt);
+        norm.multiply(&gamma.add(&one)).add(&beta)
     }
 }
 
@@ -137,7 +150,8 @@ impl AdaLayerNorm {
     }
 
     fn forward(&self, x: &Array, style: &Array) -> Array {
-        let h = self.fc.forward(style);
+        let dt = self.fc.weight.value.dtype();
+        let h = self.fc.forward(&cast_dtype(style, dt));
         let c = x.dim(2);
         let gamma = ops::slice_axis(&h, 1, 0, c).reshape(&[-1, 1, c]);
         let beta = ops::slice_axis(&h, 1, c, 2 * c).reshape(&[-1, 1, c]);
@@ -146,63 +160,120 @@ impl AdaLayerNorm {
         let diff = xf.subtract(&mean);
         let var = diff.square().mean_axis(-1, true);
         let inv = var.add(&Array::from_f32(1e-5)).sqrt();
-        diff.divide(&inv)
-            .multiply(&gamma.add(&Array::from_f32(1.0)))
-            .add(&beta)
+        let norm = cast_dtype(&diff.divide(&inv), dt);
+        let one = cast_dtype(&Array::from_f32(1.0), dt);
+        norm.multiply(&gamma.add(&one)).add(&beta)
     }
 }
 
-#[derive(Debug)]
 struct LstmLayer {
-    w_ih: Array,
-    w_hh: Array,
-    b_ih: Array,
-    b_hh: Array,
+    w_ih_t: Array,
+    w_hh_t: Array,
+    b_sum: Array,
     reverse: bool,
+    step_fn: Mutex<Option<CompiledFn>>,
+}
+
+impl std::fmt::Debug for LstmLayer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LstmLayer")
+            .field("w_ih_t", &self.w_ih_t.shape())
+            .field("w_hh_t", &self.w_hh_t.shape())
+            .field("reverse", &self.reverse)
+            .finish()
+    }
 }
 
 impl LstmLayer {
     fn load(sd: &mut StateDict, prefix: &str, layer_idx: usize, reverse: bool) -> Result<Self> {
         let suffix = if reverse { "_reverse" } else { "" };
+        let w_ih = take_weight(sd, &format!("{prefix}.weight_ih_l{layer_idx}{suffix}"))?;
+        let w_hh = take_weight(sd, &format!("{prefix}.weight_hh_l{layer_idx}{suffix}"))?;
+        let b_ih = take_weight(sd, &format!("{prefix}.bias_ih_l{layer_idx}{suffix}"))?;
+        let b_hh = take_weight(sd, &format!("{prefix}.bias_hh_l{layer_idx}{suffix}"))?;
+        let w_ih_t = w_ih.transpose_axes(&[1, 0]);
+        let w_hh_t = w_hh.transpose_axes(&[1, 0]);
+        let b_sum = b_ih.add(&b_hh);
+        w_ih_t.eval();
+        w_hh_t.eval();
+        b_sum.eval();
         Ok(Self {
-            w_ih: take_f32(sd, &format!("{prefix}.weight_ih_l{layer_idx}{suffix}"))?,
-            w_hh: take_f32(sd, &format!("{prefix}.weight_hh_l{layer_idx}{suffix}"))?,
-            b_ih: take_f32(sd, &format!("{prefix}.bias_ih_l{layer_idx}{suffix}"))?,
-            b_hh: take_f32(sd, &format!("{prefix}.bias_hh_l{layer_idx}{suffix}"))?,
+            w_ih_t,
+            w_hh_t,
+            b_sum,
             reverse,
+            step_fn: Mutex::new(None),
         })
     }
 
+    fn lstm_step_eager(xt: &Array, h: &Array, c: &Array, w_hh_t: &Array) -> (Array, Array) {
+        let b = xt.dim(0);
+        let h_dim = w_hh_t.dim(0);
+        let gates = xt.add(&h.matmul(w_hh_t));
+        let i_g = ops::sigmoid(&ops::slice_axis(&gates, 1, 0, h_dim));
+        let f_g = ops::sigmoid(&ops::slice_axis(&gates, 1, h_dim, 2 * h_dim));
+        let g_g = ops::tanh(&ops::slice_axis(&gates, 1, 2 * h_dim, 3 * h_dim));
+        let o_g = ops::sigmoid(&ops::slice_axis(&gates, 1, 3 * h_dim, 4 * h_dim));
+        let new_c = f_g.multiply(c).add(&i_g.multiply(&g_g));
+        let new_h = o_g.multiply(&ops::tanh(&new_c));
+        let _ = b;
+        (new_h, new_c)
+    }
+
     fn forward(&self, x: &Array) -> Array {
+        let dt = self.w_ih_t.dtype();
+        let x = cast_dtype(x, dt);
         let b = x.dim(0);
         let t = x.dim(1);
-        let h_dim = self.w_hh.dim(1);
-        let w_ih_t = self.w_ih.transpose_axes(&[1, 0]);
-        let w_hh_t = self.w_hh.transpose_axes(&[1, 0]);
-        let x_proj = x.matmul(&w_ih_t).add(&self.b_ih).add(&self.b_hh);
+        let h_dim = self.w_hh_t.dim(0);
+        let x_proj = x.matmul(&self.w_ih_t).add(&self.b_sum);
 
-        let mut h = Array::zeros(&[b, h_dim], Dtype::Float32.as_i32());
-        let mut c = Array::zeros(&[b, h_dim], Dtype::Float32.as_i32());
+        let mut h = Array::zeros(&[b, h_dim], dt.as_i32());
+        let mut c = Array::zeros(&[b, h_dim], dt.as_i32());
         let mut seq_out = Vec::with_capacity(t as usize);
 
-        let range: Vec<i32> = if self.reverse {
-            (0..t).rev().collect()
-        } else {
-            (0..t).collect()
+        let mut guard = self.step_fn.lock().ok();
+        let mut compiled_opt = guard.as_mut().and_then(|slot| {
+            if slot.is_none() {
+                **slot = CompiledFn::new(2, false, |inputs| {
+                    let (nh, nc) =
+                        Self::lstm_step_eager(&inputs[0], &inputs[1], &inputs[2], &inputs[3]);
+                    vec![nh, nc]
+                })
+                .ok();
+            }
+            slot.as_mut()
+        });
+
+        let mut step_once = |xt: &Array, h: &Array, c: &Array| -> (Array, Array) {
+            if let Some(ref mut cf) = compiled_opt
+                && let Ok(mut outs) = cf.call(&[xt, h, c, &self.w_hh_t])
+                && outs.len() == 2
+            {
+                let nc = outs.pop().unwrap_or_else(|| c.clone());
+                let nh = outs.pop().unwrap_or_else(|| h.clone());
+                return (nh, nc);
+            }
+            Self::lstm_step_eager(xt, h, c, &self.w_hh_t)
         };
-        for step in range {
-            let xt = ops::slice_axis(&x_proj, 1, step, step + 1).reshape(&[b, 4 * h_dim]);
-            let gates = xt.add(&h.matmul(&w_hh_t));
-            let i_g = ops::sigmoid(&ops::slice_axis(&gates, 1, 0, h_dim));
-            let f_g = ops::sigmoid(&ops::slice_axis(&gates, 1, h_dim, 2 * h_dim));
-            let g_g = ops::tanh(&ops::slice_axis(&gates, 1, 2 * h_dim, 3 * h_dim));
-            let o_g = ops::sigmoid(&ops::slice_axis(&gates, 1, 3 * h_dim, 4 * h_dim));
-            c = f_g.multiply(&c).add(&i_g.multiply(&g_g));
-            h = o_g.multiply(&ops::tanh(&c));
-            seq_out.push(h.reshape(&[b, 1, h_dim]));
-        }
+
         if self.reverse {
+            for step in (0..t).rev() {
+                let xt = ops::slice_axis(&x_proj, 1, step, step + 1).reshape(&[b, 4 * h_dim]);
+                let (nh, nc) = step_once(&xt, &h, &c);
+                h = nh;
+                c = nc;
+                seq_out.push(h.reshape(&[b, 1, h_dim]));
+            }
             seq_out.reverse();
+        } else {
+            for step in 0..t {
+                let xt = ops::slice_axis(&x_proj, 1, step, step + 1).reshape(&[b, 4 * h_dim]);
+                let (nh, nc) = step_once(&xt, &h, &c);
+                h = nh;
+                c = nc;
+                seq_out.push(h.reshape(&[b, 1, h_dim]));
+            }
         }
         let refs: Vec<&Array> = seq_out.iter().collect();
         ops::concatenate_axis(&refs, 1)
@@ -262,23 +333,23 @@ struct AlbertEncoder {
 impl AlbertEncoder {
     fn load(sd: &mut StateDict, cfg: &PlbertConfig, hidden_dim: usize) -> Result<Self> {
         let _ = (hidden_dim,);
-        let word_emb = take_f32(sd, "bert.embeddings.word_embeddings.weight")?;
-        let pos_emb = take_f32(sd, "bert.embeddings.position_embeddings.weight")?;
-        let type_emb = take_f32(sd, "bert.embeddings.token_type_embeddings.weight")?;
-        let emb_ln_w = take_f32(sd, "bert.embeddings.LayerNorm.weight")?;
-        let emb_ln_b = take_f32(sd, "bert.embeddings.LayerNorm.bias")?;
+        let word_emb = take_weight(sd, "bert.embeddings.word_embeddings.weight")?;
+        let pos_emb = take_weight(sd, "bert.embeddings.position_embeddings.weight")?;
+        let type_emb = take_weight(sd, "bert.embeddings.token_type_embeddings.weight")?;
+        let emb_ln_w = take_weight(sd, "bert.embeddings.LayerNorm.weight")?;
+        let emb_ln_b = take_weight(sd, "bert.embeddings.LayerNorm.bias")?;
         let emb_map = load_linear(sd, "bert.encoder.embedding_hidden_mapping_in", true)?;
         let lp = "bert.encoder.albert_layer_groups.0.albert_layers.0";
         let q = load_linear(sd, &format!("{lp}.attention.query"), true)?;
         let k = load_linear(sd, &format!("{lp}.attention.key"), true)?;
         let v = load_linear(sd, &format!("{lp}.attention.value"), true)?;
         let dense = load_linear(sd, &format!("{lp}.attention.dense"), true)?;
-        let attn_ln_w = take_f32(sd, &format!("{lp}.attention.LayerNorm.weight"))?;
-        let attn_ln_b = take_f32(sd, &format!("{lp}.attention.LayerNorm.bias"))?;
+        let attn_ln_w = take_weight(sd, &format!("{lp}.attention.LayerNorm.weight"))?;
+        let attn_ln_b = take_weight(sd, &format!("{lp}.attention.LayerNorm.bias"))?;
         let ffn = load_linear(sd, &format!("{lp}.ffn"), true)?;
         let ffn_out = load_linear(sd, &format!("{lp}.ffn_output"), true)?;
-        let ffn_ln_w = take_f32(sd, &format!("{lp}.full_layer_layer_norm.weight"))?;
-        let ffn_ln_b = take_f32(sd, &format!("{lp}.full_layer_layer_norm.bias"))?;
+        let ffn_ln_w = take_weight(sd, &format!("{lp}.full_layer_layer_norm.weight"))?;
+        let ffn_ln_b = take_weight(sd, &format!("{lp}.full_layer_layer_norm.bias"))?;
         let bert_enc = load_linear(sd, "bert_encoder", true)?;
         Ok(Self {
             word_emb,
@@ -363,7 +434,7 @@ struct TextEncoderBlock {
 
 impl TextEncoderBlock {
     fn load(sd: &mut StateDict, cfg: &KokoroConfig) -> Result<Self> {
-        let embedding = take_f32(sd, "text_encoder.embedding.weight")?;
+        let embedding = take_weight(sd, "text_encoder.embedding.weight")?;
         let mut convs = Vec::with_capacity(cfg.n_layer);
         for i in 0..cfg.n_layer {
             let conv = load_conv1d(
@@ -377,8 +448,8 @@ impl TextEncoderBlock {
                 1,
                 true,
             )?;
-            let gamma = take_f32(sd, &format!("text_encoder.cnn.{i}.1.gamma"))?;
-            let beta = take_f32(sd, &format!("text_encoder.cnn.{i}.1.beta"))?;
+            let gamma = take_weight(sd, &format!("text_encoder.cnn.{i}.1.gamma"))?;
+            let beta = take_weight(sd, &format!("text_encoder.cnn.{i}.1.beta"))?;
             convs.push((conv, gamma, beta));
         }
         let lstm = BiLstm::load(sd, "text_encoder.lstm", 1)?;
@@ -649,11 +720,11 @@ impl AdaResBlock {
             adain1.push(AdaIn1d::load(sd, &format!("{prefix}.adain1.{i}"))?);
             adain2.push(AdaIn1d::load(sd, &format!("{prefix}.adain2.{i}"))?);
             alpha1.push(
-                take_f32(sd, &format!("{prefix}.alpha1.{i}"))
+                take_weight(sd, &format!("{prefix}.alpha1.{i}"))
                     .map(|a| a.reshape(&[1, 1, channels as i32]))?,
             );
             alpha2.push(
-                take_f32(sd, &format!("{prefix}.alpha2.{i}"))
+                take_weight(sd, &format!("{prefix}.alpha2.{i}"))
                     .map(|a| a.reshape(&[1, 1, channels as i32]))?,
             );
         }
@@ -859,52 +930,36 @@ impl DecoderVocoder {
         sine.add(&noise)
     }
 
-    fn istft_reconstruct(&self, spec_mag: &Array, spec_phase: &Array) -> Array {
+    fn istft_reconstruct(&self, spec_mag: &Array, spec_phase: &Array) -> Result<Array> {
         let n = self.istft_cfg.gen_istft_n_fft as i32;
         let hop = self.istft_cfg.gen_istft_hop_size as i32;
-        let freqs = (n / 2 + 1) as usize;
-        let mag = ops::exp(&ops::minimum(spec_mag, &Array::from_f32(11.5)));
-        let phase = ops::sin(spec_phase);
-        let re = mag.multiply(&ops::cos(&phase));
-        let im = mag.multiply(&phase);
+        let mag_f32 = cast_f32(spec_mag);
+        let phase_f32 = cast_f32(spec_phase);
+        let mag = ops::exp(&ops::minimum(&mag_f32, &Array::from_f32(11.5)));
+        let phase = ops::sin(&phase_f32);
+        let re = mag.multiply(&ops::cos(&phase)); // [1, frames, freqs]
+        let im = mag.multiply(&phase); // [1, frames, freqs]
 
-        // Inverse RFFT basis: [freqs, n]
-        let mut cos_w = vec![0.0f32; freqs * (n as usize)];
-        let mut sin_w = vec![0.0f32; freqs * (n as usize)];
-        for k in 0..freqs {
-            let mult = if k == 0 || (n % 2 == 0 && k == freqs - 1) {
-                1.0 / (n as f64)
-            } else {
-                2.0 / (n as f64)
-            };
-            for t in 0..n as usize {
-                let ang = 2.0 * std::f64::consts::PI * ((k * t) as f64) / (n as f64);
-                cos_w[k * (n as usize) + t] = (mult * ang.cos()) as f32;
-                sin_w[k * (n as usize) + t] = (-mult * ang.sin()) as f32;
-            }
-        }
-        let cos_mat = Array::from_f32_slice(&cos_w, &[freqs as i32, n]);
-        let sin_mat = Array::from_f32_slice(&sin_w, &[freqs as i32, n]);
-        let time = re.matmul(&cos_mat).subtract(&im.matmul(&sin_mat));
-
-        // Periodic Hann window
-        let win_vec: Vec<f32> = (0..n as usize)
-            .map(|i| {
-                0.5 * (1.0 - (2.0 * std::f64::consts::PI * (i as f64) / (n as f64)).cos()) as f32
-            })
-            .collect();
-        let win = Array::from_f32_slice(&win_vec, &[1, 1, n]);
-        let frames = time.dim(1);
-        let windowed = time.multiply(&win).reshape(&[1, frames, n, 1]);
-        let signal = overlap_add(&windowed, hop).reshape(&[-1]);
-
-        let win_sq = win.multiply(&win).reshape(&[1, 1, n, 1]);
-        let win_sq = ops::broadcast_to(&win_sq, &[1, frames, n, 1]);
-        let env = ops::maximum(
-            &overlap_add(&win_sq, hop).reshape(&[-1]),
-            &Array::from_f32(1e-8),
-        );
-        signal.divide(&env)
+        let batch = re.dim(0);
+        let frames = re.dim(1);
+        let freqs = re.dim(2);
+        // Pack [batch, freqs, frames] complex64 and reuse `pmetal_vocoder::audio::istft`
+        // (fused Metal overlap-add kernel).
+        let re_t = re.transpose_axes(&[0, 2, 1]);
+        let im_t = im.transpose_axes(&[0, 2, 1]);
+        let complex = ops::stack_axis(&[re_t, im_t], -1)
+            .reshape(&[batch, freqs, frames * 2])
+            .view(Dtype::Complex64);
+        let stft_cfg = StftConfig {
+            n_fft: n,
+            hop_length: hop,
+            win_length: Some(n),
+            center: false,
+            pad_mode: PadMode::Zeros,
+            window: Window::Hann,
+        };
+        let out = istft(&complex, &stft_cfg, None)?;
+        Ok(out.reshape(&[-1]))
     }
 
     fn forward(&self, asr: &Array, f0: &Array, n_amp: &Array, s_acoustic: &Array) -> Result<Array> {
@@ -978,7 +1033,7 @@ impl DecoderVocoder {
         let spec_out = self.conv_post.forward(&gx)?;
         let mag = ops::slice_axis(&spec_out, 2, 0, n_bins);
         let phase = ops::slice_axis(&spec_out, 2, n_bins, 2 * n_bins);
-        Ok(self.istft_reconstruct(&mag, &phase))
+        self.istft_reconstruct(&mag, &phase)
     }
 }
 
@@ -1014,73 +1069,61 @@ fn atan2_mlx(y: &Array, x: &Array) -> Array {
     ops::where_fn(&neg_y, &zero.subtract(&r), &r)
 }
 
-/// Real windowed DFT/STFT magnitude and phase `[1, target_frames, 2 * (n_fft / 2 + 1)]`.
-///
-/// Uses a periodic Hann window centered at hop boundaries and real cosine/sine
-/// DFT basis matrices via existing MLX ops.
+/// Real windowed STFT magnitude and phase `[1, target_frames, 2 * (n_fft / 2 + 1)]`,
+/// reusing [`pmetal_vocoder::audio::stft`] (no CPU gather index buffers).
 pub(crate) fn compute_stft_mag_phase(
     waveform: &Array,
     n_fft: usize,
     hop: usize,
     target_frames: usize,
 ) -> Array {
-    let n = n_fft.max(2);
-    let hop = hop.max(1);
-    let frames = target_frames.max(1);
+    let n = n_fft.max(2) as i32;
+    let hop = hop.max(1) as i32;
+    let frames = target_frames.max(1) as i32;
     let n_bins = n / 2 + 1;
 
-    let flat = cast_f32(&waveform.reshape(&[-1]));
-    let sig_len = flat.dim(0).max(0) as usize;
-    let pad_left = n / 2;
-    let needed = (frames - 1) * hop + n;
-    let pad_right = needed.saturating_sub(pad_left + sig_len);
-    let padded = if pad_left > 0 || pad_right > 0 {
-        ops::pad(
-            &flat,
-            &[(pad_left as i32, pad_right as i32)],
-            None,
-            Some(0.0),
-        )
-    } else {
-        flat
+    let mut flat = cast_f32(&waveform.reshape(&[-1]));
+    let min_len = ((frames - 1) * hop + 1).max(n);
+    if flat.dim(0) < min_len {
+        flat = ops::pad(&flat, &[(0, min_len - flat.dim(0))], None, Some(0.0));
+    }
+    let stft_cfg = StftConfig {
+        n_fft: n,
+        hop_length: hop,
+        win_length: Some(n),
+        center: true,
+        pad_mode: PadMode::Zeros,
+        window: Window::Hann,
     };
-
-    // Frame gather indices `[frames * n]`.
-    let mut indices = Vec::with_capacity(frames * n);
-    for f in 0..frames {
-        let base = f * hop;
-        for t in 0..n {
-            indices.push((base + t) as i32);
+    let spec = match stft(&flat, &stft_cfg) {
+        Ok(s) => s,
+        Err(_) => {
+            return ops::zeros(&[1, frames, 2 * n_bins], Dtype::Float32);
         }
-    }
-    let idx_arr = Array::from_slice(&indices, &[(frames * n) as i32]);
-    let framed = ops::take_axis(&padded, &idx_arr, 0).reshape(&[1, frames as i32, n as i32]);
-
-    // Periodic Hann window `[1, 1, n]`.
-    let win_vec: Vec<f32> = (0..n)
-        .map(|i| 0.5 * (1.0 - (2.0 * std::f64::consts::PI * (i as f64) / (n as f64)).cos()) as f32)
-        .collect();
-    let win = Array::from_f32_slice(&win_vec, &[1, 1, n as i32]);
-    let windowed = framed.multiply(&win);
-
-    // Real forward DFT basis `[n, n_bins]`.
-    let mut cos_w = vec![0.0f32; n * n_bins];
-    let mut sin_w = vec![0.0f32; n * n_bins];
-    for t in 0..n {
-        for k in 0..n_bins {
-            let ang = 2.0 * std::f64::consts::PI * ((k * t) as f64) / (n as f64);
-            cos_w[t * n_bins + k] = ang.cos() as f32;
-            sin_w[t * n_bins + k] = (-ang.sin()) as f32;
-        }
-    }
-    let cos_mat = Array::from_f32_slice(&cos_w, &[n as i32, n_bins as i32]);
-    let sin_mat = Array::from_f32_slice(&sin_w, &[n as i32, n_bins as i32]);
-
-    let re = windowed.matmul(&cos_mat);
-    let im = windowed.matmul(&sin_mat);
+    };
+    // Complex [n_bins, got_frames] -> [got_frames, n_bins, 2] float32.
+    let got_frames = spec.dim(1);
+    let ri = spec
+        .view(Dtype::Float32)
+        .reshape(&[n_bins, got_frames, 2])
+        .transpose_axes(&[1, 0, 2]);
+    let parts = ops::split(&ri, 2, -1);
+    let re = parts[0].reshape(&[got_frames, n_bins]);
+    let im = parts[1].reshape(&[got_frames, n_bins]);
     let mag = ops::sqrt(&re.square().add(&im.square()).add(&Array::from_f32(1e-12)));
     let phase = atan2_mlx(&im, &re);
-    ops::concatenate_axis(&[&mag, &phase], 2)
+    let mut combined = ops::concatenate_axis(&[&mag, &phase], 1); // [got_frames, 2 * n_bins]
+    if got_frames > frames {
+        combined = ops::slice_axis(&combined, 0, 0, frames);
+    } else if got_frames < frames {
+        combined = ops::pad(
+            &combined,
+            &[(0, frames - got_frames), (0, 0)],
+            None,
+            Some(0.0),
+        );
+    }
+    combined.reshape(&[1, frames, 2 * n_bins])
 }
 
 /// Complete Kokoro-82M acoustic + vocoder synthesis graph.
@@ -1153,9 +1196,11 @@ impl KokoroModel {
         let t_enc = self.text_encoder.forward(&ids)?;
         let aligned_asr = t_enc.take_axis(&idx_arr, 1);
 
-        let pcm = self
-            .decoder
-            .forward(&aligned_asr, &f0, &n_amp, &s_acoustic)?;
+        let pcm = cast_f32(
+            &self
+                .decoder
+                .forward(&aligned_asr, &f0, &n_amp, &s_acoustic)?,
+        );
         pcm.eval();
         Ok(pcm.as_slice::<f32>().to_vec())
     }
@@ -1200,6 +1245,74 @@ mod tests {
         // Phase values must be finite and within [-pi, pi].
         for &p in phase.as_slice::<f32>() {
             assert!(p.is_finite() && p.abs() <= std::f32::consts::PI + 1e-4);
+        }
+    }
+
+    #[test]
+    fn take_weight_preserves_bf16_and_compiled_lstm_matches_eager() {
+        let mut map = std::collections::HashMap::new();
+        let bf16 = Array::ones(&[4, 4], Dtype::Bfloat16.as_i32());
+        map.insert("w".to_string(), bf16);
+        let mut sd = StateDict::new(map);
+        let loaded = take_weight(&mut sd, "w").unwrap();
+        assert_eq!(loaded.dtype(), Dtype::Bfloat16);
+
+        let in_f = 4i32;
+        let h_f = 3i32;
+        let mut lmap = std::collections::HashMap::new();
+        let w_ih = Array::from_f32_slice(
+            &(0..(4 * h_f * in_f))
+                .map(|i| ((i as f32) * 0.13).sin() * 0.2)
+                .collect::<Vec<_>>(),
+            &[4 * h_f, in_f],
+        );
+        let w_hh = Array::from_f32_slice(
+            &(0..(4 * h_f * h_f))
+                .map(|i| ((i as f32) * 0.17).cos() * 0.2)
+                .collect::<Vec<_>>(),
+            &[4 * h_f, h_f],
+        );
+        let b_ih = Array::from_f32_slice(&vec![0.05f32; (4 * h_f) as usize], &[4 * h_f]);
+        let b_hh = Array::from_f32_slice(&vec![-0.02f32; (4 * h_f) as usize], &[4 * h_f]);
+        lmap.insert("lstm.weight_ih_l0".into(), w_ih.clone());
+        lmap.insert("lstm.weight_hh_l0".into(), w_hh.clone());
+        lmap.insert("lstm.bias_ih_l0".into(), b_ih.clone());
+        lmap.insert("lstm.bias_hh_l0".into(), b_hh.clone());
+
+        let layer = LstmLayer::load(&mut StateDict::new(lmap), "lstm", 0, false).unwrap();
+        let x = Array::from_f32_slice(
+            &(0..(2 * 5 * in_f))
+                .map(|i| ((i as f32) * 0.3).sin())
+                .collect::<Vec<_>>(),
+            &[2, 5, in_f],
+        );
+        let y_compiled = layer.forward(&x);
+        y_compiled.eval();
+
+        // Reference eager forward.
+        let x_proj = x
+            .matmul(&w_ih.transpose_axes(&[1, 0]))
+            .add(&b_ih)
+            .add(&b_hh);
+        let mut h = Array::zeros(&[2, h_f], Dtype::Float32.as_i32());
+        let mut c = Array::zeros(&[2, h_f], Dtype::Float32.as_i32());
+        let mut outs = Vec::new();
+        for t in 0..5 {
+            let xt = ops::slice_axis(&x_proj, 1, t, t + 1).reshape(&[2, 4 * h_f]);
+            let (nh, nc) = LstmLayer::lstm_step_eager(&xt, &h, &c, &w_hh.transpose_axes(&[1, 0]));
+            h = nh;
+            c = nc;
+            outs.push(h.reshape(&[2, 1, h_f]));
+        }
+        let refs: Vec<&Array> = outs.iter().collect();
+        let y_eager = ops::concatenate_axis(&refs, 1);
+        y_eager.eval();
+        for (&a, &b) in y_compiled
+            .as_slice::<f32>()
+            .iter()
+            .zip(y_eager.as_slice::<f32>())
+        {
+            assert!((a - b).abs() < 1e-5, "compiled {a} vs eager {b}");
         }
     }
 }

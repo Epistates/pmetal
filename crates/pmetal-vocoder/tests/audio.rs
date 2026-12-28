@@ -250,3 +250,60 @@ fn mel_front_end_frame_count_is_samples_over_hop() {
     let mel = front_end.forward(&wav).unwrap();
     assert_eq!(mel.dim(2), 6000 / 256);
 }
+
+#[test]
+fn frame_signal_matches_gather_for_aligned_and_non_aligned_hops() {
+    use pmetal_vocoder::audio::{frame_signal, istft_overlap_add};
+
+    let data: Vec<f32> = (0..120).map(|i| (i as f32) * 0.25 - 5.0).collect();
+    let sig = Array::from_f32_slice(&data, &[2, 60]);
+
+    for (len, hop, frames) in [(16, 4, 12), (10, 4, 13), (8, 8, 7)] {
+        let got = frame_signal(&sig, len, hop, frames).unwrap();
+        assert_eq!(got.shape(), &[2, frames, len]);
+        let vals = to_vec(&got);
+        for b in 0..2usize {
+            for f in 0..frames as usize {
+                for j in 0..len as usize {
+                    let expected = data[b * 60 + f * (hop as usize) + j];
+                    let actual = vals[(b * (frames as usize) + f) * (len as usize) + j];
+                    assert!(
+                        (actual - expected).abs() < 1e-6,
+                        "len={len} hop={hop} b={b} f={f} j={j}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Fused Metal ISTFT overlap-add reconstructs constant stereo signal.
+    let nfft = 64usize;
+    let hop = 16usize;
+    let frames = 12usize;
+    let out_len = frames * hop;
+    let win = to_vec(&hann_window(nfft as i32, true).unwrap());
+    let win_arr = Array::from_f32_slice(&win, &[nfft as i32]);
+    let mut fdata = vec![0.0f32; 2 * frames * nfft];
+    for f in 0..frames {
+        for tau in 0..nfft {
+            fdata[f * nfft + tau] = 0.25 * win[tau];
+            fdata[(frames + f) * nfft + tau] = -0.5 * win[tau];
+        }
+    }
+    let farr = Array::from_f32_slice(&fdata, &[2, frames as i32, nfft as i32]);
+    let ola = istft_overlap_add(&farr, &win_arr, nfft as i32, hop as i32, out_len as i32).unwrap();
+    assert_eq!(ola.shape(), &[out_len as i32, 2]);
+    let ov = to_vec(&ola);
+    for i in 0..out_len {
+        assert!(
+            (ov[2 * i] - 0.25).abs() < 1e-4,
+            "left at {i}: {}",
+            ov[2 * i]
+        );
+        assert!(
+            (ov[2 * i + 1] + 0.5).abs() < 1e-4,
+            "right at {i}: {}",
+            ov[2 * i + 1]
+        );
+    }
+}

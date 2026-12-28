@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use pmetal_hub::{DownloadOptions, download_ace_music_model, verify_model_dir};
 use pmetal_runtime::compat::Array;
-use pmetal_vocoder::audio::to_pcm16;
+use pmetal_vocoder::audio::{to_pcm16, write_wav_pcm16_interleaved};
 
 use crate::config::{MusicPipelineConfig, MusicPrecision, MusicRequest};
 use crate::contract::{DitCondition, PlanMetadata};
@@ -87,13 +87,14 @@ impl MusicReport {
     }
 
     /// Encode `pcm_i16` into a complete RIFF/WAVE 16-bit PCM byte buffer.
-    pub fn to_wav_bytes(&self) -> Vec<u8> {
+    pub fn to_wav_bytes(&self) -> Result<Vec<u8>> {
         write_wav_pcm16_interleaved(&self.pcm_i16, self.sample_rate, self.channels)
+            .map_err(|e| MusicError::Pipeline(format!("encode WAV failed: {e}")))
     }
 
     /// Write the generated audio as a WAV file to `path`.
     pub fn write_wav(&self, path: impl AsRef<Path>) -> Result<()> {
-        let wav = self.to_wav_bytes();
+        let wav = self.to_wav_bytes()?;
         std::fs::write(path, wav)?;
         Ok(())
     }
@@ -425,12 +426,6 @@ fn compose_staged(
                 let mut timeline = MusicTimeline::new(request.redo, request.seed);
                 timeline.push_tokens(&stage_result.music_tokens);
                 timeline.finish();
-                let noop = |lat: &Array, _start: usize| {
-                    Ok(Array::zeros_f32(&[
-                        lat.dim(0) * crate::timeline::SAMPLES_PER_FRAME as i32,
-                        2,
-                    ]))
-                };
                 while let Some(spec) = timeline.next_window() {
                     let seed = timeline.window_seed();
                     let ref_lat = timeline.reference(&spec)?;
@@ -447,7 +442,7 @@ fn compose_staged(
                         false,
                         request.fixed_window,
                     )?;
-                    let _ = timeline.accept(&spec, &win_lat, &noop)?;
+                    timeline.accept_latent(&spec, &win_lat)?;
                 }
                 timeline
                     .take_latent()
@@ -576,31 +571,4 @@ fn resolve_lm_dir(root: &Path, preferred: MusicPrecision) -> Result<PathBuf> {
         "no ACE-Music LM directory found under {}",
         root.display()
     )))
-}
-
-fn write_wav_pcm16_interleaved(samples: &[i16], sample_rate: u32, channels: u16) -> Vec<u8> {
-    let ch = u32::from(channels.max(1));
-    let block_align = channels.max(1) * 2;
-    let byte_rate = sample_rate * ch * 2;
-    let data_bytes = samples.len() * 2;
-    let data_len = u32::try_from(data_bytes).expect("WAV payload exceeds 4 GiB RIFF limit");
-    let riff_size = data_len + 36;
-
-    let mut out = Vec::with_capacity(44 + data_bytes);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_size.to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    out.extend_from_slice(&channels.max(1).to_le_bytes());
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&block_align.to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
-    for &sample in samples {
-        out.extend_from_slice(&sample.to_le_bytes());
-    }
-    out
 }
