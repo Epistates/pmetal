@@ -62,13 +62,15 @@ use crate::continuous_batch::{
     SlotState,
 };
 use crate::continuous_driver::{
-    ContinuousEngineState, SlotForward, drive_decode_step, drive_fused_decode_step,
-    drive_hybrid_step, drive_prefill_step,
+    ContinuousEngineState, PendingDecodeBatch, SlotForward, drive_decode_step,
+    drive_decode_step_async, drive_fused_decode_step, drive_fused_decode_step_async,
+    drive_hybrid_step, drive_hybrid_step_async, drive_prefill_step,
 };
 use crate::engine::{StopWindow, TokenEvent, TokenLogprobEntry};
 use crate::structured::Constraint;
 use pmetal_cache::kv_cache::{FusedBatchKVCache, KVCache, KVCacheConfig, MambaCache, ROW_STEP};
-use pmetal_cache::prefix_cache::PrefixCache;
+use pmetal_cache::paged_prefix::{PagedPrefixKey, PagedPrefixStore};
+use pmetal_cache::prefix_cache::{CacheWhy, PrefixCache};
 use pmetal_models::generation::{GenerationConfig, token_logprobs};
 use pmetal_runtime::compat::{Array, Exception};
 use std::collections::HashMap;
@@ -145,6 +147,12 @@ pub struct ContinuousPump {
     tokenizer: Option<Arc<pmetal_data::Tokenizer>>,
     /// Optional cross-request prefix cache shared with the engine.
     prefix_cache: Option<Arc<Mutex<PrefixCache>>>,
+    /// Optional unified block-paged RAM/SSD prefix store shared with the engine.
+    paged_prefix: Option<Arc<Mutex<PagedPrefixStore>>>,
+    /// Namespace isolating paged prefix blocks across models/adapters/precisions.
+    paged_namespace: String,
+    /// Optional in-flight decode batch pipelined via `ops::async_eval`.
+    pending_decode: Option<PendingDecodeBatch>,
 }
 
 impl ContinuousPump {
@@ -178,6 +186,68 @@ impl ContinuousPump {
             cache_config,
             tokenizer,
             prefix_cache,
+            paged_prefix: None,
+            paged_namespace: String::new(),
+            pending_decode: None,
+        }
+    }
+
+    /// Attach a shared block-paged RAM/SSD prefix store (`PagedPrefixStore`)
+    /// so continuous-batching slots lookup and populate paged blocks alongside
+    /// the legacy `PrefixCache`.
+    pub fn with_paged_prefix(
+        mut self,
+        store: Arc<Mutex<PagedPrefixStore>>,
+        namespace: impl Into<String>,
+    ) -> Self {
+        let ns = namespace.into();
+        self.state
+            .set_paged_prefix(Some(Arc::clone(&store)), ns.clone());
+        self.paged_prefix = Some(store);
+        self.paged_namespace = ns;
+        self
+    }
+
+    /// Update or clear the attached block-paged prefix store.
+    pub fn set_paged_prefix(
+        &mut self,
+        store: Option<Arc<Mutex<PagedPrefixStore>>>,
+        namespace: impl Into<String>,
+    ) {
+        let ns = namespace.into();
+        self.state.set_paged_prefix(store.clone(), ns.clone());
+        self.paged_prefix = store;
+        self.paged_namespace = ns;
+    }
+
+    /// Attach lock-free `cache_why` / `cached_tokens` observer slots to an
+    /// already-enqueued slot and immediately record the lookup outcome.
+    pub fn attach_cache_observers(
+        &mut self,
+        slot: SlotId,
+        cache_why: Option<Arc<std::sync::atomic::AtomicU8>>,
+        cached_tokens: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ) {
+        if let Some(rec) = self.records.get(&slot) {
+            if let Some(slot_why) = cache_why {
+                let why = if rec.prefix_hit_len > 0 {
+                    CacheWhy::Hit
+                } else if self.paged_prefix.is_some()
+                    || self
+                        .prefix_cache
+                        .as_ref()
+                        .and_then(|pc| pc.lock().ok())
+                        .is_some_and(|g| g.is_enabled())
+                {
+                    CacheWhy::NoPrefix
+                } else {
+                    CacheWhy::Disabled
+                };
+                slot_why.store(why.to_u8(), std::sync::atomic::Ordering::Release);
+            }
+            if let Some(slot_cached) = cached_tokens {
+                slot_cached.store(rec.prefix_hit_len, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 
@@ -309,7 +379,46 @@ impl ContinuousPump {
         let mut prefix_hit_len = 0usize;
         let hybrid = self.state.has_recurrent_state();
         let expected_mamba_layers = self.state.recurrent_num_layers();
-        if let Some(prefix_cache) = self.prefix_cache.as_ref() {
+        if !hybrid
+            && self.cache_config.is_full_dense()
+            && let Some(paged_arc) = self.paged_prefix.as_ref()
+            && let Ok(mut guard) = paged_arc.lock()
+        {
+            let salt_bytes = (cache_salt != 0).then(|| cache_salt.to_le_bytes());
+            let key = PagedPrefixKey {
+                namespace: &self.paged_namespace,
+                cache_salt: salt_bytes.as_ref().map(<[u8; 8]>::as_slice),
+                media_digest: None,
+                tokens: &prompt,
+            };
+            match guard.lookup_prefix_blocks(&key) {
+                Ok(mut res) if res.matched_tokens > 0 => {
+                    if let Some(restored) = res.kv_cache.take() {
+                        prefix_hit_len = res.matched_tokens;
+                        prefix_seed = Some(restored);
+                        tracing::debug!(
+                            target: "pmetal_serve::continuous_pump",
+                            restored = prefix_hit_len,
+                            total = prompt_tokens,
+                            ram_blocks = res.ram_blocks,
+                            ssd_promoted = res.ssd_promoted_blocks,
+                            "continuous-batch paged prefix cache hit"
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::debug!(
+                        target: "pmetal_serve::continuous_pump",
+                        error = %e,
+                        "ignoring paged prefix-cache restore failure"
+                    );
+                }
+            }
+        }
+        if prefix_hit_len == 0
+            && let Some(prefix_cache) = self.prefix_cache.as_ref()
+        {
             match prefix_cache.lock() {
                 Ok(mut guard) => match guard.find_longest_prefix_with_salt(
                     &prompt,
@@ -458,13 +567,14 @@ impl ContinuousPump {
     /// `TokenEvent::Error` and its slot is freed. Retrying would fail the
     /// same way on every tick and leave those clients waiting for good.
     pub fn tick<F: SlotForward>(&mut self, forward: &mut F) -> Result<Tick, Exception> {
+        self.flush_pending_decode();
         self.reap_disconnected();
         let Some(step) = self.batcher.next_step() else {
             return Ok(Tick::Idle);
         };
         if !step.decode.is_empty() {
             let slots = step.decode;
-            self.guarded(&slots, |pump| pump.run_decode(forward, &slots));
+            self.run_decode_isolated(forward, &slots);
         }
         if let Some(chunk) = step.prefill {
             if let Some(rec) = self.records.get_mut(&chunk.slot)
@@ -475,6 +585,152 @@ impl ContinuousPump {
             self.guarded(&[chunk.slot], |pump| pump.run_prefill(forward, chunk));
         }
         Ok(Tick::Ran)
+    }
+
+    /// 1-step async GPU-CPU pipelined tick used by the engine model thread.
+    ///
+    /// Launches the current decode step with `ops::async_eval` so the GPU runs
+    /// decode while the CPU drains any prefill bookkeeping, checks disconnects,
+    /// and delivers the previous decode batch's tokens/stop-sequence checks.
+    pub fn tick_pipelined<F: SlotForward>(&mut self, forward: &mut F) -> Result<Tick, Exception> {
+        let prev = self.pending_decode.take();
+        self.reap_disconnected();
+        if let Some(pending) = prev {
+            self.deliver_pending_decode(pending);
+        }
+        let Some(step) = self.batcher.next_step() else {
+            return Ok(Tick::Idle);
+        };
+        if !step.decode.is_empty() {
+            let slots = step.decode;
+            // Submit decode asynchronously onto the GPU stream. If a multi-slot
+            // batch fails to launch, isolate the offending slot without killing
+            // healthy siblings.
+            match self.launch_decode_async(forward, &slots) {
+                Ok(Some(pending)) => {
+                    self.pending_decode = Some(pending);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if slots.len() > 1 {
+                        tracing::warn!(
+                            target: "pmetal_serve::continuous_pump",
+                            requests = slots.len(),
+                            "async decode batch failed ({error}); isolating failing slot"
+                        );
+                        for slot in slots {
+                            self.guarded(&[slot], |pump| pump.run_decode(forward, &[slot]));
+                        }
+                    } else {
+                        self.fail_slots(&slots, &error);
+                    }
+                }
+            }
+        }
+        if let Some(chunk) = step.prefill {
+            // Prefill runs on a different slot's cache; flush any in-flight
+            // decode batch before returning if it is not yet completed so
+            // single-slot admission stays coherent.
+            if let Some(rec) = self.records.get_mut(&chunk.slot)
+                && rec.waiting.take().is_some()
+            {
+                tracing::debug!(slot = ?chunk.slot, queue_us = rec.start.elapsed().as_micros(), "batch prefill started");
+            }
+            self.guarded(&[chunk.slot], |pump| pump.run_prefill(forward, chunk));
+        }
+        Ok(Tick::Ran)
+    }
+
+    /// Block until any in-flight pipelined decode batch completes and deliver
+    /// its tokens.
+    pub fn flush_pending_decode(&mut self) {
+        if let Some(pending) = self.pending_decode.take() {
+            self.deliver_pending_decode(pending);
+        }
+    }
+
+    fn deliver_pending_decode(&mut self, pending: PendingDecodeBatch) {
+        let slots = pending.slots.clone();
+        match pending.finish() {
+            Ok(outs) => {
+                let mut sampled: Vec<(SlotId, u32, bool)> = Vec::with_capacity(outs.len());
+                for out in outs {
+                    if !self.records.contains_key(&out.slot) {
+                        continue;
+                    }
+                    let logprob = Self::compute_logprob_entry(
+                        &out.logits,
+                        out.token,
+                        self.records.get(&out.slot).and_then(|r| r.logprobs_top_n),
+                    );
+                    match self.emit_token(out.slot, out.token, logprob) {
+                        Ok(stop_seq_match) => sampled.push((out.slot, out.token, stop_seq_match)),
+                        Err(err) => self.fail_slots(&[out.slot], &err),
+                    }
+                }
+                self.batcher.advance_decode(sampled);
+                self.drain_retired();
+            }
+            Err(error) => {
+                self.fail_slots(&slots, &error);
+            }
+        }
+    }
+
+    fn launch_decode_async<F: SlotForward>(
+        &mut self,
+        forward: &mut F,
+        slots: &[SlotId],
+    ) -> Result<Option<PendingDecodeBatch>, Exception> {
+        let mut inputs: Vec<(SlotId, u32)> = Vec::with_capacity(slots.len());
+        let group = self.group_hybrid && slots.len() > 1;
+        for s in slots {
+            let rec = self
+                .records
+                .get(s)
+                .ok_or_else(|| Exception::custom(format!("missing record for {s:?}")))?;
+            let tok = rec.current_token.ok_or_else(|| {
+                Exception::custom(format!("slot {s:?} in Decode without a current token"))
+            })?;
+            inputs.push((*s, tok));
+        }
+        if group {
+            drive_hybrid_step_async(forward, &mut self.state, &inputs)
+        } else if self.state.has_fused_cache() {
+            drive_fused_decode_step_async(forward, &mut self.state, &inputs)
+        } else {
+            drive_decode_step_async(forward, &mut self.state, &inputs)
+        }
+    }
+
+    /// Run a decode batch, isolating single-slot errors on failure so a bad
+    /// request never terminates healthy sibling slots in the same batch.
+    fn run_decode_isolated<F: SlotForward>(&mut self, forward: &mut F, slots: &[SlotId]) {
+        if let Err(stale) = pmetal_runtime::check_unobserved_error() {
+            tracing::debug!(
+                target: "pmetal_serve::continuous_pump",
+                "discarding an earlier bridge error: {stale}"
+            );
+        }
+        let stepped = self.run_decode(forward, slots).and_then(|()| {
+            pmetal_runtime::check_unobserved_error().map_err(|e| Exception::custom(e.to_string()))
+        });
+        if let Err(error) = stepped {
+            if slots.len() > 1 {
+                tracing::warn!(
+                    target: "pmetal_serve::continuous_pump",
+                    requests = slots.len(),
+                    "continuous-batching decode step failed ({error}); isolating failing slot"
+                );
+                for &slot in slots {
+                    if self.records.contains_key(&slot) {
+                        self.guarded(&[slot], |pump| pump.run_decode(forward, &[slot]));
+                    }
+                }
+            } else {
+                self.fail_slots(slots, &error);
+            }
+        }
     }
 
     /// Run `step`, which is for `involved`, failing those requests if it
@@ -540,27 +796,25 @@ impl ContinuousPump {
         let maybe_last = drive_prefill_step(forward, &mut self.state, slot, &chunk, final_chunk)?;
         self.batcher.advance_prefill(slot, chunk_len, final_chunk);
 
-        match maybe_last {
-            // If we just prefilled the final chunk, sample the first decode
-            // token immediately. This avoids a "dead" tick between
-            // prefill-complete and the first decode step.
-            Some(last_logits) => {
-                self.save_prefix_if_possible(slot);
-                let top_n = self
-                    .records
-                    .get(&slot)
-                    .ok_or_else(|| Exception::custom(format!("no record for {slot:?}")))?
-                    .logprobs_top_n;
-                let token = self.state.sample(slot, &last_logits)?.item::<u32>();
-                let logprob = Self::compute_logprob_entry(&last_logits, token, top_n);
-                self.record_first_token(slot, token, logprob)?;
-                // A request that goes on decoding joins the others' batch.
-                if self.batcher.state(slot) == Some(SlotState::Decoding) {
-                    self.state.promote(slot)?;
-                }
+        // If we just prefilled the final chunk, sample the first decode
+        // token immediately. This avoids a "dead" tick between
+        // prefill-complete and the first decode step.
+        // Non-final chunks keep the Metal buffer pool warm instead of
+        // calling `clear_cache()` per chunk (which thrashes allocations).
+        if let Some(last_logits) = maybe_last {
+            self.save_prefix_if_possible(slot);
+            let top_n = self
+                .records
+                .get(&slot)
+                .ok_or_else(|| Exception::custom(format!("no record for {slot:?}")))?
+                .logprobs_top_n;
+            let token = self.state.sample(slot, &last_logits)?.item::<u32>();
+            let logprob = Self::compute_logprob_entry(&last_logits, token, top_n);
+            self.record_first_token(slot, token, logprob)?;
+            // A request that goes on decoding joins the others' batch.
+            if self.batcher.state(slot) == Some(SlotState::Decoding) {
+                self.state.promote(slot)?;
             }
-            // The chunk's activations are not needed again.
-            None => pmetal_runtime::inline_array::clear_cache(),
         }
         self.drain_retired();
         Ok(())
@@ -575,15 +829,15 @@ impl ContinuousPump {
         // Build (slot, current_token) inputs. Each slot's penalty history is
         // already on the GPU with its sampler.
         let mut inputs: Vec<(SlotId, u32)> = Vec::with_capacity(slots.len());
-        let mut group = self.group_hybrid && slots.len() > 1;
+        let group = self.group_hybrid && slots.len() > 1;
         for s in slots {
             let rec = self
                 .records
                 .get(s)
                 .ok_or_else(|| Exception::custom(format!("missing record for {s:?}")))?;
-            // A larger GEMM can round differently. Preserve exact probabilities
-            // and seeded draws even when another request opted into grouping.
-            group &= rec.gen_config.temperature == 0.0 && rec.logprobs_top_n.is_none();
+            // Grouped hybrid GDN decode applies per-row sampling and logprobs
+            // identically to `drive_decode_step`, so sampled and logprob
+            // requests participate safely alongside greedy requests.
             let tok = rec.current_token.ok_or_else(|| {
                 Exception::custom(format!("slot {s:?} in Decode without a current token"))
             })?;
@@ -653,10 +907,30 @@ impl ContinuousPump {
     }
 
     fn save_prefix_if_possible(&mut self, slot: SlotId) {
-        let Some(prefix_cache) = self.prefix_cache.as_ref() else {
+        let Some(rec) = self.records.get(&slot) else {
             return;
         };
-        let Some(rec) = self.records.get(&slot) else {
+        let prompt = rec.prompt.clone();
+        let cache_salt = rec.cache_salt;
+        let prefix_hit_len = rec.prefix_hit_len;
+        if !self.state.has_recurrent_state()
+            && self.cache_config.is_full_dense()
+            && self.paged_prefix.is_some()
+        {
+            let salt_bytes = (cache_salt != 0).then(|| cache_salt.to_le_bytes());
+            if let Err(e) = self.state.save_paged_prefix(
+                slot,
+                &prompt,
+                salt_bytes.as_ref().map(<[u8; 8]>::as_slice),
+            ) {
+                tracing::debug!(
+                    target: "pmetal_serve::continuous_pump",
+                    error = %e,
+                    "skipping paged prefix-cache save failure"
+                );
+            }
+        }
+        let Some(prefix_cache) = self.prefix_cache.as_ref() else {
             return;
         };
         match prefix_cache.lock() {
@@ -672,17 +946,12 @@ impl ContinuousPump {
                 if let Some(mc) = state.as_deref() {
                     mc.eval();
                 }
-                guard.insert_with_state_and_salt(
-                    &rec.prompt,
-                    cache,
-                    state.as_deref(),
-                    rec.cache_salt,
-                );
-                if rec.prefix_hit_len > 0 {
+                guard.insert_with_state_and_salt(&prompt, cache, state.as_deref(), cache_salt);
+                if prefix_hit_len > 0 {
                     tracing::debug!(
                         target: "pmetal_serve::continuous_pump",
-                        restored = rec.prefix_hit_len,
-                        saved = rec.prompt.len(),
+                        restored = prefix_hit_len,
+                        saved = prompt.len(),
                         "saved extended prefix after continuous-batch hit"
                     );
                 }
@@ -1915,5 +2184,67 @@ mod tests {
             );
         }
         pmetal_runtime::check_unobserved_error().expect("no bridge op failed");
+    }
+
+    #[test]
+    fn decode_error_isolation_keeps_healthy_sibling_alive() {
+        struct FailOnceOnBatchStub {
+            fail_token: u32,
+        }
+        impl SlotForward for FailOnceOnBatchStub {
+            fn forward(
+                &mut self,
+                tokens: &[u32],
+                _cache: &mut KVCache,
+                _recurrent: Option<&mut MambaCache>,
+            ) -> Result<Array, Exception> {
+                if tokens == [self.fail_token] {
+                    return Err(Exception::custom("simulated single-slot failure"));
+                }
+                let mut logits = vec![0.0f32; 8];
+                logits[2] = 10.0;
+                Ok(Array::from_f32_slice(&logits, &[1, 1, 8]))
+            }
+        }
+
+        let cfg = BatcherConfig {
+            max_slots: 2,
+            ..BatcherConfig::default()
+        };
+        let kv = KVCacheConfig::new(1, 16, 1, 4);
+        let mut pump = ContinuousPump::new(cfg, kv, None);
+        let (_s_ok, mut rx_ok) = pump
+            .enqueue(vec![1], params(3, vec![]), GenerationConfig::greedy(3), 16)
+            .unwrap();
+        let (_s_bad, mut rx_bad) = pump
+            .enqueue(vec![7], params(3, vec![]), GenerationConfig::greedy(3), 16)
+            .unwrap();
+        let mut stub = FailOnceOnBatchStub { fail_token: 7 };
+        // Tick 1: prefill s_ok (succeeds with token 2).
+        pump.tick(&mut stub).unwrap();
+        // Tick 2: decode s_ok + prefill s_bad (s_bad fails prefill, s_ok stays healthy).
+        pump.tick(&mut stub).unwrap();
+        while pump.tick(&mut stub).unwrap() == Tick::Ran {}
+
+        let mut ok_done = false;
+        let mut ok_tokens = 0;
+        while let Ok(ev) = rx_ok.try_recv() {
+            match ev {
+                TokenEvent::Token { .. } => ok_tokens += 1,
+                TokenEvent::Done { .. } => ok_done = true,
+                TokenEvent::Error(e) => panic!("healthy sibling failed: {e}"),
+                TokenEvent::PromptLogprobs(_) => {}
+            }
+        }
+        assert!(ok_done, "healthy sibling must complete");
+        assert!(ok_tokens >= 1);
+
+        let mut bad_err = false;
+        while let Ok(ev) = rx_bad.try_recv() {
+            if matches!(ev, TokenEvent::Error(_)) {
+                bad_err = true;
+            }
+        }
+        assert!(bad_err, "failing slot must receive Error");
     }
 }

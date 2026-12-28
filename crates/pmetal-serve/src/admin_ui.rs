@@ -3,11 +3,13 @@
 //! Serves a self-contained dark-mode HTML dashboard at `GET /admin` and a
 //! secret-free JSON snapshot at `GET /admin/api/overview`.
 //!
-//! Both routes require [`crate::auth_scope::ApiKeyScope::ADMIN`] when scoped
-//! auth is enabled and enforce `SecurityPolicy::check_admin`
-//! when unauthenticated. [`AdminOverview`] deliberately omits API keys, key
-//! hashes, HMAC salts, cluster secrets, Noise PSKs, bearer tokens, and raw
-//! adapter filesystem paths.
+//! `GET /admin` serves the static HTML control-plane shell publicly so
+//! browsers can render the `<input id="adminKey">` prompt before polling
+//! `/admin/api/*`. All `/admin/api/*` routes require
+//! [`crate::auth_scope::ApiKeyScope::ADMIN`] when scoped auth is enabled and
+//! enforce `SecurityPolicy::check_admin` when unauthenticated. [`AdminOverview`]
+//! deliberately omits API keys, key hashes, HMAC salts, cluster secrets, Noise
+//! PSKs, bearer tokens, and raw adapter filesystem paths.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -470,12 +472,10 @@ pub fn build_overview(state: &AppState) -> AdminOverview {
     }
 }
 
-/// `GET /admin` — serve the embedded control plane HTML with strict headers.
-pub async fn admin_page(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Response, ServeError> {
-    state.security.check_admin(&headers)?;
+/// `GET /admin` — serve the embedded control plane HTML shell publicly with
+/// strict security headers so browsers can enter an admin key before calling
+/// authenticated `/admin/api/*` endpoints.
+pub async fn admin_page() -> Response {
     let mut response = (StatusCode::OK, ADMIN_HTML).into_response();
     let h = response.headers_mut();
     h.insert(
@@ -492,7 +492,7 @@ pub async fn admin_page(
         HeaderValue::from_static("nosniff"),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(response)
+    response
 }
 
 /// `GET /admin/api/overview` — return live JSON overview snapshot.

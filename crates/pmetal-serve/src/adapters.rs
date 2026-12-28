@@ -711,20 +711,31 @@ fn resolve_target_param_key(module: &str, params: &BTreeMap<String, &mut Array>)
             }
         }
     }
-    // Gemma1/Gemma2 models store decoder layers under `.gemma1.` / `.gemma2.`
-    // infixes internally, whereas PEFT strips those infixes on export.
+    // Gemma1/Gemma2 models store decoder layers under `layers.gemma1.N` /
+    // `layers.gemma2.N` internally (matching `pmetal_lora::peft::resolve_peft_param_key`),
+    // whereas PEFT strips those infixes on export.
     if let Some(idx) = module.find(".layers.") {
         let (prefix, rest) = module.split_at(idx);
         let rest_after_layers = &rest[".layers.".len()..];
         if let Some((layer_num, tail)) = rest_after_layers.split_once('.') {
             for infix in ["gemma1", "gemma2"] {
-                let candidate = format!("{prefix}.layers.{layer_num}.{infix}.{tail}.weight");
+                let candidate = format!("{prefix}.layers.{infix}.{layer_num}.{tail}.weight");
                 if params.contains_key(&candidate) {
                     return Some(candidate);
                 }
-                let with_model = format!("model.{prefix}.layers.{layer_num}.{infix}.{tail}.weight");
+                let with_model = format!("model.{prefix}.layers.{infix}.{layer_num}.{tail}.weight");
                 if params.contains_key(&with_model) {
                     return Some(with_model);
+                }
+                // Legacy fallback for checkpoints/tests placing infix after layer index.
+                let legacy = format!("{prefix}.layers.{layer_num}.{infix}.{tail}.weight");
+                if params.contains_key(&legacy) {
+                    return Some(legacy);
+                }
+                let legacy_model =
+                    format!("model.{prefix}.layers.{layer_num}.{infix}.{tail}.weight");
+                if params.contains_key(&legacy_model) {
+                    return Some(legacy_model);
                 }
             }
         }
@@ -750,6 +761,9 @@ struct LowRankDelta {
 /// adapter into the base model, bounding transient FP32 intermediate memory.
 const ACTIVATE_CHUNK_SIZE: usize = 8;
 
+/// Epsilon matching `pmetal_lora::peft::DORA_EPS` for DoRA row-norm stability.
+const DORA_EPS: f32 = 1e-6;
+
 impl LowRankDelta {
     fn apply_to_base_f32(&self, base_weight: &Array) -> Array {
         let f32_dtype = pmetal_runtime::compat::Dtype::Float32.as_i32();
@@ -763,8 +777,8 @@ impl LowRankDelta {
             let norm = v
                 .square()
                 .sum_axis(-1, true)
-                .add(&Array::from_f32(1e-8))
-                .sqrt();
+                .sqrt()
+                .add(&Array::from_f32(DORA_EPS));
             let mut bcast_shape = v.shape().to_vec();
             if let Some(last) = bcast_shape.last_mut() {
                 *last = 1;
@@ -918,6 +932,18 @@ impl AdapterRuntime {
                 continue;
             };
             let base_weight = &params[&param_key];
+            if param_key
+                .strip_suffix(".weight")
+                .is_some_and(|stem| params.contains_key(&format!("{stem}.scales")))
+            {
+                return Err(ServeError::invalid(
+                    "path",
+                    format!(
+                        "cannot fuse LoRA adapter into quantized base weight '{param_key}' \
+                         (use a full-precision base model for hot-swappable adapter fusion)"
+                    ),
+                ));
+            }
             let (r, expected_shape): (usize, Vec<i32>) = match (lora_a.ndim(), lora_b.ndim()) {
                 (2, 2) => {
                     let r = lora_a.dim(0) as usize;
@@ -1931,5 +1957,29 @@ mod tests {
         rt.unload_adapter("shared", &mut model, &pcache, false)
             .unwrap();
         assert!(rt.base_snapshots.is_empty());
+    }
+
+    #[test]
+    fn resolve_target_param_key_matches_gemma_infix_and_dora_eps() {
+        assert_eq!(DORA_EPS, 1e-6);
+        let mut a1 = Array::from_f32(1.0);
+        let mut a2 = Array::from_f32(2.0);
+        let mut params = BTreeMap::new();
+        params.insert(
+            "model.layers.gemma1.3.self_attn.q_proj.weight".to_owned(),
+            &mut a1,
+        );
+        params.insert(
+            "model.layers.gemma2.0.mlp.down_proj.weight".to_owned(),
+            &mut a2,
+        );
+        assert_eq!(
+            resolve_target_param_key("model.layers.3.self_attn.q_proj", &params).as_deref(),
+            Some("model.layers.gemma1.3.self_attn.q_proj.weight")
+        );
+        assert_eq!(
+            resolve_target_param_key("model.layers.0.mlp.down_proj", &params).as_deref(),
+            Some("model.layers.gemma2.0.mlp.down_proj.weight")
+        );
     }
 }

@@ -873,6 +873,9 @@ pub struct PreparedPrompt {
     cache_salt: u64,
     /// Optional lock-free observer capturing [`pmetal_cache::prefix_cache::CacheWhy::to_u8`].
     cache_why: Option<Arc<std::sync::atomic::AtomicU8>>,
+    /// Optional lock-free observer capturing the restored prefix token count
+    /// post-prefill (used by Anthropic streaming `message_start`).
+    cached_tokens: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl PreparedPrompt {
@@ -884,6 +887,7 @@ impl PreparedPrompt {
             media_digest: None,
             cache_salt: 0,
             cache_why: None,
+            cached_tokens: None,
         }
     }
 
@@ -924,6 +928,19 @@ impl PreparedPrompt {
         let slot = Arc::new(std::sync::atomic::AtomicU8::new(0));
         self.cache_why = Some(Arc::clone(&slot));
         slot
+    }
+
+    /// Attach a lock-free observer slot that receives the restored prefix token
+    /// count once prefix lookup completes (before the first output token is sent).
+    pub(crate) fn attach_cached_tokens(&mut self) -> Arc<std::sync::atomic::AtomicUsize> {
+        let slot = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        self.cached_tokens = Some(Arc::clone(&slot));
+        slot
+    }
+
+    /// Return the attached cached-token observer, if any.
+    pub(crate) fn cached_tokens_slot(&self) -> Option<Arc<std::sync::atomic::AtomicUsize>> {
+        self.cached_tokens.clone()
     }
 
     /// Whether the prompt carries images or videos. Such a prompt runs on the
@@ -1127,7 +1144,7 @@ fn continuous_step(state: &mut EngineState) -> Background {
     let mut forward = ModelForward {
         model: &mut state.model,
     };
-    let result = pump.tick(&mut forward);
+    let result = pump.tick_pipelined(&mut forward);
     state
         .continuous_depth
         .update(pump.active_slots(), pump.pending_depth());
@@ -1246,6 +1263,7 @@ struct GpuRequest {
     cache_salt: u64,
     /// Optional lock-free observer slot for `CacheWhy`.
     cache_why: Option<Arc<std::sync::atomic::AtomicU8>>,
+    cached_tokens: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 mod config;

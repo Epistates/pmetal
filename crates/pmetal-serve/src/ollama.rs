@@ -22,7 +22,7 @@ use crate::generate;
 use crate::request::{SamplingRequest, resolve_stop_sequences};
 use crate::routes::AppState;
 use crate::tools::{ParsedCall, ToolChoice, ToolPlan};
-use crate::types::ChatMessage;
+use crate::types::{ChatMessage, JsonSchemaSpec, ResponseFormat};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
@@ -101,6 +101,22 @@ impl OllamaOptions {
     }
 }
 
+/// Incoming Ollama tool call attached to an assistant history message.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OllamaToolCallIn {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub function: OllamaToolFunctionIn,
+}
+
+/// Incoming function invocation inside [`OllamaToolCallIn`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct OllamaToolFunctionIn {
+    pub name: String,
+    #[serde(default)]
+    pub arguments: Value,
+}
+
 /// Ollama chat message.
 #[derive(Debug, Clone, Deserialize)]
 pub struct OllamaMessage {
@@ -111,6 +127,10 @@ pub struct OllamaMessage {
     pub thinking: Option<String>,
     #[serde(default)]
     pub tool_name: Option<String>,
+    #[serde(default)]
+    pub images: Option<Vec<String>>,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<OllamaToolCallIn>>,
 }
 
 /// `POST /api/chat` request body.
@@ -126,6 +146,10 @@ pub struct OllamaChatRequest {
     pub tools: Option<Vec<ToolDefinition>>,
     #[serde(default)]
     pub think: Option<bool>,
+    #[serde(default)]
+    pub format: Option<Value>,
+    #[serde(default)]
+    pub keep_alive: Option<Value>,
 }
 
 /// `POST /api/generate` request body.
@@ -141,6 +165,94 @@ pub struct OllamaGenerateRequest {
     pub raw: bool,
     #[serde(default)]
     pub options: Option<OllamaOptions>,
+    #[serde(default)]
+    pub images: Option<Vec<String>>,
+    #[serde(default)]
+    pub format: Option<Value>,
+    #[serde(default)]
+    pub keep_alive: Option<Value>,
+}
+
+/// Parse Ollama's `format` field (`"json"` or a JSON Schema object) into a
+/// [`ResponseFormat`].
+pub(crate) fn parse_ollama_format(
+    format: Option<&Value>,
+) -> Result<Option<ResponseFormat>, ServeError> {
+    let Some(val) = format else {
+        return Ok(None);
+    };
+    match val {
+        Value::Null => Ok(None),
+        Value::String(s) if s.trim().is_empty() => Ok(None),
+        Value::String(s) if s.trim().eq_ignore_ascii_case("json") => {
+            Ok(Some(ResponseFormat::JsonObject))
+        }
+        Value::Object(_) => Ok(Some(ResponseFormat::JsonSchema {
+            json_schema: JsonSchemaSpec {
+                name: "ollama_format".to_owned(),
+                description: None,
+                schema: Some(val.clone()),
+                strict: Some(true),
+            },
+        })),
+        other => Err(ServeError::invalid(
+            "format",
+            format!(
+                "unsupported `format` value {other}; expected \"json\" or a JSON schema object"
+            ),
+        )),
+    }
+}
+
+/// Return `true` when Ollama's `keep_alive` asks for immediate unload (`0`,
+/// `0.0`, `"0"`, `"0s"`, `"0m"`, `"0h"`).
+pub(crate) fn is_zero_keep_alive(keep_alive: Option<&Value>) -> bool {
+    match keep_alive {
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v == 0.0),
+        Some(Value::String(s)) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "0" | "0s" | "0m" | "0h" | "0ms"
+        ),
+        _ => false,
+    }
+}
+
+fn ollama_message_to_chat(m: &OllamaMessage) -> ChatMessage {
+    let mut msg = ChatMessage::text(m.role.clone(), m.content.clone());
+    msg.reasoning_content = m.thinking.clone();
+    msg.tool_call_id = m.tool_name.clone();
+    if let Some(images) = m.images.as_ref().filter(|v| !v.is_empty()) {
+        let mut parts = Vec::with_capacity(images.len() + 1);
+        if !m.content.is_empty() {
+            parts.push(json!({ "type": "text", "text": m.content }));
+        }
+        for raw in images {
+            let trimmed = raw.trim();
+            let url = if trimmed.starts_with("data:") {
+                trimmed.to_owned()
+            } else {
+                format!("data:image/png;base64,{trimmed}")
+            };
+            parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+        }
+        msg.parts = Some(parts);
+    }
+    if let Some(calls) = m.tool_calls.as_ref().filter(|v| !v.is_empty()) {
+        msg.tool_calls = Some(
+            calls
+                .iter()
+                .map(|c| pmetal_data::chat_templates::ToolCall {
+                    id: c.id.clone(),
+                    tool_type: "function".to_owned(),
+                    function: pmetal_data::chat_templates::FunctionCall {
+                        name: c.function.name.clone(),
+                        arguments: c.function.arguments.clone(),
+                    },
+                })
+                .collect(),
+        );
+    }
+    msg
 }
 
 /// `POST /api/show` request body.
@@ -455,16 +567,9 @@ pub async fn chat(
         ));
     }
 
-    let messages: Vec<ChatMessage> = req
-        .messages
-        .iter()
-        .map(|m| {
-            let mut msg = ChatMessage::text(m.role.clone(), m.content.clone());
-            msg.reasoning_content = m.thinking.clone();
-            msg.tool_call_id = m.tool_name.clone();
-            msg
-        })
-        .collect();
+    let messages: Vec<ChatMessage> = req.messages.iter().map(ollama_message_to_chat).collect();
+    let response_format = parse_ollama_format(req.format.as_ref())?;
+    let unload_after = is_zero_keep_alive(req.keep_alive.as_ref());
 
     let tool_plan = match req.tools {
         Some(tools) if !tools.is_empty() => {
@@ -490,7 +595,7 @@ pub async fn chat(
         &kwargs,
         &sampling,
         &stops,
-        None,
+        response_format.as_ref(),
         resolved.adapter,
     )
     .await?;
@@ -511,6 +616,10 @@ pub async fn chat(
     if !req.stream {
         let collected = generate::collect(event_stream).await?;
         drop(permit);
+        drop(engine);
+        if unload_after {
+            let _ = state.unload_model(&served_model).await;
+        }
         let cache_why = crate::routes::record_cache_why_slot(&state.telemetry, &cache_why_slot);
         let mut message = json!({
             "role": "assistant",
@@ -549,6 +658,7 @@ pub async fn chat(
             permit,
             app_state: Arc::clone(&state),
             cache_why_slot,
+            unload_after,
         },
         event_stream,
     )))
@@ -572,6 +682,8 @@ pub async fn generate_text(
     let opts = req.options.unwrap_or_default();
     let stops = resolve_stop_sequences(opts.stop.as_deref(), None, &engine)?;
     let sampling = opts.to_sampling_request(engine.room_after(0).unwrap_or(0));
+    let response_format = parse_ollama_format(req.format.as_ref())?;
+    let unload_after = is_zero_keep_alive(req.keep_alive.as_ref());
 
     let mut prepared = if req.raw {
         let ids = engine.tokenize(&req.prompt)?;
@@ -583,7 +695,15 @@ pub async fn generate_text(
         {
             msgs.push(ChatMessage::text("system", sys));
         }
-        msgs.push(ChatMessage::text("user", req.prompt.clone()));
+        let user_msg = ollama_message_to_chat(&OllamaMessage {
+            role: "user".to_owned(),
+            content: req.prompt.clone(),
+            thinking: None,
+            tool_name: None,
+            images: req.images.clone(),
+            tool_calls: None,
+        });
+        msgs.push(user_msg);
         let plan = ToolPlan::none();
         generate::prepare(
             &engine,
@@ -592,7 +712,7 @@ pub async fn generate_text(
             &ChatTemplateKwargs::new(),
             &sampling,
             &stops,
-            None,
+            response_format.as_ref(),
             resolved.adapter,
         )
         .await?
@@ -610,6 +730,10 @@ pub async fn generate_text(
     if !req.stream {
         let collected = generate::collect(event_stream).await?;
         drop(permit);
+        drop(engine);
+        if unload_after {
+            let _ = state.unload_model(&served_model).await;
+        }
         let cache_why = crate::routes::record_cache_why_slot(&state.telemetry, &cache_why_slot);
         let body = ollama_done_body(
             OllamaDone {
@@ -638,6 +762,7 @@ pub async fn generate_text(
             permit,
             app_state: Arc::clone(&state),
             cache_why_slot,
+            unload_after,
         },
         event_stream,
     )))
@@ -664,6 +789,7 @@ struct NdjsonStreamMeta {
     permit: tokio::sync::OwnedSemaphorePermit,
     app_state: Arc<AppState>,
     cache_why_slot: Arc<std::sync::atomic::AtomicU8>,
+    unload_after: bool,
 }
 
 fn async_stream_ndjson(
@@ -671,6 +797,7 @@ fn async_stream_ndjson(
     events: impl futures::Stream<Item = ChoiceEvent> + Send + 'static,
 ) -> impl futures::Stream<Item = Result<String, std::io::Error>> + Send + 'static {
     let mode = meta.mode;
+    let unload_after = meta.unload_after;
     let state = (
         Box::pin(events),
         meta.model,
@@ -750,6 +877,9 @@ fn async_stream_ndjson(
                     (mode, ChoiceEvent::Done(fin)) => {
                         drop(permit);
                         crate::routes::record_cache_why_slot(&app_state.telemetry, &cache_why_slot);
+                        if unload_after {
+                            let _ = app_state.unload_model(&model).await;
+                        }
                         let (payload_key, payload_val) = match mode {
                             OllamaStreamMode::Chat => {
                                 ("message", json!({ "role": "assistant", "content": "" }))
@@ -1211,5 +1341,36 @@ mod tests {
         assert_eq!(model_footprint_bytes(&dir), 512);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ollama_format_keep_alive_and_message_parity() {
+        assert!(parse_ollama_format(None).unwrap().is_none());
+        assert!(matches!(
+            parse_ollama_format(Some(&json!("json"))).unwrap(),
+            Some(ResponseFormat::JsonObject)
+        ));
+        assert!(matches!(
+            parse_ollama_format(Some(&json!({"type": "object"}))).unwrap(),
+            Some(ResponseFormat::JsonSchema { .. })
+        ));
+        assert!(parse_ollama_format(Some(&json!("xml"))).is_err());
+
+        assert!(is_zero_keep_alive(Some(&json!(0))));
+        assert!(is_zero_keep_alive(Some(&json!("0s"))));
+        assert!(!is_zero_keep_alive(Some(&json!("5m"))));
+        assert!(!is_zero_keep_alive(None));
+
+        let msg = ollama_message_to_chat(&OllamaMessage {
+            role: "user".into(),
+            content: "describe".into(),
+            thinking: None,
+            tool_name: None,
+            images: Some(vec!["AAAA".into()]),
+            tool_calls: None,
+        });
+        let parts = msg.parts.expect("images converted to parts");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAAA");
     }
 }

@@ -103,13 +103,16 @@ pub(crate) fn start_choices(
             let (choice_params, stops) = choice_sampling(params, i);
             let rx = stream_tokens(engine, prompt, choice_params)?;
             let metrics = Arc::clone(state);
-            let assembler = Assembler::from_prompt(
+            let mut assembler = Assembler::from_prompt(
                 engine.tokenizer_arc(),
                 &prompt.input_ids,
                 stops,
                 plan.and_then(|p| p.parse.clone()),
                 plan.is_some_and(|p| p.single_call),
             );
+            if let Some(guard_cfg) = state.tool_loop_guard {
+                assembler = assembler.with_tool_loop_guard(guard_cfg);
+            }
             Ok(run_choice(rx, assembler, deadline).inspect(move |event| {
                 if let ChoiceEvent::Done(ChoiceDone {
                     metrics: Some(m), ..

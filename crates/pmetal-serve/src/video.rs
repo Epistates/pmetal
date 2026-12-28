@@ -4,15 +4,16 @@
 //! (`ModelThread`), returning encoded MP4 / GIF bytes (`"video/mp4"`, `"image/gif"`)
 //! or JSON containing base64 video data + generation metadata (`response_format: "b64_json"` or `"json"`).
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
+use pmetal_data::qwen_vl_processing::decode_image_base64_or_data_uri;
 use pmetal_models::model_thread::{ModelThread, ModelThreadStartError};
 use pmetal_video::{
     LtxVideoPipeline, VideoEvent, VideoReport, WanPipelineConfig, WanPrecision, WanRequest,
@@ -22,19 +23,59 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::oneshot;
 
-static NEXT_TEMP_VIDEO_ID: AtomicU64 = AtomicU64::new(1);
-
 struct TempVideoFile(PathBuf);
 
 impl TempVideoFile {
-    fn new(ext: &str) -> Self {
-        let id = NEXT_TEMP_VIDEO_ID.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("pmetal-video-{}-{id}.{ext}", std::process::id()));
-        Self(path)
+    /// Atomically create a uniquely named mode-`0600` temp file under
+    /// `std::env::temp_dir()` using a random UUID v4 (no predictable PID/counter
+    /// names or symlink-clobber races).
+    fn create(ext: &str) -> ServeResult<(Self, std::fs::File)> {
+        let dir = std::env::temp_dir();
+        for _ in 0..8 {
+            let path = dir.join(format!(
+                "pmetal-video-{}.{ext}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(file) => return Ok((Self(path), file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(ServeError::Internal(format!(
+                        "failed creating temporary video file: {e}"
+                    )));
+                }
+            }
+        }
+        Err(ServeError::Internal(
+            "failed to allocate unique temporary video file".into(),
+        ))
+    }
+
+    fn new(ext: &str) -> ServeResult<Self> {
+        let (tmp, _file) = Self::create(ext)?;
+        Ok(tmp)
+    }
+
+    fn write_bytes(ext: &str, bytes: &[u8]) -> ServeResult<Self> {
+        let (tmp, mut file) = Self::create(ext)?;
+        file.write_all(bytes)
+            .map_err(|e| ServeError::Internal(format!("failed staging temporary image: {e}")))?;
+        Ok(tmp)
     }
 }
 
+/// Decode an optional HTTP image field (`image_path` / `last_image_path`).
+///
+/// Untrusted HTTP JSON payloads MUST NOT reference arbitrary local filesystem
+/// paths; only base64 payloads or `data:image/...;base64,...` URIs are accepted
+/// and staged into an unpredictable mode-`0600` temporary file.
 fn decode_optional_image_input(
     raw: Option<&str>,
     field: &str,
@@ -43,38 +84,28 @@ fn decode_optional_image_input(
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let as_path = PathBuf::from(s);
-    if as_path.is_file() {
-        return Ok(Some(as_path));
+    let looks_like_data_uri = s.starts_with("data:");
+    if !looks_like_data_uri && (s.starts_with('/') || s.starts_with('\\') || s.starts_with('~')) {
+        return Err(ServeError::invalid(
+            field,
+            format!(
+                "local filesystem paths are not allowed in `{field}`; send base64 or a data URI"
+            ),
+        ));
     }
-    let (ext, b64) = if let Some(rest) = s.strip_prefix("data:") {
-        let (header, payload) = rest.split_once(',').ok_or_else(|| {
-            ServeError::invalid(field, format!("malformed data URI in `{field}`"))
-        })?;
-        let ext = if header.contains("png") {
-            "png"
-        } else if header.contains("webp") {
-            "webp"
-        } else {
-            "jpg"
-        };
-        (ext, payload)
-    } else if s.len() > 256 || !s.contains(['/', '\\', '.']) {
-        ("png", s)
-    } else {
-        return Ok(Some(as_path));
-    };
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64.trim())
-        .map_err(|_| {
-            ServeError::invalid(
-                field,
-                format!("`{field}` is neither a readable file path nor valid base64 image data"),
-            )
-        })?;
-    let tmp = TempVideoFile::new(ext);
-    std::fs::write(&tmp.0, &bytes)
-        .map_err(|e| ServeError::Internal(format!("failed staging temporary image: {e}")))?;
+    let img = decode_image_base64_or_data_uri(s).map_err(|e| {
+        ServeError::invalid(
+            field,
+            format!("`{field}` must be valid base64 or a data URI image ({e})"),
+        )
+    })?;
+    let mut png_bytes = Vec::new();
+    img.write_to(
+        &mut std::io::Cursor::new(&mut png_bytes),
+        image::ImageFormat::Png,
+    )
+    .map_err(|e| ServeError::Internal(format!("failed encoding staged image: {e}")))?;
+    let tmp = TempVideoFile::write_bytes("png", &png_bytes)?;
     let path = tmp.0.clone();
     temps.push(tmp);
     Ok(Some(path))
@@ -278,7 +309,7 @@ pub async fn generate_video(
         }
     };
 
-    let tmp_file = TempVideoFile::new(container);
+    let tmp_file = TempVideoFile::new(container)?;
     let out_path = tmp_file.0.clone();
 
     let mut req = WanRequest::new(body.prompt);
@@ -370,5 +401,46 @@ pub async fn generate_video(
         resp.headers_mut()
             .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
         Ok(resp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_image_input_rejects_local_paths_and_stages_base64_safely() {
+        let mut temps = Vec::new();
+        assert!(
+            decode_optional_image_input(Some("/etc/passwd"), "image_path", &mut temps).is_err(),
+            "arbitrary absolute local paths must be rejected"
+        );
+        assert!(
+            decode_optional_image_input(Some("~/.ssh/id_rsa"), "image_path", &mut temps).is_err(),
+            "tilde local paths must be rejected"
+        );
+        assert!(temps.is_empty());
+
+        // Minimal 1x1 RGB PNG encoded as a data URI.
+        let mut png = Vec::new();
+        let img = image::RgbImage::from_pixel(1, 1, image::Rgb([10, 20, 30]));
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let data_uri = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        );
+        let staged = decode_optional_image_input(Some(&data_uri), "image_path", &mut temps)
+            .unwrap()
+            .expect("staged path");
+        assert!(staged.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "staged temp file must be mode 0600");
+        }
+        drop(temps);
+        assert!(!staged.exists(), "TempVideoFile drop must clean up file");
     }
 }

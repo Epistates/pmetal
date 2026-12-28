@@ -700,6 +700,7 @@ pub async fn messages(
     )
     .await?;
     prompt.set_cache_salt(state.derive_cache_salt(&headers, auth.as_ref()));
+    let cached_tokens_slot = prompt.attach_cached_tokens();
     let prompt_tokens = prompt.input_ids.len();
 
     let request_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
@@ -707,25 +708,41 @@ pub async fn messages(
     let choice = generate::start_choice(&state, &engine, &prompt, &params, Some(&tool_plan))?;
 
     if req.stream.unwrap_or(false) {
-        let start = MessageEvent::MessageStart {
-            message: MessagesResponse {
-                id: request_id,
-                message_type: "message",
-                role: "assistant",
-                content: Vec::new(),
-                model: model_id,
-                stop_reason: None,
-                stop_sequence: None,
-                usage: AnthropicUsage::new(prompt_tokens, 1),
-            },
-        };
+        let mut message_started = false;
+        let start_id = request_id.clone();
+        let start_model = model_id.clone();
         let mut blocks = BlockStream::default();
         let convert = move |_: usize, event: ChoiceEvent, _: &mut StreamTotals| -> Vec<Event> {
+            let mut out = Vec::new();
+            if !message_started {
+                message_started = true;
+                let cached = match &event {
+                    ChoiceEvent::Done(done) => done
+                        .metrics
+                        .as_ref()
+                        .map_or(0, |m| m.cached_prompt_tokens)
+                        .max(cached_tokens_slot.load(std::sync::atomic::Ordering::Acquire)),
+                    _ => cached_tokens_slot.load(std::sync::atomic::Ordering::Acquire),
+                };
+                let start = MessageEvent::MessageStart {
+                    message: MessagesResponse {
+                        id: start_id.clone(),
+                        message_type: "message",
+                        role: "assistant",
+                        content: Vec::new(),
+                        model: start_model.clone(),
+                        stop_reason: None,
+                        stop_sequence: None,
+                        usage: AnthropicUsage::new(prompt_tokens, 1).with_cache_read(cached),
+                    },
+                };
+                out.push(encode_event(&start));
+            }
             match event {
                 ChoiceEvent::Piece(piece) => {
-                    blocks.events(piece).iter().map(encode_event).collect()
+                    out.extend(blocks.events(piece).iter().map(encode_event));
                 }
-                ChoiceEvent::PromptLogprobs(_) => Vec::new(),
+                ChoiceEvent::PromptLogprobs(_) => {}
                 ChoiceEvent::Done(done) => {
                     let mut events = blocks.closing();
                     events.push(MessageEvent::MessageDelta {
@@ -741,19 +758,13 @@ pub async fn messages(
                         },
                     });
                     events.push(MessageEvent::MessageStop);
-                    events.iter().map(encode_event).collect()
+                    out.extend(events.iter().map(encode_event));
                 }
-                ChoiceEvent::Failed(failure) => vec![error_event(&failure)],
+                ChoiceEvent::Failed(failure) => out.push(error_event(&failure)),
             }
+            out
         };
-        let body = merged_sse(
-            permit,
-            vec![encode_event(&start)],
-            vec![choice],
-            1,
-            convert,
-            |_| Vec::new(),
-        );
+        let body = merged_sse(permit, Vec::new(), vec![choice], 1, convert, |_| Vec::new());
         return Ok(Sse::new(body)
             .keep_alive(
                 KeepAlive::new().event(Event::default().event("ping").data(r#"{"type": "ping"}"#)),
@@ -762,7 +773,9 @@ pub async fn messages(
     }
 
     let reply = generate::collect(choice).await?;
-    let done = reply.done.clone().expect("a finished choice");
+    let done = reply.done.clone().ok_or_else(|| {
+        ServeError::Internal("generation stream ended without a terminal Done event".into())
+    })?;
     let mut content = Vec::new();
     if !reply.reasoning.is_empty() {
         content.push(ResponseContentBlock::Thinking {

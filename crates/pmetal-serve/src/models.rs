@@ -382,6 +382,9 @@ impl<T: Send + Sync + 'static> ModelPool<T> {
 /// Dynamic multi-model LRU pool for resident [`crate::engine::InferenceEngine`] instances.
 pub struct LlmPool {
     inner: ModelPool<crate::engine::InferenceEngine>,
+    /// Optional unified-memory ceiling (bytes) used to evict idle engines by
+    /// actual memory footprint rather than only a fixed slot count.
+    max_memory_bytes: Option<u64>,
 }
 
 impl Default for LlmPool {
@@ -403,7 +406,72 @@ impl LlmPool {
     pub fn new(max_loaded: usize) -> Self {
         Self {
             inner: ModelPool::new(max_loaded, pmetal_runtime::inline_array::clear_cache),
+            max_memory_bytes: std::env::var("PMETAL_MAX_MODEL_MEMORY_BYTES")
+                .ok()
+                .and_then(|s| s.parse().ok()),
         }
+    }
+
+    /// Create a pool bounded primarily by unified-memory bytes (with
+    /// `max_loaded` as an upper safety cap).
+    pub fn with_memory_budget(max_loaded: usize, max_memory_bytes: u64) -> Self {
+        Self {
+            inner: ModelPool::new(max_loaded, pmetal_runtime::inline_array::clear_cache),
+            max_memory_bytes: Some(max_memory_bytes),
+        }
+    }
+
+    /// Approximate total model weight bytes currently resident in the pool.
+    pub fn resident_bytes(&self) -> u64 {
+        self.inner
+            .list_loaded()
+            .into_iter()
+            .fold(0u64, |acc, (_, e)| {
+                acc.saturating_add(e.model_metadata().model_size_bytes)
+            })
+    }
+
+    /// Evict idle LRU models until either `available_bytes >= min_free_bytes`
+    /// (estimated from each evicted model's reported size) or total resident
+    /// bytes drop within `max_memory_bytes`. Never evicts models with active
+    /// in-flight requests. Returns the number of engines evicted.
+    pub fn evict_under_memory_pressure(&self, available_bytes: u64, min_free_bytes: u64) -> usize {
+        let mut evicted_count = 0usize;
+        let mut projected_available = available_bytes;
+        let mut projected_resident = self.resident_bytes();
+        loop {
+            let over_budget = self
+                .max_memory_bytes
+                .is_some_and(|cap| projected_resident > cap);
+            let low_free = projected_available < min_free_bytes;
+            if !over_budget && !low_free {
+                break;
+            }
+            let victim = {
+                let guard = self.inner.entries.read().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .iter()
+                    .filter(|(_, entry)| !entry.is_busy())
+                    .min_by_key(|(_, entry)| entry.last_seq)
+                    .map(|(k, entry)| (k.clone(), entry.engine.model_metadata().model_size_bytes))
+            };
+            let Some((victim_key, victim_bytes)) = victim else {
+                break;
+            };
+            if self.inner.unload(&victim_key) {
+                evicted_count += 1;
+                projected_available = projected_available.saturating_add(victim_bytes);
+                projected_resident = projected_resident.saturating_sub(victim_bytes);
+                tracing::info!(
+                    evicted = %victim_key,
+                    freed_mb = victim_bytes / (1024 * 1024),
+                    "Evicted idle model under unified-memory pressure"
+                );
+            } else {
+                break;
+            }
+        }
+        evicted_count
     }
 
     /// Configure the async on-demand loader called when an unloaded model is requested.

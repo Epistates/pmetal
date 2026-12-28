@@ -97,6 +97,9 @@ pub struct ServeConfig {
     /// `/v1/audio/speech`. Empty (the default) allows all controls; whitespace
     /// is trimmed and empty entries are dropped.
     pub allowed_controls: Vec<String>,
+    /// Optional sliding-window tool-call loop guard configuration. Falls back
+    /// to `PMETAL_TOOL_LOOP_WINDOW` / `PMETAL_TOOL_LOOP_MAX_REPEATS` when unset.
+    pub tool_loop_guard: Option<crate::tool_loop_guard::ToolLoopGuardConfig>,
     /// Optional disaggregated prefill/decode role for multi-Mac serving.
     #[cfg(feature = "distributed")]
     pub disaggregated: crate::cluster::DisaggregatedServeRole,
@@ -130,9 +133,128 @@ impl Default for ServeConfig {
             admission: AdmissionConfig::default(),
             cache_salt_per_key: false,
             allowed_controls: Vec::new(),
+            tool_loop_guard: env_tool_loop_guard(),
             #[cfg(feature = "distributed")]
             disaggregated: crate::cluster::DisaggregatedServeRole::Standalone,
         }
+    }
+}
+
+fn env_tool_loop_guard() -> Option<crate::tool_loop_guard::ToolLoopGuardConfig> {
+    let window = std::env::var("PMETAL_TOOL_LOOP_WINDOW")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok());
+    let max_repeats = std::env::var("PMETAL_TOOL_LOOP_MAX_REPEATS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok());
+    match (window, max_repeats) {
+        (Some(window), Some(max_repeats)) if window > 0 && max_repeats > 1 => {
+            Some(crate::tool_loop_guard::ToolLoopGuardConfig {
+                window,
+                max_repeats,
+            })
+        }
+        (Some(window), None) if window > 0 => Some(crate::tool_loop_guard::ToolLoopGuardConfig {
+            window,
+            max_repeats: 3,
+        }),
+        (None, Some(max_repeats)) if max_repeats > 1 => {
+            Some(crate::tool_loop_guard::ToolLoopGuardConfig {
+                window: 8,
+                max_repeats,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Apply unified-memory pressure relief: shrink RAM prefix caches, evict idle
+/// pooled engines by byte footprint, and clear Metal's buffer cache.
+///
+/// Returns `(prefix_bytes_freed, models_evicted)`.
+pub fn apply_memory_pressure_relief(
+    state: &AppState,
+    available_bytes: u64,
+    min_free_bytes: u64,
+) -> (usize, usize) {
+    if available_bytes >= min_free_bytes {
+        return (0, 0);
+    }
+    let mut prefix_freed = 0usize;
+    if let Ok(engine) = state.llm() {
+        prefix_freed = prefix_freed.saturating_add(engine.shrink_prefix_cache_ram(0));
+    }
+    for (_, engine) in state.llm_pool.list_loaded() {
+        prefix_freed = prefix_freed.saturating_add(engine.shrink_prefix_cache_ram(0));
+    }
+    let evicted = state
+        .llm_pool
+        .evict_under_memory_pressure(available_bytes, min_free_bytes);
+    pmetal_runtime::inline_array::clear_cache();
+    (prefix_freed, evicted)
+}
+
+/// Spawn a lightweight background memory-pressure poll loop that runs OS
+/// `vm_stat` queries off the Tokio executor via `spawn_blocking` and triggers
+/// [`apply_memory_pressure_relief`] whenever free unified memory falls below
+/// `min_free_bytes`.
+pub fn spawn_memory_pressure_monitor(
+    state: Arc<AppState>,
+    min_free_bytes: u64,
+    interval: Duration,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let avail = tokio::task::spawn_blocking(query_system_available_bytes)
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(bytes) = avail && bytes < min_free_bytes {
+                        let (freed, evicted) =
+                            apply_memory_pressure_relief(&state, bytes, min_free_bytes);
+                        if freed > 0 || evicted > 0 {
+                            tracing::warn!(
+                                available_mb = bytes / (1024 * 1024),
+                                min_free_mb = min_free_bytes / (1024 * 1024),
+                                prefix_freed_mb = freed / (1024 * 1024),
+                                evicted_models = evicted,
+                                "Unified-memory pressure relief applied"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn query_system_available_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/bin/vm_stat")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(out.stdout).ok()?;
+        crate::router::parse_vm_stat_available_bytes(&text)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 
@@ -231,6 +353,7 @@ pub(crate) fn build_router_for_with_state(
             cluster_secret,
             peer_cidrs,
         ),
+        tool_loop_guard: config.tool_loop_guard,
         response_history: crate::responses::ResponseHistory::default(),
         allow_web_search: config.allow_web_search,
         #[cfg(feature = "speech")]
@@ -938,7 +1061,11 @@ async fn require_api_key(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if request.uri().path() == "/health" || request.method() == Method::OPTIONS {
+    let path = request.uri().path();
+    if path == "/health"
+        || request.method() == Method::OPTIONS
+        || (request.method() == Method::GET && (path == "/admin" || path == "/admin/"))
+    {
         return next.run(request).await;
     }
     let Some(auth) = store.authenticate_headers(request.headers()) else {
@@ -1223,6 +1350,18 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
         });
     }
     let (lan_shutdown_tx, lan_shutdown_rx) = tokio::sync::watch::channel(false);
+    let mem_pressure_handle = {
+        let total = pmetal_runtime::memory::get_system_memory().unwrap_or(0);
+        let floor = (total / 10).max(2 * 1024 * 1024 * 1024);
+        (total > 0).then(|| {
+            spawn_memory_pressure_monitor(
+                Arc::clone(&state),
+                floor,
+                Duration::from_secs(15),
+                lan_shutdown_rx.clone(),
+            )
+        })
+    };
     let sighup_handle =
         spawn_sighup_reloader(state.security.key_store.clone(), lan_shutdown_rx.clone());
     let lan_beacon_handle = if config.lan_discovery {
@@ -1337,6 +1476,15 @@ pub async fn run_server_loading(loads: ModelLoads, config: ServeConfig) -> anyho
         .with_graceful_shutdown(stop)
         .await?;
     let _ = lan_shutdown_tx.send(true);
+    if let Some(handle) = mem_pressure_handle {
+        let abort = handle.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .is_err()
+        {
+            abort.abort();
+        }
+    }
     if let Some(handle) = lan_beacon_handle {
         let abort = handle.abort_handle();
         if tokio::time::timeout(Duration::from_secs(2), handle)
@@ -1756,7 +1904,7 @@ mod tests {
                 .await
                 .unwrap()
                 .status(),
-            StatusCode::FORBIDDEN
+            StatusCode::UNAUTHORIZED
         );
 
         let denied_admin = Request::post("/v1/prompt_cache/flush")
@@ -1786,13 +1934,23 @@ mod tests {
         assert_ne!(infer_status, StatusCode::UNAUTHORIZED);
         assert_ne!(infer_status, StatusCode::FORBIDDEN);
 
-        // Switch-only key passes auth on DELETE /v1/models/* (reaches handler -> 404).
+        // Switch-only key is refused on DELETE /v1/models/* (requires ADMIN).
         let switch_del = Request::delete("/v1/models/nonexistent")
             .header(header::AUTHORIZATION, "Bearer sk-switch")
             .body(Body::empty())
             .unwrap();
         assert_eq!(
             router.clone().oneshot(switch_del).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Admin key passes auth on DELETE /v1/models/* (reaches handler -> 404).
+        let admin_del = Request::delete("/v1/models/nonexistent")
+            .header(header::AUTHORIZATION, "Bearer sk-admin")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(admin_del).await.unwrap().status(),
             StatusCode::NOT_FOUND
         );
 

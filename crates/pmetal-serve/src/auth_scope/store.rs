@@ -406,26 +406,24 @@ impl ApiKeyStore {
 
 /// Determine the minimum [`ApiKeyScope`] required for `(method, path)`.
 pub fn required_scope(method: &Method, path: &str) -> ApiKeyScope {
-    if path == "/health" || *method == Method::OPTIONS {
+    if path == "/health"
+        || *method == Method::OPTIONS
+        || (*method == Method::GET && (path == "/admin" || path == "/admin/"))
+    {
         return ApiKeyScope::NONE;
     }
 
-    // Privileged / destructive administrative endpoints and `/admin` control plane.
-    if (*method == Method::GET
-        && (path == "/admin" || path == "/admin/" || path == "/admin/api/overview"))
+    // Privileged / destructive administrative endpoints and `/admin/api/*` control plane.
+    if (*method == Method::GET && path.starts_with("/admin/api/"))
         || (*method == Method::POST && path == "/v1/adapters")
         || (*method == Method::DELETE && path.starts_with("/v1/adapters/"))
+        || (*method == Method::DELETE && path.starts_with("/v1/models/"))
         || (*method == Method::POST && path == "/v1/cluster/peers")
         || (*method == Method::POST && path == "/v1/prompt_cache/flush")
         || (*method == Method::POST && (path == "/api/pull" || path == "/ollama/api/pull"))
         || (*method == Method::DELETE && (path == "/api/delete" || path == "/ollama/api/delete"))
     {
         return ApiKeyScope::ADMIN;
-    }
-
-    // Model switching / unloading.
-    if *method == Method::DELETE && path.starts_with("/v1/models/") {
-        return ApiKeyScope::SWITCH;
     }
 
     // Read-only discovery, telemetry, and token counting.
