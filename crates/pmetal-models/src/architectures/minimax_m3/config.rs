@@ -139,6 +139,22 @@ pub struct MiniMaxM3Config {
     /// Optional transformers v5 `rope_parameters`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rope_parameters: Option<serde_json::Value>,
+    /// Optional vision encoder configuration for MiniMax-M3-VL checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_config: Option<super::vision::MiniMaxM3VisionConfig>,
+    /// Token id used as placeholder for merged image/video embeddings.
+    #[serde(
+        default,
+        alias = "image_token_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub image_token_index: Option<i32>,
+    /// Optional spatial patch-merge factor override (defaults to `vision_config.spatial_merge_size`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_merge_size: Option<usize>,
+    /// Optional intermediate width for `multi_modal_projector`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projector_hidden_size: Option<i32>,
 }
 
 fn default_model_type() -> String {
@@ -237,6 +253,10 @@ impl Default for MiniMaxM3Config {
             qk_norm_type: None,
             rope_scaling: None,
             rope_parameters: None,
+            vision_config: None,
+            image_token_index: None,
+            spatial_merge_size: None,
+            projector_hidden_size: None,
         }
     }
 }
@@ -440,6 +460,19 @@ impl MiniMaxM3Config {
                 "minimax_m3: num_experts_per_tok {} must be within 1..={}",
                 self.num_experts_per_tok, self.num_local_experts
             )));
+        }
+        if let Some(ref vc) = self.vision_config {
+            vc.validate()?;
+        }
+        if self.spatial_merge_size == Some(0) {
+            return Err(Exception::custom(
+                "minimax_m3: spatial_merge_size must be > 0",
+            ));
+        }
+        if self.projector_hidden_size.is_some_and(|v| v <= 0) {
+            return Err(Exception::custom(
+                "minimax_m3: projector_hidden_size must be > 0",
+            ));
         }
         Ok(())
     }
