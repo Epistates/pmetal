@@ -134,8 +134,11 @@ impl KeyFrame {
             center: mean,
             scale,
         };
-        let mut pending: Vec<&mut InlineArray> = frame.arrays_mut().collect();
-        crate::inline_array::eval_and_detach_many(&mut pending);
+        // Queue evaluation asynchronously so key-frame calibration does not
+        // insert a blocking host-GPU sync stall before cold encoding.
+        for arr in frame.arrays_mut() {
+            arr.async_eval_ref();
+        }
         frame
     }
 
@@ -284,6 +287,9 @@ pub(super) struct DenseStore {
     value_dim: usize,
 }
 
+/// Initial ring allocation before growing lazily on demand up to `ring_capacity`.
+const INITIAL_DENSE_RING_SLOTS: usize = 64;
+
 impl DenseStore {
     pub(super) fn new(
         kv_rows: usize,
@@ -294,9 +300,13 @@ impl DenseStore {
         ring_capacity: usize,
     ) -> Self {
         let capacity = (sink_capacity + ring_capacity).max(1);
+        let initial_cap = (sink_capacity + ring_capacity.min(INITIAL_DENSE_RING_SLOTS)).max(1);
         Self {
-            keys: InlineArray::zeros(&[kv_rows as i32, capacity as i32, dim as i32], dtype),
-            values: InlineArray::zeros(&[kv_rows as i32, capacity as i32, value_dim as i32], dtype),
+            keys: InlineArray::zeros(&[kv_rows as i32, initial_cap as i32, dim as i32], dtype),
+            values: InlineArray::zeros(
+                &[kv_rows as i32, initial_cap as i32, value_dim as i32],
+                dtype,
+            ),
             capacity,
             sink_capacity,
             sink_len: 0,
@@ -307,6 +317,31 @@ impl DenseStore {
             dim,
             value_dim,
         }
+    }
+
+    /// Ensure the backing `keys`/`values` tensors have at least `needed_slots`
+    /// along axis 1, growing lazily (doubling up to `self.capacity`).
+    fn ensure_physical_slots(&mut self, needed_slots: usize) {
+        let current = self.keys.dim(1) as usize;
+        if needed_slots <= current {
+            return;
+        }
+        let target = needed_slots
+            .max(current.saturating_mul(2))
+            .min(self.capacity);
+        let extra = target.saturating_sub(current);
+        if extra == 0 {
+            return;
+        }
+        let dtype = self.keys.dtype_raw();
+        let pad_k =
+            InlineArray::zeros(&[self.kv_rows as i32, extra as i32, self.dim as i32], dtype);
+        let pad_v = InlineArray::zeros(
+            &[self.kv_rows as i32, extra as i32, self.value_dim as i32],
+            dtype,
+        );
+        self.keys = self.keys.concatenate_2(&pad_k, 1);
+        self.values = self.values.concatenate_2(&pad_v, 1);
     }
 
     pub(super) fn tokens(&self) -> usize {
@@ -324,6 +359,7 @@ impl DenseStore {
     }
 
     fn write_slots(&mut self, src_k: &InlineArray, src_v: &InlineArray, slot: usize, n: usize) {
+        self.ensure_physical_slots(slot + n);
         let kv = self.kv_rows as i32;
         self.keys = self.keys.slice_set(
             src_k,

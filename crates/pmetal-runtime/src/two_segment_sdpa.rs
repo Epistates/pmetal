@@ -1000,6 +1000,18 @@ pub fn two_segment_sdpa(
     sliding_window: Option<i32>,
     logit_softcap: Option<f32>,
 ) -> RuntimeResult<InlineArray> {
+    if q.is_tracer()
+        || k_prefix.is_tracer()
+        || v_prefix.is_tracer()
+        || k_tail.is_tracer()
+        || v_tail.is_tracer()
+        || tail_lengths.is_some_and(InlineArray::is_tracer)
+        || query_offsets.is_some_and(InlineArray::is_tracer)
+    {
+        return Err(RuntimeError::CxxException(
+            "two_segment_sdpa Metal kernel does not support autograd tracers".to_string(),
+        ));
+    }
     if q.ndim() != 4
         || k_prefix.ndim() != 4
         || v_prefix.ndim() != 4

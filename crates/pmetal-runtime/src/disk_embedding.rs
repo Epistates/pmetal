@@ -165,6 +165,14 @@ struct StatsCounters {
 /// Supports arbitrary sharding across one or more contiguous row ranges, row
 /// deduplication across prompt tokens during prefill, parallel positional reads
 /// for large batches, and dense, MLX-quantized, or externally decoded row encodings.
+/// Handle for an in-flight asynchronous index evaluation started by
+/// [`DiskEmbeddingTable::gather_array_async`].
+#[derive(Debug)]
+pub struct PendingDiskGather {
+    flat_ids: Option<InlineArray>,
+    out_shape: Vec<i32>,
+}
+
 pub struct DiskEmbeddingTable {
     pub ranges: Vec<DiskRowRange>,
     pub dim: usize,
@@ -508,6 +516,43 @@ impl DiskEmbeddingTable {
     /// Gather rows indexed by an `InlineArray` of integer token IDs, preserving
     /// any leading shape dimensions: `[..shape] -> [..shape, dim]`.
     pub fn gather_array(&self, ids: &InlineArray) -> RuntimeResult<InlineArray> {
+        let (pending, out_shape) = self.submit_gather_array(ids)?;
+        let Some(flat) = pending else {
+            return Ok(InlineArray::zeros(&out_shape, self.out_dtype.as_i32()));
+        };
+        let host_ids = flat.as_slice::<i32>();
+        let rows = self.gather(host_ids)?;
+        Ok(rows.reshape(&out_shape))
+    }
+
+    /// Pipelined counterpart to [`Self::gather_array`]: submits the index
+    /// computation asynchronously (`async_eval_ref`) so callers can overlap
+    /// unrelated host/GPU work before calling [`Self::finish_gather_array`].
+    pub fn gather_array_async(&self, ids: &InlineArray) -> RuntimeResult<PendingDiskGather> {
+        let (pending, out_shape) = self.submit_gather_array(ids)?;
+        Ok(PendingDiskGather {
+            flat_ids: pending,
+            out_shape,
+        })
+    }
+
+    /// Complete a gather previously queued by [`Self::gather_array_async`].
+    pub fn finish_gather_array(&self, pending: PendingDiskGather) -> RuntimeResult<InlineArray> {
+        let Some(flat) = pending.flat_ids else {
+            return Ok(InlineArray::zeros(
+                &pending.out_shape,
+                self.out_dtype.as_i32(),
+            ));
+        };
+        let host_ids = flat.as_slice::<i32>();
+        let rows = self.gather(host_ids)?;
+        Ok(rows.reshape(&pending.out_shape))
+    }
+
+    fn submit_gather_array(
+        &self,
+        ids: &InlineArray,
+    ) -> RuntimeResult<(Option<InlineArray>, Vec<i32>)> {
         let mut out_shape: Vec<i32> = ids.shape().to_vec();
         out_shape.push(self.dim as i32);
 
@@ -518,13 +563,11 @@ impl DiskEmbeddingTable {
         };
         let n: usize = ids_i32.size();
         if n == 0 {
-            return Ok(InlineArray::zeros(&out_shape, self.out_dtype.as_i32()));
+            return Ok((None, out_shape));
         }
         let flat = ids_i32.reshape(&[n as i32]);
-        flat.eval();
-        let host_ids = flat.as_slice::<i32>();
-        let rows = self.gather(host_ids)?;
-        Ok(rows.reshape(&out_shape))
+        flat.try_async_eval_ref()?;
+        Ok((Some(flat), out_shape))
     }
 
     fn validate_id(&self, raw_id: i32) -> RuntimeResult<u64> {

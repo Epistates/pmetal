@@ -37,7 +37,7 @@ mod weights;
 
 pub use cache::{KvLayerCache, NativeCache};
 pub use forward::{
-    benchmark_trial, forward_step, forward_step_last, generate, prefill_first_token,
+    benchmark_trial, forward_step, forward_step_last, generate, prefill_first_token, try_generate,
 };
 pub use moe::route_logits;
 pub use weights::{NativeWeights, load_model};

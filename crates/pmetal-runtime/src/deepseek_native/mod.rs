@@ -33,7 +33,7 @@ mod weights;
 
 pub use cache::{MlaLayerCache, NativeCache};
 pub use forward::{
-    benchmark_trial, forward_step, forward_step_last, generate, prefill_first_token,
+    benchmark_trial, forward_step, forward_step_last, generate, prefill_first_token, try_generate,
 };
 pub use moe::{DeepseekRouting, ScoringFunc, TopkMethod};
 pub use weights::{NativeWeights, load_model};
@@ -145,6 +145,10 @@ pub struct DeepSeekConfig {
     #[serde(default)]
     pub rope_scaling: Option<serde_json::Value>,
 
+    /// Transformers v5 / DeepSeek-V3.2 `rope_parameters` object.
+    #[serde(default)]
+    pub rope_parameters: Option<serde_json::Value>,
+
     /// Rotate adjacent channel pairs (DeepSeek's layout, and every release's)
     /// rather than the two halves; transformers' `rope_interleave`.
     #[serde(default = "default_true")]
@@ -185,6 +189,7 @@ impl DeepSeekConfig {
             self.qk_rope_head_dim,
             crate::rope::RopeConfig {
                 rope_scaling: self.rope_scaling.as_ref(),
+                rope_parameters: self.rope_parameters.as_ref(),
                 rope_theta: Some(self.rope_theta),
                 max_position_embeddings: self.max_position_embeddings.map(f64::from),
                 ..crate::rope::RopeConfig::default()

@@ -429,6 +429,37 @@ void mlx_inline_detach(mlx_inline_array* a) {
     });
 }
 
+int mlx_inline_metal_buffer_info(
+    const mlx_inline_array* a,
+    void** out_mtl_buffer,
+    void** out_host_ptr,
+    size_t* out_offset_bytes,
+    size_t* out_nbytes) {
+    if (!a || !out_mtl_buffer || !out_host_ptr || !out_offset_bytes || !out_nbytes) {
+        return -1;
+    }
+    *out_mtl_buffer = nullptr;
+    *out_host_ptr = nullptr;
+    *out_offset_bytes = 0;
+    *out_nbytes = 0;
+    int status = -1;
+    BRIDGE_GUARD("metal_buffer_info", {
+        const array& arr = as_arr(a);
+        if (arr.is_available() && arr.flags().row_contiguous) {
+            auto buf = arr.buffer();
+            void* raw = buf.raw_ptr();
+            if (raw) {
+                *out_mtl_buffer = mlx::core::metal::is_available() ? buf.ptr() : nullptr;
+                *out_host_ptr = raw;
+                *out_offset_bytes = static_cast<size_t>(std::max<int64_t>(0, arr.offset()));
+                *out_nbytes = arr.nbytes();
+                status = 0;
+            }
+        }
+    });
+    return status;
+}
+
 // ── Metal memory instrumentation ──
 
 size_t mlx_inline_get_active_memory(void) {

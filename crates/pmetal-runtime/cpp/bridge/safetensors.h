@@ -24,7 +24,7 @@ int mlx_inline_load_safetensors_all(
     int max_entries);
 
 // Save a collection of arrays to a safetensors file.
-void mlx_inline_save_safetensors(const char* path, const char** keys, const mlx_inline_array* arrays, int count);
+void mlx_inline_save_safetensors(const char* path, const char** keys, const mlx_inline_array* const* arrays, int count);
 
 #ifdef __cplusplus
 }

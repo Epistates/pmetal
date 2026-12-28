@@ -674,7 +674,9 @@ impl PenaltyHistory {
         self.counts = self.counts.scatter_add_axis(safe_idx, &self.one_update, 0);
         self.updates_since_detach += 1;
         if self.updates_since_detach >= PENALTY_DETACH_INTERVAL {
-            self.counts.eval();
+            // Queue asynchronously instead of blocking the decode pipeline with
+            // a synchronous host-GPU eval() stall every 64 tokens.
+            self.counts.async_eval_ref();
             self.counts.detach();
             self.updates_since_detach = 0;
         }
@@ -1790,12 +1792,13 @@ fn decode_from_primed_sample<Weights, Cache>(
     max_tokens: usize,
     sampler: DecodeSampler,
     log_stats: bool,
-    on_token: impl FnMut(u32) -> bool,
+    mut on_token: impl FnMut(u32) -> bool,
     forward_step: impl FnMut(&Weights, &InlineArray, &mut Cache) -> InlineArray,
     now: impl FnMut() -> std::time::Instant,
     mut read: impl FnMut(&InlineArray) -> u32,
 ) -> (Vec<u32>, Option<DecodeMetrics>) {
-    try_decode_from_primed_sample(
+    let mut collected = Vec::new();
+    let res = try_decode_from_primed_sample(
         tag,
         weights,
         cache,
@@ -1803,20 +1806,26 @@ fn decode_from_primed_sample<Weights, Cache>(
         max_tokens,
         sampler,
         log_stats,
-        on_token,
+        |tok| {
+            collected.push(tok);
+            on_token(tok)
+        },
         forward_step,
         now,
+        InlineArray::try_async_eval_ref,
+        InlineArray::try_eval,
         |y| {
-            y.async_eval_ref();
-            Ok(())
+            let tok = read(y);
+            crate::check_unobserved_error().map(|()| tok)
         },
-        |y| {
-            y.eval();
-            Ok(())
-        },
-        |y| Ok(read(y)),
-    )
-    .expect("infallible decode callbacks")
+    );
+    match res {
+        Ok(out) => out,
+        Err(err) => {
+            tracing::error!(tag, error = %err, "aborting decode loop on runtime error (refusing to emit placeholder token 0)");
+            (collected, None)
+        }
+    }
 }
 
 /// Checked counterpart to [`generate_from_primed_sample`]: verifies async
@@ -1898,6 +1907,7 @@ fn try_decode_from_primed_sample<Weights, Cache>(
             sync_eval(&current_y)?;
         }
         let token_val = try_read(&current_y)?;
+        crate::check_unobserved_error()?;
         if let Some(start) = t_step {
             step_times.push(now().duration_since(start));
         }

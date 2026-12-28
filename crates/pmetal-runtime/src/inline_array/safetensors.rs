@@ -275,10 +275,12 @@ impl InlineArray {
             }
         }
         let key_ptrs: Vec<*const std::ffi::c_char> = c_keys.iter().map(|k| k.as_ptr()).collect();
-        // The arrays as a contiguous run of buffers, copied bitwise: the
-        // callee copies each array (a reference-count bump) and the
-        // originals outlive the call.
-        let raw_arrays: Vec<RawBuf> = entries.iter().map(|(_, a)| a.raw).collect();
+        // Pass pointers to the live InlineArray buffers instead of bitwise-copying
+        // non-trivially-copyable C++ mlx::core::array objects.
+        let array_ptrs: Vec<*const RawBuf> = entries
+            .iter()
+            .map(|(_, a)| &a.raw as *const RawBuf)
+            .collect();
         let count = i32::try_from(entries.len()).map_err(|_| {
             RuntimeError::CxxException("[save_safetensors] more than i32::MAX tensors".into())
         })?;
@@ -286,12 +288,13 @@ impl InlineArray {
         // not panic at the op.
         crate::expect_runtime_errors(|| {
             // SAFETY: `c_path` and every key are NUL-terminated and outlive
-            // the call; `raw_arrays` holds `count` initialised buffers.
+            // the call; `array_ptrs` holds `count` pointers to live initialized
+            // InlineArray buffers that outlive the call.
             unsafe {
                 mlx_inline_save_safetensors(
                     c_path.as_ptr(),
                     key_ptrs.as_ptr(),
-                    raw_arrays.as_ptr(),
+                    array_ptrs.as_ptr(),
                     count,
                 );
             }

@@ -2210,6 +2210,7 @@ int mlx_inline_compile_call(
             input_arrs.push_back(as_arr(inputs[i]));
         }
 
+        pmetal_runtime_clear_error_internal();
         auto results = invoke_compiled(h->fn, input_arrs);
 
         if (static_cast<int>(results.size()) > n_outputs_max) {
@@ -2222,7 +2223,10 @@ int mlx_inline_compile_call(
             new (outputs[i].buf) array(std::move(results[i]));
         }
         if (n_outputs_written) *n_outputs_written = n;
-        pmetal_runtime_clear_error_internal();
+        if (pmetal_runtime_last_error_code() != 0) {
+            // Preserve the closure's recorded error without clearing it.
+            return -1;
+        }
         return 0;
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("compile_call", e.what());

@@ -414,8 +414,8 @@ fn unit_lower_inv_kernel() -> &'static crate::MetalKernel {
                 out[base + ulong(i) * ulong(C) + ulong(j)] = 0.0f;
             }
             out[base + ulong(j) * ulong(C) + ulong(j)] = 1.0f;
-            if (C <= 128) {
-                float col[128];
+            if (C <= 32) {
+                float col[32];
                 col[j] = 1.0f;
                 for (uint i = j + 1; i < C; ++i) {
                     float acc = 0.0f;
@@ -428,6 +428,8 @@ fn unit_lower_inv_kernel() -> &'static crate::MetalKernel {
                     out[row_base + ulong(j)] = val;
                 }
             } else {
+                // Avoid a 128-element private register array spill on Apple GPUs
+                // for larger chunks by reading previously stored column entries.
                 for (uint i = j + 1; i < C; ++i) {
                     float acc = 0.0f;
                     ulong row_base = base + ulong(i) * ulong(C);

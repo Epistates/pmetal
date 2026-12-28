@@ -45,6 +45,7 @@ pub use fast::PadMode;
 mod gather;
 mod gdn_methods;
 mod interop;
+pub use interop::ExternalBufferView;
 mod metal_kernel;
 pub use metal_kernel::{MetalKernel, TemplateArg};
 mod ops;
