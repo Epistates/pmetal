@@ -83,19 +83,93 @@ fn a_quantized_family_model_reports_auto_tuned_defaults() {
 }
 
 #[test]
-fn image_preview_encodes_png_and_rejects_directories() {
-    let dir = tempfile::tempdir().unwrap();
-    assert!(load_image_preview(dir.path().to_str().unwrap()).is_err());
+fn image_preview_encodes_png_and_enforces_allowed_roots() {
+    let allowed = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let roots = vec![allowed.path().to_path_buf()];
 
-    let png = dir.path().join("sample.png");
+    assert!(load_image_preview(allowed.path().to_str().unwrap(), &roots).is_err());
+
+    let png = allowed.path().join("sample.png");
     std::fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
-    let preview = load_image_preview(png.to_str().unwrap()).unwrap();
+    let preview = load_image_preview(png.to_str().unwrap(), &roots).unwrap();
     assert_eq!(preview.filename, "sample.png");
     assert_eq!(preview.size_bytes, 8);
     assert!(preview.data_url.starts_with("data:image/png;base64,"));
+
+    let outside_png = outside.path().join("secret.png");
+    std::fs::write(&outside_png, b"\x89PNG\r\n\x1a\n").unwrap();
+    let err = load_image_preview(outside_png.to_str().unwrap(), &roots)
+        .expect_err("preview outside allowlisted roots must fail closed");
+    assert!(
+        err.message().contains("outputs or model caches"),
+        "unexpected error: {err}"
+    );
+
     assert_eq!(encode_base64(b"Man"), "TWFu");
     assert_eq!(encode_base64(b"Ma"), "TWE=");
     assert_eq!(encode_base64(b"M"), "TQ==");
+}
+
+#[tokio::test]
+async fn probe_local_serve_restricts_to_managed_active_serve_ports() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("pmetal");
+    std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let hub = crate::jobs::JobHub::new(Ok(script), dir.path().join("out"));
+    assert!(ensure_managed_serve_port(&hub, 9611).is_err());
+
+    let mut values = BTreeMap::new();
+    values.insert("model".to_string(), "org/m".to_string());
+    values.insert("port".to_string(), "9611".to_string());
+    hub.start("serve", &values, None).unwrap();
+
+    assert!(ensure_managed_serve_port(&hub, 9611).is_ok());
+    assert!(ensure_managed_serve_port(&hub, 9612).is_err());
+
+    hub.shutdown().await;
+    assert!(ensure_managed_serve_port(&hub, 9611).is_err());
+}
+
+#[test]
+fn tool_approvals_fail_closed_and_are_single_use_and_arg_bound() {
+    use std::time::Duration;
+    let approvals = crate::state::ToolApprovals::default();
+    let args = serde_json::json!({"b": 2, "a": 1});
+    let reordered = serde_json::json!({"a": 1, "b": 2});
+    let tampered = serde_json::json!({"a": 1, "b": 99});
+
+    // Missing or unknown token fails closed.
+    assert!(approvals.consume(None, "python", &args).is_err());
+    assert!(approvals.consume(Some("  "), "python", &args).is_err());
+    assert!(approvals.consume(Some("forged"), "python", &args).is_err());
+
+    // Wrong tool or tampered args consume/reject safely.
+    let tok1 = approvals.issue("python", &args);
+    assert!(approvals.consume(Some(&tok1), "bash", &args).is_err());
+    let tok2 = approvals.issue("python", &args);
+    assert!(approvals.consume(Some(&tok2), "python", &tampered).is_err());
+
+    // Expired token fails closed.
+    let tok_exp = approvals.issue_with_ttl("python", &args, Duration::from_nanos(1));
+    std::thread::sleep(Duration::from_millis(2));
+    assert!(approvals.consume(Some(&tok_exp), "python", &args).is_err());
+
+    // Valid token succeeds once (independent of JSON key order) and replay fails.
+    let tok_ok = approvals.issue("python", &args);
+    assert!(
+        approvals
+            .consume(Some(&tok_ok), "python", &reordered)
+            .is_ok()
+    );
+    assert!(
+        approvals
+            .consume(Some(&tok_ok), "python", &reordered)
+            .is_err()
+    );
 }
 
 async fn spawn_raw_http_server(raw_response: Vec<u8>) -> (u16, tokio::task::JoinHandle<String>) {

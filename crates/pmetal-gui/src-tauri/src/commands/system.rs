@@ -98,7 +98,10 @@ pub(super) fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
-pub(super) fn load_image_preview(raw_path: &str) -> Result<ImagePreview> {
+pub(super) fn load_image_preview(
+    raw_path: &str,
+    allowed_roots: &[std::path::PathBuf],
+) -> Result<ImagePreview> {
     const MAX_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
@@ -116,6 +119,15 @@ pub(super) fn load_image_preview(raw_path: &str) -> Result<ImagePreview> {
         return Err(AppError::new(format!(
             "Refusing to read image from {reason}."
         )));
+    }
+    let inside_allowed = allowed_roots.iter().any(|root| {
+        root.canonicalize()
+            .is_ok_and(|r| canonical == r || canonical.starts_with(&r))
+    });
+    if !inside_allowed {
+        return Err(AppError::new(
+            "Image preview is only permitted for files inside PMetal outputs or model caches.",
+        ));
     }
     let meta = std::fs::metadata(&canonical)
         .map_err(|e| AppError::new(format!("Could not inspect `{trimmed}`: {e}")))?;
@@ -164,8 +176,9 @@ pub(super) fn load_image_preview(raw_path: &str) -> Result<ImagePreview> {
 
 /// Read a local raster image as a `data:` URI for CSP-safe inline preview.
 #[tauri::command]
-pub async fn read_image_preview(path: String) -> Result<ImagePreview> {
-    tokio::task::spawn_blocking(move || load_image_preview(&path))
+pub async fn read_image_preview(state: State<'_, AppState>, path: String) -> Result<ImagePreview> {
+    let allowed = state.allowed_asset_roots().await;
+    tokio::task::spawn_blocking(move || load_image_preview(&path, &allowed))
         .await
         .map_err(|e| AppError::new(e.to_string()))?
 }

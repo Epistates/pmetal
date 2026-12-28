@@ -4,6 +4,7 @@
   import type { Theme } from '#lib/api.js';
   import { formatBytes } from '#lib/utils.js';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import MemoryTelemetry from '#lib/components/MemoryTelemetry.svelte';
 
   const config = $derived(configStore.config);
   const device = $derived(deviceStore.info);
@@ -237,6 +238,8 @@
         {/if}
       </div>
     </section>
+
+    <MemoryTelemetry />
 
     <section class="card" aria-labelledby="about">
       <div class="card-header"><h2 id="about" class="font-semibold">About this Mac</h2></div>

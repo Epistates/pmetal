@@ -135,6 +135,44 @@
     selected ? (selected.result?.output_path ?? selected.output ?? values.output ?? '') : '',
   );
 
+  const nextStepActions = $derived.by(() => {
+    if (!selected || selected.state !== 'completed') return [];
+    const out = selected.result?.output_path ?? selected.output ?? '';
+    const model = selected.title || values.model || '';
+    const q = (pairs: Record<string, string>) => {
+      const p = new URLSearchParams();
+      for (const [k, v] of Object.entries(pairs)) if (v.trim()) p.set(k, v.trim());
+      return p.toString();
+    };
+    if (kind === 'train') {
+      return [
+        { label: 'Evaluate adapter', href: `/run/eval?${q({ model, lora: out })}` },
+        { label: 'Fuse weights', href: `/run/fuse?${q({ model, lora: out })}` },
+        { label: 'Chat / Compare A/B', href: `/inference?${q({ model, lora: out })}` },
+      ];
+    }
+    if (kind === 'eval') {
+      const lora = values.lora ?? '';
+      return [
+        { label: 'Fuse weights', href: `/run/fuse?${q({ model, lora })}` },
+        { label: 'Quantize GGUF', href: `/run/quantize?${q({ model })}` },
+        { label: 'Open in Chat', href: `/inference?${q({ model, lora })}` },
+      ];
+    }
+    if (kind === 'fuse') {
+      const target = out || model;
+      return [
+        { label: 'Quantize GGUF', href: `/run/quantize?${q({ model: target })}` },
+        { label: 'Open in Chat', href: `/inference?${q({ model: target })}` },
+      ];
+    }
+    if (kind === 'quantize') {
+      const target = out || model;
+      return [{ label: 'Open in Chat', href: `/inference?${q({ model: target })}` }];
+    }
+    return [];
+  });
+
   // Keep the native settings in the form when switching engines. Send only
   // Epichord controls so hidden values from a previous job cannot leak through.
   const nativeOnly = $derived(values.epichord !== 'true' ? [] :
@@ -286,6 +324,16 @@
 
         {#if selected}
           {#key selected.id}
+            {#if nextStepActions.length > 0}
+              <div class="rounded-lg border border-emerald-300 bg-emerald-50/60 dark:border-emerald-700/60 dark:bg-emerald-950/30 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span class="font-medium text-emerald-900 dark:text-emerald-200">Next step in workflow:</span>
+                <div class="flex flex-wrap gap-2">
+                  {#each nextStepActions as act (act.href)}
+                    <a href={act.href} class="btn-secondary btn-sm text-xs">{act.label} →</a>
+                  {/each}
+                </div>
+              </div>
+            {/if}
             {#if kind === 'upscale' && selected.state === 'completed' && selectedBeforePath && selectedAfterPath}
               <ImageCompareSlider beforePath={selectedBeforePath} afterPath={selectedAfterPath} />
             {/if}

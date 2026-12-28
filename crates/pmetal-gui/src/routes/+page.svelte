@@ -3,6 +3,8 @@
   import { SECTIONS } from '#lib/nav.js';
   import { jobsStore } from '#lib/jobs.svelte.js';
   import { formatBytes, formatEta, getStatusBadgeClass, stateLabel } from '#lib/utils.js';
+  import MemoryTelemetry from '#lib/components/MemoryTelemetry.svelte';
+  import WorkflowWizard from '#lib/components/WorkflowWizard.svelte';
 
   const deviceInfo = $derived(deviceStore.info);
   const recentModels = $derived(modelsStore.models.slice(0, 6));
@@ -54,6 +56,10 @@
       </a>
     {/each}
   </nav>
+
+  <WorkflowWizard />
+
+  <MemoryTelemetry compact />
 
   <div class="grid gap-5 grid-cols-[1.15fr_1fr] items-start">
     <section class="card">

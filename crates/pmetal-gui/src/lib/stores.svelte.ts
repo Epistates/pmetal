@@ -380,6 +380,9 @@ export const configStore = new ConfigStore();
 class DeviceStore {
   info = $state<SystemInfo | null>(null);
   error = $state<string | null>(null);
+  polling = $state(false);
+  #pollTimer: ReturnType<typeof setInterval> | null = null;
+  #subscribers = 0;
 
   async refresh() {
     try {
@@ -388,6 +391,29 @@ class DeviceStore {
     } catch (e) {
       this.error = api.errorMessage(e);
     }
+  }
+
+  /** Start reference-counted live unified-memory / GPU telemetry polling. */
+  startPolling(intervalMs = 3000): () => void {
+    this.#subscribers += 1;
+    if (!this.#pollTimer && typeof setInterval !== 'undefined') {
+      this.polling = true;
+      void this.refresh();
+      this.#pollTimer = setInterval(() => {
+        void this.refresh();
+      }, intervalMs);
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.#subscribers = Math.max(0, this.#subscribers - 1);
+      if (this.#subscribers === 0 && this.#pollTimer) {
+        clearInterval(this.#pollTimer);
+        this.#pollTimer = null;
+        this.polling = false;
+      }
+    };
   }
 }
 
