@@ -47,7 +47,7 @@ typedef enum pmetal_status {
 } pmetal_status_t;
 
 typedef struct pmetal_generate_options {
-    /* Must be set to sizeof(pmetal_generate_options_t) for forward compat. */
+    /* Must be set to at least sizeof(pmetal_generate_options_t) for forward compat. */
     uint32_t struct_size;
     uint32_t max_tokens;
     float temperature;
@@ -74,7 +74,34 @@ typedef int32_t (*pmetal_token_cb)(
 uint32_t pmetal_abi_version(void);
 
 /* Returns a static, null-terminated human-readable label for status. */
-const char *pmetal_status_str(pmetal_status_t status);
+const char *pmetal_status_str(int32_t status);
+
+/*
+ * Atomic release-store / acquire-load helpers for cancel_flag pointers.
+ * Callers sharing a cancel flag across threads must use these helpers (or
+ * equivalent C11/Rust atomics) on a 4-byte aligned int32_t.
+ */
+static inline void pmetal_cancel_flag_store(volatile int32_t *flag, int32_t value) {
+    if (flag == NULL) {
+        return;
+    }
+#if defined(__clang__) || defined(__GNUC__)
+    __atomic_store_n(flag, value, __ATOMIC_RELEASE);
+#else
+    *flag = value;
+#endif
+}
+
+static inline int32_t pmetal_cancel_flag_load(const volatile int32_t *flag) {
+    if (flag == NULL) {
+        return 0;
+    }
+#if defined(__clang__) || defined(__GNUC__)
+    return __atomic_load_n(flag, __ATOMIC_ACQUIRE);
+#else
+    return *flag;
+#endif
+}
 
 /*
  * Copies the calling thread's most recent error message into buf (truncated

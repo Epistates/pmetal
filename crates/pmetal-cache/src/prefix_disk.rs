@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use pmetal_runtime::compat::{Array, Dtype};
-use pmetal_runtime::inline_array::try_load_safetensors_shard;
+use pmetal_runtime::inline_array::try_load_safetensors_bytes;
 use safetensors::tensor::{Dtype as SafeDtype, TensorView, serialize};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -39,7 +39,7 @@ pub(crate) fn set_f_nocache(file: &File) {
 pub(crate) fn open_readonly_nofollow_nocache(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true);
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     opts.custom_flags(libc::O_NOFOLLOW);
     let file = opts.open(path)?;
     #[cfg(target_os = "macos")]
@@ -50,7 +50,7 @@ pub(crate) fn open_readonly_nofollow_nocache(path: &Path) -> io::Result<File> {
 pub(crate) fn write_bytes_nofollow_nocache(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     opts.custom_flags(libc::O_NOFOLLOW);
     let mut file = opts.open(path)?;
     #[cfg(target_os = "macos")]
@@ -1123,15 +1123,24 @@ impl PrefixDiskTier {
         {
             return None;
         }
-        let payload_ok = weights_path
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.len() == sidecar.bytes as u64)
-            && sha256_hex_file_nofollow_nocache(&weights_path).is_ok_and(
-                |(actual_sha, actual_len)| {
-                    actual_len == sidecar.bytes as u64 && actual_sha == sidecar.payload_sha256
-                },
-            );
-        if !payload_ok {
+        let payload_bytes = open_readonly_nofollow_nocache(&weights_path)
+            .and_then(|mut file| {
+                let meta = file.metadata()?;
+                if !meta.is_file() || meta.len() != sidecar.bytes as u64 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected prefix cache shard type or length",
+                    ));
+                }
+                let mut bytes = Vec::with_capacity(sidecar.bytes);
+                file.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })
+            .ok()
+            .filter(|bytes| {
+                bytes.len() == sidecar.bytes && sha256_hex_bytes(bytes) == sidecar.payload_sha256
+            });
+        let Some(payload_bytes) = payload_bytes else {
             tracing::warn!(
                 target: "pmetal_cache::prefix_disk",
                 path = %weights_path.display(),
@@ -1139,9 +1148,8 @@ impl PrefixDiskTier {
             );
             self.remove_entry(id);
             return None;
-        }
-        let path_str = weights_path.to_str()?;
-        let loaded_vec = match try_load_safetensors_shard(path_str) {
+        };
+        let loaded_vec = match try_load_safetensors_bytes(&payload_bytes) {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(

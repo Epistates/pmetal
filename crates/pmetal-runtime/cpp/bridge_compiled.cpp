@@ -2213,6 +2213,12 @@ int mlx_inline_compile_call(
         pmetal_runtime_clear_error_internal();
         auto results = invoke_compiled(h->fn, input_arrs);
 
+        if (pmetal_runtime_last_error_code() != 0) {
+            // Preserve the closure's recorded error without clearing it.
+            // Return before placement-new so RAII destroys `results` cleanly.
+            if (n_outputs_written) *n_outputs_written = 0;
+            return -1;
+        }
         if (static_cast<int>(results.size()) > n_outputs_max) {
             throw std::invalid_argument(
                 "the compiled closure returned " + std::to_string(results.size())
@@ -2223,10 +2229,6 @@ int mlx_inline_compile_call(
             new (outputs[i].buf) array(std::move(results[i]));
         }
         if (n_outputs_written) *n_outputs_written = n;
-        if (pmetal_runtime_last_error_code() != 0) {
-            // Preserve the closure's recorded error without clearing it.
-            return -1;
-        }
         return 0;
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("compile_call", e.what());

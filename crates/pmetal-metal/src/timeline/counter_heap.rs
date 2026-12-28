@@ -159,8 +159,8 @@ impl Metal4CounterHeap {
                 if !has_type.as_bool() || !has_count.as_bool() {
                     return Ok(None);
                 }
-                // MTL4CounterHeapTypeTimestamp = 0
-                let _: () = msg_send![&*desc, setType: 0usize];
+                // MTL4CounterHeapTypeTimestamp = 1 (0 is MTL4CounterHeapTypeInvalid)
+                let _: () = msg_send![&*desc, setType: 1isize];
                 let _: () = msg_send![&*desc, setCount: capacity];
                 let mut error: *mut NSError = std::ptr::null_mut();
                 let heap: Option<Retained<AnyObject>> = msg_send![

@@ -90,9 +90,7 @@ pub use native_weight::{EmbeddingWeight, LayerWeight, QuantParams};
 
 #[cfg(feature = "native-models")]
 pub mod native_checkpoint;
-#[cfg(feature = "native-models")]
 pub mod native_common;
-#[cfg(feature = "native-models")]
 pub mod native_loader;
 #[cfg(feature = "native-models")]
 pub mod native_moe;

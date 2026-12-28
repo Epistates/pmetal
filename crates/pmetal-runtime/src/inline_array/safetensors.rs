@@ -164,6 +164,27 @@ pub fn try_load_safetensors_filtered(
     Ok(result)
 }
 
+/// Deserialize every tensor from an in-memory safetensors payload without
+/// reopening the backing path.
+///
+/// Useful when callers have already opened a descriptor with `O_NOFOLLOW` /
+/// `F_NOCACHE` and verified its SHA-256 over the read bytes.
+pub fn try_load_safetensors_bytes(bytes: &[u8]) -> RuntimeResult<Vec<(String, InlineArray)>> {
+    let tensors = SafeTensors::deserialize(bytes)
+        .map_err(|e| load_error("<bytes>", format!("unreadable safetensors payload: {e}")))?;
+    let names = tensors.names();
+    let mut result = Vec::with_capacity(names.len());
+    for key in names {
+        let tensor = tensors
+            .tensor(key)
+            .map_err(|e| load_error("<bytes>", format!("tensor `{key}`: {e}")))?;
+        let array = inline_array_from_tensor_view(&tensor)
+            .map_err(|why| load_error("<bytes>", format!("tensor `{key}`: {why}")))?;
+        result.push((key.to_string(), array));
+    }
+    Ok(result)
+}
+
 fn load_safetensors_shard_fallback(path: &str) -> Result<Vec<(String, InlineArray)>, String> {
     let mapped = map_safetensors_file(path)?;
     let tensors = SafeTensors::deserialize(&mapped)
