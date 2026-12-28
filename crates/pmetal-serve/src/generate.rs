@@ -96,20 +96,24 @@ pub(crate) fn start_choices(
     params: &SamplingParams,
     plan: Option<&ToolPlan>,
     n: usize,
+    stream_tool_calls: bool,
 ) -> ServeResult<Vec<impl Stream<Item = ChoiceEvent> + Send + 'static>> {
     let deadline = state.deadline();
     (0..n)
         .map(|i| {
             let (choice_params, stops) = choice_sampling(params, i);
+            let grammar_constrained = choice_params.constraint.is_some();
             let rx = stream_tokens(engine, prompt, choice_params)?;
             let metrics = Arc::clone(state);
-            let mut assembler = Assembler::from_prompt(
+            let mut assembler = Assembler::from_prompt_with_streaming(
                 engine.tokenizer_arc(),
                 &prompt.input_ids,
                 stops,
                 plan.and_then(|p| p.parse.clone()),
                 plan.is_some_and(|p| p.single_call),
-            );
+                stream_tool_calls,
+            )
+            .with_grammar_constrained(grammar_constrained);
             if let Some(guard_cfg) = state.tool_loop_guard {
                 assembler = assembler.with_tool_loop_guard(guard_cfg);
             }
@@ -132,8 +136,9 @@ pub(crate) fn start_choice(
     prompt: &PreparedPrompt,
     params: &SamplingParams,
     plan: Option<&ToolPlan>,
+    stream_tool_calls: bool,
 ) -> ServeResult<impl Stream<Item = ChoiceEvent> + Send + 'static> {
-    Ok(start_choices(state, engine, prompt, params, plan, 1)?
+    Ok(start_choices(state, engine, prompt, params, plan, 1, stream_tool_calls)?
         .pop()
         .expect("requested 1 choice"))
 }
@@ -206,6 +211,8 @@ pub(crate) async fn collect(
 ) -> Result<Collected, ServeError> {
     futures::pin_mut!(events);
     let mut reply = Collected::default();
+    let mut in_flight: std::collections::HashMap<usize, (String, String)> =
+        std::collections::HashMap::new();
     while let Some(event) = events.next().await {
         match event {
             ChoiceEvent::Piece(Piece::Reasoning(text)) => reply.reasoning.push_str(&text),
@@ -214,6 +221,24 @@ pub(crate) async fn collect(
                 reply.logprobs.extend(logprobs);
             }
             ChoiceEvent::Piece(Piece::ToolCall(call)) => reply.tool_calls.push(call),
+            ChoiceEvent::Piece(Piece::ToolCallStart { index, name }) => {
+                in_flight.insert(index, (name, String::new()));
+            }
+            ChoiceEvent::Piece(Piece::ToolCallArgDelta { index, delta }) => {
+                if let Some((_, args)) = in_flight.get_mut(&index) {
+                    args.push_str(&delta);
+                }
+            }
+            ChoiceEvent::Piece(Piece::ToolCallEnd { index }) => {
+                if let Some((name, arguments)) = in_flight.remove(&index) {
+                    let arguments = if arguments.is_empty() {
+                        "{}".to_string()
+                    } else {
+                        arguments
+                    };
+                    reply.tool_calls.push(ParsedCall { name, arguments });
+                }
+            }
             ChoiceEvent::PromptLogprobs(entries) => reply.prompt_logprobs = Some(entries),
             ChoiceEvent::Done(done) => reply.done = Some(done),
             ChoiceEvent::Failed(failure) => return Err(failure.into()),

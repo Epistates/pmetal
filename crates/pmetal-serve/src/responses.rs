@@ -731,6 +731,13 @@ enum Open {
         text: String,
         index: usize,
     },
+    FunctionCall {
+        id: String,
+        call_id: String,
+        name: String,
+        arguments: String,
+        index: usize,
+    },
 }
 
 /// Builds the response and its streaming events from a choice's pieces; the
@@ -741,6 +748,8 @@ struct ResponseBuilder {
     echo: Echo,
     output: Vec<Value>,
     open: Option<Open>,
+    /// Call index for an open live-streamed `Open::FunctionCall`.
+    open_call_index: Option<usize>,
     sequence: u64,
     previous_response_id: Option<String>,
     store: bool,
@@ -762,6 +771,7 @@ impl ResponseBuilder {
             echo,
             output: Vec::new(),
             open: None,
+            open_call_index: None,
             sequence: 0,
             previous_response_id,
             store,
@@ -820,9 +830,10 @@ impl ResponseBuilder {
         ]
     }
 
-    /// Close the open reasoning or message item.
+    /// Close the open reasoning, message, or function_call item.
     fn close(&mut self) -> Vec<(String, Value)> {
         let mut events = Vec::new();
+        self.open_call_index = None;
         match self.open.take() {
             Some(Open::Reasoning { id, text, index }) => {
                 events.push(self.event(
@@ -854,6 +865,33 @@ impl ResponseBuilder {
                 let item = json!({
                     "id": id, "type": "message", "status": "completed", "role": "assistant",
                     "content": [part],
+                });
+                self.output.push(item.clone());
+                events.push(self.event(
+                    "response.output_item.done",
+                    json!({"output_index": index, "item": item}),
+                ));
+            }
+            Some(Open::FunctionCall {
+                id,
+                call_id,
+                name,
+                arguments,
+                index,
+            }) => {
+                let arguments = if arguments.is_empty() {
+                    "{}".to_string()
+                } else {
+                    arguments
+                };
+                events.push(self.event(
+                    "response.function_call_arguments.done",
+                    json!({"item_id": id, "output_index": index, "name": name,
+                           "arguments": arguments}),
+                ));
+                let item = json!({
+                    "id": id, "type": "function_call", "status": "completed",
+                    "call_id": call_id, "name": name, "arguments": arguments,
                 });
                 self.output.push(item.clone());
                 events.push(self.event(
@@ -962,6 +1000,54 @@ impl ResponseBuilder {
                     json!({"output_index": index, "item": item}),
                 ));
             }
+            Piece::ToolCallStart {
+                index: call_idx,
+                name,
+            } => {
+                events.extend(self.close());
+                let (id, index) = (item_id("fc"), self.output.len());
+                let call_id = new_call_id();
+                events.push(self.event(
+                    "response.output_item.added",
+                    json!({"output_index": index, "item": {
+                        "id": id, "type": "function_call", "status": "in_progress",
+                        "call_id": call_id, "name": name, "arguments": ""}}),
+                ));
+                self.open_call_index = Some(call_idx);
+                self.open = Some(Open::FunctionCall {
+                    id,
+                    call_id,
+                    name,
+                    arguments: String::new(),
+                    index,
+                });
+            }
+            Piece::ToolCallArgDelta {
+                index: call_idx,
+                delta,
+            } => {
+                if self.open_call_index == Some(call_idx)
+                    && !delta.is_empty()
+                    && let Some(Open::FunctionCall {
+                        id,
+                        arguments,
+                        index,
+                        ..
+                    }) = &mut self.open
+                {
+                    arguments.push_str(&delta);
+                    let (id, index) = (id.clone(), *index);
+                    events.push(self.event(
+                        "response.function_call_arguments.delta",
+                        json!({"item_id": id, "output_index": index, "delta": delta}),
+                    ));
+                }
+            }
+            Piece::ToolCallEnd { index: call_idx } => {
+                if self.open_call_index == Some(call_idx) {
+                    events.extend(self.close());
+                }
+            }
         }
         events
     }
@@ -1050,6 +1136,7 @@ pub async fn responses(
         &run.prepared.prompt,
         &run.prepared.params,
         Some(&run.plan),
+        stream,
     )?;
 
     if stream {
@@ -1472,6 +1559,7 @@ async fn handle_ws_text_frame<W: tokio::io::AsyncWriteExt + Unpin>(
         &run.prepared.prompt,
         &run.prepared.params,
         Some(&run.plan),
+        true,
     ) {
         Ok(choice) => Box::pin(choice),
         Err(e) => {
@@ -2122,5 +2210,78 @@ mod tests {
         assert!(history.get_for_tenant(&tenant_b, "flood_0").is_none());
         assert!(history.get_for_tenant(&tenant_b, "oversized").is_none());
         assert!(history.get_for_tenant(&tenant_b, "flood_31").is_some());
+    }
+
+    #[test]
+    fn responses_streams_live_function_call_deltas_and_closes_on_finish() {
+        let tok = Arc::new(pmetal_data::tokenizer::testing::byte_level_bpe(
+            &[],
+            &["<|im_start|>", "<tool_call>", "</tool_call>"],
+            None,
+        ));
+        let prompt = tok.encode_with_special_tokens("<|im_start|>").unwrap();
+        let mut asm = crate::assemble::Assembler::new(crate::assemble::AssemblerConfig {
+            tokenizer: Arc::clone(&tok),
+            prompt,
+            stops: Vec::new(),
+            tools: Some((crate::tools::ToolFormat::Hermes, crate::tools::ToolSet::default())),
+            single_tool_call: false,
+            stream_tool_calls: true,
+        });
+        let mut builder = ResponseBuilder::new(dummy_echo(), true);
+        let _ = builder.start();
+        let mut early = Vec::new();
+        for id in tok
+            .encode_with_special_tokens("<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Ber")
+            .unwrap()
+        {
+            for piece in asm.push(id, None) {
+                early.extend(builder.piece(piece));
+            }
+        }
+        assert!(early.iter().any(|(name, _)| name == "response.output_item.added"));
+        let early_args: String = early
+            .iter()
+            .filter(|(name, _)| name == "response.function_call_arguments.delta")
+            .filter_map(|(_, body)| body["delta"].as_str())
+            .collect();
+        assert!(
+            early_args.contains("Ber"),
+            "expected live function_call_arguments.delta before </tool_call>, got {early:?}"
+        );
+        let mut tail = Vec::new();
+        for id in tok.encode_with_special_tokens("lin\"}}</tool_call>").unwrap() {
+            for piece in asm.push(id, None) {
+                tail.extend(builder.piece(piece));
+            }
+        }
+        let (rest, fin) = asm.finish("stop");
+        for piece in rest {
+            tail.extend(builder.piece(piece));
+        }
+        assert_eq!(fin.reason, "tool_calls");
+        assert!(tail.iter().any(|(name, body)| {
+            name == "response.function_call_arguments.done"
+                && body["arguments"].as_str() == Some(r#"{"city":"Berlin"}"#)
+        }));
+        assert!(tail.iter().any(|(name, _)| name == "response.output_item.done"));
+        let msg = output_items_to_assistant_message(&builder.output).expect("call persisted");
+        assert_eq!(
+            msg.tool_calls.unwrap()[0].function.arguments,
+            json!(r#"{"city":"Berlin"}"#)
+        );
+
+        // Truncated function_call closes cleanly on finish().
+        let mut trunc = ResponseBuilder::new(dummy_echo(), false);
+        let _ = trunc.start();
+        let _ = trunc.piece(Piece::ToolCallStart {
+            index: 0,
+            name: "ping".into(),
+        });
+        let fin_evs = trunc.finish(&dummy_done(), 5);
+        assert!(fin_evs.iter().any(|(n, b)| {
+            n == "response.function_call_arguments.done" && b["arguments"] == "{}"
+        }));
+        assert!(fin_evs.iter().any(|(n, _)| n == "response.output_item.done"));
     }
 }

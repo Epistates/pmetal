@@ -433,12 +433,36 @@ pub enum IncrementalToolEvent {
     CallEnd { index: usize },
 }
 
+/// A live-extracted view of an eligible open JSON-argument tool call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveCallParts<'a> {
+    pub name: String,
+    /// Raw JSON argument object prefix starting at `{`, if present.
+    pub args_prefix: Option<&'a str>,
+    /// Whether the closing `}` of the argument object has arrived.
+    pub args_closed: bool,
+}
+
+/// Strict prefix validity state for an argument object when grammar-constrained
+/// decoding is not active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArgPrefixState {
+    /// Not enough bytes yet (e.g. just `{` or `{  `).
+    Undecided,
+    /// Strictly valid JSON object prefix (`{}` or `{"...` with valid syntax so far).
+    Valid,
+    /// Invalid strict JSON (e.g. single quotes, unquoted keys, Python literals,
+    /// raw control chars inside strings) — buffer for repair fallback.
+    Invalid,
+}
+
 /// Pure-`std` incremental extractor for open JSON (`{"name": ..., "arguments": {...}}`)
-/// and Qwen-XML (`<function=NAME>...`) tool calls so streaming endpoints emit
-/// `name` and argument deltas live without buffering the whole call or replaying
-/// synthetic 64-byte chunks after completion.
+/// and Llama 3 (`{"name": ..., "parameters": {...}}`) / Mistral `NAME[ARGS]{...}`
+/// tool calls so streaming endpoints emit `name` and argument deltas live without
+/// buffering the whole call or replaying synthetic 64-byte chunks after completion.
 #[derive(Debug)]
 pub struct IncrementalToolCallStream {
+    format: ToolFormat,
     scanner: ToolScanner,
     next_index: usize,
     active_index: Option<usize>,
@@ -451,6 +475,7 @@ impl IncrementalToolCallStream {
     /// Create a new incremental streamer for `format`.
     pub fn new(format: ToolFormat) -> Self {
         Self {
+            format,
             scanner: ToolScanner::new(format),
             next_index: 0,
             active_index: None,
@@ -498,7 +523,14 @@ impl IncrementalToolCallStream {
                     out.push(IncrementalToolEvent::Text(t.to_owned()));
                 }
             }
-            Segment::Block(b) | Segment::Bare(b) => tail_blocks.push(b.to_owned()),
+            Segment::Block(b) => tail_blocks.push(b.to_owned()),
+            // Never emit CallStart for unverified bare JSON without checking
+            // `tools.offers(&name)`. Callers with a `ToolSet` use `ToolStream`.
+            Segment::Bare(b) => {
+                if !b.is_empty() {
+                    out.push(IncrementalToolEvent::Text(b.to_owned()));
+                }
+            }
         });
         for block in tail_blocks {
             self.emit_progress(&block, true, &mut out);
@@ -512,22 +544,24 @@ impl IncrementalToolCallStream {
     }
 
     fn emit_progress(&mut self, buf: &str, final_flush: bool, out: &mut Vec<IncrementalToolEvent>) {
+        let Some(parts) = extract_live_call_parts(self.format, buf, final_flush) else {
+            return;
+        };
         if !self.emitted_name {
-            if let Some(name) = extract_complete_name(buf) {
-                let idx = self.next_index;
-                self.next_index += 1;
-                self.active_index = Some(idx);
-                self.emitted_name = true;
-                self.arg_emitted_len = 0;
-                out.push(IncrementalToolEvent::CallStart { index: idx, name });
-            } else {
-                return;
-            }
+            let idx = self.next_index;
+            self.next_index += 1;
+            self.active_index = Some(idx);
+            self.emitted_name = true;
+            self.arg_emitted_len = 0;
+            out.push(IncrementalToolEvent::CallStart {
+                index: idx,
+                name: parts.name,
+            });
         }
         let Some(idx) = self.active_index else {
             return;
         };
-        if let Some(args_slice) = extract_arguments_prefix(buf, final_flush)
+        if let Some(args_slice) = parts.args_prefix
             && args_slice.len() > self.arg_emitted_len
         {
             let start = self.arg_emitted_len;
@@ -547,18 +581,101 @@ impl IncrementalToolCallStream {
     }
 }
 
-/// Extract a completed `"name": "..."` or `<function=NAME>` value from a
-/// partial tool-call body.
-fn extract_complete_name(buf: &str) -> Option<String> {
-    let trimmed = buf.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("<function=") {
-        let end = rest.find('>')?;
-        let name = rest[..end].trim();
-        return (!name.is_empty()).then(|| name.to_owned());
+/// Extract live `(name, args_prefix, args_closed)` for JSON-argument formats
+/// eligible for incremental streaming:
+/// - `Hermes` / `Inkling2` single JSON call object (not Qwen XML or arrays)
+/// - `Llama3` JSON call object (recognizing `"parameters"`, `"arguments"`, `"args"`)
+/// - `Mistral` `NAME[ARGS]{...}` (not JSON array format)
+///
+/// `QwenXml`, `Gemma4`, Mistral arrays, and `Harmony` return `None` so they
+/// remain on buffered `Piece::ToolCall`.
+pub(crate) fn extract_live_call_parts<'a>(
+    format: ToolFormat,
+    buf: &'a str,
+    final_flush: bool,
+) -> Option<LiveCallParts<'a>> {
+    match format {
+        ToolFormat::QwenXml | ToolFormat::Gemma4 | ToolFormat::Harmony => None,
+        ToolFormat::Mistral => extract_mistral_args_parts(buf, final_flush),
+        ToolFormat::Hermes | ToolFormat::Inkling2 | ToolFormat::Llama3 => {
+            let trimmed = buf.trim_start();
+            if trimmed.starts_with("<function=") || !trimmed.starts_with('{') {
+                return None;
+            }
+            if find_top_level_object_key_value(trimmed, &["tool_calls"]).is_some() {
+                return None;
+            }
+            let name = extract_json_object_name(trimmed)?;
+            let arg_keys: &[&str] = match format {
+                ToolFormat::Llama3 => &["parameters", "arguments", "args"],
+                _ => &["arguments", "parameters", "args"],
+            };
+            let (args_prefix, args_closed) =
+                match find_top_level_object_key_value(trimmed, arg_keys) {
+                    Some(val) => match slice_json_object_prefix(val, final_flush) {
+                        Some((s, closed)) => (Some(s), closed),
+                        None => (None, false),
+                    },
+                    None => (None, false),
+                };
+            Some(LiveCallParts {
+                name,
+                args_prefix,
+                args_closed,
+            })
+        }
     }
-    let key_idx = buf.find("\"name\"")?;
-    let after_key = buf[key_idx + "\"name\"".len()..].trim_start();
-    let after_colon = after_key.strip_prefix(':')?.trim_start();
+}
+
+/// After a live-streamed `Llama3` or `Mistral` call closes inside a block whose
+/// format has `end() == None`, return any trailing non-empty call text that
+/// followed the first closed `{...}` object.
+pub(crate) fn trailing_after_first_live_call(format: ToolFormat, buf: &str) -> Option<&str> {
+    match format {
+        ToolFormat::Llama3 => {
+            let trimmed = buf.trim_start();
+            let end = json_object_end(trimmed)?;
+            let rest = trimmed[end + 1..].trim_start_matches(|c: char| c.is_whitespace() || c == ';');
+            (!rest.is_empty()).then_some(rest)
+        }
+        ToolFormat::Mistral => {
+            let trimmed = buf.trim_start();
+            let (_, after_args) = trimmed.split_once("[ARGS]")?;
+            let val = after_args.trim_start();
+            let end = json_object_end(val)?;
+            let rest = val[end + 1..].trim_start();
+            let rest = rest.strip_prefix("[TOOL_CALLS]").unwrap_or(rest).trim_start();
+            (!rest.is_empty()).then_some(rest)
+        }
+        _ => None,
+    }
+}
+
+fn extract_mistral_args_parts(buf: &str, final_flush: bool) -> Option<LiveCallParts<'_>> {
+    let trimmed = buf.trim_start();
+    if trimmed.starts_with('[') || trimmed.starts_with('{') || trimmed.starts_with("```") {
+        return None;
+    }
+    let (name_raw, after_args) = trimmed.split_once("[ARGS]")?;
+    let name = name_raw.trim();
+    if name.is_empty() || name.contains("[TOOL_CALLS]") {
+        return None;
+    }
+    let val = after_args.trim_start();
+    let (args_prefix, args_closed) = match slice_json_object_prefix(val, final_flush) {
+        Some((s, closed)) => (Some(s), closed),
+        None => (None, false),
+    };
+    Some(LiveCallParts {
+        name: name.to_owned(),
+        args_prefix,
+        args_closed,
+    })
+}
+
+/// Find a top-level string value of `"name"` inside a JSON object `trimmed`.
+fn extract_json_object_name(trimmed: &str) -> Option<String> {
+    let after_colon = find_top_level_object_key_value(trimmed, &["name"])?;
     let after_quote = after_colon.strip_prefix('"')?;
     let mut name = String::new();
     let mut chars = after_quote.chars();
@@ -575,12 +692,465 @@ fn extract_complete_name(buf: &str) -> Option<String> {
     None
 }
 
-/// Extract the currently available prefix of a JSON call's `"arguments"` (or
-/// `"args"`) value. Holds back trailing partial escape sequences while
-/// `!final_flush` so emitted deltas stay valid UTF-8 and clean.
+/// Locate the slice right after `:` (trimmed of leading whitespace) for the
+/// first matching top-level (depth-1) double-quoted key in JSON object `obj`.
+fn find_top_level_object_key_value<'a>(obj: &'a str, keys: &[&str]) -> Option<&'a str> {
+    let bytes = obj.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        // Skip whitespace at depth 1.
+        if depth == 1 {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            if bytes[i] == b'"' {
+                let key_start = i + 1;
+                i += 1;
+                let mut esc = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                let key_str = &obj[key_start..i];
+                i += 1; // past closing quote
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= bytes.len() || bytes[i] != b':' {
+                    return None;
+                }
+                i += 1; // past ':'
+                let after_colon = obj[i..].trim_start();
+                if keys.contains(&key_str) {
+                    return (!after_colon.is_empty()).then_some(after_colon);
+                }
+                // Skip this field's value until next top-level ',' or '}'.
+                let val_offset = obj.len() - after_colon.len();
+                i = val_offset;
+                let mut in_str = false;
+                let mut str_esc = false;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if in_str {
+                        if str_esc {
+                            str_esc = false;
+                        } else if b == b'\\' {
+                            str_esc = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match b {
+                            b'"' => in_str = true,
+                            b'{' | b'[' => depth += 1,
+                            b'}' | b']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    return None;
+                                }
+                            }
+                            b',' if depth == 1 => {
+                                i += 1;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Byte index of the closing `}` matching the opening `{` at byte 0 of `s`.
+fn json_object_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Extract the currently available prefix of a JSON object argument value
+/// starting at `{`. Returns `(slice, closed)` and holds back a trailing
+/// dangling backslash escape while `!final_flush`.
+fn slice_json_object_prefix(after_colon: &str, final_flush: bool) -> Option<(&str, bool)> {
+    if !after_colon.starts_with('{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, &b) in after_colon.as_bytes().iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((&after_colon[..=i], true));
+                }
+            }
+            _ => {}
+        }
+    }
+    if final_flush {
+        Some((after_colon, false))
+    } else if esc {
+        let safe_end = after_colon.len().saturating_sub(1);
+        Some((&after_colon[..safe_end], false))
+    } else {
+        Some((after_colon, false))
+    }
+}
+
+/// Validate that a raw argument object prefix starts with strictly valid JSON
+/// (`{` followed by either `}` or standard `"` keys and valid JSON tokens so
+/// far) before emitting the first irreversible `ToolCallArgDelta`.
+pub(crate) fn check_json_object_prefix(prefix: &str, final_flush: bool) -> ArgPrefixState {
+    #[derive(Clone, Copy)]
+    enum Ctx {
+        ObjExpectKeyOrEnd,
+        ObjExpectKey,
+        ObjExpectColon,
+        ObjExpectCommaOrEnd,
+        ArrExpectValOrEnd,
+        ArrExpectVal,
+        ArrExpectCommaOrEnd,
+    }
+    #[derive(Clone, Copy)]
+    enum Literal {
+        True(usize),
+        False(usize),
+        Null(usize),
+    }
+
+    let bytes = prefix.as_bytes();
+    let mut i = 0usize;
+    let mut stack: Vec<Ctx> = Vec::new();
+    let mut seen_key_or_close = false;
+    let mut in_str = false;
+    let mut str_esc = false;
+    let mut str_is_key = false;
+    let mut num_state = false;
+    let mut lit: Option<Literal> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if str_esc {
+                match b {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u' => {
+                        str_esc = false;
+                    }
+                    _ => return ArgPrefixState::Invalid,
+                }
+            } else if b == b'\\' {
+                str_esc = true;
+            } else if b == b'"' {
+                in_str = false;
+                if str_is_key {
+                    str_is_key = false;
+                    if let Some(top) = stack.last_mut() {
+                        *top = Ctx::ObjExpectColon;
+                    }
+                }
+            } else if b < 0x20 {
+                // Unescaped control character (e.g. raw newline) in JSON string.
+                return ArgPrefixState::Invalid;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(active_lit) = lit {
+            let expected = match active_lit {
+                Literal::True(_) => b"true".as_slice(),
+                Literal::False(_) => b"false".as_slice(),
+                Literal::Null(_) => b"null".as_slice(),
+            };
+            let pos = match active_lit {
+                Literal::True(p) | Literal::False(p) | Literal::Null(p) => p,
+            };
+            if b == expected[pos] {
+                if pos + 1 == expected.len() {
+                    lit = None;
+                } else {
+                    lit = Some(match active_lit {
+                        Literal::True(_) => Literal::True(pos + 1),
+                        Literal::False(_) => Literal::False(pos + 1),
+                        Literal::Null(_) => Literal::Null(pos + 1),
+                    });
+                }
+                i += 1;
+                continue;
+            }
+            return ArgPrefixState::Invalid;
+        }
+        if num_state {
+            match b {
+                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-' => {
+                    i += 1;
+                    continue;
+                }
+                _ => {
+                    num_state = false;
+                }
+            }
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if stack.is_empty() {
+            if !seen_key_or_close && b == b'{' {
+                stack.push(Ctx::ObjExpectKeyOrEnd);
+                i += 1;
+                continue;
+            }
+            return ArgPrefixState::Invalid;
+        }
+        let top = *stack.last().expect("non-empty");
+        match top {
+            Ctx::ObjExpectKeyOrEnd => match b {
+                b'}' => {
+                    stack.pop();
+                    seen_key_or_close = true;
+                }
+                b'"' => {
+                    seen_key_or_close = true;
+                    in_str = true;
+                    str_is_key = true;
+                }
+                _ => return ArgPrefixState::Invalid,
+            },
+            Ctx::ObjExpectKey => match b {
+                b'"' => {
+                    in_str = true;
+                    str_is_key = true;
+                }
+                _ => return ArgPrefixState::Invalid,
+            },
+            Ctx::ObjExpectColon => {
+                if b != b':' {
+                    return ArgPrefixState::Invalid;
+                }
+                if let Some(slot) = stack.last_mut() {
+                    *slot = Ctx::ObjExpectCommaOrEnd;
+                }
+                i += 1;
+                // Parse the start of the value right after ':'.
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    break;
+                }
+                match bytes[i] {
+                    b'"' => in_str = true,
+                    b'{' => stack.push(Ctx::ObjExpectKeyOrEnd),
+                    b'[' => stack.push(Ctx::ArrExpectValOrEnd),
+                    b'-' | b'0'..=b'9' => num_state = true,
+                    b't' => lit = Some(Literal::True(1)),
+                    b'f' => lit = Some(Literal::False(1)),
+                    b'n' => lit = Some(Literal::Null(1)),
+                    _ => return ArgPrefixState::Invalid,
+                }
+            }
+            Ctx::ObjExpectCommaOrEnd => match b {
+                b',' => {
+                    if let Some(slot) = stack.last_mut() {
+                        *slot = Ctx::ObjExpectKey;
+                    }
+                }
+                b'}' => {
+                    stack.pop();
+                }
+                _ => return ArgPrefixState::Invalid,
+            },
+            Ctx::ArrExpectValOrEnd => match b {
+                b']' => {
+                    stack.pop();
+                }
+                b'"' => {
+                    if let Some(slot) = stack.last_mut() {
+                        *slot = Ctx::ArrExpectCommaOrEnd;
+                    }
+                    in_str = true;
+                }
+                b'{' => {
+                    if let Some(slot) = stack.last_mut() {
+                        *slot = Ctx::ArrExpectCommaOrEnd;
+                    }
+                    stack.push(Ctx::ObjExpectKeyOrEnd);
+                }
+                b'[' => {
+                    if let Some(slot) = stack.last_mut() {
+                        *slot = Ctx::ArrExpectCommaOrEnd;
+                    }
+                    stack.push(Ctx::ArrExpectValOrEnd);
+                }
+                b'-' | b'0'..=b'9' => {
+                    if let Some(slot) = stack.last_mut() {
+                        *slot = Ctx::ArrExpectCommaOrEnd;
+                    }
+                    num_state = true;
+                }
+                b't' => {
+                    if let Some(slot) = stack.last_mut() {
+                        *slot = Ctx::ArrExpectCommaOrEnd;
+                    }
+                    lit = Some(Literal::True(1));
+                }
+                b'f' => {
+                    if let Some(slot) = stack.last_mut() {
+                        *slot = Ctx::ArrExpectCommaOrEnd;
+                    }
+                    lit = Some(Literal::False(1));
+                }
+                b'n' => {
+                    if let Some(slot) = stack.last_mut() {
+                        *slot = Ctx::ArrExpectCommaOrEnd;
+                    }
+                    lit = Some(Literal::Null(1));
+                }
+                _ => return ArgPrefixState::Invalid,
+            },
+            Ctx::ArrExpectVal => match b {
+                b'"' => {
+                    if let Some(slot) = stack.last_mut() {
+                        *slot = Ctx::ArrExpectCommaOrEnd;
+                    }
+                    in_str = true;
+                }
+                b'{' => {
+                    if let Some(slot) = stack.last_mut() {
+                        *slot = Ctx::ArrExpectCommaOrEnd;
+                    }
+                    stack.push(Ctx::ObjExpectKeyOrEnd);
+                }
+                b'[' => {
+                    if let Some(slot) = stack.last_mut() {
+                        *slot = Ctx::ArrExpectCommaOrEnd;
+                    }
+                    stack.push(Ctx::ArrExpectValOrEnd);
+                }
+                b'-' | b'0'..=b'9' => {
+                    if let Some(slot) = stack.last_mut() {
+                        *slot = Ctx::ArrExpectCommaOrEnd;
+                    }
+                    num_state = true;
+                }
+                b't' => {
+                    if let Some(slot) = stack.last_mut() {
+                        *slot = Ctx::ArrExpectCommaOrEnd;
+                    }
+                    lit = Some(Literal::True(1));
+                }
+                b'f' => {
+                    if let Some(slot) = stack.last_mut() {
+                        *slot = Ctx::ArrExpectCommaOrEnd;
+                    }
+                    lit = Some(Literal::False(1));
+                }
+                b'n' => {
+                    if let Some(slot) = stack.last_mut() {
+                        *slot = Ctx::ArrExpectCommaOrEnd;
+                    }
+                    lit = Some(Literal::Null(1));
+                }
+                _ => return ArgPrefixState::Invalid,
+            },
+            Ctx::ArrExpectCommaOrEnd => match b {
+                b',' => {
+                    if let Some(slot) = stack.last_mut() {
+                        *slot = Ctx::ArrExpectVal;
+                    }
+                }
+                b']' => {
+                    stack.pop();
+                }
+                _ => return ArgPrefixState::Invalid,
+            },
+        }
+        i += 1;
+    }
+
+    if seen_key_or_close {
+        ArgPrefixState::Valid
+    } else if final_flush {
+        ArgPrefixState::Invalid
+    } else {
+        ArgPrefixState::Undecided
+    }
+}
+
+/// Extract the currently available prefix of a JSON call's `"arguments"`,
+/// `"parameters"` (Llama 3), or `"args"` value. Holds back trailing partial
+/// escape sequences while `!final_flush` so emitted deltas stay valid UTF-8 and clean.
+#[cfg(test)]
 fn extract_arguments_prefix(buf: &str, final_flush: bool) -> Option<&str> {
     let after_key = if let Some(pos) = buf.find("\"arguments\"") {
         &buf[pos + "\"arguments\"".len()..]
+    } else if let Some(pos) = buf.find("\"parameters\"") {
+        &buf[pos + "\"parameters\"".len()..]
     } else {
         let pos = buf.find("\"args\"")?;
         &buf[pos + "\"args\"".len()..]
@@ -663,5 +1233,105 @@ mod tests {
         assert!(e3.contains(&IncrementalToolEvent::CallEnd { index: 0 }));
         assert!(e3.contains(&IncrementalToolEvent::Text(" done!".to_owned())));
         assert!(stream.finish().is_empty());
+    }
+
+    #[test]
+    fn extract_arguments_prefix_supports_llama3_parameters() {
+        let buf = r#"{"name":"get_weather","parameters":{"city":"SF","unit":"c"}}"#;
+        assert_eq!(
+            extract_arguments_prefix(buf, false),
+            Some(r#"{"city":"SF","unit":"c"}"#)
+        );
+    }
+
+    #[test]
+    fn llama3_live_stream_emits_parameters_and_ignores_bare_json() {
+        let mut stream = IncrementalToolCallStream::new(ToolFormat::Llama3);
+        let e1 = stream.push("<|python_tag|>{\"name\":\"lookup\",\"parameters\":{\"q\":\"ru");
+        assert!(
+            e1.iter().any(|e| matches!(e, IncrementalToolEvent::CallStart { name, .. } if name == "lookup")),
+            "expected CallStart, got {e1:?}"
+        );
+        assert!(
+            e1.iter().any(|e| matches!(e, IncrementalToolEvent::CallArgDelta { delta, .. } if delta.contains("ru"))),
+            "expected live CallArgDelta, got {e1:?}"
+        );
+        let e2 = stream.push("st\"}}");
+        assert!(
+            e2.iter().any(|e| matches!(e, IncrementalToolEvent::CallArgDelta { delta, .. } if delta.contains("st"))),
+            "got {e2:?}"
+        );
+        assert!(stream.finish().contains(&IncrementalToolEvent::CallEnd { index: 0 }));
+
+        // Bare JSON without `<|python_tag|>` must never emit CallStart without ToolSet verification.
+        let mut bare = IncrementalToolCallStream::new(ToolFormat::Llama3);
+        assert!(bare.push("{\"name\":\"Alice\",\"parameters\":{\"x\":1}}").is_empty());
+        let fin = bare.finish();
+        assert_eq!(
+            fin,
+            vec![IncrementalToolEvent::Text(
+                "{\"name\":\"Alice\",\"parameters\":{\"x\":1}}".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn non_json_formats_and_mistral_arrays_do_not_emit_live() {
+        for (fmt, payload) in [
+            (
+                ToolFormat::QwenXml,
+                "<tool_call><function=f><parameter=a>1</parameter></function>",
+            ),
+            (ToolFormat::Gemma4, "<|tool_call>call:f{a:1}"),
+            (
+                ToolFormat::Mistral,
+                "[TOOL_CALLS][{\"name\":\"f\",\"arguments\":{\"a\":1",
+            ),
+            (
+                ToolFormat::Harmony,
+                "<|channel|>commentary to=functions.f <|message|>{\"a\":1",
+            ),
+        ] {
+            let mut stream = IncrementalToolCallStream::new(fmt);
+            let evs = stream.push(payload);
+            assert!(
+                evs.iter()
+                    .all(|e| !matches!(e, IncrementalToolEvent::CallStart { .. })),
+                "expected no live CallStart for {fmt:?}, got {evs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_json_object_prefix_validates_strict_json_starts() {
+        assert_eq!(check_json_object_prefix("{", false), ArgPrefixState::Undecided);
+        assert_eq!(check_json_object_prefix("{  ", false), ArgPrefixState::Undecided);
+        assert_eq!(check_json_object_prefix("{", true), ArgPrefixState::Invalid);
+        assert_eq!(check_json_object_prefix("{}", false), ArgPrefixState::Valid);
+        assert_eq!(check_json_object_prefix("{\"city\":\"SF", false), ArgPrefixState::Valid);
+        assert_eq!(check_json_object_prefix("{city:\"SF\"}", false), ArgPrefixState::Invalid);
+        assert_eq!(check_json_object_prefix("{'city':'SF'}", false), ArgPrefixState::Invalid);
+        assert_eq!(check_json_object_prefix("{\"ok\":True}", false), ArgPrefixState::Invalid);
+        assert_eq!(check_json_object_prefix("{\"a\":\"line1\nline2\"}", false), ArgPrefixState::Invalid);
+    }
+
+    #[test]
+    fn mistral_args_syntax_streams_live() {
+        let mut stream = IncrementalToolCallStream::new(ToolFormat::Mistral);
+        let e1 = stream.push("[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Tok");
+        assert!(
+            e1.iter().any(|e| matches!(e, IncrementalToolEvent::CallStart { name, .. } if name == "get_weather")),
+            "got {e1:?}"
+        );
+        assert!(
+            e1.iter().any(|e| matches!(e, IncrementalToolEvent::CallArgDelta { delta, .. } if delta.contains("Tok"))),
+            "got {e1:?}"
+        );
+        let e2 = stream.push("yo\"}");
+        assert!(
+            e2.iter().any(|e| matches!(e, IncrementalToolEvent::CallArgDelta { delta, .. } if delta.contains("yo"))),
+            "got {e2:?}"
+        );
+        assert!(stream.finish().contains(&IncrementalToolEvent::CallEnd { index: 0 }));
     }
 }

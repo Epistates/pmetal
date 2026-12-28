@@ -216,26 +216,45 @@ async fn a_required_tool_choice_gives_a_function_call_item() {
         .into_iter()
         .map(|(name, _)| name.unwrap())
         .collect();
+    assert!(names.len() >= 7, "expected full lifecycle events, got {names:?}");
     assert_eq!(
-        names,
+        &names[..3],
         [
             "response.created",
             "response.in_progress",
             "response.output_item.added",
-            "response.function_call_arguments.delta",
-            "response.function_call_arguments.done",
-            "response.output_item.done",
-            "response.completed"
         ]
     );
+    assert_eq!(
+        &names[names.len() - 3..],
+        [
+            "response.function_call_arguments.done",
+            "response.output_item.done",
+            "response.completed",
+        ]
+    );
+    assert!(
+        names[3..names.len() - 3]
+            .iter()
+            .all(|n| n == "response.function_call_arguments.delta"),
+        "expected only argument deltas between added and done, got {names:?}"
+    );
     let payloads = reply.sse_json();
+    let joined_deltas: String = payloads[3..payloads.len() - 3]
+        .iter()
+        .map(|p| p["delta"].as_str().unwrap())
+        .collect();
+    let done_payload = &payloads[payloads.len() - 3];
+    let completed_payload = &payloads[payloads.len() - 1];
     // The deltas add up to the arguments of the call the stream ends on.
     assert_eq!(
-        payloads[3]["delta"],
-        payloads[6]["response"]["output"][0]["arguments"]
+        joined_deltas,
+        completed_payload["response"]["output"][0]["arguments"]
+            .as_str()
+            .unwrap()
     );
-    assert_eq!(payloads[4]["arguments"], payloads[3]["delta"]);
-    serde_json::from_str::<Value>(payloads[3]["delta"].as_str().unwrap()).unwrap();
+    assert_eq!(done_payload["arguments"].as_str().unwrap(), joined_deltas);
+    serde_json::from_str::<Value>(&joined_deltas).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

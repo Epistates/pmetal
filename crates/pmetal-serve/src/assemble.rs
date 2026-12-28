@@ -19,7 +19,7 @@
 //! ends the generation as soon as a stop sequence completes or the client has
 //! gone.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -42,6 +42,10 @@ pub struct AssemblerConfig {
     pub tools: Option<(ToolFormat, ToolSet)>,
     /// Keep only the first tool call (`parallel_tool_calls: false`).
     pub single_tool_call: bool,
+    /// Emit incremental `ToolCallStart` / `ToolCallArgDelta` / `ToolCallEnd`
+    /// pieces for eligible JSON-argument tool calls while they arrive. Set
+    /// `true` on SSE streaming routes and `false` on non-streaming paths.
+    pub stream_tool_calls: bool,
 }
 
 /// A step of a reply.
@@ -54,7 +58,22 @@ pub enum Piece {
         text: String,
         logprobs: Vec<TokenLogprobEntry>,
     },
+    /// A complete buffered tool call (non-JSON, multi-call, or repaired).
     ToolCall(ParsedCall),
+    /// An incrementally streamed tool call started with its resolved name.
+    ToolCallStart {
+        index: usize,
+        name: String,
+    },
+    /// Incremental raw JSON argument bytes for an active streamed tool call.
+    ToolCallArgDelta {
+        index: usize,
+        delta: String,
+    },
+    /// An incrementally streamed tool call closed.
+    ToolCallEnd {
+        index: usize,
+    },
 }
 
 /// How a choice ended.
@@ -87,6 +106,8 @@ pub struct Assembler {
     /// into a tool call or is held), for the next content piece.
     carry: Vec<TokenLogprobEntry>,
     calls: usize,
+    /// In-flight incrementally streamed calls: `call_index -> (name, args_accum)`.
+    active_calls: HashMap<usize, (String, String)>,
     /// Optional sliding-window guard halting repetitive identical tool calls.
     tool_loop_guard: Option<crate::tool_loop_guard::ToolLoopGuard>,
     loop_detected: bool,
@@ -94,22 +115,35 @@ pub struct Assembler {
 
 impl Assembler {
     pub fn new(config: AssemblerConfig) -> Self {
-        Self::from_prompt(
+        Self::from_prompt_with_streaming(
             config.tokenizer,
             &config.prompt,
             config.stops,
             config.tools,
             config.single_tool_call,
+            config.stream_tool_calls,
         )
     }
 
     /// Prompt IDs are needed only to prime the channel splitter.
+    #[cfg(test)]
     pub(crate) fn from_prompt(
         tokenizer: Arc<pmetal_data::Tokenizer>,
         prompt: &[u32],
         stops: Vec<String>,
         tools: Option<(ToolFormat, ToolSet)>,
         single_tool_call: bool,
+    ) -> Self {
+        Self::from_prompt_with_streaming(tokenizer, prompt, stops, tools, single_tool_call, false)
+    }
+
+    pub(crate) fn from_prompt_with_streaming(
+        tokenizer: Arc<pmetal_data::Tokenizer>,
+        prompt: &[u32],
+        stops: Vec<String>,
+        tools: Option<(ToolFormat, ToolSet)>,
+        single_tool_call: bool,
+        stream_tool_calls: bool,
     ) -> Self {
         let keep_special = tools.is_some();
         // Harmony's calls are messages the decoder reads itself; every other
@@ -127,7 +161,9 @@ impl Assembler {
             filter: StopFilter::from_owned(stops),
             tools: tools
                 .filter(|_| !harmony)
-                .map(|(format, tools)| ToolStream::new(format, tools)),
+                .map(|(format, tools)| {
+                    ToolStream::new(format, tools).with_live_streaming(stream_tool_calls)
+                }),
             single_tool_call,
             tokens: 0,
             answer_in: 0,
@@ -135,9 +171,19 @@ impl Assembler {
             batches: VecDeque::new(),
             carry: Vec::new(),
             calls: 0,
+            active_calls: HashMap::new(),
             tool_loop_guard: None,
             loop_detected: false,
         }
+    }
+
+    /// Record whether grammar-constrained decoding guarantees valid JSON for
+    /// tool-call arguments.
+    pub fn with_grammar_constrained(mut self, constrained: bool) -> Self {
+        if let Some(tools) = self.tools.take() {
+            self.tools = Some(tools.with_grammar_constrained(constrained));
+        }
+        self
     }
 
     /// Attach an opt-in [`crate::tool_loop_guard::ToolLoopGuard`] that halts
@@ -191,6 +237,7 @@ impl Assembler {
                     event,
                     &mut self.carry,
                     &mut self.calls,
+                    &mut self.active_calls,
                     self.single_tool_call,
                     self.tool_loop_guard.as_mut(),
                     &mut self.loop_detected,
@@ -302,6 +349,7 @@ impl Assembler {
                         event,
                         &mut self.carry,
                         &mut self.calls,
+                        &mut self.active_calls,
                         self.single_tool_call,
                         self.tool_loop_guard.as_mut(),
                         &mut self.loop_detected,
@@ -315,10 +363,12 @@ impl Assembler {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn tool_event(
         event: ToolEvent,
         carry: &mut Vec<TokenLogprobEntry>,
         calls: &mut usize,
+        active_calls: &mut HashMap<usize, (String, String)>,
         single: bool,
         tool_loop_guard: Option<&mut crate::tool_loop_guard::ToolLoopGuard>,
         loop_detected: &mut bool,
@@ -330,7 +380,7 @@ impl Assembler {
                 logprobs: std::mem::take(carry),
             }),
             ToolEvent::Call(call) => {
-                if single && *calls >= 1 {
+                if single && (*calls >= 1 || !active_calls.is_empty()) {
                     return;
                 }
                 if let Some(guard) = tool_loop_guard
@@ -352,6 +402,50 @@ impl Assembler {
                 }
                 *calls += 1;
                 out.push(Piece::ToolCall(call));
+            }
+            ToolEvent::CallStart { index, name } => {
+                if single && (*calls >= 1 || !active_calls.is_empty()) {
+                    return;
+                }
+                active_calls.insert(index, (name.clone(), String::new()));
+                out.push(Piece::ToolCallStart { index, name });
+            }
+            ToolEvent::CallArgDelta { index, delta } => {
+                if let Some((_, args_accum)) = active_calls.get_mut(&index) {
+                    args_accum.push_str(&delta);
+                    out.push(Piece::ToolCallArgDelta { index, delta });
+                }
+            }
+            ToolEvent::CallEnd { index } => {
+                let Some((name, args_accum)) = active_calls.remove(&index) else {
+                    return;
+                };
+                let args_for_guard = if args_accum.is_empty() {
+                    "{}"
+                } else {
+                    args_accum.as_str()
+                };
+                if let Some(guard) = tool_loop_guard
+                    && let Ok(crate::tool_loop_guard::ToolLoopDecision::LoopDetected {
+                        tool_name,
+                        occurrences,
+                        window,
+                        ..
+                    }) = guard.record(&name, args_for_guard)
+                {
+                    tracing::warn!(
+                        tool = %tool_name,
+                        occurrences,
+                        window,
+                        "tool-call loop detected; halting generation"
+                    );
+                    *loop_detected = true;
+                    *calls += 1;
+                    out.push(Piece::ToolCallEnd { index });
+                    return;
+                }
+                *calls += 1;
+                out.push(Piece::ToolCallEnd { index });
             }
         }
     }
@@ -516,6 +610,7 @@ mod tests {
             stops: stops.iter().map(|s| s.to_string()).collect(),
             tools: tools.then(|| (ToolFormat::Hermes, ToolSet::default())),
             single_tool_call: false,
+            stream_tool_calls: false,
         })
     }
 
@@ -626,6 +721,7 @@ mod tests {
             stops: Vec::new(),
             tools: None,
             single_tool_call: false,
+            stream_tool_calls: false,
         });
         let mut reasoning = String::new();
         let mut content = String::new();
@@ -634,7 +730,10 @@ mod tests {
                 match piece {
                     Piece::Reasoning(t) => reasoning.push_str(&t),
                     Piece::Content { text, .. } => content.push_str(&text),
-                    Piece::ToolCall(_) => unreachable!(),
+                    Piece::ToolCall(_)
+                    | Piece::ToolCallStart { .. }
+                    | Piece::ToolCallArgDelta { .. }
+                    | Piece::ToolCallEnd { .. } => unreachable!(),
                 }
             }
         }
@@ -680,6 +779,7 @@ mod tests {
             stops: Vec::new(),
             tools: Some((ToolFormat::Harmony, tools)),
             single_tool_call: false,
+            stream_tool_calls: false,
         });
         let ids = tok.encode_with_special_tokens(text).unwrap();
         let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
@@ -689,6 +789,9 @@ mod tests {
                     Piece::Reasoning(t) => reasoning.push_str(&t),
                     Piece::Content { text, .. } => content.push_str(&text),
                     Piece::ToolCall(c) => calls.push(c),
+                    Piece::ToolCallStart { .. }
+                    | Piece::ToolCallArgDelta { .. }
+                    | Piece::ToolCallEnd { .. } => {}
                 }
             }
         };
@@ -744,5 +847,113 @@ mod tests {
         );
         assert_eq!(content, "Let me check.");
         assert_eq!(calls.len(), 1);
+    }
+
+    #[test]
+    fn streaming_assembler_emits_live_deltas_respects_single_call_and_loop_guard() {
+        let tok = tokenizer();
+        let prompt = tok.encode_with_special_tokens("<|im_start|>").unwrap();
+        let mut asm = Assembler::new(AssemblerConfig {
+            tokenizer: Arc::clone(&tok),
+            prompt: prompt.clone(),
+            stops: Vec::new(),
+            tools: Some((ToolFormat::Hermes, ToolSet::default())),
+            single_tool_call: false,
+            stream_tool_calls: true,
+        });
+        let open_ids = tok
+            .encode_with_special_tokens("<tool_call>{\"name\":\"search\",\"arguments\":{\"q\":\"ru")
+            .unwrap();
+        let mut before_close = Vec::new();
+        for id in open_ids {
+            before_close.extend(asm.push(id, None));
+        }
+        assert!(
+            before_close.iter().any(|p| matches!(p, Piece::ToolCallStart { index: 0, name } if name == "search")),
+            "expected ToolCallStart before closing tag, got {before_close:?}"
+        );
+        let early_args: String = before_close
+            .iter()
+            .filter_map(|p| match p {
+                Piece::ToolCallArgDelta { index: 0, delta } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            early_args.contains("ru"),
+            "expected live ToolCallArgDelta before closing tag, got {before_close:?}"
+        );
+        let close_ids = tok.encode_with_special_tokens("st\"}}</tool_call>").unwrap();
+        let mut after_close = Vec::new();
+        for id in close_ids {
+            after_close.extend(asm.push(id, None));
+        }
+        let (tail, finish) = asm.finish("stop");
+        after_close.extend(tail);
+        assert!(after_close.iter().any(|p| matches!(p, Piece::ToolCallEnd { index: 0 })));
+        assert_eq!(finish.reason, "tool_calls");
+
+        // single_tool_call suppresses the second live-streamed call.
+        let mut single_asm = Assembler::new(AssemblerConfig {
+            tokenizer: Arc::clone(&tok),
+            prompt: prompt.clone(),
+            stops: Vec::new(),
+            tools: Some((ToolFormat::Hermes, ToolSet::default())),
+            single_tool_call: true,
+            stream_tool_calls: true,
+        });
+        let mut single_pieces = Vec::new();
+        let two_calls = "<tool_call>{\"name\":\"a\",\"arguments\":{\"x\":1}}</tool_call>\
+                         <tool_call>{\"name\":\"b\",\"arguments\":{\"x\":2}}</tool_call>";
+        for id in tok.encode_with_special_tokens(two_calls).unwrap() {
+            single_pieces.extend(single_asm.push(id, None));
+        }
+        single_pieces.extend(single_asm.finish("stop").0);
+        let starts: Vec<&str> = single_pieces
+            .iter()
+            .filter_map(|p| match p {
+                Piece::ToolCallStart { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts, vec!["a"]);
+
+        // ToolLoopGuard tracks streamed (name, args_accum) and halts on repeat.
+        let mut guard_asm = Assembler::new(AssemblerConfig {
+            tokenizer: Arc::clone(&tok),
+            prompt,
+            stops: Vec::new(),
+            tools: Some((ToolFormat::Hermes, ToolSet::default())),
+            single_tool_call: false,
+            stream_tool_calls: true,
+        })
+        .with_tool_loop_guard(crate::tool_loop_guard::ToolLoopGuardConfig {
+            window: 4,
+            max_repeats: 2,
+        });
+        let mut guard_pieces = Vec::new();
+        let dup_calls = "<tool_call>{\"name\":\"ping\",\"arguments\":{\"k\":1}}</tool_call>\
+                         <tool_call>{\"name\":\"ping\",\"arguments\":{\"k\":1}}</tool_call>";
+        for id in tok.encode_with_special_tokens(dup_calls).unwrap() {
+            guard_pieces.extend(guard_asm.push(id, None));
+            if guard_asm.is_done() {
+                break;
+            }
+        }
+        let (_, guard_finish) = guard_asm.finish("stop");
+        assert_eq!(
+            guard_finish.reason,
+            crate::tool_loop_guard::FINISH_REASON_TOOL_LOOP
+        );
+        // Every started call must still have a matching ToolCallEnd.
+        let started_count = guard_pieces
+            .iter()
+            .filter(|p| matches!(p, Piece::ToolCallStart { .. }))
+            .count();
+        let ended_count = guard_pieces
+            .iter()
+            .filter(|p| matches!(p, Piece::ToolCallEnd { .. }))
+            .count();
+        assert_eq!(started_count, ended_count);
     }
 }
