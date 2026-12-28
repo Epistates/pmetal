@@ -119,7 +119,7 @@ fn concurrent_coexec_shared_event_and_cpu_fence_fallback_parity() {
             }
 
             let input = exec
-                .alloc_shared_surface(total_cols, inner_dim, true)
+                .alloc_shared_surface(total_cols, inner_dim, false)
                 .unwrap();
             let output = exec
                 .alloc_shared_surface(total_cols, inner_dim, false)

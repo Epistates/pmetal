@@ -11,7 +11,7 @@ public struct PMetalError: Error, Sendable, CustomStringConvertible {
     }
 
     public var description: String {
-        let label = pmetal_status_str(code).map { String(cString: $0) } ?? "unknown"
+        let label = pmetal_status_str(Int32(code.rawValue)).map { String(cString: $0) } ?? "unknown"
         return message.isEmpty ? label : "\(label): \(message)"
     }
 }
@@ -49,6 +49,11 @@ public struct GenerateOptions: Sendable {
     }
 }
 
+private func decodeCString(_ buffer: [CChar]) -> String {
+    let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+    return String(decoding: bytes, as: UTF8.self)
+}
+
 private final class CancelFlag: @unchecked Sendable {
     let ptr: UnsafeMutablePointer<Int32>
 
@@ -58,11 +63,11 @@ private final class CancelFlag: @unchecked Sendable {
     }
 
     func cancel() {
-        ptr.pointee = 1
+        pmetal_cancel_flag_store(ptr, 1)
     }
 
     var isCancelled: Bool {
-        ptr.pointee != 0
+        pmetal_cancel_flag_load(ptr) != 0
     }
 
     deinit {
@@ -119,7 +124,7 @@ public final class PMetalEngine: @unchecked Sendable {
             pmetal_engine_create(cPath, &rawHandle, &errBuf, errBuf.count)
         }
         guard status == PMETAL_OK, let validHandle = rawHandle else {
-            throw PMetalError(code: status, message: String(cString: errBuf))
+            throw PMetalError(code: status, message: decodeCString(errBuf))
         }
         self.handle = validHandle
     }
@@ -134,7 +139,7 @@ public final class PMetalEngine: @unchecked Sendable {
         var errBuf = [CChar](repeating: 0, count: 1024)
         let status = pmetal_session_create(engineHandle, &rawSession, &errBuf, errBuf.count)
         guard status == PMETAL_OK, let validSession = rawSession else {
-            throw PMetalError(code: status, message: String(cString: errBuf))
+            throw PMetalError(code: status, message: decodeCString(errBuf))
         }
         return PMetalSession(handle: validSession)
     }
@@ -173,13 +178,13 @@ public final class PMetalSession: @unchecked Sendable {
                 cancelFlag.cancel()
             }
 
-            let sessionHandle: OpaquePointer? = {
+            let hasHandle: Bool = {
                 self.lock.lock()
                 defer { self.lock.unlock() }
-                return self.handle
+                return self.handle != nil
             }()
 
-            guard let sessionHandle else {
+            guard hasHandle else {
                 continuation.finish(
                     throwing: PMetalError(code: PMETAL_ERR_NULL_HANDLE, message: "session is closed")
                 )
@@ -189,22 +194,35 @@ public final class PMetalSession: @unchecked Sendable {
             let ctx = CallbackContext(continuation: continuation, cancelFlag: cancelFlag)
             let cOptions = options.toC()
 
-            DispatchQueue.global(qos: .userInitiated).async {
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                let sessionHandle: OpaquePointer? = {
+                    self.lock.lock()
+                    defer { self.lock.unlock() }
+                    return self.handle
+                }()
+                guard let sessionHandle else {
+                    continuation.finish(
+                        throwing: PMetalError(code: PMETAL_ERR_NULL_HANDLE, message: "session is closed")
+                    )
+                    return
+                }
                 var errBuf = [CChar](repeating: 0, count: 1024)
-                let status = withExtendedLifetime(ctx) {
-                    let userData = Unmanaged.passUnretained(ctx).toOpaque()
-                    return prompt.withCString { cPrompt in
-                        withUnsafePointer(to: cOptions) { optPtr in
-                            pmetal_session_generate(
-                                sessionHandle,
-                                cPrompt,
-                                optPtr,
-                                cancelFlag.ptr,
-                                tokenCallback,
-                                userData,
-                                &errBuf,
-                                errBuf.count
-                            )
+                let status = withExtendedLifetime(self) {
+                    withExtendedLifetime(ctx) {
+                        let userData = Unmanaged.passUnretained(ctx).toOpaque()
+                        return prompt.withCString { cPrompt in
+                            withUnsafePointer(to: cOptions) { optPtr in
+                                pmetal_session_generate(
+                                    sessionHandle,
+                                    cPrompt,
+                                    optPtr,
+                                    cancelFlag.ptr,
+                                    tokenCallback,
+                                    userData,
+                                    &errBuf,
+                                    errBuf.count
+                                )
+                            }
                         }
                     }
                 }
@@ -212,7 +230,7 @@ public final class PMetalSession: @unchecked Sendable {
                     continuation.finish()
                 } else {
                     continuation.finish(
-                        throwing: PMetalError(code: status, message: String(cString: errBuf))
+                        throwing: PMetalError(code: status, message: decodeCString(errBuf))
                     )
                 }
             }

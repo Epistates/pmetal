@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
+use std::io::Read as _;
 use std::{fs, io};
 
 use pmetal_runtime::compat::{Array, Dtype};
-use pmetal_runtime::inline_array::try_load_safetensors_shard;
+use pmetal_runtime::inline_array::try_load_safetensors_bytes;
 use safetensors::tensor::{Dtype as SafeDtype, TensorView, serialize};
 use serde::{Deserialize, Serialize};
 
@@ -325,12 +326,22 @@ impl SsdTier {
     ) -> Option<LayerKvList> {
         let meta = self.index.get(&hash)?.clone();
         let path = block_path(&self.blocks_dir, &meta.hash_hex)?;
-        // Enforce O_NOFOLLOW + F_NOCACHE on the descriptor before loading shard.
-        if open_readonly_nofollow_nocache(&path).is_err() {
+        // Enforce O_NOFOLLOW + F_NOCACHE on the descriptor and read directly
+        // from the opened handle so we preserve F_NOCACHE and avoid reopen TOCTOU.
+        let Ok(mut file) = open_readonly_nofollow_nocache(&path) else {
+            self.remove(&hash, true);
+            return None;
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
             self.remove(&hash, true);
             return None;
         }
-        let Ok(loaded) = try_load_safetensors_shard(path.to_str()?) else {
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_err() {
+            self.remove(&hash, true);
+            return None;
+        }
+        let Ok(loaded) = try_load_safetensors_bytes(&bytes) else {
             self.remove(&hash, true);
             return None;
         };

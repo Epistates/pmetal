@@ -31,6 +31,8 @@ pub struct CoExecSurface {
     cols: usize,
     /// Number of elements per column (spatial axis `S` of `[C, S]`).
     inner_dim: usize,
+    /// Whether the Metal buffer view was created read-only.
+    read_only: bool,
     /// Set if a handoff timed out so callers cannot silently reuse this surface.
     poisoned: AtomicBool,
 }
@@ -66,6 +68,7 @@ impl CoExecSurface {
             surface,
             cols,
             inner_dim,
+            read_only,
             poisoned: AtomicBool::new(false),
         })
     }
@@ -85,6 +88,15 @@ impl CoExecSurface {
         if self.is_poisoned() {
             return Err(MetalError::ExecutionFailed(
                 "CoExecSurface quarantined after GPU handoff timeout".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_writable(&self) -> Result<()> {
+        if self.read_only {
+            return Err(MetalError::InvalidConfig(
+                "cannot write to read-only CoExecSurface".to_string(),
             ));
         }
         Ok(())
@@ -128,6 +140,7 @@ impl CoExecSurface {
     /// Write full `[cols, inner_dim]` `f32` matrix into the shared surface.
     pub fn write_all_f32(&self, data: &[f32]) -> Result<()> {
         self.ensure_not_poisoned()?;
+        self.ensure_writable()?;
         let expected = self.logical_len();
         if data.len() != expected {
             return Err(MetalError::BufferSizeMismatch {
@@ -181,6 +194,7 @@ impl CoExecSurface {
     /// Write a single [`ColumnSlice`] of `[slice.len, inner_dim]` `f32` elements.
     pub fn write_slice_f32(&self, slice: &ColumnSlice, data: &[f32]) -> Result<()> {
         self.ensure_not_poisoned()?;
+        self.ensure_writable()?;
         if slice.end() > self.cols {
             return Err(MetalError::InvalidConfig(format!(
                 "slice {:?} exceeds CoExecSurface cols {}",
@@ -529,5 +543,39 @@ impl CoExecFence {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_surface_rejects_writes_without_panicking() {
+        let Ok(ctx) = MetalContext::global() else {
+            return;
+        };
+        let surface = CoExecSurface::new_f32(&ctx, 2, 4, true).expect("allocate read-only surface");
+        let data = vec![1.0f32; 8];
+        let err = surface
+            .write_all_f32(&data)
+            .expect_err("write_all_f32 must reject read-only surface");
+        assert!(
+            matches!(err, MetalError::InvalidConfig(_)),
+            "expected InvalidConfig, got {err:?}"
+        );
+        let slice = ColumnSlice {
+            slice_index: 0,
+            start: 0,
+            len: 1,
+            target: super::super::plan::CoExecBackend::Gpu,
+        };
+        let slice_err = surface
+            .write_slice_f32(&slice, &data[..4])
+            .expect_err("write_slice_f32 must reject read-only surface");
+        assert!(
+            matches!(slice_err, MetalError::InvalidConfig(_)),
+            "expected InvalidConfig, got {slice_err:?}"
+        );
     }
 }

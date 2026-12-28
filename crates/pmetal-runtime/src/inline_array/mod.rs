@@ -26,7 +26,8 @@ pub use diagnostics::{
 
 mod safetensors;
 pub use safetensors::{
-    load_safetensors_shard, random_seed, try_load_safetensors_filtered, try_load_safetensors_shard,
+    load_safetensors_shard, random_seed, try_load_safetensors_bytes, try_load_safetensors_filtered,
+    try_load_safetensors_shard,
 };
 
 mod autograd;

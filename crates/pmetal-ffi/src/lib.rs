@@ -14,7 +14,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const PMETAL_ABI_VERSION_MAJOR: u32 = 0;
@@ -192,20 +192,20 @@ pub extern "C" fn pmetal_abi_version() -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pmetal_status_str(status: PMetalStatus) -> *const c_char {
-    let s: &'static [u8] = match status {
-        PMetalStatus::Ok => b"ok\0",
-        PMetalStatus::InvalidArg => b"invalid argument\0",
-        PMetalStatus::NullHandle => b"null or invalid handle\0",
-        PMetalStatus::NotFound => b"not found\0",
-        PMetalStatus::ModelLoad => b"model load failed\0",
-        PMetalStatus::Cancelled => b"cancelled\0",
-        PMetalStatus::BufferTooSmall => b"buffer too small\0",
-        PMetalStatus::Unavailable => b"runtime backend unavailable\0",
-        PMetalStatus::Panic => b"internal panic\0",
-        PMetalStatus::Internal => b"internal error\0",
-    };
-    s.as_ptr().cast::<c_char>()
+pub extern "C" fn pmetal_status_str(status: i32) -> *const c_char {
+    match status {
+        0 => c"ok".as_ptr(),
+        1 => c"invalid argument".as_ptr(),
+        2 => c"null or invalid handle".as_ptr(),
+        3 => c"not found".as_ptr(),
+        4 => c"model load failed".as_ptr(),
+        5 => c"cancelled".as_ptr(),
+        6 => c"buffer too small".as_ptr(),
+        7 => c"runtime backend unavailable".as_ptr(),
+        8 => c"internal panic".as_ptr(),
+        9 => c"internal error".as_ptr(),
+        _ => c"unknown status".as_ptr(),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -366,13 +366,21 @@ pub extern "C" fn pmetal_session_free(session: *mut PMetalSession) {
     }));
 }
 
-fn is_cancelled(cancel_flag: *const i32) -> bool {
+fn is_cancelled(cancel_flag: *const i32) -> Result<bool, (PMetalStatus, String)> {
     if cancel_flag.is_null() {
-        return false;
+        return Ok(false);
     }
-    // SAFETY: Caller guarantees non-null `cancel_flag` remains readable during generation.
-    // A volatile read mirrors the C header's `const volatile int32_t*` contract.
-    unsafe { ptr::read_volatile(cancel_flag) != 0 }
+    if !(cancel_flag as usize).is_multiple_of(std::mem::align_of::<AtomicI32>()) {
+        return Err((
+            PMetalStatus::InvalidArg,
+            "cancel_flag pointer must be 4-byte aligned".into(),
+        ));
+    }
+    // SAFETY: Checked non-null and 4-byte aligned; caller guarantees
+    // `cancel_flag` remains valid for the duration of generation. Using an
+    // acquire load on `AtomicI32` avoids data-race UB across threads.
+    let flag = unsafe { AtomicI32::from_ptr(cancel_flag.cast_mut()) };
+    Ok(flag.load(Ordering::Acquire) != 0)
 }
 
 #[unsafe(no_mangle)]
@@ -398,18 +406,19 @@ pub extern "C" fn pmetal_session_generate(
         }
 
         if !options.is_null() {
-            // SAFETY: Checked non-null; caller guarantees valid readable options struct.
-            let opts = unsafe { options.read() };
             let min_size = std::mem::size_of::<PMetalGenerateOptions>() as u32;
-            if opts.struct_size != min_size {
+            // SAFETY: Checked non-null; read `struct_size` alone first so a
+            // caller passing a smaller struct never causes an out-of-bounds read.
+            let sz = unsafe { ptr::read(options.cast::<u32>()) };
+            if sz < min_size {
                 return Err((
                     PMetalStatus::InvalidArg,
-                    format!(
-                        "options.struct_size mismatch: got {}, expected {min_size}",
-                        opts.struct_size
-                    ),
+                    format!("options.struct_size too small: got {sz}, expected at least {min_size}"),
                 ));
             }
+            // SAFETY: `sz >= size_of::<PMetalGenerateOptions>()`, so reading
+            // the known struct prefix is in bounds.
+            let opts = unsafe { options.read() };
             if !opts.temperature.is_finite() || opts.temperature < 0.0 {
                 return Err((
                     PMetalStatus::InvalidArg,
@@ -436,7 +445,7 @@ pub extern "C" fn pmetal_session_generate(
             }
         }
 
-        if is_cancelled(cancel_flag) {
+        if is_cancelled(cancel_flag)? {
             return Err((
                 PMetalStatus::Cancelled,
                 "generation cancelled before start".into(),
@@ -463,8 +472,12 @@ mod tests {
     #[test]
     fn abi_version_and_status_strings() {
         assert_eq!(pmetal_abi_version(), PMETAL_ABI_VERSION);
-        let ok = unsafe { CStr::from_ptr(pmetal_status_str(PMetalStatus::Ok)) };
+        let ok = unsafe { CStr::from_ptr(pmetal_status_str(PMetalStatus::Ok as i32)) };
         assert_eq!(ok.to_str().unwrap(), "ok");
+        let unknown_hi = unsafe { CStr::from_ptr(pmetal_status_str(99)) };
+        assert_eq!(unknown_hi.to_str().unwrap(), "unknown status");
+        let unknown_neg = unsafe { CStr::from_ptr(pmetal_status_str(-1)) };
+        assert_eq!(unknown_neg.to_str().unwrap(), "unknown status");
     }
 
     #[test]
@@ -504,6 +517,56 @@ mod tests {
             reserved: [0; 7],
         };
         pmetal_generate_options_init(&mut opts);
+
+        // Smaller struct_size is rejected before reading past `struct_size`.
+        let small_opts: u32 = 4;
+        assert_eq!(
+            pmetal_session_generate(
+                sess,
+                prompt.as_ptr(),
+                (&small_opts as *const u32).cast::<PMetalGenerateOptions>(),
+                ptr::null(),
+                Some(noop_cb),
+                ptr::null_mut(),
+                err.as_mut_ptr(),
+                err.len()
+            ),
+            PMetalStatus::InvalidArg
+        );
+
+        // Unaligned cancel_flag pointer is rejected with InvalidArg.
+        let unaligned_buf = [0u8; 8];
+        let unaligned_cancel = unsafe { unaligned_buf.as_ptr().add(1) }.cast::<i32>();
+        assert_eq!(
+            pmetal_session_generate(
+                sess,
+                prompt.as_ptr(),
+                &opts,
+                unaligned_cancel,
+                Some(noop_cb),
+                ptr::null_mut(),
+                err.as_mut_ptr(),
+                err.len()
+            ),
+            PMetalStatus::InvalidArg
+        );
+
+        // Larger struct_size is accepted for forward compatibility.
+        let mut larger_opts = opts;
+        larger_opts.struct_size += 16;
+        assert_eq!(
+            pmetal_session_generate(
+                sess,
+                prompt.as_ptr(),
+                &larger_opts,
+                ptr::null(),
+                Some(noop_cb),
+                ptr::null_mut(),
+                err.as_mut_ptr(),
+                err.len()
+            ),
+            PMetalStatus::Unavailable
+        );
 
         let cancelled: i32 = 1;
         assert_eq!(
