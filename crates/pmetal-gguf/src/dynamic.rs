@@ -72,12 +72,16 @@ impl DynamicQuantizationConfig {
 
 /// Configuration for KL-divergence calibrated quantization.
 ///
-/// Instead of using fixed tiers, this tests multiple quantization types per tensor and selects
-/// the one that minimises KL divergence from the original weights while meeting a target
-/// bits-per-weight budget.
+/// Configuration for weight-space proxy calibration.
 ///
-/// The "KL divergence" used here is a combined NRMSE + cosine-distance metric that is more
-/// robust than true KL for weight tensors that are not natural probability distributions.
+/// Instead of using fixed tiers, this tests multiple quantization types per tensor and selects
+/// the one that minimises a weight-space proxy score (NRMSE + cosine-distance) while meeting a
+/// target bits-per-weight budget.
+///
+/// Note: despite the historical name `KlCalibrationConfig`, this does **not** compute true
+/// token-distribution KL divergence (use [`compute_logit_kld_metrics`] with reference and
+/// quantized model logits for true `D_KL(P_ref || P_quant)` and top-1 flip rate). The proxy
+/// score is more robust for individual weight matrices that are not probability distributions.
 #[derive(Debug, Clone)]
 pub struct KlCalibrationConfig {
     /// Candidate quantization types to evaluate per tensor, ordered from highest to lowest

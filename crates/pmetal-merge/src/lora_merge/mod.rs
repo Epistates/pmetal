@@ -44,6 +44,7 @@ use std::path::{Path, PathBuf};
 use half::{bf16, f16};
 use ndarray::{Array2, s};
 use pmetal_runtime::compat::Array;
+use rayon::prelude::*;
 use safetensors::Dtype;
 use serde::Deserialize;
 use tracing::{debug, info, warn};
@@ -475,29 +476,62 @@ fn merge_and_write_bias(
         });
     }
 
-    // Perform the addition in f64 then downcast to base storage dtype.
+    // Perform the addition in f64 then validate and downcast to base storage dtype.
     match base_dtype {
         Dtype::F16 => {
             for (&b, &a) in base_vals.iter().zip(adapter_vals.iter()) {
-                let merged = ((b + a) as f32).clamp(f16::MIN.to_f32(), f16::MAX.to_f32());
-                writer.write_all(&f16::from_f32(merged).to_le_bytes())?;
+                let sum = b + a;
+                if !sum.is_finite() {
+                    return Err(MergeError::InvalidConfig(format!(
+                        "bias '{base_name}': non-finite value in LoRA merge output"
+                    )));
+                }
+                let h = f16::from_f32(sum as f32);
+                if h.is_infinite() {
+                    return Err(MergeError::InvalidConfig(format!(
+                        "bias '{base_name}': value {sum} overflows F16"
+                    )));
+                }
+                writer.write_all(&h.to_le_bytes())?;
             }
         }
         Dtype::BF16 => {
             for (&b, &a) in base_vals.iter().zip(adapter_vals.iter()) {
-                let merged = ((b + a) as f32).clamp(bf16::MIN.to_f32(), bf16::MAX.to_f32());
-                writer.write_all(&bf16::from_f32(merged).to_le_bytes())?;
+                let sum = b + a;
+                if !sum.is_finite() {
+                    return Err(MergeError::InvalidConfig(format!(
+                        "bias '{base_name}': non-finite value in LoRA merge output"
+                    )));
+                }
+                let h = bf16::from_f32(sum as f32);
+                if h.is_infinite() {
+                    return Err(MergeError::InvalidConfig(format!(
+                        "bias '{base_name}': value {sum} overflows BF16"
+                    )));
+                }
+                writer.write_all(&h.to_le_bytes())?;
             }
         }
         Dtype::F32 => {
             for (&b, &a) in base_vals.iter().zip(adapter_vals.iter()) {
-                let merged = (b + a) as f32;
+                let sum = b + a;
+                let merged = sum as f32;
+                if !sum.is_finite() || !merged.is_finite() {
+                    return Err(MergeError::InvalidConfig(format!(
+                        "bias '{base_name}': non-finite value in LoRA merge output"
+                    )));
+                }
                 writer.write_all(&merged.to_le_bytes())?;
             }
         }
         Dtype::F64 => {
             for (&b, &a) in base_vals.iter().zip(adapter_vals.iter()) {
                 let merged = b + a;
+                if !merged.is_finite() {
+                    return Err(MergeError::InvalidConfig(format!(
+                        "bias '{base_name}': non-finite value in LoRA merge output"
+                    )));
+                }
                 writer.write_all(&merged.to_le_bytes())?;
             }
         }
@@ -1266,6 +1300,16 @@ fn decode_row(bytes: &[u8], dtype: Dtype, out: &mut [f64]) {
                 *o = bf16::from_le_bytes(*c).to_f64();
             }
         }
+        Dtype::F8_E4M3 => {
+            for (&b, o) in bytes.iter().zip(out) {
+                *o = f64::from(decode_fp8_e4m3fn(b));
+            }
+        }
+        Dtype::F8_E5M2 => {
+            for (&b, o) in bytes.iter().zip(out) {
+                *o = f64::from(decode_fp8_e5m2(b));
+            }
+        }
         _ => {
             for (c, o) in bytes.as_chunks::<4>().0.iter().zip(out) {
                 *o = f64::from(f32::from_le_bytes(*c));
@@ -1274,37 +1318,104 @@ fn decode_row(bytes: &[u8], dtype: Dtype, out: &mut [f64]) {
     }
 }
 
-/// Encode a row of f64 as `dtype` bytes. Values beyond the range of the
-/// narrow dtypes saturate instead of becoming infinity.
-fn encode_row(values: &[f64], dtype: Dtype, out: &mut [u8]) {
-    match dtype {
-        Dtype::F16 => {
-            for (v, c) in values.iter().zip(out.as_chunks_mut::<2>().0) {
-                let v = (*v as f32).clamp(f16::MIN.to_f32(), f16::MAX.to_f32());
-                c.copy_from_slice(&f16::from_f32(v).to_le_bytes());
-            }
-        }
-        Dtype::BF16 => {
-            for (v, c) in values.iter().zip(out.as_chunks_mut::<2>().0) {
-                let v = (*v as f32).clamp(bf16::MIN.to_f32(), bf16::MAX.to_f32());
-                c.copy_from_slice(&bf16::from_f32(v).to_le_bytes());
-            }
-        }
-        _ => {
-            for (v, c) in values.iter().zip(out.as_chunks_mut::<4>().0) {
-                c.copy_from_slice(&(*v as f32).to_le_bytes());
-            }
-        }
+/// Decode an IEEE FP8 E4M3FN byte to `f32` (NaN on `0x7f`/`0xff`).
+#[inline]
+fn decode_fp8_e4m3fn(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (b >> 3) & 0x0f;
+    let man = b & 0x07;
+    if exp == 0x0f && man == 0x07 {
+        return f32::NAN;
+    }
+    if exp == 0 {
+        // Subnormal: (-1)^s * 2^(-6) * (man / 8)
+        sign * (man as f32) * (1.0 / 512.0)
+    } else {
+        // Normal: (-1)^s * 2^(exp - 7) * (1 + man / 8)
+        sign * (1.0 + (man as f32) * 0.125) * 2.0f32.powi(i32::from(exp) - 7)
     }
 }
 
-/// Fused row-by-row base + delta downcast pass.
+/// Decode an IEEE FP8 E5M2 byte to `f32`.
+#[inline]
+fn decode_fp8_e5m2(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (b >> 2) & 0x1f;
+    let man = b & 0x03;
+    if exp == 0x1f {
+        return if man == 0 {
+            sign * f32::INFINITY
+        } else {
+            f32::NAN
+        };
+    }
+    if exp == 0 {
+        // Subnormal: (-1)^s * 2^(-14) * (man / 4)
+        sign * (man as f32) * (1.0 / 65_536.0)
+    } else {
+        sign * (1.0 + (man as f32) * 0.25) * 2.0f32.powi(i32::from(exp) - 15)
+    }
+}
+
+/// Encode a row of f64 as `dtype` bytes, rejecting NaN/Inf and finite values
+/// that overflow the narrow storage dtype (matching `merge.rs`).
+fn encode_row(values: &[f64], dtype: Dtype, out: &mut [u8]) -> Result<()> {
+    match dtype {
+        Dtype::F16 => {
+            for (&v, c) in values.iter().zip(out.as_chunks_mut::<2>().0) {
+                if !v.is_finite() {
+                    return Err(MergeError::InvalidConfig(
+                        "non-finite value (NaN/Inf) in LoRA merge output".to_string(),
+                    ));
+                }
+                let h = f16::from_f32(v as f32);
+                if h.is_infinite() {
+                    return Err(MergeError::InvalidConfig(format!(
+                        "value {v} overflows F16 in LoRA merge output"
+                    )));
+                }
+                c.copy_from_slice(&h.to_le_bytes());
+            }
+        }
+        Dtype::BF16 => {
+            for (&v, c) in values.iter().zip(out.as_chunks_mut::<2>().0) {
+                if !v.is_finite() {
+                    return Err(MergeError::InvalidConfig(
+                        "non-finite value (NaN/Inf) in LoRA merge output".to_string(),
+                    ));
+                }
+                let h = bf16::from_f32(v as f32);
+                if h.is_infinite() {
+                    return Err(MergeError::InvalidConfig(format!(
+                        "value {v} overflows BF16 in LoRA merge output"
+                    )));
+                }
+                c.copy_from_slice(&h.to_le_bytes());
+            }
+        }
+        _ => {
+            for (&v, c) in values.iter().zip(out.as_chunks_mut::<4>().0) {
+                let f = v as f32;
+                if !v.is_finite() || !f.is_finite() {
+                    return Err(MergeError::InvalidConfig(
+                        "non-finite value (NaN/Inf) in LoRA merge output".to_string(),
+                    ));
+                }
+                c.copy_from_slice(&f.to_le_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fused row-by-row base + delta downcast pass (parallelized via `rayon` for
+/// large matrices).
 ///
 /// Reads `base_bytes` and `delta` (which must have `rows` rows × `cols` cols)
-/// row by row. Every addition is done in f64 before the final downcast to
-/// `dtype`. With a DoRA `magnitude` (one entry per row) each combined row is
-/// renormalised to that magnitude, `m_i * row / ||row||`, before the
-/// downcast. Memory beyond the inputs is one row of f64 and one of bytes.
+/// row by row. Every addition is done in f64 before validation and downcast
+/// to `dtype`. With a DoRA `magnitude` (one entry per row) each combined row
+/// is renormalised to that magnitude, `m_i * row / ||row||`, before the
+/// downcast.
 fn write_merged_rows(
     base_bytes: &[u8],
     delta: &Array2<f64>,
@@ -1329,31 +1440,160 @@ fn write_merged_rows(
         MergeError::InvalidConfig("delta array is not contiguous in memory".to_string())
     })?;
 
-    let mut row = vec![0.0_f64; cols];
-    let mut out_row: Vec<u8> = vec![0u8; row_bytes];
-
-    for i in 0..rows {
+    let process_row = |i: usize, row_buf: &mut [f64], out_buf: &mut [u8]| -> Result<()> {
         decode_row(
             &base_bytes[i * row_bytes..(i + 1) * row_bytes],
             dtype,
-            &mut row,
+            row_buf,
         );
-        for (v, d) in row.iter_mut().zip(&delta_flat[i * cols..(i + 1) * cols]) {
+        for (v, d) in row_buf
+            .iter_mut()
+            .zip(&delta_flat[i * cols..(i + 1) * cols])
+        {
             *v += d;
         }
         if let Some(magnitude) = magnitude {
-            let norm = row.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let norm = row_buf.iter().map(|v| v * v).sum::<f64>().sqrt();
             if norm > 0.0 {
                 let scale = magnitude[i] / norm;
-                for v in &mut row {
+                for v in &mut *row_buf {
                     *v *= scale;
                 }
             }
         }
-        encode_row(&row, dtype, &mut out_row);
+        encode_row(row_buf, dtype, out_buf)
+    };
+
+    const PAR_MIN_ELEMS: usize = 65_536;
+    if rows * cols >= PAR_MIN_ELEMS && rows >= 8 {
+        const BATCH_ROWS: usize = 64;
+        let mut batch_start = 0usize;
+        while batch_start < rows {
+            let batch_end = (batch_start + BATCH_ROWS).min(rows);
+            let batch_count = batch_end - batch_start;
+            let mut out_batch = vec![0u8; batch_count * row_bytes];
+            out_batch
+                .par_chunks_exact_mut(row_bytes)
+                .enumerate()
+                .try_for_each_init(
+                    || vec![0.0_f64; cols],
+                    |row_buf, (local_i, out_row)| {
+                        process_row(batch_start + local_i, row_buf, out_row)
+                    },
+                )?;
+            writer.write_all(&out_batch)?;
+            batch_start = batch_end;
+        }
+        return Ok(());
+    }
+
+    let mut row = vec![0.0_f64; cols];
+    let mut out_row: Vec<u8> = vec![0u8; row_bytes];
+    for i in 0..rows {
+        process_row(i, &mut row, &mut out_row)?;
         writer.write_all(&out_row)?;
     }
 
+    Ok(())
+}
+
+/// Fold an adapter into an FP8 (`F8_E4M3` or `F8_E5M2`) base weight, applying
+/// optional block-wise `<name>_scale_inv` scales, and stream out dense `BF16`
+/// bytes with f64 accumulation and NaN/Inf/overflow validation.
+#[expect(clippy::too_many_arguments)]
+fn merge_and_write_fp8_tensor(
+    base_bytes: &[u8],
+    scale_info: Option<(&[u8], Dtype, &[usize])>,
+    lora_a: &Array2<f64>,
+    lora_b: &Array2<f64>,
+    scaling: f64,
+    fan_in_fan_out: bool,
+    shape: &[usize],
+    dtype: Dtype,
+    magnitude: Option<&[f64]>,
+    writer: &mut impl Write,
+) -> Result<()> {
+    if shape.len() != 2 {
+        return Err(MergeError::InvalidConfig(format!(
+            "FP8 LoRA fold requires 2D weight, got shape {shape:?}"
+        )));
+    }
+    let (rows, cols) = (shape[0], shape[1]);
+    if base_bytes.len() != rows * cols {
+        return Err(MergeError::ShapeMismatch {
+            name: "FP8 base tensor bytes".to_string(),
+            expected: vec![(rows * cols) as i32],
+            actual: vec![base_bytes.len() as i32],
+        });
+    }
+    let (exp_b_rows, exp_a_cols) = if fan_in_fan_out {
+        (cols, rows)
+    } else {
+        (rows, cols)
+    };
+    if lora_b.nrows() != exp_b_rows
+        || lora_a.ncols() != exp_a_cols
+        || lora_b.ncols() != lora_a.nrows()
+    {
+        return Err(MergeError::ShapeMismatch {
+            name: "FP8 LoRA adapter shape".to_string(),
+            expected: vec![exp_b_rows as i32, exp_a_cols as i32],
+            actual: vec![lora_b.nrows() as i32, lora_a.ncols() as i32],
+        });
+    }
+    let delta: Array2<f64> = if fan_in_fan_out {
+        (lora_b.dot(lora_a) * scaling)
+            .t()
+            .as_standard_layout()
+            .into_owned()
+    } else {
+        lora_b.dot(lora_a) * scaling
+    };
+    let delta_flat = delta.as_slice().ok_or_else(|| {
+        MergeError::InvalidConfig("delta array is not contiguous in memory".to_string())
+    })?;
+
+    // Optional block-wise scale_inv (shape [s_rows, s_cols]).
+    let decoded_scale = match scale_info {
+        Some((s_bytes, s_dtype, s_shape)) if s_shape.len() == 2 => {
+            let vals = decode_f32(s_bytes, s_dtype, "fp8_scale_inv")?;
+            let block_r = rows.div_ceil(s_shape[0].max(1));
+            let block_c = cols.div_ceil(s_shape[1].max(1));
+            Some((vals, s_shape[1], block_r, block_c))
+        }
+        _ => None,
+    };
+
+    let row_out_bytes = cols * 2;
+    let mut row_buf = vec![0.0_f64; cols];
+    let mut out_row = vec![0u8; row_out_bytes];
+    for r in 0..rows {
+        decode_row(&base_bytes[r * cols..(r + 1) * cols], dtype, &mut row_buf);
+        if let Some((ref s_vals, s_cols, block_r, block_c)) = decoded_scale {
+            let sr = r / block_r;
+            for (c, v) in row_buf.iter_mut().enumerate() {
+                let sc = c / block_c;
+                *v *= f64::from(s_vals[sr * s_cols + sc]);
+            }
+        }
+        for (v, d) in row_buf
+            .iter_mut()
+            .zip(&delta_flat[r * cols..(r + 1) * cols])
+        {
+            *v += d;
+        }
+        if let Some(magnitude) = magnitude {
+            let norm = row_buf.iter().map(|v| v * v).sum::<f64>().sqrt();
+            if norm > 0.0 {
+                let scale = magnitude[r] / norm;
+                for v in &mut row_buf {
+                    *v *= scale;
+                }
+            }
+        }
+        encode_row(&row_buf, Dtype::BF16, &mut out_row)?;
+        writer.write_all(&out_row)?;
+    }
     Ok(())
 }
 
@@ -1375,6 +1615,11 @@ struct MergeContext<'a> {
     quantization: Option<&'a serde_json::Value>,
     /// Optional two-pass affine refit configuration and RMS error gate.
     quantize_refit: Option<QuantRefitConfig>,
+    /// Structured merge provenance emitted in safetensors `__metadata__`.
+    provenance: HashMap<String, String>,
+    /// Optional `(base_dir, shard_index)` enabling cross-shard quantized and
+    /// FP8 scale lookups.
+    sharded: Option<(&'a Path, &'a ShardIndex)>,
 }
 
 /// Write a file all or nothing: build it in a `.partial` sibling, force it to
@@ -1485,12 +1730,12 @@ fn quant_params(quantization: &serde_json::Value, module: &str) -> Option<(i32, 
 }
 
 /// Encode f32 values as `dtype` bytes (F16, BF16 or F32).
-fn encode_f32(values: &[f32], dtype: Dtype) -> Vec<u8> {
+fn encode_f32(values: &[f32], dtype: Dtype) -> Result<Vec<u8>> {
     let wide: Vec<f64> = values.iter().map(|&v| f64::from(v)).collect();
     let elem = if dtype == Dtype::F32 { 4 } else { 2 };
     let mut out = vec![0u8; values.len() * elem];
-    encode_row(&wide, dtype, &mut out);
-    out
+    encode_row(&wide, dtype, &mut out)?;
+    Ok(out)
 }
 
 /// Compute `(rms_error, max_abs_error)` between `target` and `approx` slices.
@@ -1684,16 +1929,46 @@ fn fold_quantized(
 
     let scales_name = format!("{module}.scales");
     let biases_name = format!("{module}.biases");
-    for sibling in [&scales_name, &biases_name] {
-        if shard.tensor_meta(sibling).is_err() {
+    let load_remote = |tensor_name: &str| -> Result<(MappedFile, TensorMeta)> {
+        let Some((base_dir, index)) = ctx.sharded else {
             return Err(MergeError::ModelLoad(format!(
-                "quantized layer {module}: {sibling} is not in the same shard as its weight"
+                "quantized layer {module}: {tensor_name} is not in the same shard as its weight"
             )));
-        }
-    }
-    let weight_meta = shard.tensor_meta(weight_name)?;
-    let scales_meta = shard.tensor_meta(&scales_name)?;
-    let biases_meta = shard.tensor_meta(&biases_name)?;
+        };
+        let shard_file = index.weight_map.get(tensor_name).ok_or_else(|| {
+            MergeError::ModelLoad(format!(
+                "quantized layer {module}: {tensor_name} missing from shard index"
+            ))
+        })?;
+        let mapped = MappedFile::open(&base_dir.join(shard_file))?;
+        let meta = mapped.tensor_meta(tensor_name)?.clone();
+        Ok((mapped, meta))
+    };
+
+    let remote_weight;
+    let (weight_file, weight_meta) = if let Ok(m) = shard.tensor_meta(weight_name) {
+        (shard, m.clone())
+    } else {
+        let (f, m) = load_remote(weight_name)?;
+        remote_weight = f;
+        (&remote_weight, m)
+    };
+    let remote_scales;
+    let (scales_file, scales_meta) = if let Ok(m) = shard.tensor_meta(&scales_name) {
+        (shard, m.clone())
+    } else {
+        let (f, m) = load_remote(&scales_name)?;
+        remote_scales = f;
+        (&remote_scales, m)
+    };
+    let remote_biases;
+    let (biases_file, biases_meta) = if let Ok(m) = shard.tensor_meta(&biases_name) {
+        (shard, m.clone())
+    } else {
+        let (f, m) = load_remote(&biases_name)?;
+        remote_biases = f;
+        (&remote_biases, m)
+    };
     if weight_meta.shape.len() != 2 {
         return Err(MergeError::ShapeMismatch {
             name: format!("{weight_name} (quantized, expected 2D)"),
@@ -1704,7 +1979,7 @@ fn fold_quantized(
     let (out_features, packed) = (weight_meta.shape[0], weight_meta.shape[1]);
     let in_features = packed * 32 / bits as usize;
 
-    let packed_words: Vec<u32> = shard
+    let packed_words: Vec<u32> = weight_file
         .tensor_bytes(weight_name)?
         .as_chunks::<4>()
         .0
@@ -1713,12 +1988,12 @@ fn fold_quantized(
         .collect();
     let weight = Array::from_u32_slice(&packed_words, &[out_features as i32, packed as i32]);
     let scales_values = decode_f32(
-        shard.tensor_bytes(&scales_name)?,
+        scales_file.tensor_bytes(&scales_name)?,
         scales_meta.dtype,
         &scales_name,
     )?;
     let biases_values = decode_f32(
-        shard.tensor_bytes(&biases_name)?,
+        biases_file.tensor_bytes(&biases_name)?,
         biases_meta.dtype,
         &biases_name,
     )?;
@@ -1802,8 +2077,8 @@ fn fold_quantized(
     Ok((
         QuantizedLayer {
             weight: Some(weight_bytes),
-            scales: Some(encode_f32(&new_scales, scales_meta.dtype)),
-            biases: Some(encode_f32(&new_biases, biases_meta.dtype)),
+            scales: Some(encode_f32(&new_scales, scales_meta.dtype)?),
+            biases: Some(encode_f32(&new_biases, biases_meta.dtype)?),
         },
         refit_rms,
     ))
@@ -1820,10 +2095,13 @@ fn merge_shard(
     ctx: &MergeContext<'_>,
     output_path: &Path,
     stats: &mut LoraMergeStats,
+    pending: &mut HashMap<String, QuantizedLayer>,
+    quantized_sibling_global: &HashMap<String, String>,
 ) -> Result<()> {
-    // Quantized layers: the `.weight` is a u32 tensor whose `.scales` and
-    // `.biases` change along with it.
-    let mut quantized_sibling: HashMap<String, String> = HashMap::new();
+    // Quantized layers: map `{module}.{scales,biases}` -> `{module}.weight`
+    // both for layers local to this shard and cross-shard layers discovered
+    // from the shard index.
+    let mut quantized_sibling: HashMap<String, String> = quantized_sibling_global.clone();
     for (name, meta) in &shard.tensors {
         if meta.dtype == Dtype::U32 && ctx.targets.contains_key(name) {
             let module = name.strip_suffix(".weight").unwrap_or(name);
@@ -1832,21 +2110,51 @@ fn merge_shard(
         }
     }
 
+    // Track FP8 weights promoted to BF16 so their headers reflect the dense
+    // output dtype and any associated `<name>_scale_inv` tensor is omitted.
+    let adapted_fp8: HashSet<&str> = shard
+        .tensors
+        .iter()
+        .filter(|(n, m)| {
+            matches!(m.dtype, Dtype::F8_E4M3 | Dtype::F8_E5M2)
+                && ctx.targets.contains_key(n.as_str())
+        })
+        .map(|(n, _)| n.as_str())
+        .collect();
+    let dropped_fp8_scales: HashSet<String> = adapted_fp8
+        .iter()
+        .map(|n| format!("{n}_scale_inv"))
+        .collect();
+
+    let mut header_meta: HashMap<String, String> = shard.metadata.clone().unwrap_or_default();
+    for (k, v) in &ctx.provenance {
+        header_meta.insert(k.clone(), v.clone());
+    }
+
     write_file_atomically(output_path, |writer| {
         let output_tensors: Vec<(String, TensorMeta)> = shard
             .tensors
             .iter()
-            .map(|(name, meta)| (name.clone(), meta.clone()))
+            .filter(|(name, _)| !dropped_fp8_scales.contains(name))
+            .map(|(name, meta)| {
+                let mut out_meta = meta.clone();
+                if adapted_fp8.contains(name.as_str()) {
+                    out_meta.dtype = Dtype::BF16;
+                }
+                (name.clone(), out_meta)
+            })
             .collect();
-        let header_bytes = build_header(&output_tensors, shard.metadata.as_ref())?;
+        let header_bytes = build_header(&output_tensors, Some(&header_meta))?;
         writer.write_all(&(header_bytes.len() as u64).to_le_bytes())?;
         writer.write_all(&header_bytes)?;
         stats.bytes_written += 8 + header_bytes.len() as u64;
 
         shard.advise_sequential();
-        let mut pending: HashMap<String, QuantizedLayer> = HashMap::new();
 
         for (name, meta) in &shard.tensors {
+            if dropped_fp8_scales.contains(name) {
+                continue;
+            }
             let base_data = shard.slice(meta);
             let is_quant_weight = meta.dtype == Dtype::U32 && ctx.targets.contains_key(name);
 
@@ -1879,9 +2187,48 @@ fn merge_shard(
                         ))
                     })?;
                 writer.write_all(&piece)?;
+                stats.bytes_written += piece.len() as u64;
                 if layer.weight.is_none() && layer.scales.is_none() && layer.biases.is_none() {
                     pending.remove(weight_name);
                 }
+                continue;
+            } else if adapted_fp8.contains(name.as_str()) {
+                let target = &ctx.targets[name];
+                let LoraFactors {
+                    a: lora_a,
+                    b: lora_b,
+                    magnitude,
+                } = load_factors(ctx, target)?;
+                let scale_name = format!("{name}_scale_inv");
+                let remote_scale;
+                let scale_info = if let Ok(sm) = shard.tensor_meta(&scale_name) {
+                    Some((shard.slice(sm), sm.dtype, sm.shape.as_slice()))
+                } else if let Some((base_dir, index)) = ctx.sharded {
+                    if let Some(s_shard) = index.weight_map.get(&scale_name) {
+                        remote_scale = MappedFile::open(&base_dir.join(s_shard))?;
+                        let sm = remote_scale.tensor_meta(&scale_name)?;
+                        Some((remote_scale.slice(sm), sm.dtype, sm.shape.as_slice()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                merge_and_write_fp8_tensor(
+                    base_data,
+                    scale_info,
+                    &lora_a,
+                    &lora_b,
+                    target.scaling,
+                    ctx.fan_in_fan_out,
+                    &meta.shape,
+                    meta.dtype,
+                    magnitude.as_deref(),
+                    writer,
+                )?;
+                stats.tensors_merged += 1;
+                stats.bytes_written += (base_data.len() * 2) as u64;
+                continue;
             } else if let Some(patches) = ctx.experts.get(name) {
                 debug!("merging {} expert adapter(s) for '{name}'", patches.len());
                 merge_and_write_experts(
@@ -1942,13 +2289,6 @@ fn merge_shard(
             }
             stats.bytes_written += base_data.len() as u64;
         }
-        if !pending.is_empty() {
-            return Err(MergeError::ModelLoad(format!(
-                "quantized layer(s) {:?} were folded but their scales or biases are not in this \
-                 shard",
-                pending.keys().collect::<Vec<_>>()
-            )));
-        }
         shard.advise_dontneed();
         Ok(())
     })
@@ -1995,15 +2335,66 @@ fn merge_sharded(
         ))
     })?;
 
+    // Discover cross-shard quantized siblings upfront so `.scales`/`.biases`
+    // can reside in a different shard (and even precede `.weight`).
+    let mut quantized_sibling_global: HashMap<String, String> = HashMap::new();
+    for target_name in ctx.targets.keys() {
+        let Some(shard_file) = index.weight_map.get(target_name) else {
+            continue;
+        };
+        let module = target_name.strip_suffix(".weight").unwrap_or(target_name);
+        let scales = format!("{module}.scales");
+        let biases = format!("{module}.biases");
+        if index.weight_map.contains_key(&scales) && index.weight_map.contains_key(&biases) {
+            if let Ok(mapped) = MappedFile::open(&base_dir.join(shard_file)) {
+                if mapped
+                    .tensor_meta(target_name)
+                    .is_ok_and(|m| m.dtype == Dtype::U32)
+                {
+                    quantized_sibling_global.insert(scales, target_name.clone());
+                    quantized_sibling_global.insert(biases, target_name.clone());
+                }
+            }
+        }
+    }
+
+    let mut pending: HashMap<String, QuantizedLayer> = HashMap::new();
+    let mut dropped_scales: HashSet<String> = HashSet::new();
     // The index was parsed with every shard name checked against path
     // traversal, so these joins stay under the two directories.
     for shard_filename in index.shards() {
         let shard = MappedFile::open(&base_dir.join(shard_filename))?;
-        merge_shard(&shard, ctx, &output_dir.join(shard_filename), stats)?;
+        for (n, m) in &shard.tensors {
+            if matches!(m.dtype, Dtype::F8_E4M3 | Dtype::F8_E5M2)
+                && ctx.targets.contains_key(n.as_str())
+            {
+                dropped_scales.insert(format!("{n}_scale_inv"));
+            }
+        }
+        merge_shard(
+            &shard,
+            ctx,
+            &output_dir.join(shard_filename),
+            stats,
+            &mut pending,
+            &quantized_sibling_global,
+        )?;
+        pmetal_runtime::inline_array::clear_cache();
+    }
+    if !pending.is_empty() {
+        return Err(MergeError::ModelLoad(format!(
+            "quantized layer(s) {:?} were folded but missing scales/biases across shards",
+            pending.keys().collect::<Vec<_>>()
+        )));
     }
 
-    // The tensors keep their shards, so the index carries over unchanged.
-    index.write(&output_dir.join(INDEX_FILE))?;
+    if dropped_scales.is_empty() {
+        index.write(&output_dir.join(INDEX_FILE))?;
+    } else {
+        let mut updated_map = index.weight_map.clone();
+        updated_map.retain(|k, _| !dropped_scales.contains(k));
+        ShardIndex::new(updated_map, stats.bytes_written).write(&output_dir.join(INDEX_FILE))?;
+    }
 
     Ok(())
 }
@@ -2173,6 +2564,36 @@ pub fn streaming_lora_merge(config: &AccurateMergeConfig) -> Result<LoraMergeSta
     if let Some(refit_cfg) = config.quantize_refit {
         refit_cfg.validate()?;
     }
+    let mut provenance = HashMap::new();
+    provenance.insert(
+        "pmetal.merge.method".to_string(),
+        if adapter_cfg.use_dora {
+            "dora".to_string()
+        } else {
+            "lora".to_string()
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&[
+        base_path.display().to_string(),
+        config.adapter_path.display().to_string(),
+    ]) {
+        provenance.insert("pmetal.merge.sources".to_string(), json);
+    }
+    let scale_val = config.scaling.unwrap_or_else(|| {
+        adapter_cfg
+            .scaling_for("", adapter_cfg.r as usize)
+            .unwrap_or(1.0)
+    });
+    if let Ok(json) = serde_json::to_string(&[1.0_f64, scale_val]) {
+        provenance.insert("pmetal.merge.weights".to_string(), json);
+    }
+    provenance.insert("pmetal.merge.lora_fold".to_string(), "true".to_string());
+
+    let sharded = match &layout {
+        BaseLayout::Sharded(index) => Some((base_path.as_path(), index)),
+        BaseLayout::Single(_) => None,
+    };
+
     let ctx = MergeContext {
         adapter: &adapter,
         targets: &targets.dense,
@@ -2183,6 +2604,8 @@ pub fn streaming_lora_merge(config: &AccurateMergeConfig) -> Result<LoraMergeSta
         tile_size: config.tile_size,
         quantization: quantization_config.as_ref(),
         quantize_refit: config.quantize_refit,
+        provenance,
+        sharded,
     };
 
     match (&layout, &single_file) {
@@ -2194,7 +2617,15 @@ pub fn streaming_lora_merge(config: &AccurateMergeConfig) -> Result<LoraMergeSta
             } else {
                 config.output_path.join("model.safetensors")
             };
-            merge_shard(file, &ctx, &output, &mut stats)?;
+            let mut pending = HashMap::new();
+            let empty_global = HashMap::new();
+            merge_shard(file, &ctx, &output, &mut stats, &mut pending, &empty_global)?;
+            if !pending.is_empty() {
+                return Err(MergeError::ModelLoad(format!(
+                    "quantized layer(s) {:?} missing scales or biases in single-file base",
+                    pending.keys().collect::<Vec<_>>()
+                )));
+            }
             if base_path.is_dir() {
                 copy_side_files(base_path, &config.output_path)?;
             }

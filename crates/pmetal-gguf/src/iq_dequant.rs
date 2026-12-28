@@ -22,6 +22,7 @@ pub const KVALUES_IQ4NL: [i8; 16] = [
 ];
 
 /// Pre-converted `f32` form of [`KVALUES_IQ4NL`] to avoid per-element `sitofp`.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 static KVALUES_IQ4NL_F32: [f32; 16] = [
     -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0,
     89.0, 113.0,
@@ -85,6 +86,7 @@ fn read_f16(bytes: &[u8]) -> f32 {
 }
 
 /// Decode 32 IQ4_NL values from 16 packed nibble bytes.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn decode_iq4_32(d: f32, qs: &[u8; 16], y: &mut [f32; 32]) {
     let (lo, hi) = y.split_at_mut(16);
     for ((&q, l), h) in qs.iter().zip(lo.iter_mut()).zip(hi.iter_mut()) {
@@ -167,6 +169,7 @@ fn read_u32(bytes: &[u8], at: usize) -> u32 {
 }
 
 /// Decode one IQ4_NL block.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(crate) fn dequantize_block_iq4_nl(block: &[u8; 18], y: &mut [f32; 32]) {
     let d = read_f16(block);
     let qs: &[u8; 16] = block[2..18].try_into().expect("slice length matches");
@@ -174,6 +177,7 @@ pub(crate) fn dequantize_block_iq4_nl(block: &[u8; 18], y: &mut [f32; 32]) {
 }
 
 /// Decode one IQ4_XS block.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(crate) fn dequantize_block_iq4_xs(block: &[u8; 136], y: &mut [f32; 256]) {
     let d = read_f16(block);
     let scales_h = read_u16(block, 2);

@@ -399,7 +399,10 @@ pub(crate) fn make_qkx2_quants(
             let mut this_min = (sum_l2 * sum_x - sum_l * sum_xl) / d;
             if this_min > 0.0 {
                 this_min = 0.0;
-                this_scale = sum_xl / sum_l2;
+                this_scale = if sum_l2 > 0.0 { sum_xl / sum_l2 } else { 0.0 };
+            }
+            if this_scale < 0.0 {
+                this_scale = 0.0;
             }
             let mad = weighted_error(x, weights, &laux[..n], this_scale, this_min, use_mad);
             if mad < best_mad {
@@ -410,7 +413,7 @@ pub(crate) fn make_qkx2_quants(
             }
         }
     }
-    (scale, -min)
+    (scale.max(0.0), (-min).max(0.0))
 }
 
 /// Quantize non-negative values `x` (the sub-block scales or minimums of a
@@ -422,7 +425,7 @@ fn qp_mse(x: &[f32], quant_weights: &[f32], iscale_is: f32, nmax: i32) -> f32 {
     let scale_is = 1.0 / iscale_is;
     let mut mse = 0.0f32;
     for i in 0..x.len() {
-        let q = nearest_int(iscale_is * x[i]).min(nmax);
+        let q = nearest_int(iscale_is * x[i]).clamp(0, nmax);
         let diff = x[i] - scale_is * q as f32;
         mse += quant_weights[i] * diff * diff;
     }
@@ -452,7 +455,7 @@ pub(crate) fn make_qp_quants(nmax: i32, x: &[f32], l: &mut [u8], quant_weights: 
     let mut sumlx = 0.0f32;
     let mut suml2 = 0.0f32;
     for i in 0..n {
-        let q = nearest_int(iscale * x[i]).min(nmax);
+        let q = nearest_int(iscale * x[i]).clamp(0, nmax);
         l[i] = q as u8;
         let wi = quant_weights[i];
         sumlx += wi * x[i] * q as f32;
@@ -467,7 +470,7 @@ pub(crate) fn make_qp_quants(nmax: i32, x: &[f32], l: &mut [u8], quant_weights: 
             let mut slx = sumlx - wi * xi * li as f32;
             let mut sl2 = suml2 - wi * (li * li) as f32;
             if slx > 0.0 && sl2 > 0.0 {
-                let new_l = nearest_int(xi * sl2 / slx).min(nmax);
+                let new_l = nearest_int(xi * sl2 / slx).clamp(0, nmax);
                 if new_l != li {
                     slx += wi * xi * new_l as f32;
                     sl2 += wi * (new_l * new_l) as f32;
@@ -513,13 +516,15 @@ fn scale_min_k4(j: usize, q: &[u8; K_SCALE_SIZE]) -> (u8, u8) {
 /// of Q4_K and Q5_K.
 fn pack_scales_k4(ls: &[u8; 8], lm: &[u8; 8], out: &mut [u8; K_SCALE_SIZE]) {
     for j in 0..8 {
+        let s = ls[j] & 0x3f;
+        let m = lm[j] & 0x3f;
         if j < 4 {
-            out[j] = ls[j];
-            out[j + 4] = lm[j];
+            out[j] = s;
+            out[j + 4] = m;
         } else {
-            out[j + 4] = (ls[j] & 0xF) | ((lm[j] & 0xF) << 4);
-            out[j - 4] |= (ls[j] >> 4) << 6;
-            out[j] |= (lm[j] >> 4) << 6;
+            out[j + 4] = (s & 0x0f) | ((m & 0x0f) << 4);
+            out[j - 4] |= (s >> 4) << 6;
+            out[j] |= (m >> 4) << 6;
         }
     }
 }
@@ -720,7 +725,7 @@ pub(crate) fn quantize_q6_k(x: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
         ob[208..210].copy_from_slice(&d_h.to_le_bytes());
         let d = f16_to_f32(d_h);
         for ib in 0..16 {
-            ob[192 + ib] = nearest_int(iscale * scales[ib]).min(127) as i8 as u8;
+            ob[192 + ib] = nearest_int(iscale * scales[ib]).clamp(-128, 127) as i8 as u8;
         }
         for j in 0..16 {
             let dl = d * f32::from(ob[192 + j] as i8);
@@ -775,7 +780,7 @@ pub(crate) fn quantize_q8_k(x: &[f32], out: &mut [u8]) {
         let iscale = -127.0 / max;
         let mut qs = [0i8; QK_K];
         for (q, &v) in qs.iter_mut().zip(xb) {
-            *q = nearest_int(iscale * v).min(127) as i8;
+            *q = nearest_int(iscale * v).clamp(-128, 127) as i8;
         }
         ob[0..4].copy_from_slice(&(1.0 / iscale).to_le_bytes());
         for (i, &q) in qs.iter().enumerate() {
@@ -956,7 +961,7 @@ pub(crate) fn quantize_q2_k(x: &[f32], qw: Option<&[f32]>, out: &mut [u8]) {
             d_h = f32_to_f16(dm);
             dmin_h = f32_to_f16(mm);
             for j in 0..16 {
-                packed[j] = ls[j] | (lm[j] << 4);
+                packed[j] = (ls[j] & 0x0f) | ((lm[j] & 0x0f) << 4);
             }
         } else {
             const Q4SCALE: f32 = 15.0;

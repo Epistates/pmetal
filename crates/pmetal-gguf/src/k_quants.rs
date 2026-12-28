@@ -19,8 +19,11 @@ use crate::k_quant_quantize as kqq;
 
 pub use crate::k_quant_dequant::{K_SCALE_SIZE, QK_K, get_scale_min_k4};
 pub(crate) use crate::k_quant_dequant::{
-    dequantize_block_q2_k, dequantize_block_q3_k, dequantize_block_q4_k, dequantize_block_q5_k,
-    dequantize_block_q6_k, dequantize_block_q8_k,
+    dequantize_block_q2_k, dequantize_block_q3_k, dequantize_block_q8_k,
+};
+#[cfg(any(not(target_arch = "aarch64"), test))]
+pub(crate) use crate::k_quant_dequant::{
+    dequantize_block_q4_k, dequantize_block_q5_k, dequantize_block_q6_k,
 };
 
 // =============================================================================
