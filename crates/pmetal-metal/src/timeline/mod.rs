@@ -546,6 +546,34 @@ impl StageTimer<'_> {
         }
     }
 
+    /// Attach GPU execution duration resolved from a Metal 4 `MTL4CounterHeap`
+    /// `(start_slot, end_slot)` pair using `frequency_hz`.
+    ///
+    /// Invalidates nothing (caller manages heap lifetime); falls back cleanly
+    /// to host timing if resolution fails or ticks are inverted.
+    pub fn record_counter_heap_range(
+        &mut self,
+        heap: &counter_heap::Metal4CounterHeap,
+        start_slot: usize,
+        end_slot: usize,
+        frequency_hz: u64,
+    ) {
+        if self.active.is_none() || start_slot > end_slot {
+            return;
+        }
+        let Some(ticks) = heap.resolve_timestamps(start_slot..(end_slot + 1)) else {
+            return;
+        };
+        let (Some(&start_ticks), Some(&end_ticks)) = (ticks.first(), ticks.last()) else {
+            return;
+        };
+        if let Some(us) = counter_heap::ticks_to_duration_us(start_ticks, end_ticks, frequency_hz)
+            && let Ok(dur) = Duration::try_from_secs_f64(us / 1_000_000.0)
+        {
+            self.record_gpu_duration(dur);
+        }
+    }
+
     /// Explicitly attach a GPU duration (e.g. from external Metal/ANE hardware counters).
     #[inline]
     pub fn record_gpu_duration(&mut self, duration: Duration) {
@@ -642,8 +670,9 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
 pub mod counter_heap;
 
 pub use counter_heap::{
-    CounterSampleWindow, GpuCounterBackend, METAL4_COUNTER_HEAP_MIN_GEN, detect_counter_backend,
-    detect_counter_backend_for_context, resolve_counter_backend, ticks_to_duration_us,
+    CounterSampleWindow, GpuCounterBackend, METAL4_COUNTER_HEAP_MIN_GEN, Metal4CounterHeap,
+    detect_counter_backend, detect_counter_backend_for_context, resolve_counter_backend,
+    ticks_to_duration_us,
 };
 
 #[cfg(test)]

@@ -632,6 +632,25 @@ impl MilProgram {
         .expect("fmt::Write for MilBuf is infallible");
     }
 
+    /// Emit an in-graph `reduce_argmax` producing `uint16` winner indices
+    /// along scalar `axis_var` (`output_dtype=string("uint16")`).
+    pub fn emit_reduce_argmax_u16(
+        &mut self,
+        result_name: &str,
+        shape: &[usize],
+        input: &str,
+        axis_var: &str,
+        keep_dims_var: &str,
+    ) {
+        self.text.push_str("        tensor<uint16, ");
+        write_shape(&mut self.text, shape);
+        writeln!(
+            self.text,
+            "> {result_name} = reduce_argmax(x={input},axis={axis_var},keep_dims={keep_dims_var},output_dtype=string(\"uint16\"))[name=string(\"{result_name}\")];"
+        )
+        .expect("fmt::Write for MilBuf is infallible");
+    }
+
     /// Emit a raw line of MIL text.
     pub fn emit_raw(&mut self, line: &str) {
         self.text.push_str(line);
@@ -766,5 +785,16 @@ mod tests {
         prog.emit_concat("out", &[1, 1536, 1, 256], "cax", "cid", &["a", "b"]);
         let text = prog.finalize("out");
         assert!(text.contains("concat(axis=cax,interleave=cid,values=(a,b))"));
+    }
+
+    #[test]
+    fn test_mil_reduce_argmax_u16() {
+        let mut prog = MilProgram::new(64, 1);
+        prog.emit_int32_scalar("ax_ch", 1);
+        prog.emit_bool_scalar("kd_true", true);
+        prog.emit_reduce_argmax_u16("idx", &[1, 1, 1, 1], "x", "ax_ch", "kd_true");
+        let text = prog.finalize("idx");
+        assert!(text.contains("tensor<uint16, [1, 1, 1, 1]> idx = reduce_argmax("));
+        assert!(text.contains("output_dtype=string(\"uint16\")"));
     }
 }

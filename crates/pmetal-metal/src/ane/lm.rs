@@ -424,18 +424,25 @@ pub struct AneLm {
 
 /// Chunked in-graph ANE argmax LM head built from
 /// [`crate::ane::lm_head::build_split_lm_head_argmax_mil`].
+///
+/// Outputs three tiny FP16 `[1, 1, 1, width]` surfaces per chunk
+/// (`o_b`, `o_g`, `o_val`, alphabetical ANE binding order) and reconstructs
+/// `local_index = o_g * ARGMAX_BLOCK_SIZE + o_b` on the host.
 pub struct SplitArgmaxHead {
     plan: crate::ane::lm_head::AneSplitLmHeadPlan,
     models: Vec<AneModel>,
-    out_idx: Vec<IoSurface>,
+    out_b: Vec<IoSurface>,
+    out_g: Vec<IoSurface>,
     out_val: Vec<IoSurface>,
     width: usize,
 }
 
 impl SplitArgmaxHead {
-    /// Compile chunked `conv + reduce_argmax + reduce_max` programs for greedy
-    /// decode over `[vocab, dim]` weights.
+    /// Compile chunked `rmsnorm + conv + factored G×B FP16 argmax` programs for
+    /// greedy decode over `[vocab, dim]` weights.
     pub fn compile(
+        final_norm: &[f32],
+        rms_norm_eps: f32,
         weights: &[f32],
         vocab: usize,
         dim: usize,
@@ -449,12 +456,15 @@ impl SplitArgmaxHead {
         );
         let rt = AneRuntime::global()?;
         let mut models = Vec::with_capacity(plan.num_chunks());
-        let mut out_idx = Vec::with_capacity(plan.num_chunks());
+        let mut out_b = Vec::with_capacity(plan.num_chunks());
+        let mut out_g = Vec::with_capacity(plan.num_chunks());
         let mut out_val = Vec::with_capacity(plan.num_chunks());
         for range in &plan.chunks {
             let chunk_vocab = range.len();
             let slice = &weights[range.start * dim..range.end * dim];
             let ko = crate::ane::lm_head::build_split_lm_head_argmax_mil(
+                final_norm,
+                rms_norm_eps,
                 slice,
                 chunk_vocab,
                 dim,
@@ -463,13 +473,15 @@ impl SplitArgmaxHead {
             );
             let model = rt.compile(ko.mil_text.as_bytes(), Some(&ko.weights))?;
             models.push(model);
-            out_idx.push(IoSurface::for_tensor_f32(1, width)?);
+            out_b.push(IoSurface::for_tensor(1, width)?);
+            out_g.push(IoSurface::for_tensor(1, width)?);
             out_val.push(IoSurface::for_tensor(1, width)?);
         }
         Ok(Self {
             plan,
             models,
-            out_idx,
+            out_b,
+            out_g,
             out_val,
             width,
         })
@@ -480,21 +492,22 @@ impl SplitArgmaxHead {
     pub fn argmax_at(&self, hidden_surface: &IoSurface, pos: usize) -> Result<u32> {
         assert!(pos < self.width, "position {pos} >= width {}", self.width);
         let mut winners = Vec::with_capacity(self.models.len());
-        let mut idx_buf = vec![0i32; self.width];
+        let mut b_buf = vec![0.0f32; self.width];
+        let mut g_buf = vec![0.0f32; self.width];
         let mut val_buf = vec![0.0f32; self.width];
-        for ((model, idx_surf), val_surf) in
-            self.models.iter().zip(&self.out_idx).zip(&self.out_val)
+        for (((model, b_surf), g_surf), val_surf) in self
+            .models
+            .iter()
+            .zip(&self.out_b)
+            .zip(&self.out_g)
+            .zip(&self.out_val)
         {
-            model.evaluate(&[hidden_surface], &[idx_surf, val_surf])?;
-            idx_surf.with_fp16(|bits| {
-                let (pairs, _) = bits[..self.width * 2].as_chunks::<2>();
-                for (dst, pair) in idx_buf.iter_mut().zip(pairs) {
-                    *dst = (u32::from(pair[0]) | (u32::from(pair[1]) << 16)) as i32;
-                }
-            });
+            model.evaluate(&[hidden_surface], &[b_surf, g_surf, val_surf])?;
+            b_surf.read_fp16_as_f32(&mut b_buf, 0, 1, self.width);
+            g_surf.read_fp16_as_f32(&mut g_buf, 0, 1, self.width);
             val_surf.read_fp16_as_f32(&mut val_buf, 0, 1, self.width);
             winners.push(crate::ane::lm_head::ChunkWinner {
-                local_index: idx_buf[pos].max(0) as u32,
+                local_index: crate::ane::lm_head::decode_factored_argmax(g_buf[pos], b_buf[pos]),
                 value: val_buf[pos],
             });
         }

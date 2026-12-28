@@ -2379,8 +2379,11 @@ mod tests {
             );
         }
 
-        // Also check whether reduce_argmax (int32 output) or reduce_max fails on ANE.
+        // Also check whether pure-FP16 factored split_lm_head_argmax compiles on ANE.
+        let final_norm = vec![1.0f32; cols];
         let ko_int8 = crate::ane::lm_head::build_split_lm_head_argmax_mil(
+            &final_norm,
+            1e-6,
             &weights,
             rows,
             cols,

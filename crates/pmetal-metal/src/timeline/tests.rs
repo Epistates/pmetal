@@ -200,3 +200,113 @@ fn attaches_real_metal_command_buffer_timestamps() {
         assert_eq!(span.timing_source, TimingSource::HostMonotonic);
     }
 }
+
+#[test]
+fn records_live_metal4_counter_heap_timestamps() {
+    use crate::buffer::{BufferUsage, MetalBuffer};
+    use crate::context::MetalContext;
+    use crate::metal4_encoder::{Metal4CommandContext, Metal4TimestampGranularity};
+    use objc2_metal::MTLSize;
+
+    let Ok(ctx) = MetalContext::global() else {
+        return;
+    };
+    if !ctx.supports_metal4() {
+        eprintln!(
+            "Skipping records_live_metal4_counter_heap_timestamps on non-Metal4 device ({})",
+            ctx.properties().name
+        );
+        return;
+    }
+
+    let Some(heap) = Metal4CounterHeap::try_new(&ctx, 4).unwrap() else {
+        eprintln!("Skipping: MTL4CounterHeap unavailable on runtime");
+        return;
+    };
+    assert!(heap.entry_size() >= std::mem::size_of::<u64>());
+    heap.invalidate_range(0..4);
+    let zeroed = heap.resolve_timestamps(0..4).expect("resolve invalidated");
+    assert_eq!(zeroed, vec![0, 0, 0, 0]);
+
+    let Some(mut m4) = Metal4CommandContext::try_new(ctx.clone()).unwrap() else {
+        eprintln!("Skipping: Metal4CommandContext unavailable on runtime");
+        return;
+    };
+    let freq_hz = Metal4CounterHeap::timestamp_frequency_hz(&ctx).unwrap_or(24_000_000);
+
+    // Run a lightweight Metal 3 kernel (already in the default library) via Metal 4 encoder.
+    let pipeline = ctx
+        .pipeline_cache_mut()
+        .get_or_create_pipeline(ctx.device(), "bandwidth_probe_f32", None)
+        .expect("bandwidth_probe_f32 pipeline");
+    let count: u32 = 1024;
+    let src =
+        MetalBuffer::<f32>::from_slice(&ctx, &vec![1.0f32; 4096], BufferUsage::Shared).unwrap();
+    let dst = MetalBuffer::<f32>::zeros(&ctx, 4096, BufferUsage::Shared).unwrap();
+    // Metal 4 requires every accessed buffer (even <1 MiB) to be resident.
+    ctx.register_resident_buffer(src.metal_buffer());
+    ctx.register_resident_buffer(dst.metal_buffer());
+
+    let profiler = TimelineProfiler::new(true);
+    let mut timer = profiler.begin_stage("metal4_copy_ts");
+
+    m4.begin().unwrap();
+    m4.write_timestamp_into_heap(&heap, 0).unwrap();
+    {
+        let mut enc = m4.compute_encoder().unwrap();
+        enc.set_pipeline_state(&pipeline);
+        enc.set_buffer(src.metal_buffer(), 0, 0).unwrap();
+        enc.set_buffer(dst.metal_buffer(), 0, 1).unwrap();
+        enc.set_bytes(&count.to_le_bytes(), 2).unwrap();
+        enc.write_timestamp(Metal4TimestampGranularity::Precise, &heap, 1)
+            .unwrap();
+        enc.dispatch_threadgroups(
+            MTLSize {
+                width: 4,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        );
+        enc.dispatch_barrier();
+        enc.write_timestamp(Metal4TimestampGranularity::Precise, &heap, 2)
+            .unwrap();
+        enc.end_encoding();
+        timer.add_dispatch();
+    }
+    m4.write_timestamp_into_heap(&heap, 3).unwrap();
+    m4.commit_and_wait().unwrap();
+
+    ctx.unregister_resident_buffer(src.metal_buffer());
+    ctx.unregister_resident_buffer(dst.metal_buffer());
+
+    // Verify the GPU actually executed the copy via Metal 4 argument table + staging ring.
+    assert_eq!(dst.as_slice()[0], 1.0);
+    assert_eq!(dst.as_slice()[4095], 1.0);
+
+    let ticks = heap.resolve_timestamps(0..4).expect("resolve timestamps");
+    eprintln!("MTL4CounterHeap live ticks (freq={freq_hz} Hz, entry_size={} B): {ticks:?}", heap.entry_size());
+    assert_eq!(ticks.len(), 4);
+    assert!(
+        ticks[3] >= ticks[0],
+        "command-buffer end tick must be >= start tick: {ticks:?}"
+    );
+    assert!(
+        ticks[2] >= ticks[1],
+        "encoder end tick must be >= start tick: {ticks:?}"
+    );
+    let us = ticks_to_duration_us(ticks[0], ticks[3], freq_hz).expect("valid duration");
+    assert!(us.is_finite() && us >= 0.0, "invalid duration: {us}");
+
+    timer.record_counter_heap_range(&heap, 0, 3, freq_hz);
+    timer.finish();
+
+    let summary = profiler.summary();
+    assert_eq!(summary.total_spans, 1);
+    assert_eq!(summary.spans[0].timing_source, TimingSource::MetalGpu);
+    assert!(summary.spans[0].gpu_duration_us.unwrap().is_finite());
+}

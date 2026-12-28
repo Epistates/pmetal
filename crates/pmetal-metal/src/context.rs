@@ -742,6 +742,11 @@ impl ResidencyGuard {
             .is_some()
     }
 
+    fn residency_set(&self) -> Option<Retained<ProtocolObject<dyn MTLResidencySet>>> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|st| st.set.0.clone())
+    }
+
     fn is_thread_running(&self) -> bool {
         self.thread_started.load(Ordering::Acquire)
     }
@@ -1111,6 +1116,13 @@ pub struct DeviceProperties {
     /// quantization, and attention kernels via Metal 4.0.
     pub has_nax: bool,
 
+    /// Whether the device reports `MTLGPUFamily::Metal4` (`5002`) support.
+    ///
+    /// Decoupled from [`has_nax`](Self::has_nax): non-M5 Apple Silicon GPUs
+    /// running macOS 26+ can support Metal 4 APIs (`MTL4CommandQueue`,
+    /// `MTL4CounterHeap`, cooperative tensors) without M5 NAX accelerators.
+    pub supports_metal4: bool,
+
     /// Architecture generation: the number in the Metal architecture name
     /// (`applegpu_g16s` is 16). 13=M1, 14=M2, 15=M3, 16=M4, 17=M5. The
     /// runtime reads the same number, 0 if the name doesn't parse.
@@ -1162,6 +1174,12 @@ impl DeviceProperties {
         self.has_nax
     }
 
+    /// Check if this device reports `MTLGPUFamily::Metal4` (`5002`) support.
+    #[inline]
+    pub fn supports_metal4(&self) -> bool {
+        self.supports_metal4
+    }
+
     /// Get recommended batch size multiplier based on device tier.
     pub fn batch_size_multiplier(&self) -> usize {
         match self.device_tier {
@@ -1197,8 +1215,10 @@ impl CommandQueueExt for ProtocolObject<dyn MTLCommandQueue> {
     }
 }
 
-// MTLDevice.h defines MTLGPUFamilyApple11. objc2-metal 0.3.2 ends at Apple10.
+// MTLDevice.h defines MTLGPUFamilyApple11 (1011) and MTLGPUFamilyMetal4 (5002).
+// objc2-metal 0.3.2 ends at Apple10 / Metal3.
 const APPLE_11: MTLGPUFamily = MTLGPUFamily(1011);
+const METAL4_FAMILY: MTLGPUFamily = MTLGPUFamily(5002);
 
 /// The GPU family the device reports supporting, highest first.
 fn gpu_family_of(device: &ProtocolObject<dyn MTLDevice>) -> AppleGPUFamily {
@@ -1543,6 +1563,7 @@ impl MetalContext {
         let is_ultra_fusion = die_count > 1;
         let recommended_working_set_size = device.recommendedMaxWorkingSetSize();
         let has_nax = chip::has_neural_accelerators(&architecture, os_at_least_26_2());
+        let supports_metal4 = device.supportsFamily(METAL4_FAMILY);
 
         // Apple9+ features
         let is_apple9_plus = gpu_family >= AppleGPUFamily::Apple9;
@@ -1559,13 +1580,14 @@ impl MetalContext {
                 .unwrap_or(0)
         );
 
-        // Load Metal 4 / MPP library if available and device supports NAX
+        // Load Metal 4 / MPP library whenever the device supports Metal 4
+        // (decoupled from M5+ NAX detection).
         #[cfg(has_metal4)]
-        if has_nax {
+        if supports_metal4 {
             match cache.load_metal4_library(&device, METAL4_LIBRARY_BYTES) {
                 Ok(()) => {
                     info!(
-                        "Loaded Metal 4 / MPP library ({} bytes, {} NAX kernels)",
+                        "Loaded Metal 4 / MPP library ({} bytes, {} kernels)",
                         METAL4_LIBRARY_BYTES.len(),
                         cache
                             .metal4_library()
@@ -1614,6 +1636,7 @@ impl MetalContext {
             has_hardware_ray_tracing: is_apple9_plus,
             has_mesh_shaders: is_apple9_plus,
             has_nax,
+            supports_metal4,
             architecture_gen,
             memory_bandwidth_gbps,
             memory_bandwidth_source,
@@ -1625,7 +1648,7 @@ impl MetalContext {
 
         debug!("Device properties: {:?}", properties);
         info!(
-            "GPU: {} (Metal family {:?}, gen {}, tier {:?}), {} cores{}, {:.0} GB/s [{:?}], NAX: {}, ANE: {} cores",
+            "GPU: {} (Metal family {:?}, gen {}, tier {:?}), {} cores{}, {:.0} GB/s [{:?}], Metal4: {}, NAX: {}, ANE: {} cores",
             properties.name,
             properties.gpu_family,
             properties.architecture_gen,
@@ -1638,6 +1661,7 @@ impl MetalContext {
             },
             properties.memory_bandwidth_gbps,
             properties.memory_bandwidth_source,
+            properties.supports_metal4,
             properties.has_nax,
             properties.ane_core_count,
         );
@@ -1683,6 +1707,19 @@ impl MetalContext {
     #[inline]
     pub fn pipeline_cache_mut(&self) -> RwLockWriteGuard<'_, PipelineCache> {
         write_locked(&self.pipeline_cache)
+    }
+
+    /// Whether the device reports `MTLGPUFamily::Metal4` (`5002`) support.
+    #[inline]
+    pub fn supports_metal4(&self) -> bool {
+        self.properties.supports_metal4
+    }
+
+    /// Borrow the context's `MTLResidencySet` handle (if active) so Metal 4
+    /// command queues/buffers can attach it via `addResidencySet:` /
+    /// `useResidencySet:`.
+    pub(crate) fn residency_set(&self) -> Option<Retained<ProtocolObject<dyn MTLResidencySet>>> {
+        self.residency.residency_set()
     }
 
     /// Whether the Metal 4 / MPP kernels can run on this device: the build
@@ -2091,6 +2128,8 @@ mod tests {
         assert_eq!(props.is_apple11_or_newer(), device.supportsFamily(APPLE_11));
 
         // NAX only where the generation has the accelerators.
+        assert_eq!(props.supports_metal4, device.supportsFamily(METAL4_FAMILY));
+        assert_eq!(ctx.supports_metal4(), props.supports_metal4);
         if props.architecture_gen < 17 {
             assert!(!props.has_nax);
             assert!(!ctx.supports_mpp());

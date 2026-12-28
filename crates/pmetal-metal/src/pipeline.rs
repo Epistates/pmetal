@@ -8,9 +8,11 @@
 use dispatch2::DispatchData;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2::{msg_send, sel};
+use objc2_foundation::{NSObjectProtocol, NSString};
 use objc2_metal::{
-    MTLComputePipelineState, MTLDataType, MTLDevice, MTLFunctionConstantValues, MTLLibrary,
+    MTLComputePipelineDescriptor, MTLComputePipelineState, MTLDataType, MTLDevice,
+    MTLFunctionConstantValues, MTLLibrary, MTLSize,
 };
 use std::collections::HashMap;
 use std::ptr::NonNull;
@@ -65,8 +67,8 @@ pub struct PipelineCache {
     /// The Metal 3 library containing standard kernels.
     library: Option<Retained<ProtocolObject<dyn MTLLibrary>>>,
 
-    /// The Metal 4 / MPP library containing NAX-accelerated kernels (M5+).
-    /// Only loaded when has_metal4 cfg is set and the GPU supports NAX.
+    /// The Metal 4 / MPP library containing cooperative-tensor and NAX kernels.
+    /// Loaded whenever `cfg(has_metal4)` is set and the device supports Metal 4.
     metal4_library: Option<Retained<ProtocolObject<dyn MTLLibrary>>>,
 }
 
@@ -123,8 +125,7 @@ impl PipelineCache {
 
     /// Load the Metal 4 / MPP library from embedded bytes.
     ///
-    /// This library contains NAX-accelerated kernels for M5+ GPUs.
-    /// Only call when the device supports NAX (has_nax = true).
+    /// Loaded on devices reporting `MTLGPUFamily::Metal4` (`5002`).
     pub fn load_metal4_library(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
@@ -213,7 +214,13 @@ impl PipelineCache {
     /// Get or create a pipeline from the Metal 4 / MPP library.
     ///
     /// Looks up the function in the Metal 4 library. Returns an error if the
-    /// Metal 4 library is not loaded (caller should check `has_nax` first).
+    /// Metal 4 library is not loaded (caller should check `supports_metal4` or
+    /// `supports_mpp` first).
+    ///
+    /// For cooperative-tensor pipelines (`matmul_*_metal4`,
+    /// `dw_gemm_accum_metal4`, `quant_matmul_*_metal4`), sets
+    /// `MTLComputePipelineDescriptor::requiredThreadsPerThreadgroup` to
+    /// `128 × 1 × 1` when supported at runtime (macOS 26+).
     pub fn get_or_create_metal4_pipeline(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
@@ -229,7 +236,9 @@ impl PipelineCache {
         let library = self.metal4_library.as_ref().ok_or_else(|| {
             MetalError::LibraryLoad("Metal 4 / MPP library not loaded".to_string())
         })?;
-        let pipeline = specialized_pipeline(library, device, function_name, constants)?;
+        let required_tg = metal4_required_threads_per_threadgroup(function_name);
+        let pipeline =
+            specialized_pipeline_with_tg(library, device, function_name, constants, required_tg)?;
         self.pipelines.insert(cache_key, pipeline.clone());
         Ok(pipeline)
     }
@@ -328,12 +337,39 @@ fn specialized_key(function_name: &str, constants: &HashMap<u64, FunctionConstan
     format!("{function_name}:specialized:[{list}]")
 }
 
+/// Required threadgroup size for Metal 4 cooperative-tensor (`matmul2d`)
+/// pipelines (4 simdgroups = 128 threads).
+pub(crate) fn metal4_required_threads_per_threadgroup(function_name: &str) -> Option<MTLSize> {
+    let is_coop_tensor = (function_name.starts_with("matmul_")
+        && function_name.ends_with("_metal4"))
+        || function_name == "dw_gemm_accum_metal4"
+        || (function_name.starts_with("quant_matmul_") && function_name.ends_with("_metal4"));
+    is_coop_tensor.then_some(MTLSize {
+        width: 128,
+        height: 1,
+        depth: 1,
+    })
+}
+
 /// Build `function_name` from `library` with `constants` and compile it.
 fn specialized_pipeline(
     library: &ProtocolObject<dyn MTLLibrary>,
     device: &ProtocolObject<dyn MTLDevice>,
     function_name: &str,
     constants: &HashMap<u64, FunctionConstant>,
+) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>> {
+    specialized_pipeline_with_tg(library, device, function_name, constants, None)
+}
+
+/// Build `function_name` from `library` with `constants` and optional
+/// `requiredThreadsPerThreadgroup` (gated on `respondsToSelector:` for
+/// macOS 14 runtime safety).
+fn specialized_pipeline_with_tg(
+    library: &ProtocolObject<dyn MTLLibrary>,
+    device: &ProtocolObject<dyn MTLDevice>,
+    function_name: &str,
+    constants: &HashMap<u64, FunctionConstant>,
+    required_tg: Option<MTLSize>,
 ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>> {
     let function_ns = NSString::from_str(function_name);
 
@@ -355,9 +391,29 @@ fn specialized_pipeline(
         .newFunctionWithName_constantValues_error(&function_ns, &constant_values)
         .map_err(|e| MetalError::FunctionNotFound(format!("{function_name} (specialized): {e}")))?;
 
-    let pipeline = device
-        .newComputePipelineStateWithFunction_error(&function)
-        .map_err(|e| MetalError::PipelineCreation(e.to_string()))?;
+    let pipeline = if let Some(tg_size) = required_tg {
+        let desc = MTLComputePipelineDescriptor::new();
+        desc.setComputeFunction(Some(&function));
+        if desc.respondsToSelector(sel!(setRequiredThreadsPerThreadgroup:)) {
+            // SAFETY: selector presence verified via `respondsToSelector:`;
+            // matches `MTLComputePipelineDescriptor.requiredThreadsPerThreadgroup`
+            // (MTLSize, macOS 26.0+).
+            unsafe {
+                let _: () = msg_send![&*desc, setRequiredThreadsPerThreadgroup: tg_size];
+            }
+        }
+        device
+            .newComputePipelineStateWithDescriptor_options_reflection_error(
+                &desc,
+                objc2_metal::MTLPipelineOption::None,
+                None,
+            )
+            .map_err(|e| MetalError::PipelineCreation(e.to_string()))?
+    } else {
+        device
+            .newComputePipelineStateWithFunction_error(&function)
+            .map_err(|e| MetalError::PipelineCreation(e.to_string()))?
+    };
 
     debug!(
         "Created specialized pipeline for '{}' with {} constants (max threads: {})",
@@ -436,5 +492,24 @@ mod tests {
             (1, FunctionConstant::UInt(1)),
         ]);
         assert_ne!(specialized_key("f", &a), specialized_key("f", &swapped));
+    }
+
+    #[test]
+    fn metal4_coop_tensor_pipelines_request_128_threads() {
+        for name in [
+            "matmul_f16_metal4",
+            "matmul_bf16_metal4",
+            "dw_gemm_accum_metal4",
+            "quant_matmul_u4_f16_metal4",
+            "quant_matmul_mxfp4_f16_metal4",
+            "quant_matmul_fp8_e4m3_f16_metal4",
+        ] {
+            let tg = metal4_required_threads_per_threadgroup(name)
+                .expect("coop tensor kernel requires fixed threadgroup size");
+            assert_eq!((tg.width, tg.height, tg.depth), (128, 1, 1), "{name}");
+        }
+        assert!(metal4_required_threads_per_threadgroup("quant_gemv_q4_metal4").is_none());
+        assert!(metal4_required_threads_per_threadgroup("quant_gemv_q8_bf16_metal4").is_none());
+        assert!(metal4_required_threads_per_threadgroup("dw_gemm_accum").is_none());
     }
 }

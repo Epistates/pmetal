@@ -1,6 +1,6 @@
 //  quant_gemv_metal4.metal
-//  Metal 4.0 affine 4-bit and 8-bit quantized GEMV kernels for decode (M=1..8)
-//  on Apple M5+ GPUs.
+//  Metal 4.0+ affine 4-bit and 8-bit quantized GEMV kernels for decode (M=1..8)
+//  on Apple M5+ GPUs (templatized over `half` and `bfloat`).
 //
 //  Computes: Y = X @ dequant(W)^T
 //    where dequant(w_q) = float(w_q) * float(scale) + float(bias)
@@ -15,12 +15,12 @@
 //      group transition (zero per-element dequant FMA overhead).
 //
 //  Layout:
-//    - X:      [M, K] row-major half
+//    - X:      [M, K] row-major T (`half` or `bfloat`)
 //    - W:      [N, ceil(K / W_PER_WORD)] row-major packed uint32_t
 //              (Q4: 8 unsigned 4-bit nibbles/word; Q8: 4 unsigned bytes/word)
-//    - scales: [N, ceil(K / group_size)] row-major half
-//    - biases: [N, ceil(K / group_size)] row-major half
-//    - Y:      [M, N] row-major half
+//    - scales: [N, ceil(K / group_size)] row-major T
+//    - biases: [N, ceil(K / group_size)] row-major T
+//    - Y:      [M, N] row-major T
 //
 //  Execution mapping:
 //    - 4 simdgroups (128 threads) per threadgroup; each simdgroup owns 1 output
@@ -46,16 +46,18 @@ constant uint QGEMV_SIMDGROUPS = 4u;
 constant uint QGEMV_SIMD_WIDTH = 32u;
 constant uint QGEMV_MAX_M_TILE = 8u;
 
-inline float4 load_half4_safe(device const half* xp, bool vec_x) {
+template <typename T>
+inline float4 load_vec4_safe(device const T* xp, bool vec_x) {
     if (vec_x) {
-        return float4(*reinterpret_cast<device const half4*>(xp));
+        return float4(*reinterpret_cast<device const vec<T, 4>*>(xp));
     }
     return float4(float(xp[0]), float(xp[1]), float(xp[2]), float(xp[3]));
 }
 
+template <typename T>
 inline void q4_word_group_accum(
     uint32_t packed,
-    device const half* X,
+    device const T* X,
     uint K,
     uint m_base,
     uint m_count,
@@ -77,17 +79,18 @@ inline void q4_word_group_accum(
     const float4 ones = float4(1.0f);
 
     for (uint mi = 0u; mi < m_count; ++mi) {
-        const device half* xp = X + int64_t(m_base + mi) * int64_t(K) + int64_t(col_base);
-        const float4 x_lo = load_half4_safe(xp, vec_x);
-        const float4 x_hi = load_half4_safe(xp + 4, vec_x);
+        const device T* xp = X + int64_t(m_base + mi) * int64_t(K) + int64_t(col_base);
+        const float4 x_lo = load_vec4_safe<T>(xp, vec_x);
+        const float4 x_hi = load_vec4_safe<T>(xp + 4, vec_x);
         dot_q[mi] += dot(x_lo, q_lo) + dot(x_hi, q_hi);
         sum_x[mi] += dot(x_lo + x_hi, ones);
     }
 }
 
+template <typename T>
 inline void q8_word_group_accum(
     uint32_t packed,
-    device const half* X,
+    device const T* X,
     uint K,
     uint m_base,
     uint m_count,
@@ -104,8 +107,8 @@ inline void q8_word_group_accum(
     const float4 ones = float4(1.0f);
 
     for (uint mi = 0u; mi < m_count; ++mi) {
-        const device half* xp = X + int64_t(m_base + mi) * int64_t(K) + int64_t(col_base);
-        const float4 xv = load_half4_safe(xp, vec_x);
+        const device T* xp = X + int64_t(m_base + mi) * int64_t(K) + int64_t(col_base);
+        const float4 xv = load_vec4_safe<T>(xp, vec_x);
         dot_q[mi] += dot(xv, qv);
         sum_x[mi] += dot(xv, ones);
     }
@@ -126,17 +129,17 @@ inline void flush_group(
     }
 }
 
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void quant_gemv_q4_metal4(
-    device const half*              X      [[buffer(0)]],
-    device const uint32_t*          W      [[buffer(1)]],
-    device const half*              scales [[buffer(2)]],
-    device const half*              biases [[buffer(3)]],
-    device half*                    Y      [[buffer(4)]],
-    constant QuantGemvMetal4Params& params [[buffer(5)]],
-    uint2  tg_id [[threadgroup_position_in_grid]],
-    ushort sg    [[simdgroup_index_in_threadgroup]],
-    ushort lane  [[thread_index_in_simdgroup]]
+template <typename T>
+inline void quant_gemv_q4_metal4_impl(
+    device const T*                 X,
+    device const uint32_t*          W,
+    device const T*                 scales,
+    device const T*                 biases,
+    device T*                       Y,
+    constant QuantGemvMetal4Params& params,
+    uint2  tg_id,
+    ushort sg,
+    ushort lane
 ) {
     const uint M = params.M;
     const uint N = params.N;
@@ -157,18 +160,19 @@ void quant_gemv_q4_metal4(
     const uint gs_shift = pow2_gs ? ctz(group_size) : 0u;
 
     const device uint32_t* w_row = W + int64_t(row) * int64_t(packed_k);
-    const device half* s_row = scales + int64_t(row) * int64_t(num_groups);
-    const device half* b_row = biases + int64_t(row) * int64_t(num_groups);
+    const device T* s_row = scales + int64_t(row) * int64_t(num_groups);
+    const device T* b_row = biases + int64_t(row) * int64_t(num_groups);
 
     float acc[QGEMV_MAX_M_TILE] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float dot_q[QGEMV_MAX_M_TILE] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float sum_x[QGEMV_MAX_M_TILE] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    // Fast path: power-of-2 group_size >= 32 and uint4-aligned packed_k ->
-    // 1 uint4 load = 32 Q4 weights guaranteed inside a single group with zero
-    // runtime integer division.
+    // Fast path: power-of-2 group_size >= 32 and K a multiple of 32 (so every
+    // uint4 = 32 Q4 weights is strictly in-bounds and inside one group with
+    // zero runtime integer division). Checking `(K & 31u) == 0u` prevents OOB
+    // row reads when `K % 32` is in `25..31` (where `packed_k` is divisible by 4).
     const bool w_aligned = (reinterpret_cast<ulong>(w_row) & 15ul) == 0ul;
-    if (pow2_gs && group_size >= 32u && (packed_k & 3u) == 0u && w_aligned) {
+    if (pow2_gs && group_size >= 32u && (K & 31u) == 0u && w_aligned) {
         const uint vec_k = packed_k >> 2u;
         const device uint4* w_vec = reinterpret_cast<const device uint4*>(w_row);
         uint active_group = 0xFFFFFFFFu;
@@ -183,10 +187,10 @@ void quant_gemv_q4_metal4(
                 active_group = g;
             }
             const uint4 pv = w_vec[vi];
-            q4_word_group_accum(pv.x, X, K, m_base, m_count, col_base +  0u, vec_x, dot_q, sum_x);
-            q4_word_group_accum(pv.y, X, K, m_base, m_count, col_base +  8u, vec_x, dot_q, sum_x);
-            q4_word_group_accum(pv.z, X, K, m_base, m_count, col_base + 16u, vec_x, dot_q, sum_x);
-            q4_word_group_accum(pv.w, X, K, m_base, m_count, col_base + 24u, vec_x, dot_q, sum_x);
+            q4_word_group_accum<T>(pv.x, X, K, m_base, m_count, col_base +  0u, vec_x, dot_q, sum_x);
+            q4_word_group_accum<T>(pv.y, X, K, m_base, m_count, col_base +  8u, vec_x, dot_q, sum_x);
+            q4_word_group_accum<T>(pv.z, X, K, m_base, m_count, col_base + 16u, vec_x, dot_q, sum_x);
+            q4_word_group_accum<T>(pv.w, X, K, m_base, m_count, col_base + 24u, vec_x, dot_q, sum_x);
         }
         if (active_group != 0xFFFFFFFFu) {
             flush_group(float(s_row[active_group]), float(b_row[active_group]), m_count, dot_q, sum_x, acc);
@@ -206,7 +210,7 @@ void quant_gemv_q4_metal4(
                     }
                     active_group = g0;
                 }
-                q4_word_group_accum(packed, X, K, m_base, m_count, col_base, vec_x, dot_q, sum_x);
+                q4_word_group_accum<T>(packed, X, K, m_base, m_count, col_base, vec_x, dot_q, sum_x);
             } else {
                 for (uint j = 0u; j < 8u; ++j) {
                     const uint col = col_base + j;
@@ -232,22 +236,22 @@ void quant_gemv_q4_metal4(
     for (uint mi = 0u; mi < m_count; ++mi) {
         const float sum = simd_sum(acc[mi]);
         if (lane == 0u) {
-            Y[int64_t(m_base + mi) * int64_t(N) + int64_t(row)] = static_cast<half>(sum);
+            Y[int64_t(m_base + mi) * int64_t(N) + int64_t(row)] = static_cast<T>(sum);
         }
     }
 }
 
-[[kernel, max_total_threads_per_threadgroup(128)]]
-void quant_gemv_q8_metal4(
-    device const half*              X      [[buffer(0)]],
-    device const uint32_t*          W      [[buffer(1)]],
-    device const half*              scales [[buffer(2)]],
-    device const half*              biases [[buffer(3)]],
-    device half*                    Y      [[buffer(4)]],
-    constant QuantGemvMetal4Params& params [[buffer(5)]],
-    uint2  tg_id [[threadgroup_position_in_grid]],
-    ushort sg    [[simdgroup_index_in_threadgroup]],
-    ushort lane  [[thread_index_in_simdgroup]]
+template <typename T>
+inline void quant_gemv_q8_metal4_impl(
+    device const T*                 X,
+    device const uint32_t*          W,
+    device const T*                 scales,
+    device const T*                 biases,
+    device T*                       Y,
+    constant QuantGemvMetal4Params& params,
+    uint2  tg_id,
+    ushort sg,
+    ushort lane
 ) {
     const uint M = params.M;
     const uint N = params.N;
@@ -268,18 +272,19 @@ void quant_gemv_q8_metal4(
     const uint gs_shift = pow2_gs ? ctz(group_size) : 0u;
 
     const device uint32_t* w_row = W + int64_t(row) * int64_t(packed_k);
-    const device half* s_row = scales + int64_t(row) * int64_t(num_groups);
-    const device half* b_row = biases + int64_t(row) * int64_t(num_groups);
+    const device T* s_row = scales + int64_t(row) * int64_t(num_groups);
+    const device T* b_row = biases + int64_t(row) * int64_t(num_groups);
 
     float acc[QGEMV_MAX_M_TILE] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float dot_q[QGEMV_MAX_M_TILE] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float sum_x[QGEMV_MAX_M_TILE] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    // Fast path: power-of-2 group_size >= 16 and uint4-aligned packed_k ->
-    // 1 uint4 load = 16 Q8 weights guaranteed inside a single group with zero
-    // runtime integer division.
+    // Fast path: power-of-2 group_size >= 16 and K a multiple of 16 (so every
+    // uint4 = 16 Q8 weights is strictly in-bounds and inside one group with
+    // zero runtime integer division). Checking `(K & 15u) == 0u` prevents OOB
+    // row reads when `K % 16` is in `13..15` (where `packed_k` is divisible by 4).
     const bool w_aligned = (reinterpret_cast<ulong>(w_row) & 15ul) == 0ul;
-    if (pow2_gs && group_size >= 16u && (packed_k & 3u) == 0u && w_aligned) {
+    if (pow2_gs && group_size >= 16u && (K & 15u) == 0u && w_aligned) {
         const uint vec_k = packed_k >> 2u;
         const device uint4* w_vec = reinterpret_cast<const device uint4*>(w_row);
         uint active_group = 0xFFFFFFFFu;
@@ -294,10 +299,10 @@ void quant_gemv_q8_metal4(
                 active_group = g;
             }
             const uint4 pv = w_vec[vi];
-            q8_word_group_accum(pv.x, X, K, m_base, m_count, col_base +  0u, vec_x, dot_q, sum_x);
-            q8_word_group_accum(pv.y, X, K, m_base, m_count, col_base +  4u, vec_x, dot_q, sum_x);
-            q8_word_group_accum(pv.z, X, K, m_base, m_count, col_base +  8u, vec_x, dot_q, sum_x);
-            q8_word_group_accum(pv.w, X, K, m_base, m_count, col_base + 12u, vec_x, dot_q, sum_x);
+            q8_word_group_accum<T>(pv.x, X, K, m_base, m_count, col_base +  0u, vec_x, dot_q, sum_x);
+            q8_word_group_accum<T>(pv.y, X, K, m_base, m_count, col_base +  4u, vec_x, dot_q, sum_x);
+            q8_word_group_accum<T>(pv.z, X, K, m_base, m_count, col_base +  8u, vec_x, dot_q, sum_x);
+            q8_word_group_accum<T>(pv.w, X, K, m_base, m_count, col_base + 12u, vec_x, dot_q, sum_x);
         }
         if (active_group != 0xFFFFFFFFu) {
             flush_group(float(s_row[active_group]), float(b_row[active_group]), m_count, dot_q, sum_x, acc);
@@ -317,7 +322,7 @@ void quant_gemv_q8_metal4(
                     }
                     active_group = g0;
                 }
-                q8_word_group_accum(packed, X, K, m_base, m_count, col_base, vec_x, dot_q, sum_x);
+                q8_word_group_accum<T>(packed, X, K, m_base, m_count, col_base, vec_x, dot_q, sum_x);
             } else {
                 for (uint j = 0u; j < 4u; ++j) {
                     const uint col = col_base + j;
@@ -343,7 +348,67 @@ void quant_gemv_q8_metal4(
     for (uint mi = 0u; mi < m_count; ++mi) {
         const float sum = simd_sum(acc[mi]);
         if (lane == 0u) {
-            Y[int64_t(m_base + mi) * int64_t(N) + int64_t(row)] = static_cast<half>(sum);
+            Y[int64_t(m_base + mi) * int64_t(N) + int64_t(row)] = static_cast<T>(sum);
         }
     }
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void quant_gemv_q4_metal4(
+    device const half*              X      [[buffer(0)]],
+    device const uint32_t*          W      [[buffer(1)]],
+    device const half*              scales [[buffer(2)]],
+    device const half*              biases [[buffer(3)]],
+    device half*                    Y      [[buffer(4)]],
+    constant QuantGemvMetal4Params& params [[buffer(5)]],
+    uint2  tg_id [[threadgroup_position_in_grid]],
+    ushort sg    [[simdgroup_index_in_threadgroup]],
+    ushort lane  [[thread_index_in_simdgroup]]
+) {
+    quant_gemv_q4_metal4_impl<half>(X, W, scales, biases, Y, params, tg_id, sg, lane);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void quant_gemv_q8_metal4(
+    device const half*              X      [[buffer(0)]],
+    device const uint32_t*          W      [[buffer(1)]],
+    device const half*              scales [[buffer(2)]],
+    device const half*              biases [[buffer(3)]],
+    device half*                    Y      [[buffer(4)]],
+    constant QuantGemvMetal4Params& params [[buffer(5)]],
+    uint2  tg_id [[threadgroup_position_in_grid]],
+    ushort sg    [[simdgroup_index_in_threadgroup]],
+    ushort lane  [[thread_index_in_simdgroup]]
+) {
+    quant_gemv_q8_metal4_impl<half>(X, W, scales, biases, Y, params, tg_id, sg, lane);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void quant_gemv_q4_bf16_metal4(
+    device const bfloat*            X      [[buffer(0)]],
+    device const uint32_t*          W      [[buffer(1)]],
+    device const bfloat*            scales [[buffer(2)]],
+    device const bfloat*            biases [[buffer(3)]],
+    device bfloat*                  Y      [[buffer(4)]],
+    constant QuantGemvMetal4Params& params [[buffer(5)]],
+    uint2  tg_id [[threadgroup_position_in_grid]],
+    ushort sg    [[simdgroup_index_in_threadgroup]],
+    ushort lane  [[thread_index_in_simdgroup]]
+) {
+    quant_gemv_q4_metal4_impl<bfloat>(X, W, scales, biases, Y, params, tg_id, sg, lane);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void quant_gemv_q8_bf16_metal4(
+    device const bfloat*            X      [[buffer(0)]],
+    device const uint32_t*          W      [[buffer(1)]],
+    device const bfloat*            scales [[buffer(2)]],
+    device const bfloat*            biases [[buffer(3)]],
+    device bfloat*                  Y      [[buffer(4)]],
+    constant QuantGemvMetal4Params& params [[buffer(5)]],
+    uint2  tg_id [[threadgroup_position_in_grid]],
+    ushort sg    [[simdgroup_index_in_threadgroup]],
+    ushort lane  [[thread_index_in_simdgroup]]
+) {
+    quant_gemv_q8_metal4_impl<bfloat>(X, W, scales, biases, Y, params, tg_id, sg, lane);
 }

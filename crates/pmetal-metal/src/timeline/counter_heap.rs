@@ -20,8 +20,13 @@ use crate::context::{CommandQueueExt, MetalContext};
 use crate::error::{MetalError, Result};
 use crate::timeline::TimelineProfiler;
 
-/// Minimum Apple Silicon GPU architecture generation (`applegpu_g17*`, M5 / Apple10)
-/// required to activate Metal 4 `MTL4CounterHeap` sampling.
+/// Legacy minimum Apple Silicon GPU architecture generation (`applegpu_g17*`, M5).
+///
+/// Retained for backwards compatibility with callers inspecting the constant.
+/// Runtime gating in [`detect_counter_backend_for_context`] and
+/// [`Metal4CounterHeap::try_new`] now checks `ctx.supports_metal4()` directly
+/// (`MTLGPUFamily::Metal4` = `5002`) so all Metal 4-capable GPUs can use
+/// `MTL4CounterHeap`.
 pub const METAL4_COUNTER_HEAP_MIN_GEN: u32 = 17;
 
 /// GPU timestamp/counter backend selected at runtime for timeline profiling.
@@ -53,15 +58,15 @@ impl GpuCounterBackend {
 }
 
 /// Pure decision function resolving the active [`GpuCounterBackend`] from
-/// architecture generation (`13`=M1 .. `16`=M4, `17`+=M5+) and runtime selector
+/// `supports_metal4` (`MTLGPUFamily::Metal4` = `5002`) and runtime selector
 /// capability flags.
 #[must_use]
 pub fn resolve_counter_backend(
-    gpu_gen: u32,
+    supports_metal4: bool,
     supports_metal4_counter_heap: bool,
     supports_cmd_buf_timestamps: bool,
 ) -> GpuCounterBackend {
-    if gpu_gen >= METAL4_COUNTER_HEAP_MIN_GEN && supports_metal4_counter_heap {
+    if supports_metal4 && supports_metal4_counter_heap {
         GpuCounterBackend::Metal4CounterHeap
     } else if supports_cmd_buf_timestamps {
         GpuCounterBackend::MetalCommandBufferTimestamps
@@ -72,14 +77,15 @@ pub fn resolve_counter_backend(
 
 /// Detect the GPU counter backend supported by an initialized [`MetalContext`].
 ///
-/// Uses safe Objective-C runtime selector reflection (`respondsToSelector:`)
-/// without linking macOS 26 symbols.
+/// Gates Metal 4 counter heaps on [`MetalContext::supports_metal4`] plus
+/// Objective-C runtime selector reflection (`respondsToSelector:`), without
+/// linking macOS 26 symbols.
 #[must_use]
 pub fn detect_counter_backend_for_context(ctx: &MetalContext) -> GpuCounterBackend {
     let supports_metal4_counter_heap = device_supports_metal4_counter_heap(ctx.device());
     let supports_cmd_buf_timestamps = command_queue_supports_timestamps(ctx.command_queue());
     resolve_counter_backend(
-        ctx.properties().architecture_gen,
+        ctx.supports_metal4(),
         supports_metal4_counter_heap,
         supports_cmd_buf_timestamps,
     )
@@ -121,6 +127,7 @@ fn command_queue_supports_timestamps(queue: &ProtocolObject<dyn MTLCommandQueue>
 pub struct Metal4CounterHeap {
     raw: Retained<AnyObject>,
     capacity: usize,
+    entry_size: usize,
 }
 
 #[allow(unsafe_code)]
@@ -136,7 +143,7 @@ impl Metal4CounterHeap {
     /// on `ctx`. Returns `Ok(None)` when Metal 4 counter heaps are unavailable.
     pub fn try_new(ctx: &MetalContext, capacity: usize) -> Result<Option<Self>> {
         if capacity == 0
-            || ctx.properties().architecture_gen < METAL4_COUNTER_HEAP_MIN_GEN
+            || !ctx.supports_metal4()
             || !device_supports_metal4_counter_heap(ctx.device())
         {
             return Ok(None);
@@ -144,6 +151,7 @@ impl Metal4CounterHeap {
         let Some(desc_cls) = AnyClass::get(c"MTL4CounterHeapDescriptor") else {
             return Ok(None);
         };
+        let entry_size = Self::query_entry_size(ctx.device());
         let raw = objc2::rc::autoreleasepool(|_| -> Result<Option<Retained<AnyObject>>> {
             #[allow(unsafe_code)]
             // SAFETY: `desc_cls` is verified present via `AnyClass::get`;
@@ -181,7 +189,27 @@ impl Metal4CounterHeap {
                 }
             }
         })?;
-        Ok(raw.map(|raw| Self { raw, capacity }))
+        Ok(raw.map(|raw| Self {
+            raw,
+            capacity,
+            entry_size,
+        }))
+    }
+
+    /// Query `device.sizeOfCounterHeapEntry:(MTL4CounterHeapTypeTimestamp)` if
+    /// supported, defaulting to `size_of::<u64>()` (8 bytes).
+    fn query_entry_size(device: &ProtocolObject<dyn MTLDevice>) -> usize {
+        if !device.respondsToSelector(sel!(sizeOfCounterHeapEntry:)) {
+            return std::mem::size_of::<u64>();
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: selector verified above; `1isize` is `MTL4CounterHeapTypeTimestamp`.
+        let sz: usize = unsafe { msg_send![device, sizeOfCounterHeapEntry: 1isize] };
+        if sz >= std::mem::size_of::<u64>() {
+            sz
+        } else {
+            std::mem::size_of::<u64>()
+        }
     }
 
     /// Number of counter slots allocated in this heap.
@@ -189,6 +217,36 @@ impl Metal4CounterHeap {
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Byte size of each timestamp entry reported by
+    /// `MTLDevice::sizeOfCounterHeapEntry:`.
+    #[inline]
+    #[must_use]
+    pub fn entry_size(&self) -> usize {
+        self.entry_size
+    }
+
+    /// Invalidate counter entries in `range` immediately on the CPU timeline
+    /// (`invalidateCounterRange:`). Invalidated entries resolve to `0`.
+    ///
+    /// Callers must ensure the heap is not currently in use on the GPU.
+    pub fn invalidate_range(&self, range: std::ops::Range<usize>) {
+        if range.start >= range.end || range.end > self.capacity {
+            return;
+        }
+        let ns_range = objc2_foundation::NSRange::new(range.start, range.end - range.start);
+        objc2::rc::autoreleasepool(|_| {
+            #[allow(unsafe_code)]
+            // SAFETY: selector presence verified before calling `invalidateCounterRange:`.
+            unsafe {
+                let has_inv: Bool =
+                    msg_send![&*self.raw, respondsToSelector: sel!(invalidateCounterRange:)];
+                if has_inv.as_bool() {
+                    let _: () = msg_send![&*self.raw, invalidateCounterRange: ns_range];
+                }
+            }
+        });
     }
 
     /// Raw Objective-C `MTL4CounterHeap` object pointer for command-buffer encoding.
@@ -227,14 +285,23 @@ impl Metal4CounterHeap {
                     return None;
                 }
                 let byte_len: usize = msg_send![data, length];
-                let bytes_ptr: *const u8 = msg_send![data, bytes];
-                if bytes_ptr.is_null() || byte_len < len * std::mem::size_of::<u64>() {
+                let bytes_raw: *const std::ffi::c_void = msg_send![data, bytes];
+                if bytes_raw.is_null() || byte_len < len * std::mem::size_of::<u64>() {
                     return None;
                 }
+                let bytes_ptr = bytes_raw.cast::<u8>();
                 let mut out = Vec::with_capacity(len);
-                for i in 0..len {
-                    let word = std::ptr::read_unaligned(bytes_ptr.add(i * 8).cast::<u64>());
-                    out.push(word);
+                let stride = self.entry_size.max(std::mem::size_of::<u64>());
+                if byte_len >= len * stride {
+                    for i in 0..len {
+                        let word = std::ptr::read_unaligned(bytes_ptr.add(i * stride).cast::<u64>());
+                        out.push(word);
+                    }
+                } else {
+                    for i in 0..len {
+                        let word = std::ptr::read_unaligned(bytes_ptr.add(i * 8).cast::<u64>());
+                        out.push(word);
+                    }
                 }
                 Some(out)
             }
@@ -400,28 +467,23 @@ mod tests {
         use GpuCounterBackend::{
             HostMonotonicFallback, Metal4CounterHeap, MetalCommandBufferTimestamps,
         };
-        let cases: &[(u32, bool, bool, GpuCounterBackend)] = &[
-            // M1..M4 always use Metal 3 timestamps (or host fallback if absent).
-            (13, false, true, MetalCommandBufferTimestamps),
-            (14, false, true, MetalCommandBufferTimestamps),
-            (15, true, true, MetalCommandBufferTimestamps),
-            (16, true, true, MetalCommandBufferTimestamps),
-            (16, false, false, HostMonotonicFallback),
-            // M5+ activates Metal 4 counter heap when selector is present.
-            (17, true, true, Metal4CounterHeap),
-            (17, true, false, Metal4CounterHeap),
-            (18, true, true, Metal4CounterHeap),
-            (17, false, true, MetalCommandBufferTimestamps),
-            (17, false, false, HostMonotonicFallback),
-            // No Metal / unknown device fallback.
-            (0, false, false, HostMonotonicFallback),
-            (0, false, true, MetalCommandBufferTimestamps),
+        let cases: &[(bool, bool, bool, GpuCounterBackend)] = &[
+            // Devices without Metal 4 support always fall back cleanly.
+            (false, false, true, MetalCommandBufferTimestamps),
+            (false, true, true, MetalCommandBufferTimestamps),
+            (false, false, false, HostMonotonicFallback),
+            (false, true, false, HostMonotonicFallback),
+            // Any Metal 4 device with counter heap selector activates Metal4CounterHeap.
+            (true, true, true, Metal4CounterHeap),
+            (true, true, false, Metal4CounterHeap),
+            (true, false, true, MetalCommandBufferTimestamps),
+            (true, false, false, HostMonotonicFallback),
         ];
-        for &(arch_gen, m4_sel, cb_ts, expected) in cases {
+        for &(supports_m4, m4_sel, cb_ts, expected) in cases {
             assert_eq!(
-                resolve_counter_backend(arch_gen, m4_sel, cb_ts),
+                resolve_counter_backend(supports_m4, m4_sel, cb_ts),
                 expected,
-                "case (gen={arch_gen}, m4={m4_sel}, cb={cb_ts})"
+                "case (m4={supports_m4}, m4_sel={m4_sel}, cb={cb_ts})"
             );
         }
     }
@@ -432,7 +494,7 @@ mod tests {
         match MetalContext::global() {
             Ok(ctx) => {
                 assert_eq!(backend, detect_counter_backend_for_context(&ctx));
-                if ctx.properties().architecture_gen < METAL4_COUNTER_HEAP_MIN_GEN {
+                if !ctx.supports_metal4() {
                     assert!(!backend.is_metal4());
                 }
                 assert!(backend.supports_gpu_timestamps());

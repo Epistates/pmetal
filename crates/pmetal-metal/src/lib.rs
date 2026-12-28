@@ -48,6 +48,7 @@ pub(crate) mod chip;
 pub mod context;
 pub mod error;
 pub mod kernels;
+pub mod metal4_encoder;
 pub(crate) mod msl_layout;
 pub mod neon_convert;
 pub mod pipeline;
@@ -59,6 +60,10 @@ pub use context::{
     RestoreReport, SheddingReport,
 };
 pub use error::{MetalError, Result};
+pub use metal4_encoder::{
+    MTL_STAGE_DISPATCH, MTL4_VISIBILITY_OPTION_DEVICE, Metal4CommandContext, Metal4ComputeEncoder,
+    Metal4TimestampGranularity,
+};
 pub use pipeline::{FunctionConstant, PipelineCache};
 pub use timeline::{
     StageSummary, StageTimer, TIMELINE_ENV_VAR, TimelineProfiler, TimelineSpan, TimelineSummary,

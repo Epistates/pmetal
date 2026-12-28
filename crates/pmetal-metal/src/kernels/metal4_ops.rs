@@ -115,6 +115,37 @@ impl Metal4MatmulDtype {
     }
 }
 
+/// Quantization element type supported by [`Metal4QuantGemv`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Metal4QuantDtype {
+    /// IEEE 754 binary16 (`half` in MSL, `half::f16` in Rust).
+    F16,
+    /// Brain floating-point 16 (`bfloat` in MSL, `half::bf16` in Rust).
+    Bf16,
+}
+
+impl Metal4QuantDtype {
+    /// Size in bytes of a single activation/scale/bias/output element.
+    #[inline]
+    pub const fn elem_bytes(self) -> usize {
+        match self {
+            Self::F16 => mem::size_of::<f16>(),
+            Self::Bf16 => mem::size_of::<bf16>(),
+        }
+    }
+
+    /// Metal 4 shader function name for `(bits, self)`.
+    #[inline]
+    pub const fn kernel_name(self, bits: Metal4QuantBits) -> &'static str {
+        match (bits, self) {
+            (Metal4QuantBits::Q4, Self::F16) => "quant_gemv_q4_metal4",
+            (Metal4QuantBits::Q8, Self::F16) => "quant_gemv_q8_metal4",
+            (Metal4QuantBits::Q4, Self::Bf16) => "quant_gemv_q4_bf16_metal4",
+            (Metal4QuantBits::Q8, Self::Bf16) => "quant_gemv_q8_bf16_metal4",
+        }
+    }
+}
+
 /// Quantization bit width supported by [`Metal4QuantGemv`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Metal4QuantBits {
@@ -125,13 +156,16 @@ pub enum Metal4QuantBits {
 }
 
 impl Metal4QuantBits {
-    /// Metal 4 shader function name for this quantization width.
+    /// Metal 4 shader function name for the default FP16 variant of this width.
     #[inline]
     pub const fn kernel_name(self) -> &'static str {
-        match self {
-            Self::Q4 => "quant_gemv_q4_metal4",
-            Self::Q8 => "quant_gemv_q8_metal4",
-        }
+        Metal4QuantDtype::F16.kernel_name(self)
+    }
+
+    /// Metal 4 shader function name for this quantization width and dtype.
+    #[inline]
+    pub const fn kernel_name_for_dtype(self, dtype: Metal4QuantDtype) -> &'static str {
+        dtype.kernel_name(self)
     }
 
     /// Bit width of each quantized weight.
@@ -823,34 +857,483 @@ impl Metal4Matmul {
     }
 }
 
-/// Metal 4.0 affine 4-bit or 8-bit quantized decode GEMV dispatcher.
+fn require_metal4_lib(ctx: &MetalContext, kernel_name: &str) -> Result<()> {
+    if !ctx.supports_metal4() {
+        return Err(MetalError::InvalidConfig(format!(
+            "Metal 4 kernel '{kernel_name}' is unavailable on device '{}' \
+             (requires MTLGPUFamily::Metal4 and a Metal 4 build)",
+            ctx.properties().name,
+        )));
+    }
+    if ctx.pipeline_cache().metal4_library().is_none() {
+        return Err(MetalError::InvalidConfig(format!(
+            "Metal 4 kernel '{kernel_name}' is unavailable on device '{}' \
+             (Metal 4 library not loaded)",
+            ctx.properties().name,
+        )));
+    }
+    Ok(())
+}
+
+// Must match `struct QuantMatmulMetal4Params` in `metal4/quant_matmul_nax_metal4.metal`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, FromBytes, IntoBytes, KnownLayout, Immutable)]
+pub(crate) struct QuantMatmulMetal4Params {
+    pub(crate) m: u32,
+    pub(crate) n: u32,
+    pub(crate) k: u32,
+    pub(crate) b_stride_elems: u32,
+    pub(crate) alpha: f32,
+    pub(crate) beta: f32,
+}
+
+crate::msl_layout::msl_layout!(QuantMatmulMetal4Params, size = 24, {
+    m: 0,
+    n: 4,
+    k: 8,
+    b_stride_elems: 12,
+    alpha: 16,
+    beta: 20,
+});
+
+/// Weight format supported by [`Metal4QuantMatmul`] (`quant_matmul_nax_metal4.metal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Metal4QuantMatmulFormat {
+    /// Unsigned 4-bit integers (`uint4b_format`, MSL 4.0+).
+    U4,
+    /// Signed 4-bit integers (`int4b_format`, MSL 4.0+).
+    I4,
+    /// Unsigned 2-bit integers (`uint2b_format`, MSL 4.1+).
+    U2,
+    /// Signed 2-bit integers (`int2b_format`, MSL 4.1+).
+    I2,
+    /// MXFP4 E2M1 with blockwise UE8M0 scale plane (`K % 32 == 0`, 128B row stride, MSL 4.1+).
+    MxFp4,
+    /// FP8 E4M3 (`metal_fp8_e4m3_format`, left=`half` only, MSL 4.1+).
+    Fp8E4M3,
+    /// FP8 E5M2 (`metal_fp8_e5m2_format`, left=`half` only, MSL 4.1+).
+    Fp8E5M2,
+}
+
+impl Metal4QuantMatmulFormat {
+    /// Bits per packed weight element.
+    #[inline]
+    pub const fn bits_per_elem(self) -> usize {
+        match self {
+            Self::U4 | Self::I4 | Self::MxFp4 => 4,
+            Self::U2 | Self::I2 => 2,
+            Self::Fp8E4M3 | Self::Fp8E5M2 => 8,
+        }
+    }
+
+    /// Whether this format requires MSL 4.1 (`air64-apple-macos27.0`).
+    #[inline]
+    pub const fn requires_metal4_1(self) -> bool {
+        !matches!(self, Self::U4 | Self::I4)
+    }
+
+    /// Whether this format carries a separate UE8M0 blockwise scale plane.
+    #[inline]
+    pub const fn has_scale_plane(self) -> bool {
+        matches!(self, Self::MxFp4)
+    }
+
+    /// Whether `dtype` is supported as the left operand / output type per
+    /// Apple's `MPPTensorOpsMatMul2d` type rules.
+    #[inline]
+    pub const fn supports_dtype(self, dtype: Metal4MatmulDtype) -> bool {
+        match self {
+            Self::MxFp4 | Self::Fp8E4M3 | Self::Fp8E5M2 => {
+                matches!(dtype, Metal4MatmulDtype::F16)
+            }
+            Self::U4 | Self::I4 | Self::U2 | Self::I2 => true,
+        }
+    }
+
+    /// Metal 4 shader entry-point name for `(self, dtype)`, or `None` if the
+    /// combination is unsupported by MPP `matmul2d`.
+    #[inline]
+    pub const fn kernel_name(self, dtype: Metal4MatmulDtype) -> Option<&'static str> {
+        match (self, dtype) {
+            (Self::U4, Metal4MatmulDtype::F16) => Some("quant_matmul_u4_f16_metal4"),
+            (Self::I4, Metal4MatmulDtype::F16) => Some("quant_matmul_i4_f16_metal4"),
+            (Self::U4, Metal4MatmulDtype::Bf16) => Some("quant_matmul_u4_bf16_metal4"),
+            (Self::I4, Metal4MatmulDtype::Bf16) => Some("quant_matmul_i4_bf16_metal4"),
+            (Self::U2, Metal4MatmulDtype::F16) => Some("quant_matmul_u2_f16_metal4"),
+            (Self::I2, Metal4MatmulDtype::F16) => Some("quant_matmul_i2_f16_metal4"),
+            (Self::U2, Metal4MatmulDtype::Bf16) => Some("quant_matmul_u2_bf16_metal4"),
+            (Self::I2, Metal4MatmulDtype::Bf16) => Some("quant_matmul_i2_bf16_metal4"),
+            (Self::MxFp4, Metal4MatmulDtype::F16) => Some("quant_matmul_mxfp4_f16_metal4"),
+            (Self::Fp8E4M3, Metal4MatmulDtype::F16) => Some("quant_matmul_fp8_e4m3_f16_metal4"),
+            (Self::Fp8E5M2, Metal4MatmulDtype::F16) => Some("quant_matmul_fp8_e5m2_f16_metal4"),
+            (Self::MxFp4 | Self::Fp8E4M3 | Self::Fp8E5M2, Metal4MatmulDtype::Bf16) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct QuantMatmulDispatchSpec {
+    pub(crate) params: QuantMatmulMetal4Params,
+    pub(crate) grid: MTLSize,
+    pub(crate) threadgroup: MTLSize,
+}
+
+/// Validate dimensions, MPP alignment invariants, and buffer capacities for
+/// `quant_matmul_*_metal4`.
+///
+/// Enforces:
+/// - `format.supports_dtype(dtype)` (FP4/FP8 require `F16`, NOT `Bf16`)
+/// - `k > 0 && k % 32 == 0` for sub-byte / MXFP4 formats
+/// - `b_stride_elems >= k`, `(b_stride_elems * bits) % 8 == 0`
+/// - `(b_stride_elems * bits / 8) % 128 == 0` for MXFP4 multiplane scales
+/// - Buffer byte capacities cover `A`, `B`, optional `B_scales`, and `C`
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_quant_matmul_dispatch(
+    format: Metal4QuantMatmulFormat,
+    dtype: Metal4MatmulDtype,
+    a_bytes: usize,
+    b_bytes: usize,
+    b_scales_bytes: Option<usize>,
+    c_bytes: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+    b_stride_elems: usize,
+    alpha: f32,
+    beta: f32,
+) -> Result<Option<QuantMatmulDispatchSpec>> {
+    if !format.supports_dtype(dtype) {
+        return Err(MetalError::UnsupportedDtype(format!(
+            "Metal4QuantMatmul format {format:?} does not support left/output dtype {dtype:?}"
+        )));
+    }
+    if m > i32::MAX as usize
+        || n > i32::MAX as usize
+        || k > i32::MAX as usize
+        || b_stride_elems > i32::MAX as usize
+    {
+        return Err(MetalError::InvalidConfig(format!(
+            "Metal4QuantMatmul dimensions exceed i32::MAX: m={m}, n={n}, k={k}, b_stride_elems={b_stride_elems}"
+        )));
+    }
+    if m == 0 || n == 0 {
+        return Ok(None);
+    }
+    if k == 0 {
+        return Err(MetalError::InvalidConfig(
+            "Metal4QuantMatmul requires k > 0".to_string(),
+        ));
+    }
+    let bits = format.bits_per_elem();
+    if bits < 8 && !k.is_multiple_of(32) {
+        return Err(MetalError::InvalidConfig(format!(
+            "Metal4QuantMatmul sub-byte format {format:?} requires k % 32 == 0 (got k={k})"
+        )));
+    }
+    if b_stride_elems < k {
+        return Err(MetalError::InvalidConfig(format!(
+            "Metal4QuantMatmul b_stride_elems ({b_stride_elems}) must be >= k ({k})"
+        )));
+    }
+    if !(b_stride_elems * bits).is_multiple_of(8) {
+        return Err(MetalError::InvalidConfig(format!(
+            "Metal4QuantMatmul b_stride_elems ({b_stride_elems}) is not byte-aligned for {bits}-bit elements"
+        )));
+    }
+    let b_row_bytes = (b_stride_elems * bits) / 8;
+    if format.has_scale_plane() && !b_row_bytes.is_multiple_of(128) {
+        return Err(MetalError::InvalidConfig(format!(
+            "Metal4QuantMatmul MXFP4 requires 128-byte aligned row stride (got {b_row_bytes} bytes for b_stride_elems={b_stride_elems})"
+        )));
+    }
+    if format.has_scale_plane() && !b_stride_elems.is_multiple_of(32) {
+        return Err(MetalError::InvalidConfig(format!(
+            "Metal4QuantMatmul MXFP4 requires b_stride_elems % 32 == 0 (got {b_stride_elems})"
+        )));
+    }
+
+    let elem_bytes = dtype.elem_bytes();
+    let (_, req_a_bytes) = checked_mul_elems_and_bytes("Metal4QuantMatmul A", m, k, elem_bytes)?;
+    let (_, req_b_bytes) = checked_mul_elems_and_bytes("Metal4QuantMatmul B", n, 1, b_row_bytes)?;
+    let (_, req_c_bytes) = checked_mul_elems_and_bytes("Metal4QuantMatmul C", m, n, elem_bytes)?;
+
+    if a_bytes < req_a_bytes {
+        return Err(MetalError::BufferSizeMismatch {
+            expected: req_a_bytes,
+            actual: a_bytes,
+        });
+    }
+    if b_bytes < req_b_bytes {
+        return Err(MetalError::BufferSizeMismatch {
+            expected: req_b_bytes,
+            actual: b_bytes,
+        });
+    }
+    if c_bytes < req_c_bytes {
+        return Err(MetalError::BufferSizeMismatch {
+            expected: req_c_bytes,
+            actual: c_bytes,
+        });
+    }
+    if format.has_scale_plane() {
+        let scale_row_bytes = b_stride_elems / 32;
+        let (_, req_s_bytes) =
+            checked_mul_elems_and_bytes("Metal4QuantMatmul B_scales", n, 1, scale_row_bytes)?;
+        let actual_s = b_scales_bytes.ok_or_else(|| {
+            MetalError::InvalidConfig(format!(
+                "Metal4QuantMatmul format {format:?} requires a UE8M0 scale plane buffer"
+            ))
+        })?;
+        if actual_s < req_s_bytes {
+            return Err(MetalError::BufferSizeMismatch {
+                expected: req_s_bytes,
+                actual: actual_s,
+            });
+        }
+    }
+
+    let params = QuantMatmulMetal4Params {
+        m: m as u32,
+        n: n as u32,
+        k: k as u32,
+        b_stride_elems: b_stride_elems as u32,
+        alpha,
+        beta,
+    };
+    let grid = MTLSize {
+        width: n.div_ceil(MATMUL_METAL4_BN),
+        height: m.div_ceil(MATMUL_METAL4_BM),
+        depth: 1,
+    };
+    let threadgroup = MTLSize {
+        width: MATMUL_METAL4_THREADS_PER_GROUP,
+        height: 1,
+        depth: 1,
+    };
+    Ok(Some(QuantMatmulDispatchSpec {
+        params,
+        grid,
+        threadgroup,
+    }))
+}
+
+/// Metal 4.0 / 4.1 MPP NAX-accelerated quantized prefill matmul dispatcher.
+///
+/// Computes `C = alpha * A @ B^T + beta * C` using native
+/// `mpp::tensor_ops::matmul2d` over `64 × 64` tiles (4 simdgroups, 128 threads):
+/// - MSL 4.0+: `U4`, `I4` (`F16` and `Bf16`)
+/// - MSL 4.1+: `U2`, `I2` (`F16` and `Bf16`), `MxFp4` (`F16` + UE8M0 plane),
+///   `Fp8E4M3` (`F16`), `Fp8E5M2` (`F16`)
+pub struct Metal4QuantMatmul {
+    pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    format: Metal4QuantMatmulFormat,
+    dtype: Metal4MatmulDtype,
+}
+
+impl Metal4QuantMatmul {
+    /// Create a dispatcher for `(format, dtype)`, eagerly compiling the Metal 4
+    /// cooperative-tensor pipeline.
+    pub fn new(
+        ctx: Arc<MetalContext>,
+        format: Metal4QuantMatmulFormat,
+        dtype: Metal4MatmulDtype,
+    ) -> Result<Self> {
+        let kernel_name = format.kernel_name(dtype).ok_or_else(|| {
+            MetalError::UnsupportedDtype(format!(
+                "Metal4QuantMatmul format {format:?} does not support dtype {dtype:?}"
+            ))
+        })?;
+        if format.requires_metal4_1() && !cfg!(has_metal4_1) {
+            return Err(MetalError::InvalidConfig(format!(
+                "Metal 4.1 kernel '{kernel_name}' requires a build with cfg(has_metal4_1) (macOS 27.0+ / -std=metal4.1)"
+            )));
+        }
+        require_metal4_lib(&ctx, kernel_name)?;
+        let pipeline = {
+            let mut cache = ctx.pipeline_cache_mut();
+            cache.get_or_create_metal4_pipeline(ctx.device(), kernel_name, &HashMap::new())?
+        };
+        Ok(Self {
+            pipeline,
+            format,
+            dtype,
+        })
+    }
+
+    /// Packed weight format this dispatcher was compiled for.
+    #[inline]
+    pub const fn format(&self) -> Metal4QuantMatmulFormat {
+        self.format
+    }
+
+    /// Activation/output dtype this dispatcher was compiled for.
+    #[inline]
+    pub const fn dtype(&self) -> Metal4MatmulDtype {
+        self.dtype
+    }
+
+    /// Encode a single-plane quantized matmul (`U4`, `I4`, `U2`, `I2`, `Fp8E4M3`,
+    /// `Fp8E5M2`) into `batch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_singleplane(
+        &self,
+        batch: &mut BatchedCommandBuffer,
+        a: &ProtocolObject<dyn MTLBuffer>,
+        b: &ProtocolObject<dyn MTLBuffer>,
+        c: &ProtocolObject<dyn MTLBuffer>,
+        m: usize,
+        n: usize,
+        k: usize,
+        b_stride_elems: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        if self.format.has_scale_plane() {
+            return Err(MetalError::InvalidConfig(format!(
+                "Metal4QuantMatmul format {:?} requires queue_mxfp4 with a scale plane",
+                self.format
+            )));
+        }
+        let Some(spec) = validate_quant_matmul_dispatch(
+            self.format,
+            self.dtype,
+            a.length(),
+            b.length(),
+            None,
+            c.length(),
+            m,
+            n,
+            k,
+            b_stride_elems,
+            alpha,
+            beta,
+        )?
+        else {
+            return Ok(());
+        };
+        let encoder = batch.encoder_mut()?;
+        encoder.setComputePipelineState(&self.pipeline);
+        // SAFETY: buffer indices 0..=3 match `quant_matmul_singleplane_impl` kernels.
+        unsafe {
+            encoder.setBuffer_offset_atIndex(Some(a), 0, 0);
+            encoder.setBuffer_offset_atIndex(Some(b), 0, 1);
+            encoder.setBuffer_offset_atIndex(Some(c), 0, 2);
+            let params_ptr = NonNull::from(&spec.params).cast();
+            encoder.setBytes_length_atIndex(
+                params_ptr,
+                mem::size_of::<QuantMatmulMetal4Params>(),
+                3,
+            );
+        }
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(spec.grid, spec.threadgroup);
+        batch.add_dispatch();
+        Ok(())
+    }
+
+    /// Encode a multiplane MXFP4 (`E2M1` + `UE8M0` scale plane) matmul into `batch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_mxfp4(
+        &self,
+        batch: &mut BatchedCommandBuffer,
+        a: &MetalBuffer<f16>,
+        b_data: &MetalBuffer<u8>,
+        b_scales: &MetalBuffer<u8>,
+        c: &MetalBuffer<f16>,
+        m: usize,
+        n: usize,
+        k: usize,
+        b_stride_elems: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        if self.format != Metal4QuantMatmulFormat::MxFp4 {
+            return Err(MetalError::InvalidConfig(format!(
+                "Metal4QuantMatmul configured for {:?}, cannot call queue_mxfp4",
+                self.format
+            )));
+        }
+        let Some(spec) = validate_quant_matmul_dispatch(
+            self.format,
+            self.dtype,
+            a.metal_buffer().length(),
+            b_data.metal_buffer().length(),
+            Some(b_scales.metal_buffer().length()),
+            c.metal_buffer().length(),
+            m,
+            n,
+            k,
+            b_stride_elems,
+            alpha,
+            beta,
+        )?
+        else {
+            return Ok(());
+        };
+        let encoder = batch.encoder_mut()?;
+        encoder.setComputePipelineState(&self.pipeline);
+        // SAFETY: buffer indices 0..=4 match `quant_matmul_mxfp4_f16_metal4`.
+        unsafe {
+            encoder.setBuffer_offset_atIndex(Some(a.metal_buffer()), 0, 0);
+            encoder.setBuffer_offset_atIndex(Some(b_data.metal_buffer()), 0, 1);
+            encoder.setBuffer_offset_atIndex(Some(b_scales.metal_buffer()), 0, 2);
+            encoder.setBuffer_offset_atIndex(Some(c.metal_buffer()), 0, 3);
+            let params_ptr = NonNull::from(&spec.params).cast();
+            encoder.setBytes_length_atIndex(
+                params_ptr,
+                mem::size_of::<QuantMatmulMetal4Params>(),
+                4,
+            );
+        }
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(spec.grid, spec.threadgroup);
+        batch.add_dispatch();
+        Ok(())
+    }
+}
+
+/// Metal 4.0+ affine 4-bit or 8-bit quantized decode GEMV dispatcher (`F16` or `Bf16`).
 ///
 /// Computes `Y = X @ dequant(W)^T` with `dequant(w_q) = float(w_q) * float(scale) + float(bias)`:
-/// - `X`:      `[M, K]` row-major `f16`
+/// - `X`:      `[M, K]` row-major `T`
 /// - `W`:      `[N, ceil(K / weights_per_word)]` row-major packed `u32`
-/// - `scales`: `[N, ceil(K / group_size)]` row-major `f16`
-/// - `biases`: `[N, ceil(K / group_size)]` row-major `f16`
-/// - `Y`:      `[M, N]` row-major `f16`
+/// - `scales`: `[N, ceil(K / group_size)]` row-major `T`
+/// - `biases`: `[N, ceil(K / group_size)]` row-major `T`
+/// - `Y`:      `[M, N]` row-major `T`
 ///
 /// Uses zero threadgroup shared memory and holds the compiled compute pipeline
 /// directly for lock-free encoding.
 pub struct Metal4QuantGemv {
     pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     bits: Metal4QuantBits,
+    dtype: Metal4QuantDtype,
 }
 
 impl Metal4QuantGemv {
-    /// Create a dispatcher for `bits`, eagerly compiling the Metal 4 pipeline.
+    /// Create an `F16` dispatcher for `bits`, eagerly compiling the Metal 4 pipeline.
     ///
     /// Returns an error if [`MetalContext::supports_mpp`] is `false`.
     pub fn new(ctx: Arc<MetalContext>, bits: Metal4QuantBits) -> Result<Self> {
-        let kernel_name = bits.kernel_name();
+        Self::new_with_dtype(ctx, bits, Metal4QuantDtype::F16)
+    }
+
+    /// Create a dispatcher for `(bits, dtype)`, eagerly compiling the Metal 4 pipeline.
+    ///
+    /// Returns an error if [`MetalContext::supports_mpp`] is `false`.
+    pub fn new_with_dtype(
+        ctx: Arc<MetalContext>,
+        bits: Metal4QuantBits,
+        dtype: Metal4QuantDtype,
+    ) -> Result<Self> {
+        let kernel_name = dtype.kernel_name(bits);
         require_mpp(&ctx, kernel_name)?;
         let pipeline = {
             let mut cache = ctx.pipeline_cache_mut();
             cache.get_or_create_metal4_pipeline(ctx.device(), kernel_name, &HashMap::new())?
         };
-        Ok(Self { pipeline, bits })
+        Ok(Self {
+            pipeline,
+            bits,
+            dtype,
+        })
     }
 
     /// Quantization width this dispatcher was compiled for.
@@ -859,7 +1342,13 @@ impl Metal4QuantGemv {
         self.bits
     }
 
-    /// Encode `Y = X @ dequant(W)^T` into `batch`.
+    /// Activation/scale/bias/output element type this dispatcher was compiled for.
+    #[inline]
+    pub const fn dtype(&self) -> Metal4QuantDtype {
+        self.dtype
+    }
+
+    /// Encode `Y = X @ dequant(W)^T` for `f16` buffers into `batch`.
     #[allow(clippy::too_many_arguments)]
     pub fn queue_gemv(
         &self,
@@ -874,6 +1363,57 @@ impl Metal4QuantGemv {
         k: usize,
         group_size: usize,
     ) -> Result<()> {
+        if self.dtype != Metal4QuantDtype::F16 {
+            return Err(MetalError::UnsupportedDtype(format!(
+                "Metal4QuantGemv configured for {:?}, cannot dispatch F16 buffers",
+                self.dtype
+            )));
+        }
+        self.encode_gemv_buffers(
+            batch,
+            x.metal_buffer(),
+            0,
+            x.len(),
+            w.metal_buffer(),
+            0,
+            w.len(),
+            scales.metal_buffer(),
+            0,
+            scales.len(),
+            biases.metal_buffer(),
+            0,
+            biases.len(),
+            y.metal_buffer(),
+            0,
+            y.len(),
+            m,
+            n,
+            k,
+            group_size,
+        )
+    }
+
+    /// Encode `Y = X @ dequant(W)^T` for `bf16` buffers into `batch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_gemv_bf16(
+        &self,
+        batch: &mut BatchedCommandBuffer,
+        x: &MetalBuffer<bf16>,
+        w: &MetalBuffer<u32>,
+        scales: &MetalBuffer<bf16>,
+        biases: &MetalBuffer<bf16>,
+        y: &MetalBuffer<bf16>,
+        m: usize,
+        n: usize,
+        k: usize,
+        group_size: usize,
+    ) -> Result<()> {
+        if self.dtype != Metal4QuantDtype::Bf16 {
+            return Err(MetalError::UnsupportedDtype(format!(
+                "Metal4QuantGemv configured for {:?}, cannot dispatch Bf16 buffers",
+                self.dtype
+            )));
+        }
         self.encode_gemv_buffers(
             batch,
             x.metal_buffer(),
@@ -1075,6 +1615,16 @@ mod tests {
 
         assert_eq!(Metal4QuantBits::Q4.kernel_name(), "quant_gemv_q4_metal4");
         assert_eq!(Metal4QuantBits::Q8.kernel_name(), "quant_gemv_q8_metal4");
+        assert_eq!(
+            Metal4QuantDtype::Bf16.kernel_name(Metal4QuantBits::Q4),
+            "quant_gemv_q4_bf16_metal4"
+        );
+        assert_eq!(
+            Metal4QuantDtype::Bf16.kernel_name(Metal4QuantBits::Q8),
+            "quant_gemv_q8_bf16_metal4"
+        );
+        assert_eq!(Metal4QuantDtype::F16.elem_bytes(), 2);
+        assert_eq!(Metal4QuantDtype::Bf16.elem_bytes(), 2);
         assert_eq!(Metal4QuantBits::Q4.bits(), 4);
         assert_eq!(Metal4QuantBits::Q8.bits(), 8);
         assert_eq!(Metal4QuantBits::Q4.weights_per_word(), 8);
@@ -2111,6 +2661,316 @@ mod tests {
     #[test]
     fn quant_gemv_q8_metal4_parity() {
         run_quant_gemv_parity(Metal4QuantBits::Q8);
+    }
+
+    #[test]
+    fn quant_matmul_validation_and_layout_invariants() {
+        assert_eq!(mem::size_of::<QuantMatmulMetal4Params>(), 24);
+        assert_eq!(mem::offset_of!(QuantMatmulMetal4Params, b_stride_elems), 12);
+
+        // FP4/FP8 require F16 (NOT Bf16) per MPP type rules.
+        for fmt in [
+            Metal4QuantMatmulFormat::MxFp4,
+            Metal4QuantMatmulFormat::Fp8E4M3,
+            Metal4QuantMatmulFormat::Fp8E5M2,
+        ] {
+            assert!(fmt.supports_dtype(Metal4MatmulDtype::F16));
+            assert!(!fmt.supports_dtype(Metal4MatmulDtype::Bf16));
+            assert!(fmt.kernel_name(Metal4MatmulDtype::Bf16).is_none());
+            assert!(
+                validate_quant_matmul_dispatch(
+                    fmt,
+                    Metal4MatmulDtype::Bf16,
+                    1024 * 1024,
+                    1024 * 1024,
+                    Some(1024 * 1024),
+                    1024 * 1024,
+                    64,
+                    64,
+                    256,
+                    256,
+                    1.0,
+                    0.0,
+                )
+                .is_err()
+            );
+        }
+
+        // Sub-byte formats require k % 32 == 0.
+        assert!(
+            validate_quant_matmul_dispatch(
+                Metal4QuantMatmulFormat::U4,
+                Metal4MatmulDtype::F16,
+                64 * 16 * 2,
+                64 * 8,
+                None,
+                64 * 64 * 2,
+                64,
+                64,
+                16,
+                16,
+                1.0,
+                0.0,
+            )
+            .is_err()
+        );
+
+        // MXFP4 requires 128-byte aligned row stride (b_stride_elems=128 -> 64B must fail, 256 -> 128B passes).
+        assert!(
+            validate_quant_matmul_dispatch(
+                Metal4QuantMatmulFormat::MxFp4,
+                Metal4MatmulDtype::F16,
+                64 * 128 * 2,
+                64 * 64,
+                Some(64 * 4),
+                64 * 64 * 2,
+                64,
+                64,
+                128,
+                128,
+                1.0,
+                0.0,
+            )
+            .is_err()
+        );
+        let ok = validate_quant_matmul_dispatch(
+            Metal4QuantMatmulFormat::MxFp4,
+            Metal4MatmulDtype::F16,
+            64 * 128 * 2,
+            64 * 128,
+            Some(64 * 8),
+            64 * 64 * 2,
+            64,
+            64,
+            128,
+            256,
+            1.0,
+            0.0,
+        )
+        .unwrap()
+        .expect("padded 128B stride MXFP4 must pass");
+        assert_eq!(ok.grid.width, 1);
+        assert_eq!(ok.grid.height, 1);
+        assert_eq!(ok.threadgroup.width, 128);
+        assert_eq!(ok.params.b_stride_elems, 256);
+
+        // Missing scale plane rejected for MXFP4.
+        assert!(
+            validate_quant_matmul_dispatch(
+                Metal4QuantMatmulFormat::MxFp4,
+                Metal4MatmulDtype::F16,
+                64 * 256 * 2,
+                64 * 128,
+                None,
+                64 * 64 * 2,
+                64,
+                64,
+                256,
+                256,
+                1.0,
+                0.0,
+            )
+            .is_err()
+        );
+
+        // Zero M/N skips dispatch cleanly.
+        assert!(
+            validate_quant_matmul_dispatch(
+                Metal4QuantMatmulFormat::I4,
+                Metal4MatmulDtype::Bf16,
+                0,
+                0,
+                None,
+                0,
+                0,
+                64,
+                64,
+                64,
+                1.0,
+                0.0,
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+
+    #[cfg(has_metal4)]
+    #[test]
+    fn quant_gemv_oob_tail_regression_k28_q4_and_k14_q8() {
+        // Regression test for P0 OOB GPU read bug where `(packed_k & 3u) == 0u`
+        // triggered the vectorized uint4 fast path when `K % 32 in 25..31` (Q4)
+        // or `K % 16 in 13..15` (Q8).
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        if !ctx.supports_mpp() {
+            return;
+        }
+        let ctx = Arc::new(ctx);
+
+        for &(bits, k, group_size) in &[(Metal4QuantBits::Q4, 28usize, 32usize), (Metal4QuantBits::Q8, 14usize, 16usize)] {
+            let m = 4usize;
+            let n = 8usize;
+            let num_groups = k.div_ceil(group_size);
+            let q_mod = 1u32 << bits.bits();
+            let q_at = |row: usize, col: usize| ((row * 11 + col * 7 + 5) as u32) % q_mod;
+            let w_data = pack_quantized_rows(bits, n, k, q_at);
+
+            // F16 path
+            {
+                let op = Metal4QuantGemv::new(Arc::clone(&ctx), bits).unwrap();
+                let x_data: Vec<f16> = (0..m * k)
+                    .map(|i| f16::from_f32((((i * 3 + 2) % 17) as f32 - 8.0) * 0.05))
+                    .collect();
+                let s_data: Vec<f16> = vec![f16::from_f32(0.05); n * num_groups];
+                let b_data: Vec<f16> = vec![f16::from_f32(-0.1); n * num_groups];
+                let y_init = vec![f16::from_f32(f32::NAN); m * n];
+                let x_buf = MetalBuffer::from_slice(&ctx, &x_data, BufferUsage::Shared).unwrap();
+                let w_buf = MetalBuffer::from_slice(&ctx, &w_data, BufferUsage::Shared).unwrap();
+                let s_buf = MetalBuffer::from_slice(&ctx, &s_data, BufferUsage::Shared).unwrap();
+                let b_buf = MetalBuffer::from_slice(&ctx, &b_data, BufferUsage::Shared).unwrap();
+                let y_buf = MetalBuffer::from_slice(&ctx, &y_init, BufferUsage::Shared).unwrap();
+                let mut batch = BatchedCommandBuffer::new(Arc::clone(&ctx)).unwrap();
+                op.queue_gemv(
+                    &mut batch, &x_buf, &w_buf, &s_buf, &b_buf, &y_buf, m, n, k, group_size,
+                )
+                .unwrap();
+                batch.execute().unwrap();
+                let y_gpu = y_buf.as_slice();
+                for mi in 0..m {
+                    for row in 0..n {
+                        let mut expected = 0.0f64;
+                        for col in 0..k {
+                            let w = f64::from(q_at(row, col)) * 0.05 - 0.1;
+                            expected += f64::from(x_data[mi * k + col].to_f32()) * w;
+                        }
+                        let got = y_gpu[mi * n + row].to_f32();
+                        let tol = 2e-2f32.max((expected.abs() as f32) * 2e-2);
+                        assert!(
+                            got.is_finite() && (got - expected as f32).abs() <= tol,
+                            "OOB regression F16 {bits:?} K={k} at ({mi},{row}): got={got}, ref={expected}"
+                        );
+                    }
+                }
+            }
+
+            // BF16 path
+            {
+                let op = Metal4QuantGemv::new_with_dtype(
+                    Arc::clone(&ctx),
+                    bits,
+                    Metal4QuantDtype::Bf16,
+                )
+                .unwrap();
+                let x_data: Vec<bf16> = (0..m * k)
+                    .map(|i| bf16::from_f32((((i * 3 + 2) % 17) as f32 - 8.0) * 0.05))
+                    .collect();
+                let s_data: Vec<bf16> = vec![bf16::from_f32(0.05); n * num_groups];
+                let b_data: Vec<bf16> = vec![bf16::from_f32(-0.1); n * num_groups];
+                let y_init = vec![bf16::from_f32(f32::NAN); m * n];
+                let x_buf = MetalBuffer::from_slice(&ctx, &x_data, BufferUsage::Shared).unwrap();
+                let w_buf = MetalBuffer::from_slice(&ctx, &w_data, BufferUsage::Shared).unwrap();
+                let s_buf = MetalBuffer::from_slice(&ctx, &s_data, BufferUsage::Shared).unwrap();
+                let b_buf = MetalBuffer::from_slice(&ctx, &b_data, BufferUsage::Shared).unwrap();
+                let y_buf = MetalBuffer::from_slice(&ctx, &y_init, BufferUsage::Shared).unwrap();
+                let mut batch = BatchedCommandBuffer::new(Arc::clone(&ctx)).unwrap();
+                op.queue_gemv_bf16(
+                    &mut batch, &x_buf, &w_buf, &s_buf, &b_buf, &y_buf, m, n, k, group_size,
+                )
+                .unwrap();
+                batch.execute().unwrap();
+                let y_gpu = y_buf.as_slice();
+                for mi in 0..m {
+                    for row in 0..n {
+                        let mut expected = 0.0f64;
+                        for col in 0..k {
+                            let g = col / group_size;
+                            let s = f64::from(s_data[row * num_groups + g].to_f32());
+                            let b = f64::from(b_data[row * num_groups + g].to_f32());
+                            let w = f64::from(q_at(row, col)) * s + b;
+                            expected += f64::from(x_data[mi * k + col].to_f32()) * w;
+                        }
+                        let got = y_gpu[mi * n + row].to_f32();
+                        let tol = 5e-2f32.max((expected.abs() as f32) * 3e-2);
+                        assert!(
+                            got.is_finite() && (got - expected as f32).abs() <= tol,
+                            "OOB regression BF16 {bits:?} K={k} at ({mi},{row}): got={got}, ref={expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(has_metal4)]
+    #[test]
+    fn quant_matmul_nax_u4_live_parity() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        if !ctx.supports_metal4() {
+            eprintln!(
+                "Skipping quant_matmul_nax_u4_live_parity on non-Metal4 device ({})",
+                ctx.properties().name
+            );
+            return;
+        }
+        let ctx = Arc::new(ctx);
+        let op = Metal4QuantMatmul::new(
+            Arc::clone(&ctx),
+            Metal4QuantMatmulFormat::U4,
+            Metal4MatmulDtype::F16,
+        )
+        .expect("quant_matmul_u4_f16_metal4 pipeline");
+        let (m, n, k) = (64usize, 64usize, 256usize);
+        let a_data: Vec<f16> = (0..m * k)
+            .map(|i| f16::from_f32((((i * 5 + 1) % 13) as f32 - 6.0) * 0.05))
+            .collect();
+        // Pack unsigned 4-bit weights (2 per byte, LSB first).
+        let q_at = |r: usize, c: usize| ((r * 3 + c * 5 + 1) % 16) as u8;
+        let mut b_bytes = vec![0u8; n * (k / 2)];
+        for r in 0..n {
+            for c in (0..k).step_by(2) {
+                b_bytes[r * (k / 2) + c / 2] = q_at(r, c) | (q_at(r, c + 1) << 4);
+            }
+        }
+        let c_init = vec![f16::from_f32(0.0); m * n];
+        let a_buf = MetalBuffer::from_slice(&ctx, &a_data, BufferUsage::Shared).unwrap();
+        let b_buf = MetalBuffer::from_slice(&ctx, &b_bytes, BufferUsage::Shared).unwrap();
+        let c_buf = MetalBuffer::from_slice(&ctx, &c_init, BufferUsage::Shared).unwrap();
+
+        let mut batch = BatchedCommandBuffer::new(ctx).unwrap();
+        op.queue_singleplane(
+            &mut batch,
+            a_buf.metal_buffer(),
+            b_buf.metal_buffer(),
+            c_buf.metal_buffer(),
+            m,
+            n,
+            k,
+            k,
+            1.0,
+            0.0,
+        )
+        .unwrap();
+        batch.execute().unwrap();
+
+        let c_gpu = c_buf.as_slice();
+        for r in 0..m {
+            for col in 0..n {
+                let mut ref_sum = 0.0f64;
+                for kk in 0..k {
+                    ref_sum += f64::from(a_data[r * k + kk].to_f32()) * f64::from(q_at(col, kk));
+                }
+                let got = c_gpu[r * n + col].to_f32();
+                let expected = ref_sum as f32;
+                let tol = 0.1f32.max(expected.abs() * 2e-2);
+                assert!(
+                    got.is_finite() && (got - expected).abs() <= tol,
+                    "quant_matmul_u4_f16_metal4 mismatch at ({r},{col}): got={got}, ref={expected}"
+                );
+            }
+        }
     }
 
     #[cfg(has_metal4)]

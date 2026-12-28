@@ -374,7 +374,7 @@ fn emit_projection_weight(
 /// RMS passes `sqrt(65504 / n)`, 5 for a 2560-wide model, and a real model's
 /// residual stream goes far past that. ε is carried exactly, as `ε / m²`.
 #[allow(clippy::too_many_arguments)]
-fn emit_rmsnorm(
+pub(crate) fn emit_rmsnorm(
     p: &mut MilProgram,
     x: &str,
     out: &str,
