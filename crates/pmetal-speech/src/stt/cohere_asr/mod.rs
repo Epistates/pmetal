@@ -33,7 +33,7 @@ use model::CohereAsrV2Model;
 use pmetal_models::loader::load_weights;
 use pmetal_runtime::compat::Dtype;
 use std::path::Path;
-use tokenizers_legacy::Tokenizer;
+use tokenizers::{DecodeOptions, Tokenizer};
 
 /// Transcript formatting style for Cohere Transcribe 2.0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -159,13 +159,13 @@ impl CohereAsr {
         };
 
         let tok_path = dir.join("tokenizer.json");
-        let main_tokenizer = Tokenizer::from_file(&tok_path)
+        let main_tokenizer = tokenizers::from_file(&tok_path)
             .map_err(|e| SpeechError::Tokenizer(format!("{}: {e}", tok_path.display())))?;
 
         let align_tok_path = dir.join("alignment_tokenizer").join("tokenizer.json");
         let align_tokenizer = if align_tok_path.is_file() && config.alignment_head_config.is_some()
         {
-            Some(Tokenizer::from_file(&align_tok_path).map_err(|e| {
+            Some(tokenizers::from_file(&align_tok_path).map_err(|e| {
                 SpeechError::Tokenizer(format!("{}: {e}", align_tok_path.display()))
             })?)
         } else {
@@ -370,7 +370,7 @@ impl CohereAsr {
             )?;
             let text = self
                 .main_tokenizer
-                .decode(&tokens, true)
+                .decode(&tokens, &DecodeOptions::default().with_skip_special_tokens(true))
                 .map_err(|e| SpeechError::Tokenizer(format!("decode failed: {e}")))?
                 .trim()
                 .to_owned();

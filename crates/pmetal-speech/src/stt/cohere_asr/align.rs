@@ -16,11 +16,10 @@ use crate::error::{Result, SpeechError};
 use crate::stt::WordTiming;
 use pmetal_runtime::compat::{Array, Dtype, nn};
 use std::collections::BTreeSet;
-use tokenizers_legacy::normalizers::NFKC;
-use tokenizers_legacy::pre_tokenizers::metaspace::{Metaspace, PrependScheme};
-use tokenizers_legacy::{
-    Decoder, NormalizedString, Normalizer, PreTokenizedString, PreTokenizer, Tokenizer,
-};
+use tokenizers::decoders::Decode;
+use tokenizers::normalizers::NFKC;
+use tokenizers::pipeline::{Normalize, normalize_all};
+use tokenizers::{DecodeOptions, EncodeOptions, Tokenizer};
 
 /// A word from a transcript that could not be aligned to the audio.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,9 +87,9 @@ pub(crate) fn is_chinese_or_japanese_script(text: &str) -> bool {
 /// NFKC normalization followed by full Unicode case-folding
 /// (`unicodedata.normalize("NFKC", s).casefold()`).
 pub(crate) fn nfkc_casefold(s: &str) -> String {
-    let mut ns = NormalizedString::from(s);
-    let _ = NFKC.normalize(&mut ns);
-    let nfkc = ns.get();
+    let nfkc = NFKC
+        .normalize(s)
+        .unwrap_or(std::borrow::Cow::Borrowed(s));
     let mut out = String::with_capacity(nfkc.len());
     for ch in nfkc.chars() {
         match ch {
@@ -144,6 +143,25 @@ fn decode_pieces(tokenizer: &Tokenizer, pieces: &[String]) -> Result<String> {
     }
 }
 
+fn split_metaspace(normalized: &str, replacement: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for ch in normalized.chars() {
+        if ch == ' ' || ch == replacement {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+            current.push(replacement);
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
 /// Split `text` into words (or tokens/characters for Chinese & Japanese),
 /// matching `CohereAsrV2Processor._split_words`.
 pub(crate) fn split_words(
@@ -153,12 +171,20 @@ pub(crate) fn split_words(
     no_space: bool,
 ) -> Result<Vec<String>> {
     if no_space {
-        let enc = tokenizer
-            .encode(text, false)
+        let mut encodings = tokenizer
+            .encode(text, &EncodeOptions::no_specials())
+            .wait()
             .map_err(|e| SpeechError::Tokenizer(format!("tokenize failed: {e}")))?;
+        let enc = encodings
+            .pop()
+            .ok_or_else(|| SpeechError::Tokenizer("tokenize returned no encoding".into()))?;
+        let tokens = tokenizer.decode_tokens(
+            enc.ids(),
+            &DecodeOptions::default().with_skip_special_tokens(false),
+        );
         let mut words = Vec::new();
         let mut byte_pieces = Vec::new();
-        for piece in enc.get_tokens() {
+        for piece in &tokens {
             let word = decode_pieces(tokenizer, std::slice::from_ref(piece))?;
             if word == "\u{FFFD}" {
                 byte_pieces.push(piece.clone());
@@ -178,27 +204,20 @@ pub(crate) fn split_words(
         return Ok(words);
     }
 
-    let normalized = if let Some(norm) = tokenizer.get_normalizer() {
-        let mut ns = NormalizedString::from(text);
-        norm.normalize(&mut ns)
-            .map_err(|e| SpeechError::Tokenizer(format!("normalize failed: {e}")))?;
-        ns.get().to_owned()
-    } else {
-        text.to_owned()
+    let normalized = {
+        let normalizers = tokenizer.get_normalizers();
+        if normalizers.is_empty() {
+            text.to_owned()
+        } else {
+            normalize_all(normalizers, text)
+                .map_err(|e| SpeechError::Tokenizer(format!("normalize failed: {e}")))?
+                .into_owned()
+        }
     };
 
-    let splitter = Metaspace::new(word_start_char, PrependScheme::Never, true);
-    let mut pre = PreTokenizedString::from(normalized.as_str());
-    splitter
-        .pre_tokenize(&mut pre)
-        .map_err(|e| SpeechError::Tokenizer(format!("metaspace split failed: {e}")))?;
-
     let mut words = Vec::new();
-    for (piece, _, _) in pre.get_splits(
-        tokenizers_legacy::OffsetReferential::Normalized,
-        tokenizers_legacy::OffsetType::Byte,
-    ) {
-        let decoded = decode_pieces(tokenizer, &[piece.to_owned()])?;
+    for piece in split_metaspace(&normalized, word_start_char) {
+        let decoded = decode_pieces(tokenizer, &[piece])?;
         words.push(decoded);
     }
     Ok(words)
@@ -217,11 +236,15 @@ pub(crate) fn map_to_ctc_labels(
     let mut words = Vec::with_capacity(split.len());
     for word in split {
         let folded = nfkc_casefold(&word);
-        let enc = align_tokenizer
-            .encode(folded, false)
+        let mut encodings = align_tokenizer
+            .encode(folded.as_str(), &EncodeOptions::no_specials())
+            .wait()
             .map_err(|e| SpeechError::Tokenizer(format!("alignment encode failed: {e}")))?;
+        let enc = encodings
+            .pop()
+            .ok_or_else(|| SpeechError::Tokenizer("alignment encode returned no encoding".into()))?;
         let labels: Vec<usize> = enc
-            .get_ids()
+            .ids()
             .iter()
             .map(|&id| id as usize)
             .filter(|&id| id != blank_id)

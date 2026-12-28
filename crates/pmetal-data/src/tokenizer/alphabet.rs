@@ -1,4 +1,7 @@
 //! Recover raw token bytes for log probabilities and source offsets.
+//!
+//! Uses `tokenizers-legacy` (isolated to `pmetal-data`) because `tokenizers 1.0.1`
+//! omits byte-offset mappings for non-ByteLevel normalizers and decoders.
 use super::TokenizerEngine;
 use tokenizers_legacy::DecoderWrapper;
 

@@ -1,4 +1,9 @@
 //! Keep format-specific APIs behind one tokenizer interface.
+//!
+//! `pmetal-data` is the sole crate in the workspace that still depends on
+//! `tokenizers-legacy` (`tokenizers 0.23.2` with `onig`), because `tokenizers 1.0.1`
+//! does not expose original-text byte offsets for SentencePiece, WordPiece, or
+//! BERT SFT loss masking (nor arbitrary legacy Hub regexes).
 
 mod pair;
 
