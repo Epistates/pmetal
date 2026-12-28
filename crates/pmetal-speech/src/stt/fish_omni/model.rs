@@ -17,7 +17,7 @@ use pmetal_models::loader::{
 use pmetal_models::qwen3_next_mtp::{
     Qwen3NextMtpConfig, generate_qwen3_next_mtp_embeddings_streaming,
 };
-use pmetal_runtime::compat::{Array, ModuleParametersExt, ops, transforms};
+use pmetal_runtime::compat::{Array, Dtype, ModuleParametersExt, ops, transforms};
 use pmetal_runtime::decode::{last_token_logits, prompt_tokens_to_input};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -242,6 +242,36 @@ impl FishOmniThinker {
     /// as stored, loading bundled `mtp.*` weights when present).
     pub fn from_dir(dir: &Path) -> Result<Self> {
         Self::from_dir_with(dir, false, true)
+    }
+
+    /// Load a `fish_omni` release directory casting non-quantized weights to `dtype`.
+    pub fn from_dir_as(dir: &Path, dtype: Dtype) -> Result<Self> {
+        let mut model = Self::from_dir(dir)?;
+        model.cast_unquantized_dtype(dtype)?;
+        Ok(model)
+    }
+
+    /// Cast floating-point non-quantized parameters to `dtype`.
+    fn cast_unquantized_dtype(&mut self, dtype: Dtype) -> Result<()> {
+        let is_float = |d: Dtype| matches!(d, Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16);
+        if !is_float(dtype) {
+            return Ok(());
+        }
+        let mut touched: Vec<Array> = Vec::new();
+        for (_name, arr) in self.audio_encoder.flatten_params_mut() {
+            if is_float(arr.dtype()) && arr.dtype() != dtype {
+                *arr = arr.as_dtype(dtype.as_i32());
+                touched.push(arr.clone());
+            }
+        }
+        for (_name, arr) in self.language_model.flatten_params_mut() {
+            if is_float(arr.dtype()) && arr.dtype() != dtype {
+                *arr = arr.as_dtype(dtype.as_i32());
+                touched.push(arr.clone());
+            }
+        }
+        eval_batched(touched.iter())?;
+        Ok(())
     }
 
     /// Load a `fish_omni` release directory with explicit quantization & MTP options.

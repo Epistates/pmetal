@@ -34,5 +34,10 @@ fn encoder_codes_match_reference() {
         encoder.encode(&[], 4).expect("empty audio").is_empty(),
         "empty audio should produce zero frames"
     );
+    // Chunked sliding-window encoding must match single-pass codes exactly.
+    let chunked = encoder
+        .encode_chunked(fx.values("audio"), 4, 32)
+        .expect("chunked encode");
+    assert_eq!(chunked, expected, "chunked codes must match single-pass");
     assert_runtime_ok();
 }

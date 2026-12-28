@@ -118,7 +118,9 @@ impl SpeechRecognizer {
             AsrModelKind::CohereAsrV2 => {
                 Ok(Self::Cohere(Box::new(CohereAsr::from_dir_as(dir, dtype)?)))
             }
-            AsrModelKind::FishOmni => Ok(Self::FishOmni(Box::new(FishOmniThinker::from_dir(dir)?))),
+            AsrModelKind::FishOmni => Ok(Self::FishOmni(Box::new(FishOmniThinker::from_dir_as(
+                dir, dtype,
+            )?))),
             AsrModelKind::Whisper => Ok(Self::Whisper(Box::new(WhisperAsr::from_dir_as(
                 dir, dtype,
             )?))),

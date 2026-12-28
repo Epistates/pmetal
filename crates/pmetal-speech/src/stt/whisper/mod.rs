@@ -9,7 +9,7 @@ pub use model::WhisperModel;
 use std::path::Path;
 
 use pmetal_models::loader::load_weights;
-use pmetal_runtime::compat::{Array, Dtype, ops};
+use pmetal_runtime::compat::{Array, Dtype, nn, ops, random};
 use tokenizers_legacy::Tokenizer;
 
 use super::WordTiming;
@@ -20,6 +20,95 @@ use crate::error::{Result, SpeechError};
 const CHUNK_SECONDS: usize = 30;
 const CHUNK_SAMPLES: usize = (SAMPLE_RATE as usize) * CHUNK_SECONDS;
 const CHUNK_MEL_FRAMES: i32 = 3000;
+const TEMPERATURE_FALLBACK: [f32; 6] = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
+const COMPRESSION_RATIO_THRESHOLD: f32 = 2.4;
+const LOGPROB_THRESHOLD: f32 = -1.0;
+
+/// Estimate text repetitiveness via a lightweight LZ77-style byte compression
+/// ratio (matching OpenAI Whisper's `compression_ratio` heuristic without
+/// requiring an external deflate crate).
+pub fn compression_ratio(text: &str) -> f32 {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return 1.0;
+    }
+    let mut i = 0usize;
+    let mut compressed_bytes = 0usize;
+    let window = 256usize;
+    while i < bytes.len() {
+        let start = i.saturating_sub(window);
+        let mut best_len = 0usize;
+        let max_len = (bytes.len() - i).min(255);
+        for j in start..i {
+            let mut len = 0usize;
+            while len < max_len && bytes[j + len] == bytes[i + len] {
+                len += 1;
+            }
+            if len > best_len {
+                best_len = len;
+            }
+        }
+        if best_len >= 3 {
+            // Backreference token costs ~2 bytes (offset, length).
+            compressed_bytes += 2;
+            i += best_len;
+        } else {
+            compressed_bytes += 1;
+            i += 1;
+        }
+    }
+    bytes.len() as f32 / (compressed_bytes.max(1) as f32)
+}
+
+/// Build a `[vocab_size]` Float32 additive mask on GPU (`0.0` allowed,
+/// `-inf` suppressed).
+fn build_suppress_mask(vocab_size: usize, suppress_tokens: &[u32]) -> Array {
+    let mut mask = vec![0.0f32; vocab_size];
+    for &id in suppress_tokens {
+        if let Some(slot) = mask.get_mut(id as usize) {
+            *slot = f32::NEG_INFINITY;
+        }
+    }
+    Array::from_f32_slice(&mask, &[vocab_size as i32])
+}
+
+/// Select the next token ID `[1, 1]` (`Int32`) and its scalar log-probability
+/// completely on GPU using `suppress_mask`.
+fn select_next_token_gpu(
+    logits_last: &Array,
+    suppress_mask: &Array,
+    temperature: f32,
+    rng_key: Option<&Array>,
+) -> (Array, Array) {
+    let masked = logits_last.add(suppress_mask);
+    let log_probs = nn::log_softmax(&masked, -1);
+    let chosen_1d = if temperature <= 1e-6 {
+        ops::argmax_axis(&masked, -1)
+    } else {
+        let u = random::uniform_keyed(masked.shape(), Dtype::Float32, rng_key);
+        let u = ops::clip(
+            &u,
+            Some(&Array::from_f32(1e-6)),
+            Some(&Array::from_f32(1.0 - 1e-6)),
+        );
+        let gumbel = ops::negative(&ops::log(&ops::negative(&ops::log(&u))));
+        let scaled = masked.divide(&Array::from_f32(temperature)).add(&gumbel);
+        ops::argmax_axis(&scaled, -1)
+    };
+    let next_id_arr = chosen_1d.as_dtype(Dtype::Int32).reshape(&[1, 1]);
+    let step_lp = log_probs
+        .take_axis(&chosen_1d.as_dtype(Dtype::Int32).reshape(&[1]), 0)
+        .reshape(&[]);
+    (next_id_arr, step_lp)
+}
+
+/// Output of decoding one 30 s window with optional cross-attention capture.
+struct ChunkDecodeOutput {
+    tokens: Vec<u32>,
+    avg_logprob: f32,
+    /// Per-generated-token cross-attention rows `[tokens.len()][enc_frames]`.
+    cross_attn_rows: Vec<Vec<f32>>,
+}
 
 /// Strategy used to produce word-level timestamps from Whisper decoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,12 +311,136 @@ impl WhisperAsr {
         prefix
     }
 
-    fn decode_chunk(
+    fn decode_chunk_once(
+        &self,
+        enc_hidden: &Array,
+        suppress_mask: &Array,
+        options: &TranscribeOptions,
+        with_timestamps: bool,
+        temperature: f32,
+        seed: u64,
+    ) -> Result<ChunkDecodeOutput> {
+        let mut cache = self.model.init_cache(enc_hidden);
+        let prompt = self.build_prompt_tokens(options, with_timestamps);
+        let prompt_len = prompt.len();
+        let vocab_size = self.model.config.vocab_size as i32;
+        let prompt_arr = Array::from_slice(&prompt, &[1, prompt_len as i32]);
+        let (logits, _) = self
+            .model
+            .decode_step_with_attn(&prompt_arr, &mut cache, false)?;
+
+        let max_gen = self
+            .model
+            .config
+            .max_target_positions
+            .saturating_sub(prompt_len);
+        let eos = self.model.config.eos_token_id;
+        let mut generated = Vec::new();
+        let mut cross_attn_rows: Vec<Vec<f32>> = Vec::new();
+        let mut logprob_sum = 0.0f64;
+
+        if max_gen == 0 {
+            return Ok(ChunkDecodeOutput {
+                tokens: generated,
+                avg_logprob: 0.0,
+                cross_attn_rows,
+            });
+        }
+
+        // Prime first GPU-side token selection with `async_eval` pipelining so
+        // the next forward pass overlaps reading the previous 4-byte token id.
+        let step_logits = |l: &Array| {
+            let last_idx = l.dim(1) - 1;
+            ops::slice_axis(l, 1, last_idx, last_idx + 1)
+                .reshape(&[vocab_size])
+                .as_dtype(Dtype::Float32)
+        };
+        let key0 = (temperature > 1e-6).then(|| random::key(seed));
+        let (mut pending_id, mut pending_lp) = select_next_token_gpu(
+            &step_logits(&logits),
+            suppress_mask,
+            temperature,
+            key0.as_ref(),
+        );
+        ops::async_eval([&pending_id, &pending_lp]);
+
+        for step in 0..max_gen {
+            // Queue the next step on GPU before synchronizing on `pending_id`.
+            let next_bundle = if step + 1 < max_gen {
+                let (next_logits, next_attn) =
+                    self.model
+                        .decode_step_with_attn(&pending_id, &mut cache, with_timestamps)?;
+                let key =
+                    (temperature > 1e-6).then(|| random::key(seed.wrapping_add(step as u64 + 1)));
+                let (nid, nlp) = select_next_token_gpu(
+                    &step_logits(&next_logits),
+                    suppress_mask,
+                    temperature,
+                    key.as_ref(),
+                );
+                if let Some(ref a) = next_attn {
+                    ops::async_eval([&nid, &nlp, a]);
+                } else {
+                    ops::async_eval([&nid, &nlp]);
+                }
+                Some((nid, nlp, next_attn))
+            } else {
+                None
+            };
+
+            pending_id.eval();
+            pending_lp.eval();
+            pmetal_runtime::check_unobserved_error()
+                .map_err(pmetal_runtime::compat::Exception::from)?;
+            let best_id = pending_id.item::<i32>().max(0) as u32;
+            let lp = pending_lp.item::<f32>();
+
+            if best_id == eos {
+                break;
+            }
+            generated.push(best_id);
+            logprob_sum += f64::from(lp);
+
+            let Some((nid, nlp, next_attn)) = next_bundle else {
+                break;
+            };
+            if let Some(attn) = next_attn {
+                // `attn` is `[1, 1, enc_frames]` layer- & head-averaged cross-attention.
+                attn.eval();
+                cross_attn_rows.push(attn.as_slice::<f32>().to_vec());
+            }
+            pending_id = nid;
+            pending_lp = nlp;
+        }
+
+        let avg_logprob = if generated.is_empty() {
+            0.0
+        } else {
+            (logprob_sum / generated.len() as f64) as f32
+        };
+        // Note: `cross_attn_rows` captures attention for steps 1..N (when step 0
+        // follows prompt). Pad row 0 with a uniform row if shorter so token/row
+        // counts stay aligned.
+        if with_timestamps && !generated.is_empty() && !cross_attn_rows.is_empty() {
+            let cols = cross_attn_rows[0].len();
+            while cross_attn_rows.len() < generated.len() {
+                cross_attn_rows.insert(0, vec![1.0 / (cols.max(1) as f32); cols]);
+            }
+        }
+        Ok(ChunkDecodeOutput {
+            tokens: generated,
+            avg_logprob,
+            cross_attn_rows,
+        })
+    }
+
+    fn decode_chunk_with_fallback(
         &self,
         chunk_samples: &[f32],
         options: &TranscribeOptions,
         with_timestamps: bool,
-    ) -> Result<Vec<u32>> {
+        chunk_seed: u64,
+    ) -> Result<ChunkDecodeOutput> {
         let mut padded = chunk_samples.to_vec();
         if padded.len() < CHUNK_SAMPLES {
             padded.resize(CHUNK_SAMPLES, 0.0);
@@ -243,48 +456,52 @@ impl WhisperAsr {
         let enc_hidden = self.model.encode_mel(&mel_bct);
         enc_hidden.eval();
 
-        let mut cache = self.model.init_cache(&enc_hidden);
-        let prompt = self.build_prompt_tokens(options, with_timestamps);
-        let prompt_len = prompt.len();
-        let prompt_arr = Array::from_slice(&prompt, &[1, prompt_len as i32]);
-        let mut logits = self.model.decode_step(&prompt_arr, &mut cache)?;
+        let suppress_mask = build_suppress_mask(
+            self.model.config.vocab_size,
+            &self.model.config.suppress_tokens,
+        );
+        let timestamp_begin = self.special_token_id("<|0.00|>");
 
-        let max_gen = self
-            .model
-            .config
-            .max_target_positions
-            .saturating_sub(prompt_len);
-        let eos = self.model.config.eos_token_id;
-        let mut generated = Vec::new();
-        for _ in 0..max_gen {
-            let last_idx = logits.dim(1) - 1;
-            let step_logits = ops::slice_axis(&logits, 1, last_idx, last_idx + 1)
-                .reshape(&[self.model.config.vocab_size as i32])
-                .as_dtype(Dtype::Float32.as_i32());
-            step_logits.eval();
-            pmetal_runtime::check_unobserved_error()
-                .map_err(pmetal_runtime::compat::Exception::from)?;
-            let slice = step_logits.as_slice::<f32>();
-            let mut best_id = 0u32;
-            let mut best_val = f32::NEG_INFINITY;
-            for (idx, &val) in slice.iter().enumerate() {
-                let id = idx as u32;
-                if self.model.config.suppress_tokens.contains(&id) {
-                    continue;
-                }
-                if val > best_val {
-                    best_val = val;
-                    best_id = id;
-                }
+        let mut best: Option<(f32, ChunkDecodeOutput)> = None;
+        for (attempt, &temp) in TEMPERATURE_FALLBACK.iter().enumerate() {
+            let out = self.decode_chunk_once(
+                &enc_hidden,
+                &suppress_mask,
+                options,
+                with_timestamps,
+                temp,
+                chunk_seed.wrapping_add((attempt as u64) * 1009),
+            )?;
+            let text_tokens: Vec<u32> = out
+                .tokens
+                .iter()
+                .copied()
+                .filter(|&id| timestamp_begin.is_none_or(|tb| id < tb))
+                .collect();
+            let text = self
+                .tokenizer
+                .as_ref()
+                .and_then(|tok| tok.decode(&text_tokens, true).ok())
+                .unwrap_or_default();
+            let ratio = compression_ratio(&text);
+            let ok = ratio <= COMPRESSION_RATIO_THRESHOLD && out.avg_logprob >= LOGPROB_THRESHOLD;
+            let score = if ratio <= COMPRESSION_RATIO_THRESHOLD {
+                out.avg_logprob
+            } else {
+                out.avg_logprob - (ratio - COMPRESSION_RATIO_THRESHOLD)
+            };
+            if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                best = Some((score, out));
             }
-            if best_id == eos {
+            if ok {
                 break;
             }
-            generated.push(best_id);
-            let next_arr = Array::from_slice(&[best_id as i32], &[1, 1]);
-            logits = self.model.decode_step(&next_arr, &mut cache)?;
         }
-        Ok(generated)
+        Ok(best.map(|(_, o)| o).unwrap_or(ChunkDecodeOutput {
+            tokens: Vec::new(),
+            avg_logprob: 0.0,
+            cross_attn_rows: Vec::new(),
+        }))
     }
 
     /// Transcribe mono 16 kHz audio.
@@ -338,16 +555,24 @@ impl WhisperAsr {
         let mut method_used = AlignmentMethod::UniformChunkFallback;
         let timestamp_begin = self.special_token_id("<|0.00|>");
 
-        for (chunk_idx, chunk) in audio.chunks(CHUNK_SAMPLES).enumerate() {
-            let chunk_start = (chunk_idx * CHUNK_SAMPLES) as f64 / f64::from(SAMPLE_RATE);
+        let mut seek_sample = 0usize;
+        let mut chunk_idx = 0usize;
+        while seek_sample < audio.len() {
+            let chunk_end = (seek_sample + CHUNK_SAMPLES).min(audio.len());
+            let chunk = &audio[seek_sample..chunk_end];
+            let chunk_start = seek_sample as f64 / f64::from(SAMPLE_RATE);
             let chunk_dur = chunk.len() as f64 / f64::from(SAMPLE_RATE);
-            let token_ids = self.decode_chunk(chunk, options, with_timestamps)?;
+            let decoded_chunk =
+                self.decode_chunk_with_fallback(chunk, options, with_timestamps, chunk_idx as u64)?;
+            let token_ids = decoded_chunk.tokens;
 
-            let text_tokens: Vec<u32> = token_ids
+            let text_token_positions: Vec<(usize, u32)> = token_ids
                 .iter()
                 .copied()
-                .filter(|&id| timestamp_begin.is_none_or(|tb| id < tb))
+                .enumerate()
+                .filter(|&(_, id)| timestamp_begin.is_none_or(|tb| id < tb))
                 .collect();
+            let text_tokens: Vec<u32> = text_token_positions.iter().map(|&(_, id)| id).collect();
             let piece = if let Some(ref tok) = self.tokenizer {
                 tok.decode(&text_tokens, true)
                     .map_err(|e| SpeechError::Tokenizer(e.to_string()))?
@@ -398,21 +623,77 @@ impl WhisperAsr {
                         all_words.extend(span_words);
                     } else {
                         let words: Vec<&str> = trimmed.split_whitespace().collect();
-                        let (fallback_words, fallback_method) = align_words_with_cross_attention(
+                        let word_attn = if !decoded_chunk.cross_attn_rows.is_empty()
+                            && !words.is_empty()
+                            && !text_token_positions.is_empty()
+                        {
+                            // Pool captured token cross-attention rows proportionally across words.
+                            let enc_frames = decoded_chunk.cross_attn_rows[0].len();
+                            let valid_frames =
+                                ((chunk_dur / 0.02).ceil() as usize).clamp(1, enc_frames.max(1));
+                            let mut rows = Vec::with_capacity(words.len());
+                            let n_toks = text_token_positions.len();
+                            let n_words = words.len();
+                            for wi in 0..n_words {
+                                let lo = (wi * n_toks) / n_words;
+                                let hi = (((wi + 1) * n_toks) / n_words).max(lo + 1).min(n_toks);
+                                let mut avg = vec![0.0f32; valid_frames];
+                                let mut count = 0.0f32;
+                                for &(pos, _) in &text_token_positions[lo..hi] {
+                                    if let Some(row) = decoded_chunk.cross_attn_rows.get(pos) {
+                                        for (k, slot) in avg.iter_mut().enumerate() {
+                                            *slot += row.get(k).copied().unwrap_or(0.0);
+                                        }
+                                        count += 1.0;
+                                    }
+                                }
+                                if count > 0.0 {
+                                    for slot in &mut avg {
+                                        *slot /= count;
+                                    }
+                                }
+                                rows.push(avg);
+                            }
+                            Some(rows)
+                        } else {
+                            None
+                        };
+                        let (aligned_words, aligned_method) = align_words_with_cross_attention(
                             &words,
-                            None,
+                            word_attn.as_deref(),
                             chunk_start,
                             chunk_dur,
                             0.02,
                         );
                         if method_used == AlignmentMethod::UniformChunkFallback {
-                            method_used = fallback_method;
+                            method_used = aligned_method;
                         }
-                        all_words.extend(fallback_words);
+                        all_words.extend(aligned_words);
                     }
                 }
                 all_text.push(trimmed);
             }
+
+            // Timestamp-seek advancement: advance to the last decoded timestamp
+            // within this chunk when it moves strictly forward; otherwise consume
+            // the full chunk window.
+            let mut advance = chunk.len();
+            if with_timestamps && let Some(tb) = timestamp_begin {
+                let last_ts = token_ids
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&id| id >= tb)
+                    .map(|id| (id - tb) as f64 * 0.02);
+                if let Some(ts_sec) = last_ts {
+                    let ts_samples = (ts_sec * f64::from(SAMPLE_RATE)).round() as usize;
+                    if ts_samples > 0 && ts_samples < chunk.len() {
+                        advance = ts_samples;
+                    }
+                }
+            }
+            seek_sample += advance.max(1);
+            chunk_idx += 1;
         }
 
         Ok((
@@ -601,5 +882,183 @@ mod tests {
         assert_eq!(fb_method, AlignmentMethod::UniformChunkFallback);
         assert_eq!(fb.len(), 3);
         assert!((fb[0].end - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gpu_suppression_mask_and_compression_ratio_work() {
+        let logits = Array::from_f32_slice(&[1.0, 10.0, 5.0, 2.0], &[4]);
+        let mask = build_suppress_mask(4, &[1]);
+        let (id_arr, lp_arr) = select_next_token_gpu(&logits, &mask, 0.0, None);
+        id_arr.eval();
+        lp_arr.eval();
+        assert_eq!(id_arr.item::<i32>(), 2, "token 1 must be suppressed");
+        assert!(lp_arr.item::<f32>().is_finite() && lp_arr.item::<f32>() <= 0.0);
+
+        let repeated = "the quick brown fox ".repeat(20);
+        assert!(
+            compression_ratio(&repeated) > COMPRESSION_RATIO_THRESHOLD,
+            "repetitive loop should exceed threshold: {}",
+            compression_ratio(&repeated)
+        );
+        let normal = "Every morning brings a distinct rhythm of quiet sunlight across the harbor.";
+        assert!(
+            compression_ratio(normal) <= COMPRESSION_RATIO_THRESHOLD,
+            "normal prose should pass threshold: {}",
+            compression_ratio(normal)
+        );
+    }
+
+    #[test]
+    fn decode_step_with_attn_captures_normalized_cross_attention() {
+        let cfg = WhisperConfig {
+            vocab_size: 16,
+            num_mel_bins: 16,
+            d_model: 8,
+            encoder_layers: 1,
+            encoder_attention_heads: 2,
+            encoder_ffn_dim: 16,
+            decoder_layers: 1,
+            decoder_attention_heads: 2,
+            decoder_ffn_dim: 16,
+            max_source_positions: 32,
+            max_target_positions: 16,
+            decoder_start_token_id: 1,
+            eos_token_id: 2,
+            suppress_tokens: Vec::new(),
+        };
+        let d = cfg.d_model as i32;
+        let ff = cfg.encoder_ffn_dim as i32;
+        let v = cfg.vocab_size as i32;
+        let mut t = HashMap::new();
+        t.insert(
+            "model.encoder.conv1.weight".into(),
+            Array::ones(&[d, cfg.num_mel_bins as i32, 3], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.encoder.conv1.bias".into(),
+            Array::zeros(&[d], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.encoder.conv2.weight".into(),
+            Array::ones(&[d, d, 3], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.encoder.conv2.bias".into(),
+            Array::zeros(&[d], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.encoder.layer_norm.weight".into(),
+            Array::ones(&[d], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.encoder.layer_norm.bias".into(),
+            Array::zeros(&[d], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.decoder.embed_tokens.weight".into(),
+            Array::ones(&[v, d], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.decoder.embed_positions.weight".into(),
+            Array::zeros(
+                &[cfg.max_target_positions as i32, d],
+                Dtype::Float32.as_i32(),
+            ),
+        );
+        t.insert(
+            "model.decoder.layer_norm.weight".into(),
+            Array::ones(&[d], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.decoder.layer_norm.bias".into(),
+            Array::zeros(&[d], Dtype::Float32.as_i32()),
+        );
+        let add_ln = |t: &mut HashMap<String, Array>, k: &str| {
+            t.insert(
+                format!("{k}.weight"),
+                Array::ones(&[d], Dtype::Float32.as_i32()),
+            );
+            t.insert(
+                format!("{k}.bias"),
+                Array::zeros(&[d], Dtype::Float32.as_i32()),
+            );
+        };
+        let add_attn = |t: &mut HashMap<String, Array>, k: &str| {
+            for p in ["q_proj", "v_proj", "out_proj"] {
+                t.insert(
+                    format!("{k}.{p}.weight"),
+                    Array::ones(&[d, d], Dtype::Float32.as_i32()),
+                );
+                t.insert(
+                    format!("{k}.{p}.bias"),
+                    Array::zeros(&[d], Dtype::Float32.as_i32()),
+                );
+            }
+            t.insert(
+                format!("{k}.k_proj.weight"),
+                Array::ones(&[d, d], Dtype::Float32.as_i32()),
+            );
+        };
+        add_ln(&mut t, "model.encoder.layers.0.self_attn_layer_norm");
+        add_attn(&mut t, "model.encoder.layers.0.self_attn");
+        add_ln(&mut t, "model.encoder.layers.0.final_layer_norm");
+        t.insert(
+            "model.encoder.layers.0.fc1.weight".into(),
+            Array::ones(&[ff, d], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.encoder.layers.0.fc1.bias".into(),
+            Array::zeros(&[ff], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.encoder.layers.0.fc2.weight".into(),
+            Array::ones(&[d, ff], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.encoder.layers.0.fc2.bias".into(),
+            Array::zeros(&[d], Dtype::Float32.as_i32()),
+        );
+        add_ln(&mut t, "model.decoder.layers.0.self_attn_layer_norm");
+        add_attn(&mut t, "model.decoder.layers.0.self_attn");
+        add_ln(&mut t, "model.decoder.layers.0.encoder_attn_layer_norm");
+        add_attn(&mut t, "model.decoder.layers.0.encoder_attn");
+        add_ln(&mut t, "model.decoder.layers.0.final_layer_norm");
+        t.insert(
+            "model.decoder.layers.0.fc1.weight".into(),
+            Array::ones(&[ff, d], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.decoder.layers.0.fc1.bias".into(),
+            Array::zeros(&[ff], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.decoder.layers.0.fc2.weight".into(),
+            Array::ones(&[d, ff], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.decoder.layers.0.fc2.bias".into(),
+            Array::zeros(&[d], Dtype::Float32.as_i32()),
+        );
+
+        let model = WhisperModel::from_tensors(cfg, t, Dtype::Float32).unwrap();
+        let mel = Array::zeros(&[1, 16, 20], Dtype::Float32.as_i32());
+        let enc = model.encode_mel(&mel);
+        let mut cache = model.init_cache(&enc);
+        let (logits, attn_opt) = model
+            .decode_step_with_attn(&Array::from_slice(&[1i32, 3], &[1, 2]), &mut cache, true)
+            .unwrap();
+        logits.eval();
+        let attn = attn_opt.expect("cross-attention weights captured");
+        attn.eval();
+        assert_eq!(attn.shape(), &[1, 2, 10]);
+        let flat = attn.as_slice::<f32>();
+        let row0: Vec<f32> = flat[..10].to_vec();
+        let row1: Vec<f32> = flat[10..20].to_vec();
+        assert!((row0.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        assert!((row1.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        let (timings, method) =
+            align_words_with_cross_attention(&["a", "b"], Some(&[row0, row1]), 0.0, 0.2, 0.02);
+        assert_eq!(method, AlignmentMethod::CrossAttentionDtw);
+        assert_eq!(timings.len(), 2);
     }
 }

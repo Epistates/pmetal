@@ -12,20 +12,20 @@ End-to-end text-to-song music generation on Apple Silicon via MLX, supporting [`
 ## Example
 
 ```rust,no_run
+use pmetal_hub::DownloadOptions;
 use pmetal_music::{AceMusicPipeline, MusicPipelineConfig, MusicRequest};
-use std::ops::ControlFlow;
 
 # async fn run() -> pmetal_music::Result<()> {
 let mut pipeline = AceMusicPipeline::from_pretrained(
     "ACE-Music/ACE-Music-V1-Flash",
     MusicPipelineConfig::default(),
-).await?;
+    &DownloadOptions::default(),
+)
+.await?;
 
 let request = MusicRequest::new("An upbeat acoustic indie pop song with warm guitar");
-let report = pipeline.generate(&request, |event| {
-    let _ = event;
-    ControlFlow::Continue(())
-})?;
+let mut on_event = |_event| {};
+let report = pipeline.compose(&request, Some(&mut on_event))?;
 let wav_bytes = report.to_wav_bytes()?;
 std::fs::write("song.wav", wav_bytes)?;
 # Ok(())

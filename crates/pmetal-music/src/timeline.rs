@@ -29,6 +29,8 @@ pub struct MusicTimeline {
     hold_latent: Option<Array>,
 }
 
+type DecodeChunkFn<'a> = &'a dyn Fn(&Array, usize) -> Result<Array>;
+
 impl MusicTimeline {
     /// Create a timeline with overlap crossfade length `redo` (`12`, `16`, or `32`) and RNG `seed`.
     pub fn new(redo: usize, seed: u64) -> Self {
@@ -120,6 +122,23 @@ impl MusicTimeline {
         window_latent: &Array,
         decode: &dyn Fn(&Array, usize) -> Result<Array>,
     ) -> Result<Option<Array>> {
+        self.accept_inner(spec, window_latent, Some(decode))
+    }
+
+    /// Accept the denoised window latent `[end - start, 128]` without decoding
+    /// audio (for staged mode, where the audio decoder loads only after all
+    /// DiT windows complete).
+    pub fn accept_latent(&mut self, spec: &WindowSpec, window_latent: &Array) -> Result<()> {
+        let _ = self.accept_inner(spec, window_latent, None)?;
+        Ok(())
+    }
+
+    fn accept_inner(
+        &mut self,
+        spec: &WindowSpec,
+        window_latent: &Array,
+        decode: Option<DecodeChunkFn<'_>>,
+    ) -> Result<Option<Array>> {
         let len = window_latent.dim(0) as usize;
         let expected = spec.end - spec.start;
         if len != expected {
@@ -170,6 +189,9 @@ impl MusicTimeline {
         self.hold_latent = new_hold;
         self.planner.advance_window(spec);
 
+        let Some(decode_fn) = decode else {
+            return Ok(None);
+        };
         let Some(bounds) = self.planner.emit_sample_bounds(spec) else {
             return Ok(None);
         };
@@ -187,7 +209,7 @@ impl MusicTimeline {
         } else {
             window_latent.clone()
         };
-        let pcm = decode(&decode_slice, bounds.local_start_sample)?;
+        let pcm = decode_fn(&decode_slice, bounds.local_start_sample)?;
         let avail = pcm.dim(0) as usize;
         let want = bounds.local_end_sample - bounds.local_start_sample;
         let take = avail.min(want) as i32;

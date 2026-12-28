@@ -17,7 +17,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -177,10 +176,21 @@ struct BackboneTower {
 
 impl BackboneTower {
     fn forward(&mut self, hidden: &Array, audio_start: i32) -> Result<Array> {
+        self.forward_masked(hidden, audio_start, None, None)
+    }
+
+    fn forward_masked(
+        &mut self,
+        hidden: &Array,
+        audio_start: i32,
+        gdn_mask: Option<&Array>,
+        attn_mask: Option<&Array>,
+    ) -> Result<Array> {
         let b = hidden.dim(0);
         let total_len = hidden.dim(1);
         let positions = Array::from_iter(0..total_len, &[total_len]);
         let rev_idx = Array::from_iter((0..total_len).rev(), &[total_len]);
+        let rev_gdn_mask = gdn_mask.map(|m| m.take_axis(&rev_idx, 1));
 
         let mut h = hidden.clone();
         for (idx, layer) in self.layers.iter_mut().enumerate() {
@@ -195,17 +205,18 @@ impl BackboneTower {
                     .ok_or_else(|| MusicError::DiT(format!("layer {idx} missing linear_attn")))?;
                 if is_reverse {
                     let rev_normed = normed.take_axis(&rev_idx, 1);
-                    let (m_rev, q_rev) = gdn.forward_with_query(&rev_normed, None, None)?;
+                    let (m_rev, q_rev) =
+                        gdn.forward_with_query(&rev_normed, rev_gdn_mask.as_ref(), None)?;
                     (m_rev.take_axis(&rev_idx, 1), q_rev.take_axis(&rev_idx, 1))
                 } else {
-                    gdn.forward_with_query(&normed, None, None)?
+                    gdn.forward_with_query(&normed, gdn_mask, None)?
                 }
             } else {
                 let attn = layer
                     .self_attn
                     .as_mut()
                     .ok_or_else(|| MusicError::DiT(format!("layer {idx} missing self_attn")))?;
-                attn.forward_with_query(&normed, None, Some(&positions), true)?
+                attn.forward_with_query(&normed, attn_mask, Some(&positions), attn_mask.is_none())?
             };
 
             let mixed_refined = if let Some(refiner) = refiner {
@@ -635,16 +646,15 @@ impl AceMusicDit {
                 state = ops::concatenate_axis(&[&locked_state, &tail], 0);
             }
             let value = ops::r#where(&mask_col, &state, &source);
-            let v_cond = this.forward_prepared(&value, raw_t, &prep_cond)?;
-            let v_cond_f32 = if v_cond.dtype() != Dtype::Float32 {
-                v_cond.as_dtype(Dtype::Float32.as_i32())
-            } else {
-                v_cond
-            };
-
             let guided = if let Some(ref prep_u) = prep_uncond {
                 if raw_t >= defaults.cfg_interval_start && raw_t <= defaults.cfg_interval_end {
-                    let v_u = this.forward_prepared(&value, raw_t, prep_u)?;
+                    let (v_cond, v_u) =
+                        this.forward_prepared_cfg_batch(&value, raw_t, &prep_cond, prep_u)?;
+                    let v_cond_f32 = if v_cond.dtype() != Dtype::Float32 {
+                        v_cond.as_dtype(Dtype::Float32.as_i32())
+                    } else {
+                        v_cond
+                    };
                     let v_u_f32 = if v_u.dtype() != Dtype::Float32 {
                         v_u.as_dtype(Dtype::Float32.as_i32())
                     } else {
@@ -664,10 +674,20 @@ impl AceMusicDit {
                         apply_cfg(&v_cond_f32, &v_u_f32, cfg_scale)
                     }
                 } else {
-                    v_cond_f32
+                    let v_cond = this.forward_prepared(&value, raw_t, &prep_cond)?;
+                    if v_cond.dtype() != Dtype::Float32 {
+                        v_cond.as_dtype(Dtype::Float32.as_i32())
+                    } else {
+                        v_cond
+                    }
                 }
             } else {
-                v_cond_f32
+                let v_cond = this.forward_prepared(&value, raw_t, &prep_cond)?;
+                if v_cond.dtype() != Dtype::Float32 {
+                    v_cond.as_dtype(Dtype::Float32.as_i32())
+                } else {
+                    v_cond
+                }
             };
             guided.eval();
             Ok(guided)
@@ -852,6 +872,94 @@ impl AceMusicDit {
         })
     }
 
+    fn forward_prepared_cfg_batch(
+        &mut self,
+        value: &Array,
+        time: f32,
+        cond: &PreparedWindow,
+        uncond: &PreparedWindow,
+    ) -> Result<(Array, Array)> {
+        let model_dtype = self.proj_in_weight_t.dtype();
+        let length = value.dim(0);
+        let val_cast = if value.dtype() != model_dtype {
+            value.as_dtype(model_dtype.as_i32())
+        } else {
+            value.clone()
+        };
+        let target_emb = self.target_proj.forward(&val_cast);
+        let audio_4d = ops::concatenate_axis(&[&target_emb, &cond.static_tail], -1);
+        let audio_h = audio_4d
+            .matmul(&self.proj_in_weight_t)
+            .add(&self.proj_in_bias)
+            .add(&cond.music_h)
+            .reshape(&[1, length, self.config.tower.hidden_size]);
+        let audio_b2 = ops::concatenate_axis(&[&audio_h, &audio_h], 0);
+
+        let time_h = self.t_embed.forward(time).reshape(&[1, 1, -1]);
+        let time_b2 = ops::concatenate_axis(&[&time_h, &time_h], 0);
+
+        let cond_len = cond.prefix_h.dim(1);
+        let uncond_len = uncond.prefix_h.dim(1);
+        let max_prefix = cond_len.max(uncond_len);
+        let cond_pad = max_prefix - cond_len;
+        let uncond_pad = max_prefix - uncond_len;
+
+        let pad_left = |p: &Array, pad: i32| -> Array {
+            if pad > 0 {
+                ops::pad(p, &[(0, 0), (pad, 0), (0, 0)], None, Some(0.0))
+            } else {
+                p.clone()
+            }
+        };
+        let prefix_b2 = ops::concatenate_axis(
+            &[
+                &pad_left(&cond.prefix_h, cond_pad),
+                &pad_left(&uncond.prefix_h, uncond_pad),
+            ],
+            0,
+        );
+
+        let audio_start = max_prefix + 1;
+        let packed = ops::concatenate_axis(&[&prefix_b2, &time_b2, &audio_b2], 1);
+        let total_len = packed.dim(1);
+
+        let (gdn_mask, attn_mask) = if cond_pad == 0 && uncond_pad == 0 {
+            (None, None)
+        } else {
+            let pos = Array::from_iter(0..total_len, &[1, total_len]);
+            let valid_c = pos.greater_equal(&Array::from_i32(cond_pad));
+            let valid_u = pos.greater_equal(&Array::from_i32(uncond_pad));
+            let gm = ops::concatenate_axis(&[&valid_c, &valid_u], 0); // [2, total_len] bool
+            let neg_inf = Array::from_f32(f32::NEG_INFINITY).as_dtype(model_dtype.as_i32());
+            let zero = Array::from_f32(0.0).as_dtype(model_dtype.as_i32());
+            let am = ops::r#where(&gm.reshape(&[2, 1, 1, total_len]), &zero, &neg_inf);
+            let am = ops::broadcast_to(&am, &[2, 1, total_len, total_len]);
+            (Some(gm), Some(am))
+        };
+
+        let hidden = self.backbone.forward_masked(
+            &packed,
+            audio_start,
+            gdn_mask.as_ref(),
+            attn_mask.as_ref(),
+        )?;
+        let audio_out = hidden.slice(
+            &[0, audio_start, 0],
+            &[2, total_len, self.config.tower.hidden_size],
+        );
+        let depatched = audio_out
+            .matmul(&self.proj_out_weight)
+            .add(&self.proj_out_bias);
+        let vel = self.flow_head.forward(&depatched);
+        let v_cond = vel
+            .slice(&[0, 0, 0], &[1, length, vel.dim(2)])
+            .reshape(&[length, -1]);
+        let v_uncond = vel
+            .slice(&[1, 0, 0], &[2, length, vel.dim(2)])
+            .reshape(&[length, -1]);
+        Ok((v_cond, v_uncond))
+    }
+
     fn forward_prepared(
         &mut self,
         value: &Array,
@@ -1010,17 +1118,8 @@ fn linear_from_tensors(weight: Array, bias: Option<Array>) -> nn::Linear {
 
 fn read_safetensors_keys(path: &Path) -> Result<Vec<String>> {
     let mut f = File::open(path)?;
-    let mut len_buf = [0u8; 8];
-    f.read_exact(&mut len_buf)?;
-    let hdr_len = u64::from_le_bytes(len_buf) as usize;
-    let mut hdr = vec![0u8; hdr_len];
-    f.read_exact(&mut hdr)?;
-    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&hdr)?;
-    Ok(map
-        .keys()
-        .filter(|k| k.as_str() != "__metadata__")
-        .cloned()
-        .collect())
+    let (_data_start, metadata) = pmetal_runtime::safetensors_header::read(&mut f)?;
+    Ok(metadata.tensors().keys().cloned().collect())
 }
 
 fn load_safetensors_subset(path: &Path, keys: &[String]) -> Result<HashMap<String, Array>> {
@@ -1269,5 +1368,16 @@ mod tests {
         let vals = out.as_slice::<f32>();
         assert!((vals[0] - 6.0).abs() < 1e-5);
         assert!((vals[1] + 4.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn read_safetensors_keys_rejects_unbounded_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bogus.safetensors");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(10u64 << 30).to_le_bytes());
+        bytes.extend_from_slice(b"{}      ");
+        std::fs::write(&path, bytes).unwrap();
+        assert!(read_safetensors_keys(&path).is_err());
     }
 }
