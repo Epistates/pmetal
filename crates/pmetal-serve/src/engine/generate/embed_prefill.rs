@@ -76,6 +76,7 @@ impl InferenceEngine {
             adapter: params.adapter,
             cache_salt: prompt.cache_salt,
             cache_why: prompt.cache_why.clone(),
+            cached_tokens: prompt.cached_tokens.clone(),
         }
     }
 

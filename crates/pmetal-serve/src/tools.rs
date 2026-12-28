@@ -20,7 +20,7 @@
 use pmetal_data::chat_templates::{ChatTemplate, ChatTemplateType, ToolDefinition};
 use serde_json::{Map, Value};
 
-pub use crate::tool_stream::ToolFormat;
+pub use crate::tool_stream::{IncrementalToolCallStream, IncrementalToolEvent, ToolFormat};
 use crate::tool_stream::{Segment, ToolScanner};
 
 impl ToolFormat {

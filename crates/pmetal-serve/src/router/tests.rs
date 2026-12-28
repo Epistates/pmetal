@@ -368,3 +368,20 @@ Pages purgeable:                           500.\n";
         Some((1000 + 2000 + 500 + 500) * 16_384)
     );
 }
+
+#[test]
+fn subprocess_model_path_containment_enforces_allowed_roots() {
+    use super::subprocess::validate_model_path_allowed;
+    let allowed_dir = tempfile::tempdir().unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let inside_model = allowed_dir.path().join("model-a");
+    let outside_model = outside_dir.path().join("model-b");
+    std::fs::create_dir_all(&inside_model).unwrap();
+    std::fs::create_dir_all(&outside_model).unwrap();
+
+    let roots = [allowed_dir.path().to_path_buf()];
+    assert!(validate_model_path_allowed("mlx-community/Qwen3-0.6B-4bit", Some(&roots)).is_ok());
+    assert!(validate_model_path_allowed(inside_model.to_str().unwrap(), Some(&roots)).is_ok());
+    assert!(validate_model_path_allowed(outside_model.to_str().unwrap(), Some(&roots)).is_err());
+    assert!(validate_model_path_allowed(inside_model.to_str().unwrap(), Some(&[])).is_err());
+}

@@ -648,6 +648,55 @@ pub struct SlotStepOutput {
     pub logits: Array,
 }
 
+/// An in-flight decode step whose sampled token tensor has been submitted to
+/// the GPU via `ops::async_eval` so the host can overlap token delivery /
+/// stop-sequence checking with GPU execution.
+pub struct PendingDecodeBatch {
+    pub slots: Vec<SlotId>,
+    pub tokens: Array,
+    pub logits: Array,
+}
+
+impl PendingDecodeBatch {
+    /// Block until the GPU finishes computing `tokens` and unpack per-slot
+    /// [`SlotStepOutput`] values in scheduler order.
+    pub fn finish(self) -> Result<Vec<SlotStepOutput>, Exception> {
+        let vocab = self.logits.dim(-1);
+        self.tokens
+            .try_eval()
+            .map_err(|e| Exception::custom(e.to_string()))?;
+        let drawn = self.tokens.as_slice::<u32>();
+        Ok(self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(row, &slot)| SlotStepOutput {
+                slot,
+                token: drawn[row],
+                logits: self
+                    .logits
+                    .slice(&[row as i32, 0], &[row as i32 + 1, vocab]),
+            })
+            .collect())
+    }
+}
+
+/// Schedule sampling for `slots` on `logits` and start asynchronous GPU
+/// evaluation without blocking the CPU.
+fn sample_async(
+    state: &mut ContinuousEngineState,
+    slots: &[SlotId],
+    logits: Array,
+) -> Result<PendingDecodeBatch, Exception> {
+    let tokens = state.sample_rows(slots, &logits)?;
+    ops::async_eval([&tokens]);
+    Ok(PendingDecodeBatch {
+        slots: slots.to_vec(),
+        tokens,
+        logits,
+    })
+}
+
 /// Sample every slot's token from `logits` (`[N, vocab]`, row `i` for
 /// `slots[i]`), evaluate the tokens in one go and read them back in one.
 fn sample_and_read(
@@ -671,6 +720,33 @@ fn sample_and_read(
             logits: logits.slice(&[row as i32, 0], &[row as i32 + 1, vocab]),
         })
         .collect())
+}
+
+/// Async-pipelined variant of [`drive_decode_step`].
+pub fn drive_decode_step_async<F: SlotForward>(
+    forward: &mut F,
+    state: &mut ContinuousEngineState,
+    slots: &[(SlotId, u32)],
+) -> Result<Option<PendingDecodeBatch>, Exception> {
+    if slots.is_empty() {
+        return Ok(None);
+    }
+    let mut rows: Vec<Array> = Vec::with_capacity(slots.len());
+    for &(slot, token) in slots {
+        let (cache, recurrent) = state
+            .slot_caches(slot)
+            .ok_or_else(|| Exception::custom(format!("decode: slot {slot:?} not admitted")))?;
+        let logits = forward.forward(&[token], cache, recurrent)?;
+        rows.push(extract_last_logits(&logits)?);
+    }
+    let refs: Vec<&Array> = rows.iter().collect();
+    let logits = if refs.len() == 1 {
+        rows.pop().expect("one row")
+    } else {
+        ops::concatenate_axis(&refs, 0)
+    };
+    let ids: Vec<SlotId> = slots.iter().map(|&(slot, _)| slot).collect();
+    Ok(Some(sample_async(state, &ids, logits)?))
 }
 
 /// Run a decode step across the given `(slot, current_token)` pairs, one
@@ -747,6 +823,38 @@ pub(crate) fn drive_hybrid_step<F: SlotForward>(
     sample_and_read(state, &ids, &logits)
 }
 
+/// Async-pipelined variant of [`drive_hybrid_step`].
+pub(crate) fn drive_hybrid_step_async<F: SlotForward>(
+    forward: &mut F,
+    state: &mut ContinuousEngineState,
+    slots: &[(SlotId, u32)],
+) -> Result<Option<PendingDecodeBatch>, Exception> {
+    if slots.is_empty() {
+        return Ok(None);
+    }
+    let mut rows = Vec::with_capacity(slots.len());
+    let mut tokens = Vec::with_capacity(slots.len());
+    let mut ids = Vec::with_capacity(slots.len());
+    for &(id, token) in slots {
+        ids.push(id);
+        tokens.push(token as i32);
+        rows.push(
+            state
+                .batch_idx(id)
+                .ok_or_else(|| Exception::custom("hybrid decode slot not admitted"))?,
+        );
+    }
+    let input = Array::from_i32_slice_shaped(&tokens, &[slots.len() as i32, 1]);
+    let states = state
+        .recurrent
+        .as_mut()
+        .ok_or_else(|| Exception::custom("missing hybrid state"))?;
+    let logits = forward
+        .forward_hybrid_batch(&input, &rows, &mut state.caches, states)?
+        .squeeze_axes(&[1]);
+    Ok(Some(sample_async(state, &ids, logits)?))
+}
+
 /// Fused variant of [`drive_decode_step`].
 ///
 /// Runs **one** `[N_active, 1]` forward across every active slot against
@@ -799,6 +907,41 @@ pub fn drive_fused_decode_step<F: SlotForward>(
         .squeeze_axes(&[1]);
     let ids: Vec<SlotId> = slots.iter().map(|&(slot, _)| slot).collect();
     sample_and_read(state, &ids, &logits)
+}
+
+/// Async-pipelined variant of [`drive_fused_decode_step`].
+pub fn drive_fused_decode_step_async<F: SlotForward>(
+    forward: &mut F,
+    state: &mut ContinuousEngineState,
+    slots: &[(SlotId, u32)],
+) -> Result<Option<PendingDecodeBatch>, Exception> {
+    if slots.is_empty() {
+        return Ok(None);
+    }
+    if state.has_recurrent_state() {
+        return Err(Exception::custom(
+            "fused decode carries no recurrent state; hybrid models decode per slot",
+        ));
+    }
+    let mut active_indices: Vec<usize> = Vec::with_capacity(slots.len());
+    let mut input_tokens: Vec<i32> = Vec::with_capacity(slots.len());
+    for &(slot, token) in slots {
+        let idx = state.batch_idx(slot).ok_or_else(|| {
+            Exception::custom(format!("fused decode: slot {slot:?} not admitted"))
+        })?;
+        active_indices.push(idx);
+        input_tokens.push(token as i32);
+    }
+    let n = slots.len() as i32;
+    let input_ids = Array::from_i32_slice(&input_tokens).reshape(&[n, 1]);
+    let fused = state.fused_cache.as_mut().ok_or_else(|| {
+        Exception::custom("fused decode: ContinuousEngineState has no fused cache")
+    })?;
+    let logits = forward
+        .forward_batched(&input_ids, &active_indices, fused)?
+        .squeeze_axes(&[1]);
+    let ids: Vec<SlotId> = slots.iter().map(|&(slot, _)| slot).collect();
+    Ok(Some(sample_async(state, &ids, logits)?))
 }
 
 /// Extract the last-position logits from a `[B, S, V]` tensor as a

@@ -25,6 +25,7 @@ impl InferenceEngine {
         cache_salt: u64,
         media_digest: Option<[u8; 32]>,
         cache_why: Option<&Arc<std::sync::atomic::AtomicU8>>,
+        cached_tokens_slot: Option<&Arc<std::sync::atomic::AtomicUsize>>,
         media: Option<&MediaForward>,
         start: Instant,
         on_prompt_logprobs: impl FnOnce(Vec<TokenLogprobEntry>),
@@ -193,6 +194,9 @@ impl InferenceEngine {
             Self::record_cache_why(cache_why, why);
             0
         };
+        if let Some(slot) = cached_tokens_slot {
+            slot.store(prefix_hit_len, std::sync::atomic::Ordering::Release);
+        }
 
         let prefill_slice: &[u32] = &input_ids[prefix_hit_len..];
 

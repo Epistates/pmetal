@@ -77,14 +77,22 @@ pub(crate) fn stream_tokens(
         && engine.continuous_batching_depth() == (0, 0)
         && engine.queue_depth() == 0;
     // A request that scores its prompt needs every prompt position's logits,
-    // which a batch's prefill does not keep. The model thread groups
+    // which a batch's prefill does not keep. Disaggregated prefill also runs
+    // through the streaming path so remote KV transfers are never silently
+    // bypassed when continuous batching is enabled. The model thread groups
     // compatible adapter requests and serializes changes of weight set.
+    let use_disaggregated = engine.has_disaggregated_prefill()
+        && !prompt.has_media()
+        && params.prompt_logprobs_top_n.is_none()
+        && params.adapter.is_none()
+        && prompt.input_ids.len() > 1;
     if !prompt.has_media()
         && params.prompt_logprobs_top_n.is_none()
         && engine.continuous_batching_enabled()
         && !prefer_speculation
+        && !use_disaggregated
     {
-        return engine.generate_batched_with_salt(&prompt.input_ids, params, prompt.cache_salt());
+        return engine.generate_batched_prompt(prompt, params);
     }
     Ok(engine.generate_streaming_prompt(prompt, params))
 }
@@ -172,6 +180,8 @@ pub struct AppState {
     pub llm_pool: crate::models::LlmPool,
     /// Transparent LAN peer registry for `model@peer` aggregation and proxying.
     pub peers: crate::lan::PeerRegistry,
+    /// Optional sliding-window tool-call loop guard applied across endpoints.
+    pub tool_loop_guard: Option<crate::tool_loop_guard::ToolLoopGuardConfig>,
     /// Stateful Responses API conversation store for `previous_response_id`.
     pub response_history: crate::responses::ResponseHistory,
     /// Whether `web_search_options` triggers live `pmetal_hub::web_search` queries.
@@ -670,8 +680,10 @@ pub async fn get_model(
 /// Unload a dynamically pooled LLM from memory and clear freed Metal cache.
 pub async fn delete_model(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<impl IntoResponse, ServeError> {
+    state.security.check_admin(&headers)?;
     if state.unload_model(&id).await {
         Ok(Json(json!({
             "id": id,

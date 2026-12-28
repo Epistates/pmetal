@@ -87,6 +87,9 @@ pub struct Assembler {
     /// into a tool call or is held), for the next content piece.
     carry: Vec<TokenLogprobEntry>,
     calls: usize,
+    /// Optional sliding-window guard halting repetitive identical tool calls.
+    tool_loop_guard: Option<crate::tool_loop_guard::ToolLoopGuard>,
+    loop_detected: bool,
 }
 
 impl Assembler {
@@ -132,18 +135,34 @@ impl Assembler {
             batches: VecDeque::new(),
             carry: Vec::new(),
             calls: 0,
+            tool_loop_guard: None,
+            loop_detected: false,
         }
     }
 
-    /// Whether a stop sequence has been seen: generation can end.
+    /// Attach an opt-in [`crate::tool_loop_guard::ToolLoopGuard`] that halts
+    /// generation with [`crate::tool_loop_guard::FINISH_REASON_TOOL_LOOP`] if
+    /// identical canonical tool calls repeat inside the sliding window.
+    pub fn with_tool_loop_guard(
+        mut self,
+        config: crate::tool_loop_guard::ToolLoopGuardConfig,
+    ) -> Self {
+        let guard = crate::tool_loop_guard::ToolLoopGuard::new(config);
+        if guard.is_enabled() {
+            self.tool_loop_guard = Some(guard);
+        }
+        self
+    }
+
+    /// Whether a stop sequence or tool-call loop guard ended generation.
     pub fn is_done(&self) -> bool {
-        self.filter.stopped()
+        self.filter.stopped() || self.loop_detected
     }
 
     /// Take in the next generated token (and its logprobs, if asked for).
     pub fn push(&mut self, token: u32, logprob: Option<TokenLogprobEntry>) -> Vec<Piece> {
         let mut out = Vec::new();
-        if self.filter.stopped() {
+        if self.is_done() {
             return out;
         }
         self.tokens += 1;
@@ -156,26 +175,35 @@ impl Assembler {
     /// release what is held and say how the choice ended.
     pub fn finish(&mut self, engine_reason: &str) -> (Vec<Piece>, Finish) {
         let mut out = Vec::new();
-        if !self.filter.stopped() {
+        if !self.is_done() {
             let delta = self.decoder.flush_aux();
             self.take(delta, &mut out);
         }
-        if !self.filter.stopped() {
+        if !self.is_done() {
             let rest = self.filter.finish();
             self.release(rest, &mut out);
         }
-        if let Some(tools) = self.tools.as_mut() {
+        if let Some(tools) = self.tools.as_mut()
+            && !self.loop_detected
+        {
             for event in tools.finish() {
                 Self::tool_event(
                     event,
                     &mut self.carry,
                     &mut self.calls,
                     self.single_tool_call,
+                    self.tool_loop_guard.as_mut(),
+                    &mut self.loop_detected,
                     &mut out,
                 );
+                if self.loop_detected {
+                    break;
+                }
             }
         }
-        let reason = if self.calls > 0 {
+        let reason = if self.loop_detected {
+            crate::tool_loop_guard::FINISH_REASON_TOOL_LOOP
+        } else if self.calls > 0 {
             "tool_calls"
         } else if self.filter.stopped() || engine_reason == "stop" {
             "stop"
@@ -203,6 +231,23 @@ impl Assembler {
         for call in delta.calls {
             if self.single_tool_call && self.calls >= 1 {
                 continue;
+            }
+            if let Some(guard) = self.tool_loop_guard.as_mut()
+                && let Ok(crate::tool_loop_guard::ToolLoopDecision::LoopDetected {
+                    tool_name,
+                    occurrences,
+                    window,
+                    ..
+                }) = guard.record(&call.name, &call.arguments)
+            {
+                tracing::warn!(
+                    tool = %tool_name,
+                    occurrences,
+                    window,
+                    "tool-call loop detected; halting generation"
+                );
+                self.loop_detected = true;
+                return;
             }
             self.calls += 1;
             out.push(Piece::ToolCall(call));
@@ -258,8 +303,13 @@ impl Assembler {
                         &mut self.carry,
                         &mut self.calls,
                         self.single_tool_call,
+                        self.tool_loop_guard.as_mut(),
+                        &mut self.loop_detected,
                         out,
                     );
+                    if self.loop_detected {
+                        break;
+                    }
                 }
             }
         }
@@ -270,6 +320,8 @@ impl Assembler {
         carry: &mut Vec<TokenLogprobEntry>,
         calls: &mut usize,
         single: bool,
+        tool_loop_guard: Option<&mut crate::tool_loop_guard::ToolLoopGuard>,
+        loop_detected: &mut bool,
         out: &mut Vec<Piece>,
     ) {
         match event {
@@ -279,6 +331,23 @@ impl Assembler {
             }),
             ToolEvent::Call(call) => {
                 if single && *calls >= 1 {
+                    return;
+                }
+                if let Some(guard) = tool_loop_guard
+                    && let Ok(crate::tool_loop_guard::ToolLoopDecision::LoopDetected {
+                        tool_name,
+                        occurrences,
+                        window,
+                        ..
+                    }) = guard.record(&call.name, &call.arguments)
+                {
+                    tracing::warn!(
+                        tool = %tool_name,
+                        occurrences,
+                        window,
+                        "tool-call loop detected; halting generation"
+                    );
+                    *loop_detected = true;
                     return;
                 }
                 *calls += 1;

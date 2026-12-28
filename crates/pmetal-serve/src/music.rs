@@ -276,7 +276,9 @@ pub async fn music(
         }
         OutputFormat::Wav | OutputFormat::Json => {
             let report = wait_for_report(&mut rx).await?;
-            let wav = report.to_wav_bytes();
+            let wav = report
+                .to_wav_bytes()
+                .map_err(|e| ServeError::Internal(format!("wav encode: {e}")))?;
             if matches!(format, OutputFormat::Wav) {
                 let mut resp = Response::new(Body::from(wav));
                 resp.headers_mut()

@@ -87,6 +87,7 @@ impl InferenceEngine {
             request.cache_salt,
             request.media_digest,
             request.cache_why.as_ref(),
+            request.cached_tokens.as_ref(),
             media.as_ref(),
             start,
             on_prompt_logprobs,

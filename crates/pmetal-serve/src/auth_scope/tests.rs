@@ -175,7 +175,7 @@ fn route_scope_classification_covers_all_surface_groups() {
     );
     assert_eq!(
         required_scope(&Method::DELETE, "/v1/models/qwen3"),
-        ApiKeyScope::SWITCH
+        ApiKeyScope::ADMIN
     );
     assert_eq!(
         required_scope(&Method::POST, "/v1/prompt_cache/flush"),

@@ -180,6 +180,13 @@ impl ToolScanner {
         }
     }
 
+    /// If a call block is currently open, peek the bytes buffered so far
+    /// inside that call without closing it. Used by incremental tool-call
+    /// streamers to emit `name` and argument deltas before the closing marker.
+    pub fn open_call_buf(&self) -> Option<&str> {
+        self.in_call.then(|| self.buf_str())
+    }
+
     fn buf_is_empty(&self) -> bool {
         self.spill.is_empty() && self.inline_len == 0
     }
@@ -407,4 +414,254 @@ fn partial_suffix(text: &str, marker: &str) -> usize {
         .rev()
         .find(|&n| tb.ends_with(&mb[..n]))
         .unwrap_or(0)
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// True incremental tool-call name/argument streaming
+// ────────────────────────────────────────────────────────────────────────────
+
+/// An incremental event emitted while a tool call block is still arriving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IncrementalToolEvent {
+    /// Plain assistant text outside any tool call.
+    Text(String),
+    /// Emitted once per call as soon as its function `name` completes.
+    CallStart { index: usize, name: String },
+    /// Emitted incrementally as raw JSON argument bytes arrive inside the call.
+    CallArgDelta { index: usize, delta: String },
+    /// Emitted when the call block closes.
+    CallEnd { index: usize },
+}
+
+/// Pure-`std` incremental extractor for open JSON (`{"name": ..., "arguments": {...}}`)
+/// and Qwen-XML (`<function=NAME>...`) tool calls so streaming endpoints emit
+/// `name` and argument deltas live without buffering the whole call or replaying
+/// synthetic 64-byte chunks after completion.
+#[derive(Debug)]
+pub struct IncrementalToolCallStream {
+    scanner: ToolScanner,
+    next_index: usize,
+    active_index: Option<usize>,
+    emitted_name: bool,
+    /// Byte offset inside the open call's argument value already emitted.
+    arg_emitted_len: usize,
+}
+
+impl IncrementalToolCallStream {
+    /// Create a new incremental streamer for `format`.
+    pub fn new(format: ToolFormat) -> Self {
+        Self {
+            scanner: ToolScanner::new(format),
+            next_index: 0,
+            active_index: None,
+            emitted_name: false,
+            arg_emitted_len: 0,
+        }
+    }
+
+    /// Feed a newly decoded chunk of assistant text and return incremental events.
+    pub fn push(&mut self, text: &str) -> Vec<IncrementalToolEvent> {
+        let mut out = Vec::new();
+        let mut closed_blocks = Vec::new();
+        self.scanner.push(text, |seg| match seg {
+            Segment::Text(t) if !t.is_empty() => {
+                out.push(IncrementalToolEvent::Text(t.to_owned()));
+            }
+            Segment::Block(b) => closed_blocks.push(b.to_owned()),
+            _ => {}
+        });
+
+        // Flush any closed blocks first, finalizing their remaining argument tail.
+        for block in closed_blocks {
+            self.emit_progress(&block, true, &mut out);
+            if let Some(idx) = self.active_index.take() {
+                out.push(IncrementalToolEvent::CallEnd { index: idx });
+            }
+            self.emitted_name = false;
+            self.arg_emitted_len = 0;
+        }
+
+        // If another call is currently open, emit live name/argument progress!
+        if let Some(open) = self.scanner.open_call_buf().map(str::to_owned) {
+            self.emit_progress(&open, false, &mut out);
+        }
+        out
+    }
+
+    /// Flush any remaining text or open call when the reply ends.
+    pub fn finish(&mut self) -> Vec<IncrementalToolEvent> {
+        let mut out = Vec::new();
+        let mut tail_blocks = Vec::new();
+        self.scanner.finish(|seg| match seg {
+            Segment::Text(t) => {
+                if !t.is_empty() {
+                    out.push(IncrementalToolEvent::Text(t.to_owned()));
+                }
+            }
+            Segment::Block(b) | Segment::Bare(b) => tail_blocks.push(b.to_owned()),
+        });
+        for block in tail_blocks {
+            self.emit_progress(&block, true, &mut out);
+            if let Some(idx) = self.active_index.take() {
+                out.push(IncrementalToolEvent::CallEnd { index: idx });
+            }
+            self.emitted_name = false;
+            self.arg_emitted_len = 0;
+        }
+        out
+    }
+
+    fn emit_progress(&mut self, buf: &str, final_flush: bool, out: &mut Vec<IncrementalToolEvent>) {
+        if !self.emitted_name {
+            if let Some(name) = extract_complete_name(buf) {
+                let idx = self.next_index;
+                self.next_index += 1;
+                self.active_index = Some(idx);
+                self.emitted_name = true;
+                self.arg_emitted_len = 0;
+                out.push(IncrementalToolEvent::CallStart { index: idx, name });
+            } else {
+                return;
+            }
+        }
+        let Some(idx) = self.active_index else {
+            return;
+        };
+        if let Some(args_slice) = extract_arguments_prefix(buf, final_flush)
+            && args_slice.len() > self.arg_emitted_len
+        {
+            let start = self.arg_emitted_len;
+            let mut end = args_slice.len();
+            while end > start && !args_slice.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end > start {
+                let delta = &args_slice[start..end];
+                self.arg_emitted_len = end;
+                out.push(IncrementalToolEvent::CallArgDelta {
+                    index: idx,
+                    delta: delta.to_owned(),
+                });
+            }
+        }
+    }
+}
+
+/// Extract a completed `"name": "..."` or `<function=NAME>` value from a
+/// partial tool-call body.
+fn extract_complete_name(buf: &str) -> Option<String> {
+    let trimmed = buf.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("<function=") {
+        let end = rest.find('>')?;
+        let name = rest[..end].trim();
+        return (!name.is_empty()).then(|| name.to_owned());
+    }
+    let key_idx = buf.find("\"name\"")?;
+    let after_key = buf[key_idx + "\"name\"".len()..].trim_start();
+    let after_colon = after_key.strip_prefix(':')?.trim_start();
+    let after_quote = after_colon.strip_prefix('"')?;
+    let mut name = String::new();
+    let mut chars = after_quote.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return (!name.is_empty()).then_some(name),
+            '\\' => {
+                let esc = chars.next()?;
+                name.push(esc);
+            }
+            other => name.push(other),
+        }
+    }
+    None
+}
+
+/// Extract the currently available prefix of a JSON call's `"arguments"` (or
+/// `"args"`) value. Holds back trailing partial escape sequences while
+/// `!final_flush` so emitted deltas stay valid UTF-8 and clean.
+fn extract_arguments_prefix(buf: &str, final_flush: bool) -> Option<&str> {
+    let after_key = if let Some(pos) = buf.find("\"arguments\"") {
+        &buf[pos + "\"arguments\"".len()..]
+    } else {
+        let pos = buf.find("\"args\"")?;
+        &buf[pos + "\"args\"".len()..]
+    };
+    let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
+    if !after_colon.starts_with('{') && !after_colon.starts_with('[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let bytes = after_colon.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&after_colon[..=i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    if final_flush {
+        Some(after_colon)
+    } else if esc {
+        // Hold back a dangling backslash escape until the next token arrives.
+        let safe_end = after_colon.len().saturating_sub(1);
+        Some(&after_colon[..safe_end])
+    } else {
+        Some(after_colon)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_tool_call_stream_emits_name_and_args_live_before_close() {
+        let mut stream = IncrementalToolCallStream::new(ToolFormat::Hermes);
+        let e1 = stream.push("Sure, calling: <tool_call>{\"name\":\"get_we");
+        assert_eq!(
+            e1,
+            vec![IncrementalToolEvent::Text("Sure, calling: ".to_owned())]
+        );
+
+        let e2 = stream.push("ather\",\"arguments\":{\"city\":\"San ");
+        assert!(
+            e2.iter().any(
+                |e| matches!(e, IncrementalToolEvent::CallStart { index: 0, name } if name == "get_weather")
+            ),
+            "expected CallStart before closing tag, got {e2:?}"
+        );
+        assert!(
+            e2.iter()
+                .any(|e| matches!(e, IncrementalToolEvent::CallArgDelta { index: 0, delta } if delta.contains("San"))),
+            "expected live CallArgDelta before closing tag, got {e2:?}"
+        );
+
+        let e3 = stream.push("Francisco\"}}</tool_call> done!");
+        assert!(
+            e3.iter().any(
+                |e| matches!(e, IncrementalToolEvent::CallArgDelta { index: 0, delta } if delta.contains("Francisco"))
+            ),
+            "expected remaining argument delta, got {e3:?}"
+        );
+        assert!(e3.contains(&IncrementalToolEvent::CallEnd { index: 0 }));
+        assert!(e3.contains(&IncrementalToolEvent::Text(" done!".to_owned())));
+        assert!(stream.finish().is_empty());
+    }
 }

@@ -19,6 +19,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::response::sse::Event;
@@ -30,40 +31,157 @@ use serde_json::{Map, Value, json};
 
 const MAX_CACHED_RESPONSES: usize = 256;
 const MAX_TRACKED_TENANTS: usize = 256;
+/// Global RAM ceiling across all tenants for cached `previous_response_id` conversations (256 MiB).
+pub const DEFAULT_MAX_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Default expiration time for cached `previous_response_id` conversations (1 hour).
+pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(3600);
 
 /// Maximum number of concurrent `/v1/responses` WebSocket connections.
 pub const MAX_CONCURRENT_WS_CONNECTIONS: usize = 64;
 
 /// Idle read timeout per WebSocket connection on `GET /v1/responses`.
-const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn estimate_message_bytes(msg: &ChatMessage) -> usize {
+    let mut bytes = std::mem::size_of::<ChatMessage>()
+        + msg.role.len()
+        + msg.content.len()
+        + msg.reasoning_content.as_deref().map_or(0, str::len)
+        + msg.tool_call_id.as_deref().map_or(0, str::len);
+    if let Some(ref calls) = msg.tool_calls {
+        for call in calls {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<ToolCall>())
+                .saturating_add(call.id.as_deref().map_or(0, str::len))
+                .saturating_add(call.tool_type.len())
+                .saturating_add(call.function.name.len())
+                .saturating_add(estimate_json_bytes(&call.function.arguments));
+        }
+    }
+    if let Some(ref parts) = msg.parts {
+        for part in parts {
+            bytes = bytes.saturating_add(estimate_json_bytes(part));
+        }
+    }
+    bytes
+}
+
+fn estimate_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len(),
+        Value::Array(items) => items.iter().map(estimate_json_bytes).sum(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(estimate_json_bytes(v)))
+            .sum(),
+    }
+}
+
+fn estimate_conversation_bytes(conversation: &[ChatMessage]) -> usize {
+    conversation.iter().fold(0usize, |acc, m| {
+        acc.saturating_add(estimate_message_bytes(m))
+    })
+}
+
+struct CachedConversation {
+    messages: Vec<ChatMessage>,
+    approx_bytes: usize,
+    inserted_at: Instant,
+}
 
 #[derive(Default)]
 struct TenantHistory {
     order: VecDeque<String>,
-    entries: HashMap<String, Vec<ChatMessage>>,
+    entries: HashMap<String, CachedConversation>,
 }
 
 impl TenantHistory {
-    fn insert(&mut self, id: String, conversation: Vec<ChatMessage>) {
-        if !self.entries.contains_key(&id) {
-            while self.order.len() >= MAX_CACHED_RESPONSES {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.entries.remove(&oldest);
-                }
+    fn evict_expired(&mut self, now: Instant, ttl: Duration) -> usize {
+        let mut freed = 0usize;
+        self.order.retain(|id| {
+            let expired = self
+                .entries
+                .get(id)
+                .is_some_and(|e| now.saturating_duration_since(e.inserted_at) >= ttl);
+            if expired && let Some(removed) = self.entries.remove(id) {
+                freed = freed.saturating_add(removed.approx_bytes);
+                false
+            } else {
+                self.entries.contains_key(id)
             }
-            self.order.push_back(id.clone());
+        });
+        freed
+    }
+
+    fn pop_oldest(&mut self) -> Option<usize> {
+        while let Some(oldest) = self.order.pop_front() {
+            if let Some(removed) = self.entries.remove(&oldest) {
+                return Some(removed.approx_bytes);
+            }
         }
-        self.entries.insert(id, conversation);
+        None
+    }
+
+    fn insert(
+        &mut self,
+        id: String,
+        messages: Vec<ChatMessage>,
+        approx_bytes: usize,
+        now: Instant,
+    ) -> isize {
+        let mut delta: isize = approx_bytes as isize;
+        if let Some(prev) = self.entries.remove(&id) {
+            delta -= prev.approx_bytes as isize;
+            self.order.retain(|existing| existing != &id);
+        }
+        while self.order.len() >= MAX_CACHED_RESPONSES {
+            if let Some(freed) = self.pop_oldest() {
+                delta -= freed as isize;
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(id.clone());
+        self.entries.insert(
+            id,
+            CachedConversation {
+                messages,
+                approx_bytes,
+                inserted_at: now,
+            },
+        );
+        delta
     }
 }
 
-#[derive(Default)]
 struct MultiTenantResponseCache {
     tenant_order: VecDeque<[u8; 32]>,
     tenants: HashMap<[u8; 32], TenantHistory>,
+    total_bytes: usize,
+    max_bytes: usize,
+    ttl: Duration,
+}
+
+impl Default for MultiTenantResponseCache {
+    fn default() -> Self {
+        Self::with_limits(DEFAULT_MAX_CACHE_BYTES, DEFAULT_CACHE_TTL)
+    }
 }
 
 impl MultiTenantResponseCache {
+    fn with_limits(max_bytes: usize, ttl: Duration) -> Self {
+        Self {
+            tenant_order: VecDeque::new(),
+            tenants: HashMap::new(),
+            total_bytes: 0,
+            max_bytes,
+            ttl,
+        }
+    }
+
     fn touch_tenant(&mut self, tenant: [u8; 32]) {
         if let Some(pos) = self.tenant_order.iter().position(|t| *t == tenant) {
             self.tenant_order.remove(pos);
@@ -71,23 +189,92 @@ impl MultiTenantResponseCache {
         self.tenant_order.push_back(tenant);
     }
 
-    fn get(&self, tenant: &[u8; 32], id: &str) -> Option<Vec<ChatMessage>> {
-        self.tenants.get(tenant)?.entries.get(id).cloned()
+    fn evict_expired(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        let mut empty_tenants = Vec::new();
+        for (&tenant, history) in &mut self.tenants {
+            let freed = history.evict_expired(now, ttl);
+            self.total_bytes = self.total_bytes.saturating_sub(freed);
+            if history.entries.is_empty() {
+                empty_tenants.push(tenant);
+            }
+        }
+        for tenant in empty_tenants {
+            self.tenants.remove(&tenant);
+            self.tenant_order.retain(|t| *t != tenant);
+        }
+    }
+
+    fn get(&mut self, tenant: &[u8; 32], id: &str) -> Option<Vec<ChatMessage>> {
+        let now = Instant::now();
+        let ttl = self.ttl;
+        let history = self.tenants.get_mut(tenant)?;
+        let entry = history.entries.get(id)?;
+        if now.saturating_duration_since(entry.inserted_at) >= ttl {
+            if let Some(removed) = history.entries.remove(id) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                history.order.retain(|k| k != id);
+            }
+            if history.entries.is_empty() {
+                self.tenants.remove(tenant);
+                self.tenant_order.retain(|t| t != tenant);
+            }
+            return None;
+        }
+        Some(entry.messages.clone())
     }
 
     fn insert(&mut self, tenant: [u8; 32], id: String, conversation: Vec<ChatMessage>) {
+        let now = Instant::now();
+        self.evict_expired(now);
+        let approx_bytes = estimate_conversation_bytes(&conversation);
+        if self.max_bytes == 0 || approx_bytes > self.max_bytes {
+            return;
+        }
         if !self.tenants.contains_key(&tenant) {
             while self.tenant_order.len() >= MAX_TRACKED_TENANTS {
-                if let Some(oldest_tenant) = self.tenant_order.pop_front() {
-                    self.tenants.remove(&oldest_tenant);
+                if let Some(oldest_tenant) = self.tenant_order.pop_front()
+                    && let Some(removed) = self.tenants.remove(&oldest_tenant)
+                {
+                    let freed: usize = removed
+                        .entries
+                        .values()
+                        .fold(0usize, |acc, e| acc.saturating_add(e.approx_bytes));
+                    self.total_bytes = self.total_bytes.saturating_sub(freed);
                 }
             }
         }
         self.touch_tenant(tenant);
-        self.tenants
-            .entry(tenant)
-            .or_default()
-            .insert(id, conversation);
+        let delta =
+            self.tenants
+                .entry(tenant)
+                .or_default()
+                .insert(id, conversation, approx_bytes, now);
+        if delta >= 0 {
+            self.total_bytes = self.total_bytes.saturating_add(delta as usize);
+        } else {
+            self.total_bytes = self.total_bytes.saturating_sub(delta.unsigned_abs());
+        }
+        while self.total_bytes > self.max_bytes {
+            let Some(&oldest_tenant) = self.tenant_order.front() else {
+                self.total_bytes = 0;
+                break;
+            };
+            let Some(history) = self.tenants.get_mut(&oldest_tenant) else {
+                self.tenant_order.pop_front();
+                continue;
+            };
+            if let Some(freed) = history.pop_oldest() {
+                self.total_bytes = self.total_bytes.saturating_sub(freed);
+                if history.entries.is_empty() {
+                    self.tenants.remove(&oldest_tenant);
+                    self.tenant_order.pop_front();
+                }
+            } else {
+                self.tenants.remove(&oldest_tenant);
+                self.tenant_order.pop_front();
+            }
+        }
     }
 }
 
@@ -97,16 +284,32 @@ impl MultiTenantResponseCache {
 ///
 /// Entries are partitioned by the caller's SHA-256 API-key hash (or
 /// [`crate::auth_scope::ANONYMOUS_KEY_HASH`] on unauthenticated listeners) so
-/// one tenant can neither read nor evict another tenant's response history.
+/// one tenant can neither read nor evict another tenant's response history, and
+/// bounded by a global byte budget + TTL to prevent RAM exhaustion.
 #[derive(Default)]
 pub struct ResponseHistory {
     cache: Mutex<MultiTenantResponseCache>,
 }
 
 impl ResponseHistory {
+    /// Construct a cache with explicit global RAM byte budget and entry TTL.
+    pub fn with_limits(max_bytes: usize, ttl: Duration) -> Self {
+        Self {
+            cache: Mutex::new(MultiTenantResponseCache::with_limits(max_bytes, ttl)),
+        }
+    }
+
+    /// Current approximate RAM bytes occupied across all tenants.
+    pub fn total_bytes(&self) -> usize {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_bytes
+    }
+
     /// Retrieve a stored conversation scoped to `tenant_key_hash`.
     pub fn get_for_tenant(&self, tenant_key_hash: &[u8; 32], id: &str) -> Option<Vec<ChatMessage>> {
-        let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(tenant_key_hash, id)
     }
 
@@ -1113,6 +1316,22 @@ where
                             }
                         }
                         crate::websocket::Opcode::Pong => {}
+                        crate::websocket::Opcode::Text | crate::websocket::Opcode::Binary => {
+                            let err = json!({
+                                "type": "error",
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "code": "response_in_progress",
+                                    "message": "cannot submit a new request while a response stream is in progress",
+                                }
+                            });
+                            if crate::websocket::write_text(writer, &err.to_string())
+                                .await
+                                .is_err()
+                            {
+                                return WsLoopAction::Break;
+                            }
+                        }
                         _ => {}
                     },
                     Some(Err(crate::websocket::WsError::Protocol { code, reason })) => {
@@ -1301,7 +1520,20 @@ async fn prepare_responses_run(
             })?;
         messages.extend(history);
     }
-    messages.extend(input_messages(req.instructions.as_deref(), &req.input)?);
+    let new_messages = input_messages(req.instructions.as_deref(), &req.input)?;
+    if let Some(first_new) = new_messages.first()
+        && first_new.role == "system"
+        && let Some(first_prev) = messages.first_mut()
+        && first_prev.role == "system"
+    {
+        // Replace the prior system instructions rather than injecting a
+        // duplicate mid-conversation `system` message when chaining
+        // `previous_response_id` with updated `instructions`.
+        *first_prev = first_new.clone();
+        messages.extend(new_messages.into_iter().skip(1));
+    } else {
+        messages.extend(new_messages);
+    }
     let tools = function_tools(req.tools.as_deref().unwrap_or_default())?;
     let plan = tool_plan(&req, tools, engine.tool_format())?;
     let format = response_format(req.text.as_ref())?;
@@ -1800,5 +2032,31 @@ mod tests {
             .expect("response persisted when store=true");
         assert_eq!(stored.len(), 2);
         assert_eq!(stored[1].content, "persisted");
+    }
+
+    #[test]
+    fn response_history_enforces_byte_budget_and_ttl() {
+        let history = ResponseHistory::with_limits(512, Duration::from_secs(60));
+        let tenant = [7u8; 32];
+        let mk = |fill: usize| vec![ChatMessage::text("user", "x".repeat(fill))];
+
+        history.insert_for_tenant(tenant, "r1".into(), mk(180));
+        history.insert_for_tenant(tenant, "r2".into(), mk(180));
+        assert!(history.total_bytes() <= 512);
+        // Inserting a third entry must evict the oldest to honor the byte cap.
+        history.insert_for_tenant(tenant, "r3".into(), mk(180));
+        assert!(history.total_bytes() <= 512);
+        assert!(history.get_for_tenant(&tenant, "r1").is_none());
+        assert!(history.get_for_tenant(&tenant, "r3").is_some());
+        // Single entry exceeding max_bytes is rejected without OOMing.
+        history.insert_for_tenant(tenant, "huge".into(), mk(2048));
+        assert!(history.get_for_tenant(&tenant, "huge").is_none());
+
+        // TTL expiry removes stale entries.
+        let expiring = ResponseHistory::with_limits(4096, Duration::from_millis(1));
+        expiring.insert_for_tenant(tenant, "old".into(), mk(16));
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(expiring.get_for_tenant(&tenant, "old").is_none());
+        assert_eq!(expiring.total_bytes(), 0);
     }
 }

@@ -345,13 +345,42 @@ impl InferenceEngine {
         }
     }
 
-    /// Clear every entry from both RAM and SSD prefix caches, returning
+    /// Clear every entry from both legacy (`PrefixCache`) and unified paged
+    /// (`PagedPrefixStore`) RAM and SSD prefix caches, returning
     /// `(ram_entries_cleared, disk_entries_cleared)`.
     pub fn flush_prefix_cache(&self) -> (usize, usize) {
-        match self.prefix_cache.lock() {
+        let (mut ram, mut disk) = match self.prefix_cache.lock() {
             Ok(mut pc) => pc.flush(),
             Err(_) => (0, 0),
+        };
+        if let Ok(mut guard) = self.paged_prefix.lock()
+            && let Some(store) = guard.as_mut()
+        {
+            let before = store.stats();
+            store.flush();
+            ram = ram.saturating_add(before.ram_blocks_resident);
+            disk = disk.saturating_add(before.ssd_blocks_indexed);
         }
+        (ram, disk)
+    }
+
+    /// Clear RAM tiers of both legacy and paged prefix caches under memory
+    /// pressure, returning approximate bytes freed from the legacy RAM cache.
+    pub fn shrink_prefix_cache_ram(&self, target_bytes: usize) -> usize {
+        let mut freed = 0usize;
+        if let Ok(mut pc) = self.prefix_cache.lock() {
+            let before = pc.bytes();
+            if before > target_bytes {
+                pc.clear();
+                freed = freed.saturating_add(before.saturating_sub(pc.bytes()));
+            }
+        }
+        if let Ok(mut guard) = self.paged_prefix.lock()
+            && let Some(store) = guard.as_mut()
+        {
+            store.flush();
+        }
+        freed
     }
 
     /// Requests waiting for the model: queued behind the one it is running,
@@ -551,6 +580,11 @@ impl InferenceEngine {
         }
         let tokenizer = Arc::clone(&self.tokenizer);
         let prefix_cache = Arc::clone(&self.prefix_cache);
+        let paged_prefix_handle = self
+            .paged_prefix
+            .lock()
+            .ok()
+            .and_then(|g| g.is_some().then(|| Arc::clone(&self.paged_prefix)));
         let per_slot_decode = batcher_config.per_slot_decode;
         let depth = batcher_config.max_queue_depth;
         if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&depth) {
@@ -568,6 +602,7 @@ impl InferenceEngine {
                     Some(tokenizer),
                     Some(prefix_cache),
                 );
+                let _ = paged_prefix_handle;
                 // A hybrid model's slots each carry their own recurrent
                 // state, cached alongside their KV snapshots. Otherwise a model with a
                 // fused decode forward decodes its requests together, when
@@ -629,12 +664,39 @@ impl InferenceEngine {
         self.generate_batched_with_salt(input_ids, params, 0)
     }
 
+    /// Run a batched text request carrying `cache_why` / `cached_tokens`
+    /// observer slots from a [`PreparedPrompt`].
+    pub fn generate_batched_prompt(
+        &self,
+        prompt: &PreparedPrompt,
+        params: SamplingParams,
+    ) -> ServeResult<tokio::sync::mpsc::Receiver<TokenEvent>> {
+        self.generate_batched_inner(
+            &prompt.input_ids,
+            params,
+            prompt.cache_salt(),
+            prompt.cache_why.clone(),
+            prompt.cached_tokens_slot(),
+        )
+    }
+
     /// Run a batched text request with an isolated prefix-cache namespace.
     pub fn generate_batched_with_salt(
         &self,
         input_ids: &[u32],
         params: SamplingParams,
         cache_salt: u64,
+    ) -> ServeResult<tokio::sync::mpsc::Receiver<TokenEvent>> {
+        self.generate_batched_inner(input_ids, params, cache_salt, None, None)
+    }
+
+    fn generate_batched_inner(
+        &self,
+        input_ids: &[u32],
+        params: SamplingParams,
+        cache_salt: u64,
+        cache_why: Option<Arc<std::sync::atomic::AtomicU8>>,
+        cached_tokens: Option<Arc<std::sync::atomic::AtomicUsize>>,
     ) -> ServeResult<tokio::sync::mpsc::Receiver<TokenEvent>> {
         Self::validate_params(&params, self.max_seq_len)?;
         if input_ids.is_empty() {
@@ -702,7 +764,8 @@ impl InferenceEngine {
             media_digest: None,
             adapter: params.adapter,
             cache_salt,
-            cache_why: None,
+            cache_why,
+            cached_tokens,
         };
         let slot_budget = params.thinking_budget.map(|budget| {
             crate::structured::ThinkingBudget::new(&self.tokenizer, input_ids, budget)
@@ -745,6 +808,11 @@ impl InferenceEngine {
                         );
                         if let Ok(slot) = &res {
                             pump.track_wait(*slot, permit, submitted);
+                            pump.attach_cache_observers(
+                                *slot,
+                                request.cache_why.clone(),
+                                request.cached_tokens.clone(),
+                            );
                         }
                         if let (Ok(slot), Some(budget)) = (&res, slot_budget) {
                             pump.set_thinking_budget(*slot, budget);
@@ -857,6 +925,21 @@ impl InferenceEngine {
     /// quantization, vision/thinking capabilities, load duration).
     pub fn model_metadata(&self) -> &ModelMetadata {
         &self.model_meta
+    }
+
+    /// Whether a remote disaggregated prefill server is configured.
+    pub fn has_disaggregated_prefill(&self) -> bool {
+        #[cfg(feature = "distributed")]
+        {
+            self.disaggregated_prefill
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_some())
+        }
+        #[cfg(not(feature = "distributed"))]
+        {
+            false
+        }
     }
 
     /// Configure a remote disaggregated prefill server (`--disaggregated-role decode`).
