@@ -287,9 +287,10 @@ impl InferenceEngine {
                     // out of its real tokens' reach.
                     let padding_mask = encoder.then_some(&mask);
                     let hidden = state
-                        .model
-                        .forward_hidden(&ids, padding_mask)
-                        .map_err(ServeError::Model)?;
+                        .adapters
+                        .with_adapter_batch(adapter.as_deref(), batch, || {
+                            state.model.forward_hidden(&ids, padding_mask)
+                        })?;
                     // Prompts condition the transformer, but some checkpoints
                     // explicitly exclude them from the subsequent reduction.
                     let pool_mask = if tokenized.iter().any(|(_, n)| *n > 0) {
@@ -410,14 +411,15 @@ impl InferenceEngine {
                         let ids_i32: Vec<i32> = chunk_tokens.iter().map(|&t| t as i32).collect();
                         let ids = Array::from_slice(&ids_i32, &[1, ids_i32.len() as i32]);
                         let logits = state
-                            .model
-                            .forward_with_hybrid_cache(
-                                &ids,
-                                None,
-                                Some(&mut cache),
-                                mamba.as_mut(),
-                            )
-                            .map_err(ServeError::Model)?;
+                            .adapters
+                            .with_adapter_batch(None, 1, || {
+                                state.model.forward_with_hybrid_cache(
+                                    &ids,
+                                    None,
+                                    Some(&mut cache),
+                                    mamba.as_mut(),
+                                )
+                            })?;
                         logits.try_eval().map_err(|e| {
                             ServeError::Model(pmetal_runtime::compat::Exception::custom(
                                 e.to_string(),

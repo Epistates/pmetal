@@ -82,6 +82,10 @@ use tokio::sync::mpsc;
 struct SlotRecord {
     waiting: Option<tokio::sync::OwnedSemaphorePermit>,
     cache_salt: u64,
+    /// Multi-LoRA adapter id (`0` = base model).
+    adapter_id: u32,
+    /// Adapter revision UUID mixed into prefix-cache salt / paged namespace.
+    adapter_rev: Option<uuid::Uuid>,
     tx: mpsc::Sender<TokenEvent>,
     /// Current decoded token used as the next decode input.
     current_token: Option<u32>,
@@ -265,20 +269,32 @@ impl ContinuousPump {
 
     /// Decode the requests together as one fused `[N, 1]` forward over a
     /// shared KV cache, for a model whose [`SlotForward::forward_batched`] is
-    /// implemented and whose cache is a plain dense one. A request prefills
-    /// on a cache of its own and moves into the shared one when its prefill
-    /// ends.
+    /// implemented and whose cache satisfies
+    /// [`KVCacheConfig::supports_fused_batch`] (`Standard`, `Quantized`,
+    /// `AsymmetricQuantized`, or `TurboQuant`). A request prefills on a cache
+    /// of its own and moves into the shared one when its prefill ends.
     ///
     /// # Errors
     /// For a hybrid pump, or a cache configuration the fused cache does not
     /// take (see [`FusedBatchKVCache::new`]).
     pub fn enable_fused_decode(&mut self) -> Result<(), Exception> {
+        if !self.cache_config.supports_fused_batch() {
+            return Err(Exception::custom(format!(
+                "fused decode requires a uniform full-history cache (Standard, Quantized, AsymmetricQuantized, or TurboQuant), got {:?}",
+                self.cache_config.mode
+            )));
+        }
         let fused =
             FusedBatchKVCache::new(self.cache_config.clone(), self.batcher.config().max_slots)?;
         self.state.enable_fused_cache(fused)?;
         // The batch's K/V is one padded buffer; admission has to charge it so.
         self.batcher.pad_rows(ROW_STEP);
         Ok(())
+    }
+
+    /// Whether any active or queued slot is bound to `adapter_id`.
+    pub fn has_active_adapter(&self, adapter_id: u32) -> bool {
+        self.records.values().any(|r| r.adapter_id == adapter_id)
     }
 
     /// Whether the decoding requests share a fused KV cache.
@@ -362,6 +378,26 @@ impl ContinuousPump {
         tx: mpsc::Sender<TokenEvent>,
         cache_salt: u64,
     ) -> Result<SlotId, EnqueueError> {
+        self.enqueue_in_namespace_with_adapter(
+            prompt, params, gen_config, constraint, tx, cache_salt, 0, None,
+        )
+    }
+
+    /// Enqueue a request bound to a specific multi-LoRA slot (`adapter_id == 0`
+    /// for base model) and revision UUID so its prefix cache entries stay
+    /// isolated without invalidating other adapters or base slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_in_namespace_with_adapter(
+        &mut self,
+        prompt: Vec<u32>,
+        params: SlotParams,
+        gen_config: GenerationConfig,
+        constraint: Option<Constraint>,
+        tx: mpsc::Sender<TokenEvent>,
+        cache_salt: u64,
+        adapter_id: u32,
+        adapter_rev: Option<uuid::Uuid>,
+    ) -> Result<SlotId, EnqueueError> {
         let needed = Self::events_capacity(&params);
         if tx.max_capacity() < needed {
             return Err(EnqueueError::ChannelTooSmall {
@@ -373,6 +409,9 @@ impl ContinuousPump {
         let stop_tokens = params.stop_tokens.clone();
         let stop_sequences = params.stop_sequences.clone();
         let logprobs_top_n = params.logprobs_top_n;
+        let effective_salt = crate::adapters::effective_cache_salt(cache_salt, adapter_rev);
+        let effective_paged_ns =
+            crate::adapters::paged_namespace_for(&self.paged_namespace, adapter_rev);
 
         let mut prefix_seed = None;
         let mut state_seed = None;
@@ -384,9 +423,9 @@ impl ContinuousPump {
             && let Some(paged_arc) = self.paged_prefix.as_ref()
             && let Ok(mut guard) = paged_arc.lock()
         {
-            let salt_bytes = (cache_salt != 0).then(|| cache_salt.to_le_bytes());
+            let salt_bytes = (effective_salt != 0).then(|| effective_salt.to_le_bytes());
             let key = PagedPrefixKey {
-                namespace: &self.paged_namespace,
+                namespace: &effective_paged_ns,
                 cache_salt: salt_bytes.as_ref().map(<[u8; 8]>::as_slice),
                 media_digest: None,
                 tokens: &prompt,
@@ -424,7 +463,7 @@ impl ContinuousPump {
                     &prompt,
                     &self.cache_config,
                     expected_mamba_layers,
-                    cache_salt,
+                    effective_salt,
                 ) {
                     // An entry of the other kind (with recurrent state for a
                     // model without, or the reverse) is not this model's.
@@ -471,6 +510,8 @@ impl ContinuousPump {
             SlotRecord {
                 waiting: None,
                 cache_salt,
+                adapter_id,
+                adapter_rev,
                 tx,
                 current_token: None,
                 start: Instant::now(),
@@ -919,7 +960,9 @@ impl ContinuousPump {
         if let Some(constraint) = rec.and_then(|r| r.constraint.as_ref()) {
             sampler = sampler.with_processor(constraint.processor());
         }
+        let adapter_id = rec.map_or(0, |r| r.adapter_id);
         self.state.admit_sampler(slot, sampler)?;
+        self.state.set_slot_adapter_id(slot, adapter_id);
         let prefix_seed = self
             .records
             .get_mut(&slot)
@@ -942,13 +985,24 @@ impl ContinuousPump {
             return;
         };
         let prompt = rec.prompt.clone();
-        let cache_salt = rec.cache_salt;
+        let effective_salt =
+            crate::adapters::effective_cache_salt(rec.cache_salt, rec.adapter_rev);
+        let adapter_rev = rec.adapter_rev;
         let prefix_hit_len = rec.prefix_hit_len;
         if !self.state.has_recurrent_state()
             && self.cache_config.is_full_dense()
             && self.paged_prefix.is_some()
         {
-            let salt_bytes = (cache_salt != 0).then(|| cache_salt.to_le_bytes());
+            let prev_ns = if adapter_rev.is_some() {
+                let ns = crate::adapters::paged_namespace_for(&self.paged_namespace, adapter_rev);
+                let prev = self.paged_namespace.clone();
+                self.state
+                    .set_paged_prefix(self.paged_prefix.clone(), ns);
+                Some(prev)
+            } else {
+                None
+            };
+            let salt_bytes = (effective_salt != 0).then(|| effective_salt.to_le_bytes());
             if let Err(e) = self.state.save_paged_prefix(
                 slot,
                 &prompt,
@@ -959,6 +1013,10 @@ impl ContinuousPump {
                     error = %e,
                     "skipping paged prefix-cache save failure"
                 );
+            }
+            if let Some(prev) = prev_ns {
+                self.state
+                    .set_paged_prefix(self.paged_prefix.clone(), prev);
             }
         }
         let Some(prefix_cache) = self.prefix_cache.as_ref() else {
@@ -977,7 +1035,7 @@ impl ContinuousPump {
                 if let Some(mc) = state.as_deref() {
                     mc.eval();
                 }
-                guard.insert_with_state_and_salt(&prompt, cache, state.as_deref(), cache_salt);
+                guard.insert_with_state_and_salt(&prompt, cache, state.as_deref(), effective_salt);
                 if prefix_hit_len > 0 {
                     tracing::debug!(
                         target: "pmetal_serve::continuous_pump",
@@ -2277,5 +2335,26 @@ mod tests {
             }
         }
         assert!(bad_err, "failing slot must receive Error");
+    }
+
+    #[test]
+    fn enable_fused_decode_accepts_quantized_and_turboquant_caches() {
+        let base = KVCacheConfig::new(2, 512, 4, 64);
+        for cfg in [
+            base.clone(),
+            base.clone().with_quantized(8, 32),
+            base.clone().with_quantized(4, 32),
+            base.clone().with_asymmetric_quantized(8, 4, 32),
+            base.clone().with_turboquant(4, 4),
+        ] {
+            let mut pump = ContinuousPump::new(BatcherConfig::default(), cfg, None);
+            pump.enable_fused_decode()
+                .expect("supports_fused_batch cache must enable fused decode");
+            assert!(pump.decodes_fused());
+        }
+        let sliding = base.with_sliding_window(64);
+        let mut pump = ContinuousPump::new(BatcherConfig::default(), sliding, None);
+        assert!(pump.enable_fused_decode().is_err());
+        assert!(!pump.decodes_fused());
     }
 }

@@ -344,7 +344,6 @@ fn xlm_router(labels: Value, bias: &[f32]) -> (axum::Router, tempfile::TempDir) 
         DynamicModel, architectures::encoder::EncoderModel, loader::encoder_checkpoint_tensors,
     };
     use pmetal_runtime::compat::Array;
-    use tokenizers_legacy::processors::roberta::RobertaProcessing;
 
     let dir = tempfile::tempdir().unwrap();
     // Ten position rows with pad=1 leave room for eight real tokens.
@@ -379,17 +378,36 @@ fn xlm_router(labels: Value, bias: &[f32]) -> (axum::Router, tempfile::TempDir) 
         &entries,
     )
     .unwrap();
-    let tokenizer = pmetal_data::tokenizer::testing::word_level(
-        &["[UNK]", "<pad>", "query", "one", "two", "<s>", "</s>"],
-        &[],
-    );
-    let mut raw = tokenizer.inner().legacy().unwrap().clone();
-    raw.with_post_processor(Some(RobertaProcessing::new(
-        ("</s>".into(), 6),
-        ("<s>".into(), 5),
-    )));
-    let tokenizer =
-        pmetal_data::Tokenizer::from_bytes(raw.to_string(false).unwrap().as_bytes()).unwrap();
+    let tokenizer = pmetal_data::Tokenizer::from_bytes(
+        br#"{
+            "version": "1.0",
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "WhitespaceSplit"},
+            "post_processor": {
+                "type": "RobertaProcessing",
+                "sep": ["</s>", 6],
+                "cls": ["<s>", 5],
+                "trim_offsets": true,
+                "add_prefix_space": true
+            },
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "[UNK]": 0,
+                    "<pad>": 1,
+                    "query": 2,
+                    "one": 3,
+                    "two": 4,
+                    "<s>": 5,
+                    "</s>": 6
+                },
+                "unk_token": "[UNK]"
+            }
+        }"#,
+    )
+    .unwrap();
     let path = dir.path().to_path_buf();
     let engine = pmetal_serve::InferenceEngine::new_with_backend(
         move || Ok(DynamicModel::load(&path)?),

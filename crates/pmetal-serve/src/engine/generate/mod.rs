@@ -21,11 +21,21 @@ impl InferenceEngine {
             return Err(ServeError::BadRequest("the prompt is empty".into()));
         }
         state.flush_pending_decode();
-        state.activate_adapter(
+        let (adapter_id, adapter_rev) = state.activate_adapter_with_binding(
             request.adapter.as_deref(),
             &ctx.prefix_cache,
             &ctx.active_adapter,
         )?;
+        let multi_lora_active = state.adapters.is_multi_lora_active();
+        let effective_salt =
+            crate::adapters::effective_cache_salt(request.cache_salt, adapter_rev);
+        let lora_batch = multi_lora_active.then(|| {
+            if adapter_id == 0 {
+                pmetal_runtime::compat::multi_lora::ActiveLoraBatch::all_base(1)
+            } else {
+                pmetal_runtime::compat::multi_lora::ActiveLoraBatch::homogeneous(1, adapter_id)
+            }
+        });
         let start = Instant::now();
         let media = match request.media.as_deref() {
             Some(media) => Some(Self::media_forward(
@@ -46,7 +56,16 @@ impl InferenceEngine {
             && request.logprobs_top_n.is_none()
             && request.prompt_logprobs_top_n.is_none()
         {
-            return Self::generate_speculatively(state, ctx, request, start, on_token);
+            let mut spec_req = request;
+            spec_req.cache_salt = effective_salt;
+            return match lora_batch.as_ref() {
+                Some(batch) => pmetal_runtime::compat::multi_lora::with_lora_batch(batch, || {
+                    Self::generate_speculatively(state, ctx, spec_req, start, on_token)
+                        .map_err(|e| pmetal_runtime::compat::Exception::custom(e.to_string()))
+                })
+                .map_err(|e| ServeError::Internal(e.to_string())),
+                None => Self::generate_speculatively(state, ctx, spec_req, start, on_token),
+            };
         }
         let model = &mut state.model;
         let (mut cache, mut mamba_cache) =
@@ -68,32 +87,46 @@ impl InferenceEngine {
         if let Some(constraint) = &request.constraint {
             sampler = sampler.with_processor(constraint.processor());
         }
-        let run = Self::run_async_decode(
-            model,
-            &mut cache,
-            &mut mamba_cache,
-            &mut sampler,
-            ctx.tokenizer.as_ref(),
-            &request.input_ids,
-            max_tokens,
-            &stop_tokens,
-            request.stop_sequences,
-            request.logprobs_top_n,
-            label_logits,
-            request.prompt_logprobs_top_n,
-            prefill_step_size,
-            Some(&ctx.prefix_cache),
-            Some(&ctx.paged_prefix),
-            Some(&ctx.paged_prefix_counters),
-            request.cache_salt,
-            request.media_digest,
-            request.cache_why.as_ref(),
-            request.cached_tokens.as_ref(),
-            media.as_ref(),
-            start,
-            on_prompt_logprobs,
-            on_token,
-        )?;
+        let paged_for_req = if adapter_rev.is_some() {
+            None
+        } else {
+            Some(&ctx.paged_prefix)
+        };
+        let run_decode = || {
+            Self::run_async_decode(
+                model,
+                &mut cache,
+                &mut mamba_cache,
+                &mut sampler,
+                ctx.tokenizer.as_ref(),
+                &request.input_ids,
+                max_tokens,
+                &stop_tokens,
+                request.stop_sequences,
+                request.logprobs_top_n,
+                label_logits,
+                request.prompt_logprobs_top_n,
+                prefill_step_size,
+                Some(&ctx.prefix_cache),
+                paged_for_req,
+                Some(&ctx.paged_prefix_counters),
+                effective_salt,
+                request.media_digest,
+                request.cache_why.as_ref(),
+                request.cached_tokens.as_ref(),
+                media.as_ref(),
+                start,
+                on_prompt_logprobs,
+                on_token,
+            )
+        };
+        let run = match lora_batch.as_ref() {
+            Some(batch) => pmetal_runtime::compat::multi_lora::with_lora_batch(batch, || {
+                run_decode().map_err(|e| pmetal_runtime::compat::Exception::custom(e.to_string()))
+            })
+            .map_err(|e| ServeError::Internal(e.to_string()))?,
+            None => run_decode()?,
+        };
         Ok((run, start))
     }
 

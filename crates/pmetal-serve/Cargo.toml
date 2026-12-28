@@ -16,7 +16,7 @@ categories = ["web-programming::http-server", "science"]
 default = ["distributed", "speech", "image", "music", "video"]
 # Cluster RDMA probing, placement previews, version-mismatch diagnostics, and
 # disaggregated prefill/decode KV streaming.
-distributed = ["dep:pmetal-distributed"]
+distributed = ["dep:pmetal-distributed", "pmetal-distributed/tensor-parallel"]
 # Audio endpoints (`/v1/audio/speech`, `/v1/audio/transcriptions`) via Qwen3-TTS/ASR.
 speech = ["dep:pmetal-speech", "dep:pmetal-vocoder"]
 # Image super-resolution (`/v1/images/upscale`) via Kandinsky ImageSR 2.0.
@@ -67,7 +67,6 @@ image = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
-tokenizers-legacy = { workspace = true }
 # Fail every test at the bridge op that throws (pmetal-runtime `strict-errors`).
 pmetal-runtime = { workspace = true, features = ["strict-errors"] }
 tokio = { workspace = true, features = ["io-util"] }
