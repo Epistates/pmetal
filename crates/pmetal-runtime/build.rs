@@ -63,20 +63,14 @@ fn emit_mlx_rpath(path: &str) {
     println!("cargo:rustc-link-arg=-Wl,-rpath,{path}");
 }
 
-/// Rewrite the `LC_ID_DYLIB` install name of a Mach-O dylib to an absolute
-/// path so downstream binaries record that absolute path in their
-/// `LC_LOAD_DYLIB` and dyld resolves without any `@rpath` / `DYLD_*` help.
-///
-/// Cargo's `cargo:rustc-link-arg=-Wl,-rpath,…` applies only to this crate's
-/// own artifacts — it does not propagate to downstream bins. Rewriting the
-/// dylib's own install name is the one setting that every dependent binary
-/// inherits.
+/// Rewrite the `LC_ID_DYLIB` install name of a Mach-O dylib to `install_name`
+/// and ad-hoc re-sign it so Apple Silicon dyld accepts the modified binary.
 ///
 /// A dylib that already carries the name is left alone. The build script
 /// watches the library it links (see `emit_link_inputs_rerun`), so rewriting
 /// it on every run would make every build rerun this script.
 #[cfg(target_os = "macos")]
-fn set_dylib_install_name(dylib: &std::path::Path) -> bool {
+fn set_dylib_install_name_to(dylib: &std::path::Path, install_name: &str) -> bool {
     if !dylib.exists() {
         return false;
     }
@@ -87,28 +81,72 @@ fn set_dylib_install_name(dylib: &std::path::Path) -> bool {
         .ok()
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
-    if current.is_some_and(|text| text.lines().nth(1) == Some(&*dylib.display().to_string())) {
+    if current.is_some_and(|text| text.lines().nth(1) == Some(install_name)) {
         return true;
     }
     let status = Command::new("install_name_tool")
-        .args([
-            "-id",
-            &dylib.display().to_string(),
-            &dylib.display().to_string(),
-        ])
+        .args(["-id", install_name, &dylib.display().to_string()])
         .status();
     match status {
-        Ok(s) if s.success() => return true,
+        Ok(s) if s.success() => {
+            let _ = Command::new("codesign")
+                .args(["--force", "--sign", "-", &dylib.display().to_string()])
+                .status();
+            return true;
+        }
         Ok(s) => println!(
-            "cargo:warning=install_name_tool -id {} failed: {s}",
+            "cargo:warning=install_name_tool -id {install_name} {} failed: {s}",
             dylib.display()
         ),
         Err(e) => println!(
-            "cargo:warning=install_name_tool -id {} errored: {e}",
+            "cargo:warning=install_name_tool -id {install_name} {} errored: {e}",
             dylib.display()
         ),
     }
     false
+}
+
+/// Rewrite the `LC_ID_DYLIB` install name of a Mach-O dylib to its absolute
+/// path so downstream binaries record that absolute path in their
+/// `LC_LOAD_DYLIB` and dyld resolves without any `@rpath` / `DYLD_*` help.
+///
+/// Cargo's `cargo:rustc-link-arg=-Wl,-rpath,…` applies only to this crate's
+/// own artifacts — it does not propagate to downstream bins. Rewriting the
+/// dylib's own install name is the one setting that every dependent binary
+/// inherits.
+#[cfg(target_os = "macos")]
+fn set_dylib_install_name(dylib: &std::path::Path) -> bool {
+    set_dylib_install_name_to(dylib, &dylib.display().to_string())
+}
+
+/// Stage a relocatable copy of `src_dylib` inside `OUT_DIR/relocatable/` with
+/// `LC_ID_DYLIB` set to `@rpath/libmlx.dylib`, leaving the cached
+/// `PMETAL_MLX_PREFIX` copy completely untouched.
+#[cfg(target_os = "macos")]
+fn stage_relocatable_dylib(src_dylib: &Path) -> PathBuf {
+    let stage_dir =
+        PathBuf::from(env::var("OUT_DIR").expect("Cargo sets OUT_DIR")).join("relocatable");
+    std::fs::create_dir_all(&stage_dir).expect("Failed to create OUT_DIR/relocatable");
+    let dst = stage_dir.join(mlx_dylib_name());
+    let needs_copy = match (std::fs::metadata(src_dylib), std::fs::metadata(&dst)) {
+        (Ok(sm), Ok(dm)) => sm.len() != dm.len() || sm.modified().ok() > dm.modified().ok(),
+        _ => true,
+    };
+    if needs_copy {
+        std::fs::copy(src_dylib, &dst).unwrap_or_else(|e| {
+            panic!(
+                "Failed to stage relocatable {} -> {}: {e}",
+                src_dylib.display(),
+                dst.display()
+            )
+        });
+    }
+    assert!(
+        set_dylib_install_name_to(&dst, "@rpath/libmlx.dylib"),
+        "failed to stamp @rpath/libmlx.dylib install name on staged {}",
+        dst.display()
+    );
+    dst
 }
 
 /// Publish a key dependents read as `DEP_PMETAL_RUNTIME_<KEY>`.
@@ -463,17 +501,30 @@ fn run_cmake_build(scratch: Option<&Path>) -> PathBuf {
     config.build()
 }
 
+/// Whether `PMETAL_MLX_RELOCATABLE=1` was requested without an explicit
+/// `PMETAL_MLX_STATIC=1` override.
+fn mlx_relocatable_requested() -> bool {
+    let reloc = env::var("PMETAL_MLX_RELOCATABLE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let explicit_static =
+        env::var("PMETAL_MLX_STATIC").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    reloc && !explicit_static
+}
+
 /// Whether to link MLX statically. See the call site.
 ///
-/// Static unless `PMETAL_MLX_STATIC` says otherwise. A build with no say in
-/// the matter is a `cargo install pmetal` or a crate depending on this one,
-/// and a shared MLX there is a dylib whose install name points into a build
-/// directory that `cargo install` deletes. This repository's
-/// `.cargo/config.toml` sets `PMETAL_MLX_STATIC=0` for its own builds, where
-/// ~96 test binaries each linking a static MLX would not be viable. The same
-/// answer holds for debug and release.
+/// Static unless `PMETAL_MLX_STATIC` (or `PMETAL_MLX_RELOCATABLE=1`) says
+/// otherwise. A build with no say in the matter is a `cargo install pmetal` or
+/// a crate depending on this one, and a shared MLX there is a dylib whose
+/// install name points into a build directory that `cargo install` deletes.
+/// This repository's `.cargo/config.toml` sets `PMETAL_MLX_STATIC=0` for its
+/// own builds, where ~96 test binaries each linking a static MLX would not be
+/// viable. The same answer holds for debug and release.
 fn mlx_static_requested() -> bool {
-    env::var("PMETAL_MLX_STATIC").map_or(true, |v| v == "1" || v.eq_ignore_ascii_case("true"))
+    if let Ok(v) = env::var("PMETAL_MLX_STATIC") {
+        return v == "1" || v.eq_ignore_ascii_case("true");
+    }
+    !mlx_relocatable_requested()
 }
 
 /// Whether this build produces `libmlx.dylib` (else `libmlx.a`).
@@ -626,11 +677,14 @@ fn build_and_link() {
                 );
                 // Re-stamp the install name against the current cache path
                 // — safe if the cache was moved since the last build.
+                // In relocatable mode, never mutate the cached prefix copy.
                 #[cfg(target_os = "macos")]
-                assert!(
-                    !mlx_builds_shared() || set_dylib_install_name(&lib.join(mlx_dylib_name())),
-                    "cached MLX must have a stable install name"
-                );
+                if !mlx_relocatable_requested() {
+                    assert!(
+                        !mlx_builds_shared() || set_dylib_install_name(&lib.join(mlx_dylib_name())),
+                        "cached MLX must have a stable install name"
+                    );
+                }
                 (lib, inc)
             }
             None => {
@@ -743,12 +797,12 @@ fn build_and_link() {
     }
 
     // ── Link libmlx ──
-    println!(
-        "cargo:rustc-link-search=native={}",
-        mlx_lib_dir_built.display()
-    );
     // Link MLX — use PMETAL_MLX_LIB_DIR to override with an external libmlx.dylib.
     let mlx_lib_dir = if let Ok(mlx_dir) = env::var("PMETAL_MLX_LIB_DIR") {
+        println!(
+            "cargo:rustc-link-search=native={}",
+            mlx_lib_dir_built.display()
+        );
         println!("cargo:rustc-link-search=native={mlx_dir}");
         println!("cargo:rustc-link-lib=dylib=mlx");
         #[cfg(target_os = "macos")]
@@ -756,7 +810,42 @@ fn build_and_link() {
         println!("cargo:warning=Using external libmlx.dylib from {mlx_dir}");
         println!("cargo:rustc-env=PMETAL_RUNTIME_MLX_KIND=external");
         PathBuf::from(mlx_dir)
+    } else if mlx_builds_shared() && mlx_relocatable_requested() {
+        #[cfg(target_os = "macos")]
+        {
+            let staged_dylib = stage_relocatable_dylib(&mlx_lib_dir_built.join(mlx_dylib_name()));
+            let staged_dir = staged_dylib
+                .parent()
+                .expect("staged dylib has parent dir")
+                .to_path_buf();
+            // Search only the staged dir so the linker records `@rpath/libmlx.dylib`
+            // instead of an absolute path into the cached MLX prefix.
+            println!("cargo:rustc-link-search=native={}", staged_dir.display());
+            println!("cargo:rustc-link-lib=dylib=mlx");
+            emit_bridge_metadata("mlx_dylib", staged_dylib.display().to_string());
+            emit_bridge_metadata("mlx_relocatable", "1");
+            println!(
+                "cargo:rustc-env=PMETAL_RUNTIME_MLX_DYLIB={}",
+                staged_dylib.display()
+            );
+            println!("cargo:rustc-env=PMETAL_RUNTIME_MLX_KIND=bundled-upstream");
+            staged_dir
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            println!(
+                "cargo:rustc-link-search=native={}",
+                mlx_lib_dir_built.display()
+            );
+            println!("cargo:rustc-link-lib=dylib=mlx");
+            println!("cargo:rustc-env=PMETAL_RUNTIME_MLX_KIND=bundled-upstream");
+            mlx_lib_dir_built.clone()
+        }
     } else {
+        println!(
+            "cargo:rustc-link-search=native={}",
+            mlx_lib_dir_built.display()
+        );
         if mlx_builds_shared() {
             println!("cargo:rustc-link-lib=dylib=mlx");
             #[cfg(target_os = "macos")]
@@ -866,6 +955,7 @@ fn build_and_link() {
     println!("cargo:rerun-if-env-changed=PMETAL_MLX_PREFIX");
     println!("cargo:rerun-if-env-changed=PMETAL_MLX_LIB_DIR");
     println!("cargo:rerun-if-env-changed=PMETAL_MLX_STATIC");
+    println!("cargo:rerun-if-env-changed=PMETAL_MLX_RELOCATABLE");
     // The deployment target is in the MLX fingerprint and in every C++ flag,
     // and the FetchContent variables pick which MLX sources cmake builds.
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");

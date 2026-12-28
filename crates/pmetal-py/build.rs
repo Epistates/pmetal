@@ -3,7 +3,11 @@ use std::env;
 fn main() {
     pyo3_build_config::add_extension_module_link_args();
     println!("cargo:rerun-if-env-changed=DEP_PMETAL_RUNTIME_MIN_MACOS");
+    println!("cargo:rerun-if-env-changed=DEP_PMETAL_RUNTIME_MLX_RELOCATABLE");
+    println!("cargo:rerun-if-env-changed=PMETAL_MLX_RELOCATABLE");
+    println!("cargo:rerun-if-env-changed=PMETAL_MLX_STATIC");
     emit_deployment_target();
+    emit_relocatable_rpath();
 }
 
 /// Stamp the extension with the macOS floor the bridge was built against, so it
@@ -19,4 +23,21 @@ fn emit_deployment_target() {
         return;
     };
     println!("cargo:rustc-link-arg=-mmacosx-version-min={min_macos}");
+}
+
+/// When linking dynamically against a relocatable `libmlx.dylib`, search
+/// `pmetal/_bin` relative to the extension module so both `pmetal.pmetal` and
+/// `pmetal/_bin/pmetal` share one bundled `libmlx.dylib`.
+fn emit_relocatable_rpath() {
+    let explicit_static =
+        env::var("PMETAL_MLX_STATIC").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if explicit_static {
+        return;
+    }
+    let relocatable = env::var("DEP_PMETAL_RUNTIME_MLX_RELOCATABLE").as_deref() == Ok("1")
+        || env::var("PMETAL_MLX_RELOCATABLE")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if relocatable {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@loader_path/_bin");
+    }
 }

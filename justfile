@@ -132,10 +132,11 @@ stage-gui-sidecar: build-cli
     scripts/epichord/stage.sh
     echo "Staged sidecars for $TRIPLE"
 
-# Build the Python wheel the way CI ships it: MLX linked statically, the `pmetal`
-# command line (which `pmetal.run` runs) and the metallib built with the
-# extension's MLX inside the package, and the unwinding `wheel` profile
-# (pyproject.toml), so a Rust panic is a Python exception. Output: target/wheels.
+# Build the Python wheel the way CI ships it: by default, the extension module
+# and bundled `pmetal` CLI share a single relocatable `_bin/libmlx.dylib` and
+# `_bin/mlx.metallib` (no duplicate static MLX copy). When `PMETAL_WHEEL_CLI_DIR`
+# points at a standalone static release CLI tarball, that exact CLI and
+# metallib are bundled instead. Output: target/wheels.
 #
 # With no `interpreter` the wheel is the abi3 one, for CPython 3.11 and later.
 # A free-threaded CPython cannot load that, and maturin builds a version-specific
@@ -147,18 +148,40 @@ build-wheel interpreter="":
     TRIPLE=$(rustc -vV | sed -n 's/^host: //p')
     MATURIN_ARGS=(--locked --target "$TRIPLE" --strip --out ../../target/wheels)
     if [[ -n "{{ interpreter }}" ]]; then MATURIN_ARGS+=(--interpreter "{{ interpreter }}"); fi
-    export PMETAL_MLX_STATIC=1
     PKG=crates/pmetal-py/py_src/pmetal
     mkdir -p "$PKG/_bin"
+    rm -f "$PKG/_bin/libmlx.dylib"
     # A release ships the exact CLI from its tarball, including its signature.
-    # Standalone Python builds still produce their own CLI.
+    # Standalone Python builds produce a relocatable CLI sharing one libmlx.dylib.
     if [[ -n "${PMETAL_WHEEL_CLI_DIR:-}" ]]; then
         CLI="$PMETAL_WHEEL_CLI_DIR/pmetal"
         METALLIB="$PMETAL_WHEEL_CLI_DIR/mlx.metallib"
+        if [[ -f "$PMETAL_WHEEL_CLI_DIR/libmlx.dylib" ]]; then
+            cp "$PMETAL_WHEEL_CLI_DIR/libmlx.dylib" "$PKG/_bin/libmlx.dylib"
+            export PMETAL_MLX_RELOCATABLE=1
+            unset PMETAL_MLX_STATIC
+        else
+            export PMETAL_MLX_STATIC=1
+            unset PMETAL_MLX_RELOCATABLE
+        fi
     else
-        cargo build --locked --profile wheel --target "$TRIPLE" -p pmetal --features product
+        export PMETAL_MLX_RELOCATABLE=1
+        unset PMETAL_MLX_STATIC
+        RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-rpath,@loader_path" \
+            cargo build --locked --profile wheel --target "$TRIPLE" -p pmetal --features product
         CLI="target/$TRIPLE/wheel/pmetal"
         METALLIB=""
+        STAGED_DYLIB=$(ls -t target/"$TRIPLE"/wheel/build/pmetal-runtime-*/out/relocatable/libmlx.dylib 2>/dev/null | head -n 1 || true)
+        if [[ -z "$STAGED_DYLIB" || ! -f "$STAGED_DYLIB" ]]; then
+            echo "FAIL: missing staged relocatable libmlx.dylib for wheel" >&2
+            exit 1
+        fi
+        cp "$STAGED_DYLIB" "$PKG/_bin/libmlx.dylib"
+        DYLIB_ID=$(otool -D "$PKG/_bin/libmlx.dylib" | sed -n '2p')
+        if [[ "$DYLIB_ID" != "@rpath/libmlx.dylib" ]]; then
+            echo "FAIL: expected @rpath/libmlx.dylib install name, got $DYLIB_ID" >&2
+            exit 1
+        fi
     fi
     EXPECTED=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
     ACTUAL=$("$CLI" --version | awk 'NR == 1 {print $2}')

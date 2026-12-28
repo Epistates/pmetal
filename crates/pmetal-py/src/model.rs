@@ -121,11 +121,32 @@ impl LoadedModel {
     }
 }
 
+/// Default fallback context length for prefix-cache KV sizing when
+/// `config.json` does not declare `max_position_embeddings`.
+const DEFAULT_PREFIX_CACHE_MAX_SEQ_LEN: usize = 32_768;
+
+/// Read the model's declared context window from `config.json`, checking both
+/// top-level and multimodal `text_config.max_position_embeddings`.
+fn model_config_max_seq_len(model_path: &Path) -> usize {
+    std::fs::read_to_string(model_path.join("config.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|val| {
+            val.get("max_position_embeddings")
+                .or_else(|| val.get("text_config")?.get("max_position_embeddings"))
+                .and_then(serde_json::Value::as_u64)
+        })
+        .map(|n| n as usize)
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_PREFIX_CACHE_MAX_SEQ_LEN)
+}
+
 /// All mutable state living exclusively on the model thread.
 struct ModelState {
     model: LoadedModel,
     cache_mode: CacheMode,
     prefix_cache: Option<PrefixCache>,
+    prefix_cache_max_seq_len: usize,
 }
 
 fn validate_kv_bits(name: &str, bits: u8) -> Result<u8, String> {
@@ -191,15 +212,24 @@ fn generate_with_state(
     config: GenerationConfig,
     mut on_token: impl FnMut(u32) -> bool,
 ) -> Result<(), String> {
-    let max_seq_len = ids.len() + config.max_new_tokens + 64;
-    let base_cfg = state.model.base_cache_config(max_seq_len);
-    let mut cache = DynamicModel::cache_from_config(base_cfg, state.cache_mode);
+    let needed = ids.len() + config.max_new_tokens + 64;
     let mut mamba = state.model.create_mamba_cache();
-
-    if let Some(ref mut prefix_cache) = state.prefix_cache
+    let use_prefix_cache = state.prefix_cache.is_some()
         && mamba.is_none()
         && ids.len() > 1
-    {
+        && needed <= state.prefix_cache_max_seq_len;
+    // Keep `KVCacheConfig.max_seq_len` fixed across requests within the model's
+    // context window so varying `max_new_tokens` does not cause false misses or
+    // `KVCacheConfig` mismatch errors (`PartialEq` includes `max_seq_len`).
+    let max_seq_len = if use_prefix_cache {
+        state.prefix_cache_max_seq_len
+    } else {
+        needed
+    };
+    let base_cfg = state.model.base_cache_config(max_seq_len);
+    let mut cache = DynamicModel::cache_from_config(base_cfg, state.cache_mode);
+
+    if use_prefix_cache && let Some(ref mut prefix_cache) = state.prefix_cache {
         let kv_config = cache.config().clone();
         let hit = prefix_cache
             .find_longest_prefix_for(ids, &kv_config, None)
@@ -482,12 +512,14 @@ impl PyModel {
                     }
                     LoadedModel::Base(Box::new(base))
                 };
+                let prefix_cache_max_seq_len = model_config_max_seq_len(&path);
                 let prefix_cache =
                     prefix_cache.then(|| PrefixCache::new(DEFAULT_PREFIX_CACHE_ENTRIES, 0));
                 Ok::<_, String>(Some(ModelState {
                     model,
                     cache_mode,
                     prefix_cache,
+                    prefix_cache_max_seq_len,
                 }))
             })
         })?;
