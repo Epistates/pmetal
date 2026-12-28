@@ -4,111 +4,112 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use pmetal_image::QuantizationMode;
+use pmetal_image::kernels::rope_3d_interleaved_bhnd;
 use pmetal_image::weights::{
-    cast_if_needed, load_component_tensors, load_linear_maybe_quantized, maybe_quantize_linear,
-    take_opt_tensor, take_tensor,
+    cast_if_needed, ensure_all_consumed, load_component_tensors, load_linear_maybe_quantized,
+    maybe_quantize_linear, take_opt_tensor, take_tensor,
 };
+use pmetal_image::{rms_norm, rms_norm_unit, sinusoidal_timestep};
 use pmetal_runtime::compat::nn::{self, Linear};
 use pmetal_runtime::compat::{Array, Dtype, ops};
+use pmetal_runtime::inline_array::clear_cache;
 
 use super::config::{LtxTransformerConfig, LtxVaeConfig};
-use crate::error::Result;
+use crate::error::{Result, VideoError};
+use crate::transformer::RopeCache;
+use crate::vae::blend_streamed_tile;
 
-fn rms_norm_unit(x: &Array, eps: f32) -> Array {
-    let in_dtype = x.dtype();
-    let xf = cast_if_needed(x.clone(), Dtype::Float32);
-    let sq = xf.square().mean_axis(-1, true);
-    let inv = sq.add(&Array::from_f32(eps)).sqrt();
-    cast_if_needed(xf.divide(&inv), in_dtype)
-}
-
-fn rms_norm_affine(x: &Array, weight: &Array, eps: f32) -> Array {
-    rms_norm_unit(x, eps).multiply(weight)
-}
-
-/// Compute sinusoidal timestep embeddings `[B, dim]` matching Diffusers `get_timestep_embedding`.
-fn sinusoidal_timestep(timestep: &Array, dim: usize) -> Array {
-    let half = dim / 2;
-    let freqs: Vec<f32> = (0..half)
-        .map(|i| (-(10_000.0f64.ln()) * (i as f64) / (half.max(1) as f64)).exp() as f32)
-        .collect();
-    let freqs_arr = Array::from_f32_slice(&freqs, &[1, half as i32]);
-    let ts = cast_if_needed(timestep.reshape(&[-1, 1]), Dtype::Float32);
-    let args = ts.matmul(&freqs_arr);
-    ops::concatenate_axis(&[&ops::cos(&args), &ops::sin(&args)], 1)
-}
-
-/// Build 3D grid RoPE `(cos [1, 1, N, D/2], sin [1, 1, N, D/2])` for LTX video grid `[F, H, W]`.
-fn build_ltx_rope_3d(
+/// Build fractional patch-scaled `max_pos` 3D RoPE `(cos [N, D/2], sin [N, D/2])`
+/// for an LTX video latent grid `[F, H, W]`, matching Diffusers `LTXVideoRotaryPosEmbed`
+/// with interleaved `(x[2i], x[2i+1])` pairing.
+pub(crate) fn build_ltx_rope_3d(
     frames: usize,
     height: usize,
     width: usize,
     dim: usize,
-    dtype: Dtype,
+    cfg: &LtxTransformerConfig,
 ) -> (Array, Array) {
     let seq = frames * height * width;
     let half = dim / 2;
-    let split = half / 3;
-    let rem = half - 2 * split;
+    let t_dim = half / 3;
+    let h_dim = half / 3;
+    let w_dim = half - t_dim - h_dim;
+    let axes_dims = [t_dim, h_dim, w_dim];
+    let patch_scales = [
+        cfg.patch_size_t.max(1) as f64,
+        cfg.patch_size.max(1) as f64,
+        cfg.patch_size.max(1) as f64,
+    ];
+    let max_pos = [
+        cfg.max_pos[0].max(1e-6),
+        cfg.max_pos[1].max(1e-6),
+        cfg.max_pos[2].max(1e-6),
+    ];
+    let interp_scale = cfg.rope_interpolation_scale;
+    let theta = cfg.rope_theta.max(1.0);
+
+    // Diffusers LTXVideoRotaryPosEmbed:
+    //   freqs = (theta ** linspace(0, 1, axis_dim)) * (pi / 2)
+    //   frac_pos = (coord * patch_size * interp_scale) / max_pos
+    //   angle = (2 * frac_pos - 1) * freqs
+    let axis_freqs: [Vec<f64>; 3] = std::array::from_fn(|a| {
+        let ad = axes_dims[a];
+        if ad == 0 {
+            return Vec::new();
+        }
+        (0..ad)
+            .map(|i| {
+                let frac = if ad > 1 {
+                    (i as f64) / ((ad - 1) as f64)
+                } else {
+                    0.0
+                };
+                theta.powf(frac) * std::f64::consts::FRAC_PI_2
+            })
+            .collect()
+    });
+
     let mut cos_buf = vec![1.0f32; seq * half];
     let mut sin_buf = vec![0.0f32; seq * half];
-    let axes_dims = [split, split, rem];
     let mut idx = 0usize;
     for t in 0..frames {
         for y in 0..height {
             for x in 0..width {
                 let coords = [t as f64, y as f64, x as f64];
                 let mut offset = 0usize;
-                for (axis, &adim) in axes_dims.iter().enumerate() {
-                    for i in 0..adim {
-                        let freq = 1.0 / 10_000.0f64.powf((i as f64) / (adim.max(1) as f64));
-                        let angle = coords[axis] * freq;
+                for axis in 0..3 {
+                    let frac_pos =
+                        (coords[axis] * patch_scales[axis] * interp_scale[axis]) / max_pos[axis];
+                    let centered = 2.0 * frac_pos - 1.0;
+                    for (i, &freq) in axis_freqs[axis].iter().enumerate() {
+                        let angle = centered * freq;
                         cos_buf[idx * half + offset + i] = angle.cos() as f32;
                         sin_buf[idx * half + offset + i] = angle.sin() as f32;
                     }
-                    offset += adim;
+                    offset += axes_dims[axis];
                 }
                 idx += 1;
             }
         }
     }
-    let cos = cast_if_needed(
-        Array::from_f32_slice(&cos_buf, &[1, 1, seq as i32, half as i32]),
-        dtype,
-    );
-    let sin = cast_if_needed(
-        Array::from_f32_slice(&sin_buf, &[1, 1, seq as i32, half as i32]),
-        dtype,
-    );
+    let cos = Array::from_f32_slice(&cos_buf, &[seq as i32, half as i32]);
+    let sin = Array::from_f32_slice(&sin_buf, &[seq as i32, half as i32]);
+    cos.eval();
+    sin.eval();
     (cos, sin)
 }
 
-fn apply_rope_split_half(x_bhnd: &Array, cos: &Array, sin: &Array) -> Array {
-    let b = x_bhnd.dim(0);
-    let h = x_bhnd.dim(1);
-    let s = x_bhnd.dim(2);
-    let hd = x_bhnd.dim(3);
-    let pairs = hd / 2;
-    let reshaped = x_bhnd.reshape(&[b, h, s, pairs, 2]);
-    let x1 = ops::slice_axis(&reshaped, 4, 0, 1).reshape(&[b, h, s, pairs]);
-    let x2 = ops::slice_axis(&reshaped, 4, 1, 2).reshape(&[b, h, s, pairs]);
-
-    let cos_p = cos
-        .reshape(&[1, 1, s, pairs])
-        .broadcast_to(&[b, h, s, pairs]);
-    let sin_p = sin
-        .reshape(&[1, 1, s, pairs])
-        .broadcast_to(&[b, h, s, pairs]);
-    let o1 = x1.multiply(&cos_p).subtract(&x2.multiply(&sin_p));
-    let o2 = x1.multiply(&sin_p).add(&x2.multiply(&cos_p));
-    ops::concatenate_axis(
-        &[
-            &o1.reshape(&[b, h, s, pairs, 1]),
-            &o2.reshape(&[b, h, s, pairs, 1]),
-        ],
-        4,
-    )
-    .reshape(&[b, h, s, hd])
+/// Apply interleaved 3D RoPE (`(x[2i], x[2i+1])` pairing, matching Diffusers LTX-Video
+/// `apply_rotary_emb`) to `[B, S, H, D]` using the fused Metal kernel and return `[B, H, S, D]`.
+fn apply_rope_interleaved_bnhd(
+    x_bnhd: &Array,
+    cos_nd2: &Array,
+    sin_nd2: &Array,
+    out_dtype: Dtype,
+) -> Result<Array> {
+    Ok(rope_3d_interleaved_bhnd(
+        x_bnhd, cos_nd2, sin_nd2, out_dtype,
+    )?)
 }
 
 struct LtxAttention {
@@ -202,10 +203,16 @@ impl LtxAttention {
         })
     }
 
-    fn forward(&self, q_src: &Array, kv_src: &Array, rope: Option<(&Array, &Array)>) -> Array {
+    fn forward(
+        &self,
+        q_src: &Array,
+        kv_src: &Array,
+        rope: Option<(&Array, &Array)>,
+    ) -> Result<Array> {
         let b = q_src.dim(0);
         let sq = q_src.dim(1);
         let skv = kv_src.dim(1);
+        let out_dtype = q_src.dtype();
         let mut q = self.q.forward(q_src);
         let mut k = self.k.forward(kv_src);
         let v = self
@@ -215,27 +222,30 @@ impl LtxAttention {
             .transpose_axes(&[0, 2, 1, 3]);
 
         if let Some(ref w) = self.norm_q_w {
-            q = rms_norm_affine(&q, w, self.eps);
+            q = rms_norm(&q, w, self.eps);
         }
         if let Some(ref w) = self.norm_k_w {
-            k = rms_norm_affine(&k, w, self.eps);
+            k = rms_norm(&k, w, self.eps);
         }
-        q = q
-            .reshape(&[b, sq, self.heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
-        k = k
-            .reshape(&[b, skv, self.heads, self.head_dim])
-            .transpose_axes(&[0, 2, 1, 3]);
+        let q_bnhd = q.reshape(&[b, sq, self.heads, self.head_dim]);
+        let k_bnhd = k.reshape(&[b, skv, self.heads, self.head_dim]);
 
-        if let Some((cos, sin)) = rope {
-            q = apply_rope_split_half(&q, cos, sin);
-            k = apply_rope_split_half(&k, cos, sin);
-        }
-        let ctx = q
-            .sdpa_with_mask(&k, &v, self.scale, None)
+        let (q_bhnd, k_bhnd) = if let Some((cos, sin)) = rope {
+            (
+                apply_rope_interleaved_bnhd(&q_bnhd, cos, sin, out_dtype)?,
+                apply_rope_interleaved_bnhd(&k_bnhd, cos, sin, out_dtype)?,
+            )
+        } else {
+            (
+                q_bnhd.transpose_axes(&[0, 2, 1, 3]),
+                k_bnhd.transpose_axes(&[0, 2, 1, 3]),
+            )
+        };
+        let ctx = q_bhnd
+            .sdpa_with_mask(&k_bhnd, &v, self.scale, None)
             .transpose_axes(&[0, 2, 1, 3])
             .reshape(&[b, sq, self.inner]);
-        self.out.forward(&ctx)
+        Ok(self.out.forward(&ctx))
     }
 }
 
@@ -300,7 +310,7 @@ impl LtxBlock {
         enc_hidden: &Array,
         temb: &Array,
         rope: (&Array, &Array),
-    ) -> Array {
+    ) -> Result<Array> {
         let d = hidden.dim(2);
         let mod_vecs = self
             .scale_shift_table
@@ -317,10 +327,12 @@ impl LtxBlock {
         let n1 = rms_norm_unit(hidden, self.eps)
             .multiply(&scale_msa.add(&Array::from_f32(1.0)))
             .add(&shift_msa);
-        let h = hidden.add(&self.attn1.forward(&n1, &n1, Some(rope)).multiply(&gate_msa));
+        let sa = self.attn1.forward(&n1, &n1, Some(rope))?;
+        let h = hidden.add(&sa.multiply(&gate_msa));
 
         let n2 = rms_norm_unit(&h, self.eps);
-        let h = h.add(&self.attn2.forward(&n2, enc_hidden, None));
+        let ca = self.attn2.forward(&n2, enc_hidden, None)?;
+        let h = h.add(&ca);
 
         let n3 = rms_norm_unit(&h, self.eps)
             .multiply(&scale_mlp.add(&Array::from_f32(1.0)))
@@ -328,7 +340,7 @@ impl LtxBlock {
         let ff = self
             .ff_out
             .forward(&nn::gelu_tanh_approximate(&self.ff_in.forward(&n3)));
-        h.add(&ff.multiply(&gate_mlp))
+        Ok(h.add(&ff.multiply(&gate_mlp)))
     }
 }
 
@@ -345,6 +357,7 @@ pub struct LtxTransformer3D {
     scale_shift_table: Array,
     proj_out: Linear,
     dtype: Dtype,
+    rope_cache: RopeCache,
 }
 
 impl LtxTransformer3D {
@@ -462,6 +475,8 @@ impl LtxTransformer3D {
             maybe_quantize_linear(l, quant)?;
         }
 
+        ensure_all_consumed(tensors, "LtxTransformer3D")?;
+
         Ok(Self {
             config: cfg,
             proj_in,
@@ -474,7 +489,21 @@ impl LtxTransformer3D {
             scale_shift_table,
             proj_out,
             dtype,
+            rope_cache: RopeCache::new(HashMap::new()),
         })
+    }
+
+    fn get_or_compute_rope(&self, pf: usize, ph: usize, pw: usize) -> (Array, Array) {
+        let mut cache = self
+            .rope_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .entry((pf, ph, pw))
+            .or_insert_with(|| {
+                build_ltx_rope_3d(pf, ph, pw, self.config.attention_head_dim, &self.config)
+            })
+            .clone()
     }
 
     /// Access model config.
@@ -489,7 +518,7 @@ impl LtxTransformer3D {
         encoder_hidden_states: &Array,
         timestep: &Array,
         grid_fhw: [usize; 3],
-    ) -> Array {
+    ) -> Result<Array> {
         let d = self.config.inner_dim() as i32;
         let b = latent_tokens.dim(0);
         let mut h = self
@@ -507,16 +536,10 @@ impl LtxTransformer3D {
             .forward(&nn::silu(&self.time_l1.forward(&ts_sin)));
         let adaln = self.adaln_proj.forward(&nn::silu(&temb_mid));
 
-        let (rope_cos, rope_sin) = build_ltx_rope_3d(
-            grid_fhw[0],
-            grid_fhw[1],
-            grid_fhw[2],
-            self.config.attention_head_dim,
-            self.dtype,
-        );
+        let (rope_cos, rope_sin) = self.get_or_compute_rope(grid_fhw[0], grid_fhw[1], grid_fhw[2]);
 
         for block in &self.blocks {
-            h = block.forward(&h, &enc, &adaln, (&rope_cos, &rope_sin));
+            h = block.forward(&h, &enc, &adaln, (&rope_cos, &rope_sin))?;
         }
         let s0 = ops::slice_axis(&self.scale_shift_table, 0, 0, 1).reshape(&[1, 1, d]);
         let s1 = ops::slice_axis(&self.scale_shift_table, 0, 1, 2).reshape(&[1, 1, d]);
@@ -525,7 +548,7 @@ impl LtxTransformer3D {
         let normed = rms_norm_unit(&h, self.config.norm_eps)
             .multiply(&out_scale.add(&Array::from_f32(1.0)))
             .add(&out_shift);
-        self.proj_out.forward(&normed)
+        Ok(self.proj_out.forward(&normed))
     }
 }
 
@@ -640,7 +663,39 @@ struct LtxVaeUpBlock {
     st_scale: bool,
 }
 
-/// Causal 3D LTX-Video VAE (`AutoencoderKLLTXVideo`) supporting decode & image encode.
+struct LtxVaeDownBlock {
+    resnets: Vec<LtxVaeResBlock3d>,
+    downsample_conv: Option<LtxCausalConv3d>,
+    st_scale: bool,
+}
+
+fn has_causal_conv(tensors: &HashMap<String, Array>, prefix: &str) -> bool {
+    tensors.contains_key(&format!("{prefix}.weight"))
+        || tensors.contains_key(&format!("{prefix}.conv.weight"))
+}
+
+fn load_resnets(
+    tensors: &mut HashMap<String, Array>,
+    prefix: &str,
+    eps: f32,
+    dtype: Dtype,
+) -> Result<Vec<LtxVaeResBlock3d>> {
+    let mut resnets = Vec::new();
+    let mut ri = 0usize;
+    while has_causal_conv(tensors, &format!("{prefix}.{ri}.conv1")) {
+        resnets.push(LtxVaeResBlock3d::load(
+            tensors,
+            &format!("{prefix}.{ri}"),
+            eps,
+            dtype,
+        )?);
+        ri += 1;
+    }
+    Ok(resnets)
+}
+
+/// Causal 3D LTX-Video VAE (`AutoencoderKLLTXVideo`) supporting full 3D encode,
+/// decode, and optional spatial tiled decode.
 pub struct LtxVae3D {
     config: LtxVaeConfig,
     dec_conv_in: LtxCausalConv3d,
@@ -648,6 +703,9 @@ pub struct LtxVae3D {
     dec_up_blocks: Vec<LtxVaeUpBlock>,
     dec_conv_out: LtxCausalConv3d,
     enc_conv_in: Option<LtxCausalConv3d>,
+    enc_down_blocks: Vec<LtxVaeDownBlock>,
+    enc_mid_res: Vec<LtxVaeResBlock3d>,
+    enc_conv_out: Option<LtxCausalConv3d>,
     latents_mean: Option<Array>,
     latents_std: Option<Array>,
     dtype: Dtype,
@@ -662,48 +720,27 @@ impl LtxVae3D {
         Self::from_tensors(cfg, &mut tensors, dtype)
     }
 
-    /// Construct from weight tensors.
+    /// Construct from weight tensors, enforcing that every tensor is consumed.
     pub fn from_tensors(
         cfg: LtxVaeConfig,
         tensors: &mut HashMap<String, Array>,
         dtype: Dtype,
     ) -> Result<Self> {
         let dec_conv_in = LtxCausalConv3d::load(tensors, "decoder.conv_in", dtype)?;
-        let mut dec_mid_res = Vec::new();
-        for i in 0..2 {
-            if tensors.contains_key(&format!("decoder.mid_block.resnets.{i}.conv1.weight"))
-                || tensors.contains_key(&format!("decoder.mid_block.resnets.{i}.conv1.conv.weight"))
-            {
-                dec_mid_res.push(LtxVaeResBlock3d::load(
-                    tensors,
-                    &format!("decoder.mid_block.resnets.{i}"),
-                    cfg.norm_eps,
-                    dtype,
-                )?);
-            }
-        }
+        let dec_mid_res = load_resnets(tensors, "decoder.mid_block.resnets", cfg.norm_eps, dtype)?;
+
         let mut dec_up_blocks = Vec::new();
         for (bi, &st) in cfg.spatio_temporal_scaling.iter().rev().enumerate() {
-            let mut resnets = Vec::new();
-            let mut ri = 0;
-            while tensors.contains_key(&format!("decoder.up_blocks.{bi}.resnets.{ri}.conv1.weight"))
-                || tensors.contains_key(&format!(
-                    "decoder.up_blocks.{bi}.resnets.{ri}.conv1.conv.weight"
-                ))
-            {
-                resnets.push(LtxVaeResBlock3d::load(
-                    tensors,
-                    &format!("decoder.up_blocks.{bi}.resnets.{ri}"),
-                    cfg.norm_eps,
-                    dtype,
-                )?);
-                ri += 1;
-            }
-            let upsample_conv = if tensors
-                .contains_key(&format!("decoder.up_blocks.{bi}.upsamplers.0.conv.weight"))
-                || tensors.contains_key(&format!(
-                    "decoder.up_blocks.{bi}.upsamplers.0.conv.conv.weight"
-                )) {
+            let resnets = load_resnets(
+                tensors,
+                &format!("decoder.up_blocks.{bi}.resnets"),
+                cfg.norm_eps,
+                dtype,
+            )?;
+            let upsample_conv = if has_causal_conv(
+                tensors,
+                &format!("decoder.up_blocks.{bi}.upsamplers.0.conv"),
+            ) {
                 Some(LtxCausalConv3d::load(
                     tensors,
                     &format!("decoder.up_blocks.{bi}.upsamplers.0.conv"),
@@ -722,13 +759,50 @@ impl LtxVae3D {
             });
         }
         let dec_conv_out = LtxCausalConv3d::load(tensors, "decoder.conv_out", dtype)?;
-        let enc_conv_in = if tensors.contains_key("encoder.conv_in.weight")
-            || tensors.contains_key("encoder.conv_in.conv.weight")
-        {
+
+        let enc_conv_in = if has_causal_conv(tensors, "encoder.conv_in") {
             Some(LtxCausalConv3d::load(tensors, "encoder.conv_in", dtype)?)
         } else {
             None
         };
+        let mut enc_down_blocks = Vec::new();
+        for (bi, &st) in cfg.spatio_temporal_scaling.iter().enumerate() {
+            let resnets = load_resnets(
+                tensors,
+                &format!("encoder.down_blocks.{bi}.resnets"),
+                cfg.norm_eps,
+                dtype,
+            )?;
+            let downsample_conv = if has_causal_conv(
+                tensors,
+                &format!("encoder.down_blocks.{bi}.downsamplers.0.conv"),
+            ) {
+                Some(LtxCausalConv3d::load(
+                    tensors,
+                    &format!("encoder.down_blocks.{bi}.downsamplers.0.conv"),
+                    dtype,
+                )?)
+            } else {
+                None
+            };
+            if resnets.is_empty() && downsample_conv.is_none() {
+                break;
+            }
+            enc_down_blocks.push(LtxVaeDownBlock {
+                resnets,
+                downsample_conv,
+                st_scale: st,
+            });
+        }
+        let enc_mid_res = load_resnets(tensors, "encoder.mid_block.resnets", cfg.norm_eps, dtype)?;
+        let enc_conv_out = if has_causal_conv(tensors, "encoder.conv_out") {
+            Some(LtxCausalConv3d::load(tensors, "encoder.conv_out", dtype)?)
+        } else {
+            None
+        };
+
+        ensure_all_consumed(tensors, "LtxVae3D")?;
+
         let latents_mean = cfg.latents_mean.as_ref().map(|v| {
             cast_if_needed(
                 Array::from_f32_slice(v, &[1, 1, 1, 1, v.len() as i32]),
@@ -749,6 +823,9 @@ impl LtxVae3D {
             dec_up_blocks,
             dec_conv_out,
             enc_conv_in,
+            enc_down_blocks,
+            enc_mid_res,
+            enc_conv_out,
             latents_mean,
             latents_std,
             dtype,
@@ -760,8 +837,12 @@ impl LtxVae3D {
         &self.config
     }
 
-    /// Decode `[B, F_lat, H_lat, W_lat, C_lat]` into normalized `[-1, 1]` video frames `[B, F, H, W, 3]`.
-    pub fn decode(&self, latents_ndhwc: &Array) -> Result<Array> {
+    /// Whether the full causal 3D encoder stack (`encoder.conv_in` and `encoder.conv_out`) is loaded.
+    pub fn has_full_encoder(&self) -> bool {
+        self.enc_conv_in.is_some() && self.enc_conv_out.is_some()
+    }
+
+    fn decode_inner(&self, latents_ndhwc: &Array) -> Result<Array> {
         let mut z = cast_if_needed(latents_ndhwc.clone(), self.dtype);
         if let (Some(mean), Some(std)) = (&self.latents_mean, &self.latents_std) {
             z = z.multiply(std).add(mean);
@@ -816,17 +897,169 @@ impl LtxVae3D {
         }
     }
 
-    /// Encode a single first-frame RGB tensor `[B, 1, H, W, 3]` into latent space
-    /// `[B, 1, H_lat, W_lat, C_lat]` for I2V conditioning.
+    /// Decode `[B, F_lat, H_lat, W_lat, C_lat]` into normalized `[-1, 1]` video frames `[B, F, H, W, 3]`.
+    pub fn decode(&self, latents_ndhwc: &Array) -> Result<Array> {
+        self.decode_with_tiling(latents_ndhwc, false)
+    }
+
+    /// Decode `[B, F_lat, H_lat, W_lat, C_lat]` with optional spatial tiling.
+    pub fn decode_with_tiling(&self, latents_ndhwc: &Array, tiled: bool) -> Result<Array> {
+        if tiled {
+            self.decode_tiled(latents_ndhwc)
+        } else {
+            self.decode_inner(latents_ndhwc)
+        }
+    }
+
+    /// Spatially tiled decode reusing the bilinear row-band blender from `crate::vae`.
+    pub fn decode_tiled(&self, latents_ndhwc: &Array) -> Result<Array> {
+        let s = latents_ndhwc.shape();
+        let (b, t_lat, h_lat, w_lat, c_lat) = (s[0], s[1], s[2], s[3], s[4]);
+        let spatial_stride = self.config.spatial_scale_factor() as i32;
+        let tile_sample_min = 256;
+        let tile_sample_stride = 192;
+        let tile_lat_min = (tile_sample_min / spatial_stride).max(2);
+        let tile_lat_stride = (tile_sample_stride / spatial_stride).max(1);
+
+        if h_lat <= tile_lat_min && w_lat <= tile_lat_min {
+            return self.decode_inner(latents_ndhwc);
+        }
+
+        let target_h = h_lat * spatial_stride;
+        let target_w = w_lat * spatial_stride;
+        let step_out = tile_lat_stride * spatial_stride;
+        let blend_len = (tile_lat_min - tile_lat_stride) * spatial_stride;
+
+        let mut prev_row_strips: Vec<Array> = Vec::new();
+        let mut result_rows: Vec<Array> = Vec::new();
+        let mut y = 0;
+        let mut ri = 0usize;
+        while y < h_lat {
+            let y_end = (y + tile_lat_min).min(h_lat);
+            let mut next_row_strips: Vec<Array> = Vec::new();
+            let mut prev_col_strip: Option<Array> = None;
+            let mut result_cols: Vec<Array> = Vec::new();
+            let mut x = 0;
+            let mut ci = 0usize;
+            while x < w_lat {
+                let x_end = (x + tile_lat_min).min(w_lat);
+                let tile_z =
+                    latents_ndhwc.slice(&[0, 0, y, x, 0], &[b, t_lat, y_end, x_end, c_lat]);
+                let raw_tile = self.decode_inner(&tile_z)?;
+                raw_tile.eval();
+                let (blended, next_bottom, next_right) = blend_streamed_tile(
+                    (ri > 0).then(|| &prev_row_strips[ci]),
+                    prev_col_strip.as_ref(),
+                    raw_tile,
+                    blend_len,
+                    step_out,
+                    b,
+                );
+                blended.eval();
+                next_bottom.eval();
+                next_right.eval();
+                next_row_strips.push(next_bottom);
+                prev_col_strip = Some(next_right);
+                result_cols.push(blended);
+                x += tile_lat_stride;
+                ci += 1;
+            }
+            let row_band = ops::concatenate_owned_axis(&result_cols, 3);
+            row_band.eval();
+            result_rows.push(row_band);
+            prev_row_strips = next_row_strips;
+            y += tile_lat_stride;
+            ri += 1;
+        }
+
+        let out = ops::concatenate_owned_axis(&result_rows, 2);
+        let cropped = out.slice(
+            &[0, 0, 0, 0, 0],
+            &[
+                b,
+                out.dim(1),
+                target_h.min(out.dim(2)),
+                target_w.min(out.dim(3)),
+                out.dim(4),
+            ],
+        );
+        cropped.eval();
+        clear_cache();
+        Ok(cropped)
+    }
+
+    /// Deterministically encode `NDHWC` video `[B, F, H, W, 3]` through the full causal
+    /// 3D LTX VAE encoder stack into normalized posterior-mode latents
+    /// `[B, F_lat, H_lat, W_lat, latent_channels]`.
+    pub fn encode_mode(&self, video_ndhwc: &Array) -> Result<Array> {
+        let enc_in = self.enc_conv_in.as_ref().ok_or_else(|| {
+            VideoError::InvalidConfig(
+                "LtxVae3D encoder.conv_in is not loaded; cannot run causal 3D encode".into(),
+            )
+        })?;
+        let enc_out = self.enc_conv_out.as_ref().ok_or_else(|| {
+            VideoError::InvalidConfig(
+                "LtxVae3D encoder.conv_out is not loaded; cannot run causal 3D encode".into(),
+            )
+        })?;
+
+        let mut h = cast_if_needed(video_ndhwc.clone(), self.dtype);
+        let p = self.config.patch_size as i32;
+        if p > 1 && enc_in.weight.dim(4) == h.dim(4) * p * p {
+            let (b, t, hh, ww, c) = (h.dim(0), h.dim(1), h.dim(2), h.dim(3), h.dim(4));
+            if hh % p != 0 || ww % p != 0 {
+                return Err(VideoError::InvalidInput(format!(
+                    "LTX encoder input spatial dims ({hh}x{ww}) must be divisible by patch_size {p}"
+                )));
+            }
+            h = h
+                .reshape(&[b, t, hh / p, p, ww / p, p, c])
+                .transpose_axes(&[0, 1, 2, 4, 6, 3, 5])
+                .reshape(&[b, t, hh / p, ww / p, c * p * p]);
+        }
+
+        h = enc_in.forward(&h);
+        for down in &self.enc_down_blocks {
+            for res in &down.resnets {
+                h = res.forward(&h);
+            }
+            if let Some(ref dc) = down.downsample_conv {
+                h = dc.forward(&h);
+                if down.st_scale {
+                    h = space_to_depth_3d_causal(&h);
+                }
+            }
+        }
+        for res in &self.enc_mid_res {
+            h = res.forward(&h);
+        }
+        h = nn::silu(&rms_norm_unit(&h, self.config.norm_eps));
+        let moments = enc_out.forward(&h);
+        let lat_c = self.config.latent_channels as i32;
+        let mut z = if moments.dim(4) >= 2 * lat_c {
+            ops::slice_axis(&moments, 4, 0, lat_c)
+        } else {
+            moments
+        };
+        if let (Some(mean), Some(std)) = (&self.latents_mean, &self.latents_std) {
+            let safe_std = ops::maximum(std, &Array::from_f32(1e-6));
+            z = z.subtract(mean).divide(&safe_std);
+        }
+        z = cast_if_needed(z, self.dtype);
+        z.eval();
+        Ok(z)
+    }
+
+    /// Approximate first-frame encode for partial checkpoints that omit `encoder.conv_out`.
     ///
-    /// **Approximation:** This does *not* run the full causal 3D LTX VAE encoder.
-    /// It applies only the loaded `encoder.conv_in` 3D causal convolution followed
-    /// by RMS normalization and SiLU (or falls back to raw RGB pooling when encoder
-    /// weights are absent), then spatially downsamples and slices/repeats channels
-    /// to match `latent_channels`. Real LTX-Video I2V checkpoints therefore receive
-    /// approximate rather than exact VAE-latent conditioning until a full 3D causal
-    /// encoder is implemented.
+    /// When the full causal 3D encoder stack is loaded ([`Self::has_full_encoder`]),
+    /// delegates directly to [`Self::encode_mode`].
     pub fn encode_first_frame_approx(&self, frame_ndhwc: &Array, lat_h: i32, lat_w: i32) -> Array {
+        if self.has_full_encoder()
+            && let Ok(encoded) = self.encode_mode(frame_ndhwc)
+        {
+            return encoded;
+        }
         let b = frame_ndhwc.dim(0);
         let lat_c = (self.config.latent_channels as i32).max(1);
         let target_h = lat_h.max(1);
@@ -841,7 +1074,6 @@ impl LtxVae3D {
             None => cast_if_needed(frame_ndhwc.clone(), self.dtype),
         };
 
-        // Keep the first temporal slice `[B, 1, H, W, C]`.
         let feat = if feat.dim(1) > 1 {
             ops::slice_axis(&feat, 1, 0, 1)
         } else {
@@ -851,7 +1083,6 @@ impl LtxVae3D {
         let ww = feat.dim(3);
         let c_in = feat.dim(4);
 
-        // Spatially downsample to `[B, 1, lat_h, lat_w, c_in]`.
         let spatial = if hh == target_h && ww == target_w {
             feat
         } else if hh >= target_h && ww >= target_w && hh % target_h == 0 && ww % target_w == 0 {
@@ -878,7 +1109,6 @@ impl LtxVae3D {
             ops::take_axis(&by_h, &w_arr, 3)
         };
 
-        // Match target `latent_channels`.
         let mut z = if c_in == lat_c {
             spatial
         } else if c_in > lat_c && c_in % lat_c == 0 {
@@ -899,7 +1129,6 @@ impl LtxVae3D {
             ch
         };
 
-        // Normalize into latent space if statistics are configured.
         if let (Some(mean), Some(std)) = (&self.latents_mean, &self.latents_std) {
             let safe_std = ops::maximum(std, &Array::from_f32(1e-6));
             z = z.subtract(mean).divide(&safe_std);
@@ -908,9 +1137,198 @@ impl LtxVae3D {
     }
 }
 
+/// Causal 3D space-to-depth downsampling `(2, 2, 2)` mirroring the LTX decoder's
+/// depth-to-space upsampler. Pads frame 0 causally when `T` is odd (including `T = 1`).
+fn space_to_depth_3d_causal(x: &Array) -> Array {
+    let mut h = x.clone();
+    let t = h.dim(1);
+    if t % 2 != 0 {
+        let first = ops::slice_axis(&h, 1, 0, 1);
+        h = ops::concatenate_axis(&[&first, &h], 1);
+    }
+    let hh = h.dim(2);
+    if hh % 2 != 0 {
+        let last_row = ops::slice_axis(&h, 2, hh - 1, hh);
+        h = ops::concatenate_axis(&[&h, &last_row], 2);
+    }
+    let ww = h.dim(3);
+    if ww % 2 != 0 {
+        let last_col = ops::slice_axis(&h, 3, ww - 1, ww);
+        h = ops::concatenate_axis(&[&h, &last_col], 3);
+    }
+    let (b, t2, h2, w2, c) = (h.dim(0), h.dim(1), h.dim(2), h.dim(3), h.dim(4));
+    h.reshape(&[b, t2 / 2, 2, h2 / 2, 2, w2 / 2, 2, c])
+        .transpose_axes(&[0, 1, 3, 5, 2, 4, 6, 7])
+        .reshape(&[b, t2 / 2, h2 / 2, w2 / 2, c * 8])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ltx_real_causal_3d_encoder_roundtrip_and_strict_weights() {
+        let cfg = LtxVaeConfig {
+            in_channels: 3,
+            out_channels: 3,
+            latent_channels: 4,
+            block_out_channels: vec![4],
+            spatio_temporal_scaling: vec![true],
+            layers_per_block: vec![1],
+            norm_eps: 1e-6,
+            patch_size: 2,
+            latents_mean: None,
+            latents_std: None,
+        };
+        let make_weights = || {
+            let mut t = HashMap::new();
+            // Decoder (minimal)
+            t.insert(
+                "decoder.conv_in.weight".into(),
+                Array::full(&[4, 4, 1, 1, 1], 0.05, Dtype::Float32.as_i32()),
+            );
+            t.insert(
+                "decoder.conv_out.weight".into(),
+                Array::full(&[12, 4, 1, 1, 1], 0.05, Dtype::Float32.as_i32()),
+            );
+            // Full causal 3D encoder: patchify(2): 3 -> 12ch -> conv_in(12->4) -> res -> ds(4->1, s2d -> 8ch) -> mid -> conv_out(8->8 [mean+logvar])
+            t.insert(
+                "encoder.conv_in.weight".into(),
+                Array::full(&[4, 12, 1, 1, 1], 0.05, Dtype::Float32.as_i32()),
+            );
+            t.insert(
+                "encoder.conv_in.bias".into(),
+                Array::from_f32_slice(&[0.1, -0.2, 0.3, -0.1], &[4]),
+            );
+            t.insert(
+                "encoder.down_blocks.0.resnets.0.conv1.weight".into(),
+                Array::full(&[4, 4, 3, 3, 3], 0.02, Dtype::Float32.as_i32()),
+            );
+            t.insert(
+                "encoder.down_blocks.0.resnets.0.conv2.weight".into(),
+                Array::full(&[4, 4, 3, 3, 3], 0.02, Dtype::Float32.as_i32()),
+            );
+            t.insert(
+                "encoder.down_blocks.0.downsamplers.0.conv.weight".into(),
+                Array::full(&[1, 4, 1, 1, 1], 0.25, Dtype::Float32.as_i32()),
+            );
+            t.insert(
+                "encoder.mid_block.resnets.0.conv1.weight".into(),
+                Array::full(&[8, 8, 1, 1, 1], 0.03, Dtype::Float32.as_i32()),
+            );
+            t.insert(
+                "encoder.mid_block.resnets.0.conv2.weight".into(),
+                Array::full(&[8, 8, 1, 1, 1], 0.03, Dtype::Float32.as_i32()),
+            );
+            t.insert(
+                "encoder.conv_out.weight".into(),
+                Array::full(&[8, 8, 1, 1, 1], 0.1, Dtype::Float32.as_i32()),
+            );
+            t.insert(
+                "encoder.conv_out.bias".into(),
+                Array::from_f32_slice(&[0.1, 0.2, -0.1, -0.2, 0.0, 0.0, 0.0, 0.0], &[8]),
+            );
+            t
+        };
+
+        let mut weights = make_weights();
+        let vae = LtxVae3D::from_tensors(cfg.clone(), &mut weights, Dtype::Float32).unwrap();
+        assert!(vae.has_full_encoder());
+
+        // Single frame [1, 1, 8, 8, 3] -> patch(2): [1, 1, 4, 4, 12] -> s2d(2,2,2): [1, 1, 2, 2, 8] -> [1, 1, 2, 2, 4]
+        let frame_vals: Vec<f32> = (0..(8 * 8 * 3))
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+            .collect();
+        let frame = Array::from_f32_slice(&frame_vals, &[1, 1, 8, 8, 3]);
+        let z = vae.encode_mode(&frame).unwrap();
+        assert_eq!(z.shape(), &[1, 1, 2, 2, 4]);
+        assert!(z.as_slice::<f32>().iter().all(|v| v.is_finite()));
+        assert!(z.as_slice::<f32>().iter().any(|v| v.abs() > 1e-4));
+
+        // 5-frame causal clip -> t=5 padded to 6 -> t_lat=3
+        let clip = Array::ones(&[1, 5, 8, 8, 3], Dtype::Float32.as_i32());
+        let z_clip = vae.encode_mode(&clip).unwrap();
+        assert_eq!(z_clip.shape(), &[1, 3, 2, 2, 4]);
+
+        // Unexpected tensor must fail ensure_all_consumed
+        let mut stray = make_weights();
+        stray.insert(
+            "unexpected.extra.weight".into(),
+            Array::zeros(&[1], Dtype::Float32.as_i32()),
+        );
+        assert!(LtxVae3D::from_tensors(cfg, &mut stray, Dtype::Float32).is_err());
+    }
+
+    #[test]
+    fn ltx_rope_fractional_max_pos_and_interleaved_rotation() {
+        let cfg_a = LtxTransformerConfig {
+            attention_head_dim: 12,
+            patch_size: 1,
+            patch_size_t: 1,
+            max_pos: [20.0, 256.0, 256.0],
+            rope_interpolation_scale: [8.0 / 24.0, 32.0, 32.0],
+            ..Default::default()
+        };
+        let cfg_b = LtxTransformerConfig {
+            patch_size: 2,
+            max_pos: [20.0, 512.0, 512.0],
+            ..cfg_a.clone()
+        };
+        let (cos_a, sin_a) = build_ltx_rope_3d(2, 2, 2, 12, &cfg_a);
+        let (cos_b, sin_b) = build_ltx_rope_3d(2, 2, 2, 12, &cfg_b);
+        assert_eq!(cos_a.shape(), &[8, 6]);
+        assert_eq!(sin_a.shape(), &[8, 6]);
+        // Doubling both patch_size and spatial max_pos leaves spatial frac_pos identical!
+        let max_cos_diff = cos_a
+            .as_slice::<f32>()
+            .iter()
+            .zip(cos_b.as_slice::<f32>().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_sin_diff = sin_a
+            .as_slice::<f32>()
+            .iter()
+            .zip(sin_b.as_slice::<f32>().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_cos_diff < 1e-6 && max_sin_diff < 1e-6,
+            "patch_size/max_pos invariance broken: cos={max_cos_diff} sin={max_sin_diff}"
+        );
+
+        // Changing max_pos alone must change fractional RoPE angles.
+        let cfg_c = LtxTransformerConfig {
+            max_pos: [20.0, 1024.0, 1024.0],
+            ..cfg_a.clone()
+        };
+        let (cos_c, _) = build_ltx_rope_3d(2, 2, 2, 12, &cfg_c);
+        let diff_c = cos_a.subtract(&cos_c).abs_val().mean_all();
+        diff_c.eval();
+        assert!(
+            diff_c.item_f32() > 1e-3,
+            "max_pos must scale RoPE positions"
+        );
+
+        // Verify interleaved rotation matches analytical (x_e * c - x_o * s, x_e * s + x_o * c).
+        let x_data: Vec<f32> = (0..(8 * 12)).map(|i| (i as f32 - 48.0) * 0.05).collect();
+        let x = Array::from_f32_slice(&x_data, &[1, 8, 1, 12]);
+        let rot = apply_rope_interleaved_bnhd(&x, &cos_a, &sin_a, Dtype::Float32).unwrap();
+        rot.eval();
+        assert_eq!(rot.shape(), &[1, 1, 8, 12]);
+        let r = rot.as_slice::<f32>();
+        let ca = cos_a.as_slice::<f32>();
+        let sa = sin_a.as_slice::<f32>();
+        for n in 0..8 {
+            for p in 0..6 {
+                let xe = x_data[n * 12 + 2 * p];
+                let xo = x_data[n * 12 + 2 * p + 1];
+                let c = ca[n * 6 + p];
+                let s = sa[n * 6 + p];
+                assert!((r[n * 12 + 2 * p] - (xe * c - xo * s)).abs() < 1e-5);
+                assert!((r[n * 12 + 2 * p + 1] - (xe * s + xo * c)).abs() < 1e-5);
+            }
+        }
+    }
 
     #[test]
     fn encode_first_frame_uses_enc_conv_in_weights() {

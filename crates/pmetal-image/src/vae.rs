@@ -1036,6 +1036,9 @@ impl AutoencoderKl {
 
     /// Encode `[1, H, W, C]` in overlapping pixel tiles of size `tile_px` (aligned to VAE scale)
     /// to bound peak GPU activation memory on large or memory-constrained devices.
+    ///
+    /// Uses device-side weighted accumulation with boundary-aware Hanning windows so tile
+    /// blending stays on the GPU without per-tile host readbacks.
     pub fn encode_mode_tiled(&self, x: &Array, tile_px: usize, overlap_px: usize) -> Result<Array> {
         let shape = x.shape();
         if shape.len() != 4 || shape[0] != 1 || shape[3] != self.config.in_channels as i32 {
@@ -1060,30 +1063,26 @@ impl AutoencoderKl {
             )));
         }
         let stride_px = tile_px - overlap_px;
-        let tops = crate::tiling::tile_positions(h, tile_px.min(h), stride_px.max(scale));
-        let lefts = crate::tiling::tile_positions(w, tile_px.min(w), stride_px.max(scale));
         let th = tile_px.min(h);
         let tw = tile_px.min(w);
-        let lat_h = h / scale;
-        let lat_w = w / scale;
-        let lat_ch = self.config.latent_channels;
-        let mut accum = vec![0.0f32; lat_h * lat_w * lat_ch];
-        let mut weights = vec![0.0f32; lat_h * lat_w];
+        let tops = crate::tiling::tile_positions(h, th, stride_px.max(scale));
+        let lefts = crate::tiling::tile_positions(w, tw, stride_px.max(scale));
+        let lth = th / scale;
+        let ltw = tw / scale;
 
-        let mut windows: HashMap<(bool, bool, bool, bool), Vec<f32>> = HashMap::new();
+        let mut windows: HashMap<(bool, bool, bool, bool), Array> = HashMap::new();
+        let mut canvas_acc: Option<(Array, usize)> = None;
+        let mut canvas_w: Option<(Array, usize)> = None;
+
         for (ri, &top) in tops.iter().enumerate() {
+            let mut row_acc: Option<(Array, usize)> = None;
+            let mut row_w: Option<(Array, usize)> = None;
             for (ci, &left) in lefts.iter().enumerate() {
                 let tile = x.slice(
                     &[0, top as i32, left as i32, 0],
                     &[1, (top + th) as i32, (left + tw) as i32, shape[3]],
                 );
-                let lat = self.encode_mode(&tile)?.as_dtype(Dtype::Float32.as_i32());
-                lat.eval();
-                let lat_data = lat.as_slice::<f32>();
-                let lth = th / scale;
-                let ltw = tw / scale;
-                let ltop = top / scale;
-                let lleft = left / scale;
+                let lat = cast_if_needed(self.encode_mode(&tile)?, Dtype::Float32);
                 let bkey = (
                     ri == 0,
                     ri + 1 == tops.len(),
@@ -1091,37 +1090,51 @@ impl AutoencoderKl {
                     ci + 1 == lefts.len(),
                 );
                 let win = windows.entry(bkey).or_insert_with(|| {
-                    crate::tiling::boundary_aware_window(lth, ltw, bkey.0, bkey.1, bkey.2, bkey.3)
+                    let wv = crate::tiling::boundary_aware_window(
+                        lth, ltw, bkey.0, bkey.1, bkey.2, bkey.3,
+                    );
+                    Array::from_f32_slice(&wv, &[1, lth as i32, ltw as i32, 1])
                 });
-                for r in 0..lth {
-                    for c in 0..ltw {
-                        let wv = win[r * ltw + c];
-                        let dst_idx = (ltop + r) * lat_w + (lleft + c);
-                        weights[dst_idx] += wv;
-                        let src_off = (r * ltw + c) * lat_ch;
-                        let dst_off = dst_idx * lat_ch;
-                        for ch in 0..lat_ch {
-                            accum[dst_off + ch] += lat_data[src_off + ch] * wv;
-                        }
-                    }
-                }
+                let weighted = lat.multiply(win);
+                let lleft = left / scale;
+                row_acc = Some(accumulate_tile_strip(
+                    row_acc.take(),
+                    weighted,
+                    lleft,
+                    ltw,
+                    2,
+                ));
+                row_w = Some(accumulate_tile_strip(
+                    row_w.take(),
+                    win.clone(),
+                    lleft,
+                    ltw,
+                    2,
+                ));
+            }
+            if let (Some((ra, _)), Some((rw, _))) = (row_acc, row_w) {
+                ra.eval();
+                rw.eval();
+                let ltop = top / scale;
+                canvas_acc = Some(accumulate_tile_strip(canvas_acc.take(), ra, ltop, lth, 1));
+                canvas_w = Some(accumulate_tile_strip(canvas_w.take(), rw, ltop, lth, 1));
             }
         }
-        for (i, &w) in weights.iter().enumerate().take(lat_h * lat_w) {
-            let inv = 1.0 / w.max(1e-6);
-            let off = i * lat_ch;
-            for ch in 0..lat_ch {
-                accum[off + ch] *= inv;
-            }
-        }
-        Ok(Array::from_f32_slice(
-            &accum,
-            &[1, lat_h as i32, lat_w as i32, lat_ch as i32],
-        ))
+        let (acc, _) = canvas_acc
+            .ok_or_else(|| ImageError::InvalidInput("empty tile grid during VAE encode".into()))?;
+        let (w_sum, _) = canvas_w.ok_or_else(|| {
+            ImageError::InvalidInput("empty weight grid during VAE encode".into())
+        })?;
+        let out = acc.divide(&ops::maximum(&w_sum, &Array::from_f32(1e-6)));
+        out.eval();
+        Ok(out)
     }
 
     /// Decode `[1, H_lat, W_lat, latent_channels]` in overlapping latent tiles (`tile_lat x tile_lat`)
     /// to bound peak GPU activation memory during decode.
+    ///
+    /// Uses device-side weighted accumulation with boundary-aware Hanning windows so tile
+    /// blending stays on the GPU without per-tile host readbacks.
     pub fn decode_tiled(
         &self,
         latents: &Array,
@@ -1146,31 +1159,27 @@ impl AutoencoderKl {
             )));
         }
         let scale = self.config.spatial_scale_factor();
-        let out_h = h * scale;
-        let out_w = w * scale;
-        let out_ch = self.config.out_channels;
         let stride_lat = tile_lat - overlap_lat;
-        let tops = crate::tiling::tile_positions(h, tile_lat.min(h), stride_lat.max(1));
-        let lefts = crate::tiling::tile_positions(w, tile_lat.min(w), stride_lat.max(1));
         let th = tile_lat.min(h);
         let tw = tile_lat.min(w);
+        let tops = crate::tiling::tile_positions(h, th, stride_lat.max(1));
+        let lefts = crate::tiling::tile_positions(w, tw, stride_lat.max(1));
         let pth = th * scale;
         let ptw = tw * scale;
-        let mut accum = vec![0.0f32; out_h * out_w * out_ch];
-        let mut weights = vec![0.0f32; out_h * out_w];
 
-        let mut windows: HashMap<(bool, bool, bool, bool), Vec<f32>> = HashMap::new();
+        let mut windows: HashMap<(bool, bool, bool, bool), Array> = HashMap::new();
+        let mut canvas_acc: Option<(Array, usize)> = None;
+        let mut canvas_w: Option<(Array, usize)> = None;
+
         for (ri, &top) in tops.iter().enumerate() {
+            let mut row_acc: Option<(Array, usize)> = None;
+            let mut row_w: Option<(Array, usize)> = None;
             for (ci, &left) in lefts.iter().enumerate() {
                 let tile = latents.slice(
                     &[0, top as i32, left as i32, 0],
                     &[1, (top + th) as i32, (left + tw) as i32, shape[3]],
                 );
-                let img = self.decode(&tile)?.as_dtype(Dtype::Float32.as_i32());
-                img.eval();
-                let img_data = img.as_slice::<f32>();
-                let ptop = top * scale;
-                let pleft = left * scale;
+                let img = cast_if_needed(self.decode(&tile)?, Dtype::Float32);
                 let bkey = (
                     ri == 0,
                     ri + 1 == tops.len(),
@@ -1178,34 +1187,75 @@ impl AutoencoderKl {
                     ci + 1 == lefts.len(),
                 );
                 let win = windows.entry(bkey).or_insert_with(|| {
-                    crate::tiling::boundary_aware_window(pth, ptw, bkey.0, bkey.1, bkey.2, bkey.3)
+                    let wv = crate::tiling::boundary_aware_window(
+                        pth, ptw, bkey.0, bkey.1, bkey.2, bkey.3,
+                    );
+                    Array::from_f32_slice(&wv, &[1, pth as i32, ptw as i32, 1])
                 });
-                for r in 0..pth {
-                    for c in 0..ptw {
-                        let wv = win[r * ptw + c];
-                        let dst_idx = (ptop + r) * out_w + (pleft + c);
-                        weights[dst_idx] += wv;
-                        let src_off = (r * ptw + c) * out_ch;
-                        let dst_off = dst_idx * out_ch;
-                        for ch in 0..out_ch {
-                            accum[dst_off + ch] += img_data[src_off + ch] * wv;
-                        }
-                    }
-                }
+                let weighted = img.multiply(win);
+                let pleft = left * scale;
+                row_acc = Some(accumulate_tile_strip(
+                    row_acc.take(),
+                    weighted,
+                    pleft,
+                    ptw,
+                    2,
+                ));
+                row_w = Some(accumulate_tile_strip(
+                    row_w.take(),
+                    win.clone(),
+                    pleft,
+                    ptw,
+                    2,
+                ));
+            }
+            if let (Some((ra, _)), Some((rw, _))) = (row_acc, row_w) {
+                ra.eval();
+                rw.eval();
+                let ptop = top * scale;
+                canvas_acc = Some(accumulate_tile_strip(canvas_acc.take(), ra, ptop, pth, 1));
+                canvas_w = Some(accumulate_tile_strip(canvas_w.take(), rw, ptop, pth, 1));
             }
         }
-        for (i, &w) in weights.iter().enumerate().take(out_h * out_w) {
-            let inv = 1.0 / w.max(1e-6);
-            let off = i * out_ch;
-            for ch in 0..out_ch {
-                accum[off + ch] *= inv;
-            }
-        }
-        Ok(Array::from_f32_slice(
-            &accum,
-            &[1, out_h as i32, out_w as i32, out_ch as i32],
-        ))
+        let (acc, _) = canvas_acc
+            .ok_or_else(|| ImageError::InvalidInput("empty tile grid during VAE decode".into()))?;
+        let (w_sum, _) = canvas_w.ok_or_else(|| {
+            ImageError::InvalidInput("empty weight grid during VAE decode".into())
+        })?;
+        let out = acc.divide(&ops::maximum(&w_sum, &Array::from_f32(1e-6)));
+        out.eval();
+        Ok(out)
     }
+}
+
+/// Accumulate an overlapping NHWC tile or row-band along `axis` (`1` = height, `2` = width)
+/// directly on the GPU, handling zero-overlap, 2-tile overlap, and snapped multi-tile overlap.
+fn accumulate_tile_strip(
+    acc: Option<(Array, usize)>,
+    tile: Array,
+    start: usize,
+    len: usize,
+    axis: i32,
+) -> (Array, usize) {
+    let end = start + len;
+    let Some((prev, prev_end)) = acc else {
+        return (tile, end);
+    };
+    if start >= prev_end {
+        return (ops::concatenate_owned_axis(&[prev, tile], axis), end);
+    }
+    let ov = prev_end - start;
+    let mut parts = Vec::with_capacity(3);
+    if start > 0 {
+        parts.push(ops::slice_axis(&prev, axis, 0, start as i32));
+    }
+    let prev_ov = ops::slice_axis(&prev, axis, start as i32, prev_end as i32);
+    let tile_ov = ops::slice_axis(&tile, axis, 0, ov as i32);
+    parts.push(prev_ov.add(&tile_ov));
+    if ov < len {
+        parts.push(ops::slice_axis(&tile, axis, ov as i32, len as i32));
+    }
+    (ops::concatenate_owned_axis(&parts, axis), end.max(prev_end))
 }
 
 #[cfg(test)]

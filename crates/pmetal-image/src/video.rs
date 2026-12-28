@@ -7,7 +7,7 @@
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::thread::JoinHandle;
@@ -202,7 +202,46 @@ fn ffmpeg_passthrough_args() -> &'static [&'static str] {
     }
 }
 
+/// Sanitize a file path before passing it as a positional argument to `ffmpeg`/`ffprobe`.
+///
+/// Relative paths starting with `-` are prefixed with `./` so they can never be parsed
+/// as CLI options by `ffmpeg`/`ffprobe`.
+pub fn sanitize_ffmpeg_path(path: &Path) -> Result<PathBuf> {
+    let raw = path.as_os_str();
+    if raw.is_empty() {
+        return Err(ImageError::InvalidInput(
+            "ffmpeg/ffprobe path must not be empty".to_string(),
+        ));
+    }
+    let bytes = raw.as_encoded_bytes();
+    if bytes.starts_with(b"-") {
+        Ok(PathBuf::from(".").join(path))
+    } else {
+        Ok(path.to_path_buf())
+    }
+}
+
+/// Validate `video_codec` against an explicit allowlist of safe `ffmpeg` encoders.
+pub fn validate_video_codec(codec: &str) -> Result<&'static str> {
+    match codec.trim() {
+        "libx264" => Ok("libx264"),
+        "libx265" => Ok("libx265"),
+        "h264_videotoolbox" => Ok("h264_videotoolbox"),
+        "hevc_videotoolbox" => Ok("hevc_videotoolbox"),
+        "libvpx-vp9" => Ok("libvpx-vp9"),
+        "prores_ks" => Ok("prores_ks"),
+        "libaom-av1" => Ok("libaom-av1"),
+        "libsvtav1" => Ok("libsvtav1"),
+        "ffv1" => Ok("ffv1"),
+        "mpeg4" => Ok("mpeg4"),
+        other => Err(ImageError::InvalidInput(format!(
+            "unsupported video_codec '{other}'; allowed: libx264, libx265, h264_videotoolbox, hevc_videotoolbox, libvpx-vp9, prores_ks, libaom-av1, libsvtav1, ffv1, mpeg4"
+        ))),
+    }
+}
+
 fn probe_video_with_duration(path: &Path) -> Result<(VideoProbe, Option<f64>)> {
+    let safe_path = sanitize_ffmpeg_path(path)?;
     let out = Command::new("ffprobe")
         .args([
             "-v",
@@ -212,7 +251,7 @@ fn probe_video_with_duration(path: &Path) -> Result<(VideoProbe, Option<f64>)> {
             "-of",
             "json",
         ])
-        .arg(path)
+        .arg(&safe_path)
         .output()
         .map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
@@ -343,6 +382,8 @@ impl VideoPipeEncoder {
         audio_source: Option<&Path>,
         options: &VideoUpscaleOptions,
     ) -> Result<Self> {
+        let codec = validate_video_codec(&options.video_codec)?;
+        let safe_output = sanitize_ffmpeg_path(output)?;
         ensure_parent_dir(output)?;
 
         let mut cmd = Command::new("ffmpeg");
@@ -362,7 +403,8 @@ impl VideoPipeEncoder {
         ]);
 
         if let Some(audio_in) = audio_source {
-            cmd.arg("-i").arg(audio_in).args([
+            let safe_audio = sanitize_ffmpeg_path(audio_in)?;
+            cmd.arg("-i").arg(&safe_audio).args([
                 "-map",
                 "0:v:0",
                 "-map",
@@ -373,7 +415,6 @@ impl VideoPipeEncoder {
             ]);
         }
 
-        let codec = options.video_codec.trim();
         let crf = options.video_crf.min(51);
         let mut pix_fmt = "yuv420p";
 
@@ -386,16 +427,24 @@ impl VideoPipeEncoder {
                 let qv = (100i32 - (i32::from(crf) * 90 / 51)).clamp(10, 100);
                 cmd.args(["-c:v", codec, "-q:v", &qv.to_string()]);
             }
-            "libvpx-vp9" => {
-                cmd.args(["-c:v", "libvpx-vp9", "-crf", &crf.to_string(), "-b:v", "0"]);
+            "libvpx-vp9" | "libaom-av1" => {
+                cmd.args(["-c:v", codec, "-crf", &crf.to_string(), "-b:v", "0"]);
+            }
+            "libsvtav1" => {
+                cmd.args(["-c:v", codec, "-crf", &crf.to_string()]);
             }
             "prores_ks" => {
                 pix_fmt = "yuv422p10le";
                 cmd.args(["-c:v", "prores_ks", "-profile:v", "3"]);
             }
-            other => {
-                cmd.args(["-c:v", other, "-crf", &crf.to_string()]);
+            "ffv1" => {
+                cmd.args(["-c:v", "ffv1"]);
             }
+            "mpeg4" => {
+                let qv = (1 + (i32::from(crf) * 30 / 51)).clamp(1, 31);
+                cmd.args(["-c:v", "mpeg4", "-q:v", &qv.to_string()]);
+            }
+            _ => unreachable!("validated by validate_video_codec"),
         }
 
         if pix_fmt == "yuv420p" && (!out_w.is_multiple_of(2) || !out_h.is_multiple_of(2)) {
@@ -412,7 +461,7 @@ impl VideoPipeEncoder {
         }
 
         cmd.arg("-y")
-            .arg(output)
+            .arg(&safe_output)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -640,8 +689,9 @@ impl KandinskyImageSrPipeline {
             format!("{}/{}", probe.fps_num, probe.fps_den.max(1))
         };
 
+        let safe_input = sanitize_ffmpeg_path(input)?;
         let mut dec_cmd = Command::new("ffmpeg");
-        dec_cmd.args(["-v", "error", "-i"]).arg(input);
+        dec_cmd.args(["-v", "error", "-i"]).arg(&safe_input);
         if let Some(fps) = options.fps {
             dec_cmd.args(["-vf", &format!("fps={fps}")]);
         } else {
@@ -1135,5 +1185,65 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         assert!(!alive, "VideoPipeEncoder::drop leaked child pid {pid}");
+    }
+
+    #[test]
+    fn sanitize_ffmpeg_path_prefixes_leading_dash_and_rejects_empty() {
+        assert!(sanitize_ffmpeg_path(Path::new("")).is_err());
+        assert_eq!(
+            sanitize_ffmpeg_path(Path::new("-evil.mp4")).unwrap(),
+            PathBuf::from("./-evil.mp4")
+        );
+        assert_eq!(
+            sanitize_ffmpeg_path(Path::new("-")).unwrap(),
+            PathBuf::from("./-")
+        );
+        assert_eq!(
+            sanitize_ffmpeg_path(Path::new("clips/normal.mp4")).unwrap(),
+            PathBuf::from("clips/normal.mp4")
+        );
+        assert_eq!(
+            sanitize_ffmpeg_path(Path::new("/tmp/-safe.mp4")).unwrap(),
+            PathBuf::from("/tmp/-safe.mp4")
+        );
+    }
+
+    #[test]
+    fn validate_video_codec_allowlist_rejects_arbitrary_flags() {
+        for ok in [
+            "libx264",
+            " libx265 ",
+            "h264_videotoolbox",
+            "hevc_videotoolbox",
+            "libvpx-vp9",
+            "prores_ks",
+            "libaom-av1",
+            "libsvtav1",
+            "ffv1",
+            "mpeg4",
+        ] {
+            assert!(validate_video_codec(ok).is_ok(), "should allow {ok}");
+        }
+        for bad in [
+            "",
+            "-vf scale=1:1",
+            "copy",
+            "libx264 -y /etc/passwd",
+            "unknown_codec",
+        ] {
+            assert!(validate_video_codec(bad).is_err(), "should reject {bad}");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out.mp4");
+        let opts = VideoUpscaleOptions {
+            video_codec: "-f null".to_string(),
+            ..VideoUpscaleOptions::default()
+        };
+        let err = match VideoPipeEncoder::spawn(&out, 16, 16, "24", None, &opts) {
+            Ok(_) => panic!("expected invalid codec error"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, ImageError::InvalidInput(_)));
     }
 }

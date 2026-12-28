@@ -1135,13 +1135,28 @@ pub struct AutoencoderKLWan {
 }
 
 impl AutoencoderKLWan {
-    /// Load from a Diffusers `vae/` component directory.
+    /// Load from a Diffusers `vae/` component directory in `Float32`.
     pub fn from_dir(vae_dir: &Path) -> Result<Self> {
+        Self::from_dir_with_dtype(vae_dir, Dtype::Float32)
+    }
+
+    /// Load from a Diffusers `vae/` component directory with configurable compute dtype
+    /// (`Dtype::Float32` or `Dtype::Bfloat16`).
+    pub fn from_dir_with_dtype(vae_dir: &Path, dtype: Dtype) -> Result<Self> {
+        if !matches!(dtype, Dtype::Float32 | Dtype::Bfloat16) {
+            return Err(VideoError::InvalidConfig(format!(
+                "AutoencoderKLWan only supports Float32 or Bfloat16, got {dtype:?}"
+            )));
+        }
         let cfg: WanVaeConfig = crate::config::read_json(&vae_dir.join("config.json"))?;
         cfg.validate()?;
-        let dtype = Dtype::Float32;
         let mut tensors = load_component_tensors(vae_dir, dtype)?;
         Self::from_tensors(cfg, &mut tensors, dtype)
+    }
+
+    /// Return the configured compute dtype (`Float32` or `Bfloat16`).
+    pub fn dtype(&self) -> Dtype {
+        self.dtype
     }
 
     pub(crate) fn from_tensors(
@@ -1260,7 +1275,6 @@ impl AutoencoderKLWan {
             let dec = self.decoder.forward(&chunk, &mut cache, &mut idx, i == 0)?;
             dec.eval();
             decoded_chunks.push(dec);
-            clear_cache();
         }
         let mut out = ops::concatenate_owned_axis(&decoded_chunks, 1);
         if let Some(p) = self.config.patch_size {
@@ -1294,13 +1308,21 @@ impl AutoencoderKLWan {
         let min_out = tile_sample_min / patch;
         let blend_len = min_out - step_out;
 
-        let mut rows: Vec<Vec<Array>> = Vec::new();
+        // Stream one row-band at a time in `self.dtype`, keeping only the bottom
+        // `blend_len` strip from the previous row and the right `blend_len` strip
+        // of the vertically-blended left neighbor (bilinear corner blending).
+        let mut prev_row_strips: Vec<Array> = Vec::new();
+        let mut result_rows: Vec<Array> = Vec::new();
         let mut y = 0;
+        let mut ri = 0usize;
         while y < h_lat {
-            let mut row: Vec<Array> = Vec::new();
+            let y_end = (y + tile_lat_min).min(h_lat);
+            let mut next_row_strips: Vec<Array> = Vec::new();
+            let mut prev_col_strip: Option<Array> = None;
+            let mut result_cols: Vec<Array> = Vec::new();
             let mut x = 0;
+            let mut ci = 0usize;
             while x < w_lat {
-                let y_end = (y + tile_lat_min).min(h_lat);
                 let x_end = (x + tile_lat_min).min(w_lat);
                 let mut cache = vec![CausalCacheSlot::Empty; self.decoder.conv_count];
                 let mut frames = Vec::with_capacity(num_frames as usize);
@@ -1315,36 +1337,32 @@ impl AutoencoderKLWan {
                     dec.eval();
                     frames.push(dec);
                 }
-                let row_frames = ops::concatenate_owned_axis(&frames, 1);
-                row.push(row_frames);
-                clear_cache();
+                let raw_tile = cast_if_needed(ops::concatenate_owned_axis(&frames, 1), self.dtype);
+                let (blended, next_bottom, next_right) = blend_streamed_tile(
+                    (ri > 0).then(|| &prev_row_strips[ci]),
+                    prev_col_strip.as_ref(),
+                    raw_tile,
+                    blend_len,
+                    step_out,
+                    b,
+                );
+                blended.eval();
+                next_bottom.eval();
+                next_right.eval();
+                next_row_strips.push(next_bottom);
+                prev_col_strip = Some(next_right);
+                result_cols.push(blended);
                 x += tile_lat_stride;
+                ci += 1;
             }
-            rows.push(row);
+            let row_band = ops::concatenate_owned_axis(&result_cols, 3);
+            row_band.eval();
+            result_rows.push(row_band);
+            prev_row_strips = next_row_strips;
             y += tile_lat_stride;
+            ri += 1;
         }
 
-        let mut result_rows = Vec::with_capacity(rows.len());
-        for (ri, row) in rows.iter().enumerate() {
-            let mut result_cols = Vec::with_capacity(row.len());
-            for (ci, tile) in row.iter().enumerate() {
-                let mut cur = tile.clone();
-                if ri > 0 {
-                    cur = blend_vertical(&rows[ri - 1][ci], &cur, blend_len);
-                }
-                if ci > 0 {
-                    cur = blend_horizontal(&row[ci - 1], &cur, blend_len);
-                }
-                let h_crop = step_out.min(cur.dim(2));
-                let w_crop = step_out.min(cur.dim(3));
-                cur = cur.slice(
-                    &[0, 0, 0, 0, 0],
-                    &[b, cur.dim(1), h_crop, w_crop, cur.dim(4)],
-                );
-                result_cols.push(cur);
-            }
-            result_rows.push(ops::concatenate_owned_axis(&result_cols, 3));
-        }
         let mut out = ops::concatenate_owned_axis(&result_rows, 2);
         out = out.slice(
             &[0, 0, 0, 0, 0],
@@ -1364,21 +1382,64 @@ impl AutoencoderKLWan {
             &Array::from_f32(-1.0),
         );
         clamped.eval();
+        clear_cache();
         Ok(clamped)
     }
 }
 
-fn blend_vertical(above: &Array, below: &Array, blend_extent: i32) -> Array {
+/// Blend one decoded tile against the previous row's bottom strip and the previous
+/// column's *vertically blended* right strip, returning `(cropped_tile, next_bottom_strip, next_right_strip)`.
+///
+/// Blending horizontally against the vertically-blended left neighbor (instead of the raw tile)
+/// yields an exact bilinear blend in 4-tile overlap corners and eliminates corner seams.
+pub(crate) fn blend_streamed_tile(
+    above_strip: Option<&Array>,
+    left_vblended_strip: Option<&Array>,
+    raw_tile: Array,
+    blend_len: i32,
+    step_out: i32,
+    batch: i32,
+) -> (Array, Array, Array) {
+    let keep_h = blend_len.max(0).min(raw_tile.dim(2));
+    let next_bottom = slice_axis(&raw_tile, 2, raw_tile.dim(2) - keep_h, raw_tile.dim(2));
+
+    let vblended = if let Some(above) = above_strip {
+        blend_vertical(above, &raw_tile, blend_len)
+    } else {
+        raw_tile
+    };
+    let hblended = if let Some(left) = left_vblended_strip {
+        blend_horizontal(left, &vblended, blend_len)
+    } else {
+        vblended
+    };
+    let keep_w = blend_len.max(0).min(hblended.dim(3));
+    let next_right = slice_axis(&hblended, 3, hblended.dim(3) - keep_w, hblended.dim(3));
+
+    let h_crop = step_out.min(hblended.dim(2));
+    let w_crop = step_out.min(hblended.dim(3));
+    let cropped = hblended.slice(
+        &[0, 0, 0, 0, 0],
+        &[batch, hblended.dim(1), h_crop, w_crop, hblended.dim(4)],
+    );
+    (cropped, next_bottom, next_right)
+}
+
+pub(crate) fn blend_vertical(above: &Array, below: &Array, blend_extent: i32) -> Array {
     let ext = blend_extent.min(above.dim(2)).min(below.dim(2));
     if ext <= 0 {
         return below.clone();
     }
-    let a_bot = slice_axis(above, 2, above.dim(2) - ext, above.dim(2));
-    let b_top = slice_axis(below, 2, 0, ext);
+    let out_dtype = below.dtype();
+    let a_bot = cast_if_needed(
+        slice_axis(above, 2, above.dim(2) - ext, above.dim(2)),
+        Dtype::Float32,
+    );
+    let b_top = cast_if_needed(slice_axis(below, 2, 0, ext), Dtype::Float32);
     let weights: Vec<f32> = (0..ext).map(|y| (y as f32) / (ext as f32)).collect();
     let w_b = Array::from_slice(&weights, &[1, 1, ext, 1, 1]);
     let w_a = Array::from_f32(1.0).subtract(&w_b);
-    let blended = a_bot.multiply(&w_a).add(&b_top.multiply(&w_b));
+    let blended = cast_if_needed(a_bot.multiply(&w_a).add(&b_top.multiply(&w_b)), out_dtype);
     if ext < below.dim(2) {
         let rest = slice_axis(below, 2, ext, below.dim(2));
         ops::concatenate_owned_axis(&[blended, rest], 2)
@@ -1387,17 +1448,24 @@ fn blend_vertical(above: &Array, below: &Array, blend_extent: i32) -> Array {
     }
 }
 
-fn blend_horizontal(left: &Array, right: &Array, blend_extent: i32) -> Array {
+pub(crate) fn blend_horizontal(left: &Array, right: &Array, blend_extent: i32) -> Array {
     let ext = blend_extent.min(left.dim(3)).min(right.dim(3));
     if ext <= 0 {
         return right.clone();
     }
-    let l_right = slice_axis(left, 3, left.dim(3) - ext, left.dim(3));
-    let r_left = slice_axis(right, 3, 0, ext);
+    let out_dtype = right.dtype();
+    let l_right = cast_if_needed(
+        slice_axis(left, 3, left.dim(3) - ext, left.dim(3)),
+        Dtype::Float32,
+    );
+    let r_left = cast_if_needed(slice_axis(right, 3, 0, ext), Dtype::Float32);
     let weights: Vec<f32> = (0..ext).map(|x| (x as f32) / (ext as f32)).collect();
     let w_r = Array::from_slice(&weights, &[1, 1, 1, ext, 1]);
     let w_l = Array::from_f32(1.0).subtract(&w_r);
-    let blended = l_right.multiply(&w_l).add(&r_left.multiply(&w_r));
+    let blended = cast_if_needed(
+        l_right.multiply(&w_l).add(&r_left.multiply(&w_r)),
+        out_dtype,
+    );
     if ext < right.dim(3) {
         let rest = slice_axis(right, 3, ext, right.dim(3));
         ops::concatenate_owned_axis(&[blended, rest], 3)
@@ -1443,6 +1511,50 @@ mod tests {
         );
         u1.eval();
         assert_eq!(u1.shape(), &[1, 2, 4, 4, 4]);
+    }
+
+    #[test]
+    fn streamed_tile_corner_blend_is_bilinear_and_preserves_bf16() {
+        for dtype in [Dtype::Float32, Dtype::Bfloat16] {
+            let tile_val = |v: f32| {
+                cast_if_needed(
+                    Array::full(&[1, 1, 8, 8, 1], v, Dtype::Float32.as_i32()),
+                    dtype,
+                )
+            };
+            // 2x2 grid of constant tiles: T00=0, T01=1, T10=2, T11=3, blend=4, step=4.
+            let t00 = tile_val(0.0);
+            let t01 = tile_val(1.0);
+            let t10 = tile_val(2.0);
+            let t11 = tile_val(3.0);
+
+            let (_c00, b00, r00) = blend_streamed_tile(None, None, t00, 4, 4, 1);
+            let (_c01, b01, _r01) = blend_streamed_tile(None, Some(&r00), t01, 4, 4, 1);
+            let (_c10, _b10, r10) = blend_streamed_tile(Some(&b00), None, t10, 4, 4, 1);
+            let (c11, _b11, _r11) = blend_streamed_tile(Some(&b01), Some(&r10), t11, 4, 4, 1);
+
+            assert_eq!(c11.dtype(), dtype);
+            let f = cast_if_needed(c11, Dtype::Float32);
+            f.eval();
+            let got = f.as_slice::<f32>();
+            assert_eq!(got.len(), 16);
+            for y in 0..4 {
+                let wy = (y as f32) / 4.0;
+                for x in 0..4 {
+                    let wx = (x as f32) / 4.0;
+                    let want = (1.0 - wx) * (1.0 - wy) * 0.0
+                        + wx * (1.0 - wy) * 1.0
+                        + (1.0 - wx) * wy * 2.0
+                        + wx * wy * 3.0;
+                    let err = (got[y * 4 + x] - want).abs();
+                    assert!(
+                        err < 2e-2,
+                        "corner seam at ({y},{x}) dtype={dtype:?}: got={} want={want}",
+                        got[y * 4 + x]
+                    );
+                }
+            }
+        }
     }
 
     fn insert_conv3d(
