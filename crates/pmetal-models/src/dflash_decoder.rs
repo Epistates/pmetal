@@ -1626,6 +1626,9 @@ impl DFlashTarget for DynamicModel {
             // comes from images, so a text-only draft model cannot mirror it.
             Self::Mllama(_) => Err(dflash_architecture_unsupported("Mllama")),
             Self::Inkling2(_) => Err(dflash_architecture_unsupported("Inkling2")),
+            Self::DeepSeekV4(_) => Err(dflash_architecture_unsupported("DeepSeekV4")),
+            Self::KimiLinear(_) => Err(dflash_architecture_unsupported("KimiLinear")),
+            Self::Mistral4(_) => Err(dflash_architecture_unsupported("Mistral4")),
             Self::Bert(_) | Self::DiffusionGemma(_) => Err(Exception::custom(
                 "DFlashTarget: BERT / DiffusionGemma are not causal LMs and cannot serve as DFlash targets",
             )),
@@ -1768,6 +1771,9 @@ impl DFlashTarget for DynamicModel {
             }
             Self::Mllama(_) => Err(dflash_architecture_unsupported("Mllama")),
             Self::Inkling2(_) => Err(dflash_architecture_unsupported("Inkling2")),
+            Self::DeepSeekV4(_) => Err(dflash_architecture_unsupported("DeepSeekV4")),
+            Self::KimiLinear(_) => Err(dflash_architecture_unsupported("KimiLinear")),
+            Self::Mistral4(_) => Err(dflash_architecture_unsupported("Mistral4")),
             Self::Bert(_) | Self::DiffusionGemma(_) => Err(Exception::custom(
                 "DFlashTarget: BERT / DiffusionGemma are not causal LMs",
             )),

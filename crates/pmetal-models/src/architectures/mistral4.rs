@@ -1103,7 +1103,7 @@ mod tests {
         let dec_ids = Array::from_slice(&[5i32], &[1, 1]);
 
         let full = model
-            .forward_multimodal(&full_ids, &[image.clone()], img_tok, None, None)
+            .forward_multimodal(&full_ids, std::slice::from_ref(&image), img_tok, None, None)
             .unwrap();
         let mut cache = model.create_cache(16);
         let pre = model

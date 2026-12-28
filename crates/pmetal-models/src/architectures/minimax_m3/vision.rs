@@ -1072,7 +1072,7 @@ mod tests {
         assert_eq!(axial_rope_axis_dims(12), (2, 2, 2));
 
         // Orthogonal (norm-preserving) rotation.
-        let x_vals: Vec<f32> = (0..(1 * 2 * 12 * 8))
+        let x_vals: Vec<f32> = (0..(2 * 12 * 8))
             .map(|i| ((i % 7) as f32 - 3.0) * 0.25)
             .collect();
         let x = Array::from_f32_slice(&x_vals, &[1, 2, 12, 8]);

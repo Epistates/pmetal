@@ -54,14 +54,6 @@ type Refused = (
 
 const REFUSED_RELEASED: &[Refused] = &[
     (
-        "Qwen3-Omni-30B-A3B-Instruct",
-        "qwen3_omni_moe",
-        "Qwen3OmniMoeForConditionalGeneration",
-        None,
-        None,
-        "Qwen Omni and speech",
-    ),
-    (
         "Qwen1.5-MoE-A2.7B",
         "qwen2_moe",
         "Qwen2MoeForCausalLM",
@@ -70,36 +62,12 @@ const REFUSED_RELEASED: &[Refused] = &[
         "Qwen2-MoE",
     ),
     (
-        "Mistral-Small-4-119B-2603",
-        "mistral4",
-        "Mistral4ForCausalLM",
-        None,
-        None,
-        "Mistral 4",
-    ),
-    (
         "llava-1.5-7b-hf",
         "llava",
         "LlavaForConditionalGeneration",
         Some("llama"),
         None,
         "LLaVA",
-    ),
-    (
-        "DeepSeek-V4-Flash",
-        "deepseek_v4",
-        "DeepseekV4ForCausalLM",
-        None,
-        Some(512),
-        "DeepSeek V4 / V4.1",
-    ),
-    (
-        "DeepSeek-V4.1",
-        "deepseek_v41",
-        "DeepseekV41ForCausalLM",
-        None,
-        None,
-        "DeepSeek V4 / V4.1",
     ),
     (
         "deepseek-moe-16b-base",
@@ -118,6 +86,14 @@ const REFUSED_RELEASED: &[Refused] = &[
         "GLM-4",
     ),
     (
+        "GLM-5-Next",
+        "glm5_next",
+        "Glm5NextForConditionalGeneration",
+        None,
+        None,
+        "GLM-5",
+    ),
+    (
         "GLM-4.5V",
         "glm4v_moe",
         "Glm4vMoeForConditionalGeneration",
@@ -126,28 +102,28 @@ const REFUSED_RELEASED: &[Refused] = &[
         "GLM vision-language and OCR",
     ),
     (
-        "Kimi-K2.5",
-        "kimi_k25",
-        "KimiK25ForConditionalGeneration",
-        Some("kimi_k2"),
+        "Gemma-3n",
+        "gemma3n",
+        "Gemma3nForConditionalGeneration",
         None,
-        "Kimi K2.5 / K3",
+        None,
+        "Gemma 3n",
     ),
     (
-        "Kimi-VL-A3B-Instruct",
-        "kimi_vl",
-        "KimiVLForConditionalGeneration",
+        "DeepSeek-VL",
+        "deepseek_vl",
+        "DeepseekVLForConditionalGeneration",
         None,
         None,
-        "Kimi K2.5 / K3",
+        "DeepSeek vision-language",
     ),
     (
-        "Kimi-Linear-48B-A3B-Instruct",
-        "kimi_linear",
-        "KimiLinearForCausalLM",
+        "Voxtral",
+        "voxtral",
+        "VoxtralForConditionalGeneration",
         None,
         None,
-        "Kimi Linear",
+        "Voxtral",
     ),
     (
         "MiniMax-M2",
@@ -228,12 +204,13 @@ fn every_released_config_of_a_declined_family_is_declined_by_name() {
 #[test]
 fn the_names_the_substring_match_misrouted_are_declined() {
     for (class, family) in [
-        (
-            "Qwen3OmniMoeForConditionalGeneration",
-            "Qwen Omni and speech",
-        ),
         ("Qwen2MoeForCausalLM", "Qwen2-MoE"),
-        ("DeepseekV41ForCausalLM", "DeepSeek V4 / V4.1"),
+        ("Glm5NextForConditionalGeneration", "GLM-5"),
+        ("Gemma3nForConditionalGeneration", "Gemma 3n"),
+        ("DeepseekVLForConditionalGeneration", "DeepSeek vision-language"),
+        ("VoxtralForConditionalGeneration", "Voxtral"),
+        ("MiniMaxM2ForCausalLM", "MiniMax-M2"),
+        ("LightOnOCRForConditionalGeneration", "LightOnOCR"),
         ("LlavaLlamaForCausalLM", "LLaVA"),
         (
             "MemTQwen3_5MoeForCausalLM",
@@ -296,6 +273,104 @@ type Supported = (
 );
 
 const SUPPORTED_RELEASED: &[Supported] = &[
+    (
+        "DeepSeek-V4-Flash",
+        "deepseek_v4",
+        "DeepseekV4ForCausalLM",
+        None,
+        ModelArchitecture::DeepSeekV4,
+    ),
+    (
+        "DeepSeek-V4.1",
+        "deepseek_v41",
+        "DeepseekV41ForCausalLM",
+        None,
+        ModelArchitecture::DeepSeekV4,
+    ),
+    (
+        "MEMT-DeepSeek-V4",
+        "memt_deepseek_v4",
+        "MemtDeepseekV4ForCausalLM",
+        None,
+        ModelArchitecture::DeepSeekV4,
+    ),
+    (
+        "Kimi-Linear-48B-A3B-Instruct",
+        "kimi_linear",
+        "KimiLinearForCausalLM",
+        None,
+        ModelArchitecture::KimiLinear,
+    ),
+    (
+        "Kimi-K3",
+        "kimi_k3",
+        "KimiK3ForConditionalGeneration",
+        Some("kimi_linear"),
+        ModelArchitecture::KimiLinear,
+    ),
+    (
+        "Kimi-K3.1",
+        "kimi_k31",
+        "KimiK31ForConditionalGeneration",
+        Some("kimi_linear"),
+        ModelArchitecture::KimiLinear,
+    ),
+    (
+        "Kimi-K2.5",
+        "kimi_k25",
+        "KimiK25ForConditionalGeneration",
+        Some("kimi_k2"),
+        ModelArchitecture::DeepSeek,
+    ),
+    (
+        "Kimi-VL-A3B-Instruct",
+        "kimi_vl",
+        "KimiVLForConditionalGeneration",
+        None,
+        ModelArchitecture::DeepSeek,
+    ),
+    (
+        "Mistral-Small-4-119B-2603",
+        "mistral4",
+        "Mistral4ForCausalLM",
+        None,
+        ModelArchitecture::Mistral4,
+    ),
+    (
+        "Mistral-Large-4",
+        "mistral_large4",
+        "MistralLarge4ForConditionalGeneration",
+        Some("mistral4"),
+        ModelArchitecture::Mistral4,
+    ),
+    (
+        "Qwen3-Omni-30B-A3B-Instruct",
+        "qwen3_omni_moe",
+        "Qwen3OmniMoeForConditionalGeneration",
+        None,
+        ModelArchitecture::Qwen3MoE,
+    ),
+    (
+        "Qwen2.5-Omni-7B",
+        "qwen2_5_omni",
+        "Qwen2_5OmniForConditionalGeneration",
+        None,
+        ModelArchitecture::Qwen2,
+    ),
+    (
+        "Qwen2-Audio-7B",
+        "qwen2_audio",
+        "Qwen2AudioForConditionalGeneration",
+        None,
+        ModelArchitecture::Qwen2,
+    ),
+    (
+        "Fish-Qwen3-Omni",
+        "fish_qwen3_omni",
+        "FishQwen3OmniForConditionalGeneration",
+        None,
+        ModelArchitecture::Qwen3Next,
+    ),
     (
         "Llama-3.2-1B-Instruct",
         "llama",
@@ -679,15 +754,25 @@ fn an_unlisted_family_is_named_not_routed_to_a_neighbour() {
 
 #[test]
 fn the_wrapped_tower_does_not_decide_for_the_wrapper() {
-    // Kimi-K2.5 wraps a `kimi_k2` tower and a vision model; an engine that
-    // read the tower's type first ran it as the text model.
+    // Kimi-K2.5 wraps a `kimi_k2` tower with MoonViT and routes to DeepSeek.
     let config = routing(
         "kimi_k25",
         "KimiK25ForConditionalGeneration",
         Some("kimi_k2"),
         None,
     );
-    assert_eq!(refusal(&config).model_type, "kimi_k25");
+    assert_eq!(
+        ModelArchitecture::resolve_config(&config).unwrap(),
+        ModelArchitecture::DeepSeek
+    );
+    // A declined wrapper must NOT fall through to its supported text tower.
+    let refused = routing(
+        "llava",
+        "LlavaForConditionalGeneration",
+        Some("llama"),
+        None,
+    );
+    assert_eq!(refusal(&refused).model_type, "llava");
     // Supported Mistral3 / Ministral3 / Pixtral wrappers route to Mistral.
     let config = routing(
         "mistral3",
@@ -725,10 +810,20 @@ fn detect_reads_the_config_in_the_directory() {
         r#"{"model_type": "deepseek_v4", "architectures": ["DeepseekV4ForCausalLM"]}"#,
     )
     .unwrap();
+    assert_eq!(
+        ModelArchitecture::detect(dir.path()).unwrap(),
+        ModelArchitecture::DeepSeekV4
+    );
+
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"]}"#,
+    )
+    .unwrap();
     let text = ModelArchitecture::detect(dir.path())
         .expect_err("declined")
         .to_string();
-    assert!(text.contains("DeepSeek V4"), "{text}");
+    assert!(text.contains("GLM-5"), "{text}");
 }
 
 #[test]

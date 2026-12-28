@@ -884,6 +884,10 @@ pub struct Qwen3MoE {
     pub model: Qwen3MoEModel,
     /// LM head (None when tied to embedding weights).
     pub lm_head: Option<nn::Linear>,
+    /// Optional lazily-attached Qwen3.5 / Omni vision tower (`thinker.visual.*`
+    /// or `visual.*`), kept outside the text parameter tree so strict text
+    /// loading stays unchanged.
+    pub vision_tower: Option<std::sync::Arc<super::qwen3_5_vision::Qwen3_5VisionModel>>,
 }
 impl_module_params!(Qwen3MoE; model, lm_head);
 
@@ -916,7 +920,50 @@ impl Qwen3MoE {
             config,
             model,
             lm_head,
+            vision_tower: None,
         })
+    }
+
+    /// Whether a Qwen3.5 / Omni vision tower is attached.
+    pub fn has_vision(&self) -> bool {
+        self.vision_tower.is_some()
+    }
+
+    /// Lazily attach a loaded Qwen3.5 / Omni vision tower (e.g. post-`LoadPolicy::strict()`
+    /// for `qwen3_omni_moe` / `qwen3_vl_moe`).
+    pub fn attach_vision(&mut self, tower: super::qwen3_5_vision::Qwen3_5VisionModel) {
+        self.vision_tower = Some(std::sync::Arc::new(tower));
+    }
+
+    /// Multimodal forward pass using the attached Qwen3.5 / Omni vision tower:
+    /// encodes `pixel_values` with `grids`, scatters visual embeddings at
+    /// `image_token_id`, and runs the MoE text decoder with optional KV cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_multimodal(
+        &mut self,
+        input_ids: &Array,
+        pixel_values: &Array,
+        grids: &[[usize; 3]],
+        image_token_id: i32,
+        mask: Option<&Array>,
+        cache: Option<&mut KVCache>,
+        positions: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        let tower = self.vision_tower.clone().ok_or_else(|| {
+            Exception::custom("Qwen3MoE: no vision_tower attached")
+        })?;
+        let vision_feats = tower.forward(pixel_values, grids)?;
+        let text_embeds = self.model.embed_tokens.forward(input_ids);
+        let merged = super::llama4_vision::merge_image_features(
+            &text_embeds,
+            input_ids,
+            &vision_feats,
+            image_token_id,
+        )?;
+        let hidden = self
+            .model
+            .forward_embeddings_with_capture(merged, mask, cache, positions, None, None)?;
+        self.project_logits(&hidden)
     }
 
     /// Replace routed expert stacks with `[1, 1, 1]` placeholders before

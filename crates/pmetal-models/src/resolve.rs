@@ -278,7 +278,10 @@ mod tests {
                 | ModelArchitecture::Lfm2Moe
                 | ModelArchitecture::Flint
                 | ModelArchitecture::MiniMaxM3
-                | ModelArchitecture::Step5 => {}
+                | ModelArchitecture::Step5
+                | ModelArchitecture::DeepSeekV4
+                | ModelArchitecture::KimiLinear
+                | ModelArchitecture::Mistral4 => {}
             }
         }
         let distinct: std::collections::HashSet<_> = ModelArchitecture::ALL
@@ -320,11 +323,8 @@ mod tests {
     #[test]
     fn a_name_containing_a_family_is_not_that_family() {
         for model_type in [
-            "qwen3_omni_moe",
             "qwen2_moe",
             "mistral_custom",
-            "deepseek_v4",
-            "deepseek_v41",
             "gemma3n",
             "phi3_v",
             "llama_custom",
@@ -338,7 +338,6 @@ mod tests {
             );
         }
         for class in [
-            "Qwen3OmniMoeForConditionalGeneration",
             "LlavaLlamaForCausalLM",
             "MemTQwen3_5MoeForCausalLM",
             "Phi3VForCausalLM",
@@ -422,17 +421,27 @@ mod tests {
             ModelArchitecture::resolve_config(&kimi).unwrap(),
             ModelArchitecture::DeepSeek
         );
-        // A wrapper is its own type, not the tower inside it.
+        // A wrapper routes to its top-level type (Kimi K2.5 -> DeepSeek with MoonViT).
         let wrapped = json!({
             "model_type": "kimi_k25",
             "architectures": ["KimiK25ForConditionalGeneration"],
             "text_config": {"model_type": "kimi_k2"},
         });
         assert_eq!(
-            ModelArchitecture::resolve_config(&wrapped)
+            ModelArchitecture::resolve_config(&wrapped).unwrap(),
+            ModelArchitecture::DeepSeek
+        );
+        // A refused wrapper is still declined by its top-level type.
+        let refused_wrapped = json!({
+            "model_type": "llava",
+            "architectures": ["LlavaForConditionalGeneration"],
+            "text_config": {"model_type": "llama"},
+        });
+        assert_eq!(
+            ModelArchitecture::resolve_config(&refused_wrapped)
                 .expect_err("refused")
                 .model_type,
-            "kimi_k25"
+            "llava"
         );
         // An unknown type with a class pmetal knows whole still resolves.
         let custom = json!({"model_type": "my_finetune", "architectures": ["LlamaForCausalLM"]});

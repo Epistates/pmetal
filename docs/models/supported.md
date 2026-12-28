@@ -13,13 +13,16 @@ Loaded from the Hugging Face Hub or a local directory; the architecture is detec
 | Llama | `Llama` | 2, 3, 3.1, 3.2, 3.3 | `llama`, `llama3` |
 | Llama 4 | `Llama4` | Scout, Maverick | `llama4`, `llama4_text` |
 | Llama 3.2 Vision | `Mllama` | 11B, 90B (image input) | `mllama`, `mllama_text_model` |
-| Qwen 2 / 2.5 / VL | `Qwen2` | 2, 2.5, Qwen2-VL, Qwen2.5-VL (3D M-RoPE; image and video input) | `qwen2`, `qwen2_5`, `qwen2_vl`, `qwen2_5_vl` (and their `_text` forms) |
+| Qwen 2 / 2.5 / VL / Omni | `Qwen2` | 2, 2.5, Qwen2-VL, Qwen2.5-VL, Qwen2.5-Omni / Qwen2-Audio thinker (3D M-RoPE; image, video, and audio-thinker routing) | `qwen2`, `qwen2_5`, `qwen2_vl`, `qwen2_5_vl`, `qwen2_5_omni`, `qwen2_audio` (and their `_text` forms) |
 | Qwen 3 / VL | `Qwen3` | dense, Qwen3-VL (3D M-RoPE + DeepStack; image and video input) | `qwen3`, `qwen3_vl` (and its `_text` form) |
-| Qwen 3 MoE / VL-MoE | `Qwen3MoE` | e.g. Qwen3-30B-A3B, Qwen3-VL-MoE (3D M-RoPE + DeepStack) | `qwen3_moe`, `qwen3moe`, `qwen3_vl_moe` (and its `_text` form) |
-| Qwen 3.5 / 3.6 / 3.8 | `Qwen3Next` | hybrid Gated DeltaNet, dense and MoE; image, video, and causal audio (`fish_omni`) input | `qwen3_next`, `qwen3next`, `qwen3_5`, `qwen3.5`, `qwen35`, `qwen3_5_text`, `qwen3_5_moe`, `qwen35moe`, `qwen3_5_moe_text`, `qwen3_6`, `qwen3.6`, `qwen3_6_text`, `qwen3_6_moe`, `qwen3_6_moe_text`, `fish_omni`, `fish_omni_text` |
+| Qwen 3 MoE / VL-MoE / Omni | `Qwen3MoE` | e.g. Qwen3-30B-A3B, Qwen3-VL-MoE, Qwen3-Omni-MoE thinker (3D M-RoPE + DeepStack; full audio/talker pipeline in `pmetal-speech`) | `qwen3_moe`, `qwen3moe`, `qwen3_vl_moe`, `qwen3_omni_moe` (and its `_text` form) |
+| Qwen 3.5 / 3.6 / 3.8 | `Qwen3Next` | hybrid Gated DeltaNet, dense and MoE; image, video, and causal audio (`fish_omni`, `fish_qwen3_omni`) input | `qwen3_next`, `qwen3next`, `qwen3_5`, `qwen3.5`, `qwen35`, `qwen3_5_text`, `qwen3_5_moe`, `qwen35moe`, `qwen3_5_moe_text`, `qwen3_6`, `qwen3.6`, `qwen3_6_text`, `qwen3_6_moe`, `qwen3_6_moe_text`, `fish_omni`, `fish_omni_text`, `fish_qwen3_omni` |
 | Qwen 4 / Qwen 3.8 Flash Next | `Qwen4Exp` | sparse attention + hybrid Gated DeltaNet + PLE n-gram tables; image and video input; packed MLX / NVFP4 / GGUF | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `qwen4exp`, `qwen4moe` |
-| DeepSeek / GLM-5 DSA / Kimi K2 | `DeepSeek` | V2, V3, R1, V3.2, GLM-5 DSA, Kimi K2 text (MLA, `DeepseekSparseIndexer` / `index_topk`, group-routed MoE) | `deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `deepseek2`, `glm_moe_dsa`, `kimi_k2` |
+| DeepSeek / GLM-5 DSA / Kimi K2 / K2.5 / VL | `DeepSeek` | V2, V3, R1, V3.2, GLM-5 DSA, Kimi K2/K2.5/VL (MLA, `DeepseekSparseIndexer` / `index_topk`, group-routed MoE, lazy MoonViT vision) | `deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `deepseek2`, `glm_moe_dsa`, `kimi_k2`, `kimi_k25`, `kimi_vl` |
+| DeepSeek V4 / V4.1 Flash | `DeepSeekV4` | mHC residual expansion, Engram n-gram memory, sparse MLA / shared-KV MQA, `sqrtsoftplus` / `hash_moe` routing, optional SSD/NVMe expert offloading | `deepseek_v4`, `deepseek_v41`, `deepseek_v41_text`, `memt_deepseek_v4` |
+| Kimi Linear / K3 / K3.1 | `KimiLinear` | hybrid KDA + MLA + MoE, optional BlockAttnRes (`kimi_k3`/`kimi_k31`), lazy MoonViT vision, optional SSD/NVMe expert offloading | `kimi_linear`, `kimi_k3`, `kimi_k31` |
 | Mistral / Mistral 3 / Ministral 3 / Pixtral | `Mistral` | 7B, Mistral 3, Ministral 3 (QK-norm / per-layer SWA), and Pixtral vision-language | `mistral`, `mistral3`, `ministral`, `ministral3`, `pixtral` |
+| Mistral 4 / Mistral Large 4 | `Mistral4` | MLA + DSA sparse indexer (or GQA fallback), cross-layer KV/index sharing, MoE, lazy Pixtral vision, optional SSD/NVMe expert offloading | `mistral4`, `mistral_large4` |
 | Mixtral | `Mixtral` | 8x7B, 8x22B sparse MoE; optional SSD/NVMe expert offloading | `mixtral` |
 | OLMoE | `Olmoe` | AllenAI sparse MoE (`OLMoE-1B-7B`); optional SSD/NVMe expert offloading | `olmoe` |
 | GLM-4.5 / 4.6 / 4.7 MoE | `Glm4Moe` | sparse MoE with shared experts; optional SSD/NVMe expert offloading | `glm4_moe`, `glm4moe`, `glm4_moe_lite`, `glm4moelite` |
@@ -43,7 +46,9 @@ Loaded from the Hugging Face Hub or a local directory; the architecture is detec
 | MiniMax M3 | `MiniMaxM3` | hybrid lightning/GQA or M3.1 Flash sparse text attention with MoE | `minimax_m3`, `minimax_m3_text`, `minimax_m3_flash`, `minimax_m3_vl` |
 | Step 5 | `Step5` | GQA + sparse MoE + optional sliding window (compatible text layouts only); optional SSD/NVMe expert offloading | `step5`, `step5_text`, `step5_preview` |
 
-MiniMax M3.1 Flash supports causal text with a standard full-history cache. The loader accepts dense and MLX-converted weights and the release’s mixed MXFP8/NVFP4 format. Mixed weights stay packed. To stream NVFP4 routed experts directly, pass the same local model directory to `--model` and `--experts-dir` for inference or serving. Vision inputs and external masks are unsupported. Verification covers miniature checkpoints and one full-width released expert. Full-scale inference remains unverified.
+MiniMax M3.1 Flash supports causal text with a standard full-history cache, plus lazy MiniMax-M3-VL vision attachment when `vision_config` and vision tensors are present. The loader accepts dense and MLX-converted weights and the release’s mixed MXFP8/NVFP4 format. Mixed weights stay packed. To stream NVFP4 routed experts directly, pass the same local model directory to `--model` and `--experts-dir` for inference or serving. External masks remain unsupported. Verification covers miniature checkpoints and one full-width released expert. Full-scale inference remains unverified.
+
+> **Reference-client alignment note:** Architectures added for DeepSeek V4/V4.1 (`deepseek_v4`, `deepseek_v41`, `memt_deepseek_v4`), Kimi (`kimi_k2`, `kimi_k25`, `kimi_vl`, `kimi_linear`, `kimi_k3`, `kimi_k31`), Mistral 4 (`mistral4`, `mistral_large4`), MiniMax-M3-VL (`minimax_m3_vl`), and Qwen3-Omni (`qwen3_omni_moe`, `qwen2_5_omni`, `qwen2_audio`, `fish_qwen3_omni`) are implemented against published reference-client specifications and verified on miniature synthetic fixtures; checkpoints not locally downloaded have not yet been parity-checked against full released weights. Please report any checkpoint-specific key or config deltas via GitHub issues.
 
 The released Step-5-Preview wrapper and its extracted text tower need per-layer rotary bases and head-wise attention gates. See the [configuration and generation checks](../audits/implementation.md#model-coverage).
 
@@ -141,15 +146,13 @@ A `model_type` maps to exactly one architecture above or to none, so a family th
 
 | Family | `model_type` values | Why |
 |--------|--------------------|-----|
-| Qwen3 Omni | `qwen3_omni_moe` | audio/omni wrappers on Qwen3-MoE are not implemented (Qwen3.5 `fish_omni` and Qwen2/2.5/3-VL are supported) |
 | Qwen2-MoE | `qwen2_moe` | the shared-expert layout differs from Qwen3-MoE |
-| Mistral3, Ministral, Mistral 4, Pixtral, LLaVA | `mistral3`, `ministral3`, `mistral4`, `mistral_large4`, `pixtral`, `llava` | a vision wrapper around the decoder |
+| LLaVA, LightOnOCR | `llava`, `llava_next`, `llava_next_video`, `llava_onevision` | a vision wrapper around the decoder (`mistral3`, `ministral3`, `mistral4`, `mistral_large4`, and `pixtral` are supported) |
 | Mistral Multimodal Embed | `mistral_contrastive` | multimodal contrastive embedding models are not implemented |
-| DeepSeek V4, V4.1 | `deepseek_v4`, `deepseek_v41`, `memt_deepseek_v4` | attention and expert routing differ from DeepSeek V3 (`deepseek_v32` and `glm_moe_dsa` sparse-attention indexer is supported) |
-| DeepSeek V1 | `deepseek` | plain attention, not multi-head latent attention |
+| DeepSeek V1, DeepSeek-VL | `deepseek`, `deepseek_vl`, `deepseek_vl_v2`, `deepseek_vl_hybrid`, `deepseek_ocr`, `deepseek_ocr2` | plain attention or unsupported vision wrappers (`deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `glm_moe_dsa`, `deepseek_v4`, `deepseek_v41`, and `memt_deepseek_v4` are supported) |
 | GLM | `glm4`, `glm5_next` | not implemented (`glm4_moe`, `glm4_moe_lite`, and `glm_moe_dsa` are supported) |
-| Kimi | `kimi_k2`, `kimi_k25`, `kimi_k3`, `kimi_k31`, `kimi_linear`, `kimi_vl` | not implemented |
-| MiniMax | `minimax`, `minimax_m2`, `minimax_m25`, `minimax_text_01` | not implemented (plain `minimax_m3` text checkpoints are supported) |
+| Voxtral | `voxtral`, `voxtral_realtime` | speech/audio model, not a causal text decoder |
+| MiniMax | `minimax`, `minimax_m2`, `minimax_m25`, `minimax_text_01` | not implemented (`minimax_m3`, `minimax_m3_flash`, and `minimax_m3_vl` are supported) |
 | Gemma 3n, Gemma 4 assistant, PaliGemma, embedding Gemma | `gemma3n`, `gemma4_assistant`, `gemma4_unified_assistant`, `paligemma`, `embedding_gemma2` | different architectures or speculative drafters (`--draft-model`) |
 | Phi-1, Phi-2, Phi-3.5-MoE, Phi multimodal | `phi`, `phimoe`, `phi3small`, `phi3_v`, `phi4mm`, `phi4_multimodal` | different architectures |
 | Granite variants | `granite_swa`, `granitemoe_swa`, `granite_switch`, `granite_speech`, `granite4_vision`, `granite_vision`, `granite_docling`, `granite_docling_text` | sliding-window, speech and vision variants |

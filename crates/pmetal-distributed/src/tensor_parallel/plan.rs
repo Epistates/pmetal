@@ -95,6 +95,80 @@ pub fn plan_attention(
     ]
 }
 
+/// Build a TP plan for a Kimi Delta Attention (KDA) linear-attention block.
+pub fn plan_kda(prefix: &str, use_full_rank_gate: bool) -> Vec<(String, ShardingDirective)> {
+    let mut directives = vec![
+        (
+            format!("{prefix}.q_proj.weight"),
+            ShardingDirective::AllToSharded { axis: 0 },
+        ),
+        (
+            format!("{prefix}.k_proj.weight"),
+            ShardingDirective::AllToSharded { axis: 0 },
+        ),
+        (
+            format!("{prefix}.v_proj.weight"),
+            ShardingDirective::AllToSharded { axis: 0 },
+        ),
+        (
+            format!("{prefix}.q_conv1d.weight"),
+            ShardingDirective::AllToSharded { axis: 0 },
+        ),
+        (
+            format!("{prefix}.k_conv1d.weight"),
+            ShardingDirective::AllToSharded { axis: 0 },
+        ),
+        (
+            format!("{prefix}.v_conv1d.weight"),
+            ShardingDirective::AllToSharded { axis: 0 },
+        ),
+        (
+            format!("{prefix}.f_a_proj.weight"),
+            ShardingDirective::Replicated,
+        ),
+        (
+            format!("{prefix}.f_b_proj.weight"),
+            ShardingDirective::AllToSharded { axis: 0 },
+        ),
+        (
+            format!("{prefix}.a_log"),
+            ShardingDirective::AllToSharded { axis: 0 },
+        ),
+        (
+            format!("{prefix}.dt_bias"),
+            ShardingDirective::AllToSharded { axis: 0 },
+        ),
+        (
+            format!("{prefix}.b_proj.weight"),
+            ShardingDirective::AllToSharded { axis: 0 },
+        ),
+        (
+            format!("{prefix}.o_norm.weight"),
+            ShardingDirective::Replicated,
+        ),
+        (
+            format!("{prefix}.o_proj.weight"),
+            ShardingDirective::ShardedToAll { axis: 1 },
+        ),
+    ];
+    if use_full_rank_gate {
+        directives.push((
+            format!("{prefix}.g_proj.weight"),
+            ShardingDirective::AllToSharded { axis: 0 },
+        ));
+    } else {
+        directives.push((
+            format!("{prefix}.g_a_proj.weight"),
+            ShardingDirective::Replicated,
+        ));
+        directives.push((
+            format!("{prefix}.g_b_proj.weight"),
+            ShardingDirective::AllToSharded { axis: 0 },
+        ));
+    }
+    directives
+}
+
 /// Build a TP plan for a DeepSeek-V2/V3 Multi-Latent Attention (MLA) block.
 ///
 /// MLA factors Q and KV through small latent spaces instead of projecting
@@ -551,6 +625,85 @@ pub fn build_plan(
         "glmmoedsaforcausallm",
     ]);
 
+    // Detect DeepSeek-V4 / V4.1 Flash (hybrid mHC + MLA/shared-KV-MQA + DeepSeekMoE).
+    let is_deepseek_v4 = named(&[
+        "deepseek_v4",
+        "deepseek_v41",
+        "deepseek_v41_text",
+        "memt_deepseek_v4",
+        "deepseekv4forcausallm",
+        "deepseekv41forcausallm",
+        "memtdeepseekv4forcausallm",
+    ]);
+
+    // Detect Kimi-Linear / Kimi-K3 / K3.1 (hybrid KDA + MLA + DeepSeekMoE).
+    let is_kimi_linear = named(&[
+        "kimi_linear",
+        "kimi_k3",
+        "kimi_k31",
+        "kimilinearforcausallm",
+        "kimik3forconditionalgeneration",
+        "kimik31forconditionalgeneration",
+    ]);
+
+    // Detect Mistral 4 / Mistral Large 4 (MLA or GQA + DeepSeekMoE).
+    let is_mistral4 = named(&[
+        "mistral4",
+        "mistral_large4",
+        "mistral4forcausallm",
+        "mistrallarge4forconditionalgeneration",
+    ]);
+
+    let ds_v4_use_mla = config
+        .get("use_mla")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let ds_v4_shared_kv_mqa = config
+        .get("shared_kv_mqa")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let mistral4_use_mla = config.get("kv_lora_rank").is_some();
+    let kimi_full_rank_gate = config
+        .get("kda_full_rank_gate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || config
+            .get("linear_attn_config")
+            .and_then(|c| c.get("use_full_rank_gate"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    let kimi_mla_output_gate = config
+        .get("mla_output_gate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let kimi_full_attn_layers: Vec<usize> = config
+        .get("linear_attn_config")
+        .and_then(|c| c.get("full_attn_layers"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_u64().map(|n| n as usize))
+                .collect()
+        })
+        .unwrap_or_default();
+    let kimi_kda_layers: Vec<usize> = config
+        .get("linear_attn_config")
+        .and_then(|c| c.get("kda_layers"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_u64().map(|n| n as usize))
+                .collect()
+        })
+        .unwrap_or_default();
+    let kimi_full_interval = config
+        .get("full_attention_interval")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(4)
+        .max(1) as usize;
+
+    let uses_deepseek_moe = is_deepseek || is_deepseek_v4 || is_kimi_linear || is_mistral4;
+
     // MoE family detection. Every family has its own block name, router
     // key, and expert-stacking convention — see the per-arch planners.
     let is_llama4 = named(&["llama4", "llama4_text", "llama4forcausallm"]);
@@ -647,7 +800,12 @@ pub fn build_plan(
         ))
         .into());
     }
-    if !is_deepseek && n_kv_heads % world_size != 0 {
+    if !is_deepseek
+        && !is_kimi_linear
+        && !(is_deepseek_v4 && (ds_v4_use_mla || ds_v4_shared_kv_mqa))
+        && !(is_mistral4 && mistral4_use_mla)
+        && n_kv_heads % world_size != 0
+    {
         return Err(DistributedError::Config(format!(
             "{n_kv_heads} key/value heads cannot be split across {world_size} ranks: \
              each rank needs whole heads (replicating KV heads across ranks is not supported)"
@@ -702,6 +860,72 @@ pub fn build_plan(
                     plan.add(name, dir);
                 }
             }
+        } else if is_kimi_linear {
+            let attn = format!("{layer_prefix}.self_attn");
+            let is_mla_layer = if !kimi_full_attn_layers.is_empty() {
+                kimi_full_attn_layers.contains(&(layer + 1))
+            } else if !kimi_kda_layers.is_empty() {
+                let one_indexed = kimi_kda_layers.contains(&num_layers);
+                let needle = if one_indexed { layer + 1 } else { layer };
+                !kimi_kda_layers.contains(&needle)
+            } else {
+                (layer + 1).is_multiple_of(kimi_full_interval)
+            };
+            if is_mla_layer {
+                for (name, dir) in plan_mla(&format!("{attn}.attn"), deepseek_q_lora_rank) {
+                    plan.add(name, dir);
+                }
+                if kimi_mla_output_gate {
+                    plan.add(
+                        format!("{attn}.g_proj.weight"),
+                        ShardingDirective::AllToSharded { axis: 0 },
+                    );
+                }
+            } else {
+                for (name, dir) in plan_kda(&attn, kimi_full_rank_gate) {
+                    plan.add(name, dir);
+                }
+            }
+        } else if is_deepseek_v4 {
+            let attn = format!("{layer_prefix}.self_attn");
+            let layer_type = hybrid_layer_types
+                .as_ref()
+                .and_then(|lts| lts.get(layer))
+                .map(String::as_str);
+            let layer_uses_mla = ds_v4_use_mla || matches!(layer_type, Some("mla" | "mla_sparse"));
+            if layer_uses_mla {
+                for (name, dir) in plan_mla(&attn, deepseek_q_lora_rank) {
+                    plan.add(name, dir);
+                }
+            } else if ds_v4_shared_kv_mqa {
+                plan.add(
+                    format!("{attn}.q_proj.weight"),
+                    ShardingDirective::AllToSharded { axis: 0 },
+                );
+                plan.add(
+                    format!("{attn}.kv_proj.weight"),
+                    ShardingDirective::Replicated,
+                );
+                plan.add(
+                    format!("{attn}.o_proj.weight"),
+                    ShardingDirective::ShardedToAll { axis: 1 },
+                );
+            } else {
+                for (name, dir) in plan_attention(&attn, n_heads, n_kv_heads) {
+                    plan.add(name, dir);
+                }
+            }
+        } else if is_mistral4 {
+            let attn = format!("{layer_prefix}.self_attn");
+            if mistral4_use_mla {
+                for (name, dir) in plan_mla(&attn, deepseek_q_lora_rank) {
+                    plan.add(name, dir);
+                }
+            } else {
+                for (name, dir) in plan_attention(&attn, n_heads, n_kv_heads) {
+                    plan.add(name, dir);
+                }
+            }
         } else if is_deepseek {
             // DeepSeek uses Multi-Latent Attention, not standard Q/K/V.
             let attn = format!("{layer_prefix}.self_attn");
@@ -717,10 +941,10 @@ pub fn build_plan(
         }
 
         // ── FFN / MoE block ────────────────────────────────────────
-        if is_deepseek {
-            // DeepSeek: dense FFN for the first `first_k_dense_replace`
-            // layers, MoE for layers where (layer % moe_layer_freq == 0)
-            // AFTER the dense prefix.
+        if uses_deepseek_moe {
+            // DeepSeek / V4 / KimiLinear / Mistral4: dense FFN for the first
+            // `first_k_dense_replace` layers, MoE for layers where
+            // (layer % moe_layer_freq == 0) AFTER the dense prefix.
             let is_moe_layer = layer >= deepseek_first_dense && layer % deepseek_moe_freq == 0;
             let block = format!("{layer_prefix}.mlp");
             if is_moe_layer && num_experts > 0 {
@@ -1252,18 +1476,18 @@ mod tests {
 
     #[test]
     fn a_family_is_named_whole_not_by_a_substring() {
-        // A DeepSeek that is not V2 or V3 has a different attention; it must
-        // not be planned as MLA because its name contains `deepseek`.
+        // An unrecognised DeepSeek-like name must not be planned as MLA just
+        // because its name contains `deepseek`.
         let config = serde_json::json!({
-            "model_type": "deepseek_v4",
-            "architectures": ["DeepseekV4ForCausalLM"],
+            "model_type": "deepseek_v99",
+            "architectures": ["DeepseekV99ForCausalLM"],
             "num_hidden_layers": 2,
             "num_attention_heads": 8,
             "num_key_value_heads": 8,
             "q_lora_rank": 64,
             "n_routed_experts": 8,
         });
-        let plan = build_plan("DeepseekV4ForCausalLM", &config, 2).unwrap();
+        let plan = build_plan("DeepseekV99ForCausalLM", &config, 2).unwrap();
         assert!(
             plan.directives
                 .keys()
@@ -1286,6 +1510,61 @@ mod tests {
                 .keys()
                 .any(|k| k.contains("router"))
         );
+    }
+
+    #[test]
+    fn build_plan_deepseek_v4_kimi_linear_and_mistral4() {
+        // DeepSeek-V4.1 Flash (MLA + MoE).
+        let ds4 = serde_json::json!({
+            "model_type": "deepseek_v41",
+            "num_hidden_layers": 2,
+            "num_attention_heads": 8,
+            "use_mla": true,
+            "q_lora_rank": 64,
+            "n_routed_experts": 8,
+            "n_shared_experts": 1,
+            "first_k_dense_replace": 1,
+            "layer_types": ["mla_sparse", "mla"],
+        });
+        let plan = build_plan("deepseek_v41", &ds4, 2).unwrap();
+        assert!(plan.directives.contains_key("model.layers.0.self_attn.q_b_proj.weight"));
+        assert!(plan.directives.contains_key("model.layers.0.mlp.down_proj.weight"));
+        assert!(plan.directives.contains_key("model.layers.1.mlp.switch_mlp.gate_proj.weight"));
+
+        // Kimi-K3 (KDA on layers 0..2, Gated MLA on layer 3, MoE).
+        let kimi = serde_json::json!({
+            "model_type": "kimi_k3",
+            "num_hidden_layers": 4,
+            "num_attention_heads": 8,
+            "q_lora_rank": 32,
+            "n_routed_experts": 8,
+            "n_shared_experts": 1,
+            "first_k_dense_replace": 1,
+            "mla_output_gate": true,
+            "kda_full_rank_gate": true,
+            "linear_attn_config": { "full_attn_layers": [4], "use_full_rank_gate": true },
+        });
+        let kplan = build_plan("kimi_k3", &kimi, 2).unwrap();
+        assert!(kplan.directives.contains_key("model.layers.0.self_attn.q_conv1d.weight"));
+        assert!(kplan.directives.contains_key("model.layers.0.self_attn.g_proj.weight"));
+        assert!(kplan.directives.contains_key("model.layers.3.self_attn.attn.q_b_proj.weight"));
+        assert!(kplan.directives.contains_key("model.layers.3.self_attn.g_proj.weight"));
+        assert!(kplan.directives.contains_key("model.layers.1.mlp.switch_mlp.down_proj.weight"));
+
+        // Mistral 4 (MLA + MoE).
+        let m4 = serde_json::json!({
+            "model_type": "mistral4",
+            "num_hidden_layers": 2,
+            "num_attention_heads": 8,
+            "kv_lora_rank": 64,
+            "q_lora_rank": 32,
+            "n_routed_experts": 8,
+            "n_shared_experts": 1,
+            "first_k_dense_replace": 0,
+        });
+        let mplan = build_plan("mistral4", &m4, 2).unwrap();
+        assert!(mplan.directives.contains_key("model.layers.0.self_attn.kv_b_proj.weight"));
+        assert!(mplan.directives.contains_key("model.layers.0.mlp.switch_mlp.gate_proj.weight"));
     }
 
     #[test]

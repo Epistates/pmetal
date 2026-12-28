@@ -431,7 +431,7 @@ impl DeepSeekV4Config {
     /// Parse a checkpoint `config.json`, unwrapping nested `text_config` and
     /// `rope_parameters` cleanly.
     pub fn from_config_json(content: &str) -> Result<Self, Exception> {
-        let mut value: serde_json::Value = serde_json::from_str(content)
+        let mut value = crate::dispatcher::config_value(content)
             .map_err(|e| Exception::custom(format!("deepseek_v4 config JSON error: {e}")))?;
 
         if let Some(text_cfg) = value

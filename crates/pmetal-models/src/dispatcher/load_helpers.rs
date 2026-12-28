@@ -136,10 +136,17 @@ where
         "model.visual.*",
         "vision_tower.*",
         "model.vision_tower.*",
+        "thinker.visual.*",
+        "thinker.audio_tower.*",
+        "audio_tower.*",
+        "model.audio_tower.*",
+        "talker.*",
+        "code2wav.*",
+        "token2wav.*",
     ] {
         policy.unused_tensors.push(Exemption::new(
             pat,
-            "vision tower tensors are loaded separately by Qwen3_5Vision",
+            "vision/audio/talker tower tensors are loaded separately from the text decoder",
         ));
     }
     crate::loader::load_prepared(model, model_dir, &policy, |weights, packed| {
@@ -407,6 +414,15 @@ impl DynamicModel {
                 let effective = unwrap_text_config(config_content)?;
                 simple_new!(Step5Config, Step5ForCausalLM::new, &effective, Step5)
             }
+            ModelArchitecture::DeepSeekV4 => Ok(Self::DeepSeekV4(DeepSeekV4ForCausalLM::new(
+                DeepSeekV4Config::from_config_json(config_content)?,
+            )?)),
+            ModelArchitecture::KimiLinear => Ok(Self::KimiLinear(KimiLinearForCausalLM::new(
+                KimiLinearConfig::from_config_json(config_content)?,
+            )?)),
+            ModelArchitecture::Mistral4 => Ok(Self::Mistral4(Mistral4ForCausalLM::new(
+                Mistral4Config::from_config_json(config_content)?,
+            )?)),
         }
     }
 

@@ -57,6 +57,13 @@ pub mod step5;
 pub use bert::*;
 pub use cohere::*;
 pub use deepseek::*;
+pub use deepseek_v4::{
+    AttentionOutputs, DeepSeekV4Attention, DeepSeekV4Config, DeepSeekV4DecoderLayer,
+    DeepSeekV4Engram, DeepSeekV4Ffn, DeepSeekV4ForCausalLM, DeepSeekV4LayerKind,
+    DeepSeekV4MTPModule, DeepSeekV4MoE, DeepSeekV4Model, DeepSeekV4Router, DeepSeekV4ScoringFunc,
+    EngramCache, EngramHash, EngramLayerState, EngramTable, HcCoeffs, HyperConnection, HyperHead,
+    canonicalize_deepseek_v4_key, sinkhorn_knopp, sqrt_softplus,
+};
 pub use dflash_draft::*;
 pub use dflash2_draft::DFlash2DraftModel;
 pub use diffusion_gemma::*;
@@ -69,6 +76,12 @@ pub use glm4_moe::*;
 pub use gpt_oss::*;
 pub use granite::*;
 pub use inkling2::*;
+pub use kimi_linear::{
+    BlockAttnResState, KimiDeltaAttention, KimiLinearAttentionType, KimiLinearAttnConfig,
+    KimiLinearCache, KimiLinearConfig, KimiLinearDecoderLayer, KimiLinearForCausalLM,
+    KimiLinearMlaAttention, KimiLinearMlpType, KimiLinearModel, KimiRmsNormGated,
+    sanitize_kimi_linear_key,
+};
 pub use lfm2_moe::*;
 pub use lfm3::*;
 pub use llama::*;
@@ -76,6 +89,7 @@ pub use llama4::*;
 pub use minicpm5_moe::*;
 pub use minimax_m3::*;
 pub use mistral::*;
+pub use mistral4::*;
 pub use mixtral::*;
 pub use mllama::*;
 pub use modernbert::*;

@@ -191,7 +191,7 @@ impl DynamicModel {
 
     pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
         dispatch_groups!(self;
-            [Llama, Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Qwen4Exp, Gemma4, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5]
+            [Llama, Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Qwen4Exp, Gemma4, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5, DeepSeekV4, KimiLinear, Mistral4]
                 => |m| m.forward(input_ids, mask),
             [Llama4, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, Cohere, Granite, GptOss]
                 => |m| m.forward(input_ids, mask, None);
@@ -306,7 +306,7 @@ impl DynamicModel {
         mask: Option<&Array>,
     ) -> Result<Array, Exception> {
         dispatch_groups!(self;
-            [Llama, Qwen2, Qwen3Next, Qwen4Exp, Mistral, Gemma, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5]
+            [Llama, Qwen2, Qwen3Next, Qwen4Exp, Mistral, Gemma, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5, DeepSeekV4]
                 => |m| m.model.forward(input_ids, mask),
             [Llama4, Qwen3, Qwen3MoE, DeepSeek, Cohere, Granite, GptOss]
                 => |m| m.model.forward(input_ids, mask, None),
@@ -322,6 +322,8 @@ impl DynamicModel {
             // Text-only trunk, as for `forward`.
             Self::Mllama(m) => m.forward_hidden(input_ids, mask),
             Self::Inkling2(m) => m.forward_hidden(input_ids, mask, None, None),
+            Self::KimiLinear(m) => m.model.forward(input_ids, mask, None, None),
+            Self::Mistral4(m) => m.model.forward_with_cache(input_ids, mask, None, None),
         )
     }
 
@@ -389,12 +391,15 @@ impl DynamicModel {
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Gemma, Mistral, Phi, Phi4,
                 DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, MuseGlimmer, Nanbeige, MiniCpm5MoE, Flint, MiniMaxM3, Step5
             ] => |m| m.forward_with_cache_last(input_ids, mask, cache);
+            Self::DeepSeekV4(m) => Ok(last_token_hidden(&m.forward_with_caches(input_ids, mask, cache)?)),
+            Self::Mistral4(m) => Ok(last_token_hidden(&m.forward_with_cache(input_ids, mask, cache)?)),
             Self::NemotronH(_)
             | Self::Qwen3Next(_)
             | Self::Qwen4Exp(_)
             | Self::Inkling2(_)
             | Self::Lfm3(_)
             | Self::Lfm2(_) | Self::Lfm2Moe(_)
+            | Self::KimiLinear(_)
             | Self::Bert(_)
             | Self::DiffusionGemma(_) => Ok(last_token_hidden(
                 &self.forward_with_cache(input_ids, mask, cache)?,
@@ -411,8 +416,9 @@ impl DynamicModel {
         dispatch_groups!(self;
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Gemma, Mistral, Phi, Phi4,
-                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, MuseGlimmer, Nanbeige, MiniCpm5MoE, Flint, MiniMaxM3, Step5
+                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, MuseGlimmer, Nanbeige, MiniCpm5MoE, Flint, MiniMaxM3, Step5, Mistral4
             ] => |m| m.forward_with_cache(input_ids, mask, cache);
+            Self::DeepSeekV4(m) => m.forward_with_caches(input_ids, mask, cache),
             // Hybrid recurrent+attention models require both a KV cache and a
             // Mamba/GDN state cache. Use `forward_with_hybrid_cache` instead.
             Self::NemotronH(_)
@@ -420,7 +426,8 @@ impl DynamicModel {
             | Self::Qwen4Exp(_)
             | Self::Inkling2(_)
             | Self::Lfm3(_)
-            | Self::Lfm2(_) | Self::Lfm2Moe(_) => {
+            | Self::Lfm2(_) | Self::Lfm2Moe(_)
+            | Self::KimiLinear(_) => {
                 Err(Exception::custom(
                     "Hybrid architecture requires both KV and Mamba caches. \
                      Use DynamicModel::forward_with_hybrid_cache with both \
@@ -499,7 +506,7 @@ impl DynamicModel {
 
     fn create_cache_layout(&self, max_seq_len: usize) -> KVCache {
         dispatch_groups!(self;
-            [Llama, Gemma, Mistral, Phi, Phi4, DeepSeek, Granite, Qwen4Exp, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5, Qwen3Next]
+            [Llama, Gemma, Mistral, Phi, Phi4, DeepSeek, Granite, Qwen4Exp, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5, Qwen3Next, DeepSeekV4, Mistral4]
                 => |m| m.create_cache(max_seq_len),
             [Qwen2, Qwen3, NemotronH] => |m| KVCache::new(KVCacheConfig::new(
                 m.config().num_hidden_layers() as usize,
@@ -563,6 +570,7 @@ impl DynamicModel {
                     tc.get_head_dim() as usize,
                 ))
             }
+            Self::KimiLinear(m) => m.create_cache(max_seq_len).kv,
         )
     }
 
@@ -603,6 +611,7 @@ impl DynamicModel {
             Self::Lfm3(m) => Some(m.create_mamba_cache()),
             Self::Lfm2(m) | Self::Lfm2Moe(m) => Some(m.create_mamba_cache()),
             Self::MiniMaxM3(m) => m.create_mamba_cache(),
+            Self::KimiLinear(m) => Some(MambaCache::new(m.model.config.num_hidden_layers as usize)),
             // Only a Granite with Mamba layers; plain and MoE Granite are
             // attention-only.
             Self::Granite(m) => m.create_mamba_cache(),
@@ -628,6 +637,9 @@ impl DynamicModel {
             }
             Self::MiniMaxM3(m) => {
                 m.forward_with_hybrid_cache(input_ids, mask, kv_cache, mamba_cache)
+            }
+            Self::KimiLinear(m) => {
+                m.forward_with_split_caches(input_ids, mask, kv_cache, mamba_cache, None)
             }
             Self::Granite(m) => m.forward_with_hybrid_cache(input_ids, mask, kv_cache, mamba_cache),
             _ => self.forward_with_cache(input_ids, mask, kv_cache),
@@ -662,6 +674,13 @@ impl DynamicModel {
             Self::MiniMaxM3(m) => {
                 m.forward_with_hybrid_cache_last(input_ids, mask, kv_cache, mamba_cache)
             }
+            Self::KimiLinear(m) => Ok(last_token_hidden(&m.forward_with_split_caches(
+                input_ids,
+                mask,
+                kv_cache,
+                mamba_cache,
+                None,
+            )?)),
             _ => self.forward_with_cache_last(input_ids, mask, kv_cache),
         }
     }

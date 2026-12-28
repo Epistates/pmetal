@@ -83,6 +83,7 @@ pub const GDN_KERNEL_DK_MULTIPLE: i64 = 32;
 /// `language_model.model.`, `language_model.`) to `model.`/bare, and `A_log`
 /// to `a_log`.
 pub fn canonical_checkpoint_key(key: &str) -> String {
+    let key = key.strip_prefix("thinker.").unwrap_or(key);
     let mut key = if let Some(rest) = key.strip_prefix("language_model.model.") {
         format!("model.{rest}")
     } else if let Some(rest) = key.strip_prefix("language_model.") {
@@ -99,8 +100,9 @@ pub fn canonical_checkpoint_key(key: &str) -> String {
 }
 
 /// Tensors a Qwen3.5-family checkpoint carries that the text model does not
-/// consume: the vision tower (`model.visual.*`, `visual.*`) and the bundled
-/// multi-token predictor (`mtp.*`), which `--mtp` loads on its own.
+/// consume: the vision tower (`model.visual.*`, `visual.*`), omni audio/talker
+/// towers, and the bundled multi-token predictor (`mtp.*`), which `--mtp` loads
+/// on its own.
 pub fn is_unused_by_text_model(key: &str) -> bool {
     let key = canonical_checkpoint_key(key);
     key.starts_with("model.visual.")
@@ -110,6 +112,11 @@ pub fn is_unused_by_text_model(key: &str) -> bool {
         || key.starts_with("model.vision_tower.")
         || key.starts_with("audio_encoder.")
         || key.starts_with("model.audio_encoder.")
+        || key.starts_with("audio_tower.")
+        || key.starts_with("model.audio_tower.")
+        || key.starts_with("talker.")
+        || key.starts_with("code2wav.")
+        || key.starts_with("token2wav.")
         || key.starts_with("mtp.")
         || key.starts_with("model.mtp.")
 }
@@ -210,7 +217,9 @@ impl Family {
             "qwen3_5" | "qwen3.5" | "qwen35" | "qwen3_5_text" | "qwen3_6" | "qwen3.6"
             | "qwen3_6_text" => Some(Self::Dense),
             "qwen3_5_moe" | "qwen35moe" | "qwen3_5_moe_text" | "qwen3_6_moe"
-            | "qwen3_6_moe_text" | "fish_omni" | "fish_omni_text" => Some(Self::Moe),
+            | "qwen3_6_moe_text" | "fish_omni" | "fish_omni_text" | "fish_qwen3_omni" => {
+                Some(Self::Moe)
+            }
             _ => None,
         }
     }
@@ -307,7 +316,12 @@ pub fn normalize_text_config(config: &Value) -> RuntimeResult<Value> {
     let outer = config
         .as_object()
         .ok_or_else(|| RuntimeError::Config("config.json must be a JSON object".to_string()))?;
-    let nested = outer.get("text_config").filter(|v| v.is_object());
+    let thinker = outer.get("thinker_config").and_then(Value::as_object);
+    let nested = thinker
+        .and_then(|t| t.get("text_config"))
+        .filter(|v| v.is_object())
+        .or_else(|| outer.get("text_config").filter(|v| v.is_object()))
+        .or_else(|| thinker.and_then(|_| outer.get("thinker_config")).filter(|v| v.get("hidden_size").is_some()));
     let mut text = nested.and_then(Value::as_object).unwrap_or(outer).clone();
     if !text.contains_key("model_type")
         && let Some(mt) = outer.get("model_type")

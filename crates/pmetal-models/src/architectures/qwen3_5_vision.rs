@@ -237,8 +237,10 @@ impl Qwen3_5MultimodalConfig {
                  no vision tower",
             ));
         }
+        let thinker = config.get("thinker_config").filter(|v| v.is_object());
         let vision = config
             .get("vision_config")
+            .or_else(|| thinker.and_then(|t| t.get("vision_config")))
             .filter(|v| v.is_object())
             .ok_or_else(|| {
                 Exception::custom("config.json has no vision_config: this is a text-only model")
@@ -246,6 +248,7 @@ impl Qwen3_5MultimodalConfig {
         let id = |key: &str, default: u32| -> u32 {
             config
                 .get(key)
+                .or_else(|| thinker.and_then(|t| t.get(key)))
                 .and_then(|v| v.as_u64())
                 .map_or(default, |v| v as u32)
         };
@@ -255,6 +258,11 @@ impl Qwen3_5MultimodalConfig {
             && let Some(text_hidden) = config
                 .get("hidden_size")
                 .or_else(|| config.get("text_config").and_then(|t| t.get("hidden_size")))
+                .or_else(|| {
+                    thinker
+                        .and_then(|t| t.get("text_config"))
+                        .and_then(|t| t.get("hidden_size"))
+                })
                 .and_then(|v| v.as_u64())
         {
             vision.out_hidden_size = text_hidden as usize;
@@ -332,6 +340,9 @@ pub fn is_qwen3_5_vision_model_type(model_type: &str) -> bool {
             | "qwen3_6_moe"
             | "qwen4_exp"
             | "qwen4_moe"
+            | "qwen2_5_omni"
+            | "qwen3_omni_moe"
+            | "fish_qwen3_omni"
     )
 }
 

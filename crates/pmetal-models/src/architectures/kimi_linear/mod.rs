@@ -595,7 +595,27 @@ impl KimiLinearModel {
         &mut self,
         embeddings: &Array,
         mask: Option<&Array>,
-        mut cache: Option<&mut KimiLinearCache>,
+        cache: Option<&mut KimiLinearCache>,
+        positions: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        match cache {
+            Some(c) => self.forward_embeddings_with_split_caches(
+                embeddings,
+                mask,
+                Some(&mut c.kv),
+                Some(&mut c.mamba),
+                positions,
+            ),
+            None => self.forward_embeddings_with_split_caches(embeddings, mask, None, None, positions),
+        }
+    }
+
+    pub fn forward_embeddings_with_split_caches(
+        &mut self,
+        embeddings: &Array,
+        mask: Option<&Array>,
+        mut kv_cache: Option<&mut KVCache>,
+        mut mamba_cache: Option<&mut MambaCache>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
         let mut h = embeddings.clone();
@@ -608,10 +628,8 @@ impl KimiLinearModel {
             None
         };
         for (i, layer) in self.layers.iter_mut().enumerate() {
-            let (kv_slot, mamba_slot) = match cache.as_deref_mut() {
-                Some(c) => (Some((&mut c.kv, i)), c.mamba.get_mut(i)),
-                None => (None, None),
-            };
+            let kv_slot = kv_cache.as_deref_mut().map(|c| (c, i));
+            let mamba_slot = mamba_cache.as_deref_mut().and_then(|c| c.get_mut(i));
             h = layer.forward(&h, mask, kv_slot, mamba_slot, positions, attn_res.as_mut())?;
         }
         if let (Some(state), Some(norm), Some(proj)) = (
@@ -720,6 +738,21 @@ impl KimiLinearForCausalLM {
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
         let hidden = self.model.forward(input_ids, mask, cache, positions)?;
+        self.lm_head_forward(&hidden)
+    }
+
+    pub fn forward_with_split_caches(
+        &mut self,
+        input_ids: &Array,
+        mask: Option<&Array>,
+        kv_cache: Option<&mut KVCache>,
+        mamba_cache: Option<&mut MambaCache>,
+        positions: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        let emb = self.model.embed_tokens.forward(input_ids);
+        let hidden = self
+            .model
+            .forward_embeddings_with_split_caches(&emb, mask, kv_cache, mamba_cache, positions)?;
         self.lm_head_forward(&hidden)
     }
 
@@ -919,8 +952,8 @@ mod tests {
         // Verify exact moonshotai/Kimi-K3 weight parameter names exist.
         let names: Vec<String> = model
             .flatten_params()
-            .into_iter()
-            .map(|(k, _)| k.to_string())
+            .into_keys()
+            .map(|k| k.to_string())
             .collect();
         for expected in [
             "self_attention_res_norm",
@@ -993,7 +1026,7 @@ mod tests {
         let dec_ids = Array::from_slice(&[4i32], &[1, 1]);
 
         let full = model
-            .forward_multimodal(&full_ids, &[img.clone()], img_tok, None, None)
+            .forward_multimodal(&full_ids, std::slice::from_ref(&img), img_tok, None, None)
             .unwrap();
         let mut cache = model.create_cache(16);
         let pre = model

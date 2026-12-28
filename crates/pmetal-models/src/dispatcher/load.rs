@@ -12,8 +12,8 @@ use crate::weight_format::WeightFormat;
 use pmetal_runtime::compat::{Array, Exception};
 
 use super::config::{
-    config_value, gemma_text_key, has_vision_config, parse_gemma_config, parse_mistral_config,
-    resolve_architecture, unwrap_text_config,
+    config_value, gemma_text_key, has_omni_config, has_vision_config, parse_gemma_config,
+    parse_mistral_config, resolve_architecture, unwrap_text_config,
 };
 use super::load_helpers::{
     eval_module_parameters_batched, load_checked, load_qwen_dense_or_vl,
@@ -146,27 +146,39 @@ impl DynamicModel {
                 Ok(Self::Llama4(model))
             }
             ModelArchitecture::Qwen2 => {
-                let has_vision = has_vision_config(&config_content);
+                let filter_vl_or_omni =
+                    has_vision_config(&config_content) || has_omni_config(&config_content);
                 let effective = unwrap_text_config(&config_content)?;
                 let config: Qwen2Config =
                     json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
                 let mut model = Qwen2ForCausalLM::new_for_loading(config)?;
                 let out_path = model.lm_head.as_ref().map(|_| "lm_head".to_string());
                 streamed_isq_report = load_qwen_dense_or_vl(
-                    arch, &mut model, model_dir, &options, has_vision, out_path,
+                    arch,
+                    &mut model,
+                    model_dir,
+                    &options,
+                    filter_vl_or_omni,
+                    out_path,
                 )?;
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Qwen2(model))
             }
             ModelArchitecture::Qwen3 => {
-                let has_vision = has_vision_config(&config_content);
+                let filter_vl_or_omni =
+                    has_vision_config(&config_content) || has_omni_config(&config_content);
                 let effective = unwrap_text_config(&config_content)?;
                 let config: Qwen3Config =
                     json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
                 let mut model = Qwen3ForCausalLM::new_for_loading(config)?;
                 let out_path = model.lm_head.as_ref().map(|_| "lm_head".to_string());
                 streamed_isq_report = load_qwen_dense_or_vl(
-                    arch, &mut model, model_dir, &options, has_vision, out_path,
+                    arch,
+                    &mut model,
+                    model_dir,
+                    &options,
+                    filter_vl_or_omni,
+                    out_path,
                 )?;
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Qwen3(model))
@@ -177,6 +189,7 @@ impl DynamicModel {
             // an MLX conversion's `mlp.switch_mlp` is held as it is.
             ModelArchitecture::Qwen3MoE => {
                 let has_vision = has_vision_config(&config_content);
+                let filter_vl_or_omni = has_vision || has_omni_config(&config_content);
                 let effective = unwrap_text_config(&config_content)?;
                 let config: Qwen3MoEConfig =
                     json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
@@ -185,16 +198,23 @@ impl DynamicModel {
                 let mut policy = ModelArchitecture::Qwen3MoE
                     .load_policy()
                     .keeping_quantized(options.keep_quantized);
-                if has_vision {
+                if filter_vl_or_omni {
                     for pat in [
                         "visual.*",
                         "model.visual.*",
                         "vision_tower.*",
                         "model.vision_tower.*",
+                        "thinker.visual.*",
+                        "thinker.audio_tower.*",
+                        "audio_tower.*",
+                        "model.audio_tower.*",
+                        "talker.*",
+                        "code2wav.*",
+                        "token2wav.*",
                     ] {
                         policy.unused_tensors.push(Exemption::new(
                             pat,
-                            "vision tower tensors are loaded separately by Qwen3_5Vision",
+                            "vision/audio/talker tower tensors are loaded separately",
                         ));
                     }
                 }
@@ -211,8 +231,16 @@ impl DynamicModel {
                     model_dir,
                     &policy,
                     skip_routed_experts,
-                    has_vision,
+                    filter_vl_or_omni,
                 )?;
+                // Optionally attach Qwen3.5 / Omni vision tower lazily post-strict load.
+                if has_vision
+                    && crate::architectures::qwen3_5_vision::has_vision_tower(model_dir)
+                    && let Ok(tower) =
+                        crate::architectures::qwen3_5_vision::Qwen3_5VisionModel::load(model_dir)
+                {
+                    model.attach_vision(tower);
+                }
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Qwen3MoE(model))
             }
@@ -479,7 +507,23 @@ impl DynamicModel {
             // parameter and are left unread.
             ModelArchitecture::DeepSeek => {
                 let config = DeepSeekConfig::from_config_json(&config_content)?;
+                let has_vision = has_vision_config(&config_content);
                 let mut policy = LoadPolicy::strict().keeping_quantized(options.keep_quantized);
+                if has_vision {
+                    for pat in [
+                        "vision_tower.*",
+                        "model.vision_tower.*",
+                        "mm_projector.*",
+                        "model.mm_projector.*",
+                        "multi_modal_projector.*",
+                        "model.multi_modal_projector.*",
+                    ] {
+                        policy.unused_tensors.push(Exemption::new(
+                            pat,
+                            "MoonViT vision tower and projector tensors are attached lazily post-load",
+                        ));
+                    }
+                }
                 // V3 ships its multi-token-prediction layers after the trunk, as
                 // `model.layers.{num_hidden_layers + i}.*`. They are a separate
                 // draft head, not part of the model that decodes.
@@ -507,13 +551,59 @@ impl DynamicModel {
                         "routed experts are offloaded to SSD/NVMe",
                     ));
                 }
-                load_with_stacked_experts_filtered(
-                    "deepseek",
-                    &mut model,
-                    model_dir,
-                    &policy,
-                    skip_routed_experts,
-                )?;
+                if has_vision {
+                    crate::loader::load_prepared_filtered(
+                        &mut model,
+                        model_dir,
+                        &policy,
+                        &[],
+                        |key| {
+                            !(skip_routed_experts
+                                && (key.contains(".mlp.experts.")
+                                    || key.contains(".mlp.switch_mlp.")))
+                        },
+                        |weights, packed| {
+                            packed.rename(|module| {
+                                sanitize_deepseek_key(&format!("{module}.weight"))
+                                    .and_then(|k| k.strip_suffix(".weight").map(str::to_owned))
+                                    .unwrap_or_else(|| module.to_string())
+                            })?;
+                            let sanitized: std::collections::HashMap<String, Array> = weights
+                                .into_iter()
+                                .filter_map(|(k, v)| sanitize_deepseek_key(&k).map(|nk| (nk, v)))
+                                .collect();
+                            crate::loader::experts::stack_experts("deepseek", sanitized)
+                                .map_err(|e| crate::loader::LoadError::SafeTensors(e.to_string()))
+                        },
+                    )
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                    if let Ok(root) = config_value(&config_content)
+                        && let Some(vc) = root.get("vision_config").filter(|v| v.is_object())
+                        && let Ok(mut vcfg) =
+                            serde_json::from_value::<crate::architectures::moonvit_vision::MoonViTConfig>(
+                                vc.clone(),
+                            )
+                    {
+                        vcfg.text_hidden_size = model.config.hidden_size;
+                        if let Ok((all_weights, _)) =
+                            crate::loader::load_weights_keeping_packed(model_dir, None)
+                            && all_weights
+                                .keys()
+                                .any(|k| k.contains("vision_tower.patch_embed.proj.weight"))
+                        {
+                            model.attach_vision(vcfg)?;
+                            model.load_vision_weights(&all_weights)?;
+                        }
+                    }
+                } else {
+                    load_with_stacked_experts_filtered(
+                        "deepseek",
+                        &mut model,
+                        model_dir,
+                        &policy,
+                        skip_routed_experts,
+                    )?;
+                }
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::DeepSeek(model))
             }
@@ -807,6 +897,28 @@ impl DynamicModel {
                     skip_routed_experts,
                 )
                 .map_err(|e| Exception::custom(e.to_string()))?;
+                // Lazily attach MiniMax-M3-VL vision tower, patch merger, and projector
+                // when vision_config and matching checkpoint tensors are present.
+                if let Some(vcfg) = model.model.config.vision_config.clone()
+                    && let Ok((all_weights, _)) =
+                        crate::loader::load_weights_keeping_packed(model_dir, None)
+                    && all_weights
+                        .keys()
+                        .any(|k| k.contains("vision_tower.patch_embed.proj.weight"))
+                {
+                    let vision_weights =
+                        crate::architectures::sanitize_minimax_m3_vision_weights(all_weights)?;
+                    model.attach_vision(vcfg)?;
+                    if let Some(ref mut tower) = model.vision_tower {
+                        tower.load_weights(&vision_weights)?;
+                    }
+                    if let Some(ref mut merger) = model.patch_merger {
+                        merger.load_weights(&vision_weights)?;
+                    }
+                    if let Some(ref mut proj) = model.mm_projector {
+                        proj.load_weights(&vision_weights)?;
+                    }
+                }
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::MiniMaxM3(model))
             }
@@ -835,6 +947,192 @@ impl DynamicModel {
                 .map_err(|e| Exception::custom(e.to_string()))?;
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Step5(model))
+            }
+            ModelArchitecture::DeepSeekV4 => {
+                let config = DeepSeekV4Config::from_config_json(&config_content)?;
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.n_routed_experts.unwrap_or(0) > 0;
+                let mut model = DeepSeekV4ForCausalLM::new_for_loading(config.clone())?;
+                let mut policy = ModelArchitecture::DeepSeekV4
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if !config.use_mtp {
+                    policy.unused_tensors.push(Exemption::new(
+                        "mtp.*",
+                        "multi-token-prediction head not enabled in config",
+                    ));
+                    for i in 0..config.num_nextn_predict_layers.max(0) {
+                        policy.unused_tensors.push(Exemption::owned(
+                            format!("model.layers.{}.*", config.num_hidden_layers + i),
+                            "multi-token-prediction layer not enabled in config",
+                        ));
+                    }
+                }
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                crate::loader::load_prepared_filtered(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    &[],
+                    |key| {
+                        !(skip_routed_experts
+                            && (key.contains(".mlp.experts.") || key.contains(".mlp.switch_mlp.")))
+                    },
+                    |weights, packed| {
+                        packed.rename(|module| {
+                            crate::architectures::deepseek_v4::canonicalize_deepseek_v4_key(
+                                module,
+                            )
+                        })?;
+                        crate::architectures::deepseek_v4::sanitize_weights(weights)
+                            .map_err(|e| crate::loader::LoadError::SafeTensors(e.to_string()))
+                    },
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::DeepSeekV4(model))
+            }
+            ModelArchitecture::KimiLinear => {
+                let config = KimiLinearConfig::from_config_json(&config_content)?;
+                let has_vision = config.vision_config.is_some();
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.n_routed_experts.unwrap_or(0) > 0;
+                let vision_cfg = config.vision_config.clone();
+                let mut model = KimiLinearForCausalLM::new_for_loading(config)?;
+                let mut policy = ModelArchitecture::KimiLinear
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if has_vision {
+                    for pat in [
+                        "vision_tower.*",
+                        "model.vision_tower.*",
+                        "mm_projector.*",
+                        "model.mm_projector.*",
+                        "multi_modal_projector.*",
+                        "model.multi_modal_projector.*",
+                    ] {
+                        policy.unused_tensors.push(Exemption::new(
+                            pat,
+                            "MoonViT vision tower and projector tensors are attached lazily post-load",
+                        ));
+                    }
+                }
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                crate::loader::load_prepared_filtered(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    &[],
+                    |key| {
+                        !(skip_routed_experts
+                            && (key.contains(".mlp.experts.") || key.contains(".mlp.switch_mlp.")))
+                    },
+                    |weights, packed| {
+                        packed.rename(|module| {
+                            sanitize_kimi_linear_key(&format!("{module}.weight"))
+                                .and_then(|k| k.strip_suffix(".weight").map(str::to_owned))
+                                .unwrap_or_else(|| module.to_string())
+                        })?;
+                        let sanitized: std::collections::HashMap<String, Array> = weights
+                            .into_iter()
+                            .filter_map(|(k, v)| sanitize_kimi_linear_key(&k).map(|nk| (nk, v)))
+                            .collect();
+                        crate::loader::experts::stack_experts("kimi_linear", sanitized)
+                            .map_err(|e| crate::loader::LoadError::SafeTensors(e.to_string()))
+                    },
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                if let Some(vcfg) = vision_cfg
+                    && let Ok((all_weights, _)) =
+                        crate::loader::load_weights_keeping_packed(model_dir, None)
+                    && all_weights
+                        .keys()
+                        .any(|k| k.contains("vision_tower.patch_embed.proj.weight"))
+                {
+                    model.attach_vision(vcfg)?;
+                    model.load_vision_weights(&all_weights)?;
+                }
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::KimiLinear(model))
+            }
+            ModelArchitecture::Mistral4 => {
+                let config = Mistral4Config::from_config_json(&config_content)?;
+                let has_vision = config.vision_config.is_some();
+                let skip_routed_experts =
+                    options.prefer_expert_offload && config.n_routed_experts.unwrap_or(0) > 0;
+                let vision_cfg = config.vision_config.clone();
+                let mut model = Mistral4ForCausalLM::new_for_loading(config)?;
+                let mut policy = ModelArchitecture::Mistral4
+                    .load_policy()
+                    .keeping_quantized(options.keep_quantized);
+                if has_vision {
+                    for pat in [
+                        "vision_tower.*",
+                        "model.vision_tower.*",
+                        "multi_modal_projector.*",
+                        "model.multi_modal_projector.*",
+                    ] {
+                        policy.unused_tensors.push(Exemption::new(
+                            pat,
+                            "Pixtral vision tower tensors are attached lazily post-load",
+                        ));
+                    }
+                }
+                if skip_routed_experts {
+                    model.use_placeholder_experts();
+                    policy.unloaded_params.push(Exemption::new(
+                        "*.mlp.switch_mlp.*",
+                        "routed experts are offloaded to SSD/NVMe",
+                    ));
+                }
+                crate::loader::load_prepared_filtered(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    &[],
+                    |key| {
+                        !(skip_routed_experts
+                            && (key.contains(".mlp.experts.") || key.contains(".mlp.switch_mlp.")))
+                    },
+                    |weights, packed| {
+                        packed.rename(|module| {
+                            sanitize_mistral4_key(&format!("{module}.weight"))
+                                .and_then(|k| k.strip_suffix(".weight").map(str::to_owned))
+                                .unwrap_or_else(|| module.to_string())
+                        })?;
+                        let sanitized: std::collections::HashMap<String, Array> = weights
+                            .into_iter()
+                            .filter_map(|(k, v)| sanitize_mistral4_key(&k).map(|nk| (nk, v)))
+                            .collect();
+                        crate::loader::experts::stack_experts("mistral4", sanitized)
+                            .map_err(|e| crate::loader::LoadError::SafeTensors(e.to_string()))
+                    },
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                if let Some(vcfg) = vision_cfg
+                    && let Ok((all_weights, _)) =
+                        crate::loader::load_weights_keeping_packed(model_dir, None)
+                    && all_weights
+                        .keys()
+                        .any(|k| k.contains("vision_tower.patch_conv.weight"))
+                {
+                    model.attach_vision(vcfg)?;
+                    model.load_vision_weights(&all_weights)?;
+                }
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Mistral4(model))
             }
             ModelArchitecture::GptOss => {
                 let config: GptOssConfig = json5::from_str(&config_content)

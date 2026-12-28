@@ -1323,10 +1323,11 @@ mod tests {
             "intermediate_size": 14336, "num_attention_heads": 32,
             "num_key_value_heads": 8, "vocab_size": 128256});
         for (model_type, family) in [
-            ("kimi_k25", "Kimi"),
-            ("mistral4", "Mistral"),
-            ("deepseek_v41", "DeepSeek V4 / V4.1"),
             ("glm5_next", "GLM-5"),
+            ("gemma3n", "Gemma 3n"),
+            ("deepseek_vl", "DeepSeek vision-language"),
+            ("voxtral", "Voxtral"),
+            ("minimax_m2", "MiniMax-M2"),
         ] {
             let mut config = layout.clone();
             config["model_type"] = json!(model_type);
@@ -1341,6 +1342,16 @@ mod tests {
             );
             // The memory answer is still given.
             assert!(fit.weights_gb > 0.0);
+        }
+        // Newly supported families carry no refusal note.
+        for supported in ["kimi_k25", "mistral4", "deepseek_v41", "kimi_linear", "qwen3_omni_moe"] {
+            let mut cfg = layout.clone();
+            cfg["model_type"] = json!(supported);
+            assert_eq!(
+                model_spec_from_config(&cfg, None).unsupported,
+                None,
+                "{supported} should be supported"
+            );
         }
         // DeepSeek-V3.2 and GLM-5 DSA with sparse indexer are now supported.
         let mut v32 = layout.clone();

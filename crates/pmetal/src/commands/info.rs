@@ -383,6 +383,7 @@ mod tests {
             has_hardware_ray_tracing: true,
             has_mesh_shaders: true,
             has_nax: true,
+            supports_metal4: true,
             architecture_gen: 17,
             memory_bandwidth_gbps: 273.0,
             memory_bandwidth_source: MemoryBandwidthSource::SpecTableFallback,
@@ -408,6 +409,7 @@ mod tests {
             has_hardware_ray_tracing: true,
             has_mesh_shaders: true,
             has_nax: true,
+            supports_metal4: true,
             architecture_gen: 17,
             memory_bandwidth_gbps: 800.0,
             memory_bandwidth_source: MemoryBandwidthSource::SpecTableFallback,
@@ -501,5 +503,18 @@ mod tests {
         let lines = build_info_lines(&props, None);
 
         assert!(lines.iter().any(|line| line == "System Memory:  unknown"));
+    }
+
+    #[test]
+    fn test_metal_has_nax_agrees_with_runtime_is_nax_available() {
+        if let Ok(ctx) = pmetal_metal::MetalContext::global() {
+            let metal_nax = ctx.properties().has_nax();
+            let runtime_nax = pmetal_runtime::inline_array::is_nax_available();
+            assert_eq!(
+                metal_nax, runtime_nax,
+                "pmetal_metal::DeviceProperties::has_nax() ({metal_nax}) disagrees with \
+                 pmetal_runtime::inline_array::is_nax_available() ({runtime_nax})"
+            );
+        }
     }
 }

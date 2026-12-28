@@ -287,6 +287,9 @@ pub enum PyModelArchitecture {
     Flint,
     MiniMaxM3,
     Step5,
+    DeepSeekV4,
+    KimiLinear,
+    Mistral4,
 }
 
 impl TryFrom<pmetal_models::ModelArchitecture> for PyModelArchitecture {
@@ -328,6 +331,9 @@ impl TryFrom<pmetal_models::ModelArchitecture> for PyModelArchitecture {
             A::Flint => Ok(Self::Flint),
             A::MiniMaxM3 => Ok(Self::MiniMaxM3),
             A::Step5 => Ok(Self::Step5),
+            A::DeepSeekV4 => Ok(Self::DeepSeekV4),
+            A::KimiLinear => Ok(Self::KimiLinear),
+            A::Mistral4 => Ok(Self::Mistral4),
             // `ModelArchitecture` is `#[non_exhaustive]` across crate boundaries.
             other => Err(format!(
                 "architecture {other:?} is not yet exposed by pmetal Python bindings"

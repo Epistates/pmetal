@@ -19,6 +19,24 @@ impl DynamicModel {
         matches!(self, Self::Mllama(_))
     }
 
+    /// Whether a vision encoder / multimodal tower is currently attached to
+    /// this loaded model instance.
+    pub fn has_vision_encoder(&self) -> bool {
+        match self {
+            Self::Llama4(m) => m.has_vision(),
+            Self::Gemma(m) => m.has_vision(),
+            Self::Mistral(m) => m.has_vision(),
+            Self::DeepSeek(m) => m.has_vision(),
+            Self::KimiLinear(m) => m.has_vision(),
+            Self::Mistral4(m) => m.has_vision(),
+            Self::MiniMaxM3(m) => m.has_vision(),
+            Self::Qwen3MoE(m) => m.has_vision(),
+            Self::DiffusionGemma(m) => m.encoder.vision_tower.is_some(),
+            Self::Mllama(_) => true,
+            _ => false,
+        }
+    }
+
     /// Shard supported architectures (`Llama`, `Qwen3`, dense `Gemma4`) across
     /// Megatron-style tensor-parallel `group`.
     ///
@@ -166,7 +184,8 @@ impl DynamicModel {
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Qwen4Exp, Gemma,
                 Gemma4, Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, Inkling2,
-                MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5
+                MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5,
+                DeepSeekV4, KimiLinear, Mistral4
             ] => |m| Some(&m.model.embed_tokens);
             Self::NemotronH(m) => Some(&m.backbone.embeddings),
             Self::Mllama(m) => Some(&m.language_model.embed_tokens),
@@ -418,7 +437,8 @@ impl DynamicModel {
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Qwen4Exp, Gemma,
                 Gemma4, Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, Inkling2,
-                MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5
+                MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5,
+                DeepSeekV4, KimiLinear, Mistral4
             ] => |m| Some(&mut m.model.embed_tokens);
             Self::NemotronH(m) => Some(&mut m.backbone.embeddings),
             Self::Mllama(m) => Some(&mut m.language_model.embed_tokens),
@@ -432,7 +452,8 @@ impl DynamicModel {
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Qwen4Exp,
                 Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, NemotronH,
-                MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5
+                MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5,
+                DeepSeekV4, KimiLinear, Mistral4
             ] => |m| m.lm_head.as_ref();
             Self::Mllama(m) => Some(&m.lm_head),
             Self::Inkling2(m) => Some(&m.lm_head),
@@ -759,9 +780,41 @@ impl DynamicModel {
         }
     }
 
+    /// Access the underlying [`DeepSeek`] model (including Kimi-K2.5 / Kimi-VL MoonViT).
+    pub fn as_deepseek_mut(&mut self) -> Option<&mut DeepSeek> {
+        match self {
+            Self::DeepSeek(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Access the underlying [`KimiLinearForCausalLM`] model (including Kimi-K3 / K3.1 MoonViT).
+    pub fn as_kimi_linear_mut(&mut self) -> Option<&mut KimiLinearForCausalLM> {
+        match self {
+            Self::KimiLinear(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Access the underlying [`Mistral4ForCausalLM`] model (including Pixtral vision).
+    pub fn as_mistral4_mut(&mut self) -> Option<&mut Mistral4ForCausalLM> {
+        match self {
+            Self::Mistral4(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Access the underlying [`MiniMaxM3ForCausalLM`] model (including MiniMax-M3-VL vision).
+    pub fn as_minimax_m3_mut(&mut self) -> Option<&mut MiniMaxM3ForCausalLM> {
+        match self {
+            Self::MiniMaxM3(m) => Some(m),
+            _ => None,
+        }
+    }
+
     pub fn vocab_size(&self) -> i32 {
         dispatch_groups!(self;
-            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5]
+            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5, DeepSeekV4, KimiLinear, Mistral4]
                 => |m| m.config().vocab_size(),
             [Llama4, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, Cohere, Granite, Gemma4, Qwen4Exp]
                 => |m| m.config.vocab_size;
@@ -775,7 +828,7 @@ impl DynamicModel {
 
     pub fn hidden_size(&self) -> i32 {
         dispatch_groups!(self;
-            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5]
+            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5, DeepSeekV4, KimiLinear, Mistral4]
                 => |m| m.config().hidden_size(),
             [Llama4, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, Cohere, Granite, Gemma4, Qwen4Exp]
                 => |m| m.config.hidden_size;

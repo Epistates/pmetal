@@ -109,7 +109,22 @@ impl DeepSeekConfig {
     /// Read both the original DeepSeek schema and Transformers' nested
     /// rotary parameters, used by GLM-5. Keep scaling metadata for YaRN.
     pub fn from_config_json(content: &str) -> Result<Self> {
-        let mut value = crate::dispatcher::config_value(content)?;
+        let root = crate::dispatcher::config_value(content)?;
+        let mut value = if let Some(tc) = root.get("text_config").filter(|v| v.is_object()) {
+            let mut inner = tc.clone();
+            if let Some(obj) = inner.as_object_mut() {
+                if let Some(tie) = root.get("tie_word_embeddings") {
+                    obj.entry("tie_word_embeddings")
+                        .or_insert_with(|| tie.clone());
+                }
+                if let Some(mt) = root.get("model_type") {
+                    obj.entry("model_type").or_insert_with(|| mt.clone());
+                }
+            }
+            inner
+        } else {
+            root
+        };
         if let Some(params) = value
             .get("rope_parameters")
             .filter(|v| !v.is_null())
@@ -2288,7 +2303,7 @@ mod tests {
         let full_ids = Array::from_slice(&[1i32, img_tok, 2, 3, 4], &[1, 5]);
 
         let full = model
-            .forward_multimodal(&full_ids, &[image.clone()], img_tok, None, None)
+            .forward_multimodal(&full_ids, std::slice::from_ref(&image), img_tok, None, None)
             .unwrap();
         let mut cache = model.create_cache(16);
         let prefill = model
