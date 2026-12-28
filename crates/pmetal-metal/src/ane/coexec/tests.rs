@@ -88,7 +88,7 @@ fn zero_copy_coexec_surface_shares_unified_memory_pointer() {
     let data: Vec<f32> = (0..129 * 32).map(|i| (i as f32) * 0.125 - 10.0).collect();
     surface.write_all_f32(&data).unwrap();
     assert_eq!(&surface.metal_buffer().as_slice()[..data.len()], &data[..]);
-    assert_eq!(surface.read_all_f32(), data);
+    assert_eq!(surface.read_all_f32().unwrap(), data);
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn concurrent_coexec_shared_event_and_cpu_fence_fallback_parity() {
             assert!(report.handoff_ticket >= 1);
             assert!(exec.fence().signaled_value() >= report.handoff_ticket);
 
-            let got = output.read_all_f32();
+            let got = output.read_all_f32().unwrap();
             assert_eq!(
                 got, input_data,
                 "coexec output mismatch for total_cols={total_cols}, mode={:?}",
@@ -240,4 +240,13 @@ fn wait_for_handoff_drains_inflight_cb_on_timeout_and_quarantines_surface() {
     assert!(surface.write_slice_f32(&slice, &[0.0; 4 * 8]).is_err());
     let mut dst = vec![0.0; 4 * 8];
     assert!(surface.read_slice_f32(&slice, &mut dst).is_err());
+    assert!(surface.read_all_f32().is_err());
+}
+
+#[test]
+fn default_split_alignment_matches_128_byte_cache_line() {
+    assert_eq!(DEFAULT_SPLIT_ALIGNMENT * std::mem::size_of::<f32>(), 128);
+    let plan = split_columns(192, &CoExecConfig::default());
+    plan.validate().unwrap();
+    assert_eq!(plan.ane_cols % DEFAULT_SPLIT_ALIGNMENT, 0);
 }

@@ -41,6 +41,10 @@ use crate::kernels::dw_gemm::{DwGemm, GPU_DW_MIN_DIM, ScratchPool};
 use pmetal_core::adamw::{AdamWStepScalars, adamw_update};
 use pmetal_core::{LearningRateScheduler, LrSchedulerType};
 
+/// Maximum ANE kernel compilations permitted per process in `DynamicAneTrainer`,
+/// staying safely below Apple's ~119-compile per-process ANE compiler limit.
+pub const MAX_COMPILES_PER_PROCESS: usize = 100;
+
 /// A target [`DynamicAneTrainer::train_batch`] leaves out of the loss:
 /// padding, and prompt tokens a dataset masks with `-100`.
 pub const IGNORE_TARGET: u16 = u16::MAX;
@@ -466,10 +470,10 @@ struct DynamicKernels {
     /// SDPA backward part 2 (dQ, dK).
     /// `None` when decomposed attention is used.
     sdpa_bwd2: Option<AneModel>,
-    /// FFN backward W2^T.
-    ffn_bwd_w2t: AneModel,
-    /// FFN backward W1^T + W3^T.
-    ffn_bwd_w13t: AneModel,
+    /// FFN backward W2^T (`None` on UltraFusion variant-B sets that reuse primary backward kernels).
+    ffn_bwd_w2t: Option<AneModel>,
+    /// FFN backward W1^T + W3^T (`None` on UltraFusion variant-B sets that reuse primary backward kernels).
+    ffn_bwd_w13t: Option<AneModel>,
 }
 
 /// IOSurface pool for the decomposed dynamic pipeline.
@@ -510,6 +514,8 @@ struct StepBuffers {
     dy_final: Vec<f32>,
     sdpa_taps: Vec<f32>,
     ffn_taps: Vec<f32>,
+    compact_embed: Vec<f32>,
+    compact_embed_grad: Vec<f32>,
 }
 
 impl StepBuffers {
@@ -524,6 +530,8 @@ impl StepBuffers {
             dy_final: vec![0.0; d * s],
             sdpa_taps: vec![0.0; sdpa_out_ch * s],
             ffn_taps: vec![0.0; 3 * h * s],
+            compact_embed: Vec::new(),
+            compact_embed_grad: Vec::new(),
         }
     }
 }

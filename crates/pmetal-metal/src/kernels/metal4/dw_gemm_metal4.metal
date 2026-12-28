@@ -64,6 +64,32 @@ void dw_gemm_accum_metal4(
         extents_t(cols, rows),
         strides_t{1, N});
 
+    const float alpha = params.alpha;
+    const float beta = params.beta;
+
+    // Fast path for gradient accumulation (`C += A @ B^T`): use hardware
+    // `mode::multiply_accumulate` to eliminate the second 64x64 FP32 `prevT`
+    // cooperative tensor and halve accumulator register pressure.
+    if (alpha == 1.0f && beta == 1.0f) {
+        if (K == 0) {
+            return;
+        }
+        constexpr auto desc_mac = mpp::tensor_ops::matmul2d_descriptor(
+            BM,
+            BN,
+            static_cast<int>(metal::dynamic_extent),
+            /*transpose_left=*/false,
+            /*transpose_right=*/true,
+            /*relaxed_precision=*/false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        mpp::tensor_ops::matmul2d<desc_mac, metal::execution_simdgroups<4>> op_mac;
+        auto cT = op_mac.template get_destination_cooperative_tensor<tensor_t, tensor_t, float>();
+        cT.load(mC);
+        op_mac.run(mA, mB, cT);
+        cT.store(mC);
+        return;
+    }
+
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         BM,
         BN,
@@ -75,10 +101,17 @@ void dw_gemm_accum_metal4(
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
 
     auto cT = op.template get_destination_cooperative_tensor<tensor_t, tensor_t, float>();
-    op.run(mA, mB, cT);
+    if (K == 0) {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                cT[i] = 0.0f;
+            }
+        }
+    } else {
+        op.run(mA, mB, cT);
+    }
 
-    const float alpha = params.alpha;
-    const float beta = params.beta;
     if (beta != 0.0f) {
         auto prevT = op.template get_destination_cooperative_tensor<tensor_t, tensor_t, float>();
         prevT.load(mC);

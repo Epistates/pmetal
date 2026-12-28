@@ -480,16 +480,38 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
         self.buffer.contents().as_ptr()
     }
 
+    /// Returns `true` when this handle is the sole Rust reference to its
+    /// underlying allocation (no clones or reinterpretations exist).
+    #[inline]
+    pub fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.handles) == 1
+    }
+
     /// Get the buffer contents as a slice.
     ///
     /// # Panics
     ///
-    /// Panics if the buffer is private (no CPU access).
+    /// Panics if the buffer is private (no CPU access) or if `align_of::<T>() > 16`
+    /// or the underlying pointer is not aligned for `T`.
     pub fn as_slice(&self) -> &[T] {
         assert!(
             self.usage != BufferUsage::Private,
             "Cannot get slice of private buffer"
         );
+        assert!(
+            mem::align_of::<T>() <= 16,
+            "MetalBuffer::as_slice requires align_of::<T>() <= 16, got {}",
+            mem::align_of::<T>()
+        );
+        if self.len > 0 {
+            let ptr = self.buffer.contents().as_ptr() as usize;
+            assert!(
+                ptr.is_multiple_of(mem::align_of::<T>()),
+                "MetalBuffer::as_slice pointer 0x{ptr:x} is not aligned for {} (align {})",
+                std::any::type_name::<T>(),
+                mem::align_of::<T>()
+            );
+        }
         self.as_slice_unchecked()
     }
 
@@ -497,7 +519,8 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
     ///
     /// # Panics
     ///
-    /// Panics if the buffer is private (no CPU access) or if another handle
+    /// Panics if the buffer is private (no CPU access), read-only,
+    /// `align_of::<T>() > 16`, pointer-misaligned, or if another handle
     /// aliases this allocation (via `Clone` or `reinterpret`).
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         assert!(
@@ -509,11 +532,26 @@ impl<T: Copy + FromBytes + IntoBytes> MetalBuffer<T> {
             "Cannot get mutable slice of read-only MetalBuffer"
         );
         assert!(
+            mem::align_of::<T>() <= 16,
+            "MetalBuffer::as_mut_slice requires align_of::<T>() <= 16, got {}",
+            mem::align_of::<T>()
+        );
+        if self.len > 0 {
+            let ptr = self.buffer.contents().as_ptr() as usize;
+            assert!(
+                ptr.is_multiple_of(mem::align_of::<T>()),
+                "MetalBuffer::as_mut_slice pointer 0x{ptr:x} is not aligned for {} (align {})",
+                std::any::type_name::<T>(),
+                mem::align_of::<T>()
+            );
+        }
+        assert!(
             Arc::get_mut(&mut self.handles).is_some(),
             "Cannot get mutable slice of aliased MetalBuffer (drop cloned/reinterpreted handles first)"
         );
-        // SAFETY: `self.usage != Private`, `!self.read_only`, and `Arc::get_mut`
-        // proves this handle is the unique Rust reference to the underlying allocation.
+        // SAFETY: `self.usage != Private`, `!self.read_only`, alignment verified,
+        // and `Arc::get_mut` proves this handle is the unique Rust reference to
+        // the underlying allocation.
         unsafe { self.as_mut_slice_unchecked() }
     }
 

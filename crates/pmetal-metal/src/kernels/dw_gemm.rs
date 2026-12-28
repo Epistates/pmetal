@@ -169,7 +169,9 @@ impl DwGemm {
                 actual: c.len(),
             });
         }
-        if k == 0 {
+        // When `k == 0`, still dispatch so the kernel computes `C = beta * C`
+        // (zeroing `C` when `beta == 0` without reading it) on the GPU stream.
+        if k == 0 && beta == 1.0 {
             return Ok(());
         }
 
@@ -252,8 +254,15 @@ impl DwGemm {
                 actual: b.len(),
             });
         }
-        if m == 0 || n == 0 || k == 0 {
+        if m == 0 || n == 0 {
             return Ok(());
+        }
+        if k == 0 {
+            if beta == 1.0 {
+                return Ok(());
+            }
+            let empty = pool.stage(&[])?;
+            return self.queue_gemm_accum(batch, &empty, &empty, c, m, n, 0, alpha, beta);
         }
         let a = pool.stage(&a[..mk])?;
         let b = pool.stage(&b[..nk])?;
@@ -299,31 +308,32 @@ impl ScratchPool {
     /// [`reset`](Self::reset), and return it.
     ///
     /// The buffer holds at least `data.len()` elements (a reused one may hold
-    /// more) and stays untouched until the next `reset`.
+    /// more) and stays untouched until the next `reset`. If the existing slot
+    /// is still externally referenced (e.g. a caller retained a handle across
+    /// `reset`), a fresh buffer is allocated so safe Rust can never alias or
+    /// mutate an in-use buffer.
     pub fn stage(&self, data: &[f32]) -> Result<MetalBuffer<f32>> {
         let mut state = locked(&self.state);
         let slot = state.next;
         if slot == state.buffers.len() {
             let buffer = MetalBuffer::new(&self.ctx, data.len(), BufferUsage::Shared)?;
             state.buffers.push(buffer);
-        } else if state.buffers[slot].len() < data.len() {
+        } else if state.buffers[slot].len() < data.len() || !state.buffers[slot].is_unique() {
             state.buffers[slot] = MetalBuffer::new(&self.ctx, data.len(), BufferUsage::Shared)?;
         }
         state.next = slot + 1;
-        let buffer = state.buffers[slot].clone();
-        // SAFETY: The scratch pool mutex is held, this slot was not handed out
-        // since the last reset (which only occurs after GPU batches complete),
-        // and `BufferUsage::Shared` guarantees CPU accessibility.
-        #[allow(unsafe_code)]
-        unsafe {
-            buffer.as_mut_slice_unchecked()[..data.len()].copy_from_slice(data);
-        }
-        Ok(buffer)
+        // Safe exclusive mutable write before cloning the handle out.
+        state.buffers[slot].as_mut_slice()[..data.len()].copy_from_slice(data);
+        Ok(state.buffers[slot].clone())
     }
 
-    /// Make every buffer available again.
+    /// Make every buffer slot available again for subsequent [`stage`](Self::stage)
+    /// calls.
     ///
-    /// Call this once the batches that use the staged operands have executed.
+    /// Soundness-safe: if any previously staged buffer handle is still alive
+    /// (for example, an in-flight command buffer or caller clone), the next
+    /// `stage()` call detects `!is_unique()` and allocates a replacement buffer
+    /// instead of overwriting it.
     pub fn reset(&self) {
         locked(&self.state).next = 0;
     }
@@ -462,11 +472,18 @@ mod tests {
         assert_eq!(&second.as_slice()[..4], &[5.0, 6.0, 7.0, 8.0]);
         assert_eq!(&third.as_slice()[..2], &[9.0, 10.0]);
 
-        // After a reset the same positions are reused, grown when too small.
+        // After a reset the same positions are reused when dropped, and when
+        // still held (`first`), `stage()` allocates a fresh backing instead of
+        // aliasing/overwriting `first`.
         pool.reset();
         let again = pool.stage(&[1.5; 6]).unwrap();
         assert!(again.len() >= 6);
         assert_eq!(&again.as_slice()[..6], &[1.5; 6]);
+        assert_eq!(&first.as_slice()[..4], &[1.0, 2.0, 3.0, 4.0]);
+
+        let preserved = pool.stage(&[9.0; 4]).unwrap();
+        assert_eq!(&preserved.as_slice()[..4], &[9.0; 4]);
+        assert_eq!(&second.as_slice()[..4], &[5.0, 6.0, 7.0, 8.0]);
     }
 
     #[cfg(has_metal4)]

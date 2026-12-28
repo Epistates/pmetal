@@ -546,3 +546,40 @@ fn llama_variants_the_kernels_dont_implement_are_not_trainable() {
         );
     }
 }
+
+#[test]
+fn record_hw_sample_increments_evals_on_zero_and_enforces_compile_budget() {
+    let config = DynamicAneTrainerConfig {
+        dim: 8,
+        hidden_dim: 16,
+        n_heads: 2,
+        n_kv_heads: 2,
+        n_layers: 1,
+        vocab_size: 32,
+        seq_len: 4,
+        ..Default::default()
+    };
+    let mut trainer = DynamicAneTrainer::new(config);
+    assert_eq!(trainer.total_ane_evals, 0);
+    trainer.record_hw_sample(0);
+    trainer.record_hw_sample(0);
+    assert_eq!(trainer.total_ane_evals, 2);
+    assert_eq!(trainer.baseline_hw_ns, None);
+
+    for ns in [1_000u64, 1_100, 900, 1_050, 1_000] {
+        trainer.record_hw_sample(ns);
+    }
+    assert_eq!(trainer.total_ane_evals, 7);
+    assert_eq!(trainer.baseline_hw_ns, Some(1_000));
+
+    // Compile budget rejects plans exceeding MAX_COMPILES_PER_PROCESS.
+    assert!(
+        trainer
+            .check_compile_budget(MAX_COMPILES_PER_PROCESS)
+            .is_ok()
+    );
+    let err = trainer
+        .check_compile_budget(MAX_COMPILES_PER_PROCESS + 1)
+        .unwrap_err();
+    assert!(matches!(err, MetalError::AneCompileFailed(_)));
+}

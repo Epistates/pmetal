@@ -35,8 +35,10 @@ constant uint BK = 16;
 // consecutive rows land in different threadgroup memory banks.
 constant uint LD = BK + 4;
 constant uint THREADS = 128;
-// Staged A + B, reused for the BM x BN output tile in the epilogue.
-constant uint SMEM_FLOATS = (2 * BM * LD > BM * BN) ? (2 * BM * LD) : (BM * BN);
+// Staged A + B only (2 * 64 * 20 floats = 10 KiB, down from 16 KiB). The
+// epilogue stores directly from lane registers into C without staging through
+// threadgroup memory.
+constant uint SMEM_FLOATS = 2 * BM * LD;
 
 struct DwGemmParams {
     uint M;
@@ -72,12 +74,13 @@ inline void fetch_tile(
         const uint gk = k0 + c;
         float4 v = float4(0.0f);
         if (gr < total_rows) {
+            const size_t row_off = size_t(gr) * size_t(K);
             if (vec) {
                 if (gk < K) {
-                    v = *reinterpret_cast<device const float4*>(src + gr * K + gk);
+                    v = *reinterpret_cast<device const float4*>(src + row_off + size_t(gk));
                 }
             } else {
-                const device float* p = src + gr * K;
+                const device float* p = src + row_off;
                 if (gk + 0 < K) v.x = p[gk + 0];
                 if (gk + 1 < K) v.y = p[gk + 1];
                 if (gk + 2 < K) v.z = p[gk + 2];
@@ -205,46 +208,45 @@ kernel void dw_gemm_accum(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // ---- Epilogue: C = alpha * acc + beta * C, through threadgroup memory ----
-    threadgroup float* Cs = smem;
-    #pragma unroll
-    for (uint i = 0; i < 4; i++) {
-        #pragma unroll
-        for (uint j = 0; j < 4; j++) {
-            threadgroup float* p = Cs + (sg_row + i * 8 + rc.y) * BN + sg_col + j * 8 + rc.x;
-            p[0] = acc[i][j].x;
-            p[1] = acc[i][j].y;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    // ---- Epilogue: direct per-lane register stores into C ----
+    // Eliminates the 16 KiB threadgroup output buffer and one barrier.
     const float alpha = params.alpha;
     const float beta  = params.beta;
-    const bool vec_n = (N & 3u) == 0u;
+    const uint gr_base = tile_row + uint(sg_row) + uint(rc.y);
+    const uint gc_base = tile_col + uint(sg_col) + uint(rc.x);
+    const bool even_n = (N & 1u) == 0u;
 
-    for (uint i = tid; i < BM * (BN / 4); i += THREADS) {
-        const uint r = i / (BN / 4);
-        const uint c = (i % (BN / 4)) * 4u;
-        const uint gr = tile_row + r;
-        const uint gc = tile_col + c;
-        if (gr >= M || gc >= N) continue;
-
-        const float4 v = *reinterpret_cast<threadgroup const float4*>(Cs + r * BN + c);
-        device float* out = C + gr * N + gc;
-        if (vec_n) {
-            float4 result = alpha * v;
-            if (beta != 0.0f) {
-                result += beta * *reinterpret_cast<device const float4*>(out);
-            }
-            *reinterpret_cast<device float4*>(out) = result;
-        } else {
-            const float lane_v[4] = {v.x, v.y, v.z, v.w};
-            for (uint e = 0; e < 4 && gc + e < N; e++) {
-                float result = alpha * lane_v[e];
+    #pragma unroll
+    for (uint i = 0; i < 4; i++) {
+        const uint gr = gr_base + i * 8u;
+        if (gr >= M) continue;
+        device float* row_ptr = C + size_t(gr) * size_t(N);
+        #pragma unroll
+        for (uint j = 0; j < 4; j++) {
+            const uint gc = gc_base + j * 8u;
+            if (gc >= N) continue;
+            const float2 val = acc[i][j];
+            if (even_n && (gc + 1u < N)) {
+                // `rc.x` is always even, so `gc` is 2-float aligned when N is even.
+                device float2* out2 = reinterpret_cast<device float2*>(row_ptr + gc);
+                float2 res = alpha * val;
                 if (beta != 0.0f) {
-                    result += beta * out[e];
+                    res += beta * *out2;
                 }
-                out[e] = result;
+                *out2 = res;
+            } else {
+                float r0 = alpha * val.x;
+                if (beta != 0.0f) {
+                    r0 += beta * row_ptr[gc];
+                }
+                row_ptr[gc] = r0;
+                if (gc + 1u < N) {
+                    float r1 = alpha * val.y;
+                    if (beta != 0.0f) {
+                        r1 += beta * row_ptr[gc + 1u];
+                    }
+                    row_ptr[gc + 1u] = r1;
+                }
             }
         }
     }
