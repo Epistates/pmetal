@@ -185,9 +185,13 @@ fn prepare_cmake_source() -> PathBuf {
 
     // Guard: the cmake tag must match BUNDLED_MLX_GIT_TAG so version bumps
     // cannot silently build a different MLX than the one this crate targets.
-    let expected = format!("GIT_TAG {BUNDLED_MLX_GIT_TAG})");
+    let expected_line = format!("GIT_TAG {BUNDLED_MLX_GIT_TAG}");
+    let expected_closed = format!("GIT_TAG {BUNDLED_MLX_GIT_TAG})");
     assert!(
-        cmake_content.contains(&expected),
+        cmake_content.lines().any(|line| {
+            let trimmed = line.trim();
+            trimmed == expected_line || trimmed == expected_closed
+        }),
         "cmake/CMakeLists.txt GIT_TAG does not match BUNDLED_MLX_GIT_TAG {BUNDLED_MLX_GIT_TAG}"
     );
     std::fs::write(staged.join("CMakeLists.txt"), cmake_content)
