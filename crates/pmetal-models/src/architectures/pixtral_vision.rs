@@ -104,7 +104,9 @@ impl PixtralVisionConfig {
 
     pub fn validate(&self) -> Result<(), Exception> {
         if self.patch_size <= 0 {
-            return Err(Exception::custom("PixtralVisionConfig: patch_size must be positive"));
+            return Err(Exception::custom(
+                "PixtralVisionConfig: patch_size must be positive",
+            ));
         }
         if self.num_attention_heads <= 0
             || self.hidden_size <= 0
@@ -362,14 +364,11 @@ impl_module_params!(PixtralVisionModel; patch_conv, ln_pre, transformer);
 impl PixtralVisionModel {
     pub fn new(config: PixtralVisionConfig) -> Result<Self, Exception> {
         config.validate()?;
-        let patch_conv = nn::Conv2dBuilder::new(
-            config.num_channels,
-            config.hidden_size,
-            config.patch_size,
-        )
-        .stride(config.patch_size)
-        .bias(false)
-        .build()?;
+        let patch_conv =
+            nn::Conv2dBuilder::new(config.num_channels, config.hidden_size, config.patch_size)
+                .stride(config.patch_size)
+                .bias(false)
+                .build()?;
         let ln_pre = nn::RmsNormBuilder::new(config.hidden_size)
             .eps(config.rms_norm_eps)
             .build()?;
@@ -431,10 +430,7 @@ impl PixtralVisionModel {
         let mut offset = 0i32;
         for len in lengths {
             let len_i = len as i32;
-            outputs.push(
-                ops::slice_axis(&x, 1, offset, offset + len_i)
-                    .squeeze_axes(&[0]),
-            );
+            outputs.push(ops::slice_axis(&x, 1, offset, offset + len_i).squeeze_axes(&[0]));
             offset += len_i;
         }
         Ok((outputs, grids))
@@ -590,7 +586,10 @@ impl Mistral3MultiModalProjector {
         rms_norm_eps: f32,
     ) -> Result<Self, Exception> {
         let patch_merger = if spatial_merge_size > 1 {
-            Some(Mistral3PatchMerger::new(vision_hidden_size, spatial_merge_size)?)
+            Some(Mistral3PatchMerger::new(
+                vision_hidden_size,
+                spatial_merge_size,
+            )?)
         } else {
             None
         };

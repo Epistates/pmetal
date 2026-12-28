@@ -233,8 +233,9 @@ fn read_safetensors_header(path: &Path, out: &mut CheckpointMetadata) -> Result<
     }
     let mut header_bytes = vec![0u8; header_len as usize];
     file.read_exact(&mut header_bytes).map_err(LoadError::Io)?;
-    let value: serde_json::Value = serde_json::from_slice(&header_bytes)
-        .map_err(|e| LoadError::SafeTensors(format!("{}: invalid header JSON: {e}", path.display())))?;
+    let value: serde_json::Value = serde_json::from_slice(&header_bytes).map_err(|e| {
+        LoadError::SafeTensors(format!("{}: invalid header JSON: {e}", path.display()))
+    })?;
     let Some(obj) = value.as_object() else {
         return Err(LoadError::SafeTensors(format!(
             "{}: safetensors header is not a JSON object",

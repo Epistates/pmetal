@@ -550,11 +550,11 @@ impl Linear {
                 return self.apply_post_product(x, y, &|| weight.clone(), bias);
             }
             None => {
-                let can_use_external = !x.is_tracer()
-                    && !self.weight.value.is_tracer()
-                    && !crate::nn::is_training();
+                let can_use_external =
+                    !x.is_tracer() && !self.weight.value.is_tracer() && !crate::nn::is_training();
                 if can_use_external
-                    && let Some(y) = crate::external_linear::try_external_matmul(x, &self.weight.value)
+                    && let Some(y) =
+                        crate::external_linear::try_external_matmul(x, &self.weight.value)
                 {
                     return self.apply_post_product(x, y, &|| self.weight.value.clone(), bias);
                 }
@@ -574,9 +574,8 @@ impl Linear {
         } else {
             x.as_dtype(quant.dtype.as_i32())
         };
-        let can_use_external = !x.is_tracer()
-            && !self.weight.value.is_tracer()
-            && !crate::nn::is_training();
+        let can_use_external =
+            !x.is_tracer() && !self.weight.value.is_tracer() && !crate::nn::is_training();
         let y = if can_use_external
             && quant.params.mode == QuantizedMode::Affine
             && let Some(biases) = quant.biases.as_ref()

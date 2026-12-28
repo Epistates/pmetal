@@ -89,6 +89,13 @@ fn emit_deployment_target() {
 }
 
 fn emit_runtime_rpath() {
+    println!("cargo:rerun-if-env-changed=PMETAL_MLX_RELOCATABLE");
+    println!("cargo:rerun-if-env-changed=PMETAL_MLX_STATIC");
+    if env::var("PMETAL_MLX_RELOCATABLE").as_deref() == Ok("1")
+        && env::var("PMETAL_MLX_STATIC").as_deref() != Ok("1")
+    {
+        return;
+    }
     match find_mlx_linkage() {
         MlxLinkage::Dynamic(mlx_lib_dir) => {
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", mlx_lib_dir.display());

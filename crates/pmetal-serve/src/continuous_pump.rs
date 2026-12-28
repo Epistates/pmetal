@@ -702,7 +702,10 @@ impl ContinuousPump {
         }
     }
 
-    fn apply_pending_decode_outputs(&mut self, outs: Vec<crate::continuous_driver::SlotStepOutput>) {
+    fn apply_pending_decode_outputs(
+        &mut self,
+        outs: Vec<crate::continuous_driver::SlotStepOutput>,
+    ) {
         let mut sampled: Vec<(SlotId, u32, bool)> = Vec::with_capacity(outs.len());
         for out in outs {
             if !self.records.contains_key(&out.slot) {
@@ -985,8 +988,7 @@ impl ContinuousPump {
             return;
         };
         let prompt = rec.prompt.clone();
-        let effective_salt =
-            crate::adapters::effective_cache_salt(rec.cache_salt, rec.adapter_rev);
+        let effective_salt = crate::adapters::effective_cache_salt(rec.cache_salt, rec.adapter_rev);
         let adapter_rev = rec.adapter_rev;
         let prefix_hit_len = rec.prefix_hit_len;
         if !self.state.has_recurrent_state()
@@ -996,8 +998,7 @@ impl ContinuousPump {
             let prev_ns = if adapter_rev.is_some() {
                 let ns = crate::adapters::paged_namespace_for(&self.paged_namespace, adapter_rev);
                 let prev = self.paged_namespace.clone();
-                self.state
-                    .set_paged_prefix(self.paged_prefix.clone(), ns);
+                self.state.set_paged_prefix(self.paged_prefix.clone(), ns);
                 Some(prev)
             } else {
                 None
@@ -1015,8 +1016,7 @@ impl ContinuousPump {
                 );
             }
             if let Some(prev) = prev_ns {
-                self.state
-                    .set_paged_prefix(self.paged_prefix.clone(), prev);
+                self.state.set_paged_prefix(self.paged_prefix.clone(), prev);
             }
         }
         let Some(prefix_cache) = self.prefix_cache.as_ref() else {

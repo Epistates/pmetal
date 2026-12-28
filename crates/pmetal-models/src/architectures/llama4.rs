@@ -1112,9 +1112,10 @@ impl Llama4ForCausalLM {
         pixel_values: &Array,
         image_token_id: i32,
     ) -> Result<Array, Exception> {
-        let vision = self.vision_model.as_mut().ok_or_else(|| {
-            Exception::custom("Llama4ForCausalLM: no Llama4VisionModel attached")
-        })?;
+        let vision = self
+            .vision_model
+            .as_mut()
+            .ok_or_else(|| Exception::custom("Llama4ForCausalLM: no Llama4VisionModel attached"))?;
         let projector = self.multi_modal_projector.as_mut().ok_or_else(|| {
             Exception::custom("Llama4ForCausalLM: no Llama4MultiModalProjector attached")
         })?;
@@ -1739,7 +1740,12 @@ mod tests {
         assert!(model.has_vision());
 
         // Wire Wave B1 Llama4ImageProcessor directly.
-        let proc = model.vision_model.as_ref().unwrap().image_processor().unwrap();
+        let proc = model
+            .vision_model
+            .as_ref()
+            .unwrap()
+            .image_processor()
+            .unwrap();
         let img = image::DynamicImage::new_rgb8(16, 16);
         let batch = proc.preprocess(&[img]).unwrap();
         let n_img_tokens = batch.pixel_values.dim(0) as usize * 4;

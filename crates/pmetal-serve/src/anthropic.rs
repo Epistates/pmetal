@@ -1303,14 +1303,19 @@ mod tests {
             tokenizer: Arc::clone(&tok),
             prompt,
             stops: Vec::new(),
-            tools: Some((crate::tools::ToolFormat::Hermes, crate::tools::ToolSet::default())),
+            tools: Some((
+                crate::tools::ToolFormat::Hermes,
+                crate::tools::ToolSet::default(),
+            )),
             single_tool_call: false,
             stream_tool_calls: true,
         });
         let mut blocks = BlockStream::default();
         let mut early = Vec::new();
         for id in tok
-            .encode_with_special_tokens("<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Par")
+            .encode_with_special_tokens(
+                "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Par",
+            )
             .unwrap()
         {
             for piece in asm.push(id, None) {
@@ -1340,9 +1345,11 @@ mod tests {
         );
         // Simulate max_tokens truncation: closing() must close the open ToolUse block.
         let closed = blocks.closing();
-        assert!(closed
-            .iter()
-            .any(|e| matches!(e, MessageEvent::ContentBlockStop { index: 0 })));
+        assert!(
+            closed
+                .iter()
+                .any(|e| matches!(e, MessageEvent::ContentBlockStop { index: 0 }))
+        );
 
         // Empty ToolCallEnd emits "{}" before stopping the block.
         let mut empty_blocks = BlockStream::default();

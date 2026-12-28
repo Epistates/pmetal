@@ -1111,10 +1111,8 @@ async fn run_infer(args: InferArgs) -> Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("hybrid PP config invalid: {e}"))?;
     if args.temperature.is_some() || args.top_p.is_some() {
-        let mut sampling = PipelineSamplingConfig::new(
-            args.temperature.unwrap_or(0.0),
-            args.top_p.unwrap_or(1.0),
-        );
+        let mut sampling =
+            PipelineSamplingConfig::new(args.temperature.unwrap_or(0.0), args.top_p.unwrap_or(1.0));
         if let Some(seed) = args.seed {
             sampling = sampling.with_seed(seed);
         }

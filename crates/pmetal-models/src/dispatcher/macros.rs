@@ -110,17 +110,15 @@ macro_rules! simple_load {
             let mut probe = Self::$variant(model);
             let output_path = probe.output_projection_path();
             let report = match &mut probe {
-                Self::$variant(inner) => {
-                    crate::loader::load_generic_weights_streaming_isq(
-                        inner,
-                        $model_dir,
-                        &policy,
-                        $options.isq,
-                        $options.isq_working_set_bytes,
-                        output_path,
-                    )
-                    .map_err(|e| Exception::custom(e.to_string()))?
-                }
+                Self::$variant(inner) => crate::loader::load_generic_weights_streaming_isq(
+                    inner,
+                    $model_dir,
+                    &policy,
+                    $options.isq,
+                    $options.isq_working_set_bytes,
+                    output_path,
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?,
                 _ => unreachable!(),
             };
             $report_slot = report;

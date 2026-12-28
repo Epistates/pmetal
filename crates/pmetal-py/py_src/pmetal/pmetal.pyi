@@ -1627,7 +1627,7 @@ class QuantizeOptions(TypedDict, total=False):
     calibration_dataset: str | None
     calibration_ctx_size: int
     calibration_chunks: int
-    method: Literal['dynamic', 'q1_0', 'q2_k', 'q3_k_s', 'q3_k_m', 'q3_k_l', 'q4_0', 'q4_1', 'q4_k_s', 'q4_k_m', 'q5_0', 'q5_1', 'q5_k_s', 'q5_k_m', 'q6_k', 'q8_0', 'q8_1', 'iq4_nl', 'iq4_xs', 'tq1_0', 'tq2_0', 'mxfp4', 'nvfp4', 'bf16', 'f16', 'f32']
+    method: Literal['dynamic', 'q1_0', 'q2_k', 'q3_k_s', 'q3_k_m', 'q3_k_l', 'q4_0', 'q4_1', 'q4_k_s', 'q4_k_m', 'q5_0', 'q5_1', 'q5_k_s', 'q5_k_m', 'q6_k', 'q8_0', 'q8_1', 'iq1_s', 'iq1_m', 'iq2_xxs', 'iq2_xs', 'iq2_s', 'iq3_xxs', 'iq3_s', 'iq4_nl', 'iq4_xs', 'tq1_0', 'tq2_0', 'mxfp4', 'nvfp4', 'bf16', 'f16', 'f32']
     lora: str | None
     kl_calibrate: bool
     kl_validate: bool
@@ -1666,8 +1666,8 @@ class QuantizeSpec(_Spec):
     """Calibration Context. Tokens per calibration chunk. Flag: ``--calibration-ctx-size``. From 8 to 131072. Default: ``512``."""
     calibration_chunks: int
     """Calibration Chunks. Calibration chunks to run (0 = all the data makes). Flag: ``--calibration-chunks``. From 0 to 9.22337e+18. Default: ``0``."""
-    method: Literal['dynamic', 'q1_0', 'q2_k', 'q3_k_s', 'q3_k_m', 'q3_k_l', 'q4_0', 'q4_1', 'q4_k_s', 'q4_k_m', 'q5_0', 'q5_1', 'q5_k_s', 'q5_k_m', 'q6_k', 'q8_0', 'q8_1', 'iq4_nl', 'iq4_xs', 'tq1_0', 'tq2_0', 'mxfp4', 'nvfp4', 'bf16', 'f16', 'f32']
-    """Method. Flag: ``--method``. One of: ``dynamic``, ``q1_0``, ``q2_k``, ``q3_k_s``, ``q3_k_m``, ``q3_k_l``, ``q4_0``, ``q4_1``, ``q4_k_s``, ``q4_k_m``, ``q5_0``, ``q5_1``, ``q5_k_s``, ``q5_k_m``, ``q6_k``, ``q8_0``, ``q8_1``, ``iq4_nl``, ``iq4_xs``, ``tq1_0``, ``tq2_0``, ``mxfp4``, ``nvfp4``, ``bf16``, ``f16``, ``f32``. Default: ``'dynamic'``."""
+    method: Literal['dynamic', 'q1_0', 'q2_k', 'q3_k_s', 'q3_k_m', 'q3_k_l', 'q4_0', 'q4_1', 'q4_k_s', 'q4_k_m', 'q5_0', 'q5_1', 'q5_k_s', 'q5_k_m', 'q6_k', 'q8_0', 'q8_1', 'iq1_s', 'iq1_m', 'iq2_xxs', 'iq2_xs', 'iq2_s', 'iq3_xxs', 'iq3_s', 'iq4_nl', 'iq4_xs', 'tq1_0', 'tq2_0', 'mxfp4', 'nvfp4', 'bf16', 'f16', 'f32']
+    """Method. Flag: ``--method``. One of: ``dynamic``, ``q1_0``, ``q2_k``, ``q3_k_s``, ``q3_k_m``, ``q3_k_l``, ``q4_0``, ``q4_1``, ``q4_k_s``, ``q4_k_m``, ``q5_0``, ``q5_1``, ``q5_k_s``, ``q5_k_m``, ``q6_k``, ``q8_0``, ``q8_1``, ``iq1_s``, ``iq1_m``, ``iq2_xxs``, ``iq2_xs``, ``iq2_s``, ``iq3_xxs``, ``iq3_s``, ``iq4_nl``, ``iq4_xs``, ``tq1_0``, ``tq2_0``, ``mxfp4``, ``nvfp4``, ``bf16``, ``f16``, ``f32``. Default: ``'dynamic'``."""
     lora: str | None
     """LoRA Adapter. Flag: ``--lora``. Default: ``None``."""
     kl_calibrate: bool

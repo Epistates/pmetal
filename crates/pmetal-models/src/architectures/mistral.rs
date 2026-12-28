@@ -602,9 +602,9 @@ impl MistralForCausalLM {
             !self.model.config.has_sliding_window(),
             input_ids.dim(1),
         )?;
-        let hidden = self
-            .model
-            .forward_with_embeddings(merged, causal_mask.as_ref(), None, None, None)?;
+        let hidden =
+            self.model
+                .forward_with_embeddings(merged, causal_mask.as_ref(), None, None, None)?;
         self.lm_head_forward(&hidden)
     }
 
@@ -863,8 +863,7 @@ mod tests {
         // Variable aspect-ratio images: 8x16 (2x4 patches -> 1x2 merged = 2) and 16x8 (4x2 -> 2x1 = 2).
         let img1 = pmetal_runtime::compat::random::normal(&[1, 3, 8, 16], Dtype::Float32);
         let img2 = pmetal_runtime::compat::random::normal(&[1, 3, 16, 8], Dtype::Float32);
-        let input_ids =
-            Array::from_slice(&[1_i32, 999, 999, 2, 999, 999, 3], &[1, 7]);
+        let input_ids = Array::from_slice(&[1_i32, 999, 999, 2, 999, 999, 3], &[1, 7]);
         let logits = model
             .forward_with_images(&input_ids, &[img1, img2], 999)
             .unwrap();

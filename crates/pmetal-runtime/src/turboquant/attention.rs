@@ -579,16 +579,28 @@ mod batched_tests {
         let words_v = super::super::quantizer::words_per_row(vdim, values.bits());
 
         let synth = |n: usize, seed: f32| -> Vec<f32> {
-            (0..n).map(|i| ((i as f32 * 0.19 + seed).sin()) * 0.4).collect()
+            (0..n)
+                .map(|i| ((i as f32 * 0.19 + seed).sin()) * 0.4)
+                .collect()
         };
 
-        let raw_k = InlineArray::from_slice(&synth(b * kv_heads * cold_cap * dim, 0.3), &[(b * kv_heads * cold_cap) as i32, dim as i32]);
-        let raw_v = InlineArray::from_slice(&synth(b * kv_heads * cold_cap * vdim, 0.7), &[(b * kv_heads * cold_cap) as i32, vdim as i32]);
+        let raw_k = InlineArray::from_slice(
+            &synth(b * kv_heads * cold_cap * dim, 0.3),
+            &[(b * kv_heads * cold_cap) as i32, dim as i32],
+        );
+        let raw_v = InlineArray::from_slice(
+            &synth(b * kv_heads * cold_cap * vdim, 0.7),
+            &[(b * kv_heads * cold_cap) as i32, vdim as i32],
+        );
         let ek = keys.encode(&raw_k).unwrap();
         let ev = values.encode(&raw_v).unwrap();
-        let k_packed = ek.packed.reshape(&[(b * kv_heads) as i32, cold_cap as i32, words_k as i32]);
+        let k_packed = ek
+            .packed
+            .reshape(&[(b * kv_heads) as i32, cold_cap as i32, words_k as i32]);
         let k_scale = ek.scales.reshape(&[(b * kv_heads) as i32, cold_cap as i32]);
-        let v_packed = ev.packed.reshape(&[(b * kv_heads) as i32, cold_cap as i32, words_v as i32]);
+        let v_packed = ev
+            .packed
+            .reshape(&[(b * kv_heads) as i32, cold_cap as i32, words_v as i32]);
         let v_scale = ev.scales.reshape(&[(b * kv_heads) as i32, cold_cap as i32]);
 
         let dense_k = InlineArray::from_slice(
@@ -634,7 +646,10 @@ mod batched_tests {
         for (bi, row) in rows.iter().enumerate() {
             let kv_lo = (bi * kv_heads) as i32;
             let kv_hi = ((bi + 1) * kv_heads) as i32;
-            let q_i = queries.slice(&[bi as i32, 0, 0, 0], &[(bi + 1) as i32, q_heads as i32, 1, dim as i32]);
+            let q_i = queries.slice(
+                &[bi as i32, 0, 0, 0],
+                &[(bi + 1) as i32, q_heads as i32, 1, dim as i32],
+            );
             let kp_i = k_packed.slice(&[kv_lo, 0, 0], &[kv_hi, cold_cap as i32, words_k as i32]);
             let ks_i = k_scale.slice(&[kv_lo, 0], &[kv_hi, cold_cap as i32]);
             let vp_i = v_packed.slice(&[kv_lo, 0, 0], &[kv_hi, cold_cap as i32, words_v as i32]);
@@ -665,7 +680,10 @@ mod batched_tests {
                 value_dim: vdim,
             })
             .unwrap();
-            let got_i = batched.slice(&[bi as i32, 0, 0, 0], &[(bi + 1) as i32, q_heads as i32, 1, vdim as i32]);
+            let got_i = batched.slice(
+                &[bi as i32, 0, 0, 0],
+                &[(bi + 1) as i32, q_heads as i32, 1, vdim as i32],
+            );
             let diff = got_i.subtract(&solo).abs().max(None);
             diff.eval();
             assert!(

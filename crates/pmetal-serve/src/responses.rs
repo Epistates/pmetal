@@ -2224,7 +2224,10 @@ mod tests {
             tokenizer: Arc::clone(&tok),
             prompt,
             stops: Vec::new(),
-            tools: Some((crate::tools::ToolFormat::Hermes, crate::tools::ToolSet::default())),
+            tools: Some((
+                crate::tools::ToolFormat::Hermes,
+                crate::tools::ToolSet::default(),
+            )),
             single_tool_call: false,
             stream_tool_calls: true,
         });
@@ -2232,14 +2235,20 @@ mod tests {
         let _ = builder.start();
         let mut early = Vec::new();
         for id in tok
-            .encode_with_special_tokens("<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Ber")
+            .encode_with_special_tokens(
+                "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Ber",
+            )
             .unwrap()
         {
             for piece in asm.push(id, None) {
                 early.extend(builder.piece(piece));
             }
         }
-        assert!(early.iter().any(|(name, _)| name == "response.output_item.added"));
+        assert!(
+            early
+                .iter()
+                .any(|(name, _)| name == "response.output_item.added")
+        );
         let early_args: String = early
             .iter()
             .filter(|(name, _)| name == "response.function_call_arguments.delta")
@@ -2250,7 +2259,10 @@ mod tests {
             "expected live function_call_arguments.delta before </tool_call>, got {early:?}"
         );
         let mut tail = Vec::new();
-        for id in tok.encode_with_special_tokens("lin\"}}</tool_call>").unwrap() {
+        for id in tok
+            .encode_with_special_tokens("lin\"}}</tool_call>")
+            .unwrap()
+        {
             for piece in asm.push(id, None) {
                 tail.extend(builder.piece(piece));
             }
@@ -2264,7 +2276,10 @@ mod tests {
             name == "response.function_call_arguments.done"
                 && body["arguments"].as_str() == Some(r#"{"city":"Berlin"}"#)
         }));
-        assert!(tail.iter().any(|(name, _)| name == "response.output_item.done"));
+        assert!(
+            tail.iter()
+                .any(|(name, _)| name == "response.output_item.done")
+        );
         let msg = output_items_to_assistant_message(&builder.output).expect("call persisted");
         assert_eq!(
             msg.tool_calls.unwrap()[0].function.arguments,
@@ -2282,6 +2297,10 @@ mod tests {
         assert!(fin_evs.iter().any(|(n, b)| {
             n == "response.function_call_arguments.done" && b["arguments"] == "{}"
         }));
-        assert!(fin_evs.iter().any(|(n, _)| n == "response.output_item.done"));
+        assert!(
+            fin_evs
+                .iter()
+                .any(|(n, _)| n == "response.output_item.done")
+        );
     }
 }

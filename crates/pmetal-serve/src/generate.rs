@@ -138,9 +138,11 @@ pub(crate) fn start_choice(
     plan: Option<&ToolPlan>,
     stream_tool_calls: bool,
 ) -> ServeResult<impl Stream<Item = ChoiceEvent> + Send + 'static> {
-    Ok(start_choices(state, engine, prompt, params, plan, 1, stream_tool_calls)?
-        .pop()
-        .expect("requested 1 choice"))
+    Ok(
+        start_choices(state, engine, prompt, params, plan, 1, stream_tool_calls)?
+            .pop()
+            .expect("requested 1 choice"),
+    )
 }
 
 /// A finished reply.

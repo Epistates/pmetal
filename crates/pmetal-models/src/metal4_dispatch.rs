@@ -6,7 +6,7 @@
 //!
 //! To avoid introducing per-layer GPU sync stalls, dispatch happens **only**
 //! when every input array already holds an evaluated, row-contiguous
-//! [`ExternalBufferView`] backed by a 16-KiB page-aligned unified-memory Metal
+//! [`pmetal_runtime::inline_array::ExternalBufferView`] backed by a 16-KiB page-aligned unified-memory Metal
 //! buffer. Lazy or non-contiguous inputs return `None` so
 //! `Linear::forward_local` falls back cleanly to MLX.
 
@@ -19,11 +19,11 @@ use pmetal_metal::kernels::BatchedCommandBuffer;
 use pmetal_metal::kernels::metal4_ops::{
     Metal4Matmul, Metal4MatmulDtype, Metal4QuantBits, Metal4QuantGemv, QGEMV_METAL4_MAX_M_TILE,
 };
+use pmetal_runtime::InlineArray;
 use pmetal_runtime::compat::Dtype;
 use pmetal_runtime::external_linear::{
     ExternalLinearAccelerator, register_external_linear_accelerator,
 };
-use pmetal_runtime::InlineArray;
 
 /// Apple Silicon / macOS unified-memory page size required by both
 /// `MetalBuffer::from_ptr_no_copy` and MLX zero-copy `InlineArray::from_external`.

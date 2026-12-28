@@ -1458,9 +1458,15 @@ impl Qwen4ExpPle {
         input_ids: &Array,
         context: Option<&mut MambaCacheEntry>,
     ) -> Result<Array, Exception> {
-        let weight = self.ple_embedding.ngram_embedding.weight.value.as_ref().ok_or_else(|| {
-            Exception::custom("embed_gpu called on a PLE layer without a resident table")
-        })?;
+        let weight = self
+            .ple_embedding
+            .ngram_embedding
+            .weight
+            .value
+            .as_ref()
+            .ok_or_else(|| {
+                Exception::custom("embed_gpu called on a PLE layer without a resident table")
+            })?;
         let hash = &self.ple_embedding.hash;
         let ctx_len = hash.ngram_size - 1;
         let ids_2d = if input_ids.ndim() == 1 {
@@ -1473,7 +1479,9 @@ impl Qwen4ExpPle {
         let seq = ids_2d.dim(1);
 
         let prev_ctx = match context.as_ref().and_then(|c| c.conv_state.as_ref()) {
-            Some(state) if state.ndim() == 2 && state.dim(0) == batch && state.dim(1) == ctx_len as i32 => {
+            Some(state)
+                if state.ndim() == 2 && state.dim(0) == batch && state.dim(1) == ctx_len as i32 =>
+            {
                 state.as_dtype(Dtype::Int32.as_i32())
             }
             _ => {
@@ -1791,10 +1799,9 @@ impl Qwen4ExpDecoderLayer {
                     );
                     let out = run_ple_layer(ple, &h, ple_exec, Some(&mut context), Some(conv))?;
                     if !used_prefetched {
-                        *cache
-                            .get_mut(layout.ple_tokens(k))
-                            .ok_or_else(|| Exception::custom("mamba cache has no PLE token entry"))? =
-                            context;
+                        *cache.get_mut(layout.ple_tokens(k)).ok_or_else(|| {
+                            Exception::custom("mamba cache has no PLE token entry")
+                        })? = context;
                     }
                     out
                 }
@@ -1936,7 +1943,10 @@ pub struct Qwen4ExpModel {
     /// Per-sequence CPU mirror of PLE n-gram token context for disk-backed
     /// tables, keyed by [`MambaCache::sequence_key`] so decoding never needs
     /// `.eval()` readbacks on `conv_state`.
-    ple_context_mirror: Vec<(pmetal_cache::kv_cache::SequenceKey, HashMap<usize, Vec<i64>>)>,
+    ple_context_mirror: Vec<(
+        pmetal_cache::kv_cache::SequenceKey,
+        HashMap<usize, Vec<i64>>,
+    )>,
 }
 impl_module_params!(Qwen4ExpModel; embed_tokens, layers, hyper_connection_mixer);
 
@@ -1982,23 +1992,22 @@ impl Qwen4ExpModel {
         let seq = tokens.first().map_or(0, Vec::len);
         self.ple_context_mirror.retain(|(key, _)| key.is_live());
 
-        let mirror_map: Option<&mut HashMap<usize, Vec<i64>>> = if let Some(cache) =
-            mamba_cache.as_deref()
-        {
-            if let Some(pos) = self
-                .ple_context_mirror
-                .iter()
-                .position(|(key, _)| key.belongs_to(cache))
-            {
-                Some(&mut self.ple_context_mirror[pos].1)
+        let mirror_map: Option<&mut HashMap<usize, Vec<i64>>> =
+            if let Some(cache) = mamba_cache.as_deref() {
+                if let Some(pos) = self
+                    .ple_context_mirror
+                    .iter()
+                    .position(|(key, _)| key.belongs_to(cache))
+                {
+                    Some(&mut self.ple_context_mirror[pos].1)
+                } else {
+                    self.ple_context_mirror
+                        .push((cache.sequence_key(), HashMap::new()));
+                    self.ple_context_mirror.last_mut().map(|(_, map)| map)
+                }
             } else {
-                self.ple_context_mirror
-                    .push((cache.sequence_key(), HashMap::new()));
-                self.ple_context_mirror.last_mut().map(|(_, map)| map)
-            }
-        } else {
-            None
-        };
+                None
+            };
 
         struct GatherJob {
             ple_index: usize,
@@ -2026,7 +2035,9 @@ impl Qwen4ExpModel {
             {
                 cached.clone()
             } else if let Some(cache) = mamba_cache.as_deref()
-                && let Some(state) = cache.get(self.layout.ple_tokens(k)).and_then(|e| e.conv_state.as_ref())
+                && let Some(state) = cache
+                    .get(self.layout.ple_tokens(k))
+                    .and_then(|e| e.conv_state.as_ref())
             {
                 state.eval();
                 state
@@ -2114,8 +2125,9 @@ impl Qwen4ExpModel {
                             let mut rem = raw_id as u64;
                             for range in ranges_ref {
                                 if rem < range.rows {
-                                    let offset =
-                                        range.start.saturating_add(rem.saturating_mul(row_bytes as u64));
+                                    let offset = range
+                                        .start
+                                        .saturating_add(rem.saturating_mul(row_bytes as u64));
                                     let _ = range.file.read_at(&mut scratch, offset);
                                     break;
                                 }

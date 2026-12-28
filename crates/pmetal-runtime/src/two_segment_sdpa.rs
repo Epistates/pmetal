@@ -1676,8 +1676,9 @@ mod tests {
                     &[b, hkv, max_tail, dv],
                 )
                 .as_dtype(Dtype::Float16.as_i32());
-                let q = InlineArray::from_slice(&synth((b * hq * d) as usize, 0.53), &[b, hq, 1, d])
-                    .as_dtype(Dtype::Float16.as_i32());
+                let q =
+                    InlineArray::from_slice(&synth((b * hq * d) as usize, 0.53), &[b, hq, 1, d])
+                        .as_dtype(Dtype::Float16.as_i32());
 
                 let tl_arr = InlineArray::from_i32_slice(&tail_lens);
                 let q_offs: Vec<i32> = tail_lens.iter().map(|&tl| s_prefix + tl - 1).collect();

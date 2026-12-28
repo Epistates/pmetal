@@ -923,6 +923,21 @@ pub async fn download_file_with(
         )
         .await?;
     check_downloaded_async(&snapshot, &[planned], Some(&git_oids), options.verify).await?;
+    let ref_name = match options.revision.as_deref() {
+        Some(r) if is_commit_sha(r) => None,
+        Some(r) => Some(r),
+        None => Some("main"),
+    };
+    if let Some(name) = ref_name
+        && let Err(e) = write_ref(
+            &options.hub.resolved_cache_dir(),
+            &repo.folder(),
+            name,
+            &commit,
+        )
+    {
+        tracing::warn!("Could not record {name} for {model_id}: {e}");
+    }
     in_progress.finish();
     Ok(snapshot.join(filename))
 }

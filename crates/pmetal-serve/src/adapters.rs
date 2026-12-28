@@ -22,7 +22,9 @@ use pmetal_models::dispatcher::DynamicModel;
 use pmetal_runtime::compat::multi_lora::{
     ActiveLoraBatch, MultiLoraProjection, MultiLoraSlot, with_lora_batch,
 };
-use pmetal_runtime::compat::{Array, Dtype, Exception, ModuleParametersExt as _, VisitLinears as _};
+use pmetal_runtime::compat::{
+    Array, Dtype, Exception, ModuleParametersExt as _, VisitLinears as _,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1248,9 +1250,10 @@ impl AdapterRuntime {
             matched_tensors: deltas.len(),
         };
         let adapter_id = self.next_id;
-        self.next_id = self.next_id.checked_add(1).ok_or_else(|| {
-            ServeError::Internal("adapter ID space exhausted".to_owned())
-        })?;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| ServeError::Internal("adapter ID space exhausted".to_owned()))?;
         self.ids.insert(name.to_owned(), adapter_id);
         self.revisions.insert(name.to_owned(), uuid::Uuid::new_v4());
         if all_match_linears {
@@ -1289,10 +1292,7 @@ impl AdapterRuntime {
         prefix_cache: Option<&Mutex<PrefixCache>>,
     ) -> ServeResult<()> {
         let should_attach = !self.loaded.is_empty()
-            && self
-                .loaded
-                .keys()
-                .all(|k| self.linear_eligible.contains(k))
+            && self.loaded.keys().all(|k| self.linear_eligible.contains(k))
             && model.layer_stream_stats().is_none();
 
         if !should_attach {
@@ -2086,7 +2086,10 @@ mod tests {
         rt.unload_adapter("a", &mut model, &pcache, false).unwrap();
         assert!(rt.base_snapshots.is_empty());
         assert_eq!(rt.attached_paths.len(), 1);
-        assert!(rt.attached_paths.contains("model.layers.0.self_attn.q_proj"));
+        assert!(
+            rt.attached_paths
+                .contains("model.layers.0.self_attn.q_proj")
+        );
         let _ = (q_key, k_key);
 
         rt.unload_adapter("b", &mut model, &pcache, false).unwrap();
@@ -2406,7 +2409,10 @@ mod tests {
         assert_ne!(s_b, 0);
         assert_ne!(s_a, s_b);
         assert_eq!(paged_namespace_for("m", None), "m");
-        assert_eq!(paged_namespace_for("m", Some(rev_a)), format!("m|rev={rev_a}"));
+        assert_eq!(
+            paged_namespace_for("m", Some(rev_a)),
+            format!("m|rev={rev_a}")
+        );
         assert_ne!(
             paged_namespace_for("m", Some(rev_a)),
             paged_namespace_for("m", Some(rev_b))
@@ -2437,11 +2443,23 @@ mod tests {
         let q_key = "model.layers.0.self_attn.q_proj.weight";
         let d_key = "model.layers.1.mlp.down_proj.weight";
 
-        let write_adapter = |dir: &Path, cfg_json: &str, qa: &Array, qb: &Array, mag: Option<&Array>, da: &Array, db: &Array| {
+        let write_adapter = |dir: &Path,
+                             cfg_json: &str,
+                             qa: &Array,
+                             qb: &Array,
+                             mag: Option<&Array>,
+                             da: &Array,
+                             db: &Array| {
             std::fs::write(dir.join("adapter_config.json"), cfg_json).unwrap();
             let mut tensors = vec![
-                ("base_model.model.layers.0.self_attn.q_proj.lora_A.weight", qa),
-                ("base_model.model.layers.0.self_attn.q_proj.lora_B.weight", qb),
+                (
+                    "base_model.model.layers.0.self_attn.q_proj.lora_A.weight",
+                    qa,
+                ),
+                (
+                    "base_model.model.layers.0.self_attn.q_proj.lora_B.weight",
+                    qb,
+                ),
                 ("base_model.model.layers.1.mlp.down_proj.lora_A.weight", da),
                 ("base_model.model.layers.1.mlp.down_proj.lora_B.weight", db),
             ];
@@ -2451,7 +2469,11 @@ mod tests {
                     m,
                 ));
             }
-            Array::save_safetensors(dir.join("adapter_model.safetensors").to_str().unwrap(), &tensors).unwrap();
+            Array::save_safetensors(
+                dir.join("adapter_model.safetensors").to_str().unwrap(),
+                &tensors,
+            )
+            .unwrap();
         };
 
         let make_ab = |seed: f32, r: i32, out_d: i32, in_d: i32| {
@@ -2481,9 +2503,33 @@ mod tests {
         let dir_lora = tempfile::tempdir().unwrap();
         let dir_rs = tempfile::tempdir().unwrap();
         let dir_dora = tempfile::tempdir().unwrap();
-        write_adapter(dir_lora.path(), r#"{"r": 4, "lora_alpha": 16.0}"#, &qa1, &qb1, None, &da1, &db1);
-        write_adapter(dir_rs.path(), r#"{"r": 4, "lora_alpha": 16.0, "use_rslora": true}"#, &qa2, &qb2, None, &da2, &db2);
-        write_adapter(dir_dora.path(), r#"{"r": 4, "lora_alpha": 8.0, "use_dora": true}"#, &qa3, &qb3, Some(&mag3), &da3, &db3);
+        write_adapter(
+            dir_lora.path(),
+            r#"{"r": 4, "lora_alpha": 16.0}"#,
+            &qa1,
+            &qb1,
+            None,
+            &da1,
+            &db1,
+        );
+        write_adapter(
+            dir_rs.path(),
+            r#"{"r": 4, "lora_alpha": 16.0, "use_rslora": true}"#,
+            &qa2,
+            &qb2,
+            None,
+            &da2,
+            &db2,
+        );
+        write_adapter(
+            dir_dora.path(),
+            r#"{"r": 4, "lora_alpha": 8.0, "use_dora": true}"#,
+            &qa3,
+            &qb3,
+            Some(&mag3),
+            &da3,
+            &db3,
+        );
 
         // Snapshot original base weights for manual reference merges.
         let (orig_q, orig_d) = {
@@ -2496,11 +2542,17 @@ mod tests {
         };
 
         let mut rt = AdapterRuntime::new();
-        rt.load_adapter("lora", dir_lora.path(), &mut model).unwrap();
-        rt.load_adapter("rslora", dir_rs.path(), &mut model).unwrap();
-        rt.load_adapter("dora", dir_dora.path(), &mut model).unwrap();
+        rt.load_adapter("lora", dir_lora.path(), &mut model)
+            .unwrap();
+        rt.load_adapter("rslora", dir_rs.path(), &mut model)
+            .unwrap();
+        rt.load_adapter("dora", dir_dora.path(), &mut model)
+            .unwrap();
         assert!(rt.is_multi_lora_active());
-        assert!(rt.base_snapshots.is_empty(), "multi-LoRA must never mutate/snapshot base weights");
+        assert!(
+            rt.base_snapshots.is_empty(),
+            "multi-LoRA must never mutate/snapshot base weights"
+        );
 
         let id_lora = rt.id_of("lora").unwrap();
         let id_rs = rt.id_of("rslora").unwrap();
@@ -2517,8 +2569,10 @@ mod tests {
             flat_ids.extend_from_slice(s);
         }
         let batch_ids = Array::from_i32_slice_shaped(&flat_ids, &[4, 3]);
-        let active_batch = ActiveLoraBatch::new(vec![None, Some(id_lora), Some(id_rs), Some(id_dora)]);
-        let mixed_logits = with_lora_batch(&active_batch, || model.forward(&batch_ids, None)).unwrap();
+        let active_batch =
+            ActiveLoraBatch::new(vec![None, Some(id_lora), Some(id_rs), Some(id_dora)]);
+        let mixed_logits =
+            with_lora_batch(&active_batch, || model.forward(&batch_ids, None)).unwrap();
         mixed_logits.eval();
 
         // Reference: run each row individually with weights merged into base.
@@ -2628,14 +2682,26 @@ mod tests {
 
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
-        std::fs::write(dir_a.path().join("adapter_config.json"), r#"{"r": 2, "lora_alpha": 4.0}"#).unwrap();
-        std::fs::write(dir_b.path().join("adapter_config.json"), r#"{"r": 4, "lora_alpha": 8.0}"#).unwrap();
+        std::fs::write(
+            dir_a.path().join("adapter_config.json"),
+            r#"{"r": 2, "lora_alpha": 4.0}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir_b.path().join("adapter_config.json"),
+            r#"{"r": 4, "lora_alpha": 8.0}"#,
+        )
+        .unwrap();
         let qa = Array::from_f32_slice(&vec![0.15_f32; 2 * 64], &[2, 64]);
         let qb = Array::from_f32_slice(&vec![0.2_f32; 64 * 2], &[64, 2]);
         let qa2 = Array::from_f32_slice(&vec![-0.1_f32; 4 * 64], &[4, 64]);
         let qb2 = Array::from_f32_slice(&vec![0.25_f32; 64 * 4], &[64, 4]);
         Array::save_safetensors(
-            dir_a.path().join("adapter_model.safetensors").to_str().unwrap(),
+            dir_a
+                .path()
+                .join("adapter_model.safetensors")
+                .to_str()
+                .unwrap(),
             &[
                 ("model.layers.0.self_attn.q_proj.lora_A.weight", &qa),
                 ("model.layers.0.self_attn.q_proj.lora_B.weight", &qb),
@@ -2643,7 +2709,11 @@ mod tests {
         )
         .unwrap();
         Array::save_safetensors(
-            dir_b.path().join("adapter_model.safetensors").to_str().unwrap(),
+            dir_b
+                .path()
+                .join("adapter_model.safetensors")
+                .to_str()
+                .unwrap(),
             &[
                 ("model.layers.0.self_attn.q_proj.lora_A.weight", &qa2),
                 ("model.layers.0.self_attn.q_proj.lora_B.weight", &qb2),
@@ -2688,8 +2758,18 @@ mod tests {
         base_row_diff.eval();
         a_row_diff.eval();
         b_row_diff.eval();
-        assert_eq!(base_row_diff.item_f32(), 0.0, "base row on quantized model must stay exact");
-        assert!(a_row_diff.item_f32() > 1e-3, "adapter qa must alter quantized output");
-        assert!(b_row_diff.item_f32() > 1e-3, "adapter qb must alter quantized output");
+        assert_eq!(
+            base_row_diff.item_f32(),
+            0.0,
+            "base row on quantized model must stay exact"
+        );
+        assert!(
+            a_row_diff.item_f32() > 1e-3,
+            "adapter qa must alter quantized output"
+        );
+        assert!(
+            b_row_diff.item_f32() > 1e-3,
+            "adapter qb must alter quantized output"
+        );
     }
 }

@@ -1471,8 +1471,15 @@ pub async fn chat_completions(
     // Use request-time timestamp per OpenAI spec — not model creation time.
     let created = Utc::now().timestamp();
 
-    let choices =
-        generate::start_choices(&state, &engine, &prompt, &params, Some(&tool_plan), n, stream)?;
+    let choices = generate::start_choices(
+        &state,
+        &engine,
+        &prompt,
+        &params,
+        Some(&tool_plan),
+        n,
+        stream,
+    )?;
     let wants_logprobs = logprobs_top_n.is_some();
 
     if stream {
@@ -1565,19 +1572,19 @@ pub async fn chat_completions(
                     }
                     // Only completions score their prompt.
                     ChoiceEvent::PromptLogprobs(_) => Vec::new(),
-                    ChoiceEvent::Piece(piece @ (Piece::ToolCall(_)
+                    ChoiceEvent::Piece(
+                        piece @ (Piece::ToolCall(_)
                         | Piece::ToolCallStart { .. }
                         | Piece::ToolCallArgDelta { .. }
-                        | Piece::ToolCallEnd { .. })) => {
-                        chat_tool_piece_deltas(
-                            &mut opened_calls[index],
-                            &mut active_slots[index],
-                            piece,
-                        )
-                        .into_iter()
-                        .map(|delta| frame(delta, None, None))
-                        .collect()
-                    }
+                        | Piece::ToolCallEnd { .. }),
+                    ) => chat_tool_piece_deltas(
+                        &mut opened_calls[index],
+                        &mut active_slots[index],
+                        piece,
+                    )
+                    .into_iter()
+                    .map(|delta| frame(delta, None, None))
+                    .collect(),
                     ChoiceEvent::Done(done) => vec![frame(
                         ChatDelta::default(),
                         None,
@@ -2652,7 +2659,10 @@ mod tests {
             tokenizer: std::sync::Arc::clone(&tok),
             prompt,
             stops: Vec::new(),
-            tools: Some((crate::tools::ToolFormat::Hermes, crate::tools::ToolSet::default())),
+            tools: Some((
+                crate::tools::ToolFormat::Hermes,
+                crate::tools::ToolSet::default(),
+            )),
             single_tool_call: false,
             stream_tool_calls: true,
         });
@@ -2660,7 +2670,9 @@ mod tests {
         let mut active_slots = std::collections::HashMap::new();
         let mut early_deltas = Vec::new();
         for id in tok
-            .encode_with_special_tokens("<tool_call>{\"name\":\"lookup\",\"arguments\":{\"city\":\"SF")
+            .encode_with_special_tokens(
+                "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"city\":\"SF",
+            )
             .unwrap()
         {
             for piece in asm.push(id, None) {
@@ -2683,7 +2695,14 @@ mod tests {
         );
         let early_args: String = early_deltas
             .iter()
-            .filter_map(|d| d.tool_calls.as_ref()?.first()?.function.arguments.as_deref())
+            .filter_map(|d| {
+                d.tool_calls
+                    .as_ref()?
+                    .first()?
+                    .function
+                    .arguments
+                    .as_deref()
+            })
             .collect();
         assert!(
             early_args.contains("SF"),
@@ -2711,7 +2730,14 @@ mod tests {
         assert!(active_slots.is_empty());
         let tail_args: String = tail_deltas
             .iter()
-            .filter_map(|d| d.tool_calls.as_ref()?.first()?.function.arguments.as_deref())
+            .filter_map(|d| {
+                d.tool_calls
+                    .as_ref()?
+                    .first()?
+                    .function
+                    .arguments
+                    .as_deref()
+            })
             .collect();
         assert_eq!(format!("{early_args}{tail_args}"), r#"{"city":"SF"}"#);
 

@@ -140,7 +140,10 @@ impl SiglipVisionConfig {
 }
 
 /// Convert NCHW `[B, C, H, W]` to NHWC `[B, H, W, C]` when input is channel-first.
-pub(crate) fn ensure_nhwc(pixel_values: &Array, expected_channels: i32) -> Result<Array, Exception> {
+pub(crate) fn ensure_nhwc(
+    pixel_values: &Array,
+    expected_channels: i32,
+) -> Result<Array, Exception> {
     if pixel_values.ndim() != 4 {
         return Err(Exception::custom(format!(
             "expected 4D pixel_values tensor, got shape {:?}",
@@ -212,14 +215,11 @@ impl_module_params!(SiglipVisionEmbeddings; patch_embedding, position_embedding)
 
 impl SiglipVisionEmbeddings {
     pub fn new(config: &SiglipVisionConfig) -> Result<Self, Exception> {
-        let patch_embedding = nn::Conv2dBuilder::new(
-            config.num_channels,
-            config.hidden_size,
-            config.patch_size,
-        )
-        .stride(config.patch_size)
-        .bias(true)
-        .build()?;
+        let patch_embedding =
+            nn::Conv2dBuilder::new(config.num_channels, config.hidden_size, config.patch_size)
+                .stride(config.patch_size)
+                .bias(true)
+                .build()?;
         let num_patches = config.num_patches();
         let position_embedding = nn::Embedding::new(num_patches, config.hidden_size)?;
         Ok(Self {
@@ -498,8 +498,18 @@ impl SiglipVisionModel {
                 &format!("{lp}.layer_norm2"),
                 &mut report,
             );
-            load_linear(&mut layer.mlp.fc1, weights, &format!("{lp}.mlp.fc1"), &mut report);
-            load_linear(&mut layer.mlp.fc2, weights, &format!("{lp}.mlp.fc2"), &mut report);
+            load_linear(
+                &mut layer.mlp.fc1,
+                weights,
+                &format!("{lp}.mlp.fc1"),
+                &mut report,
+            );
+            load_linear(
+                &mut layer.mlp.fc2,
+                weights,
+                &format!("{lp}.mlp.fc2"),
+                &mut report,
+            );
         }
         load_layer_norm(
             &mut self.post_layernorm,
@@ -588,9 +598,7 @@ impl Gemma3MultiModalProjector {
             .into_iter()
             .find(|p| weights.contains_key(&format!("{p}.mm_input_projection_weight")))
             .ok_or_else(|| {
-                Exception::custom(
-                    "Gemma3MultiModalProjector: missing mm_input_projection_weight",
-                )
+                Exception::custom("Gemma3MultiModalProjector: missing mm_input_projection_weight")
             })?;
         let mut report = LoadReport::default();
         load_param(

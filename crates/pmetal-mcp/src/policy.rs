@@ -406,7 +406,11 @@ mod tests {
         assert_eq!(widened.roots(), &[root]);
         assert!(widened.check_path("p", "/etc/passwd").is_err());
         assert!(widened.check_path("p", "/etc/ssh/sshd_config").is_err());
-        assert!(widened.check_path("p", "/System/Library/CoreServices").is_err());
+        assert!(
+            widened
+                .check_path("p", "/System/Library/CoreServices")
+                .is_err()
+        );
         assert!(widened.check_path("p", "/private/etc/pam.d/sudo").is_err());
         assert!(
             widened

@@ -9,7 +9,7 @@
 //!   kernels (`accum_add`, `sq_norm_step`, `clip_scalars`, `scale_grad`,
 //!   `adamw_update`) reused across parameter shapes with automatic per-op eager
 //!   fallback on any compile or runtime error.
-//! - **Level 2 ([`CompiledStepCache`])**: opt-in fixed-shape step compilation
+//! - **Level 2 (`CompiledStepCache`)**: opt-in fixed-shape step compilation
 //!   (`compile_step: true`) fusing the full post-backward optimization step
 //!   (`norm_sq -> clip_scalars -> scale -> AdamW`) into a single MLX compiled
 //!   graph (`shapeless = false`) in 100% safe Rust, automatically invalidated
@@ -89,7 +89,9 @@ impl CompiledStepOps {
 
             let w_decayed = weight.multiply(decay);
             let m_new = m.add(&grad.subtract(m).multiply(one_minus_beta1));
-            let v_new = v.multiply(beta2).add(&grad.square().multiply(one_minus_beta2));
+            let v_new = v
+                .multiply(beta2)
+                .add(&grad.square().multiply(one_minus_beta2));
             let denom = v_new.sqrt().divide(bc2_sqrt).add(eps);
             let w_new = w_decayed.subtract(&m_new.divide(&denom).multiply(step_size));
             vec![w_new, m_new, v_new]
@@ -356,9 +358,7 @@ impl CompiledStepCache {
         let n_groups = group_scalars.len();
         if key.group_of_param.len() != n_params || key.n_groups != n_groups {
             self.fallback_count += 1;
-            return Err(Exception::custom(
-                "Level 2 compile_step key shape mismatch",
-            ));
+            return Err(Exception::custom("Level 2 compile_step key shape mismatch"));
         }
 
         let expected_outputs = 2 + 3 * n_params;
@@ -624,7 +624,10 @@ mod tests {
             .iter()
             .zip(ew.to_f32_vec(4).unwrap())
         {
-            assert!((got - want).abs() < 1e-6, "weight mismatch: {got} vs {want}");
+            assert!(
+                (got - want).abs() < 1e-6,
+                "weight mismatch: {got} vs {want}"
+            );
         }
         for (got, want) in cm
             .to_f32_vec(4)
@@ -698,7 +701,14 @@ mod tests {
         let mut qat_key = base_key.clone();
         qat_key.qat_activated = true;
         let (_, _, _) = cache
-            .run_adamw_step(qat_key, &loss_sum, &count, 1.0, &[(&w, &g, &m, &v)], &scalars)
+            .run_adamw_step(
+                qat_key,
+                &loss_sum,
+                &count,
+                1.0,
+                &[(&w, &g, &m, &v)],
+                &scalars,
+            )
             .unwrap();
         assert_eq!(cache.invalidation_count(), 1);
         assert_eq!(cache.compile_count(), 2);

@@ -311,8 +311,16 @@ fn coexec_surface_f16_alignment_io_and_read_only_enforcement() {
     surface.mark_poisoned();
     assert!(surface.read_all_f16().is_err());
     assert!(surface.write_all_f16(&data).is_err());
-    assert!(surface.read_slice_f16(&slice, &mut vec![0u16; 2 * inner_dim]).is_err());
-    assert!(surface.write_slice_f16(&slice, &vec![0u16; 2 * inner_dim]).is_err());
+    assert!(
+        surface
+            .read_slice_f16(&slice, &mut vec![0u16; 2 * inner_dim])
+            .is_err()
+    );
+    assert!(
+        surface
+            .write_slice_f16(&slice, &vec![0u16; 2 * inner_dim])
+            .is_err()
+    );
 }
 
 #[test]
@@ -378,9 +386,8 @@ fn execute_output_sliced_shape_validation_and_cpu_gpu_fallback_parity() {
                         buf.resize(slice.element_len(inner_dim), 0);
                         for local_r in 0..slice.len {
                             let src_r = (slice.start + local_r) % input_cols;
-                            buf[local_r * inner_dim..(local_r + 1) * inner_dim].copy_from_slice(
-                                &src[src_r * inner_dim..(src_r + 1) * inner_dim],
-                            );
+                            buf[local_r * inner_dim..(local_r + 1) * inner_dim]
+                                .copy_from_slice(&src[src_r * inner_dim..(src_r + 1) * inner_dim]);
                         }
                         out.write_slice_f16(slice, &buf)?;
                     }

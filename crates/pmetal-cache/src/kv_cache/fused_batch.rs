@@ -139,7 +139,15 @@ impl BatchedAffineSide {
         self.tuple = None;
     }
 
-    fn fit(&mut self, rows: usize, capacity: usize, heads: i32, dim: i32, group_size: usize, scale_dtype: i32) {
+    fn fit(
+        &mut self,
+        rows: usize,
+        capacity: usize,
+        heads: i32,
+        dim: i32,
+        group_size: usize,
+        scale_dtype: i32,
+    ) {
         let rows_i = rows as i32;
         let cap_i = capacity as i32;
         let words = affine::packed_words(dim as usize, self.bits) as i32;
@@ -278,28 +286,26 @@ impl BatchedAffineSide {
             let zero_row = ops::zeros(&[1, heads, 1, last], dtype);
             ops::concatenate_axis(&[&new, &zero_row], 0).take_axis(src, 0)
         };
-        let at = Array::from_i32_slice_shaped(positions, &[rows as i32, 1, 1, 1])
-            .broadcast_to(&[rows as i32, heads, 1, 1]);
+        let at = Array::from_i32_slice_shaped(positions, &[rows as i32, 1, 1, 1]).broadcast_to(&[
+            rows as i32,
+            heads,
+            1,
+            1,
+        ]);
         let pw = packed.dim(3);
         let gw = scales.dim(3);
         let p_rows = spread(packed, pw, Dtype::Uint32);
         let s_rows = spread(scales, gw, Dtype::from_raw(s_dt));
         let b_rows = spread(biases, gw, Dtype::from_raw(s_dt));
-        t.packed = t.packed.put_along_axis_op(
-            &at.broadcast_to(&[rows as i32, heads, 1, pw]),
-            &p_rows,
-            2,
-        );
-        t.scales = t.scales.put_along_axis_op(
-            &at.broadcast_to(&[rows as i32, heads, 1, gw]),
-            &s_rows,
-            2,
-        );
-        t.biases = t.biases.put_along_axis_op(
-            &at.broadcast_to(&[rows as i32, heads, 1, gw]),
-            &b_rows,
-            2,
-        );
+        t.packed =
+            t.packed
+                .put_along_axis_op(&at.broadcast_to(&[rows as i32, heads, 1, pw]), &p_rows, 2);
+        t.scales =
+            t.scales
+                .put_along_axis_op(&at.broadcast_to(&[rows as i32, heads, 1, gw]), &s_rows, 2);
+        t.biases =
+            t.biases
+                .put_along_axis_op(&at.broadcast_to(&[rows as i32, heads, 1, gw]), &b_rows, 2);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1138,7 +1144,10 @@ impl FusedBatchKVCache {
                     shared_prefix_id,
                     shared_prefix_len,
                     ..
-                } => !other_occupied || (*shared_prefix_id == Some(pid) && *shared_prefix_len == plen),
+                } => {
+                    !other_occupied
+                        || (*shared_prefix_id == Some(pid) && *shared_prefix_len == plen)
+                }
                 _ => false,
             };
             if prefix_compatible {
@@ -1619,8 +1628,12 @@ impl FusedBatchKVCache {
                             let off_i32: Vec<i32> = new_offsets.iter().map(|&o| o as i32).collect();
                             let offs =
                                 Array::from_i32_slice_shaped(&off_i32, &[n_active as i32, 1, 1, 1]);
-                            let pos = ops::arange_range(0, t_max as i32)
-                                .reshape(&[1, 1, 1, t_max as i32]);
+                            let pos = ops::arange_range(0, t_max as i32).reshape(&[
+                                1,
+                                1,
+                                1,
+                                t_max as i32,
+                            ]);
                             let valid = ops::less(&pos, &offs);
                             let q_dt = queries.dtype_raw();
                             let zero = Array::from_f32(0.0).as_dtype(q_dt);
@@ -1652,8 +1665,12 @@ impl FusedBatchKVCache {
                                 Array::from_i32_slice_shaped(&lo_i32, &[n_active as i32, 1, 1, 1]);
                             let hi =
                                 Array::from_i32_slice_shaped(&hi_i32, &[n_active as i32, 1, 1, 1]);
-                            let pos = ops::arange_range(min_from as i32, t_max as i32)
-                                .reshape(&[1, 1, 1, slice_len as i32]);
+                            let pos = ops::arange_range(min_from as i32, t_max as i32).reshape(&[
+                                1,
+                                1,
+                                1,
+                                slice_len as i32,
+                            ]);
                             let valid = ops::logical_and(
                                 &ops::greater_equal(&pos, &lo),
                                 &ops::less(&pos, &hi),
@@ -2294,8 +2311,7 @@ mod tests {
             _ => unreachable!("expected Dense"),
         };
         assert_eq!(
-            stored_ptr,
-            prefix_ptr,
+            stored_ptr, prefix_ptr,
             "shared prefix buffer must stay immutable at original pointer"
         );
         // Only the small private tail capacity (~64/256 positions) is allocated across rows,
@@ -2382,7 +2398,9 @@ mod tests {
         assert!(!sliding.is_full_dense());
         assert!(!sliding.supports_fused_batch());
 
-        let windowed = std_cfg.clone().with_layer_windows(|i| (i == 0).then_some(32));
+        let windowed = std_cfg
+            .clone()
+            .with_layer_windows(|i| (i == 0).then_some(32));
         assert!(!windowed.is_full_dense());
         assert!(!windowed.supports_fused_batch());
 
@@ -2405,19 +2423,13 @@ mod tests {
         let tq_cfg = crate::kv_cache::TurboQuantConfig::uniform(4, 4)
             .with_recent_window(Some(64))
             .with_sink_tokens(4);
-        let tq_bytes = FusedBatchKVCache::bytes_for(
-            &base.clone().with_turboquant_config(tq_cfg),
-            4,
-            2048,
-        );
+        let tq_bytes =
+            FusedBatchKVCache::bytes_for(&base.clone().with_turboquant_config(tq_cfg), 4, 2048);
         let tq_mixed_cfg = crate::kv_cache::TurboQuantConfig::preset_q3_5(128)
             .with_recent_window(Some(64))
             .with_sink_tokens(4);
-        let tq_mixed_bytes = FusedBatchKVCache::bytes_for(
-            &base.with_turboquant_config(tq_mixed_cfg),
-            4,
-            2048,
-        );
+        let tq_mixed_bytes =
+            FusedBatchKVCache::bytes_for(&base.with_turboquant_config(tq_mixed_cfg), 4, 2048);
 
         assert!(q8_bytes < dense_bytes, "q8={q8_bytes} dense={dense_bytes}");
         assert!(asym_bytes < q8_bytes, "asym={asym_bytes} q8={q8_bytes}");
@@ -2591,9 +2603,11 @@ mod tests {
         // Now decode slots [0, 1] while inactive slot 2 is at capacity (triggers
         // `has_full_inactive` branch) with sliding_window = 5!
         let win = 5usize;
-        let attn_win = attn_cfg
-            .with_mask_type(pmetal_runtime::nn::AttentionMaskType::SlidingWindow(win as i32));
-        let (mut qa, mut ka, mut va, mut want_rows) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let attn_win = attn_cfg.with_mask_type(
+            pmetal_runtime::nn::AttentionMaskType::SlidingWindow(win as i32),
+        );
+        let (mut qa, mut ka, mut va, mut want_rows) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for solo in [&mut solo_0, &mut solo_1] {
             let qv = rng.normals(h_q * d, 0.5);
             let kv = rng.normals(h_kv * d, 0.5);
@@ -2636,7 +2650,11 @@ mod tests {
                 .fold(0.0f32, f32::max);
             assert!(err < 2e-4, "full-inactive sliding row {row}: max err {err}");
         }
-        assert_eq!(fused.offset(2), 32, "full inactive slot must stay untouched");
+        assert_eq!(
+            fused.offset(2),
+            32,
+            "full inactive slot must stay untouched"
+        );
         pmetal_runtime::check_unobserved_error().unwrap();
     }
 

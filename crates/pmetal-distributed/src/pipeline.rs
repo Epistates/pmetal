@@ -1539,7 +1539,10 @@ mod generation_tests {
         let shape = vec![1u32, 1, 4];
 
         let mut rng = SamplingRng::new(Some(42));
-        assert_eq!(sample_last_position(&data, &shape, None, &mut rng).unwrap(), 1);
+        assert_eq!(
+            sample_last_position(&data, &shape, None, &mut rng).unwrap(),
+            1
+        );
         assert_eq!(
             sample_last_position(
                 &data,

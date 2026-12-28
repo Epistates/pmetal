@@ -97,7 +97,14 @@ fn bgmv_shrink_kernel() -> &'static MetalKernel {
     KERNEL.get_or_init(|| {
         MetalKernel::new(
             "pmetal_bgmv_shrink",
-            &["x", "a_slab", "token_adapter", "a_offsets", "ranks", "iparams"],
+            &[
+                "x",
+                "a_slab",
+                "token_adapter",
+                "a_offsets",
+                "ranks",
+                "iparams",
+            ],
             &["tmp"],
             BGMV_SHRINK_SOURCE,
             HEADER,

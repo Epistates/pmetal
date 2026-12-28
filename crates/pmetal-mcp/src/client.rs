@@ -1212,7 +1212,11 @@ printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"probe","description"
         });
 
         let client = reqwest::Client::new();
-        let resp1 = client.get(format!("http://{addr}/len")).send().await.unwrap();
+        let resp1 = client
+            .get(format!("http://{addr}/len"))
+            .send()
+            .await
+            .unwrap();
         let err1 = read_http_body_bounded(resp1, 256).await.unwrap_err();
         assert!(err1.contains("exceeds limit"), "{err1}");
 

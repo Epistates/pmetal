@@ -1,11 +1,11 @@
 //! Cold SSD tier for [`PagedPrefixStore`](super::PagedPrefixStore).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
-use std::io::Read as _;
 use std::{fs, io};
 
 use pmetal_runtime::compat::{Array, Dtype};

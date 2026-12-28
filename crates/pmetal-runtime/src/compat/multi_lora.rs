@@ -149,15 +149,11 @@ impl MultiLoraSlot {
     pub fn from_adapter(adapter_id: u32, adapter: &LoraAdapter, base_weight: &Array) -> Self {
         let dora_scales = adapter.magnitude.as_ref().map(|mag| {
             let f32_ = Dtype::Float32.as_i32();
-            let combined = base_weight.as_dtype(f32_).add(&adapter.delta().as_dtype(f32_));
-            let norms = combined
-                .square()
-                .sum_axis(1, true)
-                .sqrt()
-                .add_scalar(1e-6);
-            mag.as_dtype(f32_)
-                .divide(&norms)
-                .squeeze_axes(&[-1])
+            let combined = base_weight
+                .as_dtype(f32_)
+                .add(&adapter.delta().as_dtype(f32_));
+            let norms = combined.square().sum_axis(1, true).sqrt().add_scalar(1e-6);
+            mag.as_dtype(f32_).divide(&norms).squeeze_axes(&[-1])
         });
         Self {
             adapter_id,
@@ -180,18 +176,18 @@ pub struct MultiLoraProjection {
     /// Per-slot raw data for homogeneous single-adapter fast path.
     slots: Vec<MultiLoraSlot>,
     /// Uniform-rank Tier 1 (`gather_mm`) buffers, present when all slots share a rank.
-    uniform_a_t: Option<Array>,     // [S, in, r]
-    uniform_b_t: Option<Array>,     // [S, r, out]
-    uniform_scales: Option<Array>,  // [S] f32
+    uniform_a_t: Option<Array>, // [S, in, r]
+    uniform_b_t: Option<Array>,    // [S, r, out]
+    uniform_scales: Option<Array>, // [S] f32
     /// Tier 2 Punica BGMV ragged slabs (always populated for non-empty projections).
-    a_slab: Array,                  // [sum(r_i * in)] f32
-    b_t_slab: Array,                // [sum(r_i * out)] f32
-    a_offsets: Array,               // [S] i32
-    b_offsets: Array,               // [S] i32
-    ranks: Array,                   // [S] i32
-    scales: Array,                  // [S] f32
-    dora_scales: Array,             // [S, out] f32
-    has_dora: Array,                // [S] i32
+    a_slab: Array, // [sum(r_i * in)] f32
+    b_t_slab: Array,               // [sum(r_i * out)] f32
+    a_offsets: Array,              // [S] i32
+    b_offsets: Array,              // [S] i32
+    ranks: Array,                  // [S] i32
+    scales: Array,                 // [S] f32
+    dora_scales: Array,            // [S, out] f32
+    has_dora: Array,               // [S] i32
     max_rank: i32,
     has_any_dora: bool,
     has_heterogeneous_ranks: bool,
@@ -457,18 +453,13 @@ impl MultiLoraProjection {
                     let y3 = y.reshape(&[n_batch, seq_tokens, self.out_features]);
                     for (bi, &sid) in slot_ids.iter().enumerate() {
                         let bi_i = bi as i32;
-                        let yr = y3.slice(
-                            &[bi_i, 0, 0],
-                            &[bi_i + 1, seq_tokens, self.out_features],
-                        );
+                        let yr =
+                            y3.slice(&[bi_i, 0, 0], &[bi_i + 1, seq_tokens, self.out_features]);
                         if sid < 0 {
                             rows.push(yr);
                             continue;
                         }
-                        let xr = x3.slice(
-                            &[bi_i, 0, 0],
-                            &[bi_i + 1, seq_tokens, self.in_features],
-                        );
+                        let xr = x3.slice(&[bi_i, 0, 0], &[bi_i + 1, seq_tokens, self.in_features]);
                         let slot = &self.slots[sid as usize];
                         let delta = xr.lora_delta_fused(&slot.a, &slot.b, slot.scale);
                         let mut cr = yr.as_dtype(f32_).add(&delta.as_dtype(f32_));
@@ -477,7 +468,10 @@ impl MultiLoraProjection {
                         }
                         rows.push(cr.as_dtype(out_dtype));
                     }
-                    return add_bias(ops::concatenate_owned_axis(&rows, 0).reshape(&out_shape), bias);
+                    return add_bias(
+                        ops::concatenate_owned_axis(&rows, 0).reshape(&out_shape),
+                        bias,
+                    );
                 };
 
                 let out_dtype = y.dtype_raw();
@@ -485,14 +479,12 @@ impl MultiLoraProjection {
                 let safe_ids: Vec<i32> = slot_ids.iter().map(|&s| s.max(0)).collect();
                 let rhs_1d = Array::from_i32_slice(&safe_ids);
                 let rhs_indices = rhs_1d.reshape(&[n_batch, 1]);
-                let x4 = x.as_dtype(f32_).reshape(&[n_batch, 1, seq_tokens, self.in_features]);
+                let x4 = x
+                    .as_dtype(f32_)
+                    .reshape(&[n_batch, 1, seq_tokens, self.in_features]);
                 let h = x4.gather_mm(a_t, None, Some(&rhs_indices), false);
-                let mut delta = h
-                    .gather_mm(b_t, None, Some(&rhs_indices), false)
-                    .squeeze(1); // [N, S, out]
-                let row_scales = scales_arr
-                    .take_axis(&rhs_1d, 0)
-                    .reshape(&[n_batch, 1, 1]);
+                let mut delta = h.gather_mm(b_t, None, Some(&rhs_indices), false).squeeze(1); // [N, S, out]
+                let row_scales = scales_arr.take_axis(&rhs_1d, 0).reshape(&[n_batch, 1, 1]);
                 delta = delta.multiply(&row_scales);
                 if has_base_or_missing {
                     let mask_vals: Vec<f32> = slot_ids
@@ -507,10 +499,11 @@ impl MultiLoraProjection {
                     .reshape(&[n_batch, seq_tokens, self.out_features])
                     .add(&delta);
                 if self.has_any_dora {
-                    let ds = self
-                        .dora_scales
-                        .take_axis(&rhs_1d, 0)
-                        .reshape(&[n_batch, 1, self.out_features]);
+                    let ds = self.dora_scales.take_axis(&rhs_1d, 0).reshape(&[
+                        n_batch,
+                        1,
+                        self.out_features,
+                    ]);
                     combined = combined.multiply(&ds);
                 }
                 let out = combined.reshape(&out_shape).as_dtype(out_dtype);
@@ -559,7 +552,12 @@ mod tests {
         if dora {
             adapter.set_dora(base_w);
             if let Some(m) = adapter.magnitude.as_mut() {
-                *m = m.multiply(&random::uniform_range(0.8, 1.2, &[out_f, 1], Dtype::Float32));
+                *m = m.multiply(&random::uniform_range(
+                    0.8,
+                    1.2,
+                    &[out_f, 1],
+                    Dtype::Float32,
+                ));
             }
         }
         adapter
@@ -599,7 +597,11 @@ mod tests {
         // 1. AllBase batch matches plain linear (zero-op skip).
         let x_base = random::normal(&[4, 5, in_f], Dtype::Float32);
         let expected_base = x_base.matmul(&base_w.t()).add(&bias);
-        let got_base = with_lora_batch(&ActiveLoraBatch::all_base(4), || Ok(linear.forward(&x_base)))
+        let got_base =
+            with_lora_batch(
+                &ActiveLoraBatch::all_base(4),
+                || Ok(linear.forward(&x_base)),
+            )
             .unwrap();
         assert!(max_abs_diff(&got_base, &expected_base) < 1e-5);
 

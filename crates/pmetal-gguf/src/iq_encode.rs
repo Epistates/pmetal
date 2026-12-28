@@ -324,7 +324,12 @@ fn scan_table4(table: &GridTable4, lo_cost: &[f32; 64], hi_cost: &[f32; 64]) -> 
 /// Non-finite inputs are mapped to zero with zero weight so they cannot poison
 /// block scales or adjacent blocks. Returns `false` if the block is effectively
 /// all zero (in which case the caller writes an all-zero block).
-fn prepare_block(xb: &[f32; QK_K], qw: Option<&[f32]>, x: &mut [f32; QK_K], w: &mut [f32; QK_K]) -> bool {
+fn prepare_block(
+    xb: &[f32; QK_K],
+    qw: Option<&[f32]>,
+    x: &mut [f32; QK_K],
+    w: &mut [f32; QK_K],
+) -> bool {
     let mut amax = 0.0f32;
     let mut w_sum = 0.0f32;
     let mut wx2_sum = 0.0f32;
@@ -643,7 +648,9 @@ fn fit_super_scale<const NB: usize>(
             if sub_w[j] <= 0.0 || ideal_dl[j] <= 0.0 {
                 continue;
             }
-            let s = ((ideal_dl[j] / deff - 1.0) * 0.5).round().clamp(0.0, sc_max as f32) as i32;
+            let s = ((ideal_dl[j] / deff - 1.0) * 0.5)
+                .round()
+                .clamp(0.0, sc_max as f32) as i32;
             sc[j] = s as u8;
             let mult = (2 * s + 1) as f32;
             num += sub_w[j] * mult * ideal_dl[j];
@@ -793,7 +800,8 @@ fn refine_iq2_subblock<const NG: usize>(
         let dl = deff * (2 * i32::from(s) + 1) as f32;
         let mut gidx = [0usize; NG];
         let mut signs = [0u8; NG];
-        let (_, _, err) = encode_iq2_subblock::<NG>(table, x, w, dl, even_parity, &mut gidx, &mut signs);
+        let (_, _, err) =
+            encode_iq2_subblock::<NG>(table, x, w, dl, even_parity, &mut gidx, &mut signs);
         if err < best_err {
             best_err = err;
             best_sc = s;
@@ -823,8 +831,12 @@ pub(crate) fn quantize_iq2_xxs(x: &[f32], qw: Option<&[f32]>, _sigma2: f32, out:
         let mut ideal_dl = [0.0f32; 8];
         let mut sub_w = [0.0f32; 8];
         for ib in 0..8 {
-            let (dl, sw) =
-                fit_iq2_subblock::<4>(table, &xc[32 * ib..32 * ib + 32], &wc[32 * ib..32 * ib + 32], true);
+            let (dl, sw) = fit_iq2_subblock::<4>(
+                table,
+                &xc[32 * ib..32 * ib + 32],
+                &wc[32 * ib..32 * ib + 32],
+                true,
+            );
             ideal_dl[ib] = dl;
             sub_w[ib] = sw;
         }
@@ -873,8 +885,12 @@ pub(crate) fn quantize_iq2_xs(x: &[f32], qw: Option<&[f32]>, _sigma2: f32, out: 
         let mut ideal_dl = [0.0f32; 16];
         let mut sub_w = [0.0f32; 16];
         for sb in 0..16 {
-            let (dl, sw) =
-                fit_iq2_subblock::<2>(table, &xc[16 * sb..16 * sb + 16], &wc[16 * sb..16 * sb + 16], true);
+            let (dl, sw) = fit_iq2_subblock::<2>(
+                table,
+                &xc[16 * sb..16 * sb + 16],
+                &wc[16 * sb..16 * sb + 16],
+                true,
+            );
             ideal_dl[sb] = dl;
             sub_w[sb] = sw;
         }
@@ -932,8 +948,12 @@ pub(crate) fn quantize_iq2_s(x: &[f32], qw: Option<&[f32]>, _sigma2: f32, out: &
         let mut ideal_dl = [0.0f32; 16];
         let mut sub_w = [0.0f32; 16];
         for sb in 0..16 {
-            let (dl, sw) =
-                fit_iq2_subblock::<2>(table, &xc[16 * sb..16 * sb + 16], &wc[16 * sb..16 * sb + 16], false);
+            let (dl, sw) = fit_iq2_subblock::<2>(
+                table,
+                &xc[16 * sb..16 * sb + 16],
+                &wc[16 * sb..16 * sb + 16],
+                false,
+            );
             ideal_dl[sb] = dl;
             sub_w[sb] = sw;
         }
@@ -1328,8 +1348,11 @@ pub(crate) fn quantize_iq1_s(x: &[f32], qw: Option<&[f32]>, _sigma2: f32, out: &
         let mut ideal_dl = [0.0f32; 8];
         let mut sub_w = [0.0f32; 8];
         for ib in 0..8 {
-            let (dl, sw, _) =
-                fit_iq1s_subblock(table, &xc[32 * ib..32 * ib + 32], &wc[32 * ib..32 * ib + 32]);
+            let (dl, sw, _) = fit_iq1s_subblock(
+                table,
+                &xc[32 * ib..32 * ib + 32],
+                &wc[32 * ib..32 * ib + 32],
+            );
             ideal_dl[ib] = dl;
             sub_w[ib] = sw;
         }
@@ -1467,8 +1490,11 @@ pub(crate) fn quantize_iq1_m(x: &[f32], qw: Option<&[f32]>, _sigma2: f32, out: &
         let mut ideal_dl = [0.0f32; 16];
         let mut sub_w = [0.0f32; 16];
         for sb in 0..16 {
-            let (dl, sw) =
-                fit_iq1m_subblock(table, &xc[16 * sb..16 * sb + 16], &wc[16 * sb..16 * sb + 16]);
+            let (dl, sw) = fit_iq1m_subblock(
+                table,
+                &xc[16 * sb..16 * sb + 16],
+                &wc[16 * sb..16 * sb + 16],
+            );
             ideal_dl[sb] = dl;
             sub_w[sb] = sw;
         }
@@ -1638,9 +1664,7 @@ mod tests {
             assert_eq!(back.len(), data.len());
             assert!(back.iter().all(|v| v.is_finite()), "{dtype:?} non-finite");
             let (rel_rmse, cos, snr_db) = metrics(&data, &back);
-            eprintln!(
-                "{dtype:?}: rel_rmse={rel_rmse:.5} cos={cos:.5} snr={snr_db:.2} dB"
-            );
+            eprintln!("{dtype:?}: rel_rmse={rel_rmse:.5} cos={cos:.5} snr={snr_db:.2} dB");
             assert!(
                 rel_rmse < prev_rmse,
                 "{dtype:?} rel_rmse {rel_rmse:.5} did not improve over previous {prev_rmse:.5}"
@@ -1748,7 +1772,9 @@ mod tests {
                 match dtype {
                     GgmlType::Iq2Xxs => {
                         for ib in 0..8 {
-                            let aux = u32::from_le_bytes(blk[2 + 8 * ib + 4..2 + 8 * ib + 8].try_into().unwrap());
+                            let aux = u32::from_le_bytes(
+                                blk[2 + 8 * ib + 4..2 + 8 * ib + 8].try_into().unwrap(),
+                            );
                             for l in 0..4 {
                                 let k = ((aux >> (7 * l)) & 127) as usize;
                                 assert_eq!(KSIGNS_IQ2XS[k].count_ones() % 2, 0);
@@ -1757,14 +1783,18 @@ mod tests {
                     }
                     GgmlType::Iq2Xs => {
                         for j in 0..32 {
-                            let q = u16::from_le_bytes(blk[2 + 2 * j..2 + 2 * j + 2].try_into().unwrap());
+                            let q = u16::from_le_bytes(
+                                blk[2 + 2 * j..2 + 2 * j + 2].try_into().unwrap(),
+                            );
                             let k = (q >> 9) as usize;
                             assert_eq!(KSIGNS_IQ2XS[k].count_ones() % 2, 0);
                         }
                     }
                     GgmlType::Iq3Xxs => {
                         for ib in 0..8 {
-                            let aux = u32::from_le_bytes(blk[66 + 4 * ib..66 + 4 * ib + 4].try_into().unwrap());
+                            let aux = u32::from_le_bytes(
+                                blk[66 + 4 * ib..66 + 4 * ib + 4].try_into().unwrap(),
+                            );
                             for l in 0..4 {
                                 let k = ((aux >> (7 * l)) & 127) as usize;
                                 assert_eq!(KSIGNS_IQ2XS[k].count_ones() % 2, 0);

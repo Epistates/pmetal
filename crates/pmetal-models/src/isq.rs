@@ -583,12 +583,13 @@ impl StreamingIsqQuantizer {
         expert_path: &str,
         expert: &mut pmetal_runtime::nn::moe::Linear,
     ) -> Result<bool, Exception> {
-        let before = (expert.weight.nbytes() as u64).saturating_add(
-            expert.quant.as_ref().map_or(0u64, |q| {
+        let before = (expert.weight.nbytes() as u64).saturating_add(expert.quant.as_ref().map_or(
+            0u64,
+            |q| {
                 (q.scales.nbytes() as u64)
                     .saturating_add(q.biases.as_ref().map_or(0, |b| b.nbytes() as u64))
-            }),
-        );
+            },
+        ));
         if !self.mode.is_active() || expert.quant.is_some() {
             self.skipped += 1;
             self.bytes_before = self.bytes_before.saturating_add(before);

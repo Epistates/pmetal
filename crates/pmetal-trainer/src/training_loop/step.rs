@@ -443,7 +443,11 @@ impl GradAccumulator {
                     let norm_sum = norm_sq.sqrt();
                     let safe_norm = norm_sum.maximum(&Array::from_f32(1e-12));
                     let clip = max_norm_arr.divide(&safe_norm);
-                    (inv.clone(), inv.minimum(&clip), Some(norm_sum.multiply(&inv)))
+                    (
+                        inv.clone(),
+                        inv.minimum(&clip),
+                        Some(norm_sum.multiply(&inv)),
+                    )
                 }
             }
         } else {

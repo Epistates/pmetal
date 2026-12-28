@@ -655,13 +655,55 @@ mod tests {
     #[test]
     fn iq1_to_iq3_presets_map_and_promote_sensitive_tensors() {
         let cases = [
-            (QuantizeMethod::Iq1S, GgmlType::Iq1S, GgmlType::Q2K, GgmlType::Q2K, GgmlType::Q2K),
-            (QuantizeMethod::Iq1M, GgmlType::Iq1M, GgmlType::Q2K, GgmlType::Q2K, GgmlType::Q2K),
-            (QuantizeMethod::Iq2Xxs, GgmlType::Iq2Xxs, GgmlType::Q3K, GgmlType::Q3K, GgmlType::Q3K),
-            (QuantizeMethod::Iq2Xs, GgmlType::Iq2Xs, GgmlType::Q3K, GgmlType::Q3K, GgmlType::Q3K),
-            (QuantizeMethod::Iq2S, GgmlType::Iq2S, GgmlType::Q3K, GgmlType::Q3K, GgmlType::Q3K),
-            (QuantizeMethod::Iq3Xxs, GgmlType::Iq3Xxs, GgmlType::Q4K, GgmlType::Q4K, GgmlType::Q4K),
-            (QuantizeMethod::Iq3S, GgmlType::Iq3S, GgmlType::Q4K, GgmlType::Q4K, GgmlType::Q4K),
+            (
+                QuantizeMethod::Iq1S,
+                GgmlType::Iq1S,
+                GgmlType::Q2K,
+                GgmlType::Q2K,
+                GgmlType::Q2K,
+            ),
+            (
+                QuantizeMethod::Iq1M,
+                GgmlType::Iq1M,
+                GgmlType::Q2K,
+                GgmlType::Q2K,
+                GgmlType::Q2K,
+            ),
+            (
+                QuantizeMethod::Iq2Xxs,
+                GgmlType::Iq2Xxs,
+                GgmlType::Q3K,
+                GgmlType::Q3K,
+                GgmlType::Q3K,
+            ),
+            (
+                QuantizeMethod::Iq2Xs,
+                GgmlType::Iq2Xs,
+                GgmlType::Q3K,
+                GgmlType::Q3K,
+                GgmlType::Q3K,
+            ),
+            (
+                QuantizeMethod::Iq2S,
+                GgmlType::Iq2S,
+                GgmlType::Q3K,
+                GgmlType::Q3K,
+                GgmlType::Q3K,
+            ),
+            (
+                QuantizeMethod::Iq3Xxs,
+                GgmlType::Iq3Xxs,
+                GgmlType::Q4K,
+                GgmlType::Q4K,
+                GgmlType::Q4K,
+            ),
+            (
+                QuantizeMethod::Iq3S,
+                GgmlType::Iq3S,
+                GgmlType::Q4K,
+                GgmlType::Q4K,
+                GgmlType::Q4K,
+            ),
         ];
 
         for (method, base_ty, attn_v_mha, ffn_down_mid, attn_out_ty) in cases {

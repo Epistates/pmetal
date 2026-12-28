@@ -960,27 +960,17 @@ impl_module_params!(GemmaForCausalLM; model, vision_tower, multi_modal_projector
 impl GemmaForCausalLM {
     /// Create a new Gemma model with LM head.
     pub fn new(config: GemmaConfig) -> Result<Self, Exception> {
-        let (vision_tower, multi_modal_projector) = if let Some(ref vcfg) = config.vision_config {
-            let tower = super::siglip_vision::SiglipVisionModel::new(vcfg.clone())?;
-            let tokens_per_image = config.mm_tokens_per_image.unwrap_or(256);
-            let tokens_per_side = (tokens_per_image as f64).sqrt().round() as i32;
-            let projector = super::siglip_vision::Gemma3MultiModalProjector::new(
-                vcfg.hidden_size,
-                config.hidden_size,
-                vcfg.patches_per_side(),
-                tokens_per_side,
-                config.rms_norm_eps,
-            )?;
-            (Some(Box::new(tower)), Some(Box::new(projector)))
-        } else {
-            (None, None)
-        };
+        let vcfg = config.vision_config.clone();
         let model = GemmaModel::new(config)?;
-        Ok(Self {
+        let mut this = Self {
             model,
-            vision_tower,
-            multi_modal_projector,
-        })
+            vision_tower: None,
+            multi_modal_projector: None,
+        };
+        if let Some(vcfg) = vcfg {
+            this.attach_vision(vcfg)?;
+        }
+        Ok(this)
     }
 
     /// Construct with placeholder weights for low-peak-RAM loading.
@@ -991,6 +981,26 @@ impl GemmaForCausalLM {
             vision_tower: None,
             multi_modal_projector: None,
         })
+    }
+
+    /// Attach a SigLIP vision encoder and Gemma 3 multimodal projector.
+    pub fn attach_vision(
+        &mut self,
+        vcfg: super::siglip_vision::SiglipVisionConfig,
+    ) -> Result<(), Exception> {
+        let tower = super::siglip_vision::SiglipVisionModel::new(vcfg.clone())?;
+        let tokens_per_image = self.model.config.mm_tokens_per_image.unwrap_or(256);
+        let tokens_per_side = (tokens_per_image as f64).sqrt().round() as i32;
+        let projector = super::siglip_vision::Gemma3MultiModalProjector::new(
+            vcfg.hidden_size,
+            self.model.config.hidden_size,
+            vcfg.patches_per_side(),
+            tokens_per_side,
+            self.model.config.rms_norm_eps,
+        )?;
+        self.vision_tower = Some(Box::new(tower));
+        self.multi_modal_projector = Some(Box::new(projector));
+        Ok(())
     }
 
     /// Whether a Gemma 3 vision tower and multimodal projector are attached.
@@ -1629,8 +1639,7 @@ mod tests {
         assert!(model.has_vision());
         let _proc = model.vision_tower.as_ref().unwrap().image_processor();
 
-        let pixel_values =
-            pmetal_runtime::compat::random::normal(&[1, 3, 16, 16], Dtype::Float32);
+        let pixel_values = pmetal_runtime::compat::random::normal(&[1, 3, 16, 16], Dtype::Float32);
         let input_ids =
             pmetal_runtime::compat::Array::from_slice(&[1_i32, 99, 99, 99, 99, 2], &[1, 6]);
         let logits = model

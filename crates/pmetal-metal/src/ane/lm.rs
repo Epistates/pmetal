@@ -16,9 +16,7 @@ use std::time::Instant;
 use objc2_metal::{MTLCommandBuffer, MTLCommandEncoder};
 
 use crate::ane::checkpoint::{self, Checkpoint};
-use crate::ane::coexec::{
-    AneGpuCoExecutor, CoExecConfig, CoExecSurface, DEFAULT_MIN_ANE_WIDTH,
-};
+use crate::ane::coexec::{AneGpuCoExecutor, CoExecConfig, CoExecSurface, DEFAULT_MIN_ANE_WIDTH};
 use crate::ane::extend::{
     ExtendConfig, ExtendModel, LayerWeights, WeightFormat, gen_lm_head, lm_head_pieces,
 };
@@ -35,10 +33,12 @@ pub const COEXEC_MIN_PROMPT_LEN: usize = 64;
 /// Return whether ANE+GPU co-execution should run for the given request shape.
 #[inline]
 #[must_use]
-pub fn should_use_gpu_coexec(enable_gpu_coexec: bool, prompt_len: usize, total_cols: usize) -> bool {
-    enable_gpu_coexec
-        && prompt_len >= COEXEC_MIN_PROMPT_LEN
-        && total_cols >= DEFAULT_MIN_ANE_WIDTH
+pub fn should_use_gpu_coexec(
+    enable_gpu_coexec: bool,
+    prompt_len: usize,
+    total_cols: usize,
+) -> bool {
+    enable_gpu_coexec && prompt_len >= COEXEC_MIN_PROMPT_LEN && total_cols >= DEFAULT_MIN_ANE_WIDTH
 }
 
 /// Manages reusable zero-copy `f16` co-execution surfaces, quarantine/reallocation
@@ -109,10 +109,11 @@ impl CoExecSurfaceGuard {
         };
         if need_output {
             self.output_surface = None;
-            self.output_surface = Some(
-                self.executor
-                    .alloc_shared_surface_f16(output_cols, inner_dim, false)?,
-            );
+            self.output_surface = Some(self.executor.alloc_shared_surface_f16(
+                output_cols,
+                inner_dim,
+                false,
+            )?);
         }
 
         let inp = self.input_surface.as_ref().ok_or_else(|| {
@@ -125,8 +126,14 @@ impl CoExecSurfaceGuard {
     }
 
     fn quarantine_and_downgrade(&mut self, err: &MetalError) {
-        let had_poisoned = self.input_surface.as_ref().is_some_and(CoExecSurface::is_poisoned)
-            || self.output_surface.as_ref().is_some_and(CoExecSurface::is_poisoned);
+        let had_poisoned = self
+            .input_surface
+            .as_ref()
+            .is_some_and(CoExecSurface::is_poisoned)
+            || self
+                .output_surface
+                .as_ref()
+                .is_some_and(CoExecSurface::is_poisoned);
         if had_poisoned || matches!(err, MetalError::GpuTimeout { .. }) {
             self.quarantined_count += 1;
         }
@@ -716,7 +723,8 @@ impl AneLm {
         let embed: Vec<half::f16> = embed_f32.iter().map(|&v| half::f16::from_f32(v)).collect();
         drop(embed_f32);
         let rt = AneRuntime::global()?;
-        let coexec = if should_use_gpu_coexec(opts.enable_gpu_coexec, COEXEC_MIN_PROMPT_LEN, vocab) {
+        let coexec = if should_use_gpu_coexec(opts.enable_gpu_coexec, COEXEC_MIN_PROMPT_LEN, vocab)
+        {
             GpuCoExecState::try_new(vocab, d, opts.width, &final_norm, &head_weight)
         } else {
             None
@@ -887,14 +895,16 @@ impl AneLm {
         let outputs: Vec<&IoSurface> = self.head_out.iter().collect();
 
         let use_coexec = n == self.cfg.width
-            && self
-                .coexec
-                .as_ref()
-                .is_some_and(|c| c.guard.is_active())
+            && self.coexec.as_ref().is_some_and(|c| c.guard.is_active())
             && should_use_gpu_coexec(true, self.active_prefill_len, self.vocab);
 
         if use_coexec {
-            let (dim, width, vocab, eps) = (self.cfg.dim, self.cfg.width, self.vocab, self.cfg.rms_norm_eps);
+            let (dim, width, vocab, eps) = (
+                self.cfg.dim,
+                self.cfg.width,
+                self.vocab,
+                self.cfg.rms_norm_eps,
+            );
             let head = &self.head;
             let head_out = &self.head_out;
             let mut ran_ane = false;
@@ -1913,7 +1923,11 @@ mod tests {
         let opts = AneLmOptions::default();
         assert!(!opts.enable_gpu_coexec);
         assert!(!should_use_gpu_coexec(false, 128, 1024));
-        assert!(!should_use_gpu_coexec(true, COEXEC_MIN_PROMPT_LEN - 1, 1024));
+        assert!(!should_use_gpu_coexec(
+            true,
+            COEXEC_MIN_PROMPT_LEN - 1,
+            1024
+        ));
         assert!(!should_use_gpu_coexec(
             true,
             COEXEC_MIN_PROMPT_LEN,

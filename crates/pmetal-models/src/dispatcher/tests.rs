@@ -785,30 +785,29 @@ fn sharded_streaming_isq_matches_post_load_apply_isq() {
     )
     .unwrap();
     let streamed_report = report.expect("streaming ISQ should return an IsqReport");
-    assert_eq!(streamed_report.resolved_mode, crate::isq::IsqMode::DynamicQ4);
+    assert_eq!(
+        streamed_report.resolved_mode,
+        crate::isq::IsqMode::DynamicQ4
+    );
     assert!(streamed_report.quantized_layers > 0);
     assert!(streamed_report.bytes_after < streamed_report.bytes_before);
 
     // Dense load + post-load apply_isq.
-    let mut dense = DynamicModel::load_with_options(
-        dir.path(),
-        DynamicModelLoadOptions::default(),
-    )
-    .unwrap();
+    let mut dense =
+        DynamicModel::load_with_options(dir.path(), DynamicModelLoadOptions::default()).unwrap();
     let post_report =
         crate::isq::apply_isq(&mut dense, crate::isq::IsqMode::DynamicQ4, None).unwrap();
-    assert_eq!(streamed_report.quantized_layers, post_report.quantized_layers);
+    assert_eq!(
+        streamed_report.quantized_layers,
+        post_report.quantized_layers
+    );
 
     let input = Array::from_i32_slice_shaped(&[1, 5, 9, 13], &[1, 4]);
     let y_streamed = streamed.forward(&input, None).unwrap();
     let y_post = dense.forward(&input, None).unwrap();
     y_streamed.eval();
     y_post.eval();
-    let max_diff = y_streamed
-        .subtract(&y_post)
-        .abs()
-        .max(None)
-        .item_f32();
+    let max_diff = y_streamed.subtract(&y_post).abs().max(None).item_f32();
     assert!(
         max_diff <= 1e-5,
         "streaming ISQ logits diverged from post-load apply_isq: max_diff={max_diff}"

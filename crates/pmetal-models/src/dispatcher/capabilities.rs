@@ -1014,12 +1014,10 @@ fn divide_sharded_head_counts(
             }
         }
         DynamicModel::Gemma(m) => {
-            let total = m
-                .model
-                .layers
-                .gemma1
-                .as_ref()
-                .map_or_else(|| m.model.layers.gemma2.as_ref().map_or(0, Vec::len), Vec::len);
+            let total = m.model.layers.gemma1.as_ref().map_or_else(
+                || m.model.layers.gemma2.as_ref().map_or(0, Vec::len),
+                Vec::len,
+            );
             for &i in layers {
                 if let Some(ls) = m.model.layers.gemma1.as_mut()
                     && let Some(l) = ls.get_mut(i)

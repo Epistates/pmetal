@@ -575,12 +575,10 @@ impl InferenceEngine {
                     return Err(ServeError::Busy);
                 }
                 let head = state.adapter_head(&path)?;
-                let meta = state.adapters.load_adapter_scoped(
-                    &name,
-                    &path,
-                    &mut state.model,
-                    has_work,
-                )?;
+                let meta =
+                    state
+                        .adapters
+                        .load_adapter_scoped(&name, &path, &mut state.model, has_work)?;
                 if let Some(head) = head {
                     state.adapter_heads.insert(name, head);
                 } else {
@@ -1450,21 +1448,51 @@ mod tests {
         let block_size = 16;
         let base = KVCacheConfig::new(32, max_seq, 8, 128);
         let dense_per_tok = continuous_kv_bytes_per_token(&base, max_seq);
-        let q8_per_tok = continuous_kv_bytes_per_token(&base.clone().with_quantized(8, 64), max_seq);
-        let q4_per_tok = continuous_kv_bytes_per_token(&base.clone().with_quantized(4, 64), max_seq);
-        let tq_per_tok = continuous_kv_bytes_per_token(&base.clone().with_turboquant(4, 4), max_seq);
+        let q8_per_tok =
+            continuous_kv_bytes_per_token(&base.clone().with_quantized(8, 64), max_seq);
+        let q4_per_tok =
+            continuous_kv_bytes_per_token(&base.clone().with_quantized(4, 64), max_seq);
+        let tq_per_tok =
+            continuous_kv_bytes_per_token(&base.clone().with_turboquant(4, 4), max_seq);
 
-        assert!(q8_per_tok * 3 < dense_per_tok * 2, "q8={q8_per_tok} dense={dense_per_tok}");
-        assert!(q4_per_tok * 3 < dense_per_tok, "q4={q4_per_tok} dense={dense_per_tok}");
-        assert!(tq_per_tok * 2 < dense_per_tok, "tq={tq_per_tok} dense={dense_per_tok}");
+        assert!(
+            q8_per_tok * 3 < dense_per_tok * 2,
+            "q8={q8_per_tok} dense={dense_per_tok}"
+        );
+        assert!(
+            q4_per_tok * 3 < dense_per_tok,
+            "q4={q4_per_tok} dense={dense_per_tok}"
+        );
+        assert!(
+            tq_per_tok * 2 < dense_per_tok,
+            "tq={tq_per_tok} dense={dense_per_tok}"
+        );
 
-        let dense_blocks =
-            crate::continuous_batch::kv_block_budget(48 * GB, 16 * GB, dense_per_tok * block_size, usize::MAX);
-        let q4_blocks =
-            crate::continuous_batch::kv_block_budget(48 * GB, 16 * GB, q4_per_tok * block_size, usize::MAX);
-        let tq_blocks =
-            crate::continuous_batch::kv_block_budget(48 * GB, 16 * GB, tq_per_tok * block_size, usize::MAX);
-        assert!(q4_blocks >= dense_blocks * 3, "q4={q4_blocks} dense={dense_blocks}");
-        assert!(tq_blocks >= dense_blocks * 2, "tq={tq_blocks} dense={dense_blocks}");
+        let dense_blocks = crate::continuous_batch::kv_block_budget(
+            48 * GB,
+            16 * GB,
+            dense_per_tok * block_size,
+            usize::MAX,
+        );
+        let q4_blocks = crate::continuous_batch::kv_block_budget(
+            48 * GB,
+            16 * GB,
+            q4_per_tok * block_size,
+            usize::MAX,
+        );
+        let tq_blocks = crate::continuous_batch::kv_block_budget(
+            48 * GB,
+            16 * GB,
+            tq_per_tok * block_size,
+            usize::MAX,
+        );
+        assert!(
+            q4_blocks >= dense_blocks * 3,
+            "q4={q4_blocks} dense={dense_blocks}"
+        );
+        assert!(
+            tq_blocks >= dense_blocks * 2,
+            "tq={tq_blocks} dense={dense_blocks}"
+        );
     }
 }

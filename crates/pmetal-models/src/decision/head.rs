@@ -436,8 +436,8 @@ impl JointSchemaHead {
             lexical_spans.push((cursor, cursor + end - start));
             cursor += end - start;
         }
-        let lexical_rows = gather_rows(&Array::from_i32_slice(&lexical_ids))?
-            .as_dtype(dtype.as_i32());
+        let lexical_rows =
+            gather_rows(&Array::from_i32_slice(&lexical_ids))?.as_dtype(dtype.as_i32());
         let lexical = span_means(&lexical_spans, lexical_ids.len(), dtype)?.matmul(&lexical_rows);
 
         // Which question each option belongs to.

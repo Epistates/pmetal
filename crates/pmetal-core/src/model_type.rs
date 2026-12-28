@@ -221,12 +221,7 @@ const REFUSALS: &[Refusal] = &[
     Refusal {
         family: "LLaVA",
         reason: VISION_WRAPPER,
-        model_types: &[
-            "llava",
-            "llava_next",
-            "llava_next_video",
-            "llava_onevision",
-        ],
+        model_types: &["llava", "llava_next", "llava_next_video", "llava_onevision"],
         classes: &[
             "llavaforconditionalgeneration",
             "llavallamaforcausallm",

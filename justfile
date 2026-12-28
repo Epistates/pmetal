@@ -168,7 +168,7 @@ build-wheel interpreter="":
         export PMETAL_MLX_RELOCATABLE=1
         unset PMETAL_MLX_STATIC
         RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-rpath,@loader_path" \
-            cargo build --locked --profile wheel --target "$TRIPLE" -p pmetal --features product
+            cargo build --locked --profile wheel --target "$TRIPLE" -p pmetal --features product,no-embed-metallib
         CLI="target/$TRIPLE/wheel/pmetal"
         METALLIB=""
         STAGED_DYLIB=$(ls -t target/"$TRIPLE"/wheel/build/pmetal-runtime-*/out/relocatable/libmlx.dylib 2>/dev/null | head -n 1 || true)

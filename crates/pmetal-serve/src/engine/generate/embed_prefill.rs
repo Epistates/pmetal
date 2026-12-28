@@ -286,11 +286,12 @@ impl InferenceEngine {
                     // rows share its batch; a causal model's right-padding is
                     // out of its real tokens' reach.
                     let padding_mask = encoder.then_some(&mask);
-                    let hidden = state
-                        .adapters
-                        .with_adapter_batch(adapter.as_deref(), batch, || {
-                            state.model.forward_hidden(&ids, padding_mask)
-                        })?;
+                    let hidden =
+                        state
+                            .adapters
+                            .with_adapter_batch(adapter.as_deref(), batch, || {
+                                state.model.forward_hidden(&ids, padding_mask)
+                            })?;
                     // Prompts condition the transformer, but some checkpoints
                     // explicitly exclude them from the subsequent reduction.
                     let pool_mask = if tokenized.iter().any(|(_, n)| *n > 0) {

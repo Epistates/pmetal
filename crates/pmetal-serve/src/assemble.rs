@@ -159,11 +159,9 @@ impl Assembler {
         Self {
             decoder,
             filter: StopFilter::from_owned(stops),
-            tools: tools
-                .filter(|_| !harmony)
-                .map(|(format, tools)| {
-                    ToolStream::new(format, tools).with_live_streaming(stream_tool_calls)
-                }),
+            tools: tools.filter(|_| !harmony).map(|(format, tools)| {
+                ToolStream::new(format, tools).with_live_streaming(stream_tool_calls)
+            }),
             single_tool_call,
             tokens: 0,
             answer_in: 0,
@@ -869,7 +867,9 @@ mod tests {
             before_close.extend(asm.push(id, None));
         }
         assert!(
-            before_close.iter().any(|p| matches!(p, Piece::ToolCallStart { index: 0, name } if name == "search")),
+            before_close
+                .iter()
+                .any(|p| matches!(p, Piece::ToolCallStart { index: 0, name } if name == "search")),
             "expected ToolCallStart before closing tag, got {before_close:?}"
         );
         let early_args: String = before_close
@@ -883,14 +883,20 @@ mod tests {
             early_args.contains("ru"),
             "expected live ToolCallArgDelta before closing tag, got {before_close:?}"
         );
-        let close_ids = tok.encode_with_special_tokens("st\"}}</tool_call>").unwrap();
+        let close_ids = tok
+            .encode_with_special_tokens("st\"}}</tool_call>")
+            .unwrap();
         let mut after_close = Vec::new();
         for id in close_ids {
             after_close.extend(asm.push(id, None));
         }
         let (tail, finish) = asm.finish("stop");
         after_close.extend(tail);
-        assert!(after_close.iter().any(|p| matches!(p, Piece::ToolCallEnd { index: 0 })));
+        assert!(
+            after_close
+                .iter()
+                .any(|p| matches!(p, Piece::ToolCallEnd { index: 0 }))
+        );
         assert_eq!(finish.reason, "tool_calls");
 
         // single_tool_call suppresses the second live-streamed call.

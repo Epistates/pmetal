@@ -2015,16 +2015,15 @@ pub fn batched_decode_attention_mixed(
     let q_out = q_rows.slice(&[0, 0], &[n_rows as i32, dim_out as i32]);
     let q_reg = q_rows.slice(&[0, dim_out as i32], &[n_rows as i32, args.dim as i32]);
 
-    let scale_group_q = |q_grp: &InlineArray, grp_dim: usize, key_scale: Option<&InlineArray>| {
-        match key_scale {
+    let scale_group_q =
+        |q_grp: &InlineArray, grp_dim: usize, key_scale: Option<&InlineArray>| match key_scale {
             Some(s) => q_grp
                 .as_dtype(Dtype::Float32.as_i32())
                 .reshape(&[n_kv_rows as i32, groups as i32, grp_dim as i32])
                 .multiply(&s.expand_dims(1))
                 .reshape(&[n_rows as i32, grp_dim as i32]),
             None => q_grp.clone(),
-        }
-    };
+        };
     let q_cold_out = scale_group_q(&q_out, dim_out, args.key_scale_out);
     let q_cold_reg = scale_group_q(&q_reg, dim_reg, args.key_scale_reg);
     let q_rot_out = args.state.outlier.keys.rotate(&q_cold_out);

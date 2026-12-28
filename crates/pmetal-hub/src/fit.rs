@@ -1323,8 +1323,8 @@ mod tests {
             "intermediate_size": 14336, "num_attention_heads": 32,
             "num_key_value_heads": 8, "vocab_size": 128256});
         for (model_type, family) in [
-            ("pixtral", "Pixtral"),
-            ("mistral3", "Mistral3"),
+            ("kimi_k25", "Kimi"),
+            ("mistral4", "Mistral"),
             ("deepseek_v41", "DeepSeek V4 / V4.1"),
             ("glm5_next", "GLM-5"),
         ] {

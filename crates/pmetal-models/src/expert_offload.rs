@@ -2463,7 +2463,11 @@ mod tests {
         let mut cache =
             ExpertCache::new(expert_size, expert_size * 4, ExpertCachePolicy::Lru, false).unwrap();
         let payloads: Vec<Vec<u8>> = (0..4usize)
-            .map(|e| (0..expert_size).map(|i| ((e * 37 + i * 13) & 0xff) as u8).collect())
+            .map(|e| {
+                (0..expert_size)
+                    .map(|i| ((e * 37 + i * 13) & 0xff) as u8)
+                    .collect()
+            })
             .collect();
         for (e, payload) in payloads.iter().enumerate() {
             cache.insert(0, e, payload);

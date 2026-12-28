@@ -1380,7 +1380,14 @@ impl Llama4ImageProcessor {
 
             for tr in 0..tiles_h {
                 for tc in 0..tiles_w {
-                    Self::push_tile(&resized, tr * tile, tc * tile, tile, normalizer, &mut pixels);
+                    Self::push_tile(
+                        &resized,
+                        tr * tile,
+                        tc * tile,
+                        tile,
+                        normalizer,
+                        &mut pixels,
+                    );
                 }
             }
             if include_global {
@@ -1813,7 +1820,8 @@ mod tests {
         let processor = Llama4ImageProcessor::new(cfg).unwrap();
 
         // Small 3x3 -> 1x1 grid (1 tile, no global thumbnail).
-        let small = DynamicImage::ImageRgb8(RgbImage::from_fn(3, 3, |_, _| image::Rgb([128, 128, 128])));
+        let small =
+            DynamicImage::ImageRgb8(RgbImage::from_fn(3, 3, |_, _| image::Rgb([128, 128, 128])));
         let small_batch = processor.process_image(&small).unwrap();
         assert_eq!(small_batch.aspect_ratios, vec![(1, 1)]);
         assert_eq!(small_batch.num_tiles, vec![1]);

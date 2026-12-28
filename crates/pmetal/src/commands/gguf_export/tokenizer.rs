@@ -33,7 +33,10 @@ impl ParsedTokenizerJson {
                 base_vocab.reserve(arr.len());
                 for (idx, entry) in arr.iter().enumerate() {
                     if let (Some(token), Ok(id)) = (
-                        entry.as_array().and_then(|p| p.first()).and_then(|v| v.as_str()),
+                        entry
+                            .as_array()
+                            .and_then(|p| p.first())
+                            .and_then(|v| v.as_str()),
                         u32::try_from(idx),
                     ) {
                         base_vocab.insert(token.to_string(), id);

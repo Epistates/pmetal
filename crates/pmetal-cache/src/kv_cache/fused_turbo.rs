@@ -139,7 +139,10 @@ impl BatchedColdGroup {
 
     fn fit(&mut self, kv_rows: usize, min_cap: usize) {
         let target_cap = if min_cap > self.capacity {
-            round_up(min_cap.max(self.capacity + self.capacity / 2), COLD_GROWTH_STEP)
+            round_up(
+                min_cap.max(self.capacity + self.capacity / 2),
+                COLD_GROWTH_STEP,
+            )
         } else {
             self.capacity
         };
@@ -194,17 +197,13 @@ impl BatchedColdGroup {
             let ks = k_scale.slice(&[0, 0], &[kv_hi - kv_lo, l]);
             let vp = v_packed.slice(&[0, 0, 0], &[kv_hi - kv_lo, l, self.v_words as i32]);
             let vs = v_scale.slice(&[0, 0], &[kv_hi - kv_lo, l]);
-            self.k_packed = self.k_packed.slice_set(
-                &kp,
-                &[kv_lo, 0, 0],
-                &[kv_hi, l, self.k_words as i32],
-            );
+            self.k_packed =
+                self.k_packed
+                    .slice_set(&kp, &[kv_lo, 0, 0], &[kv_hi, l, self.k_words as i32]);
             self.k_scale = self.k_scale.slice_set(&ks, &[kv_lo, 0], &[kv_hi, l]);
-            self.v_packed = self.v_packed.slice_set(
-                &vp,
-                &[kv_lo, 0, 0],
-                &[kv_hi, l, self.v_words as i32],
-            );
+            self.v_packed =
+                self.v_packed
+                    .slice_set(&vp, &[kv_lo, 0, 0], &[kv_hi, l, self.v_words as i32]);
             self.v_scale = self.v_scale.slice_set(&vs, &[kv_lo, 0], &[kv_hi, l]);
         }
         let d = self.dim as i32;
@@ -216,7 +215,9 @@ impl BatchedColdGroup {
             Some(s) => s.clone(),
             None => ops::ones(&[kv_hi - kv_lo, d], Dtype::Float32),
         };
-        self.frame_center = self.frame_center.slice_set(&center, &[kv_lo, 0], &[kv_hi, d]);
+        self.frame_center = self
+            .frame_center
+            .slice_set(&center, &[kv_lo, 0], &[kv_hi, d]);
         self.frame_scale = self.frame_scale.slice_set(&scale, &[kv_lo, 0], &[kv_hi, d]);
     }
 
@@ -265,9 +266,7 @@ impl BatchedColdGroup {
             self.frame_center = self
                 .frame_center
                 .slice_set(&center, &[kv_lo, 0], &[kv_hi, d]);
-            self.frame_scale = self
-                .frame_scale
-                .slice_set(&scale, &[kv_lo, 0], &[kv_hi, d]);
+            self.frame_scale = self.frame_scale.slice_set(&scale, &[kv_lo, 0], &[kv_hi, d]);
             now_has_frame = true;
         }
 
@@ -307,15 +306,19 @@ impl BatchedColdGroup {
 
         let at_i = at as i32;
         let end_i = (at + tokens) as i32;
-        self.k_packed =
-            self.k_packed
-                .slice_set(&k_p, &[kv_lo, at_i, 0], &[kv_hi, end_i, self.k_words as i32]);
+        self.k_packed = self.k_packed.slice_set(
+            &k_p,
+            &[kv_lo, at_i, 0],
+            &[kv_hi, end_i, self.k_words as i32],
+        );
         self.k_scale = self
             .k_scale
             .slice_set(&k_s, &[kv_lo, at_i], &[kv_hi, end_i]);
-        self.v_packed =
-            self.v_packed
-                .slice_set(&v_p, &[kv_lo, at_i, 0], &[kv_hi, end_i, self.v_words as i32]);
+        self.v_packed = self.v_packed.slice_set(
+            &v_p,
+            &[kv_lo, at_i, 0],
+            &[kv_hi, end_i, self.v_words as i32],
+        );
         self.v_scale = self
             .v_scale
             .slice_set(&v_s, &[kv_lo, at_i], &[kv_hi, end_i]);
@@ -387,14 +390,16 @@ struct MixedChannelTables {
 
 impl MixedChannelTables {
     fn identity(rows: usize, kv_heads: usize, dim: usize, value_dim: usize) -> Self {
-        let k_flat: Vec<i32> = (0..rows * kv_heads)
-            .flat_map(|_| 0..dim as i32)
-            .collect();
+        let k_flat: Vec<i32> = (0..rows * kv_heads).flat_map(|_| 0..dim as i32).collect();
         let v_flat: Vec<i32> = (0..rows * kv_heads)
             .flat_map(|_| 0..value_dim as i32)
             .collect();
-        let k_idx = Array::from_i32_slice_shaped(&k_flat, &[rows as i32, kv_heads as i32, 1, dim as i32]);
-        let v_idx = Array::from_i32_slice_shaped(&v_flat, &[rows as i32, kv_heads as i32, 1, value_dim as i32]);
+        let k_idx =
+            Array::from_i32_slice_shaped(&k_flat, &[rows as i32, kv_heads as i32, 1, dim as i32]);
+        let v_idx = Array::from_i32_slice_shaped(
+            &v_flat,
+            &[rows as i32, kv_heads as i32, 1, value_dim as i32],
+        );
         Self {
             k_to_split: k_idx.clone(),
             k_to_original: k_idx,
@@ -428,11 +433,9 @@ impl MixedChannelTables {
         v_to_split: &Array,
         v_to_original: &Array,
     ) {
-        self.k_to_split = self.k_to_split.slice_set(
-            k_to_split,
-            &[slot, 0, 0, 0],
-            &[slot + 1, kv_heads, 1, dim],
-        );
+        self.k_to_split =
+            self.k_to_split
+                .slice_set(k_to_split, &[slot, 0, 0, 0], &[slot + 1, kv_heads, 1, dim]);
         self.k_to_original = self.k_to_original.slice_set(
             k_to_original,
             &[slot, 0, 0, 0],
@@ -468,9 +471,12 @@ fn gather_gqa(index: &Array, x: &Array, kv_heads: usize) -> Array {
         return x.take_along_axis(index, 3);
     }
     let grouped = x.reshape(&[b, kv_heads as i32, groups as i32, d]);
-    let idx = index
-        .reshape(&[b, kv_heads as i32, 1, d])
-        .broadcast_to(&[b, kv_heads as i32, groups as i32, d]);
+    let idx = index.reshape(&[b, kv_heads as i32, 1, d]).broadcast_to(&[
+        b,
+        kv_heads as i32,
+        groups as i32,
+        d,
+    ]);
     grouped
         .take_along_axis(&idx, 3)
         .reshape(&[b, q_heads as i32, 1, d])
@@ -810,7 +816,13 @@ impl BatchedTurboLayer {
             return Err(Exception::custom(format!(
                 "FusedBatchKVCache::load_slot: TurboQuant geometry mismatch \
                  (got batch={} heads={} dim={} vdim={}; expected 1/{}/{}/{})",
-                snap.batch, snap.heads, snap.dim, snap.value_dim, self.kv_heads, self.dim, self.value_dim
+                snap.batch,
+                snap.heads,
+                snap.dim,
+                snap.value_dim,
+                self.kv_heads,
+                self.dim,
+                self.value_dim
             )));
         }
         // Align storage dtype to the loaded snapshot while empty.
@@ -871,7 +883,13 @@ impl BatchedTurboLayer {
             return Err(Exception::custom(format!(
                 "FusedBatchKVCache::load_slot: mixed TurboQuant geometry mismatch \
                  (got batch={} heads={} dim={} vdim={}; expected 1/{}/{}/{})",
-                snap.batch, snap.heads, snap.dim, snap.value_dim, self.kv_heads, self.dim, self.value_dim
+                snap.batch,
+                snap.heads,
+                snap.dim,
+                snap.value_dim,
+                self.kv_heads,
+                self.dim,
+                self.value_dim
             )));
         }
         if self.dense_k.is_none() {
@@ -1206,7 +1224,9 @@ impl BatchedTurboLayer {
             .iter()
             .map(|&slot| self.slots[slot].to_batch_row(sliding_window))
             .collect();
-        let any_frame = active_indices.iter().any(|&slot| self.slots[slot].has_frame);
+        let any_frame = active_indices
+            .iter()
+            .any(|&slot| self.slots[slot].has_frame);
 
         match self.mode.as_ref().expect("turbo mode initialized") {
             TurboModeState::Uniform { state, cold } => {

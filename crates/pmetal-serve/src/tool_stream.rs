@@ -635,7 +635,8 @@ pub(crate) fn trailing_after_first_live_call(format: ToolFormat, buf: &str) -> O
         ToolFormat::Llama3 => {
             let trimmed = buf.trim_start();
             let end = json_object_end(trimmed)?;
-            let rest = trimmed[end + 1..].trim_start_matches(|c: char| c.is_whitespace() || c == ';');
+            let rest =
+                trimmed[end + 1..].trim_start_matches(|c: char| c.is_whitespace() || c == ';');
             (!rest.is_empty()).then_some(rest)
         }
         ToolFormat::Mistral => {
@@ -644,7 +645,10 @@ pub(crate) fn trailing_after_first_live_call(format: ToolFormat, buf: &str) -> O
             let val = after_args.trim_start();
             let end = json_object_end(val)?;
             let rest = val[end + 1..].trim_start();
-            let rest = rest.strip_prefix("[TOOL_CALLS]").unwrap_or(rest).trim_start();
+            let rest = rest
+                .strip_prefix("[TOOL_CALLS]")
+                .unwrap_or(rest)
+                .trim_start();
             (!rest.is_empty()).then_some(rest)
         }
         _ => None,
@@ -1249,7 +1253,9 @@ mod tests {
         let mut stream = IncrementalToolCallStream::new(ToolFormat::Llama3);
         let e1 = stream.push("<|python_tag|>{\"name\":\"lookup\",\"parameters\":{\"q\":\"ru");
         assert!(
-            e1.iter().any(|e| matches!(e, IncrementalToolEvent::CallStart { name, .. } if name == "lookup")),
+            e1.iter().any(
+                |e| matches!(e, IncrementalToolEvent::CallStart { name, .. } if name == "lookup")
+            ),
             "expected CallStart, got {e1:?}"
         );
         assert!(
@@ -1261,11 +1267,18 @@ mod tests {
             e2.iter().any(|e| matches!(e, IncrementalToolEvent::CallArgDelta { delta, .. } if delta.contains("st"))),
             "got {e2:?}"
         );
-        assert!(stream.finish().contains(&IncrementalToolEvent::CallEnd { index: 0 }));
+        assert!(
+            stream
+                .finish()
+                .contains(&IncrementalToolEvent::CallEnd { index: 0 })
+        );
 
         // Bare JSON without `<|python_tag|>` must never emit CallStart without ToolSet verification.
         let mut bare = IncrementalToolCallStream::new(ToolFormat::Llama3);
-        assert!(bare.push("{\"name\":\"Alice\",\"parameters\":{\"x\":1}}").is_empty());
+        assert!(
+            bare.push("{\"name\":\"Alice\",\"parameters\":{\"x\":1}}")
+                .is_empty()
+        );
         let fin = bare.finish();
         assert_eq!(
             fin,
@@ -1304,15 +1317,36 @@ mod tests {
 
     #[test]
     fn check_json_object_prefix_validates_strict_json_starts() {
-        assert_eq!(check_json_object_prefix("{", false), ArgPrefixState::Undecided);
-        assert_eq!(check_json_object_prefix("{  ", false), ArgPrefixState::Undecided);
+        assert_eq!(
+            check_json_object_prefix("{", false),
+            ArgPrefixState::Undecided
+        );
+        assert_eq!(
+            check_json_object_prefix("{  ", false),
+            ArgPrefixState::Undecided
+        );
         assert_eq!(check_json_object_prefix("{", true), ArgPrefixState::Invalid);
         assert_eq!(check_json_object_prefix("{}", false), ArgPrefixState::Valid);
-        assert_eq!(check_json_object_prefix("{\"city\":\"SF", false), ArgPrefixState::Valid);
-        assert_eq!(check_json_object_prefix("{city:\"SF\"}", false), ArgPrefixState::Invalid);
-        assert_eq!(check_json_object_prefix("{'city':'SF'}", false), ArgPrefixState::Invalid);
-        assert_eq!(check_json_object_prefix("{\"ok\":True}", false), ArgPrefixState::Invalid);
-        assert_eq!(check_json_object_prefix("{\"a\":\"line1\nline2\"}", false), ArgPrefixState::Invalid);
+        assert_eq!(
+            check_json_object_prefix("{\"city\":\"SF", false),
+            ArgPrefixState::Valid
+        );
+        assert_eq!(
+            check_json_object_prefix("{city:\"SF\"}", false),
+            ArgPrefixState::Invalid
+        );
+        assert_eq!(
+            check_json_object_prefix("{'city':'SF'}", false),
+            ArgPrefixState::Invalid
+        );
+        assert_eq!(
+            check_json_object_prefix("{\"ok\":True}", false),
+            ArgPrefixState::Invalid
+        );
+        assert_eq!(
+            check_json_object_prefix("{\"a\":\"line1\nline2\"}", false),
+            ArgPrefixState::Invalid
+        );
     }
 
     #[test]
@@ -1332,6 +1366,10 @@ mod tests {
             e2.iter().any(|e| matches!(e, IncrementalToolEvent::CallArgDelta { delta, .. } if delta.contains("yo"))),
             "got {e2:?}"
         );
-        assert!(stream.finish().contains(&IncrementalToolEvent::CallEnd { index: 0 }));
+        assert!(
+            stream
+                .finish()
+                .contains(&IncrementalToolEvent::CallEnd { index: 0 })
+        );
     }
 }

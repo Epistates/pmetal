@@ -172,9 +172,7 @@ impl TrainingLoop {
         let mut compiled_ops = match CompiledStepOps::new() {
             Ok(ops) => Some(ops),
             Err(e) => {
-                tracing::warn!(
-                    "CompiledStepOps unavailable ({e}); continuing with eager step ops"
-                );
+                tracing::warn!("CompiledStepOps unavailable ({e}); continuing with eager step ops");
                 None
             }
         };
@@ -484,9 +482,9 @@ impl TrainingLoop {
             #[cfg(not(feature = "distributed"))]
             let defer_clip = false;
 
-            let Some(mut finished) = self
-                .accumulator
-                .finish(if defer_clip { 0.0 } else { max_norm })
+            let Some(mut finished) =
+                self.accumulator
+                    .finish(if defer_clip { 0.0 } else { max_norm })
             else {
                 return Err(SftError::Mlx(pmetal_runtime::compat::Exception::custom(
                     "no gradients to apply",

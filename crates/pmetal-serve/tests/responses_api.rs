@@ -216,7 +216,10 @@ async fn a_required_tool_choice_gives_a_function_call_item() {
         .into_iter()
         .map(|(name, _)| name.unwrap())
         .collect();
-    assert!(names.len() >= 7, "expected full lifecycle events, got {names:?}");
+    assert!(
+        names.len() >= 7,
+        "expected full lifecycle events, got {names:?}"
+    );
     assert_eq!(
         &names[..3],
         [

@@ -10,8 +10,8 @@
 use std::path::Path;
 
 use pmetal_runtime::compat::{Array, Dtype, Exception, Module};
-use pmetal_runtime::qwen3_native::{self, LayerWeight, NativeCache, NativeWeights, Qwen3Config};
 use pmetal_runtime::native_weight::EmbeddingWeight;
+use pmetal_runtime::qwen3_native::{self, LayerWeight, NativeCache, NativeWeights, Qwen3Config};
 
 use super::DecisionError;
 use crate::architectures::qwen3_5_vision::{EncodedMedia, Qwen3_5MultimodalConfig};
@@ -257,12 +257,8 @@ mod tests {
             feedforward: 64,
         })
         .unwrap();
-        let hidden = pmetal_runtime::compat::random::uniform_range(
-            -1.0,
-            1.0,
-            &[1, 6, 64],
-            Dtype::Float32,
-        );
+        let hidden =
+            pmetal_runtime::compat::random::uniform_range(-1.0, 1.0, &[1, 6, 64], Dtype::Float32);
         let record = EncodedRecord {
             record_id: "test".to_string(),
             input_ids: vec![1, 2, 3, 17, 42, 99],

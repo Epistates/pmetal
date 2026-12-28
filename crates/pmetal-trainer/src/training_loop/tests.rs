@@ -2091,11 +2091,10 @@ impl TrainableModel for VarlenTestModel {
         mask: Option<&Array>,
     ) -> std::result::Result<Array, pmetal_lora::LoraError> {
         self.seen_mask_present.push(mask.is_some());
-        let x = self.embed.take_axis(&input_ids.reshape(&[-1]), 0).reshape(&[
-            input_ids.dim(0),
-            input_ids.dim(1),
-            self.embed.dim(1),
-        ]);
+        let x = self
+            .embed
+            .take_axis(&input_ids.reshape(&[-1]), 0)
+            .reshape(&[input_ids.dim(0), input_ids.dim(1), self.embed.dim(1)]);
         let h = if self.use_checkpoint {
             let mut inputs = vec![
                 x,
@@ -2330,7 +2329,10 @@ fn compiled_level1_ops_match_eager_step_trajectory() {
             );
             for (k, ge) in &fin_e.grads {
                 let gc = fin_c.grads.get(k).expect("grad key");
-                assert!(max_abs(&ge.subtract(gc)) < 1e-5, "accum/clip grad mismatch {k}");
+                assert!(
+                    max_abs(&ge.subtract(gc)) < 1e-5,
+                    "accum/clip grad mismatch {k}"
+                );
             }
 
             eager_opt.update(&mut eager_model, fin_e.grads).unwrap();
@@ -2360,9 +2362,8 @@ fn compiled_level1_ops_match_eager_step_trajectory() {
         Array::from_f32_slice(&[3.0, 4.0], &[2]),
     );
     let ne = GradAccumulator::clip_averaged_grads_with_compiled(&mut g_eager, 1.0, None).unwrap();
-    let nc =
-        GradAccumulator::clip_averaged_grads_with_compiled(&mut g_comp, 1.0, Some(&mut ops))
-            .unwrap();
+    let nc = GradAccumulator::clip_averaged_grads_with_compiled(&mut g_comp, 1.0, Some(&mut ops))
+        .unwrap();
     assert!((scalar(&ne) - scalar(&nc)).abs() < 1e-6);
     assert!(max_abs(&g_eager["a"].subtract(&g_comp["a"])) < 1e-6);
     assert!(ops.all_active());

@@ -221,10 +221,7 @@ pub fn fused_sdpa(
         && queries.dim(2) == keys.dim(2)
         && let Some(cu) = PACKED_CU_SEQLENS.with(|slot| {
             let guard = slot.borrow();
-            guard
-                .as_ref()
-                .filter(|cu| cu.len() > 2)
-                .cloned()
+            guard.as_ref().filter(|cu| cu.len() > 2).cloned()
         })
     {
         let window_size = match config.mask_type {

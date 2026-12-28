@@ -15,9 +15,9 @@ use pmetal_distributed::tensor_parallel::plan::build_plan;
 use pmetal_distributed::{
     ActivationMessage, DistributedError, DistributedResult, PIPELINE_RESET_NONCE, ReduceOp,
 };
-use pmetal_models::model_thread::{ModelThread, ModelThreadStartError};
 use pmetal_models::DynamicModel;
 use pmetal_models::dispatcher::DynamicModelLoadOptions;
+use pmetal_models::model_thread::{ModelThread, ModelThreadStartError};
 use pmetal_runtime::compat::{Array, Dtype, Exception};
 use pmetal_runtime::distributed::Group;
 
@@ -75,7 +75,9 @@ pub struct CheckpointStageMeta {
 }
 
 /// Read architecture name, layer count, and vocab size from `config.json`.
-pub fn read_checkpoint_stage_meta(model_dir: &std::path::Path) -> DistributedResult<CheckpointStageMeta> {
+pub fn read_checkpoint_stage_meta(
+    model_dir: &std::path::Path,
+) -> DistributedResult<CheckpointStageMeta> {
     let config_path = model_dir.join("config.json");
     let text = std::fs::read_to_string(&config_path).map_err(|e| {
         DistributedError::Config(format!("failed to read {}: {e}", config_path.display()))
@@ -546,7 +548,9 @@ impl PipelineStageExecutor for DynamicModelStageExecutor {
         &'life0 mut self,
         tensor: &'life1 mut [f32],
         op: ReduceOp,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = DistributedResult<()>> + Send + 'async_trait>>
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = DistributedResult<()>> + Send + 'async_trait>,
+    >
     where
         'life0: 'async_trait,
         'life1: 'async_trait,
@@ -642,12 +646,15 @@ mod tests {
         let model = DynamicModel::Llama(LlamaForCausalLM::new(cfg.clone()).unwrap());
         let flat = model.flatten_params();
         let entries: Vec<(&str, &Array)> = flat.iter().map(|(k, v)| (k.as_ref(), v)).collect();
-        Array::save_safetensors(dir.join("model.safetensors").to_str().unwrap(), &entries)
-            .unwrap();
+        Array::save_safetensors(dir.join("model.safetensors").to_str().unwrap(), &entries).unwrap();
         cfg
     }
 
-    fn greedy_unsharded(model_dir: &std::path::Path, prompt: &[u32], max_tokens: usize) -> Vec<u32> {
+    fn greedy_unsharded(
+        model_dir: &std::path::Path,
+        prompt: &[u32],
+        max_tokens: usize,
+    ) -> Vec<u32> {
         let mut model = DynamicModel::load(model_dir).unwrap();
         let mut cache = model.create_cache(prompt.len() + max_tokens + 8);
         let input_i32: Vec<i32> = prompt.iter().map(|&id| id as i32).collect();
@@ -731,7 +738,12 @@ mod tests {
         };
 
         let (h0, h1) = tokio::try_join!(
-            PipelineHarness::start_explicit(peer_addrs.clone(), profiles.clone(), 0, harness_cfg.clone()),
+            PipelineHarness::start_explicit(
+                peer_addrs.clone(),
+                profiles.clone(),
+                0,
+                harness_cfg.clone()
+            ),
             PipelineHarness::start_explicit(peer_addrs, profiles, 1, harness_cfg),
         )
         .unwrap();

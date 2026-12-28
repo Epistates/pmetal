@@ -153,12 +153,7 @@ impl DynamicModel {
                 let mut model = Qwen2ForCausalLM::new_for_loading(config)?;
                 let out_path = model.lm_head.as_ref().map(|_| "lm_head".to_string());
                 streamed_isq_report = load_qwen_dense_or_vl(
-                    arch,
-                    &mut model,
-                    model_dir,
-                    &options,
-                    has_vision,
-                    out_path,
+                    arch, &mut model, model_dir, &options, has_vision, out_path,
                 )?;
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Qwen2(model))
@@ -171,12 +166,7 @@ impl DynamicModel {
                 let mut model = Qwen3ForCausalLM::new_for_loading(config)?;
                 let out_path = model.lm_head.as_ref().map(|_| "lm_head".to_string());
                 streamed_isq_report = load_qwen_dense_or_vl(
-                    arch,
-                    &mut model,
-                    model_dir,
-                    &options,
-                    has_vision,
-                    out_path,
+                    arch, &mut model, model_dir, &options, has_vision, out_path,
                 )?;
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Qwen3(model))
@@ -304,7 +294,8 @@ impl DynamicModel {
             }
             ModelArchitecture::Gemma => {
                 let config = parse_gemma_config(&config_content)?;
-                let mut model = GemmaForCausalLM::new(config)?;
+                let vision_cfg = config.vision_config.clone();
+                let mut model = GemmaForCausalLM::new_for_loading(config)?;
                 // With `keep_quantized`, an MLX-quantized checkpoint's projections
                 // and embedding table come back still packed. Their words stand
                 // in the tensors under the name the loader looks for, and
@@ -366,23 +357,22 @@ impl DynamicModel {
                     }
                     Ok(())
                 })?;
-                if model.has_vision() {
+                if let Some(vcfg) = vision_cfg {
                     let (vision_weights, _) =
                         crate::loader::load_weights_keeping_packed(model_dir, None)
                             .map_err(|e| Exception::custom(e.to_string()))?;
-                    if vision_weights
-                        .keys()
-                        .any(|k| crate::architectures::siglip_vision::is_gemma3_vision_key(k))
-                    {
+                    let has_full_siglip = vision_weights.keys().any(|k| {
+                        k.contains("vision_tower.vision_model.encoder.layers.0.")
+                            || k.contains("vision_tower.encoder.layers.0.")
+                    });
+                    if has_full_siglip {
+                        model.attach_vision(vcfg)?;
                         if let Some(ref mut tower) = model.vision_tower {
                             tower.load_weights(&vision_weights)?;
                         }
                         if let Some(ref mut proj) = model.multi_modal_projector {
                             proj.load_weights(&vision_weights)?;
                         }
-                    } else {
-                        model.vision_tower = None;
-                        model.multi_modal_projector = None;
                     }
                 }
                 eval_module_parameters_batched(&model)?;
@@ -430,22 +420,27 @@ impl DynamicModel {
                             "Pixtral vision tower tensors are loaded separately",
                         ));
                     }
-                    crate::loader::load_prepared(&mut model, model_dir, &policy, |weights, packed| {
-                        packed.rename(|module| {
-                            crate::architectures::pixtral_vision::sanitize_mistral3_key(&format!(
-                                "{module}.weight"
-                            ))
-                            .and_then(|k| k.strip_suffix(".weight").map(str::to_owned))
-                            .unwrap_or_else(|| module.to_string())
-                        })?;
-                        Ok(weights
-                            .into_iter()
-                            .filter_map(|(k, v)| {
-                                crate::architectures::pixtral_vision::sanitize_mistral3_key(&k)
-                                    .map(|nk| (nk, v))
-                            })
-                            .collect())
-                    })
+                    crate::loader::load_prepared(
+                        &mut model,
+                        model_dir,
+                        &policy,
+                        |weights, packed| {
+                            packed.rename(|module| {
+                                crate::architectures::pixtral_vision::sanitize_mistral3_key(
+                                    &format!("{module}.weight"),
+                                )
+                                .and_then(|k| k.strip_suffix(".weight").map(str::to_owned))
+                                .unwrap_or_else(|| module.to_string())
+                            })?;
+                            Ok(weights
+                                .into_iter()
+                                .filter_map(|(k, v)| {
+                                    crate::architectures::pixtral_vision::sanitize_mistral3_key(&k)
+                                        .map(|nk| (nk, v))
+                                })
+                                .collect())
+                        },
+                    )
                     .map_err(|e| Exception::custom(e.to_string()))?;
                     if let Some(vcfg) = vcfg
                         && let Ok((all_weights, _)) =
@@ -1134,40 +1129,37 @@ impl DynamicModel {
                 config_path
             )));
         }
-        let config_content = std::fs::read_to_string(&config_path)
-            .map_err(|e| Exception::custom(e.to_string()))?;
+        let config_content =
+            std::fs::read_to_string(&config_path).map_err(|e| Exception::custom(e.to_string()))?;
         let arch = resolve_architecture(&config_content)?;
         let effective = unwrap_text_config(&config_content)?;
 
-        let keep_key = |key: &str,
-                        total_layers: usize,
-                        effective_load_embed: bool,
-                        load_head: bool|
-         -> bool {
-            let mut segs = key.split('.');
-            while let Some(seg) = segs.next() {
-                if seg == "layers"
-                    && let Some(next) = segs.next()
-                    && let Ok(idx) = next.parse::<usize>()
-                {
-                    return idx < total_layers && layer_range.contains(&idx);
+        let keep_key =
+            |key: &str, total_layers: usize, effective_load_embed: bool, load_head: bool| -> bool {
+                let mut segs = key.split('.');
+                while let Some(seg) = segs.next() {
+                    if seg == "layers"
+                        && let Some(next) = segs.next()
+                        && let Ok(idx) = next.parse::<usize>()
+                    {
+                        return idx < total_layers && layer_range.contains(&idx);
+                    }
                 }
-            }
-            if key.contains("embed_tokens.") {
-                return effective_load_embed;
-            }
-            if key.starts_with("lm_head.") {
-                return load_head;
-            }
-            if key == "model.norm.weight"
-                || key == "model.norm.bias"
-                || key == "norm.weight"
-                || key == "norm.bias"
-            {
-                return load_head;
-            }
-            false
-        };
+                if key.contains("embed_tokens.") {
+                    return effective_load_embed;
+                }
+                if key.starts_with("lm_head.") {
+                    return load_head;
+                }
+                if key == "model.norm.weight"
+                    || key == "model.norm.bias"
+                    || key == "norm.weight"
+                    || key == "norm.bias"
+                {
+                    return load_head;
+                }
+                false
+            };
 
         let build_policy = |base: LoadPolicy,
                             total_layers: usize,
@@ -1325,12 +1317,11 @@ impl DynamicModel {
                         ));
                     }
                 }
-                let (weights, packed) = crate::loader::load_weights_keeping_packed_filtered(
-                    model_dir,
-                    None,
-                    |k| keep_key(k, total_layers, effective_load_embed, load_head),
-                )
-                .map_err(|e| Exception::custom(e.to_string()))?;
+                let (weights, packed) =
+                    crate::loader::load_weights_keeping_packed_filtered(model_dir, None, |k| {
+                        keep_key(k, total_layers, effective_load_embed, load_head)
+                    })
+                    .map_err(|e| Exception::custom(e.to_string()))?;
                 let weights_effective: std::collections::HashMap<String, Array> = weights
                     .into_iter()
                     .chain(packed.words())

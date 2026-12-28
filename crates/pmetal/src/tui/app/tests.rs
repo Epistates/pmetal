@@ -786,7 +786,9 @@ async fn warm_chat_probes_models_streams_utf8_and_cancels_on_esc() {
     app.warm_chat_enabled = true;
     app.switch_tab(Tab::Inference);
     app.inference.model_id = Some("m".into());
-    let spec = app.inference.build_infer_spec("m".into(), "go".into(), None);
+    let spec = app
+        .inference
+        .build_infer_spec("m".into(), "go".into(), None);
     let session_key = crate::tui::warm_chat::session_key_for("m", None, &spec);
     app.warm_chat_seq = 1;
     app.warm_chat = Some(crate::tui::warm_chat::WarmChatSession {
@@ -818,7 +820,10 @@ async fn warm_chat_probes_models_streams_utf8_and_cancels_on_esc() {
     key(&mut app, KeyCode::Esc);
     assert!(!app.inference.generating);
     assert_eq!(app.inference.messages.last().unwrap().content, "hi café 🚀");
-    assert!(app.warm_chat.is_some(), "warm session stays alive after Esc");
+    assert!(
+        app.warm_chat.is_some(),
+        "warm session stays alive after Esc"
+    );
     assert!(app.modal_stack.is_empty());
 
     let _ = release_tx.send(());

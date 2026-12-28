@@ -210,9 +210,9 @@ pub fn ngram_hash_rows(
     let eos_hi = (eos_bits >> 32) as u32 as i32;
     let iparams = Array::from_i32_slice(&[ctx_len, ngram_size, heads_per_ngram, eos_lo, eos_hi]);
 
-    let total_lh = l.checked_mul(h).ok_or_else(|| {
-        Exception::custom(format!("ngram_hash_rows: L*H overflow ({l} * {h})"))
-    })?;
+    let total_lh = l
+        .checked_mul(h)
+        .ok_or_else(|| Exception::custom(format!("ngram_hash_rows: L*H overflow ({l} * {h})")))?;
     let tg_x = total_lh.clamp(1, 256);
     let out_shape = [b, l, h];
 
@@ -323,11 +323,14 @@ mod tests {
         let batch = vec![
             vec![12, 999, 7, 15, 22, 31, 4, 88, 91, 102, 5, 6, 7],
             vec![3, 4, 5, 6, 999, 10, 11, 12, 999, 999, 13, 14, 15],
-            vec![-1, -42, 77777, -123456, 999, -9, 100001, 0, 1, 2, -3, 999, 4],
+            vec![
+                -1, -42, 77777, -123456, 999, -9, 100001, 0, 1, 2, -3, 999, 4,
+            ],
         ];
         let flat: Vec<i32> = batch.iter().flatten().copied().collect();
 
-        let history_arr = Array::from_i32_slice_shaped(&flat, &[batch.len() as i32, (ctx_len + l) as i32]);
+        let history_arr =
+            Array::from_i32_slice_shaped(&flat, &[batch.len() as i32, (ctx_len + l) as i32]);
         let mult_arr = i64_slice_to_array(&multipliers);
         let sizes_arr = i64_slice_to_array(&head_vocab_sizes);
         let offsets_arr = i64_slice_to_array(&head_offsets);
@@ -366,7 +369,11 @@ mod tests {
     fn ngram_hash_handles_64bit_eos_and_zero_ctx() {
         // 64-bit EOS outside i32 range: tests eos_lo / eos_hi reconstruction.
         let eos: i64 = (0x1234_5678_i64 << 32) | 0x9ABC_DEF1_u32 as i64;
-        let multipliers = vec![0x243F_6A88_85A3_08D3_i64, 0x1319_8A2E_0370_7345_i64, 0x0543_21AB_CDEF_1235_i64];
+        let multipliers = vec![
+            0x243F_6A88_85A3_08D3_i64,
+            0x1319_8A2E_0370_7345_i64,
+            0x0543_21AB_CDEF_1235_i64,
+        ];
         let head_vocab_sizes = vec![503i64, 509, 521, 523];
         let head_offsets = vec![0i64, 503, 1012, 1533];
 
@@ -377,9 +384,28 @@ mod tests {
         let sizes_arr = i64_slice_to_array(&head_vocab_sizes);
         let offsets_arr = i64_slice_to_array(&head_offsets);
 
-        let got = ngram_hash_rows(&history_arr, &mult_arr, &sizes_arr, &offsets_arr, 0, 3, 2, eos).unwrap();
+        let got = ngram_hash_rows(
+            &history_arr,
+            &mult_arr,
+            &sizes_arr,
+            &offsets_arr,
+            0,
+            3,
+            2,
+            eos,
+        )
+        .unwrap();
         got.eval();
-        let want = cpu_reference(&batch, &multipliers, &head_vocab_sizes, &head_offsets, 0, 3, 2, eos);
+        let want = cpu_reference(
+            &batch,
+            &multipliers,
+            &head_vocab_sizes,
+            &head_offsets,
+            0,
+            3,
+            2,
+            eos,
+        );
         assert_eq!(got.as_slice::<i32>(), want.as_slice());
     }
 }

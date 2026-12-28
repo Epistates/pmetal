@@ -662,7 +662,10 @@ mod tests {
         let mark = InProgress::begin_additive(&snap).unwrap();
         drop(mark);
         assert!(!snap.join(IN_PROGRESS_MARKER).exists());
-        assert_eq!(find_cached_model_in(root.path(), "o/m", None), Some(snap.clone()));
+        assert_eq!(
+            find_cached_model_in(root.path(), "o/m", None),
+            Some(snap.clone())
+        );
 
         // Finishing an additive single-file fetch into an already-incomplete
         // snapshot must NOT remove the existing `.pmetal-incomplete` marker.

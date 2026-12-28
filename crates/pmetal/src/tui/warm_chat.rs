@@ -286,7 +286,11 @@ async fn probe_models_ready(port: u16, api_key: &str) -> bool {
     }
     serde_json::from_slice::<serde_json::Value>(body_bytes)
         .ok()
-        .and_then(|v| v.get("data").and_then(|d| d.as_array()).map(|a| !a.is_empty()))
+        .and_then(|v| {
+            v.get("data")
+                .and_then(|d| d.as_array())
+                .map(|a| !a.is_empty())
+        })
         .unwrap_or(false)
 }
 
@@ -638,7 +642,8 @@ mod tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut req_buf = vec![0u8; 4096];
             let _ = sock.read(&mut req_buf).await.unwrap();
-            let full = "data: {\"choices\":[{\"delta\":{\"content\":\"café 🚀\"}}]}\n\ndata: [DONE]\n\n";
+            let full =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"café 🚀\"}}]}\n\ndata: [DONE]\n\n";
             let bytes = full.as_bytes();
             // Split right in the middle of the 4-byte UTF-8 sequence for 🚀.
             let split = full.find('🚀').unwrap() + 2;

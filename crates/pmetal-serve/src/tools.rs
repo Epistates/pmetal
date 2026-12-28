@@ -20,11 +20,11 @@
 use pmetal_data::chat_templates::{ChatTemplate, ChatTemplateType, ToolDefinition};
 use serde_json::{Map, Value};
 
-pub use crate::tool_stream::{IncrementalToolCallStream, IncrementalToolEvent, ToolFormat};
 use crate::tool_stream::{
     ArgPrefixState, Segment, ToolScanner, check_json_object_prefix, extract_live_call_parts,
     trailing_after_first_live_call,
 };
+pub use crate::tool_stream::{IncrementalToolCallStream, IncrementalToolEvent, ToolFormat};
 
 impl ToolFormat {
     /// The family whose calls this chat template renders and trains on, read
@@ -1670,7 +1670,9 @@ mod tests {
             serde_json::json!({"city": {"type": "string"}}),
         )]);
         let mut stream = ToolStream::new(ToolFormat::Hermes, tools).with_live_streaming(true);
-        let e1 = stream.push("Checking now.\n<tool_call>{\"name\":\"getWeather\",\"arguments\":{\"city\":\"San ");
+        let e1 = stream.push(
+            "Checking now.\n<tool_call>{\"name\":\"getWeather\",\"arguments\":{\"city\":\"San ",
+        );
         assert_eq!(e1[0], ToolEvent::Text("Checking now.".into()));
         assert!(
             matches!(&e1[1], ToolEvent::CallStart { index: 0, name } if name == "get_weather"),
@@ -1704,7 +1706,10 @@ mod tests {
         )]);
         // Bare JSON that does not match an offered tool must remain plain text.
         let mut bare = ToolStream::new(ToolFormat::Llama3, tools.clone()).with_live_streaming(true);
-        assert!(bare.push("{\"name\":\"Alice\",\"parameters\":{\"city\":\"Paris\"}}").is_empty());
+        assert!(
+            bare.push("{\"name\":\"Alice\",\"parameters\":{\"city\":\"Paris\"}}")
+                .is_empty()
+        );
         let fin = bare.finish();
         assert_eq!(
             fin,
@@ -1728,8 +1733,11 @@ mod tests {
 
         // Chained Llama 3 calls separated by `;` emit call 0 live and call 1 buffered.
         let mut llama = ToolStream::new(ToolFormat::Llama3, tools).with_live_streaming(true);
-        let l1 = llama.push("<|python_tag|>{\"name\":\"get_weather\",\"parameters\":{\"city\":\"SF\"");
-        assert!(l1.iter().any(|e| matches!(e, ToolEvent::CallStart { index: 0, name } if name == "get_weather")));
+        let l1 =
+            llama.push("<|python_tag|>{\"name\":\"get_weather\",\"parameters\":{\"city\":\"SF\"");
+        assert!(l1.iter().any(
+            |e| matches!(e, ToolEvent::CallStart { index: 0, name } if name == "get_weather")
+        ));
         let _ = llama.push("}};{\"name\":\"get_weather\",\"parameters\":{\"city\":\"NYC\"}}");
         let l_fin = llama.finish();
         assert!(l_fin.contains(&ToolEvent::CallEnd { index: 0 }));

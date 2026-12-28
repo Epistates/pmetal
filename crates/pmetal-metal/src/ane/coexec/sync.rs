@@ -218,7 +218,9 @@ impl CoExecSurface {
         match &self.buffer {
             CoExecBuffer::F32(buf) => buf,
             CoExecBuffer::F16(_) => {
-                panic!("CoExecSurface::metal_buffer called on f16 surface; use metal_buffer_f16 or raw_metal_buffer")
+                panic!(
+                    "CoExecSurface::metal_buffer called on f16 surface; use metal_buffer_f16 or raw_metal_buffer"
+                )
             }
         }
     }

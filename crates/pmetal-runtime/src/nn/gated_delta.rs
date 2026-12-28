@@ -756,7 +756,12 @@ fn gated_delta_chunk_ops_impl(
 ///
 /// Returns `(S_in, S_N)` where `S_in` has shape `[B, H, N, Dv, Dk]` containing
 /// `[S_0, S_1, ..., S_{N-1}]` and `S_N` has shape `[B, H, Dv, Dk]`.
-fn blelloch_affine_scan(s_init: &Array, m: &Array, b_term: &Array, eye_dk: &Array) -> (Array, Array) {
+fn blelloch_affine_scan(
+    s_init: &Array,
+    m: &Array,
+    b_term: &Array,
+    eye_dk: &Array,
+) -> (Array, Array) {
     let b = m.dim(0);
     let h = m.dim(1);
     let n = m.dim(2);

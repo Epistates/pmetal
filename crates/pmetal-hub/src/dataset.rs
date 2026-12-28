@@ -382,6 +382,12 @@ pub async fn download_dataset_file(
         )
         .await?;
     check_downloaded_async(&snapshot, &[planned], Some(&git_oids), options.verify).await?;
+    record_ref(
+        &options.hub.resolved_cache_dir(),
+        &repo,
+        options.revision.as_deref(),
+        &commit,
+    );
     in_progress.finish();
     Ok(snapshot.join(filename))
 }

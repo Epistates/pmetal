@@ -281,33 +281,27 @@ fn format_and_tokenize(
         match chat_template.apply_inference_with_kwargs(&messages, None, &kwargs) {
             Ok(formatted) => match tokenizer.encode(&formatted.text) {
                 Ok(encoded) if !encoded.is_empty() => encoded,
-                _ => tokenizer
-                    .encode_with_special_tokens(prompt)
-                    .map_err(|e| {
-                        (
-                            PMetalStatus::Internal,
-                            format!("failed to tokenize prompt: {e}"),
-                        )
-                    })?,
-            },
-            Err(_) => tokenizer
-                .encode_with_special_tokens(prompt)
-                .map_err(|e| {
+                _ => tokenizer.encode_with_special_tokens(prompt).map_err(|e| {
                     (
                         PMetalStatus::Internal,
                         format!("failed to tokenize prompt: {e}"),
                     )
                 })?,
-        }
-    } else {
-        tokenizer
-            .encode_with_special_tokens(prompt)
-            .map_err(|e| {
+            },
+            Err(_) => tokenizer.encode_with_special_tokens(prompt).map_err(|e| {
                 (
                     PMetalStatus::Internal,
                     format!("failed to tokenize prompt: {e}"),
                 )
-            })?
+            })?,
+        }
+    } else {
+        tokenizer.encode_with_special_tokens(prompt).map_err(|e| {
+            (
+                PMetalStatus::Internal,
+                format!("failed to tokenize prompt: {e}"),
+            )
+        })?
     };
 
     if ids.is_empty() {
@@ -349,6 +343,7 @@ pub extern "C" fn pmetal_last_error(buf: *mut c_char, cap: usize) -> usize {
     .unwrap_or(0)
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn pmetal_generate_options_init(options: *mut PMetalGenerateOptions) {
     if options.is_null() {
@@ -360,6 +355,7 @@ pub extern "C" fn pmetal_generate_options_init(options: *mut PMetalGenerateOptio
     }
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn pmetal_engine_create(
     model_path_utf8: *const c_char,
@@ -429,14 +425,15 @@ pub extern "C" fn pmetal_engine_create(
 #[unsafe(no_mangle)]
 pub extern "C" fn pmetal_engine_free(engine: *mut PMetalEngine) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(id) = handle_id_from_ptr(engine) {
-            if let Ok(mut guard) = table().lock() {
-                guard.engines.remove(&id);
-            }
+        if let Some(id) = handle_id_from_ptr(engine)
+            && let Ok(mut guard) = table().lock()
+        {
+            guard.engines.remove(&id);
         }
     }));
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn pmetal_session_create(
     engine: *mut PMetalEngine,
@@ -487,10 +484,10 @@ pub extern "C" fn pmetal_session_create(
 #[unsafe(no_mangle)]
 pub extern "C" fn pmetal_session_free(session: *mut PMetalSession) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(id) = handle_id_from_ptr(session) {
-            if let Ok(mut guard) = table().lock() {
-                guard.sessions.remove(&id);
-            }
+        if let Some(id) = handle_id_from_ptr(session)
+            && let Ok(mut guard) = table().lock()
+        {
+            guard.sessions.remove(&id);
         }
     }));
 }
@@ -512,6 +509,7 @@ fn is_cancelled(cancel_flag: *const i32) -> Result<bool, (PMetalStatus, String)>
     Ok(flag.load(Ordering::Acquire) != 0)
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 #[unsafe(no_mangle)]
 pub extern "C" fn pmetal_session_generate(
     session: *mut PMetalSession,
@@ -542,7 +540,9 @@ pub extern "C" fn pmetal_session_generate(
             if sz < min_size {
                 return Err((
                     PMetalStatus::InvalidArg,
-                    format!("options.struct_size too small: got {sz}, expected at least {min_size}"),
+                    format!(
+                        "options.struct_size too small: got {sz}, expected at least {min_size}"
+                    ),
                 ));
             }
             // SAFETY: `sz >= size_of::<PMetalGenerateOptions>()`, so reading
@@ -598,7 +598,14 @@ pub extern "C" fn pmetal_session_generate(
 
         #[cfg(feature = "native")]
         {
-            generate_native(&session_state.engine, &prompt, opts, cancel_flag, cb, user_data)
+            generate_native(
+                &session_state.engine,
+                &prompt,
+                opts,
+                cancel_flag,
+                cb,
+                user_data,
+            )
         }
     })
 }
@@ -660,34 +667,32 @@ fn generate_native(
     let mut cancelled = false;
     let mut cb_err: Option<(PMetalStatus, String)> = None;
 
-    let emit = |text: &str,
-                cancelled: &mut bool,
-                cb_err: &mut Option<(PMetalStatus, String)>|
-     -> bool {
-        if text.is_empty() {
-            return true;
-        }
-        match is_cancelled(cancel_flag) {
-            Ok(true) => {
+    let emit =
+        |text: &str, cancelled: &mut bool, cb_err: &mut Option<(PMetalStatus, String)>| -> bool {
+            if text.is_empty() {
+                return true;
+            }
+            match is_cancelled(cancel_flag) {
+                Ok(true) => {
+                    *cancelled = true;
+                    return false;
+                }
+                Err(e) => {
+                    *cb_err = Some(e);
+                    return false;
+                }
+                Ok(false) => {}
+            }
+            let bytes = text.as_bytes();
+            // SAFETY: `cb` is a valid function pointer passed by the caller, and
+            // `bytes` remains readable and immutable for the duration of the call.
+            let rc = unsafe { cb(bytes.as_ptr().cast::<c_char>(), bytes.len(), user_data) };
+            if rc != 0 {
                 *cancelled = true;
                 return false;
             }
-            Err(e) => {
-                *cb_err = Some(e);
-                return false;
-            }
-            Ok(false) => {}
-        }
-        let bytes = text.as_bytes();
-        // SAFETY: `cb` is a valid function pointer passed by the caller, and
-        // `bytes` remains readable and immutable for the duration of the call.
-        let rc = unsafe { cb(bytes.as_ptr().cast::<c_char>(), bytes.len(), user_data) };
-        if rc != 0 {
-            *cancelled = true;
-            return false;
-        }
-        true
-    };
+            true
+        };
 
     for token_id in &rx {
         match is_cancelled(cancel_flag) {
@@ -915,10 +920,8 @@ mod tests {
             fn new(prefix: &str) -> Self {
                 static COUNTER: AtomicUsize = AtomicUsize::new(0);
                 let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-                let path = std::env::temp_dir().join(format!(
-                    "{prefix}-{}-{n}",
-                    std::process::id()
-                ));
+                let path =
+                    std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
                 let _ = fs::remove_dir_all(&path);
                 fs::create_dir_all(&path).expect("create temp dir");
                 Self { path }
@@ -1066,7 +1069,11 @@ mod tests {
             let ones = vec![1.0f32; HIDDEN];
 
             let mut tensors = vec![
-                ("model.embed_tokens.weight".to_string(), vec![VOCAB, HIDDEN], embed),
+                (
+                    "model.embed_tokens.weight".to_string(),
+                    vec![VOCAB, HIDDEN],
+                    embed,
+                ),
                 ("model.norm.weight".to_string(), vec![HIDDEN], ones.clone()),
             ];
             for i in 0..LAYERS {
@@ -1130,11 +1137,7 @@ mod tests {
             flag_to_set: Option<(*const AtomicI32, usize)>,
         }
 
-        unsafe extern "C" fn collect_cb(
-            tok: *const c_char,
-            len: usize,
-            ud: *mut c_void,
-        ) -> i32 {
+        unsafe extern "C" fn collect_cb(tok: *const c_char, len: usize, ud: *mut c_void) -> i32 {
             let ctx = unsafe { &mut *ud.cast::<CollectCtx>() };
             let slice = unsafe { std::slice::from_raw_parts(tok.cast::<u8>(), len) };
             ctx.output.extend_from_slice(slice);
@@ -1177,12 +1180,8 @@ mod tests {
 
             // Load tiny synthetic Llama checkpoint.
             let model_path = CString::new(dir.path.to_str().unwrap()).unwrap();
-            let status = pmetal_engine_create(
-                model_path.as_ptr(),
-                &mut eng,
-                err.as_mut_ptr(),
-                err.len(),
-            );
+            let status =
+                pmetal_engine_create(model_path.as_ptr(), &mut eng, err.as_mut_ptr(), err.len());
             let err_msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
             assert_eq!(status, PMetalStatus::Ok, "engine create failed: {err_msg}");
             assert!(!eng.is_null());

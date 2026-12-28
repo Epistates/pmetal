@@ -667,8 +667,11 @@ impl ParamGroupOptimizer {
             for (k, g) in gradients {
                 if let Some(arr) = flat.get_mut(k.as_ref()) {
                     let class = self.classify_param(k);
-                    self.group_mut(class)
-                        .update_single(k, &g.as_dtype(f32_).multiply(&scale), arr)?;
+                    self.group_mut(class).update_single(
+                        k,
+                        &g.as_dtype(f32_).multiply(&scale),
+                        arr,
+                    )?;
                 }
             }
             return Ok(Some((loss_sum.multiply(&inv), norm_out)));

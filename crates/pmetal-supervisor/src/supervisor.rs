@@ -421,7 +421,11 @@ fn resolve_with_existing_prefix(path: &Path) -> Result<PathBuf, Error> {
 /// - When `output` is unset, refuse to truncate an existing regular file unless
 ///   its extension is `.jsonl`.
 fn prepare_log_file(file: &Path, output: Option<&Path>) -> Result<(), Error> {
-    if file.components().any(|c| matches!(c, std::path::Component::ParentDir)) && output.is_some() {
+    if file
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+        && output.is_some()
+    {
         return Err(Error::Io(format!(
             "refusing log file path {} containing '..' traversal",
             file.display()

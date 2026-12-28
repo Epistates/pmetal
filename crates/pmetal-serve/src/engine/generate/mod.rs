@@ -27,8 +27,7 @@ impl InferenceEngine {
             &ctx.active_adapter,
         )?;
         let multi_lora_active = state.adapters.is_multi_lora_active();
-        let effective_salt =
-            crate::adapters::effective_cache_salt(request.cache_salt, adapter_rev);
+        let effective_salt = crate::adapters::effective_cache_salt(request.cache_salt, adapter_rev);
         let lora_batch = multi_lora_active.then(|| {
             if adapter_id == 0 {
                 pmetal_runtime::compat::multi_lora::ActiveLoraBatch::all_base(1)

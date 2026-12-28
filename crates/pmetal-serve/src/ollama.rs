@@ -559,7 +559,9 @@ fn check_keep_alive_unload(
 ) -> Result<(), ServeError> {
     state.security.check_admin(headers)?;
     if let Some(caller) = auth
-        && !caller.scopes.contains(crate::auth_scope::ApiKeyScope::ADMIN)
+        && !caller
+            .scopes
+            .contains(crate::auth_scope::ApiKeyScope::ADMIN)
     {
         return Err(ServeError::Unauthorized(
             "Admin API key required to unload a model via keep_alive=0.".into(),
@@ -749,8 +751,14 @@ pub async fn generate_text(
         .set_cache_salt(state.derive_cache_salt(&headers, auth.as_ref()));
     let cache_why_slot = prepared.prompt.attach_cache_why();
     let prompt_tokens = prepared.prompt.input_ids.len();
-    let event_stream =
-        generate::start_choice(&state, &engine, &prepared.prompt, &prepared.params, None, false)?;
+    let event_stream = generate::start_choice(
+        &state,
+        &engine,
+        &prepared.prompt,
+        &prepared.params,
+        None,
+        false,
+    )?;
     let started = Instant::now();
 
     if !req.stream {
@@ -897,10 +905,7 @@ fn async_stream_ndjson(
                         }
                         continue;
                     }
-                    (
-                        OllamaStreamMode::Chat,
-                        ChoiceEvent::Piece(Piece::ToolCallEnd { index }),
-                    ) => {
+                    (OllamaStreamMode::Chat, ChoiceEvent::Piece(Piece::ToolCallEnd { index })) => {
                         let Some((name, arguments)) = in_flight_calls.remove(&index) else {
                             continue;
                         };
