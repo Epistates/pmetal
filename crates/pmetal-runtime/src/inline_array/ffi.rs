@@ -90,6 +90,15 @@ bridge_extern! {
         scale: f32,
         mode: *const std::ffi::c_char,
     );
+    pub(super) fn mlx_inline_sdpa_window(
+        dst: *mut RawBuf,
+        q: *const RawBuf,
+        k: *const RawBuf,
+        v: *const RawBuf,
+        scale: f32,
+        window_size: i32,
+        mode: *const std::ffi::c_char,
+    );
 
     pub(super) fn mlx_inline_split(
         input: *const RawBuf,
@@ -862,7 +871,7 @@ bridge_extern! {
     pub(super) fn mlx_inline_save_safetensors(
         path: *const std::ffi::c_char,
         keys: *const *const std::ffi::c_char,
-        arrays: *const RawBuf,
+        arrays: *const *const RawBuf,
         count: i32,
     );
 
@@ -914,6 +923,13 @@ bridge_extern! {
     pub(super) fn mlx_inline_data_ptr(
         a: *const RawBuf,
         out_ptr: *mut *const std::ffi::c_void,
+    ) -> i32;
+    pub(super) fn mlx_inline_metal_buffer_info(
+        a: *const RawBuf,
+        out_mtl_buffer: *mut *mut std::ffi::c_void,
+        out_host_ptr: *mut *mut std::ffi::c_void,
+        out_offset_bytes: *mut usize,
+        out_nbytes: *mut usize,
     ) -> i32;
     pub(super) fn mlx_inline_array_id(a: *const RawBuf) -> usize;
     pub(super) fn mlx_inline_stop_gradient(dst: *mut RawBuf, a: *const RawBuf);

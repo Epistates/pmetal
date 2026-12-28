@@ -34,6 +34,9 @@ void mlx_inline_cached_causal(mlx_inline_array* dst, const mlx_inline_array* que
 void mlx_inline_sdpa(mlx_inline_array* dst,
     const mlx_inline_array* q, const mlx_inline_array* k,
     const mlx_inline_array* v, float scale, const char* mask_mode);
+void mlx_inline_sdpa_window(mlx_inline_array* dst,
+    const mlx_inline_array* q, const mlx_inline_array* k,
+    const mlx_inline_array* v, float scale, int window_size, const char* mask_mode);
 void mlx_inline_sdpa_with_mask(mlx_inline_array* dst,
     const mlx_inline_array* q, const mlx_inline_array* k,
     const mlx_inline_array* v, float scale,

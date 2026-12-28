@@ -128,16 +128,33 @@ impl InlineArray {
     }
 
     pub fn sdpa(&self, k: &Self, v: &Self, scale: f32, mask_mode: &str) -> Self {
+        self.sdpa_with_window(k, v, scale, -1, mask_mode)
+    }
+
+    /// Scaled dot-product attention with MLX's fused sliding-window parameter.
+    ///
+    /// Pass `window_size <= 0` (e.g. `-1`) for full/unwindowed attention, or a
+    /// positive window size to restrict each query to the most recent
+    /// `window_size` keys inside the fused Metal kernel.
+    pub fn sdpa_with_window(
+        &self,
+        k: &Self,
+        v: &Self,
+        scale: f32,
+        window_size: i32,
+        mask_mode: &str,
+    ) -> Self {
         let c = std::ffi::CString::new(mask_mode)
             .expect("invariant: sdpa mask_mode must not contain NUL bytes");
         let mut dst = MaybeUninit::<RawBuf>::uninit();
         unsafe {
-            mlx_inline_sdpa(
+            mlx_inline_sdpa_window(
                 dst.as_mut_ptr(),
                 &self.raw,
                 &k.raw,
                 &v.raw,
                 scale,
+                window_size,
                 c.as_ptr(),
             );
             Self {

@@ -6,7 +6,7 @@
 //! - The exact `PMETAL_PLUGIN_ABI_V1` `#[repr(C)]` struct & symbol specification
 //!   alongside a generated C99 header ([`c_abi_header`]) so Rust, C, or Zig
 //!   extensions can compile native shared libraries (`.dylib` / `.so`).
-//! - Safe plugin manifest discovery & registration under `~/.pmetal/plugins/*/plugin.toml`
+//! - Safe plugin manifest discovery & registration under `~/.pmetal/plugins/*/plugin.json`
 //!   ([`PluginRegistry`]) and starter SDK crate scaffolding ([`scaffold_rust_plugin`]).
 
 use std::collections::BTreeMap;
@@ -36,8 +36,8 @@ pub enum PluginKind {
 pub struct PluginApiHeader {
     /// Must equal [`PMETAL_PLUGIN_ABI_V1`].
     pub abi_version: u32,
-    /// Component category.
-    pub kind: PluginKind,
+    /// Component category ([`PluginKind`] discriminant as `u32`).
+    pub kind: u32,
     /// Pointer to UTF-8 plugin name bytes.
     pub name_ptr: *const u8,
     /// Length of plugin name in bytes.
@@ -46,6 +46,18 @@ pub struct PluginApiHeader {
     pub version_ptr: *const u8,
     /// Length of plugin version in bytes.
     pub version_len: usize,
+}
+
+impl PluginApiHeader {
+    /// Decode `self.kind` into a typed [`PluginKind`], returning `None` if unknown.
+    pub const fn plugin_kind(&self) -> Option<PluginKind> {
+        match self.kind {
+            1 => Some(PluginKind::Architecture),
+            2 => Some(PluginKind::Quantization),
+            3 => Some(PluginKind::Sampler),
+            _ => None,
+        }
+    }
 }
 
 /// Binary descriptor for a custom quantization scheme plugin.
@@ -78,7 +90,7 @@ pub struct ArchPluginSpec {
     pub rms_norm_eps: f32,
 }
 
-/// Declarative plugin manifest (`plugin.toml` / `plugin.json`) stored in `~/.pmetal/plugins/<name>/`.
+/// Declarative plugin manifest (`plugin.json`) stored in `~/.pmetal/plugins/<name>/`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginManifest {
     /// Unique plugin identifier.
@@ -240,16 +252,22 @@ pub struct PluginHeader {{
 static NAME: &[u8] = b"{clean_name}";
 static VERSION: &[u8] = b"0.1.0";
 
+struct SyncHeader(PluginHeader);
+// SAFETY: NAME and VERSION are `'static` immutable byte slices and all fields
+// are plain integers or pointers into static immutable storage.
+unsafe impl Sync for SyncHeader {{}}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn pmetal_plugin_header() -> PluginHeader {{
-    PluginHeader {{
+pub extern "C" fn pmetal_plugin_header() -> *const PluginHeader {{
+    static HEADER: SyncHeader = SyncHeader(PluginHeader {{
         abi_version: PMETAL_PLUGIN_ABI_V1,
         kind: 2,
         name_ptr: NAME.as_ptr(),
         name_len: NAME.len(),
         version_ptr: VERSION.as_ptr(),
         version_len: VERSION.len(),
-    }}
+    }});
+    &HEADER.0
 }}
 "#
     );
@@ -283,7 +301,19 @@ mod tests {
         let plugin_dir = tmp.path().join("my-quant");
         scaffold_rust_plugin("my-quant", &plugin_dir).unwrap();
         assert!(plugin_dir.join("include/pmetal_plugin.h").is_file());
-        assert!(plugin_dir.join("src/lib.rs").is_file());
+        let lib_src = std::fs::read_to_string(plugin_dir.join("src/lib.rs")).unwrap();
+        assert!(lib_src.contains("-> *const PluginHeader"));
+        assert!(c_abi_header().contains("uint32_t kind;"));
+
+        let hdr = PluginApiHeader {
+            abi_version: PMETAL_PLUGIN_ABI_V1,
+            kind: PluginKind::Quantization as u32,
+            name_ptr: std::ptr::null(),
+            name_len: 0,
+            version_ptr: std::ptr::null(),
+            version_len: 0,
+        };
+        assert_eq!(hdr.plugin_kind(), Some(PluginKind::Quantization));
 
         let reg = PluginRegistry::discover(tmp.path());
         let list = reg.list();

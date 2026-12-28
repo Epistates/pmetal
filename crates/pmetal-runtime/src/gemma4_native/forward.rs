@@ -449,3 +449,32 @@ pub fn generate(
         on_token,
     )
 }
+
+/// Checked counterpart to [`generate`]: propagates async eval submission,
+/// initial eval, and token readback errors without emitting placeholder tokens.
+pub fn try_generate(
+    weights: &NativeWeights,
+    _config: &Gemma4Config,
+    cache: &mut NativeCache,
+    first_token: u32,
+    max_tokens: usize,
+    sampler: crate::decode::DecodeSampler,
+    on_token: &mut dyn FnMut(u32) -> bool,
+) -> crate::RuntimeResult<(Vec<u32>, Option<crate::decode::DecodeMetrics>)> {
+    let model_dtype = weights.model_dtype;
+    let reserve = max_tokens.min(i32::MAX as usize) as i32;
+    crate::native_common::generate::try_generate_pipelined(
+        "NATIVE-GEMMA4",
+        weights,
+        cache,
+        first_token,
+        max_tokens,
+        sampler,
+        move |cache| {
+            cache.eval_and_detach_states();
+            cache.reserve_decode_inputs(reserve, model_dtype);
+        },
+        forward_step,
+        on_token,
+    )
+}

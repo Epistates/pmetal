@@ -757,9 +757,13 @@ fn build_and_link() {
         println!("cargo:rustc-env=PMETAL_RUNTIME_MLX_KIND=external");
         PathBuf::from(mlx_dir)
     } else {
-        println!("cargo:rustc-link-lib=dylib=mlx");
-        #[cfg(target_os = "macos")]
-        emit_mlx_rpath(&mlx_lib_dir_built.display().to_string());
+        if mlx_builds_shared() {
+            println!("cargo:rustc-link-lib=dylib=mlx");
+            #[cfg(target_os = "macos")]
+            emit_mlx_rpath(&mlx_lib_dir_built.display().to_string());
+        } else {
+            println!("cargo:rustc-link-lib=static=mlx");
+        }
         println!("cargo:rustc-env=PMETAL_RUNTIME_MLX_KIND=bundled-upstream");
         mlx_lib_dir_built.clone()
     };
@@ -798,13 +802,15 @@ fn build_and_link() {
     }
 
     build
-        // MLX C++ headers (mlx/mlx.h)
-        .include(&mlx_include)
+        // MLX C++ headers (mlx/mlx.h) — mark as system headers so compiler
+        // warnings are suppressed for MLX internals while still surfacing
+        // diagnostics in PMetal's own cpp/bridge*.cpp sources.
+        .flag("-isystem")
+        .flag(mlx_include.to_string_lossy().as_ref())
         // pmetal_metallib_config.h, written by `write_metallib_config`
         .include(write_metallib_config(built_metallib.as_deref()))
         // bridge.h / bridge_internal.h live alongside the source files
         .include(manifest_dir.join("cpp"))
-        .flag("-w") // suppress warnings from MLX internals
         .flag("-flto=thin") // LTO matches Python's MLX pip wheel build
         .opt_level(3);
 
@@ -854,11 +860,7 @@ fn build_and_link() {
     }
 
     // ── Rerun triggers ──
-    for src in &bridge_sources {
-        println!("cargo:rerun-if-changed=cpp/{src}");
-    }
-    println!("cargo:rerun-if-changed=cpp/bridge.h");
-    println!("cargo:rerun-if-changed=cpp/bridge_internal.h");
+    emit_cpp_dir_reruns(&manifest_dir.join("cpp"));
     println!("cargo:rerun-if-changed=cmake/CMakeLists.txt");
     println!("cargo:rerun-if-env-changed=TOOLCHAINS");
     println!("cargo:rerun-if-env-changed=PMETAL_MLX_PREFIX");
@@ -869,6 +871,23 @@ fn build_and_link() {
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
     println!("cargo:rerun-if-env-changed=FETCHCONTENT_FULLY_DISCONNECTED");
     println!("cargo:rerun-if-env-changed=FETCHCONTENT_SOURCE_DIR_MLX");
+}
+
+/// Emit `cargo:rerun-if-changed` for every file under `dir` recursively
+/// (covering `cpp/`, `cpp/bridge/`, and any future subdirectories).
+fn emit_cpp_dir_reruns(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            emit_cpp_dir_reruns(&path);
+        } else {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
 }
 
 fn main() {

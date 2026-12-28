@@ -3,6 +3,7 @@
 use crate::InlineArray;
 use crate::native_common::generate::{
     clear_after_eval_and_detach, generate_pipelined, project_lm_head, run_benchmark_trial,
+    try_generate_pipelined,
 };
 
 use super::attention::attn_forward;
@@ -168,6 +169,29 @@ pub fn generate(
     generate_pipelined(
         "GPT-OSS",
         weights.model_dtype,
+        weights,
+        cache,
+        first_token,
+        max_tokens,
+        sampler,
+        prepare_generation_cache,
+        forward_step,
+        on_token,
+    )
+}
+
+/// Checked counterpart to [`generate`]: propagates async eval submission,
+/// initial eval, and token readback errors without emitting placeholder tokens.
+pub fn try_generate(
+    weights: &NativeWeights,
+    cache: &mut NativeCache,
+    first_token: u32,
+    max_tokens: usize,
+    sampler: crate::decode::DecodeSampler,
+    on_token: impl FnMut(u32) -> bool,
+) -> crate::RuntimeResult<(Vec<u32>, Option<crate::decode::DecodeMetrics>)> {
+    try_generate_pipelined(
+        "GPT-OSS",
         weights,
         cache,
         first_token,

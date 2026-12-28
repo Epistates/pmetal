@@ -91,6 +91,17 @@ pub(crate) fn prefill(
             "invalid packed GDN geometry or state precision".into(),
         ));
     }
+    if q.is_tracer()
+        || k.is_tracer()
+        || v.is_tracer()
+        || g.is_tracer()
+        || beta.is_tracer()
+        || state.is_tracer()
+    {
+        return Err(RuntimeError::CxxException(
+            "packed GDN Metal kernel does not support autograd tracers".into(),
+        ));
+    }
     static KERNEL: OnceLock<MetalKernel> = OnceLock::new();
     let kernel = KERNEL.get_or_init(|| {
         MetalKernel::new(

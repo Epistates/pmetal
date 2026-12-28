@@ -319,6 +319,19 @@ pub fn gdn_chunk_prefill(
         ));
     }
 
+    if q.is_tracer()
+        || k.is_tracer()
+        || v.is_tracer()
+        || g.is_tracer()
+        || beta.is_tracer()
+        || state.is_tracer()
+    {
+        return Err(RuntimeError::CxxException(
+            "gdn_chunk_prefill does not support autograd tracers; use gated_delta_ops fallback"
+                .to_string(),
+        ));
+    }
+
     let state_dtype = state.dtype();
     let k = if k.dtype() == in_dtype {
         k.clone()

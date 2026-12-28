@@ -39,7 +39,7 @@ pub use attention::{Gemma4LayerRope, gemma4_layer_rope};
 pub use cache::{LayerCache, NativeCache, SLIDING_SLACK, build_cache};
 pub use config::{Gemma4Config, Gemma4RopeConfig, Gemma4RopeLayerConfig, load_config};
 pub use forward::{
-    benchmark_trial, forward_step, forward_step_last, generate, prefill_first_token,
+    benchmark_trial, forward_step, forward_step_last, generate, prefill_first_token, try_generate,
 };
 pub use load::{
     Gemma4NativeLoadOptions, load_model, load_model_with_options, normalize_checkpoint_key,

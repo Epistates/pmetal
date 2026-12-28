@@ -3,11 +3,11 @@
 
 #include "bridge_internal.h"
 #include "mlx/io/load.h"
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <fcntl.h>
-#include <map>
 #include <memory>
 #include <numeric>
 #include <unistd.h>
@@ -15,32 +15,6 @@
 namespace {
 
 namespace mx = mlx::core;
-
-struct CachedCodebookKernel {
-    std::string source;
-    std::unique_ptr<mx::fast::CustomKernelFunction> fn;
-};
-
-mx::fast::CustomKernelFunction* get_codebook_kernel(
-    const char* name,
-    const std::vector<std::string>& in_names,
-    const std::vector<std::string>& out_names,
-    const char* source,
-    const char* header) {
-    static auto* mtx = new std::mutex;
-    static auto* cache = new std::map<std::string, CachedCodebookKernel>;
-    std::lock_guard<std::mutex> lock(*mtx);
-    auto it = cache->find(name);
-    if (it == cache->end()) {
-        CachedCodebookKernel k;
-        k.source = source;
-        k.fn = std::make_unique<mx::fast::CustomKernelFunction>(mx::fast::metal_kernel(
-            name, in_names, out_names, source, header,
-            /*ensure_row_contiguous=*/true, /*atomic_outputs=*/false));
-        it = cache->emplace(name, std::move(k)).first;
-    }
-    return it->second.fn.get();
-}
 
 mx::array codebook_dequant_ops(
     const mx::array& packed,
@@ -417,18 +391,22 @@ private:
 // `path` is used as given: MLX's own path overload appends ".safetensors" to
 // a name without it, which sent `x.tmp` to `x.tmp.safetensors`.
 void mlx_inline_save_safetensors(const char* path, const char** keys,
-                                  const mlx_inline_array* arrays, int count) {
+                                  const mlx_inline_array* const* arrays, int count) {
     BRIDGE_TRY_VOID("save_safetensors", {
         std::unordered_map<std::string, array> map;
         map.reserve(count);
         for (int i = 0; i < count; i++) {
-            if (!map.emplace(std::string(keys[i]), as_arr(&arrays[i])).second) {
+            if (!map.emplace(std::string(keys[i]), as_arr(arrays[i])).second) {
                 throw std::invalid_argument(
                     std::string("duplicate tensor name: ") + keys[i]);
             }
         }
+        static std::atomic<uint64_t> save_seq{0};
         const std::string final_path(path);
-        const std::string partial_path = final_path + ".partial";
+        const uint64_t seq = save_seq.fetch_add(1, std::memory_order_relaxed);
+        const std::string partial_path = final_path + ".partial."
+            + std::to_string(static_cast<unsigned long long>(::getpid())) + "."
+            + std::to_string(static_cast<unsigned long long>(seq));
         try {
             {
                 auto writer = std::make_shared<SyncedFileWriter>(partial_path);
@@ -1075,24 +1053,38 @@ int mlx_inline_codebook_linear_fused(
             return 0;
         }
 
-        auto* gemv_fn = get_codebook_kernel(
-            "pmetal_codebook_gemv_4bit",
-            {"x", "packed", "absmax", "table"},
-            {"out"},
-            gemv_source,
-            header);
-        auto* gemm_fn = get_codebook_kernel(
-            "pmetal_codebook_gemm_4bit",
-            {"x", "packed", "absmax", "table"},
-            {"out"},
-            gemm_source,
-            header);
-        auto* gemm_nt_fn = get_codebook_kernel(
-            "pmetal_codebook_gemm_4bit_nt",
-            {"dy", "packed", "absmax", "table"},
-            {"dx"},
-            gemm_nt_source,
-            header);
+        // Lock-free function-local static kernel handles (C++11 magic statics)
+        // avoid a global mutex + 3x std::map lookups on every linear call.
+        static mx::fast::CustomKernelFunction* const k_gemv_fn = new mx::fast::CustomKernelFunction(
+            mx::fast::metal_kernel(
+                "pmetal_codebook_gemv_4bit",
+                {"x", "packed", "absmax", "table"},
+                {"out"},
+                gemv_source,
+                header,
+                true,
+                false));
+        static mx::fast::CustomKernelFunction* const k_gemm_fn = new mx::fast::CustomKernelFunction(
+            mx::fast::metal_kernel(
+                "pmetal_codebook_gemm_4bit",
+                {"x", "packed", "absmax", "table"},
+                {"out"},
+                gemm_source,
+                header,
+                true,
+                false));
+        static mx::fast::CustomKernelFunction* const k_gemm_nt_fn = new mx::fast::CustomKernelFunction(
+            mx::fast::metal_kernel(
+                "pmetal_codebook_gemm_4bit_nt",
+                {"dy", "packed", "absmax", "table"},
+                {"dx"},
+                gemm_nt_source,
+                header,
+                true,
+                false));
+        auto* gemv_fn = k_gemv_fn;
+        auto* gemm_fn = k_gemm_fn;
+        auto* gemm_nt_fn = k_gemm_nt_fn;
 
         const std::vector<std::pair<std::string, mx::fast::TemplateArg>> tmpl_args = {
             {"T", mx::fast::TemplateArg(dt)},
@@ -1120,14 +1112,14 @@ int mlx_inline_codebook_linear_fused(
                     false,
                     {});
             } else {
-                const int grid_x = ((rows + 15) / 16) * 16;
-                const int grid_y = ((m + 15) / 16) * 16;
+                const int grid_x = ((rows + 15) / 16) * 32;
+                const int grid_y = (m + 15) / 16;
                 res = (*gemm_fn)(
                     {x2d, packed, absmax, table},
                     {mx::Shape{m, rows}},
                     {dt},
                     std::make_tuple(grid_x, grid_y, 1),
-                    std::make_tuple(16, 16, 1),
+                    std::make_tuple(32, 1, 1),
                     tmpl_args,
                     std::nullopt,
                     false,
@@ -1155,14 +1147,14 @@ int mlx_inline_codebook_linear_fused(
             array dy2d = (dy.ndim() == 2) ? dy : mx::reshape(dy, {m, rows});
             dy2d = (dy2d.dtype() == dt) ? dy2d : mx::astype(dy2d, dt);
 
-            const int grid_x = ((inp + 15) / 16) * 16;
-            const int grid_y = ((m + 15) / 16) * 16;
+            const int grid_x = ((inp + 15) / 16) * 32;
+            const int grid_y = (m + 15) / 16;
             auto res = (*gemm_nt_fn)(
                 {dy2d, packed, absmax, table},
                 {mx::Shape{m, inp}},
                 {dt},
                 std::make_tuple(grid_x, grid_y, 1),
-                std::make_tuple(16, 16, 1),
+                std::make_tuple(32, 1, 1),
                 tmpl_args,
                 std::nullopt,
                 false,

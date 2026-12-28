@@ -39,6 +39,12 @@ pub fn clear_after_eval_and_detach(eval_and_detach: impl FnOnce()) {
 
 /// Run the full pipelined generation loop (`prime_generation` followed by
 /// `generate_from_primed_sample`), short-circuiting cleanly on `max_tokens == 0`.
+///
+/// Unlike older versions, this checks for C++ runtime errors via
+/// [`try_generate_pipelined`] and [`crate::check_unobserved_error`] and stops
+/// early (logging the error) instead of streaming placeholder token `0`.
+/// Callers that need explicit `Result` propagation should call
+/// [`try_generate_pipelined`].
 #[allow(clippy::too_many_arguments)]
 pub fn generate_pipelined<W, C>(
     tag: &str,
@@ -47,37 +53,43 @@ pub fn generate_pipelined<W, C>(
     cache: &mut C,
     first_token: u32,
     max_tokens: usize,
-    mut sampler: DecodeSampler,
+    sampler: DecodeSampler,
     prepare_cache: impl FnMut(&mut C),
     mut forward_step: impl FnMut(&W, &InlineArray, &mut C) -> InlineArray,
     on_token: impl FnMut(u32) -> bool,
 ) -> (Vec<u32>, Option<DecodeMetrics>) {
+    let _ = model_dtype;
     if max_tokens == 0 {
         return (Vec::new(), None);
     }
-    let primed = crate::decode::prime_generation(
+    let mut collected = Vec::new();
+    let mut on_token = on_token;
+    let res = try_generate_pipelined(
         tag,
-        model_dtype,
         weights,
         cache,
         first_token,
-        &mut sampler,
-        true,
-        true,
-        prepare_cache,
-        &mut forward_step,
-    );
-    crate::decode::generate_from_primed_sample(
-        tag,
-        weights,
-        cache,
-        primed,
         max_tokens,
         sampler,
-        true,
-        on_token,
-        forward_step,
-    )
+        prepare_cache,
+        &mut forward_step,
+        |tok| {
+            collected.push(tok);
+            on_token(tok)
+        },
+    );
+    match res {
+        Ok(out) => {
+            if let Err(err) = crate::check_unobserved_error() {
+                tracing::error!(tag, error = %err, "unobserved runtime error during pipelined generation");
+            }
+            out
+        }
+        Err(err) => {
+            tracing::error!(tag, error = %err, "aborting pipelined generation on runtime error (refusing to emit placeholder token 0)");
+            (collected, None)
+        }
+    }
 }
 
 /// Checked counterpart to [`generate_pipelined`]: propagates async evaluation

@@ -78,6 +78,11 @@ pub fn hadamard_transform(x: &InlineArray, block_size: i32) -> RuntimeResult<Inl
         )));
     }
 
+    if x.is_tracer() {
+        return Err(RuntimeError::CxxException(
+            "hadamard_transform Metal kernel does not support autograd tracers".to_string(),
+        ));
+    }
     let dtype = x.dtype();
     if !matches!(dtype, Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16) {
         return Err(RuntimeError::CxxException(format!(

@@ -299,6 +299,7 @@ impl CompiledFn {
         if rc != 0 {
             return Err(check_last_error()
                 .err()
+                .or_else(|| crate::error::check_unobserved_error().err())
                 .unwrap_or(RuntimeError::CxxException(
                     "compile_call returned non-zero without setting the error channel".into(),
                 )));
@@ -306,12 +307,16 @@ impl CompiledFn {
 
         // SAFETY: the C++ side placement-new'd exactly `n_written` slots.
         let written = (n_written.max(0) as usize).min(outputs.len());
-        Ok(outputs[..written]
+        let materialized: Vec<InlineArray> = outputs[..written]
             .iter()
             .map(|slot| InlineArray {
                 raw: unsafe { slot.assume_init_read() },
             })
-            .collect())
+            .collect();
+        // Surface any unobserved bridge error raised inside the traced closure
+        // instead of returning Ok(placeholder).
+        crate::error::check_unobserved_error()?;
+        Ok(materialized)
     }
 
     /// Number of outputs this compiled closure can produce per call.
@@ -392,6 +397,22 @@ mod tests {
     fn rejects_zero_outputs_max() {
         let result = CompiledFn::new(0, true, |_| vec![]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn surfaces_closure_bridge_error_instead_of_placeholder() {
+        crate::error::clear_last_error();
+        let mut bad = CompiledFn::new(1, true, |inputs| {
+            // Trigger a bridge error inside the traced closure (shape mismatch).
+            let wrong = InlineArray::from_f32_slice(&[1.0, 2.0, 3.0], &[3]);
+            vec![crate::expect_runtime_errors(|| inputs[0].add(&wrong))]
+        })
+        .expect("compile wrapper should build");
+
+        let x = InlineArray::from_f32_slice(&[1.0, 2.0], &[2]);
+        let res = bad.call(&[&x]);
+        assert!(res.is_err(), "expected closure bridge error, got {res:?}");
+        crate::error::clear_last_error();
     }
 
     // Compile-time assertion: CompiledFn must not implement Send.
