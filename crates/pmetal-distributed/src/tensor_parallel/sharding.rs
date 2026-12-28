@@ -1,6 +1,7 @@
 //! Core sharding abstractions for tensor parallelism.
 
 use crate::expert_shard::expert_range;
+pub use pmetal_core::tensor_parallel::{ShardingDirective, ShardingPlan};
 use pmetal_runtime::compat::{Array, Exception};
 use std::collections::HashMap;
 
@@ -13,89 +14,6 @@ fn narrow(x: &Array, axis: i32, start: i32, len: i32) -> Result<Array, Exception
     let indices: Vec<i32> = (start..start + len).collect();
     let idx = Array::from_i32_slice(&indices);
     Ok(x.take_axis(&idx, axis))
-}
-
-/// Describes how a single weight tensor is distributed across ranks.
-#[derive(Debug, Clone)]
-pub enum ShardingDirective {
-    /// Column-shard (split output dimension).
-    ///
-    /// Weight shape becomes `[output/N, input]` on each rank.
-    /// Forward: `sum_gradients` barrier → local matmul → sharded output.
-    /// Used for: Q/K/V projections, gate/up projections.
-    AllToSharded {
-        /// Axis to split along (typically 0 for weight matrices).
-        axis: usize,
-    },
-
-    /// Row-shard (split input dimension).
-    ///
-    /// Weight shape becomes `[output, input/N]` on each rank.
-    /// Forward: local matmul → `all_sum` → replicated output.
-    /// Used for: O projection, down projection.
-    ShardedToAll {
-        /// Axis to split along (typically 1 for weight matrices).
-        axis: usize,
-    },
-
-    /// Fully replicated across all ranks (no sharding).
-    ///
-    /// Used for: embeddings, layer norms, bias terms.
-    Replicated,
-
-    /// Expert-level sharding for MoE layers.
-    ///
-    /// Splits the expert dimension: each rank holds `total_experts/N` experts.
-    /// Used for: routed expert gate/up/down projections.
-    ExpertSharded {
-        /// Total number of experts across all ranks.
-        total_experts: usize,
-    },
-}
-
-/// A complete sharding plan for an entire model.
-///
-/// Maps weight parameter names (e.g., `"model.layers.0.self_attn.q_proj.weight"`)
-/// to their sharding directives. Weights not in the plan are treated as
-/// [`ShardingDirective::Replicated`].
-#[derive(Debug, Clone, Default)]
-pub struct ShardingPlan {
-    /// Maps weight name → sharding directive.
-    pub directives: HashMap<String, ShardingDirective>,
-}
-
-impl ShardingPlan {
-    /// Create an empty sharding plan (all weights replicated).
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Add a directive for a weight parameter.
-    pub fn add(&mut self, name: impl Into<String>, directive: ShardingDirective) {
-        self.directives.insert(name.into(), directive);
-    }
-
-    /// Get the directive for a weight, defaulting to Replicated.
-    pub fn get(&self, name: &str) -> &ShardingDirective {
-        self.directives
-            .get(name)
-            .unwrap_or(&ShardingDirective::Replicated)
-    }
-
-    /// Total number of sharded weights in the plan.
-    pub fn num_sharded(&self) -> usize {
-        self.directives
-            .values()
-            .filter(|d| !matches!(d, ShardingDirective::Replicated))
-            .count()
-    }
-
-    /// Merge another plan into this one (other's directives take precedence).
-    pub fn merge(&mut self, other: &ShardingPlan) {
-        for (name, directive) in &other.directives {
-            self.directives.insert(name.clone(), directive.clone());
-        }
-    }
 }
 
 /// Slice a weight tensor according to its sharding directive.

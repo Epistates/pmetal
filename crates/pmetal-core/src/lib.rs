@@ -40,6 +40,7 @@ pub mod safetensors_index;
 pub mod scheduler;
 mod secrets;
 pub mod sync;
+pub mod tensor_parallel;
 mod training_info;
 mod traits;
 mod types;

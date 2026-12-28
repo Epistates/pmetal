@@ -459,12 +459,99 @@ impl PipelineGenerationLoop {
     }
 }
 
-/// Greedy argmax sampler applied to the **last sequence position** of a logit tensor.
+/// Nonce value reserved for multi-prompt KV-cache reset control frames.
 ///
-/// Expects `data` to be a flat, fp32 little-endian buffer of shape
-/// `[batch, seq_len, vocab_size]` (the canonical output of `lm_head`).
-/// Returns the index of the maximum logit at position `[0, seq_len-1, :]`.
-fn greedy_argmax_last_position(data: &[u8], shape: &[u32]) -> DistributedResult<u32> {
+/// Normal requests issued by [`PipelineStageRuntime::next_nonce`] start at `1`,
+/// so `0` unambiguously signals pipeline workers to reset per-request KV caches.
+pub const PIPELINE_RESET_NONCE: u64 = 0;
+
+/// Build a zero-payload control message that instructs downstream pipeline
+/// workers to reset their KV caches before a new prompt.
+#[must_use]
+pub fn pipeline_reset_message() -> ActivationMessage {
+    ActivationMessage {
+        nonce: PIPELINE_RESET_NONCE,
+        layer_id: u32::MAX,
+        shape: Vec::new(),
+        dtype: DtypeTag::Uint32,
+        data: Vec::new(),
+    }
+}
+
+/// Optional sampling configuration for the last pipeline stage.
+///
+/// When absent (`None`) or when `temperature <= 0.0`, decoding falls back to
+/// greedy argmax.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PipelineSamplingConfig {
+    /// Softmax temperature. Values `<= 0.0` select greedy argmax.
+    pub temperature: f32,
+    /// Nucleus (top-p) probability threshold in `(0.0, 1.0]`.
+    pub top_p: f32,
+    /// Optional seed for deterministic sampling.
+    pub seed: Option<u64>,
+}
+
+impl Default for PipelineSamplingConfig {
+    fn default() -> Self {
+        Self::greedy()
+    }
+}
+
+impl PipelineSamplingConfig {
+    /// Greedy (temperature 0) sampling configuration.
+    #[must_use]
+    pub const fn greedy() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: None,
+        }
+    }
+
+    /// Create a temperature + top-p sampling configuration.
+    #[must_use]
+    pub const fn new(temperature: f32, top_p: f32) -> Self {
+        Self {
+            temperature,
+            top_p,
+            seed: None,
+        }
+    }
+
+    /// Attach a deterministic seed for reproducible draws.
+    #[must_use]
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = Some(seed);
+        self
+    }
+}
+
+/// Minimal SplitMix64 PRNG for lightweight reproducible sampling without
+/// tying the API to a specific `rand::rngs` type across versions.
+struct SamplingRng(u64);
+
+impl SamplingRng {
+    fn new(seed: Option<u64>) -> Self {
+        Self(seed.unwrap_or_else(rand::random::<u64>))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform float in `[0.0, 1.0)`.
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) * (1.0 / ((1u32 << 24) as f32))
+    }
+}
+
+/// Extract the fp32 last-sequence-position logit slice from a flat buffer.
+fn last_position_logits<'a>(data: &'a [u8], shape: &[u32]) -> DistributedResult<&'a [u8]> {
     let Some(&vocab_size_u32) = shape.last() else {
         return Err(DistributedError::Protocol(
             "logit tensor has empty shape".into(),
@@ -478,7 +565,6 @@ fn greedy_argmax_last_position(data: &[u8], shape: &[u32]) -> DistributedResult<
         ));
     }
 
-    // Each f32 element is 4 bytes.
     if !data.len().is_multiple_of(4) {
         return Err(DistributedError::Protocol(format!(
             "logit data length {} is not a multiple of 4 (f32)",
@@ -494,10 +580,6 @@ fn greedy_argmax_last_position(data: &[u8], shape: &[u32]) -> DistributedResult<
         )));
     }
 
-    // Compute the byte offset of position `[0, seq_len - 1, :]`:
-    // - 1-D `[vocab]`: starts at 0.
-    // - 2-D `[seq_len, vocab]`: starts at `(seq_len - 1) * vocab`.
-    // - 3-D `[batch, seq_len, vocab]`: batch item 0's last token is `(seq_len - 1) * vocab`.
     let last_pos_elem = match shape {
         [_v] => 0usize,
         [seq_len, _v] | [_, seq_len, _v] => (*seq_len as usize).saturating_sub(1) * vocab_size,
@@ -511,7 +593,16 @@ fn greedy_argmax_last_position(data: &[u8], shape: &[u32]) -> DistributedResult<
             data.len()
         )));
     }
-    let last_pos_bytes = &data[last_pos_start..last_pos_end];
+    Ok(&data[last_pos_start..last_pos_end])
+}
+
+/// Greedy argmax sampler applied to the **last sequence position** of a logit tensor.
+///
+/// Expects `data` to be a flat, fp32 little-endian buffer of shape
+/// `[batch, seq_len, vocab_size]` (the canonical output of `lm_head`).
+/// Returns the index of the maximum logit at position `[0, seq_len-1, :]`.
+fn greedy_argmax_last_position(data: &[u8], shape: &[u32]) -> DistributedResult<u32> {
+    let last_pos_bytes = last_position_logits(data, shape)?;
 
     let mut best_idx: u32 = 0;
     let mut best_val: f32 = f32::NEG_INFINITY;
@@ -525,6 +616,87 @@ fn greedy_argmax_last_position(data: &[u8], shape: &[u32]) -> DistributedResult<
     }
 
     Ok(best_idx)
+}
+
+/// Sample a token from the **last sequence position** of an fp32 logit tensor.
+///
+/// Uses greedy argmax when `sampling` is `None` or `temperature <= 0.0`, and
+/// temperature-scaled nucleus (top-p) sampling otherwise.
+fn sample_last_position(
+    data: &[u8],
+    shape: &[u32],
+    sampling: Option<PipelineSamplingConfig>,
+    rng: &mut SamplingRng,
+) -> DistributedResult<u32> {
+    let Some(cfg) = sampling else {
+        return greedy_argmax_last_position(data, shape);
+    };
+    if !cfg.temperature.is_finite() || cfg.temperature <= 0.0 {
+        return greedy_argmax_last_position(data, shape);
+    }
+
+    let last_pos_bytes = last_position_logits(data, shape)?;
+    let inv_temp = 1.0 / cfg.temperature;
+    let mut scaled: Vec<(u32, f32)> = last_pos_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, chunk)| (i as u32, f32::from_le_bytes(*chunk) * inv_temp))
+        .collect();
+
+    let max_logit = scaled
+        .iter()
+        .map(|&(_, v)| v)
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max_logit.is_finite() {
+        return greedy_argmax_last_position(data, shape);
+    }
+
+    let mut prob_sum = 0.0f32;
+    for (_, v) in &mut scaled {
+        let p = (*v - max_logit).exp();
+        *v = p;
+        prob_sum += p;
+    }
+    if prob_sum <= 0.0 || !prob_sum.is_finite() {
+        return greedy_argmax_last_position(data, shape);
+    }
+    for (_, v) in &mut scaled {
+        *v /= prob_sum;
+    }
+
+    // Apply nucleus (top-p) filtering when requested.
+    let top_p = cfg.top_p.clamp(0.0, 1.0);
+    if top_p > 0.0 && top_p < 1.0 {
+        scaled.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        let mut cumulative = 0.0f32;
+        let mut keep = 0usize;
+        for &(_, p) in &scaled {
+            cumulative += p;
+            keep += 1;
+            if cumulative >= top_p {
+                break;
+            }
+        }
+        scaled.truncate(keep.max(1));
+        let kept_sum: f32 = scaled.iter().map(|&(_, p)| p).sum();
+        if kept_sum > 0.0 {
+            for (_, p) in &mut scaled {
+                *p /= kept_sum;
+            }
+        }
+    }
+
+    let target = rng.next_f32();
+    let mut acc = 0.0f32;
+    for &(idx, p) in &scaled {
+        acc += p;
+        if target < acc {
+            return Ok(idx);
+        }
+    }
+    Ok(scaled.last().map(|&(idx, _)| idx).unwrap_or(0))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -731,6 +903,9 @@ pub struct HybridJacclPpConfig {
     pub stop_tokens: Vec<u32>,
     /// Target vocabulary size used to validate sampled token IDs.
     pub vocab_size: u32,
+    /// Optional sampling config applied on the last pipeline stage.
+    /// When `None`, greedy argmax is used.
+    pub sampling: Option<PipelineSamplingConfig>,
 }
 
 impl HybridJacclPpConfig {
@@ -755,9 +930,17 @@ impl HybridJacclPpConfig {
             max_tokens,
             stop_tokens,
             vocab_size,
+            sampling: None,
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Configure optional last-stage sampling (temperature / top-p).
+    #[must_use]
+    pub const fn with_sampling(mut self, sampling: PipelineSamplingConfig) -> Self {
+        self.sampling = Some(sampling);
+        self
     }
 
     /// Validate rank/stage indices and group sizes.
@@ -862,16 +1045,31 @@ impl<E: PipelineStageExecutor> HybridJacclPpOrchestrator<E> {
     }
 
     /// Drive autoregressive generation from the **first stage** (or single-stage
-    /// node when `pp_stage_count == 1`).
+    /// node when `pp_stage_count == 1`), collecting all generated token IDs.
     ///
-    /// Runs `executor.forward_stage(&initial_activation)` on the prefill input,
-    /// routes hidden states across downstream pipeline stages, receives sampled
-    /// tokens from the last stage, and calls `executor.forward_next_token` for
-    /// each subsequent decode step until `max_tokens` or a stop token is hit.
+    /// Delegates to [`Self::run_prompt_streaming`] with a no-op callback.
     pub async fn run_prompt(
         &mut self,
         initial_activation: ActivationMessage,
     ) -> DistributedResult<Vec<u32>> {
+        self.run_prompt_streaming(initial_activation, |_| {}).await
+    }
+
+    /// Drive autoregressive generation from the **first stage** (or single-stage
+    /// node when `pp_stage_count == 1`), invoking `on_token` immediately as each
+    /// token is sampled/received.
+    ///
+    /// On multi-stage pipelines, sends a [`PIPELINE_RESET_NONCE`] control frame
+    /// to downstream stages before prefill so workers reset their KV caches
+    /// cleanly between consecutive prompts.
+    pub async fn run_prompt_streaming<F>(
+        &mut self,
+        initial_activation: ActivationMessage,
+        mut on_token: F,
+    ) -> DistributedResult<Vec<u32>>
+    where
+        F: FnMut(u32),
+    {
         self.config.validate()?;
         if !self.config.stage_config.is_first {
             return Err(DistributedError::Protocol(
@@ -885,12 +1083,29 @@ impl<E: PipelineStageExecutor> HybridJacclPpOrchestrator<E> {
             return Ok(generated);
         }
 
-        let mut current = self.executor.forward_stage(&initial_activation).await?;
         let is_single_stage = self.config.pp_stage_count == 1 || self.config.stage_config.is_last;
+        if !is_single_stage {
+            // Reset downstream KV caches so repeated prompts on the same worker
+            // loop do not leak prior sequence state.
+            let sender = self
+                .stage
+                .next_sender
+                .as_mut()
+                .ok_or_else(|| DistributedError::Protocol("no next stage to send to".into()))?;
+            send_activation(sender, &pipeline_reset_message()).await?;
+        }
+
+        let mut rng = SamplingRng::new(self.config.sampling.and_then(|s| s.seed));
+        let mut current = self.executor.forward_stage(&initial_activation).await?;
 
         for step in 0..self.config.max_tokens {
             let token = if is_single_stage {
-                let sampled = greedy_argmax_last_position(&current.data, &current.shape)?;
+                let sampled = sample_last_position(
+                    &current.data,
+                    &current.shape,
+                    self.config.sampling,
+                    &mut rng,
+                )?;
                 self.validate_token(sampled)?;
                 sampled
             } else {
@@ -913,6 +1128,7 @@ impl<E: PipelineStageExecutor> HybridJacclPpOrchestrator<E> {
             };
 
             generated.push(token);
+            on_token(token);
             if self.config.stop_tokens.contains(&token) || step + 1 >= self.config.max_tokens {
                 break;
             }
@@ -926,6 +1142,10 @@ impl<E: PipelineStageExecutor> HybridJacclPpOrchestrator<E> {
     /// Run a **middle or last stage** worker loop executing
     /// `executor.forward_stage` on every incoming activation until the upstream
     /// transport closes cleanly.
+    ///
+    /// Receiving a reset sentinel (`msg.nonce == PIPELINE_RESET_NONCE`) resets
+    /// this stage's KV cache and propagates the reset downstream on middle
+    /// stages without running a forward pass or emitting a token.
     pub async fn run_worker_loop(&mut self) -> DistributedResult<()> {
         self.config.validate()?;
         if self.config.stage_config.is_first {
@@ -934,6 +1154,7 @@ impl<E: PipelineStageExecutor> HybridJacclPpOrchestrator<E> {
             ));
         }
         let is_last = self.config.stage_config.is_last;
+        let mut rng = SamplingRng::new(self.config.sampling.and_then(|s| s.seed));
         self.executor.reset_kv_cache();
 
         loop {
@@ -948,10 +1169,21 @@ impl<E: PipelineStageExecutor> HybridJacclPpOrchestrator<E> {
                 }
                 Err(e) => return Err(e),
             };
+            if msg.nonce == PIPELINE_RESET_NONCE {
+                self.executor.reset_kv_cache();
+                if !is_last {
+                    let sender = self.stage.next_sender.as_mut().ok_or_else(|| {
+                        DistributedError::Protocol("no next stage to send to".into())
+                    })?;
+                    send_activation(sender, &pipeline_reset_message()).await?;
+                }
+                continue;
+            }
             let nonce = msg.nonce;
             let out = self.executor.forward_stage(&msg).await?;
             if is_last {
-                let token = greedy_argmax_last_position(&out.data, &out.shape)?;
+                let token =
+                    sample_last_position(&out.data, &out.shape, self.config.sampling, &mut rng)?;
                 self.validate_token(token)?;
                 self.stage
                     .send_result(&token.to_le_bytes(), &[1], nonce)
@@ -1223,6 +1455,130 @@ mod generation_tests {
                 8
             )
             .is_err()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_jaccl_pp_streaming_and_multi_prompt_worker_reset() {
+        use crate::transport::in_memory_channel;
+        let (tx01, rx01) = in_memory_channel(4);
+        let (res_tx, res_rx) = in_memory_channel(4);
+
+        let cfg0 = PipelineStageConfig::new(0, 2, 0..4);
+        let cfg1 = PipelineStageConfig::new(1, 2, 4..8);
+
+        let stage0 = PipelineStageRuntime::new(cfg0.clone(), Some(tx01), None, None, Some(res_rx));
+        let stage1 = PipelineStageRuntime::new(cfg1.clone(), None, Some(rx01), Some(res_tx), None);
+
+        let exec0 = ArithmeticStageExecutor {
+            cfg: cfg0.clone(),
+            vocab_size: 8,
+            offset: 1.0,
+            scale: 1.0,
+            steps: 0,
+        };
+        let exec1 = ArithmeticStageExecutor {
+            cfg: cfg1.clone(),
+            vocab_size: 8,
+            offset: 1.0,
+            scale: 1.0,
+            steps: 0,
+        };
+
+        let orch0_cfg = HybridJacclPpConfig::new(cfg0, 0, 1, 0, 2, 3, vec![], 8).unwrap();
+        let orch1_cfg = HybridJacclPpConfig::new(cfg1, 0, 1, 1, 2, 3, vec![], 8).unwrap();
+        let mut orch0 = HybridJacclPpOrchestrator::new(orch0_cfg, stage0, exec0);
+        let mut orch1 = HybridJacclPpOrchestrator::new(orch1_cfg, stage1, exec1);
+
+        let worker = tokio::spawn(async move {
+            orch1.run_worker_loop().await.expect("stage1 worker");
+            orch1.executor().steps
+        });
+
+        let init1 = ActivationMessage {
+            nonce: 0,
+            layer_id: 0,
+            shape: vec![1, 1, 1],
+            dtype: DtypeTag::Float32,
+            data: 0.0f32.to_le_bytes().to_vec(),
+        };
+        let mut streamed1 = Vec::new();
+        let tokens1 = orch0
+            .run_prompt_streaming(init1, |tok| streamed1.push(tok))
+            .await
+            .expect("prompt 1");
+        assert_eq!(tokens1, vec![2, 4, 6]);
+        assert_eq!(streamed1, tokens1);
+
+        // Second prompt on the same worker loop: worker receives PIPELINE_RESET_NONCE
+        // and resets `steps` back to 0 before executing the 3 steps of prompt 2.
+        let init2 = ActivationMessage {
+            nonce: 0,
+            layer_id: 0,
+            shape: vec![1, 1, 1],
+            dtype: DtypeTag::Float32,
+            data: 1.0f32.to_le_bytes().to_vec(),
+        };
+        let mut streamed2 = Vec::new();
+        let tokens2 = orch0
+            .run_prompt_streaming(init2, |tok| streamed2.push(tok))
+            .await
+            .expect("prompt 2");
+        assert_eq!(tokens2, vec![3, 5, 7]);
+        assert_eq!(streamed2, tokens2);
+        assert_eq!(orch0.executor().steps, 3);
+
+        drop(orch0);
+        assert_eq!(worker.await.unwrap(), 3);
+    }
+
+    #[test]
+    fn sample_last_position_respects_temperature_and_top_p() {
+        let logits: Vec<f32> = vec![-100.0, 10.0, -100.0, -100.0];
+        let data: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let shape = vec![1u32, 1, 4];
+
+        let mut rng = SamplingRng::new(Some(42));
+        assert_eq!(sample_last_position(&data, &shape, None, &mut rng).unwrap(), 1);
+        assert_eq!(
+            sample_last_position(
+                &data,
+                &shape,
+                Some(PipelineSamplingConfig::greedy()),
+                &mut rng
+            )
+            .unwrap(),
+            1
+        );
+        // Dominant logit still wins under temperature + top-p.
+        let cfg = PipelineSamplingConfig::new(0.8, 0.9).with_seed(123);
+        let mut rng2 = SamplingRng::new(cfg.seed);
+        assert_eq!(
+            sample_last_position(&data, &shape, Some(cfg), &mut rng2).unwrap(),
+            1
+        );
+
+        // Two equal logits with deterministic seed produce reproducible draws in {0, 2}.
+        let tied: Vec<f32> = vec![5.0, -100.0, 5.0, -100.0];
+        let tied_data: Vec<u8> = tied.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut a_rng = SamplingRng::new(Some(7));
+        let mut b_rng = SamplingRng::new(Some(7));
+        let a_draws: Vec<u32> = (0..16)
+            .map(|_| sample_last_position(&tied_data, &shape, Some(cfg), &mut a_rng).unwrap())
+            .collect();
+        let b_draws: Vec<u32> = (0..16)
+            .map(|_| sample_last_position(&tied_data, &shape, Some(cfg), &mut b_rng).unwrap())
+            .collect();
+        assert_eq!(a_draws, b_draws);
+        assert!(a_draws.iter().all(|&t| t == 0 || t == 2));
+        // top_p small enough to truncate to single highest-probability token.
+        let tight = PipelineSamplingConfig::new(1.0, 0.1).with_seed(99);
+        let peaked: Vec<f32> = vec![1.0, 3.0, 0.5, 0.0];
+        let peaked_data: Vec<u8> = peaked.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut tight_rng = SamplingRng::new(tight.seed);
+        assert_eq!(
+            sample_last_position(&peaked_data, &shape, Some(tight), &mut tight_rng).unwrap(),
+            1
         );
     }
 }

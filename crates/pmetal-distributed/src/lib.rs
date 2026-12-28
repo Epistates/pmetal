@@ -224,8 +224,9 @@ pub use namespace::{
 /// the underlying P2P transport.
 pub use peer::{Multiaddr, PeerId};
 pub use pipeline::{
-    HybridJacclPpConfig, HybridJacclPpOrchestrator, PipelineGenerationLoop, PipelineStageConfig,
-    PipelineStageExecutor, PipelineStageRuntime, StreamMultiplexer,
+    HybridJacclPpConfig, HybridJacclPpOrchestrator, PIPELINE_RESET_NONCE, PipelineGenerationLoop,
+    PipelineSamplingConfig, PipelineStageConfig, PipelineStageExecutor, PipelineStageRuntime,
+    StreamMultiplexer, pipeline_reset_message,
 };
 pub use rdma::{
     JacclLaunchEnv, JacclMeshMatrix, LocalRdmaCapabilities, RdmaCtlStatus, RdmaLink,

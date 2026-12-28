@@ -8,6 +8,8 @@ mod alphabet;
 pub use alphabet::{ByteAlphabet, byte_level_chars};
 pub(crate) mod engine;
 pub use engine::TokenizerEngine;
+mod incremental;
+pub use incremental::IncrementalDecoder;
 
 use pmetal_core::{PMetalError, Result};
 use pmetal_gguf::GgufContent;
