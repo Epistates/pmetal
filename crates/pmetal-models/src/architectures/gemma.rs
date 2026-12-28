@@ -765,6 +765,110 @@ impl GemmaModel {
         })
     }
 
+    /// Construct with 1-element placeholder parameters for low-peak-RAM loading.
+    pub fn new_for_loading(config: GemmaConfig) -> Result<Self, Exception> {
+        let embed_tokens = crate::common::placeholder_embedding();
+        let placeholder_gemma_norm = |eps: f32| GemmaRmsNorm {
+            weight: pmetal_runtime::compat::Param::new(Array::zeros_f32(&[1])),
+            eps,
+        };
+        let n_heads = config.num_attention_heads;
+        let n_kv_heads = config.num_kv_heads();
+        let head_dim = config.get_head_dim();
+        let scale = config.attention_scale();
+        let build_attn = |layer_idx: usize| -> Result<GemmaAttention, Exception> {
+            let is_local_attention = if config.is_gemma3 {
+                (layer_idx as i32 + 1) % config.sliding_window_pattern != 0
+            } else {
+                config.is_gemma2 && (layer_idx % 2 == 0)
+            };
+            let rotary = config.rotary(is_local_attention)?;
+            let (q_norm, k_norm) = if config.is_gemma3 {
+                (
+                    Some(placeholder_gemma_norm(config.rms_norm_eps)),
+                    Some(placeholder_gemma_norm(config.rms_norm_eps)),
+                )
+            } else {
+                (None, None)
+            };
+            Ok(GemmaAttention {
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                scale,
+                logit_softcapping: config.attn_logit_softcapping,
+                rotary,
+                layer_idx,
+                is_local_attention,
+                sliding_window: config.sliding_window,
+                q_proj: nn::Linear::placeholder(),
+                k_proj: nn::Linear::placeholder(),
+                v_proj: nn::Linear::placeholder(),
+                o_proj: nn::Linear::placeholder(),
+                q_norm,
+                k_norm,
+            })
+        };
+        let build_mlp = || GemmaMLP {
+            gate_proj: nn::Linear::placeholder(),
+            up_proj: nn::Linear::placeholder(),
+            down_proj: nn::Linear::placeholder(),
+            hidden_act: config.hidden_act.clone(),
+        };
+        let use_gemma2_layers = config.is_gemma2 || config.is_gemma3;
+        let layers = if use_gemma2_layers {
+            GemmaLayers {
+                gemma1: None,
+                gemma2: Some(
+                    (0..config.num_hidden_layers)
+                        .map(|i| {
+                            Ok(Gemma2DecoderLayer {
+                                self_attn: build_attn(i as usize)?,
+                                mlp: build_mlp(),
+                                input_layernorm: placeholder_gemma_norm(config.rms_norm_eps),
+                                post_attention_layernorm: placeholder_gemma_norm(
+                                    config.rms_norm_eps,
+                                ),
+                                pre_feedforward_layernorm: placeholder_gemma_norm(
+                                    config.rms_norm_eps,
+                                ),
+                                post_feedforward_layernorm: placeholder_gemma_norm(
+                                    config.rms_norm_eps,
+                                ),
+                            })
+                        })
+                        .collect::<Result<Vec<_>, Exception>>()?,
+                ),
+            }
+        } else {
+            GemmaLayers {
+                gemma1: Some(
+                    (0..config.num_hidden_layers)
+                        .map(|i| {
+                            Ok(GemmaDecoderLayer {
+                                self_attn: build_attn(i as usize)?,
+                                mlp: build_mlp(),
+                                input_layernorm: placeholder_gemma_norm(config.rms_norm_eps),
+                                post_attention_layernorm: placeholder_gemma_norm(
+                                    config.rms_norm_eps,
+                                ),
+                            })
+                        })
+                        .collect::<Result<Vec<_>, Exception>>()?,
+                ),
+                gemma2: None,
+            }
+        };
+        let norm = placeholder_gemma_norm(config.rms_norm_eps);
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            norm,
+            grad_checkpoint: false,
+        })
+    }
+
     impl_model_forwards!();
 
     /// Forward pass with optional hidden-state capture for DFlash
@@ -829,6 +933,12 @@ impl GemmaForCausalLM {
     /// Create a new Gemma model with LM head.
     pub fn new(config: GemmaConfig) -> Result<Self, Exception> {
         let model = GemmaModel::new(config)?;
+        Ok(Self { model })
+    }
+
+    /// Construct with placeholder weights for low-peak-RAM loading.
+    pub fn new_for_loading(config: GemmaConfig) -> Result<Self, Exception> {
+        let model = GemmaModel::new_for_loading(config)?;
         Ok(Self { model })
     }
 

@@ -779,7 +779,7 @@ impl Qwen4ExpIndexer {
 
     /// Pool `n` complete blocks of raw keys `[B, n·c, D]` into block keys
     /// `[B, n, D]`, rotating each block with the first token position in `starts`.
-    fn compress_at(&self, raw: &Array, starts: &[i32], n: i32) -> Result<Array, Exception> {
+    fn compress_at(&self, raw: &Array, starts: &Array, n: i32) -> Result<Array, Exception> {
         let b = raw.dim(0);
         let c = self.geometry.compress_ratio;
         let d = self.geometry.head_dim;
@@ -789,10 +789,9 @@ impl Qwen4ExpIndexer {
             .mean_axis(2, false)
             .as_dtype(raw.dtype().as_i32());
         let normed = self.k_layernorm.forward(&pooled);
-        let starts = Array::from_i32_slice(starts);
         let rotated = rope(
             &normed.reshape(&[b, 1, n, d]),
-            RopePositions::Explicit(&starts),
+            RopePositions::Explicit(starts),
             self.rope_dims,
             false,
             self.rope_base,
@@ -844,18 +843,13 @@ impl Qwen4ExpIndexer {
         let q = slice_last_to(&qk, n_heads * d).reshape(&[b, l, n_heads, d]);
         let raw_keys = slice_last_from(&qk, n_heads * d);
 
-        let pos_1d: Option<(Array, Vec<i32>)> = positions.map(|pos| {
+        let pos_1d: Option<Array> = positions.map(|pos| {
             let flat = if pos.ndim() == 2 {
                 slice_axis(pos, 0, 0, 1).reshape(&[-1])
             } else {
                 pos.reshape(&[-1])
             };
-            let contiguous = flat
-                .as_dtype(Dtype::Int32.as_i32())
-                .add(&Array::from_i32(0));
-            contiguous.eval();
-            let vec = contiguous.as_slice::<i32>().to_vec();
-            (contiguous, vec)
+            flat.as_dtype(Dtype::Int32.as_i32())
         });
 
         let (pending, mut blocks) = match &state {
@@ -877,19 +871,27 @@ impl Qwen4ExpIndexer {
         let completed = pending.dim(1) / c;
         if completed > 0 {
             let full = slice_axis(&pending, 1, 0, completed * c);
-            let starts: Vec<i32> = match &pos_1d {
-                Some((_, pos_vec)) if !pos_vec.is_empty() => (0..completed)
-                    .map(|j| {
-                        let tok_idx = j * c;
-                        if tok_idx >= prev_pending_len {
-                            let idx = (tok_idx - prev_pending_len) as usize;
-                            pos_vec[idx.min(pos_vec.len() - 1)]
-                        } else {
-                            pos_vec[0] - (prev_pending_len - tok_idx)
-                        }
-                    })
-                    .collect(),
-                _ => (first..first + completed).map(|j| j * c).collect(),
+            let starts: Array = match &pos_1d {
+                Some(pos_arr) if pos_arr.dim(0) > 0 => {
+                    let pos_len = pos_arr.dim(0);
+                    let tok_idx = ops::arange_n(completed).multiply(&Array::from_i32(c));
+                    let rel = tok_idx.subtract(&Array::from_i32(prev_pending_len));
+                    let clamped_idx = ops::minimum(
+                        &ops::maximum(&rel, &Array::from_i32(0)),
+                        &Array::from_i32(pos_len - 1),
+                    );
+                    let gathered = pos_arr.take_axis(&clamped_idx, 0);
+                    let pos0 = slice_axis(pos_arr, 0, 0, 1);
+                    let before_start = pos0.add(&rel);
+                    ops::r#where(
+                        &rel.greater_equal(&Array::from_i32(0)),
+                        &gathered,
+                        &before_start,
+                    )
+                }
+                _ => ops::arange_n(completed)
+                    .add(&Array::from_i32(first))
+                    .multiply(&Array::from_i32(c)),
             };
             let new_blocks = self.compress_at(&full, &starts, completed)?;
             blocks = Some(match blocks {
@@ -915,7 +917,7 @@ impl Qwen4ExpIndexer {
         // Scores [B, L, nb], f32 like the reference.
         let q = self.q_layernorm.forward(&q).transpose_axes(&[0, 2, 1, 3]);
         let rope_pos = match &pos_1d {
-            Some((arr, _)) => RopePositions::Explicit(arr),
+            Some(arr) => RopePositions::Explicit(arr),
             None => RopePositions::Offset(offset),
         };
         let q = rope(&q, rope_pos, self.rope_dims, false, self.rope_base, 1.0)?;
@@ -1449,6 +1451,63 @@ impl Qwen4ExpPle {
         })
     }
 
+    /// N-gram embeddings `[B, L, ple_embed_dim]` computed completely on GPU
+    /// for a resident table via `pmetal_qwen4_ngram_hash` (zero host readback).
+    fn embed_gpu(
+        &self,
+        input_ids: &Array,
+        context: Option<&mut MambaCacheEntry>,
+    ) -> Result<Array, Exception> {
+        let weight = self.ple_embedding.ngram_embedding.weight.value.as_ref().ok_or_else(|| {
+            Exception::custom("embed_gpu called on a PLE layer without a resident table")
+        })?;
+        let hash = &self.ple_embedding.hash;
+        let ctx_len = hash.ngram_size - 1;
+        let ids_2d = if input_ids.ndim() == 1 {
+            input_ids.reshape(&[1, -1])
+        } else {
+            input_ids.clone()
+        }
+        .as_dtype(Dtype::Int32.as_i32());
+        let batch = ids_2d.dim(0);
+        let seq = ids_2d.dim(1);
+
+        let prev_ctx = match context.as_ref().and_then(|c| c.conv_state.as_ref()) {
+            Some(state) if state.ndim() == 2 && state.dim(0) == batch && state.dim(1) == ctx_len as i32 => {
+                state.as_dtype(Dtype::Int32.as_i32())
+            }
+            _ => {
+                let fill = vec![hash.eos as i32; (batch as usize) * ctx_len];
+                Array::from_i32_slice_shaped(&fill, &[batch, ctx_len as i32])
+            }
+        };
+        let history = ops::concatenate_axis(&[&prev_ctx, &ids_2d], 1);
+        let multipliers = pmetal_runtime::ngram_hash_kernel::i64_slice_to_array(&hash.multipliers);
+        let head_vocab_sizes =
+            pmetal_runtime::ngram_hash_kernel::i64_slice_to_array(&hash.head_vocab_sizes);
+        let head_offsets =
+            pmetal_runtime::ngram_hash_kernel::i64_slice_to_array(&hash.head_offsets);
+        let rows = pmetal_runtime::ngram_hash_kernel::ngram_hash_rows(
+            &history,
+            &multipliers,
+            &head_vocab_sizes,
+            &head_offsets,
+            ctx_len as i32,
+            hash.ngram_size as i32,
+            hash.heads_per_ngram as i32,
+            hash.eos,
+        )?;
+        if let Some(entry) = context {
+            entry.conv_state = Some(slice_axis_from(&history, 1, seq));
+        }
+        let embedded = weight.take_axis(&rows.reshape(&[-1]), 0);
+        Ok(embedded.reshape(&[
+            batch,
+            seq,
+            hash.heads() as i32 * self.ple_embedding.ngram_embedding.dim,
+        ]))
+    }
+
     /// N-gram embeddings `[B, L, ple_embed_dim]` for `tokens` (one row of ids
     /// per batch entry), advancing the token context in `context`.
     fn embed(
@@ -1503,22 +1562,45 @@ impl Qwen4ExpPle {
         context: Option<&mut MambaCacheEntry>,
         conv_state: Option<&mut MambaCacheEntry>,
     ) -> Result<Array, Exception> {
+        let embeddings = self
+            .embed(tokens, context)?
+            .as_dtype(streams.dtype().as_i32());
+        self.project_and_conv(streams, &embeddings, conv_state)
+    }
+
+    /// GPU-native PLE contribution `[B, L, hc·H]` using `ngram_hash_rows`.
+    fn forward_gpu(
+        &self,
+        streams: &Array,
+        input_ids: &Array,
+        context: Option<&mut MambaCacheEntry>,
+        conv_state: Option<&mut MambaCacheEntry>,
+    ) -> Result<Array, Exception> {
+        let embeddings = self
+            .embed_gpu(input_ids, context)?
+            .as_dtype(streams.dtype().as_i32());
+        self.project_and_conv(streams, &embeddings, conv_state)
+    }
+
+    fn project_and_conv(
+        &self,
+        streams: &Array,
+        embeddings: &Array,
+        conv_state: Option<&mut MambaCacheEntry>,
+    ) -> Result<Array, Exception> {
         let b = streams.dim(0);
         let l = streams.dim(1);
         let hc = self.hc_count;
         let hidden = self.hidden_size;
-        let embeddings = self
-            .embed(tokens, context)?
-            .as_dtype(streams.dtype().as_i32());
 
         let grid = [b, l, hc, hidden];
         let key = self
             .norm_key
-            .forward(&self.key_proj.forward(&embeddings))
+            .forward(&self.key_proj.forward(embeddings))
             .reshape(&grid);
         let value = self
             .value_proj
-            .forward(&embeddings)
+            .forward(embeddings)
             .reshape(&[b, l, 1, hidden]);
         let query = self.norm_query.forward(streams).reshape(&grid);
         let gate = key
@@ -1614,13 +1696,25 @@ enum Qwen4AttentionBackend<'a> {
     },
 }
 
+enum PleExecution<'a> {
+    /// Resident table hashed directly on GPU via `ngram_hash_rows`.
+    ResidentGpu(&'a Array),
+    /// Disk-backed table rows prefetched in parallel before the layer loop.
+    PrefetchedDisk {
+        embeddings: HashMap<usize, Array>,
+        tokens: &'a [Vec<i64>],
+    },
+    /// Legacy CPU token rows fallback (used when no GPU or prefetch is provided).
+    Tokens(&'a [Vec<i64>]),
+}
+
 impl Qwen4ExpDecoderLayer {
     /// The layer's output streams.
     #[allow(clippy::too_many_arguments)]
     fn forward(
         &mut self,
         streams: &Array,
-        tokens: &[Vec<i64>],
+        ple_exec: &mut PleExecution<'_>,
         kv_cache: Option<&mut KVCache>,
         mamba_cache: Option<&mut MambaCache>,
         positions: Option<&Array>,
@@ -1631,7 +1725,7 @@ impl Qwen4ExpDecoderLayer {
     ) -> Result<Array, Exception> {
         self.forward_with_backend(
             streams,
-            tokens,
+            ple_exec,
             Qwen4AttentionBackend::Cache(kv_cache),
             mamba_cache,
             positions,
@@ -1646,7 +1740,7 @@ impl Qwen4ExpDecoderLayer {
     fn forward_with_backend(
         &mut self,
         streams: &Array,
-        tokens: &[Vec<i64>],
+        ple_exec: &mut PleExecution<'_>,
         backend: Qwen4AttentionBackend<'_>,
         mut mamba_cache: Option<&mut MambaCache>,
         positions: Option<&Array>,
@@ -1657,20 +1751,54 @@ impl Qwen4ExpDecoderLayer {
     ) -> Result<Array, Exception> {
         let mut h = streams.clone();
         if run_ple && let (Some(ple), Some(k)) = (&self.ple, self.ple_index) {
+            let run_ple_layer = |ple: &Qwen4ExpPle,
+                                 h: &Array,
+                                 ple_exec: &mut PleExecution<'_>,
+                                 context: Option<&mut MambaCacheEntry>,
+                                 conv: Option<&mut MambaCacheEntry>|
+             -> Result<Array, Exception> {
+                match ple_exec {
+                    PleExecution::ResidentGpu(input_ids)
+                        if ple.ple_embedding.ngram_embedding.disk.is_none() =>
+                    {
+                        ple.forward_gpu(h, input_ids, context, conv)
+                    }
+                    PleExecution::PrefetchedDisk { embeddings, tokens } => {
+                        if let Some(prefetched) = embeddings.remove(&k) {
+                            let cast = prefetched.as_dtype(h.dtype().as_i32());
+                            ple.project_and_conv(h, &cast, conv)
+                        } else {
+                            ple.forward(h, tokens, context, conv)
+                        }
+                    }
+                    PleExecution::Tokens(tokens) => ple.forward(h, tokens, context, conv),
+                    PleExecution::ResidentGpu(_) => Err(Exception::custom(
+                        "disk-backed PLE layer requires CPU prefetch execution path",
+                    )),
+                }
+            };
             let out = match mamba_cache.as_deref_mut() {
                 Some(cache) => {
+                    // For prefetched disk PLE layers, `prefetch_disk_ple` already
+                    // wrote the next token context into `cache[ple_tokens(k)]`.
                     let mut context = cache.get(layout.ple_tokens(k)).cloned().unwrap_or_default();
                     let conv = cache
                         .get_mut(layout.ple_conv(k))
                         .ok_or_else(|| Exception::custom("mamba cache has no PLE conv entry"))?;
-                    let out = ple.forward(&h, tokens, Some(&mut context), Some(conv))?;
-                    *cache
-                        .get_mut(layout.ple_tokens(k))
-                        .ok_or_else(|| Exception::custom("mamba cache has no PLE token entry"))? =
-                        context;
+                    let used_prefetched = matches!(
+                        ple_exec,
+                        PleExecution::PrefetchedDisk { embeddings, .. } if embeddings.contains_key(&k)
+                    );
+                    let out = run_ple_layer(ple, &h, ple_exec, Some(&mut context), Some(conv))?;
+                    if !used_prefetched {
+                        *cache
+                            .get_mut(layout.ple_tokens(k))
+                            .ok_or_else(|| Exception::custom("mamba cache has no PLE token entry"))? =
+                            context;
+                    }
                     out
                 }
-                None => ple.forward(&h, tokens, None, None)?,
+                None => run_ple_layer(ple, &h, ple_exec, None, None)?,
             };
             h = h.add(&out);
         }
@@ -1805,6 +1933,10 @@ pub struct Qwen4ExpModel {
     pub hc_count: i32,
     pub layout: Qwen4ExpCacheLayout,
     pub looped_depth: Option<crate::looped_depth::LoopedDepthRuntime>,
+    /// Per-sequence CPU mirror of PLE n-gram token context for disk-backed
+    /// tables, keyed by [`MambaCache::sequence_key`] so decoding never needs
+    /// `.eval()` readbacks on `conv_state`.
+    ple_context_mirror: Vec<(pmetal_cache::kv_cache::SequenceKey, HashMap<usize, Vec<i64>>)>,
 }
 impl_module_params!(Qwen4ExpModel; embed_tokens, layers, hyper_connection_mixer);
 
@@ -1827,7 +1959,189 @@ impl Qwen4ExpModel {
             hc_count: config.hc_count,
             layout: config.cache_layout(),
             looped_depth: None,
+            ple_context_mirror: Vec::new(),
         })
+    }
+
+    fn has_disk_ple(&self) -> bool {
+        self.layers.iter().any(|l| {
+            l.ple
+                .as_ref()
+                .is_some_and(|p| p.ple_embedding.ngram_embedding.disk.is_some())
+        })
+    }
+
+    /// Compute n-gram rows from the `sequence_key()`-keyed CPU context mirror
+    /// and prefetch all disk-backed PLE tables in parallel across threads.
+    fn prefetch_disk_ple(
+        &mut self,
+        tokens: &[Vec<i64>],
+        mut mamba_cache: Option<&mut MambaCache>,
+    ) -> Result<HashMap<usize, Array>, Exception> {
+        let batch = tokens.len();
+        let seq = tokens.first().map_or(0, Vec::len);
+        self.ple_context_mirror.retain(|(key, _)| key.is_live());
+
+        let mirror_map: Option<&mut HashMap<usize, Vec<i64>>> = if let Some(cache) =
+            mamba_cache.as_deref()
+        {
+            if let Some(pos) = self
+                .ple_context_mirror
+                .iter()
+                .position(|(key, _)| key.belongs_to(cache))
+            {
+                Some(&mut self.ple_context_mirror[pos].1)
+            } else {
+                self.ple_context_mirror
+                    .push((cache.sequence_key(), HashMap::new()));
+                self.ple_context_mirror.last_mut().map(|(_, map)| map)
+            }
+        } else {
+            None
+        };
+
+        struct GatherJob {
+            ple_index: usize,
+            disk: Arc<DiskNgramRows>,
+            rows: Vec<i32>,
+            out_dim: i32,
+        }
+        let mut jobs: Vec<GatherJob> = Vec::new();
+        let mut mirror_map = mirror_map;
+
+        for layer in &self.layers {
+            let (Some(ple), Some(k)) = (&layer.ple, layer.ple_index) else {
+                continue;
+            };
+            let Some(disk) = ple.ple_embedding.ngram_embedding.disk.as_ref() else {
+                continue;
+            };
+            let hash = &ple.ple_embedding.hash;
+            let ctx_len = hash.ngram_size - 1;
+            let expected = batch * ctx_len;
+
+            let previous: Vec<i64> = if let Some(map) = mirror_map.as_deref()
+                && let Some(cached) = map.get(&k)
+                && cached.len() == expected
+            {
+                cached.clone()
+            } else if let Some(cache) = mamba_cache.as_deref()
+                && let Some(state) = cache.get(self.layout.ple_tokens(k)).and_then(|e| e.conv_state.as_ref())
+            {
+                state.eval();
+                state
+                    .as_slice::<i32>()
+                    .iter()
+                    .map(|&t| i64::from(t))
+                    .collect()
+            } else {
+                vec![hash.eos; expected]
+            };
+
+            let mut rows = Vec::with_capacity(batch * seq * hash.heads());
+            let mut next_context = Vec::with_capacity(expected);
+            let mut next_context_i32 = Vec::with_capacity(expected);
+            for (row, ids) in tokens.iter().enumerate() {
+                let ctx = &previous[row * ctx_len..(row + 1) * ctx_len];
+                rows.extend(hash.rows_for(ctx, ids));
+                let history: Vec<i64> = ctx.iter().chain(ids).copied().collect();
+                for &t in &history[history.len() - ctx_len..] {
+                    next_context.push(t);
+                    next_context_i32.push(t as i32);
+                }
+            }
+
+            if let Some(cache) = mamba_cache.as_deref_mut()
+                && let Some(entry) = cache.get_mut(self.layout.ple_tokens(k))
+            {
+                entry.conv_state = Some(Array::from_i32_slice_shaped(
+                    &next_context_i32,
+                    &[batch as i32, ctx_len as i32],
+                ));
+            }
+            if let Some(map) = mirror_map.as_deref_mut() {
+                map.insert(k, next_context);
+            }
+
+            jobs.push(GatherJob {
+                ple_index: k,
+                disk: Arc::clone(disk),
+                rows,
+                out_dim: hash.heads() as i32 * ple.ple_embedding.ngram_embedding.dim,
+            });
+        }
+
+        if jobs.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let results: Vec<Result<(usize, Array), Exception>> = if jobs.len() == 1 {
+            let job = jobs.remove(0);
+            vec![job.disk.gather(&job.rows).map(|arr| {
+                (
+                    job.ple_index,
+                    arr.reshape(&[batch as i32, seq as i32, job.out_dim]),
+                )
+            })]
+        } else {
+            // Issue NVMe positional reads for all disk-backed PLE layers in
+            // parallel using pure `FileExt::read_at` (never touching MLX
+            // streams on worker threads), then materialize each `Array` on the
+            // calling thread.
+            std::thread::scope(|scope| {
+                for job in &jobs {
+                    let row_bytes = match job.disk.encoding {
+                        NgramRowEncoding::Bf16 | NgramRowEncoding::F16 => job.disk.dim * 2,
+                        NgramRowEncoding::F32 => job.disk.dim * 4,
+                        NgramRowEncoding::Fp8E4m3 { .. } => job.disk.dim,
+                        NgramRowEncoding::External { row_bytes } => row_bytes,
+                        NgramRowEncoding::MlxQuantized { bits, .. } => {
+                            ((job.disk.dim as u64 * bits as u64).div_ceil(32) * 4) as usize
+                        }
+                    };
+                    if row_bytes == 0 || job.disk.ranges.is_empty() {
+                        continue;
+                    }
+                    let rows_ref = &job.rows;
+                    let ranges_ref = &job.disk.ranges;
+                    scope.spawn(move || {
+                        let mut scratch = vec![0u8; row_bytes];
+                        let mut seen = HashSet::with_capacity(rows_ref.len());
+                        for &raw_id in rows_ref {
+                            if raw_id < 0 || !seen.insert(raw_id) {
+                                continue;
+                            }
+                            let mut rem = raw_id as u64;
+                            for range in ranges_ref {
+                                if rem < range.rows {
+                                    let offset =
+                                        range.start.saturating_add(rem.saturating_mul(row_bytes as u64));
+                                    let _ = range.file.read_at(&mut scratch, offset);
+                                    break;
+                                }
+                                rem -= range.rows;
+                            }
+                        }
+                    });
+                }
+            });
+            jobs.into_iter()
+                .map(|job| {
+                    let arr = job.disk.gather(&job.rows)?;
+                    Ok((
+                        job.ple_index,
+                        arr.reshape(&[batch as i32, seq as i32, job.out_dim]),
+                    ))
+                })
+                .collect()
+        };
+
+        let mut out = HashMap::with_capacity(results.len());
+        for res in results {
+            let (k, arr) = res?;
+            out.insert(k, arr);
+        }
+        Ok(out)
     }
 
     /// Hidden states `[B, L, H]` after the final mix (what the LM head reads).
@@ -1999,10 +2313,27 @@ impl Qwen4ExpModel {
         history_id: u64,
     ) -> Result<Array, Exception> {
         self.validate_mamba_cache(Some(mamba_cache))?;
-        let tokens = if self.layers.iter().any(|l| l.ple.is_some()) {
+        let has_ple = self.layers.iter().any(|l| l.ple.is_some());
+        let has_disk_ple = self.has_disk_ple();
+        let tokens = if has_disk_ple {
             token_rows(input_ids)
         } else {
             Vec::new()
+        };
+        let prefetched = if has_disk_ple {
+            self.prefetch_disk_ple(&tokens, Some(mamba_cache))?
+        } else {
+            HashMap::new()
+        };
+        let mut ple_exec = if !has_ple {
+            PleExecution::Tokens(&tokens)
+        } else if has_disk_ple {
+            PleExecution::PrefetchedDisk {
+                embeddings: prefetched,
+                tokens: &tokens,
+            }
+        } else {
+            PleExecution::ResidentGpu(input_ids)
         };
         let embedded = self.embed_tokens.forward(input_ids);
         let mut h = embedded.tile(&[1, 1, self.hc_count]);
@@ -2022,7 +2353,7 @@ impl Qwen4ExpModel {
             {
                 h = layer.forward_with_backend(
                     &h,
-                    &tokens,
+                    &mut ple_exec,
                     Qwen4AttentionBackend::SparseOffload { store, history_id },
                     Some(mamba_cache),
                     None,
@@ -2066,7 +2397,7 @@ impl Qwen4ExpModel {
                     let mamba_slot = rt.config.mamba_slot(layer_idx, pass, base_entries);
                     h = layer.forward_with_backend(
                         &h,
-                        &tokens,
+                        &mut ple_exec,
                         Qwen4AttentionBackend::SparseOffload { store, history_id },
                         Some(mamba_cache),
                         repeat_positions.as_ref(),
@@ -2085,7 +2416,7 @@ impl Qwen4ExpModel {
             {
                 h = layer.forward_with_backend(
                     &h,
-                    &tokens,
+                    &mut ple_exec,
                     Qwen4AttentionBackend::SparseOffload { store, history_id },
                     Some(mamba_cache),
                     None,
@@ -2100,7 +2431,7 @@ impl Qwen4ExpModel {
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
             h = layer.forward_with_backend(
                 &h,
-                &tokens,
+                &mut ple_exec,
                 Qwen4AttentionBackend::SparseOffload { store, history_id },
                 Some(mamba_cache),
                 None,
@@ -2166,10 +2497,27 @@ impl Qwen4ExpModel {
         }
         self.validate_mamba_cache(mamba_cache.as_deref())?;
 
-        let tokens = if self.layers.iter().any(|l| l.ple.is_some()) {
+        let has_ple = self.layers.iter().any(|l| l.ple.is_some());
+        let has_disk_ple = self.has_disk_ple();
+        let tokens = if has_disk_ple {
             token_rows(input_ids)
         } else {
             Vec::new()
+        };
+        let prefetched = if has_disk_ple {
+            self.prefetch_disk_ple(&tokens, mamba_cache.as_deref_mut())?
+        } else {
+            HashMap::new()
+        };
+        let mut ple_exec = if !has_ple {
+            PleExecution::Tokens(&tokens)
+        } else if has_disk_ple {
+            PleExecution::PrefetchedDisk {
+                embeddings: prefetched,
+                tokens: &tokens,
+            }
+        } else {
+            PleExecution::ResidentGpu(input_ids)
         };
         let mut h = embedded.tile(&[1, 1, self.hc_count]);
         let layout = self.layout;
@@ -2189,7 +2537,7 @@ impl Qwen4ExpModel {
             {
                 h = layer.forward(
                     &h,
-                    &tokens,
+                    &mut ple_exec,
                     kv_cache.as_deref_mut(),
                     mamba_cache.as_deref_mut(),
                     positions,
@@ -2241,7 +2589,7 @@ impl Qwen4ExpModel {
                     let mamba_slot = rt.config.mamba_slot(layer_idx, pass, base_entries);
                     h = layer.forward(
                         &h,
-                        &tokens,
+                        &mut ple_exec,
                         kv_cache.as_deref_mut(),
                         mamba_cache.as_deref_mut(),
                         eff_pos,
@@ -2265,7 +2613,7 @@ impl Qwen4ExpModel {
             {
                 h = layer.forward(
                     &h,
-                    &tokens,
+                    &mut ple_exec,
                     kv_cache.as_deref_mut(),
                     mamba_cache.as_deref_mut(),
                     positions,
@@ -2285,7 +2633,7 @@ impl Qwen4ExpModel {
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
             h = layer.forward(
                 &h,
-                &tokens,
+                &mut ple_exec,
                 kv_cache.as_deref_mut(),
                 mamba_cache.as_deref_mut(),
                 positions,

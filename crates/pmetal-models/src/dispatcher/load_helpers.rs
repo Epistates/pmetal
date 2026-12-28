@@ -41,6 +41,8 @@ pub struct DynamicModelLoadOptions {
     /// Optional in-situ quantization mode applied after loading weights
     /// (`off`, `q4`, `q6`, `q8`, `mxfp4`, `nvfp4`, `dynamic-q4`, `dynamic-q8`, `auto`).
     pub isq: crate::isq::IsqMode,
+    /// Optional explicit working-set budget in bytes for `IsqMode::Auto`.
+    pub isq_working_set_bytes: Option<u64>,
 }
 
 pub(super) fn eval_module_parameters_batched(
@@ -106,14 +108,27 @@ pub(super) fn load_qwen_dense_or_vl<M>(
     model_dir: &Path,
     options: &DynamicModelLoadOptions,
     has_vision: bool,
-) -> Result<(), Exception>
+    output_projection_path: Option<String>,
+) -> Result<Option<crate::isq::IsqReport>, Exception>
 where
     M: ModuleParametersExt + pmetal_runtime::compat::VisitLinears,
 {
     let mut policy = arch.load_policy().keeping_quantized(options.keep_quantized);
     if !has_vision {
-        return load_generic_weights_with(model, model_dir, &policy)
+        if options.isq.is_active() {
+            return crate::loader::load_generic_weights_streaming_isq(
+                model,
+                model_dir,
+                &policy,
+                options.isq,
+                options.isq_working_set_bytes,
+                output_projection_path,
+            )
             .map_err(|e| Exception::custom(e.to_string()));
+        }
+        load_generic_weights_with(model, model_dir, &policy)
+            .map_err(|e| Exception::custom(e.to_string()))?;
+        return Ok(None);
     }
     for pat in [
         "visual.*",
@@ -133,7 +148,8 @@ where
             .filter_map(|(k, v)| qwen_vl_text_key(&k).map(|nk| (nk, v)))
             .collect())
     })
-    .map_err(|e| Exception::custom(e.to_string()))
+    .map_err(|e| Exception::custom(e.to_string()))?;
+    Ok(None)
 }
 
 pub(super) fn load_with_stacked_experts_filtered<M: ModuleParametersExt + VisitLinears>(

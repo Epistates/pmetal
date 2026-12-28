@@ -26,6 +26,15 @@ impl DynamicModel {
         model_dir: impl AsRef<Path>,
         options: DynamicModelLoadOptions,
     ) -> Result<Self, Exception> {
+        Self::load_with_options_and_report(model_dir, options).map(|(model, _)| model)
+    }
+
+    /// Load a model from a directory, also returning the [`IsqReport`](crate::isq::IsqReport)
+    /// when in-situ quantization (streaming or post-load) ran.
+    pub fn load_with_options_and_report(
+        model_dir: impl AsRef<Path>,
+        options: DynamicModelLoadOptions,
+    ) -> Result<(Self, Option<crate::isq::IsqReport>), Exception> {
         let model_dir = model_dir.as_ref();
 
         // GGUF checkpoints carry their config in metadata, not a config.json.
@@ -33,7 +42,8 @@ impl DynamicModel {
         // routes to the GGUF loader. `WeightFormat::detect` prefers safetensors
         // when both are present, so canonical HF dirs fall through unchanged.
         if matches!(WeightFormat::detect(model_dir), Some(WeightFormat::Gguf)) {
-            return Self::load_gguf(model_dir, options);
+            let model = Self::load_gguf(model_dir, options)?;
+            return Ok((model, None));
         }
 
         let config_path = model_dir.join("config.json");
@@ -61,14 +71,17 @@ impl DynamicModel {
         let moe_routing = options.moe_routing;
         let looped_depth = options.looped_depth.clone();
         let isq = options.isq;
+        let isq_working_set_bytes = options.isq_working_set_bytes;
+        let mut streamed_isq_report: Option<crate::isq::IsqReport> = None;
         let mut model: Self = match arch {
             ModelArchitecture::Llama => simple_load!(
                 LlamaConfig,
-                LlamaForCausalLM::new,
+                LlamaForCausalLM::new_for_loading,
                 &config_content,
                 model_dir,
                 Llama,
-                options
+                options,
+                streamed_isq_report
             ),
             ModelArchitecture::Llama4 => {
                 let effective = unwrap_text_config(&config_content)?;
@@ -114,8 +127,16 @@ impl DynamicModel {
                 let effective = unwrap_text_config(&config_content)?;
                 let config: Qwen2Config =
                     json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
-                let mut model = Qwen2ForCausalLM::new(config)?;
-                load_qwen_dense_or_vl(arch, &mut model, model_dir, &options, has_vision)?;
+                let mut model = Qwen2ForCausalLM::new_for_loading(config)?;
+                let out_path = model.lm_head.as_ref().map(|_| "lm_head".to_string());
+                streamed_isq_report = load_qwen_dense_or_vl(
+                    arch,
+                    &mut model,
+                    model_dir,
+                    &options,
+                    has_vision,
+                    out_path,
+                )?;
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Qwen2(model))
             }
@@ -125,7 +146,15 @@ impl DynamicModel {
                 let config: Qwen3Config =
                     json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
                 let mut model = Qwen3ForCausalLM::new_for_loading(config)?;
-                load_qwen_dense_or_vl(arch, &mut model, model_dir, &options, has_vision)?;
+                let out_path = model.lm_head.as_ref().map(|_| "lm_head".to_string());
+                streamed_isq_report = load_qwen_dense_or_vl(
+                    arch,
+                    &mut model,
+                    model_dir,
+                    &options,
+                    has_vision,
+                    out_path,
+                )?;
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Qwen3(model))
             }
@@ -319,11 +348,12 @@ impl DynamicModel {
             }
             ModelArchitecture::Mistral => simple_load!(
                 MistralConfig,
-                MistralForCausalLM::new,
+                MistralForCausalLM::new_for_loading,
                 &config_content,
                 model_dir,
                 Mistral,
-                options
+                options,
+                streamed_isq_report
             ),
             // Phi cannot use `simple_load!`: Phi-3 fuses q/k/v into a single
             // `self_attn.qkv_proj`, which the generic name-matching loader has
@@ -383,11 +413,12 @@ impl DynamicModel {
             }
             ModelArchitecture::Cohere => simple_load!(
                 CohereConfig,
-                CohereForCausalLM::new,
+                CohereForCausalLM::new_for_loading,
                 &config_content,
                 model_dir,
                 Cohere,
-                options
+                options,
+                streamed_isq_report
             ),
             // All of the checkpoint or none of it: see `load_granite_weights`.
             ModelArchitecture::Granite => {
@@ -544,7 +575,8 @@ impl DynamicModel {
                 &config_content,
                 model_dir,
                 Nanbeige,
-                options
+                options,
+                streamed_isq_report
             ),
             ModelArchitecture::Lfm3 => {
                 let config: Lfm3Config = json5::from_str(&config_content)
@@ -936,8 +968,22 @@ impl DynamicModel {
         if let Some(loop_cfg) = looped_depth {
             model.set_looped_depth(loop_cfg)?;
         }
-        if isq.is_active() {
-            let report = crate::isq::apply_isq(&mut model, isq, None)?;
+        let final_report = if let Some(report) = streamed_isq_report {
+            if report.requested_mode.is_active() {
+                tracing::info!(
+                    requested = %report.requested_mode,
+                    resolved = %report.resolved_mode,
+                    quantized_layers = report.quantized_layers,
+                    protected_layers = report.protected_layers,
+                    skipped_layers = report.skipped_layers,
+                    bytes_before = report.bytes_before,
+                    bytes_after = report.bytes_after,
+                    "Applied streaming in-situ quantization"
+                );
+            }
+            Some(report)
+        } else if isq.is_active() {
+            let report = crate::isq::apply_isq(&mut model, isq, isq_working_set_bytes)?;
             tracing::info!(
                 requested = %report.requested_mode,
                 resolved = %report.resolved_mode,
@@ -948,7 +994,278 @@ impl DynamicModel {
                 bytes_after = report.bytes_after,
                 "Applied in-situ quantization"
             );
+            Some(report)
+        } else {
+            None
+        };
+        Ok((model, final_report))
+    }
+
+    /// Load only a contiguous `layer_range` of decoder layers (plus optional
+    /// embeddings and final norm/head) for pipeline-parallel stages.
+    ///
+    /// When `load_head` is true and the checkpoint ties word embeddings
+    /// (`tie_word_embeddings = true`), embeddings are loaded automatically
+    /// (`effective_load_embed = load_embed || (load_head && tied_embeddings)`)
+    /// so [`apply_final_norm_and_head`](Self::apply_final_norm_and_head) works.
+    pub fn load_layer_range(
+        model_dir: impl AsRef<Path>,
+        layer_range: std::ops::Range<usize>,
+        load_embed: bool,
+        load_head: bool,
+        options: DynamicModelLoadOptions,
+    ) -> Result<Self, Exception> {
+        let model_dir = model_dir.as_ref();
+        let config_path = model_dir.join("config.json");
+        if !config_path.exists() {
+            return Err(Exception::custom(format!(
+                "Config file not found: {:?}",
+                config_path
+            )));
         }
-        Ok(model)
+        let config_content = std::fs::read_to_string(&config_path)
+            .map_err(|e| Exception::custom(e.to_string()))?;
+        let arch = resolve_architecture(&config_content)?;
+        let effective = unwrap_text_config(&config_content)?;
+
+        let keep_key = |key: &str,
+                        total_layers: usize,
+                        effective_load_embed: bool,
+                        load_head: bool|
+         -> bool {
+            let mut segs = key.split('.');
+            while let Some(seg) = segs.next() {
+                if seg == "layers"
+                    && let Some(next) = segs.next()
+                    && let Ok(idx) = next.parse::<usize>()
+                {
+                    return idx < total_layers && layer_range.contains(&idx);
+                }
+            }
+            if key.contains("embed_tokens.") {
+                return effective_load_embed;
+            }
+            if key.starts_with("lm_head.") {
+                return load_head;
+            }
+            if key == "model.norm.weight"
+                || key == "model.norm.bias"
+                || key == "norm.weight"
+                || key == "norm.bias"
+            {
+                return load_head;
+            }
+            false
+        };
+
+        let build_policy = |base: LoadPolicy,
+                            total_layers: usize,
+                            effective_load_embed: bool,
+                            load_head: bool|
+         -> Result<LoadPolicy, Exception> {
+            if layer_range.start > layer_range.end || layer_range.end > total_layers {
+                return Err(Exception::custom(format!(
+                    "load_layer_range: {:?} out of bounds for {}-layer {}",
+                    layer_range, total_layers, arch
+                )));
+            }
+            let mut policy = base.keeping_quantized(options.keep_quantized);
+            for i in 0..total_layers {
+                if !layer_range.contains(&i) {
+                    policy.unloaded_params.push(Exemption::owned(
+                        format!("model.layers.{i}.*"),
+                        "decoder layer belongs to another pipeline stage",
+                    ));
+                }
+            }
+            if !effective_load_embed {
+                policy.unloaded_params.push(Exemption::new(
+                    "model.embed_tokens.*",
+                    "token embeddings belong to another pipeline stage",
+                ));
+            }
+            if !load_head {
+                policy.unloaded_params.push(Exemption::new(
+                    "model.norm.*",
+                    "final norm belongs to the last pipeline stage",
+                ));
+                policy.unloaded_params.push(Exemption::new(
+                    "lm_head.*",
+                    "LM head belongs to the last pipeline stage",
+                ));
+            }
+            Ok(policy)
+        };
+
+        macro_rules! load_stage {
+            ($config_ty:ty, $new:expr, $variant:ident, $num_layers:expr, $tied:expr) => {{
+                let config: $config_ty =
+                    json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
+                let total_layers = ($num_layers)(&config) as usize;
+                let tied = ($tied)(&config);
+                let effective_load_embed = load_embed || (load_head && tied);
+                let policy = build_policy(
+                    ModelArchitecture::$variant.load_policy(),
+                    total_layers,
+                    effective_load_embed,
+                    load_head,
+                )?;
+                let mut model = ($new)(config)?;
+                crate::loader::load_prepared_filtered(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    &[],
+                    |k| keep_key(k, total_layers, effective_load_embed, load_head),
+                    |w, _| Ok(w),
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::$variant(model))
+            }};
+        }
+
+        match arch {
+            ModelArchitecture::Llama => load_stage!(
+                LlamaConfig,
+                LlamaForCausalLM::new_for_loading,
+                Llama,
+                |c: &LlamaConfig| c.num_hidden_layers,
+                |c: &LlamaConfig| c.tie_word_embeddings
+            ),
+            ModelArchitecture::Mistral => load_stage!(
+                MistralConfig,
+                MistralForCausalLM::new_for_loading,
+                Mistral,
+                |c: &MistralConfig| c.num_hidden_layers,
+                |c: &MistralConfig| c.tie_word_embeddings
+            ),
+            ModelArchitecture::Qwen2 => load_stage!(
+                Qwen2Config,
+                Qwen2ForCausalLM::new_for_loading,
+                Qwen2,
+                |c: &Qwen2Config| c.num_hidden_layers,
+                |c: &Qwen2Config| c.tie_word_embeddings
+            ),
+            ModelArchitecture::Qwen3 => load_stage!(
+                Qwen3Config,
+                Qwen3ForCausalLM::new_for_loading,
+                Qwen3,
+                |c: &Qwen3Config| c.num_hidden_layers,
+                |c: &Qwen3Config| c.tie_word_embeddings
+            ),
+            ModelArchitecture::Cohere => load_stage!(
+                CohereConfig,
+                CohereForCausalLM::new_for_loading,
+                Cohere,
+                |c: &CohereConfig| c.num_hidden_layers,
+                |c: &CohereConfig| c.tie_word_embeddings
+            ),
+            ModelArchitecture::Granite => {
+                let config = GraniteConfig::from_config_json(&effective)?;
+                if config.has_mamba_layers() {
+                    return Err(Exception::custom(
+                        "load_layer_range does not support Mamba-hybrid Granite configs",
+                    ));
+                }
+                let total_layers = config.num_hidden_layers as usize;
+                let effective_load_embed = load_embed || (load_head && config.tie_word_embeddings);
+                let policy = build_policy(
+                    ModelArchitecture::Granite.load_policy(),
+                    total_layers,
+                    effective_load_embed,
+                    load_head,
+                )?;
+                let mut model = GraniteForCausalLM::new_for_loading(config)?;
+                crate::loader::load_prepared_filtered(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    &[],
+                    |k| keep_key(k, total_layers, effective_load_embed, load_head),
+                    |w, _| Ok(w),
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Granite(model))
+            }
+            ModelArchitecture::Gemma => {
+                let config = parse_gemma_config(&config_content)?;
+                let total_layers = config.num_hidden_layers as usize;
+                // Gemma always ties its LM head to embed_tokens.
+                let effective_load_embed = load_embed || load_head;
+                let mut model = GemmaForCausalLM::new_for_loading(config)?;
+                let layer_kind = if model.model.layers.gemma1.is_some() {
+                    "gemma1"
+                } else {
+                    "gemma2"
+                };
+                let mut policy = build_policy(
+                    LoadPolicy::strict(),
+                    total_layers,
+                    effective_load_embed,
+                    load_head,
+                )?;
+                for i in 0..total_layers {
+                    if !layer_range.contains(&i) {
+                        policy.unloaded_params.push(Exemption::owned(
+                            format!("model.layers.{layer_kind}.{i}.*"),
+                            "decoder layer belongs to another pipeline stage",
+                        ));
+                    }
+                }
+                let (weights, packed) = crate::loader::load_weights_keeping_packed_filtered(
+                    model_dir,
+                    None,
+                    |k| keep_key(k, total_layers, effective_load_embed, load_head),
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                let weights_effective: std::collections::HashMap<String, Array> = weights
+                    .into_iter()
+                    .chain(packed.words())
+                    .filter_map(|(k, v)| Some((gemma_text_key(&k)?, v)))
+                    .collect();
+                load_checked(&mut model, model_dir, &policy, |model| {
+                    crate::loader::load_gemma_weights(model, &weights_effective)
+                        .map_err(|e| Exception::custom(e.to_string()))
+                })?;
+                eval_module_parameters_batched(&model)?;
+                Ok(Self::Gemma(model))
+            }
+            ModelArchitecture::Phi | ModelArchitecture::Phi4 => {
+                let config: PhiConfig =
+                    json5::from_str(&effective).map_err(|e| Exception::custom(e.to_string()))?;
+                let total_layers = config.num_hidden_layers as usize;
+                let effective_load_embed = load_embed || (load_head && config.tie_word_embeddings);
+                let policy = build_policy(
+                    LoadPolicy::strict(),
+                    total_layers,
+                    effective_load_embed,
+                    load_head,
+                )?;
+                let mut model = PhiForCausalLM::new_for_loading(config.clone())?;
+                crate::loader::load_prepared_filtered(
+                    &mut model,
+                    model_dir,
+                    &policy,
+                    &[],
+                    |k| keep_key(k, total_layers, effective_load_embed, load_head),
+                    |mut weights, _| {
+                        crate::loader::split_phi_fused_qkv(&mut weights, &config);
+                        Ok(weights)
+                    },
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?;
+                eval_module_parameters_batched(&model)?;
+                Ok(if arch == ModelArchitecture::Phi4 {
+                    Self::Phi4(model)
+                } else {
+                    Self::Phi(model)
+                })
+            }
+            other => Err(Exception::custom(format!(
+                "load_layer_range is not implemented for {other}"
+            ))),
+        }
     }
 }

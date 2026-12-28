@@ -74,9 +74,6 @@ pub fn is_decision_model(dir: &Path) -> bool {
 pub struct DecisionModel {
     backbone: Backbone,
     head: JointSchemaHead,
-    /// The backbone's LM-head matrix `[vocab, hidden]`, read for option
-    /// lexical vectors.
-    output_embedding: Array,
     tokenizer: pmetal_data::Tokenizer,
     path: PathBuf,
     /// The vision tower and processors, loaded by the first record with media.
@@ -122,28 +119,18 @@ impl DecisionModel {
             .map_err(|e| DecisionError::Load(format!("tokenizer: {e}")))?;
         let backbone = Backbone::load(dir)?;
 
-        // A packed (quantized) LM head would be read as garbage rows.
         let hidden = head.config.hidden_size;
-        let output_embedding = backbone
-            .output_embedding()
-            .filter(|w| backbone::is_dense_float(w) && w.ndim() == 2)
-            .ok_or_else(|| {
-                DecisionError::Load(
-                    "the joint head reads option vectors from the backbone's LM head, which \
-                     must be a dense matrix (quantized backbones are not supported)"
-                        .into(),
-                )
-            })?;
-        if output_embedding.dim(1) != hidden {
+        let backbone_hidden = backbone.output_embedding_hidden_size().ok_or_else(|| {
+            DecisionError::Load("could not determine backbone output embedding hidden size".into())
+        })?;
+        if backbone_hidden != hidden {
             return Err(DecisionError::Load(format!(
-                "the joint head reads hidden size {hidden}, the backbone has {}",
-                output_embedding.dim(1)
+                "the joint head reads hidden size {hidden}, the backbone has {backbone_hidden}"
             )));
         }
         Ok(Self {
             backbone,
             head,
-            output_embedding,
             tokenizer,
             path: dir.to_path_buf(),
             vision: None,
@@ -268,7 +255,11 @@ impl DecisionModel {
             .try_eval()
             .map_err(|e| DecisionError::Model(Exception::custom(e.to_string())))?;
         let backbone_ms = started.elapsed().as_secs_f64() * 1e3;
-        let logits = self.head.forward(&hidden, record, &self.output_embedding)?;
+        let logits = self
+            .head
+            .forward_with_gather(&hidden, record, |lexical_ids| {
+                self.backbone.gather_output_embedding_rows(lexical_ids)
+            })?;
         let flat =
             pmetal_runtime::compat::ops::concatenate_axis(&logits.iter().collect::<Vec<_>>(), 0)
                 .as_dtype(Dtype::Float32.as_i32());

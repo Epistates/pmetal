@@ -75,6 +75,7 @@ pub mod load_policy;
 pub mod loader;
 pub mod looped_depth;
 pub mod memory_budget;
+pub mod metal4_dispatch;
 pub mod model_thread;
 pub mod moe_routing;
 pub mod mtp;

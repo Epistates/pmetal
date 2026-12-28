@@ -961,6 +961,103 @@ impl GraniteModel {
         })
     }
 
+    /// Construct with 1-element placeholder parameters for low-peak-RAM loading.
+    ///
+    /// Dense attention and MLP projections use [`nn::Linear::placeholder`];
+    /// Mamba/MoE sub-blocks fall back to their standard constructors.
+    pub fn new_for_loading(config: GraniteConfig) -> Result<Self, Exception> {
+        let embed_tokens = crate::common::placeholder_embedding();
+        let family = config.family()?;
+        let hidden = config.hidden_size;
+        let rope = if config.uses_rope() {
+            Some(crate::common::rotary::standard_rotary_embedding(
+                &config,
+                config.rope_scaling.as_ref(),
+                config.rope_parameters.as_ref(),
+                false,
+            )?)
+        } else {
+            None
+        };
+        let layers = (0..config.num_hidden_layers)
+            .map(|i| {
+                let layer_type = config.layer_type(i as usize);
+                let attn_ph = || {
+                    nn::Linear::from_weight(
+                        Array::zeros_f32(&[1, 1]),
+                        config.attention_bias.then(|| Array::zeros_f32(&[1])),
+                    )
+                };
+                let (self_attn, mamba) = match layer_type {
+                    GraniteLayerType::Attention => (
+                        Some(GraniteAttention {
+                            n_heads: config.num_attention_heads,
+                            n_kv_heads: config.num_key_value_heads,
+                            head_dim: config.resolved_head_dim(),
+                            scale: config.attention_scale(),
+                            rope: rope.clone(),
+                            q_proj: attn_ph(),
+                            k_proj: attn_ph(),
+                            v_proj: attn_ph(),
+                            o_proj: attn_ph(),
+                        }),
+                        None,
+                    ),
+                    GraniteLayerType::Mamba2 => {
+                        (None, Some(Mamba2Mixer::new(config.mamba_config())?))
+                    }
+                };
+                let mlp_ph = || {
+                    nn::Linear::from_weight(
+                        Array::zeros_f32(&[1, 1]),
+                        config.mlp_bias.then(|| Array::zeros_f32(&[1])),
+                    )
+                };
+                let mlp = (family == GraniteFamily::Dense).then(|| GraniteMLP {
+                    gate_proj: mlp_ph(),
+                    up_proj: mlp_ph(),
+                    down_proj: mlp_ph(),
+                });
+                let block_sparse_moe = if config.num_experts() > 0 {
+                    Some(GraniteMoe::new(
+                        hidden,
+                        config.intermediate_size,
+                        config.num_experts(),
+                        config.experts_per_token(),
+                    )?)
+                } else {
+                    None
+                };
+                let shared_mlp = if config.shared_mlp_size() > 0 {
+                    Some(GraniteSharedMlp::new(hidden, config.shared_mlp_size())?)
+                } else {
+                    None
+                };
+                Ok(GraniteDecoderLayer {
+                    layer_type,
+                    residual_multiplier: config.residual_multiplier,
+                    self_attn,
+                    mamba,
+                    mlp,
+                    block_sparse_moe,
+                    shared_mlp,
+                    input_layernorm: crate::common::placeholder_rms_norm(config.rms_norm_eps),
+                    post_attention_layernorm: crate::common::placeholder_rms_norm(
+                        config.rms_norm_eps,
+                    ),
+                })
+            })
+            .collect::<Result<Vec<_>, Exception>>()?;
+        let norm = crate::common::placeholder_rms_norm(config.rms_norm_eps);
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            norm,
+            grad_checkpoint: false,
+        })
+    }
+
     pub fn forward(
         &mut self,
         input_ids: &Array,
@@ -1075,6 +1172,17 @@ impl GraniteForCausalLM {
         )?;
         let model = GraniteModel::new(config.clone())?;
 
+        Ok(Self {
+            config,
+            model,
+            lm_head,
+        })
+    }
+
+    /// Construct with placeholder weights for low-peak-RAM loading.
+    pub fn new_for_loading(config: GraniteConfig) -> Result<Self, Exception> {
+        let lm_head = (!config.tie_word_embeddings).then(nn::Linear::placeholder);
+        let model = GraniteModel::new_for_loading(config.clone())?;
         Ok(Self {
             config,
             model,

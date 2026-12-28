@@ -416,6 +416,59 @@ impl Qwen2Model {
         })
     }
 
+    /// Construct with 1-element placeholder parameters for low-peak-RAM loading.
+    pub fn new_for_loading(config: Qwen2Config) -> Result<Self, Exception> {
+        let embed_tokens = crate::common::placeholder_embedding();
+        let n_heads = config.num_attention_heads;
+        let n_kv_heads = config.num_kv_heads();
+        let head_dim = config.get_head_dim();
+        let scale = (head_dim as f32).sqrt().recip();
+        let rotary = config.rotary()?;
+        let mrope = parse_mrope_section(
+            config.rope_scaling.as_ref(),
+            config.rope_parameters.as_ref(),
+        );
+        let layers = (0..config.num_hidden_layers)
+            .map(|i| Qwen2DecoderLayer {
+                self_attn: Qwen2Attention {
+                    n_heads,
+                    n_kv_heads,
+                    head_dim,
+                    scale,
+                    rotary: rotary.clone(),
+                    mrope,
+                    use_sliding_window: config.use_sliding_window_at(i as usize),
+                    sliding_window: config.sliding_window,
+                    q_proj: nn::Linear::from_weight(
+                        Array::zeros_f32(&[1, 1]),
+                        Some(Array::zeros_f32(&[1])),
+                    ),
+                    k_proj: nn::Linear::from_weight(
+                        Array::zeros_f32(&[1, 1]),
+                        Some(Array::zeros_f32(&[1])),
+                    ),
+                    v_proj: nn::Linear::from_weight(
+                        Array::zeros_f32(&[1, 1]),
+                        Some(Array::zeros_f32(&[1])),
+                    ),
+                    o_proj: nn::Linear::placeholder(),
+                },
+                mlp: SwiGluMlp::new_for_loading(),
+                input_layernorm: crate::common::placeholder_rms_norm(config.rms_norm_eps),
+                post_attention_layernorm: crate::common::placeholder_rms_norm(config.rms_norm_eps),
+            })
+            .collect();
+        let norm = crate::common::placeholder_rms_norm(config.rms_norm_eps);
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            norm,
+            grad_checkpoint: false,
+            stream: None,
+        })
+    }
+
     impl_model_forwards!();
 
     /// Forward pass with optional hidden-state capture for DFlash
@@ -478,6 +531,13 @@ impl Qwen2ForCausalLM {
             config.tie_word_embeddings,
         )?;
         let model = Qwen2Model::new(config)?;
+        Ok(Self { model, lm_head })
+    }
+
+    /// Construct with placeholder weights for low-peak-RAM loading.
+    pub fn new_for_loading(config: Qwen2Config) -> Result<Self, Exception> {
+        let lm_head = (!config.tie_word_embeddings).then(nn::Linear::placeholder);
+        let model = Qwen2Model::new_for_loading(config)?;
         Ok(Self { model, lm_head })
     }
 

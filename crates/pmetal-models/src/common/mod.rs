@@ -39,7 +39,8 @@ pub use mlp::{
 };
 pub use moe_offload::MoeOffloadable;
 pub use norm::{
-    RmsNormConfig, build_layer_norm, build_rms_norm, build_rms_norm_pair, placeholder_rms_norm,
+    RmsNormConfig, build_layer_norm, build_rms_norm, build_rms_norm_pair, placeholder_embedding,
+    placeholder_layer_norm, placeholder_rms_norm,
 };
 pub use rotary::{rotary_embedding, standard_rotary_embedding};
 
