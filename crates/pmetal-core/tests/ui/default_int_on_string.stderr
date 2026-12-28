@@ -1,0 +1,5 @@
+error: `default_int` may only be applied to integer fields
+ --> tests/ui/default_int_on_string.rs:6:51
+  |
+6 |     #[job(label = "L", group = "G", default_int = 1)]
+  |                                                   ^

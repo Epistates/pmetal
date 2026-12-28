@@ -654,3 +654,79 @@ async fn history_records_a_failed_launch() {
     let record: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(record["state"], "spawn_failed");
 }
+
+#[tokio::test]
+async fn log_file_confinement_refuses_symlinks_and_outside_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let victim = dir.path().join("victim.txt");
+    std::fs::write(&victim, "keep-me").unwrap();
+    let link = dir.path().join("events.jsonl");
+    std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+    let s = supervisor(dir.path(), "echo ok");
+    let err = s
+        .spawn(JobRequest {
+            events_file: Some(link),
+            ..request(&[])
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::Io(_)), "{err:?}");
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
+
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let outside = dir.path().join("outside.jsonl");
+    let err = s
+        .spawn(JobRequest {
+            output: Some(out_dir),
+            events_file: Some(outside),
+            ..request(&[])
+        })
+        .unwrap_err();
+    assert!(matches!(err, Error::Io(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn spawn_async_and_recover_orphans_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = dir.path().join("history");
+    let s = Supervisor::with_history(
+        fake_pmetal(dir.path(), "echo async-ok"),
+        Limits::default(),
+        Some(history.clone()),
+    );
+    let id = s.spawn_async(request(&[])).await.unwrap();
+    assert_eq!(
+        finished(&s, &id).await,
+        ProcessStatus::Completed { exit_code: 0 }
+    );
+    let saved = std::fs::read_to_string(history.join(format!("{id}.json"))).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert!(record["pid"].is_number(), "{record}");
+    assert!(record["pgid"].is_number(), "{record}");
+    assert!(record["started_at"].is_string(), "{record}");
+    assert_eq!(record["command"], "train");
+
+    // Seed a synthetic stale running record with a non-matching PID/start time.
+    let stale_id = "stale-orphan-id";
+    std::fs::write(
+        history.join(format!("{stale_id}.json")),
+        serde_json::json!({
+            "schema": "pmetal.job.v1",
+            "id": stale_id,
+            "pid": 999999,
+            "pgid": 999999,
+            "started_at": "2020-01-01T00:00:00Z",
+            "command": "train",
+            "state": "running",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(s.recover_orphans().await.unwrap(), 1);
+    let recovered: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(history.join(format!("{stale_id}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recovered["state"], "recovered_orphan");
+}

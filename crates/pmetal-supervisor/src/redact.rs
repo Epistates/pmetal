@@ -33,6 +33,21 @@ const SECRET_PREFIXES: &[SecretPrefix] = &[
         http_auth: false,
     },
     SecretPrefix {
+        text: "gho_",
+        word_start: true,
+        http_auth: false,
+    },
+    SecretPrefix {
+        text: "ghs_",
+        word_start: true,
+        http_auth: false,
+    },
+    SecretPrefix {
+        text: "ghu_",
+        word_start: true,
+        http_auth: false,
+    },
+    SecretPrefix {
         text: "github_pat_",
         word_start: true,
         http_auth: false,
@@ -43,17 +58,37 @@ const SECRET_PREFIXES: &[SecretPrefix] = &[
         http_auth: false,
     },
     SecretPrefix {
+        text: "ASIA",
+        word_start: true,
+        http_auth: false,
+    },
+    SecretPrefix {
+        text: "AIza",
+        word_start: true,
+        http_auth: false,
+    },
+    SecretPrefix {
         text: "xoxb-",
         word_start: true,
         http_auth: false,
     },
     SecretPrefix {
-        text: "Bearer ",
+        text: "xoxp-",
+        word_start: true,
+        http_auth: false,
+    },
+    SecretPrefix {
+        text: "eyJ",
+        word_start: true,
+        http_auth: false,
+    },
+    SecretPrefix {
+        text: "Bearer",
         word_start: false,
         http_auth: true,
     },
     SecretPrefix {
-        text: "Basic ",
+        text: "Basic",
         word_start: true,
         http_auth: true,
     },
@@ -68,20 +103,37 @@ impl SecretPrefix {
         }
         let bytes = self.text.as_bytes();
         if self.http_auth {
-            bytes
-                .get(..candidate.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(candidate))
+            if candidate.len() <= bytes.len() {
+                bytes
+                    .get(..candidate.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(candidate))
+            } else {
+                // Match `Bearer ` / `Bearer\t` / `Basic ` / `Basic\t`.
+                candidate.len() == bytes.len() + 1
+                    && candidate[..bytes.len()].eq_ignore_ascii_case(bytes)
+                    && matches!(candidate[bytes.len()], b' ' | b'\t')
+            }
         } else {
             bytes.starts_with(candidate)
         }
     }
 
+    fn full_len(&self) -> usize {
+        if self.http_auth {
+            self.text.len() + 1 // includes trailing ' ' or '\t'
+        } else {
+            self.text.len()
+        }
+    }
+
     fn occurs_in(&self, text: &str) -> bool {
         if self.http_auth {
+            let need = self.text.as_bytes();
             text.match_indices(['B', 'b']).any(|(i, _)| {
-                text.as_bytes()[i..]
-                    .get(..self.text.len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(self.text.as_bytes()))
+                let bytes = text.as_bytes();
+                bytes.len() > i + need.len()
+                    && bytes[i..i + need.len()].eq_ignore_ascii_case(need)
+                    && matches!(bytes[i + need.len()], b' ' | b'\t')
             })
         } else {
             text.contains(self.text)
@@ -91,27 +143,121 @@ impl SecretPrefix {
 
 /// Hide anything in `text` that looks like a credential: Hugging Face tokens
 /// (`hf_…`), OpenAI/Anthropic keys (`sk-…`, `sk-ant-…`), GitHub tokens
-/// (`ghp_…`, `github_pat_…`), AWS access keys (`AKIA…`), Slack tokens
-/// (`xoxb-…`), bearer tokens, and HTTP basic credentials. A job's output is
-/// shown to people and models, and a token must not reach either.
+/// (`ghp_…`, `gho_…`, `ghs_…`, `ghu_…`, `github_pat_…`), AWS access keys
+/// (`AKIA…`, `ASIA…`), Google API keys (`AIza…`), Slack tokens (`xoxb-…`,
+/// `xoxp-…`), JWTs (`eyJ…`), bearer/basic credentials (including tab-separated
+/// and short credentials), URL basic-auth (`scheme://user:pass@host`), and PEM
+/// private key blocks.
 pub fn redact_secrets(text: &str) -> Cow<'_, str> {
-    if !SECRET_PREFIXES.iter().any(|p| p.occurs_in(text)) {
+    let has_url_auth = text.contains("://") && text.contains('@');
+    let has_pem = text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----");
+    let has_prefix = SECRET_PREFIXES.iter().any(|p| p.occurs_in(text));
+    if !has_prefix && !has_url_auth && !has_pem {
         return Cow::Borrowed(text);
     }
+
+    let mut stage: Cow<'_, str> = if has_pem {
+        redact_pem_blocks(text)
+    } else {
+        Cow::Borrowed(text)
+    };
+    if stage.contains("://") && stage.contains('@') {
+        stage = redact_url_userinfo(stage);
+    }
+
+    if !SECRET_PREFIXES.iter().any(|p| p.occurs_in(&stage)) {
+        return stage;
+    }
+
     let mut probe = Redactor::default();
     let mut out_len = 0usize;
     let mut changed = false;
-    probe.push_with(text, |s| out_len += s.len(), &mut changed);
-    probe.finish_with(|s| out_len += s.len());
+    probe.push_with(&stage, |s| out_len += s.len(), &mut changed);
+    probe.finish_with(|s| out_len += s.len(), &mut changed);
     if !changed {
-        return Cow::Borrowed(text);
+        return stage;
     }
     let mut filter = Redactor::default();
     let mut out = String::with_capacity(out_len);
     let mut ignored = false;
-    filter.push_with(text, |s| out.push_str(s), &mut ignored);
-    filter.finish_with(|s| out.push_str(s));
+    filter.push_with(&stage, |s| out.push_str(s), &mut ignored);
+    filter.finish_with(|s| out.push_str(s), &mut ignored);
     Cow::Owned(out)
+}
+
+fn redact_pem_blocks(text: &str) -> Cow<'_, str> {
+    const BEGIN: &str = "-----BEGIN ";
+    const KEY_MARK: &str = "PRIVATE KEY-----";
+    const END_PREFIX: &str = "-----END ";
+
+    let mut out: Option<String> = None;
+    let mut pos = 0usize;
+    while let Some(rel_start) = text[pos..].find(BEGIN) {
+        let start = pos + rel_start;
+        let header_end = match text[start..].find(KEY_MARK) {
+            Some(h) if !text[start..start + h].contains('\n') => start + h + KEY_MARK.len(),
+            _ => {
+                pos = start + BEGIN.len();
+                continue;
+            }
+        };
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[pos..start]);
+        buf.push_str("[REDACTED PEM PRIVATE KEY]");
+        if let Some(rel_end) = text[header_end..].find(END_PREFIX) {
+            let end_start = header_end + rel_end;
+            if let Some(rel_close) = text[end_start..].find("-----") {
+                // Skip past "-----END ...-----"
+                let after_prefix = end_start + END_PREFIX.len();
+                if let Some(tail_close) = text[after_prefix..].find("-----") {
+                    pos = after_prefix + tail_close + 5;
+                    continue;
+                }
+                let _ = rel_close;
+            }
+        }
+        pos = text.len();
+        break;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[pos..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
+}
+
+fn redact_url_userinfo(input: Cow<'_, str>) -> Cow<'_, str> {
+    let text = input.as_ref();
+    let mut out: Option<String> = None;
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find("://") {
+        let scheme_end = pos + rel + 3;
+        let rest = &text[scheme_end..];
+        let auth_end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            if !userinfo.is_empty() && userinfo.contains(':') {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[pos..scheme_end]);
+                buf.push_str("[REDACTED]@");
+                pos = scheme_end + at_pos + 1;
+                continue;
+            }
+        }
+        pos = scheme_end;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[pos..]);
+            Cow::Owned(buf)
+        }
+        None => input,
+    }
 }
 
 /// Streaming credential redactor that preserves state across arbitrary chunk boundaries.
@@ -121,6 +267,8 @@ pub fn redact_secrets(text: &str) -> Cow<'_, str> {
 #[derive(Default)]
 pub struct Redactor {
     matched: Option<usize>,
+    matched_tab: bool,
+    matched_auth_header: bool,
     partial: [u8; MAX_PREFIX_LEN],
     partial_len: usize,
     partial_word_start: bool,
@@ -128,6 +276,11 @@ pub struct Redactor {
     pending: [u8; 8],
     pending_len: usize,
     hiding: bool,
+    /// Rolling lowercase tail used to recognize `authorization:` right before
+    /// a `Bearer` / `Basic` scheme so short all-lowercase creds are redacted
+    /// without touching prose like `"the Bearer was here"`.
+    tail: [u8; 16],
+    tail_len: usize,
 }
 
 impl Redactor {
@@ -136,8 +289,64 @@ impl Redactor {
     }
 
     fn is_token_char(prefix_idx: usize, c: char) -> bool {
-        let extra = SECRET_PREFIXES[prefix_idx].http_auth && matches!(c, '+' | '/' | '~');
+        let extra = SECRET_PREFIXES[prefix_idx].http_auth && matches!(c, '+' | '/' | '~' | ':');
         c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '=') || extra
+    }
+
+    fn push_tail(&mut self, c: char) {
+        if c.is_ascii() {
+            let b = (c as u8).to_ascii_lowercase();
+            if self.tail_len == self.tail.len() {
+                self.tail.copy_within(1.., 0);
+                self.tail[self.tail.len() - 1] = b;
+            } else {
+                self.tail[self.tail_len] = b;
+                self.tail_len += 1;
+            }
+        } else {
+            self.tail_len = 0;
+        }
+    }
+
+    fn tail_is_auth_header(&self) -> bool {
+        let s = &self.tail[..self.tail_len];
+        // Trim trailing whitespace from the rolling tail.
+        let end = s
+            .iter()
+            .rposition(|b| !matches!(b, b' ' | b'\t'))
+            .map_or(0, |i| i + 1);
+        let trimmed = &s[..end];
+        trimmed.ends_with(b"authorization:")
+    }
+
+    fn should_redact_short_http_auth(&self) -> bool {
+        let bytes = &self.pending[..self.pending_len];
+        if bytes.is_empty() {
+            return false;
+        }
+        if self.matched_tab || self.matched_auth_header {
+            return true;
+        }
+        // Keep ordinary short lowercase words like `"the Bearer was here"` or
+        // `"Basic ok"` untouched, while redacting anything carrying digits,
+        // uppercase, or token punctuation (`:`, `=`, `.`, `+`, `/`, `-`, `_`).
+        bytes.iter().any(|b| !b.is_ascii_lowercase())
+    }
+
+    fn flush_pending(&mut self, emit: &mut impl FnMut(&str), changed: &mut bool) {
+        if self.pending_len == 0 {
+            return;
+        }
+        let is_http_auth = self
+            .matched
+            .is_some_and(|idx| SECRET_PREFIXES[idx].http_auth);
+        if is_http_auth && self.should_redact_short_http_auth() {
+            emit("[REDACTED]");
+            *changed = true;
+        } else {
+            emit(self.pending());
+        }
+        self.pending_len = 0;
     }
 
     fn advance_partial(&mut self, c: char) {
@@ -149,8 +358,9 @@ impl Redactor {
                 let slice = &candidate[..len];
                 for (idx, prefix) in SECRET_PREFIXES.iter().enumerate() {
                     if prefix.starts_with(slice, self.partial_word_start) {
-                        if prefix.text.len() == len {
+                        if prefix.full_len() == len {
                             self.matched = Some(idx);
+                            self.matched_tab = prefix.http_auth && c == '\t';
                             self.partial_len = 0;
                         } else {
                             self.partial = candidate;
@@ -172,6 +382,7 @@ impl Redactor {
                 self.partial[0] = b[0];
                 self.partial_len = 1;
                 self.partial_word_start = at_word_start;
+                self.matched_auth_header = self.tail_is_auth_header();
             }
         }
     }
@@ -190,13 +401,17 @@ impl Redactor {
                     emit(&text[flush_start..idx]);
                 }
                 flush_start = idx + c.len_utf8();
-                // An HTTP auth scheme may be separated from its token by multiple spaces.
+                // An HTTP auth scheme may be separated from its token by multiple spaces/tabs.
                 if SECRET_PREFIXES[prefix_idx].http_auth
                     && !self.hiding
                     && self.pending_len == 0
                     && matches!(c, ' ' | '\t')
                 {
+                    if c == '\t' {
+                        self.matched_tab = true;
+                    }
                     emit(&text[idx..flush_start]);
+                    self.push_tail(c);
                     continue;
                 }
                 if Self::is_token_char(prefix_idx, c) {
@@ -214,39 +429,36 @@ impl Redactor {
                             self.pending_len = 0;
                         }
                     }
+                    self.push_tail(c);
                     continue;
                 }
-                if self.pending_len > 0 {
-                    emit(self.pending());
-                    self.pending_len = 0;
-                }
+                self.flush_pending(&mut emit, changed);
                 self.hiding = false;
                 self.matched = None;
+                self.matched_tab = false;
+                self.matched_auth_header = false;
                 flush_start = idx;
             }
 
             self.advance_partial(c);
             self.word = c.is_ascii_alphanumeric();
+            self.push_tail(c);
         }
         if flush_start < text.len() {
             emit(&text[flush_start..]);
         }
     }
 
-    fn finish_with(&mut self, mut emit: impl FnMut(&str)) {
-        if self.pending_len > 0 {
-            emit(self.pending());
-            self.pending_len = 0;
-        }
+    fn finish_with(&mut self, mut emit: impl FnMut(&str), changed: &mut bool) {
+        self.flush_pending(&mut emit, changed);
     }
 
     /// Flush any buffered tail once the input stream ends.
-    pub fn finish(self) -> String {
-        if self.pending_len == 0 {
-            String::new()
-        } else {
-            self.pending().to_owned()
-        }
+    pub fn finish(mut self) -> String {
+        let mut out = String::new();
+        let mut changed = false;
+        self.finish_with(|s| out.push_str(s), &mut changed);
+        out
     }
 }
 
@@ -255,6 +467,7 @@ const SECRET_FLAG_WORDS: &[&str] = &[
     "key",
     "keys",
     "token",
+    "tokens",
     "secret",
     "secrets",
     "password",
@@ -264,10 +477,57 @@ const SECRET_FLAG_WORDS: &[&str] = &[
     "authorization",
     "credential",
     "credentials",
+    "bearer",
+    "apikey",
+    "hftoken",
+    "secretkey",
+    "accesstoken",
+    "authtoken",
+];
+
+/// Benign ML flags containing words like `token` / `tokens` that are NOT secrets.
+const BENIGN_ML_FLAGS: &[&str] = &[
+    "stop-token",
+    "stop-tokens",
+    "stop_token",
+    "stop_tokens",
+    "eos-token-id",
+    "eos_token_id",
+    "bos-token-id",
+    "bos_token_id",
+    "pad-token-id",
+    "pad_token_id",
+    "unk-token-id",
+    "unk_token_id",
+    "sep-token-id",
+    "sep_token_id",
+    "cls-token-id",
+    "cls_token_id",
+    "mask-token-id",
+    "mask_token_id",
+    "max-tokens",
+    "max_tokens",
+    "draft-tokens",
+    "draft_tokens",
+    "num-tokens",
+    "num_tokens",
+    "prompt-tokens",
+    "prompt_tokens",
+    "completion-tokens",
+    "completion_tokens",
+    "context-tokens",
+    "context_tokens",
+    "max-new-tokens",
+    "max_new_tokens",
+    "min-tokens",
+    "min_tokens",
+    "kv-tokens",
+    "kv_tokens",
 ];
 
 /// `argv` as it may be shown: the value of a credential flag (`--api-key k`,
-/// `--hf-token=t`) hidden, and any token inside another argument redacted.
+/// `--hf-token=t`, `-apikey k`, `HF_TOKEN=t`) hidden, and any token inside
+/// another argument redacted.
 pub fn redact_argv(argv: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(argv.len());
     let mut hide_next = false;
@@ -277,7 +537,12 @@ pub fn redact_argv(argv: &[String]) -> Vec<String> {
             out.push("[REDACTED]".to_string());
             continue;
         }
-        if let Some(flag) = arg.strip_prefix("--") {
+        let flag_body = arg.strip_prefix("--").map(|rest| ("--", rest)).or_else(|| {
+            arg.strip_prefix('-')
+                .filter(|rest| !rest.is_empty() && !rest.starts_with('-'))
+                .map(|rest| ("-", rest))
+        });
+        if let Some((prefix, flag)) = flag_body {
             let (name, value) = match flag.split_once('=') {
                 Some((name, value)) => (name, Some(value)),
                 None => (flag, None),
@@ -285,11 +550,10 @@ pub fn redact_argv(argv: &[String]) -> Vec<String> {
             if is_secret_flag(name) {
                 match value {
                     Some(_) => {
-                        const SUFFIX: &str = "=[REDACTED]";
-                        let mut redacted = String::with_capacity(2 + name.len() + SUFFIX.len());
-                        redacted.push_str("--");
+                        let mut redacted = String::with_capacity(prefix.len() + name.len() + 11);
+                        redacted.push_str(prefix);
                         redacted.push_str(name);
-                        redacted.push_str(SUFFIX);
+                        redacted.push_str("=[REDACTED]");
                         out.push(redacted);
                     }
                     None => {
@@ -299,18 +563,47 @@ pub fn redact_argv(argv: &[String]) -> Vec<String> {
                 }
                 continue;
             }
+        } else if let Some((name, _)) = arg.split_once('=')
+            && !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && is_secret_flag(name)
+        {
+            let mut redacted = String::with_capacity(name.len() + 11);
+            redacted.push_str(name);
+            redacted.push_str("=[REDACTED]");
+            out.push(redacted);
+            continue;
         }
         out.push(redact_secrets(arg).into_owned());
     }
     out
 }
 
-/// Whether a CLI flag name (without leading `--` or `=value`) refers to a credential.
+/// Whether a CLI flag name (without leading `-`/`--` or `=value`) refers to a credential.
 pub fn is_secret_flag(name: &str) -> bool {
-    name.split(['-', '_']).any(|word| {
-        SECRET_FLAG_WORDS
-            .iter()
-            .any(|&w| word.eq_ignore_ascii_case(w))
+    let lower = name.to_ascii_lowercase();
+    if BENIGN_ML_FLAGS.contains(&lower.as_str())
+        || lower.ends_with("-token-id")
+        || lower.ends_with("_token_id")
+        || lower.ends_with("-token-ids")
+        || lower.ends_with("_token_ids")
+    {
+        return false;
+    }
+    // Check whole normalized compound name (e.g. `apikey`, `hftoken`, `bearer`).
+    let compact: String = lower.chars().filter(|c| *c != '-' && *c != '_').collect();
+    if matches!(
+        compact.as_str(),
+        "apikey" | "apikeys" | "hftoken" | "bearer" | "secretkey" | "accesstoken" | "authtoken"
+    ) {
+        return true;
+    }
+    lower.split(['-', '_']).any(|word| {
+        if word == "tokens" {
+            // Only treat plural `tokens` as secret when not a count flag (handled above).
+            return false;
+        }
+        SECRET_FLAG_WORDS.contains(&word)
     })
 }
 
@@ -333,6 +626,19 @@ mod tests {
                 assert_eq!(output, expected, "split at {split}");
             }
         }
+    }
+
+    #[test]
+    fn short_and_tab_http_credentials_are_redacted() {
+        assert_eq!(
+            redact_secrets("Authorization: Bearer abc"),
+            "Authorization: Bearer [REDACTED]"
+        );
+        assert_eq!(redact_secrets("Bearer\tsecret"), "Bearer\t[REDACTED]");
+        assert_eq!(redact_secrets("Basic a:b"), "Basic [REDACTED]");
+        assert_eq!(redact_secrets("Basic dXNlcj=="), "Basic [REDACTED]");
+        assert_eq!(redact_secrets("the Bearer was here"), "the Bearer was here");
+        assert_eq!(redact_secrets("Basic ok"), "Basic ok");
     }
 
     #[test]
@@ -365,14 +671,24 @@ mod tests {
     }
 
     #[test]
-    fn extended_secret_prefixes_redact_across_splits_and_leave_decoys() {
+    fn extended_secret_prefixes_urls_jwts_and_pems_are_redacted() {
         let cases = [
             ("sk-1234567890abcdef", "sk-[REDACTED]"),
             ("sk-ant-1234567890", "sk-ant-[REDACTED]"),
             ("ghp_abcdefghijklmno", "ghp_[REDACTED]"),
+            ("gho_abcdefghijklmno", "gho_[REDACTED]"),
+            ("ghs_abcdefghijklmno", "ghs_[REDACTED]"),
+            ("ghu_abcdefghijklmno", "ghu_[REDACTED]"),
             ("github_pat_11ABCDEFGH22", "github_pat_[REDACTED]"),
             ("AKIAIOSFODNN7EXAMPLE", "AKIA[REDACTED]"),
+            ("ASIAIOSFODNN7EXAMPLE", "ASIA[REDACTED]"),
+            ("AIzaSyA1234567890", "AIza[REDACTED]"),
             ("xoxb-1234567890-abc", "xoxb-[REDACTED]"),
+            ("xoxp-1234567890-abc", "xoxp-[REDACTED]"),
+            (
+                "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0.sig",
+                "eyJ[REDACTED]",
+            ),
             (
                 "Authorization: Basic dXNlcjpw+YX/z==",
                 "Authorization: Basic [REDACTED]",
@@ -390,6 +706,12 @@ mod tests {
             }
         }
 
+        let url = "https://alice:hunter2@example.com/repo";
+        assert_eq!(redact_secrets(url), "https://[REDACTED]@example.com/repo");
+
+        let pem = "start -----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY----- end";
+        assert_eq!(redact_secrets(pem), "start [REDACTED PEM PRIVATE KEY] end");
+
         for benign in [
             "task-1234567890",
             "disk-usage-report",
@@ -405,12 +727,19 @@ mod tests {
     }
 
     #[test]
-    fn secret_flag_redaction_is_case_insensitive_and_covers_variants() {
+    fn secret_flag_redaction_covers_variants_and_excludes_ml_flags() {
         assert!(is_secret_flag("API-KEY"));
         assert!(is_secret_flag("api_keys"));
+        assert!(is_secret_flag("apikey"));
         assert!(is_secret_flag("HF-TOKEN"));
+        assert!(is_secret_flag("hftoken"));
+        assert!(is_secret_flag("bearer"));
         assert!(is_secret_flag("credentials"));
         assert!(!is_secret_flag("max-tokens"));
+        assert!(!is_secret_flag("stop-token"));
+        assert!(!is_secret_flag("eos-token-id"));
+        assert!(!is_secret_flag("bos-token-id"));
+        assert!(!is_secret_flag("pad-token-id"));
 
         let argv: Vec<String> = [
             "serve",
@@ -418,6 +747,13 @@ mod tests {
             "m",
             "--API-KEY",
             "super-secret-1",
+            "--apikey=compact-secret",
+            "--hftoken",
+            "hf_compact",
+            "--bearer=tok123456",
+            "-apikey",
+            "single-dash-secret",
+            "MY_KEY=env-secret",
             "--HF-TOKEN=hf_AbCdEfGhIjKlMnOpQrSt",
             "--api-keys",
             "k1,k2",
@@ -428,6 +764,14 @@ mod tests {
             "creds-val",
             "--max-tokens",
             "128",
+            "--stop-token",
+            "<|im_end|>",
+            "--eos-token-id",
+            "151645",
+            "--bos-token-id",
+            "151643",
+            "--pad-token-id",
+            "151644",
             "--note",
             "ghp_abcdefghijklmno",
         ]
@@ -436,6 +780,11 @@ mod tests {
         let shown = redact_argv(&argv).join(" ");
         for secret in [
             "super-secret-1",
+            "compact-secret",
+            "hf_compact",
+            "tok123456",
+            "single-dash-secret",
+            "env-secret",
             "AbCdEfGh",
             "k1,k2",
             "bearer-val",
@@ -446,12 +795,16 @@ mod tests {
             assert!(!shown.contains(secret), "leaked {secret}: {shown}");
         }
         assert!(shown.contains("--API-KEY [REDACTED]"), "{shown}");
-        assert!(shown.contains("--HF-TOKEN=[REDACTED]"), "{shown}");
-        assert!(shown.contains("--api-keys [REDACTED]"), "{shown}");
-        assert!(shown.contains("--auth [REDACTED]"), "{shown}");
-        assert!(shown.contains("--credential=[REDACTED]"), "{shown}");
-        assert!(shown.contains("--credentials [REDACTED]"), "{shown}");
+        assert!(shown.contains("--apikey=[REDACTED]"), "{shown}");
+        assert!(shown.contains("--hftoken [REDACTED]"), "{shown}");
+        assert!(shown.contains("--bearer=[REDACTED]"), "{shown}");
+        assert!(shown.contains("-apikey [REDACTED]"), "{shown}");
+        assert!(shown.contains("MY_KEY=[REDACTED]"), "{shown}");
         assert!(shown.contains("--max-tokens 128"), "{shown}");
+        assert!(shown.contains("--stop-token <|im_end|>"), "{shown}");
+        assert!(shown.contains("--eos-token-id 151645"), "{shown}");
+        assert!(shown.contains("--bos-token-id 151643"), "{shown}");
+        assert!(shown.contains("--pad-token-id 151644"), "{shown}");
         assert!(shown.contains("--model m"), "{shown}");
     }
 }

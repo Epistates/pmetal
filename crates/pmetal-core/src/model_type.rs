@@ -631,23 +631,71 @@ const REFUSALS: &[Refusal] = &[
     },
 ];
 
+fn canonical_model_type_slice(model_type: &str) -> &str {
+    let trimmed = model_type.trim();
+    if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case("_mtp") {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    }
+}
+
+/// Supported non-LLM speech/audio checkpoints that PMetal serves/transcribes/
+/// trains through dedicated speech engines rather than causal LLM loaders.
+///
+/// These stay in [`REFUSALS`] so causal-LLM routing (`unsupported_family` /
+/// `resolve_architecture`) refuses to run them as text decoders, while
+/// [`declined_family`] skips them so Hub/fit inspection does not mark
+/// supported speech models as refused.
+const SUPPORTED_NON_LLM_TYPES: &[&str] = &[
+    "qwen3_asr",
+    "qwen3_tts",
+    "cohere_asr",
+    "cohere_asr_v2",
+    "whisper",
+];
+
+const SUPPORTED_NON_LLM_CLASSES: &[&str] = &[
+    "qwen3asrforconditionalgeneration",
+    "qwen3ttsforconditionalgeneration",
+    "cohereasrforconditionalgeneration",
+    "cohereasrv2forconditionalgeneration",
+    "whisperforconditionalgeneration",
+];
+
+/// Whether `model_type` or `architectures` identifies a speech/audio model
+/// supported by PMetal's dedicated non-LLM engines.
+pub fn is_supported_non_llm(model_type: &str, architectures: &[String]) -> bool {
+    let mt = canonical_model_type_slice(model_type);
+    if SUPPORTED_NON_LLM_TYPES
+        .iter()
+        .any(|t| mt.eq_ignore_ascii_case(t))
+    {
+        return true;
+    }
+    architectures.iter().any(|class| {
+        SUPPORTED_NON_LLM_CLASSES
+            .iter()
+            .any(|c| class.eq_ignore_ascii_case(c))
+    })
+}
+
 /// The family `model_type` or one of `architectures` names, if pmetal declines
-/// it. `model_type` is compared canonicalised; class names are compared case
-/// insensitively and whole.
+/// it as a causal text decoder. `model_type` is compared canonicalised; class
+/// names are compared case insensitively and whole.
 ///
 /// The `model_type` is consulted first, and a class name only when no row
 /// carries it: a type pmetal has never heard of may still declare a class.
 pub fn unsupported_family(model_type: &str, architectures: &[String]) -> Option<UnsupportedFamily> {
-    let model_type = canonical_model_type(model_type);
+    let mt = canonical_model_type_slice(model_type);
     let row = REFUSALS
         .iter()
-        .find(|row| row.model_types.contains(&model_type.as_str()))
+        .find(|row| row.model_types.iter().any(|t| mt.eq_ignore_ascii_case(t)))
         .or_else(|| {
             architectures.iter().find_map(|class| {
-                let class = class.to_lowercase();
                 REFUSALS
                     .iter()
-                    .find(|row| row.classes.contains(&class.as_str()))
+                    .find(|row| row.classes.iter().any(|c| class.eq_ignore_ascii_case(c)))
             })
         })
         .or_else(|| {
@@ -655,7 +703,7 @@ pub fn unsupported_family(model_type: &str, architectures: &[String]) -> Option<
             // suffixed type is declined by its stem.
             ["granite_speech"]
                 .iter()
-                .find(|stem| model_type.starts_with(*stem))
+                .find(|stem| mt.len() >= stem.len() && mt[..stem.len()].eq_ignore_ascii_case(stem))
                 .and_then(|stem| REFUSALS.iter().find(|row| row.model_types.contains(stem)))
         })?;
     Some(UnsupportedFamily {
@@ -690,10 +738,18 @@ pub fn resolve_architecture(
     }
 }
 
-/// The named refusal from the same decision as the model loader.
+/// The named refusal for Hub / capability discovery. Returns `None` for
+/// speech/audio checkpoints supported by PMetal's dedicated non-LLM engines
+/// (`qwen3_asr`, `qwen3_tts`, `cohere_asr`, `cohere_asr_v2`, `whisper`);
+/// causal-LLM loaders continue to use [`resolve_architecture`] /
+/// [`unsupported_family`].
 pub fn declined_family(config: &Value) -> Option<UnsupportedFamily> {
     let model_type = effective_model_type(config).unwrap_or_default();
-    resolve_architecture(&model_type, &config_architectures(config)).err()
+    let architectures = config_architectures(config);
+    if is_supported_non_llm(&model_type, &architectures) {
+        return None;
+    }
+    resolve_architecture(&model_type, &architectures).err()
 }
 
 /// DeepSeek V3.2 under the `deepseek_v3` type (`index_topk`) is supported by
@@ -1518,23 +1574,35 @@ pub fn architecture_spec_by_id(id: &str) -> Option<&'static ArchitectureSpec> {
 }
 
 /// Look up the [`ArchitectureSpec`] for a `model_type` (canonicalised via
-/// [`canonical_model_type`]).
+/// [`canonical_model_type`], without heap allocation).
 pub fn architecture_spec_for_model_type(model_type: &str) -> Option<&'static ArchitectureSpec> {
-    let canonical = canonical_model_type(model_type);
-    ARCHITECTURE_REGISTRY
-        .iter()
-        .find(|spec| spec.model_types.contains(&canonical.as_str()))
+    let canonical = canonical_model_type_slice(model_type);
+    ARCHITECTURE_REGISTRY.iter().find(|spec| {
+        spec.model_types
+            .iter()
+            .any(|t| canonical.eq_ignore_ascii_case(t))
+    })
+}
+
+fn is_encoder_class_ascii(class: &str) -> bool {
+    ENCODER_CLASS_PREFIXES.iter().any(|prefix| {
+        class.len() >= prefix.len() && class[..prefix.len()].eq_ignore_ascii_case(prefix) && {
+            let head = &class[prefix.len()..];
+            ENCODER_CLASS_HEADS
+                .iter()
+                .any(|h| head.eq_ignore_ascii_case(h))
+        }
+    })
 }
 
 /// Look up the [`ArchitectureSpec`] for a HuggingFace `architectures` class
 /// name (matched whole, case-insensitively, including encoder prefix/head pairs).
 pub fn architecture_spec_for_class(class: &str) -> Option<&'static ArchitectureSpec> {
-    let lower = class.to_lowercase();
     ARCHITECTURE_REGISTRY
         .iter()
-        .find(|spec| spec.classes.contains(&lower.as_str()))
+        .find(|spec| spec.classes.iter().any(|c| class.eq_ignore_ascii_case(c)))
         .or_else(|| {
-            is_encoder_class(&lower)
+            is_encoder_class_ascii(class)
                 .then(|| architecture_spec_by_id("Bert"))
                 .flatten()
         })
@@ -1815,5 +1883,28 @@ mod tests {
             );
         }
         assert!(architecture_spec_for_model_type("step5_preview").is_none());
+    }
+
+    #[test]
+    fn supported_speech_models_are_not_declined_by_hub_fit() {
+        for mt in [
+            "qwen3_asr",
+            "qwen3_tts",
+            "cohere_asr",
+            "cohere_asr_v2",
+            "whisper",
+        ] {
+            let cfg = json!({ "model_type": mt });
+            assert!(
+                declined_family(&cfg).is_none(),
+                "{mt} must not be rejected by declined_family"
+            );
+            assert!(
+                unsupported_family(mt, &[]).is_some(),
+                "{mt} must still be refused for causal-LLM routing"
+            );
+        }
+        assert!(declined_family(&json!({ "model_type": "mistral3" })).is_some());
+        assert!(declined_family(&json!({ "model_type": "fish_omni" })).is_none());
     }
 }

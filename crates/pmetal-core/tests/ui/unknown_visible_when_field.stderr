@@ -1,0 +1,5 @@
+error: `visible_when` references unknown sibling field `nope`
+ --> tests/ui/unknown_visible_when_field.rs:6:52
+  |
+6 |     #[job(label = "L", group = "G", visible_when = "nope == true")]
+  |                                                    ^^^^^^^^^^^^^^

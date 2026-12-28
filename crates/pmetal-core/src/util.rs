@@ -68,13 +68,19 @@ pub fn format_bytes_si(bytes: u64) -> String {
     format_bytes_with_base(bytes, 1000.0, &["B", "KB", "MB", "GB", "TB"])
 }
 
-fn format_bytes_with_base(bytes: u64, base: f64, units: &[&str]) -> String {
+/// Shared unit-scaling helper used by both [`crate::util`] and [`crate::format`].
+pub(crate) fn scale_bytes(bytes: u64, base: f64) -> (f64, usize) {
     let mut value = bytes as f64;
     let mut idx = 0usize;
-    while value >= base && idx + 1 < units.len() {
+    while value >= base && idx < 4 {
         value /= base;
         idx += 1;
     }
+    (value, idx)
+}
+
+fn format_bytes_with_base(bytes: u64, base: f64, units: &[&str; 5]) -> String {
+    let (value, idx) = scale_bytes(bytes, base);
     if idx == 0 {
         format!("{bytes} {}", units[0])
     } else {
