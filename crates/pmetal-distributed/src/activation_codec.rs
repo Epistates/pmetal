@@ -79,6 +79,11 @@ fn to_f32(data: &[u8], dtype: DtypeTag) -> DistributedResult<Vec<f32>> {
             .iter()
             .map(|c| bf16::from_le_bytes(*c).to_f32())
             .collect(),
+        DtypeTag::Uint32 => {
+            return Err(DistributedError::Protocol(
+                "cannot convert Uint32 activation payload to float dtype".into(),
+            ));
+        }
     })
 }
 
@@ -118,6 +123,11 @@ pub fn decode(data: &[u8], from: DtypeTag, to: DtypeTag) -> DistributedResult<Ve
             .iter()
             .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
             .collect(),
+        DtypeTag::Uint32 => {
+            return Err(DistributedError::Protocol(
+                "cannot convert float activation payload to Uint32 dtype".into(),
+            ));
+        }
     })
 }
 
@@ -187,5 +197,20 @@ mod tests {
             .collect();
         let wide = decode(&bits, DtypeTag::BFloat16, DtypeTag::Float32).unwrap();
         assert_eq!(wide, f32_bytes(&[1.5, -2.0, 0.15625]));
+    }
+
+    #[test]
+    fn uint32_passes_through_without_float_conversion() {
+        let ids: Vec<u8> = [10u32, 20].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (encoded, tag) = encode(&ids, DtypeTag::Uint32, ActivationCodec::Float16).unwrap();
+        assert_eq!(tag, DtypeTag::Uint32);
+        assert_eq!(encoded, ids);
+        assert_eq!(
+            decode(&ids, DtypeTag::Uint32, DtypeTag::Uint32).unwrap(),
+            ids
+        );
+        assert!(decode(&ids, DtypeTag::Uint32, DtypeTag::Float32).is_err());
+        assert!(decode(&f32_bytes(&[1.0]), DtypeTag::Float32, DtypeTag::Uint32).is_err());
+        assert!(encode(&[0u8; 5], DtypeTag::Uint32, ActivationCodec::None).is_err());
     }
 }

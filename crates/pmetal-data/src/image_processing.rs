@@ -1133,6 +1133,282 @@ pub fn expand_gemma4_image_placeholders(
     Ok(out)
 }
 
+/// Configuration for [`Llama4ImageProcessor`].
+///
+/// Field names and defaults mirror Hugging Face's `Llama4ImageProcessorFast`
+/// (`preprocessor_config.json` for Llama 4 Scout / Maverick): `tile_size = 336`,
+/// `max_patches = 16`, bilinear resampling, rescale `1/255`, and `[0.5, 0.5, 0.5]`
+/// mean/std normalization.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Llama4ImageProcessorConfig {
+    /// Tile side length in pixels (`size.height == size.width`).
+    pub tile_size: u32,
+    /// Maximum number of local tiles allowed per image.
+    pub max_patches: usize,
+    /// When `true`, prefer the largest canvas resolution without distorting the
+    /// aspect ratio; when `false`, minimize downscaling/upscaling distortion.
+    pub resize_to_max_canvas: bool,
+    /// Whether to scale raw `[0, 255]` samples by [`Self::rescale_factor`].
+    pub do_rescale: bool,
+    /// Pixel scale (`1/255`), applied in `f64` to match the reference.
+    pub rescale_factor: f64,
+    /// Whether to apply mean/std normalization after rescaling.
+    pub do_normalize: bool,
+    /// Per-channel normalization mean (RGB).
+    pub image_mean: [f32; 3],
+    /// Per-channel normalization standard deviation (RGB).
+    pub image_std: [f32; 3],
+    /// Resampling filter (`2` = bilinear in Llama 4 checkpoints).
+    pub resample: ResampleFilter,
+}
+
+impl Default for Llama4ImageProcessorConfig {
+    fn default() -> Self {
+        Self {
+            tile_size: 336,
+            max_patches: 16,
+            resize_to_max_canvas: false,
+            do_rescale: true,
+            rescale_factor: 1.0 / 255.0,
+            do_normalize: true,
+            image_mean: [0.5, 0.5, 0.5],
+            image_std: [0.5, 0.5, 0.5],
+            resample: ResampleFilter::Bilinear,
+        }
+    }
+}
+
+/// Preprocessed images produced by [`Llama4ImageProcessor`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Llama4ImageBatch {
+    /// `[total_tiles, 3, tile_size, tile_size]` float32 tensor in NCHW layout.
+    ///
+    /// Multi-tile images emit `tiles_h * tiles_w` row-major local tiles
+    /// followed by one global thumbnail tile resized to `(tile_size, tile_size)`.
+    /// Single-tile (`1x1`) images emit just the single tile.
+    pub pixel_values: Array,
+    /// Selected `(tiles_h, tiles_w)` grid for each input image.
+    pub aspect_ratios: Vec<(usize, usize)>,
+    /// Total number of tiles emitted for each input image (including the global
+    /// thumbnail when `tiles_h * tiles_w > 1`).
+    pub num_tiles: Vec<usize>,
+}
+
+/// Llama 4 image processor matching Hugging Face's `Llama4ImageProcessorFast`:
+/// dynamic aspect-ratio tile grid selection, resize + crop into `tile_size²`
+/// tiles, optional global thumbnail for multi-tile images, and normalization.
+#[derive(Debug, Clone)]
+pub struct Llama4ImageProcessor {
+    config: Llama4ImageProcessorConfig,
+    /// Cached `(canvas_height, canvas_width)` resolutions for `1..=max_patches`.
+    resolutions: Vec<(u32, u32)>,
+}
+
+impl Llama4ImageProcessor {
+    /// Create a new Llama 4 image processor, validating tile geometry.
+    pub fn new(config: Llama4ImageProcessorConfig) -> Result<Self, Exception> {
+        if config.tile_size == 0 || config.max_patches == 0 {
+            return Err(Exception::custom(
+                "tile_size and max_patches must be non-zero",
+            ));
+        }
+        let resolutions = Self::find_supported_resolutions(config.max_patches, config.tile_size);
+        Ok(Self {
+            config,
+            resolutions,
+        })
+    }
+
+    /// Borrow the processor configuration.
+    pub fn config(&self) -> &Llama4ImageProcessorConfig {
+        &self.config
+    }
+
+    /// Supported `(height, width)` canvas resolutions for `max_patches` and
+    /// `tile_size`, mirroring `find_supported_resolutions`.
+    pub fn find_supported_resolutions(max_patches: usize, tile_size: u32) -> Vec<(u32, u32)> {
+        let mut resolutions = Vec::new();
+        for num_tiles in 1..=max_patches {
+            for tiles_h in 1..=num_tiles {
+                if num_tiles % tiles_h == 0 {
+                    let tiles_w = num_tiles / tiles_h;
+                    resolutions.push((tiles_h as u32 * tile_size, tiles_w as u32 * tile_size));
+                }
+            }
+        }
+        resolutions
+    }
+
+    /// Cached `(height, width)` resolutions supported by this processor.
+    pub fn supported_resolutions(&self) -> &[(u32, u32)] {
+        &self.resolutions
+    }
+
+    /// Select the best `(canvas_height, canvas_width)` resolution for an image
+    /// of `(height, width)`, mirroring `get_best_fit`.
+    pub fn get_best_fit(&self, height: u32, width: u32) -> Result<(u32, u32), Exception> {
+        if height == 0 || width == 0 {
+            return Err(Exception::custom("cannot preprocess a zero-sized image"));
+        }
+        let orig_h = height as f64;
+        let orig_w = width as f64;
+
+        let score = |&(th, tw): &(u32, u32)| {
+            let scale_h = th as f64 / orig_h;
+            let scale_w = tw as f64 / orig_w;
+            let ratio = scale_h.min(scale_w);
+            let fits_without_downscale = scale_h >= 1.0 && scale_w >= 1.0;
+            let area = (th as u64) * (tw as u64);
+            (ratio, fits_without_downscale, area)
+        };
+
+        if self.config.resize_to_max_canvas {
+            return self
+                .resolutions
+                .iter()
+                .copied()
+                .max_by(|a, b| {
+                    let (ra, _, aa) = score(a);
+                    let (rb, _, ab) = score(b);
+                    ra.total_cmp(&rb).then_with(|| ab.cmp(&aa))
+                })
+                .ok_or_else(|| Exception::custom("no supported resolutions available"));
+        }
+
+        let any_upscale = self.resolutions.iter().any(|r| score(r).1);
+        let best = if any_upscale {
+            // Prefer the smallest upscale canvas that holds the whole image;
+            // break ties by smallest area.
+            self.resolutions
+                .iter()
+                .copied()
+                .filter(|r| score(r).1)
+                .min_by(|a, b| {
+                    let (ra, _, aa) = score(a);
+                    let (rb, _, ab) = score(b);
+                    ra.total_cmp(&rb).then_with(|| aa.cmp(&ab))
+                })
+        } else {
+            // Image exceeds all canvases: pick the largest downscale factor
+            // (least downscaling), breaking ties by smallest area.
+            self.resolutions.iter().copied().max_by(|a, b| {
+                let (ra, _, aa) = score(a);
+                let (rb, _, ab) = score(b);
+                ra.total_cmp(&rb).then_with(|| ab.cmp(&aa))
+            })
+        };
+
+        best.ok_or_else(|| Exception::custom("no supported resolutions available"))
+    }
+
+    /// Optimal `(tiles_h, tiles_w)` grid for an image of `(height, width)`.
+    pub fn optimal_tiling(&self, height: u32, width: u32) -> Result<(usize, usize), Exception> {
+        let (target_h, target_w) = self.get_best_fit(height, width)?;
+        let tile = self.config.tile_size;
+        Ok(((target_h / tile) as usize, (target_w / tile) as usize))
+    }
+
+    fn normalizer(&self) -> PixelNormalizer {
+        PixelNormalizer::new(
+            self.config.do_rescale,
+            self.config.rescale_factor,
+            self.config.do_normalize,
+            self.config.image_mean,
+            self.config.image_std,
+        )
+    }
+
+    /// Append one NCHW `[3, tile, tile]` normalized tile cropped from `img`
+    /// starting at `(offset_y, offset_x)`.
+    fn push_tile(
+        img: &RgbImage,
+        offset_y: usize,
+        offset_x: usize,
+        tile: usize,
+        normalizer: PixelNormalizer,
+        out: &mut Vec<f32>,
+    ) {
+        let width = img.width() as usize;
+        let raw = img.as_raw();
+        for ch in 0..3 {
+            for r in 0..tile {
+                let row_base = (offset_y + r) * width * 3 + offset_x * 3;
+                for c in 0..tile {
+                    out.push(normalizer.apply(raw[row_base + c * 3 + ch], ch));
+                }
+            }
+        }
+    }
+
+    /// Preprocess a single image into a [`Llama4ImageBatch`].
+    pub fn process_image(&self, img: &DynamicImage) -> Result<Llama4ImageBatch, Exception> {
+        self.preprocess(std::slice::from_ref(img))
+    }
+
+    /// Preprocess a batch of images into concatenated `[total_tiles, 3, tile, tile]`
+    /// NCHW tiles, appending a global thumbnail tile after each multi-tile image.
+    pub fn preprocess(&self, images: &[DynamicImage]) -> Result<Llama4ImageBatch, Exception> {
+        if images.is_empty() {
+            return Err(Exception::custom("Empty image batch"));
+        }
+        let tile_u32 = self.config.tile_size;
+        let tile = tile_u32 as usize;
+        let normalizer = self.normalizer();
+
+        let mut pixels = Vec::new();
+        let mut aspect_ratios = Vec::with_capacity(images.len());
+        let mut num_tiles = Vec::with_capacity(images.len());
+        let mut total_tiles = 0usize;
+
+        for img in images {
+            let rgb = img.to_rgb8();
+            let (tiles_h, tiles_w) = self.optimal_tiling(rgb.height(), rgb.width())?;
+            let canvas_h = tiles_h as u32 * tile_u32;
+            let canvas_w = tiles_w as u32 * tile_u32;
+            let resized = if rgb.width() == canvas_w && rgb.height() == canvas_h {
+                rgb.clone()
+            } else {
+                pillow_resample::resize_rgb8(&rgb, canvas_w, canvas_h, self.config.resample)
+            };
+
+            let local_tiles = tiles_h * tiles_w;
+            let include_global = local_tiles > 1;
+            let emitted = local_tiles + usize::from(include_global);
+            pixels.reserve(emitted * 3 * tile * tile);
+
+            for tr in 0..tiles_h {
+                for tc in 0..tiles_w {
+                    Self::push_tile(&resized, tr * tile, tc * tile, tile, normalizer, &mut pixels);
+                }
+            }
+            if include_global {
+                let thumb = if rgb.width() == tile_u32 && rgb.height() == tile_u32 {
+                    rgb
+                } else {
+                    pillow_resample::resize_rgb8(&rgb, tile_u32, tile_u32, self.config.resample)
+                };
+                Self::push_tile(&thumb, 0, 0, tile, normalizer, &mut pixels);
+            }
+
+            aspect_ratios.push((tiles_h, tiles_w));
+            num_tiles.push(emitted);
+            total_tiles += emitted;
+        }
+
+        let tile_i32 = tile_u32 as i32;
+        Ok(Llama4ImageBatch {
+            pixel_values: Array::from_f32_slice(
+                &pixels,
+                &[total_tiles as i32, 3, tile_i32, tile_i32],
+            ),
+            aspect_ratios,
+            num_tiles,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1501,5 +1777,76 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    // ── Llama 4 ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn llama4_tile_grid_selection_for_square_wide_tall_and_small_images() {
+        let processor = Llama4ImageProcessor::new(Llama4ImageProcessorConfig::default()).unwrap();
+        assert_eq!(processor.config().tile_size, 336);
+        assert_eq!(processor.config().max_patches, 16);
+
+        // Small image fits inside a single 1x1 tile.
+        assert_eq!(processor.optimal_tiling(200, 200).unwrap(), (1, 1));
+        // Square image larger than 2x2 but fitting in 3x3.
+        assert_eq!(processor.optimal_tiling(1000, 1000).unwrap(), (3, 3));
+        // Huge square image exceeds all canvases -> max square 4x4.
+        assert_eq!(processor.optimal_tiling(2000, 2000).unwrap(), (4, 4));
+        // Wide image -> exact 2x4 match.
+        assert_eq!(processor.optimal_tiling(672, 1344).unwrap(), (2, 4));
+        // Tall image -> exact 4x2 match.
+        assert_eq!(processor.optimal_tiling(1344, 672).unwrap(), (4, 2));
+        // Extreme wide/tall images stay within max_patches = 16.
+        assert_eq!(processor.optimal_tiling(336, 3000).unwrap(), (1, 9));
+        assert_eq!(processor.optimal_tiling(3000, 336).unwrap(), (9, 1));
+        assert!(processor.optimal_tiling(0, 336).is_err());
+    }
+
+    #[test]
+    fn llama4_output_shapes_thumbnail_and_normalization() {
+        let cfg = Llama4ImageProcessorConfig {
+            tile_size: 4,
+            max_patches: 4,
+            ..Default::default()
+        };
+        let processor = Llama4ImageProcessor::new(cfg).unwrap();
+
+        // Small 3x3 -> 1x1 grid (1 tile, no global thumbnail).
+        let small = DynamicImage::ImageRgb8(RgbImage::from_fn(3, 3, |_, _| image::Rgb([128, 128, 128])));
+        let small_batch = processor.process_image(&small).unwrap();
+        assert_eq!(small_batch.aspect_ratios, vec![(1, 1)]);
+        assert_eq!(small_batch.num_tiles, vec![1]);
+        assert_eq!(small_batch.pixel_values.shape(), &[1, 3, 4, 4]);
+
+        // Wide 4x8 -> exact 1x2 grid (2 local tiles + 1 global thumbnail = 3 tiles).
+        let wide = DynamicImage::ImageRgb8(RgbImage::from_fn(8, 4, |x, _| {
+            if x < 4 {
+                image::Rgb([255, 0, 128])
+            } else {
+                image::Rgb([0, 255, 128])
+            }
+        }));
+        let wide_batch = processor.process_image(&wide).unwrap();
+        assert_eq!(wide_batch.aspect_ratios, vec![(1, 2)]);
+        assert_eq!(wide_batch.num_tiles, vec![3]);
+        assert_eq!(wide_batch.pixel_values.shape(), &[3, 3, 4, 4]);
+
+        let mut pixels = wide_batch.pixel_values.clone();
+        pixels.eval();
+        let vals = pixels.to_f32_vec(3 * 3 * 4 * 4).unwrap();
+        let tile_len = 3 * 4 * 4;
+        // Tile 0 (left half): R=255 -> +1.0, G=0 -> -1.0.
+        assert!((vals[0] - 1.0).abs() < 1e-5);
+        assert!((vals[16] - (-1.0)).abs() < 1e-5);
+        // Tile 1 (right half): R=0 -> -1.0, G=255 -> +1.0.
+        assert!((vals[tile_len] - (-1.0)).abs() < 1e-5);
+        assert!((vals[tile_len + 16] - 1.0).abs() < 1e-5);
+
+        // Batch of both concatenates cleanly along tile dimension (1 + 3 = 4).
+        let combined = processor.preprocess(&[small, wide]).unwrap();
+        assert_eq!(combined.aspect_ratios, vec![(1, 1), (1, 2)]);
+        assert_eq!(combined.num_tiles, vec![1, 3]);
+        assert_eq!(combined.pixel_values.shape(), &[4, 3, 4, 4]);
     }
 }
