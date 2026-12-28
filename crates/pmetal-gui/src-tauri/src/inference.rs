@@ -37,12 +37,59 @@ use crate::state::ToolApprovals;
 const MAX_REPLIES: usize = 5;
 /// Maximum reply size retained in memory.
 const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum time to wait for a newly spawned warm `pmetal serve` to answer `/health`.
+/// Maximum time to wait for a newly spawned warm `pmetal serve` to answer `/v1/models`.
 const WARM_SERVE_READY_TIMEOUT: Duration = Duration::from_secs(180);
-/// Poll interval while waiting for `/health`.
+/// Poll interval while waiting for `/v1/models`.
 const WARM_SERVE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// Maximum size of a single SSE line before discarding excess bytes.
 const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+fn models_response_ready(body: &serde_json::Value) -> bool {
+    body.get("data")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+}
+
+async fn warm_server_ready(client: &reqwest::Client, port: u16, api_key: &SecretString) -> bool {
+    let models_url = format!("http://127.0.0.1:{port}/v1/models");
+    let Ok(resp) = client
+        .get(&models_url)
+        .bearer_auth(api_key.expose_secret())
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(body) = resp.json::<serde_json::Value>().await else {
+        return false;
+    };
+    models_response_ready(&body)
+}
+
+fn drain_sse_lines(
+    buf: &mut Vec<u8>,
+    chunk: &[u8],
+    max_bytes: usize,
+) -> std::result::Result<Vec<String>, String> {
+    if buf.len().saturating_add(chunk.len()) > max_bytes {
+        return Err("Warm chat server SSE line exceeded safety limit.".to_string());
+    }
+    buf.extend_from_slice(chunk);
+    let mut lines = Vec::new();
+    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+        let mut line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+        line_bytes.pop(); // remove b'\n'
+        if line_bytes.last() == Some(&b'\r') {
+            line_bytes.pop();
+        }
+        lines.push(String::from_utf8_lossy(&line_bytes).into_owned());
+    }
+    Ok(lines)
+}
 
 /// One turn of the conversation so far.
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -458,7 +505,6 @@ impl Chat {
             .build()
             .map_err(|e| AppError::new(format!("Could not build HTTP client: {e}")))?;
 
-        let health_url = format!("http://127.0.0.1:{port}/health");
         let deadline = Instant::now() + self.shared.ready_timeout;
         loop {
             if let Ok(summary) = self.shared.supervisor.summary(&job_id)
@@ -488,13 +534,7 @@ impl Chat {
                 }));
             }
 
-            if let Ok(resp) = client
-                .get(&health_url)
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await
-                && resp.status().is_success()
-            {
+            if warm_server_ready(&client, port, &api_key).await {
                 break;
             }
 
@@ -711,7 +751,7 @@ impl Chat {
             ));
         }
 
-        let mut sse_buf = String::new();
+        let mut sse_buf: Vec<u8> = Vec::new();
         let mut raw_text = String::new();
         let mut explicit_thinking = String::new();
         let mut sent = Sent::default();
@@ -735,14 +775,8 @@ impl Chat {
                     break;
                 }
             };
-            if sse_buf.len().saturating_add(chunk.len()) > MAX_SSE_LINE_BYTES * 2 {
-                return Err("Warm chat server SSE line exceeded safety limit.".to_string());
-            }
-            sse_buf.push_str(&String::from_utf8_lossy(&chunk));
-
-            while let Some(pos) = sse_buf.find('\n') {
-                let line = sse_buf[..pos].trim_end_matches('\r').to_string();
-                sse_buf.drain(..=pos);
+            let lines = drain_sse_lines(&mut sse_buf, &chunk, MAX_SSE_LINE_BYTES * 2)?;
+            for line in lines {
                 let Some(data) = line.strip_prefix("data:") else {
                     continue;
                 };
@@ -1723,6 +1757,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{{"status":"ok"}}')
             return
+        if self.path == "/v1/models":
+            if api_key and self.headers.get("Authorization") != f"Bearer {{api_key}}":
+                self.send_response(401)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            payload = json.dumps({{"object": "list", "data": [{{"id": model, "object": "model"}}]}}).encode()
+            self.wfile.write(payload)
+            return
         self.send_response(404)
         self.end_headers()
     def do_POST(self):
@@ -2260,5 +2305,96 @@ server.serve_forever()
         assert_eq!(calls2.len(), 1);
         assert_eq!(calls2[0].name, "web_search");
         assert!(calls2[0].arguments.contains("mlx rust"));
+    }
+
+    #[test]
+    fn models_response_ready_requires_non_empty_data_array() {
+        assert!(!models_response_ready(&serde_json::json!({"status": "ok"})));
+        assert!(!models_response_ready(&serde_json::json!({"data": []})));
+        assert!(!models_response_ready(&serde_json::json!({"data": "bad"})));
+        assert!(models_response_ready(
+            &serde_json::json!({"object": "list", "data": [{"id": "org/model"}]})
+        ));
+    }
+
+    #[tokio::test]
+    async fn warm_server_ready_checks_auth_and_non_empty_v1_models() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_one(listener: tokio::net::TcpListener, expected_key: &str) {
+            let expected_auth = format!("authorization: bearer {expected_key}");
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                let is_models = req.starts_with("get /v1/models ");
+                let authed = req.lines().any(|l| l.trim() == expected_auth);
+                let (status, body) = if !is_models {
+                    ("404 Not Found", "{}")
+                } else if !authed {
+                    ("401 Unauthorized", "{}")
+                } else if req.contains("x-mode: empty") {
+                    ("200 OK", r#"{"object":"list","data":[]}"#)
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"object":"list","data":[{"id":"org/model","object":"model"}]}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        }
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(serve_one(listener, "secret-key"));
+
+        assert!(!warm_server_ready(&client, port, &SecretString::new("wrong-key")).await);
+        assert!(warm_server_ready(&client, port, &SecretString::new("secret-key")).await);
+
+        // Verify empty data array is rejected via a second mock server.
+        let empty_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let empty_port = empty_listener.local_addr().unwrap().port();
+        let empty_task = tokio::spawn(async move {
+            let (mut stream, _) = empty_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let body = r#"{"object":"list","data":[]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+        assert!(!warm_server_ready(&client, empty_port, &SecretString::new("secret-key")).await);
+
+        task.abort();
+        let _ = empty_task.await;
+    }
+
+    #[test]
+    fn drain_sse_lines_preserves_multibyte_utf8_across_chunk_boundaries() {
+        let mut buf = Vec::new();
+        // Split a 4-byte emoji (😀), 3-byte CJK (中), and 2-byte Latin (é) across single-byte chunks.
+        let payload = "data: {\"content\":\"café 中文 😀\"}\r\ndata: [DONE]\n";
+        let mut lines = Vec::new();
+        for b in payload.as_bytes() {
+            lines.extend(drain_sse_lines(&mut buf, std::slice::from_ref(b), 1024).unwrap());
+        }
+        assert!(buf.is_empty());
+        assert_eq!(
+            lines,
+            vec!["data: {\"content\":\"café 中文 😀\"}", "data: [DONE]"]
+        );
+
+        // Reject oversized buffered line.
+        let err = drain_sse_lines(&mut buf, b"0123456789", 8).unwrap_err();
+        assert!(err.contains("safety limit"), "{err}");
     }
 }

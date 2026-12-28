@@ -7,7 +7,7 @@
 //! - Python's read-only buffer protocol (`memoryview(buf)`), and
 //! - DLPack (`__dlpack__` / `__dlpack_device__`, CPU device `(1, 0)`).
 
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void};
 use std::sync::Arc;
 
 use pmetal_runtime::inline_array::{ExternalBufferView, InlineArray};
@@ -81,12 +81,15 @@ unsafe extern "C" fn dlpack_deleter(managed: *mut DLManagedTensor) {
 unsafe extern "C" fn dlpack_capsule_destructor(capsule: *mut ffi::PyObject) {
     let name = c"dltensor";
     // SAFETY: `capsule` is the live PyCapsule being destroyed by CPython.
-    // Only invoke the deleter if the capsule has not been consumed (renamed to
-    // `"used_dltensor"`).
+    // `PyCapsule_IsValid` returns 0 without setting an exception when the
+    // capsule has already been consumed (renamed to `"used_dltensor"`) or holds
+    // a null pointer, preserving any active Python exception.
     unsafe {
+        if ffi::PyCapsule_IsValid(capsule, name.as_ptr()) == 0 {
+            return;
+        }
         let ptr = ffi::PyCapsule_GetPointer(capsule, name.as_ptr());
         if ptr.is_null() {
-            ffi::PyErr_Clear();
             return;
         }
         let managed = ptr as *mut DLManagedTensor;
@@ -215,6 +218,7 @@ fn buffer_format_cstr(dtype_name: &str) -> &'static [u8] {
         "i64" => b"q\0",
         "f16" => b"e\0",
         "f32" => b"f\0",
+        "bf16" => b"H\0",
         _ => b"B\0",
     }
 }
@@ -398,11 +402,15 @@ impl PyExternalBuffer {
             deleter: Some(dlpack_deleter),
         });
         let managed_ptr = Box::into_raw(managed) as *mut c_void;
-        let name = CString::new("dltensor").map_err(|e| PyValueError::new_err(e.to_string()))?;
         // SAFETY: `managed_ptr` is uniquely owned and `dlpack_capsule_destructor`
-        // frees it if the capsule is never consumed by a DLPack reader.
+        // frees it if the capsule is never consumed by a DLPack reader. The
+        // capsule stores the name pointer without copying, so it must be `'static`.
         let capsule_ptr = unsafe {
-            ffi::PyCapsule_New(managed_ptr, name.as_ptr(), Some(dlpack_capsule_destructor))
+            ffi::PyCapsule_New(
+                managed_ptr,
+                c"dltensor".as_ptr(),
+                Some(dlpack_capsule_destructor),
+            )
         };
         if capsule_ptr.is_null() {
             // SAFETY: `PyCapsule_New` failed, so ownership was not transferred.
@@ -486,5 +494,20 @@ impl PyExternalBuffer {
             "ExternalBuffer(shape={:?}, dtype={:?}, nbytes={})",
             self.shape, self.dtype_name, self.view.nbytes
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bf16_buffer_format_matches_two_byte_itemsize() {
+        let (name, dl_dtype, itemsize) = dtype_metadata(11).unwrap();
+        assert_eq!(name, "bf16");
+        assert_eq!(dl_dtype.code, DL_DTYPE_BFLOAT);
+        assert_eq!(dl_dtype.bits, 16);
+        assert_eq!(itemsize, 2);
+        assert_eq!(buffer_format_cstr(name), b"H\0");
     }
 }

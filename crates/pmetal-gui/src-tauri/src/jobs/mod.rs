@@ -240,43 +240,6 @@ impl JobHub {
         &self.shared.supervisor
     }
 
-    /// Run a CLI probe (e.g. `pmetal --version` / `pmetal speak --help`) with a strict timeout
-    /// so a hung binary cannot block job start or config reads.
-    fn run_cli_probe(binary: &std::path::Path, args: &[&str], timeout: Duration) -> Option<String> {
-        let mut child = std::process::Command::new(binary)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?;
-        let deadline = Instant::now() + timeout;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        return None;
-                    }
-                    let mut out = String::new();
-                    if let Some(mut stdout) = child.stdout.take() {
-                        use std::io::Read;
-                        let _ = stdout.read_to_string(&mut out);
-                    }
-                    return Some(out);
-                }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return None;
-                    }
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Err(_) => return None,
-            }
-        }
-    }
-
     /// Ports currently owned by active `JobHub`-managed `pmetal serve` instances.
     pub fn active_serve_ports(&self) -> Vec<u16> {
         let meta = locked(&self.shared.meta);
@@ -342,8 +305,12 @@ impl JobHub {
         if matches!(kind, "speak" | "transcribe")
             && values.get("epichord").is_some_and(|v| v == "true")
         {
-            let supported = Self::run_cli_probe(binary, &[kind, "--help"], Duration::from_secs(5))
-                .is_some_and(|out| out.split_whitespace().any(|arg| arg == "--epichord"));
+            let supported = crate::state::run_probe_with_timeout(
+                binary,
+                &[kind, "--help"],
+                Duration::from_secs(5),
+            )
+            .is_some_and(|out| out.split_whitespace().any(|arg| arg == "--epichord"));
             if !supported {
                 return Err(StartError::Message(AppError::new(format!(
                     "{} does not advertise {kind} --epichord. Disable Use Epichord or set PMETAL_BIN to an updated CLI and restart.",
