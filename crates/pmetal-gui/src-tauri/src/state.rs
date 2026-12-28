@@ -132,6 +132,7 @@ impl<T: Clone> CachedScan<T> {
 }
 
 const CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PROBE_OUTPUT_BYTES: usize = 1024 * 1024;
 const TOOL_APPROVAL_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_PENDING_TOOL_APPROVALS: usize = 256;
 
@@ -246,12 +247,15 @@ impl ToolApprovals {
     }
 }
 
-/// Run a CLI subprocess probe with a bounded timeout so a hung binary cannot stall startup or IPC.
+/// Run a CLI subprocess probe with a bounded timeout while draining `stdout`
+/// concurrently so output exceeding the OS pipe buffer cannot deadlock.
 pub(crate) fn run_probe_with_timeout(
     path: &Path,
     args: &[&str],
     timeout: Duration,
 ) -> Option<String> {
+    use std::io::Read;
+
     let mut child = std::process::Command::new(path)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -259,31 +263,53 @@ pub(crate) fn run_probe_with_timeout(
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = MAX_PROBE_OUTPUT_BYTES.saturating_sub(captured.len());
+                    if remaining > 0 {
+                        let take = n.min(remaining);
+                        captured.extend_from_slice(&buf[..take]);
+                    }
                 }
-                let mut out = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    use std::io::Read;
-                    let _ = stdout.read_to_string(&mut out);
-                }
-                return Some(out);
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
+        }
+        captured
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    break None;
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
         }
+    };
+
+    let status = status?;
+    if !status.success() {
+        return None;
     }
+    let bytes = reader.join().ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn parse_help_subcommands(help: &str) -> Vec<String> {
