@@ -223,8 +223,8 @@ fn the_model_load_is_reported_apart_from_the_time_to_the_first_token() {
     }
 }
 
-/// The native engines load their weights inside the generation call, so the
-/// call says how long that took; the time to the first token leaves it out.
+/// The native engines retain their loaded weights inside `prepare()`, so the
+/// runner reports the load time and generation incurs zero reload overhead.
 #[test]
 fn the_native_engine_reports_the_load_it_does_while_generating() {
     let (_dir, model) = workspace();
@@ -238,7 +238,7 @@ fn the_native_engine_reports_the_load_it_does_while_generating() {
     .expect("prepare");
     assert!(runner.state.is_native_only());
     let output = runner.state.generate_streaming(|_| true).expect("generate");
-    assert!(output.load_time > Duration::ZERO);
+    assert_eq!(output.load_time, Duration::ZERO);
     assert!(runner.load_time() > Duration::ZERO);
 }
 

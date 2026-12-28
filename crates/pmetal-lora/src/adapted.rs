@@ -83,6 +83,10 @@ pub struct AdaptedModel {
     /// Additional trainable parameter paths selected by `modules_to_save` or
     /// bias training modes (`LoraBias::All` / `LoraBias::LoraOnly`).
     extra_trainable: std::collections::BTreeSet<String>,
+    /// Effective per-expert `alpha` values whose rank was divided by `top_k`,
+    /// written into `adapter_config.json`'s `alpha_pattern` so offline merging
+    /// (`pmetal-merge`) and PEFT match the in-memory expert adapter scaling.
+    expert_alphas: std::collections::BTreeMap<String, f32>,
     scope: Scope,
 }
 
@@ -339,6 +343,7 @@ impl AdaptedModel {
         // (`alpha * expert_rank / layer_rank`, or `sqrt(...)` for rsLoRA) so
         // the effective expert scaling matches dense layers identically.
         let mut experts = Vec::new();
+        let mut expert_alphas = std::collections::BTreeMap::new();
         model.visit_experts_mut("", 1, &mut |path, top_k, projection| {
             if failure.is_some()
                 || !is_scope_targeted(path, &config)
@@ -362,6 +367,9 @@ impl AdaptedModel {
                         let raw = dt.as_i32();
                         adapter.a = adapter.a.as_dtype(raw);
                         adapter.b = adapter.b.as_dtype(raw);
+                    }
+                    if (expert_alpha - layer_alpha).abs() > 1e-6 {
+                        expert_alphas.insert(path.replace('.', r"\."), expert_alpha);
                     }
                     experts.push(path.to_string());
                 }
@@ -422,6 +430,7 @@ impl AdaptedModel {
             adapted,
             experts,
             extra_trainable,
+            expert_alphas,
             scope: Scope::Adapters,
         })
     }
@@ -486,6 +495,7 @@ impl AdaptedModel {
             adapted: Vec::new(),
             experts: std::collections::BTreeSet::new(),
             extra_trainable: std::collections::BTreeSet::new(),
+            expert_alphas: std::collections::BTreeMap::new(),
             scope: Scope::Full { frozen },
         })
     }
@@ -825,8 +835,12 @@ impl AdaptedModel {
         if !self.options.rank_pattern.is_empty() {
             settings["rank_pattern"] = serde_json::json!(self.options.rank_pattern);
         }
-        if !self.options.alpha_pattern.is_empty() {
-            settings["alpha_pattern"] = serde_json::json!(self.options.alpha_pattern);
+        if !self.options.alpha_pattern.is_empty() || !self.expert_alphas.is_empty() {
+            let mut alpha_pattern = self.options.alpha_pattern.clone();
+            for (k, v) in &self.expert_alphas {
+                alpha_pattern.insert(k.clone(), *v);
+            }
+            settings["alpha_pattern"] = serde_json::json!(alpha_pattern);
         }
         if !self.options.modules_to_save.is_empty() {
             settings["modules_to_save"] = serde_json::json!(self.options.modules_to_save);

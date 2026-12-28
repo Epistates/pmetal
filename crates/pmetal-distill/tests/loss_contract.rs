@@ -590,20 +590,21 @@ fn teacher_ids_beyond_the_student_vocabulary_leave_the_support() {
     ) as f64;
 
     // Teacher top-4 by logit: ids 7, 1, 3, 0 (logits 9, 2, 1, 0.5). Id 7 is
-    // out of range; the support is {1, 3, 0}.
+    // out of range; the support is {1, 3, 0}. Teacher probabilities renormalize
+    // over the valid support; student log-probabilities normalize over the full
+    // student vocabulary (matching `SparseKlLoss`) so probability mass leaked
+    // outside the teacher's top-k is penalized properly.
     let support = [1_usize, 3, 0];
     let lt = log_softmax(
         &support.iter().map(|&i| t[i] as f64).collect::<Vec<_>>(),
         1.0,
     );
-    let ls = log_softmax(
-        &support.iter().map(|&i| s[i] as f64).collect::<Vec<_>>(),
-        1.0,
-    );
+    let ls_full = log_softmax(&s.iter().map(|&v| v as f64).collect::<Vec<_>>(), 1.0);
+    let ls: Vec<f64> = support.iter().map(|&i| ls_full[i]).collect();
     let want: f64 = lt.iter().zip(&ls).map(|(a, b)| a.exp() * (a - b)).sum();
     assert!(
         (got - want).abs() <= 1e-4 * want.abs(),
-        "got {got}, support-restricted float64 reference {want}"
+        "got {got}, full-vocab-normalized float64 reference {want}"
     );
 }
 

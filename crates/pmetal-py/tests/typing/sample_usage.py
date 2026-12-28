@@ -98,9 +98,7 @@ def training() -> None:
 
 
 def inference() -> None:
-    model = pmetal.Model.load(
-        "Qwen/Qwen3-0.6B", fp8=False, isq="q4", kv_quant=8, lora="adapter", prefix_cache=True
-    )
+    model = pmetal.Model.load("Qwen/Qwen3-0.6B", fp8=False, isq="q4", kv_quant=8, lora="adapter", prefix_cache=True)
     text: str = model.generate("Hello", max_tokens=16, temperature=0.0, seed=1, logit_bias={1: -100.0})
     config = pmetal.GenerationConfig(temperature=0.7, top_p=0.9)
     model.generate("Hello", config, max_tokens=8)
