@@ -31,6 +31,9 @@ void mlx_inline_clear_cache(void);
 // Set MLX_MAX_MB_PER_BUFFER via mlx::core::config::update without mutating
 // process environment. Returns 1 when applied, 0 if unsupported or invalid.
 int mlx_inline_set_max_mb_per_buffer(int mb);
+// Set an arbitrary MLX runtime integer config key via mlx::core::config::update
+// without mutating process environment. Returns 1 when applied, 0 if unsupported.
+int mlx_inline_set_config_int(const char* name, int val);
 
 // ── Metallib path override ───────────────────────────────────────────────
 // Forward to mlx::core::metal::set_metallib_path (upstream API since MLX
@@ -43,6 +46,7 @@ void mlx_inline_set_metallib_path(const char* path);
 // searches its default locations. Valid until the next set_metallib_path.
 const char* mlx_inline_get_metallib_path(void);
 bool mlx_inline_metal_available(void);
+bool mlx_inline_is_nax_available(void);
 
 // Build MLX's Metal device now, loading the metallib. A library it can't load
 // is reported through the error channel here, instead of throwing from

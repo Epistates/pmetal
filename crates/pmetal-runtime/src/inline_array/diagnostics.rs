@@ -17,6 +17,46 @@ pub fn metal_available() -> bool {
     unsafe { mlx_inline_metal_available() }
 }
 
+/// Whether MLX can execute GPU Neural Accelerator (NAX) kernels on this
+/// machine (Apple M5+ on macOS 26.2+ with NAX-enabled MLX build).
+pub fn is_nax_available() -> bool {
+    // SAFETY: reads MLX device/NAX capability state without borrowing arrays.
+    unsafe { mlx_inline_is_nax_available() }
+}
+
+/// Recommended MLX environment variables for Apple M5+ NAX acceleration.
+pub fn recommended_nax_env() -> &'static [(&'static str, &'static str)] {
+    &[("MLX_ENABLE_INT8_QMM", "1"), ("MLX_METAL_FAST_SYNCH", "1")]
+}
+
+/// Enable recommended Apple M5+ NAX MLX runtime tuning flags
+/// (`MLX_ENABLE_INT8_QMM=1`, `MLX_METAL_FAST_SYNCH=1`) through MLX's
+/// thread-safe `mlx::core::config::update` API — without mutating process
+/// environment variables — for any key not already explicitly set in the
+/// environment.
+///
+/// Call early at process startup (before the first GPU fence is constructed,
+/// since MLX caches `MLX_METAL_FAST_SYNCH` per fence). Returns `true` when
+/// NAX is available and at least one setting was applied.
+pub fn enable_m5_nax_tuning() -> bool {
+    if !is_nax_available() {
+        return false;
+    }
+    let mut applied = false;
+    for &(key, val) in recommended_nax_env() {
+        if std::env::var_os(key).is_none()
+            && let Ok(parsed) = val.parse::<i32>()
+            && let Ok(c_key) = std::ffi::CString::new(key)
+        {
+            // SAFETY: `c_key` is a valid NUL-terminated C string for the call.
+            if unsafe { mlx_inline_set_config_int(c_key.as_ptr(), parsed) != 0 } {
+                applied = true;
+            }
+        }
+    }
+    applied
+}
+
 // ── Graph / compile helpers ───────────────────────────────────────────────
 
 /// Count the number of unique nodes in the computation graph rooted at this
@@ -660,5 +700,20 @@ mod tests {
             "last guard drop must restore original baseline"
         );
         crate::check_unobserved_error().expect("no bridge op failed");
+    }
+
+    #[test]
+    fn nax_capability_and_tuning_helpers_are_well_behaved() {
+        let env = recommended_nax_env();
+        assert!(env.contains(&("MLX_ENABLE_INT8_QMM", "1")));
+        assert!(env.contains(&("MLX_METAL_FAST_SYNCH", "1")));
+
+        let nax = is_nax_available();
+        let applied = enable_m5_nax_tuning();
+        // On non-NAX builds/hardware, tuning must report false cleanly.
+        if !nax {
+            assert!(!applied);
+        }
+        crate::check_unobserved_error().expect("NAX helpers must not record bridge errors");
     }
 }

@@ -201,6 +201,7 @@ bridge_extern! {
     pub(super) fn mlx_inline_release_thread_streams();
     pub(super) fn mlx_inline_clear_cache();
     pub(super) fn mlx_inline_set_max_mb_per_buffer(mb: i32) -> i32;
+    pub(super) fn mlx_inline_set_config_int(name: *const std::ffi::c_char, val: i32) -> i32;
     pub(super) fn mlx_inline_enable_compile();
     pub(super) fn mlx_inline_disable_compile();
     pub(super) fn mlx_inline_graph_node_count(a: *const RawBuf) -> usize;
@@ -210,6 +211,7 @@ bridge_extern! {
     pub(super) fn mlx_inline_metal_stop_capture();
     pub(super) fn mlx_inline_set_metallib_path(path: *const std::ffi::c_char);
     pub(super) fn mlx_inline_metal_available() -> bool;
+    pub(super) fn mlx_inline_is_nax_available() -> bool;
     pub(super) fn mlx_inline_get_metallib_path() -> *const std::ffi::c_char;
     pub(super) fn mlx_inline_init_device();
 

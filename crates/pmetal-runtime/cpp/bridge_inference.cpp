@@ -562,5 +562,19 @@ size_t mlx_inline_device_info_json(char* buf, size_t cap) {
     return json.size() > 2 ? json.size() : 0;
 }
 
+bool mlx_inline_is_nax_available(void) {
+#if defined(MLX_USE_METAL) && !MLX_USE_METAL
+    return false;
+#else
+    namespace mx = mlx::core;
+    try {
+        return mx::metal::is_available() &&
+               mx::default_device().type == mx::Device::gpu &&
+               mx::metal::is_nax_available();
+    } catch (...) {
+        return false;
+    }
+#endif
+}
 
 } // extern "C"
