@@ -61,10 +61,15 @@ pub mod logits_processor;
 mod adamw_kernel;
 mod codebook_kernel;
 pub mod exlr8_kernel;
+pub mod external_linear;
 pub mod gdn_chunk_kernel;
+#[cfg(feature = "native-models")]
 mod gdn_packed;
+#[cfg(feature = "native-models")]
 pub(crate) mod gdn_tree_kernel;
 pub mod hadamard;
+pub mod lora_bgmv_kernel;
+pub mod ngram_hash_kernel;
 pub mod optimizer;
 pub mod qsa_kernel;
 pub(crate) mod softcap_sdpa_kernel;

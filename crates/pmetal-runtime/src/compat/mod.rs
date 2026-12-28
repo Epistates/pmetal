@@ -22,6 +22,7 @@ pub mod checkpoint;
 pub mod indexing;
 pub mod layers;
 pub mod lora;
+pub mod multi_lora;
 pub mod nn;
 pub mod ops;
 pub mod optimizers;
@@ -35,6 +36,10 @@ pub use crate::InlineArray as Array;
 pub use checkpoint::{checkpointed, checkpointed_owned};
 pub use layers::{Embedding, Linear, LinearQuant};
 pub use lora::LoraAdapter;
+pub use multi_lora::{
+    ActiveLoraBatch, LoraBatchKind, MultiLoraProjection, MultiLoraSlot, with_active_lora_batch,
+    with_lora_batch,
+};
 pub use quant_scheme::{
     APPLE_SILICON_PAGE_BYTES, AffineQuantScheme, CodebookQuantScheme, Int4SymmetricScheme,
     LLOYD_MAX_2BIT, LLOYD_MAX_3BIT, Mxfp4QuantScheme, NF4_CODEBOOK, Nf4QuantScheme,

@@ -824,6 +824,7 @@ mod tests {
             quant: None,
             qat: None,
             tp: None,
+            multi_adapter: None,
         };
 
         let x = Array::from_f32_slice(
@@ -956,6 +957,7 @@ mod tests {
             quant: None,
             qat: None,
             tp: None,
+            multi_adapter: None,
         };
 
         let x = Array::from_f32_slice(
@@ -1079,6 +1081,7 @@ mod tests {
                 quant: None,
                 qat: None,
                 tp: None,
+                multi_adapter: None,
             };
 
             let x = Array::from_f32_slice(

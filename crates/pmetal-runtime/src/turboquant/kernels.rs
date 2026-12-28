@@ -58,6 +58,34 @@ bridge_extern! {
         n_kv_rows: u32,
         n_blocks: u32,
     ) -> i32;
+    pub(super) fn mlx_inline_turboquant_attention_partials_batched(
+        out_acc: *mut RawBuf,
+        out_m: *mut RawBuf,
+        out_l: *mut RawBuf,
+        out_row_shift: *mut RawBuf,
+        q: *const RawBuf,
+        q_rot: *const RawBuf,
+        k_packed: *const RawBuf,
+        k_scale: *const RawBuf,
+        v_packed: *const RawBuf,
+        v_scale: *const RawBuf,
+        cb_k: *const RawBuf,
+        cb_v: *const RawBuf,
+        dense_k: *const RawBuf,
+        dense_v: *const RawBuf,
+        params: *const RawBuf,
+        center: *const RawBuf,
+        batch_meta: *const RawBuf,
+        dim: u32,
+        value_dim: u32,
+        key_bits: u32,
+        value_bits: u32,
+        kv_heads: u32,
+        groups: u32,
+        n_rows: u32,
+        n_kv_rows: u32,
+        n_blocks: u32,
+    ) -> i32;
     pub(super) fn mlx_inline_turboquant_attention_merge(
         out: *mut RawBuf,
         part_acc: *const RawBuf,
@@ -95,7 +123,8 @@ pub(super) mod param {
     pub(in crate::turboquant) const COLD_FIRST: usize = 12;
     pub(in crate::turboquant) const DENSE_FIRST: usize = 13;
     pub(in crate::turboquant) const HAS_CENTER: usize = 14;
-    pub(in crate::turboquant) const COUNT: usize = 15;
+    pub(in crate::turboquant) const HAS_BATCH_META: usize = 15;
+    pub(in crate::turboquant) const COUNT: usize = 16;
 }
 
 fn uninit() -> MaybeUninit<RawBuf> {
@@ -235,6 +264,64 @@ pub(super) fn attention_partials(a: &PartialsArgs<'_>) -> RuntimeResult<Partials
             &a.dense_v.raw,
             &a.params.raw,
             &a.center.raw,
+            a.dim as u32,
+            a.value_dim as u32,
+            u32::from(a.key_bits),
+            u32::from(a.value_bits),
+            a.kv_heads as u32,
+            a.groups as u32,
+            a.n_rows as u32,
+            a.n_kv_rows as u32,
+            a.n_blocks as u32,
+        );
+        let out = Partials {
+            acc: InlineArray {
+                raw: acc.assume_init(),
+            },
+            m: InlineArray {
+                raw: m.assume_init(),
+            },
+            l: InlineArray {
+                raw: l.assume_init(),
+            },
+            row_shift: InlineArray {
+                raw: row_shift.assume_init(),
+            },
+        };
+        check_last_error()?;
+        Ok(out)
+    }
+}
+
+/// Pass 1 with optional per-row `batch_meta [B, 6] i32`.
+pub(super) fn attention_partials_batched(
+    a: &PartialsArgs<'_>,
+    batch_meta: &InlineArray,
+) -> RuntimeResult<Partials> {
+    let mut acc = uninit();
+    let mut m = uninit();
+    let mut l = uninit();
+    let mut row_shift = uninit();
+    // SAFETY: as in `quantize_pack`.
+    unsafe {
+        mlx_inline_turboquant_attention_partials_batched(
+            acc.as_mut_ptr(),
+            m.as_mut_ptr(),
+            l.as_mut_ptr(),
+            row_shift.as_mut_ptr(),
+            &a.q.raw,
+            &a.q_rot.raw,
+            &a.k_packed.raw,
+            &a.k_scale.raw,
+            &a.v_packed.raw,
+            &a.v_scale.raw,
+            &a.cb_k.raw,
+            &a.cb_v.raw,
+            &a.dense_k.raw,
+            &a.dense_v.raw,
+            &a.params.raw,
+            &a.center.raw,
+            &batch_meta.raw,
             a.dim as u32,
             a.value_dim as u32,
             u32::from(a.key_bits),

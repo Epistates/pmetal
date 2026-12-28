@@ -68,6 +68,7 @@ mod quantizer;
 mod state;
 mod store;
 
+pub use attention::{BatchedDecodeArgs, TurboQuantBatchRow, batched_decode_attention};
 pub use cache::QuantizedKvCache;
 pub use config::{
     DEFAULT_RECENT_WINDOW, DEFAULT_SINK_TOKENS, TurboQuantConfig, TurboQuantTensorConfig,

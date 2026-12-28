@@ -164,6 +164,7 @@ impl InlineArray {
     }
 
     /// Causal attention for a prompt chunk following cached keys.
+    #[cfg(feature = "native-models")]
     pub(crate) fn cached_causal(&self, k: &Self, v: &Self, scale: f32) -> Self {
         let mut dst = MaybeUninit::<RawBuf>::uninit();
         // SAFETY: all inputs live through the call and the bridge constructs one output.

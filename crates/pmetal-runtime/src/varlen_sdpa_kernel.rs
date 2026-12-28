@@ -348,43 +348,64 @@ pub fn varlen_sdpa_trainable(
     scale: f32,
     window_size: Option<usize>,
 ) -> Result<Array, Exception> {
+    varlen_sdpa_trainable_with_softcap(q, k, v, cu_seqlens, scale, window_size, None)
+}
+
+/// [`varlen_sdpa_trainable`] with optional Gemma-style logit softcapping.
+///
+/// Clears any active thread-local `cu_seqlens` before invoking per-segment
+/// [`fused_sdpa`] so nested dispatch cannot recurse.
+pub fn varlen_sdpa_trainable_with_softcap(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    cu_seqlens: &[i32],
+    scale: f32,
+    window_size: Option<usize>,
+    logit_softcapping: Option<f32>,
+) -> Result<Array, Exception> {
     let shapes = validate_qkv_and_params("varlen_sdpa_trainable", q, k, v, scale, window_size)?;
     let last = validate_cu_seqlens(cu_seqlens, shapes.t_total)?;
 
-    let mut pieces: Vec<Array> = Vec::with_capacity(cu_seqlens.len());
-    for pair in cu_seqlens.windows(2) {
-        let (start, end) = (pair[0], pair[1]);
-        if start == end {
-            continue;
+    crate::nn::without_packed_cu_seqlens(|| {
+        let mut pieces: Vec<Array> = Vec::with_capacity(cu_seqlens.len());
+        for pair in cu_seqlens.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            if start == end {
+                continue;
+            }
+            let seg_len = end - start;
+            let qs = q.slice(&[0, 0, start, 0], &[shapes.b, shapes.h, end, shapes.d]);
+            let ks = k.slice(&[0, 0, start, 0], &[shapes.b, shapes.hk, end, shapes.d]);
+            let vs = v.slice(&[0, 0, start, 0], &[shapes.b, shapes.hk, end, shapes.d]);
+
+            let mask_type = match window_size {
+                Some(w) if w < seg_len as usize => AttentionMaskType::SlidingWindow(w as i32),
+                _ => AttentionMaskType::Causal,
+            };
+            let mut cfg = FusedAttentionConfig::new(shapes.h, shapes.hk, shapes.d)
+                .with_scale(scale)
+                .with_mask_type(mask_type);
+            if let Some(cap) = logit_softcapping {
+                cfg = cfg.with_logit_softcapping(cap);
+            }
+            pieces.push(fused_sdpa(&qs, &ks, &vs, &cfg, None)?);
         }
-        let seg_len = end - start;
-        let qs = q.slice(&[0, 0, start, 0], &[shapes.b, shapes.h, end, shapes.d]);
-        let ks = k.slice(&[0, 0, start, 0], &[shapes.b, shapes.hk, end, shapes.d]);
-        let vs = v.slice(&[0, 0, start, 0], &[shapes.b, shapes.hk, end, shapes.d]);
 
-        let mask_type = match window_size {
-            Some(w) if w < seg_len as usize => AttentionMaskType::SlidingWindow(w as i32),
-            _ => AttentionMaskType::Causal,
-        };
-        let cfg = FusedAttentionConfig::new(shapes.h, shapes.hk, shapes.d)
-            .with_scale(scale)
-            .with_mask_type(mask_type);
-        pieces.push(fused_sdpa(&qs, &ks, &vs, &cfg, None)?);
-    }
-
-    if last < shapes.t_total {
-        pieces.push(ops::zeros(
-            &[shapes.b, shapes.h, shapes.t_total - last, shapes.d],
-            shapes.dtype,
-        ));
-    }
-    if pieces.is_empty() {
-        return Ok(ops::zeros(
-            &[shapes.b, shapes.h, shapes.t_total, shapes.d],
-            shapes.dtype,
-        ));
-    }
-    Ok(ops::concatenate_owned_axis(&pieces, 2))
+        if last < shapes.t_total {
+            pieces.push(ops::zeros(
+                &[shapes.b, shapes.h, shapes.t_total - last, shapes.d],
+                shapes.dtype,
+            ));
+        }
+        if pieces.is_empty() {
+            return Ok(ops::zeros(
+                &[shapes.b, shapes.h, shapes.t_total, shapes.d],
+                shapes.dtype,
+            ));
+        }
+        Ok(ops::concatenate_owned_axis(&pieces, 2))
+    })
 }
 
 #[cfg(test)]

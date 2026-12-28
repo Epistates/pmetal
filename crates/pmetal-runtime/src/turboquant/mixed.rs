@@ -56,9 +56,12 @@ const THREADGROUP_MEMORY: usize = 32 * 1024;
 const REGISTER_BUDGET: usize = 128;
 /// Upper bound on query heads per KV head handled in a single kernel launch.
 const MAX_GROUPS: usize = 16;
-/// Number of int32 entries in the mixed kernel `params` buffer (`params[15]` is `cap_cold_reg`).
-const MIXED_PARAM_COUNT: usize = param::COUNT + 1;
-const MIXED_PARAM_COLD_REG_CAPACITY: usize = param::COUNT;
+/// Number of int32 entries in the mixed kernel `params` buffer
+/// (`params[15]` is `cap_cold_reg`, `params[16]` is `has_batch_meta`).
+const MIXED_PARAM_COLD_REG_CAPACITY: usize = 15;
+#[allow(dead_code)]
+const MIXED_PARAM_HAS_BATCH_META: usize = 16;
+const MIXED_PARAM_COUNT: usize = 17;
 
 mod ffi {
     #![allow(unsafe_code)]
