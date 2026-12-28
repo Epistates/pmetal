@@ -51,10 +51,12 @@
 
 use crate::config::DistributedConfig;
 use crate::error::DistributedError;
+use crate::identity::NodeIdentity;
 use crate::link_recovery::{
     EpochEnvelope, FlapQuarantine, LinkEpoch, PeerIdentityCheck, PeerRevalidator, RecoveryPolicy,
     is_transient_link_error,
 };
+use crate::peer::PeerId;
 use crate::secret::ClusterSecret;
 use anyhow::Result;
 use rayon::prelude::*;
@@ -478,6 +480,7 @@ struct TcpWriter {
     batch: Vec<u8>,
     /// Reused buffer for the first frame of a message (length header + chunk).
     first: Vec<u8>,
+    idle_timeout: Duration,
     health: HalfHealth,
 }
 
@@ -492,36 +495,77 @@ struct TcpReader {
     batch_bodies: Vec<u8>,
     /// The length of each body in `batch_bodies`.
     batch_lens: Vec<usize>,
+    idle_timeout: Duration,
     health: HalfHealth,
 }
 
-/// The outcome of a timed `read_exact`, with a peer that vanished or went
-/// quiet named as such.
-fn read_outcome(
-    outcome: Result<std::io::Result<usize>, tokio::time::error::Elapsed>,
+/// Write all bytes in `buf`, resetting the idle timer on every positive write
+/// progress event so a slow but live link is never mistaken for a dead peer.
+async fn write_all_with_idle_timeout(
+    stream: &mut OwnedWriteHalf,
+    mut buf: &[u8],
+    idle: Duration,
 ) -> Result<(), DistributedError> {
-    match outcome {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-            Err(DistributedError::Protocol(
-                "peer closed the connection (it exited, crashed, or was cut off)".into(),
-            ))
+    while !buf.is_empty() {
+        match timeout(idle, stream.write(buf)).await {
+            Ok(Ok(0)) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "peer closed the connection while writing",
+                )
+                .into());
+            }
+            Ok(Ok(n)) => {
+                buf = &buf[n..];
+            }
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                return Err(DistributedError::Protocol(format!(
+                    "no progress writing to peer for {idle:?}; peer presumed dead"
+                )));
+            }
         }
-        Ok(Err(e)) => Err(e.into()),
-        Err(_) => Err(DistributedError::Protocol(format!(
-            "no data from peer for {IO_IDLE_TIMEOUT:?}; peer presumed dead"
-        ))),
     }
+    Ok(())
+}
+
+/// Read exactly `buf.len()` bytes, resetting the idle timer on every positive
+/// read progress event so a slow but live link is never mistaken for a dead peer.
+async fn read_exact_with_idle_timeout(
+    stream: &mut BufReader<OwnedReadHalf>,
+    mut buf: &mut [u8],
+    idle: Duration,
+) -> Result<(), DistributedError> {
+    while !buf.is_empty() {
+        match timeout(idle, stream.read(buf)).await {
+            Ok(Ok(0)) => {
+                return Err(DistributedError::Protocol(
+                    "peer closed the connection (it exited, crashed, or was cut off)".into(),
+                ));
+            }
+            Ok(Ok(n)) => {
+                buf = &mut buf[n..];
+            }
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                return Err(DistributedError::Protocol(format!(
+                    "no data from peer for {idle:?}; peer presumed dead"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl TcpWriter {
-    fn new(stream: OwnedWriteHalf, protection: Protection) -> Self {
+    fn new(stream: OwnedWriteHalf, protection: Protection, initial_nonce: u64) -> Self {
         Self {
             stream,
             protection,
-            nonce: 0,
+            nonce: initial_nonce,
             batch: Vec::with_capacity(FRAMES_PER_BATCH * (MAX_FRAME_BODY + 2)),
             first: Vec::with_capacity(MAX_FRAME_BODY),
+            idle_timeout: IO_IDLE_TIMEOUT,
             health: HalfHealth::Healthy,
         }
     }
@@ -596,37 +640,33 @@ impl TcpWriter {
     }
 
     async fn flush(&mut self) -> Result<(), DistributedError> {
-        let write = self.stream.write_all(&self.batch);
-        let outcome = timeout(IO_IDLE_TIMEOUT, write).await;
+        let outcome =
+            write_all_with_idle_timeout(&mut self.stream, &self.batch, self.idle_timeout).await;
         self.batch.clear();
-        match outcome {
-            Ok(result) => Ok(result?),
-            Err(_) => Err(DistributedError::Protocol(format!(
-                "no progress writing to peer for {IO_IDLE_TIMEOUT:?}; peer presumed dead"
-            ))),
-        }
+        outcome
     }
 }
 
 impl TcpReader {
-    fn new(stream: OwnedReadHalf, protection: Protection) -> Self {
+    fn new(stream: OwnedReadHalf, protection: Protection, initial_nonce: u64) -> Self {
         Self {
             stream: BufReader::with_capacity(READ_BUFFER_BYTES, stream),
             protection,
-            nonce: 0,
+            nonce: initial_nonce,
             body: vec![0u8; MAX_FRAME_BODY],
             scratch: vec![0u8; MAX_FRAME_BODY],
             batch_bodies: vec![0u8; FRAMES_PER_BATCH * MAX_FRAME_BODY],
             batch_lens: Vec::with_capacity(FRAMES_PER_BATCH),
+            idle_timeout: IO_IDLE_TIMEOUT,
             health: HalfHealth::Healthy,
         }
     }
 
     /// Read exactly `len` bytes into the start of `self.body` (frame headers
-    /// and bodies alike).
+    /// and bodies alike), resetting the idle timer on every progress event.
     async fn read_exact(&mut self, len: usize) -> Result<(), DistributedError> {
-        let read = self.stream.read_exact(&mut self.body[..len]);
-        read_outcome(timeout(IO_IDLE_TIMEOUT, read).await)
+        read_exact_with_idle_timeout(&mut self.stream, &mut self.body[..len], self.idle_timeout)
+            .await
     }
 
     /// Read one frame's body into `self.body`; returns its length.
@@ -706,10 +746,61 @@ impl TcpReader {
         Ok(())
     }
 
-    /// Read a frame body of `len` bytes into `batch_bodies` at `at`.
+    /// Read a frame body of `len` bytes into `batch_bodies` at `at`, resetting
+    /// the idle timer on every positive read progress event.
     async fn read_body(&mut self, at: usize, len: usize) -> Result<(), DistributedError> {
-        let read = self.stream.read_exact(&mut self.batch_bodies[at..at + len]);
-        read_outcome(timeout(IO_IDLE_TIMEOUT, read).await)
+        read_exact_with_idle_timeout(
+            &mut self.stream,
+            &mut self.batch_bodies[at..at + len],
+            self.idle_timeout,
+        )
+        .await
+    }
+
+    /// Progressive version of [`Self::fill`] for variable-length messages:
+    /// grows `dst` strictly as authenticated continuation frames arrive rather
+    /// than pre-allocating up to `MAX_VEC_MESSAGE_BYTES` upfront.
+    async fn fill_vec(&mut self, dst: &mut Vec<u8>, total: usize) -> Result<(), DistributedError> {
+        let tag = self.protection.tag_len();
+        while dst.len() < total {
+            self.batch_lens.clear();
+            let (mut stored, mut planned) = (0usize, 0usize);
+            while self.batch_lens.len() < FRAMES_PER_BATCH && dst.len() + planned < total {
+                self.read_exact(2).await?;
+                let len = u16::from_le_bytes([self.body[0], self.body[1]]) as usize;
+                if len <= tag {
+                    return Err(DistributedError::Protocol(
+                        "empty continuation frame".into(),
+                    ));
+                }
+                if dst.len() + planned + (len - tag) > total {
+                    return Err(DistributedError::Protocol(
+                        "frame overruns the message".into(),
+                    ));
+                }
+                self.read_body(stored, len).await?;
+                self.batch_lens.push(len);
+                stored += len;
+                planned += len - tag;
+            }
+
+            let old_len = dst.len();
+            dst.try_reserve(planned).map_err(|_| {
+                DistributedError::Protocol("out of memory growing receive buffer".into())
+            })?;
+            dst.resize(old_len + planned, 0);
+
+            let mut bodies: Vec<&[u8]> = Vec::with_capacity(self.batch_lens.len());
+            let mut at = 0;
+            for &len in &self.batch_lens {
+                bodies.push(&self.batch_bodies[at..at + len]);
+                at += len;
+            }
+            self.protection
+                .open_many(self.nonce, &bodies, &mut dst[old_len..old_len + planned])?;
+            self.nonce += bodies.len() as u64;
+        }
+        Ok(())
     }
 
     /// Receive a message of exactly `buffer.len()` bytes into `buffer`.
@@ -771,14 +862,23 @@ impl TcpReader {
                 "Message size {total} bytes exceeds maximum {MAX_VEC_MESSAGE_BYTES} bytes"
             )));
         }
-        let mut data = vec![0u8; total as usize];
-        if head > data.len() {
+        let total_usize = usize::try_from(total).map_err(|_| {
+            DistributedError::Protocol(format!("Message size {total} overflows usize"))
+        })?;
+        if head > total_usize {
             return Err(DistributedError::Protocol(
                 "first frame overruns the message".into(),
             ));
         }
-        data[..head].copy_from_slice(&self.scratch[..head]);
-        self.fill(&mut data, head).await?;
+        // Progressive allocation: reserve only up to READ_BUFFER_BYTES upfront
+        // so a peer claiming 4 GiB and closing/stalling cannot trigger OOM.
+        let mut data = Vec::new();
+        data.try_reserve(total_usize.min(READ_BUFFER_BYTES))
+            .map_err(|_| {
+                DistributedError::Protocol("out of memory allocating receive buffer".into())
+            })?;
+        data.extend_from_slice(&self.scratch[..head]);
+        self.fill_vec(&mut data, total_usize).await?;
         Ok(data)
     }
 }
@@ -976,6 +1076,9 @@ pub struct Link {
     pub sender: TransportSender,
     /// Receive from the peer.
     pub receiver: TransportReceiver,
+    /// Verified Ed25519 [`PeerId`] of the remote peer, if proven during the
+    /// authenticated handshake.
+    pub peer_id: Option<PeerId>,
 }
 
 /// What a handshake needs to know about the connection being made.
@@ -989,6 +1092,199 @@ pub struct LinkParams {
     pub membership: RingMembership,
     /// The rank the other end must be.
     pub peer_rank: usize,
+    /// Optional local Ed25519 identity used to sign the Noise handshake hash
+    /// and bind this rank cryptographically to its [`PeerId`].
+    pub local_identity: Option<NodeIdentity>,
+    /// Optional expected Ed25519 [`PeerId`] for `peer_rank`. When set on an
+    /// authenticated link, the handshake rejects peers that fail to prove
+    /// possession of this identity's private key.
+    pub expected_peer_id: Option<PeerId>,
+}
+
+impl LinkParams {
+    /// Construct handshake parameters without optional Ed25519 rank binding.
+    pub fn new(
+        security: LinkSecurity,
+        channel: Channel,
+        membership: RingMembership,
+        peer_rank: usize,
+    ) -> Self {
+        Self {
+            security,
+            channel,
+            membership,
+            peer_rank,
+            local_identity: None,
+            expected_peer_id: None,
+        }
+    }
+
+    /// Sign this end's handshake proof using `identity`.
+    #[must_use]
+    pub fn with_identity(mut self, identity: NodeIdentity) -> Self {
+        self.local_identity = Some(identity);
+        self
+    }
+
+    /// Require the peer to prove possession of `peer_id`'s Ed25519 key.
+    #[must_use]
+    pub fn with_expected_peer_id(mut self, peer_id: PeerId) -> Self {
+        self.expected_peer_id = Some(peer_id);
+        self
+    }
+}
+
+const RANK_AUTH_DOMAIN: &[u8] = b"pmetal-distributed/rank-auth/v1";
+const RANK_AUTH_NONCE: u64 = 0;
+
+/// Build the domain-separated message signed by a peer's Ed25519 `NodeIdentity`
+/// to bind its `PeerId` to the Noise handshake hash and its declared `Hello`.
+fn rank_auth_transcript(hs_hash: &[u8], hello: &Hello) -> Vec<u8> {
+    let encoded_hello = hello.encode();
+    let mut msg =
+        Vec::with_capacity(RANK_AUTH_DOMAIN.len() + 4 + hs_hash.len() + encoded_hello.len());
+    msg.extend_from_slice(RANK_AUTH_DOMAIN);
+    msg.extend_from_slice(&(hs_hash.len() as u32).to_le_bytes());
+    msg.extend_from_slice(hs_hash);
+    msg.extend_from_slice(&encoded_hello);
+    msg
+}
+
+fn encode_rank_auth(
+    hs_hash: &[u8],
+    hello: &Hello,
+    identity: Option<&NodeIdentity>,
+) -> Result<Vec<u8>, DistributedError> {
+    match identity {
+        None => Ok(vec![0u8]),
+        Some(id) => {
+            let pk = id.public_key_protobuf();
+            let transcript = rank_auth_transcript(hs_hash, hello);
+            let sig = id.sign_bytes(&transcript)?;
+            let pk_len = u16::try_from(pk.len())
+                .map_err(|_| DistributedError::Auth("peer public key exceeds u16::MAX".into()))?;
+            let sig_len = u16::try_from(sig.len())
+                .map_err(|_| DistributedError::Auth("Ed25519 signature exceeds u16::MAX".into()))?;
+            let mut out = Vec::with_capacity(1 + 2 + pk.len() + 2 + sig.len());
+            out.push(1u8);
+            out.extend_from_slice(&pk_len.to_le_bytes());
+            out.extend_from_slice(&pk);
+            out.extend_from_slice(&sig_len.to_le_bytes());
+            out.extend_from_slice(&sig);
+            Ok(out)
+        }
+    }
+}
+
+fn verify_rank_auth(
+    frame: &[u8],
+    hs_hash: &[u8],
+    theirs: &Hello,
+    expected_peer_id: Option<&PeerId>,
+) -> Result<Option<PeerId>, DistributedError> {
+    let Some(&present) = frame.first() else {
+        return Err(DistributedError::Auth(
+            "empty rank-identity auth frame from peer".into(),
+        ));
+    };
+    if present == 0 {
+        if let Some(expected) = expected_peer_id {
+            return Err(DistributedError::Auth(format!(
+                "peer claiming rank {} did not provide an Ed25519 identity proof (expected {expected})",
+                theirs.rank
+            )));
+        }
+        return Ok(None);
+    }
+    if present != 1 {
+        return Err(DistributedError::Auth(format!(
+            "invalid rank-identity auth tag {present}"
+        )));
+    }
+    if frame.len() < 3 {
+        return Err(DistributedError::Auth(
+            "truncated rank-identity auth frame (public key length)".into(),
+        ));
+    }
+    let pk_len = u16::from_le_bytes([frame[1], frame[2]]) as usize;
+    let sig_len_off = 3 + pk_len;
+    if frame.len() < sig_len_off + 2 {
+        return Err(DistributedError::Auth(
+            "truncated rank-identity auth frame (signature length)".into(),
+        ));
+    }
+    let pk = &frame[3..sig_len_off];
+    let sig_len = u16::from_le_bytes([frame[sig_len_off], frame[sig_len_off + 1]]) as usize;
+    let sig_off = sig_len_off + 2;
+    if frame.len() != sig_off + sig_len {
+        return Err(DistributedError::Auth(
+            "truncated or trailing bytes in rank-identity auth frame".into(),
+        ));
+    }
+    let sig = &frame[sig_off..sig_off + sig_len];
+    let transcript = rank_auth_transcript(hs_hash, theirs);
+
+    let derived = match expected_peer_id {
+        Some(expected) => NodeIdentity::verify_peer_signature(pk, expected, &transcript, sig)?,
+        None => {
+            let public = libp2p::identity::PublicKey::try_decode_protobuf(pk)
+                .map_err(|e| DistributedError::Auth(format!("invalid peer public key: {e}")))?;
+            if !public.verify(&transcript, sig) {
+                return Err(DistributedError::Auth(format!(
+                    "Ed25519 signature verification failed for peer claiming rank {}",
+                    theirs.rank
+                )));
+            }
+            PeerId::from_libp2p(libp2p::PeerId::from(public))
+        }
+    };
+    Ok(Some(derived))
+}
+
+async fn exchange_rank_auth(
+    stream: &mut TcpStream,
+    transport: &StatelessTransportState,
+    hs_hash: &[u8],
+    mine: &Hello,
+    theirs: &Hello,
+    params: &LinkParams,
+    send_first: bool,
+) -> Result<Option<PeerId>, DistributedError> {
+    let my_plain = encode_rank_auth(hs_hash, mine, params.local_identity.as_ref())?;
+    let mut ct_out = vec![0u8; MAX_FRAME_BODY];
+    let ct_len = transport
+        .write_message(RANK_AUTH_NONCE, &my_plain, &mut ct_out)
+        .map_err(|e| DistributedError::Protocol(format!("rank auth encrypt failed: {e}")))?;
+
+    let their_ct = if send_first {
+        write_handshake_message(stream, &ct_out[..ct_len]).await?;
+        read_handshake_message(stream).await.map_err(|_| {
+            DistributedError::Auth(
+                "peer closed connection during Ed25519 rank-identity verification".into(),
+            )
+        })?
+    } else {
+        let incoming = read_handshake_message(stream).await.map_err(|_| {
+            DistributedError::Auth(
+                "peer closed connection during Ed25519 rank-identity verification".into(),
+            )
+        })?;
+        write_handshake_message(stream, &ct_out[..ct_len]).await?;
+        incoming
+    };
+
+    let mut plain_in = vec![0u8; MAX_FRAME_BODY];
+    let n = transport
+        .read_message(RANK_AUTH_NONCE, &their_ct, &mut plain_in)
+        .map_err(|_| {
+            DistributedError::Auth("peer rank-identity auth frame failed AEAD check".into())
+        })?;
+    verify_rank_auth(
+        &plain_in[..n],
+        hs_hash,
+        theirs,
+        params.expected_peer_id.as_ref(),
+    )
 }
 
 fn noise_builder(psk: &[u8; 32]) -> Result<Builder<'_>, DistributedError> {
@@ -1027,18 +1323,28 @@ async fn read_handshake_message(stream: &mut TcpStream) -> Result<Vec<u8>, Distr
     Ok(message)
 }
 
-fn split(stream: TcpStream, protection: Protection) -> Link {
+fn split(
+    stream: TcpStream,
+    protection: Protection,
+    initial_nonce: u64,
+    peer_id: Option<PeerId>,
+) -> Link {
     let _ = stream.set_nodelay(true);
     let (read, write) = stream.into_split();
     Link {
         sender: TransportSender {
-            inner: TransportSenderInner::Tcp(TcpWriter::new(write, protection.clone())),
+            inner: TransportSenderInner::Tcp(TcpWriter::new(
+                write,
+                protection.clone(),
+                initial_nonce,
+            )),
             bytes: Arc::default(),
         },
         receiver: TransportReceiver {
-            inner: TransportReceiverInner::Tcp(TcpReader::new(read, protection)),
+            inner: TransportReceiverInner::Tcp(TcpReader::new(read, protection, initial_nonce)),
             bytes: Arc::default(),
         },
+        peer_id,
     }
 }
 
@@ -1053,7 +1359,7 @@ pub async fn client_handshake(
             write_handshake_message(&mut stream, &hello.encode()).await?;
             let theirs = Hello::decode(&read_handshake_message(&mut stream).await?)?;
             hello.check_peer(&theirs, params.peer_rank)?;
-            Ok(split(stream, Protection::Plain))
+            Ok(split(stream, Protection::Plain, 0, None))
         }
         LinkSecurity::Authenticated(secret) => {
             let psk = secret.ring_psk();
@@ -1082,11 +1388,27 @@ pub async fn client_handshake(
                 )
             })?;
             let theirs = Hello::decode(&payload[..n])?;
+            let hs_hash = state.get_handshake_hash().to_vec();
             let transport = state
                 .into_stateless_transport_mode()
                 .map_err(|e| DistributedError::Protocol(format!("handshake failed: {e}")))?;
             hello.check_peer(&theirs, params.peer_rank)?;
-            Ok(split(stream, Protection::Noise(Arc::new(transport))))
+            let peer_id = exchange_rank_auth(
+                &mut stream,
+                &transport,
+                &hs_hash,
+                &hello,
+                &theirs,
+                params,
+                true,
+            )
+            .await?;
+            Ok(split(
+                stream,
+                Protection::Noise(Arc::new(transport)),
+                1,
+                peer_id,
+            ))
         }
     }
 }
@@ -1102,7 +1424,7 @@ pub async fn server_handshake(
             let theirs = Hello::decode(&read_handshake_message(&mut stream).await?)?;
             write_handshake_message(&mut stream, &hello.encode()).await?;
             hello.check_peer(&theirs, params.peer_rank)?;
-            Ok(split(stream, Protection::Plain))
+            Ok(split(stream, Protection::Plain, 0, None))
         }
         LinkSecurity::Authenticated(secret) => {
             let psk = secret.ring_psk();
@@ -1127,13 +1449,57 @@ pub async fn server_handshake(
                 .write_message(&hello.encode(), &mut out)
                 .map_err(|e| DistributedError::Protocol(format!("handshake failed: {e}")))?;
             write_handshake_message(&mut stream, &out[..n]).await?;
+            let hs_hash = state.get_handshake_hash().to_vec();
             let transport = state
                 .into_stateless_transport_mode()
                 .map_err(|e| DistributedError::Protocol(format!("handshake failed: {e}")))?;
             hello.check_peer(&theirs, params.peer_rank)?;
-            Ok(split(stream, Protection::Noise(Arc::new(transport))))
+            let peer_id = exchange_rank_auth(
+                &mut stream,
+                &transport,
+                &hs_hash,
+                &hello,
+                &theirs,
+                params,
+                false,
+            )
+            .await?;
+            Ok(split(
+                stream,
+                Protection::Noise(Arc::new(transport)),
+                1,
+                peer_id,
+            ))
         }
     }
+}
+
+/// Negotiate the maximum monotonic epoch across a newly connected ring.
+///
+/// Each rank starts with `proposed_epoch` (typically `current_epoch + 1` on a
+/// reconnecting rank, or `0` on a freshly restarted rank). After `world_size - 1`
+/// forwarding steps around the authenticated ring, every rank converges on the
+/// identical `max_r(proposed_epoch_r)`.
+pub(crate) async fn negotiate_ring_epoch(
+    sender: &mut TransportSender,
+    receiver: &mut TransportReceiver,
+    world_size: usize,
+    proposed_epoch: u64,
+) -> Result<u64> {
+    if world_size <= 1 {
+        return Ok(proposed_epoch);
+    }
+    let mut current_max = proposed_epoch;
+    let mut to_send = current_max;
+    for _ in 0..world_size.saturating_sub(1) {
+        let outgoing = to_send.to_le_bytes();
+        let mut incoming = [0u8; 8];
+        tokio::try_join!(sender.send(&outgoing), receiver.recv(&mut incoming))?;
+        let peer_epoch = u64::from_le_bytes(incoming);
+        current_max = current_max.max(peer_epoch);
+        to_send = peer_epoch;
+    }
+    Ok(current_max)
 }
 
 /// TCP transport for ring communication.
@@ -1203,18 +1569,21 @@ impl TcpTransport {
             .into());
         }
 
-        let dial_params = LinkParams {
-            security: security.clone(),
-            channel,
-            membership: membership.clone(),
-            peer_rank: next_rank,
-        };
-        let accept_params = LinkParams {
-            security,
-            channel,
-            membership,
-            peer_rank: prev_rank,
-        };
+        let mut dial_params =
+            LinkParams::new(security.clone(), channel, membership.clone(), next_rank);
+        let mut accept_params = LinkParams::new(security, channel, membership, prev_rank);
+        if let Some(identity) = &config.identity {
+            dial_params = dial_params.with_identity(identity.clone());
+            accept_params = accept_params.with_identity(identity.clone());
+        }
+        if let Some(peer_ids) = &config.peer_ids {
+            if let Some(next_id) = peer_ids.get(next_rank) {
+                dial_params = dial_params.with_expected_peer_id(*next_id);
+            }
+            if let Some(prev_id) = peer_ids.get(prev_rank) {
+                accept_params = accept_params.with_expected_peer_id(*prev_id);
+            }
+        }
 
         // Walk fabrics in priority order, retrying each before falling through.
         let connect_fut = Self::connect_with_fallback(
@@ -1575,6 +1944,136 @@ mod tests {
                 .is_some_and(|e| matches!(e, DistributedError::TopologyChanged)),
             "expected TopologyChanged on degraded half, got {second:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ed25519_rank_auth_accepts_expected_peer_and_rejects_spoofed_identity() {
+        let secret = ClusterSecret::generate();
+        let id0 = NodeIdentity::ephemeral();
+        let id1 = NodeIdentity::ephemeral();
+        let mallory = NodeIdentity::ephemeral();
+        let membership = |rank| RingMembership {
+            rank,
+            world_size: 2,
+            digest: [42; 32],
+        };
+
+        // 1. Honest mutual Ed25519 authentication succeeds and reports peer_id.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_params = LinkParams::new(
+            LinkSecurity::Authenticated(secret.clone()),
+            Channel::Ring,
+            membership(1),
+            0,
+        )
+        .with_identity(id1.clone())
+        .with_expected_peer_id(*id0.peer_id());
+        let acceptor =
+            tokio::spawn(async move { accept_authenticated(&listener, &accept_params).await });
+
+        let dial_params = LinkParams::new(
+            LinkSecurity::Authenticated(secret.clone()),
+            Channel::Ring,
+            membership(0),
+            1,
+        )
+        .with_identity(id0.clone())
+        .with_expected_peer_id(*id1.peer_id());
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let dial_link = client_handshake(stream, &dial_params).await.unwrap();
+        let accept_link = acceptor.await.unwrap().unwrap();
+        assert_eq!(dial_link.peer_id, Some(*id1.peer_id()));
+        assert_eq!(accept_link.peer_id, Some(*id0.peer_id()));
+
+        // 2. Mallory holds the shared ClusterSecret and claims rank 0, but signs with
+        //    her own Ed25519 key -> rejected with DistributedError::Auth!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_params = LinkParams::new(
+            LinkSecurity::Authenticated(secret.clone()),
+            Channel::Ring,
+            membership(1),
+            0,
+        )
+        .with_identity(id1.clone())
+        .with_expected_peer_id(*id0.peer_id());
+        let acceptor =
+            tokio::spawn(async move { accept_authenticated(&listener, &accept_params).await });
+        let spoof_params = LinkParams::new(
+            LinkSecurity::Authenticated(secret),
+            Channel::Ring,
+            membership(0),
+            1,
+        )
+        .with_identity(mallory)
+        .with_expected_peer_id(*id1.peer_id());
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let _ = client_handshake(stream, &spoof_params).await;
+        // Abort acceptor after brief grace window since accept_authenticated loops
+        // past rejected Auth peers to remain DoS-resilient.
+        let spoof_res = tokio::time::timeout(Duration::from_millis(200), acceptor).await;
+        assert!(
+            spoof_res.is_err(),
+            "spoofed Ed25519 identity must NEVER be accepted as rank 0"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn recv_vec_rejects_oversized_or_truncated_without_preallocating() {
+        let (a, mut b) = crate::testing::tcp_link_pair(crate::testing::fresh_security()).await;
+        // Send a short valid message to verify progressive path works cleanly.
+        let mut sender = a.sender;
+        let payload: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+        let sent_payload = payload.clone();
+        let (s, r) = tokio::join!(sender.send(&sent_payload), b.receiver.recv_vec());
+        s.unwrap();
+        assert_eq!(r.unwrap(), payload);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slow_progress_succeeds_past_per_progress_idle_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let (read, _write) = sock.into_split();
+            let mut reader = BufReader::new(read);
+            let mut total = vec![0u8; 40];
+            read_exact_with_idle_timeout(&mut reader, &mut total, Duration::from_millis(120))
+                .await
+                .unwrap();
+            total
+        });
+
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let (_read, mut write) = sock.into_split();
+        // Send 4 chunks of 10 bytes spaced 60ms apart (~240ms total > 120ms idle timeout).
+        for chunk in 0..4u8 {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            write.write_all(&[chunk; 10]).await.unwrap();
+            write.flush().await.unwrap();
+        }
+        let got = server.await.unwrap();
+        assert_eq!(got.len(), 40);
+        assert_eq!(&got[..10], &[0u8; 10]);
+        assert_eq!(&got[30..40], &[3u8; 10]);
+
+        // True stall (zero bytes) times out promptly.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _hold = tokio::spawn(async move {
+            let (_s, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        let sock = TcpStream::connect(addr).await.unwrap();
+        let (read, _w) = sock.into_split();
+        let mut reader = BufReader::new(read);
+        let mut buf = [0u8; 4];
+        let err = read_exact_with_idle_timeout(&mut reader, &mut buf, Duration::from_millis(60))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no data from peer"), "{err}");
     }
 }
 

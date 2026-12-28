@@ -66,6 +66,47 @@ compile_error!("the ring moves f32 in native byte order and assumes a little-end
 /// flight, and so no message approaches any size limit.
 pub const SEGMENT_ELEMS: usize = 2 << 20;
 
+/// Maximum bytes a single rank may announce in [`RingCollective::all_gather_bytes`].
+/// Prevents a compromised peer from triggering an unbounded allocation via an
+/// inflated length prefix.
+pub const MAX_ALL_GATHER_BYTES_PER_RANK: u64 = 256 << 20;
+
+/// Maximum aggregate bytes allocated across all ranks in one
+/// [`RingCollective::all_gather_bytes`] call.
+pub const MAX_ALL_GATHER_TOTAL_BYTES: u64 = 1 << 30;
+
+/// Handle for a cancellable background heartbeat monitor spawned by
+/// [`RingCollective::spawn_heartbeat_monitor`]. Dropping the handle signals
+/// shutdown automatically.
+pub struct HeartbeatMonitorHandle {
+    shutdown: tokio::sync::watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl HeartbeatMonitorHandle {
+    /// Signal the monitor task to stop promptly.
+    pub fn cancel(&self) {
+        let _ = self.shutdown.send(true);
+    }
+
+    /// Cancel the monitor and wait for its task to exit cleanly.
+    pub async fn shutdown(mut self) {
+        self.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for HeartbeatMonitorHandle {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
 /// The `idx`-th of `parts` contiguous chunks of `len` elements; the first
 /// `len % parts` chunks are one element longer.
 pub fn chunk_range(len: usize, parts: usize, idx: usize) -> Range<usize> {
@@ -270,6 +311,19 @@ impl RingCollective {
         prev: TransportReceiver,
         policy: RecoveryPolicy,
     ) -> Self {
+        Self::with_recovery_policy_and_epoch(rank, world_size, next, prev, policy, 0)
+    }
+
+    /// Wrap the two halves of a formed ring starting at `initial_epoch` (used
+    /// after reconnect max-epoch negotiation).
+    pub fn with_recovery_policy_and_epoch(
+        rank: usize,
+        world_size: usize,
+        next: TransportSender,
+        prev: TransportReceiver,
+        policy: RecoveryPolicy,
+        initial_epoch: u64,
+    ) -> Self {
         assert!(
             world_size >= 1 && rank < world_size,
             "rank {rank} outside a world of {world_size}"
@@ -282,14 +336,15 @@ impl RingCollective {
             link: Mutex::new(RingLink {
                 next,
                 prev,
-                epoch: 0,
+                epoch: initial_epoch,
                 seq: 0,
             }),
             poisoned: AtomicBool::new(false),
             degraded: AtomicBool::new(false),
-            health: std::sync::Mutex::new(PeerHealthTracker::new(
+            health: std::sync::Mutex::new(PeerHealthTracker::with_epoch(
                 next_rank,
                 policy,
+                LinkEpoch::new(initial_epoch, 0),
                 Instant::now(),
             )),
             sent,
@@ -362,8 +417,23 @@ impl RingCollective {
     /// a flap-storm quarantine cooldown window.
     pub async fn recover_links(
         &self,
+        next: TransportSender,
+        prev: TransportReceiver,
+        peer: &PeerIdentityCheck,
+        validator: &dyn PeerRevalidator,
+    ) -> DistributedResult<LinkEpoch> {
+        let next_epoch = self.current_epoch().epoch.saturating_add(1);
+        self.recover_links_at_epoch(next, prev, next_epoch, peer, validator)
+            .await
+    }
+
+    /// Like [`Self::recover_links`], adopting at least `negotiated_epoch` so
+    /// reconnecting and restarted ranks converge on one shared monotonic epoch.
+    pub async fn recover_links_at_epoch(
+        &self,
         mut next: TransportSender,
         mut prev: TransportReceiver,
+        negotiated_epoch: u64,
         peer: &PeerIdentityCheck,
         validator: &dyn PeerRevalidator,
     ) -> DistributedResult<LinkEpoch> {
@@ -377,7 +447,7 @@ impl RingCollective {
         let now = Instant::now();
         let new_epoch = {
             let mut health = locked(&self.health);
-            match health.record_reconnected(peer, validator, now) {
+            match health.record_reconnected_at_epoch(peer, validator, negotiated_epoch, now) {
                 Ok(epoch) => epoch,
                 Err(err) => {
                     if health.state().is_poisoned() {
@@ -395,6 +465,79 @@ impl RingCollective {
         link.seq = new_epoch.step;
         self.degraded.store(false, Ordering::SeqCst);
         Ok(new_epoch)
+    }
+
+    /// Spawn a cancellable background heartbeat monitor that wakes every
+    /// `tick_interval`, checks [`Self::needs_health_poll`], and invokes
+    /// `on_poll` with the live [`PeerStatus`] snapshot whenever the idle health
+    /// poll window has elapsed.
+    ///
+    /// Holds only a `Weak` reference so dropping the ring stops the task cleanly.
+    pub fn spawn_heartbeat_monitor<F>(
+        self: &Arc<Self>,
+        tick_interval: Duration,
+        on_poll: F,
+    ) -> HeartbeatMonitorHandle
+    where
+        F: Fn(PeerStatus) + Send + Sync + 'static,
+    {
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let weak = Arc::downgrade(self);
+        let tick = tick_interval.max(Duration::from_millis(10));
+        let task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(tick);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let Some(ring) = weak.upgrade() else {
+                            break;
+                        };
+                        if ring.is_poisoned() {
+                            break;
+                        }
+                        if ring.needs_health_poll() {
+                            let status = ring.peer_status();
+                            on_poll(status);
+                        }
+                    }
+                }
+            }
+        });
+        HeartbeatMonitorHandle {
+            shutdown: shutdown_tx,
+            task: Some(task),
+        }
+    }
+
+    /// Helper used by Kani proofs to verify `OpHeader` encode/decode roundtrip.
+    #[cfg(kani)]
+    pub(crate) fn kani_op_header_roundtrip(
+        kind_raw: u8,
+        epoch: u64,
+        seq: u64,
+        len: u64,
+        arg: u32,
+    ) -> bool {
+        let Some(kind) = OpKind::from_u8(kind_raw) else {
+            let mut bytes = [0u8; OpHeader::LEN];
+            bytes[0] = kind_raw;
+            return OpHeader::decode(&bytes).is_err();
+        };
+        let hdr = OpHeader {
+            kind,
+            epoch,
+            seq,
+            len,
+            arg,
+        };
+        let enc = hdr.encode();
+        matches!(OpHeader::decode(&enc), Ok(decoded) if decoded == hdr)
     }
 
     /// Lock the link, start a collective of `kind`, and exchange its header
@@ -589,19 +732,45 @@ impl RingCollective {
             lengths[recv] = u64::from_le_bytes(incoming);
         }
 
-        // Round 2: the blocks themselves.
+        // Round 2: validate announced sizes against per-rank and total caps,
+        // and use fallible reservations before allocating peer blocks.
+        let mut total_bytes: u64 = 0;
         let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(n);
         for (r, &len) in lengths.iter().enumerate() {
-            blocks.push(if r == rank {
-                local.to_vec()
+            if len > MAX_ALL_GATHER_BYTES_PER_RANK {
+                return Err(DistributedError::Protocol(format!(
+                    "rank {r} announced {len} bytes exceeding per-rank limit \
+                     {MAX_ALL_GATHER_BYTES_PER_RANK}"
+                ))
+                .into());
+            }
+            total_bytes = total_bytes.checked_add(len).ok_or_else(|| {
+                DistributedError::Protocol(format!(
+                    "all_gather_bytes total size overflow at rank {r}"
+                ))
+            })?;
+            if total_bytes > MAX_ALL_GATHER_TOTAL_BYTES {
+                return Err(DistributedError::Protocol(format!(
+                    "all_gather_bytes aggregate size {total_bytes} exceeds limit \
+                     {MAX_ALL_GATHER_TOTAL_BYTES}"
+                ))
+                .into());
+            }
+            if r == rank {
+                blocks.push(local.to_vec());
             } else {
-                vec![
-                    0u8;
-                    usize::try_from(len).map_err(|_| {
-                        DistributedError::Protocol(format!("rank {r} announced {len} bytes"))
-                    })?
-                ]
-            });
+                let len_usize = usize::try_from(len).map_err(|_| {
+                    DistributedError::Protocol(format!("rank {r} announced {len} bytes"))
+                })?;
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(len_usize).map_err(|_| {
+                    DistributedError::Protocol(format!(
+                        "out of memory allocating {len_usize} bytes for rank {r}"
+                    ))
+                })?;
+                buf.resize(len_usize, 0u8);
+                blocks.push(buf);
+            }
         }
         for step in 0..n - 1 {
             let send = (rank + n - step) % n;
@@ -937,5 +1106,60 @@ mod recovery_tests {
             .await
             .unwrap_err();
         assert!(matches!(err, DistributedError::ChannelPoisoned), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn all_gather_bytes_rejects_oversized_peer_announcement() {
+        use crate::transport::in_memory_channel;
+        let (tx01, rx01) = in_memory_channel(4);
+        let (mut tx10, rx10) = in_memory_channel(4);
+        let r0 = RingCollective::new(0, 2, tx01, rx10);
+
+        let header = OpHeader {
+            kind: OpKind::AllGatherBytes,
+            epoch: 0,
+            seq: 0,
+            len: 4,
+            arg: 0,
+        };
+        let attacker = tokio::spawn(async move {
+            tx10.send(&header.encode()).await.unwrap();
+            let oversized = (MAX_ALL_GATHER_BYTES_PER_RANK + 1).to_le_bytes();
+            let _ = tx10.send(&oversized).await;
+            let _ = rx01;
+        });
+
+        let err = r0.all_gather_bytes(b"test").await.unwrap_err();
+        assert!(
+            err.to_string().contains("exceeding per-rank limit"),
+            "unexpected error: {err}"
+        );
+        attacker.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn heartbeat_monitor_fires_on_needs_health_poll_and_cancels() {
+        use std::sync::atomic::AtomicUsize;
+        let (tx01, _rx01) = crate::transport::in_memory_channel(2);
+        let (_tx10, rx10) = crate::transport::in_memory_channel(2);
+        let mut policy = RecoveryPolicy::default().without_jitter();
+        policy.health_poll_interval = Duration::from_millis(40);
+        let ring = Arc::new(RingCollective::with_recovery_policy(
+            0, 2, tx01, rx10, policy,
+        ));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_cb = Arc::clone(&polls);
+        let handle = ring.spawn_heartbeat_monitor(Duration::from_millis(20), move |status| {
+            if status.needs_health_poll {
+                polls_cb.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            polls.load(Ordering::SeqCst) >= 1,
+            "expected heartbeat monitor to observe needs_health_poll"
+        );
+        handle.shutdown().await;
     }
 }

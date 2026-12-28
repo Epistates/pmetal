@@ -257,3 +257,62 @@ fn mcdma_session_rejects_nonce_reuse_and_replays_while_allowing_out_of_order_str
         "expected Auth out-of-window rejection, got {old_err:?}"
     );
 }
+
+#[test]
+fn mcdma_library_path_validation_rejects_untrusted_and_relative_paths() {
+    // Relative filename (dylib hijack risk) is rejected even with opt-in.
+    assert!(validate_mcdma_library_path(std::path::Path::new("libmcdma.dylib"), true).is_err());
+
+    // Parent directory traversal is rejected even with opt-in.
+    assert!(
+        validate_mcdma_library_path(
+            std::path::Path::new("/usr/local/lib/../tmp/libmcdma.dylib"),
+            true
+        )
+        .is_err()
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let lib_path = dir.path().join("libmcdma.dylib");
+    std::fs::write(&lib_path, b"fake").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&lib_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // Untrusted prefix is rejected without explicit opt-in.
+    assert!(validate_mcdma_library_path(&lib_path, false).is_err());
+    // Explicit opt-in allows a non-writable regular file.
+    assert!(validate_mcdma_library_path(&lib_path, true).is_ok());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Group/world-writable library is always rejected.
+        std::fs::set_permissions(&lib_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(validate_mcdma_library_path(&lib_path, true).is_err());
+    }
+}
+
+#[test]
+fn mcdma_unverified_and_simulated_never_report_live_available() {
+    let sim = McdmaAvailability::Simulated {
+        reason: "fake fabric".into(),
+    };
+    assert!(!sim.is_available());
+    assert!(!sim.is_live_bonding_verified());
+    assert!(sim.is_simulated());
+
+    let unverified = McdmaAvailability::UnverifiedSymbols {
+        library_path: PathBuf::from("/usr/local/lib/libmcdma.dylib"),
+        devices: vec!["rdma_en2".into()],
+        qos: McdmaFabricQos::LowLatency,
+        abi_version: Some(1),
+        reason: "data path not bound".into(),
+    };
+    assert!(!unverified.is_available());
+    assert!(!unverified.is_live_bonding_verified());
+    assert!(!unverified.is_simulated());
+}

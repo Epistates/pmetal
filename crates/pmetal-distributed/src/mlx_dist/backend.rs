@@ -405,6 +405,86 @@ impl DistributedBackend for MlxDistributedBackend {
             Ok(())
         })
     }
+
+    /// Zero-copy GPU-resident `all_reduce` keeping tensors on Metal/MLX
+    /// unified memory without GPU->CPU->GPU host copies.
+    async fn all_reduce_array(
+        &self,
+        array: &pmetal_runtime::InlineArray,
+        op: ReduceOp,
+    ) -> Result<pmetal_runtime::InlineArray> {
+        let size = self.group.size() as f32;
+        if self.world_size() <= 1 || array.size() == 0 {
+            return Ok(array.clone());
+        }
+        blocking(|| {
+            let reduced = ops::all_sum(array, Some(&self.group))
+                .map_err(|e| anyhow::anyhow!("mlx all_reduce_array failed: {e}"))?;
+            let result = match op {
+                ReduceOp::Sum => reduced,
+                ReduceOp::Mean => reduced.divide(&Array::from_f32_slice(&[size], &[1])),
+            };
+            result
+                .try_eval()
+                .map_err(|e| anyhow::anyhow!("mlx all_reduce_array eval failed: {e}"))?;
+            Ok(result)
+        })
+    }
+
+    /// Zero-copy GPU-resident `reduce_scatter` via native MLX `sum_scatter` on
+    /// JACCL/MPI/NCCL (falls back to GPU-resident `all_sum` + local slice on
+    /// Ring so no host copy occurs).
+    async fn reduce_scatter_array(
+        &self,
+        array: &pmetal_runtime::InlineArray,
+        op: ReduceOp,
+    ) -> Result<pmetal_runtime::InlineArray> {
+        let (n, rank) = (self.world_size(), self.rank());
+        let len = array.size();
+        if n <= 1 || len == 0 {
+            return Ok(array.clone());
+        }
+        let size = n as f32;
+        let use_native = self.backend_kind.supports_sum_scatter() && len.is_multiple_of(n);
+        blocking(|| {
+            let scattered = if use_native {
+                ops::sum_scatter(array, Some(&self.group))
+                    .map_err(|e| anyhow::anyhow!("mlx reduce_scatter_array failed: {e}"))?
+            } else {
+                let reduced = ops::all_sum(array, Some(&self.group))
+                    .map_err(|e| anyhow::anyhow!("mlx reduce_scatter_array all_sum failed: {e}"))?;
+                let range = chunk_range(len, n, rank);
+                let flat = reduced.reshape(&[len as i32]);
+                flat.slice(&[range.start as i32], &[range.end as i32])
+            };
+            let result = match op {
+                ReduceOp::Sum => scattered,
+                ReduceOp::Mean => scattered.divide(&Array::from_f32_slice(&[size], &[1])),
+            };
+            result
+                .try_eval()
+                .map_err(|e| anyhow::anyhow!("mlx reduce_scatter_array eval failed: {e}"))?;
+            Ok(result)
+        })
+    }
+
+    /// Zero-copy GPU-resident `all_gather` via native MLX `all_gather`.
+    async fn all_gather_array(
+        &self,
+        array: &pmetal_runtime::InlineArray,
+    ) -> Result<pmetal_runtime::InlineArray> {
+        if self.world_size() <= 1 || array.size() == 0 {
+            return Ok(array.clone());
+        }
+        blocking(|| {
+            let gathered = ops::all_gather(array, Some(&self.group))
+                .map_err(|e| anyhow::anyhow!("mlx all_gather_array failed: {e}"))?;
+            gathered
+                .try_eval()
+                .map_err(|e| anyhow::anyhow!("mlx all_gather_array eval failed: {e}"))?;
+            Ok(gathered)
+        })
+    }
 }
 
 impl MlxDistributedBackend {
@@ -515,5 +595,31 @@ mod tests {
             .expect("single-rank reduce_scatter");
         assert_eq!(range, 0..5);
         assert_eq!(buf, vec![1.5, -2.25, 3.0, 4.5, 5.0]);
+    }
+
+    #[tokio::test]
+    async fn gpu_resident_array_collectives_single_rank_roundtrip() {
+        let Some(backend) = MlxDistributedBackend::try_new(false) else {
+            return;
+        };
+        let input = Array::from_f32_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2]);
+        let mut ar = backend
+            .all_reduce_array(&input, ReduceOp::Mean)
+            .await
+            .expect("all_reduce_array");
+        assert_eq!(ar.shape(), &[2, 2]);
+        assert_eq!(ar.to_f32_vec(4).unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+
+        let mut rs = backend
+            .reduce_scatter_array(&input, ReduceOp::Sum)
+            .await
+            .expect("reduce_scatter_array");
+        assert_eq!(rs.to_f32_vec(4).unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+
+        let mut ag = backend
+            .all_gather_array(&input)
+            .await
+            .expect("all_gather_array");
+        assert_eq!(ag.to_f32_vec(4).unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
     }
 }

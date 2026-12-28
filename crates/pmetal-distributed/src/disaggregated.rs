@@ -37,6 +37,7 @@
 use crate::error::{DistributedError, DistributedResult};
 use crate::namespace::{CURRENT_WIRE_VERSION, PeerCompatibility, WireCompatibilityTag};
 use crate::secret::{ClusterSecret, ENV_VAR as CLUSTER_SECRET_ENV};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 use snow::{Builder, StatelessTransportState};
@@ -603,6 +604,7 @@ pub fn dequantize_symmetric_i8_into(
     out: &mut [f32],
 ) -> DistributedResult<()> {
     let gs = group_size.max(1);
+    let expected_groups = quantized.len().div_ceil(gs);
     if out.len() != quantized.len() {
         return Err(DistributedError::Protocol(format!(
             "dequantize_symmetric_i8_into output length {} != quantized length {}",
@@ -610,9 +612,14 @@ pub fn dequantize_symmetric_i8_into(
             quantized.len()
         )));
     }
+    if scales.len() != expected_groups {
+        return Err(DistributedError::Protocol(format!(
+            "dequantize_symmetric_i8_into scales length {} != expected groups {expected_groups}",
+            scales.len()
+        )));
+    }
     for (g, (chunk, dst)) in quantized.chunks(gs).zip(out.chunks_mut(gs)).enumerate() {
-        let scale = scales.get(g).copied().unwrap_or(1.0);
-        dequantize_group_i8(chunk, scale, dst);
+        dequantize_group_i8(chunk, scales[g], dst);
     }
     Ok(())
 }
@@ -966,8 +973,13 @@ struct DisaggStream {
     recv_nonce: u64,
 }
 
-/// Number of Noise AEAD frames batched into one `write_vectored` (`writev`) call.
-const DISAGG_NOISE_BATCH_FRAMES: usize = 8;
+/// Number of Noise AEAD frames batched for parallel seal/open and one
+/// `write_vectored` (`writev`) call (~1 MiB per batch, matching `transport.rs`).
+const DISAGG_NOISE_BATCH_FRAMES: usize = 16;
+
+/// Fewest frames in a batch for which fanning AEAD seal/open out across rayon
+/// worker threads pays for the hand-off.
+const DISAGG_PARALLEL_MIN_FRAMES: usize = 4;
 
 const MSG_TAG_KV_LAYER: u8 = 1;
 const MSG_TAG_RECURRENT_STATE: u8 = 2;
@@ -1582,19 +1594,23 @@ impl DisaggStream {
         frame_hdr[0..4].copy_from_slice(&DISAGG_WIRE_MAGIC);
         frame_hdr[4..8].copy_from_slice(&total_len.to_be_bytes());
 
-        if self.noise.is_some() {
+        if let Some(noise) = self.noise.as_ref() {
             let mut cursor = SliceStreamCursor::new(slices);
-            let mut plain_buf = vec![0u8; NOISE_MAX_CHUNK];
+            let mut batch_plains: Vec<Vec<u8>> = (0..DISAGG_NOISE_BATCH_FRAMES)
+                .map(|_| vec![0u8; NOISE_MAX_CHUNK])
+                .collect();
+            let mut batch_plain_lens = [0usize; DISAGG_NOISE_BATCH_FRAMES];
             let mut batch_hdrs = [[0u8; 2]; DISAGG_NOISE_BATCH_FRAMES];
             let mut batch_cts: Vec<Vec<u8>> = (0..DISAGG_NOISE_BATCH_FRAMES)
                 .map(|_| vec![0u8; NOISE_MAX_FRAME_BODY])
                 .collect();
-            let mut batch_lens = [0usize; DISAGG_NOISE_BATCH_FRAMES];
+            let mut batch_ct_lens = [0usize; DISAGG_NOISE_BATCH_FRAMES];
             let mut sent_first = false;
 
             while !sent_first || !cursor.is_exhausted() {
                 let mut count = 0usize;
                 while count < DISAGG_NOISE_BATCH_FRAMES && (!sent_first || !cursor.is_exhausted()) {
+                    let plain_buf = &mut batch_plains[count];
                     let plain_len = if !sent_first {
                         sent_first = true;
                         plain_buf[0..8].copy_from_slice(&frame_hdr);
@@ -1602,35 +1618,60 @@ impl DisaggStream {
                     } else {
                         cursor.pull_into(&mut plain_buf[..NOISE_MAX_CHUNK])
                     };
+                    batch_plain_lens[count] = plain_len;
+                    count += 1;
+                }
 
-                    let nonce = self.send_nonce;
-                    self.send_nonce = self.send_nonce.checked_add(1).ok_or_else(|| {
-                        DistributedError::Protocol(
-                            "disaggregated Noise send nonce exhausted".into(),
-                        )
-                    })?;
-                    let ct_len = self
-                        .noise
-                        .as_ref()
-                        .ok_or_else(|| {
-                            DistributedError::Protocol("missing Noise transport state".into())
-                        })?
-                        .write_message(nonce, &plain_buf[..plain_len], &mut batch_cts[count])
+                let base_nonce = self.send_nonce;
+                self.send_nonce = self.send_nonce.checked_add(count as u64).ok_or_else(|| {
+                    DistributedError::Protocol("disaggregated Noise send nonce exhausted".into())
+                })?;
+
+                let seal_one = |i: usize,
+                                ct_buf: &mut Vec<u8>,
+                                plain_buf: &Vec<u8>,
+                                ct_len_slot: &mut usize|
+                 -> DistributedResult<()> {
+                    let plain_len = batch_plain_lens[i];
+                    let n = noise
+                        .write_message(base_nonce + i as u64, &plain_buf[..plain_len], ct_buf)
                         .map_err(|e| {
                             DistributedError::Protocol(format!(
                                 "disaggregated AEAD seal failed: {e}"
                             ))
                         })?;
-                    batch_hdrs[count] = (ct_len as u16).to_le_bytes();
-                    batch_lens[count] = ct_len;
-                    count += 1;
+                    *ct_len_slot = n;
+                    Ok(())
+                };
+
+                if count >= DISAGG_PARALLEL_MIN_FRAMES {
+                    batch_cts[..count]
+                        .par_iter_mut()
+                        .zip(batch_plains[..count].par_iter())
+                        .zip(batch_ct_lens[..count].par_iter_mut())
+                        .enumerate()
+                        .try_for_each(|(i, ((ct, plain), len_slot))| {
+                            seal_one(i, ct, plain, len_slot)
+                        })?;
+                } else {
+                    batch_cts[..count]
+                        .iter_mut()
+                        .zip(batch_plains[..count].iter())
+                        .zip(batch_ct_lens[..count].iter_mut())
+                        .enumerate()
+                        .try_for_each(|(i, ((ct, plain), len_slot))| {
+                            seal_one(i, ct, plain, len_slot)
+                        })?;
                 }
 
+                for (hdr, &ct_len) in batch_hdrs[..count].iter_mut().zip(&batch_ct_lens[..count]) {
+                    *hdr = (ct_len as u16).to_le_bytes();
+                }
                 let mut wire_slices: [&[u8]; DISAGG_NOISE_BATCH_FRAMES * 2] =
                     [&[]; DISAGG_NOISE_BATCH_FRAMES * 2];
                 for i in 0..count {
                     wire_slices[i * 2] = &batch_hdrs[i];
-                    wire_slices[i * 2 + 1] = &batch_cts[i][..batch_lens[i]];
+                    wire_slices[i * 2 + 1] = &batch_cts[i][..batch_ct_lens[i]];
                 }
                 write_all_vectored(&mut self.stream, &wire_slices[..count * 2]).await?;
             }
@@ -1978,49 +2019,118 @@ impl DisaggStream {
                 "disaggregated first AEAD frame overruns declared length".into(),
             ));
         }
-        let mut assembled = Vec::with_capacity(total_len.min(FRAME_READ_CHUNK_BYTES));
+        let mut assembled = Vec::new();
+        assembled
+            .try_reserve(total_len.min(FRAME_READ_CHUNK_BYTES))
+            .map_err(|_| {
+                DistributedError::Protocol(
+                    "out of memory allocating disaggregated frame buffer".into(),
+                )
+            })?;
         assembled.extend_from_slice(&plain[8..plain_len]);
 
-        while assembled.len() < total_len {
-            tokio::time::timeout(KV_READ_TIMEOUT, self.stream.read_exact(&mut len_buf))
-                .await
-                .map_err(|_| {
-                    DistributedError::Protocol("disaggregated AEAD continuation timed out".into())
-                })??;
-            let ct_len = u16::from_le_bytes(len_buf) as usize;
-            if ct_len <= NOISE_TAG_LEN {
-                return Err(DistributedError::Protocol(
-                    "empty disaggregated AEAD continuation frame".into(),
-                ));
-            }
-            if ct_len - NOISE_TAG_LEN > total_len - assembled.len() {
-                return Err(DistributedError::Protocol(
-                    "disaggregated AEAD continuation frame overruns message".into(),
-                ));
-            }
-            ct.resize(ct_len, 0);
-            tokio::time::timeout(KV_READ_TIMEOUT, self.stream.read_exact(&mut ct))
-                .await
-                .map_err(|_| {
-                    DistributedError::Protocol(
-                        "disaggregated AEAD continuation body timed out".into(),
+        if assembled.len() < total_len {
+            let mut batch_cts: Vec<Vec<u8>> = (0..DISAGG_NOISE_BATCH_FRAMES)
+                .map(|_| vec![0u8; NOISE_MAX_FRAME_BODY])
+                .collect();
+            let mut batch_ct_lens = [0usize; DISAGG_NOISE_BATCH_FRAMES];
+
+            while assembled.len() < total_len {
+                let mut count = 0usize;
+                let mut planned = 0usize;
+                while count < DISAGG_NOISE_BATCH_FRAMES && assembled.len() + planned < total_len {
+                    tokio::time::timeout(KV_READ_TIMEOUT, self.stream.read_exact(&mut len_buf))
+                        .await
+                        .map_err(|_| {
+                            DistributedError::Protocol(
+                                "disaggregated AEAD continuation timed out".into(),
+                            )
+                        })??;
+                    let ct_len = u16::from_le_bytes(len_buf) as usize;
+                    if ct_len <= NOISE_TAG_LEN {
+                        return Err(DistributedError::Protocol(
+                            "empty disaggregated AEAD continuation frame".into(),
+                        ));
+                    }
+                    let frame_plain_len = ct_len - NOISE_TAG_LEN;
+                    if frame_plain_len > total_len - assembled.len() - planned {
+                        return Err(DistributedError::Protocol(
+                            "disaggregated AEAD continuation frame overruns message".into(),
+                        ));
+                    }
+                    tokio::time::timeout(
+                        KV_READ_TIMEOUT,
+                        self.stream.read_exact(&mut batch_cts[count][..ct_len]),
                     )
-                })??;
-            let nonce = self.recv_nonce;
-            self.recv_nonce = self.recv_nonce.checked_add(1).ok_or_else(|| {
-                DistributedError::Protocol("disaggregated Noise recv nonce exhausted".into())
-            })?;
-            let n = self
-                .noise
-                .as_ref()
-                .ok_or_else(|| DistributedError::Protocol("missing Noise transport state".into()))?
-                .read_message(nonce, &ct, &mut plain)
-                .map_err(|_| {
-                    DistributedError::Auth(
-                        "disaggregated AEAD continuation frame failed authentication".into(),
+                    .await
+                    .map_err(|_| {
+                        DistributedError::Protocol(
+                            "disaggregated AEAD continuation body timed out".into(),
+                        )
+                    })??;
+                    batch_ct_lens[count] = ct_len;
+                    planned += frame_plain_len;
+                    count += 1;
+                }
+
+                let base_nonce = self.recv_nonce;
+                self.recv_nonce = self.recv_nonce.checked_add(count as u64).ok_or_else(|| {
+                    DistributedError::Protocol("disaggregated Noise recv nonce exhausted".into())
+                })?;
+
+                let old_len = assembled.len();
+                assembled.try_reserve(planned).map_err(|_| {
+                    DistributedError::Protocol(
+                        "out of memory growing disaggregated frame buffer".into(),
                     )
                 })?;
-            assembled.extend_from_slice(&plain[..n]);
+                assembled.resize(old_len + planned, 0);
+
+                let noise = self.noise.as_ref().ok_or_else(|| {
+                    DistributedError::Protocol("missing Noise transport state".into())
+                })?;
+
+                let mut out_regions: Vec<&mut [u8]> = Vec::with_capacity(count);
+                let mut rest = &mut assembled[old_len..old_len + planned];
+                for &ct_len in &batch_ct_lens[..count] {
+                    let (region, tail) = rest.split_at_mut(ct_len - NOISE_TAG_LEN);
+                    out_regions.push(region);
+                    rest = tail;
+                }
+                debug_assert!(rest.is_empty());
+
+                let open_one = |(i, (region, ct_buf)): (usize, (&mut [u8], &Vec<u8>))| -> DistributedResult<()> {
+                    let ct_len = batch_ct_lens[i];
+                    let n = noise
+                        .read_message(base_nonce + i as u64, &ct_buf[..ct_len], region)
+                        .map_err(|_| {
+                            DistributedError::Auth(
+                                "disaggregated AEAD continuation frame failed authentication"
+                                    .into(),
+                            )
+                        })?;
+                    if n != region.len() {
+                        return Err(DistributedError::Protocol(
+                            "disaggregated AEAD continuation plaintext length mismatch".into(),
+                        ));
+                    }
+                    Ok(())
+                };
+
+                if count >= DISAGG_PARALLEL_MIN_FRAMES {
+                    out_regions
+                        .into_par_iter()
+                        .zip(batch_cts[..count].par_iter())
+                        .enumerate()
+                        .try_for_each(open_one)?;
+                } else {
+                    out_regions
+                        .into_iter()
+                        .zip(batch_cts[..count].iter())
+                        .enumerate()
+                        .try_for_each(open_one)?;
+                }
+            }
         }
 
         Ok(Some(assembled))
@@ -3127,6 +3237,104 @@ mod tests {
         assert!(quantize_symmetric_i8_into(&[1.0, 2.0, 3.0], 8, &mut wrong_q, &mut ok_s).is_err());
         let mut wrong_out = vec![0.0_f32; 1];
         assert!(dequantize_symmetric_i8_into(&[1, 2], &[1.0], 8, &mut wrong_out).is_err());
+
+        // Mismatched scales length (too short or too long) must return Err, not default to 1.0.
+        let mut ok_out = vec![0.0_f32; 10];
+        assert!(dequantize_symmetric_i8_into(&[1u8; 10], &[2.0], 8, &mut ok_out).is_err());
+        assert!(
+            dequantize_symmetric_i8_into(&[1u8; 10], &[2.0, 3.0, 4.0], 8, &mut ok_out).is_err()
+        );
+        assert!(dequantize_symmetric_i8_into(&[1u8; 10], &[2.0, 3.0], 8, &mut ok_out).is_ok());
+    }
+
+    #[tokio::test]
+    async fn disaggregated_parallel_aead_large_kv_roundtrip() {
+        let server = DisaggregatedPrefillServer::bind_with_auth(
+            "127.0.0.1:0".parse().unwrap(),
+            Some("parallel-aead-secret".to_owned()),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+
+        // > 20 Noise frames (~1.5 MiB) to exercise multi-core rayon seal/open batches.
+        let payload_len = 1_500_000usize;
+        let expected_keys: Vec<u8> = (0..payload_len)
+            .map(|i| (i.wrapping_mul(131) ^ (i >> 7)) as u8)
+            .collect();
+        let expected_values: Vec<u8> = (0..payload_len)
+            .map(|i| (i.wrapping_mul(73) ^ (i >> 5)) as u8)
+            .collect();
+        let srv_keys = expected_keys.clone();
+        let srv_values = expected_values.clone();
+
+        let srv_task = tokio::spawn(async move {
+            let handler = Arc::new(move |req: PrefillJobRequest, mut writer: KvStreamWriter| {
+                let k = srv_keys.clone();
+                let v = srv_values.clone();
+                async move {
+                    writer
+                        .send_header(&KvStreamHeader {
+                            request_id: req.request_id,
+                            model_id: req.model_id,
+                            num_layers: 1,
+                            start_pos: 0,
+                            dtype: KvDtype::F16,
+                            codec: KvWireCodec::Raw,
+                            layout: KvLayout::StandardKv,
+                        })
+                        .await?;
+                    let chunk = KvLayerChunk {
+                        layer_idx: 0,
+                        num_tokens: 64,
+                        n_kv_heads: 4,
+                        head_dim: 128,
+                        keys: k,
+                        values: v,
+                        k_scales: Vec::new(),
+                        v_scales: Vec::new(),
+                    };
+                    writer.send_kv_layer_ref(&chunk).await?;
+                    writer
+                        .send_done(KvStreamDone {
+                            total_tokens: 64,
+                            prefill_duration_us: 1000,
+                        })
+                        .await?;
+                    Ok(())
+                }
+            });
+            server.accept_one(handler).await.unwrap();
+        });
+
+        let req = PrefillJobRequest {
+            request_id: "par-aead".into(),
+            model_id: "test-model".into(),
+            token_ids: vec![1, 2, 3],
+            start_pos: 0,
+            preferred_codec: KvWireCodec::Raw,
+            sparse_warmup: None,
+        };
+        let mut stream = DisaggregatedDecodeClient::request_prefill_with_auth(
+            addr,
+            &req,
+            Some("parallel-aead-secret"),
+        )
+        .await
+        .unwrap();
+        assert!(stream.is_encrypted());
+        match stream.next_message().await.unwrap().unwrap() {
+            KvStreamMessage::KvLayer(chunk) => {
+                assert_eq!(chunk.keys, expected_keys);
+                assert_eq!(chunk.values, expected_values);
+            }
+            other => panic!("expected KvLayer, got {other:?}"),
+        }
+        assert!(matches!(
+            stream.next_message().await.unwrap().unwrap(),
+            KvStreamMessage::Done(_)
+        ));
+        srv_task.await.unwrap();
     }
 
     #[tokio::test]
