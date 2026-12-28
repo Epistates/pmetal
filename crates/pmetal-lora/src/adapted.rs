@@ -1141,6 +1141,10 @@ impl crate::TrainableModel for AdaptedModel {
         AdaptedModel::adapter_target_modules(self)
     }
 
+    fn supports_varlen_packed_sdpa(&self) -> bool {
+        self.model.supports_varlen_packed_sdpa()
+    }
+
     fn forward_with_cache(
         &mut self,
         input_ids: &Array,
