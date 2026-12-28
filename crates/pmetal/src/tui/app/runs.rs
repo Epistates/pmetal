@@ -736,7 +736,8 @@ impl App {
 
         // Prefer a persistent warm loopback `pmetal serve` session so follow-up
         // turns reuse loaded weights in unified memory instead of cold-reloading.
-        if crate::tui::warm_chat::can_use_warm_serve(&spec)
+        if self.warm_chat_enabled
+            && crate::tui::warm_chat::can_use_warm_serve(&spec)
             && let Some(tx) = self.tx.clone()
         {
             let key = crate::tui::warm_chat::session_key_for(&model, lora.as_deref(), &spec);
@@ -763,7 +764,12 @@ impl App {
                             self.warm_chat_seq += 1;
                             let session_id = self.warm_chat_seq;
                             self.jobs.started(job_id.clone(), "ChatServer", cmd);
-                            crate::tui::warm_chat::spawn_health_probe(session_id, port, tx.clone());
+                            crate::tui::warm_chat::spawn_health_probe(
+                                session_id,
+                                port,
+                                api_key.clone(),
+                                tx.clone(),
+                            );
                             self.warm_chat = Some(crate::tui::warm_chat::WarmChatSession {
                                 id: session_id,
                                 session_key: key,

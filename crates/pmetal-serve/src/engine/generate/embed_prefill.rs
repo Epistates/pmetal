@@ -250,6 +250,7 @@ impl InferenceEngine {
                     return;
                 }
                 let mut embed = || -> ServeResult<Vec<Vec<f32>>> {
+                    state.flush_pending_decode();
                     let vocab = state.model.vocab_size() as u32;
                     if tokenized
                         .iter()
@@ -384,6 +385,7 @@ impl InferenceEngine {
                     Vec<pmetal_distributed::KvLayerChunk>,
                     u64,
                 )> {
+                    state.flush_pending_decode();
                     state.activate_adapter(None, &prefix_cache, &active_mirror)?;
                     let started = Instant::now();
                     let (mut cache, mut mamba) = Self::create_request_caches(
@@ -652,6 +654,7 @@ impl InferenceEngine {
                     if tx.is_closed() {
                         return;
                     }
+                    state.flush_pending_decode();
                     let mut cache = state.model.create_cache(ctx.max_seq_len);
                     if let Err(error) = transfer.install(&mut cache, || tx.is_closed()) {
                         let _ = tx.try_send(TokenEvent::Error(error));

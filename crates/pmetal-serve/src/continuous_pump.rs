@@ -567,7 +567,7 @@ impl ContinuousPump {
     /// `TokenEvent::Error` and its slot is freed. Retrying would fail the
     /// same way on every tick and leave those clients waiting for good.
     pub fn tick<F: SlotForward>(&mut self, forward: &mut F) -> Result<Tick, Exception> {
-        self.flush_pending_decode();
+        self.flush_pending_decode_with(forward);
         self.reap_disconnected();
         let Some(step) = self.batcher.next_step() else {
             return Ok(Tick::Idle);
@@ -594,10 +594,10 @@ impl ContinuousPump {
     /// and delivers the previous decode batch's tokens/stop-sequence checks.
     pub fn tick_pipelined<F: SlotForward>(&mut self, forward: &mut F) -> Result<Tick, Exception> {
         let prev = self.pending_decode.take();
-        self.reap_disconnected();
         if let Some(pending) = prev {
-            self.deliver_pending_decode(pending);
+            self.deliver_pending_decode(pending, forward);
         }
+        self.reap_disconnected();
         let Some(step) = self.batcher.next_step() else {
             return Ok(Tick::Idle);
         };
@@ -645,34 +645,65 @@ impl ContinuousPump {
     /// its tokens.
     pub fn flush_pending_decode(&mut self) {
         if let Some(pending) = self.pending_decode.take() {
-            self.deliver_pending_decode(pending);
+            let slots = pending.slots.clone();
+            match pending.finish() {
+                Ok(outs) => self.apply_pending_decode_outputs(outs),
+                Err(error) => self.fail_slots(&slots, &error),
+            }
         }
     }
 
-    fn deliver_pending_decode(&mut self, pending: PendingDecodeBatch) {
+    /// Block until any in-flight pipelined decode batch completes, retrying
+    /// slots individually via `forward` if a multi-slot batch fails.
+    pub fn flush_pending_decode_with<F: SlotForward>(&mut self, forward: &mut F) {
+        if let Some(pending) = self.pending_decode.take() {
+            self.deliver_pending_decode(pending, forward);
+        }
+    }
+
+    fn apply_pending_decode_outputs(&mut self, outs: Vec<crate::continuous_driver::SlotStepOutput>) {
+        let mut sampled: Vec<(SlotId, u32, bool)> = Vec::with_capacity(outs.len());
+        for out in outs {
+            if !self.records.contains_key(&out.slot) {
+                continue;
+            }
+            let logprob = Self::compute_logprob_entry(
+                &out.logits,
+                out.token,
+                self.records.get(&out.slot).and_then(|r| r.logprobs_top_n),
+            );
+            match self.emit_token(out.slot, out.token, logprob) {
+                Ok(stop_seq_match) => sampled.push((out.slot, out.token, stop_seq_match)),
+                Err(err) => self.fail_slots(&[out.slot], &err),
+            }
+        }
+        self.batcher.advance_decode(sampled);
+        self.drain_retired();
+    }
+
+    fn deliver_pending_decode<F: SlotForward>(
+        &mut self,
+        pending: PendingDecodeBatch,
+        forward: &mut F,
+    ) {
         let slots = pending.slots.clone();
         match pending.finish() {
-            Ok(outs) => {
-                let mut sampled: Vec<(SlotId, u32, bool)> = Vec::with_capacity(outs.len());
-                for out in outs {
-                    if !self.records.contains_key(&out.slot) {
-                        continue;
-                    }
-                    let logprob = Self::compute_logprob_entry(
-                        &out.logits,
-                        out.token,
-                        self.records.get(&out.slot).and_then(|r| r.logprobs_top_n),
-                    );
-                    match self.emit_token(out.slot, out.token, logprob) {
-                        Ok(stop_seq_match) => sampled.push((out.slot, out.token, stop_seq_match)),
-                        Err(err) => self.fail_slots(&[out.slot], &err),
-                    }
-                }
-                self.batcher.advance_decode(sampled);
-                self.drain_retired();
-            }
+            Ok(outs) => self.apply_pending_decode_outputs(outs),
             Err(error) => {
-                self.fail_slots(&slots, &error);
+                if slots.len() > 1 {
+                    tracing::warn!(
+                        target: "pmetal_serve::continuous_pump",
+                        requests = slots.len(),
+                        "pipelined decode batch failed ({error}); isolating failing slot"
+                    );
+                    for slot in slots {
+                        if self.records.contains_key(&slot) {
+                            self.guarded(&[slot], |pump| pump.run_decode(forward, &[slot]));
+                        }
+                    }
+                } else {
+                    self.fail_slots(&slots, &error);
+                }
             }
         }
     }

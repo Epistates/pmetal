@@ -415,7 +415,7 @@ pub struct InferenceEngine {
     /// Its entries are only touched on the model thread.
     prefix_cache: Arc<Mutex<pmetal_cache::prefix_cache::PrefixCache>>,
     /// Optional unified block-paged RAM/SSD prefix store (dense `CacheMode::Standard`).
-    paged_prefix: Arc<Mutex<Option<pmetal_cache::paged_prefix::PagedPrefixStore>>>,
+    paged_prefix: SharedPagedPrefixSlot,
     /// Lock-free cumulative block-paged RAM hit and SSD promotion counters for Prometheus.
     paged_prefix_counters: Arc<PagedPrefixCounters>,
     /// Shared queue budget across the model mailbox and the pump's pending queue.
@@ -713,6 +713,21 @@ impl EngineState {
             .as_ref()
             .and_then(|pump| pump.lock().ok())
             .is_some_and(|pump| pump.active_slots() > 0 || pump.pending_depth() > 0)
+    }
+
+    /// Block until any in-flight pipelined continuous-batching decode step
+    /// finishes before a foreground job touches `state.model`.
+    fn flush_pending_decode(&mut self) {
+        if let Some(pump) = self.continuous.as_ref()
+            && let Ok(mut pump) = pump.lock()
+        {
+            let mut forward = ModelForward {
+                model: &mut self.model,
+            };
+            pump.flush_pending_decode_with(&mut forward);
+            self.continuous_depth
+                .update(pump.active_slots(), pump.pending_depth());
+        }
     }
 
     fn sync_active_adapter(&self, mirror: &Mutex<Option<String>>) {
@@ -1228,6 +1243,11 @@ where
 const DEFAULT_PREFIX_CACHE_ENTRIES: usize = 16;
 const DEFAULT_PREFIX_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB
 
+/// Shared slot holding the active block-paged RAM/SSD prefix store so both the
+/// single-request path and `ContinuousPump` share the same store instance.
+pub(super) type SharedPagedPrefixSlot =
+    Arc<Mutex<Option<Arc<Mutex<pmetal_cache::paged_prefix::PagedPrefixStore>>>>>;
+
 /// What a GPU request needs on the model thread, besides the model.
 #[derive(Clone)]
 struct GpuRequestContext {
@@ -1236,7 +1256,7 @@ struct GpuRequestContext {
     cache_request: CacheModeRequest,
     tokenizer: Arc<pmetal_data::Tokenizer>,
     prefix_cache: Arc<Mutex<pmetal_cache::prefix_cache::PrefixCache>>,
-    paged_prefix: Arc<Mutex<Option<pmetal_cache::paged_prefix::PagedPrefixStore>>>,
+    paged_prefix: SharedPagedPrefixSlot,
     paged_prefix_counters: Arc<PagedPrefixCounters>,
     active_adapter: Arc<Mutex<Option<String>>>,
 }

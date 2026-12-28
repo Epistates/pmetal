@@ -20,7 +20,7 @@ impl InferenceEngine {
         prompt_logprobs_top_n: Option<usize>,
         prefill_step_size: usize,
         prefix_cache: Option<&Arc<Mutex<pmetal_cache::prefix_cache::PrefixCache>>>,
-        paged_prefix: Option<&Arc<Mutex<Option<pmetal_cache::paged_prefix::PagedPrefixStore>>>>,
+        paged_prefix: Option<&SharedPagedPrefixSlot>,
         paged_prefix_counters: Option<&Arc<PagedPrefixCounters>>,
         cache_salt: u64,
         media_digest: Option<[u8; 32]>,
@@ -87,8 +87,8 @@ impl InferenceEngine {
         if !is_hybrid
             && cache.config().is_full_dense()
             && let Some(paged_arc) = paged_prefix
-            && let Ok(mut guard) = paged_arc.lock()
-            && let Some(store) = guard.as_mut()
+            && let Some(store_arc) = paged_arc.lock().ok().and_then(|g| g.clone())
+            && let Ok(mut store) = store_arc.lock()
         {
             let sc = &store.config().kv_config;
             let cc = cache.config();
@@ -293,8 +293,8 @@ impl InferenceEngine {
             if !is_hybrid
                 && cache.config().is_full_dense()
                 && let Some(paged_arc) = paged_prefix
-                && let Ok(mut guard) = paged_arc.lock()
-                && let Some(store) = guard.as_mut()
+                && let Some(store_arc) = paged_arc.lock().ok().and_then(|g| g.clone())
+                && let Ok(mut store) = store_arc.lock()
             {
                 prefill_logits.eval();
                 cache.eval();
