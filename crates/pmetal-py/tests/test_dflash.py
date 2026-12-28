@@ -153,3 +153,14 @@ def test_ctrl_c_stops_a_long_run_and_the_generator_is_usable_after(generator, pr
         timer.cancel()
     assert time.perf_counter() - started < 20
     assert len(generator.generate(prompt_ids, max_new_tokens=8)[0]) == len(prompt_ids) + 8
+
+
+def test_dflash_close_and_context_manager(tiny_model, tiny_draft, prompt_ids):
+    with pmetal.DFlashGenerator(tiny_model, tiny_draft) as gen:
+        assert not gen.closed
+        tokens, _ = gen.generate(prompt_ids, max_new_tokens=4)
+        assert len(tokens) == len(prompt_ids) + 4
+    assert gen.closed
+    gen.close()  # idempotent
+    with pytest.raises(ValueError, match="closed"):
+        gen.generate(prompt_ids, max_new_tokens=4)

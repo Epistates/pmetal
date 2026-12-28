@@ -7,3 +7,11 @@ pmetal.pmetal.__all__
 pmetal.pmetal._panic
 pmetal.pmetal._panic_in_task
 pmetal.pmetal._panic_unwinds
+
+# Internal multiple-inheritance IO subclasses (IoError + stdlib OSError subclass).
+pmetal.pmetal._PMetalFileNotFoundError
+pmetal.pmetal._PMetalPermissionError
+pmetal.pmetal._PMetalFileExistsError
+pmetal.pmetal._PMetalTimeoutError
+pmetal.pmetal._PMetalBrokenPipeError
+pmetal.pmetal._PMetalInterruptedError

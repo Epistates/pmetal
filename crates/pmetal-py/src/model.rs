@@ -8,24 +8,42 @@
 //! generation at a time runs), and the GIL is released while it works, so a
 //! generation does not stop the rest of the program.
 //!
-//! Ctrl-C ends a generation at its next token and raises `KeyboardInterrupt`.
+//! Call `model.close()` (or use `with Model.load(...) as model:`) to release
+//! the model thread and unified memory deterministically. Ctrl-C ends a
+//! generation at its next token and raises `KeyboardInterrupt`.
 
-use crate::runtime::{Inbox, inbox};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use pmetal_data::Tokenizer;
+use pmetal_lib::cache::kv_cache::{CacheMode, KVCache, KVCacheConfig, MambaCache};
+use pmetal_lib::cache::prefix_cache::PrefixCache;
+use pmetal_lib::lora::peft::{ADAPTER_CONFIG, lora_config_from_peft};
+use pmetal_lib::lora::{DynamicLoraModel, TrainableModel};
+use pmetal_models::dispatcher::DynamicModelLoadOptions;
+use pmetal_models::generation::{
+    decode_pipelined, generate_cached_async_streaming, run_cached_prefill_chunks_at,
+};
 use pmetal_models::model_thread::{ModelThread, ModelThreadStartError};
-use pmetal_models::{DynamicModel, GenerationConfig};
-use pyo3::exceptions::PyValueError;
+use pmetal_models::{DynamicModel, GenerationConfig, IsqMode, apply_isq};
+use pmetal_runtime::compat::Exception;
+use pmetal_runtime::compat::ops::select_axis;
+use pmetal_runtime::decode::last_token_logits;
+use pyo3::exceptions::{PyStopAsyncIteration, PyValueError};
 use pyo3::panic::PanicException;
 use pyo3::prelude::*;
 
 use crate::config::{PyGenerationConfig, PyModelArchitecture};
-use crate::error::{backend_err, model_load_err, tokenizer_err};
+use crate::error::{
+    backend_err, config_err, file_not_found_err, model_load_err, tokenizer_err,
+    unsupported_architecture_err,
+};
 use crate::hub::{HubArgs, resolve_model};
-use crate::runtime::recv_interruptible;
+use crate::runtime::{
+    Inbox, call_interruptible, inbox, recv_interruptible, resolve_future, runtime,
+};
 use crate::tokenizer::PyTokenizer;
 
 /// What the model thread sends back from a generation.
@@ -39,10 +57,200 @@ pub(crate) enum Event {
 /// Unread tokens a stream lets the model thread get ahead by.
 const STREAM_LEAD: usize = 64;
 
+/// How often a contending reader thread checks for Ctrl-C.
+const LOCK_POLL: Duration = Duration::from_millis(50);
+
+/// Default number of cached prefixes when `prefix_cache=True`.
+const DEFAULT_PREFIX_CACHE_ENTRIES: usize = 32;
+
+/// Number of tokens retained before attempting sliding-window compaction.
+const COMPACT_TOKEN_THRESHOLD: usize = 16;
+
 fn thread_gone() -> PyErr {
     PanicException::new_err(
         "the model's thread failed while generating (see the log); reload the model",
     )
+}
+
+fn closed_err() -> PyErr {
+    PyValueError::new_err("model is closed")
+}
+
+/// Either a plain `DynamicModel` or a merged `DynamicLoraModel`.
+enum LoadedModel {
+    Base(Box<DynamicModel>),
+    Lora(Box<DynamicLoraModel>),
+}
+
+impl LoadedModel {
+    fn architecture(&self) -> pmetal_models::ModelArchitecture {
+        match self {
+            Self::Base(m) => m.architecture(),
+            Self::Lora(m) => m.architecture(),
+        }
+    }
+
+    fn base_cache_config(&self, max_seq_len: usize) -> KVCacheConfig {
+        match self {
+            Self::Base(m) => m.decode_cache_config(max_seq_len),
+            Self::Lora(m) => m
+                .create_inference_kv_cache(max_seq_len)
+                .map_or_else(|| KVCacheConfig::new(0, 0, 0, 0), |c| c.config().clone()),
+        }
+    }
+
+    fn create_mamba_cache(&self) -> Option<MambaCache> {
+        match self {
+            Self::Base(m) => m.create_mamba_cache(),
+            Self::Lora(m) => m.create_mamba_cache(),
+        }
+    }
+
+    fn forward_last(
+        &mut self,
+        input: &pmetal_runtime::compat::Array,
+        kv_cache: Option<&mut KVCache>,
+        mamba_cache: Option<&mut MambaCache>,
+    ) -> Result<pmetal_runtime::compat::Array, Exception> {
+        match self {
+            Self::Base(m) => m.forward_with_hybrid_cache_last(input, None, kv_cache, mamba_cache),
+            Self::Lora(m) => m
+                .forward_with_hybrid_cache_last(input, None, kv_cache, mamba_cache)
+                .map_err(|e| Exception::custom(e.to_string())),
+        }
+    }
+}
+
+/// All mutable state living exclusively on the model thread.
+struct ModelState {
+    model: LoadedModel,
+    cache_mode: CacheMode,
+    prefix_cache: Option<PrefixCache>,
+}
+
+fn validate_kv_bits(name: &str, bits: u8) -> Result<u8, String> {
+    if matches!(bits, 2 | 3 | 4 | 5 | 6 | 8) {
+        Ok(bits)
+    } else {
+        Err(format!(
+            "{name} must be one of 2, 3, 4, 5, 6, or 8, got {bits}"
+        ))
+    }
+}
+
+fn resolve_cache_mode(
+    kv_quant: Option<u8>,
+    kv_k_bits: Option<u8>,
+    kv_v_bits: Option<u8>,
+    kv_group_size: Option<usize>,
+) -> Result<CacheMode, String> {
+    let group_size = kv_group_size.unwrap_or(64);
+    if group_size == 0 {
+        return Err("kv_group_size must be at least 1".to_string());
+    }
+    if kv_k_bits.is_some() || kv_v_bits.is_some() {
+        let fallback = match kv_quant {
+            Some(0) | None => 8,
+            Some(b) => validate_kv_bits("kv_quant", b)?,
+        };
+        let key_bits = kv_k_bits.map_or(Ok(fallback), |b| validate_kv_bits("kv_k_bits", b))?;
+        let value_bits = kv_v_bits.map_or(Ok(fallback), |b| validate_kv_bits("kv_v_bits", b))?;
+        return Ok(CacheMode::AsymmetricQuantized {
+            key_bits,
+            value_bits,
+            group_size,
+        });
+    }
+    match kv_quant {
+        None | Some(0) => Ok(CacheMode::Standard),
+        Some(bits) => Ok(CacheMode::Quantized {
+            bits: validate_kv_bits("kv_quant", bits)?,
+            group_size,
+        }),
+    }
+}
+
+fn load_lora_config(lora_path: &Path) -> Result<pmetal_core::LoraConfig, String> {
+    let dir = if lora_path.is_file() {
+        lora_path.parent().unwrap_or(lora_path)
+    } else {
+        lora_path
+    };
+    let config_file = dir.join(ADAPTER_CONFIG);
+    let Ok(text) = std::fs::read_to_string(config_file) else {
+        return Ok(pmetal_core::LoraConfig::default());
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("adapter_config.json: {e}"))?;
+    lora_config_from_peft(&value).map_err(|e| e.to_string())
+}
+
+fn generate_with_state(
+    state: &mut ModelState,
+    ids: &[u32],
+    config: GenerationConfig,
+    mut on_token: impl FnMut(u32) -> bool,
+) -> Result<(), String> {
+    let max_seq_len = ids.len() + config.max_new_tokens + 64;
+    let base_cfg = state.model.base_cache_config(max_seq_len);
+    let mut cache = DynamicModel::cache_from_config(base_cfg, state.cache_mode);
+    let mut mamba = state.model.create_mamba_cache();
+
+    if let Some(ref mut prefix_cache) = state.prefix_cache
+        && mamba.is_none()
+        && ids.len() > 1
+    {
+        let kv_config = cache.config().clone();
+        let hit = prefix_cache
+            .find_longest_prefix_for(ids, &kv_config, None)
+            .map_err(|e| e.to_string())?;
+        let covered = match hit {
+            Some(hit) if hit.prefix_len < ids.len() => {
+                cache = hit.restored_cache;
+                hit.prefix_len
+            }
+            _ => 0,
+        };
+        let mut sampler = config.sampler(ids);
+        let logits = run_cached_prefill_chunks_at(
+            &ids[covered..],
+            covered,
+            config.prefill_step_size,
+            |chunk| state.model.forward_last(chunk, Some(&mut cache), None),
+        )
+        .map_err(|e| e.to_string())?;
+        prefix_cache.insert(ids, &cache);
+        let _ = decode_pipelined(
+            &last_token_logits(&logits),
+            &mut sampler,
+            config.max_new_tokens,
+            |input, _| {
+                Ok(select_axis(
+                    &state.model.forward_last(input, Some(&mut cache), None)?,
+                    0,
+                    1,
+                ))
+            },
+            |token, _| {
+                if config.is_stop_token(token) || !on_token(token) {
+                    return std::ops::ControlFlow::Break(());
+                }
+                std::ops::ControlFlow::Continue(())
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    generate_cached_async_streaming(
+        |input, cache| state.model.forward_last(input, Some(cache), mamba.as_mut()),
+        ids,
+        config,
+        &mut cache,
+        on_token,
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 
 /// A model, loaded and ready to generate.
@@ -50,14 +258,15 @@ fn thread_gone() -> PyErr {
 /// Example:
 ///
 /// ```python
-/// model = pmetal.Model.load("Qwen/Qwen3-0.6B")
-/// text = model.generate("The capital of France is", max_tokens=16, temperature=0.0)
-/// for piece in model.stream("Once upon a time", max_tokens=64):
-///     print(piece, end="", flush=True)
+/// with pmetal.Model.load("Qwen/Qwen3-0.6B") as model:
+///     text = model.generate("The capital of France is", max_tokens=16, temperature=0.0)
+///     for piece in model.stream("Once upon a time", max_tokens=64):
+///         print(piece, end="", flush=True)
 /// ```
 #[pyclass(name = "Model", module = "pmetal", frozen)]
 pub struct PyModel {
-    thread: ModelThread<DynamicModel>,
+    thread: Mutex<Option<ModelThread<Option<ModelState>>>>,
+    active_cancel: Mutex<Option<Arc<AtomicBool>>>,
     tokenizer: Py<PyTokenizer>,
     model_path: PathBuf,
     architecture: PyModelArchitecture,
@@ -66,17 +275,38 @@ pub struct PyModel {
 }
 
 impl PyModel {
-    /// The prompt's tokens and the generation they ask for.
+    fn lock_thread(&self) -> std::sync::MutexGuard<'_, Option<ModelThread<Option<ModelState>>>> {
+        self.thread.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn thread_handle(&self) -> PyResult<ModelThread<Option<ModelState>>> {
+        self.lock_thread().clone().ok_or_else(closed_err)
+    }
+
+    fn set_active_cancel(&self, cancel: Arc<AtomicBool>) {
+        *self.active_cancel.lock().unwrap_or_else(|p| p.into_inner()) = Some(cancel);
+    }
+
+    fn clear_active_cancel(&self, cancel: &Arc<AtomicBool>) {
+        let mut active = self.active_cancel.lock().unwrap_or_else(|p| p.into_inner());
+        if active
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, cancel))
+        {
+            *active = None;
+        }
+    }
+
+    /// The prompt's tokens and the generation they ask for, encoding with the GIL released.
     fn request(
         &self,
+        py: Python<'_>,
         prompt: &str,
         config: Option<&PyGenerationConfig>,
     ) -> PyResult<(Vec<u32>, GenerationConfig)> {
-        let ids = self
-            .tokenizer
-            .get()
-            .inner
-            .encode(prompt)
+        let tokenizer = &self.tokenizer.get().inner;
+        let ids = py
+            .detach(|| tokenizer.encode(prompt))
             .map_err(tokenizer_err)?;
         if ids.is_empty() {
             return Err(PyValueError::new_err("the prompt has no tokens"));
@@ -85,7 +315,7 @@ impl PyModel {
             || self.defaults.clone(),
             |c| c.resolve(self.defaults.clone()),
         );
-        if let Some(eos) = self.tokenizer.get().inner.eos_token_id() {
+        if let Some(eos) = tokenizer.eos_token_id() {
             if !resolved.stop_tokens.contains(&eos) {
                 resolved.stop_tokens.push(eos);
             }
@@ -101,66 +331,108 @@ impl PyModel {
         config: GenerationConfig,
         cancel: Arc<AtomicBool>,
         stream: bool,
-    ) -> PyResult<Inbox<Event>> {
+    ) -> PyResult<Arc<Inbox<Event>>> {
+        let thread = self.thread_handle()?;
         let (tx, rx) = inbox(if stream { STREAM_LEAD } else { 1 });
-        self.thread
-            .submit(move |model: &mut DynamicModel| {
-                let sent = tx.clone();
-                let mut tokens = Vec::new();
-                let result = decode(model, &ids, config, |token| {
-                    if stream {
-                        // Blocks while the reader is `STREAM_LEAD` behind; fails
-                        // once it is gone.
-                        if sent.send(Event::Token(token)).is_err() {
-                            return false;
-                        }
-                    } else {
-                        tokens.push(token);
+        self.set_active_cancel(cancel.clone());
+        let submit = thread.submit(move |slot: &mut Option<ModelState>| {
+            let Some(state) = slot.as_mut() else {
+                let _ = tx.send(Event::Done(Err("model is closed".to_string())));
+                return;
+            };
+            let sent = tx.clone();
+            let mut tokens = Vec::new();
+            let result = generate_with_state(state, &ids, config, |token| {
+                if stream {
+                    // Blocks while the reader is `STREAM_LEAD` behind; fails
+                    // once it is gone.
+                    if sent.send(Event::Token(token)).is_err() {
+                        return false;
                     }
-                    !cancel.load(Ordering::SeqCst)
-                })
-                .map(|()| tokens);
-                let _ = tx.send(Event::Done(result));
+                } else {
+                    tokens.push(token);
+                }
+                !cancel.load(Ordering::SeqCst)
             })
-            .map_err(|_| thread_gone())?;
-        Ok(rx)
+            .map(|()| tokens);
+            let _ = tx.send(Event::Done(result));
+        });
+        if submit.is_err() {
+            return Err(thread_gone());
+        }
+        Ok(Arc::new(rx))
     }
-}
-
-/// Generate from `ids`, calling `on_token` with each token (false stops).
-fn decode(
-    model: &mut DynamicModel,
-    ids: &[u32],
-    config: GenerationConfig,
-    on_token: impl FnMut(u32) -> bool,
-) -> Result<(), String> {
-    model
-        .generate_streaming(ids, config, on_token)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
 }
 
 #[pymethods]
 impl PyModel {
     /// Load a model from a local directory or a Hub id.
     ///
-    /// The download (Ctrl-C interrupts it) and the load both run with the GIL
-    /// released.
+    /// The download and the load both run with the GIL released and respond to
+    /// Ctrl-C.
     ///
     /// Args:
     ///     path_or_id: A model directory, or a Hub id (`org/name`, or `org/name:Q4_K_M` for one GGUF quantization).
     ///     fp8: Quantize the weights to FP8 as they load (about half the memory).
     ///     revision: Branch, tag or commit of a Hub model.
     ///     token: Hub access token; `HF_TOKEN` or `hf auth login` when None.
+    ///     isq: Optional in-situ quantization mode (`"q4"`, `"q6"`, `"q8"`, `"mxfp4"`, `"nvfp4"`, `"dynamic-q4"`, `"dynamic-q8"`, `"auto"`).
+    ///     kv_quant: Uniform KV-cache quantization bits (`2`, `3`, `4`, `5`, `6`, `8`; `0` or None disables).
+    ///     kv_k_bits: Asymmetric key cache quantization bits (overrides `kv_quant` for keys).
+    ///     kv_v_bits: Asymmetric value cache quantization bits (overrides `kv_quant` for values).
+    ///     kv_group_size: Group size for quantized KV caches (default 64).
+    ///     lora: Optional path to a LoRA adapter directory or safetensors file to merge on load.
+    ///     prefix_cache: Enable in-memory KV prefix reuse across repeated prompts on pure-attention models.
     #[staticmethod]
-    #[pyo3(signature = (path_or_id, fp8=false, *, revision=None, token=None))]
+    #[pyo3(signature = (
+        path_or_id,
+        fp8=false,
+        *,
+        revision=None,
+        token=None,
+        isq=None,
+        kv_quant=None,
+        kv_k_bits=None,
+        kv_v_bits=None,
+        kv_group_size=None,
+        lora=None,
+        prefix_cache=false
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn load(
         py: Python<'_>,
         path_or_id: PathBuf,
         fp8: bool,
         revision: Option<String>,
         token: Option<String>,
+        isq: Option<String>,
+        kv_quant: Option<u8>,
+        kv_k_bits: Option<u8>,
+        kv_v_bits: Option<u8>,
+        kv_group_size: Option<usize>,
+        lora: Option<PathBuf>,
+        prefix_cache: bool,
     ) -> PyResult<Self> {
+        let isq_mode = match isq {
+            Some(ref raw) => raw.parse::<IsqMode>().map_err(config_err)?,
+            None => IsqMode::Off,
+        };
+        if fp8 && isq_mode.is_active() {
+            return Err(config_err(
+                "cannot combine fp8=True with an active isq mode; choose one",
+            ));
+        }
+        let cache_mode = resolve_cache_mode(kv_quant, kv_k_bits, kv_v_bits, kv_group_size)
+            .map_err(config_err)?;
+        if let Some(ref lora_path) = lora
+            && !lora_path.exists()
+        {
+            return Err(file_not_found_err(format!(
+                "{}: no such LoRA adapter path",
+                lora_path.display()
+            )));
+        }
+
         let hub = HubArgs {
             revision,
             token,
@@ -176,29 +448,108 @@ impl PyModel {
 
         crate::system::init_device(py)?;
         let path = model_path.clone();
-        let thread = py.detach(move || {
+        let thread = call_interruptible(py, move || {
             ModelThread::spawn("pmetal-model", move || {
-                let mut model = DynamicModel::load(&path).map_err(|e| e.to_string())?;
-                if fp8 {
-                    model.quantize_fp8().map_err(|e| e.to_string())?;
-                }
-                Ok::<_, String>(model)
+                let model = if let Some(lora_path) = lora {
+                    let lora_config = load_lora_config(&lora_path)?;
+                    let mut adapted = DynamicLoraModel::from_pretrained(&path, lora_config)
+                        .map_err(|e| format!("LoRA load: {e}"))?;
+                    adapted
+                        .load_lora_weights(&lora_path)
+                        .map_err(|e| format!("LoRA weights: {e}"))?;
+                    adapted
+                        .merge_lora()
+                        .map_err(|e| format!("LoRA merge: {e}"))?;
+                    if isq_mode.is_active() {
+                        apply_isq(adapted.model_mut(), isq_mode, None)
+                            .map_err(|e| format!("LoRA ISQ: {e}"))?;
+                    } else if fp8 {
+                        adapted
+                            .quantize_fp8()
+                            .map_err(|e| format!("LoRA FP8 quantization: {e}"))?;
+                    }
+                    adapted.eval_all().map_err(|e| format!("LoRA eval: {e}"))?;
+                    LoadedModel::Lora(Box::new(adapted))
+                } else {
+                    let options = DynamicModelLoadOptions {
+                        isq: isq_mode,
+                        ..Default::default()
+                    };
+                    let mut base = DynamicModel::load_with_options(&path, options)
+                        .map_err(|e| e.to_string())?;
+                    if fp8 {
+                        base.quantize_fp8().map_err(|e| e.to_string())?;
+                    }
+                    LoadedModel::Base(Box::new(base))
+                };
+                let prefix_cache =
+                    prefix_cache.then(|| PrefixCache::new(DEFAULT_PREFIX_CACHE_ENTRIES, 0));
+                Ok::<_, String>(Some(ModelState {
+                    model,
+                    cache_mode,
+                    prefix_cache,
+                }))
             })
-        });
+        })?;
         let thread = thread.map_err(|e| match e {
             ModelThreadStartError::Init(msg) => model_load_err(msg),
             other => backend_err(other),
         })?;
         let architecture = thread
-            .call(|model| model.architecture())
-            .map_err(|_| thread_gone())?;
+            .call(|slot| slot.as_ref().map(|s| s.model.architecture()))
+            .map_err(|_| thread_gone())?
+            .ok_or_else(thread_gone)?;
+        let architecture =
+            PyModelArchitecture::try_from(architecture).map_err(unsupported_architecture_err)?;
         Ok(Self {
-            thread,
+            thread: Mutex::new(Some(thread)),
+            active_cancel: Mutex::new(None),
             tokenizer,
             model_path,
-            architecture: architecture.into(),
+            architecture,
             defaults,
         })
+    }
+
+    /// Whether `close()` has been called on this model.
+    #[getter]
+    fn closed(&self) -> bool {
+        self.lock_thread().is_none()
+    }
+
+    /// Release the model thread and its unified memory.
+    ///
+    /// Repeated calls are safe.
+    fn close(&self, py: Python<'_>) {
+        if let Some(cancel) = self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        let thread = self.lock_thread().take();
+        if let Some(thread) = thread {
+            py.detach(|| {
+                let _ = thread.call(|slot| {
+                    *slot = None;
+                    pmetal_runtime::inline_array::clear_cache();
+                });
+            });
+        }
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        if slf.closed() {
+            return Err(closed_err());
+        }
+        Ok(slf)
+    }
+
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&self, py: Python<'_>, _args: &Bound<'_, pyo3::types::PyTuple>) {
+        self.close(py);
     }
 
     /// Generate text continuing `prompt`.
@@ -259,11 +610,13 @@ impl PyModel {
             stop_tokens,
             logit_bias,
         );
-        let (ids, resolved) = self.request(prompt, Some(&overrides))?;
+        let (ids, resolved) = self.request(py, prompt, Some(&overrides))?;
         let cancel = Arc::new(AtomicBool::new(false));
         let rx = self.start(ids, resolved, cancel.clone(), false)?;
+        let waited = recv_interruptible(py, &rx, &cancel);
+        self.clear_active_cancel(&cancel);
 
-        match recv_interruptible(py, &rx, &cancel)? {
+        match waited? {
             Some(Event::Done(Ok(generated))) => {
                 let tokenizer = &self.tokenizer.get().inner;
                 py.detach(|| tokenizer.decode(&generated))
@@ -276,13 +629,16 @@ impl PyModel {
 
     /// Like `generate`, but yields the text piece by piece as it is produced.
     ///
-    /// Closing the iterator (or dropping it) ends the generation.
+    /// Closing the iterator (or dropping it) ends the generation. Supports both
+    /// synchronous (`for piece in model.stream(...)`) and asynchronous
+    /// (`async for piece in model.stream(...)`) iteration.
     #[pyo3(signature = (prompt, config=None, *, max_tokens=None, temperature=None, top_k=None,
         top_p=None, min_p=None, repetition_penalty=None, frequency_penalty=None,
         presence_penalty=None, seed=None, stop_tokens=None, logit_bias=None))]
     #[allow(clippy::too_many_arguments)]
     fn stream(
         &self,
+        py: Python<'_>,
         prompt: &str,
         config: Option<&PyGenerationConfig>,
         max_tokens: Option<usize>,
@@ -311,18 +667,54 @@ impl PyModel {
             stop_tokens,
             logit_bias,
         );
-        let (ids, resolved) = self.request(prompt, Some(&overrides))?;
+        let (ids, resolved) = self.request(py, prompt, Some(&overrides))?;
         let cancel = Arc::new(AtomicBool::new(false));
         let rx = self.start(ids, resolved, cancel.clone(), true)?;
-        Ok(PyTextStream {
-            tokenizer: self.tokenizer.get().inner.clone(),
+        Ok(PyTextStream::new(
+            self.tokenizer.get().inner.clone(),
             cancel,
-            state: Mutex::new(StreamState {
-                rx: Some(rx),
-                tokens: Vec::new(),
-                emitted: 0,
-            }),
-        })
+            rx,
+        ))
+    }
+
+    /// Async-iterable alias for `stream`: yields text pieces via `async for`.
+    #[pyo3(signature = (prompt, config=None, *, max_tokens=None, temperature=None, top_k=None,
+        top_p=None, min_p=None, repetition_penalty=None, frequency_penalty=None,
+        presence_penalty=None, seed=None, stop_tokens=None, logit_bias=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn astream(
+        &self,
+        py: Python<'_>,
+        prompt: &str,
+        config: Option<&PyGenerationConfig>,
+        max_tokens: Option<usize>,
+        temperature: Option<f32>,
+        top_k: Option<usize>,
+        top_p: Option<f32>,
+        min_p: Option<f32>,
+        repetition_penalty: Option<f32>,
+        frequency_penalty: Option<f32>,
+        presence_penalty: Option<f32>,
+        seed: Option<u64>,
+        stop_tokens: Option<Vec<u32>>,
+        logit_bias: Option<std::collections::HashMap<u32, f32>>,
+    ) -> PyResult<PyTextStream> {
+        self.stream(
+            py,
+            prompt,
+            config,
+            max_tokens,
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+            repetition_penalty,
+            frequency_penalty,
+            presence_penalty,
+            seed,
+            stop_tokens,
+            logit_bias,
+        )
     }
 
     /// The model's tokenizer.
@@ -345,37 +737,260 @@ impl PyModel {
 
     fn __repr__(&self) -> String {
         format!(
-            "Model(path={:?}, architecture={:?})",
+            "Model(path={:?}, architecture={:?}, closed={})",
             self.model_path.display().to_string(),
-            self.architecture
+            self.architecture,
+            self.closed()
         )
     }
 }
 
 struct StreamState {
-    rx: Option<Inbox<Event>>,
+    rx: Option<Arc<Inbox<Event>>>,
     tokens: Vec<u32>,
     /// Bytes of the decoded text already yielded.
     emitted: usize,
+    /// True while a reader holds the active pull turn.
+    busy: bool,
+    /// True once `close()`, `Done`, or an error has terminated the stream.
+    closed: bool,
+}
+
+/// Shared state between `PyTextStream` and async `__anext__` workers.
+struct StreamCore {
+    tokenizer: Arc<Tokenizer>,
+    cancel: Arc<AtomicBool>,
+    state: Mutex<StreamState>,
+    changed: Condvar,
+}
+
+impl StreamCore {
+    fn lock(&self) -> std::sync::MutexGuard<'_, StreamState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn close(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        let mut state = self.lock();
+        state.closed = true;
+        state.rx = None;
+        self.changed.notify_all();
+    }
+
+    /// Release the active pull turn when a reader exits (even on error or unwind).
+    fn release_turn(&self, terminate: bool) {
+        let mut state = self.lock();
+        if terminate {
+            state.closed = true;
+            state.rx = None;
+        }
+        state.busy = false;
+        self.changed.notify_all();
+    }
+
+    /// Acquire the active pull turn synchronously (for async worker threads).
+    fn acquire_turn_blocking(&self) -> Option<Arc<Inbox<Event>>> {
+        let mut state = self.lock();
+        while state.busy && !state.closed {
+            state = self.changed.wait(state).unwrap_or_else(|p| p.into_inner());
+        }
+        if state.closed {
+            return None;
+        }
+        let rx = state.rx.clone()?;
+        state.busy = true;
+        Some(rx)
+    }
+
+    /// Acquire the active pull turn while remaining responsive to Ctrl-C.
+    fn acquire_turn_interruptible(&self, py: Python<'_>) -> PyResult<Option<Arc<Inbox<Event>>>> {
+        loop {
+            py.check_signals()?;
+            let mut state = self.lock();
+            if state.closed {
+                return Ok(None);
+            }
+            if !state.busy {
+                let Some(rx) = state.rx.clone() else {
+                    return Ok(None);
+                };
+                state.busy = true;
+                return Ok(Some(rx));
+            }
+            drop(state);
+            py.detach(|| {
+                let guard = self.lock();
+                if guard.busy && !guard.closed {
+                    let _ = self
+                        .changed
+                        .wait_timeout_while(guard, LOCK_POLL, |s| s.busy && !s.closed)
+                        .unwrap_or_else(|p| p.into_inner());
+                }
+            });
+        }
+    }
+}
+
+/// RAII guard ensuring `StreamCore::busy` is always cleared on scope exit.
+struct TurnGuard<'a> {
+    core: &'a StreamCore,
+    terminate: bool,
+}
+
+impl Drop for TurnGuard<'_> {
+    fn drop(&mut self) {
+        self.core.release_turn(self.terminate);
+    }
+}
+
+/// Extract newly completed UTF-8 text from `text`, safely handling multi-byte
+/// boundaries and sliding-window token compaction.
+fn extract_stream_piece(
+    tokens: &mut Vec<u32>,
+    emitted: &mut usize,
+    text: &str,
+    final_flush: bool,
+    decode: impl Fn(&[u32]) -> Result<String, String>,
+) -> Option<String> {
+    // A byte-fallback or SentencePiece token can end mid-character; wait for
+    // the rest of its UTF-8 bytes unless this is the end of the stream.
+    if !final_flush && text.ends_with('\u{FFFD}') {
+        return None;
+    }
+    let start = if *emitted <= text.len() && text.is_char_boundary(*emitted) {
+        *emitted
+    } else if *emitted > text.len() {
+        return None;
+    } else {
+        // Advance to the next valid UTF-8 char boundary rather than dropping
+        // the rest of the stream silently.
+        let mut idx = *emitted;
+        while idx < text.len() && !text.is_char_boundary(idx) {
+            idx += 1;
+        }
+        idx
+    };
+    let piece = text.get(start..).filter(|p| !p.is_empty())?.to_string();
+    *emitted = text.len();
+
+    // Keep decode cost O(1) per token instead of O(N^2) by retaining only the
+    // last token as context when its standalone decode matches the exact suffix.
+    if !final_flush && tokens.len() >= COMPACT_TOKEN_THRESHOLD {
+        if let Some(&last_token) = tokens.last() {
+            let tail = [last_token];
+            if let Ok(tail_text) = decode(&tail)
+                && !tail_text.is_empty()
+                && !tail_text.ends_with('\u{FFFD}')
+                && text.ends_with(&tail_text)
+            {
+                tokens.clear();
+                tokens.push(last_token);
+                *emitted = tail_text.len();
+            }
+        }
+    }
+    Some(piece)
 }
 
 /// The pieces of one streamed generation.
 #[pyclass(name = "TextStream", module = "pmetal", frozen)]
 pub struct PyTextStream {
-    tokenizer: Arc<Tokenizer>,
-    cancel: Arc<AtomicBool>,
-    state: Mutex<StreamState>,
+    core: Arc<StreamCore>,
+}
+
+impl PyTextStream {
+    fn new(tokenizer: Arc<Tokenizer>, cancel: Arc<AtomicBool>, rx: Arc<Inbox<Event>>) -> Self {
+        Self {
+            core: Arc::new(StreamCore {
+                tokenizer,
+                cancel,
+                state: Mutex::new(StreamState {
+                    rx: Some(rx),
+                    tokens: Vec::new(),
+                    emitted: 0,
+                    busy: false,
+                    closed: false,
+                }),
+                changed: Condvar::new(),
+            }),
+        }
+    }
 }
 
 impl Drop for PyTextStream {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::SeqCst);
+        self.core.close();
     }
 }
 
-impl PyTextStream {
-    fn lock(&self) -> std::sync::MutexGuard<'_, StreamState> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+fn pull_blocking(core: &StreamCore) -> Result<Option<String>, PyErr> {
+    let Some(rx) = core.acquire_turn_blocking() else {
+        return Ok(None);
+    };
+    let mut guard = TurnGuard {
+        core,
+        terminate: false,
+    };
+    loop {
+        if core.cancel.load(Ordering::SeqCst) {
+            guard.terminate = true;
+            return Ok(None);
+        }
+        match rx.recv() {
+            Ok(Event::Token(token)) => {
+                let snapshot = {
+                    let mut state = core.lock();
+                    if state.closed {
+                        guard.terminate = true;
+                        return Ok(None);
+                    }
+                    state.tokens.push(token);
+                    state.tokens.clone()
+                };
+                let text = core.tokenizer.decode(&snapshot).map_err(|e| {
+                    guard.terminate = true;
+                    tokenizer_err(e)
+                })?;
+                let mut state = core.lock();
+                if state.closed {
+                    guard.terminate = true;
+                    return Ok(None);
+                }
+                let s = &mut *state;
+                if let Some(piece) =
+                    extract_stream_piece(&mut s.tokens, &mut s.emitted, &text, false, |slice| {
+                        core.tokenizer.decode(slice).map_err(|e| e.to_string())
+                    })
+                {
+                    return Ok(Some(piece));
+                }
+            }
+            Ok(Event::Done(Ok(_))) => {
+                guard.terminate = true;
+                let snapshot = core.lock().tokens.clone();
+                if snapshot.is_empty() {
+                    return Ok(None);
+                }
+                let text = core.tokenizer.decode(&snapshot).map_err(tokenizer_err)?;
+                let mut state = core.lock();
+                let s = &mut *state;
+                return Ok(extract_stream_piece(
+                    &mut s.tokens,
+                    &mut s.emitted,
+                    &text,
+                    true,
+                    |slice| core.tokenizer.decode(slice).map_err(|e| e.to_string()),
+                ));
+            }
+            Ok(Event::Done(Err(message))) => {
+                guard.terminate = true;
+                return Err(backend_err(message));
+            }
+            Err(_) => {
+                guard.terminate = true;
+                return Err(thread_gone());
+            }
+        }
     }
 }
 
@@ -386,62 +1001,127 @@ impl PyTextStream {
     }
 
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<String>> {
-        // The receiver is taken out for the wait, so the lock is never held
-        // across it; a second reader meanwhile finds the stream ended.
-        let Some(rx) = self.lock().rx.take() else {
+        let Some(rx) = self.core.acquire_turn_interruptible(py)? else {
             return Ok(None);
         };
+        let mut guard = TurnGuard {
+            core: &self.core,
+            terminate: false,
+        };
         loop {
-            match recv_interruptible(py, &rx, &self.cancel)? {
-                Some(Event::Token(token)) => {
-                    let mut state = self.lock();
-                    state.tokens.push(token);
-                    let text = self
-                        .tokenizer
-                        .decode(&state.tokens)
-                        .map_err(tokenizer_err)?;
-                    // A token can end mid-character; wait for the rest of it.
-                    if text.ends_with('\u{FFFD}') {
-                        continue;
-                    }
-                    if let Some(piece) = text.get(state.emitted..).filter(|p| !p.is_empty()) {
-                        let piece = piece.to_string();
-                        state.emitted = text.len();
-                        // Keep decode cost O(1) per token instead of O(N^2) by
-                        // retaining only the last token as SentencePiece context.
-                        if state.tokens.len() >= 16 {
-                            let split_at = state.tokens.len() - 1;
-                            let tail = state.tokens.split_off(split_at);
-                            let tail_len =
-                                self.tokenizer.decode(&tail).map(|s| s.len()).unwrap_or(0);
-                            state.tokens = tail;
-                            state.emitted = tail_len;
+            match recv_interruptible(py, &rx, &self.core.cancel) {
+                Ok(Some(Event::Token(token))) => {
+                    let snapshot = {
+                        let mut state = self.core.lock();
+                        if state.closed {
+                            guard.terminate = true;
+                            return Ok(None);
                         }
-                        state.rx = Some(rx);
+                        state.tokens.push(token);
+                        state.tokens.clone()
+                    };
+                    let tokenizer = &self.core.tokenizer;
+                    let text = py.detach(|| tokenizer.decode(&snapshot)).map_err(|e| {
+                        guard.terminate = true;
+                        tokenizer_err(e)
+                    })?;
+                    let (mut tokens, mut emitted) = {
+                        let state = self.core.lock();
+                        if state.closed {
+                            guard.terminate = true;
+                            return Ok(None);
+                        }
+                        (state.tokens.clone(), state.emitted)
+                    };
+                    let piece = py.detach(|| {
+                        extract_stream_piece(&mut tokens, &mut emitted, &text, false, |slice| {
+                            tokenizer.decode(slice).map_err(|e| e.to_string())
+                        })
+                    });
+                    {
+                        let mut state = self.core.lock();
+                        if state.closed {
+                            guard.terminate = true;
+                            return Ok(None);
+                        }
+                        state.tokens = tokens;
+                        state.emitted = emitted;
+                    }
+                    if let Some(piece) = piece {
                         return Ok(Some(piece));
                     }
                 }
-                Some(Event::Done(Ok(_))) => {
-                    let state = self.lock();
-                    let text = self
-                        .tokenizer
-                        .decode(&state.tokens)
+                Ok(Some(Event::Done(Ok(_)))) => {
+                    guard.terminate = true;
+                    let snapshot = self.core.lock().tokens.clone();
+                    if snapshot.is_empty() {
+                        return Ok(None);
+                    }
+                    let tokenizer = &self.core.tokenizer;
+                    let text = py
+                        .detach(|| tokenizer.decode(&snapshot))
                         .map_err(tokenizer_err)?;
-                    return Ok(text
-                        .get(state.emitted..)
-                        .filter(|p| !p.is_empty())
-                        .map(str::to_string));
+                    let mut state = self.core.lock();
+                    let s = &mut *state;
+                    return Ok(extract_stream_piece(
+                        &mut s.tokens,
+                        &mut s.emitted,
+                        &text,
+                        true,
+                        |slice| tokenizer.decode(slice).map_err(|e| e.to_string()),
+                    ));
                 }
-                Some(Event::Done(Err(message))) => return Err(backend_err(message)),
-                None => return Err(thread_gone()),
+                Ok(Some(Event::Done(Err(message)))) => {
+                    guard.terminate = true;
+                    return Err(backend_err(message));
+                }
+                Ok(None) => {
+                    guard.terminate = true;
+                    return Err(thread_gone());
+                }
+                Err(e) => {
+                    guard.terminate = true;
+                    return Err(e);
+                }
             }
         }
     }
 
+    fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    /// Return an awaitable yielding the next text piece, or raising `StopAsyncIteration`.
+    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let loop_obj = py.import("asyncio")?.call_method0("get_running_loop")?;
+        let fut = loop_obj.call_method0("create_future")?;
+        if self.core.lock().closed {
+            fut.call_method1("set_exception", (PyStopAsyncIteration::new_err(""),))?;
+            return Ok(fut);
+        }
+        let rt = runtime()?;
+        let core = self.core.clone();
+        let event_loop = loop_obj.unbind();
+        let future = fut.clone().unbind();
+        rt.spawn_blocking(move || {
+            let outcome = match pull_blocking(&core) {
+                Ok(Some(piece)) => Python::attach(|py| {
+                    piece
+                        .into_pyobject(py)
+                        .map(|s| s.into_any().unbind())
+                        .map_err(PyErr::from)
+                }),
+                Ok(None) => Err(PyStopAsyncIteration::new_err("")),
+                Err(err) => Err(err),
+            };
+            resolve_future(&event_loop, &future, outcome);
+        });
+        Ok(fut)
+    }
+
     /// End the generation; the iterator then yields nothing more.
     fn close(&self) {
-        self.cancel.store(true, Ordering::SeqCst);
-        self.lock().rx = None;
+        self.core.close();
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -451,5 +1131,93 @@ impl PyTextStream {
     #[pyo3(signature = (*_args))]
     fn __exit__(&self, _args: &Bound<'_, pyo3::types::PyTuple>) {
         self.close();
+    }
+
+    fn __aenter__<'py>(slf: PyRef<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        let loop_obj = py.import("asyncio")?.call_method0("get_running_loop")?;
+        let fut = loop_obj.call_method0("create_future")?;
+        fut.call_method1("set_result", (slf,))?;
+        Ok(fut)
+    }
+
+    #[pyo3(signature = (*_args))]
+    fn __aexit__<'py>(
+        &self,
+        py: Python<'py>,
+        _args: &Bound<'py, pyo3::types::PyTuple>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.close();
+        let loop_obj = py.import("asyncio")?.call_method0("get_running_loop")?;
+        let fut = loop_obj.call_method0("create_future")?;
+        fut.call_method1("set_result", (py.None(),))?;
+        Ok(fut)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_utf8_holds_incomplete_multibyte_until_complete() {
+        let mut tokens = vec![1];
+        let mut emitted = 0;
+        // Simulate partial UTF-8 sequence rendering as replacement character.
+        assert_eq!(
+            extract_stream_piece(&mut tokens, &mut emitted, "\u{FFFD}", false, |_| Ok(
+                String::new()
+            )),
+            None
+        );
+        tokens.push(2);
+        let piece = extract_stream_piece(&mut tokens, &mut emitted, "😀", false, |_| {
+            Ok("😀".to_string())
+        });
+        assert_eq!(piece.as_deref(), Some("😀"));
+        assert_eq!(emitted, "😀".len());
+    }
+
+    #[test]
+    fn incremental_compaction_verifies_suffix_before_trimming() {
+        let mut tokens: Vec<u32> = (0..COMPACT_TOKEN_THRESHOLD as u32).collect();
+        let mut emitted = 0;
+        let full = "hello world";
+        // Mismatched standalone tail decode must not trim context.
+        let piece = extract_stream_piece(&mut tokens, &mut emitted, full, false, |_| {
+            Ok("DIFFERENT".to_string())
+        });
+        assert_eq!(piece.as_deref(), Some("hello world"));
+        assert_eq!(tokens.len(), COMPACT_TOKEN_THRESHOLD);
+        assert_eq!(emitted, full.len());
+
+        // Matching suffix decode compacts cleanly to 1 token.
+        tokens.push(99);
+        let full2 = "hello world!";
+        let piece2 = extract_stream_piece(&mut tokens, &mut emitted, full2, false, |_| {
+            Ok("!".to_string())
+        });
+        assert_eq!(piece2.as_deref(), Some("!"));
+        assert_eq!(tokens, vec![99]);
+        assert_eq!(emitted, 1);
+    }
+
+    #[test]
+    fn kv_bits_validation_rejects_invalid_values() {
+        assert!(resolve_cache_mode(Some(4), None, None, Some(64)).is_ok());
+        assert!(resolve_cache_mode(None, Some(8), Some(4), Some(64)).is_ok());
+        assert!(resolve_cache_mode(Some(3), None, None, None).is_ok());
+        assert!(resolve_cache_mode(Some(7), None, None, None).is_err());
+        assert!(resolve_cache_mode(Some(4), None, None, Some(0)).is_err());
+    }
+
+    #[test]
+    fn incremental_final_flush_emits_trailing_replacement_char() {
+        let mut tokens = vec![1];
+        let mut emitted = 0;
+        let piece = extract_stream_piece(&mut tokens, &mut emitted, "ok\u{FFFD}", true, |_| {
+            Ok(String::new())
+        });
+        assert_eq!(piece.as_deref(), Some("ok\u{FFFD}"));
     }
 }

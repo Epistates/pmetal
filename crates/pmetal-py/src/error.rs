@@ -22,6 +22,8 @@
 //! ├── BackendError                 MLX / Metal / ANE
 //! ├── OutOfMemoryError (MemoryError)
 //! ├── CancelledError
+//! ├── IoError (OSError)              also subclasses specific OSError kinds
+//! ├── UnsupportedOperationError (NotImplementedError)
 //! └── JobError                     (a `pmetal` subprocess job; defined in Python)
 //! ```
 //!
@@ -55,6 +57,14 @@ pub struct Exceptions {
     pub backend_error: Py<PyType>,
     pub out_of_memory_error: Py<PyType>,
     pub cancelled_error: Py<PyType>,
+    pub io_error: Py<PyType>,
+    pub file_not_found_error: Py<PyType>,
+    pub permission_error: Py<PyType>,
+    pub file_exists_error: Py<PyType>,
+    pub timeout_error: Py<PyType>,
+    pub broken_pipe_error: Py<PyType>,
+    pub interrupted_error: Py<PyType>,
+    pub unsupported_operation_error: Py<PyType>,
 }
 
 static EXCEPTIONS: PyOnceLock<Exceptions> = PyOnceLock::new();
@@ -82,6 +92,8 @@ impl Exceptions {
         let exception = py.get_type::<PyException>();
         let value_error = py.get_type::<PyValueError>();
         let memory_error = py.get_type::<PyMemoryError>();
+        let os_error = py.get_type::<PyOSError>();
+        let not_implemented_error = py.get_type::<PyNotImplementedError>();
 
         let pmetal_error = new_class(
             py,
@@ -161,6 +173,55 @@ impl Exceptions {
             &[&base],
             "The operation was cancelled.",
         )?;
+        let io_error = new_class(
+            py,
+            "IoError",
+            &[&base, &os_error],
+            "An I/O error raised by pmetal (also an ``OSError``).",
+        )?;
+        let io_base = io_error.bind(py).clone();
+        let file_not_found_error = new_class(
+            py,
+            "_PMetalFileNotFoundError",
+            &[&io_base, &py.get_type::<PyFileNotFoundError>()],
+            "A pmetal I/O error for a missing file or directory.",
+        )?;
+        let permission_error = new_class(
+            py,
+            "_PMetalPermissionError",
+            &[&io_base, &py.get_type::<PyPermissionError>()],
+            "A pmetal I/O error for denied permissions.",
+        )?;
+        let file_exists_error = new_class(
+            py,
+            "_PMetalFileExistsError",
+            &[&io_base, &py.get_type::<PyFileExistsError>()],
+            "A pmetal I/O error when a target already exists.",
+        )?;
+        let timeout_error = new_class(
+            py,
+            "_PMetalTimeoutError",
+            &[&io_base, &py.get_type::<PyTimeoutError>()],
+            "A pmetal I/O error when an operation timed out.",
+        )?;
+        let broken_pipe_error = new_class(
+            py,
+            "_PMetalBrokenPipeError",
+            &[&io_base, &py.get_type::<PyBrokenPipeError>()],
+            "A pmetal I/O error for a broken pipe.",
+        )?;
+        let interrupted_error = new_class(
+            py,
+            "_PMetalInterruptedError",
+            &[&io_base, &py.get_type::<PyInterruptedError>()],
+            "A pmetal I/O error for an interrupted operation.",
+        )?;
+        let unsupported_operation_error = new_class(
+            py,
+            "UnsupportedOperationError",
+            &[&base, &not_implemented_error],
+            "The requested operation is not implemented (also a ``NotImplementedError``).",
+        )?;
 
         Ok(Self {
             pmetal_error,
@@ -177,6 +238,14 @@ impl Exceptions {
             backend_error,
             out_of_memory_error,
             cancelled_error,
+            io_error,
+            file_not_found_error,
+            permission_error,
+            file_exists_error,
+            timeout_error,
+            broken_pipe_error,
+            interrupted_error,
+            unsupported_operation_error,
         })
     }
 
@@ -187,7 +256,7 @@ impl Exceptions {
         })
     }
 
-    fn all(&self) -> [(&'static str, &Py<PyType>); 14] {
+    fn all(&self) -> [(&'static str, &Py<PyType>); 22] {
         [
             ("PMetalError", &self.pmetal_error),
             ("ConfigError", &self.config_error),
@@ -206,6 +275,17 @@ impl Exceptions {
             ("BackendError", &self.backend_error),
             ("OutOfMemoryError", &self.out_of_memory_error),
             ("CancelledError", &self.cancelled_error),
+            ("IoError", &self.io_error),
+            ("_PMetalFileNotFoundError", &self.file_not_found_error),
+            ("_PMetalPermissionError", &self.permission_error),
+            ("_PMetalFileExistsError", &self.file_exists_error),
+            ("_PMetalTimeoutError", &self.timeout_error),
+            ("_PMetalBrokenPipeError", &self.broken_pipe_error),
+            ("_PMetalInterruptedError", &self.interrupted_error),
+            (
+                "UnsupportedOperationError",
+                &self.unsupported_operation_error,
+            ),
         ]
     }
 }
@@ -232,9 +312,9 @@ pub fn pmetal_to_pyerr(err: PMetalError) -> PyErr {
             | PMetalError::Config(_)
             | PMetalError::ShapeMismatch { .. }
             | PMetalError::DtypeMismatch { .. } => raise(&e.config_error, message),
-            PMetalError::Io(io) => io_to_pyerr(io, message),
+            PMetalError::Io(io) => io_to_pyerr(py, io, message),
             PMetalError::OutOfMemory { .. } => raise(&e.out_of_memory_error, message),
-            PMetalError::NotImplemented(_) => PyNotImplementedError::new_err(message),
+            PMetalError::NotImplemented(_) => raise(&e.unsupported_operation_error, message),
             PMetalError::ModelLoad(_) => raise(&e.model_load_error, message),
             PMetalError::UnsupportedArchitecture(_) => {
                 raise(&e.unsupported_architecture_error, message)
@@ -251,23 +331,45 @@ pub fn pmetal_to_pyerr(err: PMetalError) -> PyErr {
     })
 }
 
-/// The `OSError` for an I/O error: the subclass its errno names
-/// (`FileNotFoundError`, `PermissionError`, ...), or when it carries none (a
-/// library's own message), the one its kind names.
-fn io_to_pyerr(io: &std::io::Error, message: String) -> PyErr {
+/// The `PMetalError` + `OSError` subclass for an I/O error: preserves both
+/// `except pmetal.PMetalError` and `except OSError` / `FileNotFoundError` / ...
+fn io_to_pyerr(py: Python<'_>, io: &std::io::Error, message: String) -> PyErr {
     use std::io::ErrorKind;
+    let e = Exceptions::get(py);
+    let class = match io.kind() {
+        ErrorKind::NotFound => &e.file_not_found_error,
+        ErrorKind::PermissionDenied => &e.permission_error,
+        ErrorKind::AlreadyExists => &e.file_exists_error,
+        ErrorKind::TimedOut => &e.timeout_error,
+        ErrorKind::BrokenPipe => &e.broken_pipe_error,
+        ErrorKind::Interrupted => &e.interrupted_error,
+        _ => &e.io_error,
+    };
     if let Some(errno) = io.raw_os_error() {
-        return PyOSError::new_err((errno, message));
+        PyErr::from_type(class.bind(py).clone(), (errno, message))
+    } else {
+        PyErr::from_type(class.bind(py).clone(), message)
     }
-    match io.kind() {
-        ErrorKind::NotFound => PyFileNotFoundError::new_err(message),
-        ErrorKind::PermissionDenied => PyPermissionError::new_err(message),
-        ErrorKind::AlreadyExists => PyFileExistsError::new_err(message),
-        ErrorKind::TimedOut => PyTimeoutError::new_err(message),
-        ErrorKind::BrokenPipe => PyBrokenPipeError::new_err(message),
-        ErrorKind::Interrupted => PyInterruptedError::new_err(message),
-        _ => PyOSError::new_err(message),
-    }
+}
+
+/// A missing file or directory error inheriting from both `PMetalError` and `FileNotFoundError`.
+pub fn file_not_found_err(message: impl Into<String>) -> PyErr {
+    Python::attach(|py| raise(&Exceptions::get(py).file_not_found_error, message.into()))
+}
+
+/// An OS/I/O error inheriting from both `PMetalError` and `OSError`.
+pub fn os_err(message: impl Into<String>) -> PyErr {
+    Python::attach(|py| raise(&Exceptions::get(py).io_error, message.into()))
+}
+
+/// An unsupported model architecture.
+pub fn unsupported_architecture_err(e: impl std::fmt::Display) -> PyErr {
+    Python::attach(|py| {
+        raise(
+            &Exceptions::get(py).unsupported_architecture_error,
+            e.to_string(),
+        )
+    })
 }
 
 /// The Python exception for an `anyhow::Error`: a `PMetalError` or an

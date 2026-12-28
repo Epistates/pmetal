@@ -2,12 +2,13 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::panic::PanicException;
 use pyo3::prelude::*;
+use tokio::sync::Notify;
 
 use crate::error::Exceptions;
 
@@ -44,9 +45,10 @@ where
     block_on_interruptible_with(py, future, || None)
 }
 
-/// [`block_on_interruptible`] that also asks `poll` on every tick whether the
-/// task should be abandoned, with the error to raise: how a progress callback
-/// that raised ends the transfer it was reporting on.
+/// [`block_on_interruptible`] that also asks `poll` on every tick (or
+/// immediately when `wake` is notified) whether the task should be abandoned,
+/// with the error to raise: how a progress callback that raised ends the
+/// transfer it was reporting on without waiting for a signal-poll tick.
 pub fn block_on_interruptible_with<T, F>(
     py: Python<'_>,
     future: F,
@@ -56,23 +58,67 @@ where
     T: Send + 'static,
     F: Future<Output = T> + Send + 'static,
 {
+    block_on_interruptible_notified(py, future, None, &mut poll)
+}
+
+/// Like [`block_on_interruptible_with`], waking immediately when `wake` fires.
+pub fn block_on_interruptible_notified<T, F>(
+    py: Python<'_>,
+    future: F,
+    wake: Option<Arc<Notify>>,
+    poll: &mut dyn FnMut() -> Option<PyErr>,
+) -> PyResult<T>
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
     let rt = runtime()?;
     let mut task = rt.spawn(future);
+    enum Step<T> {
+        Done(Result<T, tokio::task::JoinError>),
+        Woke,
+        Tick,
+    }
     loop {
-        let waited =
-            py.detach(|| rt.block_on(async { tokio::time::timeout(SIGNAL_POLL, &mut task).await }));
-        match waited {
-            Ok(Ok(value)) => return Ok(value),
-            Ok(Err(join)) if join.is_panic() => {
+        let step = py.detach(|| {
+            rt.block_on(async {
+                if let Some(ref notify) = wake {
+                    tokio::select! {
+                        biased;
+                        res = &mut task => Step::Done(res),
+                        () = notify.notified() => Step::Woke,
+                        () = tokio::time::sleep(SIGNAL_POLL) => Step::Tick,
+                    }
+                } else {
+                    match tokio::time::timeout(SIGNAL_POLL, &mut task).await {
+                        Ok(res) => Step::Done(res),
+                        Err(_) => Step::Tick,
+                    }
+                }
+            })
+        });
+        match step {
+            Step::Done(Ok(value)) => return Ok(value),
+            Step::Done(Err(join)) if join.is_panic() => {
                 return Err(PanicException::new_err(panic_message(join.into_panic())));
             }
-            Ok(Err(_)) => {
+            Step::Done(Err(_)) => {
                 return Err(PyErr::from_type(
                     Exceptions::get(py).cancelled_error.bind(py).clone(),
                     "the operation was cancelled",
                 ));
             }
-            Err(_elapsed) => {
+            Step::Woke => {
+                if let Some(err) = poll() {
+                    task.abort();
+                    return Err(err);
+                }
+                if let Err(signal) = py.check_signals() {
+                    task.abort();
+                    return Err(signal);
+                }
+            }
+            Step::Tick => {
                 if let Err(signal) = py.check_signals() {
                     task.abort();
                     return Err(signal);
@@ -108,12 +154,54 @@ pub fn inbox<T>(bound: usize) -> (mpsc::SyncSender<T>, Inbox<T>) {
 }
 
 impl<T> Inbox<T> {
-    fn recv_timeout(&self, wait: Duration) -> Result<T, mpsc::RecvTimeoutError> {
+    pub fn recv_timeout(&self, wait: Duration) -> Result<T, mpsc::RecvTimeoutError> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .recv_timeout(wait)
     }
+
+    pub fn recv(&self) -> Result<T, mpsc::RecvError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recv()
+    }
+}
+
+/// Resolve an `asyncio.Future` on `event_loop` from a worker thread.
+///
+/// Silently ignores `RuntimeError` raised if the event loop has already closed
+/// before the background operation completed.
+pub fn resolve_future(
+    event_loop: &Py<PyAny>,
+    future: &Py<PyAny>,
+    result: Result<Py<PyAny>, PyErr>,
+) {
+    Python::attach(|py| {
+        let fut = future.bind(py);
+        let loop_ref = event_loop.bind(py);
+        let done = fut
+            .call_method0("done")
+            .and_then(|v| v.is_truthy())
+            .unwrap_or(true);
+        if done {
+            return;
+        }
+        let Ok(helper) = py
+            .import("pmetal._jobs")
+            .and_then(|m| m.getattr("_settle_future"))
+        else {
+            return;
+        };
+        let _ = match result {
+            Ok(value) => loop_ref.call_method1("call_soon_threadsafe", (helper, fut, value)),
+            Err(err) => {
+                let exc = err.into_value(py);
+                loop_ref.call_method1("call_soon_threadsafe", (helper, fut, py.None(), exc))
+            }
+        };
+    });
 }
 
 /// Wait for the next message from a worker thread with the GIL released.
@@ -152,4 +240,26 @@ pub fn recv_interruptible<T: Send>(
             }
         }
     }
+}
+
+/// Run a blocking operation on a dedicated thread and wait for it with the
+/// GIL released and Ctrl-C honoured. If Ctrl-C fires before the operation
+/// finishes, `KeyboardInterrupt` is raised immediately while the worker thread
+/// drops any result once it finishes.
+pub fn call_interruptible<T, F>(py: Python<'_>, work: F) -> PyResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = inbox(1);
+    let cancel = AtomicBool::new(false);
+    std::thread::Builder::new()
+        .name("pmetal-py-init".to_string())
+        .spawn(move || {
+            let value = work();
+            let _ = tx.send(value);
+        })
+        .map_err(|e| crate::error::os_err(format!("cannot start loader thread: {e}")))?;
+    recv_interruptible(py, &rx, &cancel)?
+        .ok_or_else(|| PanicException::new_err("loader thread panicked"))
 }
