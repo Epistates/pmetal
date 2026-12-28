@@ -48,9 +48,10 @@ impl Drop for WarmChatSession {
 
 /// Returns a stable key identifying the loaded model and server-level options.
 /// Changes to any of these invalidate the warm server so a fresh one loads.
+/// Per-request parameters such as `max_tokens` are intentionally excluded.
 pub(crate) fn session_key_for(model: &str, lora: Option<&str>, spec: &InferSpec) -> String {
     format!(
-        "{model}|lora={}|kv_tq={}|kv_tqp={}|kv_q={}|no_kv_q={}|fp8={}|isq={}|max_seq={}",
+        "{model}|lora={}|kv_tq={}|kv_tqp={}|kv_q={}|no_kv_q={}|fp8={}|isq={}",
         lora.unwrap_or(""),
         spec.kv_turboquant,
         spec.kv_turboquant_preset.as_deref().unwrap_or(""),
@@ -58,7 +59,6 @@ pub(crate) fn session_key_for(model: &str, lora: Option<&str>, spec: &InferSpec)
         spec.no_kv_quant,
         spec.fp8,
         spec.isq.as_deref().unwrap_or(""),
-        spec.max_tokens.map_or(String::new(), |v| v.to_string()),
     )
 }
 
@@ -226,38 +226,115 @@ pub(crate) fn parse_sse_delta(line: &str) -> Option<String> {
     }
 }
 
-/// Probe `127.0.0.1:{port}` until `/health` responds with HTTP 2xx or timeout.
-pub(crate) fn spawn_health_probe(session_id: u64, port: u16, tx: mpsc::Sender<AppMsg>) {
+/// Maximum buffered SSE chunk / line length accepted from the loopback warm server (4 MiB).
+const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum body size read from `GET /v1/models` readiness probes (256 KiB).
+const MAX_MODELS_PROBE_BYTES: usize = 256 * 1024;
+
+async fn probe_models_ready(port: u16, api_key: &str) -> bool {
+    let Ok(Ok(mut stream)) = tokio::time::timeout(
+        Duration::from_secs(1),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    else {
+        return false;
+    };
+    let req = format!(
+        "GET /v1/models HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {api_key}\r\n\
+         Connection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).await.is_err() {
+        return false;
+    }
+    let mut raw = Vec::new();
+    let Ok(Ok(_)) = tokio::time::timeout(
+        Duration::from_secs(1),
+        stream
+            .take(MAX_MODELS_PROBE_BYTES as u64)
+            .read_to_end(&mut raw),
+    )
+    .await
+    else {
+        return false;
+    };
+    let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]);
+    let status_ok = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .is_some_and(|code| (200..300).contains(&code));
+    if !status_ok {
+        return false;
+    }
+    let mut body_bytes = &raw[header_end + 4..];
+    let decoded;
+    let is_chunked = head.lines().any(|h| {
+        let lower = h.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    if is_chunked {
+        decoded = decode_chunked_bytes(body_bytes);
+        body_bytes = &decoded;
+    }
+    serde_json::from_slice::<serde_json::Value>(body_bytes)
+        .ok()
+        .and_then(|v| v.get("data").and_then(|d| d.as_array()).map(|a| !a.is_empty()))
+        .unwrap_or(false)
+}
+
+fn decode_chunked_bytes(mut input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
+        let size_line = String::from_utf8_lossy(&input[..pos]);
+        let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
+        let Ok(len) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        if len == 0 {
+            break;
+        }
+        input = &input[pos + 2..];
+        if input.len() < len || out.len().saturating_add(len) > MAX_MODELS_PROBE_BYTES {
+            break;
+        }
+        out.extend_from_slice(&input[..len]);
+        input = &input[len..];
+        if let Some(rest) = input.strip_prefix(b"\r\n") {
+            input = rest;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Probe `127.0.0.1:{port}` until authenticated `GET /v1/models` returns
+/// HTTP 2xx with a non-empty `data` array, or timeout.
+pub(crate) fn spawn_health_probe(
+    session_id: u64,
+    port: u16,
+    api_key: String,
+    tx: mpsc::Sender<AppMsg>,
+) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(250)).await;
         for _ in 0..480 {
-            if let Ok(Ok(mut stream)) = tokio::time::timeout(
-                Duration::from_secs(1),
-                TcpStream::connect(("127.0.0.1", port)),
-            )
-            .await
-            {
-                let req = format!(
-                    "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-                );
-                if stream.write_all(req.as_bytes()).await.is_ok() {
-                    let mut buf = [0u8; 64];
-                    if let Ok(Ok(n)) =
-                        tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf)).await
-                        && n > 0
-                    {
-                        let head = String::from_utf8_lossy(&buf[..n]);
-                        if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
-                            let _ = tx
-                                .send(AppMsg::WarmChatReady {
-                                    session_id,
-                                    ok: true,
-                                })
-                                .await;
-                            return;
-                        }
-                    }
-                }
+            if probe_models_ready(port, &api_key).await {
+                let _ = tx
+                    .send(AppMsg::WarmChatReady {
+                        session_id,
+                        ok: true,
+                    })
+                    .await;
+                return;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -357,7 +434,9 @@ async fn stream_once(
     }
 
     if chunked {
-        let mut sse_buf = String::new();
+        // Buffer raw bytes until `b'\n'` before UTF-8 decoding so multi-byte
+        // codepoints split across HTTP chunk boundaries are never corrupted.
+        let mut sse_buf: Vec<u8> = Vec::new();
         loop {
             let mut size_line = String::new();
             let n = reader
@@ -374,6 +453,11 @@ async fn stream_once(
             if chunk_len == 0 {
                 break;
             }
+            if chunk_len > MAX_SSE_LINE_BYTES {
+                return Err(format!(
+                    "SSE chunk size ({chunk_len} bytes) exceeds limit ({MAX_SSE_LINE_BYTES} bytes)"
+                ));
+            }
             let mut chunk = vec![0u8; chunk_len];
             reader
                 .read_exact(&mut chunk)
@@ -381,10 +465,15 @@ async fn stream_once(
                 .map_err(|e| format!("failed reading chunk body: {e}"))?;
             let mut crlf = [0u8; 2];
             let _ = reader.read_exact(&mut crlf).await;
-            sse_buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = sse_buf.find('\n') {
-                let line = sse_buf[..pos].to_string();
-                sse_buf.drain(..=pos);
+            if sse_buf.len().saturating_add(chunk.len()) > MAX_SSE_LINE_BYTES {
+                return Err(format!(
+                    "SSE line buffer exceeds limit ({MAX_SSE_LINE_BYTES} bytes)"
+                ));
+            }
+            sse_buf.extend_from_slice(&chunk);
+            while let Some(pos) = sse_buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = sse_buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&raw_line);
                 if let Some(delta) = parse_sse_delta(&line) {
                     if tx
                         .send(AppMsg::WarmChatDelta {
@@ -399,25 +488,35 @@ async fn stream_once(
                 }
             }
         }
-        if let Some(delta) = parse_sse_delta(&sse_buf) {
-            let _ = tx
-                .send(AppMsg::WarmChatDelta {
-                    session_id,
-                    text: delta,
-                })
-                .await;
+        if !sse_buf.is_empty() {
+            let line = String::from_utf8_lossy(&sse_buf);
+            if let Some(delta) = parse_sse_delta(&line) {
+                let _ = tx
+                    .send(AppMsg::WarmChatDelta {
+                        session_id,
+                        text: delta,
+                    })
+                    .await;
+            }
         }
     } else {
-        let mut line = String::new();
+        let mut raw_line = Vec::new();
         loop {
-            line.clear();
+            raw_line.clear();
             let n = reader
-                .read_line(&mut line)
+                .read_until(b'\n', &mut raw_line)
                 .await
                 .map_err(|e| format!("failed reading SSE line: {e}"))?;
             if n == 0 {
                 break;
             }
+            if raw_line.len() > MAX_SSE_LINE_BYTES {
+                return Err(format!(
+                    "SSE line length ({} bytes) exceeds limit ({MAX_SSE_LINE_BYTES} bytes)",
+                    raw_line.len()
+                ));
+            }
+            let line = String::from_utf8_lossy(&raw_line);
             if let Some(delta) = parse_sse_delta(&line) {
                 if tx
                     .send(AppMsg::WarmChatDelta {
@@ -513,5 +612,90 @@ mod tests {
             }
         }
         assert_eq!(out, "Hello");
+    }
+
+    #[test]
+    fn session_key_ignores_per_request_max_tokens() {
+        let s1 = InferSpec {
+            max_tokens: Some(64),
+            ..InferSpec::default()
+        };
+        let s2 = InferSpec {
+            max_tokens: Some(2048),
+            ..InferSpec::default()
+        };
+        assert_eq!(
+            session_key_for("org/model", None, &s1),
+            session_key_for("org/model", None, &s2)
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_once_preserves_multibyte_utf8_split_across_chunks() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 4096];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            let full = "data: {\"choices\":[{\"delta\":{\"content\":\"café 🚀\"}}]}\n\ndata: [DONE]\n\n";
+            let bytes = full.as_bytes();
+            // Split right in the middle of the 4-byte UTF-8 sequence for 🚀.
+            let split = full.find('🚀').unwrap() + 2;
+            let (c1, c2) = bytes.split_at(split);
+            let mut resp = Vec::new();
+            resp.extend_from_slice(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+            );
+            resp.extend_from_slice(format!("{:x}\r\n", c1.len()).as_bytes());
+            resp.extend_from_slice(c1);
+            resp.extend_from_slice(b"\r\n");
+            resp.extend_from_slice(format!("{:x}\r\n", c2.len()).as_bytes());
+            resp.extend_from_slice(c2);
+            resp.extend_from_slice(b"\r\n0\r\n\r\n");
+            sock.write_all(&resp).await.unwrap();
+        });
+
+        let (tx, mut rx) = mpsc::channel(8);
+        stream_once(9, port, "k", "{}", &tx).await.unwrap();
+        drop(tx);
+        server.await.unwrap();
+
+        let mut out = String::new();
+        while let Some(msg) = rx.recv().await {
+            if let AppMsg::WarmChatDelta { text, .. } = msg {
+                out.push_str(&text);
+            }
+        }
+        assert_eq!(out, "café 🚀");
+        assert!(!out.contains('\u{FFFD}'));
+    }
+
+    #[tokio::test]
+    async fn probe_models_ready_requires_auth_and_non_empty_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for (expect_auth, body) in [
+                ("Bearer tok", r#"{"object":"list","data":[]}"#),
+                ("Bearer tok", r#"{"object":"list","data":[{"id":"m"}]}"#),
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with("GET /v1/models "));
+                assert!(req.contains(&format!("Authorization: {expect_auth}")));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        assert!(!probe_models_ready(port, "tok").await);
+        assert!(probe_models_ready(port, "tok").await);
+        server.await.unwrap();
     }
 }

@@ -533,7 +533,7 @@ impl McpClient {
                     if !resp.status().is_success() {
                         return Err(format!("MCP HTTP status {}", resp.status()));
                     }
-                    let text = resp.text().await.map_err(|e| e.to_string())?;
+                    let text = read_http_body_bounded(resp, MAX_HTTP_RESPONSE_BYTES).await?;
                     parse_http_jsonrpc_body(&text)
                 };
                 run_with_cancel(fut, cancel).await?
@@ -607,6 +607,32 @@ impl McpClient {
         )
         .await
     }
+}
+
+/// Maximum response body size accepted from an external MCP HTTP server (16 MiB).
+const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+async fn read_http_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if let Some(len) = resp.content_length()
+        && len as usize > max_bytes
+    {
+        return Err(format!(
+            "MCP HTTP response body ({len} bytes) exceeds limit ({max_bytes} bytes)"
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "MCP HTTP response body exceeds limit ({max_bytes} bytes)"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| format!("MCP HTTP response was not valid UTF-8: {e}"))
 }
 
 async fn run_with_cancel<F, T>(
@@ -1153,5 +1179,51 @@ printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"probe","description"
         assert_eq!(exact_stats.bytes_drained, exact.len() as u64);
         assert!(exact_stats.max_buf_len <= MAX_STDERR_LINE_BYTES);
         assert_eq!(exact_stats.lines_logged, 2);
+    }
+
+    #[tokio::test]
+    async fn read_http_body_bounded_enforces_byte_limit() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req).await;
+            let body = vec![b'z'; 1024];
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(hdr.as_bytes()).await.unwrap();
+            s.write_all(&body).await.unwrap();
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut req).await;
+            let chunk = vec![b'q'; 1024];
+            let hdr2 = format!(
+                "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{:x}\r\n",
+                chunk.len()
+            );
+            s2.write_all(hdr2.as_bytes()).await.unwrap();
+            s2.write_all(&chunk).await.unwrap();
+            s2.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+        let resp1 = client.get(format!("http://{addr}/len")).send().await.unwrap();
+        let err1 = read_http_body_bounded(resp1, 256).await.unwrap_err();
+        assert!(err1.contains("exceeds limit"), "{err1}");
+
+        let resp2 = client
+            .get(format!("http://{addr}/chunked"))
+            .send()
+            .await
+            .unwrap();
+        let err2 = read_http_body_bounded(resp2, 256).await.unwrap_err();
+        assert!(err2.contains("exceeds limit"), "{err2}");
+
+        server.await.unwrap();
     }
 }

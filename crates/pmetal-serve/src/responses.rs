@@ -96,6 +96,7 @@ struct CachedConversation {
 struct TenantHistory {
     order: VecDeque<String>,
     entries: HashMap<String, CachedConversation>,
+    total_bytes: usize,
 }
 
 impl TenantHistory {
@@ -113,12 +114,14 @@ impl TenantHistory {
                 self.entries.contains_key(id)
             }
         });
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
         freed
     }
 
     fn pop_oldest(&mut self) -> Option<usize> {
         while let Some(oldest) = self.order.pop_front() {
             if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
                 return Some(removed.approx_bytes);
             }
         }
@@ -135,6 +138,7 @@ impl TenantHistory {
         let mut delta: isize = approx_bytes as isize;
         if let Some(prev) = self.entries.remove(&id) {
             delta -= prev.approx_bytes as isize;
+            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);
             self.order.retain(|existing| existing != &id);
         }
         while self.order.len() >= MAX_CACHED_RESPONSES {
@@ -145,6 +149,7 @@ impl TenantHistory {
             }
         }
         self.order.push_back(id.clone());
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
         self.entries.insert(
             id,
             CachedConversation {
@@ -212,6 +217,7 @@ impl MultiTenantResponseCache {
         let entry = history.entries.get(id)?;
         if now.saturating_duration_since(entry.inserted_at) >= ttl {
             if let Some(removed) = history.entries.remove(id) {
+                history.total_bytes = history.total_bytes.saturating_sub(removed.approx_bytes);
                 self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
                 history.order.retain(|k| k != id);
             }
@@ -224,6 +230,15 @@ impl MultiTenantResponseCache {
         Some(entry.messages.clone())
     }
 
+    fn per_tenant_cap(&self, tenant: &[u8; 32]) -> usize {
+        let active_tenants = self.tenants.len() + usize::from(!self.tenants.contains_key(tenant));
+        if active_tenants <= 1 {
+            self.max_bytes
+        } else {
+            (self.max_bytes / active_tenants.clamp(2, 4)).max(1)
+        }
+    }
+
     fn insert(&mut self, tenant: [u8; 32], id: String, conversation: Vec<ChatMessage>) {
         let now = Instant::now();
         self.evict_expired(now);
@@ -231,16 +246,16 @@ impl MultiTenantResponseCache {
         if self.max_bytes == 0 || approx_bytes > self.max_bytes {
             return;
         }
+        let tenant_cap = self.per_tenant_cap(&tenant);
+        if approx_bytes > tenant_cap {
+            return;
+        }
         if !self.tenants.contains_key(&tenant) {
             while self.tenant_order.len() >= MAX_TRACKED_TENANTS {
                 if let Some(oldest_tenant) = self.tenant_order.pop_front()
                     && let Some(removed) = self.tenants.remove(&oldest_tenant)
                 {
-                    let freed: usize = removed
-                        .entries
-                        .values()
-                        .fold(0usize, |acc, e| acc.saturating_add(e.approx_bytes));
-                    self.total_bytes = self.total_bytes.saturating_sub(freed);
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.total_bytes);
                 }
             }
         }
@@ -255,24 +270,47 @@ impl MultiTenantResponseCache {
         } else {
             self.total_bytes = self.total_bytes.saturating_sub(delta.unsigned_abs());
         }
+        // Evict the inserting tenant's own oldest entries first to enforce its
+        // per-tenant byte cap before touching any other tenant.
+        if let Some(history) = self.tenants.get_mut(&tenant) {
+            while history.total_bytes > tenant_cap {
+                if let Some(freed) = history.pop_oldest() {
+                    self.total_bytes = self.total_bytes.saturating_sub(freed);
+                } else {
+                    break;
+                }
+            }
+            if history.entries.is_empty() {
+                self.tenants.remove(&tenant);
+                self.tenant_order.retain(|t| *t != tenant);
+            }
+        }
         while self.total_bytes > self.max_bytes {
-            let Some(&oldest_tenant) = self.tenant_order.front() else {
+            // Prefer evicting from the tenant holding the most bytes before
+            // evicting smaller tenants.
+            let target_tenant = self
+                .tenants
+                .iter()
+                .max_by_key(|(_, h)| h.total_bytes)
+                .map(|(&t, _)| t)
+                .or_else(|| self.tenant_order.front().copied());
+            let Some(victim_tenant) = target_tenant else {
                 self.total_bytes = 0;
                 break;
             };
-            let Some(history) = self.tenants.get_mut(&oldest_tenant) else {
-                self.tenant_order.pop_front();
+            let Some(history) = self.tenants.get_mut(&victim_tenant) else {
+                self.tenant_order.retain(|t| *t != victim_tenant);
                 continue;
             };
             if let Some(freed) = history.pop_oldest() {
                 self.total_bytes = self.total_bytes.saturating_sub(freed);
                 if history.entries.is_empty() {
-                    self.tenants.remove(&oldest_tenant);
-                    self.tenant_order.pop_front();
+                    self.tenants.remove(&victim_tenant);
+                    self.tenant_order.retain(|t| *t != victim_tenant);
                 }
             } else {
-                self.tenants.remove(&oldest_tenant);
-                self.tenant_order.pop_front();
+                self.tenants.remove(&victim_tenant);
+                self.tenant_order.retain(|t| *t != victim_tenant);
             }
         }
     }
@@ -2058,5 +2096,31 @@ mod tests {
         std::thread::sleep(Duration::from_millis(10));
         assert!(expiring.get_for_tenant(&tenant, "old").is_none());
         assert_eq!(expiring.total_bytes(), 0);
+    }
+
+    #[test]
+    fn response_history_caps_per_tenant_bytes_before_cross_tenant_eviction() {
+        let history = ResponseHistory::with_limits(2048, Duration::from_secs(60));
+        let tenant_a = crate::auth_scope::sha256_key("sk-victim-a");
+        let tenant_b = crate::auth_scope::sha256_key("sk-flood-b");
+        let mk = |fill: usize| vec![ChatMessage::text("user", "y".repeat(fill))];
+
+        // Tenant A stores a single modest entry.
+        history.insert_for_tenant(tenant_a, "victim".into(), mk(64));
+        // Tenant B floods far more than max_bytes with many medium entries.
+        for i in 0..32 {
+            history.insert_for_tenant(tenant_b, format!("flood_{i}"), mk(128));
+        }
+        // Tenant B must also be unable to evict Tenant A with an oversized single entry.
+        history.insert_for_tenant(tenant_b, "oversized".into(), mk(1500));
+
+        assert!(history.total_bytes() <= 2048);
+        assert!(
+            history.get_for_tenant(&tenant_a, "victim").is_some(),
+            "tenant B byte flood must evict its own oldest entries, not tenant A"
+        );
+        assert!(history.get_for_tenant(&tenant_b, "flood_0").is_none());
+        assert!(history.get_for_tenant(&tenant_b, "oversized").is_none());
+        assert!(history.get_for_tenant(&tenant_b, "flood_31").is_some());
     }
 }

@@ -20,6 +20,7 @@ impl InferenceEngine {
         if request.input_ids.is_empty() {
             return Err(ServeError::BadRequest("the prompt is empty".into()));
         }
+        state.flush_pending_decode();
         state.activate_adapter(
             request.adapter.as_deref(),
             &ctx.prefix_cache,
@@ -377,8 +378,23 @@ impl InferenceEngine {
     ) -> ServeResult<()> {
         let store = pmetal_cache::paged_prefix::PagedPrefixStore::open(config)
             .map_err(|e| ServeError::Internal(format!("paged prefix cache open: {e}")))?;
+        let store_arc = Arc::new(Mutex::new(store));
         let mut guard = self.paged_prefix.lock().map_err(|_| ServeError::Busy)?;
-        *guard = Some(store);
+        *guard = Some(Arc::clone(&store_arc));
+        drop(guard);
+        let ns = self
+            .prefix_cache
+            .lock()
+            .ok()
+            .map(|pc| pc.model_namespace().to_owned())
+            .unwrap_or_default();
+        let _ = self.model.submit(move |state| {
+            if let Some(pump) = state.continuous.as_ref()
+                && let Ok(mut pump) = pump.lock()
+            {
+                pump.set_paged_prefix(Some(store_arc), ns);
+            }
+        });
         Ok(())
     }
 
@@ -387,12 +403,20 @@ impl InferenceEngine {
         if let Ok(mut guard) = self.paged_prefix.lock() {
             guard.take();
         }
+        let _ = self.model.submit(|state| {
+            if let Some(pump) = state.continuous.as_ref()
+                && let Ok(mut pump) = pump.lock()
+            {
+                pump.set_paged_prefix(None, "");
+            }
+        });
     }
 
     /// Drain pending background SSD spills and persist the paged prefix `manifest.json`.
     pub fn flush_paged_prefix_cache(&self) {
-        if let Ok(mut guard) = self.paged_prefix.lock()
-            && let Some(store) = guard.as_mut()
+        let store_arc = self.paged_prefix.lock().ok().and_then(|g| g.clone());
+        if let Some(store_arc) = store_arc
+            && let Ok(mut store) = store_arc.lock()
         {
             store.flush();
         }
@@ -400,10 +424,11 @@ impl InferenceEngine {
 
     /// Snapshot runtime statistics of the block-paged prefix cache, if enabled.
     pub fn paged_prefix_stats(&self) -> Option<pmetal_cache::paged_prefix::PagedPrefixStats> {
-        self.paged_prefix.lock().ok().and_then(|g| {
-            g.as_ref()
-                .map(pmetal_cache::paged_prefix::PagedPrefixStore::stats)
-        })
+        let store_arc = self.paged_prefix.lock().ok().and_then(|g| g.clone())?;
+        store_arc
+            .lock()
+            .ok()
+            .map(|s| pmetal_cache::paged_prefix::PagedPrefixStore::stats(&s))
     }
 
     /// Cumulative lock-free `(ram_blocks, ssd_promoted_blocks)` counters scraped by Prometheus.

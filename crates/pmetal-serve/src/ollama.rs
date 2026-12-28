@@ -549,6 +549,25 @@ pub async fn show(
 // Chat & raw generation handlers
 // ────────────────────────────────────────────────────────────────────────────
 
+/// Verify that a caller requesting immediate model unload (`keep_alive: 0`)
+/// satisfies admin authorization (and carries `ApiKeyScope::ADMIN` when a
+/// scoped key authenticated the request).
+fn check_keep_alive_unload(
+    state: &AppState,
+    headers: &HeaderMap,
+    auth: Option<&crate::auth_scope::AuthenticatedKey>,
+) -> Result<(), ServeError> {
+    state.security.check_admin(headers)?;
+    if let Some(caller) = auth
+        && !caller.scopes.contains(crate::auth_scope::ApiKeyScope::ADMIN)
+    {
+        return Err(ServeError::Unauthorized(
+            "Admin API key required to unload a model via keep_alive=0.".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// `POST /api/chat` & `POST /ollama/api/chat`
 pub async fn chat(
     State(state): State<Arc<AppState>>,
@@ -556,6 +575,10 @@ pub async fn chat(
     crate::auth_scope::MaybeAuth(auth): crate::auth_scope::MaybeAuth,
     ApiJson(req): ApiJson<OllamaChatRequest>,
 ) -> Result<Response, ServeError> {
+    let unload_after = is_zero_keep_alive(req.keep_alive.as_ref());
+    if unload_after {
+        check_keep_alive_unload(&state, &headers, auth.as_ref())?;
+    }
     let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
     let served_model = resolved.model_id;
     let permit = state.try_acquire_request_permit()?;
@@ -569,7 +592,6 @@ pub async fn chat(
 
     let messages: Vec<ChatMessage> = req.messages.iter().map(ollama_message_to_chat).collect();
     let response_format = parse_ollama_format(req.format.as_ref())?;
-    let unload_after = is_zero_keep_alive(req.keep_alive.as_ref());
 
     let tool_plan = match req.tools {
         Some(tools) if !tools.is_empty() => {
@@ -671,6 +693,10 @@ pub async fn generate_text(
     crate::auth_scope::MaybeAuth(auth): crate::auth_scope::MaybeAuth,
     ApiJson(req): ApiJson<OllamaGenerateRequest>,
 ) -> Result<Response, ServeError> {
+    let unload_after = is_zero_keep_alive(req.keep_alive.as_ref());
+    if unload_after {
+        check_keep_alive_unload(&state, &headers, auth.as_ref())?;
+    }
     let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
     let served_model = resolved.model_id;
     let permit = state.try_acquire_request_permit()?;
@@ -683,7 +709,6 @@ pub async fn generate_text(
     let stops = resolve_stop_sequences(opts.stop.as_deref(), None, &engine)?;
     let sampling = opts.to_sampling_request(engine.room_after(0).unwrap_or(0));
     let response_format = parse_ollama_format(req.format.as_ref())?;
-    let unload_after = is_zero_keep_alive(req.keep_alive.as_ref());
 
     let mut prepared = if req.raw {
         let ids = engine.tokenize(&req.prompt)?;
@@ -877,6 +902,7 @@ fn async_stream_ndjson(
                     (mode, ChoiceEvent::Done(fin)) => {
                         drop(permit);
                         crate::routes::record_cache_why_slot(&app_state.telemetry, &cache_why_slot);
+                        // `unload_after` was authorized via `check_keep_alive_unload` before starting the stream.
                         if unload_after {
                             let _ = app_state.unload_model(&model).await;
                         }
@@ -1318,6 +1344,78 @@ mod tests {
                 "{method} {path} must reject key-less cross-origin"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ollama_keep_alive_zero_requires_admin() {
+        let remote_cfg = ServeConfig::builder().host("0.0.0.0").port(8080).build();
+        let remote_router =
+            crate::server::build_router_for(crate::models::ServedModels::default(), &remote_cfg);
+        for (path, body) in [
+            (
+                "/api/chat",
+                r#"{"model":"org/test","messages":[{"role":"user","content":"hi"}],"keep_alive":0}"#,
+            ),
+            (
+                "/api/generate",
+                r#"{"model":"org/test","prompt":"hi","keep_alive":"0s"}"#,
+            ),
+        ] {
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let resp = tower::ServiceExt::oneshot(remote_router.clone(), req)
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path} keep_alive=0 must reject unauthenticated remote"
+            );
+        }
+
+        // Scoped non-admin inference key must be rejected on keep_alive=0.
+        let scoped_cfg = ServeConfig::builder()
+            .host("127.0.0.1")
+            .port(8080)
+            .api_keys(vec!["sk-infer-only".into()])
+            .admin_api_keys(vec!["sk-admin".into()])
+            .build();
+        let scoped_router =
+            crate::server::build_router_for(crate::models::ServedModels::default(), &scoped_cfg);
+        let req_non_admin = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/chat")
+            .header(header::HOST, "127.0.0.1:8080")
+            .header(header::AUTHORIZATION, "Bearer sk-infer-only")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"model":"org/test","messages":[{"role":"user","content":"hi"}],"keep_alive":0}"#,
+            ))
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(scoped_router.clone(), req_non_admin)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Admin key passes check_keep_alive_unload (reaches model resolution, not 401).
+        let req_admin = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/chat")
+            .header(header::HOST, "127.0.0.1:8080")
+            .header(header::AUTHORIZATION, "Bearer sk-admin")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"model":"org/test","messages":[{"role":"user","content":"hi"}],"keep_alive":0}"#,
+            ))
+            .unwrap();
+        let resp_admin = tower::ServiceExt::oneshot(scoped_router, req_admin)
+            .await
+            .unwrap();
+        assert_ne!(resp_admin.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[test]

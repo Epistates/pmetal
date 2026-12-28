@@ -353,8 +353,9 @@ impl InferenceEngine {
             Ok(mut pc) => pc.flush(),
             Err(_) => (0, 0),
         };
-        if let Ok(mut guard) = self.paged_prefix.lock()
-            && let Some(store) = guard.as_mut()
+        let paged_store = self.paged_prefix.lock().ok().and_then(|g| g.clone());
+        if let Some(store_arc) = paged_store
+            && let Ok(mut store) = store_arc.lock()
         {
             let before = store.stats();
             store.flush();
@@ -375,8 +376,9 @@ impl InferenceEngine {
                 freed = freed.saturating_add(before.saturating_sub(pc.bytes()));
             }
         }
-        if let Ok(mut guard) = self.paged_prefix.lock()
-            && let Some(store) = guard.as_mut()
+        let paged_store = self.paged_prefix.lock().ok().and_then(|g| g.clone());
+        if let Some(store_arc) = paged_store
+            && let Ok(mut store) = store_arc.lock()
         {
             store.flush();
         }
@@ -451,6 +453,7 @@ impl InferenceEngine {
             .model
             .call(
                 move |state| -> Result<SpeculationInfo, pmetal_runtime::compat::Exception> {
+                    state.flush_pending_decode();
                     let speculator = load(&state.model, max_seq_len)?;
                     let info = SpeculationInfo {
                         kind: speculator.kind(),
@@ -496,6 +499,7 @@ impl InferenceEngine {
         let path = path.to_path_buf();
         self.model
             .call(move |state| {
+                state.flush_pending_decode();
                 if state.adapters.active_name() == Some(&name) {
                     return Err(ServeError::Busy);
                 }
@@ -521,6 +525,7 @@ impl InferenceEngine {
         let active_mirror = Arc::clone(&self.active_adapter);
         self.model
             .call(move |state| {
+                state.flush_pending_decode();
                 let has_active_slots = state.has_continuous_work();
                 state.adapters.unload_adapter(
                     &name,
@@ -580,11 +585,13 @@ impl InferenceEngine {
         }
         let tokenizer = Arc::clone(&self.tokenizer);
         let prefix_cache = Arc::clone(&self.prefix_cache);
-        let paged_prefix_handle = self
-            .paged_prefix
+        let paged_prefix = self.paged_prefix.lock().ok().and_then(|g| g.clone());
+        let paged_namespace = self
+            .prefix_cache
             .lock()
             .ok()
-            .and_then(|g| g.is_some().then(|| Arc::clone(&self.paged_prefix)));
+            .map(|pc| pc.model_namespace().to_owned())
+            .unwrap_or_default();
         let per_slot_decode = batcher_config.per_slot_decode;
         let depth = batcher_config.max_queue_depth;
         if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&depth) {
@@ -602,7 +609,9 @@ impl InferenceEngine {
                     Some(tokenizer),
                     Some(prefix_cache),
                 );
-                let _ = paged_prefix_handle;
+                if let Some(store) = paged_prefix {
+                    pump.set_paged_prefix(Some(store), paged_namespace);
+                }
                 // A hybrid model's slots each carry their own recurrent
                 // state, cached alongside their KV snapshots. Otherwise a model with a
                 // fused decode forward decodes its requests together, when
@@ -638,6 +647,7 @@ impl InferenceEngine {
             if guard.take().is_some() {
                 self.continuous_depth.clear();
                 let _ = self.model.submit(|state| {
+                    state.flush_pending_decode();
                     state.continuous = None;
                     state.continuous_depth.clear();
                 });

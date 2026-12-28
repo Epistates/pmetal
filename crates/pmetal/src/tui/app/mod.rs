@@ -154,6 +154,9 @@ pub struct App {
     /// Persistent warm loopback `pmetal serve` session for TUI chat.
     pub(crate) warm_chat: Option<crate::tui::warm_chat::WarmChatSession>,
     pub(crate) warm_chat_seq: u64,
+    /// Whether chat turns should use the warm loopback `pmetal serve` session
+    /// (always `true` in production; disabled in one-shot `infer` unit tests).
+    pub(crate) warm_chat_enabled: bool,
 }
 
 impl Drop for App {
@@ -235,6 +238,7 @@ impl App {
             metrics_task: None,
             warm_chat: None,
             warm_chat_seq: 0,
+            warm_chat_enabled: true,
         }
     }
 
