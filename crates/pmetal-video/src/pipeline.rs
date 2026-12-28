@@ -82,29 +82,7 @@ pub struct VideoReport {
     pub elapsed_secs: f64,
 }
 
-pub(crate) fn deterministic_gaussian_noise(len: usize, seed: u64) -> Vec<f32> {
-    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut next_u01 = || -> f64 {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        ((z >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
-    };
-    let mut out = Vec::with_capacity(len);
-    while out.len() < len {
-        let u1 = next_u01().max(1e-12);
-        let u2 = next_u01();
-        let r = (-2.0 * u1.ln()).sqrt();
-        let theta = 2.0 * std::f64::consts::PI * u2;
-        out.push((r * theta.cos()) as f32);
-        if out.len() < len {
-            out.push((r * theta.sin()) as f32);
-        }
-    }
-    out
-}
+pub(crate) use pmetal_image::deterministic_gaussian_noise;
 
 pub(crate) fn load_image_ndhwc_frame(path: &Path, width: u32, height: u32) -> Result<Array> {
     let img = image::open(path)?.resize_exact(width, height, FilterType::Lanczos3);
@@ -230,6 +208,8 @@ pub struct WanVideoPipeline {
     vae_cfg: WanVaeConfig,
     variant: WanVariant,
     scheduler_json: Option<serde_json::Value>,
+    vae_dtype: Dtype,
+    batch_cfg: bool,
     umt5: Option<Umt5Encoder>,
     transformer: Option<WanTransformer3D>,
     transformer_2: Option<WanTransformer3D>,
@@ -267,6 +247,8 @@ impl WanVideoPipeline {
             vae_cfg,
             variant,
             scheduler_json,
+            vae_dtype: Dtype::Float32,
+            batch_cfg: false,
             umt5: None,
             transformer: None,
             transformer_2: None,
@@ -276,6 +258,26 @@ impl WanVideoPipeline {
             pipe.preload_all()?;
         }
         Ok(pipe)
+    }
+
+    /// Configure the compute dtype (`Dtype::Float32` or `Dtype::Bfloat16`) for `AutoencoderKLWan`.
+    pub fn with_vae_dtype(mut self, dtype: Dtype) -> Result<Self> {
+        if !matches!(dtype, Dtype::Float32 | Dtype::Bfloat16) {
+            return Err(VideoError::InvalidConfig(format!(
+                "AutoencoderKLWan only supports Float32 or Bfloat16, got {dtype:?}"
+            )));
+        }
+        self.vae_dtype = dtype;
+        Ok(self)
+    }
+
+    /// Enable or disable optional batch-2 classifier-free guidance (`[cond, uncond]`).
+    ///
+    /// Automatically falls back to sequential CFG when the conditional and
+    /// unconditional prompt lengths differ or memory headroom is tight.
+    pub fn with_batch_cfg(mut self, enabled: bool) -> Self {
+        self.batch_cfg = enabled;
+        self
     }
 
     /// Detected Wan architecture variant.
@@ -305,7 +307,7 @@ impl WanVideoPipeline {
     }
 
     fn load_vae(&self) -> Result<AutoencoderKLWan> {
-        AutoencoderKLWan::from_dir(&self.bundle_dir.join("vae"))
+        AutoencoderKLWan::from_dir_with_dtype(&self.bundle_dir.join("vae"), self.vae_dtype)
     }
 
     fn preload_all(&mut self) -> Result<()> {
@@ -607,23 +609,41 @@ impl WanVideoPipeline {
                 Array::from_slice(&[t], &[1])
             };
 
-            let mut pred = dit.forward_ndhwc(&latent_input, &ts_arr, &pos_embeds)?;
-            if do_cfg
-                && let Some(ref neg) = neg_embeds
-                && let Some(scale) = expert_guidance_scale(
+            let cfg_scale = if do_cfg && neg_embeds.is_some() {
+                expert_guidance_scale(
                     target_expert,
                     request.guidance_scale,
                     request.guidance_scale_2,
                 )
-            {
-                let uncond = dit.forward_ndhwc(&latent_input, &ts_arr, neg)?;
-                pred = uncond.add(&pred.subtract(&uncond).multiply(&Array::from_f32(scale)));
-            }
+            } else {
+                None
+            };
+            let pred = if let (Some(neg), Some(scale)) = (neg_embeds.as_ref(), cfg_scale) {
+                let can_batch = self.batch_cfg
+                    && pos_embeds.shape() == neg.shape()
+                    && (total_elems.saturating_mul(2)) <= 64 * 1024 * 1024;
+                if can_batch {
+                    let b_in =
+                        ops::concatenate_owned_axis(&[latent_input.clone(), latent_input], 0);
+                    let b_ts = ops::concatenate_owned_axis(&[ts_arr.clone(), ts_arr], 0);
+                    let b_txt = ops::concatenate_owned_axis(&[pos_embeds.clone(), neg.clone()], 0);
+                    let both = dit.forward_ndhwc(&b_in, &b_ts, &b_txt)?;
+                    let parts = ops::split(&both, 2, 0);
+                    let cond = &parts[0];
+                    let uncond = &parts[1];
+                    uncond.add(&cond.subtract(uncond).multiply(&Array::from_f32(scale)))
+                } else {
+                    let cond = dit.forward_ndhwc(&latent_input, &ts_arr, &pos_embeds)?;
+                    let uncond = dit.forward_ndhwc(&latent_input, &ts_arr, neg)?;
+                    uncond.add(&cond.subtract(&uncond).multiply(&Array::from_f32(scale)))
+                }
+            } else {
+                dit.forward_ndhwc(&latent_input, &ts_arr, &pos_embeds)?
+            };
             pred.eval();
 
             latents = scheduler.step(&pred, &latents)?;
             latents.eval();
-            clear_cache();
 
             if let Some(cb) = on_event.as_deref_mut() {
                 cb(VideoEvent::Step {

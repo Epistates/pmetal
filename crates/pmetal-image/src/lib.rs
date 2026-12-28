@@ -16,6 +16,7 @@
 
 #![warn(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
+pub mod common;
 pub mod error;
 pub mod flow_schedule;
 pub mod flux_dit;
@@ -34,10 +35,13 @@ pub mod vae;
 pub mod video;
 pub mod weights;
 
+pub use common::{
+    deterministic_gaussian_noise, layer_norm, rms_norm, rms_norm_unit, sinusoidal_timestep,
+};
 pub use error::{ImageError, Result};
-pub use flux_dit::{FluxTransformer2D, FluxTransformerConfig};
+pub use flux_dit::{FluxStepCache, FluxTransformer2D, FluxTransformerConfig};
 pub use flux_pipeline::{
-    FluxGenerationOptions, FluxPipeline, pack_latents_2x2, unpack_latents_2x2,
+    FluxGenerationOptions, FluxPipeline, FluxStepProgress, pack_latents_2x2, unpack_latents_2x2,
 };
 pub use kandinsky_dit::{
     KandinskyImageSrTransformer, KandinskySrTransformerConfig, QuantizationMode,
