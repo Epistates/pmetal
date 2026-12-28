@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use super::testing::{CheckpointLayout, FixtureTensor, checkpoint, stored_zip};
 use super::*;
 
@@ -115,8 +116,8 @@ fn a_big_endian_checkpoint_is_refused() {
     let good = checkpoint(&sample(), &CheckpointLayout::default());
     // Recompute CRC-32 for the patched `byteorder` entry so the zip check
     // passes and the big-endian check itself rejects the checkpoint.
-    let old_crc = super::zip::crc32_ieee(b"little").to_le_bytes();
-    let new_crc = super::zip::crc32_ieee(b"bigbig").to_le_bytes();
+    let old_crc = pmetal_core::torch::crc32_ieee(b"little").to_le_bytes();
+    let new_crc = pmetal_core::torch::crc32_ieee(b"bigbig").to_le_bytes();
     let mut swapped = good;
     let at = swapped.windows(6).position(|w| w == b"little").unwrap();
     swapped[at..at + 6].copy_from_slice(b"bigbig");
@@ -311,12 +312,7 @@ fn converting_a_directory_without_pickles_is_an_error() {
 #[test]
 fn two_tensors_with_one_name_cannot_be_written() {
     let dir = tempfile::tempdir().unwrap();
-    let t = TorchTensor {
-        name: "w".into(),
-        dtype: TorchDtype::F32,
-        shape: vec![1],
-        data: &[0, 0, 0, 0],
-    };
+    let t = TorchTensor::from_parts("w".into(), TorchDtype::F32, vec![1], &[0, 0, 0, 0]);
     let err = write_safetensors(&[t.clone(), t], &dir.path().join("x.safetensors")).unwrap_err();
     assert!(err.to_string().contains("share a name"), "{err}");
 }

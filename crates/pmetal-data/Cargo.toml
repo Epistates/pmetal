@@ -13,8 +13,18 @@ keywords = ["dataset", "tokenizer", "chat-template", "llm", "fine-tuning"]
 categories = ["science", "text-processing"]
 
 [features]
-default = ["runtime"]
+default = ["runtime", "datasets"]
 runtime = ["dep:pmetal-runtime"]
+datasets = [
+    "dep:arrow-array",
+    "dep:arrow-cast",
+    "dep:arrow-csv",
+    "dep:arrow-ipc",
+    "dep:arrow-schema",
+    "dep:parquet",
+    "dep:flate2",
+    "dep:memmap2",
+]
 
 [dependencies]
 pmetal-core = { workspace = true }
@@ -26,12 +36,12 @@ serde = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-arrow-array = { workspace = true }
-arrow-cast = { workspace = true }
-arrow-csv = { workspace = true }
-arrow-ipc = { workspace = true }
-arrow-schema = { workspace = true }
-parquet = { workspace = true }
+arrow-array = { workspace = true, optional = true }
+arrow-cast = { workspace = true, optional = true }
+arrow-csv = { workspace = true, optional = true }
+arrow-ipc = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
+parquet = { workspace = true, optional = true }
 tokenizers = { workspace = true }
 tokenizers-legacy = { workspace = true }
 minijinja = { workspace = true }
@@ -39,11 +49,11 @@ minijinja-contrib = { workspace = true }
 # Already in the tree through minijinja-contrib's dates; formats "now" for the
 # Llama 3 `strftime_now` shim with real strftime directives.
 jiff = { workspace = true }
-memmap2 = { workspace = true }
+memmap2 = { workspace = true, optional = true }
 rayon = { workspace = true }
 image = { workspace = true }
 base64 = { workspace = true }
-flate2 = { workspace = true }
+flate2 = { workspace = true, optional = true }
 
 [dev-dependencies]
 # Only fixture writers infer schemas from JSON through Arrow.

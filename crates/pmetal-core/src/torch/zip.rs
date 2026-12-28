@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use pmetal_core::{PMetalError, Result};
+use crate::{PMetalError, Result};
 
 /// Standard IEEE 802.3 CRC-32 (ISO-HDLC) lookup table used by ZIP archives.
 const CRC32_TABLE: [u32; 256] = {

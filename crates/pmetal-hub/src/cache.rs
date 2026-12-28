@@ -526,47 +526,7 @@ pub fn find_cached_dataset(repo_id: &str) -> Option<PathBuf> {
     })
 }
 
-/// Where a path sits in a Hub cache.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct CacheLocation {
-    /// The cache directory (the one holding `models--owner--name`, the shared
-    /// `blobs/` store and `.locks`).
-    pub cache_root: PathBuf,
-    /// The repository folder (`models--owner--name`) the path is inside.
-    pub repo_dir: PathBuf,
-}
-
-impl CacheLocation {
-    /// Whether `file` is stored by this cache: inside the repository folder,
-    /// or in the cache-wide blob store that `huggingface_hub` shares between
-    /// repositories so a file is kept once however many repositories hold it.
-    ///
-    /// Both paths should be canonical: a snapshot file is a symlink into
-    /// `blobs/`, and it is what the link points at that has to be checked.
-    pub fn stores(&self, file: &Path) -> bool {
-        file.starts_with(&self.repo_dir) || file.starts_with(self.cache_root.join("blobs"))
-    }
-}
-
-/// The Hub cache a path lies in, if it lies in one: the nearest ancestor named
-/// like a cache repository folder (`models--…`, `datasets--…`, `spaces--…`)
-/// and the cache directory above it.
-///
-/// Purely lexical: the path is not touched, so canonicalise it first to see
-/// through symlinks.
-pub fn locate_in_cache(path: &Path) -> Option<CacheLocation> {
-    path.ancestors().find_map(|dir| {
-        let name = dir.file_name()?.to_str()?;
-        let is_repo = ["models--", "datasets--", "spaces--"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix));
-        is_repo.then(|| CacheLocation {
-            cache_root: dir.parent().map(Path::to_path_buf).unwrap_or_default(),
-            repo_dir: dir.to_path_buf(),
-        })
-    })
-}
+pub use pmetal_core::paths::{CacheLocation, locate_in_cache};
 
 /// The top-level entries of a Hub cache directory that belong to the cache:
 /// repository folders and the lock directory.

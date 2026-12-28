@@ -5721,6 +5721,7 @@ version = "0.10.0"
 dependencies = [
  "chrono",
  "dirs",
+ "memmap2",
  "pmetal-core-derive",
  "secrecy",
  "serde",
@@ -5972,13 +5973,13 @@ dependencies = [
  "pmetal-core",
  "pmetal-data",
  "pmetal-gguf",
- "pmetal-hub",
  "pmetal-metal",
  "pmetal-runtime",
  "safetensors",
  "serde",
  "serde_json",
  "serial_test",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.24",
  "tracing",
@@ -6106,7 +6107,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.24",
- "tokenizers 0.23.2",
+ "tokenizers 1.0.1",
 ]
 
 [[package]]

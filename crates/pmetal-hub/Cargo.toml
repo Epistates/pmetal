@@ -13,7 +13,7 @@ keywords = ["huggingface", "hub", "download", "model", "llm"]
 categories = ["api-bindings", "science"]
 
 [dependencies]
-pmetal-core = { workspace = true }
+pmetal-core = { workspace = true, features = ["torch"] }
 pmetal-gguf = { workspace = true }
 hf-hub = { workspace = true }
 futures = { workspace = true }
@@ -32,7 +32,7 @@ reqwest = { workspace = true, features = ["query"] }
 [features]
 # Builders for PyTorch checkpoints (`torch::testing`), for this crate's own
 # integration tests. Not part of the supported API.
-testing = []
+testing = ["pmetal-core/torch-testing"]
 
 [dev-dependencies]
 # This crate's integration tests build checkpoints with the `testing` feature.

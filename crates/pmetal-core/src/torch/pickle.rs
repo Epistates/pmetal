@@ -7,7 +7,7 @@
 //! rebuilders). Anything else is an error, never an execution: there is no
 //! path from file bytes to calling anything.
 
-use pmetal_core::{PMetalError, Result};
+use crate::{PMetalError, Result};
 use std::collections::HashMap;
 use std::rc::Rc;
 

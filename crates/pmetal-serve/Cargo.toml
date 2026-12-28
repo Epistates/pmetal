@@ -33,7 +33,7 @@ korean-word-timings = ["speech", "pmetal-speech/korean-word-timings"]
 [dependencies]
 pmetal-core-derive = { workspace = true }
 pmetal-models = { workspace = true }
-pmetal-data = { workspace = true }
+pmetal-data = { workspace = true, default-features = false, features = ["runtime"] }
 pmetal-cache = { workspace = true }
 pmetal-runtime = { workspace = true }
 pmetal-hub = { workspace = true }

@@ -3,8 +3,9 @@
 use libfuzzer_sys::fuzz_target;
 
 // Fuzz StoredZip directly from memory slices without creating /tmp files.
-#[path = "../../crates/pmetal-hub/src/torch/zip.rs"]
+#[path = "../../crates/pmetal-core/src/torch/zip.rs"]
 mod zip;
+use pmetal_core::{PMetalError, Result};
 
 fuzz_target!(|data: &[u8]| {
     pmetal_hub::torch::fuzz_unpickle(data);

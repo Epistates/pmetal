@@ -313,7 +313,8 @@ impl ModelSpec {
 /// Bytes per parameter for a given quantization format, tuned for Apple Silicon / MLX.
 ///
 /// Thin re-export of [`pmetal_core::constants::bytes_per_param`]; kept here
-/// so downstream callers that `use pmetal_hub::fit::bytes_per_param` don't
+/// so downstream callers that `use pmetal_hub::fit::bytes_per_param` or
+/// `use pmetal_core::fit::bytes_per_param` don't
 /// have to change paths.
 pub use pmetal_core::constants::bytes_per_param;
 
@@ -663,13 +664,16 @@ fn suggest_quantization(model: &ModelSpec, device: &DeviceSpec) -> Option<&'stat
 
 /// A `config.json` whose architecture fields may sit at the top level or, for
 /// multimodal wrappers, under `text_config`.
-pub(crate) struct Config<'a> {
+#[doc(hidden)]
+pub struct Config<'a> {
     root: &'a Value,
     text: Option<&'a Value>,
 }
 
 impl<'a> Config<'a> {
-    pub(crate) fn new(root: &'a Value) -> Self {
+    /// Wrap a parsed `config.json` value.
+    #[doc(hidden)]
+    pub fn new(root: &'a Value) -> Self {
         Self {
             root,
             text: ["text_config", "language_config", "llm_config"]
@@ -686,7 +690,9 @@ impl<'a> Config<'a> {
             .filter(|v| !v.is_null())
     }
 
-    pub(crate) fn u64(&self, key: &str) -> Option<u64> {
+    /// Read a `u64` field (checking `text_config` aliases before the root).
+    #[doc(hidden)]
+    pub fn u64(&self, key: &str) -> Option<u64> {
         let aliases: &[&str] = match key {
             "hidden_size" => &["n_embd", "d_model", "dim"],
             "num_hidden_layers" => &["n_layer", "num_layers", "n_layers"],
@@ -1014,7 +1020,7 @@ fn is_vlm_config(config: &Value) -> bool {
 }
 
 /// Build a `ModelSpec` from a parsed config.json and the measured size of the
-/// weight files, when known (see [`crate::verify_model_dir`]).
+/// weight files, when known.
 ///
 /// The context length defaults to [`DEFAULT_FIT_CONTEXT`] (or the model's
 /// maximum when that is shorter); the trained maximum is kept in
@@ -1079,16 +1085,91 @@ pub fn model_spec_from_config(config: &Value, weight_bytes: Option<u64>) -> Mode
     }
 }
 
+/// Return the primary weight files in a model directory (following
+/// `safetensors > gguf > pytorch` priority, skipping `mmproj*.gguf`, and
+/// deduplicating symlink targets that resolve to the same blob).
+pub fn primary_weight_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let trunk = crate::transformer_dir(root);
+    let dir = trunk.as_path();
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = read_dir
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+
+    let mut candidates = Vec::new();
+    let has_safetensors = names.iter().any(|n| n.ends_with(".safetensors"));
+    let has_gguf = names
+        .iter()
+        .any(|n| n.ends_with(".gguf") && !n.starts_with("mmproj"));
+    let has_pytorch = names
+        .iter()
+        .any(|n| n.ends_with(".bin") && n.starts_with("pytorch_model"));
+
+    if has_safetensors {
+        if let Some(index_name) = names
+            .iter()
+            .find(|n| n.ends_with(".safetensors.index.json"))
+            && let Ok(index) = crate::safetensors_index::ShardIndex::read(&dir.join(index_name))
+        {
+            for shard in index.shards() {
+                candidates.push(dir.join(shard));
+            }
+        } else {
+            for name in names.iter().filter(|n| n.ends_with(".safetensors")) {
+                candidates.push(dir.join(name));
+            }
+        }
+    } else if has_gguf {
+        for name in names
+            .iter()
+            .filter(|n| n.ends_with(".gguf") && !n.starts_with("mmproj"))
+        {
+            candidates.push(dir.join(name));
+        }
+    } else if has_pytorch {
+        let index_path = dir.join("pytorch_model.bin.index.json");
+        if index_path.is_file()
+            && let Ok(index) = crate::safetensors_index::ShardIndex::read(&index_path)
+        {
+            for shard in index.shards() {
+                candidates.push(dir.join(shard));
+            }
+        } else {
+            for name in names
+                .iter()
+                .filter(|n| n.ends_with(".bin") && n.starts_with("pytorch_model"))
+            {
+                candidates.push(dir.join(name));
+            }
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|file| file.is_file())
+        .filter(|file| seen.insert(file.canonicalize().unwrap_or_else(|_| file.clone())))
+        .collect()
+}
+
 /// Build a `ModelSpec` for a model directory: the architecture from its
 /// `config.json` and the measured size of the weight files it holds. `None`
 /// when there is no readable `config.json` (a LoRA adapter directory, say).
 pub fn model_spec_from_dir(dir: &std::path::Path) -> Option<ModelSpec> {
     let config: Value =
         serde_json::from_slice(&std::fs::read(dir.join("config.json")).ok()?).ok()?;
-    let report = crate::verify_model_dir(dir);
+    let weight_bytes: u64 = primary_weight_files(dir)
+        .iter()
+        .filter_map(|file| std::fs::metadata(file).ok())
+        .map(|meta| meta.len())
+        .sum();
     Some(model_spec_from_config(
         &config,
-        (report.weight_bytes > 0).then_some(report.weight_bytes),
+        (weight_bytes > 0).then_some(weight_bytes),
     ))
 }
 
@@ -1142,6 +1223,7 @@ fn bits_label(bits: Option<u64>) -> Option<&'static str> {
 ///
 /// Thin re-export of [`pmetal_core::constants::detect_quantization_from_id`];
 /// kept here so downstream callers that `use pmetal_hub::fit::detect_quantization_from_id`
+/// or `use pmetal_core::fit::detect_quantization_from_id`
 /// (search + TUI + MCP + CLI) don't have to change paths.
 pub use pmetal_core::constants::detect_quantization_from_id;
 

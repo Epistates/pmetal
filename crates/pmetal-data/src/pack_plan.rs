@@ -1256,6 +1256,7 @@ pub fn plan_bins_with_policy(
     })
 }
 
+#[cfg_attr(not(all(feature = "runtime", feature = "datasets")), allow(dead_code))]
 pub(crate) struct RowPlan {
     pub(crate) rows: Vec<Vec<u32>>,
     pub(crate) truncated: usize,

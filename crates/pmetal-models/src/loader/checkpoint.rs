@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use pmetal_core::safetensors_index::ShardIndex;
-use pmetal_hub::torch::{TorchArchive, TorchDtype, TorchTensor};
+use pmetal_core::torch::{TorchArchive, TorchDtype, TorchTensor};
 use pmetal_runtime::compat::Array;
 
 use super::LoadError;
@@ -356,7 +356,7 @@ fn torch_error(e: pmetal_core::PMetalError) -> LoadError {
 
 /// Read every tensor of a PyTorch checkpoint file.
 ///
-/// `pmetal_hub::torch` maps the file and runs the pickle through a restricted
+/// `pmetal_core::torch` maps the file and runs the pickle through a restricted
 /// interpreter that refuses anything outside a short allow-list, so opening an
 /// untrusted file executes nothing. The tensors keep their stored dtype.
 fn read_torch(path: &Path) -> Result<HashMap<String, Array>, LoadError> {
@@ -457,7 +457,7 @@ fn torch_tensor_to_array(tensor: &TorchTensor<'_>, path: &Path) -> Result<Array,
 /// HuggingFace cache uses symlinks: snapshot files point to `../../blobs/`.
 /// We validate that the canonical shard path stays within the repository's
 /// cache folder or the cache-wide blob store (see
-/// [`pmetal_hub::CacheLocation::stores`]), not just the snapshot directory.
+/// [`pmetal_core::paths::CacheLocation::stores`]), not just the snapshot directory.
 pub(crate) fn validate_shard_path(
     model_dir: &Path,
     shard_file: &str,
@@ -486,7 +486,7 @@ pub(crate) fn validate_shard_path(
     if canonical_shard.starts_with(&canonical_dir) {
         return Ok(shard_path);
     }
-    if pmetal_hub::locate_in_cache(&canonical_dir)
+    if pmetal_core::paths::locate_in_cache(&canonical_dir)
         .is_some_and(|cache| cache.stores(&canonical_shard))
     {
         return Ok(shard_path);

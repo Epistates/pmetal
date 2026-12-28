@@ -677,7 +677,7 @@ mod tests {
     /// reader, with the stored dtype kept.
     #[test]
     fn a_pytorch_checkpoint_loads_like_safetensors() {
-        use pmetal_hub::torch::testing::{CheckpointLayout, FixtureTensor, checkpoint};
+        use pmetal_core::torch::testing::{CheckpointLayout, FixtureTensor, checkpoint};
         let temp = tempdir().unwrap();
         let bytes = checkpoint(
             &[
@@ -705,7 +705,7 @@ mod tests {
     /// the pickles are usually the stale half of a conversion.
     #[test]
     fn safetensors_is_preferred_over_a_pytorch_checkpoint() {
-        use pmetal_hub::torch::testing::{CheckpointLayout, FixtureTensor, checkpoint};
+        use pmetal_core::torch::testing::{CheckpointLayout, FixtureTensor, checkpoint};
         let temp = tempdir().unwrap();
         let bytes = checkpoint(
             &[FixtureTensor::f32("only_in_pickle", &[1], &[1.0])],

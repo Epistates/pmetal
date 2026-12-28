@@ -124,7 +124,7 @@ fn run(model_dir: &str, input_tokens: &[u32]) -> Result<Vec<u32>, Exception> {
 ## Loading Checkpoints
 
 `DynamicModel::load` reads safetensors (single file or sharded), PyTorch pickles
-(`pytorch_model.bin`, through the restricted reader in `pmetal_hub::torch`) and GGUF, and
+(`pytorch_model.bin`, through the restricted reader in `pmetal_core::torch`) and GGUF, and
 unpacks quantized checkpoints to dense tensors as it reads them: MLX affine and float modes
 (mxfp4, nvfp4, mxfp8, per-module widths included), NVIDIA ModelOpt and block-scaled FP8.
 For inference, `DynamicModel::load_with_options` with `keep_quantized` instead leaves an

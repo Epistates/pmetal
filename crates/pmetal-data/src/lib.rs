@@ -19,11 +19,14 @@
 #![warn(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 mod bpe_files;
+#[cfg(feature = "datasets")]
 pub mod calibration;
 pub mod chat_templates;
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", feature = "datasets"))]
 pub mod dataloader;
+#[cfg(feature = "datasets")]
 pub mod dataset;
+#[cfg(feature = "datasets")]
 pub mod doc_ingest;
 pub mod gguf_tokenizer;
 #[cfg(feature = "runtime")]
@@ -34,21 +37,24 @@ pub mod infer_stream;
 pub mod inference_config;
 pub mod jinja_chat;
 pub mod pack_plan;
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", feature = "datasets"))]
 pub mod packing;
 mod pillow_kernel;
 pub mod pillow_resample;
 #[cfg(feature = "runtime")]
 pub mod qwen_vl_processing;
 mod reasoning_state;
+#[cfg(feature = "datasets")]
 pub mod rows;
 mod shuffle;
 pub mod stream_format;
+#[cfg(feature = "datasets")]
 pub mod streaming;
 pub mod tokenizer;
 
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", feature = "datasets"))]
 pub use dataloader::*;
+#[cfg(feature = "datasets")]
 pub use dataset::*;
 #[cfg(feature = "runtime")]
 pub use image_processing::*;
@@ -56,9 +62,9 @@ pub use pack_plan::{
     OverlongPolicy, PackPlan, PackPlanAlgorithm, PackPlanError, PackedBin, cu_seqlens, plan_bins,
     plan_bins_with_policy,
 };
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", feature = "datasets"))]
 pub use packing::*;
-#[cfg(not(feature = "runtime"))]
+#[cfg(not(all(feature = "runtime", feature = "datasets")))]
 pub use shuffle::shuffled_indices;
 pub use tokenizer::*;
 

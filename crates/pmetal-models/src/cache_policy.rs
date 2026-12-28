@@ -13,7 +13,6 @@
 //! the same budget, so the context it offers is one the cache selection then
 //! leaves in fp16.
 
-use std::collections::HashSet;
 use std::path::Path;
 
 use pmetal_cache::kv_cache::{CacheMode, KVCacheConfig, TurboQuantConfig, TurboQuantTensorConfig};
@@ -144,7 +143,7 @@ fn from_budget_source(source: CacheModeSourceSpec) -> CacheModeSource {
     }
 }
 
-fn to_budget_kv_shape(kv: &pmetal_hub::fit::KvShape) -> KvShapeSpec {
+fn to_budget_kv_shape(kv: &pmetal_core::fit::KvShape) -> KvShapeSpec {
     KvShapeSpec {
         full_layers: kv.full_layers,
         window_layers: kv.window_layers,
@@ -338,7 +337,7 @@ pub fn select_cache_mode_for_model(
 fn cache_sizing_config(base: &KVCacheConfig, config: Option<&serde_json::Value>) -> KVCacheConfig {
     let mut sizing = base.clone();
     let Some(config) = config else { return sizing };
-    let spec = pmetal_hub::fit::model_spec_from_config(config, None);
+    let spec = pmetal_core::fit::model_spec_from_config(config, None);
     if let Some(kv) = spec.kv
         && spec.num_layers == Some(base.num_layers as u64)
         && kv.window_layers == 0
@@ -463,16 +462,16 @@ pub fn default_serve_context_len(model_path: &Path, sequences: usize) -> Default
 }
 
 /// How the model's KV cache grows with context, from its `config.json`
-/// ([`pmetal_hub::fit::model_spec_from_dir`], the one definition of it:
+/// ([`pmetal_core::fit::model_spec_from_dir`], the one definition of it:
 /// latent attention, hybrid layer patterns and sliding windows included).
-pub(crate) fn kv_shape(model_path: &Path) -> Option<pmetal_hub::fit::KvShape> {
-    pmetal_hub::fit::model_spec_from_dir(model_path)?.kv
+pub(crate) fn kv_shape(model_path: &Path) -> Option<pmetal_core::fit::KvShape> {
+    pmetal_core::fit::model_spec_from_dir(model_path)?.kv
 }
 
 /// The longest context whose fp16 KV caches, one per sequence, fit in `free`
 /// bytes.
 pub(crate) fn context_that_fits(
-    kv: &pmetal_hub::fit::KvShape,
+    kv: &pmetal_core::fit::KvShape,
     free: u64,
     sequences: usize,
 ) -> usize {
@@ -526,18 +525,15 @@ fn json_quantization_config_is_fp8(value: Option<&serde_json::Value>) -> bool {
 
 /// Bytes of weights `model_path` holds: the file itself for a GGUF path, else
 /// the one set of weights the directory loads
-/// ([`pmetal_hub::verify_model_dir`], which follows the Hub cache's symlinks
+/// ([`pmetal_core::fit::primary_weight_files`], which follows the Hub cache's symlinks
 /// and never counts two formats of the same model twice).
 fn sum_model_weight_file_bytes(model_path: &Path) -> Option<u64> {
     let bytes = if model_path.is_file() {
         std::fs::metadata(model_path).ok()?.len()
     } else {
-        // Two names for one blob are one file's bytes.
-        let mut seen = HashSet::new();
-        pmetal_hub::verify_model_dir(model_path)
-            .weight_files
+        // `primary_weight_files` already deduplicates symlink targets.
+        pmetal_core::fit::primary_weight_files(model_path)
             .iter()
-            .filter(|file| seen.insert(file.canonicalize().unwrap_or_else(|_| (*file).clone())))
             .filter_map(|file| std::fs::metadata(file).ok())
             .map(|meta| meta.len())
             .sum()
