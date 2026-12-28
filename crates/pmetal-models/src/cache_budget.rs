@@ -26,7 +26,8 @@ pub const FP16_BYTES_PER_PARAM: f64 = 2.0;
 pub const DEFAULT_SINK_TOKENS: usize = 4;
 
 /// Default TurboQuant recent window kept dense at the tail of the sequence.
-pub const DEFAULT_RECENT_WINDOW: usize = 8192;
+/// Must match `pmetal_runtime::turboquant::DEFAULT_RECENT_WINDOW`.
+pub const DEFAULT_RECENT_WINDOW: usize = 512;
 
 /// Bit widths MLX's affine quantizer packs.
 #[allow(dead_code)]

@@ -517,11 +517,10 @@ mod tests {
         let path = dir.join("model.safetensors");
         let file = File::options().write(true).open(path).unwrap();
         file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        let err = format!("{:#}", ExpertStream::open(dir, &cfg).unwrap_err());
         assert!(
-            ExpertStream::open(dir, &cfg)
-                .unwrap_err()
-                .to_string()
-                .contains("truncated")
+            err.contains("truncated") || err.contains("payload length does not match header"),
+            "unexpected truncation error: {err}"
         );
     }
 

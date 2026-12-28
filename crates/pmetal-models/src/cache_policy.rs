@@ -943,4 +943,12 @@ mod tests {
 
         assert_eq!(estimate_weight_bytes(&snapshot, 0, false), 3072);
     }
+
+    #[test]
+    fn recent_window_matches_runtime_turboquant_default() {
+        assert_eq!(
+            crate::cache_budget::DEFAULT_RECENT_WINDOW,
+            pmetal_runtime::turboquant::DEFAULT_RECENT_WINDOW
+        );
+    }
 }
