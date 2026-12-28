@@ -39,6 +39,13 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let dest = out_dir.join("mlx.metallib.gz");
 
+    // Shared-MLX wheels (e.g. pmetal-py) opt out of duplicating the gzipped
+    // metallib inside `_bin/pmetal` and resolve the sibling copy at runtime.
+    if env::var_os("CARGO_FEATURE_NO_EMBED_METALLIB").is_some() {
+        std::fs::write(&dest, b"").unwrap();
+        return;
+    }
+
     // Only the bridge's own metallib, the one built with the MLX this links.
     // This used to fall back to scanning sibling build directories and to an
     // unversioned copy in ~/.cache, either of which could hold another MLX

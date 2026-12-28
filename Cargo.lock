@@ -5787,7 +5787,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
- "tokenizers 0.23.2",
  "tokio",
  "tokio-util",
  "tracing",

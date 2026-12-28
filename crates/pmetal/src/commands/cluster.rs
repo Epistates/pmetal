@@ -17,7 +17,8 @@ use pmetal_distributed::heterogeneous::{
 };
 use pmetal_distributed::namespace::{CURRENT_WIRE_VERSION, WireCompatibilityTag};
 use pmetal_distributed::pipeline::{
-    HybridJacclPpConfig, HybridJacclPpOrchestrator, PipelineStageConfig, PipelineStageExecutor,
+    HybridJacclPpConfig, HybridJacclPpOrchestrator, PipelineSamplingConfig, PipelineStageConfig,
+    PipelineStageExecutor,
 };
 use pmetal_distributed::pipeline_harness::{PipelineHarness, PipelineHarnessConfig};
 use pmetal_distributed::rdma::LocalRdmaCapabilities;
@@ -34,7 +35,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cli::cluster::{
-    BenchArgs, ClusterDiscoveryArgs, ClusterSubcommand, InitArgs, JoinArgs, KeygenArgs,
+    BenchArgs, ClusterDiscoveryArgs, ClusterSubcommand, InferArgs, InitArgs, JoinArgs, KeygenArgs,
     PipelineBenchArgs, PlanArgs, PreviewArgs, RdmaArgs, StatusArgs, UpArgs,
 };
 
@@ -54,6 +55,7 @@ pub async fn run(cmd: ClusterSubcommand) -> Result<()> {
         ClusterSubcommand::Status(args) => run_status(args).await,
         ClusterSubcommand::Bench(args) => run_bench(args).await,
         ClusterSubcommand::PipelineBench(args) => run_pipeline_bench(args).await,
+        ClusterSubcommand::Infer(args) => run_infer(args).await,
         ClusterSubcommand::Keygen(args) => run_keygen(args),
         ClusterSubcommand::Init(args) => run_init(args),
         ClusterSubcommand::Join(args) => run_join(args),
@@ -1003,6 +1005,173 @@ async fn run_pipeline_bench(args: PipelineBenchArgs) -> Result<()> {
                 local_rank
             );
         }
+    }
+
+    Ok(())
+}
+
+async fn run_infer(args: InferArgs) -> Result<()> {
+    use pmetal::distributed_stage::{
+        DynamicModelStageExecutor, StageLoadConfig, encode_prompt_tokens,
+        read_checkpoint_stage_meta,
+    };
+    use std::io::Write as _;
+
+    let wire_dtype = match args.wire_dtype.as_str() {
+        "f16" => DtypeTag::Float16,
+        "bf16" => DtypeTag::BFloat16,
+        "f32" => DtypeTag::Float32,
+        other => anyhow::bail!("unsupported --wire-dtype '{other}' (expected f16, bf16, or f32)"),
+    };
+    let codec = match wire_dtype {
+        DtypeTag::Float16 => ActivationCodec::Float16,
+        _ => ActivationCodec::None,
+    };
+    let meta = read_checkpoint_stage_meta(&args.model)
+        .map_err(|e| anyhow::anyhow!("failed to inspect checkpoint metadata: {e}"))?;
+
+    let gradient_port = args.activation_port.checked_add(100).ok_or_else(|| {
+        anyhow::anyhow!(
+            "--activation-port {} must be <= 65435 so gradient_port does not overflow u16",
+            args.activation_port
+        )
+    })?;
+    let cfg = discovery_config(&args.discovery, gradient_port);
+    let backend = join_cluster(
+        cfg,
+        args.discovery.min_peers,
+        Duration::from_secs(args.discovery.timeout_secs),
+    )
+    .await
+    .context("failed to join cluster for inference")?;
+
+    let world = backend.world_size();
+    if world < 2 {
+        anyhow::bail!("cluster infer requires at least 2 ranks (got {})", world);
+    }
+
+    let harness_cfg = PipelineHarnessConfig {
+        num_layers: meta.num_layers,
+        activation_port: args.activation_port,
+        result_port: args.result_port,
+        wire_dtype,
+        codec,
+        connection_timeout_ms: 30_000,
+        max_retries: 60,
+        ..PipelineHarnessConfig::default()
+    };
+    let harness = PipelineHarness::start(backend, harness_cfg)
+        .await
+        .context("pipeline harness start")?;
+    let local_rank = harness.plan.local_rank;
+    let world_size = harness.plan.world_size();
+    let local_stage = harness.plan.local_stage().clone();
+
+    let tokenizer = if local_rank == 0 {
+        Some(
+            pmetal_data::Tokenizer::from_model_dir(&args.model)
+                .map_err(|e| anyhow::anyhow!("failed to load tokenizer: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let prompt_ids = if let Some(ref tok) = tokenizer {
+        tok.encode(&args.prompt)
+            .map_err(|e| anyhow::anyhow!("failed to tokenize prompt: {e}"))?
+    } else {
+        Vec::new()
+    };
+    let max_seq_len = prompt_ids.len().saturating_add(args.max_tokens).max(16) + 64;
+
+    let executor = DynamicModelStageExecutor::load(StageLoadConfig {
+        model_dir: args.model.clone(),
+        stage_config: local_stage.clone(),
+        max_seq_len,
+        keep_quantized: true,
+        tp_group_size: args.tp_size.max(1),
+        tp_group: None,
+    })
+    .map_err(|e| anyhow::anyhow!("failed to load pipeline stage: {e}"))?;
+
+    let mut stop_tokens = Vec::new();
+    if let Some(ref tok) = tokenizer
+        && let Some(eos) = tok.eos_token_id()
+    {
+        stop_tokens.push(eos);
+    }
+    let mut pp_cfg = HybridJacclPpConfig::new(
+        local_stage,
+        0,
+        args.tp_size.max(1),
+        local_rank,
+        world_size,
+        args.max_tokens,
+        stop_tokens,
+        meta.vocab_size,
+    )
+    .map_err(|e| anyhow::anyhow!("hybrid PP config invalid: {e}"))?;
+    if args.temperature.is_some() || args.top_p.is_some() {
+        let mut sampling = PipelineSamplingConfig::new(
+            args.temperature.unwrap_or(0.0),
+            args.top_p.unwrap_or(1.0),
+        );
+        if let Some(seed) = args.seed {
+            sampling = sampling.with_seed(seed);
+        }
+        pp_cfg = pp_cfg.with_sampling(sampling);
+    }
+    let mut orchestrator = HybridJacclPpOrchestrator::new(pp_cfg, harness.stage, executor);
+
+    if local_rank == 0 {
+        let init = encode_prompt_tokens(&prompt_ids, 1);
+        let start = std::time::Instant::now();
+        let tok_ref = tokenizer.as_ref();
+        let json_mode = args.json;
+        let tokens = orchestrator
+            .run_prompt_streaming(init, |tok_id| {
+                if !json_mode
+                    && let Some(tok) = tok_ref
+                    && let Ok(piece) = tok.decode(&[tok_id])
+                {
+                    print!("{piece}");
+                    let _ = std::io::stdout().flush();
+                }
+            })
+            .await
+            .context("hybrid PP inference failed")?;
+        let elapsed = start.elapsed();
+        let decoded = tokenizer
+            .as_ref()
+            .and_then(|t| t.decode(&tokens).ok())
+            .unwrap_or_default();
+        if args.json {
+            let tps = if elapsed.as_secs_f64() > 0.0 {
+                tokens.len() as f64 / elapsed.as_secs_f64()
+            } else {
+                0.0
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "rank": 0,
+                    "world_size": world_size,
+                    "tp_size": args.tp_size.max(1),
+                    "prompt_tokens": prompt_ids.len(),
+                    "generated_tokens": tokens.len(),
+                    "token_ids": tokens,
+                    "text": decoded,
+                    "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
+                    "tokens_per_sec": tps,
+                }))?
+            );
+        } else {
+            println!();
+        }
+    } else {
+        orchestrator
+            .run_worker_loop()
+            .await
+            .context("hybrid PP worker loop")?;
     }
 
     Ok(())
