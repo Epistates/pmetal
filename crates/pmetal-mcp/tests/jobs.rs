@@ -193,10 +193,57 @@ async fn stopping_a_job_ends_what_it_started_too() {
     let grandchild = std::fs::read_to_string(&pid_file).unwrap();
     assert!(process_alive(&grandchild), "the helper never started");
 
-    h.call_ok("stop_job", json!({"job_id": id})).await;
+    let stopped = h.call_ok("stop_job", json!({"job_id": id})).await;
+    assert_eq!(stopped["status"], "stopped");
     let status = h.wait_for_job(&id, |s| state(s) == "stopped").await;
     assert!(status["finished_at"].is_string());
     assert!(gone(&grandchild).await, "the helper outlived the job");
+}
+
+#[tokio::test]
+async fn unified_gpu_budget_blocks_job_spawn_while_blocking_command_runs() {
+    let limits = JobLimits {
+        max_running: 1,
+        max_blocking: 1,
+        ..JobLimits::default()
+    };
+    let h = Harness::with_limits(
+        "touch \"$(dirname \"$0\")/running\"\nsleep 1.5\necho done",
+        limits,
+    );
+    let server = h.server.clone();
+    let mut gen_args = serde_json::Map::new();
+    gen_args.insert("model".into(), json!("Qwen/Qwen3-0.6B"));
+    gen_args.insert("prompt".into(), json!("hi"));
+    let blocking = tokio::spawn(async move {
+        let ctx = turbomcp::CallToolContext::new(turbomcp::RequestContext::new(
+            turbomcp::ProtocolVersion::V2025_11_25,
+        ));
+        turbomcp::WithTools::call_tool(
+            &server,
+            &ctx,
+            turbomcp::neutral::CallToolParams::new("generate", gen_args),
+        )
+        .await
+    });
+
+    let flag = h.dir.join("running");
+    for _ in 0..80 {
+        if flag.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(flag.exists(), "blocking command never started");
+
+    let err = h.call_err("train", train_args(&h)).await;
+    assert!(
+        err.contains("limit is 1") && err.contains("PMETAL_MCP_MAX_JOBS"),
+        "expected unified budget error, got: {err}"
+    );
+    let res = blocking.await.unwrap().unwrap();
+    assert!(!res.is_error, "{res:?}");
+    h.server.shutdown().await;
 }
 
 #[tokio::test]

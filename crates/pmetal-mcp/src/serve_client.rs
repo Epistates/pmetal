@@ -49,6 +49,18 @@ pub async fn post_json(
     body: &Value,
     ctx: &CallToolContext,
 ) -> McpResult<String> {
+    post_json_with_auth(port, path, body, None, ctx).await
+}
+
+/// POST `body` to `path` on the server at `port`, optionally attaching an
+/// `Authorization: Bearer <token>` header.
+pub async fn post_json_with_auth(
+    port: u32,
+    path: &str,
+    body: &Value,
+    bearer_token: Option<&str>,
+    ctx: &CallToolContext,
+) -> McpResult<String> {
     let port = checked_port(port)?;
     let url = format!("http://127.0.0.1:{port}{path}");
     let client = reqwest::Client::builder()
@@ -59,38 +71,41 @@ pub async fn post_json(
         .build()
         .map_err(|e| McpError::internal(format!("cannot create the HTTP client: {e}")))?;
 
-    let exchange =
-        async {
-            let mut response =
-                client.post(&url).json(body).send().await.map_err(|e| {
-                    McpError::transport(format!("failed to reach serve at {url}: {e}"))
-                })?;
-            let status = response.status();
-            let mut reply: Vec<u8> = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|e| McpError::internal(format!("serve at {url} stopped replying: {e}")))?
-            {
-                if reply.len() + chunk.len() > MAX_REPLY_BYTES {
-                    return Err(McpError::internal(format!(
-                        "the reply from serve is larger than {} MiB",
-                        MAX_REPLY_BYTES / (1024 * 1024)
-                    )));
-                }
-                reply.extend_from_slice(&chunk);
+    let exchange = async {
+        let mut req = client.post(&url).json(body);
+        if let Some(token) = bearer_token.filter(|t| !t.is_empty()) {
+            req = req.bearer_auth(token);
+        }
+        let mut response = req
+            .send()
+            .await
+            .map_err(|e| McpError::transport(format!("failed to reach serve at {url}: {e}")))?;
+        let status = response.status();
+        let mut reply: Vec<u8> = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| McpError::internal(format!("serve at {url} stopped replying: {e}")))?
+        {
+            if reply.len() + chunk.len() > MAX_REPLY_BYTES {
+                return Err(McpError::internal(format!(
+                    "the reply from serve is larger than {} MiB",
+                    MAX_REPLY_BYTES / (1024 * 1024)
+                )));
             }
-            let text = String::from_utf8_lossy(&reply).into_owned();
-            if status.is_success() {
-                return Ok(text);
-            }
-            let message = format!("serve returned {status}: {text}");
-            Err(if status.is_client_error() {
-                McpError::invalid_params(message)
-            } else {
-                McpError::internal(message)
-            })
-        };
+            reply.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&reply).into_owned();
+        if status.is_success() {
+            return Ok(text);
+        }
+        let message = format!("serve returned {status}: {text}");
+        Err(if status.is_client_error() {
+            McpError::invalid_params(message)
+        } else {
+            McpError::internal(message)
+        })
+    };
     tokio::pin!(exchange);
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {

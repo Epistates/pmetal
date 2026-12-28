@@ -1124,3 +1124,33 @@ async fn the_footer_only_offers_keys_that_are_in_the_tables() {
         }
     }
 }
+
+#[tokio::test]
+async fn idle_tick_does_not_mark_app_dirty() {
+    let mut app = App::with_environment(environment(PathBuf::from("/bin/true")));
+    app.dirty = false;
+    app.handle_event(Event::Tick);
+    assert!(
+        !app.dirty,
+        "idle tick must not trigger unconditional redraw"
+    );
+}
+
+#[tokio::test]
+async fn follow_metrics_file_tracks_and_replaces_task_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let mut e = environment(PathBuf::from("/bin/true"));
+    e.metrics_file = Some(path);
+    let mut app = App::with_environment(e);
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    app.attach(tx);
+    app.follow_metrics_file();
+    assert!(app.metrics_task.is_some());
+    app.follow_metrics_file();
+    assert!(app.metrics_task.is_some());
+    if let Some(h) = app.metrics_task.take() {
+        h.abort();
+    }
+}

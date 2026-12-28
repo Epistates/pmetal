@@ -31,6 +31,13 @@ impl LogView {
         }
     }
 
+    /// A log that keeps at most `cap` lines and `max_bytes` bytes of text.
+    pub fn with_max_bytes(cap: usize, max_bytes: usize) -> Self {
+        Self {
+            buf: LogBuffer::with_max_bytes(cap, max_bytes),
+        }
+    }
+
     pub fn push(&mut self, text: impl Into<String>, stderr: bool) {
         self.buf.push(text, stderr);
     }

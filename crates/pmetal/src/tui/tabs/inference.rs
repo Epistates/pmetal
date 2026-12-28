@@ -515,6 +515,25 @@ impl InferenceTab {
         self.set_reply(text);
     }
 
+    /// Append a streamed text delta from a warm loopback `pmetal serve` session.
+    pub fn append_warm_delta(&mut self, delta: &str) {
+        if let Some(msg) = self.messages.last_mut()
+            && msg.role == ChatRole::Assistant
+        {
+            msg.content.push_str(delta);
+        }
+        self.scroll_to_bottom();
+    }
+
+    /// Finish a warm loopback chat turn cleanly.
+    pub fn finish_warm_generation(&mut self) {
+        self.generating = false;
+        self.stream = None;
+        self.job = None;
+        self.messages_file = None;
+        self.scroll_to_bottom();
+    }
+
     fn set_reply(&mut self, text: String) {
         if let Some(msg) = self.messages.last_mut() {
             if msg.role == ChatRole::Assistant {

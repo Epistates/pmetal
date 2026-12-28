@@ -203,6 +203,10 @@ pub struct InferenceRunnerConfig {
     pub adaptive_verify: bool,
     /// Optional cap on thinking tokens before steering toward `</think>`.
     pub thinking_budget: Option<usize>,
+    /// Skip loading GPU/native model weights (used by external backends like
+    /// `--ane`, which load their own weight bundle and only need tokenizer,
+    /// chat formatting, and `GenerationConfig` from the runner).
+    pub skip_model_load: bool,
 }
 
 impl Default for InferenceRunnerConfig {
@@ -263,6 +267,7 @@ impl Default for InferenceRunnerConfig {
             pld_draft_tokens: 6,
             adaptive_verify: false,
             thinking_budget: None,
+            skip_model_load: false,
         }
     }
 }
@@ -399,6 +404,7 @@ impl InferenceRunnerConfig {
             pld_draft_tokens: spec.pld_draft_tokens.max(1),
             adaptive_verify: spec.adaptive_verify,
             thinking_budget: spec.thinking_budget,
+            skip_model_load: false,
         })
     }
 }
@@ -418,15 +424,18 @@ pub fn parse_ple_offload(
     }
 }
 
-/// Loaded model — either a standard model or a LoRA-merged model.
+/// Loaded model — standard, LoRA-merged, retained native weights, or external.
 #[allow(clippy::large_enum_variant)]
 enum LoadedModel {
     Standard(DynamicModel),
     #[cfg(feature = "lora")]
     Lora(DynamicLoraModel),
-    /// Native InlineArray path — no `DynamicModel` needed.
-    /// All weights loaded by the pmetal-runtime native engine.
+    /// Pre-loaded native engine weights retained across turns.
+    Native(Box<crate::native_inference::LoadedNativeModel>),
+    /// Native InlineArray path without retained weights (multimodal or MTP).
     NativeOnly,
+    /// Weights intentionally not loaded (e.g. `--ane` runs its own backend).
+    External,
 }
 
 /// Prepared inference state, ready for token generation.
@@ -519,7 +528,7 @@ impl LoadedModel {
             Self::Standard(model) => model.create_mamba_cache(),
             #[cfg(feature = "lora")]
             Self::Lora(model) => model.create_mamba_cache(),
-            Self::NativeOnly => None,
+            Self::Native(_) | Self::NativeOnly | Self::External => None,
         }
     }
 }
@@ -527,7 +536,7 @@ impl LoadedModel {
 impl InferenceGenState {
     /// True when using the native bridge path (model loads inside generate).
     pub fn is_native_only(&self) -> bool {
-        matches!(self.model, LoadedModel::NativeOnly)
+        matches!(self.model, LoadedModel::Native(_) | LoadedModel::NativeOnly)
     }
 
     /// One benchmark run on the shared model, from empty caches, timed as the
@@ -649,6 +658,13 @@ impl InferenceRunner {
                 "LoRA-merged inference does not support --experts-dir; fuse the adapter first or run without expert offload",
             ));
         }
+        if (config.kv_turboquant || config.kv_turboquant_preset.is_some())
+            && config.kv_quant_preset.is_some()
+        {
+            return Err(Exception::custom(
+                "--kv-turboquant / --kv-turboquant-preset cannot be combined with --kv-quant-preset; choose one KV compression scheme",
+            ));
+        }
 
         // 1. Load tokenizer (resolves GGUF tokenizer.ggml.* metadata when the
         //    model is a .gguf without a sibling tokenizer.json)
@@ -722,11 +738,12 @@ impl InferenceRunner {
                 "isq requires a resident dynamic model without FP8 or LoRA",
             ));
         }
-        let native_bridge_info = if has_media
-            && matches!(
-                detected_arch,
-                Some(ModelArchitecture::Gemma4 | ModelArchitecture::Qwen4Exp)
-            ) {
+        let native_bridge_info = if config.skip_model_load
+            || (has_media
+                && matches!(
+                    detected_arch,
+                    Some(ModelArchitecture::Gemma4 | ModelArchitecture::Qwen4Exp)
+                )) {
             None
         } else {
             crate::native_inference::load_native_runtime_info(model_path, &engine_request)
@@ -883,7 +900,7 @@ impl InferenceRunner {
         // loading competing Metal pipeline state that degrades MLX performance.
         #[cfg(feature = "metal")]
         {
-            if !native_bridge_candidate {
+            if !native_bridge_candidate && !config.skip_model_load {
                 if let Err(err) = pmetal_metal::context::MetalContext::global() {
                     tracing::warn!("Metal context prewarm failed: {err}");
                 }
@@ -894,7 +911,10 @@ impl InferenceRunner {
         // the interactive inference path follows the same load ordering as the
         // stable benchmark flow. LoRA still tokenizes first because its loader
         // needs the final max_seq_len up front.
-        let mut preloaded_model = if native_bridge_candidate {
+        let mut preloaded_model = if config.skip_model_load {
+            tracing::info!("External backend active (e.g. --ane) — skipping GPU model load");
+            None
+        } else if native_bridge_candidate {
             tracing::info!("Bridge-native path detected — skipping shared model load");
             None
         } else if config.lora_path.is_none()
@@ -1098,11 +1118,18 @@ impl InferenceRunner {
             cache_request.no_kv_quant = true;
         }
         let mut isq_report = None;
-        let (model, cache, mamba_cache, native_turboquant, native_quant_config) = if let Some(
-            native_info,
-        ) =
-            native_bridge_info
+        let (model, cache, mamba_cache, native_turboquant, native_quant_config) = if config
+            .skip_model_load
         {
+            let placeholder_cfg = KVCacheConfig::new(1, 1, 1, 1).with_dtype(Dtype::Float16);
+            (
+                LoadedModel::External,
+                build_native_placeholder_cache(&placeholder_cfg),
+                None,
+                None,
+                None,
+            )
+        } else if let Some(native_info) = native_bridge_info {
             let base_cache_config = native_bridge_base_cache_config(native_info, max_seq_len);
             let cache_selection = select_cache_mode_with_working_set(
                 &base_cache_config,
@@ -1157,8 +1184,20 @@ impl InferenceRunner {
                         _ => None,
                     }
                 };
+                let loaded_model = if !has_media && !mtp_requested && benchmark.is_none() {
+                    let mut ple_options =
+                        pmetal_runtime::gemma4_native::Gemma4NativeLoadOptions::default();
+                    ple_options.ple_model_dir = config.ple_model_path.clone();
+                    ple_options.ple_offload = config.ple_offload;
+                    let (native_weights, _load_time) =
+                        crate::native_inference::load_native_model(model_path, qcfg, ple_options)
+                            .map_err(Exception::custom)?;
+                    LoadedModel::Native(Box::new(native_weights))
+                } else {
+                    LoadedModel::NativeOnly
+                };
                 (
-                    LoadedModel::NativeOnly,
+                    loaded_model,
                     cache,
                     mamba_cache,
                     turboquant_config_from_mode(native_info, cache_selection.mode),
@@ -1314,7 +1353,7 @@ impl InferenceRunner {
                             "Gemma 4 MTP is not supported with LoRA-merged inference",
                         ));
                     }
-                    LoadedModel::NativeOnly => {
+                    LoadedModel::Native(_) | LoadedModel::NativeOnly | LoadedModel::External => {
                         return Err(Exception::custom(
                             "Gemma 4 MTP requires the standard shared model path",
                         ));
@@ -1423,7 +1462,12 @@ impl InferenceRunner {
                         )));
                     }
                 },
-                LoadedModel::NativeOnly => {
+                LoadedModel::External => {
+                    return Err(Exception::custom(
+                        "Qwen MTP is not available when model loading is skipped",
+                    ));
+                }
+                LoadedModel::Native(_) | LoadedModel::NativeOnly => {
                     let target_config = load_qwen3_next_config_for_mtp(model_path)?;
                     let mut mtp = load_qwen3_next_mtp_from_dir(qwen_mtp_path, &target_config)?;
                     validate_qwen3_next_mtp_pair(&target_config, &mtp)?;
@@ -1645,9 +1689,9 @@ impl InferenceGenState {
                 LoadedModel::Lora(_) => Err(Exception::custom(
                     "Gemma 4 MTP is not supported with LoRA-merged inference",
                 )),
-                LoadedModel::NativeOnly => Err(Exception::custom(
-                    "Gemma 4 MTP requires the standard shared model path",
-                )),
+                LoadedModel::Native(_) | LoadedModel::NativeOnly | LoadedModel::External => Err(
+                    Exception::custom("Gemma 4 MTP requires the standard shared model path"),
+                ),
             }?;
             self.last_decode_metrics = output.decode_metrics;
             return Ok(output);
@@ -1722,7 +1766,10 @@ impl InferenceGenState {
                         other.architecture()
                     ))),
                 },
-                LoadedModel::NativeOnly => {
+                LoadedModel::External => Err(Exception::custom(
+                    "Qwen MTP is not available when model loading is skipped",
+                )),
+                LoadedModel::Native(_) | LoadedModel::NativeOnly => {
                     crate::native_inference::ensure_native_runtime_metal_available()
                         .map_err(Exception::custom)?;
                     generate_qwen3_native_mtp_streaming(
@@ -1740,7 +1787,13 @@ impl InferenceGenState {
             return Ok(output);
         }
 
-        if matches!(self.model, LoadedModel::NativeOnly) {
+        if matches!(self.model, LoadedModel::External) {
+            return Err(Exception::custom(
+                "generate_streaming cannot run when model loading was skipped (e.g. --ane)",
+            ));
+        }
+
+        if matches!(self.model, LoadedModel::Native(_) | LoadedModel::NativeOnly) {
             let stop_tokens = self.gen_config.stop_tokens.clone();
             // The native engines sample with the filters and penalties the
             // other paths use.
@@ -1753,7 +1806,20 @@ impl InferenceGenState {
                 stopped |= !go_on;
                 go_on
             };
-            let output = if self.images.is_empty() && self.videos.is_empty() {
+            let output = if let LoadedModel::Native(ref native_weights) = self.model
+                && self.images.is_empty()
+                && self.videos.is_empty()
+            {
+                crate::native_inference::run_loaded_native_inference(
+                    native_weights,
+                    &self.input_ids,
+                    self.gen_config.max_new_tokens,
+                    sampling_params,
+                    self.native_turboquant,
+                    self.native_quant_config,
+                    on_native_token,
+                )
+            } else if self.images.is_empty() && self.videos.is_empty() {
                 let mut ple_options =
                     pmetal_runtime::gemma4_native::Gemma4NativeLoadOptions::default();
                 ple_options.ple_model_dir = self.ple_model_path.clone();
@@ -2060,9 +2126,11 @@ impl InferenceGenState {
                 LoadedModel::Lora(_) => Err(Exception::custom(
                     "Prompt Lookup Decoding (--pld) is not supported with LoRA-merged inference",
                 )),
-                LoadedModel::NativeOnly => Err(Exception::custom(
-                    "Prompt Lookup Decoding (--pld) requires the shared model path",
-                )),
+                LoadedModel::Native(_) | LoadedModel::NativeOnly | LoadedModel::External => {
+                    Err(Exception::custom(
+                        "Prompt Lookup Decoding (--pld) requires the shared model path",
+                    ))
+                }
             }?;
             self.last_decode_metrics = output.decode_metrics;
             return Ok(output);
@@ -2107,9 +2175,11 @@ impl InferenceGenState {
             LoadedModel::Lora(_) => Err(Exception::custom(
                 "this inference mode is only available for standard models",
             )),
-            LoadedModel::NativeOnly => Err(Exception::custom(
-                "this inference mode is not available in native mode",
-            )),
+            LoadedModel::Native(_) | LoadedModel::NativeOnly | LoadedModel::External => {
+                Err(Exception::custom(
+                    "this inference mode is not available in native or external mode",
+                ))
+            }
         }
     }
 
@@ -2126,9 +2196,9 @@ impl InferenceGenState {
             LoadedModel::Lora(model) => model
                 .forward_with_hybrid_cache(input, None, Some(cache), self.mamba_cache.as_mut())
                 .map_err(|e| Exception::custom(e.to_string())),
-            LoadedModel::NativeOnly => {
-                Err(Exception::custom("forward is not available in native mode"))
-            }
+            LoadedModel::Native(_) | LoadedModel::NativeOnly | LoadedModel::External => Err(
+                Exception::custom("forward is not available in native or external mode"),
+            ),
         }
     }
 
@@ -2138,7 +2208,7 @@ impl InferenceGenState {
             LoadedModel::Standard(m) => Some(m),
             #[cfg(feature = "lora")]
             LoadedModel::Lora(_) => None,
-            LoadedModel::NativeOnly => None,
+            LoadedModel::Native(_) | LoadedModel::NativeOnly | LoadedModel::External => None,
         }
     }
 
@@ -2148,7 +2218,7 @@ impl InferenceGenState {
             LoadedModel::Standard(m) => Some(m),
             #[cfg(feature = "lora")]
             LoadedModel::Lora(_) => None,
-            LoadedModel::NativeOnly => None,
+            LoadedModel::Native(_) | LoadedModel::NativeOnly | LoadedModel::External => None,
         }
     }
 
@@ -2232,9 +2302,9 @@ where
             cache,
             on_token,
         ),
-        LoadedModel::NativeOnly => Err(Exception::custom(
-            "a native engine has no shared model to generate with",
-        )),
+        LoadedModel::Native(_) | LoadedModel::NativeOnly | LoadedModel::External => Err(
+            Exception::custom("a native or external engine has no shared model to generate with"),
+        ),
     }
 }
 
@@ -2368,9 +2438,14 @@ fn preprocess_media(
     let images = images
         .iter()
         .map(|path| {
-            let image = pmetal_data::qwen_vl_processing::load_image_source(&path.to_string_lossy())
-                .and_then(|image| processor.preprocess_image(&image))
-                .map_err(|e| Exception::custom(format!("{}: {e}", path.display())))?;
+            let raw = path.to_string_lossy();
+            let image = if raw.starts_with("data:") {
+                pmetal_data::qwen_vl_processing::decode_image_base64_or_data_uri(&raw)
+            } else {
+                pmetal_data::qwen_vl_processing::load_image_file(path)
+            }
+            .and_then(|image| processor.preprocess_image(&image))
+            .map_err(|e| Exception::custom(format!("{}: {e}", path.display())))?;
             tracing::info!(
                 image = %path.display(),
                 grid = ?image.grid_thw,
@@ -2445,19 +2520,26 @@ fn load_standard_model_for_inference(
         .as_deref()
         .map(pmetal_models::looped_depth::LoopedDepthConfig::parse_cli_spec)
         .transpose()?;
-    let mut model = DynamicModel::load_with_options(
-        model_path,
-        pmetal_models::dispatcher::DynamicModelLoadOptions {
-            prefer_expert_offload: config.experts_dir.is_some(),
-            // Explicit conversions need dense source weights.
-            keep_quantized: !config.fp8 && !config.isq.is_active(),
-            ple_model_dir: config.ple_model_path.clone(),
-            ple_offload: config.ple_offload,
-            moe_routing: config.moe_routing,
-            looped_depth,
-            isq: pmetal_models::isq::IsqMode::Off,
-        },
-    )?;
+    let placement = if config.experts_dir.is_some() {
+        pmetal_models::ModelPlacement::ExpertOffload
+    } else {
+        pmetal_models::ModelPlacement::Resident
+    };
+    let policy = pmetal_models::ModelLoadPolicy::new()
+        // Explicit conversions need dense source weights.
+        .keep_quantized(!config.fp8 && !config.isq.is_active())
+        .with_placement(placement)
+        .with_ple_offload(config.ple_offload)
+        .with_moe_routing(config.moe_routing);
+    let policy = match config.ple_model_path {
+        Some(ref dir) => policy.with_ple_model_dir(dir.clone()),
+        None => policy,
+    };
+    let policy = match looped_depth {
+        Some(ld) => policy.with_looped_depth(ld),
+        None => policy,
+    };
+    let mut model = DynamicModel::load_with_options(model_path, policy.to_dynamic_load_options())?;
     tracing::info!(arch = %model.architecture(), "Model loaded");
 
     if config.fp8 {
@@ -2504,6 +2586,7 @@ fn load_standard_model_for_inference(
         if config.pin_expert_cache {
             offload_opts.pin_memory = true;
         }
+        offload_opts.adaptive_cache = config.expert_cache_mb.is_none();
         model.enable_expert_offloading_with_options(experts_path, offload_opts)?;
     } else if model.requires_expert_offloading() {
         return Err(Exception::custom(
@@ -2518,14 +2601,33 @@ fn native_bridge_base_cache_config(
     info: crate::native_inference::NativeRuntimeInfo,
     max_seq_len: usize,
 ) -> KVCacheConfig {
-    KVCacheConfig::new(
-        info.num_layers,
+    let mut cfg = KVCacheConfig::new(
+        info.num_kv_layers,
         max_seq_len,
         info.num_kv_heads,
         info.head_dim,
     )
     .with_value_head_dim(info.value_head_dim)
-    .with_dtype(Dtype::Float16)
+    .with_dtype(Dtype::Float16);
+    if info.full_attention_layers < info.num_kv_layers {
+        let full = info.full_attention_layers;
+        let global_heads = info.global_num_kv_heads;
+        let global_dim = info.global_head_dim;
+        let local_heads = info.num_kv_heads;
+        let local_dim = info.head_dim;
+        let local_vdim = info.value_head_dim;
+        let window = info.sliding_window;
+        cfg = cfg
+            .with_layer_shapes(move |layer| {
+                if layer < full {
+                    (global_heads, global_dim, global_dim)
+                } else {
+                    (local_heads, local_dim, local_vdim)
+                }
+            })
+            .with_layer_windows(move |layer| if layer < full { None } else { window });
+    }
+    cfg
 }
 
 fn native_cache_mode_supported(

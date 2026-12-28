@@ -86,6 +86,33 @@ pub(crate) mod video;
 #[cfg(feature = "vocoder")]
 pub(crate) mod vocode;
 
+/// Validate a CLI media output path before running an expensive pipeline.
+///
+/// Rejects empty paths, embedded NUL bytes, existing directories, and missing
+/// file names.
+#[cfg_attr(not(any(feature = "music", feature = "video")), allow(dead_code))]
+pub(crate) fn validate_output_path(raw: &str, flag: &str) -> anyhow::Result<std::path::PathBuf> {
+    if raw.trim().is_empty() {
+        anyhow::bail!("{flag} must not be empty");
+    }
+    if raw.contains('\0') {
+        anyhow::bail!("{flag} must not contain NUL bytes");
+    }
+    let path = std::path::PathBuf::from(raw);
+    if path.file_name().is_none() {
+        anyhow::bail!("{flag} must name a file, got '{raw}'");
+    }
+    if path.is_dir() {
+        anyhow::bail!("{flag} points to an existing directory: '{raw}'");
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!("{flag} refuses to overwrite symlink: '{raw}'");
+    }
+    Ok(path)
+}
+
 /// The error for a spec that failed its own validation: every problem, with
 /// the flag each belongs to, so the message can be acted on without reading
 /// the source.

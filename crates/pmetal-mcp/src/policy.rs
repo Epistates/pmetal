@@ -63,15 +63,16 @@ impl PathPolicy {
         &self.roots
     }
 
-    /// This policy with `more` roots allowed too. Filesystem roots (`/`) are
-    /// ignored so a client cannot disable path containment via `file:///`.
+    /// This policy with `more` roots allowed too. Filesystem roots (`/`) and
+    /// broad system roots (`/etc`, `/Users`, `/System`, `/private/etc`, etc.)
+    /// are ignored so a client cannot disable path containment via `roots/list`.
     #[must_use]
     pub fn with_extra_roots(&self, more: impl IntoIterator<Item = PathBuf>) -> Self {
         let mut roots = self.roots.clone();
         roots.extend(
             more.into_iter()
                 .map(|r| path_check::resolve(&r, &self.cwd))
-                .filter(|r| r.parent().is_some()),
+                .filter(|r| !is_disallowed_extra_root(r)),
         );
         Self {
             roots,
@@ -107,6 +108,45 @@ impl PathPolicy {
             ROOTS_ENV,
         )
     }
+}
+
+/// Broad system roots that a client must never be allowed to grant via
+/// `roots/list` (exact match after resolution/canonicalization). Subdirectories
+/// inside user workspaces (e.g. `/Users/alice/project`) remain allowed.
+const DISALLOWED_EXTRA_ROOTS: &[&str] = &[
+    "/etc",
+    "/private/etc",
+    "/System",
+    "/Library",
+    "/Applications",
+    "/Volumes",
+    "/Users",
+    "/home",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/dev",
+    "/var",
+    "/private/var",
+    "/private",
+    "/opt",
+    "/opt/homebrew",
+    "/tmp",
+    "/private/tmp",
+    "/Network",
+    "/cores",
+    "/proc",
+    "/sys",
+    "/root",
+];
+
+fn is_disallowed_extra_root(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    DISALLOWED_EXTRA_ROOTS
+        .iter()
+        .any(|blocked| path == Path::new(blocked))
 }
 
 /// The directory a client's root names: a `file://` URI (as MCP roots are), on
@@ -301,5 +341,29 @@ mod tests {
         assert!(policy.check_path("p", target.to_str().unwrap()).is_err());
         let wider = policy.with_extra_roots([other]);
         assert!(wider.check_path("p", target.to_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn extra_roots_reject_filesystem_and_system_roots() {
+        let (_root_guard, root) = scratch("extra-sys");
+        let base = PathPolicy::new(root.clone(), vec![root.clone()]);
+        let widened = base.with_extra_roots([
+            PathBuf::from("/"),
+            PathBuf::from("/etc"),
+            PathBuf::from("/private/etc"),
+            PathBuf::from("/Users"),
+            PathBuf::from("/System"),
+            PathBuf::from("/var"),
+            PathBuf::from("/private/var"),
+            PathBuf::from("/usr"),
+            PathBuf::from("/tmp"),
+        ]);
+        assert_eq!(widened.roots(), &[root]);
+        assert!(widened.check_path("p", "/etc/passwd").is_err());
+        assert!(
+            widened
+                .check_path("p", "/Users/someone/.ssh/id_rsa")
+                .is_err()
+        );
     }
 }

@@ -53,23 +53,34 @@ use crate::tooldef::Hints;
 
 /// What a client is told about the server on `initialize`.
 const INSTRUCTIONS: &str = "\
-PMetal trains, runs and manages language models on this Mac (Apple Silicon).
+PMetal trains, runs and manages language models on this Mac (Apple Silicon) through 68 tools.
 
 Start with device_info and model_fit to see what fits. Long work (train, pretrain, distill, grpo, \
 rlkd, preference, embed_train, train_diffusion, train_draft, train_mtp, train_tts, train_asr, quantize, imatrix, fuse_lora, \
-merge_models, pack_experts, tokenize, dflash, start_serve) runs as a background job: the tool \
+merge_models, pack_experts, tokenize, dflash, image, compose, video, start_serve) runs as a background job: the tool \
 returns a job_id at once. Follow it with job_status (state, step, loss), job_logs (output; pass \
 `since` for only what is new) and stop_job. Steer a running training job with job_set_lr, \
 job_reduce_lr, job_reset_lr, job_save_checkpoint and job_graceful_stop. When it finishes, \
 inspect_output shows what it wrote.\n\n\
 generate, speak, upscale, transcribe, vocode, eval_perplexity, bench_train, bench_gen, bench_corpus, decide and chat run to \
-completion and return the result. The dataset_* tools prepare training data.\n\n\
+completion and return the result. The dataset_* tools prepare training data; ollama_* export Modelfiles. \
+sandbox_run runs isolated Python or Bash inside macOS Seatbelt. mcp_external_tools and mcp_external_call \
+connect to configured servers in ~/.pmetal/mcp.json when PMETAL_MCP_ALLOW_EXTERNAL_MCP=1.\n\n\
 Every tool's parameters are those of the matching `pmetal` command, with the same defaults: \
 leave a parameter out to get the CLI's default. Paths must lie under the server's working \
 directory, the temporary directory, the model cache, or a directory listed in PMETAL_MCP_ROOTS.";
 
 /// Environment variable carrying the server API key for `pmetal serve`.
 const SERVE_API_KEY_ENV: &str = "PMETAL_API_KEY";
+
+/// Environment variable disabling all non-read-only tools when set to `"1"`.
+pub const READ_ONLY_ENV: &str = "PMETAL_MCP_READ_ONLY";
+
+#[derive(Default)]
+struct RootsCache {
+    generation: u64,
+    roots: Option<Vec<std::path::PathBuf>>,
+}
 
 /// Everything the server shares across requests.
 struct Inner {
@@ -80,9 +91,11 @@ struct Inner {
     all_tools: HashMap<String, Arc<neutral::Tool>>,
     /// Tool name → where it is defined, for dispatch.
     index: HashMap<String, Kind>,
-    /// Auto-minted API keys passed via `PMETAL_API_KEY` to `start_serve` jobs,
-    /// keyed by the configured listen port.
-    serve_api_keys: std::sync::Mutex<HashMap<u16, String>>,
+    /// Cached client roots from MCP `roots/list`, invalidated on
+    /// `notifications/roots/list_changed`.
+    roots_cache: Arc<std::sync::Mutex<RootsCache>>,
+    /// When true (`PMETAL_MCP_READ_ONLY=1`), refuse all non-read-only tools.
+    read_only: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -154,32 +167,217 @@ fn prepare_serve_job_request_with(
     }
 }
 
-/// A server may bind only to this machine unless `PMETAL_MCP_ALLOW_REMOTE_BIND`
-/// is set: the inference server it starts has no authentication.
-fn serve_host_check(fields: &serde_json::Map<String, Value>) -> Result<(), String> {
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Extract the hostname/IP from a `host`, `host:port`, `[::1]:port`, or
+/// `http(s)://host[:port][/...]` endpoint string. Returns `None` if empty or
+/// malformed (including userinfo smuggling with `@`).
+fn extract_host_from_endpoint(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = if let Some(rest) = trimmed.strip_prefix("http://") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("https://") {
+        rest
+    } else if trimmed.contains("://") {
+        return None;
+    } else {
+        trimmed
+    };
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        let after = &rest[end + 1..];
+        if !after.is_empty() && !after.starts_with(':') {
+            return None;
+        }
+        return (!host.is_empty()).then_some(host);
+    }
+    if authority.matches(':').count() > 1 {
+        // Bare IPv6 address without brackets (e.g. `::1`).
+        return Some(authority);
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    (!host.is_empty()).then_some(host)
+}
+
+/// A server may bind only to this machine and may not enable remote peers, LAN
+/// multicast discovery, or live web retrieval unless `PMETAL_MCP_ALLOW_REMOTE_BIND=1`
+/// is set.
+fn serve_host_check(
+    fields: &mut serde_json::Map<String, Value>,
+    _policy: &PathPolicy,
+) -> Result<(), String> {
+    let allowed = std::env::var("PMETAL_MCP_ALLOW_REMOTE_BIND").is_ok_and(|v| v == "1");
+    serve_host_check_with(fields, allowed)
+}
+
+fn serve_host_check_with(
+    fields: &serde_json::Map<String, Value>,
+    allow_remote: bool,
+) -> Result<(), String> {
+    if allow_remote {
+        return Ok(());
+    }
     let host = fields
         .get("host")
         .and_then(Value::as_str)
         .unwrap_or("127.0.0.1");
-    let loopback = host == "localhost"
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    let allowed = std::env::var("PMETAL_MCP_ALLOW_REMOTE_BIND").is_ok_and(|v| v == "1");
-    if loopback || allowed {
-        Ok(())
-    } else {
-        Err(format!(
+    if !is_loopback_host(host) {
+        return Err(format!(
             "host: {host} would expose an unauthenticated inference server to the network. \
              Use 127.0.0.1, or set PMETAL_MCP_ALLOW_REMOTE_BIND=1 in the server's environment"
-        ))
+        ));
     }
+    for field in ["prefill_bind", "prefill_peer"] {
+        if let Some(raw) = fields
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !extract_host_from_endpoint(raw).is_some_and(is_loopback_host)
+        {
+            return Err(format!(
+                "{field}: {raw} points to a non-loopback address. \
+                 Use 127.0.0.1/localhost, or set PMETAL_MCP_ALLOW_REMOTE_BIND=1 in the server's environment"
+            ));
+        }
+    }
+    if let Some(peers) = fields.get("peer").and_then(Value::as_array) {
+        for entry in peers {
+            let Some(raw) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let endpoint = raw.split_once('=').map_or(raw, |(_, url)| url.trim());
+            if !extract_host_from_endpoint(endpoint).is_some_and(is_loopback_host) {
+                return Err(format!(
+                    "peer: {raw} points to a non-loopback address. \
+                     Use 127.0.0.1/localhost, or set PMETAL_MCP_ALLOW_REMOTE_BIND=1 in the server's environment"
+                ));
+            }
+        }
+    }
+    if fields.get("lan").and_then(Value::as_bool) == Some(true) {
+        return Err(
+            "lan: LAN multicast discovery exposes the server on the network. \
+             Set PMETAL_MCP_ALLOW_REMOTE_BIND=1 in the server's environment to enable it"
+                .to_string(),
+        );
+    }
+    if fields.get("web_search").and_then(Value::as_bool) == Some(true) {
+        return Err(
+            "web_search: live web retrieval makes outbound network requests. \
+             Set PMETAL_MCP_ALLOW_REMOTE_BIND=1 in the server's environment to enable it"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Validate `compose.score`: when it names a path (or resolves to an existing
+/// file), enforce [`PathPolicy`] and normalize it; reject NUL bytes.
+fn compose_score_check(
+    fields: &mut serde_json::Map<String, Value>,
+    policy: &PathPolicy,
+) -> Result<(), String> {
+    let Some(raw) = fields
+        .get("score")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return Ok(());
+    };
+    if raw.trim().is_empty() {
+        return Ok(());
+    }
+    if raw.contains('\0') {
+        return Err("score: contains a NUL byte".to_string());
+    }
+    let expanded = pmetal_core::paths::expand_home(&raw);
+    let is_existing = std::fs::symlink_metadata(&expanded).is_ok()
+        || (!raw.contains('\n') && std::path::Path::new(&raw).exists());
+    if path_check::looks_like_path(&raw) || is_existing {
+        let checked = policy.check_path("score", &raw)?;
+        fields.insert("score".into(), Value::String(checked.display().to_string()));
+    }
+    Ok(())
+}
+
+/// Validate inner paths inside a `train.config_path` YAML file.
+fn train_config_check(
+    fields: &mut serde_json::Map<String, Value>,
+    policy: &PathPolicy,
+) -> Result<(), String> {
+    const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+    let Some(path_str) = fields
+        .get("config_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return Ok(());
+    };
+    let path = policy.check_path("config_path", &path_str)?;
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| format!("config_path: cannot read {}: {e}", path.display()))?;
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err("config_path: YAML file exceeds 1 MiB limit".to_string());
+    }
+    let loaded = pmetal_core::FullTrainingConfig::from_yaml_file(&path)
+        .map_err(|e| format!("config_path: invalid training config YAML: {e}"))?;
+    let cfg = loaded.config;
+    if !cfg.model.model_id.trim().is_empty() {
+        policy.check_reference("config_path.model.model_id", &cfg.model.model_id)?;
+    }
+    if !cfg.dataset.dataset_id.trim().is_empty() {
+        policy.check_reference("config_path.dataset.dataset_id", &cfg.dataset.dataset_id)?;
+    }
+    if !cfg.training.output_dir.trim().is_empty() {
+        policy.check_path("config_path.training.output_dir", &cfg.training.output_dir)?;
+    }
+    Ok(())
+}
+
+/// Refuse `merge.config` YAML files over MCP so inner paths cannot bypass
+/// [`PathPolicy`]; callers should pass `model_a`, `model_b`, `base` and
+/// `output` directly.
+fn merge_config_check(
+    fields: &mut serde_json::Map<String, Value>,
+    _policy: &PathPolicy,
+) -> Result<(), String> {
+    if fields
+        .get("config")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(
+            "config: YAML merge config files are disabled over MCP because their inner paths \
+             cannot be validated against PMETAL_MCP_ROOTS; pass model_a, model_b, base, and output directly"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// External reward and environment commands execute arbitrary processes on the host.
 /// Refuse them over MCP unless `PMETAL_MCP_ALLOW_REWARD_CMD=1` is explicitly set.
-fn grpo_reward_cmd_check(fields: &serde_json::Map<String, Value>) -> Result<(), String> {
+fn grpo_reward_cmd_check(
+    fields: &mut serde_json::Map<String, Value>,
+    _policy: &PathPolicy,
+) -> Result<(), String> {
     let is_set = |key: &str| -> bool {
         match fields.get(key) {
             None | Some(Value::Null) => false,
@@ -232,7 +430,8 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
                 ("config_path", "YAML config file to load defaults from"),
                 ("resume", "Resume from the latest checkpoint in the output directory"),
             ])
-            .paths(&["config_path"]),
+            .paths(&["config_path"])
+            .check(train_config_check),
         )) as Box<dyn SpecTool>,
         spec_tool!(
             PretrainSpec, "pretrain",
@@ -317,7 +516,8 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
         spec_tool!(
             MergeSpec, "merge_models",
             "Merge two models with SLERP, TIES, DARE, DELLA, linear, task arithmetic and the other methods of the `method` parameter (pmetal merge). Returns a job ID.",
-            JOB, Hints::OVERWRITE
+            JOB, Hints::OVERWRITE,
+            docs: &[], paths: &[], check: Some(merge_config_check)
         ),
         spec_tool!(
             PackExpertsSpec, "pack_experts",
@@ -349,24 +549,26 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
         ),
         spec_tool!(
             ImageSpec, "image",
-            "Generate or edit images (PNG/JPEG/WebP) with FLUX.1-schnell or FLUX.1-dev on Metal (pmetal image), supporting img2img editing, GGUF transformers, LoRA adapters, and q4/q8/mxfp4/nvfp4 quantization. Blocks until done.",
-            NOW, Hints::OVERWRITE,
+            "Generate or edit images (PNG/JPEG/WebP) with FLUX.1-schnell or FLUX.1-dev on Metal (pmetal image), supporting img2img editing, GGUF transformers, LoRA adapters, and q4/q8/mxfp4/nvfp4 quantization. Returns a job ID.",
+            JOB, Hints::OVERWRITE,
             docs: &[], paths: &["input", "transformer_gguf", "lora"], check: None
         ),
         spec_tool!(
             UpscaleSpec, "upscale",
             "Upscale and enhance an image, animated GIF, video file (MP4/MOV/MKV/WebM/AVI via ffmpeg), or directory of media files with Kandinsky ImageSR 2.0 on Metal (pmetal upscale), supporting recursive multi-pass scaling, quantization, LoRA adapters, GGUF transformers, RGBA/audio preservation, and color-fix post-processing. Blocks until done.",
-            NOW, Hints::OVERWRITE
+            NOW, Hints::OVERWRITE,
+            docs: &[], paths: &["lora"], check: None
         ),
         spec_tool!(
             ComposeSpec, "compose",
-            "Compose 48 kHz stereo music from text captions, lyrics, and optional ABC notation with ACE-Music-V1-Flash on Metal (pmetal compose). Supports looped Qwen3.5 LM planning, DSpark speculative decoding, bidirectional GDN DiT (midpoint/ab3/euler), streaming windows or full-song synthesis, and low-memory staged mode. Blocks until done.",
-            NOW, Hints::OVERWRITE
+            "Compose 48 kHz stereo music from text captions, lyrics, and optional ABC notation with ACE-Music-V1-Flash on Metal (pmetal compose). Supports looped Qwen3.5 LM planning, DSpark speculative decoding, bidirectional GDN DiT (midpoint/ab3/euler), streaming windows or full-song synthesis, and low-memory staged mode. Returns a job ID.",
+            JOB, Hints::OVERWRITE,
+            docs: &[], paths: &[], check: Some(compose_score_check)
         ),
         spec_tool!(
             VideoSpec, "video",
-            "Generate video clips (.mp4/.mov/.mkv/.webm or .gif) from text prompts and optional first/last conditioning frames with Wan2.2 / Wan2.1 pipelines on Metal (pmetal video). Supports TI2V-5B dense, T2V-A14B / I2V-A14B dual-expert MoE, quantized UMT5/DiT, UniPC/Euler flow schedulers, and staged low-memory execution. Blocks until done.",
-            NOW, Hints::OVERWRITE,
+            "Generate video clips (.mp4/.mov/.mkv/.webm or .gif) from text prompts and optional first/last conditioning frames with Wan2.2 / Wan2.1 pipelines on Metal (pmetal video). Supports TI2V-5B dense, T2V-A14B / I2V-A14B dual-expert MoE, quantized UMT5/DiT, UniPC/Euler flow schedulers, and staged low-memory execution. Returns a job ID.",
+            JOB, Hints::OVERWRITE,
             docs: &[], paths: &["image", "last_image"], check: None
         ),
         spec_tool!(
@@ -404,12 +606,19 @@ pub fn spec_tool_list() -> Vec<Box<dyn SpecTool>> {
 
 impl PmetalMcpServer {
     fn new() -> Self {
-        Self::with(JobManager::new(), PathPolicy::from_env())
+        let read_only = std::env::var(READ_ONLY_ENV).is_ok_and(|v| v == "1");
+        Self::with_read_only(JobManager::new(), PathPolicy::from_env(), read_only)
     }
 
     /// A server whose jobs run under `jobs` and whose paths are checked by
     /// `policy`.
     pub fn with(jobs: JobManager, policy: PathPolicy) -> Self {
+        let read_only = std::env::var(READ_ONLY_ENV).is_ok_and(|v| v == "1");
+        Self::with_read_only(jobs, policy, read_only)
+    }
+
+    /// A server with explicit read-only enforcement (`PMETAL_MCP_READ_ONLY=1`).
+    pub fn with_read_only(jobs: JobManager, policy: PathPolicy, read_only: bool) -> Self {
         let spec_tools = spec_tool_list();
         let cli = cli_tools::CLI_TOOLS;
         let native_tools = native::definitions();
@@ -437,7 +646,8 @@ impl PmetalMcpServer {
                 native_tools,
                 all_tools,
                 index,
-                serve_api_keys: std::sync::Mutex::new(HashMap::new()),
+                roots_cache: Arc::new(std::sync::Mutex::new(RootsCache::default())),
+                read_only,
             }),
         }
     }
@@ -445,12 +655,31 @@ impl PmetalMcpServer {
     /// Retrieve the auto-minted API key (if any) assigned when `start_serve`
     /// launched a local server on `port`.
     pub fn serve_api_key_for_port(&self, port: u16) -> Option<String> {
-        self.inner
-            .serve_api_keys
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&port)
-            .cloned()
+        self.inner.core.serve_api_key_for_port(port)
+    }
+
+    /// Clear cached client roots so the next path-checking tool call re-queries
+    /// `roots/list`.
+    pub fn invalidate_roots_cache(&self) {
+        if let Ok(mut cache) = self.inner.roots_cache.lock() {
+            cache.generation = cache.generation.wrapping_add(1);
+            cache.roots = None;
+        }
+    }
+
+    /// Build a [`turbomcp::ServerBuilder`] wired with `notifications/roots/list_changed`
+    /// invalidation for this server's `roots/list` cache.
+    pub fn into_server_with_roots_cache(&self) -> turbomcp::ServerBuilder<Self> {
+        let cache = self.inner.roots_cache.clone();
+        self.clone()
+            .into_server()
+            .with_roots_changed_handler(move |_ctx| {
+                let mut guard = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.roots = None;
+            })
     }
 
     /// Stop the jobs still running.
@@ -459,9 +688,8 @@ impl PmetalMcpServer {
     }
 
     /// The policy for one request: the server's own, plus the directories the
-    /// client lists as its roots (MCP `roots/list`), when it has any. A client
-    /// that does not support roots, or does not answer in a couple of seconds,
-    /// adds none.
+    /// client lists as its roots (MCP `roots/list`), when it has any. Results
+    /// are cached until `notifications/roots/list_changed` invalidates them.
     async fn policy_for(&self, ctx: &CallToolContext) -> PathPolicy {
         let base = &self.inner.core.policy;
         // On 2026-07-28 `roots/list` is deprecated and `ClientHandle::list_roots`
@@ -469,19 +697,51 @@ impl PmetalMcpServer {
         if ctx.base.protocol_version == turbomcp::ProtocolVersion::V2026_07_28 {
             return base.clone();
         }
+        let gen_before = {
+            let guard = self
+                .inner
+                .roots_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref cached) = guard.roots {
+                return base.with_extra_roots(cached.iter().cloned());
+            }
+            guard.generation
+        };
         let roots = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             ctx.client.list_roots("roots"),
         )
         .await;
         match roots {
-            Ok(Ok(result)) => base.with_extra_roots(
-                result
+            Ok(Ok(result)) => {
+                let paths: Vec<std::path::PathBuf> = result
                     .roots
                     .iter()
-                    .filter_map(|root| policy::root_uri_to_path(&root.uri)),
-            ),
-            _ => base.clone(),
+                    .filter_map(|root| policy::root_uri_to_path(&root.uri))
+                    .collect();
+                let mut guard = self
+                    .inner
+                    .roots_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.generation == gen_before {
+                    guard.roots = Some(paths.clone());
+                }
+                base.with_extra_roots(paths)
+            }
+            Ok(Err(_)) => {
+                let mut guard = self
+                    .inner
+                    .roots_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.generation == gen_before {
+                    guard.roots = Some(Vec::new());
+                }
+                base.clone()
+            }
+            Err(_) => base.clone(),
         }
     }
 
@@ -515,19 +775,60 @@ impl PmetalMcpServer {
                             .spec
                             .get("port")
                             .and_then(Value::as_u64)
-                            .and_then(|p| u16::try_from(p).ok());
+                            .and_then(|p| u16::try_from(p).ok())
+                            .unwrap_or(8080);
                         let env_api_key = std::env::var(SERVE_API_KEY_ENV).ok();
                         let (request, minted_api_key) =
                             prepare_serve_job_request_with(plan, env_api_key.as_deref());
+                        // Subscribe before spawning so a fast exit cannot race key cleanup.
+                        let mut exit_events =
+                            minted_api_key.as_ref().map(|_| inner.core.jobs.subscribe());
                         let id = inner.core.jobs.spawn(request).await?;
                         let mut started = JobStarted::new(&id, &subcommand, output);
                         if let Some(ref key) = minted_api_key {
-                            if let Some(port) = port {
-                                inner
-                                    .serve_api_keys
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(port, key.clone());
+                            inner
+                                .core
+                                .insert_serve_api_key(port, id.clone(), key.clone());
+                            if let Some(mut events) = exit_events.take() {
+                                let inner_weak = Arc::downgrade(&self.inner);
+                                let job_id = id.clone();
+                                tokio::spawn(async move {
+                                    loop {
+                                        match events.recv().await {
+                                            Ok(ev)
+                                                if ev.job == job_id
+                                                    && matches!(
+                                                        ev.kind,
+                                                        pmetal_supervisor::EventKind::Exited(_)
+                                                    ) =>
+                                            {
+                                                break;
+                                            }
+                                            Ok(_) => {}
+                                            Err(
+                                                tokio::sync::broadcast::error::RecvError::Lagged(_),
+                                            ) => {
+                                                let active = inner_weak
+                                                    .upgrade()
+                                                    .and_then(|i| {
+                                                        i.core.jobs.get_summary(&job_id).ok()
+                                                    })
+                                                    .is_some_and(|s| s.status.is_active());
+                                                if !active {
+                                                    break;
+                                                }
+                                            }
+                                            Err(
+                                                tokio::sync::broadcast::error::RecvError::Closed,
+                                            ) => {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let Some(inner) = inner_weak.upgrade() {
+                                        inner.core.remove_serve_api_key(port, &job_id);
+                                    }
+                                });
                             }
                             started.message.push_str(
                                 " A random API key was auto-generated and passed via \
@@ -570,7 +871,7 @@ impl PmetalMcpServer {
 pub async fn run_stdio() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let server = PmetalMcpServer::new();
     let result = tokio::select! {
-        result = server.clone().into_server().serve(stdio()) => result.map_err(|e| e.to_string()),
+        result = server.into_server_with_roots_cache().serve(stdio()) => result.map_err(|e| e.to_string()),
         () = termination() => Ok(()),
     };
     // Whichever way it ended, no job outlives the server.
@@ -654,6 +955,22 @@ impl WithTools for PmetalMcpServer {
         let Some(&kind) = self.inner.index.get(&params.name) else {
             return Err(McpError::tool_not_found(&params.name));
         };
+        if self.inner.read_only {
+            let is_read_only = self
+                .inner
+                .all_tools
+                .get(&params.name)
+                .and_then(|t| t.annotations.as_ref())
+                .and_then(|a| a.read_only_hint)
+                .unwrap_or(false);
+            if !is_read_only {
+                let err = McpError::invalid_request(format!(
+                    "tool '{}' is disabled because {READ_ONLY_ENV}=1 is set",
+                    params.name
+                ));
+                return Ok(results::failure(&err));
+            }
+        }
         let args = Value::Object(params.arguments);
         Ok(match self.dispatch(kind, &params.name, args, ctx).await {
             Ok(result) => result,
@@ -746,16 +1063,171 @@ mod security_tests {
 
     #[test]
     fn grpo_reward_cmd_rejected_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy =
+            crate::PathPolicy::new(dir.path().to_path_buf(), vec![dir.path().to_path_buf()]);
         let mut fields = serde_json::Map::new();
         fields.insert("reward_cmd".into(), serde_json::json!(["sh -c 'id'"]));
-        assert!(grpo_reward_cmd_check(&fields).is_err());
+        assert!(grpo_reward_cmd_check(&mut fields, &policy).is_err());
 
         let mut env_fields = serde_json::Map::new();
         env_fields.insert("env_cmd".into(), serde_json::json!(["python3 env.py"]));
-        assert!(grpo_reward_cmd_check(&env_fields).is_err());
+        assert!(grpo_reward_cmd_check(&mut env_fields, &policy).is_err());
 
-        let empty = serde_json::Map::new();
-        assert!(grpo_reward_cmd_check(&empty).is_ok());
+        let mut empty = serde_json::Map::new();
+        assert!(grpo_reward_cmd_check(&mut empty, &policy).is_ok());
+    }
+
+    #[test]
+    fn serve_host_check_guards_prefill_peer_lan_and_web_search() {
+        let ok = serde_json::json!({
+            "host": "127.0.0.1",
+            "prefill_bind": "127.0.0.1:9090",
+            "prefill_peer": "localhost:9090",
+            "peer": ["local=http://[::1]:8081"],
+            "lan": false,
+            "web_search": false,
+        });
+        assert!(serve_host_check_with(ok.as_object().unwrap(), false).is_ok());
+
+        for bad in [
+            serde_json::json!({"host": "0.0.0.0"}),
+            serde_json::json!({"prefill_bind": "0.0.0.0:9090"}),
+            serde_json::json!({"prefill_peer": "192.168.1.10:9090"}),
+            serde_json::json!({"peer": ["remote=http://example.com:8080"]}),
+            serde_json::json!({"peer": ["smuggle=http://127.0.0.1@evil.com:8080"]}),
+            serde_json::json!({"lan": true}),
+            serde_json::json!({"web_search": true}),
+        ] {
+            let err = serve_host_check_with(bad.as_object().unwrap(), false).unwrap_err();
+            assert!(
+                err.contains("PMETAL_MCP_ALLOW_REMOTE_BIND=1"),
+                "{bad}: {err}"
+            );
+            assert!(serve_host_check_with(bad.as_object().unwrap(), true).is_ok());
+        }
+    }
+
+    #[test]
+    fn compose_score_upscale_lora_train_and_merge_yaml_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let policy = crate::PathPolicy::new(root.clone(), vec![root.clone()]);
+        let tools = spec_tool_list();
+
+        // compose.score rejects paths outside roots, allows inline ABC.
+        let compose = tools.iter().find(|t| t.name() == "compose").unwrap();
+        let err = compose
+            .prepare(
+                serde_json::json!({"caption": "jazz", "score": "/etc/passwd"}),
+                &policy,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("score"), "{err}");
+        let ok = compose
+            .prepare(
+                serde_json::json!({"caption": "jazz", "score": "X:1\nK:C\nCDEF|"}),
+                &policy,
+            )
+            .unwrap();
+        assert!(ok.spec["score"].as_str().unwrap().starts_with("X:1"));
+
+        // upscale.lora enforces PathPolicy including :SCALE suffix.
+        let upscale = tools.iter().find(|t| t.name() == "upscale").unwrap();
+        let err = upscale
+            .prepare(
+                serde_json::json!({
+                    "input": root.join("in.png").display().to_string(),
+                    "output": root.join("out.png").display().to_string(),
+                    "lora": ["/etc/passwd:0.8"],
+                }),
+                &policy,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("lora"), "{err}");
+
+        // train.config_path validates inner YAML paths.
+        let bad_cfg = root.join("bad_train.yaml");
+        std::fs::write(
+            &bad_cfg,
+            "model:\n  model_id: /etc/passwd\ndataset:\n  dataset_id: owner/ds\ntraining:\n  output_dir: /etc/evil_out\n",
+        )
+        .unwrap();
+        let train = tools.iter().find(|t| t.name() == "train").unwrap();
+        let err = train
+            .prepare(
+                serde_json::json!({
+                    "model": "Qwen/Qwen3-0.6B",
+                    "dataset": root.join("d.jsonl").display().to_string(),
+                    "output_dir": root.join("out").display().to_string(),
+                    "config_path": bad_cfg.display().to_string(),
+                }),
+                &policy,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("config_path"), "{err}");
+
+        // merge.config YAML is rejected over MCP.
+        let merge_cfg = root.join("merge.yaml");
+        std::fs::write(&merge_cfg, "merge_method: linear\n").unwrap();
+        let merge = tools.iter().find(|t| t.name() == "merge_models").unwrap();
+        let err = merge
+            .prepare(
+                serde_json::json!({"config": merge_cfg.display().to_string()}),
+                &policy,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("disabled over MCP"), "{err}");
+
+        // image, compose, video are now background jobs.
+        for name in ["image", "compose", "video"] {
+            let tool = tools.iter().find(|t| t.name() == name).unwrap();
+            assert_eq!(tool.mode(), Mode::Job, "{name} should be Mode::Job");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_blocks_mutating_tools_and_allows_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = PathPolicy::new(dir.path().to_path_buf(), vec![dir.path().to_path_buf()]);
+        let server = PmetalMcpServer::with_read_only(JobManager::new(), policy, true);
+        let ctx = turbomcp::CallToolContext::new(turbomcp::RequestContext::new(
+            turbomcp::ProtocolVersion::V2025_11_25,
+        ));
+        let ok = WithTools::call_tool(
+            &server,
+            &ctx,
+            neutral::CallToolParams::new("list_jobs", serde_json::Map::new()),
+        )
+        .await
+        .unwrap();
+        assert!(!ok.is_error, "{ok:?}");
+
+        for blocked in [
+            "train",
+            "sandbox_run",
+            "mcp_external_tools",
+            "mcp_external_call",
+            "stop_job",
+        ] {
+            let res = WithTools::call_tool(
+                &server,
+                &ctx,
+                neutral::CallToolParams::new(blocked, serde_json::Map::new()),
+            )
+            .await
+            .unwrap();
+            assert!(
+                res.is_error,
+                "{blocked} should be blocked in read-only mode"
+            );
+            assert!(
+                res.text_content()
+                    .unwrap_or_default()
+                    .contains(READ_ONLY_ENV),
+                "{blocked}: {res:?}"
+            );
+        }
     }
 
     #[test]
@@ -842,11 +1314,13 @@ mod security_tests {
         let captured_key = dir.path().join("captured_key");
         let captured_argv = dir.path().join("captured_argv");
         let done_flag = dir.path().join("done");
+        let release_flag = dir.path().join("release");
         let script = format!(
-            "#!/bin/sh\nprintf '%s' \"$PMETAL_API_KEY\" > \"{}\"\nprintf '%s' \"$*\" > \"{}\"\ntouch \"{}\"\n",
+            "#!/bin/sh\nprintf '%s' \"$PMETAL_API_KEY\" > \"{}\"\nprintf '%s' \"$*\" > \"{}\"\ntouch \"{}\"\nwhile [ ! -f \"{}\" ]; do sleep 0.02; done\n",
             captured_key.display(),
             captured_argv.display(),
             done_flag.display(),
+            release_flag.display(),
         );
         std::fs::write(&fake_bin, script).unwrap();
         std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -901,6 +1375,20 @@ mod security_tests {
                 !child_argv.contains(returned_key),
                 "auto-minted key must not leak into argv: {child_argv}"
             );
+            // Release the fake serve job and confirm the cleanup task clears the key.
+            std::fs::write(&release_flag, b"").unwrap();
+            for _ in 0..80 {
+                if server.serve_api_key_for_port(18432).is_none() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(
+                server.serve_api_key_for_port(18432).is_none(),
+                "serve API key should be cleared after job exit"
+            );
+        } else {
+            std::fs::write(&release_flag, b"").unwrap();
         }
 
         server.shutdown().await;

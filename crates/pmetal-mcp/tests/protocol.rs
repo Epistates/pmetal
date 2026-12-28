@@ -27,7 +27,19 @@ async fn initialize_names_the_crate_version_and_says_how_to_use_the_server() {
     // Not a literal that drifts from the release.
     assert_eq!(result["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
     let instructions = result["instructions"].as_str().expect("instructions");
-    for must_mention in ["job_status", "job_logs", "stop_job", "PMETAL_MCP_ROOTS"] {
+    for must_mention in [
+        "68 tools",
+        "job_status",
+        "job_logs",
+        "stop_job",
+        "image",
+        "compose",
+        "video",
+        "sandbox_run",
+        "mcp_external_tools",
+        "mcp_external_call",
+        "PMETAL_MCP_ROOTS",
+    ] {
         assert!(instructions.contains(must_mention), "{must_mention}");
     }
     let caps = &result["capabilities"];

@@ -70,6 +70,15 @@ pub enum AppMsg {
     },
     /// Hugging Face Hub search failed.
     HfSearchError { message: String },
+    /// Warm local chat server finished health probing.
+    WarmChatReady { session_id: u64, ok: bool },
+    /// Streamed token delta from the warm local chat server.
+    WarmChatDelta { session_id: u64, text: String },
+    /// Warm local chat request ended (with optional error).
+    WarmChatDone {
+        session_id: u64,
+        error: Option<String>,
+    },
 }
 
 /// Merges terminal input, ticks, signals and background messages into one
