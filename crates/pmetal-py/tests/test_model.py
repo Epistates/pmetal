@@ -524,19 +524,27 @@ int check_preserves(dtor_fn dtor, void *cap, set_err_fn set_err, occ_fn occ, cle
 def test_prefix_cache_exact_repeated_prompts_match_uncached(tiny_model):
     with pmetal.Model.load(tiny_model, prefix_cache=False) as plain:
         expected_long = plain.generate("the cat", max_tokens=8, temperature=0.0)
+        expected_long_16 = plain.generate("the cat", max_tokens=16, temperature=0.0)
+        expected_long_4 = plain.generate("the cat", max_tokens=4, temperature=0.0)
         expected_short = plain.generate("ab", max_tokens=8, temperature=0.0)
+        expected_ext = plain.generate("the dog", max_tokens=12, temperature=0.0)
 
     with pmetal.Model.load(tiny_model, prefix_cache=True) as cached:
         assert cached.generate("the cat", max_tokens=8, temperature=0.0) == expected_long
         # Exact repeat hits the prefix cache (leaving 1 token to prefill).
         assert cached.generate("the cat", max_tokens=8, temperature=0.0) == expected_long
+        # Changing max_tokens across calls must keep the prefix cache key stable
+        # (no false miss or KVCacheConfig max_seq_len mismatch).
+        assert cached.generate("the cat", max_tokens=16, temperature=0.0) == expected_long_16
+        assert cached.generate("the cat", max_tokens=4, temperature=0.0) == expected_long_4
         # Short 2-token exact repeat also hits cleanly.
         assert cached.generate("ab", max_tokens=8, temperature=0.0) == expected_short
         assert cached.generate("ab", max_tokens=8, temperature=0.0) == expected_short
-        # Divergent prompt sharing a prefix matches uncached as well.
-        with pmetal.Model.load(tiny_model, prefix_cache=False) as plain2:
-            expected_ext = plain2.generate("the dog", max_tokens=8, temperature=0.0)
-        assert cached.generate("the dog", max_tokens=8, temperature=0.0) == expected_ext
+        # Divergent prompt sharing a prefix with a different max_tokens matches uncached.
+        assert cached.generate("the dog", max_tokens=12, temperature=0.0) == expected_ext
+        # Request exceeding max_position_embeddings bypasses prefix cache cleanly.
+        over = cached.generate("the cat", max_tokens=260, temperature=0.0)
+        assert isinstance(over, str)
 
 
 @pytest.mark.real_model

@@ -8,9 +8,9 @@ pub use model::WhisperModel;
 
 use std::path::Path;
 
+use pmetal_data::Tokenizer;
 use pmetal_models::loader::load_weights;
 use pmetal_runtime::compat::{Array, Dtype, nn, ops, random};
-use tokenizers_legacy::Tokenizer;
 
 use super::WordTiming;
 use super::features::{LogMel, SAMPLE_RATE};
@@ -290,7 +290,7 @@ impl WhisperAsr {
     }
 
     fn special_token_id(&self, token: &str) -> Option<u32> {
-        self.tokenizer.as_ref()?.token_to_id(token)
+        self.tokenizer.as_ref()?.inner().token_to_id(token)
     }
 
     fn build_prompt_tokens(&self, options: &TranscribeOptions, with_timestamps: bool) -> Vec<i32> {
@@ -481,7 +481,7 @@ impl WhisperAsr {
             let text = self
                 .tokenizer
                 .as_ref()
-                .and_then(|tok| tok.decode(&text_tokens, true).ok())
+                .and_then(|tok| tok.decode(&text_tokens).ok())
                 .unwrap_or_default();
             let ratio = compression_ratio(&text);
             let ok = ratio <= COMPRESSION_RATIO_THRESHOLD && out.avg_logprob >= LOGPROB_THRESHOLD;
@@ -574,7 +574,7 @@ impl WhisperAsr {
                 .collect();
             let text_tokens: Vec<u32> = text_token_positions.iter().map(|&(_, id)| id).collect();
             let piece = if let Some(ref tok) = self.tokenizer {
-                tok.decode(&text_tokens, true)
+                tok.decode(&text_tokens)
                     .map_err(|e| SpeechError::Tokenizer(e.to_string()))?
             } else {
                 String::new()
@@ -592,7 +592,7 @@ impl WhisperAsr {
                                 match (cur_start, span_tokens.is_empty()) {
                                     (Some(st), false) if t >= st => {
                                         let seg_text = tok
-                                            .decode(&span_tokens, true)
+                                            .decode(&span_tokens)
                                             .map_err(|e| SpeechError::Tokenizer(e.to_string()))?;
                                         let words: Vec<&str> =
                                             seg_text.split_whitespace().collect();
@@ -1060,5 +1060,203 @@ mod tests {
             align_words_with_cross_attention(&["a", "b"], Some(&[row0, row1]), 0.0, 0.2, 0.02);
         assert_eq!(method, AlignmentMethod::CrossAttentionDtw);
         assert_eq!(timings.len(), 2);
+    }
+
+    fn tiny_whisper_model() -> WhisperModel {
+        let cfg = WhisperConfig {
+            vocab_size: 32,
+            num_mel_bins: 16,
+            d_model: 8,
+            encoder_layers: 1,
+            encoder_attention_heads: 2,
+            encoder_ffn_dim: 16,
+            decoder_layers: 1,
+            decoder_attention_heads: 2,
+            decoder_ffn_dim: 16,
+            max_source_positions: 32,
+            max_target_positions: 16,
+            decoder_start_token_id: 1,
+            eos_token_id: 2,
+            suppress_tokens: Vec::new(),
+        };
+        let d = cfg.d_model as i32;
+        let ff = cfg.encoder_ffn_dim as i32;
+        let v = cfg.vocab_size as i32;
+        let mut t = HashMap::new();
+        t.insert(
+            "model.encoder.conv1.weight".into(),
+            Array::ones(&[d, cfg.num_mel_bins as i32, 3], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.encoder.conv1.bias".into(),
+            Array::zeros(&[d], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.encoder.conv2.weight".into(),
+            Array::ones(&[d, d, 3], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.encoder.conv2.bias".into(),
+            Array::zeros(&[d], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.encoder.layer_norm.weight".into(),
+            Array::ones(&[d], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.encoder.layer_norm.bias".into(),
+            Array::zeros(&[d], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.decoder.embed_tokens.weight".into(),
+            Array::ones(&[v, d], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.decoder.embed_positions.weight".into(),
+            Array::zeros(
+                &[cfg.max_target_positions as i32, d],
+                Dtype::Float32.as_i32(),
+            ),
+        );
+        t.insert(
+            "model.decoder.layer_norm.weight".into(),
+            Array::ones(&[d], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.decoder.layer_norm.bias".into(),
+            Array::zeros(&[d], Dtype::Float32.as_i32()),
+        );
+        let add_ln = |t: &mut HashMap<String, Array>, k: &str| {
+            t.insert(
+                format!("{k}.weight"),
+                Array::ones(&[d], Dtype::Float32.as_i32()),
+            );
+            t.insert(
+                format!("{k}.bias"),
+                Array::zeros(&[d], Dtype::Float32.as_i32()),
+            );
+        };
+        let add_attn = |t: &mut HashMap<String, Array>, k: &str| {
+            for p in ["q_proj", "v_proj", "out_proj"] {
+                t.insert(
+                    format!("{k}.{p}.weight"),
+                    Array::ones(&[d, d], Dtype::Float32.as_i32()),
+                );
+                t.insert(
+                    format!("{k}.{p}.bias"),
+                    Array::zeros(&[d], Dtype::Float32.as_i32()),
+                );
+            }
+            t.insert(
+                format!("{k}.k_proj.weight"),
+                Array::ones(&[d, d], Dtype::Float32.as_i32()),
+            );
+        };
+        add_ln(&mut t, "model.encoder.layers.0.self_attn_layer_norm");
+        add_attn(&mut t, "model.encoder.layers.0.self_attn");
+        add_ln(&mut t, "model.encoder.layers.0.final_layer_norm");
+        t.insert(
+            "model.encoder.layers.0.fc1.weight".into(),
+            Array::ones(&[ff, d], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.encoder.layers.0.fc1.bias".into(),
+            Array::zeros(&[ff], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.encoder.layers.0.fc2.weight".into(),
+            Array::ones(&[d, ff], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.encoder.layers.0.fc2.bias".into(),
+            Array::zeros(&[d], Dtype::Float32.as_i32()),
+        );
+        add_ln(&mut t, "model.decoder.layers.0.self_attn_layer_norm");
+        add_attn(&mut t, "model.decoder.layers.0.self_attn");
+        add_ln(&mut t, "model.decoder.layers.0.encoder_attn_layer_norm");
+        add_attn(&mut t, "model.decoder.layers.0.encoder_attn");
+        add_ln(&mut t, "model.decoder.layers.0.final_layer_norm");
+        t.insert(
+            "model.decoder.layers.0.fc1.weight".into(),
+            Array::ones(&[ff, d], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.decoder.layers.0.fc1.bias".into(),
+            Array::zeros(&[ff], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.decoder.layers.0.fc2.weight".into(),
+            Array::ones(&[d, ff], Dtype::Float32.as_i32()),
+        );
+        t.insert(
+            "model.decoder.layers.0.fc2.bias".into(),
+            Array::zeros(&[d], Dtype::Float32.as_i32()),
+        );
+        WhisperModel::from_tensors(cfg, t, Dtype::Float32).unwrap()
+    }
+
+    fn tiny_whisper_tokenizer() -> Tokenizer {
+        let json = serde_json::json!({
+            "version": "1.0",
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<unk>": 0,
+                    "<|startoftranscript|>": 1,
+                    "<|endoftext|>": 2,
+                    "hello": 3,
+                    "world": 4,
+                    "<|en|>": 5,
+                    "<|transcribe|>": 6,
+                    "<|notimestamps|>": 7,
+                    "<|0.00|>": 8,
+                    "<|1.00|>": 9
+                },
+                "unk_token": "<unk>"
+            },
+            "pre_tokenizer": { "type": "Whitespace" }
+        });
+        Tokenizer::from_bytes(json.to_string().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn whisper_asr_uses_pmetal_data_tokenizer_for_prompts_and_decode() {
+        let asr =
+            WhisperAsr::from_model(tiny_whisper_model(), Some(tiny_whisper_tokenizer())).unwrap();
+        let opts = TranscribeOptions {
+            language: Some(" EN ".to_string()),
+            ..TranscribeOptions::default()
+        };
+        assert_eq!(asr.build_prompt_tokens(&opts, false), vec![1, 5, 6, 7]);
+        assert_eq!(asr.build_prompt_tokens(&opts, true), vec![1, 5, 6]);
+        assert_eq!(asr.special_token_id("<|0.00|>"), Some(8));
+        assert_eq!(asr.special_token_id("<|missing|>"), None);
+        let decoded = asr.tokenizer.as_ref().unwrap().decode(&[3, 4]).unwrap();
+        assert_eq!(decoded, "hello world");
+    }
+
+    #[test]
+    fn whisper_asr_empty_audio_returns_empty_transcription_and_fallback() {
+        let mut asr =
+            WhisperAsr::from_model(tiny_whisper_model(), Some(tiny_whisper_tokenizer())).unwrap();
+        let opts = TranscribeOptions {
+            language: Some("en".to_string()),
+            ..TranscribeOptions::default()
+        };
+        let (tr, words, method) = asr.transcribe_timed_with_method(&[], &opts).unwrap();
+        assert!(tr.text.is_empty());
+        assert_eq!(tr.language.as_deref(), Some("en"));
+        assert!(words.is_empty());
+        assert_eq!(method, AlignmentMethod::UniformChunkFallback);
+    }
+
+    #[test]
+    fn whisper_dtw_and_compression_ratio_handle_empty_inputs() {
+        assert!(dtw_monotonic_alignment(&[]).is_empty());
+        assert!(dtw_monotonic_alignment(&[vec![]]).is_empty());
+        let (words, method) = align_words_with_cross_attention(&[], None, 0.0, 1.0, 0.02);
+        assert!(words.is_empty());
+        assert_eq!(method, AlignmentMethod::UniformChunkFallback);
+        assert!((compression_ratio("") - 1.0).abs() < 1e-6);
     }
 }

@@ -125,3 +125,54 @@ fn real_weights_baked_and_diffusers_x1_parity() {
         "baked vs q8 parity too low: {baked_vs_q8:.2} dB"
     );
 }
+
+#[test]
+#[ignore = "requires PMETAL_FLUX_DIR"]
+fn real_weights_flux_shape_finiteness_and_determinism() {
+    let dir = std::env::var_os("PMETAL_FLUX_DIR")
+        .map(PathBuf::from)
+        .expect("PMETAL_FLUX_DIR must be set to a local FLUX Diffusers snapshot");
+    assert!(dir.is_dir(), "FLUX snapshot missing: {}", dir.display());
+
+    let pipe = pmetal_image::FluxPipeline::from_dir(&dir, QuantizationMode::None, None, &[])
+        .expect("load FluxPipeline");
+    let opts = pmetal_image::FluxGenerationOptions {
+        width: 256,
+        height: 256,
+        num_inference_steps: 2,
+        guidance_scale: 0.0,
+        seed: 7,
+    };
+    let a = pipe
+        .generate("a minimalist ceramic vase", &opts)
+        .expect("run 1");
+    let b = pipe
+        .generate("a minimalist ceramic vase", &opts)
+        .expect("run 2");
+    assert_eq!(a.dimensions(), (256, 256));
+    assert_eq!(b.dimensions(), (256, 256));
+    let psnr = psnr_db(&a, &b);
+    eprintln!(
+        "[flux] {}x{}, determinism PSNR={psnr:.2} dB",
+        a.width(),
+        a.height()
+    );
+    assert!(
+        psnr > 45.0,
+        "FLUX output not deterministic: PSNR={psnr:.2} dB"
+    );
+
+    if let Some(ref_path) = std::env::var_os("PMETAL_FLUX_REF_PNG").map(PathBuf::from) {
+        let reference = ImageReader::open(&ref_path)
+            .expect("open PMETAL_FLUX_REF_PNG")
+            .decode()
+            .expect("decode PMETAL_FLUX_REF_PNG")
+            .to_rgb8();
+        let ref_psnr = psnr_db(&a, &reference);
+        eprintln!("[flux] vs reference PSNR={ref_psnr:.2} dB");
+        assert!(
+            ref_psnr > 20.0,
+            "FLUX reference parity too low: {ref_psnr:.2} dB"
+        );
+    }
+}
