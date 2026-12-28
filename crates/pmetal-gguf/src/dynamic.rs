@@ -125,6 +125,33 @@ impl Default for KlCalibrationConfig {
     }
 }
 
+impl KlCalibrationConfig {
+    /// Configuration whose candidate ladder spans K-quants and all IQ1–IQ4
+    /// codebook formats, ordered from highest to lowest quality.
+    pub fn with_iq_candidates() -> Self {
+        Self {
+            candidates: vec![
+                GgmlType::Q8K,
+                GgmlType::Q6K,
+                GgmlType::Q5K,
+                GgmlType::Q4K,
+                GgmlType::Iq4Xs,
+                GgmlType::Iq3S,
+                GgmlType::Iq3Xxs,
+                GgmlType::Iq2S,
+                GgmlType::Iq2Xs,
+                GgmlType::Iq2Xxs,
+                GgmlType::Iq1M,
+                GgmlType::Iq1S,
+            ],
+            kl_threshold: 0.01,
+            target_bpw: None,
+            fallback_type: GgmlType::Q8K,
+            sample_size: 0,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // KL-divergence (quality-loss) metric
 // ---------------------------------------------------------------------------
@@ -1251,6 +1278,58 @@ mod tests {
         assert_eq!(bits_per_element(GgmlType::Q8_0), 8.5);
         assert_eq!(bits_per_element(GgmlType::F16), 16.0);
         assert_eq!(bits_per_element(GgmlType::Iq4Xs), 4.25);
+        assert_eq!(bits_per_element(GgmlType::Iq3S), 3.4375);
+        assert_eq!(bits_per_element(GgmlType::Iq3Xxs), 3.0625);
+        assert_eq!(bits_per_element(GgmlType::Iq2S), 2.5625);
+        assert_eq!(bits_per_element(GgmlType::Iq2Xs), 2.3125);
+        assert_eq!(bits_per_element(GgmlType::Iq2Xxs), 2.0625);
+        assert_eq!(bits_per_element(GgmlType::Iq1M), 1.75);
+        assert_eq!(bits_per_element(GgmlType::Iq1S), 1.5625);
+    }
+
+    #[test]
+    fn iq_candidate_calibration_and_bpw_budget() {
+        let config = DynamicQuantizationConfig::default();
+        let quantizer = DynamicQuantizer::new(config, None);
+        let mut kl_config = KlCalibrationConfig::with_iq_candidates();
+        kl_config.kl_threshold = 0.5;
+        kl_config.target_bpw = Some(2.6);
+
+        let w0 = weight_like(1024, 0x1111_2222_3333_4444);
+        let w1 = weight_like(1024, 0x5555_6666_7777_8888);
+        let tensors = vec![
+            (
+                "model.layers.0.mlp.gate_proj.weight".to_string(),
+                w0,
+                vec![4i32, 256],
+            ),
+            (
+                "model.layers.0.mlp.up_proj.weight".to_string(),
+                w1,
+                vec![4i32, 256],
+            ),
+        ];
+        let map = quantizer.calibrate_all(&tensors, &kl_config);
+        for (name, cal) in &map {
+            assert_eq!(
+                cal.all_scores.len(),
+                kl_config.candidates.len(),
+                "{name}: all IQ candidates should be evaluated"
+            );
+            assert!(cal.kl_score.is_finite(), "{name}: non-finite score");
+        }
+        let summary = quantizer.summarize_calibration(
+            &map,
+            &[
+                ("model.layers.0.mlp.gate_proj.weight".to_string(), 1024),
+                ("model.layers.0.mlp.up_proj.weight".to_string(), 1024),
+            ],
+        );
+        assert!(
+            summary.estimated_bpw <= 2.6 + 1e-4,
+            "BPW budget not met: {}",
+            summary.estimated_bpw
+        );
     }
 
     fn weight_like(n: usize, seed: u64) -> Vec<f32> {

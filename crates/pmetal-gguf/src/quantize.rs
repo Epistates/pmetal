@@ -118,6 +118,13 @@ pub fn uses_importance(dtype: GgmlType) -> bool {
             | GgmlType::Q4K
             | GgmlType::Q5K
             | GgmlType::Q6K
+            | GgmlType::Iq1S
+            | GgmlType::Iq1M
+            | GgmlType::Iq2Xxs
+            | GgmlType::Iq2Xs
+            | GgmlType::Iq2S
+            | GgmlType::Iq3Xxs
+            | GgmlType::Iq3S
             | GgmlType::Iq4Nl
             | GgmlType::Iq4Xs
     )
@@ -298,6 +305,13 @@ fn row_quantizer(dtype: GgmlType) -> Option<(usize, usize, RowFn)> {
         GgmlType::Q5K => kq::quantize_q5_k,
         GgmlType::Q6K => kq::quantize_q6_k,
         GgmlType::Q8K => kq::quantize_q8_k,
+        GgmlType::Iq1S => crate::iq_encode::quantize_iq1_s,
+        GgmlType::Iq1M => crate::iq_encode::quantize_iq1_m,
+        GgmlType::Iq2Xxs => crate::iq_encode::quantize_iq2_xxs,
+        GgmlType::Iq2Xs => crate::iq_encode::quantize_iq2_xs,
+        GgmlType::Iq2S => crate::iq_encode::quantize_iq2_s,
+        GgmlType::Iq3Xxs => crate::iq_encode::quantize_iq3_xxs,
+        GgmlType::Iq3S => crate::iq_encode::quantize_iq3_s,
         GgmlType::Iq4Nl => crate::iq_quants::quantize_iq4_nl,
         GgmlType::Iq4Xs => crate::iq_quants::quantize_iq4_xs,
         _ => return None,
@@ -894,17 +908,23 @@ mod tests {
 
     #[test]
     fn unsupported_types_are_errors() {
-        for t in [
-            GgmlType::Iq2Xxs,
-            GgmlType::Iq1S,
-            GgmlType::Q4_0_4_4,
-            GgmlType::I8,
-        ] {
+        for t in [GgmlType::Q4_0_4_4, GgmlType::I8] {
             assert!(quantize(&[0.0; 256], t).is_err(), "{t:?}");
             assert!(!can_quantize(t), "{t:?}");
         }
-        assert!(can_quantize(GgmlType::Q4K));
-        assert!(can_quantize(GgmlType::F16));
+        for t in [
+            GgmlType::Q4K,
+            GgmlType::F16,
+            GgmlType::Iq1S,
+            GgmlType::Iq1M,
+            GgmlType::Iq2Xxs,
+            GgmlType::Iq2Xs,
+            GgmlType::Iq2S,
+            GgmlType::Iq3Xxs,
+            GgmlType::Iq3S,
+        ] {
+            assert!(can_quantize(t), "{t:?}");
+        }
     }
 
     #[test]
@@ -923,6 +943,13 @@ mod tests {
             GgmlType::Q8K,
             GgmlType::Iq4Nl,
             GgmlType::Iq4Xs,
+            GgmlType::Iq1S,
+            GgmlType::Iq1M,
+            GgmlType::Iq2Xxs,
+            GgmlType::Iq2Xs,
+            GgmlType::Iq2S,
+            GgmlType::Iq3Xxs,
+            GgmlType::Iq3S,
             GgmlType::Tq2_0,
             GgmlType::Mxfp4,
             GgmlType::Nvfp4,
@@ -994,6 +1021,13 @@ mod tests {
             GgmlType::Q6K,
             GgmlType::Iq4Nl,
             GgmlType::Iq4Xs,
+            GgmlType::Iq1S,
+            GgmlType::Iq1M,
+            GgmlType::Iq2Xxs,
+            GgmlType::Iq2Xs,
+            GgmlType::Iq2S,
+            GgmlType::Iq3Xxs,
+            GgmlType::Iq3S,
         ] {
             let plain = quantize_tensor(&data, dtype, n, None).unwrap();
             let weighted = quantize_tensor(&data, dtype, n, Some(&importance)).unwrap();
@@ -1057,6 +1091,13 @@ mod tests {
             GgmlType::Q8K,
             GgmlType::Iq4Nl,
             GgmlType::Iq4Xs,
+            GgmlType::Iq1S,
+            GgmlType::Iq1M,
+            GgmlType::Iq2Xxs,
+            GgmlType::Iq2Xs,
+            GgmlType::Iq2S,
+            GgmlType::Iq3Xxs,
+            GgmlType::Iq3S,
             GgmlType::Q1_0,
             GgmlType::Tq1_0,
             GgmlType::Tq2_0,
