@@ -1171,3 +1171,148 @@ fn rollback_uses_lockstep_minimum_on_quantized_and_turboquant_layers() {
     assert_eq!(tq_cache.rollback(6), 4);
     assert_eq!(tq_cache.total_tokens(), 4);
 }
+
+#[test]
+fn compact_tree_suffix_works_on_windowed_caches_and_rejects_evicted_range() {
+    let cfg = KVCacheConfig::new(1, 1024, 1, 1).with_sliding_window(8);
+    let mut cache = KVCache::new(cfg);
+
+    // Pre-eviction: 4 past + 5 tree tokens.
+    let pre = seq_tensor(0.0, 9);
+    cache.update_and_fetch(0, &pre, &pre).unwrap();
+    cache.compact_tree_suffix(4, 5, &[0, 2, 4]).unwrap();
+    assert_eq!(cache.total_tokens(), 7);
+    let vals = to_f32_vec_eval(&cache.get(0).unwrap().0);
+    assert_eq!(vals, vec![0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0]);
+
+    // Drive past window+slack in small chunks so eviction triggers, then compact trailing tree suffix.
+    for step in 0..10 {
+        let push = seq_tensor((10 + step * 4) as f32, 4);
+        cache.update_and_fetch(0, &push, &push).unwrap();
+    }
+    let seen_before = cache.total_tokens();
+    let tree = seq_tensor(1000.0, 4);
+    cache.update_and_fetch(0, &tree, &tree).unwrap();
+    cache.compact_tree_suffix(seen_before, 4, &[1, 3]).unwrap();
+    assert_eq!(cache.total_tokens(), seen_before + 2);
+    let tail = to_f32_vec_eval(&cache.get(0).unwrap().0);
+    assert_eq!(&tail[tail.len() - 2..], &[1001.0, 1003.0]);
+
+    // Attempting to compact starting inside the evicted range must error.
+    assert!(cache.compact_tree_suffix(0, 4, &[0]).is_err());
+}
+
+#[test]
+fn import_tensors_validates_dtype_batch_seq_and_packed_width() {
+    // Dense validation.
+    let cfg = KVCacheConfig::new(1, 16, 2, 8).with_dtype(Dtype::Float16);
+    let mut good = std::collections::HashMap::new();
+    good.insert(
+        "kv.l0.k".to_string(),
+        ops::zeros(&[1, 2, 4, 8], Dtype::Float16),
+    );
+    good.insert(
+        "kv.l0.v".to_string(),
+        ops::zeros(&[1, 2, 4, 8], Dtype::Float16),
+    );
+    let meta = [ExportedLayerMeta::Dense {
+        filled: 4,
+        seen: 4,
+        evicted: 0,
+    }];
+    assert!(KVCache::import_tensors(cfg.clone(), 4, Some(0), &meta, &good).is_ok());
+
+    // Wrong batch dim != 1 rejected.
+    let mut bad_batch = good.clone();
+    bad_batch.insert(
+        "kv.l0.k".to_string(),
+        ops::zeros(&[2, 2, 4, 8], Dtype::Float16),
+    );
+    bad_batch.insert(
+        "kv.l0.v".to_string(),
+        ops::zeros(&[2, 2, 4, 8], Dtype::Float16),
+    );
+    assert!(KVCache::import_tensors(cfg.clone(), 4, Some(0), &meta, &bad_batch).is_err());
+
+    // Wrong dtype rejected.
+    let mut bad_dtype = std::collections::HashMap::new();
+    bad_dtype.insert(
+        "kv.l0.k".to_string(),
+        ops::zeros(&[1, 2, 4, 8], Dtype::Float32),
+    );
+    bad_dtype.insert(
+        "kv.l0.v".to_string(),
+        ops::zeros(&[1, 2, 4, 8], Dtype::Float32),
+    );
+    assert!(KVCache::import_tensors(cfg.clone(), 4, Some(0), &meta, &bad_dtype).is_err());
+
+    // seen > max_seq_len rejected.
+    let meta_over = [ExportedLayerMeta::Dense {
+        filled: 4,
+        seen: 32,
+        evicted: 0,
+    }];
+    assert!(KVCache::import_tensors(cfg, 4, Some(0), &meta_over, &good).is_err());
+
+    // Affine validation: wrong packed width rejected.
+    let q_cfg = KVCacheConfig::new(1, 32, 2, 32)
+        .with_dtype(Dtype::Float16)
+        .with_quantized(4, 32);
+    let mut q_cache = KVCache::new(q_cfg.clone());
+    let x = ops::zeros(&[1, 2, 4, 32], Dtype::Float16);
+    q_cache.update_and_fetch(0, &x, &x).unwrap();
+    let exported = q_cache.export_tensors().unwrap();
+    let mut q_map: std::collections::HashMap<String, Array> =
+        exported.tensors.into_iter().collect();
+    assert!(
+        KVCache::import_tensors(
+            q_cfg.clone(),
+            exported.total_tokens,
+            exported.token_count_layer,
+            &exported.layers,
+            &q_map,
+        )
+        .is_ok()
+    );
+    q_map.insert(
+        "kv.l0.k.packed".to_string(),
+        ops::zeros(&[1, 2, 4, 2], Dtype::Uint32),
+    );
+    assert!(
+        KVCache::import_tensors(
+            q_cfg,
+            exported.total_tokens,
+            exported.token_count_layer,
+            &exported.layers,
+            &q_map,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn peak_memory_footprint_includes_window_slack_turboquant_and_mamba() {
+    let win_cfg = KVCacheConfig::new(2, 4096, 4, 64)
+        .with_dtype(Dtype::Float16)
+        .with_sliding_window(512);
+    assert!(win_cfg.peak_memory_footprint() > win_cfg.memory_footprint());
+
+    let local_cfg = KVCacheConfig::new(2, 4096, 4, 64)
+        .with_dtype(Dtype::Float16)
+        .with_layer_windows(|i| (i == 0).then_some(512));
+    assert!(local_cfg.peak_memory_footprint() > local_cfg.memory_footprint());
+
+    let tq_cfg = KVCacheConfig::new(2, 4096, 4, 64)
+        .with_dtype(Dtype::Float16)
+        .with_turboquant_config(TurboQuantConfig::uniform(4, 4).with_recent_window(Some(256)));
+    assert!(tq_cfg.peak_memory_footprint() > tq_cfg.memory_footprint());
+
+    let mamba_bytes = 1024 * 1024;
+    assert_eq!(
+        tq_cfg.peak_memory_footprint_with_mamba(mamba_bytes),
+        tq_cfg.peak_memory_footprint() + mamba_bytes
+    );
+    assert!(
+        tq_cfg.peak_admission_bytes_per_token(mamba_bytes) > tq_cfg.admission_bytes_per_token()
+    );
+}

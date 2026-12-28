@@ -150,6 +150,9 @@ const IN_PROGRESS_MARKER: &str = ".pmetal-incomplete";
 /// Persistent advisory lockfile held for the lifetime of an [`InProgress`] guard.
 /// Never unlinked, so concurrent downloaders always coordinate on the same inode.
 const IN_PROGRESS_LOCK: &str = ".pmetal-incomplete.lock";
+/// Maximum time a concurrent downloader waits for another process/task holding
+/// the snapshot lock before returning `WouldBlock`.
+const IN_PROGRESS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// A snapshot a download has begun and not yet checked. Holds an advisory
 /// cross-process exclusive file lock alongside `.pmetal-incomplete`. The marker
@@ -168,8 +171,21 @@ pub(crate) struct InProgress {
 }
 
 impl InProgress {
-    /// Acquire the exclusive snapshot lock and mark `snapshot` as being downloaded.
+    /// Acquire the exclusive snapshot lock (waiting up to
+    /// [`IN_PROGRESS_LOCK_TIMEOUT`] with exponential backoff so concurrent
+    /// multi-rank or parallel callers coordinate cleanly) and mark `snapshot`
+    /// as being downloaded.
+    #[cfg(test)]
     pub(crate) fn begin(snapshot: &Path) -> std::io::Result<Self> {
+        Self::begin_with_timeout(snapshot, IN_PROGRESS_LOCK_TIMEOUT)
+    }
+
+    /// Like [`Self::begin`], with an explicit bounded lock-wait timeout.
+    #[cfg(test)]
+    pub(crate) fn begin_with_timeout(
+        snapshot: &Path,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Self> {
         std::fs::create_dir_all(snapshot)?;
         let lock_path = snapshot.join(IN_PROGRESS_LOCK);
         let lock_file = std::fs::OpenOptions::new()
@@ -178,18 +194,80 @@ impl InProgress {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        match lock_file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    format!(
-                        "snapshot {} is already being downloaded by another process or task",
-                        snapshot.display()
-                    ),
-                ));
+        let start = std::time::Instant::now();
+        let mut backoff = std::time::Duration::from_millis(10);
+        let max_backoff = std::time::Duration::from_millis(500);
+        loop {
+            match lock_file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let elapsed = start.elapsed();
+                    if elapsed >= timeout {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            format!(
+                                "snapshot {} is already being downloaded by another process or task (waited {elapsed:?})",
+                                snapshot.display()
+                            ),
+                        ));
+                    }
+                    let wait = backoff.min(timeout.saturating_sub(elapsed));
+                    std::thread::sleep(wait);
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
             }
-            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+        let marker = snapshot.join(IN_PROGRESS_MARKER);
+        std::fs::write(&marker, format!("{}\n", std::process::id()))?;
+        Ok(Self {
+            marker,
+            _lock: lock_file,
+        })
+    }
+
+    /// Acquire the exclusive snapshot lock asynchronously without blocking a
+    /// Tokio worker thread (backoff sleeps use `tokio::time::sleep`).
+    pub(crate) async fn begin_async(snapshot: &Path) -> std::io::Result<Self> {
+        Self::begin_async_with_timeout(snapshot, IN_PROGRESS_LOCK_TIMEOUT).await
+    }
+
+    /// Like [`Self::begin_async`], with an explicit bounded lock-wait timeout.
+    pub(crate) async fn begin_async_with_timeout(
+        snapshot: &Path,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Self> {
+        std::fs::create_dir_all(snapshot)?;
+        let lock_path = snapshot.join(IN_PROGRESS_LOCK);
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let start = std::time::Instant::now();
+        let mut backoff = std::time::Duration::from_millis(10);
+        let max_backoff = std::time::Duration::from_millis(500);
+        loop {
+            match lock_file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let elapsed = start.elapsed();
+                    if elapsed >= timeout {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            format!(
+                                "snapshot {} is already being downloaded by another process or task (waited {elapsed:?})",
+                                snapshot.display()
+                            ),
+                        ));
+                    }
+                    let wait = backoff.min(timeout.saturating_sub(elapsed));
+                    tokio::time::sleep(wait).await;
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
         }
         let marker = snapshot.join(IN_PROGRESS_MARKER);
         std::fs::write(&marker, format!("{}\n", std::process::id()))?;
@@ -532,9 +610,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let snap = put_model(root.path(), SHA_A, true);
         let first = InProgress::begin(&snap).unwrap();
-        let err = InProgress::begin(&snap)
+        let err = InProgress::begin_with_timeout(&snap, std::time::Duration::from_millis(60))
             .err()
-            .expect("second begin must block");
+            .expect("second begin must time out with WouldBlock");
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
         drop(first);
         // Dropping without finish keeps the marker so cache lookups still skip it.
@@ -543,6 +621,25 @@ mod tests {
         // The advisory lock was released on drop, so a retry can take over and finish.
         let retry = InProgress::begin(&snap).unwrap();
         retry.finish();
+        assert!(!snap.join(IN_PROGRESS_MARKER).exists());
+        assert_eq!(find_cached_model_in(root.path(), "o/m", None), Some(snap));
+    }
+
+    #[test]
+    fn in_progress_waits_for_concurrent_holder_and_succeeds() {
+        let root = tempfile::tempdir().unwrap();
+        let snap = put_model(root.path(), SHA_A, true);
+        let first = InProgress::begin(&snap).unwrap();
+        let snap_clone = snap.clone();
+        let handle = std::thread::spawn(move || {
+            let guard =
+                InProgress::begin_with_timeout(&snap_clone, std::time::Duration::from_secs(5))
+                    .expect("waiter must acquire lock once holder finishes");
+            guard.finish();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        first.finish();
+        handle.join().unwrap();
         assert!(!snap.join(IN_PROGRESS_MARKER).exists());
         assert_eq!(find_cached_model_in(root.path(), "o/m", None), Some(snap));
     }

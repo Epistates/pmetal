@@ -802,13 +802,22 @@ impl ChatTemplate {
             });
         };
 
+        // Fast O(T) path: if the template carries explicit Hugging Face
+        // `{% generation %} ... {% endgeneration %}` tags, preserve them in
+        // a single Jinja pass instead of re-rendering every prefix in O(T^2).
+        if let Some(src) = self.jinja_source_for_tools(tools.is_some())
+            && crate::jinja_chat::has_generation_tags(src)
+        {
+            return self.try_apply_with_generation_spans(src, messages, last, tools, kwargs);
+        }
+
         let TrainingRender {
             mut text,
             response_start,
             variants,
         } = self.render_final_turn(messages, last, earlier, tools, kwargs)?;
         let (mut turns, mut spans): (Vec<usize>, Vec<Range<usize>>) = self
-            .earlier_assistant_spans(messages, tools, &variants, &text, response_start)
+            .earlier_assistant_spans(messages, tools, &variants, &text, response_start)?
             .into_iter()
             .unzip();
         turns.push(messages.len() - 1);
@@ -836,6 +845,96 @@ impl ChatTemplate {
         })
     }
 
+    /// Single-pass training render for templates with `{% generation %}` tags.
+    fn try_apply_with_generation_spans(
+        &self,
+        src: &str,
+        messages: &[Message],
+        last: &Message,
+        tools: Option<&[ToolDefinition]>,
+        kwargs: &ChatTemplateKwargs,
+    ) -> Result<FormattedChat, ChatTemplateError> {
+        let variants = self.thinking_variants(src, last, kwargs);
+        let mut first_error = None;
+        let mut chosen = None;
+        for k in &variants {
+            match self.render_jinja_with_generation_spans(src, messages, false, tools, k) {
+                Ok((text, spans)) => {
+                    chosen = Some((text, spans));
+                    break;
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        let Some((mut text, mut spans)) = chosen else {
+            return Err(first_error.unwrap_or_else(|| {
+                ChatTemplateError::Render("no chat template to render".into())
+            }));
+        };
+        if self.template_type == ChatTemplateType::GptOss
+            && let Some(body) = text.strip_suffix("<|end|>")
+        {
+            text.truncate(body.len());
+            text.push_str("<|return|>");
+            if let Some(span) = spans.last_mut() {
+                span.end = text.len();
+            }
+        }
+        let assistant_indices: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (m.role == "assistant").then_some(i))
+            .collect();
+        let turns: Vec<usize> = if spans.len() == assistant_indices.len() {
+            assistant_indices
+        } else if !spans.is_empty() {
+            // Best-effort trailing alignment if the template omitted generation
+            // tags around some earlier turns (e.g. dropped reasoning).
+            let skip = assistant_indices.len().saturating_sub(spans.len());
+            assistant_indices.into_iter().skip(skip).collect()
+        } else {
+            Vec::new()
+        };
+        let response_start = spans.last().map_or(text.len(), |s| s.start);
+        Ok(FormattedChat {
+            text,
+            response_start,
+            template_type: self.template_type,
+            response_spans: spans,
+            response_turns: turns,
+        })
+    }
+
+    fn thinking_variants(
+        &self,
+        src: &str,
+        last: &Message,
+        kwargs: &ChatTemplateKwargs,
+    ) -> Vec<ChatTemplateKwargs> {
+        let thinks = last
+            .reasoning_content
+            .as_deref()
+            .is_some_and(|r| !r.is_empty())
+            || last.content.contains("</think>");
+        if kwargs.get(ChatTemplateKwargs::ENABLE_THINKING).is_none()
+            && Self::source_reads_kwarg(src, ChatTemplateKwargs::ENABLE_THINKING)
+        {
+            let order = if thinks { [true, false] } else { [false, true] };
+            order
+                .into_iter()
+                .map(|thinking| {
+                    let mut k = kwargs.clone();
+                    k.set(ChatTemplateKwargs::ENABLE_THINKING, thinking);
+                    k
+                })
+                .collect()
+        } else {
+            vec![kwargs.clone()]
+        }
+    }
+
     /// The text of a conversation ending in an assistant turn, and where that
     /// turn's response begins in it.
     ///
@@ -853,40 +952,27 @@ impl ChatTemplate {
         tools: Option<&[ToolDefinition]>,
         kwargs: &ChatTemplateKwargs,
     ) -> Result<TrainingRender, ChatTemplateError> {
-        let thinks = last
-            .reasoning_content
-            .as_deref()
-            .is_some_and(|r| !r.is_empty())
-            || last.content.contains("</think>");
-        let variants: Vec<ChatTemplateKwargs> = if kwargs
-            .get(ChatTemplateKwargs::ENABLE_THINKING)
-            .is_none()
-            && self
-                .jinja_source_for_tools(tools.is_some())
-                .is_some_and(|src| {
-                    Self::source_reads_kwarg(src, ChatTemplateKwargs::ENABLE_THINKING)
-                }) {
-            let order = if thinks { [true, false] } else { [false, true] };
-            order
-                .into_iter()
-                .map(|thinking| {
-                    let mut k = kwargs.clone();
-                    k.set(ChatTemplateKwargs::ENABLE_THINKING, thinking);
-                    k
-                })
-                .collect()
-        } else {
-            vec![kwargs.clone()]
-        };
+        let variants: Vec<ChatTemplateKwargs> =
+            self.jinja_source_for_tools(tools.is_some()).map_or_else(
+                || vec![kwargs.clone()],
+                |src| self.thinking_variants(src, last, kwargs),
+            );
 
         // The turn as the template renders it, for each variant.
         let mut renders = Vec::with_capacity(variants.len());
         let mut first_error = None;
+        let mut prompt_error = None;
         for k in &variants {
             match self.render(messages, tools, k, false) {
                 Ok(text) => {
-                    let prompt = self.render(earlier, tools, k, true);
-                    renders.push((k, text, prompt.ok()));
+                    let prompt = match self.render(earlier, tools, k, true) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            prompt_error.get_or_insert(e);
+                            None
+                        }
+                    };
+                    renders.push((k, text, prompt));
                 }
                 Err(e) => {
                     first_error.get_or_insert(e);
@@ -907,8 +993,12 @@ impl ChatTemplate {
                     variants: chosen_first(&variants, k),
                 });
             }
-            let Ok(before) = self.render(earlier, tools, k, false) else {
-                continue;
+            let before = match self.render(earlier, tools, k, false) {
+                Ok(b) => b,
+                Err(e) => {
+                    prompt_error.get_or_insert(e);
+                    continue;
+                }
             };
             let shared = common_prefix_len(prompt, text);
             if text.starts_with(&before) && shared >= before.len() {
@@ -918,6 +1008,14 @@ impl ChatTemplate {
                     variants: chosen_first(&variants, k),
                 });
             }
+        }
+
+        // Surface template errors rather than silently falling back to rfind
+        // masking when prefix rendering failed for every variant.
+        if renders.iter().all(|(_, _, p)| p.is_none())
+            && let Some(err) = prompt_error
+        {
+            return Err(err);
         }
 
         // The template renders the turn in a way its prompt does not lead to
@@ -954,6 +1052,10 @@ impl ChatTemplate {
     /// whatever follows it. A turn for which it does not (Qwen3 drops the
     /// thinking of every turn before the last user message, so serving would
     /// have written something else) is left out.
+    ///
+    /// Surface Jinja template errors when every variant fails to render a
+    /// non-empty prefix, instead of silently dropping assistant spans during
+    /// SFT masking.
     fn earlier_assistant_spans(
         &self,
         messages: &[Message],
@@ -961,20 +1063,57 @@ impl ChatTemplate {
         variants: &[ChatTemplateKwargs],
         text: &str,
         final_start: usize,
-    ) -> Vec<(usize, Range<usize>)> {
+    ) -> Result<Vec<(usize, Range<usize>)>, ChatTemplateError> {
         let mut spans: Vec<(usize, Range<usize>)> = Vec::new();
         for (index, message) in messages[..messages.len() - 1].iter().enumerate() {
             if message.role != "assistant" {
                 continue;
             }
-            let start = variants.iter().find_map(|k| {
-                let prompt = self.render(&messages[..index], tools, k, true).ok()?;
-                text.starts_with(&prompt).then_some(prompt.len())
-            });
-            let end = variants.iter().find_map(|k| {
-                let turn = self.render(&messages[..=index], tools, k, false).ok()?;
-                text.starts_with(&turn).then_some(turn.len())
-            });
+            let mut start = None;
+            let mut start_ok = false;
+            let mut start_err = None;
+            for k in variants {
+                match self.render(&messages[..index], tools, k, true) {
+                    Ok(prompt) => {
+                        start_ok = true;
+                        if text.starts_with(&prompt) {
+                            start = Some(prompt.len());
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        start_err.get_or_insert(e);
+                    }
+                }
+            }
+            if !start_ok
+                && index > 0
+                && let Some(err) = start_err
+            {
+                return Err(err);
+            }
+
+            let mut end = None;
+            let mut end_ok = false;
+            let mut end_err = None;
+            for k in variants {
+                match self.render(&messages[..=index], tools, k, false) {
+                    Ok(turn) => {
+                        end_ok = true;
+                        if text.starts_with(&turn) {
+                            end = Some(turn.len());
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        end_err.get_or_insert(e);
+                    }
+                }
+            }
+            if !end_ok && let Some(err) = end_err {
+                return Err(err);
+            }
+
             if let (Some(start), Some(end)) = (start, end) {
                 if start <= end
                     && end <= final_start
@@ -984,7 +1123,7 @@ impl ChatTemplate {
                 }
             }
         }
-        spans
+        Ok(spans)
     }
 
     /// Format an inference prompt with any template-specific generation prefill.
@@ -1276,15 +1415,18 @@ impl ChatTemplate {
         }
     }
 
-    /// Render `src`, a Jinja chat template, over the conversation.
-    fn render_jinja(
+    /// Build Jinja messages and render options for a conversation.
+    fn build_jinja_inputs(
         &self,
         src: &str,
         messages: &[Message],
         add_generation_prompt: bool,
         tools: Option<&[ToolDefinition]>,
         kwargs: &ChatTemplateKwargs,
-    ) -> Result<String, ChatTemplateError> {
+    ) -> (
+        Vec<crate::jinja_chat::JinjaMessage>,
+        crate::jinja_chat::JinjaRenderOptions,
+    ) {
         // Raw `<think>…</think>` text in an assistant message moves to
         // `reasoning_content` only for a template that renders that field as
         // a `<think>` block. Gemma 4's reads the field too, but writes its
@@ -1357,9 +1499,41 @@ impl ChatTemplate {
             template_kwargs,
             frozen_date: None,
         };
+        (jinja_messages, options)
+    }
 
+    /// Render `src`, a Jinja chat template, over the conversation.
+    fn render_jinja(
+        &self,
+        src: &str,
+        messages: &[Message],
+        add_generation_prompt: bool,
+        tools: Option<&[ToolDefinition]>,
+        kwargs: &ChatTemplateKwargs,
+    ) -> Result<String, ChatTemplateError> {
+        let (jinja_messages, options) =
+            self.build_jinja_inputs(src, messages, add_generation_prompt, tools, kwargs);
         crate::jinja_chat::render_chat_template(src, &jinja_messages, &options)
             .map_err(ChatTemplateError::Render)
+    }
+
+    /// Render `src` in a single pass while extracting `{% generation %}` spans.
+    fn render_jinja_with_generation_spans(
+        &self,
+        src: &str,
+        messages: &[Message],
+        add_generation_prompt: bool,
+        tools: Option<&[ToolDefinition]>,
+        kwargs: &ChatTemplateKwargs,
+    ) -> Result<(String, Vec<Range<usize>>), ChatTemplateError> {
+        let (jinja_messages, options) =
+            self.build_jinja_inputs(src, messages, add_generation_prompt, tools, kwargs);
+        crate::jinja_chat::render_chat_template_with_generation_spans(
+            src,
+            &jinja_messages,
+            &options,
+        )
+        .map_err(ChatTemplateError::Render)
     }
 }
 
@@ -2268,6 +2442,53 @@ mod tests {
     /// A training conversation renders the way the template writes it, so
     /// the answer follows the empty `<think>` block serving prompts with
     /// rather than the bare assistant header.
+    #[test]
+    fn try_apply_preserves_generation_spans_in_single_pass() {
+        let mut template = ChatTemplate::chatml();
+        template.jinja_source = Some(
+            r#"{%- for m in messages -%}
+<|im_start|>{{ m.role }}
+{%- if m.role == "assistant" -%}{%- generation -%}{{ m.content }}<|im_end|>
+{%- endgeneration -%}{%- else -%}{{ m.content }}<|im_end|>
+{%- endif -%}
+{%- endfor -%}"#
+                .to_string(),
+        );
+        let messages = vec![
+            Message::user("hi"),
+            Message::assistant("first"),
+            Message::user("again"),
+            Message::assistant("second"),
+        ];
+        let formatted = template
+            .try_apply(&messages, None, &ChatTemplateKwargs::new())
+            .unwrap();
+        let spans: Vec<&str> = formatted
+            .response_spans
+            .iter()
+            .map(|r| &formatted.text[r.clone()])
+            .collect();
+        assert_eq!(spans, vec!["first<|im_end|>", "second<|im_end|>"]);
+        assert_eq!(formatted.response_turns, vec![1, 3]);
+    }
+
+    #[test]
+    fn try_apply_surfaces_prefix_render_error_instead_of_swallowing() {
+        let mut template = ChatTemplate::chatml();
+        template.jinja_source = Some(
+            r#"{%- if messages|length == 1 -%}
+{{ raise_exception("prefix disallowed") }}
+{%- endif -%}
+{%- for m in messages -%}{{ m.role }}:{{ m.content }}|{%- endfor -%}"#
+                .to_string(),
+        );
+        let messages = vec![Message::user("q"), Message::assistant("a")];
+        let err = template
+            .try_apply(&messages, None, &ChatTemplateKwargs::new())
+            .unwrap_err();
+        assert!(err.to_string().contains("prefix disallowed"), "{err}");
+    }
+
     #[test]
     fn a_reasoning_template_trains_the_answer_after_its_think_block() {
         let mut template = ChatTemplate::qwen();

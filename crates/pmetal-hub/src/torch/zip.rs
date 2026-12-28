@@ -5,9 +5,40 @@
 //! lengths to find where an entry's bytes start. Archives past 4 GiB (a
 //! sharded checkpoint's 5-10 GB shards) use ZIP64 records, which are read too.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use pmetal_core::{PMetalError, Result};
+
+/// Standard IEEE 802.3 CRC-32 (ISO-HDLC) lookup table used by ZIP archives.
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Compute the IEEE 802.3 CRC-32 checksum used in ZIP headers.
+pub(crate) fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        let idx = ((crc ^ u32::from(b)) & 0xff) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
+    }
+    !crc
+}
 
 fn corrupt(what: &str) -> PMetalError {
     PMetalError::Serialization(format!("not a valid PyTorch checkpoint archive: {what}"))
@@ -59,7 +90,7 @@ const MAX_ENTRIES: u64 = 4_000_000;
 /// mapped).
 pub(crate) struct StoredZip<'a> {
     bytes: &'a [u8],
-    entries: HashMap<String, (usize, usize)>,
+    entries: BTreeMap<String, (usize, usize)>,
 }
 
 impl<'a> StoredZip<'a> {
@@ -102,13 +133,14 @@ impl<'a> StoredZip<'a> {
             return Err(corrupt("implausibly many entries"));
         }
 
-        let mut entries = HashMap::new();
+        let mut entries = BTreeMap::new();
         let mut at = usize_of(cd_offset)?;
         for _ in 0..count {
             if bytes.get(at..at.saturating_add(4)) != Some(&CD_SIG) {
                 return Err(corrupt("bad central directory entry"));
             }
             let method = le16(bytes, at + 10)?;
+            let expected_crc = le32(bytes, at + 16)? as u32;
             let mut size = le32(bytes, at + 24)?;
             let mut compressed = le32(bytes, at + 20)?;
             let name_len = usize_of(le16(bytes, at + 28)?)?;
@@ -190,7 +222,15 @@ impl<'a> StoredZip<'a> {
             {
                 return Err(corrupt("entry runs past the end of the file"));
             }
-            entries.insert(name, (data_start, size));
+            let actual_crc = crc32_ieee(&bytes[data_start..data_start + size]);
+            if actual_crc != expected_crc {
+                return Err(PMetalError::Serialization(format!(
+                    "checkpoint entry `{name}` failed CRC-32 check (expected 0x{expected_crc:08x}, got 0x{actual_crc:08x})"
+                )));
+            }
+            if entries.insert(name, (data_start, size)).is_some() {
+                return Err(corrupt("duplicate entry name in archive"));
+            }
             at = name_end
                 .checked_add(extra_len)
                 .and_then(|v| v.checked_add(comment_len))
@@ -287,5 +327,40 @@ mod tests {
         lie[cd + 24..cd + 28].copy_from_slice(&u32::MAX.to_le_bytes());
         lie[cd + 20..cd + 24].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(StoredZip::parse(&lie).is_err());
+    }
+
+    #[test]
+    fn crc32_check_detects_flipped_byte_and_matches_standard_vector() {
+        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+        let mut bytes = archive(&[("a/data.pkl", b"hello world")], false);
+        let payload_pos = bytes.windows(11).position(|w| w == b"hello world").unwrap();
+        bytes[payload_pos] ^= 0x01;
+        let err = StoredZip::parse(&bytes).err().unwrap().to_string();
+        assert!(
+            err.contains("CRC-32") && err.contains("a/data.pkl"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn find_suffix_is_deterministic_in_sorted_order() {
+        let bytes = archive(
+            &[
+                ("z/data.pkl", b"second"),
+                ("a/data.pkl", b"first"),
+                ("m/data.pkl", b"middle"),
+            ],
+            false,
+        );
+        let zip = StoredZip::parse(&bytes).unwrap();
+        let (root, data) = zip.find_suffix("data.pkl").unwrap();
+        assert_eq!((root, data), ("a", &b"first"[..]));
+    }
+
+    #[test]
+    fn duplicate_entries_are_rejected() {
+        let bytes = archive(&[("a/data.pkl", b"one"), ("a/data.pkl", b"two")], false);
+        let err = StoredZip::parse(&bytes).err().unwrap().to_string();
+        assert!(err.contains("duplicate"), "{err}");
     }
 }

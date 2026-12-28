@@ -50,9 +50,11 @@ use rayon::prelude::*;
 use super::{IGNORE_INDEX, Sample};
 use crate::dataloader::{LoaderState, epoch_order};
 pub use crate::pack_plan::{
-    PackPlan, PackPlanAlgorithm, PackPlanError, PackedBin, cu_seqlens, plan_bins,
+    OverlongPolicy, PackPlan, PackPlanAlgorithm, PackPlanError, PackedBin, cu_seqlens, plan_bins,
+    plan_bins_with_policy,
 };
-use crate::pack_plan::{RowPlan, plan_rows};
+use crate::pack_plan::{RowPlan, plan_rows_with_policy};
+use crate::streaming::{PrefetchIter, StreamError, StreamingShardReader};
 
 /// A packed batch containing multiple concatenated sequences.
 #[derive(Debug, Clone)]
@@ -464,6 +466,10 @@ pub struct PackerConfig {
     /// Truncate sequences to this length before packing (never longer than
     /// `max_length`, to which a longer sequence is truncated regardless).
     pub max_seq_length: Option<usize>,
+    /// Policy for sequences longer than the target row width (`Overflow` packs
+    /// them into overflow rows up to `max_seq_length`/`max_length`, `Truncate`
+    /// cuts them to `width`, `Drop` excludes them).
+    pub overlong_policy: OverlongPolicy,
 }
 
 impl Default for PackerConfig {
@@ -476,6 +482,7 @@ impl Default for PackerConfig {
             algorithm: PackingAlgorithm::FirstFitDecreasing,
             min_length: 1,
             max_seq_length: None,
+            overlong_policy: OverlongPolicy::Overflow,
         }
     }
 }
@@ -522,6 +529,12 @@ impl PackerConfig {
     /// Truncate every sequence to `max_seq_length` before packing.
     pub fn with_max_seq_length(mut self, max_seq_length: usize) -> Self {
         self.max_seq_length = Some(max_seq_length);
+        self
+    }
+
+    /// Set the explicit policy for sequences longer than the packing row width.
+    pub fn with_overlong_policy(mut self, policy: OverlongPolicy) -> Self {
+        self.overlong_policy = policy;
         self
     }
 
@@ -680,6 +693,14 @@ impl SequencePacker {
         stats.original_tokens = samples.iter().map(|s| s.input_ids.len()).sum();
         stats.truncated_sequences = plan.truncated;
         stats.dropped_sequences = plan.dropped;
+        if plan.dropped > 0 || plan.truncated > 0 {
+            tracing::warn!(
+                dropped_sequences = plan.dropped,
+                truncated_sequences = plan.truncated,
+                overlong_policy = ?self.config.overlong_policy,
+                "sequence packer dropped or truncated input sequences"
+            );
+        }
         Ok((batches, stats))
     }
 
@@ -712,8 +733,15 @@ impl SequencePacker {
             PackingAlgorithm::FirstFitDecreasing => PackPlanAlgorithm::FirstFitDecreasing,
             PackingAlgorithm::BestFitDecreasing => PackPlanAlgorithm::BestFitDecreasing,
         };
-        plan_rows(lengths, width, cap, config.min_length, algorithm)
-            .map_err(|e| PMetalError::InvalidArgument(e.to_string()))
+        plan_rows_with_policy(
+            lengths,
+            width,
+            cap,
+            config.min_length,
+            algorithm,
+            config.overlong_policy,
+        )
+        .map_err(|e| PMetalError::InvalidArgument(e.to_string()))
     }
 
     fn create_packed_batch(&self, samples: &[Sample], row: &[u32]) -> Result<PackedBatch> {
@@ -1047,9 +1075,214 @@ impl PackedDataLoader {
         Some(PackedTrainingBatch::from_packed_batch(&self.batches[row]))
     }
 
+    /// Get the next raw CPU [`PackedBatch`] without constructing MLX arrays.
+    pub fn next_packed_batch(&mut self) -> Option<PackedBatch> {
+        let row = *self.order.get(self.position)?;
+        self.position += 1;
+        Some(self.batches[row].clone())
+    }
+
+    /// Wrap this [`PackedDataLoader`] in a bounded background prefetch
+    /// iterator. Raw CPU [`PackedBatch`] values are staged on the background
+    /// thread while MLX [`Array`]s are built exclusively on the consumer
+    /// thread so lazy ops bind to the caller's thread-local MLX stream.
+    pub fn prefetch(self, capacity: usize) -> PrefetchedPackedBatches {
+        PrefetchedPackedBatches {
+            inner: PrefetchIter::with_capacity(PackedBatchCpuIter { loader: self }, capacity),
+        }
+    }
+
+    /// Build a streaming packed batch loader directly over a
+    /// [`StreamingShardReader`] without materializing all samples in memory.
+    pub fn from_streaming_reader(
+        reader: StreamingShardReader,
+        config: PackerConfig,
+    ) -> StreamingPackedDataLoader {
+        StreamingPackedDataLoader {
+            reader,
+            config,
+            pending: std::collections::VecDeque::new(),
+        }
+    }
+
     /// The packer configuration the rows were built with.
     pub fn config(&self) -> &PackerConfig {
         &self.config
+    }
+}
+
+struct PackedBatchCpuIter {
+    loader: PackedDataLoader,
+}
+
+impl Iterator for PackedBatchCpuIter {
+    type Item = PackedBatch;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.loader.next_packed_batch()
+    }
+}
+
+/// Bounded background prefetch iterator for [`PackedDataLoader`].
+///
+/// Stages raw CPU [`PackedBatch`] payloads on the background thread and
+/// materializes MLX [`Array`]s exclusively on the consumer thread.
+pub struct PrefetchedPackedBatches {
+    inner: PrefetchIter<PackedBatch>,
+}
+
+impl Iterator for PrefetchedPackedBatches {
+    type Item = std::result::Result<PackedTrainingBatch, Exception>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner
+            .next()
+            .map(|batch| PackedTrainingBatch::from_packed_batch(&batch))
+    }
+}
+
+/// Streaming packed batch loader backed directly by a [`StreamingShardReader`].
+///
+/// Converts memory-mapped shard rows (`PackedRow`) into [`PackedBatch`] /
+/// [`PackedTrainingBatch`] on the fly without loading the full corpus into RAM.
+pub struct StreamingPackedDataLoader {
+    reader: StreamingShardReader,
+    config: PackerConfig,
+    pending: std::collections::VecDeque<PackedBatch>,
+}
+
+impl StreamingPackedDataLoader {
+    /// Convert one streaming [`crate::streaming::PackedRow`] into a CPU [`PackedBatch`].
+    fn row_to_packed_batch(&self, row: crate::streaming::PackedRow) -> Result<PackedBatch> {
+        let real = row.tokens.len();
+        let total = self.config.padded(real);
+        let padding = total - real;
+        let doc_lengths: Vec<usize> = row.doc_lengths;
+        let cu = cu_seqlens(&doc_lengths, padding)
+            .map_err(|e| PMetalError::InvalidArgument(e.to_string()))?;
+
+        let mut input_ids = row.tokens;
+        let mut position_ids = Vec::with_capacity(total);
+        let mut labels = Vec::with_capacity(total);
+        let mut seq_lengths = Vec::with_capacity(doc_lengths.len() + usize::from(padding > 0));
+        let mut offset = 0usize;
+        for &len in &doc_lengths {
+            position_ids.extend(0..len as u32);
+            labels.extend(
+                input_ids[offset..offset + len]
+                    .iter()
+                    .map(|&t| i64::from(t)),
+            );
+            seq_lengths.push(len as u32);
+            offset += len;
+        }
+        if padding > 0 {
+            input_ids.resize(total, self.config.pad_token_id);
+            position_ids.extend(0..padding as u32);
+            labels.resize(total, IGNORE_INDEX);
+            seq_lengths.push(padding as u32);
+        }
+        let num_sequences = doc_lengths.len();
+        let mut batch = PackedBatch {
+            input_ids,
+            position_ids,
+            cu_seqlens: cu,
+            max_seqlen: seq_lengths.iter().map(|&l| l as usize).max().unwrap_or(0),
+            seq_lengths,
+            num_sequences,
+            labels,
+            padding,
+        };
+        if self.config.mask_boundaries {
+            batch.mask_label_boundaries(IGNORE_INDEX);
+        }
+        Ok(batch)
+    }
+
+    /// Pull the next CPU [`PackedBatch`] from the streaming reader.
+    pub fn try_next_packed_batch(&mut self) -> Result<Option<PackedBatch>> {
+        while self.pending.is_empty() {
+            let Some((rows, _pos)) = self
+                .reader
+                .try_next_rows()
+                .map_err(|e: StreamError| PMetalError::InvalidArgument(e.to_string()))?
+            else {
+                return Ok(None);
+            };
+            for row in rows {
+                self.pending.push_back(self.row_to_packed_batch(row)?);
+            }
+        }
+        Ok(self.pending.pop_front())
+    }
+
+    /// Pull the next [`PackedTrainingBatch`] with MLX arrays built on the
+    /// consumer thread.
+    pub fn try_next_batch(&mut self) -> Result<Option<PackedTrainingBatch>> {
+        let Some(batch) = self.try_next_packed_batch()? else {
+            return Ok(None);
+        };
+        PackedTrainingBatch::from_packed_batch(&batch)
+            .map(Some)
+            .map_err(|e| PMetalError::InvalidArgument(e.to_string()))
+    }
+
+    /// Wrap this streaming loader in a bounded background prefetch iterator
+    /// that stages raw CPU [`PackedBatch`]es off-thread and builds MLX arrays
+    /// exclusively on the consumer thread.
+    pub fn prefetch(self, capacity: usize) -> PrefetchedStreamingPackedBatches {
+        PrefetchedStreamingPackedBatches {
+            inner: PrefetchIter::with_capacity(
+                StreamingPackedCpuIter {
+                    loader: self,
+                    done: false,
+                },
+                capacity,
+            ),
+        }
+    }
+}
+
+struct StreamingPackedCpuIter {
+    loader: StreamingPackedDataLoader,
+    done: bool,
+}
+
+impl Iterator for StreamingPackedCpuIter {
+    type Item = Result<PackedBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        match self.loader.try_next_packed_batch() {
+            Ok(Some(batch)) => Some(Ok(batch)),
+            Ok(None) => {
+                self.done = true;
+                None
+            }
+            Err(err) => {
+                self.done = true;
+                Some(Err(err))
+            }
+        }
+    }
+}
+
+/// Bounded background prefetch iterator for [`StreamingPackedDataLoader`].
+pub struct PrefetchedStreamingPackedBatches {
+    inner: PrefetchIter<Result<PackedBatch>>,
+}
+
+impl Iterator for PrefetchedStreamingPackedBatches {
+    type Item = Result<PackedTrainingBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|res| {
+            let batch = res?;
+            PackedTrainingBatch::from_packed_batch(&batch)
+                .map_err(|e| PMetalError::InvalidArgument(e.to_string()))
+        })
     }
 }
 
@@ -1493,6 +1726,49 @@ mod tests {
         worn.reset(Some(5));
         worn.reset(Some(11));
         assert_eq!(order(&mut fresh), order(&mut worn));
+    }
+
+    #[test]
+    fn packed_dataloader_prefetch_matches_sync_and_streaming_reader() {
+        let samples: Vec<Sample> = (1..=20)
+            .map(|i| make_sample(vec![i; (i as usize % 4) + 1], None))
+            .collect();
+        let cfg = PackerConfig::with_max_length(8).with_greedy();
+        let expected: Vec<Vec<i32>> = PackedDataLoader::new(&samples, cfg.clone(), true, 42)
+            .unwrap()
+            .map(|b| read_i32(&b.unwrap().input_ids))
+            .collect();
+        let got: Vec<Vec<i32>> = PackedDataLoader::new(&samples, cfg.clone(), true, 42)
+            .unwrap()
+            .prefetch(2)
+            .map(|b| read_i32(&b.unwrap().input_ids))
+            .collect();
+        assert_eq!(got, expected);
+
+        let dir = tempfile::tempdir().unwrap();
+        let shard = dir.path().join("shard_00000.bin");
+        crate::streaming::write_shard(&shard, &[&[1, 2, 3], &[4, 5, 6, 7], &[8, 9]]).unwrap();
+        let reader = StreamingShardReader::new(crate::streaming::StreamConfig {
+            shard_paths: vec![shard],
+            seq_len: 6,
+            batch_size: 2,
+            eos_token_id: 99,
+            resume_from: None,
+        })
+        .unwrap();
+        let streamed: Vec<PackedTrainingBatch> =
+            PackedDataLoader::from_streaming_reader(reader, cfg)
+                .prefetch(2)
+                .take(3)
+                .map(|r| r.expect("streaming packed batch"))
+                .collect();
+        assert_eq!(streamed.len(), 3);
+        for batch in &streamed {
+            assert_eq!(batch.total_tokens % 8, 0);
+            assert!(batch.num_sequences >= 1);
+            let ids = read_i32(&batch.input_ids);
+            assert_eq!(ids.len(), batch.total_tokens);
+        }
     }
 
     /// Deterministic pseudo-random lengths in `1..=max`, so the property tests

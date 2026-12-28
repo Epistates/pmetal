@@ -142,6 +142,10 @@ pub struct KvShape {
     pub global_elements_per_token: Option<u64>,
 }
 
+/// Extra token slack kept by sliding-window caches before trimming
+/// (matches `pmetal_cache::kv_cache::dense::WINDOW_SLACK`).
+const WINDOW_SLACK: u32 = 256;
+
 impl KvShape {
     /// Every layer caches every token: plain grouped-query attention.
     pub fn full_attention(layers: u64, kv_heads: u64, head_dim: u64) -> Self {
@@ -155,13 +159,22 @@ impl KvShape {
     }
 
     /// Cache size in bytes at `context` tokens, `bytes_per_element` per value.
+    ///
+    /// Sliding-window layers include [`WINDOW_SLACK`] (bounded by `window` and
+    /// `context`) to match the real ring-buffer trim cadence in `pmetal-cache`.
     pub fn bytes(&self, context: u32, bytes_per_element: f64) -> f64 {
         let per_token = self.elements_per_token as f64 * bytes_per_element;
         let global = self
             .global_elements_per_token
             .unwrap_or(self.elements_per_token);
         let full = self.full_layers as f64 * global as f64 * bytes_per_element * f64::from(context);
-        let windowed = self.window_layers as f64 * per_token * f64::from(context.min(self.window));
+        let windowed_tokens = if self.window == 0 {
+            0
+        } else {
+            let cap = self.window.saturating_add(WINDOW_SLACK.min(self.window));
+            context.min(cap)
+        };
+        let windowed = self.window_layers as f64 * per_token * f64::from(windowed_tokens);
         full + windowed
     }
 }
@@ -204,6 +217,18 @@ pub struct ModelSpec {
     pub active_params_b: Option<f64>,
     /// KV cache quantization bits (None = fp16, Some(8) = q8, Some(4) = q4).
     pub kv_cache_bits: Option<u8>,
+    /// Fixed-size recurrent state bytes (`MambaCache` / Gated DeltaNet / SSM /
+    /// short-conv layers) that do not grow with sequence length and are not
+    /// quantized by `kv_cache_bits`.
+    #[serde(default)]
+    pub recurrent_state_bytes: u64,
+    /// Whether the model includes a vision encoder (VLM).
+    #[serde(default)]
+    pub is_vlm: bool,
+    /// Whether training uses chunked Cut Cross-Entropy (CCE) instead of
+    /// materializing the full `[seq, vocab]` fp32 logits buffer.
+    #[serde(default)]
+    pub training_cce: bool,
     /// Why pmetal cannot run this model, when its config names a family pmetal
     /// declines ([`pmetal_core::model_type::declined_family`]). The memory
     /// estimate is still made: whether it would fit and whether pmetal runs it
@@ -233,6 +258,9 @@ impl ModelSpec {
             active_experts: None,
             active_params_b: None,
             kv_cache_bits: None,
+            recurrent_state_bytes: 0,
+            is_vlm: false,
+            training_cce: false,
             unsupported: None,
         }
     }
@@ -266,6 +294,20 @@ impl ModelSpec {
         self.active_params_b = Some(active_params_b);
         self
     }
+
+    /// Mark the model as a vision-language model (adds vision tower buffers).
+    #[must_use]
+    pub fn with_vlm(mut self, is_vlm: bool) -> Self {
+        self.is_vlm = is_vlm;
+        self
+    }
+
+    /// Estimate training memory with or without chunked Cut Cross-Entropy (CCE).
+    #[must_use]
+    pub fn with_training_cce(mut self, cce: bool) -> Self {
+        self.training_cce = cce;
+        self
+    }
 }
 
 /// Bytes per parameter for a given quantization format, tuned for Apple Silicon / MLX.
@@ -281,14 +323,25 @@ pub use pmetal_core::constants::bytes_per_param;
 const DECODE_EFFICIENCY_DENSE: f64 = 0.75;
 /// The same for a mixture of experts, whose expert gathers are less regular.
 const DECODE_EFFICIENCY_MOE: f64 = 0.55;
-/// MLX runtime, Metal context, compilation cache and intermediate buffers.
-const RUNTIME_OVERHEAD_GB: f64 = 0.5;
 /// Utilization above which a fit is called tight.
 const TIGHT_UTILIZATION: f64 = 0.80;
 /// Adapter weights, gradients and Adam state, in bytes per base-model
 /// parameter: rank-16 adapters on all linear layers are about 0.5% of the
 /// parameters, each held as 2 bytes (weight) + 2 (gradient) + 8 (optimizer state).
 const LORA_STATE_BYTES_PER_PARAM: f64 = 0.005 * 12.0;
+/// Chunk size used by Cut Cross-Entropy (CCE) when computing logits in tiles.
+const CCE_CHUNK_TOKENS: f64 = 512.0;
+
+/// Dynamic Apple Silicon UMA runtime overhead (MLX allocator pool, Metal
+/// command/residency buffers, compiled kernels, prefill scratch, and optional
+/// vision tower working set).
+fn runtime_overhead_gb(weights_gb: f64, context_length: u32, is_vlm: bool) -> f64 {
+    let base = 0.35;
+    let weight_scratch = (weights_gb * 0.06).clamp(0.15, 2.5);
+    let ctx_scratch = (f64::from(context_length) / 32_768.0 * 0.15).min(1.0);
+    let vlm_scratch = if is_vlm { 0.35 } else { 0.0 };
+    base + weight_scratch + ctx_scratch + vlm_scratch
+}
 
 /// KV bytes per token when the layout is unknown: about 130 KB for an 8B model
 /// with grouped KV heads, growing with the square root of the size.
@@ -351,11 +404,17 @@ pub fn estimate_memory(model: &ModelSpec) -> MemoryEstimate {
                 * (element_bytes / 2.0)
         }
     };
-    let kv_cache_gb = kv_bytes(kv_element_bytes) / GB;
-    if kv_shape.is_none() {
+    let recurrent_gb = model.recurrent_state_bytes as f64 / GB;
+    let kv_cache_gb = kv_bytes(kv_element_bytes) / GB + recurrent_gb;
+    if kv_shape.is_none() && model.recurrent_state_bytes == 0 {
         notes.push(
             "KV cache assumes a typical layout for this size (no config.json read)".to_string(),
         );
+    }
+    if recurrent_gb >= 0.01 {
+        notes.push(format!(
+            "Includes {recurrent_gb:.2} GB fixed Mamba/GDN recurrent state"
+        ));
     }
     if model
         .max_context_length
@@ -368,35 +427,64 @@ pub fn estimate_memory(model: &ModelSpec) -> MemoryEstimate {
         ));
     }
 
-    // --- Total inference memory and fit ---
-    let total_required_gb = weights_gb + kv_cache_gb + RUNTIME_OVERHEAD_GB;
-    // --- Training (LoRA, batch size 1, activations recomputed) ---
+    // --- Dynamic UMA runtime overhead ---
+    let overhead_gb = runtime_overhead_gb(weights_gb, model.context_length, model.is_vlm);
+    let total_required_gb = weights_gb + kv_cache_gb + overhead_gb;
+
+    // --- Training (LoRA/QLoRA, batch size 1, activations recomputed) ---
+    let layers = model.num_layers.unwrap_or(32).max(1) as f64;
     let hidden = model.hidden_size.map(|h| h as f64).unwrap_or_else(|| {
         // hidden ≈ sqrt(params / (12 * layers)) for a dense transformer.
-        let layers = model.num_layers.unwrap_or(32).max(1) as f64;
         (model.params_b * 1e9 / (12.0 * layers)).sqrt()
     });
-    let layers = model.num_layers.unwrap_or(32) as f64;
     let seq = f64::from(model.context_length);
+    // MoE layers materialize router logits and expert dispatch/combine buffers.
+    let moe_act_factor = if model.is_moe {
+        let active_k = model.active_experts.unwrap_or(2) as f64;
+        4.0 * active_k
+    } else {
+        0.0
+    };
     // Layer-boundary activations for every layer, plus one layer's full
     // activations while it is recomputed, in 2-byte values.
-    let activation_bytes = seq * hidden * (2.0 * layers + 34.0) * 2.0;
-    // Logits are materialized in fp32 with their gradient.
-    let logits_bytes = model.vocab_size.map_or(0.0, |v| seq * v as f64 * 8.0);
+    let activation_bytes = seq * hidden * (2.0 * layers + 34.0 + moe_act_factor) * 2.0;
+    // Logits: full fp32 + gradient when CCE is disabled; chunked tile with CCE.
+    let logit_tokens = if model.training_cce {
+        seq.min(CCE_CHUNK_TOKENS)
+    } else {
+        seq
+    };
+    let logits_bytes = model
+        .vocab_size
+        .map_or(0.0, |v| logit_tokens * v as f64 * 8.0);
+    // For QLoRA (quantized base weights), account for temporary single-layer
+    // bf16 dequantization scratch during forward/backward.
+    let is_qlora = bpp <= 1.0
+        || matches!(
+            model.quantization.to_ascii_lowercase().as_str(),
+            "nf4" | "int8" | "gptq" | "awq" | "mlx-4bit" | "mlx-8bit"
+        );
+    let qlora_scratch_bytes = if is_qlora {
+        (weight_bytes / layers) * (2.0 / bpp.max(0.25))
+    } else {
+        0.0
+    };
+    let vlm_train_bytes = if model.is_vlm { 0.6 * GB } else { 0.0 };
     let lora_bytes = weight_bytes * LORA_STATE_BYTES_PER_PARAM / bpp.max(0.25);
-    let activation_gb = (activation_bytes + logits_bytes) / GB;
-    let training_memory_gb = weights_gb + activation_gb + lora_bytes / GB + RUNTIME_OVERHEAD_GB;
+    let activation_gb =
+        (activation_bytes + logits_bytes + qlora_scratch_bytes + vlm_train_bytes) / GB;
+    let training_memory_gb = weights_gb + activation_gb + lora_bytes / GB + overhead_gb;
 
     MemoryEstimate {
         weights_gb,
         weights_measured,
         kv_cache_gb,
-        overhead_gb: RUNTIME_OVERHEAD_GB,
+        overhead_gb,
         total_required_gb,
         training_memory_gb,
         notes,
         activation_gb,
-        uncompressed_kv_gb: kv_bytes(2.0) / GB,
+        uncompressed_kv_gb: kv_bytes(2.0) / GB + recurrent_gb,
     }
 }
 
@@ -421,12 +509,12 @@ fn compare_memory(model: &ModelSpec, device: &DeviceSpec, memory: MemoryEstimate
         weights_gb,
         weights_measured,
         kv_cache_gb,
+        overhead_gb,
         total_required_gb,
         training_memory_gb,
         mut notes,
         activation_gb,
         uncompressed_kv_gb,
-        ..
     } = memory;
     let utilization = |required: f64| {
         if device.memory_gb > 0.0 {
@@ -526,7 +614,7 @@ fn compare_memory(model: &ModelSpec, device: &DeviceSpec, memory: MemoryEstimate
         weights_measured,
         kv_cache_gb,
         context_length: model.context_length,
-        overhead_gb: RUNTIME_OVERHEAD_GB,
+        overhead_gb,
         total_required_gb,
         available_gb: device.memory_gb,
         utilization_pct,
@@ -545,6 +633,7 @@ fn suggest_quantization(model: &ModelSpec, device: &DeviceSpec) -> Option<&'stat
     if model.params_b <= 0.0 {
         return None;
     }
+    let recurrent_gb = model.recurrent_state_bytes as f64 / GB;
     let kv_gb = match model.kv.or_else(|| {
         Some(KvShape::full_attention(
             model.num_layers?,
@@ -558,10 +647,12 @@ fn suggest_quantization(model: &ModelSpec, device: &DeviceSpec) -> Option<&'stat
                 pmetal_core::constants::kv_bytes_per_element(model.kv_cache_bits),
             ) / GB
         }
+        None if model.recurrent_state_bytes > 0 => 0.0,
         None => assumed_kv_bytes_per_token(model.params_b) * f64::from(model.context_length) / GB,
-    };
+    } + recurrent_gb;
     CANDIDATES.into_iter().find(|name| {
-        let total = model.params_b * bytes_per_param(name) + kv_gb + RUNTIME_OVERHEAD_GB;
+        let w_gb = model.params_b * bytes_per_param(name);
+        let total = w_gb + kv_gb + runtime_overhead_gb(w_gb, model.context_length, model.is_vlm);
         total < device.memory_gb * 0.85
     })
 }
@@ -664,7 +755,15 @@ fn count_params(cfg: &Config<'_>) -> Option<(f64, f64)> {
         };
         q + hidden * (kv_rank + rope) + kv_rank * heads * (nope + v_dim) + heads * v_dim * hidden
     } else {
-        hidden * heads * head_dim * 2.0 + hidden * kv_heads * head_dim * 2.0
+        let v_dim = cfg.u64("v_head_dim").map_or(head_dim, |d| d as f64);
+        let q_proj = hidden * heads * head_dim;
+        let o_proj = hidden * heads * v_dim;
+        let kv_proj = if cfg.bool("attention_k_eq_v") == Some(true) {
+            hidden * kv_heads * head_dim
+        } else {
+            hidden * kv_heads * (head_dim + v_dim)
+        };
+        q_proj + o_proj + kv_proj
     };
 
     // Feed-forward per layer: gated (three matrices) as in current decoders.
@@ -728,11 +827,15 @@ fn kv_shape_from_config(cfg: &Config<'_>) -> Option<KvShape> {
     let heads = cfg.u64("num_attention_heads")?.max(1);
     let hidden = cfg.u64("hidden_size")?;
     let head_dim = cfg.u64("head_dim").unwrap_or(hidden / heads);
+    let v_head_dim = cfg.u64("v_head_dim").unwrap_or(head_dim);
     let kv_heads = cfg.u64("num_key_value_heads").unwrap_or(heads);
+    let k_eq_v = cfg.bool("attention_k_eq_v") == Some(true);
     let elements = match cfg.u64("kv_lora_rank") {
         // Latent attention caches one compressed vector plus the rotary part.
         Some(rank) => rank.checked_add(cfg.u64("qk_rope_head_dim").unwrap_or(0))?,
-        None => 2u64.checked_mul(kv_heads)?.checked_mul(head_dim)?,
+        // Shared K==V caches a single tensor per token rather than separate K and V.
+        None if k_eq_v => kv_heads.checked_mul(head_dim)?,
+        None => kv_heads.checked_mul(head_dim.checked_add(v_head_dim)?)?,
     };
     let window = cfg
         .u64("sliding_window")
@@ -787,12 +890,13 @@ fn kv_shape_from_config(cfg: &Config<'_>) -> Option<KvShape> {
         (layers, 0)
     };
     let global_elements_per_token = if let Some(width) = cfg.u64("global_head_dim") {
-        let heads = if cfg.bool("attention_k_eq_v") == Some(true) {
-            cfg.u64("num_global_key_value_heads").unwrap_or(kv_heads)
+        let g_heads = cfg.u64("num_global_key_value_heads").unwrap_or(kv_heads);
+        let g_v_dim = cfg.u64("global_v_head_dim").unwrap_or(width);
+        let global = if k_eq_v {
+            g_heads.checked_mul(width)?
         } else {
-            kv_heads
+            g_heads.checked_mul(width.checked_add(g_v_dim)?)?
         };
-        let global = 2u64.checked_mul(heads)?.checked_mul(width)?;
         (global != elements).then_some(global)
     } else {
         None
@@ -810,6 +914,103 @@ fn kv_shape_from_config(cfg: &Config<'_>) -> Option<KvShape> {
         window,
         elements_per_token: elements,
     })
+}
+
+/// Fixed-size `MambaCache` / Gated DeltaNet / SSM recurrent state bytes from
+/// `config.json` (independent of context length and KV quantization).
+fn recurrent_state_bytes_from_config(cfg: &Config<'_>) -> u64 {
+    let Some(layers) = cfg.u64("num_hidden_layers").filter(|&l| l > 0) else {
+        return 0;
+    };
+    let recurrent_layers = if let Some(types) = cfg
+        .get("layer_types")
+        .and_then(Value::as_array)
+        .filter(|t| !t.is_empty())
+    {
+        types
+            .iter()
+            .take(layers as usize)
+            .filter(|k| {
+                matches!(
+                    k.as_str(),
+                    Some("linear_attention" | "mamba" | "ssm" | "conv" | "short_conv")
+                )
+            })
+            .count() as u64
+    } else if let Some(pattern) = cfg.str("hybrid_override_pattern") {
+        pattern
+            .chars()
+            .filter(|c| matches!(c, 'M' | 'm' | 'C' | 'L'))
+            .count() as u64
+    } else if let Some(interval) = cfg.u64("full_attention_interval").filter(|&i| i > 0) {
+        layers.saturating_sub(layers / interval)
+    } else if cfg
+        .str("model_type")
+        .is_some_and(|t| t.contains("mamba") || t.contains("gdn"))
+    {
+        layers
+    } else {
+        0
+    };
+    if recurrent_layers == 0 {
+        return 0;
+    }
+    let hidden = cfg.u64("hidden_size").unwrap_or(2048);
+    let per_layer_bytes = if let (Some(n_v), Some(v_dim)) = (
+        cfg.u64("linear_num_value_heads"),
+        cfg.u64("linear_value_head_dim"),
+    ) {
+        let n_k = cfg.u64("linear_num_key_heads").unwrap_or(n_v);
+        let k_dim = cfg.u64("linear_key_head_dim").unwrap_or(v_dim);
+        let kernel = cfg.u64("linear_conv_kernel_dim").unwrap_or(4);
+        let ssm = n_v
+            .saturating_mul(k_dim)
+            .saturating_mul(v_dim)
+            .saturating_mul(4);
+        let conv_dim = 2u64
+            .saturating_mul(n_k)
+            .saturating_mul(k_dim)
+            .saturating_add(n_v.saturating_mul(v_dim));
+        let conv = conv_dim
+            .saturating_mul(kernel.saturating_sub(1))
+            .saturating_mul(2);
+        ssm.saturating_add(conv)
+    } else if let Some(d_state) = cfg.u64("ssm_state_size").or_else(|| cfg.u64("d_state")) {
+        let d_inner = cfg
+            .u64("mamba_d_inner")
+            .or_else(|| {
+                Some(
+                    cfg.u64("mamba_num_heads")?
+                        .saturating_mul(cfg.u64("mamba_head_dim")?),
+                )
+            })
+            .unwrap_or_else(|| hidden.saturating_mul(2));
+        let d_conv = cfg
+            .u64("conv_kernel")
+            .or_else(|| cfg.u64("d_conv"))
+            .unwrap_or(4);
+        let ssm = d_inner.saturating_mul(d_state).saturating_mul(4);
+        let conv = d_inner
+            .saturating_mul(d_conv.saturating_sub(1))
+            .saturating_mul(2);
+        ssm.saturating_add(conv)
+    } else {
+        // Conservative default for linear-attention / short-conv layers when
+        // exact state dimensions are omitted from config.json.
+        hidden
+            .saturating_mul(128)
+            .saturating_mul(4)
+            .saturating_add(hidden.saturating_mul(3).saturating_mul(2))
+    };
+    recurrent_layers.saturating_mul(per_layer_bytes)
+}
+
+fn is_vlm_config(config: &Value) -> bool {
+    config.get("vision_config").is_some_and(Value::is_object)
+        || config.get("visual").is_some_and(Value::is_object)
+        || config
+            .get("multi_modal_projector")
+            .is_some_and(Value::is_object)
 }
 
 /// Build a `ModelSpec` from a parsed config.json and the measured size of the
@@ -866,6 +1067,9 @@ pub fn model_spec_from_config(config: &Value, weight_bytes: Option<u64>) -> Mode
         active_experts,
         active_params_b: counted.filter(|_| is_moe).map(|(_, active)| active / 1e9),
         kv_cache_bits: None, // Set by caller based on inference config
+        recurrent_state_bytes: recurrent_state_bytes_from_config(&cfg),
+        is_vlm: is_vlm_config(config),
+        training_cce: false,
         unsupported: pmetal_core::model_type::declined_family(config).map(|family| {
             format!(
                 "{} is not supported by pmetal yet: {}",
@@ -1038,9 +1242,11 @@ mod tests {
             "layer_types":["sliding_attention","full_attention","sliding_attention","full_attention"]});
         let spec = model_spec_from_config(&config, None);
         assert_eq!(spec.num_layers, Some(4));
+        // Single-tensor K==V: local = 4 * 256 = 1024, global = 1 * 512 = 512.
+        // Sliding layer keeps window + WINDOW_SLACK (256 + 256 = 512 tokens).
         assert_eq!(
             spec.kv.unwrap().bytes(4096, 2.0),
-            2.0 * (4096.0 * 1024.0 + 256.0 * 2048.0)
+            2.0 * (4096.0 * 512.0 + 512.0 * 1024.0)
         );
         let partial = json!({"hidden_size":256, "num_attention_heads":4, "num_hidden_layers":4,
             "layer_types":["linear_attention","attention","unknown"]});
@@ -1067,13 +1273,18 @@ mod tests {
             2.0 * 32.0 * 8.0 * 128.0 * 131_072.0 * 2.0
         );
 
-        // Sliding layers cap at their window; one in six is global.
+        // Sliding layers cap at window + WINDOW_SLACK (1024 + 256 = 1280); one in six is global.
         let sliding = json!({"hidden_size": 2560, "num_hidden_layers": 36, "num_attention_heads": 8,
                              "num_key_value_heads": 4, "head_dim": 256, "sliding_window": 1024,
                              "sliding_window_pattern": 6});
         let bytes = spec(sliding, 32_768);
         let per_token = 2.0 * 4.0 * 256.0 * 2.0;
-        assert_eq!(bytes, per_token * (6.0 * 32_768.0 + 30.0 * 1024.0));
+        assert_eq!(bytes, per_token * (6.0 * 32_768.0 + 30.0 * 1280.0));
+
+        // Asymmetric v_head_dim uses (head_dim + v_head_dim) per KV head.
+        let asym = json!({"hidden_size": 2048, "num_hidden_layers": 4, "num_attention_heads": 8,
+                          "num_key_value_heads": 2, "head_dim": 128, "v_head_dim": 256});
+        assert_eq!(spec(asym, 100), 4.0 * 2.0 * (128.0 + 256.0) * 100.0 * 2.0);
 
         // Layers listed by type: linear-attention layers cache nothing that grows.
         let hybrid = json!({"hidden_size": 2048, "num_hidden_layers": 4, "num_attention_heads": 16,
@@ -1295,5 +1506,65 @@ mod tests {
     fn parameter_counts_are_formatted_in_billions_and_millions() {
         assert_eq!(format_params(7.6), "7.6B");
         assert_eq!(format_params(0.6), "600M");
+    }
+
+    #[test]
+    fn hybrid_mamba_recurrent_state_and_uma_overhead_are_accounted_for() {
+        let hybrid = json!({
+            "model_type": "qwen3_5",
+            "hidden_size": 2048,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"]
+        });
+        let spec = model_spec_from_config(&hybrid, Some(8_000_000_000));
+        // 3 GDN layers: each has 32*128*128*4 (2,097,152) + (2*16*128 + 32*128)*3*2 (49,152)
+        assert_eq!(spec.recurrent_state_bytes, 3 * (2_097_152 + 49_152));
+        // Dynamic UMA overhead scales above the old static 0.5 GB floor for larger models.
+        let est = estimate_memory(&spec);
+        assert!(
+            est.overhead_gb > 0.8 && est.overhead_gb < 1.2,
+            "{}",
+            est.overhead_gb
+        );
+        // Recurrent state is unaffected by KV cache quantization.
+        let q4 = estimate_memory(&spec.clone().with_kv_cache_bits(Some(4)));
+        assert!(q4.kv_cache_gb >= spec.recurrent_state_bytes as f64 / GB);
+    }
+
+    #[test]
+    fn training_estimates_reflect_cce_vlm_moe_and_qlora() {
+        let mut base = ModelSpec::new(8.0, "fp16").with_weight_bytes(16_000_000_000);
+        base.hidden_size = Some(4096);
+        base.num_layers = Some(32);
+        base.vocab_size = Some(128_256);
+        let full_logits = estimate_memory(&base).training_memory_gb;
+        let with_cce = estimate_memory(&base.clone().with_training_cce(true)).training_memory_gb;
+        assert!(
+            full_logits - with_cce > 3.5,
+            "CCE should cut logits memory sharply: full={full_logits}, cce={with_cce}"
+        );
+
+        let vlm = estimate_memory(&base.clone().with_vlm(true)).training_memory_gb;
+        assert!(vlm > full_logits + 0.8);
+
+        let mut moe = base.clone();
+        moe.is_moe = true;
+        moe.active_experts = Some(8);
+        assert!(estimate_memory(&moe).training_memory_gb > full_logits + 0.5);
+
+        let mut qlora = base;
+        qlora.quantization = "mlx-4bit".into();
+        qlora.weight_bytes = Some(4_500_000_000);
+        let qlora_est = estimate_memory(&qlora);
+        // Should remain well above bare weights+kv because of layer dequant scratch + adapters.
+        assert!(qlora_est.training_memory_gb > qlora_est.weights_gb + 4.0);
     }
 }

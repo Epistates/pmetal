@@ -15,6 +15,80 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static TX_NONCE: AtomicU64 = AtomicU64::new(0);
 
+/// Fsync a regular file to stable storage.
+fn sync_file(path: &Path) -> io::Result<()> {
+    fs::File::open(path)?.sync_all()
+}
+
+/// Best-effort fsync of a file's parent directory so renames and unlinks survive
+/// power loss on POSIX filesystems.
+fn sync_parent_dir(path: &Path) {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+}
+
+fn is_cross_device(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(18) {
+        // EXDEV on macOS/Linux
+        return true;
+    }
+    false
+}
+
+/// Copy `src` to a sibling temp file next to `dst`, fsync it, atomically rename
+/// it into `dst`, fsync the destination directory, and unlink `src`.
+fn copy_atomic_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let seq = TX_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".pmetal-xdev-{}-{seq}-{name}", std::process::id()));
+    let result = (|| -> io::Result<()> {
+        let mut reader = fs::File::open(src)?;
+        let mut writer = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        drop(writer);
+        fs::rename(&tmp, dst)?;
+        sync_parent_dir(dst);
+        let _ = fs::remove_file(src);
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Move `src` to `dst`, falling back to atomic copy-fsync-rename on `EXDEV`.
+fn move_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => {
+            sync_parent_dir(dst);
+            Ok(())
+        }
+        Err(err) if is_cross_device(&err) => copy_atomic_replace(src, dst),
+        Err(err) => Err(err),
+    }
+}
+
 /// Compute the lowercase hex SHA-256 digest of a file on disk.
 pub fn sha256_file(path: &Path) -> io::Result<String> {
     crate::download::sha256_of(path)
@@ -120,7 +194,15 @@ impl ArtifactTransaction {
         let staged_path = self
             .staging_root
             .join(format!(".stage-{}-{idx}-{label}", self.nonce));
-        fs::write(&staged_path, bytes)?;
+        {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staged_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
         let size = bytes.len() as u64;
         self.entries.push(ArtifactEntry {
             target_path,
@@ -189,6 +271,7 @@ impl ArtifactTransaction {
 
         for (idx, entry) in self.entries.iter().enumerate() {
             let step = (|| -> io::Result<CommittedEntry> {
+                sync_file(&entry.staged_path)?;
                 if let Some(parent) = entry.target_path.parent()
                     && !parent.as_os_str().is_empty()
                 {
@@ -203,15 +286,17 @@ impl ArtifactTransaction {
                         .unwrap_or("artifact");
                     let bak = parent.join(format!(".pmetal-bak-{}-{idx}-{name}", self.nonce));
                     fs::rename(&entry.target_path, &bak)?;
+                    sync_parent_dir(&entry.target_path);
                     Some(bak)
                 } else {
                     None
                 };
-                if let Err(rename_err) = fs::rename(&entry.staged_path, &entry.target_path) {
+                if let Err(move_err) = move_or_copy(&entry.staged_path, &entry.target_path) {
                     if let Some(ref bak) = backup_path {
                         let _ = fs::rename(bak, &entry.target_path);
+                        sync_parent_dir(&entry.target_path);
                     }
-                    return Err(rename_err);
+                    return Err(move_err);
                 }
                 Ok(CommittedEntry {
                     target_path: entry.target_path.clone(),
@@ -235,16 +320,18 @@ impl ArtifactTransaction {
                 if let Some(bak) = done.backup_path {
                     let _ = fs::rename(bak, &done.target_path);
                 }
+                sync_parent_dir(&done.target_path);
             }
             self.rollback();
             return Err(err);
         }
 
-        // All renames succeeded; remove sibling backups.
+        // All renames succeeded; remove sibling backups and sync directories.
         let targets: Vec<PathBuf> = moved.iter().map(|m| m.target_path.clone()).collect();
         for done in moved {
             if let Some(bak) = done.backup_path {
                 let _ = fs::remove_file(bak);
+                sync_parent_dir(&done.target_path);
             }
         }
         self.committed = true;
@@ -383,5 +470,28 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".pmetal-bak-"))
             .collect();
         assert!(leftover.is_empty(), "leftover backups: {leftover:?}");
+    }
+
+    #[test]
+    fn copy_atomic_replace_replaces_target_and_removes_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.bin");
+        let dst = tmp.path().join("dst.bin");
+        fs::write(&src, b"new-payload").unwrap();
+        fs::write(&dst, b"old-payload").unwrap();
+
+        copy_atomic_replace(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"new-payload");
+        assert!(!src.exists());
+    }
+
+    #[test]
+    fn is_cross_device_recognizes_exdev() {
+        assert!(is_cross_device(&io::Error::from(
+            io::ErrorKind::CrossesDevices
+        )));
+        #[cfg(unix)]
+        assert!(is_cross_device(&io::Error::from_raw_os_error(18)));
+        assert!(!is_cross_device(&io::Error::from(io::ErrorKind::NotFound)));
     }
 }

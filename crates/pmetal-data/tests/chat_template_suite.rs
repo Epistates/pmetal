@@ -106,7 +106,7 @@ fn render_case(
 }
 
 fn with_suite_frozen_date<R>(suite: &Value, f: impl FnOnce() -> R) -> R {
-    with_frozen_date(suite["frozen_date"].as_str().unwrap(), f)
+    with_frozen_date(suite["frozen_date"].as_str().unwrap(), f).unwrap()
 }
 
 fn first_difference(expected: &str, got: &str) -> String {

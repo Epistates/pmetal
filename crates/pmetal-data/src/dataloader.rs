@@ -261,7 +261,9 @@ struct BatchComponents {
     input_ids_flat: Vec<i32>,
     labels_flat: Vec<i64>,
     attention_mask_flat: Vec<i32>,
-    pixel_tensors: Vec<Array>,
+    /// Raw CPU pixel buffers `(nchw_f32_data, [1, 3, H, W])`, staged without
+    /// creating MLX `Array`s on background prefetch threads.
+    pixel_buffers: Vec<(Vec<f32>, [i32; 4])>,
     batch_size: usize,
     seq_len: usize,
 }
@@ -283,9 +285,9 @@ impl PreparedBatch {
         }
     }
 
-    /// Materialize MLX tensors on the consumer thread so lazy ops (`reshape`,
-    /// `concatenate_axis`) bind to the caller's thread-local MLX stream instead
-    /// of a background prefetch thread's stream.
+    /// Materialize MLX tensors exclusively on the consumer thread so every
+    /// array and lazy op (`reshape`, `concatenate_axis`) binds to the caller's
+    /// thread-local MLX stream instead of a background prefetch thread's stream.
     fn into_training_batch(self) -> TrainingBatch {
         let shape = &[
             self.components.batch_size as i32,
@@ -296,8 +298,14 @@ impl PreparedBatch {
         let attention_mask =
             Array::from_i32_slice_shaped(&self.components.attention_mask_flat, shape);
 
-        let pixel_values = if !self.components.pixel_tensors.is_empty() {
-            let refs: Vec<&Array> = self.components.pixel_tensors.iter().collect();
+        let pixel_values = if !self.components.pixel_buffers.is_empty() {
+            let tensors: Vec<Array> = self
+                .components
+                .pixel_buffers
+                .iter()
+                .map(|(data, pshape)| Array::from_f32_slice(data, pshape))
+                .collect();
+            let refs: Vec<&Array> = tensors.iter().collect();
             Some(mlx_ops::concatenate_axis(&refs, 0))
         } else {
             None
@@ -519,8 +527,8 @@ impl DataLoader {
         let mut labels_flat = Vec::with_capacity(batch_size * max_len);
         let mut attention_mask_flat = Vec::with_capacity(batch_size * max_len);
 
-        // Image processing
-        let mut pixel_tensors = Vec::new();
+        // Image processing (CPU-only raw buffers; MLX Arrays are built on the consumer thread).
+        let mut pixel_buffers = Vec::new();
 
         if let Some(ref processor) = self.image_processor {
             // Check if any sample has images - if so, ALL must have images
@@ -539,8 +547,8 @@ impl DataLoader {
                                 });
                             }
                             let path = &images[0];
-                            match processor.preprocess(path) {
-                                Ok(tensor) => pixel_tensors.push(tensor),
+                            match processor.preprocess_raw(path) {
+                                Ok(raw) => pixel_buffers.push(raw),
                                 Err(e) => {
                                     return Err(DataLoaderError::ImagePreprocess {
                                         sample_index: idx,
@@ -587,7 +595,7 @@ impl DataLoader {
             input_ids_flat,
             labels_flat,
             attention_mask_flat,
-            pixel_tensors,
+            pixel_buffers,
             batch_size,
             seq_len: max_len,
         })
@@ -1307,5 +1315,42 @@ mod tests {
             .collect();
         let expected_indices: Vec<Vec<usize>> = expected.into_iter().map(|(idx, _)| idx).collect();
         assert_eq!(partial, expected_indices[..2]);
+    }
+
+    #[test]
+    fn dataloader_prefetch_stages_raw_cpu_pixels_for_multimodal_batches() {
+        use crate::image_processing::{FixedSizeImageProcessor, FixedSizeImageProcessorConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let img_a = dir.path().join("a.png");
+        let img_b = dir.path().join("b.png");
+        image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]))
+            .save(&img_a)
+            .unwrap();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([40, 50, 60]))
+            .save(&img_b)
+            .unwrap();
+
+        let dataset = TrainingDataset::from_samples(vec![
+            Sample::with_images(vec![1, 2], vec![1, 2], vec![img_a]),
+            Sample::with_images(vec![3, 4], vec![3, 4], vec![img_b]),
+        ]);
+        let processor = Arc::new(FixedSizeImageProcessor::new(
+            FixedSizeImageProcessorConfig {
+                size: (4, 4),
+                ..Default::default()
+            },
+        ));
+        let cfg = DataLoaderConfig {
+            batch_size: 2,
+            shuffle: false,
+            ..Default::default()
+        };
+        let mut batches = DataLoader::new(dataset, cfg, Some(processor)).prefetch(2);
+        let batch = batches.next().expect("multimodal batch");
+        let pixels = batch.pixel_values.expect("pixel_values built on consumer");
+        pixels.eval();
+        assert_eq!(pixels.shape(), &[2, 3, 4, 4]);
+        assert!(batches.next().is_none());
+        pmetal_runtime::check_unobserved_error().expect("no bridge op failed");
     }
 }

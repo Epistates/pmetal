@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use pmetal_core::{PMetalError, Result, SecretString};
 
 use crate::cache::{is_commit_sha, write_ref};
-use crate::download::{DownloadOptions, check_downloaded, progress_handle};
+use crate::download::{DownloadOptions, check_downloaded_async, progress_handle};
 use crate::repo::{RepoHandle, is_network_unavailable};
 use crate::select::RepoFile;
 
@@ -140,7 +140,10 @@ pub async fn download_dataset_with(
         }
         Err(e) => return Err(repo.error(&e)),
     };
-    let files = repo.list_files(&commit).await.map_err(|e| e.error)?;
+    let (files, git_oids) = repo
+        .list_files_with_oids(&commit)
+        .await
+        .map_err(|e| e.error)?;
     let wanted = select_dataset_files(&files, split);
     if !wanted.iter().any(|f| is_data_file(&f.path)) {
         return Err(PMetalError::Hub(format!(
@@ -157,7 +160,7 @@ pub async fn download_dataset_with(
             progress_handle(&options.progress),
         )
         .await?;
-    check_downloaded(&snapshot, &wanted, options.verify)?;
+    check_downloaded_async(&snapshot, &wanted, Some(&git_oids), options.verify).await?;
     record_ref(&cache_root, &repo, options.revision.as_deref(), &commit);
     in_progress.finish();
     Ok(snapshot)
@@ -278,7 +281,10 @@ pub async fn download_dataset_parquet_with(
             Err(hf_hub::HFError::RevisionNotFound { .. }) if is_conversion => continue,
             Err(e) => return Err(repo.error(&e)),
         };
-        let files = repo.list_files(&commit).await.map_err(|e| e.error)?;
+        let (files, git_oids) = repo
+            .list_files_with_oids(&commit)
+            .await
+            .map_err(|e| e.error)?;
         let parquet = select_parquet_files(&files, split);
         if parquet.is_empty() {
             if is_conversion {
@@ -295,7 +301,7 @@ pub async fn download_dataset_parquet_with(
                 progress_handle(&options.progress),
             )
             .await?;
-        check_downloaded(&snapshot, &parquet, options.verify)?;
+        check_downloaded_async(&snapshot, &parquet, Some(&git_oids), options.verify).await?;
         if !is_conversion {
             record_ref(&cache_root, &repo, revision, &commit);
         }
@@ -341,11 +347,43 @@ pub async fn download_dataset_file(
     revision: Option<&str>,
     token: Option<&SecretString>,
 ) -> Result<PathBuf> {
+    if !crate::select::is_safe_relative_path(filename) {
+        return Err(PMetalError::InvalidArgument(format!(
+            "unsafe dataset file path {filename:?}"
+        )));
+    }
     let options = DownloadOptions::new(revision, token);
     let repo = RepoHandle::dataset(&options.hub, dataset_id)?;
-    repo.download_file(revision, filename, options.hub.is_offline())
+    if options.hub.is_offline() {
+        return repo
+            .download_file(revision, filename, true)
+            .await
+            .map_err(|e| repo.error(&e));
+    }
+    let commit = repo
+        .resolve_commit(revision)
         .await
-        .map_err(|e| repo.error(&e))
+        .map_err(|e| repo.error(&e))?;
+    let (files, git_oids) = repo
+        .list_files_with_oids(&commit)
+        .await
+        .map_err(|e| e.error)?;
+    let Some(planned) = files.into_iter().find(|f| f.path == filename) else {
+        return Err(PMetalError::Hub(format!(
+            "file '{filename}' was not found in dataset {dataset_id} at {commit}"
+        )));
+    };
+    let (snapshot, in_progress) = repo
+        .download_snapshot(
+            &commit,
+            &[filename.to_owned()],
+            options.max_workers,
+            progress_handle(&options.progress),
+        )
+        .await?;
+    check_downloaded_async(&snapshot, &[planned], Some(&git_oids), options.verify).await?;
+    in_progress.finish();
+    Ok(snapshot.join(filename))
 }
 
 #[cfg(test)]
@@ -445,5 +483,14 @@ mod tests {
         ]);
         let err = no_parquet_error("o/d", "test", &listing).to_string();
         assert!(err.contains("train") && err.contains("validation"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn download_dataset_file_rejects_unsafe_relative_path() {
+        let err = download_dataset_file("o/d", "../escape.parquet", None, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unsafe"), "{err}");
     }
 }

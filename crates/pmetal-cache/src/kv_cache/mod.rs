@@ -552,6 +552,76 @@ impl KVCacheConfig {
         }
     }
 
+    /// Peak allocation ceiling in bytes across all layers at `max_seq_len`,
+    /// including `WINDOW_SLACK` compaction headroom for sliding/rotating/local
+    /// windows and TurboQuant eviction-chunk + cold-store growth slack.
+    ///
+    /// Unlike [`Self::memory_footprint`] (which reports logical active token
+    /// capacity), this estimates the worst-case live buffer footprint on UMA.
+    pub fn peak_memory_footprint(&self) -> usize {
+        let windows = self.layer_windows();
+        (0..self.num_layers)
+            .map(|i| {
+                let (heads, k, v) = self.layer_shape(i);
+                let layer_win = windows.and_then(|w| w[i]);
+                let len = layer_win.unwrap_or(self.max_seq_len).min(self.max_seq_len);
+                let base = self.head_bytes(k, v, len);
+                let scalar = self.dtype.size_in_bytes();
+                let dense_row = (k + v) * scalar;
+                let slack = match self.mode {
+                    CacheMode::Standard => layer_win
+                        .map(|w| dense::WINDOW_SLACK.min(w.max(1)) * dense_row)
+                        .unwrap_or(0),
+                    CacheMode::SlidingWindow { window_size } => {
+                        dense::WINDOW_SLACK.min(window_size.max(1)) * dense_row
+                    }
+                    CacheMode::Rotating { max_size, .. } => {
+                        dense::WINDOW_SLACK.min(max_size.max(1)) * dense_row
+                    }
+                    CacheMode::TurboQuant { config } => {
+                        // Account for the eviction chunk held in the dense ring
+                        // before compaction and cold-store 256-token growth step.
+                        let ring_slack = config
+                            .recent_window
+                            .map_or(0, |w| w.clamp(16, 1024))
+                            .min(self.max_seq_len);
+                        let packed_row = turboquant_row_bytes(config.keys, k)
+                            + turboquant_row_bytes(config.values, v);
+                        let cold_slack = 256usize.min(self.max_seq_len);
+                        ring_slack * dense_row + cold_slack * packed_row
+                    }
+                    _ => 0,
+                };
+                heads * (base + slack)
+            })
+            .sum()
+    }
+
+    /// Peak allocation ceiling in bytes including recurrent [`MambaCache`]
+    /// state across hybrid SSM/GDN layers.
+    pub fn peak_memory_footprint_with_mamba(&self, mamba_state_bytes: usize) -> usize {
+        self.peak_memory_footprint()
+            .saturating_add(mamba_state_bytes)
+    }
+
+    /// Peak per-token admission charge in bytes, accounting for `WINDOW_SLACK`,
+    /// TurboQuant eviction buffers, `layer_windows`, and optional recurrent
+    /// state amortized over `max_seq_len`.
+    pub fn peak_admission_bytes_per_token(&self, mamba_state_bytes: usize) -> usize {
+        if self.layer_windows().is_some() || matches!(self.mode, CacheMode::TurboQuant { .. }) {
+            let dense_per_tok: usize = (0..self.num_layers)
+                .map(|i| {
+                    let (heads, k, v) = self.layer_shape(i);
+                    heads * (k + v) * self.dtype.size_in_bytes()
+                })
+                .sum();
+            dense_per_tok.saturating_add(mamba_state_bytes.div_ceil(self.max_seq_len.max(1)))
+        } else {
+            self.peak_memory_footprint_with_mamba(mamba_state_bytes)
+                .div_ceil(self.max_seq_len.max(1))
+        }
+    }
+
     /// Calculate the memory footprint for this configuration in bytes: the
     /// cache full to `max_seq_len` tokens (a windowed mode, to its window),
     /// batch size 1.

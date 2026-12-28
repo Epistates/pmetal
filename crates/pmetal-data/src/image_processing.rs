@@ -76,25 +76,24 @@ impl FixedSizeImageProcessor {
         Self { config }
     }
 
-    /// Load and preprocess an image from file.
+    /// Load and preprocess an image from file into raw NCHW float32 CPU pixels
+    /// `[1, 3, H, W]` without constructing any MLX [`Array`].
     ///
-    /// Returns a tensor of shape [1, 3, H, W] (NCHW format).
-    pub fn preprocess(&self, image_path: impl AsRef<Path>) -> Result<Array, Exception> {
+    /// Safe to invoke on background prefetch threads while tensor
+    /// materialization stays on the consumer thread.
+    pub fn preprocess_raw(
+        &self,
+        image_path: impl AsRef<Path>,
+    ) -> Result<(Vec<f32>, [i32; 4]), Exception> {
         let img = image::open(image_path)
             .map_err(|e| Exception::custom(format!("Failed to open image: {}", e)))?;
 
-        self.process_image(&img)
+        Ok(self.process_image_raw(&img))
     }
 
-    /// Process a loaded DynamicImage.
-    ///
-    /// 1. Converts to RGB, then resizes to the target size (the reference's
-    ///    order: `do_convert_rgb` runs before the resize);
-    /// 2. rescales and normalises with the reference's staging;
-    /// 3. lays the result out as NCHW float32.
-    ///
-    /// Returns: Array of shape [1, 3, H, W]
-    pub fn process_image(&self, img: &DynamicImage) -> Result<Array, Exception> {
+    /// Process a loaded `DynamicImage` into raw NCHW float32 CPU pixels and
+    /// shape `[1, 3, H, W]` without constructing any MLX [`Array`].
+    pub fn process_image_raw(&self, img: &DynamicImage) -> (Vec<f32>, [i32; 4]) {
         let rgb = pillow_resample::resize_rgb8(
             &img.to_rgb8(),
             self.config.size.0,
@@ -121,10 +120,28 @@ impl FixedSizeImageProcessor {
             data.extend((0..num_pixels).map(|i| normalizer.apply(pixels[i * 3 + c], c)));
         }
 
-        Ok(Array::from_f32_slice(
-            &data,
-            &[1, 3i32, height as i32, width as i32],
-        ))
+        (data, [1, 3i32, height as i32, width as i32])
+    }
+
+    /// Load and preprocess an image from file.
+    ///
+    /// Returns a tensor of shape [1, 3, H, W] (NCHW format).
+    pub fn preprocess(&self, image_path: impl AsRef<Path>) -> Result<Array, Exception> {
+        let (data, shape) = self.preprocess_raw(image_path)?;
+        Ok(Array::from_f32_slice(&data, &shape))
+    }
+
+    /// Process a loaded DynamicImage.
+    ///
+    /// 1. Converts to RGB, then resizes to the target size (the reference's
+    ///    order: `do_convert_rgb` runs before the resize);
+    /// 2. rescales and normalises with the reference's staging;
+    /// 3. lays the result out as NCHW float32.
+    ///
+    /// Returns: Array of shape [1, 3, H, W]
+    pub fn process_image(&self, img: &DynamicImage) -> Result<Array, Exception> {
+        let (data, shape) = self.process_image_raw(img);
+        Ok(Array::from_f32_slice(&data, &shape))
     }
 
     /// Process a batch of images.

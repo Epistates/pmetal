@@ -52,7 +52,10 @@ pub use dataloader::*;
 pub use dataset::*;
 #[cfg(feature = "runtime")]
 pub use image_processing::*;
-pub use pack_plan::{PackPlan, PackPlanAlgorithm, PackPlanError, PackedBin, cu_seqlens, plan_bins};
+pub use pack_plan::{
+    OverlongPolicy, PackPlan, PackPlanAlgorithm, PackPlanError, PackedBin, cu_seqlens, plan_bins,
+    plan_bins_with_policy,
+};
 #[cfg(feature = "runtime")]
 pub use packing::*;
 #[cfg(not(feature = "runtime"))]

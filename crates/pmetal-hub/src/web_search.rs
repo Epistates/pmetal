@@ -8,9 +8,10 @@
 //! link-local hostnames and IPs, pre-connect DNS resolution verification, and
 //! bounded redirect validation).
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use pmetal_core::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -20,8 +21,7 @@ const MAX_PAGE_BYTES: usize = 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
 
 /// Configured upstream search backend.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(tag = "provider", rename_all = "snake_case")]
+#[derive(Debug, Clone, Default)]
 pub enum WebSearchProvider {
     /// Zero-config DuckDuckGo HTML search endpoint.
     #[default]
@@ -34,8 +34,79 @@ pub enum WebSearchProvider {
     /// Brave Search REST API (`https://api.search.brave.com/res/v1/web/search`).
     Brave {
         /// Brave Search subscription token (`X-Subscription-Token`).
-        api_key: String,
+        /// Redacted in `Debug`, `Display`, and `Serialize` output.
+        api_key: SecretString,
     },
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+impl PartialEq for WebSearchProvider {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::DuckDuckGo, Self::DuckDuckGo) => true,
+            (Self::SearXng { base_url: a }, Self::SearXng { base_url: b }) => a == b,
+            (Self::Brave { api_key: a }, Self::Brave { api_key: b }) => {
+                ct_eq_bytes(a.expose_secret().as_bytes(), b.expose_secret().as_bytes())
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for WebSearchProvider {}
+
+impl Serialize for WebSearchProvider {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::DuckDuckGo => {
+                let mut m = serializer.serialize_map(Some(1))?;
+                m.serialize_entry("provider", "duck_duck_go")?;
+                m.end()
+            }
+            Self::SearXng { base_url } => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("provider", "sear_xng")?;
+                m.serialize_entry("base_url", base_url)?;
+                m.end()
+            }
+            Self::Brave { .. } => {
+                let mut m = serializer.serialize_map(Some(2))?;
+                m.serialize_entry("provider", "brave")?;
+                m.serialize_entry("api_key", "[REDACTED]")?;
+                m.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WebSearchProvider {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(tag = "provider", rename_all = "snake_case")]
+        enum RawProvider {
+            DuckDuckGo,
+            SearXng { base_url: String },
+            Brave { api_key: String },
+        }
+        match RawProvider::deserialize(deserializer)? {
+            RawProvider::DuckDuckGo => Ok(Self::DuckDuckGo),
+            RawProvider::SearXng { base_url } => Ok(Self::SearXng { base_url }),
+            RawProvider::Brave { api_key } => Ok(Self::Brave {
+                api_key: SecretString::new(api_key),
+            }),
+        }
+    }
 }
 
 /// Configuration for [`search`].
@@ -172,14 +243,44 @@ pub fn validate_public_url(raw: &str) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
-async fn resolve_and_verify_public_ips(url: &reqwest::Url) -> Result<(), String> {
+/// Validate an operator-configured SearXNG base URL.
+///
+/// Permits loopback/private hosts (since SearXNG is commonly self-hosted), but
+/// strictly requires `http` or `https`, a non-empty host, and rejects embedded
+/// query strings or fragments.
+pub fn validate_searxng_url(raw: &str) -> Result<reqwest::Url, String> {
+    let url =
+        reqwest::Url::parse(raw.trim()).map_err(|e| format!("invalid SearXNG URL `{raw}`: {e}"))?;
+    match url.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("disallowed SearXNG URL scheme `{other}`")),
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err("SearXNG URL has no host".to_owned());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("SearXNG base URL must not contain a query or fragment".to_owned());
+    }
+    Ok(url)
+}
+
+async fn resolve_and_verify_public_ips(url: &reqwest::Url) -> Result<Vec<SocketAddr>, String> {
     let host = url
         .host_str()
         .ok_or_else(|| "URL missing host".to_owned())?;
     let port = url
         .port_or_known_default()
         .ok_or_else(|| "URL missing port".to_owned())?;
-    let addrs: Vec<_> = tokio::net::lookup_host((host, port))
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return Err(format!(
+                "refusing connection to non-public IP `{ip}` for `{host}`"
+            ));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| format!("DNS resolution failed for `{host}`: {e}"))?
         .collect();
@@ -194,7 +295,7 @@ async fn resolve_and_verify_public_ips(url: &reqwest::Url) -> Result<(), String>
             ));
         }
     }
-    Ok(())
+    Ok(addrs)
 }
 
 /// Convert an HTML document into clean, whitespace-normalized plain text capped
@@ -555,15 +656,54 @@ fn parse_brave_json(val: &Value, limit: usize) -> Vec<SearchResult> {
     results
 }
 
+const SEARCH_USER_AGENT: &str = "PMetal-Local-Search/0.8";
+
+async fn read_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let initial = resp
+        .content_length()
+        .map_or(8192, |n| (n as usize).min(max_bytes));
+    let mut buf = Vec::with_capacity(initial);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("response stream read failed: {e}"))?
+    {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(buf)
+}
+
 async fn fetch_public_page_text(
-    client: &reqwest::Client,
+    timeout: Duration,
     raw_url: &str,
     max_chars: usize,
 ) -> Option<String> {
     let mut current = validate_public_url(raw_url).ok()?;
     for _hop in 0..=MAX_REDIRECTS {
-        resolve_and_verify_public_ips(&current).await.ok()?;
-        let resp = client.get(current.clone()).send().await.ok()?;
+        let addrs = resolve_and_verify_public_ips(&current).await.ok()?;
+        let host = current.host_str()?;
+        let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+        let mut builder = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(SEARCH_USER_AGENT);
+        // Pin validated DNS answers to prevent TOCTOU DNS-rebinding SSRF.
+        if unbracketed.parse::<IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(host, &addrs);
+        }
+        let pinned = builder.build().ok()?;
+        let resp = pinned.get(current.clone()).send().await.ok()?;
         if resp.status().is_redirection() {
             let loc = resp
                 .headers()
@@ -590,9 +730,8 @@ async fn fetch_public_page_text(
         {
             return None;
         }
-        let bytes = resp.bytes().await.ok()?;
-        let slice = &bytes[..bytes.len().min(MAX_PAGE_BYTES)];
-        let raw = String::from_utf8_lossy(slice);
+        let bytes = read_body_bounded(resp, MAX_PAGE_BYTES).await.ok()?;
+        let raw = String::from_utf8_lossy(&bytes);
         let text = if content_type.contains("text/plain") {
             raw.chars().take(max_chars).collect()
         } else {
@@ -615,52 +754,59 @@ pub async fn search(query: &str, config: &WebSearchConfig) -> Result<Vec<SearchR
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("PMetal-Local-Search/0.8")
+        .user_agent(SEARCH_USER_AGENT)
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))?;
 
     let mut results = match &config.provider {
         WebSearchProvider::DuckDuckGo => {
-            let html = client
+            let resp = client
                 .get("https://html.duckduckgo.com/html/")
                 .query(&[("q", query)])
                 .send()
                 .await
                 .map_err(|e| format!("DuckDuckGo search failed: {e}"))?
                 .error_for_status()
-                .map_err(|e| format!("DuckDuckGo returned HTTP error: {e}"))?
-                .text()
+                .map_err(|e| format!("DuckDuckGo returned HTTP error: {e}"))?;
+            let bytes = read_body_bounded(resp, MAX_PAGE_BYTES)
                 .await
                 .map_err(|e| format!("DuckDuckGo response read failed: {e}"))?;
+            let html = String::from_utf8_lossy(&bytes);
             parse_ddg_html(&html, limit)
         }
         WebSearchProvider::SearXng { base_url } => {
-            let endpoint = format!("{}/search", base_url.trim_end_matches('/'));
-            let json: Value = client
-                .get(&endpoint)
+            let mut endpoint = validate_searxng_url(base_url)?;
+            let path = format!("{}/search", endpoint.path().trim_end_matches('/'));
+            endpoint.set_path(&path);
+            let resp = client
+                .get(endpoint)
                 .query(&[("q", query), ("format", "json")])
                 .send()
                 .await
                 .map_err(|e| format!("SearXNG search failed: {e}"))?
                 .error_for_status()
-                .map_err(|e| format!("SearXNG returned HTTP error: {e}"))?
-                .json()
+                .map_err(|e| format!("SearXNG returned HTTP error: {e}"))?;
+            let bytes = read_body_bounded(resp, MAX_PAGE_BYTES)
                 .await
+                .map_err(|e| format!("SearXNG response read failed: {e}"))?;
+            let json: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("SearXNG response parse failed: {e}"))?;
             parse_searxng_json(&json, limit)
         }
         WebSearchProvider::Brave { api_key } => {
-            let json: Value = client
+            let resp = client
                 .get("https://api.search.brave.com/res/v1/web/search")
-                .header("X-Subscription-Token", api_key)
+                .header("X-Subscription-Token", api_key.expose_secret())
                 .query(&[("q", query), ("count", &limit.to_string())])
                 .send()
                 .await
                 .map_err(|e| format!("Brave search failed: {e}"))?
                 .error_for_status()
-                .map_err(|e| format!("Brave returned HTTP error: {e}"))?
-                .json()
+                .map_err(|e| format!("Brave returned HTTP error: {e}"))?;
+            let bytes = read_body_bounded(resp, MAX_PAGE_BYTES)
                 .await
+                .map_err(|e| format!("Brave response read failed: {e}"))?;
+            let json: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("Brave response parse failed: {e}"))?;
             parse_brave_json(&json, limit)
         }
@@ -669,7 +815,7 @@ pub async fn search(query: &str, config: &WebSearchConfig) -> Result<Vec<SearchR
     if config.fetch_pages && !results.is_empty() {
         let futs = results
             .iter()
-            .map(|r| fetch_public_page_text(&client, &r.url, config.max_page_chars));
+            .map(|r| fetch_public_page_text(timeout, &r.url, config.max_page_chars));
         let excerpts = futures::future::join_all(futs).await;
         for (res, excerpt) in results.iter_mut().zip(excerpts) {
             res.page_excerpt = excerpt;
@@ -754,5 +900,77 @@ mod tests {
         assert_eq!(sj.len(), 1);
         assert_eq!(sj[0].title, "PMetal");
         assert_eq!(sj[0].snippet, "Apple Silicon LLM suite");
+    }
+
+    #[test]
+    fn searxng_url_validation_allows_local_http_and_rejects_bad_schemes() {
+        assert!(validate_searxng_url("http://127.0.0.1:8888").is_ok());
+        assert!(validate_searxng_url("https://searx.example.org/instance").is_ok());
+        for bad in [
+            "file:///etc/passwd",
+            "ftp://127.0.0.1:8888",
+            "gopher://127.0.0.1:70/",
+            "http://127.0.0.1:8888?foo=bar",
+            "http://127.0.0.1:8888#frag",
+            "not-a-url",
+        ] {
+            assert!(
+                validate_searxng_url(bad).is_err(),
+                "expected SearXNG validator to reject `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn brave_api_key_is_redacted_in_debug_and_serialize() {
+        let secret = "bsa_super_secret_token_987654";
+        let provider = WebSearchProvider::Brave {
+            api_key: SecretString::new(secret),
+        };
+        assert!(!format!("{provider:?}").contains(secret));
+        let json = serde_json::to_string(&provider).unwrap();
+        assert!(!json.contains(secret), "{json}");
+        assert!(json.contains("[REDACTED]"), "{json}");
+
+        let deserialized: WebSearchProvider =
+            serde_json::from_str(r#"{"provider":"brave","api_key":"loaded_key"}"#).unwrap();
+        assert_eq!(
+            deserialized,
+            WebSearchProvider::Brave {
+                api_key: SecretString::new("loaded_key")
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_verifies_ip_literals_and_returns_pinned_addrs() {
+        let public = validate_public_url("https://1.1.1.1/test").unwrap();
+        let addrs = resolve_and_verify_public_ips(&public).await.unwrap();
+        assert_eq!(addrs, vec!["1.1.1.1:443".parse().unwrap()]);
+
+        let local = reqwest::Url::parse("http://127.0.0.1:8080/").unwrap();
+        assert!(resolve_and_verify_public_ips(&local).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_body_bounded_truncates_streaming_response() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let head =
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4096\r\n\r\n";
+            let _ = sock.write_all(head).await;
+            let chunk = [b'x'; 256];
+            for _ in 0..16 {
+                if sock.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let resp = reqwest::get(format!("http://{addr}/")).await.unwrap();
+        let body = read_body_bounded(resp, 512).await.unwrap();
+        assert_eq!(body.len(), 512);
     }
 }

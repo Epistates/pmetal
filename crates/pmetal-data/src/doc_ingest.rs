@@ -24,6 +24,8 @@ use serde_json::{Value, json};
 const MAX_DOC_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum PDF stream decompressed size (16 MiB per stream).
 const MAX_PDF_STREAM_BYTES: usize = 16 * 1024 * 1024;
+/// Cumulative PDF stream decompression budget per document (64 MiB total).
+const MAX_PDF_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Detected container format of an input document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,8 +185,38 @@ pub fn extract_document_text(path: &Path) -> Result<(DocFormat, String)> {
     Ok((format, text))
 }
 
+fn find_trusted_binary(name: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    const TRUSTED_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+    #[cfg(not(target_os = "macos"))]
+    const TRUSTED_DIRS: &[&str] = &["/usr/local/bin", "/usr/bin", "/bin"];
+
+    for dir in TRUSTED_DIRS {
+        let candidate = Path::new(dir).join(name);
+        if let Ok(meta) = std::fs::metadata(&candidate)
+            && meta.is_file()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn extract_pdf_via_pdftotext(path: &Path) -> Option<String> {
-    let out = Command::new("pdftotext").arg(path).arg("-").output().ok()?;
+    let bin = find_trusted_binary("pdftotext")?;
+    let out = Command::new(bin)
+        .arg("--")
+        .arg(path)
+        .arg("-")
+        .output()
+        .ok()?;
     if out.status.success() {
         let s = String::from_utf8_lossy(&out.stdout).into_owned();
         if !s.trim().is_empty() {
@@ -198,7 +230,7 @@ fn extract_with_textutil(path: &Path) -> Result<String> {
     #[cfg(target_os = "macos")]
     {
         let out = Command::new("/usr/bin/textutil")
-            .args(["-convert", "txt", "-stdout"])
+            .args(["-convert", "txt", "-stdout", "--"])
             .arg(path)
             .output()?;
         if !out.status.success() {
@@ -271,8 +303,13 @@ pub fn strip_html_basic(html: &str) -> String {
 /// Pure-Rust PDF text extractor: decompresses `/FlateDecode` streams and reads
 /// `Tj`/`TJ` text operators inside `BT ... ET` blocks.
 pub fn extract_pdf_text(bytes: &[u8]) -> String {
+    extract_pdf_text_with_limit(bytes, MAX_PDF_TOTAL_BYTES)
+}
+
+fn extract_pdf_text_with_limit(bytes: &[u8], total_budget: usize) -> String {
     let mut pieces = Vec::new();
     let mut pos = 0usize;
+    let mut remaining_budget = total_budget;
 
     while let Some(rel) = find_subslice(&bytes[pos..], b"stream") {
         let kw = pos + rel;
@@ -296,11 +333,31 @@ pub fn extract_pdf_text(bytes: &[u8]) -> String {
         let Some(end_rel) = find_subslice(&bytes[data_start..], b"endstream") else {
             break;
         };
+        if remaining_budget == 0 {
+            tracing::warn!(
+                limit = total_budget,
+                "PDF cumulative decompression budget exhausted; stopping stream extraction"
+            );
+            break;
+        }
+        let stream_limit = MAX_PDF_STREAM_BYTES.min(remaining_budget);
         let raw_stream = &bytes[data_start..data_start + end_rel];
         let content_bytes = if is_flate {
-            decompress_pdf_stream(raw_stream).unwrap_or_else(|| raw_stream.to_vec())
+            match decompress_pdf_stream(raw_stream, stream_limit) {
+                Some(decompressed) => {
+                    remaining_budget = remaining_budget.saturating_sub(decompressed.len());
+                    decompressed
+                }
+                None => {
+                    let capped_len = raw_stream.len().min(stream_limit);
+                    remaining_budget = remaining_budget.saturating_sub(capped_len);
+                    raw_stream[..capped_len].to_vec()
+                }
+            }
         } else {
-            raw_stream.to_vec()
+            let capped_len = raw_stream.len().min(stream_limit);
+            remaining_budget = remaining_budget.saturating_sub(capped_len);
+            raw_stream[..capped_len].to_vec()
         };
 
         let extracted = extract_pdf_bt_et(&content_bytes);
@@ -328,14 +385,17 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn decompress_pdf_stream(raw: &[u8]) -> Option<Vec<u8>> {
+fn decompress_pdf_stream(raw: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    if max_bytes == 0 {
+        return None;
+    }
     let mut out = Vec::new();
-    let mut z = ZlibDecoder::new(raw).take(MAX_PDF_STREAM_BYTES as u64);
+    let mut z = ZlibDecoder::new(raw).take(max_bytes as u64);
     if z.read_to_end(&mut out).is_ok() && !out.is_empty() {
         return Some(out);
     }
     out.clear();
-    let mut d = DeflateDecoder::new(raw).take(MAX_PDF_STREAM_BYTES as u64);
+    let mut d = DeflateDecoder::new(raw).take(max_bytes as u64);
     if d.read_to_end(&mut out).is_ok() && !out.is_empty() {
         return Some(out);
     }
@@ -1025,6 +1085,36 @@ mod tests {
         assert!(stripped.contains("Title"));
         assert!(stripped.contains("Hello & welcome."));
         assert!(!stripped.contains("bad()"));
+    }
+
+    #[test]
+    fn pdf_cumulative_decompression_budget_stops_stream_bomb() {
+        let make_stream = |text: &[u8]| {
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(text).unwrap();
+            let compressed = encoder.finish().unwrap();
+            let mut chunk = Vec::new();
+            chunk.extend_from_slice(b"1 0 obj\n<< /Filter /FlateDecode >>\nstream\n");
+            chunk.extend_from_slice(&compressed);
+            chunk.extend_from_slice(b"\nendstream\nendobj\n");
+            chunk
+        };
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let body_a = format!("BT\n(STREAM_ONE {}) Tj\nET\n", "A".repeat(120));
+        let body_b = format!("BT\n(STREAM_TWO {}) Tj\nET\n", "B".repeat(120));
+        pdf.extend_from_slice(&make_stream(body_a.as_bytes()));
+        pdf.extend_from_slice(&make_stream(body_b.as_bytes()));
+        pdf.extend_from_slice(b"%%EOF");
+
+        // Tight budget covers the first stream only; the second stream must not be extracted.
+        let extracted = extract_pdf_text_with_limit(&pdf, body_a.len());
+        assert!(extracted.contains("STREAM_ONE"), "{extracted:?}");
+        assert!(!extracted.contains("STREAM_TWO"), "{extracted:?}");
+    }
+
+    #[test]
+    fn trusted_binary_lookup_rejects_missing_and_non_path_names() {
+        assert!(find_trusted_binary("definitely-not-a-real-binary-xyz").is_none());
     }
 
     #[test]
