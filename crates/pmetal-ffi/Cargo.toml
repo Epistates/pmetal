@@ -16,7 +16,20 @@ publish = false
 name = "pmetal_ffi"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+default = []
+native = [
+    "dep:pmetal-models",
+    "dep:pmetal-data",
+    "dep:pmetal-cache",
+    "dep:pmetal-runtime",
+]
+
 [dependencies]
+pmetal-models = { path = "../pmetal-models", optional = true }
+pmetal-data = { path = "../pmetal-data", optional = true }
+pmetal-cache = { path = "../pmetal-cache", optional = true }
+pmetal-runtime = { path = "../pmetal-runtime", optional = true }
 
 [profile.release]
 panic = "unwind"

@@ -17,6 +17,26 @@ use std::ptr;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(feature = "native")]
+use std::sync::atomic::AtomicBool;
+#[cfg(feature = "native")]
+use std::sync::mpsc;
+
+#[cfg(feature = "native")]
+use pmetal_data::Tokenizer;
+#[cfg(feature = "native")]
+use pmetal_data::chat_templates::{ChatTemplate, ChatTemplateKwargs, Message};
+#[cfg(feature = "native")]
+use pmetal_data::inference_config::collect_all_stop_tokens;
+#[cfg(feature = "native")]
+use pmetal_data::tokenizer::IncrementalDecoder;
+#[cfg(feature = "native")]
+use pmetal_models::dispatcher::{DynamicModel, DynamicModelLoadOptions};
+#[cfg(feature = "native")]
+use pmetal_models::generation::{GenerationConfig, StopReason};
+#[cfg(feature = "native")]
+use pmetal_models::model_thread::ModelThread;
+
 pub const PMETAL_ABI_VERSION_MAJOR: u32 = 0;
 pub const PMETAL_ABI_VERSION_MINOR: u32 = 1;
 pub const PMETAL_ABI_VERSION_PATCH: u32 = 0;
@@ -68,9 +88,22 @@ pub type PMetalTokenCb = Option<
     ) -> i32,
 >;
 
+#[cfg(feature = "native")]
+struct LoadedEngine {
+    model: DynamicModel,
+}
+
 #[allow(dead_code)]
 struct EngineState {
     model_path: PathBuf,
+    #[cfg(feature = "native")]
+    thread: ModelThread<LoadedEngine>,
+    #[cfg(feature = "native")]
+    tokenizer: Arc<Tokenizer>,
+    #[cfg(feature = "native")]
+    chat_template: ChatTemplate,
+    #[cfg(feature = "native")]
+    stop_tokens: Vec<u32>,
 }
 
 #[allow(dead_code)]
@@ -81,7 +114,7 @@ struct SessionState {
 
 struct HandleTable {
     engines: HashMap<u64, Arc<EngineState>>,
-    sessions: HashMap<u64, SessionState>,
+    sessions: HashMap<u64, Arc<SessionState>>,
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -102,6 +135,18 @@ fn table() -> &'static Mutex<HandleTable> {
 
 fn alloc_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn default_generate_options() -> PMetalGenerateOptions {
+    PMetalGenerateOptions {
+        struct_size: std::mem::size_of::<PMetalGenerateOptions>() as u32,
+        max_tokens: 256,
+        temperature: 0.7,
+        top_p: 0.9,
+        seed: 0,
+        enable_thinking: 1,
+        reserved: [0; 7],
+    }
 }
 
 fn write_c_buf(msg: &str, buf: *mut c_char, cap: usize) -> usize {
@@ -186,6 +231,94 @@ where
     }
 }
 
+#[cfg(feature = "native")]
+fn load_engine_state(path: &Path) -> Result<EngineState, (PMetalStatus, String)> {
+    let tokenizer = Tokenizer::from_model_path(path).map_err(|e| {
+        (
+            PMetalStatus::ModelLoad,
+            format!("failed to load tokenizer from {}: {e}", path.display()),
+        )
+    })?;
+    let model_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let chat_template = tokenizer.chat_template(path, model_name);
+    let stop_tokens = collect_all_stop_tokens(path, &tokenizer, Some(chat_template.template_type));
+
+    let load_path = path.to_path_buf();
+    let thread = ModelThread::spawn("pmetal-ffi-engine", move || {
+        let load_opts = DynamicModelLoadOptions {
+            keep_quantized: true,
+            ..Default::default()
+        };
+        let model = DynamicModel::load_with_options(&load_path, load_opts)
+            .map_err(|e| format!("failed to load model from {}: {e}", load_path.display()))?;
+        Ok::<LoadedEngine, String>(LoadedEngine { model })
+    })
+    .map_err(|e| (PMetalStatus::ModelLoad, e.to_string()))?;
+
+    Ok(EngineState {
+        model_path: path.to_path_buf(),
+        thread,
+        tokenizer: Arc::new(tokenizer),
+        chat_template,
+        stop_tokens,
+    })
+}
+
+#[cfg(feature = "native")]
+fn format_and_tokenize(
+    tokenizer: &Tokenizer,
+    chat_template: &ChatTemplate,
+    prompt: &str,
+    enable_thinking: bool,
+) -> Result<Vec<u32>, (PMetalStatus, String)> {
+    let ids = if chat_template.jinja_source.is_some() {
+        let messages = [Message::new("user", prompt)];
+        let kwargs =
+            ChatTemplateKwargs::new().with(ChatTemplateKwargs::ENABLE_THINKING, enable_thinking);
+        match chat_template.apply_inference_with_kwargs(&messages, None, &kwargs) {
+            Ok(formatted) => match tokenizer.encode(&formatted.text) {
+                Ok(encoded) if !encoded.is_empty() => encoded,
+                _ => tokenizer
+                    .encode_with_special_tokens(prompt)
+                    .map_err(|e| {
+                        (
+                            PMetalStatus::Internal,
+                            format!("failed to tokenize prompt: {e}"),
+                        )
+                    })?,
+            },
+            Err(_) => tokenizer
+                .encode_with_special_tokens(prompt)
+                .map_err(|e| {
+                    (
+                        PMetalStatus::Internal,
+                        format!("failed to tokenize prompt: {e}"),
+                    )
+                })?,
+        }
+    } else {
+        tokenizer
+            .encode_with_special_tokens(prompt)
+            .map_err(|e| {
+                (
+                    PMetalStatus::Internal,
+                    format!("failed to tokenize prompt: {e}"),
+                )
+            })?
+    };
+
+    if ids.is_empty() {
+        return Err((
+            PMetalStatus::InvalidArg,
+            "prompt tokenized to zero tokens".into(),
+        ));
+    }
+    Ok(ids)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn pmetal_abi_version() -> u32 {
     PMETAL_ABI_VERSION
@@ -223,15 +356,7 @@ pub extern "C" fn pmetal_generate_options_init(options: *mut PMetalGenerateOptio
     }
     // SAFETY: Caller guarantees non-null `options` points to writable `PMetalGenerateOptions`.
     unsafe {
-        options.write(PMetalGenerateOptions {
-            struct_size: std::mem::size_of::<PMetalGenerateOptions>() as u32,
-            max_tokens: 256,
-            temperature: 0.7,
-            top_p: 0.9,
-            seed: 0,
-            enable_thinking: 1,
-            reserved: [0; 7],
-        });
+        options.write(default_generate_options());
     }
 }
 
@@ -279,10 +404,14 @@ pub extern "C" fn pmetal_engine_create(
             ));
         }
 
-        let id = alloc_id();
+        #[cfg(feature = "native")]
+        let state = Arc::new(load_engine_state(path)?);
+        #[cfg(not(feature = "native"))]
         let state = Arc::new(EngineState {
             model_path: path.to_path_buf(),
         });
+
+        let id = alloc_id();
         let mut guard = table()
             .lock()
             .map_err(|_| (PMetalStatus::Internal, "handle table lock poisoned".into()))?;
@@ -342,10 +471,10 @@ pub extern "C" fn pmetal_session_create(
         let session_id = alloc_id();
         guard.sessions.insert(
             session_id,
-            SessionState {
+            Arc::new(SessionState {
                 engine_id,
                 engine: engine_state,
-            },
+            }),
         );
         // SAFETY: `session_id` is a unique non-zero handle token stored in `HANDLES`.
         unsafe {
@@ -390,7 +519,7 @@ pub extern "C" fn pmetal_session_generate(
     options: *const PMetalGenerateOptions,
     cancel_flag: *const i32,
     on_token: PMetalTokenCb,
-    _user_data: *mut c_void,
+    user_data: *mut c_void,
     err_buf: *mut c_char,
     err_cap: usize,
 ) -> PMetalStatus {
@@ -398,14 +527,14 @@ pub extern "C" fn pmetal_session_generate(
         let session_id = handle_id_from_ptr(session)
             .ok_or_else(|| (PMetalStatus::NullHandle, "session handle is null".into()))?;
         let prompt = read_c_str(prompt_utf8, "prompt_utf8")?;
-        if on_token.is_none() {
-            return Err((
+        let cb = on_token.ok_or_else(|| {
+            (
                 PMetalStatus::InvalidArg,
                 "on_token callback must not be null".into(),
-            ));
-        }
+            )
+        })?;
 
-        if !options.is_null() {
+        let opts = if !options.is_null() {
             let min_size = std::mem::size_of::<PMetalGenerateOptions>() as u32;
             // SAFETY: Checked non-null; read `struct_size` alone first so a
             // caller passing a smaller struct never causes an out-of-bounds read.
@@ -418,32 +547,38 @@ pub extern "C" fn pmetal_session_generate(
             }
             // SAFETY: `sz >= size_of::<PMetalGenerateOptions>()`, so reading
             // the known struct prefix is in bounds.
-            let opts = unsafe { options.read() };
-            if !opts.temperature.is_finite() || opts.temperature < 0.0 {
+            let parsed = unsafe { options.read() };
+            if !parsed.temperature.is_finite() || parsed.temperature < 0.0 {
                 return Err((
                     PMetalStatus::InvalidArg,
                     "options.temperature must be finite and >= 0".into(),
                 ));
             }
-            if !opts.top_p.is_finite() || !(0.0 < opts.top_p && opts.top_p <= 1.0) {
+            if !parsed.top_p.is_finite() || !(0.0 < parsed.top_p && parsed.top_p <= 1.0) {
                 return Err((
                     PMetalStatus::InvalidArg,
                     "options.top_p must be finite and in (0, 1]".into(),
                 ));
             }
-        }
+            parsed
+        } else {
+            default_generate_options()
+        };
 
-        {
+        // Clone the Arc and drop the handle-table lock before blocking on
+        // generation so concurrent pmetal_session_free / pmetal_engine_free
+        // calls never deadlock or invalidate in-flight state.
+        let session_state = {
             let guard = table()
                 .lock()
                 .map_err(|_| (PMetalStatus::Internal, "handle table lock poisoned".into()))?;
-            if !guard.sessions.contains_key(&session_id) {
-                return Err((
+            guard.sessions.get(&session_id).cloned().ok_or_else(|| {
+                (
                     PMetalStatus::NullHandle,
                     "session handle is invalid or already freed".into(),
-                ));
-            }
-        }
+                )
+            })?
+        };
 
         if is_cancelled(cancel_flag)? {
             return Err((
@@ -452,12 +587,158 @@ pub extern "C" fn pmetal_session_generate(
             ));
         }
 
-        let _ = prompt;
-        Err((
-            PMetalStatus::Unavailable,
-            "standalone pmetal-ffi built without native MLX runtime backend linked".into(),
-        ))
+        #[cfg(not(feature = "native"))]
+        {
+            let _ = (prompt, opts, cb, user_data, session_state);
+            Err((
+                PMetalStatus::Unavailable,
+                "standalone pmetal-ffi built without native MLX runtime backend linked".into(),
+            ))
+        }
+
+        #[cfg(feature = "native")]
+        {
+            generate_native(&session_state.engine, &prompt, opts, cancel_flag, cb, user_data)
+        }
     })
+}
+
+#[cfg(feature = "native")]
+fn generate_native(
+    engine: &EngineState,
+    prompt: &str,
+    opts: PMetalGenerateOptions,
+    cancel_flag: *const i32,
+    cb: unsafe extern "C" fn(*const c_char, usize, *mut c_void) -> i32,
+    user_data: *mut c_void,
+) -> Result<(), (PMetalStatus, String)> {
+    let prompt_ids = format_and_tokenize(
+        &engine.tokenizer,
+        &engine.chat_template,
+        prompt,
+        opts.enable_thinking != 0,
+    )?;
+
+    let mut gen_config = GenerationConfig::default();
+    gen_config.max_new_tokens = opts.max_tokens as usize;
+    gen_config.temperature = opts.temperature;
+    gen_config.top_p = opts.top_p;
+    gen_config.do_sample = opts.temperature > 0.0;
+    gen_config.seed = (opts.seed != 0).then_some(opts.seed);
+    gen_config.stop_tokens = engine.stop_tokens.clone();
+
+    let (tx, rx) = mpsc::sync_channel::<u32>(32);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let (done_tx, done_rx) = mpsc::sync_channel::<Result<StopReason, String>>(1);
+
+    engine
+        .thread
+        .submit(move |loaded| {
+            let result = loaded
+                .model
+                .generate_streaming(&prompt_ids, gen_config, |token_id| {
+                    if stop_bg.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    tx.send(token_id).is_ok()
+                });
+            drop(tx);
+            let outcome = result
+                .map(|out| out.stop_reason)
+                .map_err(|e| format!("generation failed: {e}"));
+            let _ = done_tx.send(outcome);
+        })
+        .map_err(|_| {
+            (
+                PMetalStatus::Internal,
+                "model thread exited unexpectedly".into(),
+            )
+        })?;
+
+    let mut decoder = IncrementalDecoder::<()>::new(Arc::clone(&engine.tokenizer));
+    let mut cancelled = false;
+    let mut cb_err: Option<(PMetalStatus, String)> = None;
+
+    let emit = |text: &str,
+                cancelled: &mut bool,
+                cb_err: &mut Option<(PMetalStatus, String)>|
+     -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        match is_cancelled(cancel_flag) {
+            Ok(true) => {
+                *cancelled = true;
+                return false;
+            }
+            Err(e) => {
+                *cb_err = Some(e);
+                return false;
+            }
+            Ok(false) => {}
+        }
+        let bytes = text.as_bytes();
+        // SAFETY: `cb` is a valid function pointer passed by the caller, and
+        // `bytes` remains readable and immutable for the duration of the call.
+        let rc = unsafe { cb(bytes.as_ptr().cast::<c_char>(), bytes.len(), user_data) };
+        if rc != 0 {
+            *cancelled = true;
+            return false;
+        }
+        true
+    };
+
+    for token_id in &rx {
+        match is_cancelled(cancel_flag) {
+            Ok(true) => {
+                cancelled = true;
+                break;
+            }
+            Err(e) => {
+                cb_err = Some(e);
+                break;
+            }
+            Ok(false) => {}
+        }
+        let delta = decoder.push(token_id);
+        if !emit(&delta, &mut cancelled, &mut cb_err) {
+            break;
+        }
+    }
+
+    if !cancelled && cb_err.is_none() {
+        let tail = decoder.flush();
+        emit(&tail, &mut cancelled, &mut cb_err);
+    }
+
+    if cancelled || cb_err.is_some() {
+        stop.store(true, Ordering::Release);
+    }
+    // Drop receiver before waiting on `done_rx` so a full bounded channel
+    // unblocks the model thread immediately instead of deadlocking.
+    drop(rx);
+
+    let thread_outcome = done_rx.recv().map_err(|_| {
+        (
+            PMetalStatus::Internal,
+            "model thread exited unexpectedly".into(),
+        )
+    })?;
+
+    if let Some(err) = cb_err {
+        return Err(err);
+    }
+    if cancelled {
+        return Err((PMetalStatus::Cancelled, "generation cancelled".into()));
+    }
+    match thread_outcome {
+        Ok(StopReason::Interrupted) => {
+            Err((PMetalStatus::Cancelled, "generation cancelled".into()))
+        }
+        Ok(_) => Ok(()),
+        Err(msg) => Err((PMetalStatus::Internal, msg)),
+    }
 }
 
 #[cfg(test)]
@@ -480,6 +761,7 @@ mod tests {
         assert_eq!(unknown_neg.to_str().unwrap(), "unknown status");
     }
 
+    #[cfg(not(feature = "native"))]
     #[test]
     fn handle_lifecycle_validation_and_cancel() {
         let mut err = [0 as c_char; 256];
@@ -617,5 +899,489 @@ mod tests {
 
         pmetal_engine_free(eng);
         pmetal_engine_free(eng);
+    }
+
+    #[cfg(feature = "native")]
+    mod native_tests {
+        use super::*;
+        use std::fs;
+        use std::sync::atomic::AtomicUsize;
+
+        struct TempDir {
+            path: PathBuf,
+        }
+
+        impl TempDir {
+            fn new(prefix: &str) -> Self {
+                static COUNTER: AtomicUsize = AtomicUsize::new(0);
+                let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "{prefix}-{}-{n}",
+                    std::process::id()
+                ));
+                let _ = fs::remove_dir_all(&path);
+                fs::create_dir_all(&path).expect("create temp dir");
+                Self { path }
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.path);
+            }
+        }
+
+        fn write_safetensors(path: &Path, tensors: &[(&str, Vec<usize>, Vec<f32>)]) {
+            let mut header_entries = Vec::with_capacity(tensors.len());
+            let mut raw = Vec::new();
+            for (name, shape, data) in tensors {
+                let start = raw.len();
+                for &v in data {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+                let end = raw.len();
+                let shape_str = shape
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                header_entries.push(format!(
+                    "\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{shape_str}],\"data_offsets\":[{start},{end}]}}"
+                ));
+            }
+            let header = format!("{{{}}}", header_entries.join(","));
+            let header_bytes = header.as_bytes();
+            let mut file = Vec::with_capacity(8 + header_bytes.len() + raw.len());
+            file.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+            file.extend_from_slice(header_bytes);
+            file.extend_from_slice(&raw);
+            fs::write(path, file).expect("write safetensors");
+        }
+
+        fn deterministic_weights(count: usize, seed: usize) -> Vec<f32> {
+            (0..count)
+                .map(|i| {
+                    let x = ((i * 37 + seed * 17 + 13) % 97) as f32;
+                    (x - 48.0) * 0.002
+                })
+                .collect()
+        }
+
+        /// Builds a tiny synthetic Llama checkpoint (vocab=64, hidden=32, 2 layers)
+        /// whose logits strongly favor printable ASCII tokens instead of EOS (id 2).
+        fn write_tiny_llama_checkpoint(dir: &Path, chat_template: Option<&str>) {
+            const VOCAB: usize = 64;
+            const HIDDEN: usize = 32;
+            const INTER: usize = 64;
+            const LAYERS: usize = 2;
+            const HEADS: usize = 4;
+            const KV_HEADS: usize = 2;
+            const HEAD_DIM: usize = 8;
+
+            let config = format!(
+                r#"{{
+  "architectures": ["LlamaForCausalLM"],
+  "model_type": "llama",
+  "vocab_size": {VOCAB},
+  "hidden_size": {HIDDEN},
+  "intermediate_size": {INTER},
+  "num_hidden_layers": {LAYERS},
+  "num_attention_heads": {HEADS},
+  "num_key_value_heads": {KV_HEADS},
+  "head_dim": {HEAD_DIM},
+  "max_position_embeddings": 64,
+  "rms_norm_eps": 1e-5,
+  "rope_theta": 10000.0,
+  "hidden_act": "silu",
+  "tie_word_embeddings": true,
+  "bos_token_id": 1,
+  "eos_token_id": 2
+}}"#
+            );
+            fs::write(dir.join("config.json"), config).expect("write config.json");
+
+            // Minimal WordLevel tokenizer with printable single-word/char tokens.
+            // IDs 0=<pad>, 1=<s>, 2=</s>, 3=<unk>, 4..63=words/tokens.
+            let mut vocab_entries = vec![
+                "\"<pad>\": 0".to_string(),
+                "\"<s>\": 1".to_string(),
+                "\"</s>\": 2".to_string(),
+                "\"<unk>\": 3".to_string(),
+            ];
+            let words = [
+                "hi", "hello", "world", "alpha", "beta", "gamma", "delta", "echo", "foxtrot",
+                "golf", "hotel", "india", "juliet", "kilo", "lima", "mike", "november", "oscar",
+                "papa", "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey",
+                "xray", "yankee", "zulu", "think", "yes", "no",
+            ];
+            for (idx, w) in words.iter().enumerate() {
+                vocab_entries.push(format!("\"{w}\": {}", idx + 4));
+            }
+            for idx in (4 + words.len())..VOCAB {
+                vocab_entries.push(format!("\"tok{idx}\": {idx}"));
+            }
+            let tokenizer_json = format!(
+                r#"{{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [
+    {{"id": 0, "content": "<pad>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}},
+    {{"id": 1, "content": "<s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}},
+    {{"id": 2, "content": "</s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}},
+    {{"id": 3, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}}
+  ],
+  "normalizer": null,
+  "pre_tokenizer": {{"type": "Whitespace"}},
+  "post_processor": null,
+  "decoder": null,
+  "model": {{
+    "type": "WordLevel",
+    "vocab": {{{}}},
+    "unk_token": "<unk>"
+  }}
+}}"#,
+                vocab_entries.join(", ")
+            );
+            fs::write(dir.join("tokenizer.json"), tokenizer_json).expect("write tokenizer.json");
+
+            let mut tok_cfg = r#"{"bos_token": "<s>", "eos_token": "</s>", "unk_token": "<unk>", "pad_token": "<pad>""#.to_string();
+            if let Some(jinja) = chat_template {
+                tok_cfg.push_str(&format!(", \"chat_template\": \"{jinja}\""));
+            }
+            tok_cfg.push('}');
+            fs::write(dir.join("tokenizer_config.json"), tok_cfg)
+                .expect("write tokenizer_config.json");
+
+            // Keep special tokens (ids 0..4: pad/bos/eos/unk) at the origin so
+            // their logits are always 0.0 while real word tokens (ids 4..64)
+            // span both signs around zero; argmax over a non-zero hidden state
+            // therefore always emits printable non-EOS word tokens.
+            let mut embed = deterministic_weights(VOCAB * HIDDEN, 1);
+            for tok in 0..4 {
+                for d in 0..HIDDEN {
+                    embed[tok * HIDDEN + d] = 0.0;
+                }
+            }
+            let ones = vec![1.0f32; HIDDEN];
+
+            let mut tensors = vec![
+                ("model.embed_tokens.weight".to_string(), vec![VOCAB, HIDDEN], embed),
+                ("model.norm.weight".to_string(), vec![HIDDEN], ones.clone()),
+            ];
+            for i in 0..LAYERS {
+                tensors.push((
+                    format!("model.layers.{i}.input_layernorm.weight"),
+                    vec![HIDDEN],
+                    ones.clone(),
+                ));
+                tensors.push((
+                    format!("model.layers.{i}.post_attention_layernorm.weight"),
+                    vec![HIDDEN],
+                    ones.clone(),
+                ));
+                tensors.push((
+                    format!("model.layers.{i}.self_attn.q_proj.weight"),
+                    vec![HEADS * HEAD_DIM, HIDDEN],
+                    deterministic_weights(HEADS * HEAD_DIM * HIDDEN, 10 + i),
+                ));
+                tensors.push((
+                    format!("model.layers.{i}.self_attn.k_proj.weight"),
+                    vec![KV_HEADS * HEAD_DIM, HIDDEN],
+                    deterministic_weights(KV_HEADS * HEAD_DIM * HIDDEN, 20 + i),
+                ));
+                tensors.push((
+                    format!("model.layers.{i}.self_attn.v_proj.weight"),
+                    vec![KV_HEADS * HEAD_DIM, HIDDEN],
+                    deterministic_weights(KV_HEADS * HEAD_DIM * HIDDEN, 30 + i),
+                ));
+                tensors.push((
+                    format!("model.layers.{i}.self_attn.o_proj.weight"),
+                    vec![HIDDEN, HEADS * HEAD_DIM],
+                    deterministic_weights(HIDDEN * HEADS * HEAD_DIM, 40 + i),
+                ));
+                tensors.push((
+                    format!("model.layers.{i}.mlp.gate_proj.weight"),
+                    vec![INTER, HIDDEN],
+                    deterministic_weights(INTER * HIDDEN, 50 + i),
+                ));
+                tensors.push((
+                    format!("model.layers.{i}.mlp.up_proj.weight"),
+                    vec![INTER, HIDDEN],
+                    deterministic_weights(INTER * HIDDEN, 60 + i),
+                ));
+                tensors.push((
+                    format!("model.layers.{i}.mlp.down_proj.weight"),
+                    vec![HIDDEN, INTER],
+                    deterministic_weights(HIDDEN * INTER, 70 + i),
+                ));
+            }
+            let refs: Vec<(&str, Vec<usize>, Vec<f32>)> = tensors
+                .iter()
+                .map(|(n, s, d)| (n.as_str(), s.clone(), d.clone()))
+                .collect();
+            write_safetensors(&dir.join("model.safetensors"), &refs);
+        }
+
+        struct CollectCtx {
+            output: Vec<u8>,
+            calls: usize,
+            cancel_on_call: Option<usize>,
+            flag_to_set: Option<(*const AtomicI32, usize)>,
+        }
+
+        unsafe extern "C" fn collect_cb(
+            tok: *const c_char,
+            len: usize,
+            ud: *mut c_void,
+        ) -> i32 {
+            let ctx = unsafe { &mut *ud.cast::<CollectCtx>() };
+            let slice = unsafe { std::slice::from_raw_parts(tok.cast::<u8>(), len) };
+            ctx.output.extend_from_slice(slice);
+            ctx.calls += 1;
+            if let Some((flag_ptr, trigger)) = ctx.flag_to_set
+                && ctx.calls == trigger
+            {
+                unsafe { (*flag_ptr).store(1, Ordering::Release) };
+                return 0;
+            }
+            if ctx.cancel_on_call == Some(ctx.calls) {
+                return 1;
+            }
+            0
+        }
+
+        #[test]
+        fn native_engine_streams_and_cancels() {
+            let dir = TempDir::new("pmetal-ffi-tiny-llama");
+            write_tiny_llama_checkpoint(&dir.path, None);
+
+            let mut err = [0 as c_char; 512];
+            let mut eng: *mut PMetalEngine = ptr::null_mut();
+
+            // Missing path returns NotFound.
+            let missing = CString::new("/definitely/missing/pmetal-model-dir").unwrap();
+            assert_eq!(
+                pmetal_engine_create(missing.as_ptr(), &mut eng, err.as_mut_ptr(), err.len()),
+                PMetalStatus::NotFound
+            );
+            assert!(eng.is_null());
+
+            // Non-model directory returns ModelLoad.
+            let cwd = CString::new(".").unwrap();
+            assert_eq!(
+                pmetal_engine_create(cwd.as_ptr(), &mut eng, err.as_mut_ptr(), err.len()),
+                PMetalStatus::ModelLoad
+            );
+            assert!(eng.is_null());
+
+            // Load tiny synthetic Llama checkpoint.
+            let model_path = CString::new(dir.path.to_str().unwrap()).unwrap();
+            let status = pmetal_engine_create(
+                model_path.as_ptr(),
+                &mut eng,
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            let err_msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+            assert_eq!(status, PMetalStatus::Ok, "engine create failed: {err_msg}");
+            assert!(!eng.is_null());
+
+            let mut sess: *mut PMetalSession = ptr::null_mut();
+            assert_eq!(
+                pmetal_session_create(eng, &mut sess, err.as_mut_ptr(), err.len()),
+                PMetalStatus::Ok
+            );
+            assert!(!sess.is_null());
+
+            let prompt = CString::new("hello world").unwrap();
+            let mut opts = default_generate_options();
+            pmetal_generate_options_init(&mut opts);
+            opts.max_tokens = 12;
+            opts.temperature = 0.0;
+            opts.top_p = 1.0;
+
+            // Smaller struct_size is rejected before reading past `struct_size`.
+            let small_opts: u32 = 4;
+            assert_eq!(
+                pmetal_session_generate(
+                    sess,
+                    prompt.as_ptr(),
+                    (&small_opts as *const u32).cast::<PMetalGenerateOptions>(),
+                    ptr::null(),
+                    Some(noop_cb),
+                    ptr::null_mut(),
+                    err.as_mut_ptr(),
+                    err.len()
+                ),
+                PMetalStatus::InvalidArg
+            );
+
+            // Unaligned cancel_flag pointer is rejected.
+            let unaligned_buf = [0u8; 8];
+            let unaligned_cancel = unsafe { unaligned_buf.as_ptr().add(1) }.cast::<i32>();
+            assert_eq!(
+                pmetal_session_generate(
+                    sess,
+                    prompt.as_ptr(),
+                    &opts,
+                    unaligned_cancel,
+                    Some(noop_cb),
+                    ptr::null_mut(),
+                    err.as_mut_ptr(),
+                    err.len()
+                ),
+                PMetalStatus::InvalidArg
+            );
+
+            // Full streaming generation with larger struct_size (forward compat).
+            let mut larger_opts = opts;
+            larger_opts.struct_size += 16;
+            let mut full_ctx = CollectCtx {
+                output: Vec::new(),
+                calls: 0,
+                cancel_on_call: None,
+                flag_to_set: None,
+            };
+            let status = pmetal_session_generate(
+                sess,
+                prompt.as_ptr(),
+                &larger_opts,
+                ptr::null(),
+                Some(collect_cb),
+                (&mut full_ctx as *mut CollectCtx).cast::<c_void>(),
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            let err_msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+            assert_eq!(status, PMetalStatus::Ok, "generate failed: {err_msg}");
+            let text = String::from_utf8(full_ctx.output).expect("valid UTF-8 stream");
+            assert!(!text.is_empty(), "expected non-empty streamed output");
+            assert!(
+                full_ctx.calls >= 4,
+                "expected multiple streamed callbacks, got {}",
+                full_ctx.calls
+            );
+
+            // Pre-start cancel_flag.
+            let cancelled_flag = AtomicI32::new(1);
+            assert_eq!(
+                pmetal_session_generate(
+                    sess,
+                    prompt.as_ptr(),
+                    &opts,
+                    (&cancelled_flag as *const AtomicI32).cast::<i32>(),
+                    Some(noop_cb),
+                    ptr::null_mut(),
+                    err.as_mut_ptr(),
+                    err.len()
+                ),
+                PMetalStatus::Cancelled
+            );
+
+            // Mid-stream cancellation via callback returning non-zero.
+            let mut cb_cancel_ctx = CollectCtx {
+                output: Vec::new(),
+                calls: 0,
+                cancel_on_call: Some(2),
+                flag_to_set: None,
+            };
+            let status = pmetal_session_generate(
+                sess,
+                prompt.as_ptr(),
+                &opts,
+                ptr::null(),
+                Some(collect_cb),
+                (&mut cb_cancel_ctx as *mut CollectCtx).cast::<c_void>(),
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert_eq!(status, PMetalStatus::Cancelled);
+            assert_eq!(cb_cancel_ctx.calls, 2);
+
+            // Mid-stream cancellation via atomic cancel_flag polled before next emit.
+            let mid_flag = AtomicI32::new(0);
+            let mut flag_cancel_ctx = CollectCtx {
+                output: Vec::new(),
+                calls: 0,
+                cancel_on_call: None,
+                flag_to_set: Some((&mid_flag as *const AtomicI32, 2)),
+            };
+            let status = pmetal_session_generate(
+                sess,
+                prompt.as_ptr(),
+                &opts,
+                (&mid_flag as *const AtomicI32).cast::<i32>(),
+                Some(collect_cb),
+                (&mut flag_cancel_ctx as *mut CollectCtx).cast::<c_void>(),
+                err.as_mut_ptr(),
+                err.len(),
+            );
+            assert_eq!(status, PMetalStatus::Cancelled);
+            assert_eq!(flag_cancel_ctx.calls, 2);
+
+            // Safe concurrent free while generation completes (Arc<SessionState>).
+            let sess_addr = sess.addr();
+            let eng_addr = eng.addr();
+            let gen_thread = std::thread::spawn(move || {
+                let mut local_err = [0 as c_char; 256];
+                let local_prompt = CString::new("hello world").unwrap();
+                let mut local_opts = default_generate_options();
+                local_opts.max_tokens = 16;
+                local_opts.temperature = 0.0;
+                local_opts.top_p = 1.0;
+                pmetal_session_generate(
+                    ptr::without_provenance_mut(sess_addr),
+                    local_prompt.as_ptr(),
+                    &local_opts,
+                    ptr::null(),
+                    Some(noop_cb),
+                    ptr::null_mut(),
+                    local_err.as_mut_ptr(),
+                    local_err.len(),
+                )
+            });
+            pmetal_session_free(ptr::without_provenance_mut(sess_addr));
+            pmetal_engine_free(ptr::without_provenance_mut(eng_addr));
+            let thread_status = gen_thread.join().expect("join gen thread");
+            assert!(
+                matches!(thread_status, PMetalStatus::Ok | PMetalStatus::NullHandle),
+                "unexpected status under concurrent free: {thread_status:?}"
+            );
+
+            // Double-free is safe and stale handle returns NullHandle.
+            pmetal_session_free(sess);
+            pmetal_engine_free(eng);
+            assert_eq!(
+                pmetal_session_generate(
+                    sess,
+                    prompt.as_ptr(),
+                    &opts,
+                    ptr::null(),
+                    Some(noop_cb),
+                    ptr::null_mut(),
+                    err.as_mut_ptr(),
+                    err.len()
+                ),
+                PMetalStatus::NullHandle
+            );
+        }
+
+        #[test]
+        fn chat_template_honors_enable_thinking() {
+            let dir = TempDir::new("pmetal-ffi-chat-template");
+            let jinja = "{% if enable_thinking %}think {% else %}no {% endif %}{% for m in messages %}{{ m.content }}{% endfor %}";
+            write_tiny_llama_checkpoint(&dir.path, Some(jinja));
+
+            let tokenizer = Tokenizer::from_model_path(&dir.path).expect("tokenizer");
+            let template = tokenizer.chat_template(&dir.path, "tiny");
+            assert!(template.jinja_source.is_some());
+
+            let ids_think = format_and_tokenize(&tokenizer, &template, "hello", true).unwrap();
+            let ids_no_think = format_and_tokenize(&tokenizer, &template, "hello", false).unwrap();
+            assert_ne!(ids_think, ids_no_think);
+            assert!(tokenizer.decode(&ids_think).unwrap().contains("think"));
+            assert!(tokenizer.decode(&ids_no_think).unwrap().contains("no"));
+        }
     }
 }

@@ -20,7 +20,13 @@ let package = Package(
         .target(
             name: "PMetalKit",
             dependencies: ["CPMetal"],
-            path: "swift/Sources/PMetalKit"
+            path: "swift/Sources/PMetalKit",
+            linkerSettings: [
+                .linkedFramework("Metal"),
+                .linkedFramework("Foundation"),
+                .linkedFramework("Accelerate"),
+                .linkedLibrary("c++"),
+            ]
         ),
     ]
 )
