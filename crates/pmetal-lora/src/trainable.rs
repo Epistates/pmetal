@@ -74,6 +74,17 @@ pub trait TrainableModel: ModuleParameters {
         false
     }
 
+    /// Whether this model's attention layers honor thread-local packed
+    /// `cu_seqlens` set via [`pmetal_runtime::nn::with_packed_cu_seqlens`].
+    ///
+    /// When `true`, packed multi-sequence batches can omit the dense `O(T²)`
+    /// block-diagonal attention mask and wrap forward+backward execution in
+    /// `with_packed_cu_seqlens`, dispatching varlen causal SDPA per segment
+    /// with full autograd and gradient-checkpointing recomputation isolation.
+    fn supports_varlen_packed_sdpa(&self) -> bool {
+        false
+    }
+
     /// Whether any layer carries recurrent state along the sequence that it
     /// cannot reset at a packed boundary (a gated delta net). Such a layer
     /// runs straight through the boundary between two packed sequences: the

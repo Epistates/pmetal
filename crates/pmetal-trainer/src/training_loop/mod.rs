@@ -121,6 +121,15 @@ pub struct TrainingLoopConfig {
     /// model via [`TrainableModel::set_qat_enabled`] once `step >= total * frac`.
     pub qat_delay_fraction: Option<f32>,
 
+    /// Opt-in Level 2 fixed-shape step compilation via MLX `compile()`.
+    ///
+    /// When `true`, the training loop caches a fixed-shape compiled
+    /// `value_and_grad` trace locally for the duration of [`TrainingLoop::run`],
+    /// automatically invalidating it whenever `qat_activated` or
+    /// `neftune_alpha` changes and falling back to eager execution on any trace
+    /// error. Defaults to `false`.
+    pub compile_step: bool,
+
     /// Distributed training configuration.
     /// When set, gradients are synchronized across multiple nodes after each
     /// accumulation cycle, enabling data-parallel training over a home cluster.
@@ -144,6 +153,7 @@ impl Default for TrainingLoopConfig {
             use_cut_cross_entropy: false,
             pack_max_seq_len: None,
             qat_delay_fraction: None,
+            compile_step: false,
             #[cfg(feature = "distributed")]
             distributed: None,
         }
