@@ -522,6 +522,21 @@ fn poll_pipes(
     }
 }
 
+/// Attach `policy`'s POSIX resource limits to `cmd` via `pre_exec`.
+///
+/// The limit vector is collected before `fork()`. Inside `pre_exec`,
+/// [`apply_rlimits`] invokes only the async-signal-safe `getrlimit(2)` and
+/// `setrlimit(2)` syscalls without allocating, locking, or panicking.
+pub fn attach_rlimits(cmd: &mut Command, policy: &SandboxPolicy, timeout: Duration) {
+    let rlimits = collect_rlimits(policy, timeout);
+    // SAFETY: `rlimits` is pre-allocated before `fork()`, and `apply_rlimits`
+    // performs only async-signal-safe `getrlimit(2)` / `setrlimit(2)` calls.
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(move || apply_rlimits(&rlimits));
+    }
+}
+
 fn run_wrapped(
     program: &str,
     args: &[String],
@@ -534,7 +549,6 @@ fn run_wrapped(
         .unwrap_or_else(|_| scratch_dir.to_path_buf());
     let timeout = policy.timeout.clamp(Duration::from_millis(50), MAX_TIMEOUT);
     let output_cap = policy.max_output_bytes.clamp(1024, MAX_OUTPUT_BYTES);
-    let rlimits = collect_rlimits(policy, timeout);
 
     let mut cmd = Command::new(&launcher);
     cmd.args(&launcher_args)
@@ -554,14 +568,7 @@ fn run_wrapped(
         .stderr(Stdio::piped())
         .process_group(0);
 
-    // SAFETY: `rlimits` is a pre-allocated slice of `(Resource, u64)` captured
-    // before `fork()`. Inside `pre_exec`, `apply_rlimits` only calls the
-    // async-signal-safe `setrlimit(2)` syscall without allocating, locking, or
-    // panicking.
-    #[allow(unsafe_code)]
-    unsafe {
-        cmd.pre_exec(move || apply_rlimits(&rlimits));
-    }
+    attach_rlimits(&mut cmd, policy, timeout);
 
     let start = Instant::now();
     let mut guard = ChildGuard::new(cmd.spawn()?);

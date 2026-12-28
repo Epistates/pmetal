@@ -62,7 +62,7 @@ pub use binary::{
     BINARY_ENV, BinaryInfo, BinarySource, inspect_binary, inspect_pmetal_binary,
     locate_pmetal_binary, locate_pmetal_binary_with_source, resolve_pmetal_binary,
 };
-pub use group::kill_group;
+pub use group::{kill_group, kill_group_only};
 pub use launch::{EVENTS_FILE, EventsFile, LaunchOptions, LaunchPlan, METRICS_FILE};
 pub use log::{LogLine, LogPage, MAX_LINE_BYTES, MAX_LOG_BYTES, MAX_LOG_LINES, Stream};
 pub use metrics::{JobMetrics, parse_record};

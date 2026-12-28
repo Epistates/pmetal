@@ -1239,6 +1239,7 @@ async fn sandbox_run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    pmetal_supervisor::sandbox::attach_rlimits(cmd.as_std_mut(), &pol, timeout);
 
     let start = Instant::now();
     let mut child = cmd
@@ -1271,7 +1272,7 @@ async fn sandbox_run(
             status = child.wait() => {
                 guard.disarm();
                 if let Some(p) = pid {
-                    let _ = pmetal_supervisor::kill_group(p);
+                    let _ = pmetal_supervisor::kill_group_only(p);
                 }
                 let code = status
                     .map_err(|e| McpError::internal(format!("sandbox wait failed: {e}")))?
