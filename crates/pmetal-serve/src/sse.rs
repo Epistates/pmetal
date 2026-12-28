@@ -8,205 +8,15 @@
 
 use std::sync::Arc;
 
-/// Start looking for a confirmed prefix after this many tokens ending in U+FFFD.
-const MAX_FFFD_HOLD_TOKENS: usize = 8;
-
-/// Maximum number of tokens buffered in a `HarmonyDecoder` header before
-/// discarding the oversized message.
-const MAX_HARMONY_HEADER_TOKENS: usize = 256;
+pub use pmetal_data::tokenizer::IncrementalDecoder;
 
 /// Maximum bytes buffered in a `HarmonyDecoder` function call body before
 /// discarding the oversized message.
 const MAX_HARMONY_CALL_TEXT_BYTES: usize = 256 * 1024;
 
-/// Stateful decoder that turns a per-token event stream into UTF-8-safe
-/// text deltas.
-///
-/// Typical use:
-///
-/// ```text
-/// use std::sync::Arc;
-/// use pmetal_serve::sse::IncrementalDecoder;
-///
-/// // On each TokenEvent::Token:
-/// let mut dec: IncrementalDecoder<()> = IncrementalDecoder::new(tokenizer);
-/// for &token_id in tokens {
-///     let delta = dec.push(token_id);
-///     if !delta.is_empty() {
-///         emit_content_delta(delta);
-///     }
-/// }
-/// // On TokenEvent::Done:
-/// let tail = dec.flush();
-/// if !tail.is_empty() {
-///     emit_content_delta(tail);
-/// }
-/// ```
-///
-/// Byte decoders only need bytes since the last complete emission. For
-/// contextual tokenizers the window starts at the last emission (the
-/// context that makes their text decode as it does in the full sequence) and
-/// ends at the newest token, so a step costs the same at the thirty-thousandth
-/// token as at the first. Text is held back while the window ends in a
-/// partial UTF-8 sequence (U+FFFD); [`flush`](Self::flush) releases it.
-///
-/// Streaming logprobs use `push_with_aux` / `flush_aux` to keep an arbitrary
-/// per-token payload aligned with the text deltas: tokens that don't yet
-/// emit text (mid-codepoint) park their payload in the pending queue;
-/// when a later token confirms the codepoint, the drained queue is
-/// returned alongside the new text.
-pub struct IncrementalDecoder<Aux = ()> {
-    tokenizer: Arc<pmetal_data::Tokenizer>,
-    /// Keep special tokens in the text (tool-call protocols are written in
-    /// them) instead of skipping them.
-    keep_special: bool,
-    /// Only the previous emission (for decoder context) and unconfirmed tokens.
-    buffer: Vec<u32>,
-    /// Number of context tokens at the front of the window.
-    context_len: usize,
-    raw_bytes: bool,
-    /// Per-token aux payloads waiting for their emission boundary.
-    pending_aux: Vec<(usize, Aux)>,
-}
-
-impl<Aux> IncrementalDecoder<Aux> {
-    /// Create a new decoder that decodes tokens against `tokenizer`.
-    pub fn new(tokenizer: Arc<pmetal_data::Tokenizer>) -> Self {
-        Self {
-            raw_bytes: tokenizer.inner().decodes_raw_bytes(),
-            tokenizer,
-            keep_special: false,
-            buffer: Vec::new(),
-            context_len: 0,
-            pending_aux: Vec::new(),
-        }
-    }
-
-    /// Decode special tokens into the text rather than dropping them.
-    #[must_use]
-    pub fn keeping_special_tokens(mut self, keep: bool) -> Self {
-        self.keep_special = keep;
-        self
-    }
-
-    /// Push a token and return the newly confirmed text prefix. Returns an
-    /// empty string when the decoder is still mid-codepoint — callers
-    /// should skip emitting an SSE frame in that case.
-    pub fn push(&mut self, token_id: u32) -> String {
-        self.buffer.push(token_id);
-        self.consume_newly_decoded(false)
-    }
-
-    /// Push a token with an optional aux payload. Returns the newly
-    /// confirmed text prefix and the per-token aux payloads aligned with
-    /// the tokens that contributed to that text. When the decoder is still
-    /// mid-codepoint, returns an empty string + empty Vec — the aux is
-    /// queued and will drain on a later boundary.
-    fn push_with_aux(&mut self, token_id: u32, aux: Option<Aux>) -> (String, Vec<Aux>) {
-        let index = self.buffer.len() - self.context_len;
-        self.buffer.push(token_id);
-        if let Some(value) = aux {
-            self.pending_aux.push((index, value));
-        }
-        let text = self.consume_newly_decoded(false);
-        if text.is_empty() {
-            (text, Vec::new())
-        } else {
-            let emitted = index + 1 - (self.buffer.len() - self.context_len);
-            let split = self.pending_aux.partition_point(|(i, _)| *i < emitted);
-            let ready = self
-                .pending_aux
-                .drain(..split)
-                .map(|(_, value)| value)
-                .collect();
-            for (i, _) in &mut self.pending_aux {
-                *i -= emitted;
-            }
-            (text, ready)
-        }
-    }
-
-    /// Flush any remaining buffered tokens at end-of-stream. Returns an
-    /// empty string when every decoded byte has already been emitted.
-    pub fn flush(&mut self) -> String {
-        self.consume_newly_decoded(true)
-    }
-
-    /// Same as [`flush`](Self::flush) but also returns any pending aux
-    /// payloads that never got drained because their tokens never produced a
-    /// complete codepoint. Callers using
-    /// [`push_with_aux`](Self::push_with_aux) should prefer this on the
-    /// terminal Done event so no payload is silently dropped.
-    pub fn flush_aux(&mut self) -> (String, Vec<Aux>) {
-        let text = self.consume_newly_decoded(true);
-        let aux = self.pending_aux.drain(..).map(|(_, value)| value).collect();
-        (text, aux)
-    }
-
-    fn decode(&self, ids: &[u32]) -> String {
-        let decoded = if self.keep_special {
-            self.tokenizer.decode_with_special_tokens(ids)
-        } else {
-            self.tokenizer.decode(ids)
-        };
-        decoded.unwrap_or_default()
-    }
-
-    /// The text the window adds to what was emitted, advancing the window
-    /// past it. Hold any potentially incomplete trailing codepoint until confirmed.
-    fn consume_newly_decoded(&mut self, flush: bool) -> String {
-        if self.context_len == self.buffer.len() {
-            return String::new();
-        }
-        let emitted_len = if self.context_len == 0 {
-            0
-        } else {
-            self.decode(&self.buffer[..self.context_len]).len()
-        };
-        let mut window = self.decode(&self.buffer);
-        let pending_tokens = self.buffer.len() - self.context_len;
-        if window.len() <= emitted_len || !window.is_char_boundary(emitted_len) {
-            return String::new();
-        }
-        let mut end = self.buffer.len();
-        if !flush && window.ends_with('\u{fffd}') {
-            if pending_tokens < MAX_FFFD_HOLD_TOKENS {
-                return String::new();
-            }
-            // The last replacement may still be the start of a multibyte
-            // character. Keep at least four tokens of lookahead. Only emit
-            // at a token boundary whose decoded prefix is already confirmed.
-            let mut confirmed = false;
-            for tail in 4..=7 {
-                let split = self.buffer.len() - tail;
-                let prefix = self.decode(&self.buffer[..split]);
-                if prefix.len() > emitted_len
-                    && prefix.len() < window.len()
-                    && window.starts_with(&prefix)
-                    && (!self.raw_bytes
-                        || self.decode(&self.buffer[split..]) == window[prefix.len()..])
-                {
-                    end = split;
-                    window.truncate(prefix.len());
-                    confirmed = true;
-                    break;
-                }
-            }
-            if !confirmed {
-                return String::new();
-            }
-        }
-        if self.raw_bytes {
-            self.buffer.drain(..end);
-            return window;
-        }
-        // Keep the emitted tokens as decoder context, followed by any tail.
-        self.buffer.drain(..self.context_len);
-        self.context_len = end - self.context_len;
-        window.drain(..emitted_len);
-        window
-    }
-}
+/// Maximum number of tokens buffered in a `HarmonyDecoder` header before
+/// discarding the oversized message.
+const MAX_HARMONY_HEADER_TOKENS: usize = 256;
 
 /// The text one or more generated tokens added, split into the model's
 /// reasoning and its answer.
@@ -686,46 +496,7 @@ mod tests {
             }
         }
         assert_eq!(decoder.push_with_aux(ascii, Some(4)), ("a".into(), vec![4]));
-        assert!(decoder.buffer.is_empty());
         assert_eq!(decoder.flush_aux(), (String::new(), vec![]));
-    }
-
-    #[test]
-    fn byte_stream_matches_contextual_replay_at_every_boundary() {
-        let tok = Arc::new(byte_level_bpe(&["h i"], &["<tool_call>"], None));
-        let mut ids = tok.encode("hi 🦀<tool_call>café 世界\n").unwrap();
-        // Exercise malformed bytes, a valid replacement character and a
-        // truncated final character, including the terminal flush.
-        ids.extend([0xff, b'x', 0xef, 0xbf, 0xbd, b'y', 0xe2, 0x82].map(|b| byte_token(&tok, b)));
-        for keep in [false, true] {
-            let mut raw = IncrementalDecoder::new(Arc::clone(&tok)).keeping_special_tokens(keep);
-            let mut contextual =
-                IncrementalDecoder::new(Arc::clone(&tok)).keeping_special_tokens(keep);
-            contextual.raw_bytes = false;
-            let mut text = String::new();
-            for (i, &id) in ids.iter().enumerate() {
-                let delta = raw.push_with_aux(id, Some(i));
-                assert_eq!(delta, contextual.push_with_aux(id, Some(i)));
-                text.push_str(&delta.0);
-            }
-            let tail = raw.flush_aux();
-            assert_eq!(tail, contextual.flush_aux());
-            text.push_str(&tail.0);
-            assert_eq!(text, raw.decode(&ids));
-        }
-    }
-
-    #[test]
-    fn contextual_decoder_keeps_only_the_previous_emission() {
-        let tok = Arc::new(word_level(&["[UNK]", "one", "two", "three"], &[]));
-        let mut decoder: IncrementalDecoder = IncrementalDecoder::new(Arc::clone(&tok));
-        let ids = tok.encode("one two three").unwrap();
-        let mut text = String::new();
-        for &id in &ids {
-            text.push_str(&decoder.push(id));
-            assert_eq!(decoder.buffer.as_slice(), &[id]);
-        }
-        assert_eq!(text, "one two three");
     }
 
     fn byte_token(tok: &pmetal_data::Tokenizer, byte: u8) -> u32 {
@@ -758,8 +529,6 @@ mod tests {
         }
         len += decoder.flush().len();
         assert_eq!(len, 30_000);
-        assert!(decoder.buffer.is_empty());
-        assert!(decoder.buffer.capacity() < 32);
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "30k tokens took {:?}",
@@ -776,50 +545,6 @@ mod tests {
         let mut keeping: IncrementalDecoder =
             IncrementalDecoder::new(Arc::clone(&tok)).keeping_special_tokens(true);
         assert_eq!(keeping.push(special), "<tool_call>");
-    }
-
-    #[test]
-    fn contextual_decoder_does_not_stall_on_repeated_replacement_tokens() {
-        let tok = Arc::new(byte_level_bpe(&[], &[], None));
-        let mut decoder: IncrementalDecoder = IncrementalDecoder::new(Arc::clone(&tok));
-        decoder.raw_bytes = false;
-        let bad = byte_token(&tok, 0xff);
-        let mut emitted = String::new();
-        for _ in 0..32 {
-            emitted.push_str(&decoder.push(bad));
-            assert!(
-                decoder.buffer.len() - decoder.context_len < MAX_FFFD_HOLD_TOKENS,
-                "pending replacement tokens grew unbounded"
-            );
-        }
-        assert!(
-            !emitted.is_empty(),
-            "contextual decoder stalled forever on literal U+FFFD tokens"
-        );
-        emitted.push_str(&decoder.flush());
-        assert_eq!(emitted.chars().count(), 32);
-    }
-
-    #[test]
-    fn repeated_replacements_preserve_partial_utf8_and_aux() {
-        let tok = Arc::new(byte_level_bpe(&[], &[], None));
-        for raw in [false, true] {
-            let mut decoder = IncrementalDecoder::new(Arc::clone(&tok));
-            decoder.raw_bytes = raw;
-            let bytes = [vec![0xff; 7], "🦀".as_bytes().to_vec()].concat();
-            let mut text = String::new();
-            let mut payloads = Vec::new();
-            for (i, byte) in bytes.into_iter().enumerate() {
-                let (part, aux) = decoder.push_with_aux(byte_token(&tok, byte), Some(i));
-                if i < 10 {
-                    assert!(aux.iter().all(|&index| index < 7));
-                }
-                text.push_str(&part);
-                payloads.extend(aux);
-            }
-            assert_eq!(text, "�".repeat(7) + "🦀");
-            assert_eq!(payloads, (0..11).collect::<Vec<_>>());
-        }
     }
 
     #[test]

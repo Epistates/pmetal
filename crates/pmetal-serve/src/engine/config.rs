@@ -3,6 +3,23 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Effective per-token KV cache footprint used for continuous-batching block
+/// admission budgets. Uses [`FusedBatchKVCache::bytes_for`] for compressed
+/// uniform modes (`Quantized`, `AsymmetricQuantized`, `TurboQuant`) so reduced
+/// KV precision unlocks proportional concurrent slots.
+pub(super) fn continuous_kv_bytes_per_token(
+    cache_config: &KVCacheConfig,
+    max_seq_len: usize,
+) -> usize {
+    if cache_config.supports_fused_batch() && !cache_config.is_full_dense() {
+        pmetal_cache::kv_cache::FusedBatchKVCache::bytes_for(cache_config, 1, max_seq_len.max(1))
+            .div_ceil(max_seq_len.max(1))
+            .max(1)
+    } else {
+        cache_config.admission_bytes_per_token()
+    }
+}
+
 impl EngineState {
     fn adapter_head(
         &self,
@@ -120,20 +137,24 @@ impl InferenceEngine {
         let template_type: Option<ChatTemplateType> = Some(chat_template.template_type);
         let stop_token_ids = collect_all_stop_tokens(model_path, &tokenizer, template_type);
 
-        let preferred_backend = match std::fs::read_to_string(model_path.join("config.json")) {
-            Ok(config_text) => match serde_json::from_str::<serde_json::Value>(&config_text) {
-                Ok(config_json) => select_accelerated_backend(&config_json, ane_enabled)
-                    .map_err(anyhow::Error::msg)?,
+        let (preferred_backend, tp_config_json) =
+            match std::fs::read_to_string(model_path.join("config.json")) {
+                Ok(config_text) => match serde_json::from_str::<serde_json::Value>(&config_text) {
+                    Ok(config_json) => {
+                        let backend = select_accelerated_backend(&config_json, ane_enabled)
+                            .map_err(anyhow::Error::msg)?;
+                        (backend, Some(config_json))
+                    }
+                    Err(err) if ane_enabled => {
+                        anyhow::bail!("--ane was asked for, but config.json does not parse: {err}")
+                    }
+                    Err(_) => (PreferredGenerationBackend::Gpu, None),
+                },
                 Err(err) if ane_enabled => {
-                    anyhow::bail!("--ane was asked for, but config.json does not parse: {err}")
+                    anyhow::bail!("--ane was asked for, but config.json cannot be read: {err}")
                 }
-                Err(_) => PreferredGenerationBackend::Gpu,
-            },
-            Err(err) if ane_enabled => {
-                anyhow::bail!("--ane was asked for, but config.json cannot be read: {err}")
-            }
-            Err(_) => PreferredGenerationBackend::Gpu,
-        };
+                Err(_) => (PreferredGenerationBackend::Gpu, None),
+            };
 
         let load_started = Instant::now();
         let continuous_depth = Arc::new(ContinuousDepthCounters::default());
@@ -154,18 +175,58 @@ impl InferenceEngine {
                         && group.size() > 1
                     {
                         let world_size = group.size();
-                        match model.shard_for_tensor_parallel(Arc::new(group)) {
-                            Ok(true) => tracing::info!(
-                                world_size,
-                                "Inference engine sharded model across JACCL tensor-parallel ranks"
-                            ),
-                            Ok(false) => tracing::warn!(
-                                world_size,
-                                "Distributed group active, but tensor parallelism is not supported for this architecture; running replicated"
-                            ),
-                            Err(e) => return Err(anyhow::anyhow!(
-                                "tensor-parallel model sharding failed: {e}"
-                            )),
+                        #[cfg(feature = "distributed")]
+                        {
+                            if let Some(cfg) = tp_config_json.as_ref() {
+                                let arch = cfg
+                                    .get("architectures")
+                                    .and_then(|v| v.as_array())
+                                    .and_then(|a| a.first())
+                                    .and_then(|v| v.as_str())
+                                    .or_else(|| cfg.get("model_type").and_then(|v| v.as_str()))
+                                    .unwrap_or("");
+                                let plan = pmetal_distributed::tensor_parallel::plan::build_plan(
+                                    arch,
+                                    cfg,
+                                    world_size as usize,
+                                )
+                                .map_err(|e| {
+                                    anyhow::anyhow!("tensor-parallel sharding plan failed: {e}")
+                                })?;
+                                let sharded = model
+                                    .apply_sharding_plan(&plan, Arc::new(group))
+                                    .map_err(|e| {
+                                        anyhow::anyhow!("tensor-parallel model sharding failed: {e}")
+                                    })?;
+                                tracing::info!(
+                                    world_size,
+                                    arch,
+                                    sharded_linears = sharded,
+                                    "Inference engine applied tensor-parallel sharding plan"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    world_size,
+                                    "Distributed group active, but config.json is unavailable to build a tensor-parallel sharding plan; running replicated"
+                                );
+                            }
+                        }
+                        #[cfg(not(feature = "distributed"))]
+                        {
+                            let _ = &tp_config_json;
+                            match model.shard_for_tensor_parallel(Arc::new(group)) {
+                                Ok(true) => tracing::info!(
+                                    world_size,
+                                    "Inference engine sharded model across JACCL tensor-parallel ranks"
+                                ),
+                                Ok(false) => tracing::warn!(
+                                    world_size,
+                                    "Distributed group active, but tensor parallelism is not supported for this architecture; running replicated"
+                                ),
+                                Err(e) => return Err(anyhow::anyhow!(
+                                    "tensor-parallel model sharding failed: {e}"
+                                )),
+                            }
                         }
                     }
                     let embedding_head = pipeline.map(|p| p.prepare()).transpose()
@@ -261,6 +322,7 @@ impl InferenceEngine {
             adapter_reservation: Arc::new(Mutex::new(AdapterReservation::default())),
             speculation: Mutex::new(None),
             active_adapter: Arc::new(Mutex::new(None)),
+            multi_lora_active: Arc::new(AtomicBool::new(false)),
             model_meta,
             #[cfg(feature = "distributed")]
             disaggregated_prefill: Arc::new(Mutex::new(None)),
@@ -497,44 +559,64 @@ impl InferenceEngine {
         }
         let name = name.to_owned();
         let path = path.to_path_buf();
+        let multi_lora_mirror = Arc::clone(&self.multi_lora_active);
         self.model
             .call(move |state| {
                 state.flush_pending_decode();
-                if state.adapters.active_name() == Some(&name) {
+                let has_work = state.has_continuous_work();
+                if has_work {
+                    if !state.adapters.is_multi_lora_active() {
+                        return Err(ServeError::Busy);
+                    }
+                    if state.has_active_adapter_name(&name) {
+                        return Err(ServeError::Busy);
+                    }
+                } else if state.adapters.active_name() == Some(&name) {
                     return Err(ServeError::Busy);
                 }
                 let head = state.adapter_head(&path)?;
-                let meta = state
-                    .adapters
-                    .load_adapter(&name, &path, &mut state.model)?;
+                let meta = state.adapters.load_adapter_scoped(
+                    &name,
+                    &path,
+                    &mut state.model,
+                    has_work,
+                )?;
                 if let Some(head) = head {
                     state.adapter_heads.insert(name, head);
                 } else {
                     state.adapter_heads.remove(&name);
                 }
+                multi_lora_mirror.store(state.adapters.is_multi_lora_active(), Ordering::Release);
                 Ok(meta)
             })
             .map_err(|_| ServeError::ModelNotLoaded)?
     }
 
-    /// Unload a LoRA adapter from the model thread. If it was currently fused
-    /// into the model, bit-exact base weights are restored immediately.
+    /// Unload a LoRA adapter from the model thread.
+    ///
+    /// In zero-mutation multi-LoRA mode, unloading is allowed while other
+    /// adapters or base slots are active; `ServeError::Busy` is returned only
+    /// if *this* adapter has active slots.
     pub fn unload_adapter(&self, name: &str) -> ServeResult<()> {
         let name = name.to_owned();
         let prefix_cache = Arc::clone(&self.prefix_cache);
         let active_mirror = Arc::clone(&self.active_adapter);
+        let multi_lora_mirror = Arc::clone(&self.multi_lora_active);
         self.model
             .call(move |state| {
                 state.flush_pending_decode();
-                let has_active_slots = state.has_continuous_work();
-                state.adapters.unload_adapter(
+                let target_in_use = state.has_active_adapter_name(&name);
+                let any_in_use = state.has_continuous_work();
+                state.adapters.unload_adapter_scoped(
                     &name,
                     &mut state.model,
                     &prefix_cache,
-                    has_active_slots,
+                    target_in_use,
+                    any_in_use,
                 )?;
                 state.adapter_heads.remove(&name);
                 state.sync_active_adapter(&active_mirror);
+                multi_lora_mirror.store(state.adapters.is_multi_lora_active(), Ordering::Release);
                 Ok(())
             })
             .map_err(|_| ServeError::ModelNotLoaded)?
@@ -726,32 +808,39 @@ impl InferenceEngine {
                 "continuous batching not enabled; call enable_continuous_batching first".into(),
             )
         })?;
-        // Reject conflicting adapter switches synchronously before returning a
-        // stream handle so HTTP handlers fail cleanly instead of committing
-        // 200 SSE headers and failing mid-stream on the model thread.
-        // Check both the active/queued pump state AND any pending reservation
-        // from concurrent requests admitted while `continuous_depth == (0, 0)`.
-        // Lock order: `continuous` -> `adapter_reservation` -> `active_adapter`.
-        let mut reservation = self
-            .adapter_reservation
-            .lock()
-            .map_err(|_| ServeError::Busy)?;
-        let (active_slots, pending_depth) = self.continuous_depth.depth();
-        if active_slots > 0 || pending_depth > 0 {
-            let active = self.active_adapter.lock().map_err(|_| ServeError::Busy)?;
-            if active.as_deref() != params.adapter.as_deref() {
+        // When zero-mutation multi-LoRA is active, concurrent requests targeting
+        // base and distinct adapters may freely share the continuous batch.
+        // Only fall back to the single-adapter conflict check in legacy fused /
+        // 3D MoE mode.
+        let multi_lora = self.multi_lora_active.load(Ordering::Acquire);
+        let (permit, reservation_guard) = if multi_lora {
+            let permit = Arc::clone(permits)
+                .try_acquire_owned()
+                .map_err(|_| ServeError::Busy)?;
+            (permit, None)
+        } else {
+            // Lock order: `continuous` -> `adapter_reservation` -> `active_adapter`.
+            let mut reservation = self
+                .adapter_reservation
+                .lock()
+                .map_err(|_| ServeError::Busy)?;
+            let (active_slots, pending_depth) = self.continuous_depth.depth();
+            if active_slots > 0 || pending_depth > 0 {
+                let active = self.active_adapter.lock().map_err(|_| ServeError::Busy)?;
+                if active.as_deref() != params.adapter.as_deref() {
+                    return Err(ServeError::Busy);
+                }
+            }
+            if !reservation.allows(params.adapter.as_deref()) {
                 return Err(ServeError::Busy);
             }
-        }
-        if !reservation.allows(params.adapter.as_deref()) {
-            return Err(ServeError::Busy);
-        }
-        let permit = Arc::clone(permits)
-            .try_acquire_owned()
-            .map_err(|_| ServeError::Busy)?;
-        reservation.acquire(params.adapter.as_deref());
-        let reservation_guard = AdapterReservationGuard::new(Arc::clone(&self.adapter_reservation));
-        drop(reservation);
+            let permit = Arc::clone(permits)
+                .try_acquire_owned()
+                .map_err(|_| ServeError::Busy)?;
+            reservation.acquire(params.adapter.as_deref());
+            let guard = AdapterReservationGuard::new(Arc::clone(&self.adapter_reservation));
+            (permit, Some(guard))
+        };
         let submitted = std::time::Instant::now();
 
         let gen_config = self.build_generation_config(&params);
@@ -796,25 +885,28 @@ impl InferenceEngine {
                 if tx.is_closed() {
                     return;
                 }
-                // Joining the current group is a no-op. A different weight
-                // set may only be activated when the pump has fully drained.
-                if let Err(err) = state.activate_adapter(
+                let (adapter_id, adapter_rev) = match state.activate_adapter_with_binding(
                     request.adapter.as_deref(),
                     &ctx.prefix_cache,
                     &ctx.active_adapter,
                 ) {
-                    let _ = send_bounded(&tx, TokenEvent::Error(err.to_string()));
-                    return;
-                }
+                    Ok(binding) => binding,
+                    Err(err) => {
+                        let _ = send_bounded(&tx, TokenEvent::Error(err.to_string()));
+                        return;
+                    }
+                };
                 let enqueued = match state.continuous.as_ref().map(|pump| pump.lock()) {
                     Some(Ok(mut pump)) => {
-                        let res = pump.enqueue_in_namespace(
+                        let res = pump.enqueue_in_namespace_with_adapter(
                             request.input_ids.clone(),
                             slot_params,
                             request.gen_config.clone(),
                             request.constraint.clone(),
                             tx.clone(),
                             request.cache_salt,
+                            adapter_id,
+                            adapter_rev,
                         );
                         if let Ok(slot) = &res {
                             pump.track_wait(*slot, permit, submitted);
@@ -891,9 +983,11 @@ impl InferenceEngine {
             // As many blocks as the device can hold beside the model, though
             // never more than every slot could fill.
             let block_size = batcher_config.effective_block_size();
-            // Short requests fill every local layer. Charging the average
-            // over a long context would over-admit many short requests.
-            let per_position = cache_config.admission_bytes_per_token();
+            // For compressed fused-batch KV caches (`Quantized`,
+            // `AsymmetricQuantized`, `TurboQuant`), size the budget from
+            // `FusedBatchKVCache::bytes_for` so quantization unlocks 2–4x
+            // more concurrent slots.
+            let per_position = continuous_kv_bytes_per_token(&cache_config, self.max_seq_len);
             // The prefix cache may fill its byte budget beside the model.
             let prefix_bytes = self
                 .prefix_cache
@@ -1048,27 +1142,24 @@ impl InferenceEngine {
 mod tests {
     use super::*;
     use pmetal_models::architectures::llama::{LlamaConfig, LlamaForCausalLM};
-    use tokenizers_legacy::models::wordlevel::WordLevel;
-    use tokenizers_legacy::pre_tokenizers::whitespace::Whitespace;
 
     fn tiny_tokenizer() -> pmetal_data::Tokenizer {
-        let model = WordLevel::builder()
-            .vocab(
-                [
-                    ("<unk>".to_string(), 0),
-                    ("alpha".to_string(), 1),
-                    ("beta".to_string(), 2),
-                ]
-                .into_iter()
-                .collect(),
-            )
-            .unk_token("<unk>".to_string())
-            .build()
-            .expect("wordlevel");
-        let mut tokenizer = tokenizers_legacy::Tokenizer::new(model);
-        tokenizer.with_pre_tokenizer(Some(Whitespace));
-        let json = tokenizer.to_string(false).expect("serialize tokenizer");
-        pmetal_data::Tokenizer::from_bytes(json.as_bytes()).expect("wrapper tokenizer")
+        pmetal_data::Tokenizer::from_bytes(
+            br#"{
+                "version": "1.0",
+                "added_tokens": [],
+                "normalizer": null,
+                "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null,
+                "decoder": null,
+                "model": {
+                    "type": "WordLevel",
+                    "vocab": {"<unk>": 0, "alpha": 1, "beta": 2},
+                    "unk_token": "<unk>"
+                }
+            }"#,
+        )
+        .expect("wrapper tokenizer")
     }
 
     fn tiny_llama_config() -> LlamaConfig {
@@ -1272,5 +1363,108 @@ mod tests {
             .expect("adapter-b should be allowed once reservation releases");
         drop(rx_b);
         engine.model.call(|_| ()).unwrap();
+    }
+
+    #[test]
+    fn multi_lora_concurrent_batched_requests_do_not_return_busy() {
+        let model_dir = tempfile::tempdir().unwrap();
+        let adapter_a = tempfile::tempdir().unwrap();
+        let adapter_b = tempfile::tempdir().unwrap();
+        for (dir, val) in [(&adapter_a, 0.25_f32), (&adapter_b, -0.25_f32)] {
+            std::fs::write(
+                dir.path().join("adapter_config.json"),
+                r#"{"r": 4, "lora_alpha": 8.0}"#,
+            )
+            .unwrap();
+            let a = Array::from_f32_slice(&vec![val; 4 * 32], &[4, 32]);
+            let b = Array::from_f32_slice(&vec![0.1_f32; 32 * 4], &[32, 4]);
+            Array::save_safetensors(
+                dir.path()
+                    .join("adapter_model.safetensors")
+                    .to_str()
+                    .unwrap(),
+                &[
+                    ("model.layers.0.self_attn.q_proj.lora_A.weight", &a),
+                    ("model.layers.0.self_attn.q_proj.lora_B.weight", &b),
+                ],
+            )
+            .unwrap();
+        }
+
+        let engine = InferenceEngine::new_with_backend(
+            || {
+                Ok(DynamicModel::Llama(LlamaForCausalLM::new(
+                    tiny_llama_config(),
+                )?))
+            },
+            tiny_tokenizer(),
+            "tiny-llama".into(),
+            model_dir.path(),
+            64,
+            false,
+            1024,
+        )
+        .unwrap();
+        engine
+            .enable_continuous_batching_auto(crate::continuous_batch::BatcherConfig {
+                max_slots: 4,
+                max_queue_depth: 4,
+                ..Default::default()
+            })
+            .unwrap();
+
+        engine.load_adapter("adapter-a", adapter_a.path()).unwrap();
+        engine.load_adapter("adapter-b", adapter_b.path()).unwrap();
+        assert!(engine.multi_lora_active.load(Ordering::Acquire));
+
+        let mut rx_base = engine
+            .generate_batched_with_salt(&[1, 2], params_with_adapter(None), 0)
+            .expect("base slot admitted alongside adapters");
+        let mut rx_a = engine
+            .generate_batched_with_salt(&[1, 2], params_with_adapter(Some("adapter-a")), 0)
+            .expect("adapter-a admitted without Busy");
+        let mut rx_b = engine
+            .generate_batched_with_salt(&[1, 2], params_with_adapter(Some("adapter-b")), 0)
+            .expect("adapter-b admitted without Busy");
+
+        for (label, rx) in [("base", &mut rx_base), ("a", &mut rx_a), ("b", &mut rx_b)] {
+            let mut saw_done = false;
+            while let Some(ev) = rx.blocking_recv() {
+                match ev {
+                    TokenEvent::Done { .. } => {
+                        saw_done = true;
+                        break;
+                    }
+                    TokenEvent::Error(e) => panic!("{label} failed: {e}"),
+                    _ => {}
+                }
+            }
+            assert!(saw_done, "{label} did not emit Done");
+        }
+    }
+
+    #[test]
+    fn quantized_and_turboquant_kv_unlock_more_concurrent_blocks() {
+        const GB: usize = 1 << 30;
+        let max_seq = 4096;
+        let block_size = 16;
+        let base = KVCacheConfig::new(32, max_seq, 8, 128);
+        let dense_per_tok = continuous_kv_bytes_per_token(&base, max_seq);
+        let q8_per_tok = continuous_kv_bytes_per_token(&base.clone().with_quantized(8, 64), max_seq);
+        let q4_per_tok = continuous_kv_bytes_per_token(&base.clone().with_quantized(4, 64), max_seq);
+        let tq_per_tok = continuous_kv_bytes_per_token(&base.clone().with_turboquant(4, 4), max_seq);
+
+        assert!(q8_per_tok * 3 < dense_per_tok * 2, "q8={q8_per_tok} dense={dense_per_tok}");
+        assert!(q4_per_tok * 3 < dense_per_tok, "q4={q4_per_tok} dense={dense_per_tok}");
+        assert!(tq_per_tok * 2 < dense_per_tok, "tq={tq_per_tok} dense={dense_per_tok}");
+
+        let dense_blocks =
+            crate::continuous_batch::kv_block_budget(48 * GB, 16 * GB, dense_per_tok * block_size, usize::MAX);
+        let q4_blocks =
+            crate::continuous_batch::kv_block_budget(48 * GB, 16 * GB, q4_per_tok * block_size, usize::MAX);
+        let tq_blocks =
+            crate::continuous_batch::kv_block_budget(48 * GB, 16 * GB, tq_per_tok * block_size, usize::MAX);
+        assert!(q4_blocks >= dense_blocks * 3, "q4={q4_blocks} dense={dense_blocks}");
+        assert!(tq_blocks >= dense_blocks * 2, "tq={tq_blocks} dense={dense_blocks}");
     }
 }

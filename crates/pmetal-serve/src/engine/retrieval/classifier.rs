@@ -113,14 +113,35 @@ impl InferenceEngine {
                 }
                 let result = (|| {
                     state.flush_pending_decode();
-                    state.activate_adapter(adapter.as_deref(), &prefix_cache, &active)?;
+                    let (adapter_id, _) = state.activate_adapter_with_binding(
+                        adapter.as_deref(),
+                        &prefix_cache,
+                        &active,
+                    )?;
+                    let multi_lora = state.adapters.is_multi_lora_active();
                     let DynamicModel::Bert(model) = &mut state.model else {
                         return Err(ServeError::unsupported(
                             "model",
                             "sequence reranking requires a supported BERT-family encoder",
                         ));
                     };
-                    work(model)
+                    if multi_lora {
+                        let batch = if adapter_id == 0 {
+                            pmetal_runtime::compat::multi_lora::ActiveLoraBatch::all_base(1)
+                        } else {
+                            pmetal_runtime::compat::multi_lora::ActiveLoraBatch::homogeneous(
+                                1, adapter_id,
+                            )
+                        };
+                        pmetal_runtime::compat::multi_lora::with_lora_batch(&batch, || {
+                            work(model).map_err(|e| {
+                                pmetal_runtime::compat::Exception::custom(e.to_string())
+                            })
+                        })
+                        .map_err(|e| ServeError::Internal(e.to_string()))
+                    } else {
+                        work(model)
+                    }
                 })();
                 let _ = reply.send(result);
             })
