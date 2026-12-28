@@ -398,7 +398,8 @@ impl DeepSeekV4Engram {
             }
             _ => vec![self.hash.eos; (batch as usize) * ctx_len],
         };
-        let mut all_rows = Vec::with_capacity((batch as usize) * (seq as usize) * self.hash.heads());
+        let mut all_rows =
+            Vec::with_capacity((batch as usize) * (seq as usize) * self.hash.heads());
         let mut next_ctx = Vec::with_capacity((batch as usize) * ctx_len);
         for b in 0..batch as usize {
             let ctx = &prev[b * ctx_len..(b + 1) * ctx_len];
@@ -436,17 +437,16 @@ impl DeepSeekV4Engram {
         let d = self.hidden_size;
 
         let tok_state = state.as_deref_mut();
-        let embeddings = self.embed(input_ids, tok_state)?.as_dtype(orig_dtype.as_i32());
+        let embeddings = self
+            .embed(input_ids, tok_state)?
+            .as_dtype(orig_dtype.as_i32());
 
         let grid = [b, s, m, d];
         let key = self
             .norm_key
             .forward(&self.key_proj.forward(&embeddings).reshape(&grid));
         let query = self.norm_query.forward(&streams.reshape(&grid));
-        let value = self
-            .value_proj
-            .forward(&embeddings)
-            .reshape(&[b, s, 1, d]);
+        let value = self.value_proj.forward(&embeddings).reshape(&[b, s, 1, d]);
 
         let scale = (d as f32).sqrt().recip();
         let dot = key

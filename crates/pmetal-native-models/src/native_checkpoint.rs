@@ -49,9 +49,10 @@ impl Checkpoint {
             let path = shard.to_str().ok_or_else(|| {
                 RuntimeError::Weights(format!("{tag}: non-UTF-8 shard path: {shard:?}"))
             })?;
-            let entries = pmetal_runtime::inline_array::load_safetensors_shard(path).ok_or_else(|| {
-                RuntimeError::Weights(format!("{tag}: failed to load shard: {path}"))
-            })?;
+            let entries =
+                pmetal_runtime::inline_array::load_safetensors_shard(path).ok_or_else(|| {
+                    RuntimeError::Weights(format!("{tag}: failed to load shard: {path}"))
+                })?;
             for (key, array) in entries {
                 let Some(name) = normalize(&key) else {
                     continue;
@@ -71,7 +72,8 @@ impl Checkpoint {
                 model_dir.display()
             )));
         }
-        let quantization = pmetal_runtime::native_loader::load_mlx_quantization(model_dir, &normalize)?;
+        let quantization =
+            pmetal_runtime::native_loader::load_mlx_quantization(model_dir, &normalize)?;
         let dtype = detect_model_dtype(|key| tensors.get(key).map(|a| a.dtype_raw()));
         Ok(Self {
             tag,

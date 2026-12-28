@@ -1,6 +1,6 @@
-use std::path::{Path, PathBuf};
 use super::testing::{CheckpointLayout, FixtureTensor, checkpoint, stored_zip};
 use super::*;
+use std::path::{Path, PathBuf};
 
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.join(name);

@@ -21,8 +21,10 @@ use std::path::Path;
 
 use pmetal_cache::kv_cache::{KVCache, MambaCache};
 use pmetal_cache::speculative::SpecCapture;
+use pmetal_native_models::qwen3_native::{
+    self, GdnReplay, GdnTreeReplay, NativeCache, NativeWeights,
+};
 use pmetal_runtime::compat::{Array, Exception};
-use pmetal_native_models::qwen3_native::{self, GdnReplay, GdnTreeReplay, NativeCache, NativeWeights};
 
 use crate::dflash_decoder::DFlashTarget;
 

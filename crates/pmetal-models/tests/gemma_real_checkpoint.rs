@@ -22,8 +22,8 @@ use std::path::PathBuf;
 use common::{load_shard, ref_tensor};
 use pmetal_cache::test_utils::{ParityReport, Tolerance, argmax_last_axis, print_report_table};
 use pmetal_models::dispatcher::DynamicModel;
-use pmetal_runtime::compat::Array;
 use pmetal_native_models::gemma4_native;
+use pmetal_runtime::compat::Array;
 
 struct Real {
     dir: PathBuf,

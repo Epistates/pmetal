@@ -112,11 +112,8 @@ impl KimiDeltaAttention {
         let low_rank = config.kda_low_rank_dim();
         let full_rank_gate = config.kda_uses_full_rank_gate();
 
-        let build_linear = |in_d: i32, out_d: i32| {
-            nn::LinearBuilder::new(in_d, out_d)
-                .bias(false)
-                .build()
-        };
+        let build_linear =
+            |in_d: i32, out_d: i32| nn::LinearBuilder::new(in_d, out_d).bias(false).build();
         let build_conv = || {
             nn::Conv1dBuilder::new(proj_dim, proj_dim, kernel)
                 .groups(proj_dim)
@@ -218,12 +215,9 @@ impl KimiDeltaAttention {
             (q_raw, k_raw, v_raw)
         };
 
-        let q = nn::silu(&Module::forward(&mut self.q_conv1d, &q_in)?)
-            .reshape(&[b, t, h, d]);
-        let k = nn::silu(&Module::forward(&mut self.k_conv1d, &k_in)?)
-            .reshape(&[b, t, h, d]);
-        let v = nn::silu(&Module::forward(&mut self.v_conv1d, &v_in)?)
-            .reshape(&[b, t, h, d]);
+        let q = nn::silu(&Module::forward(&mut self.q_conv1d, &q_in)?).reshape(&[b, t, h, d]);
+        let k = nn::silu(&Module::forward(&mut self.k_conv1d, &k_in)?).reshape(&[b, t, h, d]);
+        let v = nn::silu(&Module::forward(&mut self.v_conv1d, &v_in)?).reshape(&[b, t, h, d]);
 
         let q = l2_norm(&q, self.norm_eps).multiply(&Array::from_f32(self.q_scale));
         let k = l2_norm(&k, self.norm_eps);
@@ -275,10 +269,7 @@ impl KimiDeltaAttention {
         }
         .reshape(&[b, t, h, d]);
 
-        let y = self
-            .o_norm
-            .forward(&y, &gate)?
-            .reshape(&[b, t, proj_dim]);
+        let y = self.o_norm.forward(&y, &gate)?.reshape(&[b, t, proj_dim]);
         Ok(self.o_proj.forward(&y))
     }
 }

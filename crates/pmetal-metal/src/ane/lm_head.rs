@@ -490,13 +490,14 @@ mod tests {
             .collect();
 
         // Standard CPU argmax with lowest-index tie-breaking.
-        let (expected_idx, expected_val) = logits.iter().enumerate().fold(
-            (0usize, f32::NEG_INFINITY),
-            |(bi, bv), (i, &v)| {
-                let vf = half::f16::from_f32(v).to_f32();
-                if vf > bv { (i, vf) } else { (bi, bv) }
-            },
-        );
+        let (expected_idx, expected_val) =
+            logits
+                .iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+                    let vf = half::f16::from_f32(v).to_f32();
+                    if vf > bv { (i, vf) } else { (bi, bv) }
+                });
         assert_eq!(expected_idx, 17, "lowest tied row must win");
 
         let (og, ob, oval, got_idx) = cpu_factored_argmax(&logits);

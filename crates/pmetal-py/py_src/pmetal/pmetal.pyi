@@ -3333,6 +3333,9 @@ class ModelArchitecture:
     Flint: ClassVar[ModelArchitecture]
     MiniMaxM3: ClassVar[ModelArchitecture]
     Step5: ClassVar[ModelArchitecture]
+    DeepSeekV4: ClassVar[ModelArchitecture]
+    KimiLinear: ClassVar[ModelArchitecture]
+    Mistral4: ClassVar[ModelArchitecture]
 
 @final
 class Tokenizer:

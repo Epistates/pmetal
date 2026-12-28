@@ -370,7 +370,10 @@ impl CohereAsr {
             )?;
             let text = self
                 .main_tokenizer
-                .decode(&tokens, &DecodeOptions::default().with_skip_special_tokens(true))
+                .decode(
+                    &tokens,
+                    &DecodeOptions::default().with_skip_special_tokens(true),
+                )
                 .map_err(|e| SpeechError::Tokenizer(format!("decode failed: {e}")))?
                 .trim()
                 .to_owned();

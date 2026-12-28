@@ -2808,7 +2808,10 @@ mod tests {
         }
         let ctx = Arc::new(ctx);
 
-        for &(bits, k, group_size) in &[(Metal4QuantBits::Q4, 28usize, 32usize), (Metal4QuantBits::Q8, 14usize, 16usize)] {
+        for &(bits, k, group_size) in &[
+            (Metal4QuantBits::Q4, 28usize, 32usize),
+            (Metal4QuantBits::Q8, 14usize, 16usize),
+        ] {
             let m = 4usize;
             let n = 8usize;
             let num_groups = k.div_ceil(group_size);
@@ -2856,12 +2859,9 @@ mod tests {
 
             // BF16 path
             {
-                let op = Metal4QuantGemv::new_with_dtype(
-                    Arc::clone(&ctx),
-                    bits,
-                    Metal4QuantDtype::Bf16,
-                )
-                .unwrap();
+                let op =
+                    Metal4QuantGemv::new_with_dtype(Arc::clone(&ctx), bits, Metal4QuantDtype::Bf16)
+                        .unwrap();
                 let x_data: Vec<bf16> = (0..m * k)
                     .map(|i| bf16::from_f32((((i * 3 + 2) % 17) as f32 - 8.0) * 0.05))
                     .collect();

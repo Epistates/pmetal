@@ -606,7 +606,9 @@ impl KimiLinearModel {
                 Some(&mut c.mamba),
                 positions,
             ),
-            None => self.forward_embeddings_with_split_caches(embeddings, mask, None, None, positions),
+            None => {
+                self.forward_embeddings_with_split_caches(embeddings, mask, None, None, positions)
+            }
         }
     }
 
@@ -722,11 +724,7 @@ impl KimiLinearForCausalLM {
         Ok(report)
     }
 
-    pub fn forward(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-    ) -> Result<Array, Exception> {
+    pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
         self.forward_with_caches(input_ids, mask, None, None)
     }
 
@@ -750,9 +748,13 @@ impl KimiLinearForCausalLM {
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
         let emb = self.model.embed_tokens.forward(input_ids);
-        let hidden = self
-            .model
-            .forward_embeddings_with_split_caches(&emb, mask, kv_cache, mamba_cache, positions)?;
+        let hidden = self.model.forward_embeddings_with_split_caches(
+            &emb,
+            mask,
+            kv_cache,
+            mamba_cache,
+            positions,
+        )?;
         self.lm_head_forward(&hidden)
     }
 
@@ -920,13 +922,28 @@ mod tests {
         // Incremental KDA + MLA decode parity: prefill 4 tokens, decode 1 + 1.
         let mut cache = model.create_cache(16);
         let pre = model
-            .forward_with_caches(&Array::from_slice(&[1i32, 2, 3, 4], &[1, 4]), None, Some(&mut cache), None)
+            .forward_with_caches(
+                &Array::from_slice(&[1i32, 2, 3, 4], &[1, 4]),
+                None,
+                Some(&mut cache),
+                None,
+            )
             .unwrap();
         let d1 = model
-            .forward_with_caches(&Array::from_slice(&[5i32], &[1, 1]), None, Some(&mut cache), None)
+            .forward_with_caches(
+                &Array::from_slice(&[5i32], &[1, 1]),
+                None,
+                Some(&mut cache),
+                None,
+            )
             .unwrap();
         let d2 = model
-            .forward_with_caches(&Array::from_slice(&[6i32], &[1, 1]), None, Some(&mut cache), None)
+            .forward_with_caches(
+                &Array::from_slice(&[6i32], &[1, 1]),
+                None,
+                Some(&mut cache),
+                None,
+            )
             .unwrap();
         let combined = ops::concatenate_axis(&[&pre, &d1, &d2], 1);
         assert!(
@@ -977,13 +994,28 @@ mod tests {
 
         let mut cache = model.create_cache(16);
         let pre = model
-            .forward_with_caches(&Array::from_slice(&[2i32, 4, 6], &[1, 3]), None, Some(&mut cache), None)
+            .forward_with_caches(
+                &Array::from_slice(&[2i32, 4, 6], &[1, 3]),
+                None,
+                Some(&mut cache),
+                None,
+            )
             .unwrap();
         let d1 = model
-            .forward_with_caches(&Array::from_slice(&[8i32], &[1, 1]), None, Some(&mut cache), None)
+            .forward_with_caches(
+                &Array::from_slice(&[8i32], &[1, 1]),
+                None,
+                Some(&mut cache),
+                None,
+            )
             .unwrap();
         let d2 = model
-            .forward_with_caches(&Array::from_slice(&[10i32], &[1, 1]), None, Some(&mut cache), None)
+            .forward_with_caches(
+                &Array::from_slice(&[10i32], &[1, 1]),
+                None,
+                Some(&mut cache),
+                None,
+            )
             .unwrap();
         let combined = ops::concatenate_axis(&[&pre, &d1, &d2], 1);
         assert!(

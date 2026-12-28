@@ -359,8 +359,8 @@ pub fn load_native_runtime_info(
 
     let info = match arch {
         NativeArch::Qwen3 => {
-            let config =
-                pmetal_native_models::qwen3_native::load_config(model_path).map_err(|e| e.to_string())?;
+            let config = pmetal_native_models::qwen3_native::load_config(model_path)
+                .map_err(|e| e.to_string())?;
             NativeRuntimeInfo::uniform(
                 arch,
                 config.num_hidden_layers as usize,
@@ -371,8 +371,8 @@ pub fn load_native_runtime_info(
             )
         }
         NativeArch::Qwen3_5 => {
-            let config =
-                pmetal_native_models::qwen3_native::load_config(model_path).map_err(|e| e.to_string())?;
+            let config = pmetal_native_models::qwen3_native::load_config(model_path)
+                .map_err(|e| e.to_string())?;
             let total_layers = config.num_hidden_layers as usize;
             let attn_layers = (0..total_layers)
                 .filter(|&i| !config.is_linear_layer(i))
@@ -547,8 +547,8 @@ pub fn load_native_model(
     let started = Instant::now();
     let loaded = match arch {
         NativeArch::Qwen3 | NativeArch::Qwen3_5 => {
-            let config =
-                pmetal_native_models::qwen3_native::load_config(model_path).map_err(|e| e.to_string())?;
+            let config = pmetal_native_models::qwen3_native::load_config(model_path)
+                .map_err(|e| e.to_string())?;
             let weights =
                 load_qwen3_weights(model_path, &config, quant_config).map_err(|e| e.to_string())?;
             LoadedNativeModel::Qwen3 { config, weights }
@@ -662,8 +662,10 @@ pub fn run_loaded_native_inference(
             if turboquant.is_some() {
                 return Err("TurboQuant native cache is not yet supported for DeepSeek".to_string());
             }
-            let mut cache =
-                pmetal_native_models::deepseek_native::NativeCache::new_with_quant(weights, quant_config);
+            let mut cache = pmetal_native_models::deepseek_native::NativeCache::new_with_quant(
+                weights,
+                quant_config,
+            );
             let (first_tok, sampler) = pmetal_native_models::deepseek_native::prefill_first_token(
                 weights, &mut cache, input_ids, params,
             );
@@ -690,7 +692,10 @@ pub fn run_loaded_native_inference(
             let mut cache = if let Some(tq) = turboquant {
                 pmetal_native_models::gpt_oss_native::NativeCache::new_with_turboquant(weights, tq)
             } else {
-                pmetal_native_models::gpt_oss_native::NativeCache::new_with_quant(weights, quant_config)
+                pmetal_native_models::gpt_oss_native::NativeCache::new_with_quant(
+                    weights,
+                    quant_config,
+                )
             };
             let (first_tok, sampler) = pmetal_native_models::gpt_oss_native::prefill_first_token(
                 weights, &mut cache, input_ids, params,
@@ -837,8 +842,10 @@ pub fn run_native_inference_with_ple(
             quant_config,
             &mut on_token,
             |weights, cache, ids, params| {
-                pmetal_native_models::qwen3_native::try_prefill_first_token(weights, cache, ids, params)
-                    .map_err(|e| e.to_string())
+                pmetal_native_models::qwen3_native::try_prefill_first_token(
+                    weights, cache, ids, params,
+                )
+                .map_err(|e| e.to_string())
             },
         ),
         NativeArch::Llama4 => run_llama4(
@@ -1224,9 +1231,10 @@ fn build_qwen3_cache_with_quant(
     quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
 ) -> pmetal_native_models::qwen3_native::NativeCache {
     let mut cache = match turboquant {
-        Some(config) => {
-            pmetal_native_models::qwen3_native::NativeCache::new_with_turboquant(weights, Some(config))
-        }
+        Some(config) => pmetal_native_models::qwen3_native::NativeCache::new_with_turboquant(
+            weights,
+            Some(config),
+        ),
         None => pmetal_native_models::qwen3_native::NativeCache::new_empty(weights),
     };
     // Apply zero-overhead affine quantization config to all KV layers

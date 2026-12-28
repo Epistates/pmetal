@@ -14,11 +14,11 @@
 //! (`embed_q`, `unembed_out`); a packed one is dequantized first, as MLX's own
 //! conversion does.
 
+use crate::native_checkpoint::Checkpoint;
+use crate::{RuntimeError, RuntimeResult};
 use pmetal_runtime::InlineArray;
 use pmetal_runtime::dtype;
-use crate::native_checkpoint::Checkpoint;
 use pmetal_runtime::native_weight::{EmbeddingWeight, LayerWeight, copy_fresh_arr};
-use crate::{RuntimeError, RuntimeResult};
 
 use super::DeepSeekConfig;
 use super::moe::{DeepseekRouting, Router};
@@ -159,9 +159,10 @@ fn dequantize_fp8(ckpt: &mut Checkpoint, dtype: i32) -> RuntimeResult<()> {
         else {
             continue;
         };
-        let dense =
-            pmetal_runtime::native_loader::dequantize_fp8_e4m3_scaled_weight(&weight, &scale_inv, dtype)
-                .map_err(|e| RuntimeError::Weights(format!("deepseek: {weight_key}: {e}")))?;
+        let dense = pmetal_runtime::native_loader::dequantize_fp8_e4m3_scaled_weight(
+            &weight, &scale_inv, dtype,
+        )
+        .map_err(|e| RuntimeError::Weights(format!("deepseek: {weight_key}: {e}")))?;
         ckpt.put(weight_key, dense);
     }
     Ok(())

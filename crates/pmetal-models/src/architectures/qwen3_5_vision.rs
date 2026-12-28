@@ -1574,9 +1574,7 @@ pub fn rope_index_with_audio(
             }
             1 => {
                 let &[t, h, w] = images.next().ok_or_else(|| {
-                    Exception::custom(
-                        "the prompt has more image token runs than images were given",
-                    )
+                    Exception::custom("the prompt has more image token runs than images were given")
                 })?;
                 let (gh, gw) = (h / m, w / m);
                 if run != t * gh * gw {

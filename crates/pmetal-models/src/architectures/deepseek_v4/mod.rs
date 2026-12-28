@@ -32,7 +32,9 @@ use pmetal_runtime::compat::{Array, Exception, nn, ops};
 use pmetal_runtime::impl_module_params;
 
 use crate::common::switch_mlp::SwitchMlp;
-use crate::common::{build_lm_head, build_rms_norm, placeholder_embedding, placeholder_rms_norm, project_lm_head};
+use crate::common::{
+    build_lm_head, build_rms_norm, placeholder_embedding, placeholder_rms_norm, project_lm_head,
+};
 use crate::impl_causal_lm_model;
 use crate::loader::experts::stack_experts;
 
@@ -325,8 +327,9 @@ impl DeepSeekV4Model {
                     .map(|eng_idx| DeepSeekV4Engram::new_for_loading(&config, eng_idx))
             })
             .collect();
-        let hc_head = (config.hc_mult > 1)
-            .then(|| HyperHead::new_for_loading(config.hidden_size, config.hc_mult, config.rms_norm_eps));
+        let hc_head = (config.hc_mult > 1).then(|| {
+            HyperHead::new_for_loading(config.hidden_size, config.hc_mult, config.rms_norm_eps)
+        });
         let norm = placeholder_rms_norm(config.rms_norm_eps);
         Ok(Self {
             config,
@@ -394,10 +397,7 @@ impl DeepSeekV4Model {
             let b = embeddings.dim(0);
             let s = embeddings.dim(1);
             let d = embeddings.dim(2);
-            ops::broadcast_to(
-                &embeddings.expand_dims(-2),
-                &[b, s, self.config.hc_mult, d],
-            )
+            ops::broadcast_to(&embeddings.expand_dims(-2), &[b, s, self.config.hc_mult, d])
         } else {
             embeddings.clone()
         };
@@ -523,9 +523,9 @@ impl DeepSeekV4ForCausalLM {
         cache: Option<&mut KVCache>,
         engram_cache: Option<&mut EngramCache>,
     ) -> Result<Array, Exception> {
-        let hidden =
-            self.model
-                .forward_with_engram_caches(input_ids, mask, cache, engram_cache)?;
+        let hidden = self
+            .model
+            .forward_with_engram_caches(input_ids, mask, cache, engram_cache)?;
         self.lm_head_forward(&hidden)
     }
 
@@ -551,7 +551,11 @@ impl DeepSeekV4ForCausalLM {
     ///   `num_layers + layer_id` with shape `(1, index_head_dim, 1)`.
     pub fn create_cache(&self, max_seq_len: usize) -> KVCache {
         let n = self.model.layers.len();
-        let has_any_indexer = self.model.layers.iter().any(|l| l.self_attn.indexer.is_some());
+        let has_any_indexer = self
+            .model
+            .layers
+            .iter()
+            .any(|l| l.self_attn.indexer.is_some());
         let total_slots = if has_any_indexer { 2 * n } else { n };
 
         let shapes: Vec<(usize, usize, usize)> = (0..total_slots)
@@ -854,7 +858,11 @@ mod tests {
         let p_250 = sinkhorn_knopp(&extreme, 250, 1e-6);
         p_20.eval();
         p_250.eval();
-        assert!(p_20.as_slice::<f32>().iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(
+            p_20.as_slice::<f32>()
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0)
+        );
         let ones_ext = Array::ones_f32(&[2, 3, 4]);
         let r20 = max_abs_diff(&p_20.sum_axis(-1, false), &ones_ext);
         let r250 = max_abs_diff(&p_250.sum_axis(-1, false), &ones_ext);
@@ -884,7 +892,10 @@ mod tests {
         out.eval();
         let vals = out.as_slice::<f32>();
         for &v in vals {
-            assert!(v.is_finite() && v >= 0.0, "unstable sqrtsoftplus value: {v}");
+            assert!(
+                v.is_finite() && v >= 0.0,
+                "unstable sqrtsoftplus value: {v}"
+            );
         }
         assert!(vals[0] < 1e-6);
         assert!((vals[2] - 2.0f32.ln().sqrt()).abs() < 1e-5);
@@ -973,10 +984,18 @@ mod tests {
 
         let mut cache = model.create_cache(16);
         let prefill = ops::slice_axis(&ids, 1, 0, 3);
-        let mut step_logits = vec![model.forward_with_caches(&prefill, None, Some(&mut cache)).unwrap()];
+        let mut step_logits = vec![
+            model
+                .forward_with_caches(&prefill, None, Some(&mut cache))
+                .unwrap(),
+        ];
         for pos in 3..6 {
             let tok = ops::slice_axis(&ids, 1, pos, pos + 1);
-            step_logits.push(model.forward_with_caches(&tok, None, Some(&mut cache)).unwrap());
+            step_logits.push(
+                model
+                    .forward_with_caches(&tok, None, Some(&mut cache))
+                    .unwrap(),
+            );
         }
         let refs: Vec<&Array> = step_logits.iter().collect();
         let cached_logits = ops::concatenate_axis(&refs, 1);
@@ -1092,10 +1111,18 @@ mod tests {
         let full = model.forward(&ids, None).unwrap();
         let mut cache = model.create_cache(16);
         let p = ops::slice_axis(&ids, 1, 0, 2);
-        let mut parts = vec![model.forward_with_caches(&p, None, Some(&mut cache)).unwrap()];
+        let mut parts = vec![
+            model
+                .forward_with_caches(&p, None, Some(&mut cache))
+                .unwrap(),
+        ];
         for i in 2..5 {
             let t = ops::slice_axis(&ids, 1, i, i + 1);
-            parts.push(model.forward_with_caches(&t, None, Some(&mut cache)).unwrap());
+            parts.push(
+                model
+                    .forward_with_caches(&t, None, Some(&mut cache))
+                    .unwrap(),
+            );
         }
         let refs: Vec<&Array> = parts.iter().collect();
         let cat = ops::concatenate_axis(&refs, 1);

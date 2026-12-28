@@ -11,7 +11,7 @@ mod convert;
 mod tests;
 
 pub use convert::{convert_pytorch_dir, write_safetensors};
-pub use pmetal_core::torch::{TorchArchive, TorchDtype, TorchTensor, fuzz_unpickle};
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
 pub use pmetal_core::torch::testing;
+pub use pmetal_core::torch::{TorchArchive, TorchDtype, TorchTensor, fuzz_unpickle};

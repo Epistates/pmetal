@@ -167,9 +167,7 @@ pub(super) fn unwrap_text_config(
 ) -> Result<std::borrow::Cow<'_, str>, Exception> {
     let config_json = config_value(config_content)?;
     if config_json.get("hidden_size").is_none() {
-        let thinker = config_json
-            .get("thinker_config")
-            .filter(|v| v.is_object());
+        let thinker = config_json.get("thinker_config").filter(|v| v.is_object());
         let text_source = thinker
             .and_then(|t| t.get("text_config"))
             .filter(|v| v.is_object())
@@ -207,7 +205,8 @@ pub(super) fn unwrap_text_config(
                     if !obj.contains_key("image_token_index")
                         && let Some(val) = config_json.get("image_token_id")
                     {
-                        obj.entry("image_token_index").or_insert_with(|| val.clone());
+                        obj.entry("image_token_index")
+                            .or_insert_with(|| val.clone());
                     }
                 }
             }

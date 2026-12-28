@@ -282,8 +282,8 @@ fn gemma4_native_moe_chunked_prefill_matches_transformers() {
 /// Covers KV-sharing layers reading those buffers too.
 #[test]
 fn gemma4_native_cached_decode_past_the_window_matches_transformers() {
-    use pmetal_runtime::decode::prefill_last_logits;
     use pmetal_native_models::gemma4_native::{self, forward_step_last};
+    use pmetal_runtime::decode::prefill_last_logits;
 
     let (_dir, config, weights) = native_checkpoint(
         shared_synthetic_config_json(),
@@ -363,8 +363,8 @@ fn gemma4_native_cached_decode_past_the_window_matches_transformers() {
 /// pass's dtype, and returns f32 logits.
 #[test]
 fn gemma4_native_prefill_stays_in_the_models_dtype() {
-    use pmetal_runtime::compat::Dtype;
     use pmetal_native_models::gemma4_native;
+    use pmetal_runtime::compat::Dtype;
 
     let bf16 = Dtype::Bfloat16.as_i32();
     for (label, config_json, weights_fixture, reference) in [
@@ -428,8 +428,8 @@ fn gemma4_native_prefill_stays_in_the_models_dtype() {
 #[test]
 #[serial_test::serial]
 fn gemma4_native_prefill_memory_is_bounded_by_the_pass() {
-    use pmetal_runtime::decode::{SamplingParams, prefill_first_token};
     use pmetal_native_models::gemma4_native::{self, forward_step};
+    use pmetal_runtime::decode::{SamplingParams, prefill_first_token};
     use pmetal_runtime::inline_array::{clear_cache, get_peak_memory, reset_peak_memory};
 
     let (_dir, config, weights) =
@@ -473,8 +473,8 @@ fn run_native_chunked_prefill(
     weights_fixture: &str,
     reference_fixture: &str,
 ) {
-    use pmetal_runtime::decode::prefill_last_logits;
     use pmetal_native_models::gemma4_native::{self, forward_step_last};
+    use pmetal_runtime::decode::prefill_last_logits;
 
     let (_dir, config, weights) = native_checkpoint(config_json, weights_fixture);
     let ref_shard = load_shard(&fixture_path(reference_fixture));

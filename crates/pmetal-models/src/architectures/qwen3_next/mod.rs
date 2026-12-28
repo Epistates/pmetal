@@ -13,14 +13,14 @@ pub mod ace_loop;
 mod batch;
 pub use ace_loop::{ACE_LOOP_CONTEXT, AceLoopConfig, AceLoopRuntime};
 
+use pmetal_native_models::qwen3_native::family::gdn_qk_rms_norm_eps;
+use pmetal_native_models::qwen3_native::mrope::MropeTables;
 use pmetal_runtime::compat::ops::{slice_axis, slice_last_from, slice_last_to};
 use pmetal_runtime::compat::{
     Array, Dtype, Exception, Module, ModuleParamMut, ModuleParamRef, ModuleParameters, Param,
     VisitLinears, nn, ops,
 };
 use pmetal_runtime::impl_module_params;
-use pmetal_native_models::qwen3_native::family::gdn_qk_rms_norm_eps;
-use pmetal_native_models::qwen3_native::mrope::MropeTables;
 use pmetal_runtime::rope::RotaryEmbedding;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -3079,7 +3079,8 @@ pub fn sanitize_weights(
     // the same canonicalization the native loader applies.
     let original_keys: Vec<String> = weights.keys().cloned().collect();
     for old_key in original_keys {
-        let new_key = pmetal_native_models::qwen3_native::family::canonical_checkpoint_key(&old_key);
+        let new_key =
+            pmetal_native_models::qwen3_native::family::canonical_checkpoint_key(&old_key);
         if new_key != old_key {
             if let Some(v) = weights.remove(&old_key) {
                 weights.insert(new_key, v);

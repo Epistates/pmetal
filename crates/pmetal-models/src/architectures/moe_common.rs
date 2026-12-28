@@ -7,8 +7,8 @@
 //! across `step5`, `flint`, `minimax_m3`, `minicpm5_moe`, `glm4_moe`, and
 //! `lfm2_moe`.
 
-use pmetal_runtime::compat::{Array, Dtype, Exception, Param, nn};
 use pmetal_native_models::deepseek_native::{DeepseekRouting, ScoringFunc, TopkMethod};
+use pmetal_runtime::compat::{Array, Dtype, Exception, Param, nn};
 use pmetal_runtime::impl_module_params;
 
 use crate::common::SwiGluMlp;

@@ -1100,7 +1100,10 @@ mod tests {
         let base = "model.layers.0.mlp.down_proj";
         let mut raw = HashMap::from([
             // What ModelOpt stores: the same bytes, typed as uint8.
-            (format!("{base}.weight"), packed.view(pmetal_runtime::dtype::U8)),
+            (
+                format!("{base}.weight"),
+                packed.view(pmetal_runtime::dtype::U8),
+            ),
             (format!("{base}.weight_scale"), scales.clone()),
             (
                 format!("{base}.weight_scale_2"),

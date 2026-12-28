@@ -294,7 +294,8 @@ impl Metal4CounterHeap {
                 let stride = self.entry_size.max(std::mem::size_of::<u64>());
                 if byte_len >= len * stride {
                     for i in 0..len {
-                        let word = std::ptr::read_unaligned(bytes_ptr.add(i * stride).cast::<u64>());
+                        let word =
+                            std::ptr::read_unaligned(bytes_ptr.add(i * stride).cast::<u64>());
                         out.push(word);
                     }
                 } else {

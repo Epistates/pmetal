@@ -369,7 +369,8 @@ impl MiniMaxM3VLPatchEmbed {
 
     /// Project flattened tubelet patches `[N_patches, C * T_p * p * p]`.
     pub fn forward(&mut self, patches: &Array) -> Result<Array, Exception> {
-        let expected_dim = self.in_channels * self.temporal_patch_size * self.patch_size * self.patch_size;
+        let expected_dim =
+            self.in_channels * self.temporal_patch_size * self.patch_size * self.patch_size;
         if patches.ndim() != 2 || patches.dim(1) != expected_dim {
             return Err(Exception::custom(format!(
                 "MiniMaxM3VLPatchEmbed: expected [N, {expected_dim}] patches, got shape {:?}",
@@ -422,8 +423,16 @@ impl MiniMaxM3VLVisionAttention {
             t.reshape(&[b, l, self.num_heads, self.head_dim])
                 .transpose_axes(&[0, 2, 1, 3])
         };
-        let q = apply_axial_rope(&reshape_qkv(Module::forward(&mut self.q_proj, x)?), cos, sin);
-        let k = apply_axial_rope(&reshape_qkv(Module::forward(&mut self.k_proj, x)?), cos, sin);
+        let q = apply_axial_rope(
+            &reshape_qkv(Module::forward(&mut self.q_proj, x)?),
+            cos,
+            sin,
+        );
+        let k = apply_axial_rope(
+            &reshape_qkv(Module::forward(&mut self.k_proj, x)?),
+            cos,
+            sin,
+        );
         let v = reshape_qkv(Module::forward(&mut self.v_proj, x)?);
         let cfg = FusedAttentionConfig::new(self.num_heads, self.num_heads, self.head_dim)
             .with_scale(self.scale)
@@ -712,7 +721,11 @@ impl MiniMaxM3VLPatchMerger {
 
     /// Merge `[total_patches, vision_hidden_size]` according to `grid_thw` into
     /// `[total_merged_tokens, out_hidden_size]`.
-    pub fn forward(&mut self, features: &Array, grid_thw: &[[usize; 3]]) -> Result<Array, Exception> {
+    pub fn forward(
+        &mut self,
+        features: &Array,
+        grid_thw: &[[usize; 3]],
+    ) -> Result<Array, Exception> {
         if features.ndim() != 2 {
             return Err(Exception::custom(format!(
                 "MiniMaxM3VLPatchMerger: expected 2D features [N, C], got shape {:?}",
@@ -970,7 +983,8 @@ mod tests {
         assert!(!serialized.contains("projector_hidden_size"));
 
         // Alias `image_token_id` deserializes cleanly.
-        let alias_json = r#"{ "image_token_id": 151655, "spatial_merge_size": 2, "projector_hidden_size": 24 }"#;
+        let alias_json =
+            r#"{ "image_token_id": 151655, "spatial_merge_size": 2, "projector_hidden_size": 24 }"#;
         let alias_cfg: MiniMaxM3Config = serde_json::from_str(alias_json).unwrap();
         assert_eq!(alias_cfg.image_token_index, Some(151655));
         assert_eq!(alias_cfg.spatial_merge_size, Some(2));
@@ -1022,7 +1036,8 @@ mod tests {
                                     for dw in 0..p {
                                         let xi = ((((ci * t + ti * tp + dt) * h + hi * p + dh) * w)
                                             + wi * p
-                                            + dw) as usize;
+                                            + dw)
+                                            as usize;
                                         let wi_idx =
                                             ((((o * c + ci) * tp + dt) * p + dh) * p + dw) as usize;
                                         acc += x_data[xi] * w_data[wi_idx];
@@ -1094,8 +1109,7 @@ mod tests {
             cfg.rms_norm_eps,
         )
         .unwrap();
-        let mut proj =
-            MiniMaxM3VLMultiModalProjector::new(cfg.out_hidden_size, 24, 32).unwrap();
+        let mut proj = MiniMaxM3VLMultiModalProjector::new(cfg.out_hidden_size, 24, 32).unwrap();
 
         let grids = [[1, 4, 4], [2, 2, 4]]; // 16 + 16 = 32 patches -> 4 + 4 = 8 merged
         let feats = Array::ones_f32(&[32, cfg.hidden_size]);
@@ -1139,11 +1153,18 @@ mod tests {
             Array::ones_f32(&[32]),
         );
         assert!(is_minimax_m3_vl_vision_key("vision_tower.norm.weight"));
-        assert!(is_minimax_m3_vl_vision_key("model.patch_merge_mlp.fc1.weight"));
-        assert!(!is_minimax_m3_vl_vision_key("language_model.model.norm.weight"));
+        assert!(is_minimax_m3_vl_vision_key(
+            "model.patch_merge_mlp.fc1.weight"
+        ));
+        assert!(!is_minimax_m3_vl_vision_key(
+            "language_model.model.norm.weight"
+        ));
 
         let clean = sanitize_minimax_m3_vision_weights(raw).unwrap();
-        assert_eq!(clean["vision_tower.patch_embed.proj.weight"].shape(), &[16, 24]);
+        assert_eq!(
+            clean["vision_tower.patch_embed.proj.weight"].shape(),
+            &[16, 24]
+        );
         assert!(clean.contains_key("vision_tower.blocks.0.norm1.weight"));
         assert!(clean.contains_key("vision_tower.blocks.0.attn.o_proj.weight"));
         assert!(clean.contains_key("patch_merger.norm.weight"));
@@ -1161,7 +1182,8 @@ mod tests {
         let raw: serde_json::Value =
             serde_json::from_str(include_str!("../../../tests/fixtures/minimax_sparse.json"))
                 .unwrap();
-        let mut text_cfg: MiniMaxM3Config = serde_json::from_value(raw["text_config"].clone()).unwrap();
+        let mut text_cfg: MiniMaxM3Config =
+            serde_json::from_value(raw["text_config"].clone()).unwrap();
         let vcfg = tiny_vision_config();
         let img_tok = 47i32;
         text_cfg.vision_config = Some(vcfg.clone());

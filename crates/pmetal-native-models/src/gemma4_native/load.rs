@@ -6,11 +6,15 @@ use super::forward::experts_from_fused;
 use super::weights::{
     AttentionKv, LayerWeights, MoeWeights, NativeWeights, PerLayerGateWeights, PerLayerInputWeights,
 };
-use pmetal_runtime::compat::Dtype;
-use pmetal_runtime::disk_embedding::{DEFAULT_PLE_OFFLOAD_LIMIT_BYTES, DiskEmbeddingTable, PleOffloadMode};
-use pmetal_runtime::inline_array as bridge;
-use pmetal_runtime::native_weight::{EmbeddingWeight, LayerWeight, QuantParams, detect_model_dtype};
 use crate::{InlineArray, RuntimeError, RuntimeResult};
+use pmetal_runtime::compat::Dtype;
+use pmetal_runtime::disk_embedding::{
+    DEFAULT_PLE_OFFLOAD_LIMIT_BYTES, DiskEmbeddingTable, PleOffloadMode,
+};
+use pmetal_runtime::inline_array as bridge;
+use pmetal_runtime::native_weight::{
+    EmbeddingWeight, LayerWeight, QuantParams, detect_model_dtype,
+};
 
 /// Options controlling Gemma 4 native model loading.
 #[non_exhaustive]
@@ -252,7 +256,8 @@ pub fn load_model_with_options(
     let mut ple_raw: std::collections::HashMap<String, InlineArray> =
         std::collections::HashMap::new();
     let ple_quantization = if let Some(donor_dir) = options.ple_model_dir.as_deref() {
-        let mut donor_shards = pmetal_runtime::native_loader::discover_safetensors_shards(donor_dir)?;
+        let mut donor_shards =
+            pmetal_runtime::native_loader::discover_safetensors_shards(donor_dir)?;
         donor_shards.sort();
         for shard in &donor_shards {
             let shard_str = shard.to_str().ok_or_else(|| {

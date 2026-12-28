@@ -21,7 +21,9 @@ pub struct GdnCache {
 
 /// Affine-quantized KV cache tuple and configuration types shared with
 /// `pmetal-cache` and all native inference engines.
-pub use pmetal_runtime::native_common::kv_cache::{MixedBitConfig, QuantCacheConfig, QuantizedTuple};
+pub use pmetal_runtime::native_common::kv_cache::{
+    MixedBitConfig, QuantCacheConfig, QuantizedTuple,
+};
 
 /// Per-layer KV cache using pre-allocated buffers with O(1) slice_set updates.
 #[derive(Clone)]
@@ -137,7 +139,9 @@ impl NativeCache {
         let mut gdn_caches = Vec::new();
         let mut kv_caches = Vec::new();
         let mut tq_states = std::collections::HashMap::new();
-        let mut primary_tq_state: Option<std::sync::Arc<pmetal_runtime::turboquant::TurboQuantState>> = None;
+        let mut primary_tq_state: Option<
+            std::sync::Arc<pmetal_runtime::turboquant::TurboQuantState>,
+        > = None;
 
         for lw in &weights.layers {
             if lw.is_linear {

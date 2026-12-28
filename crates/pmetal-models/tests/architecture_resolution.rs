@@ -207,7 +207,10 @@ fn the_names_the_substring_match_misrouted_are_declined() {
         ("Qwen2MoeForCausalLM", "Qwen2-MoE"),
         ("Glm5NextForConditionalGeneration", "GLM-5"),
         ("Gemma3nForConditionalGeneration", "Gemma 3n"),
-        ("DeepseekVLForConditionalGeneration", "DeepSeek vision-language"),
+        (
+            "DeepseekVLForConditionalGeneration",
+            "DeepSeek vision-language",
+        ),
         ("VoxtralForConditionalGeneration", "Voxtral"),
         ("MiniMaxM2ForCausalLM", "MiniMax-M2"),
         ("LightOnOCRForConditionalGeneration", "LightOnOCR"),

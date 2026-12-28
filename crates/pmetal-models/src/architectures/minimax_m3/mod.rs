@@ -108,7 +108,14 @@ impl MiniMaxM3Model {
         capture: Option<&mut SpecCapture>,
     ) -> Result<Array, Exception> {
         let hidden = Module::forward(&mut self.embed_tokens, input_ids)?;
-        self.forward_embeddings_with_caches(&hidden, mask, kv_cache, mamba_cache, positions, capture)
+        self.forward_embeddings_with_caches(
+            &hidden,
+            mask,
+            kv_cache,
+            mamba_cache,
+            positions,
+            capture,
+        )
     }
 
     /// Run the decoder stack directly on pre-computed embeddings `[B, S, H]`,

@@ -694,7 +694,9 @@ fn wave_e3_architectures_and_omni_wrappers_dispatch_end_to_end() {
 
     // Verify minimax_m3_vl wrapper preserves vision_config and multimodal metadata.
     let mm_vl = r#"{"model_type":"minimax_m3_vl","image_token_index":99,"spatial_merge_size":2,"projector_hidden_size":24,"vision_config":{"hidden_size":16,"intermediate_size":32,"num_hidden_layers":1,"num_attention_heads":2,"out_hidden_size":16,"patch_size":4,"spatial_merge_size":2},"text_config":{"vocab_size":32,"hidden_size":16,"intermediate_size":32,"moe_intermediate_size":16,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,"num_local_experts":2,"num_experts_per_tok":1,"sparse_attention_config":{"use_sparse_attention":true,"sparse_index_dim":8,"sparse_num_index_heads":2,"sparse_block_size":4,"sparse_topk_blocks":1,"sparse_score_type":"softmax","sparse_init_block":1,"sparse_local_block":1,"sparse_attention_freq":[1],"sparse_disable_index_value":[0]}}}"#;
-    let parsed_mm = ModelArchitecture::MiniMaxM3.parse_config_json(mm_vl).unwrap();
+    let parsed_mm = ModelArchitecture::MiniMaxM3
+        .parse_config_json(mm_vl)
+        .unwrap();
     assert!(parsed_mm.get("vision_config").is_some());
     assert_eq!(parsed_mm["image_token_index"], 99);
     assert_eq!(parsed_mm["spatial_merge_size"], 2);

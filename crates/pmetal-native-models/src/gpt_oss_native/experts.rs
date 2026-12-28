@@ -21,9 +21,9 @@
 use crate::{RuntimeError, RuntimeResult};
 use std::collections::HashMap;
 
+use crate::native_checkpoint::Checkpoint;
 use pmetal_runtime::InlineArray;
 use pmetal_runtime::QuantizedMode;
-use crate::native_checkpoint::Checkpoint;
 use pmetal_runtime::native_weight::{LayerWeight, QuantParams};
 
 /// One layer's routed experts with their biases.

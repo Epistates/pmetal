@@ -402,7 +402,11 @@ impl Qwen3Config {
     /// one, plain RoPE at `rope_theta` otherwise.
     pub fn rotary_embedding(&self) -> pmetal_runtime::rope::RotaryEmbedding {
         let rotary = self.rotary.clone().unwrap_or_else(|| {
-            pmetal_runtime::rope::Rotary::plain(self.get_head_dim(), self.rope_dims(), self.rope_theta)
+            pmetal_runtime::rope::Rotary::plain(
+                self.get_head_dim(),
+                self.rope_dims(),
+                self.rope_theta,
+            )
         });
         pmetal_runtime::rope::RotaryEmbedding::new(rotary, false)
     }
@@ -611,8 +615,8 @@ fn json_quantization_is_sidecar(value: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{parse_config_text, validate_quantization_runtime_support_for};
-    use pmetal_runtime::native_moe::switch_glu_input as moe_switch_glu_input;
     use crate::{compat::Dtype, inline_array::InlineArray};
+    use pmetal_runtime::native_moe::switch_glu_input as moe_switch_glu_input;
 
     /// Dense Qwen3 reads its `rope_scaling` (the card's YaRN) and refuses a
     /// type it cannot run by name, instead of rotating with plain RoPE.
@@ -987,7 +991,9 @@ mod tests {
 
     #[test]
     fn large_generation_budget_defers_dense_kv_growth_and_preserves_prefix() {
-        use pmetal_runtime::native_common::kv_cache::{CHUNK_TOKENS, GrowthPolicy, alloc_or_grow_kv};
+        use pmetal_runtime::native_common::kv_cache::{
+            CHUNK_TOKENS, GrowthPolicy, alloc_or_grow_kv,
+        };
 
         let dt = Dtype::Bfloat16.as_i32();
         for offset in [12, 2 * CHUNK_TOKENS] {
@@ -1085,8 +1091,10 @@ mod tests {
             let kv_offset = 5i32;
             let rope_offset = 5i32;
             let cache_len = 16i32;
-            let cache_k = pmetal_runtime::compat::random::normal(&[1, n_kv, cache_len, head_dim], dtype);
-            let cache_v = pmetal_runtime::compat::random::normal(&[1, n_kv, cache_len, head_dim], dtype);
+            let cache_k =
+                pmetal_runtime::compat::random::normal(&[1, n_kv, cache_len, head_dim], dtype);
+            let cache_v =
+                pmetal_runtime::compat::random::normal(&[1, n_kv, cache_len, head_dim], dtype);
             let scale = (head_dim as f32).sqrt().recip();
             let rope = pmetal_runtime::rope::RopeKernel {
                 base: 10_000.0,
@@ -1270,13 +1278,17 @@ mod tests {
                 pmetal_runtime::compat::random::normal(&[nv, hidden], dtype),
                 None,
                 None,
-                pmetal_runtime::native_weight::QuantParams::defaults_for(pmetal_runtime::QuantizedMode::Affine),
+                pmetal_runtime::native_weight::QuantParams::defaults_for(
+                    pmetal_runtime::QuantizedMode::Affine,
+                ),
             )),
             gdn_a_w: Some(super::LayerWeight::new(
                 pmetal_runtime::compat::random::normal(&[nv, hidden], dtype),
                 None,
                 None,
-                pmetal_runtime::native_weight::QuantParams::defaults_for(pmetal_runtime::QuantizedMode::Affine),
+                pmetal_runtime::native_weight::QuantParams::defaults_for(
+                    pmetal_runtime::QuantizedMode::Affine,
+                ),
             )),
             gdn_conv_w: Some(pmetal_runtime::compat::random::normal(&[cd, ck, 1], dtype)),
             gdn_q_nw: Some(InlineArray::ones(&[dk], dt)),

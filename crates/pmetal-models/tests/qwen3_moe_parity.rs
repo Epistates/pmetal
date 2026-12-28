@@ -25,11 +25,11 @@ use common::{fixture_path, load_shard, ref_tensor};
 use pmetal_cache::test_utils::{
     ParityReport, Tolerance, argmax_last_axis, print_report_table, to_f32_vec_eval,
 };
-use pmetal_runtime::compat::{Array, ops::slice_axis};
-use pmetal_runtime::decode::{prefill_last_logits, prompt_tokens_to_input};
 use pmetal_native_models::qwen3_native::{
     NativeCache, forward_step, forward_step_last, load_config, load_model,
 };
+use pmetal_runtime::compat::{Array, ops::slice_axis};
+use pmetal_runtime::decode::{prefill_last_logits, prompt_tokens_to_input};
 use serial_test::serial;
 
 /// Tokens fed as one prefill before the cached decode takes over.

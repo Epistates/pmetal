@@ -16,8 +16,8 @@
 //! duplicating cache slots.
 
 use pmetal_cache::kv_cache::KVCache;
-use pmetal_runtime::compat::{Array, Dtype, Exception, nn, ops};
 use pmetal_native_models::deepseek_native::{ScoringFunc, TopkMethod};
+use pmetal_runtime::compat::{Array, Dtype, Exception, nn, ops};
 use pmetal_runtime::impl_module_params;
 use pmetal_runtime::nn::{
     AttentionMaskType, FusedAttentionConfig, create_sliding_window_mask, fused_sdpa,
@@ -62,7 +62,12 @@ fn proxy_deepseek_config(config: &DeepSeekV4Config) -> DeepSeekConfig {
         v_head_dim: config.v_head_dim,
         qk_nope_head_dim: config.qk_nope_head_dim,
         topk_method: Some(config.topk_method),
-        scoring_func: Some(config.scoring_func.as_native().unwrap_or(ScoringFunc::Sigmoid)),
+        scoring_func: Some(
+            config
+                .scoring_func
+                .as_native()
+                .unwrap_or(ScoringFunc::Sigmoid),
+        ),
         norm_topk_prob: config.norm_topk_prob,
         n_group: config.n_group,
         topk_group: config.topk_group,
@@ -544,9 +549,7 @@ impl DeepSeekV4Attention {
         } else if let Some(op) = &self.o_proj {
             Ok(op.forward(attn_out))
         } else {
-            Err(Exception::custom(
-                "deepseek_v4: missing output projection",
-            ))
+            Err(Exception::custom("deepseek_v4: missing output projection"))
         }
     }
 
@@ -569,11 +572,7 @@ impl DeepSeekV4Attention {
         }
     }
 
-    fn resolve_rope_offset(
-        &self,
-        cache: Option<&KVCache>,
-        seq_len: i32,
-    ) -> (i32, Option<usize>) {
+    fn resolve_rope_offset(&self, cache: Option<&KVCache>, seq_len: i32) -> (i32, Option<usize>) {
         if let Some(donor) = self.kv_shared_source_layer {
             // Donor has already appended this chunk's `seq_len` tokens.
             let off = cache.map_or(0, |c| (c.rope_offset_for(donor) - seq_len).max(0));
@@ -668,9 +667,15 @@ impl DeepSeekV4Attention {
                 .rotary
                 .as_ref()
                 .ok_or_else(|| Exception::custom("deepseek_v4: missing MLA rotary embedding"))?;
-            (parts[0].clone(), rope_embedding(&parts[1], rope_positions, rotary))
+            (
+                parts[0].clone(),
+                rope_embedding(&parts[1], rope_positions, rotary),
+            )
         } else {
-            (q, ops::zeros_dtype(&[batch, n_heads, seq_len, 0], x.dtype()))
+            (
+                q,
+                ops::zeros_dtype(&[batch, n_heads, seq_len, 0], x.dtype()),
+            )
         };
 
         let (all_k_pe, all_c_kv, produced_kv) = if let Some(donor) = donor_opt {
@@ -720,11 +725,7 @@ impl DeepSeekV4Attention {
             } else {
                 (k_pe, c_kv)
             };
-            (
-                all_k.clone(),
-                all_v.clone(),
-                Some((all_k, all_v)),
-            )
+            (all_k.clone(), all_v.clone(), Some((all_k, all_v)))
         };
 
         let sparse_mask = self.select_sparse_mask(
@@ -751,13 +752,12 @@ impl DeepSeekV4Attention {
         let can_absorb = seq_len == 1 && kv_b_proj.adapter.is_none() && rope_dim > 0;
 
         let attn_out = if can_absorb {
-            let kv_b_raw = if kv_b_proj.quant.is_some()
-                || kv_b_proj.weight.value.dtype() == Dtype::Uint8
-            {
-                kv_b_proj.dense_weight()
-            } else {
-                kv_b_proj.weight.value.clone()
-            };
+            let kv_b_raw =
+                if kv_b_proj.quant.is_some() || kv_b_proj.weight.value.dtype() == Dtype::Uint8 {
+                    kv_b_proj.dense_weight()
+                } else {
+                    kv_b_proj.weight.value.clone()
+                };
             let kv_b_w = kv_b_raw.as_dtype(q_nope.dtype().as_i32()).reshape(&[
                 n_heads,
                 nope_dim + v_dim,
@@ -926,40 +926,38 @@ impl DeepSeekV4Attention {
         let total_len = all_k.dim(2);
 
         // Apply causal block pooling for CSA / HCA when `pool_size > 1`.
-        let (eff_k, eff_v, pool_mask, mask_type) = if self.kind.is_pooled()
-            && self.pool_size > 1
-            && total_len >= self.pool_size
-        {
-            let (pk, pv, pm) = causal_pool_kv(
-                &all_k,
-                &all_v,
-                self.pool_size,
-                seq_len,
-                prev_offset,
-                total_len,
-                sparse_mask.as_ref(),
-            )?;
-            (pk, pv, pm, AttentionMaskType::None)
-        } else {
-            let sliding_mask = if let Some(window) = self.sliding_window
-                && window > 0
-                && total_len > window
-            {
-                Some(create_sliding_window_mask(seq_len, total_len, window)?)
+        let (eff_k, eff_v, pool_mask, mask_type) =
+            if self.kind.is_pooled() && self.pool_size > 1 && total_len >= self.pool_size {
+                let (pk, pv, pm) = causal_pool_kv(
+                    &all_k,
+                    &all_v,
+                    self.pool_size,
+                    seq_len,
+                    prev_offset,
+                    total_len,
+                    sparse_mask.as_ref(),
+                )?;
+                (pk, pv, pm, AttentionMaskType::None)
             } else {
-                None
+                let sliding_mask = if let Some(window) = self.sliding_window
+                    && window > 0
+                    && total_len > window
+                {
+                    Some(create_sliding_window_mask(seq_len, total_len, window)?)
+                } else {
+                    None
+                };
+                let combined = combine_additive_masks(
+                    combine_additive_masks(mask, sliding_mask.as_ref()).as_ref(),
+                    sparse_mask.as_ref(),
+                );
+                let mt = if combined.is_some() {
+                    AttentionMaskType::None
+                } else {
+                    AttentionMaskType::Causal
+                };
+                (all_k, all_v, combined, mt)
             };
-            let combined = combine_additive_masks(
-                combine_additive_masks(mask, sliding_mask.as_ref()).as_ref(),
-                sparse_mask.as_ref(),
-            );
-            let mt = if combined.is_some() {
-                AttentionMaskType::None
-            } else {
-                AttentionMaskType::Causal
-            };
-            (all_k, all_v, combined, mt)
-        };
 
         let attn_config = FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.q_head_dim)
             .with_scale(self.scale)
@@ -1038,9 +1036,7 @@ fn causal_pool_kv(
         };
         let eff_mask = sparse_mask.map(|sm| {
             let sm_full = ops::slice_axis(sm, 3, 0, full_len);
-            let pool_sm = sm_full
-                .reshape(&[b, 1, 1, n_blocks, p])
-                .max_axis(4, false);
+            let pool_sm = sm_full.reshape(&[b, 1, 1, n_blocks, p]).max_axis(4, false);
             if tail_len > 0 {
                 let tail_sm = ops::slice_axis(sm, 3, full_len, total_len);
                 ops::concatenate_axis(&[&pool_sm, &tail_sm], 3)

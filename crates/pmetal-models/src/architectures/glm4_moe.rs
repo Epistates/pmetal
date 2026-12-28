@@ -9,9 +9,9 @@
 //! - SSD/NVMe `OffloadedExperts` and `MoeRoutingOverride` (`residency_bias`) support
 
 use pmetal_cache::kv_cache::KVCache;
+use pmetal_native_models::deepseek_native::ScoringFunc;
 use pmetal_runtime::compat::{Array, Exception, nn};
 use pmetal_runtime::decode::last_token_hidden;
-use pmetal_native_models::deepseek_native::ScoringFunc;
 use pmetal_runtime::impl_module_params;
 use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
 use serde::{Deserialize, Serialize};

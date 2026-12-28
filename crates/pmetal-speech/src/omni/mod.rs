@@ -55,7 +55,9 @@ impl OmniThinker {
     /// Build a freshly initialized Thinker from `config`.
     pub fn new(config: &OmniTextConfig) -> Result<Self> {
         match config {
-            OmniTextConfig::Qwen3MoE(c) => Ok(Self::Qwen3MoE(Box::new(Qwen3MoE::new((**c).clone())?))),
+            OmniTextConfig::Qwen3MoE(c) => {
+                Ok(Self::Qwen3MoE(Box::new(Qwen3MoE::new((**c).clone())?)))
+            }
             OmniTextConfig::Qwen2(c) => {
                 Ok(Self::Qwen2(Box::new(Qwen2ForCausalLM::new((**c).clone())?)))
             }
@@ -407,9 +409,9 @@ impl Qwen3OmniPipeline {
             .map(|(mask, feats)| (mask, feats.as_slice()));
 
         // 6. Thinker forward pass (logits + final hidden states).
-        let thinker = self
-            .thinker
-            .forward_embeddings(&embeddings, Some(&pos_arr), None, deepstack_ref)?;
+        let thinker =
+            self.thinker
+                .forward_embeddings(&embeddings, Some(&pos_arr), None, deepstack_ref)?;
 
         // 7. Optional Talker RVQ frame generation.
         let rvq_frames = match self.talker.as_mut() {
@@ -519,7 +521,8 @@ fn scatter_deepstack_features(
     for tap_idx in 0..num_taps {
         let img = image_ds.get(tap_idx).filter(|_| image_tokens > 0);
         let vid = video_ds.get(tap_idx).filter(|_| video_tokens > 0);
-        let merged = merge_media_features(&base, input_ids, img, vid, image_token_id, video_token_id)?;
+        let merged =
+            merge_media_features(&base, input_ids, img, vid, image_token_id, video_token_id)?;
         scattered.push(merged);
     }
     Ok(Some((mask, scattered)))
@@ -564,8 +567,16 @@ mod tests {
         let half = cfg.codebook_dim / 2;
         for (group, count) in [("rvq_first", 1), ("rvq_rest", cfg.num_quantizers - 1)] {
             let p = format!("quantizer.{group}");
-            ins(format!("{p}.input_proj.weight"), &[half, cfg.codebook_dim, 1], 0.01);
-            ins(format!("{p}.output_proj.weight"), &[cfg.codebook_dim, half, 1], 0.05);
+            ins(
+                format!("{p}.input_proj.weight"),
+                &[half, cfg.codebook_dim, 1],
+                0.01,
+            );
+            ins(
+                format!("{p}.output_proj.weight"),
+                &[cfg.codebook_dim, half, 1],
+                0.05,
+            );
             for i in 0..count {
                 let kp = format!("{p}.vq.layers.{i}._codebook");
                 ins(format!("{kp}.cluster_usage"), &[cfg.codebook_size], 1.0);
@@ -576,45 +587,133 @@ mod tests {
                 );
             }
         }
-        ins("pre_conv.conv.weight".into(), &[cfg.latent_dim, cfg.codebook_dim, 3], 0.01);
+        ins(
+            "pre_conv.conv.weight".into(),
+            &[cfg.latent_dim, cfg.codebook_dim, 3],
+            0.01,
+        );
         ins("pre_conv.conv.bias".into(), &[cfg.latent_dim], 0.0);
-        ins("pre_transformer.input_proj.weight".into(), &[cfg.hidden_size, cfg.latent_dim], 0.02);
-        ins("pre_transformer.input_proj.bias".into(), &[cfg.hidden_size], 0.0);
+        ins(
+            "pre_transformer.input_proj.weight".into(),
+            &[cfg.hidden_size, cfg.latent_dim],
+            0.02,
+        );
+        ins(
+            "pre_transformer.input_proj.bias".into(),
+            &[cfg.hidden_size],
+            0.0,
+        );
         for i in 0..cfg.num_hidden_layers {
             let p = format!("pre_transformer.layers.{i}");
-            ins(format!("{p}.input_layernorm.weight"), &[cfg.hidden_size], 1.0);
+            ins(
+                format!("{p}.input_layernorm.weight"),
+                &[cfg.hidden_size],
+                1.0,
+            );
             let qd = cfg.num_attention_heads * cfg.head_dim();
             let kvd = cfg.num_key_value_heads * cfg.head_dim();
-            ins(format!("{p}.self_attn.q_proj.weight"), &[qd, cfg.hidden_size], 0.01);
-            ins(format!("{p}.self_attn.k_proj.weight"), &[kvd, cfg.hidden_size], 0.01);
-            ins(format!("{p}.self_attn.v_proj.weight"), &[kvd, cfg.hidden_size], 0.01);
-            ins(format!("{p}.self_attn.o_proj.weight"), &[cfg.hidden_size, qd], 0.01);
-            ins(format!("{p}.self_attn_layer_scale.scale"), &[cfg.hidden_size], 1.0);
-            ins(format!("{p}.post_attention_layernorm.weight"), &[cfg.hidden_size], 1.0);
-            ins(format!("{p}.mlp.gate_proj.weight"), &[cfg.intermediate_size, cfg.hidden_size], 0.01);
-            ins(format!("{p}.mlp.up_proj.weight"), &[cfg.intermediate_size, cfg.hidden_size], 0.01);
-            ins(format!("{p}.mlp.down_proj.weight"), &[cfg.hidden_size, cfg.intermediate_size], 0.01);
-            ins(format!("{p}.mlp_layer_scale.scale"), &[cfg.hidden_size], 1.0);
+            ins(
+                format!("{p}.self_attn.q_proj.weight"),
+                &[qd, cfg.hidden_size],
+                0.01,
+            );
+            ins(
+                format!("{p}.self_attn.k_proj.weight"),
+                &[kvd, cfg.hidden_size],
+                0.01,
+            );
+            ins(
+                format!("{p}.self_attn.v_proj.weight"),
+                &[kvd, cfg.hidden_size],
+                0.01,
+            );
+            ins(
+                format!("{p}.self_attn.o_proj.weight"),
+                &[cfg.hidden_size, qd],
+                0.01,
+            );
+            ins(
+                format!("{p}.self_attn_layer_scale.scale"),
+                &[cfg.hidden_size],
+                1.0,
+            );
+            ins(
+                format!("{p}.post_attention_layernorm.weight"),
+                &[cfg.hidden_size],
+                1.0,
+            );
+            ins(
+                format!("{p}.mlp.gate_proj.weight"),
+                &[cfg.intermediate_size, cfg.hidden_size],
+                0.01,
+            );
+            ins(
+                format!("{p}.mlp.up_proj.weight"),
+                &[cfg.intermediate_size, cfg.hidden_size],
+                0.01,
+            );
+            ins(
+                format!("{p}.mlp.down_proj.weight"),
+                &[cfg.hidden_size, cfg.intermediate_size],
+                0.01,
+            );
+            ins(
+                format!("{p}.mlp_layer_scale.scale"),
+                &[cfg.hidden_size],
+                1.0,
+            );
         }
-        ins("pre_transformer.norm.weight".into(), &[cfg.hidden_size], 1.0);
-        ins("pre_transformer.output_proj.weight".into(), &[cfg.latent_dim, cfg.hidden_size], 0.02);
-        ins("pre_transformer.output_proj.bias".into(), &[cfg.latent_dim], 0.0);
+        ins(
+            "pre_transformer.norm.weight".into(),
+            &[cfg.hidden_size],
+            1.0,
+        );
+        ins(
+            "pre_transformer.output_proj.weight".into(),
+            &[cfg.latent_dim, cfg.hidden_size],
+            0.02,
+        );
+        ins(
+            "pre_transformer.output_proj.bias".into(),
+            &[cfg.latent_dim],
+            0.0,
+        );
 
         for (i, &factor) in cfg.upsampling_ratios.iter().enumerate() {
             let p = format!("upsample.{i}");
-            ins(format!("{p}.0.conv.weight"), &[cfg.latent_dim, cfg.latent_dim, factor], 0.01);
+            ins(
+                format!("{p}.0.conv.weight"),
+                &[cfg.latent_dim, cfg.latent_dim, factor],
+                0.01,
+            );
             ins(format!("{p}.0.conv.bias"), &[cfg.latent_dim], 0.0);
-            ins(format!("{p}.1.dwconv.conv.weight"), &[cfg.latent_dim, 1, 7], 0.01);
+            ins(
+                format!("{p}.1.dwconv.conv.weight"),
+                &[cfg.latent_dim, 1, 7],
+                0.01,
+            );
             ins(format!("{p}.1.dwconv.conv.bias"), &[cfg.latent_dim], 0.0);
             ins(format!("{p}.1.norm.weight"), &[cfg.latent_dim], 1.0);
             ins(format!("{p}.1.norm.bias"), &[cfg.latent_dim], 0.0);
-            ins(format!("{p}.1.pwconv1.weight"), &[4 * cfg.latent_dim, cfg.latent_dim], 0.01);
+            ins(
+                format!("{p}.1.pwconv1.weight"),
+                &[4 * cfg.latent_dim, cfg.latent_dim],
+                0.01,
+            );
             ins(format!("{p}.1.pwconv1.bias"), &[4 * cfg.latent_dim], 0.0);
-            ins(format!("{p}.1.pwconv2.weight"), &[cfg.latent_dim, 4 * cfg.latent_dim], 0.01);
+            ins(
+                format!("{p}.1.pwconv2.weight"),
+                &[cfg.latent_dim, 4 * cfg.latent_dim],
+                0.01,
+            );
             ins(format!("{p}.1.pwconv2.bias"), &[cfg.latent_dim], 0.0);
             ins(format!("{p}.1.gamma"), &[cfg.latent_dim], 1.0);
         }
-        ins("decoder.0.conv.weight".into(), &[cfg.decoder_dim, cfg.latent_dim, 7], 0.01);
+        ins(
+            "decoder.0.conv.weight".into(),
+            &[cfg.decoder_dim, cfg.latent_dim, 7],
+            0.01,
+        );
         ins("decoder.0.conv.bias".into(), &[cfg.decoder_dim], 0.0);
         for (i, &rate) in cfg.upsample_rates.iter().enumerate() {
             let in_dim = cfg.decoder_dim >> i;
@@ -622,17 +721,29 @@ mod tests {
             let p = format!("decoder.{}", i + 1);
             ins(format!("{p}.block.0.alpha"), &[in_dim], 1.0);
             ins(format!("{p}.block.0.beta"), &[in_dim], 1.0);
-            ins(format!("{p}.block.1.conv.weight"), &[in_dim, out_dim, 2 * rate], 0.01);
+            ins(
+                format!("{p}.block.1.conv.weight"),
+                &[in_dim, out_dim, 2 * rate],
+                0.01,
+            );
             ins(format!("{p}.block.1.conv.bias"), &[out_dim], 0.0);
             for u in 0..3 {
                 let up = format!("{p}.block.{}", u + 2);
                 ins(format!("{up}.act1.alpha"), &[out_dim], 1.0);
                 ins(format!("{up}.act1.beta"), &[out_dim], 1.0);
-                ins(format!("{up}.conv1.conv.weight"), &[out_dim, out_dim, 7], 0.01);
+                ins(
+                    format!("{up}.conv1.conv.weight"),
+                    &[out_dim, out_dim, 7],
+                    0.01,
+                );
                 ins(format!("{up}.conv1.conv.bias"), &[out_dim], 0.0);
                 ins(format!("{up}.act2.alpha"), &[out_dim], 1.0);
                 ins(format!("{up}.act2.beta"), &[out_dim], 1.0);
-                ins(format!("{up}.conv2.conv.weight"), &[out_dim, out_dim, 1], 0.01);
+                ins(
+                    format!("{up}.conv2.conv.weight"),
+                    &[out_dim, out_dim, 1],
+                    0.01,
+                );
                 ins(format!("{up}.conv2.conv.bias"), &[out_dim], 0.0);
             }
         }
@@ -640,7 +751,11 @@ mod tests {
         let out_dim = cfg.decoder_dim >> cfg.upsample_rates.len();
         ins(format!("decoder.{last}.alpha"), &[out_dim], 1.0);
         ins(format!("decoder.{last}.beta"), &[out_dim], 1.0);
-        ins(format!("decoder.{}.conv.weight", last + 1), &[1, out_dim, 7], 0.01);
+        ins(
+            format!("decoder.{}.conv.weight", last + 1),
+            &[1, out_dim, 7],
+            0.01,
+        );
         ins(format!("decoder.{}.conv.bias", last + 1), &[1], 0.0);
 
         Qwen3TtsCodec::from_state_dict(cfg.clone(), 24_000, StateDict::new(sd)).unwrap()
@@ -760,8 +875,7 @@ mod tests {
         assert!(moe.talker_config.as_ref().unwrap().is_moe());
         assert_eq!(moe.thinker_config.position_id_per_seconds, 25.0);
 
-        let mut dense_val: serde_json::Value =
-            serde_json::from_str(&tiny_moe_omni_json()).unwrap();
+        let mut dense_val: serde_json::Value = serde_json::from_str(&tiny_moe_omni_json()).unwrap();
         dense_val["model_type"] = serde_json::json!("qwen2_5_omni");
         dense_val["thinker_config"]["text_config"] = serde_json::json!({
             "model_type": "qwen2",
@@ -786,9 +900,11 @@ mod tests {
         let codec = build_synthetic_codec(&codec_cfg);
         let samples_per_frame = codec.samples_per_frame() as usize;
 
-        let mut pipeline =
-            Qwen3OmniPipeline::new(cfg.clone(), Some(Code2WavBackend::Qwen3Codec(Box::new(codec))))
-                .unwrap();
+        let mut pipeline = Qwen3OmniPipeline::new(
+            cfg.clone(),
+            Some(Code2WavBackend::Qwen3Codec(Box::new(codec))),
+        )
+        .unwrap();
 
         // 1600 samples at 16 kHz = 10 mel frames; n_window=5 => chunk_frames=10 => 2 audio tokens.
         let wav_samples = vec![0.0f32; 1600];
@@ -801,7 +917,8 @@ mod tests {
 
         // One image [1, 2, 4] with spatial_merge_size=2 => 8 patches => 2 merged vision tokens.
         let img_grids = [[1, 2, 4]];
-        let img_pixels = Array::zeros_f32(&[8, cfg.thinker_config.vision_config.patch_dim() as i32]);
+        let img_pixels =
+            Array::zeros_f32(&[8, cfg.thinker_config.vision_config.patch_dim() as i32]);
 
         // Prompt: [text, text, img, img, aud, aud, text]
         let input_ids = [1u32, 2, 101, 101, 100, 100, 3];
@@ -822,7 +939,10 @@ mod tests {
         out.thinker.logits.eval();
         out.thinker.hidden_states.eval();
         assert_eq!(out.positions.len, input_ids.len());
-        assert_eq!(out.thinker.logits.shape(), &[1, input_ids.len() as i32, 128]);
+        assert_eq!(
+            out.thinker.logits.shape(),
+            &[1, input_ids.len() as i32, 128]
+        );
         assert_eq!(
             out.thinker.hidden_states.shape(),
             &[1, input_ids.len() as i32, 32]
@@ -835,13 +955,15 @@ mod tests {
         let waveform = out.waveform.expect("code2wav waveform generated");
         waveform.eval();
         assert_eq!(out.sample_rate, 24_000);
-        assert_eq!(waveform.shape(), &[1, (num_frames * samples_per_frame) as i32]);
+        assert_eq!(
+            waveform.shape(),
+            &[1, (num_frames * samples_per_frame) as i32]
+        );
     }
 
     #[test]
     fn dense_qwen2_thinker_and_talker_forward() {
-        let mut dense_val: serde_json::Value =
-            serde_json::from_str(&tiny_moe_omni_json()).unwrap();
+        let mut dense_val: serde_json::Value = serde_json::from_str(&tiny_moe_omni_json()).unwrap();
         dense_val["model_type"] = serde_json::json!("qwen2_5_omni");
         dense_val["thinker_config"]["vision_config"]["deepstack_visual_indexes"] =
             serde_json::json!([]);

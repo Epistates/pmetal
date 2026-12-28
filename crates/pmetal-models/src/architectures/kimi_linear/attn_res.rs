@@ -43,15 +43,9 @@ impl BlockAttnResState {
             return Ok(sources[0].clone());
         }
         let dtype = self.partial_block.dtype_raw();
-        let stacked = ops::stack_axis(
-            &sources.into_iter().cloned().collect::<Vec<_>>(),
-            0,
-        ); // [N, B, T, H]
+        let stacked = ops::stack_axis(&sources.into_iter().cloned().collect::<Vec<_>>(), 0); // [N, B, T, H]
         let keys = norm.forward(&stacked);
-        let logits = proj
-            .forward(&keys)
-            .cast(Dtype::Float32)
-            .squeeze_axes(&[-1]); // [N, B, T]
+        let logits = proj.forward(&keys).cast(Dtype::Float32).squeeze_axes(&[-1]); // [N, B, T]
         let weights = ops::softmax_axis(&logits, 0).reshape(&[
             stacked.dim(0),
             stacked.dim(1),

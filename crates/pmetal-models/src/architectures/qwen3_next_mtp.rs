@@ -12,9 +12,9 @@ use std::{
 };
 
 use pmetal_cache::kv_cache::{KVCache, KVCacheConfig};
+use pmetal_native_models::qwen3_native::family::canonical_checkpoint_key;
 use pmetal_runtime::compat::{Array, Exception, Module, ModuleParametersExt, nn, ops, transforms};
 use pmetal_runtime::impl_module_params;
-use pmetal_native_models::qwen3_native::family::canonical_checkpoint_key;
 
 use super::qwen3_next::{Qwen3NextConfig, Qwen3NextDecoderLayer, Qwen3NextRoutedExpertMode};
 

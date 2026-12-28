@@ -1,8 +1,8 @@
 use super::cache::LayerCache;
 use super::weights::{LayerWeights, NativeWeights};
+use crate::{InlineArray, RuntimeError, RuntimeResult};
 use pmetal_runtime::compat::Dtype;
 use pmetal_runtime::native_weight::LayerWeight;
-use crate::{InlineArray, RuntimeError, RuntimeResult};
 
 /// One Gemma 4 layer's rotation, as both engines run it: the channels it
 /// rotates, and for a partial (`proportional`) layer the `[head_dim / 2]`
@@ -138,7 +138,8 @@ pub(super) fn sliding_window_mask(
         .reshape(&[1, key_len]);
     let not_after = keys.less_equal(&queries);
     let within = keys.greater(&queries.subtract(&InlineArray::from_i32(window)));
-    pmetal_runtime::compat::ops::logical_and(&not_after, &within).reshape(&[1, 1, query_len, key_len])
+    pmetal_runtime::compat::ops::logical_and(&not_after, &within)
+        .reshape(&[1, 1, query_len, key_len])
 }
 
 /// Gemma 4 uses one sliding window across the stack. All layers of a pass

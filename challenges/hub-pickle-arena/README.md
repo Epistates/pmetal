@@ -1,6 +1,6 @@
 # PyTorch pickle arena loader
 
-The restricted unpickler in `crates/pmetal-hub/src/torch/pickle.rs` parses
+The restricted unpickler in `crates/pmetal-core/src/torch/pickle.rs` parses
 PyTorch `.pt`/`.bin` `data.pkl` manifests using flat arenas and an allow-list
 of globals (`OrderedDict` and tensor rebuilders) so hostile payloads cannot
 execute code or create `Rc<RefCell<_>>` leak cycles.

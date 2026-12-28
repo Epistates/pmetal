@@ -289,7 +289,10 @@ fn records_live_metal4_counter_heap_timestamps() {
     assert_eq!(dst.as_slice()[4095], 1.0);
 
     let ticks = heap.resolve_timestamps(0..4).expect("resolve timestamps");
-    eprintln!("MTL4CounterHeap live ticks (freq={freq_hz} Hz, entry_size={} B): {ticks:?}", heap.entry_size());
+    eprintln!(
+        "MTL4CounterHeap live ticks (freq={freq_hz} Hz, entry_size={} B): {ticks:?}",
+        heap.entry_size()
+    );
     assert_eq!(ticks.len(), 4);
     assert!(
         ticks[3] >= ticks[0],

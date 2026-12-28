@@ -1527,9 +1527,18 @@ mod tests {
             "layer_types": ["mla_sparse", "mla"],
         });
         let plan = build_plan("deepseek_v41", &ds4, 2).unwrap();
-        assert!(plan.directives.contains_key("model.layers.0.self_attn.q_b_proj.weight"));
-        assert!(plan.directives.contains_key("model.layers.0.mlp.down_proj.weight"));
-        assert!(plan.directives.contains_key("model.layers.1.mlp.switch_mlp.gate_proj.weight"));
+        assert!(
+            plan.directives
+                .contains_key("model.layers.0.self_attn.q_b_proj.weight")
+        );
+        assert!(
+            plan.directives
+                .contains_key("model.layers.0.mlp.down_proj.weight")
+        );
+        assert!(
+            plan.directives
+                .contains_key("model.layers.1.mlp.switch_mlp.gate_proj.weight")
+        );
 
         // Kimi-K3 (KDA on layers 0..2, Gated MLA on layer 3, MoE).
         let kimi = serde_json::json!({
@@ -1545,11 +1554,31 @@ mod tests {
             "linear_attn_config": { "full_attn_layers": [4], "use_full_rank_gate": true },
         });
         let kplan = build_plan("kimi_k3", &kimi, 2).unwrap();
-        assert!(kplan.directives.contains_key("model.layers.0.self_attn.q_conv1d.weight"));
-        assert!(kplan.directives.contains_key("model.layers.0.self_attn.g_proj.weight"));
-        assert!(kplan.directives.contains_key("model.layers.3.self_attn.attn.q_b_proj.weight"));
-        assert!(kplan.directives.contains_key("model.layers.3.self_attn.g_proj.weight"));
-        assert!(kplan.directives.contains_key("model.layers.1.mlp.switch_mlp.down_proj.weight"));
+        assert!(
+            kplan
+                .directives
+                .contains_key("model.layers.0.self_attn.q_conv1d.weight")
+        );
+        assert!(
+            kplan
+                .directives
+                .contains_key("model.layers.0.self_attn.g_proj.weight")
+        );
+        assert!(
+            kplan
+                .directives
+                .contains_key("model.layers.3.self_attn.attn.q_b_proj.weight")
+        );
+        assert!(
+            kplan
+                .directives
+                .contains_key("model.layers.3.self_attn.g_proj.weight")
+        );
+        assert!(
+            kplan
+                .directives
+                .contains_key("model.layers.1.mlp.switch_mlp.down_proj.weight")
+        );
 
         // Mistral 4 (MLA + MoE).
         let m4 = serde_json::json!({
@@ -1563,8 +1592,16 @@ mod tests {
             "first_k_dense_replace": 0,
         });
         let mplan = build_plan("mistral4", &m4, 2).unwrap();
-        assert!(mplan.directives.contains_key("model.layers.0.self_attn.kv_b_proj.weight"));
-        assert!(mplan.directives.contains_key("model.layers.0.mlp.switch_mlp.gate_proj.weight"));
+        assert!(
+            mplan
+                .directives
+                .contains_key("model.layers.0.self_attn.kv_b_proj.weight")
+        );
+        assert!(
+            mplan
+                .directives
+                .contains_key("model.layers.0.mlp.switch_mlp.gate_proj.weight")
+        );
     }
 
     #[test]

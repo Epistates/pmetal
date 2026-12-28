@@ -16,10 +16,10 @@
 use std::collections::HashMap;
 
 use pmetal_cache::kv_cache::{KVCache, KVCacheConfig};
+use pmetal_native_models::deepseek_native::{ScoringFunc, TopkMethod};
 use pmetal_runtime::compat::{
     Array, Exception, ModuleParamMut, ModuleParamRef, ModuleParameters, VisitLinears, nn,
 };
-use pmetal_native_models::deepseek_native::{ScoringFunc, TopkMethod};
 use pmetal_runtime::impl_module_params;
 use pmetal_runtime::rope::RopeConfig;
 use serde::{Deserialize, Serialize};
@@ -727,7 +727,9 @@ impl Mistral4DecoderLayer {
             }
         };
         let r = x.add(&attn_out);
-        let mlp_out = self.mlp.forward(&self.post_attention_layernorm.forward(&r))?;
+        let mlp_out = self
+            .mlp
+            .forward(&self.post_attention_layernorm.forward(&r))?;
         Ok((r.add(&mlp_out), produced_shared))
     }
 }
@@ -866,11 +868,7 @@ impl Mistral4ForCausalLM {
         Ok(report)
     }
 
-    pub fn forward(
-        &mut self,
-        input_ids: &Array,
-        mask: Option<&Array>,
-    ) -> Result<Array, Exception> {
+    pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
         self.forward_with_cache(input_ids, mask, None)
     }
 
@@ -880,7 +878,9 @@ impl Mistral4ForCausalLM {
         mask: Option<&Array>,
         cache: Option<&mut KVCache>,
     ) -> Result<Array, Exception> {
-        let hidden = self.model.forward_with_cache(input_ids, mask, cache, None)?;
+        let hidden = self
+            .model
+            .forward_with_cache(input_ids, mask, cache, None)?;
         self.lm_head_forward(&hidden)
     }
 
@@ -1054,7 +1054,11 @@ mod tests {
 
         let mut cache = model.create_cache(16);
         let pre = model
-            .forward_with_cache(&Array::from_slice(&[1i32, 2, 3, 4, 5], &[1, 5]), None, Some(&mut cache))
+            .forward_with_cache(
+                &Array::from_slice(&[1i32, 2, 3, 4, 5], &[1, 5]),
+                None,
+                Some(&mut cache),
+            )
             .unwrap();
         let dec = model
             .forward_with_cache(&Array::from_slice(&[6i32], &[1, 1]), None, Some(&mut cache))
@@ -1160,7 +1164,11 @@ mod tests {
 
         let mut cache = model.create_cache(16);
         let pre = model
-            .forward_with_cache(&Array::from_slice(&[1i32, 2, 3], &[1, 3]), None, Some(&mut cache))
+            .forward_with_cache(
+                &Array::from_slice(&[1i32, 2, 3], &[1, 3]),
+                None,
+                Some(&mut cache),
+            )
             .unwrap();
         let dec = model
             .forward_with_cache(&Array::from_slice(&[4i32], &[1, 1]), None, Some(&mut cache))

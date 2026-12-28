@@ -9,9 +9,11 @@
 
 use std::path::Path;
 
+use pmetal_native_models::qwen3_native::{
+    self, LayerWeight, NativeCache, NativeWeights, Qwen3Config,
+};
 use pmetal_runtime::compat::{Array, Dtype, Exception, Module};
 use pmetal_runtime::native_weight::EmbeddingWeight;
-use pmetal_native_models::qwen3_native::{self, LayerWeight, NativeCache, NativeWeights, Qwen3Config};
 
 use super::DecisionError;
 use crate::architectures::qwen3_5_vision::{EncodedMedia, Qwen3_5MultimodalConfig};

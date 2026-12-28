@@ -222,9 +222,7 @@ impl OmniTalker {
         let dtype = talker_hidden.dtype();
         let mut pred_cache = self.new_predictor_cache(dtype);
 
-        let code0_embed = self
-            .codec_embedding
-            .forward(&codebook_0.reshape(&[1, 1]));
+        let code0_embed = self.codec_embedding.forward(&codebook_0.reshape(&[1, 1]));
         let mut pred_input = ops::concatenate_axis(&[talker_hidden, &code0_embed], 1);
 
         let mut frame = Vec::with_capacity(groups);

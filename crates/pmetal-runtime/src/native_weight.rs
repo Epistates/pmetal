@@ -967,8 +967,7 @@ mod tests {
             "vision_tower.encoder.layers.0.self_attn.q_proj": {"group_size": 64, "bits": 8},
         });
         let q = MlxQuantization::from_json(&block, |p| {
-            p.strip_prefix("language_model.")
-                .map(str::to_owned)
+            p.strip_prefix("language_model.").map(str::to_owned)
         })
         .expect("block parses");
 

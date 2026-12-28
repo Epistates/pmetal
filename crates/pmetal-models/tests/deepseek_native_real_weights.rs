@@ -23,9 +23,9 @@
 use std::path::PathBuf;
 
 use pmetal_cache::test_utils::{argmax_last_axis, load_shard, ref_tensor};
+use pmetal_native_models::deepseek_native::{NativeCache, forward_step, load_config, load_model};
 use pmetal_runtime::compat::Array;
 use pmetal_runtime::compat::ops::slice_axis;
-use pmetal_native_models::deepseek_native::{NativeCache, forward_step, load_config, load_model};
 use serial_test::serial;
 
 fn drain_bridge(op: &str) {

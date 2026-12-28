@@ -72,7 +72,10 @@ fn main() {
     let mut cache = if let Some(bits) = tq_bits {
         let tq_config = pmetal_runtime::turboquant::TurboQuantConfig::uniform(bits, bits);
         eprintln!("TurboQuant: {bits}-bit KV cache compression");
-        pmetal_native_models::qwen3_native::NativeCache::new_with_turboquant(&weights, Some(tq_config))
+        pmetal_native_models::qwen3_native::NativeCache::new_with_turboquant(
+            &weights,
+            Some(tq_config),
+        )
     } else {
         pmetal_native_models::qwen3_native::NativeCache::new_empty(&weights)
     };

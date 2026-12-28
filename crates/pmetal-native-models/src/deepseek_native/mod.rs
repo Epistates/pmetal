@@ -340,7 +340,9 @@ mod tests {
     /// group-limited `noaux_tc` top-k: 256 experts in 8 groups, 4 kept.
     #[test]
     fn released_v3_config_routes_by_noaux_tc() {
-        let c = parse(include_str!("../../../pmetal-runtime/tests/fixtures/deepseek_v3_config.json"));
+        let c = parse(include_str!(
+            "../../../pmetal-runtime/tests/fixtures/deepseek_v3_config.json"
+        ));
         assert_eq!(c.scoring(), ScoringFunc::Sigmoid);
         assert_eq!(c.topk(), TopkMethod::NoauxTc);
         assert_eq!((c.n_group(), c.topk_group()), (8, 4));

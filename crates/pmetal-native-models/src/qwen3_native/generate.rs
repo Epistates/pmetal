@@ -1,10 +1,8 @@
 //! Prefill / prime / generate loops and benchmark trials.
 
+use crate::generate::{generate_pipelined, run_benchmark_with_prefill, try_generate_pipelined};
 use pmetal_runtime::decode::{DecodeSampler, SamplingParams};
 use pmetal_runtime::inline_array as bridge;
-use crate::generate::{
-    generate_pipelined, run_benchmark_with_prefill, try_generate_pipelined,
-};
 
 use super::cache::NativeCache;
 use super::forward::{forward_step, prefill_last_logits};

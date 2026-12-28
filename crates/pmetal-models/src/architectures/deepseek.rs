@@ -9,18 +9,20 @@
 //!   [`DeepseekSparseIndexer`] (`wq_b`, `wk`, `k_norm`, and `weights_proj`)
 
 // ModuleParameters derive via impl_module_params!
-use super::moonvit_vision::{MoonViTConfig, MoonViTProjector, MoonViTVisionModel, sanitize_moonvit_key};
+use super::moonvit_vision::{
+    MoonViTConfig, MoonViTProjector, MoonViTVisionModel, sanitize_moonvit_key,
+};
 use super::utils::LoadReport;
 use crate::checkpointing::checkpointed_layer;
 use crate::common::switch_mlp::SwitchMlp;
 use crate::decoder_layer::{AttentionModule, DecoderLayer, MlpModule, std_pre_norm_forward};
 use pmetal_cache::kv_cache::KVCache;
+use pmetal_native_models::deepseek_native::{DeepseekRouting, ScoringFunc, TopkMethod};
 use pmetal_runtime::compat::{
     Array, Buffer, Dtype, Exception, ModuleParamMut, ModuleParamRef, ModuleParameters,
     VisitLinears, nn, ops,
 };
 use pmetal_runtime::decode::last_token_hidden;
-use pmetal_native_models::deepseek_native::{DeepseekRouting, ScoringFunc, TopkMethod};
 use pmetal_runtime::impl_module_params;
 use pmetal_runtime::nn::{
     AttentionMaskType, FusedAttentionConfig, fused_sdpa,
@@ -840,7 +842,8 @@ impl DeepSeekAttention {
             (q_nope_raw, &q_pe_raw)
         };
 
-        let prev_offset = shared_in.map_or_else(|| cache.rope_offset_for(layer_idx), |s| s.prev_offset);
+        let prev_offset =
+            shared_in.map_or_else(|| cache.rope_offset_for(layer_idx), |s| s.prev_offset);
         let (all_k_pe, all_c_kv) = if let Some(s) = shared_in {
             (s.k.clone(), s.v.clone())
         } else {
@@ -2309,9 +2312,7 @@ mod tests {
         let prefill = model
             .forward_multimodal(&prefill_ids, &[image], img_tok, None, Some(&mut cache))
             .unwrap();
-        let decode = model
-            .forward(&next_id, None, Some(&mut cache))
-            .unwrap();
+        let decode = model.forward(&next_id, None, Some(&mut cache)).unwrap();
         let combined = ops::concatenate_axis(&[&prefill, &decode], 1);
         assert!(
             max_diff(&full, &combined) < 1e-4,

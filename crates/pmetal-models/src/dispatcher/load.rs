@@ -535,7 +535,9 @@ impl DynamicModel {
                 }
                 // Only V3's bias-corrected routing selects on the bias; V2
                 // checkpoints do not carry one and the router never reads it.
-                if config.routing().method != pmetal_native_models::deepseek_native::TopkMethod::NoauxTc {
+                if config.routing().method
+                    != pmetal_native_models::deepseek_native::TopkMethod::NoauxTc
+                {
                     policy.unloaded_params.push(Exemption::new(
                         "*.mlp.gate.e_score_correction_bias",
                         "this routing method selects experts on the scores alone, with no bias",
@@ -579,10 +581,9 @@ impl DynamicModel {
                     .map_err(|e| Exception::custom(e.to_string()))?;
                     if let Ok(root) = config_value(&config_content)
                         && let Some(vc) = root.get("vision_config").filter(|v| v.is_object())
-                        && let Ok(mut vcfg) =
-                            serde_json::from_value::<crate::architectures::moonvit_vision::MoonViTConfig>(
-                                vc.clone(),
-                            )
+                        && let Ok(mut vcfg) = serde_json::from_value::<
+                            crate::architectures::moonvit_vision::MoonViTConfig,
+                        >(vc.clone())
                     {
                         vcfg.text_hidden_size = model.config.hidden_size;
                         if let Ok((all_weights, _)) =
@@ -986,9 +987,7 @@ impl DynamicModel {
                     },
                     |weights, packed| {
                         packed.rename(|module| {
-                            crate::architectures::deepseek_v4::canonicalize_deepseek_v4_key(
-                                module,
-                            )
+                            crate::architectures::deepseek_v4::canonicalize_deepseek_v4_key(module)
                         })?;
                         crate::architectures::deepseek_v4::sanitize_weights(weights)
                             .map_err(|e| crate::loader::LoadError::SafeTensors(e.to_string()))

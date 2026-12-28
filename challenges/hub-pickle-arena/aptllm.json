@@ -2,7 +2,7 @@
   "title": "Reduce PyTorch pickle arena loading allocations",
   "objective": "Minimize requested heap bytes when parsing valid PyTorch storage/tensor pickle streams and rejecting hostile DUP/MEMO, oversized-claim, code-execution, and malformed payloads without OOM, leaks, or panics.",
   "metric": "Requested heap bytes",
-  "solution": "crates/pmetal-hub/src/torch/pickle.rs",
+  "solution": "crates/pmetal-core/src/torch/pickle.rs",
   "inputs": [
     "rust-toolchain.toml",
     "challenges/hub-pickle-arena/check.py",

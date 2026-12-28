@@ -493,7 +493,13 @@ pub(super) fn attn_forward(
         if let (true, Some(mask)) = (lw.use_rope, chunk_mask) {
             queries.sdpa_with_mask(&valid_keys, &valid_values, scale, Some(mask))
         } else {
-            pmetal_runtime::decode::sdpa_causal_like_mlx(&queries, &valid_keys, &valid_values, scale, s)
+            pmetal_runtime::decode::sdpa_causal_like_mlx(
+                &queries,
+                &valid_keys,
+                &valid_values,
+                scale,
+                s,
+            )
         }
     };
 

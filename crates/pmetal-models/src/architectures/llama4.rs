@@ -10,12 +10,12 @@
 //! Variants:
 //! - **Llama 4 Scout**: 109B total params (16 experts), 17B active, 10M context
 //! - **Llama 4 Maverick**: 402B total params (128 experts), 17B active, 1M context
+use pmetal_native_models::llama4_native::route_logits;
 use pmetal_runtime::compat::{
     Array, Dtype, Exception, Module, ModuleParamMut, ModuleParamRef, ModuleParameters, nn, ops,
 };
 use pmetal_runtime::decode::last_token_hidden;
 use pmetal_runtime::impl_module_params;
-use pmetal_native_models::llama4_native::route_logits;
 use pmetal_runtime::native_moe;
 use pmetal_runtime::native_weight::LayerWeight;
 

@@ -1426,7 +1426,13 @@ mod tests {
             assert!(fit.weights_gb > 0.0);
         }
         // Newly supported families carry no refusal note.
-        for supported in ["kimi_k25", "mistral4", "deepseek_v41", "kimi_linear", "qwen3_omni_moe"] {
+        for supported in [
+            "kimi_k25",
+            "mistral4",
+            "deepseek_v41",
+            "kimi_linear",
+            "qwen3_omni_moe",
+        ] {
             let mut cfg = layout.clone();
             cfg["model_type"] = json!(supported);
             assert_eq!(

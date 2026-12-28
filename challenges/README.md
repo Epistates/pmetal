@@ -134,7 +134,7 @@ targets for further micro-optimization.
 | [`dist-zero-layout`](./dist-zero-layout/README.md) | `pmetal-distributed` | `crates/pmetal-distributed/src/zero/layout.rs` | Requested heap bytes (`min`) | `5,701,184` (base `5,957,184`) | Open |
 | [`dist-grad-compress`](./dist-grad-compress/README.md) | `pmetal-distributed` | `crates/pmetal-distributed/src/compress_codec.rs` | Requested heap bytes (`min`) | `221,616` (base `692,088`) | Open |
 | [`dist-mcdma-scheduler`](./dist-mcdma-scheduler/README.md) | `pmetal-distributed` | `crates/pmetal-distributed/src/mcdma/stripe_plan.rs` | `seeds` + `criteria`: `simulated_makespan_us` (`min`), `alloc_bytes` (`min`) | `15,948.5` µs / `412,264` B (base `25,896.8` µs / `417,272` B) | Open |
-| [`hub-pickle-arena`](./hub-pickle-arena/README.md) | `pmetal-hub` | `crates/pmetal-hub/src/torch/pickle.rs` | Requested heap bytes (`min`) | `318,285` (base `2,750,013`) | Open |
+| [`hub-pickle-arena`](./hub-pickle-arena/README.md) | `pmetal-core` | `crates/pmetal-core/src/torch/pickle.rs` | Requested heap bytes (`min`) | `318,285` (base `2,750,013`) | Open |
 | [`hub-select-plan`](./hub-select-plan/README.md) | `pmetal-hub` | `crates/pmetal-hub/src/select_plan.rs` | Requested heap bytes (`min`) | `257,963` (base `2,095,362`) | Open |
 | [`mcp-path-policy`](./mcp-path-policy/README.md) | `pmetal-mcp` | `crates/pmetal-mcp/src/path_check.rs` | Requested heap bytes (`min`) | `325,656` (base `1,477,400`) | Open |
 | [`gui-protected-paths`](./gui-protected-paths/README.md) | `pmetal-gui` | `crates/pmetal-gui/src-tauri/src/path_guard.rs` | Requested heap bytes (`min`) | `25,056` (base `6,284,896`) | Open |

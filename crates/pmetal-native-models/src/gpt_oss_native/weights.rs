@@ -8,10 +8,10 @@
 //! conversions: experts in `mxfp4`, attention, router and embeddings 8-bit
 //! affine); see [`GptOssExperts`].
 
-use pmetal_runtime::InlineArray;
 use crate::native_checkpoint::Checkpoint;
-use pmetal_runtime::native_weight::{EmbeddingWeight, LayerWeight, copy_fresh_arr};
 use crate::{RuntimeError, RuntimeResult};
+use pmetal_runtime::InlineArray;
+use pmetal_runtime::native_weight::{EmbeddingWeight, LayerWeight, copy_fresh_arr};
 
 use super::{AttentionLayerType, GptOssConfig, GptOssExperts};
 

@@ -1,5 +1,5 @@
 //! Minimal offline stub of `pmetal_core` exposing only the error API used by
-//! `crates/pmetal-hub/src/torch/pickle.rs`.
+//! `crates/pmetal-core/src/torch/pickle.rs`.
 
 use std::fmt;
 

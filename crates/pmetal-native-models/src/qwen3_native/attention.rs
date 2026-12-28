@@ -818,7 +818,13 @@ pub(super) fn attn_forward_with_tree_ctx(
         } else if prev > 0 && s >= 128 && head_dim == 256 {
             queries.cached_causal(&valid_keys, &valid_values, scale)
         } else {
-            pmetal_runtime::decode::sdpa_causal_like_mlx(&queries, &valid_keys, &valid_values, scale, s)
+            pmetal_runtime::decode::sdpa_causal_like_mlx(
+                &queries,
+                &valid_keys,
+                &valid_values,
+                scale,
+                s,
+            )
         }
     };
 

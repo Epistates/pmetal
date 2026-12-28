@@ -101,7 +101,9 @@ impl NativeCache {
                 .first()
                 .map(|lw| lw.head_dim as usize)
                 .unwrap_or(128);
-            pmetal_runtime::native_common::kv_cache::build_shared_turboquant_state(head_dim, head_dim, cfg)
+            pmetal_runtime::native_common::kv_cache::build_shared_turboquant_state(
+                head_dim, head_dim, cfg,
+            )
         });
 
         let kv_caches = weights

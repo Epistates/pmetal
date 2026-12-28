@@ -321,7 +321,11 @@ pub fn normalize_text_config(config: &Value) -> RuntimeResult<Value> {
         .and_then(|t| t.get("text_config"))
         .filter(|v| v.is_object())
         .or_else(|| outer.get("text_config").filter(|v| v.is_object()))
-        .or_else(|| thinker.and_then(|_| outer.get("thinker_config")).filter(|v| v.get("hidden_size").is_some()));
+        .or_else(|| {
+            thinker
+                .and_then(|_| outer.get("thinker_config"))
+                .filter(|v| v.get("hidden_size").is_some())
+        });
     let mut text = nested.and_then(Value::as_object).unwrap_or(outer).clone();
     if !text.contains_key("model_type")
         && let Some(mt) = outer.get("model_type")

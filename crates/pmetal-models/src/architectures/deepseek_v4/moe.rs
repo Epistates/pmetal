@@ -9,8 +9,8 @@
 //! - Backed by [`crate::common::switch_mlp::SwitchMlp`] for native grouped
 //!   gather matmuls and SSD/NVMe expert offloading.
 
-use pmetal_runtime::compat::{Array, Buffer, Dtype, Exception, ops, random};
 use pmetal_native_models::deepseek_native::{DeepseekRouting, TopkMethod};
+use pmetal_runtime::compat::{Array, Buffer, Dtype, Exception, ops, random};
 use pmetal_runtime::impl_module_params;
 
 use crate::common::mlp::SwiGluMlp;
@@ -164,7 +164,9 @@ impl DeepSeekV4Router {
         let ids_flat = token_ids
             .reshape(&[n_tokens])
             .as_dtype(Dtype::Int32.as_i32());
-        let raw_eids = table.take_axis(&ids_flat, 0).as_dtype(Dtype::Int32.as_i32());
+        let raw_eids = table
+            .take_axis(&ids_flat, 0)
+            .as_dtype(Dtype::Int32.as_i32());
         let eids = if raw_eids.ndim() == 1 {
             raw_eids.reshape(&[n_tokens, 1])
         } else {
@@ -217,13 +219,15 @@ impl DeepSeekV4Router {
                 &Array::ones_f32(&[n_tokens, kept]),
                 -1,
             );
-            let full_mask = ops::broadcast_to(
-                &g_mask.reshape(&[n_tokens, g, 1]),
-                &[n_tokens, g, epg],
-            )
-            .reshape(&[n_tokens, n_experts]);
+            let full_mask =
+                ops::broadcast_to(&g_mask.reshape(&[n_tokens, g, 1]), &[n_tokens, g, epg])
+                    .reshape(&[n_tokens, n_experts]);
             let neg_inf = Array::scalar_with_dtype(f32::NEG_INFINITY, f32_dt);
-            ops::r#where(&full_mask.greater(&Array::from_f32(0.0)), &sel_scores, &neg_inf)
+            ops::r#where(
+                &full_mask.greater(&Array::from_f32(0.0)),
+                &sel_scores,
+                &neg_inf,
+            )
         } else {
             sel_scores
         };
@@ -258,7 +262,9 @@ impl DeepSeekV4MoE {
         let shared_experts = config
             .n_shared_experts
             .filter(|&n| n > 0)
-            .map(|n| SwiGluMlp::new_dims(config.hidden_size, config.moe_intermediate_size * n, false))
+            .map(|n| {
+                SwiGluMlp::new_dims(config.hidden_size, config.moe_intermediate_size * n, false)
+            })
             .transpose()?;
         Ok(Self {
             gate: DeepSeekV4Router::new(config, layer_idx)?,
@@ -286,11 +292,7 @@ impl DeepSeekV4MoE {
         }
     }
 
-    pub fn forward(
-        &mut self,
-        x: &Array,
-        token_ids: Option<&Array>,
-    ) -> Result<Array, Exception> {
+    pub fn forward(&mut self, x: &Array, token_ids: Option<&Array>) -> Result<Array, Exception> {
         let shape = x.shape().to_vec();
         let hidden = *shape.last().unwrap_or(&0);
         let n_tokens: i32 = shape[..shape.len().saturating_sub(1)].iter().product();

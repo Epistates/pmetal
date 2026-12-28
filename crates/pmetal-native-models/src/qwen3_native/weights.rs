@@ -194,7 +194,8 @@ pub fn apply_kv_preconditioning(weights: &mut NativeWeights) {
     // Generate deterministic orthogonal rotation R [head_dim, head_dim]
     let mut rng =
         rand::rngs::StdRng::seed_from_u64(KV_PRECONDITION_SEED ^ ((head_dim as u64) << 32));
-    let r_data = pmetal_runtime::turboquant::generate_random_orthogonal(head_dim as usize, &mut rng);
+    let r_data =
+        pmetal_runtime::turboquant::generate_random_orthogonal(head_dim as usize, &mut rng);
     let r_f32 = InlineArray::from_f32_slice(&r_data, &[head_dim, head_dim]);
     // Cast rotation to model dtype to avoid f32 promotion cascade through weights
     let r = r_f32.as_dtype(weights.model_dtype);
@@ -254,7 +255,8 @@ pub fn apply_qjl_matrix(weights: &mut NativeWeights) {
     // Use a seed distinct from the Hadamard rotation seed so S is independent of R.
     let qjl_seed = KV_PRECONDITION_SEED ^ 0x514a_4c00; // "QJL\0"
     let mut rng = rand::rngs::StdRng::seed_from_u64(qjl_seed ^ ((head_dim as u64) << 32));
-    let s_data = pmetal_runtime::turboquant::generate_random_projection(head_dim as usize, &mut rng);
+    let s_data =
+        pmetal_runtime::turboquant::generate_random_projection(head_dim as usize, &mut rng);
     let s_f32 = InlineArray::from_f32_slice(&s_data, &[head_dim, head_dim]);
     let s = s_f32.as_dtype(weights.model_dtype);
     // Eval and detach into a fresh Metal buffer.

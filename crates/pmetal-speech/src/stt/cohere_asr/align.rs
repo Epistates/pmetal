@@ -87,9 +87,7 @@ pub(crate) fn is_chinese_or_japanese_script(text: &str) -> bool {
 /// NFKC normalization followed by full Unicode case-folding
 /// (`unicodedata.normalize("NFKC", s).casefold()`).
 pub(crate) fn nfkc_casefold(s: &str) -> String {
-    let nfkc = NFKC
-        .normalize(s)
-        .unwrap_or(std::borrow::Cow::Borrowed(s));
+    let nfkc = NFKC.normalize(s).unwrap_or(std::borrow::Cow::Borrowed(s));
     let mut out = String::with_capacity(nfkc.len());
     for ch in nfkc.chars() {
         match ch {
@@ -240,9 +238,9 @@ pub(crate) fn map_to_ctc_labels(
             .encode(folded.as_str(), &EncodeOptions::no_specials())
             .wait()
             .map_err(|e| SpeechError::Tokenizer(format!("alignment encode failed: {e}")))?;
-        let enc = encodings
-            .pop()
-            .ok_or_else(|| SpeechError::Tokenizer("alignment encode returned no encoding".into()))?;
+        let enc = encodings.pop().ok_or_else(|| {
+            SpeechError::Tokenizer("alignment encode returned no encoding".into())
+        })?;
         let labels: Vec<usize> = enc
             .ids()
             .iter()

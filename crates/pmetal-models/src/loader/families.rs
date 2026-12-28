@@ -304,7 +304,8 @@ pub(crate) fn read_gemma4_checkpoint_with(
     let drop_base_ple_embed = stream_ple_from_disk || ple_model_dir.is_some();
     let (mut weights, mut packed) =
         super::load_weights_keeping_packed_filtered(model_dir, paths.as_deref(), |key| {
-            let Some(norm) = pmetal_native_models::gemma4_native::normalize_checkpoint_key(key) else {
+            let Some(norm) = pmetal_native_models::gemma4_native::normalize_checkpoint_key(key)
+            else {
                 return true;
             };
             if drop_base_ple_embed && norm.starts_with("model.embed_tokens_per_layer.") {
@@ -334,7 +335,9 @@ pub(crate) fn read_gemma4_checkpoint_with(
         let normalize_map = |map: HashMap<String, Array>| -> HashMap<String, Array> {
             let mut out = HashMap::with_capacity(map.len());
             for (k, v) in map {
-                if let Some(norm) = pmetal_native_models::gemma4_native::normalize_checkpoint_key(&k) {
+                if let Some(norm) =
+                    pmetal_native_models::gemma4_native::normalize_checkpoint_key(&k)
+                {
                     out.insert(norm, v);
                 }
             }

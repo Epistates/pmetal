@@ -1,8 +1,8 @@
 //! Configuration for Kimi-Linear (`kimi_linear`) and Kimi-K3 (`kimi_k3`, `kimi_k31`)
 //! hybrid KDA + MLA + MoE models (with optional Block AttnRes and MoonViT).
 
-use pmetal_runtime::compat::Exception;
 use pmetal_native_models::deepseek_native::{ScoringFunc, TopkMethod};
+use pmetal_runtime::compat::Exception;
 use serde::{Deserialize, Serialize};
 
 use crate::architectures::deepseek::DeepSeekConfig;
@@ -385,9 +385,7 @@ impl KimiLinearConfig {
                 return lac.full_attn_layers.contains(&(layer_idx + 1));
             }
             if !lac.kda_layers.is_empty() {
-                let one_indexed = lac
-                    .kda_layers
-                    .contains(&(self.num_hidden_layers as usize));
+                let one_indexed = lac.kda_layers.contains(&(self.num_hidden_layers as usize));
                 let needle = if one_indexed {
                     layer_idx + 1
                 } else {

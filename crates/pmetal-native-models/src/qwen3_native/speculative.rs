@@ -10,8 +10,8 @@
 //! state-only form of the recurrence the verify ran (no queries, no outputs),
 //! and the convolution state is the last inputs of the kept prefix.
 
-use pmetal_runtime::InlineArray;
 use crate::{RuntimeError, RuntimeResult};
+use pmetal_runtime::InlineArray;
 
 use super::cache::NativeCache;
 use super::forward::rollback_cache;
@@ -170,8 +170,8 @@ pub fn commit_tree_gdn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pmetal_runtime::compat::Dtype;
     use crate::qwen3_native::cache::{GdnCache, KvLayerCache};
+    use pmetal_runtime::compat::Dtype;
 
     fn empty_cache(rope_offset: i32) -> NativeCache {
         NativeCache {

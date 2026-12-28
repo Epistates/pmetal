@@ -949,9 +949,10 @@ impl Qwen3MoE {
         cache: Option<&mut KVCache>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
-        let tower = self.vision_tower.clone().ok_or_else(|| {
-            Exception::custom("Qwen3MoE: no vision_tower attached")
-        })?;
+        let tower = self
+            .vision_tower
+            .clone()
+            .ok_or_else(|| Exception::custom("Qwen3MoE: no vision_tower attached"))?;
         let vision_feats = tower.forward(pixel_values, grids)?;
         let text_embeds = self.model.embed_tokens.forward(input_ids);
         let merged = super::llama4_vision::merge_image_features(

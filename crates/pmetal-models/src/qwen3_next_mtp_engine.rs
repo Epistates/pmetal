@@ -11,12 +11,12 @@ use pmetal_cache::{
     kv_cache::{GdnVerifyInputs, KVCache, MambaCache, MambaSnapshot},
     speculative::SpecCapture,
 };
+use pmetal_native_models::qwen3_native::{self, GdnReplay, NativeCache, NativeWeights};
 use pmetal_runtime::compat::{
     Array, Exception,
     ops::{concatenate_axis, slice_axis},
 };
 use pmetal_runtime::decode::{last_token_hidden, last_token_logits, prompt_tokens_to_input};
-use pmetal_native_models::qwen3_native::{self, GdnReplay, NativeCache, NativeWeights};
 
 use crate::{
     architectures::{

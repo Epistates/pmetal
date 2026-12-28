@@ -14,10 +14,10 @@
 //! * the stacked per-projection layout of a Linear (`experts.{gate,up,down}_proj.weight`,
 //!   `[E, out, in]`), dense or packed, which is what MLX conversions ship.
 
-use pmetal_runtime::InlineArray;
 use crate::native_checkpoint::Checkpoint;
-use pmetal_runtime::native_weight::{EmbeddingWeight, LayerWeight, copy_fresh_arr};
 use crate::{RuntimeError, RuntimeResult};
+use pmetal_runtime::InlineArray;
+use pmetal_runtime::native_weight::{EmbeddingWeight, LayerWeight, copy_fresh_arr};
 
 use super::Llama4Config;
 

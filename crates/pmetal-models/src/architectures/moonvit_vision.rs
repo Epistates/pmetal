@@ -467,10 +467,11 @@ impl_module_params!(MoonViTPatchEmbed; proj, pos_emb);
 
 impl MoonViTPatchEmbed {
     pub fn new(config: &MoonViTConfig) -> Result<Self, Exception> {
-        let proj = nn::Conv2dBuilder::new(config.in_channels, config.hidden_size, config.patch_size)
-            .stride(config.patch_size)
-            .bias(true)
-            .build()?;
+        let proj =
+            nn::Conv2dBuilder::new(config.in_channels, config.hidden_size, config.patch_size)
+                .stride(config.patch_size)
+                .bias(true)
+                .build()?;
         let pos_emb = MoonViTLearned2DPosEmbed::new(config)?;
         Ok(Self {
             proj,
@@ -803,7 +804,12 @@ impl MoonViTVisionModel {
         }
         for (i, block) in self.encoder.blocks.iter_mut().enumerate() {
             let bp = format!("{prefix}.encoder.blocks.{i}");
-            load_layer_norm(&mut block.norm0, weights, &format!("{bp}.norm0"), &mut report);
+            load_layer_norm(
+                &mut block.norm0,
+                weights,
+                &format!("{bp}.norm0"),
+                &mut report,
+            );
             load_linear(
                 &mut block.self_attn.wqkv,
                 weights,
@@ -816,9 +822,24 @@ impl MoonViTVisionModel {
                 &format!("{bp}.self_attn.wo"),
                 &mut report,
             );
-            load_layer_norm(&mut block.norm1, weights, &format!("{bp}.norm1"), &mut report);
-            load_linear(&mut block.mlp.fc0, weights, &format!("{bp}.mlp.fc0"), &mut report);
-            load_linear(&mut block.mlp.fc1, weights, &format!("{bp}.mlp.fc1"), &mut report);
+            load_layer_norm(
+                &mut block.norm1,
+                weights,
+                &format!("{bp}.norm1"),
+                &mut report,
+            );
+            load_linear(
+                &mut block.mlp.fc0,
+                weights,
+                &format!("{bp}.mlp.fc0"),
+                &mut report,
+            );
+            load_linear(
+                &mut block.mlp.fc1,
+                weights,
+                &format!("{bp}.mlp.fc1"),
+                &mut report,
+            );
         }
         load_layer_norm(
             &mut self.encoder.final_layernorm,
@@ -951,7 +972,9 @@ impl MoonViTProjector {
                 || weights.contains_key(&format!("{p}.proj.0.weight"))
         })
         .ok_or_else(|| {
-            Exception::custom("MoonViTProjector: missing mm_projector / multi_modal_projector weights")
+            Exception::custom(
+                "MoonViTProjector: missing mm_projector / multi_modal_projector weights",
+            )
         })?;
         let mut report = LoadReport::default();
         load_layer_norm(
@@ -1094,12 +1117,8 @@ mod tests {
         let img_b1 = random::normal(&[1, 3, 16, 8], Dtype::Float32);
         let img_b2 = img_b1.multiply(&Array::from_f32(-3.0));
 
-        let (out1, _) = tower
-            .forward_images(&[img_a.clone(), img_b1])
-            .unwrap();
-        let (out2, _) = tower
-            .forward_images(&[img_a.clone(), img_b2])
-            .unwrap();
+        let (out1, _) = tower.forward_images(&[img_a.clone(), img_b1]).unwrap();
+        let (out2, _) = tower.forward_images(&[img_a.clone(), img_b2]).unwrap();
         let (solo_a, _) = tower.forward_images(&[img_a]).unwrap();
 
         assert!(
@@ -1143,9 +1162,15 @@ mod tests {
 
     #[test]
     fn test_moonvit_key_sanitizer_and_config_json() {
-        assert_eq!(sanitize_moonvit_key("vision_tower.patch_embed.proj.weight"), None);
+        assert_eq!(
+            sanitize_moonvit_key("vision_tower.patch_embed.proj.weight"),
+            None
+        );
         assert_eq!(sanitize_moonvit_key("mm_projector.linear_1.weight"), None);
-        assert_eq!(sanitize_moonvit_key("multi_modal_projector.linear_1.weight"), None);
+        assert_eq!(
+            sanitize_moonvit_key("multi_modal_projector.linear_1.weight"),
+            None
+        );
         assert_eq!(
             sanitize_moonvit_key("language_model.model.layers.0.self_attn.o_proj.weight"),
             Some("model.layers.0.self_attn.o_proj.weight".to_string())

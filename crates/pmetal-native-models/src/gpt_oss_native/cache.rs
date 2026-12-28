@@ -155,7 +155,9 @@ impl NativeCache {
                     None
                 } else {
                     tq_state.as_ref().map(|state| {
-                        pmetal_runtime::native_common::kv_cache::new_turboquant_layer_cache(config, state)
+                        pmetal_runtime::native_common::kv_cache::new_turboquant_layer_cache(
+                            config, state,
+                        )
                     })
                 },
             })

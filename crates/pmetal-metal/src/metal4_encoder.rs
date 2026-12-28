@@ -110,10 +110,7 @@ impl Metal4CommandContext {
             .ok_or(MetalError::CommandQueueCreation)?;
 
         let staging_buffer = device
-            .newBufferWithLength_options(
-                STAGING_RING_BYTES,
-                MTLResourceOptions::StorageModeShared,
-            )
+            .newBufferWithLength_options(STAGING_RING_BYTES, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| MetalError::BufferCreation {
                 size: STAGING_RING_BYTES,
                 reason: "Metal4CommandContext parameter staging ring".to_string(),
@@ -132,8 +129,7 @@ impl Metal4CommandContext {
                 let Some(queue) = queue else {
                     return Ok(None);
                 };
-                let allocator: Option<Retained<AnyObject>> =
-                    msg_send![device, newCommandAllocator];
+                let allocator: Option<Retained<AnyObject>> = msg_send![device, newCommandAllocator];
                 let Some(allocator) = allocator else {
                     return Ok(None);
                 };
@@ -189,7 +185,8 @@ impl Metal4CommandContext {
             objc2::rc::autoreleasepool(|_| {
                 // SAFETY: selector verified with `respondsToSelector:`.
                 unsafe {
-                    let has_add: Bool = msg_send![&*queue, respondsToSelector: sel!(addResidencySet:)];
+                    let has_add: Bool =
+                        msg_send![&*queue, respondsToSelector: sel!(addResidencySet:)];
                     if has_add.as_bool() {
                         let _: () = msg_send![&*queue, addResidencySet: &**set];
                     }
@@ -244,8 +241,7 @@ impl Metal4CommandContext {
                     beginCommandBufferWithAllocator: &*self.allocator
                 ];
                 if let Some(ref set) = self.residency_set {
-                    let has_use: Bool =
-                        msg_send![&*self.command_buffer, respondsToSelector: sel!(useResidencySet:)];
+                    let has_use: Bool = msg_send![&*self.command_buffer, respondsToSelector: sel!(useResidencySet:)];
                     if has_use.as_bool() {
                         let _: () = msg_send![&*self.command_buffer, useResidencySet: &**set];
                     }
@@ -265,8 +261,7 @@ impl Metal4CommandContext {
                 let enc: Option<Retained<AnyObject>> =
                     msg_send![&*self.command_buffer, computeCommandEncoder];
                 let enc = enc.ok_or(MetalError::EncoderCreation)?;
-                let has_table: Bool =
-                    msg_send![&*enc, respondsToSelector: sel!(setArgumentTable:)];
+                let has_table: Bool = msg_send![&*enc, respondsToSelector: sel!(setArgumentTable:)];
                 if has_table.as_bool() {
                     let _: () = msg_send![&*enc, setArgumentTable: &*self.argument_table];
                 }

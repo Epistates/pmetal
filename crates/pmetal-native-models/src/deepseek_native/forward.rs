@@ -1,10 +1,10 @@
 //! Full-model forward step + prefill/prime/generate wrappers.
 
-use pmetal_runtime::InlineArray;
 use crate::generate::{
     clear_after_eval_and_detach, generate_pipelined, project_lm_head, run_benchmark_trial,
     try_generate_pipelined,
 };
+use pmetal_runtime::InlineArray;
 
 use super::attention::mla_forward;
 use super::cache::NativeCache;

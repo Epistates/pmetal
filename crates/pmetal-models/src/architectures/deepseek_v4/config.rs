@@ -10,8 +10,8 @@
 //!   sharing (`kv_shared_source_layer`), `sqrtsoftplus` expert scoring,
 //!   hashed n-gram Engram tables, `hash_moe` bootstrap routing, and MTP.
 
-use pmetal_runtime::compat::Exception;
 use pmetal_native_models::deepseek_native::{ScoringFunc, TopkMethod};
+use pmetal_runtime::compat::Exception;
 use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
 use serde::{Deserialize, Serialize};
 
@@ -590,7 +590,11 @@ impl DeepSeekV4Config {
     }
 
     /// Build the interleaved rotary embedding for `dims` rotary dimensions.
-    pub fn rotary_with_dims(&self, dims: i32, traditional: bool) -> Result<RotaryEmbedding, Exception> {
+    pub fn rotary_with_dims(
+        &self,
+        dims: i32,
+        traditional: bool,
+    ) -> Result<RotaryEmbedding, Exception> {
         let dims = dims.max(2);
         rotary_embedding(
             &self.model_type,
