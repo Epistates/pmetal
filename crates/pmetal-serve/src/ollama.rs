@@ -632,6 +632,7 @@ pub async fn chat(
         &prepared.prompt,
         &prepared.params,
         Some(&tool_plan),
+        false,
     )?;
     let started = Instant::now();
 
@@ -749,7 +750,7 @@ pub async fn generate_text(
     let cache_why_slot = prepared.prompt.attach_cache_why();
     let prompt_tokens = prepared.prompt.input_ids.len();
     let event_stream =
-        generate::start_choice(&state, &engine, &prepared.prompt, &prepared.params, None)?;
+        generate::start_choice(&state, &engine, &prepared.prompt, &prepared.params, None, false)?;
     let started = Instant::now();
 
     if !req.stream {
@@ -831,6 +832,7 @@ fn async_stream_ndjson(
         Some(meta.permit),
         meta.app_state,
         meta.cache_why_slot,
+        std::collections::HashMap::<usize, (String, String)>::new(),
         false,
     );
     futures::stream::unfold(
@@ -843,6 +845,7 @@ fn async_stream_ndjson(
             permit,
             app_state,
             cache_why_slot,
+            mut in_flight_calls,
             done,
         )| async move {
             if done {
@@ -879,6 +882,46 @@ fn async_stream_ndjson(
                         }))
                     }
                     (
+                        OllamaStreamMode::Chat,
+                        ChoiceEvent::Piece(Piece::ToolCallStart { index, name }),
+                    ) => {
+                        in_flight_calls.insert(index, (name, String::new()));
+                        continue;
+                    }
+                    (
+                        OllamaStreamMode::Chat,
+                        ChoiceEvent::Piece(Piece::ToolCallArgDelta { index, delta }),
+                    ) => {
+                        if let Some((_, args)) = in_flight_calls.get_mut(&index) {
+                            args.push_str(&delta);
+                        }
+                        continue;
+                    }
+                    (
+                        OllamaStreamMode::Chat,
+                        ChoiceEvent::Piece(Piece::ToolCallEnd { index }),
+                    ) => {
+                        let Some((name, arguments)) = in_flight_calls.remove(&index) else {
+                            continue;
+                        };
+                        let arguments = if arguments.is_empty() {
+                            "{}".to_string()
+                        } else {
+                            arguments
+                        };
+                        let call = crate::tools::ParsedCall { name, arguments };
+                        ndjson_line(&json!({
+                            "model": model,
+                            "created_at": Utc::now().to_rfc3339(),
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": format_tool_calls(&[call]),
+                            },
+                            "done": false,
+                        }))
+                    }
+                    (
                         OllamaStreamMode::Generate,
                         ChoiceEvent::Piece(Piece::Reasoning(thinking)),
                     ) => ndjson_line(&json!({
@@ -897,7 +940,15 @@ fn async_stream_ndjson(
                         "response": text,
                         "done": false,
                     })),
-                    (OllamaStreamMode::Generate, ChoiceEvent::Piece(Piece::ToolCall(_)))
+                    (
+                        OllamaStreamMode::Generate,
+                        ChoiceEvent::Piece(
+                            Piece::ToolCall(_)
+                            | Piece::ToolCallStart { .. }
+                            | Piece::ToolCallArgDelta { .. }
+                            | Piece::ToolCallEnd { .. },
+                        ),
+                    )
                     | (_, ChoiceEvent::PromptLogprobs(_)) => continue,
                     (mode, ChoiceEvent::Done(fin)) => {
                         drop(permit);
@@ -935,6 +986,7 @@ fn async_stream_ndjson(
                                 None,
                                 app_state,
                                 cache_why_slot,
+                                in_flight_calls,
                                 true,
                             ),
                         ));
@@ -968,6 +1020,7 @@ fn async_stream_ndjson(
                                 None,
                                 app_state,
                                 cache_why_slot,
+                                in_flight_calls,
                                 true,
                             ),
                         ));
@@ -983,6 +1036,7 @@ fn async_stream_ndjson(
                         permit,
                         app_state,
                         cache_why_slot,
+                        in_flight_calls,
                         false,
                     ),
                 ));
