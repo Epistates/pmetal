@@ -264,7 +264,6 @@ fn redact_url_userinfo(input: Cow<'_, str>) -> Cow<'_, str> {
 ///
 /// Prefixes can be shown immediately. Only the first seven characters
 /// following a prefix have to wait for the credential length decision.
-#[derive(Default)]
 pub struct Redactor {
     matched: Option<usize>,
     matched_tab: bool,
@@ -281,6 +280,37 @@ pub struct Redactor {
     /// without touching prose like `"the Bearer was here"`.
     tail: [u8; 16],
     tail_len: usize,
+    /// Stateful tracking for multi-line PEM private key blocks streamed across
+    /// arbitrary chunk or line boundaries.
+    in_pem_block: bool,
+    pem_hdr: [u8; 64],
+    pem_hdr_len: usize,
+    pem_end_pos: u8,
+    pem_key_pos: u8,
+}
+
+impl Default for Redactor {
+    fn default() -> Self {
+        Self {
+            matched: None,
+            matched_tab: false,
+            matched_auth_header: false,
+            partial: [0u8; MAX_PREFIX_LEN],
+            partial_len: 0,
+            partial_word_start: false,
+            word: false,
+            pending: [0u8; 8],
+            pending_len: 0,
+            hiding: false,
+            tail: [0u8; 16],
+            tail_len: 0,
+            in_pem_block: false,
+            pem_hdr: [0u8; 64],
+            pem_hdr_len: 0,
+            pem_end_pos: 0,
+            pem_key_pos: 0,
+        }
+    }
 }
 
 impl Redactor {
@@ -394,8 +424,54 @@ impl Redactor {
     }
 
     fn push_with(&mut self, text: &str, mut emit: impl FnMut(&str), changed: &mut bool) {
+        const PEM_BEGIN: &[u8] = b"-----BEGIN ";
+        const PEM_KEY_MARK: &[u8] = b"PRIVATE KEY-----";
+        const PEM_END_PREFIX: &[u8] = b"-----END ";
+
         let mut flush_start = 0usize;
         for (idx, c) in text.char_indices() {
+            if self.in_pem_block {
+                if flush_start < idx {
+                    emit(&text[flush_start..idx]);
+                }
+                flush_start = idx + c.len_utf8();
+                if c.is_ascii() {
+                    let b = c as u8;
+                    if self.pem_end_pos < PEM_END_PREFIX.len() as u8 {
+                        let expected = PEM_END_PREFIX[self.pem_end_pos as usize];
+                        if b == expected {
+                            self.pem_end_pos += 1;
+                        } else if self.pem_end_pos >= 5 && b == b'-' {
+                            self.pem_end_pos = 5;
+                        } else if b == b'-' {
+                            self.pem_end_pos = 1;
+                        } else {
+                            self.pem_end_pos = 0;
+                        }
+                    } else if b == b'\n' {
+                        self.pem_end_pos = 0;
+                        self.pem_key_pos = 0;
+                    } else {
+                        let expected = PEM_KEY_MARK[self.pem_key_pos as usize];
+                        if b == expected {
+                            self.pem_key_pos += 1;
+                            if self.pem_key_pos as usize == PEM_KEY_MARK.len() {
+                                self.in_pem_block = false;
+                                self.pem_end_pos = 0;
+                                self.pem_key_pos = 0;
+                                self.word = false;
+                            }
+                        } else {
+                            self.pem_key_pos = u8::from(b == b'P');
+                        }
+                    }
+                } else {
+                    self.pem_end_pos = 0;
+                    self.pem_key_pos = 0;
+                }
+                continue;
+            }
+
             if let Some(prefix_idx) = self.matched {
                 if flush_start < idx {
                     emit(&text[flush_start..idx]);
@@ -440,6 +516,78 @@ impl Redactor {
                 flush_start = idx;
             }
 
+            if self.pem_hdr_len > 0 || (c == '-' && self.partial_len == 0) {
+                let b_opt = c.is_ascii().then_some(c as u8);
+                if let Some(b) = b_opt {
+                    if self.pem_hdr_len < PEM_BEGIN.len() {
+                        if b == PEM_BEGIN[self.pem_hdr_len] {
+                            if flush_start < idx {
+                                emit(&text[flush_start..idx]);
+                            }
+                            flush_start = idx + c.len_utf8();
+                            self.pem_hdr[self.pem_hdr_len] = b;
+                            self.pem_hdr_len += 1;
+                            self.word = false;
+                            self.push_tail(c);
+                            continue;
+                        }
+                        if self.pem_hdr_len > 0 {
+                            if let Ok(s) = std::str::from_utf8(&self.pem_hdr[..self.pem_hdr_len]) {
+                                emit(s);
+                            }
+                            self.pem_hdr_len = 0;
+                            flush_start = idx;
+                            if b == b'-' {
+                                self.pem_hdr[0] = b'-';
+                                self.pem_hdr_len = 1;
+                                flush_start = idx + c.len_utf8();
+                                self.word = false;
+                                self.push_tail(c);
+                                continue;
+                            }
+                        }
+                    } else if b != b'\n' && self.pem_hdr_len < self.pem_hdr.len() {
+                        if flush_start < idx {
+                            emit(&text[flush_start..idx]);
+                        }
+                        flush_start = idx + c.len_utf8();
+                        self.pem_hdr[self.pem_hdr_len] = b;
+                        self.pem_hdr_len += 1;
+                        if self.pem_hdr[..self.pem_hdr_len].ends_with(PEM_KEY_MARK) {
+                            emit("[REDACTED PEM PRIVATE KEY]");
+                            *changed = true;
+                            self.in_pem_block = true;
+                            self.pem_hdr_len = 0;
+                            self.pem_end_pos = 0;
+                            self.pem_key_pos = 0;
+                            self.word = false;
+                            self.push_tail(c);
+                        }
+                        continue;
+                    } else {
+                        if let Ok(s) = std::str::from_utf8(&self.pem_hdr[..self.pem_hdr_len]) {
+                            emit(s);
+                        }
+                        self.pem_hdr_len = 0;
+                        flush_start = idx;
+                        if b == b'-' {
+                            self.pem_hdr[0] = b'-';
+                            self.pem_hdr_len = 1;
+                            flush_start = idx + c.len_utf8();
+                            self.word = false;
+                            self.push_tail(c);
+                            continue;
+                        }
+                    }
+                } else if self.pem_hdr_len > 0 {
+                    if let Ok(s) = std::str::from_utf8(&self.pem_hdr[..self.pem_hdr_len]) {
+                        emit(s);
+                    }
+                    self.pem_hdr_len = 0;
+                    flush_start = idx;
+                }
+            }
+
             self.advance_partial(c);
             self.word = c.is_ascii_alphanumeric();
             self.push_tail(c);
@@ -451,6 +599,13 @@ impl Redactor {
 
     fn finish_with(&mut self, mut emit: impl FnMut(&str), changed: &mut bool) {
         self.flush_pending(&mut emit, changed);
+        if !self.in_pem_block
+            && self.pem_hdr_len > 0
+            && let Ok(s) = std::str::from_utf8(&self.pem_hdr[..self.pem_hdr_len])
+        {
+            emit(s);
+        }
+        self.pem_hdr_len = 0;
     }
 
     /// Flush any buffered tail once the input stream ends.
@@ -806,5 +961,45 @@ mod tests {
         assert!(shown.contains("--bos-token-id 151643"), "{shown}");
         assert!(shown.contains("--pad-token-id 151644"), "{shown}");
         assert!(shown.contains("--model m"), "{shown}");
+    }
+
+    #[test]
+    fn streaming_redactor_redacts_multiline_pem_private_key_line_by_line() {
+        let lines = [
+            "prefix line\n",
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\n",
+            "secondBase64BodyLineThatMustNeverLeak1234567890\n",
+            "-----END RSA PRIVATE KEY-----\n",
+            "suffix line\n",
+        ];
+        let expected = "prefix line\n[REDACTED PEM PRIVATE KEY]\nsuffix line\n";
+
+        let mut redactor = Redactor::default();
+        let mut out = String::new();
+        for line in lines {
+            redactor.push(line, &mut out);
+        }
+        out.push_str(&redactor.finish());
+        assert_eq!(out, expected);
+
+        // Also verify character-by-character streaming across header/footer boundaries.
+        let full = lines.concat();
+        let mut redactor = Redactor::default();
+        let mut out = String::new();
+        for c in full.chars() {
+            let mut buf = [0u8; 4];
+            redactor.push(c.encode_utf8(&mut buf), &mut out);
+        }
+        out.push_str(&redactor.finish());
+        assert_eq!(out, expected);
+
+        // Non-private-key PEM blocks (e.g. certificates) pass through intact.
+        let cert = "-----BEGIN CERTIFICATE-----\nMIIBIjAN\n-----END CERTIFICATE-----\n";
+        let mut redactor = Redactor::default();
+        let mut out = String::new();
+        redactor.push(cert, &mut out);
+        out.push_str(&redactor.finish());
+        assert_eq!(out, cert);
     }
 }

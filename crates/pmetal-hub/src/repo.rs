@@ -277,6 +277,31 @@ impl RepoHandle {
         max_workers: Option<usize>,
         progress: Option<Progress>,
     ) -> Result<(PathBuf, InProgress)> {
+        self.download_snapshot_inner(commit, paths, max_workers, progress, false)
+            .await
+    }
+
+    /// Like [`Self::download_snapshot`], for single-file additions into a
+    /// snapshot without poisoning an already-complete cached snapshot.
+    pub(crate) async fn download_snapshot_additive(
+        &self,
+        commit: &str,
+        paths: &[String],
+        max_workers: Option<usize>,
+        progress: Option<Progress>,
+    ) -> Result<(PathBuf, InProgress)> {
+        self.download_snapshot_inner(commit, paths, max_workers, progress, true)
+            .await
+    }
+
+    async fn download_snapshot_inner(
+        &self,
+        commit: &str,
+        paths: &[String],
+        max_workers: Option<usize>,
+        progress: Option<Progress>,
+        additive: bool,
+    ) -> Result<(PathBuf, InProgress)> {
         for p in paths {
             if !crate::select::is_safe_relative_path(p) {
                 return Err(PMetalError::InvalidArgument(format!(
@@ -287,7 +312,11 @@ impl RepoHandle {
         let patterns: Vec<String> = paths.iter().map(|p| exact_glob(p)).collect();
         let cache_root = on_repo!(self, r => r.client().cache_dir().to_path_buf());
         let snapshot = snapshot_dir(&cache_root, &self.folder(), commit);
-        let mark = InProgress::begin_async(&snapshot).await?;
+        let mark = if additive {
+            InProgress::begin_additive_async(&snapshot).await?
+        } else {
+            InProgress::begin_async(&snapshot).await?
+        };
         let downloaded = on_repo!(self, r => r
             .snapshot_download()
             .revision(commit.to_owned())

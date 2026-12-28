@@ -373,12 +373,87 @@ impl Drop for Inner {
     }
 }
 
+/// Resolve a potentially non-existent path lexically on top of the canonical
+/// form of its deepest existing ancestor, so confinement can be checked before
+/// calling `create_dir_all`.
+fn resolve_with_existing_prefix(path: &Path) -> Result<PathBuf, Error> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| Error::Io(format!("cannot read current dir: {e}")))?
+            .join(path)
+    };
+    let mut existing = abs.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name);
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut resolved = existing
+        .canonicalize()
+        .map_err(|e| Error::Io(format!("cannot resolve {}: {e}", path.display())))?;
+    for part in tail.into_iter().rev() {
+        if part == ".." {
+            if !resolved.pop() {
+                return Err(Error::Io(format!(
+                    "invalid log file path {}",
+                    path.display()
+                )));
+            }
+        } else if part != "." {
+            resolved.push(part);
+        }
+    }
+    Ok(resolved)
+}
+
 /// Confine and truncate a `metrics_file` / `events_file` safely:
 /// - Refuse symlinks (`O_NOFOLLOW`) so a symlink cannot clobber an external file.
-/// - When `output` is specified, require the target file to live inside `output`.
+/// - When `output` is specified, require the target file to live inside `output`
+///   BEFORE calling `create_dir_all` on its parent.
 /// - When `output` is unset, refuse to truncate an existing regular file unless
 ///   its extension is `.jsonl`.
 fn prepare_log_file(file: &Path, output: Option<&Path>) -> Result<(), Error> {
+    if file.components().any(|c| matches!(c, std::path::Component::ParentDir)) && output.is_some() {
+        return Err(Error::Io(format!(
+            "refusing log file path {} containing '..' traversal",
+            file.display()
+        )));
+    }
+    let out_canon = if let Some(out) = output {
+        let canon = if out.exists() {
+            out.canonicalize()
+                .map_err(|e| Error::Io(format!("cannot resolve {}: {e}", out.display())))?
+        } else {
+            resolve_with_existing_prefix(out)?
+        };
+        let pre_resolved = resolve_with_existing_prefix(file)?;
+        if !pre_resolved.starts_with(&canon) {
+            return Err(Error::Io(format!(
+                "refusing to truncate log file {} outside job output directory {}",
+                file.display(),
+                out.display()
+            )));
+        }
+        if !out.exists() {
+            std::fs::create_dir_all(out)
+                .map_err(|e| Error::Io(format!("cannot create {}: {e}", out.display())))?;
+        }
+        Some(
+            out.canonicalize()
+                .map_err(|e| Error::Io(format!("cannot resolve {}: {e}", out.display())))?,
+        )
+    } else {
+        None
+    };
+
     let parent = file.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
         std::fs::create_dir_all(parent)
@@ -393,21 +468,12 @@ fn prepare_log_file(file: &Path, output: Option<&Path>) -> Result<(), Error> {
         .ok_or_else(|| Error::Io(format!("invalid log file path {}", file.display())))?;
     let resolved = canon_parent.join(file_name);
 
-    if let Some(out) = output {
-        let out_canon = if out.exists() {
-            out.canonicalize()
-                .map_err(|e| Error::Io(format!("cannot resolve {}: {e}", out.display())))?
-        } else {
-            std::fs::create_dir_all(out)
-                .map_err(|e| Error::Io(format!("cannot create {}: {e}", out.display())))?;
-            out.canonicalize()
-                .map_err(|e| Error::Io(format!("cannot resolve {}: {e}", out.display())))?
-        };
+    if let Some(out_canon) = out_canon {
         if !resolved.starts_with(&out_canon) {
             return Err(Error::Io(format!(
                 "refusing to truncate log file {} outside job output directory {}",
                 file.display(),
-                out.display()
+                out_canon.display()
             )));
         }
     } else if file.exists() && file.extension().and_then(|s| s.to_str()) != Some("jsonl") {
@@ -955,6 +1021,7 @@ fn process_start_matches(pid: u32, recorded_start: DateTime<Utc>) -> bool {
     let Ok(out) = std::process::Command::new("ps")
         .args(["-o", "lstart=", "-p", &pid.to_string()])
         .env("LC_ALL", "C")
+        .env("TZ", "UTC")
         .output()
     else {
         return false;
@@ -967,14 +1034,13 @@ fn process_start_matches(pid: u32, recorded_start: DateTime<Utc>) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    // `ps -o lstart=` format under LC_ALL=C: "Mon Dec 28 15:37:32 2026"
+    // `ps -o lstart=` format under LC_ALL=C and TZ=UTC: "Mon Dec 28 15:37:32 2026"
     let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, "%a %b %e %H:%M:%S %Y") else {
         return false;
     };
     let ps_utc = naive.and_utc();
-    // Allow generous tolerance for local-vs-UTC formatting differences only if
-    // exact UTC matches within 10 s; never signal a process started well after
-    // or before the recorded start timestamp.
+    // Exact UTC match within 10 s tolerance; never signal a process started well
+    // after or before the recorded start timestamp.
     (ps_utc - recorded_start).num_seconds().abs() <= 10
 }
 
