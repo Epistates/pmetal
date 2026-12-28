@@ -1106,3 +1106,117 @@ fn fused_vs_serial_granite_multi_step() {
         );
     }
 }
+
+/// Helper for compressed KV-cache ragged continuous-batching parity tests.
+///
+/// Uses `head_dim = 64` so both affine (`group_size = 32` / `64`) and
+/// TurboQuant (requires power-of-two `head_dim >= 32`) run through the full
+/// `LlamaForCausalLM` fused batched attention path.
+fn assert_compressed_ragged_parity(label: &str, cache_cfg: KVCacheConfig, tol: f32) {
+    let config = LlamaConfig {
+        vocab_size: 64,
+        hidden_size: 128,
+        intermediate_size: 256,
+        num_hidden_layers: 2,
+        num_attention_heads: 2,
+        num_key_value_heads: Some(2),
+        head_dim: Some(64),
+        max_position_embeddings: 128,
+        rms_norm_eps: 1e-5,
+        rope_theta: 10000.0,
+        rope_scaling: None,
+        hidden_act: "silu".to_string(),
+        tie_word_embeddings: true,
+        ..Default::default()
+    };
+    let mut model = LlamaForCausalLM::new(config.clone()).unwrap();
+    let v = config.vocab_size as usize;
+
+    // Ragged prompt lengths across non-contiguous, unsorted batch slots.
+    let prompts: [&[i32]; 3] = [
+        &[3, 5, 7, 11, 13, 17, 19],
+        &[2, 4, 6],
+        &[
+            1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39,
+        ],
+    ];
+    let slots = [2usize, 0, 3];
+
+    let mut fused = FusedBatchKVCache::new(cache_cfg.clone(), 4).unwrap();
+    let mut serials = Vec::with_capacity(prompts.len());
+    for (prompt, &slot) in prompts.iter().zip(&slots) {
+        let mut sc = KVCache::new(cache_cfg.clone());
+        let ids = Array::from_i32_slice(prompt).reshape(&[1, prompt.len() as i32]);
+        model
+            .forward_with_cache(&ids, None, Some(&mut sc))
+            .unwrap()
+            .eval();
+        fused.admit(slot).unwrap();
+        fused.load_slot(slot, &sc).unwrap();
+        assert_eq!(fused.offset(slot), prompt.len());
+        serials.push(sc);
+    }
+
+    // Exercise ragged subsets and unsorted active indices over 3 decode steps.
+    let schedules: [(&[usize], &[i32]); 3] = [
+        (&[0, 1, 2], &[41, 42, 43]),
+        (&[2, 0], &[44, 45]),
+        (&[1, 0, 2], &[46, 47, 48]),
+    ];
+    for (step, (subset, toks)) in schedules.iter().enumerate() {
+        let active: Vec<usize> = subset.iter().map(|&i| slots[i]).collect();
+        let mut expected = Vec::with_capacity(subset.len());
+        for (&req, &tok) in subset.iter().zip(toks.iter()) {
+            let inp = Array::from_i32_slice(&[tok]).reshape(&[1, 1]);
+            let s = model
+                .forward_with_cache(&inp, None, Some(&mut serials[req]))
+                .unwrap();
+            expected.push(last_logits(&s));
+        }
+        let batch_inp = Array::from_i32_slice(toks).reshape(&[toks.len() as i32, 1]);
+        let f = model
+            .forward_batched_impl(&batch_inp, &active, &mut fused)
+            .unwrap();
+        let fv = last_logits(&f);
+        for (row, exp) in expected.iter().enumerate() {
+            let got = &fv[row * v..(row + 1) * v];
+            let d = max_abs_diff(exp, got);
+            assert!(
+                d < tol,
+                "{label} step {step} row {row} (slot {}) divergence: {d} (tol {tol})",
+                active[row]
+            );
+        }
+    }
+    pmetal_runtime::check_unobserved_error().unwrap();
+}
+
+#[test]
+fn fused_batched_compressed_affine_q8_ragged_parity() {
+    let cfg = KVCacheConfig::new(2, 128, 2, 64).with_quantized(8, 32);
+    assert_compressed_ragged_parity("affine_q8", cfg, 2e-3);
+}
+
+#[test]
+fn fused_batched_compressed_affine_q4_ragged_parity() {
+    let cfg = KVCacheConfig::new(2, 128, 2, 64).with_quantized(4, 32);
+    assert_compressed_ragged_parity("affine_q4", cfg, 2e-3);
+}
+
+#[test]
+fn fused_batched_compressed_asymmetric_k8v4_ragged_parity() {
+    let cfg = KVCacheConfig::new(2, 128, 2, 64).with_asymmetric_quantized(8, 4, 32);
+    assert_compressed_ragged_parity("asymmetric_k8v4", cfg, 2e-3);
+}
+
+#[test]
+fn fused_batched_compressed_turboquant_4bit_ragged_parity() {
+    let cfg = KVCacheConfig::new(2, 128, 2, 64).with_turboquant(4, 4);
+    assert_compressed_ragged_parity("turboquant_4bit", cfg, 5e-3);
+}
+
+#[test]
+fn fused_batched_compressed_turboquant_mixed_ragged_parity() {
+    let cfg = KVCacheConfig::new(2, 128, 2, 64).with_turboquant_mixed(2, 4, 8, 2, 4, 8);
+    assert_compressed_ragged_parity("turboquant_mixed", cfg, 5e-3);
+}

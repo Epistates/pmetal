@@ -7,7 +7,8 @@ use crate::loader::{Exemption, LoadPolicy, ParamSnapshot, load_generic_weights_w
 use pmetal_runtime::compat::{Array, Exception, ModuleParametersExt, VisitLinears};
 
 use super::config::{
-    parse_gemma_config, qwen_vl_text_key, resolve_architecture, unwrap_text_config,
+    parse_gemma_config, parse_mistral_config, qwen_vl_text_key, resolve_architecture,
+    unwrap_text_config,
 };
 use super::{DynamicModel, ModelArchitecture};
 
@@ -281,14 +282,9 @@ impl DynamicModel {
             ModelArchitecture::Gemma => Ok(Self::Gemma(GemmaForCausalLM::new(
                 parse_gemma_config(config_content)?,
             )?)),
-            ModelArchitecture::Mistral => {
-                simple_new!(
-                    MistralConfig,
-                    MistralForCausalLM::new,
-                    config_content,
-                    Mistral
-                )
-            }
+            ModelArchitecture::Mistral => Ok(Self::Mistral(MistralForCausalLM::new(
+                parse_mistral_config(config_content)?,
+            )?)),
             ModelArchitecture::Phi => {
                 simple_new!(PhiConfig, PhiForCausalLM::new, config_content, Phi)
             }

@@ -1906,4 +1906,63 @@ mod tests {
         assert_eq!(dec.shape(), &[1, 1, 512]);
         assert!(dec.as_slice::<f32>().iter().all(|v| v.is_finite()));
     }
+
+    #[test]
+    #[serial]
+    fn test_kimi_k2_config_routing_rope_and_forward() {
+        let json = r#"{
+            "model_type": "kimi_k2",
+            "vocab_size": 512,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "moe_intermediate_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "n_shared_experts": 1,
+            "n_routed_experts": 4,
+            "routed_scaling_factor": 2.827,
+            "kv_lora_rank": 32,
+            "q_lora_rank": 32,
+            "qk_rope_head_dim": 16,
+            "v_head_dim": 16,
+            "qk_nope_head_dim": 16,
+            "norm_topk_prob": true,
+            "n_group": 1,
+            "topk_group": 1,
+            "num_experts_per_tok": 2,
+            "moe_layer_freq": 1,
+            "first_k_dense_replace": 1,
+            "max_position_embeddings": 131072,
+            "rms_norm_eps": 1e-5,
+            "rope_theta": 50000.0,
+            "rope_scaling": {
+                "type": "yarn",
+                "factor": 32.0,
+                "original_max_position_embeddings": 4096,
+                "beta_fast": 32.0,
+                "beta_slow": 1.0,
+                "mscale": 1.0,
+                "mscale_all_dim": 1.0
+            },
+            "attention_bias": false,
+            "tie_word_embeddings": false
+        }"#;
+        let cfg = DeepSeekConfig::from_config_json(json).unwrap();
+        assert_eq!(cfg.model_type, "kimi_k2");
+        let routing = cfg.routing();
+        assert_eq!(routing.scoring, ScoringFunc::Sigmoid);
+        assert_eq!(routing.method, TopkMethod::NoauxTc);
+        assert_eq!(routing.top_k, 2);
+        assert!(!cfg.is_moe_layer(0));
+        assert!(cfg.is_moe_layer(1));
+        assert!(cfg.rotary(true).is_ok());
+
+        let mut model = DeepSeek::new(cfg).unwrap();
+        let ids = Array::from_slice(&[1i32, 2, 3, 4], &[1, 4]);
+        let logits = model.forward(&ids, None, None).unwrap();
+        logits.eval();
+        assert_eq!(logits.shape(), &[1, 4, 512]);
+        assert!(logits.as_slice::<f32>().iter().all(|v| v.is_finite()));
+    }
 }

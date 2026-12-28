@@ -12,7 +12,8 @@ use crate::weight_format::WeightFormat;
 use pmetal_runtime::compat::{Array, Exception};
 
 use super::config::{
-    gemma_text_key, has_vision_config, parse_gemma_config, resolve_architecture, unwrap_text_config,
+    config_value, gemma_text_key, has_vision_config, parse_gemma_config, parse_mistral_config,
+    resolve_architecture, unwrap_text_config,
 };
 use super::load_helpers::{
     eval_module_parameters_batched, load_checked, load_qwen_dense_or_vl,
@@ -120,6 +121,28 @@ impl DynamicModel {
                 )
                 .map_err(|e| Exception::custom(e.to_string()))?;
                 eval_module_parameters_batched(&model)?;
+                // Optionally attach and load Llama 4 vision tower + multimodal projector.
+                if let Ok(root) = config_value(&config_content)
+                    && let Some(vc) = root.get("vision_config").filter(|v| v.is_object())
+                {
+                    let vcfg: crate::architectures::llama4_vision::Llama4VisionConfig =
+                        serde_json::from_value(vc.clone())
+                            .map_err(|e| Exception::custom(e.to_string()))?;
+                    if let Ok((all_weights, _)) =
+                        crate::loader::load_weights_keeping_packed(model_dir, None)
+                        && all_weights
+                            .keys()
+                            .any(|k| k.contains("vision_model.patch_embedding.linear.weight"))
+                    {
+                        model.attach_vision(vcfg)?;
+                        if let Some(ref mut vm) = model.vision_model {
+                            vm.load_weights(&all_weights)?;
+                        }
+                        if let Some(ref mut proj) = model.multi_modal_projector {
+                            proj.load_weights(&all_weights)?;
+                        }
+                    }
+                }
                 Ok(Self::Llama4(model))
             }
             ModelArchitecture::Qwen2 => {
@@ -343,18 +366,106 @@ impl DynamicModel {
                     }
                     Ok(())
                 })?;
+                if model.has_vision() {
+                    let (vision_weights, _) =
+                        crate::loader::load_weights_keeping_packed(model_dir, None)
+                            .map_err(|e| Exception::custom(e.to_string()))?;
+                    if vision_weights
+                        .keys()
+                        .any(|k| crate::architectures::siglip_vision::is_gemma3_vision_key(k))
+                    {
+                        if let Some(ref mut tower) = model.vision_tower {
+                            tower.load_weights(&vision_weights)?;
+                        }
+                        if let Some(ref mut proj) = model.multi_modal_projector {
+                            proj.load_weights(&vision_weights)?;
+                        }
+                    } else {
+                        model.vision_tower = None;
+                        model.multi_modal_projector = None;
+                    }
+                }
                 eval_module_parameters_batched(&model)?;
                 Ok(Self::Gemma(model))
             }
-            ModelArchitecture::Mistral => simple_load!(
-                MistralConfig,
-                MistralForCausalLM::new_for_loading,
-                &config_content,
-                model_dir,
-                Mistral,
-                options,
-                streamed_isq_report
-            ),
+            ModelArchitecture::Mistral => {
+                let config = parse_mistral_config(&config_content)?;
+                let has_vision = config.vision_config.is_some();
+                if !has_vision {
+                    let mut model = MistralForCausalLM::new_for_loading(config)?;
+                    let policy = ModelArchitecture::Mistral
+                        .load_policy()
+                        .keeping_quantized(options.keep_quantized);
+                    if options.isq.is_active() {
+                        let out_path = model.lm_head.as_ref().map(|_| "lm_head".to_string());
+                        streamed_isq_report = crate::loader::load_generic_weights_streaming_isq(
+                            &mut model,
+                            model_dir,
+                            &policy,
+                            options.isq,
+                            options.isq_working_set_bytes,
+                            out_path,
+                        )
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                    } else {
+                        load_generic_weights_with(&mut model, model_dir, &policy)
+                            .map_err(|e| Exception::custom(e.to_string()))?;
+                    }
+                    eval_module_parameters_batched(&model)?;
+                    Ok(Self::Mistral(model))
+                } else {
+                    let vcfg = config.vision_config.clone();
+                    let mut model = MistralForCausalLM::new_for_loading(config)?;
+                    let mut policy = ModelArchitecture::Mistral
+                        .load_policy()
+                        .keeping_quantized(options.keep_quantized);
+                    for pat in [
+                        "vision_tower.*",
+                        "model.vision_tower.*",
+                        "multi_modal_projector.*",
+                        "model.multi_modal_projector.*",
+                    ] {
+                        policy.unused_tensors.push(Exemption::new(
+                            pat,
+                            "Pixtral vision tower tensors are loaded separately",
+                        ));
+                    }
+                    crate::loader::load_prepared(&mut model, model_dir, &policy, |weights, packed| {
+                        packed.rename(|module| {
+                            crate::architectures::pixtral_vision::sanitize_mistral3_key(&format!(
+                                "{module}.weight"
+                            ))
+                            .and_then(|k| k.strip_suffix(".weight").map(str::to_owned))
+                            .unwrap_or_else(|| module.to_string())
+                        })?;
+                        Ok(weights
+                            .into_iter()
+                            .filter_map(|(k, v)| {
+                                crate::architectures::pixtral_vision::sanitize_mistral3_key(&k)
+                                    .map(|nk| (nk, v))
+                            })
+                            .collect())
+                    })
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                    if let Some(vcfg) = vcfg
+                        && let Ok((all_weights, _)) =
+                            crate::loader::load_weights_keeping_packed(model_dir, None)
+                        && all_weights
+                            .keys()
+                            .any(|k| k.contains("vision_tower.patch_conv.weight"))
+                    {
+                        model.attach_vision(vcfg)?;
+                        if let Some(ref mut tower) = model.vision_tower {
+                            tower.load_weights(&all_weights)?;
+                        }
+                        if let Some(ref mut proj) = model.multi_modal_projector {
+                            proj.load_weights(&all_weights)?;
+                        }
+                    }
+                    eval_module_parameters_batched(&model)?;
+                    Ok(Self::Mistral(model))
+                }
+            }
             // Phi cannot use `simple_load!`: Phi-3 fuses q/k/v into a single
             // `self_attn.qkv_proj`, which the generic name-matching loader has
             // no parameter for and therefore discards without a word.

@@ -70,44 +70,12 @@ const REFUSED_RELEASED: &[Refused] = &[
         "Qwen2-MoE",
     ),
     (
-        "Mistral-Small-3.2-24B-Instruct-2506",
-        "mistral3",
-        "Mistral3ForConditionalGeneration",
-        Some("mistral"),
-        None,
-        "Mistral3 / Ministral / Mistral 4",
-    ),
-    (
-        "Ministral-3-8B-Instruct-2512",
-        "mistral3",
-        "Mistral3ForConditionalGeneration",
-        Some("ministral3"),
-        None,
-        "Mistral3 / Ministral / Mistral 4",
-    ),
-    (
         "Mistral-Small-4-119B-2603",
-        "mistral3",
-        "Mistral3ForConditionalGeneration",
-        Some("mistral4"),
-        None,
-        "Mistral3 / Ministral / Mistral 4",
-    ),
-    (
-        "Devstral-2-123B-Instruct-2512",
-        "ministral3",
-        "Ministral3ForCausalLM",
+        "mistral4",
+        "Mistral4ForCausalLM",
         None,
         None,
-        "Mistral3 / Ministral / Mistral 4",
-    ),
-    (
-        "pixtral-12b",
-        "llava",
-        "LlavaForConditionalGeneration",
-        Some("mistral"),
-        None,
-        "Pixtral and LLaVA",
+        "Mistral 4",
     ),
     (
         "llava-1.5-7b-hf",
@@ -115,7 +83,7 @@ const REFUSED_RELEASED: &[Refused] = &[
         "LlavaForConditionalGeneration",
         Some("llama"),
         None,
-        "Pixtral and LLaVA",
+        "LLaVA",
     ),
     (
         "DeepSeek-V4-Flash",
@@ -158,20 +126,12 @@ const REFUSED_RELEASED: &[Refused] = &[
         "GLM vision-language and OCR",
     ),
     (
-        "Kimi-K2-Instruct",
-        "kimi_k2",
-        "DeepseekV3ForCausalLM",
-        None,
-        None,
-        "Kimi K2 / K3",
-    ),
-    (
         "Kimi-K2.5",
         "kimi_k25",
         "KimiK25ForConditionalGeneration",
         Some("kimi_k2"),
         None,
-        "Kimi K2 / K3",
+        "Kimi K2.5 / K3",
     ),
     (
         "Kimi-VL-A3B-Instruct",
@@ -179,7 +139,7 @@ const REFUSED_RELEASED: &[Refused] = &[
         "KimiVLForConditionalGeneration",
         None,
         None,
-        "Kimi K2 / K3",
+        "Kimi K2.5 / K3",
     ),
     (
         "Kimi-Linear-48B-A3B-Instruct",
@@ -273,12 +233,8 @@ fn the_names_the_substring_match_misrouted_are_declined() {
             "Qwen Omni and speech",
         ),
         ("Qwen2MoeForCausalLM", "Qwen2-MoE"),
-        (
-            "Mistral3ForConditionalGeneration",
-            "Mistral3 / Ministral / Mistral 4",
-        ),
         ("DeepseekV41ForCausalLM", "DeepSeek V4 / V4.1"),
-        ("LlavaLlamaForCausalLM", "Pixtral and LLaVA"),
+        ("LlavaLlamaForCausalLM", "LLaVA"),
         (
             "MemTQwen3_5MoeForCausalLM",
             "Qwen3.5 with a memory-tuning head",
@@ -732,14 +688,23 @@ fn the_wrapped_tower_does_not_decide_for_the_wrapper() {
         None,
     );
     assert_eq!(refusal(&config).model_type, "kimi_k25");
-    // A Mistral3 wrapper over a plain `mistral` tower is the wrapper.
+    // Supported Mistral3 / Ministral3 / Pixtral wrappers route to Mistral.
     let config = routing(
         "mistral3",
         "Mistral3ForConditionalGeneration",
         Some("mistral"),
         None,
     );
-    assert_eq!(refusal(&config).model_type, "mistral3");
+    assert_eq!(
+        ModelArchitecture::resolve_config(&config).unwrap(),
+        ModelArchitecture::Mistral
+    );
+    // Kimi K2 text routes to DeepSeek MLA+MoE trunk.
+    let config = routing("kimi_k2", "DeepseekV3ForCausalLM", None, None);
+    assert_eq!(
+        ModelArchitecture::resolve_config(&config).unwrap(),
+        ModelArchitecture::DeepSeek
+    );
 }
 
 #[test]
@@ -750,10 +715,10 @@ fn detect_reads_the_config_in_the_directory() {
         r#"{"model_type": "pixtral", "architectures": ["PixtralForConditionalGeneration"]}"#,
     )
     .unwrap();
-    let err = ModelArchitecture::detect(dir.path()).expect_err("declined");
-    let text = err.to_string();
-    assert!(text.contains("\"pixtral\""), "{text}");
-    assert!(text.contains("not supported yet"), "{text}");
+    assert_eq!(
+        ModelArchitecture::detect(dir.path()).unwrap(),
+        ModelArchitecture::Mistral
+    );
 
     std::fs::write(
         dir.path().join("config.json"),

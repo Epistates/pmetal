@@ -18,8 +18,8 @@ Loaded from the Hugging Face Hub or a local directory; the architecture is detec
 | Qwen 3 MoE / VL-MoE | `Qwen3MoE` | e.g. Qwen3-30B-A3B, Qwen3-VL-MoE (3D M-RoPE + DeepStack) | `qwen3_moe`, `qwen3moe`, `qwen3_vl_moe` (and its `_text` form) |
 | Qwen 3.5 / 3.6 / 3.8 | `Qwen3Next` | hybrid Gated DeltaNet, dense and MoE; image, video, and causal audio (`fish_omni`) input | `qwen3_next`, `qwen3next`, `qwen3_5`, `qwen3.5`, `qwen35`, `qwen3_5_text`, `qwen3_5_moe`, `qwen35moe`, `qwen3_5_moe_text`, `qwen3_6`, `qwen3.6`, `qwen3_6_text`, `qwen3_6_moe`, `qwen3_6_moe_text`, `fish_omni`, `fish_omni_text` |
 | Qwen 4 / Qwen 3.8 Flash Next | `Qwen4Exp` | sparse attention + hybrid Gated DeltaNet + PLE n-gram tables; image and video input; packed MLX / NVFP4 / GGUF | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `qwen4exp`, `qwen4moe` |
-| DeepSeek / GLM-5 DSA | `DeepSeek` | V2, V3, R1, V3.2, GLM-5 DSA (MLA, `DeepseekSparseIndexer` / `index_topk`, group-routed MoE) | `deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `deepseek2`, `glm_moe_dsa` |
-| Mistral | `Mistral` | 7B and the other dense Mistral decoders | `mistral` |
+| DeepSeek / GLM-5 DSA / Kimi K2 | `DeepSeek` | V2, V3, R1, V3.2, GLM-5 DSA, Kimi K2 text (MLA, `DeepseekSparseIndexer` / `index_topk`, group-routed MoE) | `deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `deepseek2`, `glm_moe_dsa`, `kimi_k2` |
+| Mistral / Mistral 3 / Ministral 3 / Pixtral | `Mistral` | 7B, Mistral 3, Ministral 3 (QK-norm / per-layer SWA), and Pixtral vision-language | `mistral`, `mistral3`, `ministral`, `ministral3`, `pixtral` |
 | Mixtral | `Mixtral` | 8x7B, 8x22B sparse MoE; optional SSD/NVMe expert offloading | `mixtral` |
 | OLMoE | `Olmoe` | AllenAI sparse MoE (`OLMoE-1B-7B`); optional SSD/NVMe expert offloading | `olmoe` |
 | GLM-4.5 / 4.6 / 4.7 MoE | `Glm4Moe` | sparse MoE with shared experts; optional SSD/NVMe expert offloading | `glm4_moe`, `glm4moe`, `glm4_moe_lite`, `glm4moelite` |
