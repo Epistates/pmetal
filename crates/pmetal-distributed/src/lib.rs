@@ -168,6 +168,9 @@ mod testing;
 pub use activation_codec::ActivationCodec;
 pub use activation_transport::{ActivationMessage, DtypeTag};
 pub use auto::{AutoDiscoveryBackend, AutoDiscoveryConfig};
+pub use collective::{
+    HeartbeatMonitorHandle, MAX_ALL_GATHER_BYTES_PER_RANK, MAX_ALL_GATHER_TOTAL_BYTES,
+};
 pub use compression::{CompressionStrategy, GradientCompressor, QuantizationType};
 pub use config::DistributedConfig;
 pub use disaggregated::{
@@ -204,13 +207,13 @@ pub use link_recovery::{
     StandardPeerRevalidator, is_transient_link_error, is_unrecoverable_error,
 };
 pub use mcdma::{
-    DecodedStripe, FakeMcdmaFabric, FakeMcdmaPort, MCDMA_DEFAULT_MTU, MCDMA_DEFAULT_STRIPE_BYTES,
-    MCDMA_FABRIC_QOS_ENV, MCDMA_MAX_LINKS, MCDMA_MAX_MTU, MCDMA_MAX_STRIPE_BYTES, MCDMA_MIN_LINKS,
-    MCDMA_MIN_MTU, McdmaAvailability, McdmaBootstrapHello, McdmaBootstrapInitiator,
-    McdmaDeviceSpec, McdmaDynamicLibrary, McdmaEndpoint, McdmaFabricQos, McdmaLinkSlot,
-    McdmaLinkTransport, McdmaSession, McdmaTransferReport, StripeAssignment, StripePlan,
-    StripedChunkScheduler, accept_mcdma_bootstrap, parse_and_validate_gid, validate_bonded_devices,
-    validate_bonded_link_pair,
+    DecodedStripe, FakeMcdmaFabric, FakeMcdmaPort, MCDMA_ALLOW_CUSTOM_LIB_ENV, MCDMA_DEFAULT_MTU,
+    MCDMA_DEFAULT_STRIPE_BYTES, MCDMA_FABRIC_QOS_ENV, MCDMA_MAX_LINKS, MCDMA_MAX_MTU,
+    MCDMA_MAX_STRIPE_BYTES, MCDMA_MIN_LINKS, MCDMA_MIN_MTU, McdmaAvailability, McdmaBootstrapHello,
+    McdmaBootstrapInitiator, McdmaDeviceSpec, McdmaDynamicLibrary, McdmaEndpoint, McdmaFabricQos,
+    McdmaLinkSlot, McdmaLinkTransport, McdmaSession, McdmaTransferReport, StripeAssignment,
+    StripePlan, StripedChunkScheduler, accept_mcdma_bootstrap, parse_and_validate_gid,
+    validate_bonded_devices, validate_bonded_link_pair, validate_mcdma_library_path,
 };
 pub use metrics::{DistributedMetrics, MetricsSnapshot, SharedMetrics};
 pub use namespace::{
@@ -221,7 +224,8 @@ pub use namespace::{
 /// the underlying P2P transport.
 pub use peer::{Multiaddr, PeerId};
 pub use pipeline::{
-    PipelineGenerationLoop, PipelineStageConfig, PipelineStageRuntime, StreamMultiplexer,
+    HybridJacclPpConfig, HybridJacclPpOrchestrator, PipelineGenerationLoop, PipelineStageConfig,
+    PipelineStageExecutor, PipelineStageRuntime, StreamMultiplexer,
 };
 pub use rdma::{
     JacclLaunchEnv, JacclMeshMatrix, LocalRdmaCapabilities, RdmaCtlStatus, RdmaLink,
@@ -336,6 +340,89 @@ pub trait DistributedBackend: Send + Sync {
     /// do their own networking.
     fn traffic(&self) -> Option<(u64, u64)> {
         None
+    }
+
+    /// GPU-resident `all_reduce` over a [`pmetal_runtime::InlineArray`].
+    ///
+    /// Defaults to a host-roundtrip fallback via [`Self::all_reduce_f32`];
+    /// [`MlxDistributedBackend`] overrides this zero-copy using MLX native
+    /// collectives so tensors stay resident in unified GPU memory.
+    #[cfg(feature = "mlx-collectives")]
+    async fn all_reduce_array(
+        &self,
+        array: &pmetal_runtime::InlineArray,
+        op: ReduceOp,
+    ) -> Result<pmetal_runtime::InlineArray> {
+        let shape = array.shape().to_vec();
+        let len = array.size();
+        let mut owned = array.clone();
+        owned
+            .try_eval()
+            .map_err(|e| anyhow::anyhow!("all_reduce_array eval failed: {e}"))?;
+        let mut host = owned
+            .to_f32_vec(len)
+            .ok_or_else(|| anyhow::anyhow!("all_reduce_array: could not extract f32 slice"))?;
+        self.all_reduce_f32(&mut host, op).await?;
+        Ok(pmetal_runtime::InlineArray::from_f32_slice(&host, &shape))
+    }
+
+    /// GPU-resident `reduce_scatter` over a [`pmetal_runtime::InlineArray`].
+    ///
+    /// Defaults to a host-roundtrip fallback via [`Self::reduce_scatter_f32`];
+    /// [`MlxDistributedBackend`] overrides this zero-copy on JACCL/MPI/NCCL.
+    #[cfg(feature = "mlx-collectives")]
+    async fn reduce_scatter_array(
+        &self,
+        array: &pmetal_runtime::InlineArray,
+        op: ReduceOp,
+    ) -> Result<pmetal_runtime::InlineArray> {
+        let len = array.size();
+        let mut owned = array.clone();
+        owned
+            .try_eval()
+            .map_err(|e| anyhow::anyhow!("reduce_scatter_array eval failed: {e}"))?;
+        let mut host = owned
+            .to_f32_vec(len)
+            .ok_or_else(|| anyhow::anyhow!("reduce_scatter_array: could not extract f32 slice"))?;
+        let range = self.reduce_scatter_f32(&mut host, op).await?;
+        let slice = &host[range];
+        Ok(pmetal_runtime::InlineArray::from_f32_slice(
+            slice,
+            &[slice.len() as i32],
+        ))
+    }
+
+    /// GPU-resident `all_gather` over a [`pmetal_runtime::InlineArray`].
+    ///
+    /// Defaults to a host-roundtrip fallback via [`Self::all_gather_f32_in_place`];
+    /// [`MlxDistributedBackend`] overrides this zero-copy via MLX `all_gather`.
+    #[cfg(feature = "mlx-collectives")]
+    async fn all_gather_array(
+        &self,
+        array: &pmetal_runtime::InlineArray,
+    ) -> Result<pmetal_runtime::InlineArray> {
+        let world_size = self.world_size();
+        let rank = self.rank();
+        let local_len = array.size();
+        let mut owned = array.clone();
+        owned
+            .try_eval()
+            .map_err(|e| anyhow::anyhow!("all_gather_array eval failed: {e}"))?;
+        let local = owned
+            .to_f32_vec(local_len)
+            .ok_or_else(|| anyhow::anyhow!("all_gather_array: could not extract f32 slice"))?;
+        let total = local_len.checked_mul(world_size).ok_or_else(|| {
+            DistributedError::Protocol("all_gather_array output size overflow".into())
+        })?;
+        let mut buf = vec![0.0f32; total];
+        let range = collective::chunk_range(total, world_size, rank);
+        let copy_len = range.len().min(local.len());
+        buf[range.start..range.start + copy_len].copy_from_slice(&local[..copy_len]);
+        self.all_gather_f32_in_place(&mut buf).await?;
+        Ok(pmetal_runtime::InlineArray::from_f32_slice(
+            &buf,
+            &[total as i32],
+        ))
     }
 }
 

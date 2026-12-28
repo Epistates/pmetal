@@ -22,11 +22,14 @@
 //! `send_and_await` dispatches a message and suspends until the matching response
 //! arrives; `register_handler` wires a one-shot callback for async dispatch.
 
+use crate::ReduceOp;
 use crate::activation_codec::{self, ActivationCodec};
 use crate::activation_transport::{ActivationMessage, DtypeTag, recv_activation, send_activation};
 use crate::error::{DistributedError, DistributedResult};
+use crate::shard_plan::ClusterShardPlan;
 use crate::topology::NodeProfile;
 use crate::transport::{TransportReceiver, TransportSender};
+use async_trait::async_trait;
 use std::collections::HashMap;
 use std::ops::Range;
 use tokio::sync::oneshot;
@@ -662,6 +665,318 @@ impl Default for StreamMultiplexer {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Hybrid JACCL-TP × Encrypted-PP Execution Interfaces (for CLI Wave 3)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Execution contract implemented by a real layer-sharded model runner (e.g.
+/// MLX / Metal transformer shard in `pmetal` CLI) so
+/// [`HybridJacclPpOrchestrator`] can drive end-to-end multi-Mac inference
+/// instead of zero-filled transport stubs.
+#[async_trait]
+pub trait PipelineStageExecutor: Send + Sync {
+    /// Pipeline stage configuration owned by this executor.
+    fn stage_config(&self) -> &PipelineStageConfig;
+
+    /// Run this stage's local transformer layers over `activation`.
+    ///
+    /// - **First / middle stage**: returns the hidden state tensor to forward
+    ///   to the next pipeline stage.
+    /// - **Last stage**: returns fp32 logits `[batch, seq_len, vocab_size]` (or
+    ///   `[vocab_size]`) so the orchestrator can sample the next token.
+    async fn forward_stage(
+        &mut self,
+        activation: &ActivationMessage,
+    ) -> DistributedResult<ActivationMessage>;
+
+    /// First-stage decode hook: embed a newly sampled `token_id`, run this
+    /// stage's local layers with its KV cache, and return the hidden state for
+    /// the next pipeline stage (or logits when `pp_stage_count == 1`).
+    async fn forward_next_token(
+        &mut self,
+        _token_id: u32,
+        _nonce: u64,
+    ) -> DistributedResult<ActivationMessage> {
+        Err(DistributedError::Protocol(
+            "PipelineStageExecutor does not implement forward_next_token".into(),
+        ))
+    }
+
+    /// Optional intra-clique Tensor Parallel reduction (e.g. JACCL RDMA
+    /// `all_sum` over Thunderbolt 5). No-op for pure PP stages (`tp_group_size == 1`).
+    async fn all_reduce_tp(&mut self, _tensor: &mut [f32], _op: ReduceOp) -> DistributedResult<()> {
+        Ok(())
+    }
+
+    /// Reset per-request KV caches before starting a new prompt.
+    fn reset_kv_cache(&mut self) {}
+}
+
+/// Topology and decode parameters for a [`HybridJacclPpOrchestrator`] rank.
+#[derive(Debug, Clone)]
+pub struct HybridJacclPpConfig {
+    /// Local pipeline stage configuration (layer range, dtype, codec).
+    pub stage_config: PipelineStageConfig,
+    /// Rank inside this stage's Tensor Parallel (JACCL/RDMA) clique.
+    pub tp_group_rank: usize,
+    /// Size of this stage's Tensor Parallel clique (`1` for pure PP).
+    pub tp_group_size: usize,
+    /// Index of this stage in the encrypted pipeline chain (`0..pp_stage_count`).
+    pub pp_stage_index: usize,
+    /// Total number of pipeline stages in the chain.
+    pub pp_stage_count: usize,
+    /// Maximum new tokens to generate per prompt.
+    pub max_tokens: usize,
+    /// Stop/EOS token IDs that terminate generation early.
+    pub stop_tokens: Vec<u32>,
+    /// Target vocabulary size used to validate sampled token IDs.
+    pub vocab_size: u32,
+}
+
+impl HybridJacclPpConfig {
+    /// Build a validated hybrid JACCL-TP × Encrypted-PP configuration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        stage_config: PipelineStageConfig,
+        tp_group_rank: usize,
+        tp_group_size: usize,
+        pp_stage_index: usize,
+        pp_stage_count: usize,
+        max_tokens: usize,
+        stop_tokens: Vec<u32>,
+        vocab_size: u32,
+    ) -> DistributedResult<Self> {
+        let cfg = Self {
+            stage_config,
+            tp_group_rank,
+            tp_group_size,
+            pp_stage_index,
+            pp_stage_count,
+            max_tokens,
+            stop_tokens,
+            vocab_size,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validate rank/stage indices and group sizes.
+    pub fn validate(&self) -> DistributedResult<()> {
+        if self.pp_stage_count == 0 {
+            return Err(DistributedError::Config(
+                "pp_stage_count must be >= 1".into(),
+            ));
+        }
+        if self.pp_stage_index >= self.pp_stage_count {
+            return Err(DistributedError::Config(format!(
+                "pp_stage_index {} out of range for pp_stage_count {}",
+                self.pp_stage_index, self.pp_stage_count
+            )));
+        }
+        if self.tp_group_size == 0 {
+            return Err(DistributedError::Config(
+                "tp_group_size must be >= 1".into(),
+            ));
+        }
+        if self.tp_group_rank >= self.tp_group_size {
+            return Err(DistributedError::Config(format!(
+                "tp_group_rank {} out of range for tp_group_size {}",
+                self.tp_group_rank, self.tp_group_size
+            )));
+        }
+        Ok(())
+    }
+
+    /// Derive a [`HybridJacclPpConfig`] directly from a [`ClusterShardPlan`]
+    /// for `global_rank`.
+    pub fn from_shard_plan(
+        plan: &ClusterShardPlan,
+        global_rank: usize,
+        max_tokens: usize,
+        stop_tokens: Vec<u32>,
+        vocab_size: u32,
+    ) -> DistributedResult<Self> {
+        let assignment = plan
+            .ranks
+            .iter()
+            .find(|r| r.rank == global_rank)
+            .ok_or_else(|| {
+                DistributedError::Config(format!(
+                    "rank {global_rank} not present in ClusterShardPlan"
+                ))
+            })?;
+        let pp_count = plan.pp_degree.max(1);
+        let tp_size = plan.tp_degree.max(1);
+        let stage_config = PipelineStageConfig::new(
+            assignment.pp_stage,
+            pp_count,
+            assignment.layer_range.clone(),
+        )
+        .with_is_first(assignment.pp_stage == 0)
+        .with_is_last(assignment.pp_stage + 1 == pp_count);
+        Self::new(
+            stage_config,
+            assignment.tp_rank,
+            tp_size,
+            assignment.pp_stage,
+            pp_count,
+            max_tokens,
+            stop_tokens,
+            vocab_size,
+        )
+    }
+}
+
+/// Orchestrator uniting intra-clique Tensor Parallelism (`all_reduce_tp`) with
+/// inter-stage encrypted Pipeline Parallelism (`PipelineStageRuntime`) around
+/// a real [`PipelineStageExecutor`].
+pub struct HybridJacclPpOrchestrator<E: PipelineStageExecutor> {
+    config: HybridJacclPpConfig,
+    stage: PipelineStageRuntime,
+    executor: E,
+}
+
+impl<E: PipelineStageExecutor> HybridJacclPpOrchestrator<E> {
+    /// Construct an orchestrator for one cluster rank.
+    pub fn new(config: HybridJacclPpConfig, stage: PipelineStageRuntime, executor: E) -> Self {
+        Self {
+            config,
+            stage,
+            executor,
+        }
+    }
+
+    /// Borrow the orchestrator configuration.
+    pub fn config(&self) -> &HybridJacclPpConfig {
+        &self.config
+    }
+
+    /// Borrow the underlying stage executor.
+    pub fn executor(&self) -> &E {
+        &self.executor
+    }
+
+    /// Mutably borrow the underlying stage executor.
+    pub fn executor_mut(&mut self) -> &mut E {
+        &mut self.executor
+    }
+
+    /// Drive autoregressive generation from the **first stage** (or single-stage
+    /// node when `pp_stage_count == 1`).
+    ///
+    /// Runs `executor.forward_stage(&initial_activation)` on the prefill input,
+    /// routes hidden states across downstream pipeline stages, receives sampled
+    /// tokens from the last stage, and calls `executor.forward_next_token` for
+    /// each subsequent decode step until `max_tokens` or a stop token is hit.
+    pub async fn run_prompt(
+        &mut self,
+        initial_activation: ActivationMessage,
+    ) -> DistributedResult<Vec<u32>> {
+        self.config.validate()?;
+        if !self.config.stage_config.is_first {
+            return Err(DistributedError::Protocol(
+                "run_prompt must only be called on the first pipeline stage".into(),
+            ));
+        }
+
+        self.executor.reset_kv_cache();
+        let mut generated = Vec::with_capacity(self.config.max_tokens);
+        if self.config.max_tokens == 0 {
+            return Ok(generated);
+        }
+
+        let mut current = self.executor.forward_stage(&initial_activation).await?;
+        let is_single_stage = self.config.pp_stage_count == 1 || self.config.stage_config.is_last;
+
+        for step in 0..self.config.max_tokens {
+            let token = if is_single_stage {
+                let sampled = greedy_argmax_last_position(&current.data, &current.shape)?;
+                self.validate_token(sampled)?;
+                sampled
+            } else {
+                let nonce = self.stage.next_nonce();
+                let last_layer = self.config.stage_config.layer_range.end.saturating_sub(1) as u32;
+                self.stage
+                    .send_to_next(&current.data, &current.shape, nonce, last_layer)
+                    .await?;
+                let reply = self.stage.recv_result().await?;
+                if reply.data.len() < 4 {
+                    return Err(DistributedError::Protocol(format!(
+                        "expected 4-byte token payload from last stage, got {} bytes",
+                        reply.data.len()
+                    )));
+                }
+                let sampled =
+                    u32::from_le_bytes(reply.data[..4].try_into().expect("slice is 4 bytes"));
+                self.validate_token(sampled)?;
+                sampled
+            };
+
+            generated.push(token);
+            if self.config.stop_tokens.contains(&token) || step + 1 >= self.config.max_tokens {
+                break;
+            }
+            let next_nonce = self.stage.next_nonce();
+            current = self.executor.forward_next_token(token, next_nonce).await?;
+        }
+
+        Ok(generated)
+    }
+
+    /// Run a **middle or last stage** worker loop executing
+    /// `executor.forward_stage` on every incoming activation until the upstream
+    /// transport closes cleanly.
+    pub async fn run_worker_loop(&mut self) -> DistributedResult<()> {
+        self.config.validate()?;
+        if self.config.stage_config.is_first {
+            return Err(DistributedError::Protocol(
+                "run_worker_loop must only be called on middle or last pipeline stages".into(),
+            ));
+        }
+        let is_last = self.config.stage_config.is_last;
+        self.executor.reset_kv_cache();
+
+        loop {
+            let msg = match self.stage.recv_from_prev().await {
+                Ok(m) => m,
+                Err(DistributedError::Protocol(ref s))
+                    if s.contains("recv activation")
+                        || s.contains("closed")
+                        || s.contains("channel closed") =>
+                {
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            let nonce = msg.nonce;
+            let out = self.executor.forward_stage(&msg).await?;
+            if is_last {
+                let token = greedy_argmax_last_position(&out.data, &out.shape)?;
+                self.validate_token(token)?;
+                self.stage
+                    .send_result(&token.to_le_bytes(), &[1], nonce)
+                    .await?;
+            } else {
+                let last_layer = self.config.stage_config.layer_range.end.saturating_sub(1) as u32;
+                self.stage
+                    .send_to_next(&out.data, &out.shape, nonce, last_layer)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_token(&self, token: u32) -> DistributedResult<()> {
+        if self.config.vocab_size > 0 && token >= self.config.vocab_size {
+            return Err(DistributedError::Protocol(format!(
+                "out-of-range token id {token} (vocab_size={})",
+                self.config.vocab_size
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[path = "pipeline_stage_tests.rs"]
 mod stage_tests;
@@ -722,5 +1037,192 @@ mod generation_tests {
         // New receiver is tracked.
         assert_eq!(mux.pending_count(), 1);
         drop(rx_new);
+    }
+
+    /// Minimal stateful layer-sharded executor proving `HybridJacclPpOrchestrator`
+    /// drives real multi-stage computation, logits sampling, and next-token loops
+    /// rather than zero-filled stubs.
+    struct ArithmeticStageExecutor {
+        cfg: PipelineStageConfig,
+        vocab_size: usize,
+        offset: f32,
+        scale: f32,
+        steps: usize,
+    }
+
+    #[async_trait]
+    impl PipelineStageExecutor for ArithmeticStageExecutor {
+        fn stage_config(&self) -> &PipelineStageConfig {
+            &self.cfg
+        }
+
+        async fn forward_stage(
+            &mut self,
+            activation: &ActivationMessage,
+        ) -> DistributedResult<ActivationMessage> {
+            self.steps += 1;
+            let mut vals: Vec<f32> = activation
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            for v in &mut vals {
+                *v = (*v + self.offset) * self.scale;
+            }
+            if self.cfg.is_last {
+                // Turn scalar state `s` into logits over `vocab_size` peaking at
+                // token `floor(s) % vocab_size`.
+                let peak = (vals[0].abs() as usize) % self.vocab_size;
+                let mut logits = vec![-1.0f32; self.vocab_size];
+                logits[peak] = 10.0;
+                let data: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+                Ok(ActivationMessage {
+                    nonce: activation.nonce,
+                    layer_id: self.cfg.layer_range.end.saturating_sub(1) as u32,
+                    shape: vec![1, 1, self.vocab_size as u32],
+                    dtype: DtypeTag::Float32,
+                    data,
+                })
+            } else {
+                let data: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                Ok(ActivationMessage {
+                    nonce: activation.nonce,
+                    layer_id: self.cfg.layer_range.end.saturating_sub(1) as u32,
+                    shape: activation.shape.clone(),
+                    dtype: DtypeTag::Float32,
+                    data,
+                })
+            }
+        }
+
+        async fn forward_next_token(
+            &mut self,
+            token_id: u32,
+            nonce: u64,
+        ) -> DistributedResult<ActivationMessage> {
+            self.steps += 1;
+            let hidden = (token_id as f32) + self.offset;
+            if self.cfg.is_last {
+                let peak = (hidden.abs() as usize) % self.vocab_size;
+                let mut logits = vec![-1.0f32; self.vocab_size];
+                logits[peak] = 10.0;
+                let data: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+                Ok(ActivationMessage {
+                    nonce,
+                    layer_id: self.cfg.layer_range.end.saturating_sub(1) as u32,
+                    shape: vec![1, 1, self.vocab_size as u32],
+                    dtype: DtypeTag::Float32,
+                    data,
+                })
+            } else {
+                Ok(ActivationMessage {
+                    nonce,
+                    layer_id: self.cfg.layer_range.end.saturating_sub(1) as u32,
+                    shape: vec![1, 1, 1],
+                    dtype: DtypeTag::Float32,
+                    data: hidden.to_le_bytes().to_vec(),
+                })
+            }
+        }
+
+        fn reset_kv_cache(&mut self) {
+            self.steps = 0;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_jaccl_pp_orchestrator_runs_two_stage_autoregressive_loop() {
+        use crate::transport::in_memory_channel;
+        let (tx01, rx01) = in_memory_channel(4);
+        let (res_tx, res_rx) = in_memory_channel(4);
+
+        let cfg0 = PipelineStageConfig::new(0, 2, 0..4);
+        let cfg1 = PipelineStageConfig::new(1, 2, 4..8);
+
+        let stage0 = PipelineStageRuntime::new(cfg0.clone(), Some(tx01), None, None, Some(res_rx));
+        let stage1 = PipelineStageRuntime::new(cfg1.clone(), None, Some(rx01), Some(res_tx), None);
+
+        let exec0 = ArithmeticStageExecutor {
+            cfg: cfg0.clone(),
+            vocab_size: 8,
+            offset: 1.0,
+            scale: 1.0,
+            steps: 0,
+        };
+        let exec1 = ArithmeticStageExecutor {
+            cfg: cfg1.clone(),
+            vocab_size: 8,
+            offset: 1.0,
+            scale: 1.0,
+            steps: 0,
+        };
+
+        let orch0_cfg =
+            HybridJacclPpConfig::new(cfg0, 0, 1, 0, 2, 4, vec![6], 8).expect("valid cfg0");
+        let orch1_cfg =
+            HybridJacclPpConfig::new(cfg1, 0, 1, 1, 2, 4, vec![6], 8).expect("valid cfg1");
+        let mut orch0 = HybridJacclPpOrchestrator::new(orch0_cfg, stage0, exec0);
+        let mut orch1 = HybridJacclPpOrchestrator::new(orch1_cfg, stage1, exec1);
+
+        let worker = tokio::spawn(async move {
+            orch1.run_worker_loop().await.expect("stage1 worker");
+            orch1.executor().steps
+        });
+
+        let init = ActivationMessage {
+            nonce: 0,
+            layer_id: 0,
+            shape: vec![1, 1, 1],
+            dtype: DtypeTag::Float32,
+            data: 0.0f32.to_le_bytes().to_vec(),
+        };
+        // Step 0: (0 + 1) -> stage1 (+1) = 2 -> token 2
+        // Step 1: (2 + 1) -> stage1 (+1) = 4 -> token 4
+        // Step 2: (4 + 1) -> stage1 (+1) = 6 -> stop token 6!
+        let tokens = orch0.run_prompt(init).await.expect("run_prompt");
+        assert_eq!(tokens, vec![2, 4, 6]);
+        assert_eq!(orch0.executor().steps, 3);
+        drop(orch0);
+        assert_eq!(worker.await.unwrap(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hybrid_jaccl_pp_orchestrator_single_stage_and_shard_plan_builder() {
+        let cfg = PipelineStageConfig::new(0, 1, 0..8);
+        let stage = PipelineStageRuntime::new(cfg.clone(), None, None, None, None);
+        let exec = ArithmeticStageExecutor {
+            cfg: cfg.clone(),
+            vocab_size: 16,
+            offset: 2.0,
+            scale: 1.0,
+            steps: 0,
+        };
+        let orch_cfg = HybridJacclPpConfig::new(cfg, 0, 2, 0, 1, 3, vec![], 16).unwrap();
+        let mut orch = HybridJacclPpOrchestrator::new(orch_cfg, stage, exec);
+        let init = ActivationMessage {
+            nonce: 0,
+            layer_id: 0,
+            shape: vec![1, 1, 1],
+            dtype: DtypeTag::Float32,
+            data: 1.0f32.to_le_bytes().to_vec(),
+        };
+        // Step 0: 1+2 = 3 -> token 3; Step 1: 3+2 = 5 -> token 5; Step 2: 5+2 = 7 -> token 7.
+        let tokens = orch.run_prompt(init).await.unwrap();
+        assert_eq!(tokens, vec![3, 5, 7]);
+        assert!(
+            HybridJacclPpConfig::new(
+                PipelineStageConfig::new(0, 1, 0..1),
+                2,
+                2,
+                0,
+                1,
+                1,
+                vec![],
+                8
+            )
+            .is_err()
+        );
     }
 }

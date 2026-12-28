@@ -95,6 +95,42 @@ impl NodeIdentity {
         self.peer_id.to_base58()
     }
 
+    /// Encoded Ed25519 public key (protobuf wire format matching `libp2p`).
+    pub fn public_key_protobuf(&self) -> Vec<u8> {
+        self.keypair.public().encode_protobuf()
+    }
+
+    /// Sign an arbitrary domain-separated challenge with this node's Ed25519 key.
+    pub fn sign_bytes(&self, message: &[u8]) -> Result<Vec<u8>, DistributedError> {
+        self.keypair
+            .sign(message)
+            .map_err(|e| DistributedError::Auth(format!("Ed25519 signing failed: {e}")))
+    }
+
+    /// Verify that `signature` was produced over `message` by the Ed25519 key
+    /// encoded in `pubkey_protobuf`, and that the key derives to `expected_peer_id`.
+    pub fn verify_peer_signature(
+        pubkey_protobuf: &[u8],
+        expected_peer_id: &PeerId,
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<PeerId, DistributedError> {
+        let public = libp2p::identity::PublicKey::try_decode_protobuf(pubkey_protobuf)
+            .map_err(|e| DistributedError::Auth(format!("invalid peer public key: {e}")))?;
+        let derived = PeerId::from_libp2p(libp2p::PeerId::from(public.clone()));
+        if &derived != expected_peer_id {
+            return Err(DistributedError::Auth(format!(
+                "peer identity mismatch: key derives to {derived}, expected {expected_peer_id}"
+            )));
+        }
+        if !public.verify(message, signature) {
+            return Err(DistributedError::Auth(format!(
+                "Ed25519 signature verification failed for peer {expected_peer_id}"
+            )));
+        }
+        Ok(derived)
+    }
+
     /// Get the path to the keypair file.
     fn keypair_path() -> Result<PathBuf> {
         let home = dirs::home_dir()

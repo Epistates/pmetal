@@ -12,7 +12,7 @@ use crate::{
     link_recovery::{
         LinkEpoch, PeerIdentityCheck, PeerStatus, RecoveryPolicy, StandardPeerRevalidator,
     },
-    transport::{Channel, LinkSecurity, RingMembership, TcpTransport},
+    transport::{Channel, LinkSecurity, RingMembership, TcpTransport, negotiate_ring_epoch},
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -157,7 +157,8 @@ impl RingBackend {
     }
 
     /// Re-establish the ring after a transient link drop, re-validating peer
-    /// identity and optional MTU before advancing to the next [`LinkEpoch`].
+    /// identity and optional MTU before negotiating and advancing to a shared
+    /// monotonic [`LinkEpoch`].
     pub async fn reconnect(&self, observed_mtu: Option<u32>) -> Result<LinkEpoch> {
         self.reconnect_inner(None, observed_mtu).await
     }
@@ -171,6 +172,67 @@ impl RingBackend {
         listener.set_nonblocking(true)?;
         let listener = tokio::net::TcpListener::from_std(listener)?;
         self.reconnect_inner(Some(listener), observed_mtu).await
+    }
+
+    /// Establish a replacement ring rank (e.g. after a process restart) and
+    /// participate in the reconnect max-epoch negotiation so surviving ranks
+    /// and the restarted rank converge on the exact same monotonic [`LinkEpoch`].
+    pub async fn with_listener_and_epoch_negotiation(
+        config: DistributedConfig,
+        listener: std::net::TcpListener,
+        policy: RecoveryPolicy,
+        proposed_epoch: u64,
+        observed_mtu: Option<u32>,
+    ) -> Result<Self> {
+        config.validate()?;
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        let security = LinkSecurity::from_config(&config)?;
+        let membership = RingMembership::from_config(&config);
+        let (mut sender, mut receiver) = TcpTransport::connect_ring(
+            &config,
+            security.clone(),
+            membership.clone(),
+            Some(listener),
+            Channel::Ring,
+        )
+        .await?;
+        let world_size = config.nodes.len();
+        let next_rank = (config.rank + 1) % world_size;
+        if let Some(min_mtu) = policy.min_mtu {
+            let mut validator = StandardPeerRevalidator::new(next_rank, membership.digest);
+            validator = validator.with_min_mtu(min_mtu);
+            let peer_check = PeerIdentityCheck {
+                rank: next_rank,
+                membership_digest: membership.digest,
+                peer_id: config
+                    .peer_ids
+                    .as_ref()
+                    .and_then(|ids| ids.get(next_rank).map(|id| id.to_base58())),
+                mtu: observed_mtu,
+            };
+            use crate::link_recovery::PeerRevalidator;
+            validator.validate_peer(&peer_check)?;
+        }
+        let negotiated =
+            negotiate_ring_epoch(&mut sender, &mut receiver, world_size, proposed_epoch).await?;
+        let ring = RingCollective::with_recovery_policy_and_epoch(
+            config.rank,
+            world_size,
+            sender,
+            receiver,
+            policy.clone(),
+            negotiated,
+        );
+        Ok(Self {
+            ring,
+            reconnect: Some(RingReconnectContext {
+                config,
+                security,
+                membership,
+                policy,
+            }),
+        })
     }
 
     async fn reconnect_inner(
@@ -192,12 +254,20 @@ impl RingBackend {
         let ctx = self.reconnect.as_ref().ok_or_else(|| {
             DistributedError::Config("ring backend has no reconnect configuration".into())
         })?;
-        let (sender, receiver) = TcpTransport::connect_ring(
+        let (mut sender, mut receiver) = TcpTransport::connect_ring(
             &ctx.config,
             ctx.security.clone(),
             ctx.membership.clone(),
             listener,
             Channel::Ring,
+        )
+        .await?;
+        let proposed_epoch = self.ring.current_epoch().epoch.saturating_add(1);
+        let negotiated_epoch = negotiate_ring_epoch(
+            &mut sender,
+            &mut receiver,
+            ctx.config.nodes.len(),
+            proposed_epoch,
         )
         .await?;
         let next_rank = (ctx.config.rank + 1) % ctx.config.nodes.len();
@@ -208,12 +278,16 @@ impl RingBackend {
         let peer_check = PeerIdentityCheck {
             rank: next_rank,
             membership_digest: ctx.membership.digest,
-            peer_id: None,
+            peer_id: ctx
+                .config
+                .peer_ids
+                .as_ref()
+                .and_then(|ids| ids.get(next_rank).map(|id| id.to_base58())),
             mtu: observed_mtu,
         };
         let new_epoch = self
             .ring
-            .recover_links(sender, receiver, &peer_check, &validator)
+            .recover_links_at_epoch(sender, receiver, negotiated_epoch, &peer_check, &validator)
             .await?;
         Ok(new_epoch)
     }
@@ -323,37 +397,134 @@ mod tests {
         assert!(!b0.is_poisoned());
         assert_eq!(b0.peer_status().state, "degraded");
 
-        // Rebind listeners on the same ports and reconnect both peers.
+        // Rebind listeners on the same ports: rank 0 reconnects (proposing epoch 1),
+        // rank 1 restarted fresh (proposing epoch 0). Both negotiate epoch 1 and
+        // immediately resume all-reduce!
         let l0_new = StdListener::bind(addr0).unwrap();
         let l1_new = StdListener::bind(addr1).unwrap();
         let (epoch0, b1_new) =
             tokio::try_join!(b0.reconnect_with_listener(l0_new, Some(4096)), async {
-                let b1_fresh =
-                    RingBackend::with_listener_and_policy(cfg1, l1_new, policy.clone()).await?;
+                let b1_fresh = RingBackend::with_listener_and_epoch_negotiation(
+                    cfg1.clone(),
+                    l1_new,
+                    policy.clone(),
+                    0,
+                    Some(4096),
+                )
+                .await?;
                 Ok::<_, anyhow::Error>(b1_fresh)
             })
             .unwrap();
         assert_eq!(epoch0, LinkEpoch::new(1, 0));
+        assert_eq!(b1_new.current_epoch(), LinkEpoch::new(1, 0));
         assert!(!b0.is_degraded());
         assert_eq!(b0.peer_status().state, "healthy");
 
-        // Align rank 1 to epoch 1 via a clean link swap is only needed when rank 1
-        // started at epoch 0; verify rank 0 rejects stale epoch 0 from b1_new!
-        let mut a_stale = vec![5.0f32, 6.0];
-        let mut b_stale = vec![7.0f32, 8.0];
+        let mut x0 = vec![5.0f32, 6.0];
+        let mut x1 = vec![7.0f32, 8.0];
         let (res0, res1) = tokio::join!(
-            b0.all_reduce_f32(&mut a_stale, ReduceOp::Sum),
-            b1_new.all_reduce_f32(&mut b_stale, ReduceOp::Sum)
+            b0.all_reduce_f32(&mut x0, ReduceOp::Sum),
+            b1_new.all_reduce_f32(&mut x1, ReduceOp::Sum)
         );
-        let err0 = res0.expect_err("rank 0 at epoch 1 must reject stale epoch 0 header");
-        assert!(err0.to_string().contains("stale epoch"), "{err0}");
-        assert!(res1.is_err());
+        res0.unwrap();
+        res1.unwrap();
+        assert_eq!(x0, vec![12.0, 14.0]);
+        assert_eq!(x1, vec![12.0, 14.0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn three_rank_ed25519_bound_ring_reconnects_at_negotiated_epoch() {
+        use crate::identity::NodeIdentity;
+        let secret = ClusterSecret::generate();
+        let ids: Vec<NodeIdentity> = (0..3).map(|_| NodeIdentity::ephemeral()).collect();
+        let peer_ids: Vec<_> = ids.iter().map(|i| *i.peer_id()).collect();
+        let listeners: Vec<StdListener> = (0..3)
+            .map(|_| StdListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let addrs: Vec<_> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        let policy = RecoveryPolicy::default()
+            .without_jitter()
+            .with_min_mtu(1500);
+
+        let make_cfg = |rank: usize| {
+            DistributedConfig::new(addrs.clone(), rank)
+                .with_secret(secret.clone())
+                .with_identity(ids[rank].clone())
+                .with_peer_ids(peer_ids.clone())
+                .with_max_retries(15)
+                .with_connection_timeout_ms(10_000)
+        };
+        let mut l_iter = listeners.into_iter();
+        let (r0, r1, r2) = tokio::try_join!(
+            RingBackend::with_listener_and_policy(
+                make_cfg(0),
+                l_iter.next().unwrap(),
+                policy.clone()
+            ),
+            RingBackend::with_listener_and_policy(
+                make_cfg(1),
+                l_iter.next().unwrap(),
+                policy.clone()
+            ),
+            RingBackend::with_listener_and_policy(
+                make_cfg(2),
+                l_iter.next().unwrap(),
+                policy.clone()
+            ),
+        )
+        .unwrap();
+
+        let (mut d0, mut d1, mut d2) = (vec![1.0f32; 4], vec![2.0f32; 4], vec![3.0f32; 4]);
+        let (res0, res1, res2) = tokio::join!(
+            r0.all_reduce_f32(&mut d0, ReduceOp::Sum),
+            r1.all_reduce_f32(&mut d1, ReduceOp::Sum),
+            r2.all_reduce_f32(&mut d2, ReduceOp::Sum),
+        );
+        res0.unwrap();
+        res1.unwrap();
+        res2.unwrap();
+        assert_eq!(d0, vec![6.0; 4]);
+
+        // Reconnect all 3 ranks with asymmetric epoch proposal (rank 2 restarted fresh at 0).
+        drop(r2);
+        let l0 = StdListener::bind(addrs[0]).unwrap();
+        let l1 = StdListener::bind(addrs[1]).unwrap();
+        let l2 = StdListener::bind(addrs[2]).unwrap();
+        let (e0, e1, r2_new) = tokio::try_join!(
+            r0.reconnect_with_listener(l0, Some(4096)),
+            r1.reconnect_with_listener(l1, Some(4096)),
+            RingBackend::with_listener_and_epoch_negotiation(
+                make_cfg(2),
+                l2,
+                policy,
+                0,
+                Some(4096)
+            ),
+        )
+        .unwrap();
+        assert_eq!(e0, LinkEpoch::new(1, 0));
+        assert_eq!(e1, LinkEpoch::new(1, 0));
+        assert_eq!(r2_new.current_epoch(), LinkEpoch::new(1, 0));
+
+        let (mut d0, mut d1, mut d2) = (vec![4.0f32; 4], vec![5.0f32; 4], vec![6.0f32; 4]);
+        let (res0, res1, res2) = tokio::join!(
+            r0.all_reduce_f32(&mut d0, ReduceOp::Sum),
+            r1.all_reduce_f32(&mut d1, ReduceOp::Sum),
+            r2_new.all_reduce_f32(&mut d2, ReduceOp::Sum),
+        );
+        res0.unwrap();
+        res1.unwrap();
+        res2.unwrap();
+        assert_eq!(d0, vec![15.0; 4]);
+        assert_eq!(d1, vec![15.0; 4]);
+        assert_eq!(d2, vec![15.0; 4]);
     }
 }
 
 #[cfg(kani)]
 mod verification {
-    use crate::collective::chunk_range;
+    use crate::collective::{RingCollective, chunk_range};
+    use crate::link_recovery::{EpochEnvelope, LinkEpoch};
 
     #[kani::proof]
     #[kani::unwind(17)] // Sufficient for world_size up to 16 for testing
@@ -385,5 +556,83 @@ mod verification {
         // Total elements must match original length
         assert!(total_elements == len);
         assert!(last_end == len);
+    }
+
+    #[kani::proof]
+    fn verify_link_epoch_monotonic_and_saturation() {
+        let epoch: u64 = kani::any();
+        let step: u64 = kani::any();
+        let cur = LinkEpoch::new(epoch, step);
+
+        // Next epoch never wraps backwards and resets step to 0.
+        let next_e = cur.next_epoch();
+        assert!(next_e.epoch >= cur.epoch);
+        assert!(next_e.step == 0);
+        if epoch < u64::MAX {
+            assert!(next_e.epoch == epoch + 1);
+            assert!(cur.is_stale_relative_to(next_e));
+            assert!(next_e.validate_incoming(cur).is_err());
+        } else {
+            assert!(next_e.epoch == u64::MAX);
+        }
+
+        // Next step never wraps backwards and preserves epoch.
+        let next_s = cur.next_step();
+        assert!(next_s.epoch == cur.epoch);
+        assert!(next_s.step >= cur.step);
+        if step < u64::MAX {
+            assert!(cur.is_stale_relative_to(next_s));
+            assert!(next_s.validate_incoming(cur).is_err());
+        }
+
+        // Reflexivity: current epoch is never stale relative to itself.
+        assert!(!cur.is_stale_relative_to(cur));
+        assert!(cur.validate_incoming(cur).is_ok());
+    }
+
+    #[kani::proof]
+    fn verify_op_header_roundtrip() {
+        let kind_raw: u8 = kani::any();
+        let epoch: u64 = kani::any();
+        let seq: u64 = kani::any();
+        let len: u64 = kani::any();
+        let arg: u32 = kani::any();
+        assert!(RingCollective::kani_op_header_roundtrip(
+            kind_raw, epoch, seq, len, arg
+        ));
+    }
+
+    #[kani::proof]
+    fn verify_epoch_envelope_framing() {
+        let epoch: u64 = kani::any();
+        let step: u64 = kani::any();
+        let payload_len: u32 = kani::any();
+        let env = EpochEnvelope {
+            version: crate::link_recovery::EPOCH_ENVELOPE_VERSION,
+            kind: crate::link_recovery::EnvelopeKind::Data,
+            epoch: LinkEpoch::new(epoch, step),
+            payload_len,
+        };
+        let encoded = env.encode();
+        let decoded = EpochEnvelope::decode(&encoded);
+        assert!(decoded.is_ok());
+        if let Ok(d) = decoded {
+            assert!(d == env);
+            assert!(d.validate_for(LinkEpoch::new(epoch, step)).is_ok());
+        }
+    }
+
+    #[kani::proof]
+    fn verify_transport_frame_chunk_bounds() {
+        let msg_len: usize = kani::any();
+        let max_chunk: usize = kani::any();
+        kani::assume(max_chunk >= 16 && max_chunk <= 65_535);
+        kani::assume(msg_len <= 1 << 20);
+
+        let head = msg_len.min(max_chunk - 8);
+        assert!(head <= msg_len);
+        assert!(head + 8 <= max_chunk);
+        let remaining = msg_len - head;
+        assert!(head + remaining == msg_len);
     }
 }

@@ -34,6 +34,7 @@ pub use crypto::{
 pub use fabric::{
     McdmaAvailability, McdmaDeviceSpec, McdmaDynamicLibrary, McdmaFabricQos,
     parse_and_validate_gid, validate_bonded_devices, validate_bonded_link_pair,
+    validate_mcdma_library_path,
 };
 pub use scheduler::{
     FakeMcdmaFabric, FakeMcdmaPort, McdmaEndpoint, McdmaLinkSlot, McdmaLinkTransport,
@@ -58,6 +59,10 @@ pub const MCDMA_FABRIC_QOS_ENV: &str = "MCDMA_FABRIC_QOS";
 
 /// Optional environment variable overriding the `libmcdma.dylib` path.
 pub const MCDMA_LIB_PATH_ENV: &str = "PMETAL_MCDMA_LIB_PATH";
+
+/// Explicit opt-in environment variable (`=1`) required to load
+/// `PMETAL_MCDMA_LIB_PATH` from outside trusted system library prefixes.
+pub const MCDMA_ALLOW_CUSTOM_LIB_ENV: &str = "PMETAL_MCDMA_ALLOW_CUSTOM_LIB";
 
 #[cfg(test)]
 mod tests;

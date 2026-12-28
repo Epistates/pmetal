@@ -24,25 +24,26 @@
 //! # }
 //! ```
 
-use crate::collective::RingCollective;
+use crate::collective::{HeartbeatMonitorHandle, RingCollective};
 use crate::discovery::{DiscoveryEvent, DiscoveryService};
 use crate::error::DistributedError;
 use crate::fabric::{InterfaceKind, LocalFabric, probe_local_fabric};
 use crate::identity::NodeIdentity;
+use crate::link_recovery::{LinkEpoch, PeerStatus};
 use crate::namespace::NetworkNamespace;
 use crate::peer::PeerId;
 use crate::secret::ClusterSecret;
 use crate::topology::{NodeProfile, SharedTopology, new_shared_topology};
-use crate::transport::{Channel, LinkSecurity, RingMembership, TcpTransport};
+use crate::transport::{Channel, LinkSecurity, RingMembership, TcpTransport, negotiate_ring_epoch};
 use crate::{DistributedBackend, ReduceOp};
 use anyhow::Result;
 use async_trait::async_trait;
-use pmetal_core::sync::{read_locked, write_locked};
+use pmetal_core::sync::{locked, read_locked, write_locked};
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, error, info, warn};
 
 /// Default port for gradient exchange.
@@ -107,11 +108,14 @@ pub struct AutoDiscoveryBackend {
     discovery_state: Arc<RwLock<crate::discovery::DiscoveryState>>,
     /// How the ring's links are protected.
     security: LinkSecurity,
-    /// The formed ring. Set exactly once, even under concurrent
-    /// `establish_ring` calls, and only on success so a failed attempt can be
-    /// retried. Its rank and world size are fixed from here on, whatever
-    /// discovery later reports.
-    ring: OnceCell<RingCollective>,
+    /// The formed ring behind a recoverable `RwLock`. Swapped out when
+    /// `reconnect_ring` rebuilds after a transient link drop or topology change.
+    ring: Arc<RwLock<Option<Arc<RingCollective>>>>,
+    /// Serializes concurrent `establish_ring` / `reconnect_ring` attempts so
+    /// only one caller performs TCP connection setup at a time.
+    ring_init_lock: Mutex<()>,
+    /// Cancellable background heartbeat monitor driving `needs_health_poll`.
+    heartbeat_handle: std::sync::Mutex<Option<HeartbeatMonitorHandle>>,
     /// Background task running the libp2p discovery swarm; aborted on Drop so
     /// the discovery socket (default port 52415) is released immediately.
     discovery_handle: tokio::task::JoinHandle<()>,
@@ -122,6 +126,10 @@ pub struct AutoDiscoveryBackend {
 
 impl Drop for AutoDiscoveryBackend {
     fn drop(&mut self) {
+        if let Some(handle) = locked(&self.heartbeat_handle).take() {
+            handle.cancel();
+            drop(handle);
+        }
         self.discovery_handle.abort();
         self.event_pump_handle.abort();
     }
@@ -209,7 +217,9 @@ impl AutoDiscoveryBackend {
             topology,
             discovery_state,
             security,
-            ring: OnceCell::new(),
+            ring: Arc::new(RwLock::new(None)),
+            ring_init_lock: Mutex::new(()),
+            heartbeat_handle: std::sync::Mutex::new(None),
             discovery_handle,
             event_pump_handle,
         })
@@ -328,12 +338,14 @@ fn apply_discovery_event(
 }
 
 impl AutoDiscoveryBackend {
-    /// Internal ring setup — performs the actual TCP connection work.
-    ///
-    /// Called at most once successfully, via `ring.get_or_try_init(...)`.
-    async fn establish_ring_inner(&self) -> Result<RingCollective> {
+    /// Internal ring setup — performs the actual TCP connection work with
+    /// mandatory Ed25519 rank-to-`PeerId` authentication and epoch negotiation.
+    async fn establish_ring_inner(
+        &self,
+        proposed_epoch: u64,
+    ) -> Result<(Arc<RingCollective>, u64)> {
         // Collect all needed data from topology while holding the lock
-        let (local_rank, world_size, endpoints, peer_ids, peer_id_bytes) = {
+        let (local_rank, world_size, endpoints, peer_ids, typed_peer_ids, peer_id_bytes) = {
             let topology = read_locked(&self.topology);
 
             if !topology.can_form_ring() {
@@ -361,12 +373,20 @@ impl AutoDiscoveryBackend {
                 endpoints.push(v);
             }
 
-            // Collect peer IDs for logging
+            // Collect peer IDs for logging and Ed25519 handshake binding.
             let peer_ids: Vec<String> = ring_order.iter().map(|n| n.peer_id.to_base58()).collect();
+            let typed_peer_ids: Vec<PeerId> = ring_order.iter().map(|n| n.peer_id).collect();
             let peer_id_bytes: Vec<Vec<u8>> =
                 ring_order.iter().map(|n| n.peer_id.to_bytes()).collect();
 
-            (local_rank, world_size, endpoints, peer_ids, peer_id_bytes)
+            (
+                local_rank,
+                world_size,
+                endpoints,
+                peer_ids,
+                typed_peer_ids,
+                peer_id_bytes,
+            )
         }; // topology lock released here
 
         info!(
@@ -400,13 +420,15 @@ impl AutoDiscoveryBackend {
             max_retries: 50,
             secret: None,
             allow_plaintext: false,
+            identity: Some(self.identity.clone()),
+            peer_ids: Some(typed_peer_ids),
         };
 
         // Every rank must agree on who is in the ring, and that is a fact
         // about peer identities, not about addresses (each machine sees its
         // peers at different, fabric-specific ones).
         let membership = RingMembership::from_ids(local_rank, &peer_id_bytes);
-        let (sender, receiver) = TcpTransport::connect_ring(
+        let (mut sender, mut receiver) = TcpTransport::connect_ring(
             &config,
             self.security.clone(),
             membership,
@@ -415,55 +437,141 @@ impl AutoDiscoveryBackend {
         )
         .await?;
 
-        info!("Ring established successfully");
-        Ok(RingCollective::new(
+        let negotiated_epoch = if proposed_epoch > 0 {
+            negotiate_ring_epoch(&mut sender, &mut receiver, world_size, proposed_epoch).await?
+        } else {
+            0
+        };
+
+        info!("Ring established successfully (epoch={})", negotiated_epoch);
+        let ring = Arc::new(RingCollective::new(
             local_rank, world_size, sender, receiver,
-        ))
+        ));
+        Ok((ring, negotiated_epoch))
     }
 
-    /// Ensure the ring is established, initialising it exactly once.
-    ///
-    /// Uses `tokio::sync::OnceCell::get_or_try_init` so that exactly one
-    /// concurrent caller performs the TCP connection and all others wait.
-    /// If the connection attempt fails the cell remains unset, allowing the
-    /// caller to retry on the next all-reduce.
+    fn install_ring(&self, ring: Arc<RingCollective>) {
+        let next_rank = (ring.rank() + 1) % ring.world_size();
+        let topology = Arc::clone(&self.topology);
+        let ring_weak = Arc::downgrade(&ring);
+        let hb = ring.spawn_heartbeat_monitor(Duration::from_secs(1), move |status| {
+            let topo = read_locked(&topology);
+            let ring_order = topo.ring_order();
+            let peer_alive = ring_order.get(next_rank).is_some();
+            if peer_alive {
+                if let Some(r) = ring_weak.upgrade() {
+                    let _ = r.record_heartbeat_ack(status.epoch, Duration::from_millis(0));
+                }
+            } else {
+                warn!(
+                    "Heartbeat poll: next ring peer (rank {}) missing from topology (epoch={:?})",
+                    next_rank, status.epoch
+                );
+            }
+        });
+        if let Some(prev_hb) = locked(&self.heartbeat_handle).replace(hb) {
+            prev_hb.cancel();
+        }
+        *write_locked(&self.ring) = Some(ring);
+    }
+
+    /// Ensure the ring is established (or re-established if previously
+    /// invalidated). Concurrent callers serialize through `ring_init_lock`.
     pub async fn establish_ring(&self) -> Result<()> {
         self.ring().await.map(|_| ())
     }
 
-    async fn ring(&self) -> Result<&RingCollective> {
-        self.ring
-            .get_or_try_init(|| self.establish_ring_inner())
-            .await
+    /// Re-establish the ring after a transient link drop or topology change,
+    /// negotiating a strictly higher monotonic [`LinkEpoch`] across ranks and
+    /// restarting the background heartbeat monitor.
+    pub async fn reconnect_ring(&self) -> Result<LinkEpoch> {
+        let _guard = self.ring_init_lock.lock().await;
+        let current_epoch = read_locked(&self.ring)
+            .as_ref()
+            .map(|r| r.current_epoch().epoch)
+            .unwrap_or(0);
+        let proposed = current_epoch.saturating_add(1);
+        let (new_ring, negotiated) = self.establish_ring_inner(proposed).await?;
+        let epoch = LinkEpoch::new(negotiated, 0);
+        self.install_ring(new_ring);
+        Ok(epoch)
     }
 
-    /// Check if the ring has been successfully established.
-    ///
-    /// Returns `true` iff `establish_ring` has completed successfully at least
-    /// once.  This is a cheap non-blocking check suitable for logging.
+    /// Drop the active ring handle and cancel its heartbeat monitor so the next
+    /// collective or [`Self::establish_ring`] forms a fresh ring from topology.
+    pub fn invalidate_ring(&self) {
+        if let Some(hb) = locked(&self.heartbeat_handle).take() {
+            hb.cancel();
+        }
+        *write_locked(&self.ring) = None;
+    }
+
+    async fn ring(&self) -> Result<Arc<RingCollective>> {
+        let existing = read_locked(&self.ring).clone();
+        if let Some(existing) = existing
+            && !existing.is_poisoned()
+            && !existing.is_degraded()
+        {
+            return Ok(existing);
+        }
+        let _guard = self.ring_init_lock.lock().await;
+        let existing = read_locked(&self.ring).clone();
+        if let Some(existing) = existing {
+            if !existing.is_poisoned() && !existing.is_degraded() {
+                return Ok(existing);
+            }
+            let proposed = existing.current_epoch().epoch.saturating_add(1);
+            let (new_ring, _epoch) = self.establish_ring_inner(proposed).await?;
+            self.install_ring(Arc::clone(&new_ring));
+            return Ok(new_ring);
+        }
+        let (new_ring, _epoch) = self.establish_ring_inner(0).await?;
+        self.install_ring(Arc::clone(&new_ring));
+        Ok(new_ring)
+    }
+
+    /// Check if a healthy ring is currently established.
     pub fn is_ring_ready(&self) -> bool {
-        self.ring.initialized()
+        read_locked(&self.ring)
+            .as_ref()
+            .is_some_and(|r| !r.is_poisoned() && !r.is_degraded())
+    }
+
+    /// Active monotonic [`LinkEpoch`] if a ring is established.
+    pub fn current_epoch(&self) -> Option<LinkEpoch> {
+        read_locked(&self.ring).as_ref().map(|r| r.current_epoch())
+    }
+
+    /// Snapshot the next-peer health status if a ring is established.
+    pub fn peer_status(&self) -> Option<PeerStatus> {
+        read_locked(&self.ring).as_ref().map(|r| r.peer_status())
+    }
+
+    /// True if the active ring is degraded and awaiting recovery.
+    pub fn is_degraded(&self) -> bool {
+        read_locked(&self.ring)
+            .as_ref()
+            .is_some_and(|r| r.is_degraded())
     }
 }
 
 #[async_trait]
 impl DistributedBackend for AutoDiscoveryBackend {
     fn rank(&self) -> usize {
-        match self.ring.get() {
+        match read_locked(&self.ring).as_ref() {
             Some(ring) => ring.rank(),
             None => read_locked(&self.topology).local_rank(),
         }
     }
 
     fn world_size(&self) -> usize {
-        match self.ring.get() {
+        match read_locked(&self.ring).as_ref() {
             Some(ring) => ring.world_size(),
             None => read_locked(&self.topology).node_count(),
         }
     }
 
     async fn all_reduce_f32(&self, data: &mut [f32], op: ReduceOp) -> Result<()> {
-        // `ring` is idempotent: it forms the ring on first use only.
         self.ring().await?.all_reduce(data, op).await
     }
 
@@ -488,7 +596,7 @@ impl DistributedBackend for AutoDiscoveryBackend {
     }
 
     fn traffic(&self) -> Option<(u64, u64)> {
-        self.ring.get().map(RingCollective::traffic)
+        read_locked(&self.ring).as_ref().map(|r| r.traffic())
     }
 }
 
