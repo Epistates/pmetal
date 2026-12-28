@@ -150,7 +150,7 @@ pub fn build_split_lm_head_argmax_mil(
                 &[chunk_vocab, dim, 1, 1],
                 bits.mil_index_dtype(),
                 idx_path,
-                &[chunk_vocab, 1, 1, 1, bits.entries()],
+                &[chunk_vocab, 1, 1, 1, bits.entries(), 1],
                 lut_path,
             );
             weights.add(idx_path, pal.indices_blob());
@@ -259,5 +259,30 @@ mod tests {
         assert!(out.mil_text.contains("reduce_max("));
         assert!(out.mil_text.contains("-> (o_idx, o_val);"));
         assert_eq!(out.output_bytes, 6);
+
+        // LUT4/LUT6 emit 6D `[rows, 1, 1, 1, entries, 1]` LUT tensor rank and
+        // CoreML MILBlob::BlobDataType codes (UInt4 = 11, UInt6 = 15, NOT
+        // BFloat16 = 5 / Int16 = 6).
+        let lut4 = build_split_lm_head_argmax_mil(&weights, 64, 16, 1, WeightFormat::Lut4);
+        assert!(lut4.mil_text.contains("[64, 1, 1, 1, 16, 1]"));
+        let idx4 = lut4
+            .weights
+            .entries
+            .iter()
+            .find(|(k, _)| k.contains("_idx"))
+            .unwrap();
+        assert_eq!(idx4.1[68], crate::ane::kernel::BLOB_UINT4);
+        assert_ne!(idx4.1[68], 5);
+
+        let lut6 = build_split_lm_head_argmax_mil(&weights, 64, 16, 1, WeightFormat::Lut6);
+        assert!(lut6.mil_text.contains("[64, 1, 1, 1, 64, 1]"));
+        let idx6 = lut6
+            .weights
+            .entries
+            .iter()
+            .find(|(k, _)| k.contains("_idx"))
+            .unwrap();
+        assert_eq!(idx6.1[68], crate::ane::kernel::BLOB_UINT6);
+        assert_ne!(idx6.1[68], 6);
     }
 }

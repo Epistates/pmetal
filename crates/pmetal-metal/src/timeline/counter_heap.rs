@@ -9,13 +9,15 @@
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-use objc2::runtime::ProtocolObject;
-use objc2::sel;
-use objc2_foundation::NSObjectProtocol;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject};
+use objc2::{msg_send, sel};
+use objc2_foundation::{NSError, NSObjectProtocol};
 use objc2_metal::{MTLCommandQueue, MTLDevice};
 use serde::{Deserialize, Serialize};
 
 use crate::context::{CommandQueueExt, MetalContext};
+use crate::error::{MetalError, Result};
 use crate::timeline::TimelineProfiler;
 
 /// Minimum Apple Silicon GPU architecture generation (`applegpu_g17*`, M5 / Apple10)
@@ -109,6 +111,151 @@ fn command_queue_supports_timestamps(queue: &ProtocolObject<dyn MTLCommandQueue>
     queue.new_command_buffer().is_ok_and(|cb| {
         cb.respondsToSelector(sel!(GPUStartTime)) && cb.respondsToSelector(sel!(GPUEndTime))
     })
+}
+
+/// Real Metal 4 `MTL4CounterHeap` wrapper created dynamically via Objective-C
+/// runtime reflection (zero hard-linked macOS 26 symbols).
+///
+/// Falls back cleanly (returns `Ok(None)`) when running on Metal 3 (M1–M4) or
+/// if the runtime lacks `MTL4CounterHeapDescriptor` / `newCounterHeapWithDescriptor:error:`.
+pub struct Metal4CounterHeap {
+    raw: Retained<AnyObject>,
+    capacity: usize,
+}
+
+#[allow(unsafe_code)]
+// SAFETY: `MTL4CounterHeap` is a GPU-backed counter resource whose resolved
+// sample reads synchronize via the Metal runtime API.
+unsafe impl Send for Metal4CounterHeap {}
+#[allow(unsafe_code)]
+// SAFETY: see above.
+unsafe impl Sync for Metal4CounterHeap {}
+
+impl Metal4CounterHeap {
+    /// Attempt to allocate a timestamp `MTL4CounterHeap` with `capacity` slots
+    /// on `ctx`. Returns `Ok(None)` when Metal 4 counter heaps are unavailable.
+    pub fn try_new(ctx: &MetalContext, capacity: usize) -> Result<Option<Self>> {
+        if capacity == 0
+            || ctx.properties().architecture_gen < METAL4_COUNTER_HEAP_MIN_GEN
+            || !device_supports_metal4_counter_heap(ctx.device())
+        {
+            return Ok(None);
+        }
+        let Some(desc_cls) = AnyClass::get(c"MTL4CounterHeapDescriptor") else {
+            return Ok(None);
+        };
+        let raw = objc2::rc::autoreleasepool(|_| -> Result<Option<Retained<AnyObject>>> {
+            #[allow(unsafe_code)]
+            // SAFETY: `desc_cls` is verified present via `AnyClass::get`;
+            // checks selectors before invoking `setType:`, `setCount:`, and
+            // `newCounterHeapWithDescriptor:error:`.
+            unsafe {
+                let desc: Option<Retained<AnyObject>> = msg_send![desc_cls, new];
+                let Some(desc) = desc else {
+                    return Ok(None);
+                };
+                let has_type: Bool = msg_send![&*desc, respondsToSelector: sel!(setType:)];
+                let has_count: Bool = msg_send![&*desc, respondsToSelector: sel!(setCount:)];
+                if !has_type.as_bool() || !has_count.as_bool() {
+                    return Ok(None);
+                }
+                // MTL4CounterHeapTypeTimestamp = 0
+                let _: () = msg_send![&*desc, setType: 0usize];
+                let _: () = msg_send![&*desc, setCount: capacity];
+                let mut error: *mut NSError = std::ptr::null_mut();
+                let heap: Option<Retained<AnyObject>> = msg_send![
+                    ctx.device(),
+                    newCounterHeapWithDescriptor: &*desc,
+                    error: &mut error
+                ];
+                if let Some(heap) = heap {
+                    Ok(Some(heap))
+                } else if !error.is_null() {
+                    let msg: Retained<objc2_foundation::NSString> =
+                        msg_send![error, localizedDescription];
+                    Err(MetalError::ExecutionFailed(format!(
+                        "newCounterHeapWithDescriptor failed: {msg}"
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+        })?;
+        Ok(raw.map(|raw| Self { raw, capacity }))
+    }
+
+    /// Number of counter slots allocated in this heap.
+    #[inline]
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Raw Objective-C `MTL4CounterHeap` object pointer for command-buffer encoding.
+    #[inline]
+    #[must_use]
+    pub fn as_objc_object(&self) -> &AnyObject {
+        &self.raw
+    }
+
+    /// Resolve timestamp counter ticks in `range` from the heap into a `Vec<u64>`.
+    ///
+    /// Returns `None` if `range` is out of bounds or the runtime does not expose
+    /// `resolveCounterRange:` returning an `NSData` payload.
+    pub fn resolve_timestamps(&self, range: std::ops::Range<usize>) -> Option<Vec<u64>> {
+        if range.start > range.end || range.end > self.capacity {
+            return None;
+        }
+        let len = range.end - range.start;
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let ns_range = objc2_foundation::NSRange::new(range.start, len);
+        objc2::rc::autoreleasepool(|_| {
+            #[allow(unsafe_code)]
+            // SAFETY: checks `respondsToSelector:` before calling
+            // `resolveCounterRange:`, copies bytes out as unaligned `u64`s.
+            unsafe {
+                let has_resolve: Bool =
+                    msg_send![&*self.raw, respondsToSelector: sel!(resolveCounterRange:)];
+                if !has_resolve.as_bool() {
+                    return None;
+                }
+                let data: *mut objc2_foundation::NSData =
+                    msg_send![&*self.raw, resolveCounterRange: ns_range];
+                if data.is_null() {
+                    return None;
+                }
+                let byte_len: usize = msg_send![data, length];
+                let bytes_ptr: *const u8 = msg_send![data, bytes];
+                if bytes_ptr.is_null() || byte_len < len * std::mem::size_of::<u64>() {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(len);
+                for i in 0..len {
+                    let word = std::ptr::read_unaligned(bytes_ptr.add(i * 8).cast::<u64>());
+                    out.push(word);
+                }
+                Some(out)
+            }
+        })
+    }
+
+    /// Query the GPU timestamp clock frequency (Hz) if the device reports
+    /// `queryTimestampFrequency`, returning `None` on runtimes without it.
+    pub fn timestamp_frequency_hz(ctx: &MetalContext) -> Option<u64> {
+        #[allow(unsafe_code)]
+        // SAFETY: selector presence is verified before calling.
+        unsafe {
+            let has_freq: Bool =
+                msg_send![ctx.device(), respondsToSelector: sel!(queryTimestampFrequency)];
+            if !has_freq.as_bool() {
+                return None;
+            }
+            let freq: u64 = msg_send![ctx.device(), queryTimestampFrequency];
+            (freq > 0).then_some(freq)
+        }
+    }
 }
 
 /// Convert raw counter ticks into microseconds (`f64`).

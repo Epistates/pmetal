@@ -57,7 +57,7 @@ impl DynamicAneTrainer {
         })?;
 
         io_in.write_packed_f32(act, &[(weight, oc)], ic, seq);
-        kernel.evaluate(&[io_in.as_ptr()], &[io_out.as_ptr()])?;
+        kernel.evaluate(&[io_in], &[io_out])?;
         io_out.read_f32(output, 0, oc, seq);
         Ok(())
     }
@@ -151,9 +151,15 @@ impl DynamicAneTrainer {
                     ))
                 })?;
                 io_in.write_packed_f32(&acts.xnorm, &[(&lw.wq_t, qd)], d, s);
-                let stats = q_kernel.evaluate_with_stats(&[io_in.as_ptr()], &[io_out.as_ptr()])?;
+                let eval_start = std::time::Instant::now();
+                let stats = q_kernel.evaluate_with_stats(&[io_in], &[io_out])?;
+                let elapsed_ns = eval_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 io_out.read_f32(&mut acts.q, 0, qd, s);
-                hw_sample = Some(stats.hw_execution_time_ns);
+                hw_sample = Some(if stats.hw_execution_time_ns > 0 {
+                    stats.hw_execution_time_ns
+                } else {
+                    elapsed_ns
+                });
             } else {
                 Self::run_projection(kernels, io, d, qd, s, &acts.xnorm, &lw.wq_t, &mut acts.q)?;
             }
@@ -273,11 +279,17 @@ impl DynamicAneTrainer {
             // degradation detection.  Result stored in `hw_sample` and forwarded
             // to record_hw_sample() at function exit after borrows are released.
             if l == 0 {
-                let stats = sdpa_model
-                    .evaluate_with_stats(&[io.sdpa_fwd_in.as_ptr()], &[io.sdpa_fwd_out.as_ptr()])?;
-                hw_sample = Some(stats.hw_execution_time_ns);
+                let eval_start = std::time::Instant::now();
+                let stats =
+                    sdpa_model.evaluate_with_stats(&[&io.sdpa_fwd_in], &[&io.sdpa_fwd_out])?;
+                let elapsed_ns = eval_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                hw_sample = Some(if stats.hw_execution_time_ns > 0 {
+                    stats.hw_execution_time_ns
+                } else {
+                    elapsed_ns
+                });
             } else {
-                sdpa_model.evaluate(&[io.sdpa_fwd_in.as_ptr()], &[io.sdpa_fwd_out.as_ptr()])?;
+                sdpa_model.evaluate(&[&io.sdpa_fwd_in], &[&io.sdpa_fwd_out])?;
             }
 
             // Read back all taps for backward pass
@@ -355,7 +367,7 @@ impl DynamicAneTrainer {
                 .ffn_fwd
                 .as_ref()
                 .ok_or_else(|| MetalError::InvalidConfig("Fused FFN kernel not compiled".into()))?;
-            ffn_model.evaluate(&[io.ffn_fwd_in.as_ptr()], &[io.ffn_fwd_out.as_ptr()])?;
+            ffn_model.evaluate(&[&io.ffn_fwd_in], &[&io.ffn_fwd_out])?;
 
             // Read back taps: [h1, h3, gate]
             let ffn_out_ch = 3 * h;

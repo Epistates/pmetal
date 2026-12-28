@@ -1463,4 +1463,66 @@ mod tests {
     fn quant_gemv_q8_metal4_parity() {
         run_quant_gemv_parity(Metal4QuantBits::Q8);
     }
+
+    #[cfg(has_metal4)]
+    #[test]
+    fn matmul_f16_metal4_large_k_precision() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        if !ctx.supports_mpp() {
+            return;
+        }
+        let ctx = Arc::new(ctx);
+        let op = Metal4Matmul::new(Arc::clone(&ctx), Metal4MatmulDtype::F16).unwrap();
+        let (m, n, k) = (64usize, 64usize, 2048usize);
+        // Alternating signs around 1.0 with slight drift expose FP16 accumulator loss.
+        let a_data: Vec<f16> = (0..m * k)
+            .map(|i| {
+                let r = i / k;
+                let c = i % k;
+                let v = if c % 2 == 0 {
+                    1.0f32
+                } else {
+                    -1.0f32 + ((r + c) % 7) as f32 * 0.001
+                };
+                f16::from_f32(v)
+            })
+            .collect();
+        let b_data: Vec<f16> = (0..n * k)
+            .map(|i| {
+                let r = i / k;
+                let c = i % k;
+                let v = 0.5f32 + ((r * 3 + c) % 5) as f32 * 0.01;
+                f16::from_f32(v)
+            })
+            .collect();
+        let c_init = vec![f16::from_f32(0.0); m * n];
+        let a_buf = MetalBuffer::from_slice(&ctx, &a_data, BufferUsage::Shared).unwrap();
+        let b_buf = MetalBuffer::from_slice(&ctx, &b_data, BufferUsage::Shared).unwrap();
+        let c_buf = MetalBuffer::from_slice(&ctx, &c_init, BufferUsage::Shared).unwrap();
+
+        let mut batch = BatchedCommandBuffer::new(ctx).unwrap();
+        op.queue_f16(&mut batch, &a_buf, &b_buf, &c_buf, m, n, k, 1.0, 0.0)
+            .unwrap();
+        batch.execute().unwrap();
+
+        let c_gpu = c_buf.as_slice();
+        for row in 0..m {
+            for col in 0..n {
+                let mut ref_sum = 0.0f64;
+                for kk in 0..k {
+                    ref_sum += f64::from(a_data[row * k + kk].to_f32())
+                        * f64::from(b_data[col * k + kk].to_f32());
+                }
+                let got = c_gpu[row * n + col].to_f32();
+                let expected = ref_sum as f32;
+                let tol = 0.05f32.max(expected.abs() * 1e-2);
+                assert!(
+                    (got - expected).abs() <= tol,
+                    "large-K matmul_f16_metal4 mismatch at ({row},{col}): got={got}, ref={expected}, tol={tol}"
+                );
+            }
+        }
+    }
 }

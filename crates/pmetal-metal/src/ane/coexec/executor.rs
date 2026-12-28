@@ -104,12 +104,17 @@ impl AneGpuCoExecutor {
     }
 
     /// Wrap an existing page-aligned [`IoSurface`] as a zero-copy `MetalBuffer<f32>`.
-    pub fn wrap_iosurface_no_copy(
+    ///
+    /// # Safety
+    /// Same preconditions as [`IoSurface::as_metal_buffer_no_copy`].
+    #[allow(unsafe_code)]
+    pub unsafe fn wrap_iosurface_no_copy(
         &self,
         surface: &IoSurface,
         read_only: bool,
     ) -> Result<MetalBuffer<f32>> {
-        surface.as_metal_buffer_no_copy::<f32>(&self.ctx, read_only)
+        // SAFETY: caller upholds `IoSurface::as_metal_buffer_no_copy` contract.
+        unsafe { surface.as_metal_buffer_no_copy::<f32>(&self.ctx, read_only) }
     }
 
     /// Execute column-sliced prefill concurrently across ANE and Metal GPU over

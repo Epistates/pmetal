@@ -69,6 +69,9 @@ pub enum MetalError {
     /// Unsupported data type.
     UnsupportedDtype(String),
 
+    /// Operation or format is unsupported on this platform or hardware build.
+    Unsupported(String),
+
     /// GPU command buffer didn't complete within timeout (potential GPU hang).
     GpuTimeout {
         /// Operation ID of the timed-out command buffer.
@@ -177,6 +180,9 @@ impl fmt::Display for MetalError {
             }
             MetalError::UnsupportedDtype(dtype) => {
                 write!(f, "Unsupported data type: {}", dtype)
+            }
+            MetalError::Unsupported(msg) => {
+                write!(f, "Unsupported: {}", msg)
             }
             MetalError::GpuTimeout {
                 operation_id,

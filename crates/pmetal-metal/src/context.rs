@@ -612,6 +612,11 @@ impl ResidencyGuard {
             count += 1;
             freed = freed.saturating_add(evicted.bytes);
         }
+        // Synchronize removals immediately so `evicted.buffer` handles are never
+        // dropped while the residency set still holds uncommitted removals.
+        if count > 0 {
+            Self::commit_locked(st);
+        }
         (count, freed)
     }
 
@@ -660,7 +665,7 @@ impl ResidencyGuard {
                         let mut wake = lock.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if wake.stop {
-                                return;
+                                break;
                             }
                             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                                 break;
@@ -673,7 +678,19 @@ impl ResidencyGuard {
                                 break;
                             }
                         }
+                        let stopping = wake.stop;
                         wake.dirty = false;
+                        drop(wake);
+                        if stopping {
+                            let mut state_guard =
+                                thread_state.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(ref mut st) = *state_guard
+                                && st.dirty
+                            {
+                                Self::commit_locked(st);
+                            }
+                            return;
+                        }
                     }
                     let mut state_guard = thread_state.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(ref mut st) = *state_guard {
@@ -1838,7 +1855,13 @@ impl MetalContext {
     /// Immediately discard physical backing pages for idle buffers by setting
     /// `MTLPurgeableState::Empty` while keeping buffer handles and addresses
     /// allocated for deterministic reload.
-    pub fn mark_buffers_empty<'a, I>(&self, buffers: I) -> SheddingReport
+    ///
+    /// # Safety
+    /// Callers must ensure no GPU command buffer is currently accessing and no
+    /// live Rust slice borrows any of `buffers`, since physical backing pages
+    /// are discarded immediately.
+    #[allow(unsafe_code)]
+    pub unsafe fn mark_buffers_empty<'a, I>(&self, buffers: I) -> SheddingReport
     where
         I: IntoIterator<Item = &'a ProtocolObject<dyn MTLBuffer>>,
     {
@@ -2511,7 +2534,8 @@ mod tests {
         }
 
         // Explicitly discarding physical pages (`Empty`) deterministically triggers reclaimed-byte accounting.
-        let emptied = ctx.mark_buffers_empty([buf_small.metal_buffer()]);
+        // SAFETY: `buf_small` is idle with no active GPU work or live Rust slice borrows.
+        let emptied = unsafe { ctx.mark_buffers_empty([buf_small.metal_buffer()]) };
         assert_eq!(emptied.buffers_shed, 1);
         assert_eq!(emptied.shed_bytes, small_len);
         assert_eq!(

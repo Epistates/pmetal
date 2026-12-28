@@ -56,7 +56,11 @@ impl CoExecSurface {
                 ))
             })?;
         let surface = IoSurface::new_page_aligned(logical_bytes.max(std::mem::size_of::<f32>()))?;
-        let buffer = surface.as_metal_buffer_no_copy::<f32>(ctx, read_only)?;
+        #[allow(unsafe_code)]
+        // SAFETY: `CoExecSurface` owns both `buffer` and `surface` and enforces
+        // disjoint ANE/GPU column slices plus handoff synchronization and
+        // poison quarantine across all callers.
+        let buffer = unsafe { surface.as_metal_buffer_no_copy::<f32>(ctx, read_only)? };
         Ok(Self {
             buffer,
             surface,
@@ -139,14 +143,15 @@ impl CoExecSurface {
     }
 
     /// Read full `[cols, inner_dim]` `f32` matrix out of the shared surface.
-    pub fn read_all_f32(&self) -> Vec<f32> {
+    pub fn read_all_f32(&self) -> Result<Vec<f32>> {
+        self.ensure_not_poisoned()?;
         let expected = self.logical_len();
         let mut out = vec![0.0f32; expected];
         if expected > 0 {
             self.surface
                 .read_f32(&mut out, 0, self.cols, self.inner_dim);
         }
-        out
+        Ok(out)
     }
 
     /// Read a single [`ColumnSlice`] of `[slice.len, inner_dim]` `f32` elements.
@@ -430,16 +435,24 @@ impl CoExecFence {
     ) -> Result<()> {
         if gpu_event_encoded && let Some(ref ev) = self.shared_event {
             if !ev.wait_until_signaled(ticket, timeout) {
-                // Drain any committed/scheduled GPU command buffer before
-                // returning ownership to the CPU so shared IOSurface memory
-                // cannot be mutated or reclaimed while the GPU accesses it.
+                // Bounded grace poll only — never call `cb.waitUntilCompleted()`
+                // indefinitely after the caller's timeout has already expired.
+                // Any surface sharing this handoff is poisoned/quarantined by
+                // `AneGpuCoExecutor` on `MetalError::GpuTimeout`.
                 if let Some(cb) = cb
                     && matches!(
                         cb.status(),
                         MTLCommandBufferStatus::Committed | MTLCommandBufferStatus::Scheduled
                     )
                 {
-                    cb.waitUntilCompleted();
+                    let grace_deadline = Instant::now() + Duration::from_millis(50);
+                    while matches!(
+                        cb.status(),
+                        MTLCommandBufferStatus::Committed | MTLCommandBufferStatus::Scheduled
+                    ) && Instant::now() < grace_deadline
+                    {
+                        std::thread::yield_now();
+                    }
                 }
                 return Err(MetalError::GpuTimeout {
                     operation_id: ticket,
@@ -447,7 +460,24 @@ impl CoExecFence {
                 });
             }
             if let Some(cb) = cb {
-                cb.waitUntilCompleted();
+                // Event already signaled completion; bounded poll then error check.
+                let poll_deadline = Instant::now() + timeout.max(Duration::from_millis(50));
+                while !matches!(
+                    cb.status(),
+                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                ) && Instant::now() < poll_deadline
+                {
+                    std::thread::yield_now();
+                }
+                if !matches!(
+                    cb.status(),
+                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                ) {
+                    return Err(MetalError::GpuTimeout {
+                        operation_id: ticket,
+                        timeout,
+                    });
+                }
                 if let Some(error) = cb.error() {
                     return Err(MetalError::ExecutionFailed(error.to_string()));
                 }
@@ -457,7 +487,19 @@ impl CoExecFence {
         }
 
         if let Some(cb) = cb {
-            cb.waitUntilCompleted();
+            let poll_deadline = Instant::now() + timeout;
+            while !matches!(
+                cb.status(),
+                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+            ) {
+                if Instant::now() >= poll_deadline {
+                    return Err(MetalError::GpuTimeout {
+                        operation_id: ticket,
+                        timeout,
+                    });
+                }
+                std::thread::yield_now();
+            }
             if let Some(error) = cb.error() {
                 return Err(MetalError::ExecutionFailed(error.to_string()));
             }

@@ -202,9 +202,10 @@ pub struct AneLm {
     vocab: usize,
     layers: ExtendModel,
     head: AneModel,
-    head_in: IoSurface,
     /// The logits, one surface per LM head piece, each `[rows, W]`.
     head_out: Vec<IoSurface>,
+    /// Optional split in-graph ANE argmax head chunks for low-bandwidth greedy decode.
+    argmax_head: Option<SplitArgmaxHead>,
     /// `[vocab, dim]` fp16.
     embed: Vec<half::f16>,
     taps: Vec<usize>,
@@ -213,6 +214,86 @@ pub struct AneLm {
     last_n: usize,
     /// Whether speculative generation dynamically tunes draft horizon `K`.
     adaptive_draft: bool,
+}
+
+/// Chunked in-graph ANE argmax LM head built from
+/// [`crate::ane::lm_head::build_split_lm_head_argmax_mil`].
+pub struct SplitArgmaxHead {
+    plan: crate::ane::lm_head::AneSplitLmHeadPlan,
+    models: Vec<AneModel>,
+    out_idx: Vec<IoSurface>,
+    out_val: Vec<IoSurface>,
+    width: usize,
+}
+
+impl SplitArgmaxHead {
+    /// Compile chunked `conv + reduce_argmax + reduce_max` programs for greedy
+    /// decode over `[vocab, dim]` weights.
+    pub fn compile(
+        weights: &[f32],
+        vocab: usize,
+        dim: usize,
+        width: usize,
+        format: WeightFormat,
+    ) -> Result<Self> {
+        let plan = crate::ane::lm_head::AneSplitLmHeadPlan::new(
+            vocab,
+            dim,
+            crate::ane::lm_head::DEFAULT_MAX_LM_HEAD_CHUNK,
+        );
+        let rt = AneRuntime::global()?;
+        let mut models = Vec::with_capacity(plan.num_chunks());
+        let mut out_idx = Vec::with_capacity(plan.num_chunks());
+        let mut out_val = Vec::with_capacity(plan.num_chunks());
+        for range in &plan.chunks {
+            let chunk_vocab = range.len();
+            let slice = &weights[range.start * dim..range.end * dim];
+            let ko = crate::ane::lm_head::build_split_lm_head_argmax_mil(
+                slice,
+                chunk_vocab,
+                dim,
+                width,
+                format,
+            );
+            let model = rt.compile(ko.mil_text.as_bytes(), Some(&ko.weights))?;
+            models.push(model);
+            out_idx.push(IoSurface::for_tensor_f32(1, width)?);
+            out_val.push(IoSurface::for_tensor(1, width)?);
+        }
+        Ok(Self {
+            plan,
+            models,
+            out_idx,
+            out_val,
+            width,
+        })
+    }
+
+    /// Evaluate all chunks over `hidden_surface` and return global greedy
+    /// token id at position `pos` (`< width`).
+    pub fn argmax_at(&self, hidden_surface: &IoSurface, pos: usize) -> Result<u32> {
+        assert!(pos < self.width, "position {pos} >= width {}", self.width);
+        let mut winners = Vec::with_capacity(self.models.len());
+        let mut idx_buf = vec![0i32; self.width];
+        let mut val_buf = vec![0.0f32; self.width];
+        for ((model, idx_surf), val_surf) in
+            self.models.iter().zip(&self.out_idx).zip(&self.out_val)
+        {
+            model.evaluate(&[hidden_surface], &[idx_surf, val_surf])?;
+            idx_surf.with_fp16(|bits| {
+                let (pairs, _) = bits[..self.width * 2].as_chunks::<2>();
+                for (dst, pair) in idx_buf.iter_mut().zip(pairs) {
+                    *dst = (u32::from(pair[0]) | (u32::from(pair[1]) << 16)) as i32;
+                }
+            });
+            val_surf.read_fp16_as_f32(&mut val_buf, 0, 1, self.width);
+            winners.push(crate::ane::lm_head::ChunkWinner {
+                local_index: idx_buf[pos].max(0) as u32,
+                value: val_buf[pos],
+            });
+        }
+        Ok(crate::ane::lm_head::reduce_chunk_winners(&self.plan, &winners).0)
+    }
 }
 
 /// The tensors one layer reads, under `model.layers.{i}.`.
@@ -322,6 +403,17 @@ fn head_tensor(tied: bool, has_lm_head: bool) -> Result<&'static str> {
 impl AneLm {
     /// Load and compile the model in `dir`.
     pub fn load(dir: &Path, opts: &AneLmOptions) -> Result<Self> {
+        Self::load_with_activation_peak(dir, opts, None)
+    }
+
+    /// Load and compile the model in `dir`, passing an optional calibrated
+    /// residual-stream peak magnitude (`peak_activation_abs`) to FP16 preflight
+    /// overflow analysis.
+    pub fn load_with_activation_peak(
+        dir: &Path,
+        opts: &AneLmOptions,
+        peak_activation_abs: Option<f32>,
+    ) -> Result<Self> {
         let config: serde_json::Value = {
             let text = std::fs::read_to_string(dir.join("config.json"))
                 .map_err(|e| MetalError::InvalidConfig(format!("config.json: {e}")))?;
@@ -395,7 +487,7 @@ impl AneLm {
             }
             let report = crate::ane::fp16_preflight::analyze_fp16_compatibility(
                 &weight_slices,
-                None,
+                peak_activation_abs,
                 crate::ane::fp16_preflight::DEFAULT_FP16_SAFE_CEILING,
             );
             drop(probe_buffers);
@@ -482,11 +574,11 @@ impl AneLm {
         );
 
         Ok(Self {
-            head_in: IoSurface::for_tensor(d, opts.width)?,
             head_out: lm_head_pieces(vocab, d)
                 .into_iter()
                 .map(|(_, rows)| IoSurface::for_tensor(rows, opts.width))
                 .collect::<Result<_>>()?,
+            argmax_head: None,
             cfg,
             vocab,
             layers,
@@ -496,6 +588,47 @@ impl AneLm {
             last_n: 0,
             adaptive_draft: opts.adaptive_draft,
         })
+    }
+
+    /// Install a pre-compiled [`SplitArgmaxHead`] for low-bandwidth in-graph
+    /// ANE greedy decode via [`step_argmax`](Self::step_argmax).
+    pub fn set_argmax_head(&mut self, head: SplitArgmaxHead) {
+        self.argmax_head = Some(head);
+    }
+
+    /// Run `tokens` through the model and return the greedy next token id at
+    /// the last position. Uses the in-graph split ANE argmax head when
+    /// installed via [`set_argmax_head`](Self::set_argmax_head), otherwise
+    /// falls back to the full logits head.
+    pub fn step_argmax(&mut self, tokens: &[u32]) -> Result<u32> {
+        let n = tokens.len();
+        if n == 0 {
+            return Err(MetalError::InvalidConfig(
+                "step_argmax requires at least one token".into(),
+            ));
+        }
+        let Some(ref argmax_head) = self.argmax_head else {
+            return Ok(self.step(tokens)?.argmax(n - 1));
+        };
+        let d = self.cfg.dim;
+        let mut x = vec![0.0f32; d * n];
+        for (t, &token) in tokens.iter().enumerate() {
+            let row = self
+                .embed
+                .get(token as usize * d..(token as usize + 1) * d)
+                .ok_or_else(|| {
+                    MetalError::InvalidConfig(format!(
+                        "token {token} is past the vocabulary ({})",
+                        self.vocab
+                    ))
+                })?;
+            for (c, v) in row.iter().enumerate() {
+                x[c * n + t] = v.to_f32();
+            }
+        }
+        let hidden_surface = self.layers.extend_to_surface(&x, n)?;
+        self.last_n = n;
+        argmax_head.argmax_at(hidden_surface, n - 1)
     }
 
     /// Vocabulary size.
@@ -542,15 +675,11 @@ impl AneLm {
                 x[c * n + t] = v.to_f32();
             }
         }
-        let hidden = self.layers.extend(&x, n)?;
-        let w = self.cfg.width;
-        let mut padded = vec![0.0f32; d * w];
-        for c in 0..d {
-            padded[c * w..c * w + n].copy_from_slice(&hidden[c * n..(c + 1) * n]);
-        }
-        self.head_in.write_f32_as_fp16(&padded, d, w);
-        let outputs: Vec<_> = self.head_out.iter().map(IoSurface::as_ptr).collect();
-        self.head.evaluate(&[self.head_in.as_ptr()], &outputs)?;
+        // Zero-copy handoff: pass ExtendModel's final hidden IoSurface straight
+        // into the LM head without CPU readback, re-padding, or write-back.
+        let hidden_surface = self.layers.extend_to_surface(&x, n)?;
+        let outputs: Vec<&IoSurface> = self.head_out.iter().collect();
+        self.head.evaluate(&[hidden_surface], &outputs)?;
         self.last_n = n;
         Ok(self.logits())
     }
@@ -824,11 +953,23 @@ impl Logits<'_> {
     pub fn row(&self, t: usize) -> Vec<f32> {
         assert!(t < self.n, "position {t} of {}", self.n);
         let w = self.width;
-        let mut row = Vec::with_capacity(self.vocab);
+        let mut row = vec![0.0f32; self.vocab];
+        let mut tmp_bits = Vec::new();
+        let mut offset = 0usize;
         for (piece, (_, rows)) in self.pieces.iter().zip(lm_head_pieces(self.vocab, self.dim)) {
             piece.with_fp16(|bits| {
-                row.extend((0..rows).map(|v| half::f16::from_bits(bits[v * w + t]).to_f32()));
+                let dst = &mut row[offset..offset + rows];
+                if w == 1 {
+                    crate::neon_convert::f16_to_f32_bulk(&bits[..rows], dst);
+                } else {
+                    tmp_bits.resize(rows, 0);
+                    for v in 0..rows {
+                        tmp_bits[v] = bits[v * w + t];
+                    }
+                    crate::neon_convert::f16_to_f32_bulk(&tmp_bits[..rows], dst);
+                }
             });
+            offset += rows;
         }
         row
     }

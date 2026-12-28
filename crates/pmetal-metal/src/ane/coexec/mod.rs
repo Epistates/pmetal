@@ -31,8 +31,12 @@ use std::time::Duration;
 /// Default column slice width (128 rows/columns), tuned for ANE spatial tiling.
 pub const DEFAULT_SLICE_WIDTH: usize = 128;
 
-/// Default column alignment for the ANE/GPU split boundary (16 columns).
-pub const DEFAULT_SPLIT_ALIGNMENT: usize = 16;
+/// Apple Silicon L1/L2 cache-line size in bytes (128 B).
+pub const CACHE_LINE_BYTES: usize = 128;
+
+/// Default column alignment for the ANE/GPU split boundary (32 `f32` columns =
+/// 128-byte Apple Silicon cache-line alignment regardless of `inner_dim`).
+pub const DEFAULT_SPLIT_ALIGNMENT: usize = CACHE_LINE_BYTES / std::mem::size_of::<f32>();
 
 /// Default minimum total columns before splitting across ANE and GPU.
 pub const DEFAULT_MIN_ANE_WIDTH: usize = 32;

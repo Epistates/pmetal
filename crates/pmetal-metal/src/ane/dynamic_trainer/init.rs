@@ -280,16 +280,18 @@ impl DynamicAneTrainer {
 
     /// Record a hardware execution time sample from a representative kernel.
     ///
-    /// Pushes `hw_ns` into the 8-slot ring buffer, evicting the oldest value when
-    /// full. After the first 5 samples the baseline is set to their median.
-    /// `total_ane_evals` is incremented on every call.
+    /// Always increments `total_ane_evals` (even on macOS 27+ when
+    /// `hw_execution_time_ns` is reported as `0`). Pushes positive samples
+    /// (hardware counter or caller-supplied wall-clock fallback) into the
+    /// 8-slot ring buffer, establishing the baseline from the median of the
+    /// first 5 samples.
     pub(super) fn record_hw_sample(&mut self, hw_ns: u64) {
-        // Ignore zero readings: perf stats class unavailable or hw timer not set.
+        self.total_ane_evals += 1;
+
+        // Ignore zero readings for latency ring (if caller had no fallback).
         if hw_ns == 0 {
             return;
         }
-
-        self.total_ane_evals += 1;
 
         if self.hw_ring.len() == 8 {
             self.hw_ring.pop_front();
@@ -310,6 +312,18 @@ impl DynamicAneTrainer {
             self.baseline_hw_ns = Some(median);
             tracing::debug!(baseline_ns = median, "ANE throughput baseline established");
         }
+    }
+
+    /// Enforce a hard per-process ANE compile ceiling below Apple's ~119 limit.
+    pub(super) fn check_compile_budget(&self, planned: usize) -> Result<()> {
+        let total = self.compile_count.saturating_add(planned);
+        if total > MAX_COMPILES_PER_PROCESS {
+            return Err(MetalError::AneCompileFailed(format!(
+                "ANE compile budget exceeded: {total} compiles would exceed safe ceiling \
+                 ({MAX_COMPILES_PER_PROCESS}, below Apple's ~119/process limit)"
+            )));
+        }
+        Ok(())
     }
 
     /// Install a VocabMap: `train_batch` then takes compact ids, which it maps
@@ -376,14 +390,47 @@ impl DynamicAneTrainer {
                     Ok(model) => Ok(model),
                     Err(e) => {
                         tracing::error!("Failed to compile {name}: {e}");
-                        let mil_path = format!("/tmp/ane_debug_{name}.mil");
-                        if let Err(we) = std::fs::write(&mil_path, &out.mil_text) {
-                            tracing::error!("Could not write debug MIL to {mil_path}: {we}");
-                        } else {
-                            tracing::error!(
-                                "Full MIL written to {mil_path} ({} bytes)",
-                                out.mil_text.len()
-                            );
+                        let dump_enabled = std::env::var("PMETAL_ANE_DUMP_MIL")
+                            .ok()
+                            .is_some_and(|v| !v.is_empty() && v != "0");
+                        if dump_enabled {
+                            use std::io::Write as _;
+                            use std::os::unix::fs::OpenOptionsExt as _;
+                            static DUMP_SEQ: std::sync::atomic::AtomicU64 =
+                                std::sync::atomic::AtomicU64::new(0);
+                            let seq = DUMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let safe_name: String = name
+                                .chars()
+                                .map(|c| {
+                                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                                        c
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .collect();
+                            let mil_path = std::env::temp_dir().join(format!(
+                                "pmetal_ane_debug_{safe_name}_{}_{seq}.mil",
+                                std::process::id()
+                            ));
+                            match std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .mode(0o600)
+                                .open(&mil_path)
+                                .and_then(|mut f| f.write_all(out.mil_text.as_bytes()))
+                            {
+                                Ok(()) => tracing::error!(
+                                    path = %mil_path.display(),
+                                    bytes = out.mil_text.len(),
+                                    "Full MIL written to private debug file"
+                                ),
+                                Err(we) => tracing::error!(
+                                    path = %mil_path.display(),
+                                    error = %we,
+                                    "Could not write debug MIL"
+                                ),
+                            }
                         }
                         Err(e)
                     }
@@ -415,6 +462,24 @@ impl DynamicAneTrainer {
             .map(|ctx| ctx.properties().is_ultra_fusion)
             .unwrap_or(false);
 
+        let attn_matrix_bytes = self.kernel_config.n_heads * s * s * 2;
+        let attn_sram_threshold = 4_000_000;
+        let will_decompose_attn = attn_matrix_bytes > attn_sram_threshold;
+        let ffn_intermediate_bytes = 3 * h * s * 2;
+        let ffn_sram_threshold = 8_000_000;
+        let will_decompose_ffn = ffn_intermediate_bytes > ffn_sram_threshold;
+
+        let primary_compiles = proj_shapes.len()
+            + usize::from(!will_decompose_attn) * 3 // sdpa_fwd + sdpa_bwd1 + sdpa_bwd2
+            + usize::from(!will_decompose_ffn) // ffn_fwd
+            + 2; // ffn_bwd_w2t + ffn_bwd_w13t
+        let ultra_fwd_compiles = if is_ultra {
+            proj_shapes.len() + usize::from(!will_decompose_attn) + usize::from(!will_decompose_ffn)
+        } else {
+            0
+        };
+        self.check_compile_budget(primary_compiles + ultra_fwd_compiles)?;
+
         // 2. Compile projection kernels (retained for flexibility/caching)
         let mut projections = HashMap::new();
         let mut proj_inputs = HashMap::new();
@@ -434,10 +499,7 @@ impl DynamicAneTrainer {
         // on ANE SRAM. For large head counts × seq lengths, this exceeds the ~40 MB SRAM
         // budget and causes hardware rejection (status=0x1d). Detect this upfront and
         // fall back to decomposed projections + CPU BLAS attention.
-        let attn_matrix_bytes = self.kernel_config.n_heads * s * s * 2; // fp16
-        let attn_sram_threshold = 4_000_000; // 4 MB — empirical safe limit
-
-        let sdpa_fwd = if attn_matrix_bytes > attn_sram_threshold {
+        let sdpa_fwd = if will_decompose_attn {
             info!(
                 heads = self.kernel_config.n_heads,
                 seq = s,
@@ -456,10 +518,7 @@ impl DynamicAneTrainer {
         // FFN fused kernel: input spatial = s + 1 + 2*h. For large hidden_dim
         // the IOSurface and intermediate activations (3 × [h, s] fp16) exceed ANE SRAM.
         // Threshold: 3 * h * s * 2 bytes > 8 MB → decompose to projection kernels + CPU SiLU.
-        let ffn_intermediate_bytes = 3 * h * s * 2; // h1, h3, gate in fp16
-        let ffn_sram_threshold = 8_000_000; // 8 MB
-
-        let ffn_fwd = if ffn_intermediate_bytes > ffn_sram_threshold {
+        let ffn_fwd = if will_decompose_ffn {
             info!(
                 hidden_dim = h,
                 seq = s,
@@ -531,8 +590,8 @@ impl DynamicAneTrainer {
             ffn_fwd,
             sdpa_bwd1,
             sdpa_bwd2,
-            ffn_bwd_w2t,
-            ffn_bwd_w13t,
+            ffn_bwd_w2t: Some(ffn_bwd_w2t),
+            ffn_bwd_w13t: Some(ffn_bwd_w13t),
         });
         self.io_pool = Some(io_pool);
 
@@ -576,34 +635,9 @@ impl DynamicAneTrainer {
                 Some(m)
             };
 
-            // Backward kernels are shared (not part of die alternation):
-            // use primary set's bwd kernels for B too.  Re-compile them as
-            // separate AneModel instances pointing to the same MIL, so the
-            // B IOSurface pool can be used independently.
-            let ffn_bwd_w2t_b = {
-                let k4b = dynamic_kernel::gen_dynamic_ffn_bwd_w2t(&dkc);
-                compile(&k4b, rt, "ffn_bwd_w2t_b")?
-            };
-            let ffn_bwd_w13t_b = {
-                let k5b = dynamic_kernel::gen_dynamic_ffn_bwd_w13t(&dkc);
-                compile(&k5b, rt, "ffn_bwd_w13t_b")?
-            };
-            let (sdpa_bwd1_b, sdpa_bwd2_b) = if self.decomposed_attn {
-                (None, None)
-            } else {
-                let b1 = compile(
-                    &dynamic_kernel::gen_dynamic_sdpa_bwd1(&dkc),
-                    rt,
-                    "sdpa_bwd1_b",
-                )?;
-                let b2 = compile(
-                    &dynamic_kernel::gen_dynamic_sdpa_bwd2(&dkc),
-                    rt,
-                    "sdpa_bwd2_b",
-                )?;
-                self.compile_count += 2;
-                (Some(b1), Some(b2))
-            };
+            // Backward kernels always run on the primary kernel set (`self.kernels`);
+            // skip compiling dead variant-B backward copies to conserve ANE compile
+            // budget and memory on UltraFusion chips.
 
             let io_pool_b = DynIoPool {
                 proj_inputs: proj_in_b,
@@ -612,14 +646,14 @@ impl DynamicAneTrainer {
                 sdpa_fwd_out: IoSurface::for_tensor_f32(d + 2 * qd + 2 * kvd, s)?,
                 ffn_fwd_in: IoSurface::for_tensor_f32(d, ffn_fwd_sp)?,
                 ffn_fwd_out: IoSurface::for_tensor_f32(3 * h, s)?,
-                sdpa_bwd1_in: IoSurface::for_tensor_f32(bwd1_in_ch, s + qd)?,
-                sdpa_bwd1_out: IoSurface::for_tensor(bwd1_out_ch, s)?,
-                sdpa_bwd2_in: IoSurface::for_tensor(bwd2_in_ch, s)?,
-                sdpa_bwd2_out: IoSurface::for_tensor(bwd2_out_ch, s)?,
-                ffn_bwd_w2t_in: IoSurface::for_tensor_f32(d, s + h)?,
-                ffn_bwd_w2t_out: IoSurface::for_tensor_f32(h, s)?,
-                ffn_bwd_w13t_in: IoSurface::for_tensor_f32(h, 2 * s + 2 * d)?,
-                ffn_bwd_w13t_out: IoSurface::for_tensor_f32(d, s)?,
+                sdpa_bwd1_in: IoSurface::for_tensor_f32(1, 1)?,
+                sdpa_bwd1_out: IoSurface::for_tensor(1, 1)?,
+                sdpa_bwd2_in: IoSurface::for_tensor(1, 1)?,
+                sdpa_bwd2_out: IoSurface::for_tensor(1, 1)?,
+                ffn_bwd_w2t_in: IoSurface::for_tensor_f32(1, 1)?,
+                ffn_bwd_w2t_out: IoSurface::for_tensor_f32(1, 1)?,
+                ffn_bwd_w13t_in: IoSurface::for_tensor_f32(1, 1)?,
+                ffn_bwd_w13t_out: IoSurface::for_tensor_f32(1, 1)?,
             };
 
             let was_first_compile = self.kernels_b.is_none();
@@ -627,10 +661,10 @@ impl DynamicAneTrainer {
                 projections: proj_b,
                 sdpa_fwd: sdpa_fwd_b,
                 ffn_fwd: ffn_fwd_b,
-                sdpa_bwd1: sdpa_bwd1_b,
-                sdpa_bwd2: sdpa_bwd2_b,
-                ffn_bwd_w2t: ffn_bwd_w2t_b,
-                ffn_bwd_w13t: ffn_bwd_w13t_b,
+                sdpa_bwd1: None,
+                sdpa_bwd2: None,
+                ffn_bwd_w2t: None,
+                ffn_bwd_w13t: None,
             });
             self.io_pool_b = Some(io_pool_b);
 

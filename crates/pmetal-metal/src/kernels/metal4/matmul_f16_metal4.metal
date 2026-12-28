@@ -68,12 +68,14 @@ inline void matmul_nt_metal4_impl(
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
     mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
 
-    auto cT = op.template get_destination_cooperative_tensor<tensor_t, tensor_t, T>();
+    // Accumulate in FP32 to prevent catastrophic rounding drift on large K
+    // (e.g. K >= 2048), then cast to T on store.
+    auto cT = op.template get_destination_cooperative_tensor<tensor_t, tensor_t, float>();
     if (K == 0) {
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
             if (cT.is_valid_element(i)) {
-                cT[i] = static_cast<T>(0.0f);
+                cT[i] = 0.0f;
             }
         }
     } else {
@@ -88,28 +90,34 @@ inline void matmul_nt_metal4_impl(
         op.run(mA, mB, cT);
     }
 
+    auto outT = op.template get_destination_cooperative_tensor<tensor_t, tensor_t, T>();
     const float alpha = params.alpha;
     const float beta = params.beta;
     if (beta != 0.0f) {
-        auto prevT = op.template get_destination_cooperative_tensor<tensor_t, tensor_t, T>();
-        prevT.load(mC);
+        outT.load(mC);
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
             if (cT.is_valid_element(i)) {
-                cT[i] = static_cast<T>(
-                    alpha * static_cast<float>(cT[i]) + beta * static_cast<float>(prevT[i]));
+                outT[i] = static_cast<T>(alpha * cT[i] + beta * static_cast<float>(outT[i]));
             }
         }
     } else if (alpha != 1.0f) {
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
             if (cT.is_valid_element(i)) {
-                cT[i] = static_cast<T>(alpha * static_cast<float>(cT[i]));
+                outT[i] = static_cast<T>(alpha * cT[i]);
+            }
+        }
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                outT[i] = static_cast<T>(cT[i]);
             }
         }
     }
 
-    cT.store(mC);
+    outT.store(mC);
 }
 
 [[kernel, max_total_threads_per_threadgroup(128)]]

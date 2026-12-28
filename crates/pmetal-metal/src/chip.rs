@@ -188,6 +188,8 @@ unsafe extern "C" {
         c_str: *const c_char,
         encoding: u32,
     ) -> CFTypeRef;
+    fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFNumberGetTypeID() -> usize;
     fn CFNumberGetValue(number: CFTypeRef, the_type: isize, value_ptr: *mut c_void) -> u8;
     fn CFRelease(cf: CFTypeRef);
 }
@@ -222,15 +224,17 @@ pub(crate) fn registry_gpu_core_count() -> Option<u32> {
         if !key.is_null() {
             let property = IORegistryEntryCreateCFProperty(entry, key, std::ptr::null(), 0);
             if !property.is_null() {
-                let mut value: i32 = 0;
-                if CFNumberGetValue(
-                    property,
-                    CF_NUMBER_SINT32_TYPE,
-                    (&mut value as *mut i32).cast(),
-                ) != 0
-                    && value > 0
-                {
-                    count = Some(value as u32);
+                if CFGetTypeID(property) == CFNumberGetTypeID() {
+                    let mut value: i32 = 0;
+                    if CFNumberGetValue(
+                        property,
+                        CF_NUMBER_SINT32_TYPE,
+                        (&mut value as *mut i32).cast(),
+                    ) != 0
+                        && value > 0
+                    {
+                        count = Some(value as u32);
+                    }
                 }
                 CFRelease(property);
             }

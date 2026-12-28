@@ -52,8 +52,11 @@ fn main() {
 
     // Optional prebuilt metallib override (analogous to PMETAL_MLX_PREFIX in
     // pmetal-runtime): allows reproducible builds or environments without the
-    // Metal compiler component to supply a pre-compiled `pmetal_kernels.metallib`.
+    // Metal compiler component to supply a pre-compiled `pmetal_kernels.metallib`
+    // (and optional `pmetal_kernels_metal4.metallib` via
+    // `PMETAL_PREBUILT_METAL4_METALLIB` or a sibling file).
     println!("cargo:rerun-if-env-changed=PMETAL_PREBUILT_METALLIB");
+    println!("cargo:rerun-if-env-changed=PMETAL_PREBUILT_METAL4_METALLIB");
     if let Ok(prebuilt) = env::var("PMETAL_PREBUILT_METALLIB") {
         let src = PathBuf::from(&prebuilt);
         println!("cargo:rerun-if-changed={}", src.display());
@@ -63,6 +66,23 @@ fn main() {
                 src.display()
             )
         });
+        let metal4_src = env::var("PMETAL_PREBUILT_METAL4_METALLIB")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| {
+                let sibling = src.with_file_name("pmetal_kernels_metal4.metallib");
+                sibling.is_file().then_some(sibling)
+            });
+        if let Some(m4) = metal4_src {
+            println!("cargo:rerun-if-changed={}", m4.display());
+            fs::copy(&m4, out_dir.join("pmetal_kernels_metal4.metallib")).unwrap_or_else(|e| {
+                panic!(
+                    "Failed to copy PMETAL_PREBUILT_METAL4_METALLIB from {}: {e}",
+                    m4.display()
+                )
+            });
+            println!("cargo:rustc-cfg=has_metal4");
+        }
         link_macos_frameworks();
         return;
     }
@@ -107,7 +127,7 @@ fn main() {
     // `matmul_f16_metal4.metal`, `quant_gemv_metal4.metal`, etc.) into
     // `pmetal_kernels_metal4.metallib`; skipped cleanly with zero warnings or
     // errors on macOS 14–15 / non-Metal-4 toolchains (M1–M4).
-    let has_metal4 = metal_version >= 400 && sdk_version >= 26.2;
+    let has_metal4 = metal_version >= 400 && sdk_version >= (26, 2);
     if has_metal4 && metal4_dir.exists() {
         let mut metal4_files: Vec<PathBuf> = metal_sources(&metal4_dir).collect();
         metal4_files.sort();
@@ -127,9 +147,11 @@ fn main() {
                 .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                 .collect();
             println!(
-                "cargo:warning=Metal 4 / MPP shaders compiled ({} files: {}; Metal version {metal_version}, SDK {sdk_version})",
+                "cargo:warning=Metal 4 / MPP shaders compiled ({} files: {}; Metal version {metal_version}, SDK {}.{})",
                 compiled_names.len(),
                 compiled_names.join(", "),
+                sdk_version.0,
+                sdk_version.1,
             );
         }
     }
@@ -269,8 +291,9 @@ fn compiler_identity(toolchain: &MetalToolchain) -> String {
         .unwrap_or_default()
 }
 
-/// Detect macOS SDK version (e.g. `14.5`, `26.2`, or `26.2.1` -> `26.2`).
-fn detect_sdk_version() -> f64 {
+/// Detect macOS SDK version as `(major, minor)` (e.g. `26.2.1` -> `(26, 2)`,
+/// `26.12` -> `(26, 12)` without floating-point rounding bugs).
+fn detect_sdk_version() -> (u32, u32) {
     let output = Command::new("xcrun")
         .args(["-sdk", "macosx", "--show-sdk-version"])
         .output();
@@ -279,14 +302,17 @@ fn detect_sdk_version() -> f64 {
         Ok(o) if o.status.success() => {
             let version_str = String::from_utf8_lossy(&o.stdout).trim().to_string();
             let mut parts = version_str.split('.');
-            let major = parts.next().and_then(|s| s.parse::<f64>().ok());
+            let major = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
             let minor = parts
                 .next()
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            major.map_or(0.0, |m| m + minor / 10.0)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            (major, minor)
         }
-        _ => 0.0,
+        _ => (0, 0),
     }
 }
 
