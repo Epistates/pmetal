@@ -1,6 +1,6 @@
 //! GGUF checkpoint loading (`DynamicModel::load_gguf`).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::architectures::*;
@@ -11,26 +11,29 @@ use pmetal_runtime::compat::{Array, Exception, ModuleParameters, VisitLinears};
 use super::load_helpers::{eval_module_parameters_batched, load_checked};
 use super::{DynamicModel, DynamicModelLoadOptions, ModelArchitecture};
 
-fn is_quantized_gguf_linear(proj_path: &str, quantized_tensors: &HashSet<String>) -> bool {
-    if quantized_tensors.contains(&format!("{proj_path}.weight")) {
-        return true;
+fn quantized_gguf_dtype(
+    proj_path: &str,
+    quantized_tensors: &HashMap<String, pmetal_gguf::GgmlType>,
+) -> Option<pmetal_gguf::GgmlType> {
+    if let Some(&dt) = quantized_tensors.get(&format!("{proj_path}.weight")) {
+        return Some(dt);
     }
     if let Some(prefix) = proj_path
         .strip_suffix(".q_proj")
         .or_else(|| proj_path.strip_suffix(".k_proj"))
         .or_else(|| proj_path.strip_suffix(".v_proj"))
-        && quantized_tensors.contains(&format!("{prefix}.qkv_proj.weight"))
+        && let Some(&dt) = quantized_tensors.get(&format!("{prefix}.qkv_proj.weight"))
     {
-        return true;
+        return Some(dt);
     }
     if let Some(prefix) = proj_path
         .strip_suffix(".gate_proj")
         .or_else(|| proj_path.strip_suffix(".up_proj"))
-        && quantized_tensors.contains(&format!("{prefix}.gate_up_proj.weight"))
+        && let Some(&dt) = quantized_tensors.get(&format!("{prefix}.gate_up_proj.weight"))
     {
-        return true;
+        return Some(dt);
     }
-    false
+    None
 }
 
 impl DynamicModel {
@@ -114,7 +117,7 @@ impl DynamicModel {
             arch = ModelArchitecture::Mixtral;
         }
 
-        let (mut weights, quantized_tensors) = WeightLoader::load_gguf_with_quantized_set(path)
+        let (mut weights, quantized_tensors) = WeightLoader::load_gguf_with_quant_dtypes(path)
             .map_err(|e| Exception::custom(format!("GGUF: {e}")))?;
 
         crate::weight_format::remap_gguf_moe_weights(arch, &mut weights);
@@ -250,8 +253,11 @@ impl DynamicModel {
                 let config = crate::weight_format::gemma4_config_from_path(path)
                     .map_err(|e| Exception::custom(format!("GGUF: {e}")))?;
                 let mut model = crate::architectures::gemma4::Gemma4ForCausalLM::new(config)?;
-                crate::architectures::gemma4::load_gemma4_weights(&mut model, &weights)
-                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let policy = ModelArchitecture::Gemma4.load_policy();
+                load_checked(&mut model, path, &policy, |model| {
+                    crate::architectures::gemma4::load_gemma4_weights(model, &weights)
+                        .map_err(|e| Exception::custom(e.to_string()))
+                })?;
                 eval_module_parameters_batched(&model)?;
                 Self::Gemma4(model)
             }
@@ -339,15 +345,16 @@ impl DynamicModel {
                 if pack_err.is_some()
                     || linear.quant.is_some()
                     || output_path.as_deref() == Some(proj_path)
-                    || linear.shape().1 % 64 != 0
-                    || !is_quantized_gguf_linear(proj_path, &quantized_tensors)
                 {
                     return;
                 }
-                let params = pmetal_runtime::native_weight::QuantParams {
-                    group_size: 64,
-                    bits: 8,
-                    mode: pmetal_runtime::QuantizedMode::Affine,
+                let Some(gguf_dtype) = quantized_gguf_dtype(proj_path, &quantized_tensors) else {
+                    return;
+                };
+                let Some(params) =
+                    WeightLoader::gguf_to_mlx_quant_params(gguf_dtype, linear.shape().1)
+                else {
+                    return;
                 };
                 match linear.quantize(params) {
                     Ok(()) => {
@@ -370,6 +377,11 @@ impl DynamicModel {
                 return Err(err);
             }
         }
+
+        // Materialize parameters in bounded batches for every architecture
+        // (including arms that did not call `eval_module_parameters_batched`
+        // inside the match above) to avoid leaving huge lazy load graphs live.
+        eval_module_parameters_batched(&model)?;
 
         if options.moe_routing.is_active() {
             model.set_moe_routing_override(options.moe_routing)?;

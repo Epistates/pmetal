@@ -46,6 +46,9 @@ pub struct PldConfig {
     /// Minimum cumulative `accepted / drafted` ratio to keep proposing drafts
     /// after `warmup_rounds`.
     pub min_acceptance_rate: f32,
+    /// Minimum corroborated prior occurrences before emitting a draft (`1` is
+    /// aggressive for RAG/code verbatim recall; default is [`PLD_MIN_CORROBORATIONS`]).
+    pub min_corroborations: usize,
 }
 
 impl Default for PldConfig {
@@ -60,6 +63,7 @@ impl Default for PldConfig {
             min_prompt_repetition: 0.02,
             warmup_rounds: 4,
             min_acceptance_rate: 0.15,
+            min_corroborations: PLD_MIN_CORROBORATIONS,
         }
     }
 }
@@ -69,6 +73,19 @@ impl PldConfig {
     pub fn ungated(max_draft_tokens: usize) -> Self {
         Self {
             max_draft_tokens: max_draft_tokens.max(1),
+            auto_gate: false,
+            ..Self::default()
+        }
+    }
+
+    /// Construct a PLD configuration tuned for RAG/code verbatim copying
+    /// (`min_corroborations = 1`, wider n-gram search).
+    pub fn for_rag(max_draft_tokens: usize) -> Self {
+        Self {
+            max_ngram: PLD_NGRAM_WIDTHS[0],
+            min_ngram: 3,
+            max_draft_tokens: max_draft_tokens.max(1),
+            min_corroborations: 1,
             auto_gate: false,
             ..Self::default()
         }
@@ -295,6 +312,8 @@ impl CompactLinks {
 pub struct IndexedSuffixDrafter {
     capacity: usize,
     min_corroborations: usize,
+    min_ngram: usize,
+    max_ngram: usize,
     ring: Vec<u32>,
     total_written: u64,
     bucket_mask: usize,
@@ -317,6 +336,16 @@ impl IndexedSuffixDrafter {
         Self::with_params(capacity, PLD_MIN_CORROBORATIONS)
     }
 
+    /// Create a new drafter honoring `config.min_corroborations`, `min_ngram`, and `max_ngram`.
+    pub fn with_config(config: &PldConfig) -> Self {
+        let mut drafter = Self::with_params(PLD_RING_CAPACITY, config.min_corroborations);
+        let lo = config.min_ngram.max(1);
+        let hi = config.max_ngram.max(lo);
+        drafter.min_ngram = lo;
+        drafter.max_ngram = hi;
+        drafter
+    }
+
     /// Create a new drafter with explicit ring capacity and corroboration threshold.
     pub fn with_params(capacity: usize, min_corroborations: usize) -> Self {
         let cap = capacity.max(PLD_NGRAM_WIDTHS[0] + 1);
@@ -325,6 +354,8 @@ impl IndexedSuffixDrafter {
         Self {
             capacity: cap,
             min_corroborations: min_corroborations.max(1),
+            min_ngram: 1,
+            max_ngram: usize::MAX,
             ring: vec![0; cap],
             total_written: 0,
             bucket_mask: bucket_count - 1,
@@ -436,6 +467,9 @@ impl IndexedSuffixDrafter {
         let cur_slot = self.slot(end - 1);
 
         for (w_idx, &width) in PLD_NGRAM_WIDTHS.iter().enumerate() {
+            if width < self.min_ngram || width > self.max_ngram {
+                continue;
+            }
             if live <= width {
                 continue;
             }
@@ -779,5 +813,27 @@ mod tests {
         assert_eq!(b.backoff_rounds(), 0);
         assert_eq!(b.skip_remaining(), 0);
         assert!(b.should_draft());
+    }
+
+    #[test]
+    fn pld_config_for_rag_honors_ngram_bounds_and_single_corroboration() {
+        let cfg = PldConfig::for_rag(4);
+        assert_eq!(cfg.min_corroborations, 1);
+        let mut d = IndexedSuffixDrafter::with_config(&cfg);
+        d.extend_committed(&[10, 20, 30, 99, 10, 20, 30]);
+        assert_eq!(d.draft(2), vec![99, 10]);
+
+        let bounded = PldConfig {
+            min_ngram: 5,
+            max_ngram: 5,
+            min_corroborations: 1,
+            ..PldConfig::default()
+        };
+        let mut d2 = IndexedSuffixDrafter::with_config(&bounded);
+        d2.extend_committed(&[10, 20, 30, 99, 10, 20, 30]);
+        assert!(
+            d2.draft(2).is_empty(),
+            "3-gram below min_ngram=5 must not draft"
+        );
     }
 }

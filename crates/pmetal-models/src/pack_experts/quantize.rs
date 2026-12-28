@@ -253,7 +253,7 @@ pub(super) fn quantize_and_write_f32(
     let mut scales_bf16 = vec![0u16; sb_count];
     let mut biases_bf16 = vec![0u16; sb_count];
 
-    for row in 0..out_dim {
+    let quantize_row = |row: usize, w_out: &mut [u32], s_out: &mut [u16], b_out: &mut [u16]| {
         let row_base = row * in_dim;
         for g in 0..n_groups_per_row {
             let col_start = g * group_size;
@@ -275,12 +275,19 @@ pub(super) fn quantize_and_write_f32(
                 // Constant group — use a tiny non-zero range to avoid NaN.
                 w_max = w_min + 1e-6;
             }
-            let scale = (w_max - w_min) / max_q;
-            let bias = w_min;
+            let scale_f32 = (w_max - w_min) / max_q;
+            let bias_f32 = w_min;
 
-            let sg = row * n_groups_per_row + g;
-            scales_bf16[sg] = f32_to_bf16(scale);
-            biases_bf16[sg] = f32_to_bf16(bias);
+            let scale_bf16 = f32_to_bf16(scale_f32);
+            let bias_bf16 = f32_to_bf16(bias_f32);
+            s_out[g] = scale_bf16;
+            b_out[g] = bias_bf16;
+
+            // Quantize using the BF16-rounded scale and bias that MLX will
+            // actually decode at runtime, avoiding systematic rounding drift.
+            let scale = f32::from_bits((scale_bf16 as u32) << 16);
+            let bias = f32::from_bits((bias_bf16 as u32) << 16);
+            let inv_scale = if scale == 0.0 { 0.0 } else { 1.0 / scale };
 
             // Pack quantized values into uint32 words.
             let packed_col_start = col_start / pf;
@@ -295,13 +302,54 @@ pub(super) fn quantize_and_write_f32(
                         break;
                     }
                     let w = weights_f32[row_base + col_idx];
-                    let q = ((w - bias) / scale).round().clamp(0.0, max_q) as u32;
+                    let q = ((w - bias) * inv_scale).round().clamp(0.0, max_q) as u32;
                     word |= q << (b_bit as u32 * bit_width);
                 }
                 if packed_col < packed_cols {
-                    packed_weight[row * packed_cols + packed_col] = word;
+                    w_out[packed_col] = word;
                 }
             }
+        }
+    };
+
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(out_dim);
+    if threads > 1 && out_dim >= 16 && packed_cols > 0 && n_groups_per_row > 0 {
+        let rows_per_chunk = out_dim.div_ceil(threads);
+        std::thread::scope(|scope| {
+            let mut w_rest = packed_weight.as_mut_slice();
+            let mut s_rest = scales_bf16.as_mut_slice();
+            let mut b_rest = biases_bf16.as_mut_slice();
+            let mut start_row = 0;
+            while start_row < out_dim {
+                let chunk_rows = rows_per_chunk.min(out_dim - start_row);
+                let (w_chunk, w_tail) = w_rest.split_at_mut(chunk_rows * packed_cols);
+                let (s_chunk, s_tail) = s_rest.split_at_mut(chunk_rows * n_groups_per_row);
+                let (b_chunk, b_tail) = b_rest.split_at_mut(chunk_rows * n_groups_per_row);
+                w_rest = w_tail;
+                s_rest = s_tail;
+                b_rest = b_tail;
+                let base_row = start_row;
+                scope.spawn(move || {
+                    for local in 0..chunk_rows {
+                        let w_row = &mut w_chunk[local * packed_cols..(local + 1) * packed_cols];
+                        let s_row =
+                            &mut s_chunk[local * n_groups_per_row..(local + 1) * n_groups_per_row];
+                        let b_row =
+                            &mut b_chunk[local * n_groups_per_row..(local + 1) * n_groups_per_row];
+                        quantize_row(base_row + local, w_row, s_row, b_row);
+                    }
+                });
+                start_row += chunk_rows;
+            }
+        });
+    } else {
+        for row in 0..out_dim {
+            let w_row = &mut packed_weight[row * packed_cols..(row + 1) * packed_cols];
+            let s_row = &mut scales_bf16[row * n_groups_per_row..(row + 1) * n_groups_per_row];
+            let b_row = &mut biases_bf16[row * n_groups_per_row..(row + 1) * n_groups_per_row];
+            quantize_row(row, w_row, s_row, b_row);
         }
     }
 
