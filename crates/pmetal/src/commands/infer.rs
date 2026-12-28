@@ -593,6 +593,13 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             max_tokens.unwrap_or(pmetal_data::inference_config::FALLBACK_MAX_TOKENS),
         )
     });
+    // When ANE executes generation it loads its own weight bundle and KV cache;
+    // skip GPU/native model loading inside InferenceRunner::prepare to avoid
+    // doubling peak memory and load time.
+    #[cfg(feature = "ane")]
+    if ane && benchmark_workload.is_none() && !profile_layers {
+        runner_config.skip_model_load = true;
+    }
     let mut runner = match benchmark_workload {
         Some((prompt, output)) => {
             InferenceRunner::prepare_benchmark(runner_config, prompt, output)?

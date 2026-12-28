@@ -77,11 +77,52 @@ impl NativeArch {
 #[non_exhaustive]
 pub struct NativeRuntimeInfo {
     pub arch: NativeArch,
+    /// Total decoder layers in the checkpoint (used for `MambaCache` sizing).
     pub num_layers: usize,
+    /// Number of layers that maintain attention KV cache entries. For hybrid
+    /// GDN architectures (`Qwen3_5`) this excludes linear-attention layers.
+    pub num_kv_layers: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
     pub value_head_dim: usize,
+    /// Number of full-attention layers in a heterogeneous layout (e.g. Gemma 4).
+    /// When less than `num_kv_layers`, the remaining layers use sliding-window
+    /// geometry (`num_kv_heads`, `head_dim`, `sliding_window`).
+    pub full_attention_layers: usize,
+    /// Full-attention KV head count for heterogeneous layouts (defaults to `num_kv_heads`).
+    pub global_num_kv_heads: usize,
+    /// Full-attention head dim for heterogeneous layouts (defaults to `head_dim`).
+    pub global_head_dim: usize,
+    /// Sliding window size applied to non-global attention layers, if any.
+    pub sliding_window: Option<usize>,
     pub supports_turboquant: bool,
+}
+
+impl NativeRuntimeInfo {
+    /// Construct a uniform full-attention `NativeRuntimeInfo`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn uniform(
+        arch: NativeArch,
+        num_layers: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        value_head_dim: usize,
+        supports_turboquant: bool,
+    ) -> Self {
+        Self {
+            arch,
+            num_layers,
+            num_kv_layers: num_layers,
+            num_kv_heads,
+            head_dim,
+            value_head_dim,
+            full_attention_layers: num_layers,
+            global_num_kv_heads: num_kv_heads,
+            global_head_dim: head_dim,
+            sliding_window: None,
+            supports_turboquant,
+        }
+    }
 }
 
 // ============================================================================
@@ -317,71 +358,105 @@ pub fn load_native_runtime_info(
     };
 
     let info = match arch {
-        NativeArch::Qwen3 | NativeArch::Qwen3_5 => {
+        NativeArch::Qwen3 => {
             let config =
                 pmetal_runtime::qwen3_native::load_config(model_path).map_err(|e| e.to_string())?;
+            NativeRuntimeInfo::uniform(
+                arch,
+                config.num_hidden_layers as usize,
+                config.get_num_kv_heads() as usize,
+                config.get_head_dim() as usize,
+                config.get_head_dim() as usize,
+                true,
+            )
+        }
+        NativeArch::Qwen3_5 => {
+            let config =
+                pmetal_runtime::qwen3_native::load_config(model_path).map_err(|e| e.to_string())?;
+            let total_layers = config.num_hidden_layers as usize;
+            let attn_layers = (0..total_layers)
+                .filter(|&i| !config.is_linear_layer(i))
+                .count();
+            let kv_heads = config.get_num_kv_heads() as usize;
+            let head_dim = config.get_head_dim() as usize;
             NativeRuntimeInfo {
                 arch,
-                num_layers: config.num_hidden_layers as usize,
-                num_kv_heads: config.get_num_kv_heads() as usize,
-                head_dim: config.get_head_dim() as usize,
-                value_head_dim: config.get_head_dim() as usize,
+                num_layers: total_layers,
+                num_kv_layers: attn_layers,
+                num_kv_heads: kv_heads,
+                head_dim,
+                value_head_dim: head_dim,
+                full_attention_layers: attn_layers,
+                global_num_kv_heads: kv_heads,
+                global_head_dim: head_dim,
+                sliding_window: None,
                 supports_turboquant: true,
             }
         }
         NativeArch::Llama4 => {
             let config = pmetal_runtime::llama4_native::load_config(model_path)
                 .map_err(|e| e.to_string())?;
-            NativeRuntimeInfo {
+            NativeRuntimeInfo::uniform(
                 arch,
-                num_layers: config.text().num_hidden_layers as usize,
-                num_kv_heads: config.num_kv_heads() as usize,
-                head_dim: config.head_dim() as usize,
-                value_head_dim: config.head_dim() as usize,
-                supports_turboquant: true,
-            }
+                config.text().num_hidden_layers as usize,
+                config.num_kv_heads() as usize,
+                config.head_dim() as usize,
+                config.head_dim() as usize,
+                true,
+            )
         }
         NativeArch::DeepSeek => {
             let config = pmetal_runtime::deepseek_native::load_config(model_path)
                 .map_err(|e| e.to_string())?;
-            NativeRuntimeInfo {
+            // MLA caches the compressed latent `[B, 1, T, kv_lora_rank]` and
+            // positional key `[B, 1, T, qk_rope_head_dim]`, not expanded MHA K/V.
+            NativeRuntimeInfo::uniform(
                 arch,
-                num_layers: config.num_hidden_layers as usize,
-                num_kv_heads: config.num_attention_heads as usize,
-                head_dim: config.q_head_dim() as usize,
-                value_head_dim: config.v_head_dim as usize,
-                supports_turboquant: false,
-            }
+                config.num_hidden_layers as usize,
+                1,
+                config.kv_lora_rank as usize,
+                config.qk_rope_head_dim as usize,
+                false,
+            )
         }
         NativeArch::GptOss => {
             let config = pmetal_runtime::gpt_oss_native::load_config(model_path)
                 .map_err(|e| e.to_string())?;
-            NativeRuntimeInfo {
+            NativeRuntimeInfo::uniform(
                 arch,
-                num_layers: config.num_hidden_layers as usize,
-                num_kv_heads: config.num_key_value_heads as usize,
-                head_dim: config.head_dim as usize,
-                value_head_dim: config.head_dim as usize,
+                config.num_hidden_layers as usize,
+                config.num_key_value_heads as usize,
+                config.head_dim as usize,
+                config.head_dim as usize,
                 // TurboQuant's Metal kernels support per-head attention sinks.
-                supports_turboquant: arch.supports_turboquant(),
-            }
+                arch.supports_turboquant(),
+            )
         }
         NativeArch::Gemma4 => {
             let config = pmetal_runtime::gemma4_native::load_config(model_path)
                 .map_err(|e| e.to_string())?;
-            // Use the full-attention KV-head count since it's the smaller of
-            // the two per-layer-type dimensions — callers only use this to
-            // estimate KV-cache memory budgets.
+            let total_layers = config.num_hidden_layers as usize;
+            let full_layers = (0..total_layers)
+                .filter(|&i| config.is_full_attention(i))
+                .count();
             let n_kv_full = config
                 .num_global_key_value_heads
-                .unwrap_or(config.num_key_value_heads);
-            let head_dim_full = config.global_head_dim.unwrap_or(config.head_dim);
+                .unwrap_or(config.num_key_value_heads) as usize;
+            let head_dim_full = config.global_head_dim.unwrap_or(config.head_dim) as usize;
+            let n_kv_sliding = config.num_key_value_heads as usize;
+            let head_dim_sliding = config.head_dim as usize;
+            let window = (config.sliding_window > 0).then_some(config.sliding_window as usize);
             NativeRuntimeInfo {
                 arch,
-                num_layers: config.num_hidden_layers as usize,
-                num_kv_heads: n_kv_full.max(config.num_key_value_heads) as usize,
-                head_dim: head_dim_full.max(config.head_dim) as usize,
-                value_head_dim: head_dim_full.max(config.head_dim) as usize,
+                num_layers: total_layers,
+                num_kv_layers: total_layers,
+                num_kv_heads: n_kv_sliding,
+                head_dim: head_dim_sliding,
+                value_head_dim: head_dim_sliding,
+                full_attention_layers: full_layers,
+                global_num_kv_heads: n_kv_full,
+                global_head_dim: head_dim_full,
+                sliding_window: window,
                 supports_turboquant: false,
             }
         }
@@ -427,6 +502,253 @@ pub struct BenchmarkTrialMetrics {
 // ============================================================================
 // Top-level dispatch
 // ============================================================================
+
+/// Pre-loaded native engine weights retained across turns so callers do not
+/// re-read checkpoint safetensors from disk on every generation.
+#[allow(clippy::large_enum_variant)]
+pub enum LoadedNativeModel {
+    Qwen3 {
+        config: pmetal_runtime::qwen3_native::Qwen3Config,
+        weights: pmetal_runtime::qwen3_native::NativeWeights,
+    },
+    Llama4 {
+        config: pmetal_runtime::llama4_native::Llama4Config,
+        weights: pmetal_runtime::llama4_native::NativeWeights,
+    },
+    DeepSeek {
+        config: pmetal_runtime::deepseek_native::DeepSeekConfig,
+        weights: pmetal_runtime::deepseek_native::NativeWeights,
+    },
+    GptOss {
+        config: pmetal_runtime::gpt_oss_native::GptOssConfig,
+        weights: pmetal_runtime::gpt_oss_native::NativeWeights,
+    },
+    Gemma4 {
+        config: pmetal_runtime::gemma4_native::Gemma4Config,
+        weights: pmetal_runtime::gemma4_native::NativeWeights,
+    },
+}
+
+/// Load native engine weights once for reuse across multiple turns.
+pub fn load_native_model(
+    model_path: &Path,
+    quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
+    ple_options: pmetal_runtime::gemma4_native::Gemma4NativeLoadOptions,
+) -> Result<(LoadedNativeModel, Duration), String> {
+    let arch = detect_arch(model_path)
+        .ok_or_else(|| "unsupported architecture for native inference".to_string())?;
+    if quant_config.is_some() && !arch.supports_quantized_kv_cache() {
+        return Err(format!(
+            "Quantized KV cache is not supported for {} native inference",
+            arch.label()
+        ));
+    }
+    ensure_native_runtime_metal_available()?;
+    let started = Instant::now();
+    let loaded = match arch {
+        NativeArch::Qwen3 | NativeArch::Qwen3_5 => {
+            let config =
+                pmetal_runtime::qwen3_native::load_config(model_path).map_err(|e| e.to_string())?;
+            let weights =
+                load_qwen3_weights(model_path, &config, quant_config).map_err(|e| e.to_string())?;
+            LoadedNativeModel::Qwen3 { config, weights }
+        }
+        NativeArch::Llama4 => {
+            let config = pmetal_runtime::llama4_native::load_config(model_path)
+                .map_err(|e| e.to_string())?;
+            let weights = pmetal_runtime::llama4_native::load_model(model_path, &config)
+                .map_err(|e| e.to_string())?;
+            LoadedNativeModel::Llama4 { config, weights }
+        }
+        NativeArch::DeepSeek => {
+            let config = pmetal_runtime::deepseek_native::load_config(model_path)
+                .map_err(|e| e.to_string())?;
+            let weights = pmetal_runtime::deepseek_native::load_model(model_path, &config)
+                .map_err(|e| e.to_string())?;
+            LoadedNativeModel::DeepSeek { config, weights }
+        }
+        NativeArch::GptOss => {
+            let config = pmetal_runtime::gpt_oss_native::load_config(model_path)
+                .map_err(|e| e.to_string())?;
+            let weights = pmetal_runtime::gpt_oss_native::load_model(model_path, &config)
+                .map_err(|e| e.to_string())?;
+            LoadedNativeModel::GptOss { config, weights }
+        }
+        NativeArch::Gemma4 => {
+            let config = pmetal_runtime::gemma4_native::load_config(model_path)
+                .map_err(|e| e.to_string())?;
+            let weights = pmetal_runtime::gemma4_native::load_model_with_options(
+                model_path,
+                &config,
+                &ple_options,
+            )
+            .map_err(|e| e.to_string())?;
+            LoadedNativeModel::Gemma4 { config, weights }
+        }
+    };
+    let load_time = started.elapsed();
+    tracing::info!(
+        elapsed_s = format!("{:.1}", load_time.as_secs_f64()),
+        active_mb = format!(
+            "{:.0}",
+            pmetal_runtime::inline_array::get_active_memory() as f64 / 1e6
+        ),
+        "Native model weights retained for reuse",
+    );
+    Ok((loaded, load_time))
+}
+
+/// Run inference on previously loaded native weights with a fresh per-turn KV cache.
+pub fn run_loaded_native_inference(
+    model: &LoadedNativeModel,
+    input_ids: &[u32],
+    max_tokens: usize,
+    params: pmetal_runtime::decode::SamplingParams,
+    turboquant: Option<TurboQuantConfig>,
+    quant_config: Option<pmetal_runtime::qwen3_native::QuantCacheConfig>,
+    mut on_token: impl FnMut(u32) -> bool,
+) -> Result<NativeGenerationOutput, String> {
+    match model {
+        LoadedNativeModel::Qwen3 { weights, .. } => {
+            let mut cache = build_qwen3_cache_with_quant(weights, turboquant, quant_config);
+            let (first_tok, sampler) = pmetal_runtime::qwen3_native::try_prefill_first_token(
+                weights, &mut cache, input_ids, params,
+            )
+            .map_err(|e| e.to_string())?;
+            finish_with_bridge_generate(
+                input_ids,
+                first_tok,
+                max_tokens,
+                Duration::ZERO,
+                &mut on_token,
+                |cb| {
+                    pmetal_runtime::qwen3_native::try_generate(
+                        weights,
+                        &mut cache,
+                        first_tok,
+                        max_tokens.saturating_sub(1),
+                        sampler,
+                        cb,
+                    )
+                    .map_err(|e| e.to_string())
+                },
+            )
+        }
+        LoadedNativeModel::Llama4 { weights, .. } => {
+            let mut cache = build_llama4_cache(weights, turboquant, quant_config);
+            let (first_tok, sampler) = pmetal_runtime::llama4_native::prefill_first_token(
+                weights, &mut cache, input_ids, params,
+            );
+            finish_with_bridge_generate(
+                input_ids,
+                first_tok,
+                max_tokens,
+                Duration::ZERO,
+                &mut on_token,
+                |cb| {
+                    pmetal_runtime::llama4_native::try_generate(
+                        weights,
+                        &mut cache,
+                        first_tok,
+                        max_tokens.saturating_sub(1),
+                        sampler,
+                        cb,
+                    )
+                    .map_err(|e| e.to_string())
+                },
+            )
+        }
+        LoadedNativeModel::DeepSeek { weights, .. } => {
+            if turboquant.is_some() {
+                return Err("TurboQuant native cache is not yet supported for DeepSeek".to_string());
+            }
+            let mut cache =
+                pmetal_runtime::deepseek_native::NativeCache::new_with_quant(weights, quant_config);
+            let (first_tok, sampler) = pmetal_runtime::deepseek_native::prefill_first_token(
+                weights, &mut cache, input_ids, params,
+            );
+            finish_with_bridge_generate(
+                input_ids,
+                first_tok,
+                max_tokens,
+                Duration::ZERO,
+                &mut on_token,
+                |cb| {
+                    pmetal_runtime::deepseek_native::try_generate(
+                        weights,
+                        &mut cache,
+                        first_tok,
+                        max_tokens.saturating_sub(1),
+                        sampler,
+                        cb,
+                    )
+                    .map_err(|e| e.to_string())
+                },
+            )
+        }
+        LoadedNativeModel::GptOss { weights, .. } => {
+            let mut cache = if let Some(tq) = turboquant {
+                pmetal_runtime::gpt_oss_native::NativeCache::new_with_turboquant(weights, tq)
+            } else {
+                pmetal_runtime::gpt_oss_native::NativeCache::new_with_quant(weights, quant_config)
+            };
+            let (first_tok, sampler) = pmetal_runtime::gpt_oss_native::prefill_first_token(
+                weights, &mut cache, input_ids, params,
+            );
+            finish_with_bridge_generate(
+                input_ids,
+                first_tok,
+                max_tokens,
+                Duration::ZERO,
+                &mut on_token,
+                |cb| {
+                    pmetal_runtime::gpt_oss_native::try_generate(
+                        weights,
+                        &mut cache,
+                        first_tok,
+                        max_tokens.saturating_sub(1),
+                        sampler,
+                        cb,
+                    )
+                    .map_err(|e| e.to_string())
+                },
+            )
+        }
+        LoadedNativeModel::Gemma4 { config, weights } => {
+            if turboquant.is_some() {
+                return Err("TurboQuant native cache is not yet supported for Gemma4".to_string());
+            }
+            if quant_config.is_some() {
+                return Err(
+                    "Quantized KV cache is not supported for Gemma4 native inference".to_string(),
+                );
+            }
+            let mut cache = pmetal_runtime::gemma4_native::build_cache(weights, config);
+            let (first_tok, sampler) = pmetal_runtime::gemma4_native::prefill_first_token(
+                weights, &mut cache, input_ids, params,
+            );
+            finish_with_bridge_generate(
+                input_ids,
+                first_tok,
+                max_tokens,
+                Duration::ZERO,
+                &mut on_token,
+                |cb| {
+                    pmetal_runtime::gemma4_native::try_generate(
+                        weights,
+                        config,
+                        &mut cache,
+                        first_tok,
+                        max_tokens.saturating_sub(1),
+                        sampler,
+                        cb,
+                    )
+                    .map_err(|e| e.to_string())
+                },
+            )
+        }
+    }
+}
 
 /// Run native inference end-to-end: load → prefill → generate.
 ///
@@ -679,8 +1001,16 @@ fn finish_with_bridge_generate(
     }
 
     let remaining = max_tokens.saturating_sub(1);
-    let (generated_tail, decode_metrics) = generate_tail(on_token)?;
-    let stopped_by_token = generated_tail.len() < remaining;
+    let mut stopped_by_callback = false;
+    let mut tracked_on_token = |tok: u32| -> bool {
+        let keep_going = on_token(tok);
+        if !keep_going {
+            stopped_by_callback = true;
+        }
+        keep_going
+    };
+    let (generated_tail, decode_metrics) = generate_tail(&mut tracked_on_token)?;
+    let stopped_by_token = stopped_by_callback || generated_tail.len() < remaining;
     all_tokens.extend(generated_tail);
     let num_generated = all_tokens.len() - prompt_len;
 
@@ -946,9 +1276,10 @@ fn run_gemma4(
             ))
         },
         |weights, config, cache, first_tok, remaining, sampler, on_token| {
-            Ok(gemma4_native::generate(
+            gemma4_native::try_generate(
                 weights, config, cache, first_tok, remaining, sampler, on_token,
-            ))
+            )
+            .map_err(|e| e.to_string())
         },
     )
 }
@@ -1105,9 +1436,8 @@ fn run_llama4(
             ))
         },
         |weights, _config, cache, first_tok, remaining, sampler, on_token| {
-            Ok(llama4_native::generate(
-                weights, cache, first_tok, remaining, sampler, on_token,
-            ))
+            llama4_native::try_generate(weights, cache, first_tok, remaining, sampler, on_token)
+                .map_err(|e| e.to_string())
         },
     )
 }
@@ -1168,9 +1498,8 @@ fn run_deepseek(
             ))
         },
         |weights, _config, cache, first_tok, remaining, sampler, on_token| {
-            Ok(deepseek_native::generate(
-                weights, cache, first_tok, remaining, sampler, on_token,
-            ))
+            deepseek_native::try_generate(weights, cache, first_tok, remaining, sampler, on_token)
+                .map_err(|e| e.to_string())
         },
     )
 }
@@ -1222,9 +1551,8 @@ fn run_gpt_oss(
             ))
         },
         |weights, _config, cache, first_tok, remaining, sampler, on_token| {
-            Ok(gpt_oss_native::generate(
-                weights, cache, first_tok, remaining, sampler, on_token,
-            ))
+            gpt_oss_native::try_generate(weights, cache, first_tok, remaining, sampler, on_token)
+                .map_err(|e| e.to_string())
         },
     )
 }

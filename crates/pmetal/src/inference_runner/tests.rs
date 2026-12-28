@@ -151,20 +151,55 @@ fn a_plain_prompt_starts_with_the_bos_and_a_rendered_one_does_not_double_it() {
 
 #[test]
 fn native_bridge_base_cache_config_preserves_asymmetric_value_dim() {
-    let info = NativeRuntimeInfo {
-        arch: NativeArch::DeepSeek,
-        num_layers: 61,
-        num_kv_heads: 128,
-        head_dim: 192,
-        value_head_dim: 128,
-        supports_turboquant: false,
-    };
+    let info = NativeRuntimeInfo::uniform(NativeArch::DeepSeek, 61, 1, 512, 64, false);
     let config = native_bridge_base_cache_config(info, 4096);
     assert_eq!(config.num_layers, 61);
-    assert_eq!(config.num_kv_heads, 128);
-    assert_eq!(config.head_dim, 192);
-    assert_eq!(config.value_head_dim, 128);
+    assert_eq!(config.num_kv_heads, 1);
+    assert_eq!(config.head_dim, 512);
+    assert_eq!(config.value_head_dim, 64);
     assert_eq!(config.dtype, Dtype::Float16);
+}
+
+#[test]
+fn native_bridge_base_cache_config_models_gemma4_heterogeneous_layers() {
+    let info = NativeRuntimeInfo {
+        arch: NativeArch::Gemma4,
+        num_layers: 30,
+        num_kv_layers: 30,
+        num_kv_heads: 4,
+        head_dim: 256,
+        value_head_dim: 256,
+        full_attention_layers: 5,
+        global_num_kv_heads: 2,
+        global_head_dim: 512,
+        sliding_window: Some(1024),
+        supports_turboquant: false,
+    };
+    let config = native_bridge_base_cache_config(info, 8192);
+    assert_eq!(config.num_layers, 30);
+    assert_eq!(config.layer_shape(0), (2, 512, 512));
+    assert_eq!(config.sliding_window_for(0), None);
+    assert_eq!(config.layer_shape(5), (4, 256, 256));
+    assert_eq!(config.sliding_window_for(5), Some(1024));
+}
+
+#[test]
+fn native_bridge_base_cache_config_excludes_gdn_linear_layers() {
+    let info = NativeRuntimeInfo {
+        arch: NativeArch::Qwen3_5,
+        num_layers: 32,
+        num_kv_layers: 8,
+        num_kv_heads: 2,
+        head_dim: 256,
+        value_head_dim: 256,
+        full_attention_layers: 8,
+        global_num_kv_heads: 2,
+        global_head_dim: 256,
+        sliding_window: None,
+        supports_turboquant: true,
+    };
+    let config = native_bridge_base_cache_config(info, 4096);
+    assert_eq!(config.num_layers, 8);
 }
 
 #[test]
@@ -180,22 +215,8 @@ fn native_placeholder_cache_stays_standard_even_for_turboquant_mode() {
 
 #[test]
 fn native_cache_mode_support_respects_turboquant_capability() {
-    let qwen = NativeRuntimeInfo {
-        arch: NativeArch::Qwen3_5,
-        num_layers: 28,
-        num_kv_heads: 2,
-        head_dim: 128,
-        value_head_dim: 128,
-        supports_turboquant: true,
-    };
-    let llama4 = NativeRuntimeInfo {
-        arch: NativeArch::Llama4,
-        num_layers: 48,
-        num_kv_heads: 8,
-        head_dim: 128,
-        value_head_dim: 128,
-        supports_turboquant: false,
-    };
+    let qwen = NativeRuntimeInfo::uniform(NativeArch::Qwen3_5, 28, 2, 128, 128, true);
+    let llama4 = NativeRuntimeInfo::uniform(NativeArch::Llama4, 48, 8, 128, 128, false);
 
     assert!(native_cache_mode_supported(qwen, CacheMode::Standard));
     assert!(native_cache_mode_supported(
@@ -226,14 +247,7 @@ fn native_cache_mode_support_respects_turboquant_capability() {
 /// cache and said nothing.
 #[test]
 fn a_quantized_kv_cache_is_not_handed_to_an_engine_that_cannot_hold_one() {
-    let info = |arch| NativeRuntimeInfo {
-        arch,
-        num_layers: 48,
-        num_kv_heads: 8,
-        head_dim: 256,
-        value_head_dim: 256,
-        supports_turboquant: false,
-    };
+    let info = |arch| NativeRuntimeInfo::uniform(arch, 48, 8, 256, 256, false);
     let quantized = CacheMode::Quantized {
         bits: 8,
         group_size: 64,
@@ -497,4 +511,20 @@ fn quantization_and_prefetch_are_request_local() {
     assert_eq!(first.expert_prefetch, Some(ExpertPrefetchMode::Off));
     assert_eq!(second.isq, IsqMode::Off);
     assert_eq!(second.expert_prefetch, Some(ExpertPrefetchMode::On));
+}
+
+#[test]
+fn prepare_rejects_conflicting_kv_turboquant_and_kv_quant_preset() {
+    let dir = tempdir().unwrap();
+    let cfg = InferenceRunnerConfig {
+        model_path: dir.path().to_path_buf(),
+        kv_turboquant: true,
+        kv_quant_preset: Some("q2_5".into()),
+        ..InferenceRunnerConfig::default()
+    };
+    let err = InferenceRunner::prepare(cfg).err().unwrap().to_string();
+    assert!(
+        err.contains("kv-turboquant") && err.contains("kv-quant-preset"),
+        "unexpected error: {err}"
+    );
 }

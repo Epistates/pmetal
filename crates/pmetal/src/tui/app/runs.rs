@@ -98,12 +98,15 @@ impl App {
 
     /// Show the steps of the metrics file given on the command line.
     pub(crate) fn follow_metrics_file(&mut self) {
+        if let Some(handle) = self.metrics_task.take() {
+            handle.abort();
+        }
         let (Some(path), Some(tx)) = (self.metrics_file.clone(), self.tx.clone()) else {
             return;
         };
         self.dashboard
             .follow_file(format!("file {}", path.display()));
-        tokio::spawn(async move {
+        self.metrics_task = Some(tokio::spawn(async move {
             let mut tail = pmetal_supervisor::Tail::new(path);
             loop {
                 let steps: Vec<_> = tail
@@ -123,7 +126,7 @@ impl App {
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-        });
+        }));
     }
 
     // ── Messages ────────────────────────────────────────────────────────
@@ -187,6 +190,13 @@ impl App {
                 self.pop_progress();
                 self.push_overlay(Modal::error("Search Failed", message));
             }
+            AppMsg::WarmChatReady { session_id, ok } => self.on_warm_chat_ready(session_id, ok),
+            AppMsg::WarmChatDelta { session_id, text } => {
+                if self.warm_chat.as_ref().is_some_and(|s| s.id == session_id) {
+                    self.inference.append_warm_delta(&text);
+                }
+            }
+            AppMsg::WarmChatDone { session_id, error } => self.on_warm_chat_done(session_id, error),
         }
     }
 
@@ -203,6 +213,9 @@ impl App {
             Owner::Tab(tab) => self.on_tab_event(tab, &job, &kind),
             Owner::Download(_) | Owner::Convert | Owner::Fuse | Owner::Report(_) => {
                 if let EventKind::Exited(status) = &kind {
+                    if let Some(hub) = self.hub.as_mut() {
+                        hub.take_owner(&job);
+                    }
                     self.on_background_exit(&job, &owner, status);
                 }
             }
@@ -334,9 +347,11 @@ impl App {
     // ── Settling what events missed ─────────────────────────────────────
 
     /// A job's last event may have been lost; its state has not. Settle every
-    /// tab on what the supervisor says.
-    pub(crate) fn reconcile_jobs(&mut self) {
-        let Some(hub) = &self.hub else { return };
+    /// tab, live Jobs row, and background owner on what the supervisor says.
+    /// Returns `true` if any visible state changed.
+    pub(crate) fn reconcile_jobs(&mut self) -> bool {
+        let Some(hub) = &self.hub else { return false };
+        let mut changed = false;
         let mut ended: Vec<(Tab, JobId, ProcessStatus)> = Vec::new();
         for (tab, form) in self.forms.each() {
             if let Some(job) = &form.panel().job {
@@ -350,18 +365,44 @@ impl App {
             .job
             .clone()
             .and_then(|job| hub.outcome(&job).map(|status| (job, status)));
+        let live_ended: Vec<(JobId, ProcessStatus)> = self
+            .jobs
+            .active_ids()
+            .into_iter()
+            .filter_map(|id| hub.outcome(&id).map(|status| (id, status)))
+            .collect();
+        let bg_ended: Vec<(JobId, Owner, ProcessStatus)> = hub
+            .background_owners()
+            .into_iter()
+            .filter_map(|(id, owner)| hub.outcome(&id).map(|status| (id, owner, status)))
+            .collect();
         for (tab, job, status) in ended {
             let applied = self
                 .forms
                 .get_mut(tab)
                 .map(|form| form.panel_mut().settle(&status));
             if let Some(Applied::Ended { success }) = applied {
+                changed = true;
                 self.on_tab_job_ended(tab, &job, success);
             }
         }
         if let Some((job, status)) = chat {
+            changed = true;
             self.finish_chat(&job, &status);
         }
+        for (id, status) in live_ended {
+            if self.jobs.settle(&id, &status) {
+                changed = true;
+            }
+        }
+        for (id, owner, status) in bg_ended {
+            if let Some(hub) = self.hub.as_mut() {
+                hub.take_owner(&id);
+            }
+            changed = true;
+            self.on_background_exit(&id, &owner, &status);
+        }
+        changed
     }
 
     /// The event channel overflowed: events were lost. Rebuild what depends on
@@ -385,6 +426,18 @@ impl App {
                 panel.metrics = summary.metrics;
             }
         });
+        for live in &mut self.jobs.live {
+            if let Ok(page) = supervisor.logs(&live.id, usize::MAX, None) {
+                live.log.clear();
+                live.log.push(format!("$ {}", live.command), false);
+                for entry in page.entries {
+                    live.log.push(entry.text, entry.stream == Stream::Stderr);
+                }
+            }
+            if let Ok(summary) = supervisor.summary(&live.id) {
+                live.metrics = summary.metrics;
+            }
+        }
         if let Some(job) = self.dashboard.following().map(str::to_string) {
             if let Ok(page) = supervisor.steps(&job, 0) {
                 self.dashboard.follow(job, "Restored");
@@ -393,7 +446,7 @@ impl App {
                 }
             }
         }
-        self.reconcile_jobs();
+        let _ = self.reconcile_jobs();
     }
 
     // ── Starting ────────────────────────────────────────────────────────
@@ -505,6 +558,24 @@ impl App {
     // ── Chat ────────────────────────────────────────────────────────────
 
     fn on_chat_event(&mut self, job: &str, kind: &EventKind) {
+        // Warm local `pmetal serve` exit invalidates the cached session.
+        if self.warm_chat.as_ref().is_some_and(|s| s.job_id == job) {
+            if let EventKind::Exited(status) = kind {
+                let is_generating = self.inference.job.as_deref() == Some(job);
+                if let Some(mut session) = self.warm_chat.take() {
+                    session.abort_stream();
+                }
+                if is_generating {
+                    self.inference.finish_warm_generation();
+                    self.inference.discard_empty_reply();
+                    if let ProcessStatus::Failed { error, .. } = status {
+                        self.modal_stack
+                            .push(Modal::error("Chat Server Exited", error.clone()));
+                    }
+                }
+            }
+            return;
+        }
         if self.inference.job.as_deref() != Some(job) {
             return;
         }
@@ -512,6 +583,52 @@ impl App {
             EventKind::Delta(text) => self.inference.receive(text),
             EventKind::Exited(status) => self.finish_chat(job, status),
             _ => {}
+        }
+    }
+
+    fn on_warm_chat_ready(&mut self, session_id: u64, ok: bool) {
+        let Some(tx) = self.tx.clone() else { return };
+        let Some(session) = self.warm_chat.as_mut().filter(|s| s.id == session_id) else {
+            return;
+        };
+        if !ok {
+            let job_id = session.job_id.clone();
+            session.abort_stream();
+            self.warm_chat = None;
+            self.stop_job(&job_id);
+            if self.inference.generating {
+                self.inference.finish_warm_generation();
+                self.inference.discard_empty_reply();
+            }
+            self.modal_stack.push(Modal::error(
+                "Chat Server Timeout",
+                "The local chat server did not become ready in time.",
+            ));
+            return;
+        }
+        session.ready = true;
+        if let Some(body) = session.pending_body.take() {
+            let handle = crate::tui::warm_chat::spawn_chat_stream(
+                session.id,
+                session.port,
+                session.api_key.clone(),
+                body,
+                tx,
+            );
+            session.in_flight = Some(handle);
+        }
+    }
+
+    fn on_warm_chat_done(&mut self, session_id: u64, error: Option<String>) {
+        if let Some(session) = self.warm_chat.as_mut().filter(|s| s.id == session_id) {
+            session.in_flight = None;
+        } else {
+            return;
+        }
+        self.inference.finish_warm_generation();
+        if let Some(err) = error {
+            self.inference.discard_empty_reply();
+            self.modal_stack.push(Modal::error("Inference Error", err));
         }
     }
 
@@ -556,6 +673,15 @@ impl App {
     }
 
     pub(crate) fn stop_generation(&mut self) {
+        if let Some(session) = self.warm_chat.as_mut()
+            && self.inference.job.as_deref() == Some(session.job_id.as_str())
+        {
+            // Keep the warm server alive across cancelled turns; only abort
+            // the in-flight HTTP SSE stream.
+            session.abort_stream();
+            self.inference.finish_warm_generation();
+            return;
+        }
         if let Some(job) = self.inference.job.clone() {
             self.stop_job(&job);
         }
@@ -604,7 +730,79 @@ impl App {
             None => (model_id.clone(), None),
         };
 
-        let spec = self.inference.build_infer_spec(model, prompt.clone(), lora);
+        let spec = self
+            .inference
+            .build_infer_spec(model.clone(), prompt.clone(), lora.clone());
+
+        // Prefer a persistent warm loopback `pmetal serve` session so follow-up
+        // turns reuse loaded weights in unified memory instead of cold-reloading.
+        if crate::tui::warm_chat::can_use_warm_serve(&spec)
+            && let Some(tx) = self.tx.clone()
+        {
+            let key = crate::tui::warm_chat::session_key_for(&model, lora.as_deref(), &spec);
+            let reuse = self
+                .warm_chat
+                .as_ref()
+                .is_some_and(|s| s.session_key == key);
+            if !reuse {
+                if let Some(old) = self.warm_chat.take() {
+                    self.stop_job(&old.job_id);
+                }
+                if let (Ok(port), Some(hub)) = (
+                    crate::tui::warm_chat::pick_free_loopback_port(),
+                    self.hub.as_mut(),
+                ) {
+                    let api_key = crate::tui::warm_chat::generate_ephemeral_key();
+                    let serve_plan = crate::tui::warm_chat::build_serve_plan(&model, port, &spec);
+                    if missing_command(&serve_plan).is_none() {
+                        let cmd = serve_plan.command_line();
+                        let serve_env = vec![("PMETAL_API_KEY".to_string(), api_key.clone())];
+                        if let Ok(job_id) =
+                            hub.launch_with_env(&serve_plan, serve_env, Owner::Tab(Tab::Inference))
+                        {
+                            self.warm_chat_seq += 1;
+                            let session_id = self.warm_chat_seq;
+                            self.jobs.started(job_id.clone(), "ChatServer", cmd);
+                            crate::tui::warm_chat::spawn_health_probe(session_id, port, tx.clone());
+                            self.warm_chat = Some(crate::tui::warm_chat::WarmChatSession {
+                                id: session_id,
+                                session_key: key,
+                                job_id,
+                                port,
+                                api_key,
+                                ready: false,
+                                in_flight: None,
+                                pending_body: None,
+                            });
+                        }
+                    }
+                }
+            }
+            if let Some(session) = self.warm_chat.as_mut() {
+                self.inference.add_user_message(&prompt);
+                let body = crate::tui::warm_chat::build_chat_body(
+                    &model,
+                    &self.inference.messages,
+                    spec.system.as_deref(),
+                    &spec,
+                );
+                self.inference.start_generation(session.job_id.clone());
+                if session.ready {
+                    let handle = crate::tui::warm_chat::spawn_chat_stream(
+                        session.id,
+                        session.port,
+                        session.api_key.clone(),
+                        body,
+                        tx,
+                    );
+                    session.in_flight = Some(handle);
+                } else {
+                    session.pending_body = Some(body);
+                }
+                return;
+            }
+        }
+
         // The reply is shown as it is typed out, so standard output is streamed.
         let options = LaunchOptions {
             deltas: true,

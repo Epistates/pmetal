@@ -80,7 +80,7 @@ impl JobPanel {
             title,
             form,
             run: RunState::Idle,
-            log: LogView::new(crate::tui::widgets::DEFAULT_LOG_CAP),
+            log: LogView::with_max_bytes(512, 512 * 1024),
             metrics: JobMetrics::default(),
             job: None,
             command: None,

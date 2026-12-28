@@ -25,6 +25,7 @@ mod modal;
 pub mod tabs;
 pub mod terminal;
 pub mod theme;
+mod warm_chat;
 pub mod widgets;
 
 #[cfg(test)]

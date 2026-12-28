@@ -477,6 +477,66 @@ fn build_router_configs(
     if spec.kv_turboquant {
         extra_args.push("--kv-turboquant".to_owned());
     }
+    if let Some(ref preset) = spec.kv_turboquant_preset {
+        extra_args.extend(["--kv-turboquant-preset".to_owned(), preset.clone()]);
+    }
+    if let Some(bits) = spec.kv_k_bits {
+        extra_args.extend(["--kv-k-bits".to_owned(), bits.to_string()]);
+    }
+    if let Some(bits) = spec.kv_v_bits {
+        extra_args.extend(["--kv-v-bits".to_owned(), bits.to_string()]);
+    }
+    if spec.kv_group_size != 64 {
+        extra_args.extend(["--kv-group-size".to_owned(), spec.kv_group_size.to_string()]);
+    }
+    if spec.ane {
+        extra_args.push("--ane".to_owned());
+        extra_args.extend([
+            "--ane-max-seq-len".to_owned(),
+            spec.ane_max_seq_len.to_string(),
+        ]);
+    }
+    if let Some(ref lora) = spec.lora {
+        extra_args.extend(["--lora".to_owned(), lora.clone()]);
+    }
+    if let Some(ref dir) = spec.experts_dir {
+        extra_args.extend(["--experts-dir".to_owned(), dir.clone()]);
+    }
+    if let Some(ref ple) = spec.ple_model {
+        extra_args.extend(["--ple-model".to_owned(), ple.clone()]);
+    }
+    if !spec.auto_layers && spec.ple_offload != "auto" {
+        extra_args.extend(["--ple-offload".to_owned(), spec.ple_offload.clone()]);
+    }
+    if let Some(k) = spec.moe_top_k {
+        extra_args.extend(["--moe-top-k".to_owned(), k.to_string()]);
+    }
+    if spec.moe_norm_rescale {
+        extra_args.push("--moe-norm-rescale".to_owned());
+    }
+    if let Some(bias) = spec.residency_bias {
+        extra_args.extend(["--residency-bias".to_owned(), bias.to_string()]);
+    }
+    if let Some(ref spec_layers) = spec.loop_layers {
+        extra_args.extend(["--loop-layers".to_owned(), spec_layers.clone()]);
+    }
+    if !spec.auto_layers {
+        if spec.pin_expert_cache {
+            extra_args.push("--pin-expert-cache".to_owned());
+        }
+        if let Some(ref policy) = spec.expert_cache_policy {
+            extra_args.extend(["--expert-cache-policy".to_owned(), policy.clone()]);
+        }
+    }
+    if let Some(ref draft) = spec.draft_model {
+        extra_args.extend(["--draft-model".to_owned(), draft.clone()]);
+    }
+    if let Some(tokens) = spec.draft_tokens {
+        extra_args.extend(["--draft-tokens".to_owned(), tokens.to_string()]);
+    }
+    if let Some(budget) = spec.draft_tree_budget {
+        extra_args.extend(["--draft-tree-budget".to_owned(), budget.to_string()]);
+    }
     if spec.pld {
         extra_args.push("--pld".to_owned());
     }
@@ -708,9 +768,65 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         no_kv_quant: spec.no_kv_quant,
         fp8: spec.fp8,
     };
+    let dynamic_isq = spec
+        .isq
+        .as_deref()
+        .map(|s| {
+            s.parse::<pmetal_models::isq::IsqMode>()
+                .map_err(|e| anyhow::anyhow!("--isq: {e}"))
+        })
+        .transpose()?
+        .unwrap_or(pmetal_models::isq::IsqMode::Off);
+    let dynamic_ple_offload =
+        pmetal_runtime::disk_embedding::PleOffloadMode::parse(&spec.ple_offload)
+            .map_err(|e| anyhow::anyhow!("--ple-offload: {e}"))?;
+    let dynamic_moe_routing = pmetal_models::moe_routing::MoeRoutingOverride {
+        top_k: spec.moe_top_k.map(|k| k as i32),
+        norm_rescale: spec.moe_norm_rescale,
+        residency_bias: spec.residency_bias.unwrap_or(0.0),
+    };
+    let dynamic_looped_depth = spec
+        .loop_layers
+        .as_deref()
+        .map(pmetal_models::looped_depth::LoopedDepthConfig::parse_cli_spec)
+        .transpose()?;
+    let dynamic_placement = if let Some(n) = spec.resident_layers {
+        pmetal_models::ModelPlacement::LayerStreamed { resident_layers: n }
+    } else if spec.experts_dir.is_some() {
+        pmetal_models::ModelPlacement::ExpertOffload
+    } else {
+        pmetal_models::ModelPlacement::Auto
+    };
+    let dynamic_policy = pmetal_models::ModelLoadPolicy::new()
+        .keep_quantized(!spec.fp8 && !dynamic_isq.is_active())
+        .with_isq(dynamic_isq)
+        .with_placement(dynamic_placement)
+        .with_ple_offload(dynamic_ple_offload)
+        .with_moe_routing(dynamic_moe_routing)
+        .with_ane(spec.ane);
+    let dynamic_policy = match dynamic_looped_depth {
+        Some(ld) => dynamic_policy.with_looped_depth(ld),
+        None => dynamic_policy,
+    };
+    let dynamic_fp8 = spec.fp8;
+    let dynamic_experts_dir = spec.experts_dir.clone();
+    let dynamic_expert_cache_mb = spec.expert_cache_mb;
+    let dynamic_pin_expert_cache = spec.pin_expert_cache;
+    let dynamic_expert_cache_policy = spec
+        .expert_cache_policy
+        .as_deref()
+        .map(|s| s.parse::<pmetal_models::expert_offload::ExpertCachePolicy>())
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    let dynamic_expert_prefetch: pmetal_models::expert_prefetch::ExpertPrefetchMode = spec
+        .expert_prefetch
+        .parse()
+        .map_err(|e: String| anyhow::anyhow!("--expert-prefetch: {e}"))?;
     let llm_loader: pmetal_serve::LlmLoader = std::sync::Arc::new(move |requested_id: &str| {
         let req_id = requested_id.to_owned();
         let cache_req = dynamic_cache_req;
+        let policy = dynamic_policy.clone();
+        let experts_dir = dynamic_experts_dir.clone();
         Box::pin(async move {
             let model_path = pmetal_hub::resolve_model_path(&req_id, None, None)
                 .await
@@ -720,26 +836,59 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
                 let tokenizer = serve_tokenizer(&model_path, &encoder_dir)
                     .map_err(|e| pmetal_serve::error::ServeError::Internal(e.to_string()))?;
                 let load_path = encoder_dir.clone();
-                let load = move || -> anyhow::Result<pmetal_models::dispatcher::DynamicModel> {
-                    pmetal_models::dispatcher::DynamicModel::load_with_options(
-                        &load_path,
-                        pmetal_models::dispatcher::DynamicModelLoadOptions {
-                            keep_quantized: true,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| anyhow::anyhow!("{e}"))
-                };
                 let seq_len = dynamic_max_seq.unwrap_or_else(|| {
                     pmetal::inference_runner::default_serve_context_len(&encoder_dir, 1).tokens
                 });
+                let use_ane = policy.use_ane;
+                let load = move || -> anyhow::Result<pmetal_models::dispatcher::DynamicModel> {
+                    if let pmetal_models::ModelPlacement::LayerStreamed { resident_layers } =
+                        policy.placement
+                    {
+                        return pmetal_models::dispatcher::DynamicModel::load_layer_streamed(
+                            &load_path,
+                            resident_layers,
+                        )
+                        .map_err(|e| anyhow::anyhow!("{e}"));
+                    }
+                    let mut model = pmetal_models::dispatcher::DynamicModel::load_with_options(
+                        &load_path,
+                        policy.to_dynamic_load_options(),
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    if dynamic_fp8 {
+                        model.quantize_fp8().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    }
+                    if let Some(ref dir) = experts_dir {
+                        let experts_path = std::path::Path::new(dir);
+                        let mut offload_opts = if let Some(mb) = dynamic_expert_cache_mb {
+                            pmetal_models::expert_offload::ExpertOffloadOptions {
+                                cache_bytes: mb.saturating_mul(1024 * 1024),
+                                ..pmetal_models::expert_offload::ExpertOffloadOptions::default()
+                            }
+                        } else {
+                            pmetal_models::expert_offload::ExpertOffloadOptions::default()
+                        };
+                        if let Some(cp) = dynamic_expert_cache_policy {
+                            offload_opts.policy = cp;
+                        }
+                        if dynamic_pin_expert_cache {
+                            offload_opts.pin_memory = true;
+                        }
+                        offload_opts.prefetch = dynamic_expert_prefetch;
+                        offload_opts.adaptive_cache = dynamic_expert_cache_mb.is_none();
+                        model
+                            .enable_expert_offloading_with_options(experts_path, offload_opts)
+                            .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    }
+                    Ok(model)
+                };
                 let engine = pmetal_serve::InferenceEngine::new_with_backend(
                     load,
                     tokenizer,
                     req_id,
                     &model_path,
                     seq_len,
-                    false,
+                    use_ane,
                     4096,
                 )
                 .map_err(|e| pmetal_serve::error::ServeError::Internal(e.to_string()))?
@@ -1091,20 +1240,30 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
             return DynamicModel::load_layer_streamed(&load_path, n)
                 .map_err(|e| anyhow::anyhow!(e.to_string()));
         }
-        let mut model = DynamicModel::load_with_options(
-            &load_path,
-            pmetal_models::dispatcher::DynamicModelLoadOptions {
-                prefer_expert_offload: experts_dir.is_some(),
-                // A decode step reads every weight: a quantized checkpoint
-                // stays packed, unless FP8 is asked for on top.
-                keep_quantized: !fp8,
-                ple_model_dir: ple_model_path.clone(),
-                ple_offload: ple_offload_mode,
-                moe_routing,
-                looped_depth: looped_depth.clone(),
-                isq: parsed_isq,
-            },
-        )?;
+        let placement = if experts_dir.is_some() {
+            pmetal_models::ModelPlacement::ExpertOffload
+        } else {
+            pmetal_models::ModelPlacement::Resident
+        };
+        let policy = pmetal_models::ModelLoadPolicy::new()
+            // A decode step reads every weight: a quantized checkpoint stays
+            // packed unless FP8 or ISQ conversion is requested on top.
+            .keep_quantized(!fp8 && !parsed_isq.is_active())
+            .with_isq(parsed_isq)
+            .with_placement(placement)
+            .with_ple_offload(ple_offload_mode)
+            .with_moe_routing(moe_routing)
+            .with_ane(ane_enabled);
+        let policy = match ple_model_path {
+            Some(ref dir) => policy.with_ple_model_dir(dir.clone()),
+            None => policy,
+        };
+        let policy = match looped_depth {
+            Some(ref ld) => policy.with_looped_depth(ld.clone()),
+            None => policy,
+        };
+        let mut model =
+            DynamicModel::load_with_options(&load_path, policy.to_dynamic_load_options())?;
 
         // Quantize to FP8 if requested
         if fp8 {

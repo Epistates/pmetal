@@ -143,6 +143,29 @@ impl JobsTab {
         self.sync_scrollbar();
     }
 
+    /// IDs of live jobs still marked active in the Jobs tab.
+    pub fn active_ids(&self) -> Vec<JobId> {
+        self.live
+            .iter()
+            .filter(|j| j.status.is_active())
+            .map(|j| j.id.clone())
+            .collect()
+    }
+
+    /// Settle a live job row to its supervisor exit status, returning true if changed.
+    pub fn settle(&mut self, id: &str, status: &ProcessStatus) -> bool {
+        let Some(job) = self.live.iter_mut().find(|j| j.id == id) else {
+            return false;
+        };
+        if !job.status.is_active() {
+            return false;
+        }
+        job.status = status.clone();
+        job.took = Some(job.started.elapsed());
+        job.phase = None;
+        true
+    }
+
     /// Fold an event for one of this session's jobs into its row.
     pub fn apply(&mut self, id: &str, kind: &EventKind) {
         let Some(job) = self.live.iter_mut().find(|j| j.id == id) else {

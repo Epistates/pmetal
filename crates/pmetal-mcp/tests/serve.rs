@@ -570,3 +570,82 @@ mod blocking {
         assert!(out.contains("more bytes of output dropped"));
     }
 }
+
+#[tokio::test]
+async fn start_serve_auto_minted_api_key_is_attached_to_chat_and_decide() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let mut auth_headers = Vec::new();
+        for body in [
+            r#"{"model":"qwen","choices":[{"message":{"role":"assistant","content":"authed"},"finish_reason":"stop"}]}"#,
+            r#"{"model":"clef-flash","answers":{"q":{"yes":1.0}}}"#,
+        ] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let (head_len, content_length) = loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw);
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    break (end + 4, length);
+                }
+            };
+            while raw.len() < head_len + content_length {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let head = String::from_utf8_lossy(&raw[..head_len]);
+            let auth = head.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case("authorization")
+                    .then(|| v.trim().to_string())
+            });
+            auth_headers.push(auth);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        }
+        auth_headers
+    });
+
+    let h = Harness::new("sleep 30");
+    let started = h
+        .call_ok(
+            "start_serve",
+            json!({"model": "Qwen/Qwen3-0.6B", "port": port}),
+        )
+        .await;
+    let job_id = started["job_id"].as_str().unwrap().to_string();
+    let minted_key = started["api_key"].as_str().map(str::to_string);
+
+    let chat_res = h.call("chat", json!({"message": "hi", "port": port})).await;
+    assert_ne!(chat_res["isError"], json!(true), "{chat_res}");
+    assert_eq!(chat_res["content"][0]["text"], "authed");
+
+    let decide_res = h
+        .call("decide", json!({"request": REQUEST, "port": port}))
+        .await;
+    assert_ne!(decide_res["isError"], json!(true), "{decide_res}");
+
+    let headers = server.await.unwrap();
+    if let Some(key) = minted_key {
+        let expected = Some(format!("Bearer {key}"));
+        assert_eq!(headers, vec![expected.clone(), expected]);
+    }
+    h.call_ok("stop_job", json!({"job_id": job_id})).await;
+    h.server.shutdown().await;
+}

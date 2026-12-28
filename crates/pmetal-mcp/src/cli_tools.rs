@@ -770,6 +770,17 @@ impl CliTool {
                 }
             }
         }
+        // Enforce PathPolicy on omitted CLI output defaults so commands like
+        // `ollama create` / `ollama modelfile` cannot write `./Modelfile` outside
+        // the allowed roots when `output` is omitted.
+        if matches!(self.name, "ollama_create" | "ollama_modelfile")
+            && args.get("output").is_none_or(Value::is_null)
+        {
+            let checked = policy
+                .check_path("output", "Modelfile")
+                .map_err(McpError::invalid_params)?;
+            options.push(format!("--output={}", checked.display()));
+        }
         // A value that starts with `-` would be read as a flag.
         for value in argv.iter().skip(self.command.len()) {
             if value.starts_with('-') {

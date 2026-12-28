@@ -283,9 +283,9 @@ fn load_native_bridge_info_tracks_deepseek_asymmetric_dims() {
         .unwrap();
     assert_eq!(info.arch, NativeArch::DeepSeek);
     assert_eq!(info.num_layers, 61);
-    assert_eq!(info.num_kv_heads, 128);
-    assert_eq!(info.head_dim, 192);
-    assert_eq!(info.value_head_dim, 128);
+    assert_eq!(info.num_kv_heads, 1);
+    assert_eq!(info.head_dim, 512);
+    assert_eq!(info.value_head_dim, 64);
     assert!(!info.supports_turboquant);
 }
 
@@ -402,4 +402,30 @@ fn decode_failure_reaches_the_caller_without_a_placeholder_token() {
     );
     assert_eq!(result.err().as_deref(), Some("readback failed"));
     assert_eq!(emitted, [99]);
+}
+
+#[test]
+fn finish_with_bridge_generate_marks_stop_token_when_callback_stops_on_last_token() {
+    let mut emitted = Vec::new();
+    let out = super::finish_with_bridge_generate(
+        &[10, 20],
+        101,
+        3,
+        std::time::Duration::ZERO,
+        &mut |tok| {
+            emitted.push(tok);
+            // Stop on the 3rd (exact max_tokens) token.
+            tok != 103
+        },
+        |on_token| {
+            assert!(on_token(102));
+            assert!(!on_token(103));
+            Ok((vec![102, 103], None))
+        },
+    )
+    .unwrap();
+    assert_eq!(emitted, [101, 102, 103]);
+    assert_eq!(out.num_generated, 3);
+    assert!(out.stopped_by_token);
+    assert!(!out.stopped_by_length);
 }

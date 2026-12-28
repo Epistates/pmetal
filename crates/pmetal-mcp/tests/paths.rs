@@ -204,6 +204,54 @@ mod client_roots {
             started.elapsed()
         );
     }
+
+    #[tokio::test]
+    async fn roots_list_is_cached_and_invalidated_on_list_changed() {
+        let dir_a = workspace();
+        let dir_b = workspace();
+        let h = Harness::with_roots(
+            "exit 0",
+            common::RootsPolicy::Respond(vec![format!("file://{}", dir_a.display())]),
+        );
+        let args_a = json!({"path": dir_a.display().to_string()});
+        let args_b = json!({"path": dir_b.display().to_string()});
+
+        assert_eq!(
+            h.call_ok("inspect_output", args_a.clone()).await["has_adapter"],
+            json!(true)
+        );
+        assert_eq!(
+            h.call_ok("inspect_output", args_a.clone()).await["has_adapter"],
+            json!(true)
+        );
+        assert_eq!(h.roots_list_calls(), 1, "roots/list must be cached");
+
+        h.set_roots(common::RootsPolicy::Respond(vec![format!(
+            "file://{}",
+            dir_b.display()
+        )]));
+        // Still cached before notification arrives.
+        let refused_b = h.call_err("inspect_output", args_b.clone()).await;
+        assert!(refused_b.contains("outside the directories"), "{refused_b}");
+        assert_eq!(h.roots_list_calls(), 1);
+
+        // After notifications/roots/list_changed, cache invalidates and re-queries.
+        h.notify_roots_changed();
+        let mut saw_b = false;
+        for _ in 0..40 {
+            let res = h.call("inspect_output", args_b.clone()).await;
+            if res["isError"] != json!(true) {
+                saw_b = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            saw_b,
+            "expected roots cache to invalidate on roots/list_changed"
+        );
+        assert!(h.roots_list_calls() >= 2);
+    }
 }
 
 #[tokio::test]

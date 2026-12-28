@@ -85,10 +85,20 @@ impl JobHub {
 
     /// Start a job for `owner`.
     pub fn launch(&mut self, plan: &LaunchPlan, owner: Owner) -> Result<JobId, String> {
-        let id = self
-            .supervisor
-            .spawn(plan.clone().into())
-            .map_err(|e| e.to_string())?;
+        self.launch_with_env(plan, Vec::new(), owner)
+    }
+
+    /// Start a job for `owner` with extra environment variables (e.g.
+    /// `PMETAL_API_KEY` so secrets stay out of argv).
+    pub fn launch_with_env(
+        &mut self,
+        plan: &LaunchPlan,
+        env: Vec<(String, String)>,
+        owner: Owner,
+    ) -> Result<JobId, String> {
+        let mut job_spec: pmetal_supervisor::JobRequest = plan.clone().into();
+        job_spec.env.extend(env);
+        let id = self.supervisor.spawn(job_spec).map_err(|e| e.to_string())?;
         self.owners.insert(id.clone(), owner);
         // The supervisor forgets old finished jobs; so do we.
         let supervisor = &self.supervisor;
@@ -99,6 +109,20 @@ impl JobHub {
     /// Who a job belongs to.
     pub fn owner(&self, id: &str) -> Option<&Owner> {
         self.owners.get(id)
+    }
+
+    /// Snapshot of all tracked background (non-tab) job owners.
+    pub fn background_owners(&self) -> Vec<(JobId, Owner)> {
+        self.owners
+            .iter()
+            .filter(|(_, owner)| !matches!(owner, Owner::Tab(_)))
+            .map(|(id, owner)| (id.clone(), owner.clone()))
+            .collect()
+    }
+
+    /// Remove and return the owner of a settled job so exit handling runs once.
+    pub fn take_owner(&mut self, id: &str) -> Option<Owner> {
+        self.owners.remove(id)
     }
 
     /// Ask a job to stop (SIGTERM to its group; SIGKILL after a grace period).
