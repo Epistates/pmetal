@@ -6,6 +6,7 @@ pub use utils::create_causal_mask;
 pub mod bert;
 pub mod cohere;
 pub mod deepseek;
+pub mod deepseek_v4;
 pub mod dflash2_draft;
 pub mod dflash_draft;
 pub mod diffusion_gemma;
