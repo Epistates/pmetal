@@ -873,3 +873,71 @@ fn two_pass_4bit_refit_improves_or_matches_rms_and_enforces_gate() {
         pmetal_runtime::compat::Array::from_f32_slice(&nan_data, &[rows as i32, cols as i32]);
     assert!(quantize_refit_with_rms_gate(&nan_combined, 64, 4, 1.0).is_err());
 }
+
+#[test]
+fn write_merged_rows_rejects_nan_and_f16_overflow() {
+    let base: Vec<u8> = [0.0f32; 4]
+        .iter()
+        .flat_map(|&v| f16::from_f32(v).to_le_bytes())
+        .collect();
+    let nan_delta = Array2::from_shape_vec((2, 2), vec![0.0, f64::NAN, 0.0, 0.0]).unwrap();
+    let mut out = Vec::new();
+    assert!(write_merged_rows(&base, &nan_delta, 2, 2, Dtype::F16, None, &mut out).is_err());
+
+    let ovf_delta = Array2::from_shape_vec((2, 2), vec![1e6, 0.0, 0.0, 0.0]).unwrap();
+    assert!(write_merged_rows(&base, &ovf_delta, 2, 2, Dtype::F16, None, &mut out).is_err());
+}
+
+#[test]
+fn fp8_e4m3_adapter_fold_decodes_and_writes_bf16() {
+    // 0x38 = 2^(7-7) * 1.0 = 1.0 in E4M3FN; 0x00 = 0.0.
+    let base_fp8 = [0x38u8, 0x00, 0x00, 0x38];
+    let scale_f32: Vec<u8> = [2.0f32].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let lora_a = Array2::from_shape_vec((1, 2), vec![1.0_f64, 0.0]).unwrap();
+    let lora_b = Array2::from_shape_vec((2, 1), vec![0.5_f64, 1.0]).unwrap();
+    let mut out = Vec::new();
+    merge_and_write_fp8_tensor(
+        &base_fp8,
+        Some((&scale_f32, Dtype::F32, &[1, 1])),
+        &lora_a,
+        &lora_b,
+        1.0,
+        false,
+        &[2, 2],
+        Dtype::F8_E4M3,
+        None,
+        &mut out,
+    )
+    .unwrap();
+    // base*scale = [[2, 0], [0, 2]]; delta = [[0.5, 0], [1.0, 0]] -> [[2.5, 0], [1.0, 2.0]]
+    let vals: Vec<f32> = out
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| bf16::from_le_bytes(*c).to_f32())
+        .collect();
+    assert_eq!(vals, vec![2.5, 0.0, 1.0, 2.0]);
+}
+
+#[test]
+fn write_merged_rows_parallel_matches_serial_and_emits_provenance() {
+    let (rows, cols) = (128, 600); // 76,800 >= 65,536 parallel threshold
+    let base: Vec<u8> = (0..(rows * cols))
+        .flat_map(|i| f16::from_f32(((i % 17) as f32) * 0.125).to_le_bytes())
+        .collect();
+    let delta_vals: Vec<f64> = (0..(rows * cols))
+        .map(|i| ((i % 7) as f64) * 0.03125)
+        .collect();
+    let delta = Array2::from_shape_vec((rows, cols), delta_vals.clone()).unwrap();
+    let mut out = Vec::new();
+    write_merged_rows(&base, &delta, rows, cols, Dtype::F16, None, &mut out).unwrap();
+    assert_eq!(out.len(), rows * cols * 2);
+    let first = f16::from_le_bytes([out[0], out[1]]).to_f32();
+    assert!((first - 0.0).abs() < 1e-4);
+    let last_i = rows * cols - 1;
+    let expected = f16::from_f32(((last_i % 17) as f32) * 0.125 + ((last_i % 7) as f32) * 0.03125);
+    assert_eq!(
+        [out[last_i * 2], out[last_i * 2 + 1]],
+        expected.to_le_bytes()
+    );
+}

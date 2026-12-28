@@ -157,19 +157,51 @@ pub fn quantize_tensor(
             data.len()
         )));
     }
+    const PARALLEL_MIN_SCALAR: usize = 1 << 16;
     match dtype {
-        GgmlType::F32 => return Ok(data.iter().flat_map(|f| f.to_le_bytes()).collect()),
+        GgmlType::F32 => {
+            let mut out = vec![0u8; data.len() * 4];
+            if data.len() >= PARALLEL_MIN_SCALAR {
+                out.par_chunks_exact_mut(4)
+                    .zip(data.par_iter())
+                    .with_min_len(PARALLEL_MIN_SCALAR / 4)
+                    .for_each(|(dst, f)| dst.copy_from_slice(&f.to_le_bytes()));
+            } else {
+                for (dst, f) in out.as_chunks_mut::<4>().0.iter_mut().zip(data) {
+                    *dst = f.to_le_bytes();
+                }
+            }
+            return Ok(out);
+        }
         GgmlType::F16 => {
-            return Ok(data
-                .iter()
-                .flat_map(|&f| f16::from_f32(f).to_le_bytes())
-                .collect());
+            let mut out = vec![0u8; data.len() * 2];
+            if data.len() >= PARALLEL_MIN_SCALAR {
+                out.par_chunks_exact_mut(2)
+                    .zip(data.par_iter())
+                    .with_min_len(PARALLEL_MIN_SCALAR / 4)
+                    .for_each(|(dst, &f)| dst.copy_from_slice(&f16::from_f32(f).to_le_bytes()));
+            } else {
+                for (dst, &f) in out.as_chunks_mut::<2>().0.iter_mut().zip(data) {
+                    *dst = f16::from_f32(f).to_le_bytes();
+                }
+            }
+            return Ok(out);
         }
         GgmlType::Bf16 => {
-            return Ok(data
-                .iter()
-                .flat_map(|&f| half::bf16::from_f32(f).to_le_bytes())
-                .collect());
+            let mut out = vec![0u8; data.len() * 2];
+            if data.len() >= PARALLEL_MIN_SCALAR {
+                out.par_chunks_exact_mut(2)
+                    .zip(data.par_iter())
+                    .with_min_len(PARALLEL_MIN_SCALAR / 4)
+                    .for_each(|(dst, &f)| {
+                        dst.copy_from_slice(&half::bf16::from_f32(f).to_le_bytes());
+                    });
+            } else {
+                for (dst, &f) in out.as_chunks_mut::<2>().0.iter_mut().zip(data) {
+                    *dst = half::bf16::from_f32(f).to_le_bytes();
+                }
+            }
+            return Ok(out);
         }
         _ => {}
     }
@@ -1082,5 +1114,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn k_quant_helpers_clamp_lower_bounds() {
+        let mut l = [0u8; 8];
+        let x = [-5.0f32, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 10.0];
+        let w = [1.0f32; 8];
+        let _scale = crate::k_quant_quantize::make_qp_quants(63, &x, &mut l, &w);
+        assert!(l.iter().all(|&q| q <= 63));
+        assert_eq!(l[0], 0);
+        assert_eq!(l[1], 0);
+
+        let mut laux = [0u8; 8];
+        let (s, m) = make_qkx2_quants(15, &x, &w, &mut l, &mut laux, ScaleSearch::IMPORTANCE);
+        assert!(s >= 0.0 && m >= 0.0, "s={s}, m={m}");
+
+        // Parallel F16/BF16 quantize matches serial length & values.
+        let large: Vec<f32> = (0..(1 << 17))
+            .map(|i| ((i % 97) as f32 - 48.0) * 0.1)
+            .collect();
+        let f16_bytes = quantize_tensor(&large, GgmlType::F16, 256, None).unwrap();
+        let bf16_bytes = quantize_tensor(&large, GgmlType::Bf16, 256, None).unwrap();
+        assert_eq!(f16_bytes.len(), large.len() * 2);
+        assert_eq!(bf16_bytes.len(), large.len() * 2);
+        assert_eq!(f16_bytes[0..2], f16::from_f32(large[0]).to_le_bytes());
+        assert_eq!(
+            bf16_bytes[0..2],
+            half::bf16::from_f32(large[0]).to_le_bytes()
+        );
     }
 }

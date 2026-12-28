@@ -258,6 +258,48 @@ impl SafetensorsLoader {
         &self.path
     }
 
+    /// Shard file index holding `name`.
+    pub(crate) fn file_index_of(&self, name: &str) -> Option<usize> {
+        self.tensor_to_file.get(name).copied()
+    }
+
+    /// All non-scale tensor names ordered by `(shard_index, data_offset)` for
+    /// sequential disk I/O.
+    pub(crate) fn tensor_names_in_shard_order(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for file in &self.files {
+            for (name, _) in &file.tensors {
+                if !self.is_fp8_scale(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        names
+    }
+
+    pub(crate) fn advise_shard_sequential(&self, file_idx: usize) {
+        if let Some(f) = self.files.get(file_idx) {
+            f.advise_sequential();
+        }
+    }
+
+    pub(crate) fn advise_shard_dontneed(&self, file_idx: usize) {
+        if let Some(f) = self.files.get(file_idx) {
+            f.advise_dontneed();
+        }
+    }
+
+    /// Return `true` iff both tensors exist with identical dtype, shape, and raw bytes.
+    pub(crate) fn tensors_byte_equal(&self, a: &str, b: &str) -> bool {
+        let (Ok(fa), Ok(fb)) = (self.locate(a), self.locate(b)) else {
+            return false;
+        };
+        let (Ok(ma), Ok(mb)) = (fa.tensor_meta(a), fb.tensor_meta(b)) else {
+            return false;
+        };
+        ma.dtype == mb.dtype && ma.shape == mb.shape && fa.slice(ma) == fb.slice(mb)
+    }
+
     /// Whether `name` is a scale tensor consumed by an FP8 weight.
     fn is_fp8_scale(&self, name: &str) -> bool {
         name.strip_suffix("_scale_inv")
@@ -506,6 +548,8 @@ pub fn detect_tied_embeddings(
         &[
             "model.embed_tokens.weight",
             "model.language_model.embed_tokens.weight",
+            "transformer.wte.weight",
+            "wte.weight",
         ],
         "embed_tokens.weight",
     );
@@ -514,6 +558,7 @@ pub fn detect_tied_embeddings(
             "lm_head.weight",
             "model.lm_head.weight",
             "model.language_model.lm_head.weight",
+            "output.weight",
         ],
         "lm_head.weight",
     );
@@ -526,6 +571,28 @@ pub fn detect_tied_embeddings(
         // Only one present → already canonical, no work to do.
         _ => None,
     }
+}
+
+/// Like [`detect_tied_embeddings`], but also confirms that the two tensors
+/// actually hold identical dtype, shape, and bytes in `loader` so an untied
+/// `lm_head` is never dropped even if `config.json` erroneously sets
+/// `tie_word_embeddings: true`.
+pub fn detect_tied_embeddings_verified(
+    model_dir: &std::path::Path,
+    loader: &SafetensorsLoader,
+    available_names: &std::collections::HashSet<String>,
+) -> Option<(String, String)> {
+    let (canonical, alias) = detect_tied_embeddings(model_dir, available_names)?;
+    if loader.has_tensor(&canonical)
+        && loader.has_tensor(&alias)
+        && !loader.tensors_byte_equal(&canonical, &alias)
+    {
+        tracing::warn!(
+            "config.json sets tie_word_embeddings=true but {canonical} and {alias} differ on disk; keeping both"
+        );
+        return None;
+    }
+    Some((canonical, alias))
 }
 
 /// Whether `name` is a weight file in some format, the shard index, or a
@@ -790,6 +857,8 @@ pub struct TensorWriter {
     max_shard_size: usize,
     /// Target on-disk dtype.
     target_dtype: Dtype,
+    /// Optional safetensors `__metadata__` key/value pairs (merge provenance).
+    metadata: HashMap<String, String>,
     finished: bool,
 }
 
@@ -823,8 +892,16 @@ impl TensorWriter {
             written: HashSet::new(),
             max_shard_size: 5 * 1024 * 1024 * 1024,
             target_dtype,
+            metadata: HashMap::new(),
             finished: false,
         })
+    }
+
+    /// Attach additional safetensors `__metadata__` entries (such as
+    /// `pmetal.merge.*` provenance keys) to every written shard.
+    pub fn with_metadata(mut self, metadata: HashMap<String, String>) -> Self {
+        self.metadata = metadata;
+        self
     }
 
     /// Set maximum shard size.
@@ -850,23 +927,15 @@ impl TensorWriter {
                 "tensor {name} written twice"
             )));
         }
-        let mut tensor = tensor.as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32());
+        let tensor = tensor.as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32());
         let shape: Vec<usize> = tensor.shape().iter().map(|&s| s as usize).collect();
         let n: usize = shape.iter().product();
-        let data = tensor.to_f32_vec(n);
-        pmetal_runtime::check_unobserved_error()?;
-        let data = data.ok_or_else(|| {
-            MergeError::ModelLoad(format!("tensor {name}: failed to read {n} values"))
-        })?;
-        let (bytes, overflowed) = pack_f32_to_dtype(&data, self.target_dtype);
-        if overflowed > 0 {
-            return Err(MergeError::InvalidConfig(format!(
-                "tensor {name}: {overflowed} values overflow {:?}; merge in a wider dtype",
-                self.target_dtype
-            )));
-        }
+        let elem_bytes: u64 = match self.target_dtype {
+            Dtype::Float32 => 4,
+            _ => 2,
+        };
+        let size = (n as u64) * elem_bytes;
 
-        let size = bytes.len() as u64;
         let over_limit = self
             .open
             .as_ref()
@@ -896,7 +965,52 @@ impl TensorWriter {
             });
         }
         let shard = self.open.as_mut().expect("shard opened above");
-        shard.data.write_all(&bytes)?;
+
+        // Stream f32->target casts in bounded chunks (16 MiB f32) so huge 70B
+        // tensors never allocate a second full-tensor host buffer.
+        const WRITE_CHUNK_ELEMS: usize = 4 * 1024 * 1024;
+        if n <= WRITE_CHUNK_ELEMS {
+            let mut t = tensor;
+            let data = t.to_f32_vec(n);
+            pmetal_runtime::check_unobserved_error()?;
+            let data = data.ok_or_else(|| {
+                MergeError::ModelLoad(format!("tensor {name}: failed to read {n} values"))
+            })?;
+            let (bytes, overflowed) = pack_f32_to_dtype(&data, self.target_dtype);
+            if overflowed > 0 {
+                return Err(MergeError::InvalidConfig(format!(
+                    "tensor {name}: {overflowed} values overflow {:?}; merge in a wider dtype",
+                    self.target_dtype
+                )));
+            }
+            shard.data.write_all(&bytes)?;
+        } else {
+            let flat = tensor.reshape(&[n as i32]);
+            let mut total_overflow = 0usize;
+            let mut offset = 0usize;
+            while offset < n {
+                let take = (n - offset).min(WRITE_CHUNK_ELEMS);
+                let mut chunk = flat.slice(&[offset as i32], &[(offset + take) as i32]);
+                let data = chunk.to_f32_vec(take);
+                pmetal_runtime::check_unobserved_error()?;
+                let data = data.ok_or_else(|| {
+                    MergeError::ModelLoad(format!(
+                        "tensor {name}: failed to read chunk [{offset}..{}]",
+                        offset + take
+                    ))
+                })?;
+                let (bytes, overflowed) = pack_f32_to_dtype(&data, self.target_dtype);
+                total_overflow += overflowed;
+                if total_overflow > 0 {
+                    return Err(MergeError::InvalidConfig(format!(
+                        "tensor {name}: {total_overflow} values overflow {:?}; merge in a wider dtype",
+                        self.target_dtype
+                    )));
+                }
+                shard.data.write_all(&bytes)?;
+                offset += take;
+            }
+        }
         shard.entries.push(ShardEntry {
             name: name.to_string(),
             shape,
@@ -917,9 +1031,14 @@ impl TensorWriter {
         let partial_path = shard.partial_path.clone();
 
         let mut header: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        let mut meta: BTreeMap<String, String> = BTreeMap::new();
+        meta.insert("format".to_string(), "pt".to_string());
+        for (k, v) in &self.metadata {
+            meta.insert(k.clone(), v.clone());
+        }
         header.insert(
             "__metadata__".to_string(),
-            serde_json::json!({ "format": "pt" }),
+            serde_json::to_value(meta).map_err(MergeError::json)?,
         );
         for e in &shard.entries {
             header.insert(
@@ -1584,6 +1703,55 @@ mod tests {
             Some((
                 "model.language_model.embed_tokens.weight".to_string(),
                 "lm_head.weight".to_string(),
+            ))
+        );
+    }
+
+    #[test]
+    fn detect_tied_embeddings_verified_never_drops_untied_head_and_supports_wte() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"tie_word_embeddings":true}"#,
+        )
+        .unwrap();
+
+        // Untied weights: embed != lm_head despite config flag -> keep both!
+        let e_bytes: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let h_bytes: Vec<u8> = [3.0f32, 4.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let views = std::collections::HashMap::from([
+            (
+                "model.embed_tokens.weight",
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![1, 2], &e_bytes)
+                    .unwrap(),
+            ),
+            (
+                "lm_head.weight",
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![1, 2], &h_bytes)
+                    .unwrap(),
+            ),
+        ]);
+        std::fs::write(
+            dir.path().join("model.safetensors"),
+            safetensors::serialize(views, None).unwrap(),
+        )
+        .unwrap();
+        let loader = SafetensorsLoader::new(dir.path()).unwrap();
+        let names: HashSet<String> = loader.tensor_names().into_iter().collect();
+        assert_eq!(
+            detect_tied_embeddings_verified(dir.path(), &loader, &names),
+            None
+        );
+
+        // Identical wte + output.weight -> tied pair detected.
+        let mut wte_names = HashSet::new();
+        wte_names.insert("transformer.wte.weight".to_string());
+        wte_names.insert("output.weight".to_string());
+        assert_eq!(
+            detect_tied_embeddings(dir.path(), &wte_names),
+            Some((
+                "transformer.wte.weight".to_string(),
+                "output.weight".to_string()
             ))
         );
     }

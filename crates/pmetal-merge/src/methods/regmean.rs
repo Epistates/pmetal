@@ -49,6 +49,7 @@ use super::{LinearMerge, MergeMethod};
 use crate::loader::SafetensorsLoader;
 use crate::{MergeError, MergeParameters, Result, TensorLoader};
 use pmetal_runtime::compat::{Array, ops};
+use rayon::prelude::*;
 
 /// RegMean merge over per-model Gram matrices.
 pub struct RegMeanMerge {
@@ -144,12 +145,36 @@ impl RegMeanMerge {
     /// `(Σ G̃ᵢ)⁻¹ Σ G̃ᵢ Wᵢ`; in checkpoint layout that is
     /// `(Σ Wᵢ G̃ᵢ)(Σ G̃ᵢ + ridge·I)⁻¹`, where `G̃ᵢ` is `Gᵢ` with its
     /// off-diagonal entries scaled by `alpha`.
-    fn regmean_2d(&self, name: &str, weights: &[Array], grams: &[Array]) -> Result<Array> {
+    fn regmean_2d(
+        &self,
+        name: &str,
+        weights: &[Array],
+        grams: &[Array],
+        model_weights: &[f32],
+    ) -> Result<Array> {
         if weights.len() != grams.len() {
             return Err(MergeError::InvalidConfig(format!(
                 "regmean: gram count {} ≠ weight count {}",
                 grams.len(),
                 weights.len()
+            )));
+        }
+        if model_weights.len() != weights.len() {
+            return Err(MergeError::InvalidConfig(format!(
+                "regmean: model weight count {} ≠ tensor count {}",
+                model_weights.len(),
+                weights.len()
+            )));
+        }
+        if model_weights.iter().any(|&w| !w.is_finite() || w < 0.0) {
+            return Err(MergeError::InvalidConfig(format!(
+                "regmean '{name}': per-model weights must be finite and non-negative"
+            )));
+        }
+        let weight_sum: f32 = model_weights.iter().sum();
+        if weight_sum <= 0.0 {
+            return Err(MergeError::InvalidConfig(format!(
+                "regmean '{name}': per-model weights must sum to a positive value"
             )));
         }
         let (out_features, in_features) = (weights[0].dim(0), weights[0].dim(1));
@@ -178,8 +203,12 @@ impl RegMeanMerge {
 
         let mut sum_g: Option<Array> = None;
         let mut sum_wg: Option<Array> = None;
-        for (weight, gram) in weights.iter().zip(grams) {
-            let g = scaled(gram);
+        for ((weight, gram), &mw) in weights.iter().zip(grams).zip(model_weights) {
+            let mw_norm = mw / weight_sum;
+            if mw_norm == 0.0 {
+                continue;
+            }
+            let g = scaled(gram).multiply(&Array::from_f32(mw_norm));
             let wg = weight.matmul(&g);
             sum_g = Some(match sum_g {
                 Some(s) => s.add(&g),
@@ -192,14 +221,14 @@ impl RegMeanMerge {
         }
         let (mut sum_g, sum_wg) = (sum_g.expect("non-empty"), sum_wg.expect("non-empty"));
 
-        // Tikhonov ridge, scale-invariant: ridge · mean(diag(ΣG̃)).
+        // Tikhonov ridge, scale-invariant: ridge · mean(diag(Σw_i G̃_i)).
         if self.ridge > 0.0 {
             let mean_diagonal = sum_g.multiply(&eye).sum_all().item_f32() / in_features as f32;
             let lambda = self.ridge * mean_diagonal.max(1e-12);
             sum_g = sum_g.add(&eye.multiply(&Array::from_f32(lambda)));
         }
 
-        // X (ΣG̃) = ΣWG̃ with ΣG̃ symmetric positive definite: solve row by row.
+        // X (Σw_i G̃_i) = Σw_i W_i G̃_i with Σw_i G̃_i SPD: solve row by row.
         let n = in_features as usize;
         let a: Vec<f64> = host_values(&sum_g, n * n, name)?;
         let b: Vec<f64> = host_values(&sum_wg, out_features as usize * n, name)?;
@@ -209,7 +238,11 @@ impl RegMeanMerge {
                  raise `ridge` or calibrate on more data"
             ))
         })?;
-        let x: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+        let x: Vec<f32> = if x.len() >= 65_536 {
+            x.par_iter().map(|&v| v as f32).collect()
+        } else {
+            x.iter().map(|&v| v as f32).collect()
+        };
         Ok(Array::from_f32_slice(&x, &[out_features, in_features]))
     }
 }
@@ -260,25 +293,38 @@ fn cholesky_solve_rows(a: &[f64], n: usize, b: &[f64]) -> Option<Vec<f64>> {
         }
     }
 
-    // x A = b  <=>  A xᵀ = bᵀ  <=>  L (Lᵀ xᵀ) = bᵀ (A is symmetric).
+    // Solve rows in parallel via rayon (each row owns its scratch buffer).
     let mut out = vec![0.0_f64; b.len()];
-    let mut y = vec![0.0_f64; n];
-    for (b_row, x_row) in b.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
+    let solve_row = |b_row: &[f64], x_row: &mut [f64], y: &mut [f64]| {
         for i in 0..n {
-            let dot: f64 = l[i * n..i * n + i]
-                .iter()
-                .zip(&y[..i])
-                .map(|(p, q)| p * q)
-                .sum();
+            let l_row = &l[i * n..i * n + i];
+            let mut dot = 0.0_f64;
+            for (&p, &q) in l_row.iter().zip(&y[..i]) {
+                dot += p * q;
+            }
             y[i] = (b_row[i] - dot) / l[i * n + i];
         }
         for i in (0..n).rev() {
-            let dot: f64 = u[i * n + i + 1..(i + 1) * n]
-                .iter()
-                .zip(&x_row[i + 1..])
-                .map(|(p, q)| p * q)
-                .sum();
+            let u_row = &u[i * n + i + 1..(i + 1) * n];
+            let mut dot = 0.0_f64;
+            for (&p, &q) in u_row.iter().zip(&x_row[i + 1..]) {
+                dot += p * q;
+            }
             x_row[i] = (y[i] - dot) / u[i * n + i];
+        }
+    };
+    let num_rows = b.len() / n;
+    if num_rows >= 32 && n >= 64 {
+        out.par_chunks_exact_mut(n)
+            .zip(b.par_chunks_exact(n))
+            .for_each_init(
+                || vec![0.0_f64; n],
+                |y, (x_row, b_row)| solve_row(b_row, x_row, y),
+            );
+    } else {
+        let mut y = vec![0.0_f64; n];
+        for (b_row, x_row) in b.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
+            solve_row(b_row, x_row, &mut y);
         }
     }
     Some(out)
@@ -339,8 +385,12 @@ impl MergeMethod for RegMeanMerge {
             return LinearMerge::weighted_average(tensors, &params, global_params);
         }
 
+        let model_weights: Vec<f32> = params
+            .iter()
+            .map(|p| global_params.merge_with(p).weight())
+            .collect();
         match self.try_load_grams(name)? {
-            Some(grams) => self.regmean_2d(name, tensors, &grams),
+            Some(grams) => self.regmean_2d(name, tensors, &grams, &model_weights),
             None => LinearMerge::weighted_average(tensors, &params, global_params),
         }
     }
@@ -630,5 +680,33 @@ mod tests {
             crate::test_util::values(&fallback_ok),
             vec![3.0, 4.0, 5.0, 6.0]
         );
+    }
+
+    #[test]
+    fn honors_per_model_weights_and_parallel_cholesky_solve() {
+        let workdir = tempfile::tempdir().unwrap();
+        let g_a = workdir.path().join("g_a");
+        let g_b = workdir.path().join("g_b");
+        let g = vec![1.0_f32, 0.0, 0.0, 1.0];
+        write_grams(&g_a, &[("w", g.clone(), vec![2, 2])]);
+        write_grams(&g_b, &[("w", g, vec![2, 2])]);
+
+        let t1 = Array::from_f32_slice(&[0.0_f32, 0.0, 0.0, 0.0], &[2, 2]);
+        let t2 = Array::from_f32_slice(&[4.0_f32, 8.0, 12.0, 16.0], &[2, 2]);
+        let p1 = MergeParameters {
+            weight: Some(crate::config::ParameterSetting::Scalar(1.0)),
+            ..Default::default()
+        };
+        let p2 = MergeParameters {
+            weight: Some(crate::config::ParameterSetting::Scalar(3.0)),
+            ..Default::default()
+        };
+
+        let merge = RegMeanMerge::new(vec![g_a, g_b]).with_ridge(0.0);
+        let out = merge
+            .merge_named("w", &[t1, t2], None, &[p1, p2], &MergeParameters::default())
+            .unwrap();
+        // With identity Grams and weights (1, 3), result = 0.25 * t1 + 0.75 * t2.
+        assert_eq!(crate::test_util::values(&out), vec![3.0, 6.0, 9.0, 12.0]);
     }
 }

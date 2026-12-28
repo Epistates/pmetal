@@ -15,10 +15,10 @@
 //!   both the smallest entries and the largest outliers (Model Breadcrumbs,
 //!   Davari and Belilovsky 2024).
 //!
-//! All of them run as MLX operations: thresholds come from a top-k
-//! selection on the device and random masks from MLX's keyed generator, so
-//! a tensor never takes a round trip through host memory and a seed fixes
-//! the mask.
+//! All of them run as MLX operations: thresholds come from partitioning or
+//! exact IEEE-754 magnitude bisection on the device and random masks from
+//! MLX's keyed generator, so a tensor never takes a round trip through host
+//! memory and a seed fixes the mask.
 
 use crate::{MergeError, Result};
 use pmetal_runtime::compat::{Array, Dtype};
@@ -52,12 +52,71 @@ fn zeros_like_f32(tensor: &Array) -> Array {
     Array::zeros(tensor.shape(), f32_code())
 }
 
-/// The `keep`-th largest value of `abs_flat` (`1 <= keep <= len`).
+/// Elements above this threshold switch from `argpartition` to exact
+/// IEEE-754 `u32`-bit bisection on the device, eliminating multi-GB transient
+/// index/top-k buffers on 70B+ weight tensors.
+const BISECT_THRESHOLD_ELEMENTS: usize = 1 << 20;
+
+/// The `keep`-th largest value of non-negative `abs_flat` (`1 <= keep <= len`).
 fn kth_largest(abs_flat: &Array, keep: usize) -> Result<f32> {
-    let k = i32::try_from(keep).map_err(|_| {
-        MergeError::InvalidConfig(format!("tensor too large to select from: {keep}"))
-    })?;
-    Ok(abs_flat.topk(k, 0).min(None).item_f32())
+    let n = abs_flat.size();
+    if n == 0 || keep == 0 {
+        return Ok(0.0);
+    }
+    let keep = keep.min(n);
+    if n <= BISECT_THRESHOLD_ELEMENTS {
+        return kth_largest_argpartition(abs_flat, n, keep);
+    }
+    let min_val = abs_flat.min(None).item_f32();
+    let max_val = abs_flat.max(None).item_f32();
+    if !min_val.is_finite() || !max_val.is_finite() || min_val < 0.0 {
+        return kth_largest_argpartition(abs_flat, n, keep);
+    }
+    kth_largest_bisect(abs_flat, min_val, max_val, keep)
+}
+
+fn kth_largest_argpartition(abs_flat: &Array, n: usize, keep: usize) -> Result<f32> {
+    let kth = i32::try_from(n - keep)
+        .map_err(|_| MergeError::InvalidConfig(format!("tensor too large to select from: {n}")))?;
+    let order = abs_flat.argpartition(kth, 0);
+    let idx = order.slice(&[kth], &[kth + 1]);
+    Ok(abs_flat.take_axis(&idx, 0).item_f32())
+}
+
+/// Exact IEEE-754 magnitude bisection over `[min_val, max_val]` in at most 31
+/// steps. Non-negative finite `f32` values are strictly monotonic under `u32`
+/// bit ordering, so bisecting `u32` converges to the exact `keep`-th largest
+/// value without allocating an `O(n)` index or top-k buffer.
+fn kth_largest_bisect(abs_flat: &Array, min_val: f32, max_val: f32, keep: usize) -> Result<f32> {
+    let keep_u32 = u32::try_from(keep)
+        .map_err(|_| MergeError::InvalidConfig(format!("tensor too large to bisect: {keep}")))?;
+    let u32_code = Dtype::Uint32.as_i32();
+    let count_ge = |threshold: f32| -> u32 {
+        abs_flat
+            .greater_equal(&Array::from_f32(threshold))
+            .as_dtype(u32_code)
+            .sum_all()
+            .item_u32()
+    };
+    if count_ge(max_val) >= keep_u32 {
+        return Ok(max_val);
+    }
+    // Metal flushes subnormal f32 values to zero in comparisons, so handle
+    // zero/subnormal thresholds before bisecting normal IEEE-754 bit patterns.
+    if count_ge(f32::MIN_POSITIVE) < keep_u32 {
+        return Ok(0.0);
+    }
+    let mut lo = min_val.max(f32::MIN_POSITIVE).to_bits();
+    let mut hi = max_val.to_bits();
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if count_ge(f32::from_bits(mid)) >= keep_u32 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(f32::from_bits(lo))
 }
 
 /// Keep the top `density` fraction of `tensor` by magnitude and zero the rest.
@@ -362,5 +421,20 @@ mod tests {
         assert!(out.iter().all(|&v| v == 0.0 || v == 4.0));
         let kept = out.iter().filter(|&&v| v != 0.0).count() as f32 / n as f32;
         assert!((kept - 0.25).abs() < 0.02, "kept fraction {kept}");
+    }
+
+    #[test]
+    fn kth_largest_bisect_matches_argpartition_exactly() {
+        let vals = [
+            0.0f32, 0.0, 1e-6, 0.25, 0.25, 0.5, 1.0, 1.0, 1.0, 99.5, 100.0,
+        ];
+        let a = arr(&vals, &[vals.len() as i32]);
+        let min_v = 0.0f32;
+        let max_v = 100.0f32;
+        for keep in 1..=vals.len() {
+            let p = kth_largest_argpartition(&a, vals.len(), keep).unwrap();
+            let b = kth_largest_bisect(&a, min_v, max_v, keep).unwrap();
+            assert_eq!(p.to_bits(), b.to_bits(), "keep={keep}: part={p} bisect={b}");
+        }
     }
 }
