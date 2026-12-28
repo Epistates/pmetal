@@ -197,6 +197,24 @@ impl TurboLayer {
         true
     }
 
+    pub(super) fn export_uniform_snapshot(
+        &self,
+    ) -> Option<pmetal_runtime::turboquant::UniformTurboSnapshot> {
+        match &self.cache {
+            Cache::Uniform(c) => c.export_snapshot(),
+            Cache::Mixed(_) => None,
+        }
+    }
+
+    pub(super) fn export_mixed_snapshot(
+        &self,
+    ) -> Option<pmetal_runtime::turboquant::MixedTurboSnapshot> {
+        match &self.cache {
+            Cache::Uniform(_) => None,
+            Cache::Mixed(c) => c.export_snapshot(),
+        }
+    }
+
     /// Store one new token and attend `queries` `[B, Hq, 1, D]` to the whole
     /// cache without dequantizing it. `window` limits the keys to the newest
     /// ones.

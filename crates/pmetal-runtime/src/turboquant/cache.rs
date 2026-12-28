@@ -661,10 +661,76 @@ impl QuantizedKvCache {
         ]))
     }
 
+    /// Export zero-copy packed/dense/frame arrays and ring metadata for
+    /// loading into a batched TurboQuant cache without dequantizing.
+    pub fn export_snapshot(&self) -> Option<UniformTurboSnapshot> {
+        let layout = self.layout?;
+        let state = Arc::clone(self.state.as_ref()?);
+        let cold = self.cold.as_ref()?;
+        let dense = self.dense.as_ref()?;
+        let (frame_center, frame_scale) = match &cold.frame {
+            Some(f) => (Some(f.center.clone()), f.scale.clone()),
+            None => (None, None),
+        };
+        Some(UniformTurboSnapshot {
+            batch: layout.batch,
+            heads: layout.heads,
+            dim: layout.dim,
+            value_dim: layout.value_dim,
+            dtype: layout.dtype,
+            offset: self.offset,
+            state,
+            k_packed: cold.k.packed.clone(),
+            k_scale: cold.k.scales.clone(),
+            v_packed: cold.v.packed.clone(),
+            v_scale: cold.v.scales.clone(),
+            cold_len: cold.len,
+            cold_capacity: cold.capacity,
+            frame_center,
+            frame_scale,
+            dense_keys: dense.keys.clone(),
+            dense_values: dense.values.clone(),
+            dense_capacity: dense.capacity,
+            sink_capacity: dense.sink_capacity,
+            sink_len: dense.sink_len,
+            ring_capacity: dense.ring_capacity,
+            ring_start: dense.ring_start,
+            ring_len: dense.ring_len,
+        })
+    }
+
     /// Dtype of the uncompressed tokens, once something has been appended.
     pub fn dtype(&self) -> Option<Dtype> {
         self.layout.map(|l| Dtype::from_raw(l.dtype))
     }
+}
+
+/// Zero-copy snapshot of a populated uniform [`QuantizedKvCache`].
+#[derive(Debug, Clone)]
+pub struct UniformTurboSnapshot {
+    pub batch: usize,
+    pub heads: usize,
+    pub dim: usize,
+    pub value_dim: usize,
+    pub dtype: i32,
+    pub offset: usize,
+    pub state: Arc<TurboQuantState>,
+    pub k_packed: InlineArray,
+    pub k_scale: InlineArray,
+    pub v_packed: InlineArray,
+    pub v_scale: InlineArray,
+    pub cold_len: usize,
+    pub cold_capacity: usize,
+    pub frame_center: Option<InlineArray>,
+    pub frame_scale: Option<InlineArray>,
+    pub dense_keys: InlineArray,
+    pub dense_values: InlineArray,
+    pub dense_capacity: usize,
+    pub sink_capacity: usize,
+    pub sink_len: usize,
+    pub ring_capacity: usize,
+    pub ring_start: usize,
+    pub ring_len: usize,
 }
 
 /// Tokens `lo..hi` of a `[KV, S, width]` array.

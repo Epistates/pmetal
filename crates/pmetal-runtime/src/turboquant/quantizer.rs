@@ -60,8 +60,8 @@ pub struct Quantizer {
 /// A batch of quantized rows: `packed [N, words] u32` and `scales [N] f32`.
 #[derive(Debug, Clone)]
 pub struct Encoded {
-    pub(super) packed: InlineArray,
-    pub(super) scales: InlineArray,
+    pub packed: InlineArray,
+    pub scales: InlineArray,
 }
 
 impl Quantizer {
@@ -119,19 +119,19 @@ impl Quantizer {
         &self.codebook_host
     }
 
-    pub(super) fn codebook_array(&self) -> &InlineArray {
+    pub fn codebook_array(&self) -> &InlineArray {
         &self.codebook
     }
 
     /// `Π`, the matrix that takes a rotated row back to the original basis
     /// (`r · Π`).
-    pub(super) fn rotation_array(&self) -> &InlineArray {
+    pub fn rotation_array(&self) -> &InlineArray {
         &self.rotation
     }
 
     /// Rotate the rows of `x` (`[N, dim]`, any float dtype) into the basis
     /// the packed rows live in; the result is f32.
-    pub(super) fn rotate(&self, x: &InlineArray) -> InlineArray {
+    pub fn rotate(&self, x: &InlineArray) -> InlineArray {
         let x = if x.dtype_raw() == Dtype::Float32.as_i32() {
             x.clone()
         } else {
@@ -141,7 +141,7 @@ impl Quantizer {
     }
 
     /// Quantize `rows` (`[N, dim]`, any float dtype).
-    pub(super) fn encode(&self, rows: &InlineArray) -> RuntimeResult<Encoded> {
+    pub fn encode(&self, rows: &InlineArray) -> RuntimeResult<Encoded> {
         let n_rows = rows.dim(0) as usize;
         debug_assert_eq!(rows.dim(1) as usize, self.dim);
         let rotated = self.rotate(rows);
@@ -157,13 +157,13 @@ impl Quantizer {
     }
 
     /// The stored rows back as vectors, `[N, dim]` f32 in the original basis.
-    pub(super) fn decode(&self, encoded: &Encoded) -> RuntimeResult<InlineArray> {
+    pub fn decode(&self, encoded: &Encoded) -> RuntimeResult<InlineArray> {
         Ok(self.decode_rotated(encoded)?.matmul(&self.rotation))
     }
 
     /// The stored rows as `|x| · codebook[idx]`, `[N, dim]` f32, in the
     /// rotated basis.
-    pub(super) fn decode_rotated(&self, encoded: &Encoded) -> RuntimeResult<InlineArray> {
+    pub fn decode_rotated(&self, encoded: &Encoded) -> RuntimeResult<InlineArray> {
         let n_rows = encoded.scales.dim(0) as usize;
         kernels::dequantize(
             &encoded.packed,

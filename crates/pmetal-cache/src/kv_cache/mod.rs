@@ -67,6 +67,7 @@
 mod affine;
 mod dense;
 mod fused_batch;
+mod fused_turbo;
 mod mamba;
 #[cfg(test)]
 mod reference_tests;
@@ -420,6 +421,20 @@ impl KVCacheConfig {
             && self.layer_shapes.is_empty()
     }
 
+    /// True for uniform full-history configurations supported by
+    /// [`FusedBatchKVCache`]: `Standard`, `Quantized`, `AsymmetricQuantized`,
+    /// or `TurboQuant` with no per-layer windows or heterogeneous shapes.
+    pub fn supports_fused_batch(&self) -> bool {
+        matches!(
+            self.mode,
+            CacheMode::Standard
+                | CacheMode::Quantized { .. }
+                | CacheMode::AsymmetricQuantized { .. }
+                | CacheMode::TurboQuant { .. }
+        ) && self.layer_windows().is_none()
+            && self.layer_shapes.is_empty()
+    }
+
     /// Set the data type for cached tensors.
     pub fn with_dtype(mut self, dtype: Dtype) -> Self {
         self.dtype = dtype;
@@ -707,7 +722,7 @@ impl KVCacheConfig {
 
 /// Bytes of one packed TurboQuant row of `dim` channels: the packed words and
 /// an f32 scale, for each of the two channel groups of a mixed tensor.
-fn turboquant_row_bytes(config: TurboQuantTensorConfig, dim: usize) -> usize {
+pub(super) fn turboquant_row_bytes(config: TurboQuantTensorConfig, dim: usize) -> usize {
     let row = |dim: usize, bits: u8| 4 * pmetal_runtime::turboquant::words_per_row(dim, bits) + 4;
     match config {
         TurboQuantTensorConfig::Uniform { bits } => row(dim, bits),
