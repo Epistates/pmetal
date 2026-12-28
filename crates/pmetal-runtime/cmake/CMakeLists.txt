@@ -25,10 +25,20 @@ FetchContent_Declare(
 
 # MLX v0.33.0. Pin the immutable commit and keep it in sync with
 # BUNDLED_MLX_GIT_TAG in build.rs, which also keys the shared library cache.
+# PATCH_COMMAND unlocks NAX JIT preambles on Metal 4 / SDK >= 26.2 builds
+# without raising CMAKE_OSX_DEPLOYMENT_TARGET (leaving device.cpp's runtime
+# `__builtin_available(macOS 26.2, ...)` guard intact). CMake skips
+# PATCH_COMMAND when FETCHCONTENT_SOURCE_DIR_MLX supplies an external tree.
 FetchContent_Declare(
   mlx
   GIT_REPOSITORY "https://github.com/ml-explore/mlx.git"
-  GIT_TAG e3bfb83227c593f289824ee011d1e13e1f44ceb7)
+  GIT_TAG e3bfb83227c593f289824ee011d1e13e1f44ceb7
+  PATCH_COMMAND
+    ${CMAKE_COMMAND}
+    -DMLX_DIR=<SOURCE_DIR>
+    -DMLX_BUILD_METAL=${MLX_BUILD_METAL}
+    -DMLX_METAL_JIT=${MLX_METAL_JIT}
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/patch_nax.cmake)
 FetchContent_MakeAvailable(mlx)
 
 # Metal-cpp 27 provides the same std::hash specialization as MLX 0.33.

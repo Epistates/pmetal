@@ -989,6 +989,23 @@ int mlx_inline_set_max_mb_per_buffer(int mb) {
     return status;
 }
 
+int mlx_inline_set_config_int(const char* name, int val) {
+    int status = 0;
+#if PMETAL_HAS_MLX_CONFIG
+    BRIDGE_GUARD("set_config_int", {
+        if (name == nullptr) {
+            throw std::invalid_argument("config name must not be null");
+        }
+        mlx::core::config::update(name, val);
+        status = 1;
+    });
+#else
+    (void)name;
+    (void)val;
+#endif
+    return status;
+}
+
 void mlx_inline_set_metallib_path(const char* path) {
     BRIDGE_GUARD("set_metallib_path", {
         if (path == nullptr) {
