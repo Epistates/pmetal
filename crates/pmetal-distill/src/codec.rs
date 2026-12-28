@@ -43,8 +43,8 @@ pub const RECORD_TAG_SAMPLED: u8 = 5;
 /// Binary record tag for legacy bitcode-encoded variants (`TopK`, `Int8`, `Int4`).
 pub const RECORD_TAG_LEGACY_BITCODE: u8 = 6;
 
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+const CRC32_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut c = i as u32;
@@ -57,18 +57,42 @@ const CRC32_TABLE: [u32; 256] = {
             };
             j += 1;
         }
-        table[i] = c;
+        tables[0][i] = c;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut idx = 0usize;
+        while idx < 256 {
+            let prev = tables[t - 1][idx];
+            tables[t][idx] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            idx += 1;
+        }
+        t += 1;
+    }
+    tables
 };
 
-/// Standard IEEE 802.3 CRC-32 checksum used for shard header, index, and record integrity.
+/// Standard IEEE 802.3 CRC-32 checksum (slice-by-8 accelerated) used for
+/// shard header, index, and record integrity.
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        crc ^= u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32_TABLES[7][(crc & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((crc >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((crc >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][((crc >> 24) & 0xFF) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][((hi >> 24) & 0xFF) as usize];
+    }
+    for &b in remainder {
         let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-        crc = CRC32_TABLE[idx] ^ (crc >> 8);
+        crc = CRC32_TABLES[0][idx] ^ (crc >> 8);
     }
     !crc
 }

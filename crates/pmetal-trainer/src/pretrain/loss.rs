@@ -22,16 +22,18 @@ pub fn causal_lm_loss(
     z_loss_coef: Option<f32>,
 ) -> Result<Array, Exception> {
     let shape = logits.shape();
-    assert!(
-        shape.len() == 3,
-        "causal_lm_loss: logits must be [B, T, V], got {:?}",
-        shape
-    );
-    assert!(
-        shape[1] >= 2,
-        "causal_lm_loss: seq_len must be >= 2 to shift, got {}",
-        shape[1]
-    );
+    if shape.len() != 3 {
+        return Err(Exception::custom(format!(
+            "causal_lm_loss: logits must be [B, T, V], got {:?}",
+            shape
+        )));
+    }
+    if shape[1] < 2 {
+        return Err(Exception::custom(format!(
+            "causal_lm_loss: seq_len must be >= 2 to shift, got {}",
+            shape[1]
+        )));
+    }
     let mut cross_entropy = CrossEntropy::new();
     if let Some(ignore) = ignore_index {
         cross_entropy = cross_entropy.with_ignore_index(ignore);

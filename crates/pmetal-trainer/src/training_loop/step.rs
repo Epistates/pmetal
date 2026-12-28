@@ -197,14 +197,6 @@ pub(crate) fn loss_and_grads<M: TrainableModel>(
         });
     }
     let count = counted_tokens(&labels);
-    count.eval();
-    if count.item_f32() <= 0.0 {
-        return Ok(MicroOutput {
-            loss_sum: Array::from_f32(0.0),
-            count,
-            grads: FlattenedModuleParam::new(),
-        });
-    }
     let ce = spec.cross_entropy();
     let cce = spec.cce_loss();
     let use_cce = spec.cut_cross_entropy;
@@ -237,7 +229,10 @@ pub(crate) fn loss_and_grads<M: TrainableModel>(
                 }
                 ForwardKind::Images(_) => unreachable!("handled above"),
             };
-            // The head's loss is a mean; times the count it is the sum.
+            // The head's loss is a mean; times the count it is the sum. When
+            // every label in the micro-batch is ignored, `loss_count` is 0 so
+            // both the loss sum and its gradients are cleanly zero without
+            // needing a synchronous pre-forward `count.eval()` stall.
             return Ok(compute_cce_loss(model, hidden, labels, cce)?.multiply(&loss_count));
         }
         let logits = match &forward {
@@ -348,10 +343,17 @@ impl GradAccumulator {
         let count = self.count.take()?;
         self.micro_batches = 0;
 
-        let inv = Array::from_f32(1.0).divide(&count.maximum(&Array::from_f32(1.0)));
+        let has_tokens = count.gt(&Array::from_f32(0.0));
+        let safe_count = count.maximum(&Array::from_f32(1.0));
+        let inv = pmetal_runtime::compat::ops::where_fn(
+            &has_tokens,
+            &Array::from_f32(1.0).divide(&safe_count),
+            &Array::from_f32(0.0),
+        );
         let (scale, grad_norm) = if max_norm > 0.0 {
             let norm_sum = global_grad_norm_of(&grads);
-            let clip = Array::from_f32(max_norm).divide(&norm_sum);
+            let safe_norm = norm_sum.maximum(&Array::from_f32(1e-12));
+            let clip = Array::from_f32(max_norm).divide(&safe_norm);
             (inv.minimum(&clip), Some(norm_sum.multiply(&inv)))
         } else {
             (inv.clone(), None)
@@ -385,4 +387,25 @@ impl GradAccumulator {
         }
         Some(norm)
     }
+}
+
+/// Dispatch trainable variable-length packed attention directly through
+/// [`pmetal_runtime::varlen_sdpa_kernel::varlen_sdpa_trainable`], avoiding
+/// dense `O(T²)` attention masks for multi-sequence packed batches.
+pub fn varlen_sdpa_packed_attention(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    packed: &PackedTrainingBatch,
+    scale: f32,
+    window_size: Option<usize>,
+) -> std::result::Result<Array, Exception> {
+    pmetal_runtime::varlen_sdpa_kernel::varlen_sdpa_trainable(
+        q,
+        k,
+        v,
+        &packed.cu_seqlens_raw,
+        scale,
+        window_size,
+    )
 }

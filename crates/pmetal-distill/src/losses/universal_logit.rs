@@ -103,6 +103,12 @@ impl DistillLoss for UniversalLogitLoss {
         reduce_per_token(&per_token, weights)
     }
 
+    /// Wasserstein-1 distance on softened probabilities scales as `1/T`
+    /// (first order in gradient magnitude), not `1/T²`.
+    fn temperature_scale(&self, temperature: f32) -> f32 {
+        temperature
+    }
+
     fn name(&self) -> &'static str {
         "universal_logit"
     }
@@ -240,5 +246,12 @@ mod tests {
             v > 0.05 && (v - expected).abs() < 1e-4,
             "ULD top-k {v} vs host f64 {expected}"
         );
+    }
+
+    #[test]
+    fn uld_temperature_scale_is_linear() {
+        let loss = UniversalLogitLoss::new();
+        assert_eq!(loss.temperature_scale(1.0), 1.0);
+        assert_eq!(loss.temperature_scale(3.5), 3.5);
     }
 }

@@ -251,6 +251,11 @@ pub struct DistillationTrainer {
     batches_seen: u64,
     /// Temporally Adaptive Interpolated Distillation state when `loss_type` is `Taid`.
     taid: Option<TaidDistiller>,
+    /// Accumulated TAID distillation loss sum across micro-batches in the
+    /// current gradient-accumulation window.
+    taid_loss_sum: f64,
+    /// Number of micro-batches accumulated into `taid_loss_sum`.
+    taid_loss_count: usize,
 }
 
 impl DistillationTrainer {
@@ -298,7 +303,8 @@ impl DistillationTrainer {
                 .with_t_end(t_end)
                 .with_alpha(alpha)
                 .with_beta(beta)
-                .with_hard_target_weight(f64::from((1.0 - loss.alpha).clamp(0.0, 1.0)));
+                .with_hard_target_weight(f64::from((1.0 - loss.alpha).clamp(0.0, 1.0)))
+                .with_temperature(loss.temperature);
             taid_cfg.ignore_index = distiller.config().training.ignore_index;
             Some(TaidDistiller::new(taid_cfg).map_err(|e| config_error(e.to_string()))?)
         } else {
@@ -330,6 +336,8 @@ impl DistillationTrainer {
             on_policy,
             batches_seen: 0,
             taid,
+            taid_loss_sum: 0.0,
+            taid_loss_count: 0,
         })
     }
 
@@ -772,6 +780,10 @@ impl DistillationTrainer {
             Some(d) => f64::from(d.item_f32()),
             None => f64::from(loss_val),
         };
+        if self.taid.is_some() && distill_loss_val.is_finite() {
+            self.taid_loss_sum += distill_loss_val;
+            self.taid_loss_count += 1;
+        }
         let applied = self.loop_state.should_apply_gradients();
         let mut grad_norm = None;
         if applied {
@@ -790,11 +802,18 @@ impl DistillationTrainer {
             }
             crate::step_check::apply_and_materialize(student, optimizer, grads)?;
             if let Some(taid) = &mut self.taid {
-                taid.observe(
-                    distill_loss_val,
-                    self.loop_state.optimizer_steps_taken(),
-                    total_steps.max(1),
-                );
+                let mean_loss = if self.taid_loss_count > 0 {
+                    self.taid_loss_sum / self.taid_loss_count as f64
+                } else {
+                    distill_loss_val
+                };
+                self.taid_loss_sum = 0.0;
+                self.taid_loss_count = 0;
+                // `self.loop_state.step` is incremented by the caller after
+                // `micro_step` returns, so add 1 for the 1-based completed
+                // optimizer step index.
+                let completed_step = self.loop_state.optimizer_steps_taken().saturating_add(1);
+                taid.observe(mean_loss, completed_step, total_steps.max(1));
             }
         }
 
@@ -926,6 +945,63 @@ impl DistillationTrainer {
     where
         S: TrainableModel,
     {
+        self.run_offline_inner(
+            student,
+            cache,
+            None,
+            train_dataset,
+            eval_dataset,
+            checkpoint_manager,
+        )
+    }
+
+    /// Run offline distillation after strictly verifying the cache's
+    /// [`TeacherInputs`](pmetal_distill::TeacherInputs) provenance against
+    /// `expected_inputs`.
+    pub fn run_offline_verified<S>(
+        &mut self,
+        student: &mut S,
+        cache: &LogitCache,
+        expected_inputs: &pmetal_distill::TeacherInputs,
+        train_dataset: TrainingDataset,
+        eval_dataset: Option<TrainingDataset>,
+        checkpoint_manager: Option<&CheckpointManager>,
+    ) -> Result<()>
+    where
+        S: TrainableModel,
+    {
+        self.run_offline_inner(
+            student,
+            cache,
+            Some(expected_inputs),
+            train_dataset,
+            eval_dataset,
+            checkpoint_manager,
+        )
+    }
+
+    fn run_offline_inner<S>(
+        &mut self,
+        student: &mut S,
+        cache: &LogitCache,
+        expected_inputs: Option<&pmetal_distill::TeacherInputs>,
+        train_dataset: TrainingDataset,
+        eval_dataset: Option<TrainingDataset>,
+        checkpoint_manager: Option<&CheckpointManager>,
+    ) -> Result<()>
+    where
+        S: TrainableModel,
+    {
+        if let Some(expected) = expected_inputs {
+            cache
+                .verify_inputs(expected)
+                .map_err(|e| config_error(e.to_string()))?;
+        } else if cache.metadata().inputs.is_none() {
+            tracing::warn!(
+                "Offline logit cache has no recorded TeacherInputs provenance; \
+                 verify it matches the current teacher, tokenizer, and dataset."
+            );
+        }
         if cache.metadata().num_sequences < train_dataset.len() {
             return Err(config_error(format!(
                 "offline distillation cache is incomplete: expected at least {} sequences, found {}",
@@ -973,7 +1049,7 @@ impl DistillationTrainer {
         let checkpoint_every = self.loop_state.config.checkpoint_every;
 
         // Track the best eval (or train) loss seen so far for "is_best" tagging.
-        let mut best_loss = f64::MAX;
+        let mut best_loss = self.loop_state.best_eval_loss;
 
         let (total_micro, total_steps) = self.plan_schedule(&train_dataset, &mut optimizer);
         if self.loop_state.reached_max_steps() || self.loop_state.epoch >= num_epochs {
@@ -985,6 +1061,9 @@ impl DistillationTrainer {
             if let Some(moments) = state.optimizer {
                 optimizer.import_state(&moments).map_err(SftError::Mlx)?;
                 optimizer.train_weights(student);
+            }
+            if let (Some(taid), Some(taid_state)) = (self.taid.as_mut(), state.taid.as_ref()) {
+                taid.restore_state(taid_state);
             }
             saved_loader = state.loader;
         } else if self.loop_state.step > 0 {
@@ -1158,14 +1237,21 @@ impl DistillationTrainer {
                     return Err(SftError::Cancelled);
                 }
 
-                // Checkpointing and evaluation, on optimizer-step boundaries.
+                // Evaluation and checkpointing, decoupled on optimizer-step boundaries.
                 let optimizer_steps = self.loop_state.optimizer_steps_taken();
-                if applied
+                let eval_every = self.loop_state.config.eval_every;
+                let due_eval = applied
+                    && eval_dataset.is_some()
+                    && eval_every > 0
+                    && optimizer_steps > 0
+                    && optimizer_steps % eval_every == 0;
+                let due_ckpt = applied
                     && checkpoint_every > 0
                     && optimizer_steps > 0
-                    && optimizer_steps % checkpoint_every == 0
-                {
-                    let eval_loss: Option<f64> = if let Some(ref eval_ds) = eval_dataset {
+                    && optimizer_steps % checkpoint_every == 0;
+
+                let eval_loss: Option<f64> = if due_eval || (due_ckpt && eval_dataset.is_some()) {
+                    if let Some(ref eval_ds) = eval_dataset {
                         student.set_training(false);
                         optimizer.eval_weights(student);
                         let res = self.evaluate(student, source, eval_ds, total_steps);
@@ -1176,15 +1262,21 @@ impl DistillationTrainer {
                         Some(loss)
                     } else {
                         None
-                    };
-
-                    // Use eval loss when available, otherwise fall back to train loss.
-                    let reference_loss = eval_loss.unwrap_or(stats.loss as f64);
-                    let is_best = reference_loss < best_loss;
-                    if is_best {
-                        best_loss = reference_loss;
                     }
+                } else {
+                    None
+                };
 
+                let reference_loss = eval_loss.unwrap_or(stats.loss as f64);
+                let is_best = reference_loss < best_loss;
+                if is_best {
+                    best_loss = reference_loss;
+                    if eval_loss.is_some() {
+                        self.loop_state.best_eval_loss = best_loss;
+                    }
+                }
+
+                if due_ckpt {
                     if let Some(manager) = checkpoint_manager {
                         optimizer.eval_weights(student);
                         let lora_params = student.lora_parameters();
@@ -1202,7 +1294,15 @@ impl DistillationTrainer {
                         let state = crate::checkpoint::TrainState {
                             optimizer: Some(optimizer.export_state()),
                             loader: Some(dataloader.state()),
-                            adaptive_lr: None,
+                            adaptive_lr: self
+                                .loop_state
+                                .adaptive_lr
+                                .as_ref()
+                                .map(|c| c.export_state()),
+                            best_eval_loss: (best_loss < f64::MAX).then_some(best_loss),
+                            total_tokens: Some(self.loop_state.total_tokens),
+                            rng_seed: Some(seed),
+                            taid: self.taid.as_ref().map(TaidDistiller::state),
                         };
                         let save_res = manager.save_checkpoint_with_state(
                             &lora_params,
@@ -1236,7 +1336,8 @@ impl DistillationTrainer {
     }
 }
 
-/// Generate or resume an offline teacher-logit cache for distillation.
+/// Generate or resume an offline teacher-logit cache for distillation,
+/// batching uncached sequences of similar lengths to saturate the GPU.
 pub fn generate_teacher_logit_cache<T>(
     teacher: &mut T,
     dataset: &TrainingDataset,
@@ -1247,31 +1348,55 @@ pub fn generate_teacher_logit_cache<T>(
 where
     T: TeacherModel,
 {
-    let mut vocab_size = cache.metadata().vocab_size;
+    const OFFLINE_TEACHER_BATCH_SIZE: usize = 4;
 
-    for (sample_index, sample) in dataset.samples().iter().enumerate() {
-        if cache.has_sequence(sample_index) {
+    let mut vocab_size = cache.metadata().vocab_size;
+    let mut pending: Vec<(usize, usize)> = dataset
+        .samples()
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !cache.has_sequence(*idx))
+        .map(|(idx, s)| (idx, s.input_ids.len().min(max_seq_len)))
+        .collect();
+
+    // Sort by truncated sequence length so batched rows share minimal padding.
+    pending.sort_by_key(|&(_, len)| len);
+
+    for chunk in pending.chunks(OFFLINE_TEACHER_BATCH_SIZE) {
+        let batch_len = chunk.iter().map(|&(_, len)| len).max().unwrap_or(0);
+        if batch_len == 0 {
             continue;
         }
-
-        let seq_len = sample.input_ids.len().min(max_seq_len);
-        let input_ids: Vec<i32> = sample
-            .input_ids
-            .iter()
-            .take(seq_len)
-            .map(|&token| token as i32)
-            .collect();
-        let input = Array::from_i32_slice(&input_ids).reshape(&[1, seq_len as i32]);
+        let batch_size = chunk.len();
+        let mut flat_ids = vec![0_i32; batch_size * batch_len];
+        for (row, &(sample_index, seq_len)) in chunk.iter().enumerate() {
+            let sample = &dataset.samples()[sample_index];
+            for (col, &tok) in sample.input_ids.iter().take(seq_len).enumerate() {
+                flat_ids[row * batch_len + col] = tok as i32;
+            }
+        }
+        let input =
+            Array::from_i32_slice(&flat_ids).reshape(&[batch_size as i32, batch_len as i32]);
         let logits = teacher.forward_teacher(&input).map_err(SftError::Mlx)?;
         logits.eval();
 
         if vocab_size == 0 {
             vocab_size = logits.dim(-1) as usize;
         }
-
-        cache
-            .cache_sequence(sample_index, &logits)
-            .map_err(|e| config_error(e.to_string()))?;
+        let vocab_i32 = logits.dim(-1);
+        for (row, &(sample_index, seq_len)) in chunk.iter().enumerate() {
+            if seq_len == 0 {
+                continue;
+            }
+            let row_logits = logits.slice(
+                &[row as i32, 0, 0],
+                &[row as i32 + 1, seq_len as i32, vocab_i32],
+            );
+            row_logits.eval();
+            cache
+                .cache_sequence(sample_index, &row_logits)
+                .map_err(|e| config_error(e.to_string()))?;
+        }
     }
 
     if vocab_size == 0 {

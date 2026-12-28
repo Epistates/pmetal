@@ -71,12 +71,18 @@ enum Scope {
 pub struct AdaptedModel {
     model: DynamicModel,
     config: LoraConfig,
+    /// Extended per-module options (`rank_pattern`, `alpha_pattern`,
+    /// `modules_to_save`, `bias`, optional `compute_dtype`).
+    options: crate::peft::AdapterOptions,
     /// Parameter paths of the projections carrying an adapter, in walk order:
     /// the `Linear`s, then the stacked expert projections.
     adapted: Vec<String>,
     /// The paths among `adapted` that are stacked expert projections, whose
     /// adapters hold one factor pair per expert.
     experts: std::collections::BTreeSet<String>,
+    /// Additional trainable parameter paths selected by `modules_to_save` or
+    /// bias training modes (`LoraBias::All` / `LoraBias::LoraOnly`).
+    extra_trainable: std::collections::BTreeSet<String>,
     scope: Scope,
 }
 
@@ -106,7 +112,18 @@ impl AdaptedModel {
     /// dense base; LoftQ is fitted to a quantizer and goes through
     /// [`attach_quantized`](Self::attach_quantized).
     pub fn attach(model: DynamicModel, config: LoraConfig) -> Result<Self, LoraError> {
-        Self::attach_fitted(model, config, None)
+        Self::attach_fitted(model, config, crate::peft::AdapterOptions::default(), None)
+    }
+
+    /// Attach adapters with extended per-module [`AdapterOptions`](crate::peft::AdapterOptions)
+    /// (`rank_pattern`, `alpha_pattern`, `modules_to_save`, `bias`, optional
+    /// `compute_dtype`).
+    pub fn attach_with_options(
+        model: DynamicModel,
+        config: LoraConfig,
+        options: crate::peft::AdapterOptions,
+    ) -> Result<Self, LoraError> {
+        Self::attach_fitted(model, config, options, None)
     }
 
     /// Consume the wrapper and return the underlying [`DynamicModel`] with its
@@ -141,24 +158,42 @@ impl AdaptedModel {
     /// fits the adapter to the quantizer's round trip, so for those the
     /// adapters come first and the pack second.
     pub fn attach_quantized(
+        model: DynamicModel,
+        config: LoraConfig,
+        qlora: &QLoraConfig,
+    ) -> Result<(Self, PackedBase), LoraError> {
+        Self::attach_quantized_with_options(
+            model,
+            config,
+            crate::peft::AdapterOptions::default(),
+            qlora,
+        )
+    }
+
+    /// [`attach_quantized`](Self::attach_quantized) with extended per-module
+    /// [`AdapterOptions`](crate::peft::AdapterOptions).
+    pub fn attach_quantized_with_options(
         mut model: DynamicModel,
         config: LoraConfig,
+        options: crate::peft::AdapterOptions,
         qlora: &QLoraConfig,
     ) -> Result<(Self, PackedBase), LoraError> {
         qlora.validate()?;
         if config.init_lora_weights == LoraInit::Standard {
             let packed = quantize_base(&mut model, qlora)?;
-            return Ok((Self::attach(model, config)?, packed));
+            return Ok((Self::attach_with_options(model, config, options)?, packed));
         }
-        let mut adapted = Self::attach_fitted(model, config, Some(qlora))?;
+        let mut adapted = Self::attach_fitted(model, config, options, Some(qlora))?;
         let packed = quantize_base(&mut adapted.model, qlora)?;
         Ok((adapted, packed))
     }
 
-    /// [`attach`](Self::attach), with the quantizer LoftQ fits its adapter to.
+    /// [`attach`](Self::attach), with extended options and the quantizer LoftQ
+    /// fits its adapter to.
     fn attach_fitted(
         mut model: DynamicModel,
         config: LoraConfig,
+        options: crate::peft::AdapterOptions,
         quantizer: Option<&QLoraConfig>,
     ) -> Result<Self, LoraError> {
         let rank = i32::try_from(config.r).map_err(|_| {
@@ -181,12 +216,11 @@ impl AdaptedModel {
                 config.dropout
             )));
         }
-        if config.bias != pmetal_core::LoraBias::None {
-            return Err(LoraError::InvalidState(format!(
-                "unsupported LoRA bias mode {:?}; only LoraBias::None is implemented",
-                config.bias
-            )));
-        }
+        let effective_bias = if options.bias != pmetal_core::LoraBias::None {
+            options.bias
+        } else {
+            config.bias
+        };
 
         // `all-linear` is the spelling PEFT uses for an empty list.
         let targets: &[String] = if config.targets_all_linear() {
@@ -207,6 +241,7 @@ impl AdaptedModel {
         let alpha = config.alpha;
         let use_rslora = config.use_rslora;
         let init = config.init_lora_weights;
+        let compute_dtype = options.compute_dtype;
 
         let names = encoder_names(&model);
         model.visit_linears_mut("", &mut |path, linear| {
@@ -219,14 +254,27 @@ impl AdaptedModel {
             {
                 return;
             }
-            // Read the base weight before attaching: DoRA seeds its magnitude
-            // from it, and the `&mut` to the adapter would rule that out after.
-            // Unpacked, when the base is packed for QLoRA.
-            let weight = use_dora.then(|| linear.dense_weight());
-            match linear.attach_lora(rank, alpha, use_rslora) {
+            let layer_rank = options.rank_for(path, rank);
+            let layer_alpha = options.alpha_for(path, alpha);
+            // A projection QLoRA leaves unpacked (the head, a narrow one) has
+            // no quantization error for LoftQ to correct.
+            let layer_init = match quantizer {
+                Some(q) if init == LoraInit::Loftq && !q.packs(path, linear, output.as_deref()) => {
+                    LoraInit::Standard
+                }
+                _ => init,
+            };
+            // For Standard init, seed DoRA magnitude from the loaded base weight
+            // before attaching. For LoftQ/PiSSA/OLoRA, run `initialise` first so
+            // DoRA seeds from the post-init effective weight (`Q + s*B*A` for
+            // LoftQ, `residual + s*B*A` for PiSSA/OLoRA) rather than the stale
+            // pre-init weight.
+            let pre_weight =
+                (use_dora && layer_init == LoraInit::Standard).then(|| linear.dense_weight());
+            match linear.attach_lora(layer_rank, layer_alpha, use_rslora) {
                 Ok(adapter) => {
                     adapter.dropout = dropout;
-                    if let Some(weight) = weight {
+                    if let Some(weight) = pre_weight {
                         adapter.set_dora(&weight);
                     }
                     adapted.push(path.to_string());
@@ -236,24 +284,47 @@ impl AdaptedModel {
                     return;
                 }
             }
-            // A projection QLoRA leaves unpacked (the head, a narrow one) has
-            // no quantization error for LoftQ to correct.
-            let init = match quantizer {
-                Some(q) if init == LoraInit::Loftq && !q.packs(path, linear, output.as_deref()) => {
-                    LoraInit::Standard
-                }
-                _ => init,
-            };
             let dtype = linear.weight.value.dtype();
             let round_trip = quantizer
                 .map(|q| move |dense: &Array| q.round_trip(&dense.as_dtype(dtype.as_i32())));
-            let fitted = initialise(
+            if let Err(e) = initialise(
                 linear,
-                init,
+                layer_init,
                 round_trip.as_ref().map(|f| f as &Quantizer<'_>),
-            );
-            if let Err(e) = fitted {
+            ) {
                 failure = Some(e);
+                return;
+            }
+            if use_dora && layer_init != LoraInit::Standard {
+                let eff_base = if layer_init == LoraInit::Loftq {
+                    match round_trip
+                        .as_ref()
+                        .map(|f| f(&linear.weight.value))
+                        .transpose()
+                    {
+                        Ok(Some(q)) => q,
+                        Ok(None) => linear.dense_weight(),
+                        Err(e) => {
+                            failure = Some(e);
+                            return;
+                        }
+                    }
+                } else {
+                    linear.dense_weight()
+                };
+                if let Some(adapter) = linear.adapter.as_deref_mut() {
+                    let eff_weight = eff_base
+                        .as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32())
+                        .add(&adapter.delta());
+                    adapter.set_dora(&eff_weight);
+                }
+            }
+            if let Some(dt) = compute_dtype
+                && let Some(adapter) = linear.adapter.as_deref_mut()
+            {
+                let raw = dt.as_i32();
+                adapter.a = adapter.a.as_dtype(raw);
+                adapter.b = adapter.b.as_dtype(raw);
             }
         });
 
@@ -264,10 +335,9 @@ impl AdaptedModel {
         // The routed experts, which are stacked weights read by gather
         // matmuls and not `Linear`s. Each expert gets its own adapter, of the
         // configured rank divided by the experts a token is routed to, so the
-        // rank a token sees is the configured one. They start from the
-        // standard initialisation whatever `init` says, and are plain LoRA
-        // under DoRA: a magnitude per expert row would need each expert's
-        // dense weight on every forward.
+        // rank a token sees is the configured one. Scale `alpha` proportionally
+        // (`alpha * expert_rank / layer_rank`, or `sqrt(...)` for rsLoRA) so
+        // the effective expert scaling matches dense layers identically.
         let mut experts = Vec::new();
         model.visit_experts_mut("", 1, &mut |path, top_k, projection| {
             if failure.is_some()
@@ -276,10 +346,23 @@ impl AdaptedModel {
             {
                 return;
             }
-            let expert_rank = (rank / top_k.max(1) as i32).max(1);
-            match projection.attach_lora(expert_rank, alpha, use_rslora) {
+            let layer_rank = options.rank_for(path, rank);
+            let layer_alpha = options.alpha_for(path, alpha);
+            let expert_rank = (layer_rank / top_k.max(1) as i32).max(1);
+            let ratio = expert_rank as f32 / layer_rank as f32;
+            let expert_alpha = if use_rslora {
+                layer_alpha * ratio.sqrt()
+            } else {
+                layer_alpha * ratio
+            };
+            match projection.attach_lora(expert_rank, expert_alpha, use_rslora) {
                 Ok(adapter) => {
                     adapter.dropout = dropout;
+                    if let Some(dt) = compute_dtype {
+                        let raw = dt.as_i32();
+                        adapter.a = adapter.a.as_dtype(raw);
+                        adapter.b = adapter.b.as_dtype(raw);
+                    }
                     experts.push(path.to_string());
                 }
                 Err(e) => failure = Some(LoraError::Mlx(e)),
@@ -299,18 +382,46 @@ impl AdaptedModel {
         adapted.extend(experts.iter().cloned());
         let experts: std::collections::BTreeSet<String> = experts.into_iter().collect();
 
-        if adapted.is_empty() {
+        let mut extra_trainable = std::collections::BTreeSet::new();
+        if !options.modules_to_save.is_empty() || effective_bias != pmetal_core::LoraBias::None {
+            let adapted_set: std::collections::BTreeSet<&str> =
+                adapted.iter().map(String::as_str).collect();
+            for (path, val) in model.flatten_params() {
+                if is_adapter_key(&path) || !val.dtype().is_float() {
+                    continue;
+                }
+                let save_mod = !options.modules_to_save.is_empty() && options.saves_module(&path);
+                let save_bias = match effective_bias {
+                    pmetal_core::LoraBias::None => false,
+                    pmetal_core::LoraBias::All => path.ends_with(".bias"),
+                    pmetal_core::LoraBias::LoraOnly => path
+                        .strip_suffix(".bias")
+                        .is_some_and(|stem| adapted_set.contains(stem)),
+                    _ => false,
+                };
+                if save_mod || save_bias {
+                    extra_trainable.insert(path.to_string());
+                }
+            }
+        }
+
+        if adapted.is_empty() && extra_trainable.is_empty() {
             return Err(LoraError::InvalidState(format!(
                 "no projection matched target_modules {targets:?}; the model exposes \
                  none of those names"
             )));
         }
 
+        let mut options = options;
+        options.bias = effective_bias;
+
         Ok(Self {
             model,
             config,
+            options,
             adapted,
             experts,
+            extra_trainable,
             scope: Scope::Adapters,
         })
     }
@@ -371,8 +482,10 @@ impl AdaptedModel {
         Ok(Self {
             model,
             config: LoraConfig::default(),
+            options: crate::peft::AdapterOptions::default(),
             adapted: Vec::new(),
             experts: std::collections::BTreeSet::new(),
+            extra_trainable: std::collections::BTreeSet::new(),
             scope: Scope::Full { frozen },
         })
     }
@@ -520,8 +633,16 @@ impl AdaptedModel {
                 .model
                 .flatten_params()
                 .into_iter()
-                .filter(|(path, _)| is_adapter_key(path))
-                .map(|(path, value)| (Rc::from(adapter_key(&path).as_str()), value))
+                .filter(|(path, _)| {
+                    is_adapter_key(path) || self.extra_trainable.contains(path.as_ref())
+                })
+                .map(|(path, value)| {
+                    if is_adapter_key(&path) {
+                        (Rc::from(adapter_key(&path).as_str()), value)
+                    } else {
+                        (path, value)
+                    }
+                })
                 .collect(),
             // The trainer's own tree, flat: a buffer is a parameter of the model
             // that no gradient trains, and weight decay would erode it.
@@ -555,13 +676,16 @@ impl AdaptedModel {
         }
         let mut tree = self.model.flatten_params_mut();
         for (path, slot) in tree.iter_mut() {
-            if !is_adapter_key(path) {
-                continue;
-            }
-            let key = adapter_key(path);
-            if let Some(value) = params
-                .get(key.as_str())
-                .or_else(|| params.get(path.as_str()))
+            if is_adapter_key(path) {
+                let key = adapter_key(path);
+                if let Some(value) = params
+                    .get(key.as_str())
+                    .or_else(|| params.get(path.as_str()))
+                {
+                    **slot = value.clone();
+                }
+            } else if self.extra_trainable.contains(path.as_str())
+                && let Some(value) = params.get(path.as_str())
             {
                 **slot = value.clone();
             }
@@ -633,6 +757,14 @@ impl AdaptedModel {
                 );
             }
         }
+        for path in &self.extra_trainable {
+            if let Some(value) = params.get(path.as_str()) {
+                out.insert(
+                    format!("{PEFT_PREFIX}{}", hf_module_name(path)),
+                    value.clone(),
+                );
+            }
+        }
         save_safetensors_map(path, &out)
     }
 
@@ -690,6 +822,24 @@ impl AdaptedModel {
         };
         let mut settings = crate::peft::peft_config(&self.config, &targets, base_model);
         settings["task_type"] = task.into();
+        if !self.options.rank_pattern.is_empty() {
+            settings["rank_pattern"] = serde_json::json!(self.options.rank_pattern);
+        }
+        if !self.options.alpha_pattern.is_empty() {
+            settings["alpha_pattern"] = serde_json::json!(self.options.alpha_pattern);
+        }
+        if !self.options.modules_to_save.is_empty() {
+            settings["modules_to_save"] = serde_json::json!(self.options.modules_to_save);
+        }
+        if self.options.bias != pmetal_core::LoraBias::None {
+            settings["bias"] = match self.options.bias {
+                pmetal_core::LoraBias::None => "none",
+                pmetal_core::LoraBias::All => "all",
+                pmetal_core::LoraBias::LoraOnly => "lora_only",
+                _ => "none",
+            }
+            .into();
+        }
         let config_text =
             serde_json::to_string_pretty(&settings).map_err(|e| LoraError::Io(e.to_string()))?;
         let config_final = dir.join(crate::peft::ADAPTER_CONFIG);
@@ -764,8 +914,17 @@ impl AdaptedModel {
 
         let mut keyed: FlattenedModuleParam = FlattenedModuleParam::new();
         let mut unmatched: Vec<String> = Vec::new();
+        let extra_map: HashMap<String, String> = self
+            .extra_trainable
+            .iter()
+            .map(|path| (canonical_module(&hf_module_name(path)), path.clone()))
+            .collect();
         for (name, value) in loaded {
-            let Some(key) = native_key(&name, &modules, &ours) else {
+            let resolved = native_key(&name, &modules, &ours).or_else(|| {
+                let rest = name.strip_prefix(PEFT_PREFIX).unwrap_or(&name);
+                extra_map.get(&canonical_module(rest)).cloned()
+            });
+            let Some(key) = resolved else {
                 if name.contains("lora_") || name.starts_with(PEFT_PREFIX) {
                     unmatched.push(name);
                 }
@@ -865,7 +1024,21 @@ impl AdaptedModel {
 
 /// Filter projections by VLM component tuning toggles (`tune_vision`,
 /// `tune_projector`, `tune_language`).
+///
+/// Checks multimodal projector/merger segments *before* `visual.` so Qwen-VL
+/// `model.visual.merger.*` routes to `tune_projector` rather than `tune_vision`,
+/// then delegates remaining paths to [`is_scope_targeted_flags`] (whose order
+/// is pinned by the `lora-target-match` challenge probe).
 fn is_scope_targeted(path: &str, config: &LoraConfig) -> bool {
+    if path.contains("mm_projector")
+        || path.contains("multi_modal_projector")
+        || path.contains("merger")
+        || path.contains("projector")
+        || path.contains("aligner")
+        || path.contains("embed_vision")
+    {
+        return config.tune_projector;
+    }
     is_scope_targeted_flags(
         path,
         config.tune_vision,
@@ -1207,7 +1380,12 @@ impl ModuleParameters for AdaptedModel {
 
         let mut out = pmetal_runtime::compat::ModuleParamRef::new();
         match &self.scope {
-            Scope::Adapters => collect(&self.model.parameters(), "", &is_adapter_key, &mut out),
+            Scope::Adapters => collect(
+                &self.model.parameters(),
+                "",
+                &|path| is_adapter_key(path) || self.extra_trainable.contains(path),
+                &mut out,
+            ),
             Scope::Full { frozen } => collect(
                 &self.model.trainable_parameters_with_routers(),
                 "",
@@ -1310,6 +1488,8 @@ mod tests {
         assert!(!is_scope_targeted("model.vision_tower.blocks.0.q", &cfg));
         assert!(!is_scope_targeted("vision_model.encoder.layers.0.k", &cfg));
         assert!(!is_scope_targeted("visual.blocks.0.proj", &cfg));
+        // Qwen-VL merger sits under `visual.` but MUST route to `tune_projector`.
+        assert!(is_scope_targeted("model.visual.merger.mlp.0", &cfg));
         assert!(is_scope_targeted("multi_modal_projector.linear_1", &cfg));
         assert!(is_scope_targeted(
             "model.language_model.layers.0.self_attn.q_proj",
@@ -1321,6 +1501,7 @@ mod tests {
         cfg.tune_projector = false;
         assert!(!is_scope_targeted("model.mm_projector.0", &cfg));
         assert!(!is_scope_targeted("multi_modal_projector.linear_1", &cfg));
+        assert!(!is_scope_targeted("model.visual.merger.mlp.0", &cfg));
         assert!(!is_scope_targeted("model.merger.mlp.0", &cfg));
         assert!(!is_scope_targeted("model.aligner.proj", &cfg));
         assert!(!is_scope_targeted("model.embed_vision.proj", &cfg));
@@ -1338,5 +1519,155 @@ mod tests {
         assert!(!is_scope_targeted("layers.0.self_attn.q_proj", &cfg));
         assert!(is_scope_targeted("model.vision_tower.blocks.0.q", &cfg));
         assert!(is_scope_targeted("multi_modal_projector.linear_1", &cfg));
+    }
+
+    #[test]
+    fn moe_expert_lora_scaling_matches_dense_layers() {
+        use super::*;
+        use pmetal_runtime::compat::VisitLinears;
+
+        let make = || {
+            DynamicModel::from_config(
+                r#"{
+                    "model_type": "qwen3_moe",
+                    "vocab_size": 128, "hidden_size": 64, "intermediate_size": 128,
+                    "moe_intermediate_size": 64, "num_hidden_layers": 2,
+                    "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+                    "num_experts": 4, "num_experts_per_tok": 2,
+                    "max_position_embeddings": 64, "tie_word_embeddings": false
+                }"#,
+            )
+            .unwrap()
+        };
+
+        for use_rslora in [false, true] {
+            let cfg = LoraConfig::builder()
+                .r(8)
+                .alpha(16.0)
+                .use_rslora(use_rslora)
+                .build();
+            let expected_scale = cfg.scaling();
+            let mut adapted = AdaptedModel::attach(make(), cfg).unwrap();
+
+            let mut dense_scales = Vec::new();
+            adapted.model_mut().visit_linears_mut("", &mut |_, linear| {
+                if let Some(a) = linear.adapter.as_deref() {
+                    dense_scales.push(a.scale);
+                }
+            });
+            let mut expert_scales = Vec::new();
+            adapted
+                .model_mut()
+                .visit_experts_mut("", 1, &mut |_, _, expert| {
+                    if let Some(a) = expert.adapter.as_ref() {
+                        expert_scales.push(a.scale);
+                    }
+                });
+            assert!(!dense_scales.is_empty());
+            assert!(!expert_scales.is_empty());
+            for s in dense_scales.iter().chain(&expert_scales) {
+                assert!(
+                    (s - expected_scale).abs() < 1e-5,
+                    "use_rslora={use_rslora}: scale {s} != expected {expected_scale}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn options_support_rank_alpha_patterns_modules_to_save_and_bias() {
+        use super::*;
+        let make = || {
+            DynamicModel::from_config(
+                r#"{
+                    "model_type": "bert", "vocab_size": 32, "hidden_size": 32,
+                    "num_hidden_layers": 1, "num_attention_heads": 2, "intermediate_size": 64,
+                    "max_position_embeddings": 32
+                }"#,
+            )
+            .unwrap()
+        };
+        let mut opts = crate::peft::AdapterOptions::default()
+            .with_bias(pmetal_core::LoraBias::LoraOnly)
+            .with_modules_to_save(vec!["layer_norm".into()]);
+        opts.rank_pattern.insert("query".into(), 2);
+        opts.alpha_pattern.insert("query".into(), 6.0);
+
+        let cfg = LoraConfig::builder()
+            .r(4)
+            .alpha(8.0)
+            .target_modules(vec!["query".into(), "key".into()])
+            .build();
+        let adapted = AdaptedModel::attach_with_options(make(), cfg, opts).unwrap();
+        let params = adapted.lora_parameters();
+        let q_a = params
+            .iter()
+            .find(|(k, _)| k.contains("query") && k.ends_with(".lora_a"))
+            .unwrap()
+            .1;
+        assert_eq!(q_a.dim(0), 2);
+        let k_a = params
+            .iter()
+            .find(|(k, _)| k.contains("key") && k.ends_with(".lora_a"))
+            .unwrap()
+            .1;
+        assert_eq!(k_a.dim(0), 4);
+        assert!(params.keys().any(|k| k.ends_with("query.bias")));
+        assert!(params.keys().any(|k| k.contains("layer_norm")));
+
+        let dir = tempfile::tempdir().unwrap();
+        adapted.save_adapter(dir.path(), None).unwrap();
+        let handle = crate::peft::AdapterHandle::from_dir("test", dir.path()).unwrap();
+        assert_eq!(handle.options.rank_pattern.get("query"), Some(&2));
+        assert_eq!(handle.options.bias, pmetal_core::LoraBias::LoraOnly);
+    }
+
+    #[test]
+    fn dora_loftq_seeds_magnitude_from_post_init_effective_weight() {
+        use super::*;
+        use crate::QLoraScheme;
+        use pmetal_runtime::compat::{Dtype, VisitLinears, random};
+
+        random::seed(17);
+        let base = DynamicModel::from_config(
+            r#"{
+                "model_type": "llama", "vocab_size": 128, "hidden_size": 64,
+                "intermediate_size": 128, "num_hidden_layers": 1, "num_attention_heads": 4,
+                "num_key_value_heads": 2, "head_dim": 16, "max_position_embeddings": 32,
+                "tie_word_embeddings": false
+            }"#,
+        )
+        .unwrap();
+        let cfg = LoraConfig::builder()
+            .r(4)
+            .alpha(8.0)
+            .use_dora(true)
+            .init_lora_weights(LoraInit::Loftq)
+            .build();
+        let qlora = QLoraConfig {
+            scheme: QLoraScheme::Nf4,
+            group_size: 64,
+            double_quant: false,
+        };
+        let (mut adapted, _) = AdaptedModel::attach_quantized(base, cfg, &qlora).unwrap();
+        let mut checked = 0usize;
+        adapted.model_mut().visit_linears_mut("", &mut |_, linear| {
+            if let Some(adapter) = linear.adapter.as_deref()
+                && let Some(mag) = adapter.magnitude.as_ref()
+            {
+                let eff = linear
+                    .dense_weight()
+                    .as_dtype(Dtype::Float32.as_i32())
+                    .add(&adapter.delta());
+                let want = crate::peft::dora_row_norms(&eff);
+                let diff = mag.subtract(&want).abs_val().max(None).item_f32();
+                assert!(
+                    diff < 1e-4,
+                    "DoRA+LoftQ magnitude mismatch: max diff {diff}"
+                );
+                checked += 1;
+            }
+        });
+        assert!(checked > 0);
     }
 }

@@ -301,6 +301,10 @@ fn pad(seqs: &[&Sequence]) -> (Array, Array) {
 /// Sequence log-probs `[N]` of the model, summed over completion tokens or
 /// averaged over them.
 ///
+/// Uses [`LmHead::shifted_per_token_logps`] (Cut Cross-Entropy) when the model
+/// exposes both `forward_hidden` and `lm_head`, avoiding materializing `[N, S, V]`
+/// logits. Falls back cleanly to the full-logits path otherwise.
+///
 /// Right padding leaves earlier positions untouched under the causal mask,
 /// and padded positions carry label `-100`, so they add nothing.
 pub(crate) fn batch_log_probs<M: TrainableModel>(
@@ -309,6 +313,23 @@ pub(crate) fn batch_log_probs<M: TrainableModel>(
     length_normalized: bool,
 ) -> Result<Array, Exception> {
     let (ids, labels) = pad(seqs);
+    if let Some(head) = model.lm_head()
+        && let Some(hidden_res) = model.forward_hidden(&ids, None)
+    {
+        let hidden = hidden_res.map_err(|e| Exception::custom(e.to_string()))?;
+        let labels_i32 = labels.as_dtype(pmetal_runtime::compat::Dtype::Int32.as_i32());
+        if let Some((per_tok, valid)) = head.shifted_per_token_logps(&hidden, &labels_i32, None)? {
+            let sum = per_tok.multiply(&valid).sum_axis(-1, false);
+            if length_normalized {
+                let denom = pmetal_runtime::compat::ops::maximum(
+                    &valid.sum_axis(-1, false),
+                    &Array::from_f32(1.0),
+                );
+                return Ok(sum.divide(&denom));
+            }
+            return Ok(sum);
+        }
+    }
     let logits = model
         .forward(&ids, None)
         .map_err(|e| Exception::custom(e.to_string()))?;

@@ -16,7 +16,9 @@ use super::source::{BatchSource, BatchView};
 use super::step::loss_and_grads;
 use super::{AdaptiveAction, StepStats, TrainingLoop};
 use crate::checkpoint::TrainState;
-use crate::step_check::{check_step, eval_and_check_step, materialize_step};
+use crate::step_check::check_step;
+#[cfg(feature = "distributed")]
+use crate::step_check::{eval_and_check_step, materialize_step};
 use crate::{CheckpointManager, ParamGroupOptimizer, Result, SftError};
 
 /// What a micro-batch did.
@@ -99,7 +101,7 @@ impl TrainingLoop {
             source,
             checkpoints: checkpoint_manager,
             eval,
-            best_eval_loss: f64::MAX,
+            best_eval_loss: self.best_eval_loss,
         };
 
         // Continue from a checkpoint [`Self::resume_from`] loaded.
@@ -211,7 +213,7 @@ impl TrainingLoop {
         run.optimizer.eval_weights(run.model);
         let trainable = run.model.flatten_trainable_params();
         transforms::eval(trainable.values())?;
-        self.finish_pending_checkpoint();
+        self.finish_pending_checkpoint()?;
 
         tracing::info!(
             "Training complete: {} steps, {:.4} final loss",
@@ -270,6 +272,16 @@ impl TrainingLoop {
             stats.efficiency * 100.0,
             stats.avg_sequences_per_batch
         );
+        if stats.truncated_sequences > 0 || stats.dropped_sequences > 0 {
+            tracing::warn!(
+                truncated = stats.truncated_sequences,
+                dropped = stats.dropped_sequences,
+                max_seq_len = self.config.dataloader.max_seq_len,
+                "Sequence packing truncated {} sequence(s) and dropped {} sequence(s)",
+                stats.truncated_sequences,
+                stats.dropped_sequences
+            );
+        }
         if stats.max_sequences_per_batch <= 1 {
             tracing::info!(
                 "Sequence packing produced only single-sequence rows; training on unpacked \
@@ -353,6 +365,21 @@ impl TrainingLoop {
         self.step = metadata.step;
         self.epoch = metadata.epoch;
         self.running_loss = metadata.running_loss;
+        if let Some(best) = state
+            .as_ref()
+            .and_then(|s| s.best_eval_loss)
+            .or(metadata.best_val_loss)
+        {
+            self.best_eval_loss = best;
+        }
+        if let Some(tokens) = state.as_ref().and_then(|s| s.total_tokens) {
+            self.total_tokens = tokens;
+        }
+        let rng_seed = state
+            .as_ref()
+            .and_then(|s| s.rng_seed)
+            .unwrap_or(metadata.seed);
+        pmetal_runtime::compat::random::seed(rng_seed.wrapping_add(metadata.step as u64));
         let saved_adaptive_lr = state.as_ref().and_then(|s| s.adaptive_lr.clone());
         self.pending_resume = state;
         if let (Some(ctrl), Some(ctrl_state)) =
@@ -497,15 +524,11 @@ impl TrainingLoop {
                 super::step::GradAccumulator::clip_averaged_grads(&mut grads, max_norm);
         }
 
-        // Validate loss and gradient norm BEFORE applying the optimizer update
-        // so a NaN/Inf batch stops cleanly without poisoning weights or moments.
-        let (loss, norm) = eval_and_check_step(
-            self.step + 1,
-            &finished.loss,
-            finished.grad_norm.as_ref(),
-            std::iter::empty(),
-        )?;
-
+        // Apply the optimizer update, then materialize loss, optional grad_norm,
+        // updated trainable parameters, and optimizer states in ONE GPU sync
+        // per optimizer step (checking finiteness immediately after so a
+        // NaN/Inf step aborts before any checkpoint is written).
+        let grad_norm_arr = finished.grad_norm.take();
         optimizer
             .update(model, std::mem::take(&mut grads))
             .map_err(|e| {
@@ -515,8 +538,24 @@ impl TrainingLoop {
                 )))
             })?;
 
-        // Materialize the parameters the optimizer changed and its state.
-        materialize_step(model, optimizer)?;
+        let (loss, norm) = {
+            let trainable = model.flatten_trainable_params();
+            let mut arrays: Vec<&Array> =
+                Vec::with_capacity(2 + trainable.len() + optimizer.updatable_states_len());
+            arrays.push(&finished.loss);
+            if let Some(ref g) = grad_norm_arr {
+                arrays.push(g);
+            }
+            arrays.extend(trainable.values());
+            arrays.extend(optimizer.updatable_states());
+            transforms::eval(arrays)?;
+            let loss_val = check_step(self.step + 1, finished.loss.item_f32())?;
+            let norm_val = grad_norm_arr
+                .as_ref()
+                .map(|n| crate::step_check::check_grad_norm(self.step + 1, n.item_f32()))
+                .transpose()?;
+            (loss_val, norm_val)
+        };
 
         // DiLoCo: after H local inner optimizer steps, exchange averaged
         // pseudo-gradients with outer Nesterov momentum and reload global weights.
@@ -783,6 +822,7 @@ impl TrainingLoop {
         let mut saved_checkpoint = false;
         if metrics.loss < run.best_eval_loss {
             run.best_eval_loss = metrics.loss;
+            self.best_eval_loss = metrics.loss;
             if self.is_checkpoint_master() && run.checkpoints.is_some() {
                 self.save_run_checkpoint(run, true, Some(metrics.loss))?;
                 saved_checkpoint = true;
@@ -826,6 +866,10 @@ impl TrainingLoop {
             optimizer: Some(run.optimizer.export_state()),
             loader: Some(run.source.state()),
             adaptive_lr: self.adaptive_lr.as_ref().map(|c| c.export_state()),
+            best_eval_loss: (run.best_eval_loss < f64::MAX).then_some(run.best_eval_loss),
+            total_tokens: Some(self.total_tokens),
+            rng_seed: Some(self.config.dataloader.seed),
+            taid: None,
         };
         let saved =
             self.save_checkpoint_with_state(run.model, manager, is_best, eval_loss, Some(state));

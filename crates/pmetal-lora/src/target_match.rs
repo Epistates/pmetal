@@ -117,7 +117,7 @@ fn hf_canonical_into<'a>(path: &'a str, buf: &mut [u8; STACK_BUF_LEN]) -> Scratc
 /// A module's name in the Hugging Face model, from its path in the parameter
 /// tree: Gemma holds its layers under `layers.gemma1.N` or `layers.gemma2.N`
 /// by layer variant, which the checkpoint (and so PEFT) does not.
-pub(crate) fn hf_module_name(path: &str) -> String {
+pub fn hf_module_name(path: &str) -> String {
     if let Some((at, vlen)) = find_gemma_variant(path) {
         let tail = &path[at + vlen..];
         let mut out = String::with_capacity(at + 1 + tail.len());

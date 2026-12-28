@@ -6,7 +6,7 @@
 
 use super::reduce_per_token;
 use crate::{HiddenStateLossType, Result};
-use pmetal_runtime::compat::{Array, Dtype};
+use pmetal_runtime::compat::{Array, Dtype, Param};
 
 /// Hidden state alignment loss.
 ///
@@ -15,8 +15,8 @@ use pmetal_runtime::compat::{Array, Dtype};
 pub struct HiddenStateLoss {
     /// Type of loss to use.
     loss_type: HiddenStateLossType,
-    /// Optional projection matrix for dimension mismatch.
-    projection: Option<Array>,
+    /// Optional trainable projection matrix for dimension mismatch.
+    projection: Option<Param<Array>>,
 }
 
 impl HiddenStateLoss {
@@ -48,8 +48,29 @@ impl HiddenStateLoss {
     /// If teacher and student have different hidden dimensions,
     /// use a learned projection to align them.
     pub fn with_projection(mut self, projection: Array) -> Self {
+        self.projection = Some(Param::new(projection));
+        self
+    }
+
+    /// Set the projection matrix directly as a trainable [`Param<Array>`].
+    pub fn with_projection_param(mut self, projection: Param<Array>) -> Self {
         self.projection = Some(projection);
         self
+    }
+
+    /// Borrow the trainable projection parameter, if configured.
+    pub fn projection(&self) -> Option<&Param<Array>> {
+        self.projection.as_ref()
+    }
+
+    /// Mutably borrow the trainable projection parameter, if configured.
+    pub fn projection_mut(&mut self) -> Option<&mut Param<Array>> {
+        self.projection.as_mut()
+    }
+
+    /// Replace or clear the projection matrix.
+    pub fn set_projection(&mut self, projection: Option<Array>) {
+        self.projection = projection.map(Param::new);
     }
 
     /// Compute alignment loss between teacher and student hidden states.
@@ -90,6 +111,7 @@ impl HiddenStateLoss {
         }
         // Apply projection if dimensions don't match
         let student_aligned = if let Some(proj) = &self.projection {
+            let proj = &proj.value;
             if proj.ndim() != 2 {
                 return Err(crate::DistillError::InvalidConfig(format!(
                     "hidden-state projection must be 2D [hidden_student, hidden_teacher], got {:?}",

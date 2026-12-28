@@ -70,8 +70,8 @@ pub trait EvalModel {
 
 /// The model a run evaluates: a checkpoint, with an adapter or without.
 enum Held {
-    Base(DynamicModel),
-    Adapted(DynamicLoraModel),
+    Base(Box<DynamicModel>),
+    Adapted(Box<DynamicLoraModel>),
 }
 
 /// An evaluated model: [`DynamicModel`], the one `pmetal infer` and `serve`
@@ -96,12 +96,12 @@ const IGNORE: i32 = -100;
 impl LoadedModel {
     /// Evaluate `model` as it is.
     pub fn base(model: DynamicModel) -> Self {
-        Self::new(Held::Base(model))
+        Self::new(Held::Base(Box::new(model)))
     }
 
     /// Evaluate `model` with its adapter attached.
     pub fn adapted(model: DynamicLoraModel) -> Self {
-        Self::new(Held::Adapted(model))
+        Self::new(Held::Adapted(Box::new(model)))
     }
 
     fn new(model: Held) -> Self {

@@ -224,16 +224,105 @@ fn keep_reason(
 
 /// Pack every projection of `model` that QLoRA packs, as `config` says.
 ///
+/// Dense `Linear` projections are packed according to `config.scheme` (`nf4`,
+/// `fp4`, `mxfp4`, `int8`). Stacked routed MoE expert projections visited by
+/// `visit_experts_mut` are packed with MLX's affine gather-quantized layout
+/// (4-bit for `nf4`/`fp4`/`mxfp4`, 8-bit for `int8`, group size 64 for `fp4`/
+/// `mxfp4`, matching `diffusion_gemma_train::quantize_diffusion_gemma_base`).
+///
 /// Projections already packed (a checkpoint saved quantized) are left as
-/// they are, as are the output layer, MoE routers and routed experts
-/// (`kept_because`) and any projection whose input width doesn't divide
-/// into the scheme's groups.
+/// they are, as are the output layer, MoE routers (`kept_because`) and any
+/// projection whose input width doesn't divide into the scheme's groups.
 pub fn quantize_base(
     model: &mut DynamicModel,
     config: &QLoraConfig,
 ) -> Result<PackedBase, LoraError> {
     let output = model.output_projection_path();
-    pack_projections(model, output.as_deref(), config)
+    let mut report = pack_projections(model, output.as_deref(), config)?;
+    pack_experts(model, config, &mut report)?;
+    Ok(report)
+}
+
+/// Pack stacked routed MoE expert projections via `visit_experts_mut`.
+fn pack_experts(
+    model: &mut DynamicModel,
+    config: &QLoraConfig,
+    report: &mut PackedBase,
+) -> Result<(), LoraError> {
+    let (bits, group_size) = match config.scheme {
+        QLoraScheme::Int8 => (8, config.group_size),
+        QLoraScheme::Nf4 => (4, config.group_size),
+        QLoraScheme::Fp4 | QLoraScheme::Mxfp4 => (4, 64),
+    };
+    let mut failure: Option<LoraError> = None;
+    model.visit_experts_mut("", 1, &mut |path, _top_k, expert| {
+        if failure.is_some() {
+            return;
+        }
+        if expert.quant.is_some() {
+            report.kept.push((path.to_string(), "already packed"));
+            return;
+        }
+        if expert.weight.dtype() == pmetal_runtime::compat::Dtype::Uint8 {
+            report
+                .kept
+                .push((path.to_string(), "FP8 weights stay as loaded"));
+            return;
+        }
+        if expert.adapter.as_ref().is_some_and(|a| a.merged) {
+            failure = Some(LoraError::InvalidState(format!(
+                "quantize_base: unmerge the adapter on `{path}` before packing the expert weight"
+            )));
+            return;
+        }
+        let Some((_experts, _out, in_features)) = expert.stack_shape() else {
+            report.kept.push((
+                path.to_string(),
+                "expert projection is not a stacked [experts, out, in] tensor",
+            ));
+            return;
+        };
+        if in_features % group_size != 0 {
+            report.kept.push((
+                path.to_string(),
+                "its input width doesn't divide into the scheme's groups",
+            ));
+            return;
+        }
+        let dense = expert.weight.nbytes();
+        let orig_dtype = expert.weight.dtype();
+        let (packed_w, scales, biases) = expert.weight.quantize_weights(group_size, bits);
+        let eval_res = pmetal_runtime::compat::eval([&packed_w, &scales, &biases]).and_then(|()| {
+            pmetal_runtime::check_unobserved_error().map_err(|e| {
+                pmetal_runtime::compat::Exception::custom(format!("packing expert {path}: {e}"))
+            })
+        });
+        match eval_res {
+            Ok(()) => {
+                report.packed_bytes += packed_w.nbytes() + scales.nbytes() + biases.nbytes();
+                report.dense_bytes += dense;
+                report.packed += 1;
+                expert.weight = packed_w;
+                expert.quant = Some(Box::new(pmetal_runtime::compat::LinearQuant {
+                    scales,
+                    biases: Some(biases),
+                    params: QuantParams {
+                        group_size,
+                        bits,
+                        mode: QuantizedMode::Affine,
+                    },
+                    dtype: orig_dtype,
+                    tensor_scale: None,
+                    codebook: None,
+                }));
+            }
+            Err(e) => failure = Some(LoraError::Mlx(e)),
+        }
+    });
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// [`quantize_base`] over any tree of projections, the one at `output`

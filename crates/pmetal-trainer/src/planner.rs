@@ -441,18 +441,54 @@ struct CandidateConfig {
 /// mode and micro-batch configuration.
 fn estimate_candidate_memory(model: &ModelProfile, cfg: CandidateConfig) -> MemoryEstimate {
     let non_embed_params = model.total_params.saturating_sub(model.embedding_params);
-    // Embeddings stay in BF16; projections are packed under QLoRA.
+    // Embeddings stay in BF16; projections (including stacked routed MoE
+    // experts quantized via `visit_experts_mut` in `pmetal-lora::qlora`) are
+    // packed under QLoRA. Affine 4-bit gather_qmm experts store ~0.55 bytes per
+    // weight (group_size=64 scales/biases) vs dense 2 bytes/param for BF16.
+    let expert_params = if model.is_moe() {
+        model
+            .num_hidden_layers
+            .saturating_mul(model.num_experts)
+            .saturating_mul(3)
+            .saturating_mul(model.hidden_size)
+            .saturating_mul(model.moe_intermediate_size)
+            .min(non_embed_params)
+    } else {
+        0
+    };
+    let dense_non_embed = non_embed_params.saturating_sub(expert_params);
+    let expert_bytes_per_param = match cfg.mode {
+        // 4-bit affine + bf16 scale/bias per 64 weights
+        PlannedMode::QloraFp4 | PlannedMode::QloraNf4 | PlannedMode::QloraNf4DoubleQuant => 0.5625,
+        // 8-bit affine + bf16 scale/bias per 64 weights
+        PlannedMode::QloraInt8 => 1.0625,
+        PlannedMode::LoraBf16 | PlannedMode::StreamedLora | PlannedMode::FullFineTune => {
+            cfg.mode.base_bytes_per_param()
+        }
+    };
     let weight_bytes = (model.embedding_params as f64 * 2.0
-        + non_embed_params as f64 * cfg.mode.base_bytes_per_param()) as u64;
+        + dense_non_embed as f64 * cfg.mode.base_bytes_per_param()
+        + expert_params as f64 * expert_bytes_per_param) as u64;
 
     let (trainable, half_precision) = if cfg.mode == PlannedMode::FullFineTune {
         (model.total_params, true)
     } else {
-        // Approximate LoRA adapter params across Q/K/V/O + Gate/Up/Down per layer.
+        // Dense attention Q/K/V/O + (for dense models) Gate/Up/Down per layer.
         let r = cfg.lora_r as u64;
-        let per_layer_lora = (8 * model.hidden_size
-            + 3 * (model.hidden_size + model.moe_intermediate_size))
-            .saturating_mul(r);
+        let attn_lora = 8 * model.hidden_size * r;
+        let ffn_lora = if model.is_moe() {
+            // Each routed expert attaches an `ExpertLora` adapter at rank
+            // `(r / top_k).max(1)` across gate/up/down (`pmetal-lora::adapted`).
+            let expert_rank = (r / model.num_experts_per_tok.max(1)).max(1);
+            model
+                .num_experts
+                .saturating_mul(3)
+                .saturating_mul(model.hidden_size + model.moe_intermediate_size)
+                .saturating_mul(expert_rank)
+        } else {
+            3 * (model.hidden_size + model.intermediate_size) * r
+        };
+        let per_layer_lora = attn_lora.saturating_add(ffn_lora);
         let lora_params = model
             .num_hidden_layers
             .saturating_mul(per_layer_lora)

@@ -220,6 +220,7 @@ fn sparse_kl_from_a_cache_matches_float64() {
         .unwrap();
     cache.set_metadata("m".into(), vocab, seq);
     cache.save_metadata().unwrap();
+    drop(cache);
 
     let cache = LogitCache::load(dir.path()).unwrap();
     let sparse = cache.load_sequence_sparse(0).unwrap();
@@ -465,6 +466,7 @@ fn writing_a_sequence_leaves_no_temporary_file() {
         "leftover temporary file: {names:?}"
     );
     assert!(cache.has_sequence(0));
+    drop(cache);
 
     let reloaded = LogitCache::load(dir.path()).unwrap();
     let back = reloaded.load_sequence(0).unwrap();
@@ -488,6 +490,7 @@ fn disk_roundtrip_none_int8_and_int4() {
         cache.cache_sequence(0, &original).unwrap();
         cache.set_metadata("m".into(), 16, 3);
         cache.save_metadata().unwrap();
+        drop(cache);
 
         let reloaded = LogitCache::load(dir.path()).unwrap();
         assert!(reloaded.has_sequence(0));

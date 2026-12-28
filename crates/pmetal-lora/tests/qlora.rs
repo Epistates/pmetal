@@ -111,6 +111,7 @@ fn every_projection_is_packed_or_kept_for_a_reason() {
         checked += 1;
         let mut total = 0;
         model.visit_linears_mut("", &mut |_, _| total += 1);
+        model.visit_experts_mut("", 1, &mut |_, _, _| total += 1);
         let head = model.output_projection_path();
         let report = quantize_base(&mut model, &QLoraConfig::default()).expect("pack");
         assert_eq!(
