@@ -59,7 +59,6 @@ const MAX_GROUPS: usize = 16;
 /// Number of int32 entries in the mixed kernel `params` buffer
 /// (`params[15]` is `cap_cold_reg`, `params[16]` is `has_batch_meta`).
 const MIXED_PARAM_COLD_REG_CAPACITY: usize = 15;
-#[allow(dead_code)]
 const MIXED_PARAM_HAS_BATCH_META: usize = 16;
 const MIXED_PARAM_COUNT: usize = 17;
 
@@ -92,6 +91,45 @@ mod ffi {
             dense_v: *const RawBuf,
             params: *const RawBuf,
             center: *const RawBuf,
+            dim_out: u32,
+            dim_reg: u32,
+            value_dim_out: u32,
+            value_dim_reg: u32,
+            key_bits_out: u32,
+            key_bits_reg: u32,
+            value_bits_out: u32,
+            value_bits_reg: u32,
+            kv_heads: u32,
+            groups: u32,
+            n_rows: u32,
+            n_kv_rows: u32,
+            n_blocks: u32,
+        ) -> i32;
+
+        pub(super) fn mlx_inline_turboquant_mixed_attention_partials_batched(
+            out_acc: *mut RawBuf,
+            out_m: *mut RawBuf,
+            out_l: *mut RawBuf,
+            out_row_shift: *mut RawBuf,
+            q: *const RawBuf,
+            q_rot: *const RawBuf,
+            k_packed_out: *const RawBuf,
+            k_scale_out: *const RawBuf,
+            k_packed_reg: *const RawBuf,
+            k_scale_reg: *const RawBuf,
+            v_packed_out: *const RawBuf,
+            v_scale_out: *const RawBuf,
+            v_packed_reg: *const RawBuf,
+            v_scale_reg: *const RawBuf,
+            cb_k_out: *const RawBuf,
+            cb_k_reg: *const RawBuf,
+            cb_v_out: *const RawBuf,
+            cb_v_reg: *const RawBuf,
+            dense_k: *const RawBuf,
+            dense_v: *const RawBuf,
+            params: *const RawBuf,
+            center: *const RawBuf,
+            batch_meta: *const RawBuf,
             dim_out: u32,
             dim_reg: u32,
             value_dim_out: u32,
@@ -202,6 +240,75 @@ mod ffi {
                 &a.dense_v.raw,
                 &a.params.raw,
                 &a.center.raw,
+                a.dim_out as u32,
+                a.dim_reg as u32,
+                a.value_dim_out as u32,
+                a.value_dim_reg as u32,
+                u32::from(a.key_bits_out),
+                u32::from(a.key_bits_reg),
+                u32::from(a.value_bits_out),
+                u32::from(a.value_bits_reg),
+                a.kv_heads as u32,
+                a.groups as u32,
+                a.n_rows as u32,
+                a.n_kv_rows as u32,
+                a.n_blocks as u32,
+            );
+            let out = MixedPartials {
+                acc: InlineArray {
+                    raw: acc.assume_init(),
+                },
+                m: InlineArray {
+                    raw: m.assume_init(),
+                },
+                l: InlineArray {
+                    raw: l.assume_init(),
+                },
+                row_shift: InlineArray {
+                    raw: row_shift.assume_init(),
+                },
+            };
+            check_last_error()?;
+            Ok(out)
+        }
+    }
+
+    pub(super) fn mixed_attention_partials_batched(
+        a: &MixedPartialsArgs<'_>,
+        batch_meta: &InlineArray,
+    ) -> RuntimeResult<MixedPartials> {
+        let mut acc = MaybeUninit::<RawBuf>::uninit();
+        let mut m = MaybeUninit::<RawBuf>::uninit();
+        let mut l = MaybeUninit::<RawBuf>::uninit();
+        let mut row_shift = MaybeUninit::<RawBuf>::uninit();
+        // SAFETY: Same invariants as `mixed_attention_partials`; all inputs
+        // are live MLX arrays and the C++ bridge always initializes all four
+        // output buffers before returning.
+        unsafe {
+            mlx_inline_turboquant_mixed_attention_partials_batched(
+                acc.as_mut_ptr(),
+                m.as_mut_ptr(),
+                l.as_mut_ptr(),
+                row_shift.as_mut_ptr(),
+                &a.q.raw,
+                &a.q_rot.raw,
+                &a.k_packed_out.raw,
+                &a.k_scale_out.raw,
+                &a.k_packed_reg.raw,
+                &a.k_scale_reg.raw,
+                &a.v_packed_out.raw,
+                &a.v_scale_out.raw,
+                &a.v_packed_reg.raw,
+                &a.v_scale_reg.raw,
+                &a.cb_k_out.raw,
+                &a.cb_k_reg.raw,
+                &a.cb_v_out.raw,
+                &a.cb_v_reg.raw,
+                &a.dense_k.raw,
+                &a.dense_v.raw,
+                &a.params.raw,
+                &a.center.raw,
+                &batch_meta.raw,
                 a.dim_out as u32,
                 a.dim_reg as u32,
                 a.value_dim_out as u32,
@@ -417,6 +524,26 @@ impl MixedTurboQuantState {
             regular: group(false)?,
             outlier: group(true)?,
         })
+    }
+
+    /// Quantizers for the regular-precision channel group.
+    pub fn regular(&self) -> &Arc<TurboQuantState> {
+        &self.regular
+    }
+
+    /// Quantizers for the outlier (higher-precision) channel group.
+    pub fn outlier(&self) -> &Arc<TurboQuantState> {
+        &self.outlier
+    }
+
+    /// Number of key outlier channels.
+    pub fn key_outlier_count(&self) -> usize {
+        self.plan.keys.outliers
+    }
+
+    /// Number of value outlier channels.
+    pub fn value_outlier_count(&self) -> usize {
+        self.plan.values.outliers
     }
 }
 
@@ -1633,6 +1760,56 @@ impl MixedQuantizedKvCache {
         self.dequantized(false)
     }
 
+    /// Export zero-copy packed/dense/frame/channel-order arrays and ring
+    /// metadata for loading into a batched mixed TurboQuant cache.
+    pub fn export_snapshot(&self) -> Option<MixedTurboSnapshot> {
+        let layout = self.layout?;
+        let state = Arc::clone(self.state.as_ref()?);
+        let (k_ch, v_ch) = self.channels.as_ref()?;
+        let dense = self.dense.as_ref()?;
+        let cold_out = self.cold_outlier.as_ref()?;
+        let cold_reg = self.cold_regular.as_ref()?;
+        let frame_out = cold_out.frame.as_ref();
+        let frame_reg = cold_reg.frame.as_ref();
+        Some(MixedTurboSnapshot {
+            batch: layout.batch,
+            heads: layout.heads,
+            dim: layout.dim,
+            value_dim: layout.value_dim,
+            dtype: layout.dtype,
+            offset: self.offset,
+            state,
+            k_to_split: k_ch.to_split.clone(),
+            k_to_original: k_ch.to_original.clone(),
+            v_to_split: v_ch.to_split.clone(),
+            v_to_original: v_ch.to_original.clone(),
+            k_packed_out: cold_out.k.packed.clone(),
+            k_scale_out: cold_out.k.scales.clone(),
+            v_packed_out: cold_out.v.packed.clone(),
+            v_scale_out: cold_out.v.scales.clone(),
+            cold_len_out: cold_out.len,
+            cold_capacity_out: cold_out.capacity,
+            frame_center_out: frame_out.map(|f| f.center.clone()),
+            frame_scale_out: frame_out.and_then(|f| f.scale.clone()),
+            k_packed_reg: cold_reg.k.packed.clone(),
+            k_scale_reg: cold_reg.k.scales.clone(),
+            v_packed_reg: cold_reg.v.packed.clone(),
+            v_scale_reg: cold_reg.v.scales.clone(),
+            cold_len_reg: cold_reg.len,
+            cold_capacity_reg: cold_reg.capacity,
+            frame_center_reg: frame_reg.map(|f| f.center.clone()),
+            frame_scale_reg: frame_reg.and_then(|f| f.scale.clone()),
+            dense_keys: dense.keys.clone(),
+            dense_values: dense.values.clone(),
+            dense_capacity: dense.capacity,
+            sink_capacity: dense.sink_capacity,
+            sink_len: dense.sink_len,
+            ring_capacity: dense.ring_capacity,
+            ring_start: dense.ring_start,
+            ring_len: dense.ring_len,
+        })
+    }
+
     fn dequantized(&self, is_keys: bool) -> Option<InlineArray> {
         if self.offset == 0 {
             return None;
@@ -1710,6 +1887,248 @@ impl MixedQuantizedKvCache {
         };
         Some(channels.original_order(&shaped))
     }
+}
+
+/// Zero-copy snapshot of a populated [`MixedQuantizedKvCache`].
+#[derive(Debug, Clone)]
+pub struct MixedTurboSnapshot {
+    pub batch: usize,
+    pub heads: usize,
+    pub dim: usize,
+    pub value_dim: usize,
+    pub dtype: i32,
+    pub offset: usize,
+    pub state: Arc<MixedTurboQuantState>,
+    pub k_to_split: InlineArray,
+    pub k_to_original: InlineArray,
+    pub v_to_split: InlineArray,
+    pub v_to_original: InlineArray,
+    pub k_packed_out: InlineArray,
+    pub k_scale_out: InlineArray,
+    pub v_packed_out: InlineArray,
+    pub v_scale_out: InlineArray,
+    pub cold_len_out: usize,
+    pub cold_capacity_out: usize,
+    pub frame_center_out: Option<InlineArray>,
+    pub frame_scale_out: Option<InlineArray>,
+    pub k_packed_reg: InlineArray,
+    pub k_scale_reg: InlineArray,
+    pub v_packed_reg: InlineArray,
+    pub v_scale_reg: InlineArray,
+    pub cold_len_reg: usize,
+    pub cold_capacity_reg: usize,
+    pub frame_center_reg: Option<InlineArray>,
+    pub frame_scale_reg: Option<InlineArray>,
+    pub dense_keys: InlineArray,
+    pub dense_values: InlineArray,
+    pub dense_capacity: usize,
+    pub sink_capacity: usize,
+    pub sink_len: usize,
+    pub ring_capacity: usize,
+    pub ring_start: usize,
+    pub ring_len: usize,
+}
+
+/// Raw operand bundle for [`batched_decode_attention_mixed`].
+///
+/// `queries_split` must already be permuted into `[outliers | regular]` channel
+/// order per batch row and KV head.
+pub struct MixedBatchedDecodeArgs<'a> {
+    pub queries_split: &'a InlineArray,
+    pub scale: f32,
+    pub state: &'a MixedTurboQuantState,
+    pub k_packed_out: &'a InlineArray,
+    pub k_scale_out: &'a InlineArray,
+    pub v_packed_out: &'a InlineArray,
+    pub v_scale_out: &'a InlineArray,
+    pub k_packed_reg: &'a InlineArray,
+    pub k_scale_reg: &'a InlineArray,
+    pub v_packed_reg: &'a InlineArray,
+    pub v_scale_reg: &'a InlineArray,
+    pub dense_k: &'a InlineArray,
+    pub dense_v: &'a InlineArray,
+    pub cold_capacity_out: usize,
+    pub cold_capacity_reg: usize,
+    pub dense_capacity: usize,
+    pub ring_capacity: usize,
+    pub batch_rows: &'a [super::TurboQuantBatchRow],
+    pub center_out: Option<&'a InlineArray>,
+    pub center_reg: Option<&'a InlineArray>,
+    pub key_scale_out: Option<&'a InlineArray>,
+    pub key_scale_reg: Option<&'a InlineArray>,
+    pub sink_logits: Option<&'a InlineArray>,
+    pub q_heads: usize,
+    pub kv_heads: usize,
+    pub dim: usize,
+    pub value_dim: usize,
+}
+
+/// Batched decode attention over ragged per-row mixed-precision TurboQuant KV
+/// slots using `mlx_inline_turboquant_mixed_attention_partials_batched`.
+///
+/// Returns `[B, q_heads, 1, value_dim]` in split `[outliers | regular]` channel
+/// order; callers scatter back per row using each slot's `v_to_original`.
+pub fn batched_decode_attention_mixed(
+    args: &MixedBatchedDecodeArgs<'_>,
+) -> RuntimeResult<InlineArray> {
+    let batch = args.batch_rows.len();
+    if batch == 0 {
+        return Ok(InlineArray::zeros(
+            &[0, args.q_heads as i32, 1, args.value_dim as i32],
+            args.queries_split.dtype_raw(),
+        ));
+    }
+    if args.kv_heads == 0 || !args.q_heads.is_multiple_of(args.kv_heads) {
+        return Err(RuntimeError::Config(format!(
+            "TurboQuant mixed batched: {} query heads is not a multiple of {} KV heads",
+            args.q_heads, args.kv_heads
+        )));
+    }
+    let groups = args.q_heads / args.kv_heads;
+    let n_rows = batch * args.q_heads;
+    let n_kv_rows = batch * args.kv_heads;
+
+    let max_cold = args
+        .batch_rows
+        .iter()
+        .map(|r| (r.n_cold - r.cold_first).max(0) as usize)
+        .max()
+        .unwrap_or(0);
+    let max_dense = args
+        .batch_rows
+        .iter()
+        .map(|r| (r.n_sink + r.ring_len - r.dense_first).max(0) as usize)
+        .max()
+        .unwrap_or(0);
+    let block_plan = plan_blocks(max_cold, max_dense, n_kv_rows);
+    let total_blocks = block_plan.total_blocks.max(1);
+
+    let split_plan = args.state.plan;
+    let dim_out = split_plan.keys.outliers;
+    let dim_reg = split_plan.keys.regular();
+    let vdim_out = split_plan.values.outliers;
+    let vdim_reg = split_plan.values.regular();
+
+    let q_rows = args
+        .queries_split
+        .reshape(&[n_rows as i32, args.dim as i32]);
+    let q_out = q_rows.slice(&[0, 0], &[n_rows as i32, dim_out as i32]);
+    let q_reg = q_rows.slice(&[0, dim_out as i32], &[n_rows as i32, args.dim as i32]);
+
+    let scale_group_q = |q_grp: &InlineArray, grp_dim: usize, key_scale: Option<&InlineArray>| {
+        match key_scale {
+            Some(s) => q_grp
+                .as_dtype(Dtype::Float32.as_i32())
+                .reshape(&[n_kv_rows as i32, groups as i32, grp_dim as i32])
+                .multiply(&s.expand_dims(1))
+                .reshape(&[n_rows as i32, grp_dim as i32]),
+            None => q_grp.clone(),
+        }
+    };
+    let q_cold_out = scale_group_q(&q_out, dim_out, args.key_scale_out);
+    let q_cold_reg = scale_group_q(&q_reg, dim_reg, args.key_scale_reg);
+    let q_rot_out = args.state.outlier.keys.rotate(&q_cold_out);
+    let q_rot_reg = args.state.regular.keys.rotate(&q_cold_reg);
+    let q_rot = q_rot_out.concatenate_2(&q_rot_reg, 1);
+
+    let combined_center = match (args.center_out, args.center_reg) {
+        (Some(co), Some(cr)) => Some(co.concatenate_2(cr, 1)),
+        _ => None,
+    };
+    let batch_meta = super::TurboQuantBatchRow::pack(args.batch_rows);
+
+    let mut params = [0i32; MIXED_PARAM_COUNT];
+    params[param::COLD_TOKENS] = max_cold as i32;
+    params[param::SINK_TOKENS] = 0;
+    params[param::RING_CAPACITY] = args.ring_capacity.max(1) as i32;
+    params[param::RING_START] = 0;
+    params[param::RING_LENGTH] = max_dense as i32;
+    params[param::TOKENS_PER_BLOCK] = block_plan.tokens_per_block as i32;
+    params[param::COLD_BLOCKS] = block_plan.cold_blocks as i32;
+    params[param::SCALE_BITS] = (args.scale * std::f32::consts::LOG2_E).to_bits() as i32;
+    params[param::COLD_CAPACITY] = args.cold_capacity_out as i32;
+    params[param::DENSE_CAPACITY] = args.dense_capacity as i32;
+    params[param::TOTAL_BLOCKS] = total_blocks as i32;
+    params[param::HAS_SINK_LOGITS] = i32::from(args.sink_logits.is_some());
+    params[param::COLD_FIRST] = 0;
+    params[param::DENSE_FIRST] = 0;
+    params[param::HAS_CENTER] = i32::from(combined_center.is_some());
+    params[MIXED_PARAM_COLD_REG_CAPACITY] = args.cold_capacity_reg as i32;
+    params[MIXED_PARAM_HAS_BATCH_META] = 1;
+    let params = InlineArray::from_i32_slice(&params);
+
+    let no_center;
+    let center_arr = match combined_center.as_ref() {
+        Some(c) => c,
+        None => {
+            no_center = InlineArray::zeros(&[1], Dtype::Float32.as_i32());
+            &no_center
+        }
+    };
+    let sink_f32;
+    let no_sinks;
+    let sinks_arr = match args.sink_logits {
+        Some(s) => {
+            sink_f32 = s.as_dtype(Dtype::Float32.as_i32());
+            &sink_f32
+        }
+        None => {
+            no_sinks = InlineArray::zeros(&[1], Dtype::Float32.as_i32());
+            &no_sinks
+        }
+    };
+
+    let partials = ffi::mixed_attention_partials_batched(
+        &ffi::MixedPartialsArgs {
+            q: &q_rows,
+            q_rot: &q_rot,
+            k_packed_out: args.k_packed_out,
+            k_scale_out: args.k_scale_out,
+            k_packed_reg: args.k_packed_reg,
+            k_scale_reg: args.k_scale_reg,
+            v_packed_out: args.v_packed_out,
+            v_scale_out: args.v_scale_out,
+            v_packed_reg: args.v_packed_reg,
+            v_scale_reg: args.v_scale_reg,
+            cb_k_out: args.state.outlier.keys.codebook_array(),
+            cb_k_reg: args.state.regular.keys.codebook_array(),
+            cb_v_out: args.state.outlier.values.codebook_array(),
+            cb_v_reg: args.state.regular.values.codebook_array(),
+            dense_k: args.dense_k,
+            dense_v: args.dense_v,
+            params: &params,
+            center: center_arr,
+            dim_out,
+            dim_reg,
+            value_dim_out: vdim_out,
+            value_dim_reg: vdim_reg,
+            key_bits_out: args.state.outlier.keys.bits(),
+            key_bits_reg: args.state.regular.keys.bits(),
+            value_bits_out: args.state.outlier.values.bits(),
+            value_bits_reg: args.state.regular.values.bits(),
+            kv_heads: args.kv_heads,
+            groups,
+            n_rows,
+            n_kv_rows,
+            n_blocks: total_blocks,
+        },
+        &batch_meta,
+    )?;
+
+    let out = ffi::mixed_attention_merge(
+        &partials,
+        args.state.outlier.values.rotation_array(),
+        args.state.regular.values.rotation_array(),
+        sinks_arr,
+        &params,
+        vdim_out,
+        vdim_reg,
+        args.q_heads,
+        n_rows,
+        total_blocks,
+        args.queries_split.dtype_raw(),
+    )?;
+    Ok(out.reshape(&[batch as i32, args.q_heads as i32, 1, args.value_dim as i32]))
 }
 
 #[cfg(test)]

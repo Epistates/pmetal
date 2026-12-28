@@ -738,6 +738,16 @@ impl KVCache {
         self.layer_caches.get(layer_idx)?.key_buffer()
     }
 
+    /// Borrow a layer's affine-quantized storage when the cache is affine.
+    pub(super) fn quantized_layer(&self, layer_idx: usize) -> Option<&AffineLayer> {
+        self.quantized_layers.as_ref()?.get(layer_idx)
+    }
+
+    /// Borrow a layer's TurboQuant storage when the cache is TurboQuant.
+    pub(super) fn turboquant_layer(&self, layer_idx: usize) -> Option<&TurboLayer> {
+        self.turboquant_layers.as_ref()?.get(layer_idx)
+    }
+
     /// The absolute position of this layer's next token, for RoPE.
     ///
     /// **Per layer, and read before that layer's own

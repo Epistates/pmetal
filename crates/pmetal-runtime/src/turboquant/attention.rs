@@ -71,7 +71,7 @@ pub(super) struct Visibility<'a> {
 /// The first cold token and the first dense token a step attends to, given
 /// that the sequence is `sinks`, then `cold`, then the ring, and that
 /// everything before absolute position `first_token` is masked.
-fn first_visible(
+pub fn first_visible(
     first_token: usize,
     sink_len: usize,
     cold_len: usize,
@@ -403,6 +403,15 @@ pub struct BatchedDecodeArgs<'a> {
 /// `batch_meta [B, 6] i32`, emitting neutral `(-INFINITY, 0, 0)` partials for
 /// any block where a row's `t_begin >= t_end`.
 pub fn batched_decode_attention(args: &BatchedDecodeArgs<'_>) -> RuntimeResult<InlineArray> {
+    batched_decode_attention_with_key_scale(args, None)
+}
+
+/// [`batched_decode_attention`] with optional per-KV-row channel equalization
+/// scales (`[B * kv_heads, dim]` f32) applied to queries before rotation.
+pub fn batched_decode_attention_with_key_scale(
+    args: &BatchedDecodeArgs<'_>,
+    key_scale: Option<&InlineArray>,
+) -> RuntimeResult<InlineArray> {
     let batch = args.batch_rows.len();
     if batch == 0 {
         return Ok(InlineArray::zeros(
@@ -435,10 +444,16 @@ pub fn batched_decode_attention(args: &BatchedDecodeArgs<'_>) -> RuntimeResult<I
     let plan = plan_blocks(max_cold, max_dense, n_kv_rows);
     let total_blocks = plan.total_blocks.max(1);
 
-    let q_rows = args
-        .queries
-        .reshape(&[n_rows as i32, args.dim as i32]);
-    let q_rot = args.keys.rotate(&q_rows);
+    let q_rows = args.queries.reshape(&[n_rows as i32, args.dim as i32]);
+    let q_cold = match key_scale {
+        Some(scale) => q_rows
+            .as_dtype(Dtype::Float32.as_i32())
+            .reshape(&[n_kv_rows as i32, groups as i32, args.dim as i32])
+            .multiply(&scale.expand_dims(1))
+            .reshape(&[n_rows as i32, args.dim as i32]),
+        None => q_rows.clone(),
+    };
+    let q_rot = args.keys.rotate(&q_cold);
     let batch_meta = TurboQuantBatchRow::pack(args.batch_rows);
 
     let mut params = [0i32; param::COUNT];
