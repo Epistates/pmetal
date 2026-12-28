@@ -164,24 +164,16 @@ const VISION_WRAPPER: &str =
 const AUDIO_MODEL: &str = "it is a speech or audio model, not a text decoder";
 
 /// Every family declined by name. Where a refused type is spelled like a
-/// supported one (`qwen2_moe` beside `qwen2`, `deepseek_v4` beside
+/// supported one (`qwen2_moe` beside `qwen2`, `deepseek` beside
 /// `deepseek_v3`) it stays here so a rename of either side cannot quietly
 /// route it to the neighbour: the tests hold the two tables disjoint.
 const REFUSALS: &[Refusal] = &[
-    // Qwen: audio/omni and Qwen2-MoE beside the supported Qwen 2/2.5-VL/3/3-VL/3.5 decoders.
+    // Qwen: standalone speech and Qwen2-MoE beside the supported Qwen 2/2.5-VL/3/3-VL/3.5/Omni decoders.
     Refusal {
         family: "Qwen Omni and speech",
         reason: "it is a multimodal speech and audio model; pmetal runs the Qwen text decoders only",
-        model_types: &[
-            "qwen2_audio",
-            "qwen2_5_omni",
-            "qwen3_omni_moe",
-            "qwen3_asr",
-            "qwen3_tts",
-            "fish_qwen3_omni",
-        ],
+        model_types: &["qwen3_asr", "qwen3_tts"],
         classes: &[
-            "qwen3omnimoeforconditionalgeneration",
             "qwen3asrforconditionalgeneration",
             "qwen3ttsforconditionalgeneration",
         ],
@@ -206,17 +198,12 @@ const REFUSALS: &[Refusal] = &[
         model_types: &["memt_qwen3_5_moe"],
         classes: &["memtqwen3_5moeforcausallm"],
     },
-    // Mistral.
+    // Mistral / OCR.
     Refusal {
-        family: "Mistral 4",
-        reason: "it is the Mistral 4 multimodal wrapper using a sparse indexer that is not \
-                 implemented",
-        model_types: &["mistral4", "mistral_large4"],
-        classes: &[
-            "mistral4forcausallm",
-            "mistrallarge4forconditionalgeneration",
-            "lightonocrforconditionalgeneration",
-        ],
+        family: "LightOnOCR",
+        reason: VISION_WRAPPER,
+        model_types: &[],
+        classes: &["lightonocrforconditionalgeneration"],
     },
     Refusal {
         family: "LLaVA",
@@ -238,22 +225,6 @@ const REFUSALS: &[Refusal] = &[
         ],
     },
     // DeepSeek.
-    Refusal {
-        family: "DeepSeek V4 / V4.1",
-        reason: "its attention and expert routing differ from DeepSeek V3 and are not \
-                 implemented",
-        model_types: &[
-            "deepseek_v4",
-            "deepseek_v41",
-            "deepseek_v41_text",
-            "memt_deepseek_v4",
-        ],
-        classes: &[
-            "deepseekv4forcausallm",
-            "deepseekv41forcausallm",
-            "memtdeepseekv4forcausallm",
-        ],
-    },
     Refusal {
         family: "DeepSeek V1",
         reason: "the first-generation DeepSeek MoE uses plain multi-head attention, not the \
@@ -306,25 +277,6 @@ const REFUSALS: &[Refusal] = &[
             "glm4vmoeforconditionalgeneration",
             "glmocrforconditionalgeneration",
         ],
-    },
-    // Kimi.
-    Refusal {
-        family: "Kimi K2.5 / K3",
-        reason: "its checkpoints are a vision-language wrapper or a trillion-parameter \
-                 mixture-of-experts that pmetal has not validated; it is not wired up",
-        model_types: &["kimi_k25", "kimi_k3", "kimi_k31", "kimi_vl"],
-        classes: &[
-            "kimik25forconditionalgeneration",
-            "kimik3forconditionalgeneration",
-            "kimik31forconditionalgeneration",
-            "kimivlforconditionalgeneration",
-        ],
-    },
-    Refusal {
-        family: "Kimi Linear",
-        reason: "its Kimi Delta Attention linear-attention layers are not implemented",
-        model_types: &["kimi_linear"],
-        classes: &["kimilinearforcausallm"],
     },
     // MiniMax.
     Refusal {
@@ -1039,11 +991,15 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
             "qwen2_vl_text",
             "qwen2_5_vl",
             "qwen2_5_vl_text",
+            "qwen2_5_omni",
+            "qwen2_audio",
         ],
         classes: &[
             "qwen2forcausallm",
             "qwen2vlforconditionalgeneration",
             "qwen2_5_vlforconditionalgeneration",
+            "qwen2_5omniforconditionalgeneration",
+            "qwen2audioforconditionalgeneration",
         ],
         keeps_quantized_packed: true,
         supports_moe_offload: false,
@@ -1070,8 +1026,18 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
         id: "Qwen3MoE",
         display_name: "Qwen 3 MoE",
         profile_family: "Qwen 3 MoE",
-        model_types: &["qwen3_moe", "qwen3moe", "qwen3_vl_moe", "qwen3_vl_moe_text"],
-        classes: &["qwen3moeforcausallm", "qwen3vlmoeforconditionalgeneration"],
+        model_types: &[
+            "qwen3_moe",
+            "qwen3moe",
+            "qwen3_vl_moe",
+            "qwen3_vl_moe_text",
+            "qwen3_omni_moe",
+        ],
+        classes: &[
+            "qwen3moeforcausallm",
+            "qwen3vlmoeforconditionalgeneration",
+            "qwen3omnimoeforconditionalgeneration",
+        ],
         keeps_quantized_packed: true,
         supports_moe_offload: true,
         supports_vision: true,
@@ -1190,8 +1156,10 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
             "deepseek2",
             // GLM-5 DSA shares DeepSeek-V3 MLA + Lightning Indexer + group-routed MoE.
             "glm_moe_dsa",
-            // Kimi K2 text uses DeepSeek-V3 MLA + MoE trunk.
+            // Kimi K2 / K2.5 / VL use DeepSeek-V3 MLA + MoE trunk.
             "kimi_k2",
+            "kimi_k25",
+            "kimi_vl",
         ],
         classes: &[
             "deepseekv2forcausallm",
@@ -1199,10 +1167,12 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
             "deepseekv32forcausallm",
             "glmmoedsaforcausallm",
             "kimik2forcausallm",
+            "kimik25forconditionalgeneration",
+            "kimivlforconditionalgeneration",
         ],
         keeps_quantized_packed: true,
         supports_moe_offload: true,
-        supports_vision: false,
+        supports_vision: true,
         supports_lora: true,
         capabilities: ArchitectureCapabilities::causal_llm().with_moe(true),
     },
@@ -1273,6 +1243,7 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
             "qwen3_6_moe_text",
             "fish_omni",
             "fish_omni_text",
+            "fish_qwen3_omni",
         ],
         classes: &[
             "qwen3nextforcausallm",
@@ -1286,6 +1257,7 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
             "qwen3_6moeforconditionalgeneration",
             "qwen3_6moeforcausallm",
             "fishomnimodel",
+            "fishqwen3omniforconditionalgeneration",
         ],
         keeps_quantized_packed: true,
         supports_moe_offload: true,
@@ -1538,7 +1510,7 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
         ],
         keeps_quantized_packed: true,
         supports_moe_offload: true,
-        supports_vision: false,
+        supports_vision: true,
         supports_lora: true,
         capabilities: ArchitectureCapabilities::causal_llm()
             .with_moe(true)
@@ -1557,6 +1529,61 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
         capabilities: ArchitectureCapabilities::causal_llm()
             .with_moe(true)
             .with_reasoning_effort(true),
+    },
+    ArchitectureSpec {
+        id: "DeepSeekV4",
+        display_name: "DeepSeek V4 / V4.1",
+        profile_family: "DeepSeek",
+        model_types: &[
+            "deepseek_v4",
+            "deepseek_v41",
+            "deepseek_v41_text",
+            "memt_deepseek_v4",
+        ],
+        classes: &[
+            "deepseekv4forcausallm",
+            "deepseekv41forcausallm",
+            "memtdeepseekv4forcausallm",
+        ],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: false,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm()
+            .with_moe(true)
+            .with_ple(true)
+            .with_mtp(true),
+    },
+    ArchitectureSpec {
+        id: "KimiLinear",
+        display_name: "Kimi Linear / K3",
+        profile_family: "Kimi",
+        model_types: &["kimi_linear", "kimi_k3", "kimi_k31"],
+        classes: &[
+            "kimilinearforcausallm",
+            "kimik3forconditionalgeneration",
+            "kimik31forconditionalgeneration",
+        ],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: true,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_moe(true),
+    },
+    ArchitectureSpec {
+        id: "Mistral4",
+        display_name: "Mistral 4",
+        profile_family: "Mistral",
+        model_types: &["mistral4", "mistral_large4"],
+        classes: &[
+            "mistral4forcausallm",
+            "mistrallarge4forconditionalgeneration",
+        ],
+        keeps_quantized_packed: true,
+        supports_moe_offload: true,
+        supports_vision: true,
+        supports_lora: true,
+        capabilities: ArchitectureCapabilities::causal_llm().with_moe(true),
     },
 ];
 
@@ -1653,12 +1680,42 @@ mod tests {
     fn a_refusal_names_its_family_by_type_or_by_class() {
         let by_type = unsupported_family("llava", &[]).expect("refused");
         assert_eq!(by_type.family, "LLaVA");
-        let by_class = unsupported_family("a_custom_type", &["DeepseekV41ForCausalLM".to_string()])
-            .expect("refused");
-        assert_eq!(by_class.family, "DeepSeek V4 / V4.1");
+        let by_class = unsupported_family(
+            "a_custom_type",
+            &["LightOnOCRForConditionalGeneration".to_string()],
+        )
+        .expect("refused");
+        assert_eq!(by_class.family, "LightOnOCR");
+        let glm5 = unsupported_family(
+            "a_custom_type",
+            &["Glm5NextForConditionalGeneration".to_string()],
+        )
+        .expect("refused");
+        assert_eq!(glm5.family, "GLM-5");
         assert!(unsupported_family("llama", &["LlamaForCausalLM".to_string()]).is_none());
         // Supported aliases no longer appear in REFUSALS.
-        for supported in ["kimi_k2", "mistral3", "ministral", "ministral3", "pixtral"] {
+        for supported in [
+            "kimi_k2",
+            "kimi_k25",
+            "kimi_k3",
+            "kimi_k31",
+            "kimi_vl",
+            "kimi_linear",
+            "deepseek_v4",
+            "deepseek_v41",
+            "deepseek_v41_text",
+            "memt_deepseek_v4",
+            "mistral3",
+            "mistral4",
+            "mistral_large4",
+            "ministral",
+            "ministral3",
+            "pixtral",
+            "qwen2_audio",
+            "qwen2_5_omni",
+            "qwen3_omni_moe",
+            "fish_qwen3_omni",
+        ] {
             assert!(
                 unsupported_family(supported, &[]).is_none(),
                 "{supported} should be supported"
@@ -1666,10 +1723,10 @@ mod tests {
         }
         // A refused type wins over a supported-looking class.
         assert_eq!(
-            unsupported_family("kimi_k25", &["DeepseekV3ForCausalLM".to_string()])
+            unsupported_family("glm5_next", &["DeepseekV3ForCausalLM".to_string()])
                 .expect("refused")
                 .family,
-            "Kimi K2.5 / K3"
+            "GLM-5"
         );
     }
 
@@ -1696,8 +1753,11 @@ mod tests {
             ("lfm3_vl", "LFM2 / LFM3 multimodal"),
             ("lfm3_omni", "LFM2 / LFM3 multimodal"),
             ("lfm3_audio", "LFM2 / LFM3 multimodal"),
-            ("kimi_k31", "Kimi K2.5 / K3"),
-            ("mistral_large4", "Mistral 4"),
+            ("glm5_next", "GLM-5"),
+            ("gemma3n", "Gemma 3n"),
+            ("deepseek_vl", "DeepSeek vision-language"),
+            ("voxtral", "Voxtral"),
+            ("minimax_m2", "MiniMax-M2"),
             ("granite_docling", "Granite vision"),
             ("granite_docling_text", "Granite vision"),
             ("bailing_moe_v3_vl", "Ling / Ring (Bailing)"),
@@ -1803,9 +1863,9 @@ mod tests {
             }
         }
 
-        // Exactly 33 architectures and 17 MoE-offloadable architectures.
-        assert_eq!(ARCHITECTURE_REGISTRY.len(), 33);
-        assert_eq!(moe_offload_primary_types().count(), 17);
+        // Exactly 36 architectures and 20 MoE-offloadable architectures.
+        assert_eq!(ARCHITECTURE_REGISTRY.len(), 36);
+        assert_eq!(moe_offload_primary_types().count(), 20);
     }
 
     #[test]
@@ -1903,9 +1963,177 @@ mod tests {
                 "{mt} must still be refused for causal-LLM routing"
             );
         }
-        assert!(declined_family(&json!({ "model_type": "mistral4" })).is_some());
+        assert!(declined_family(&json!({ "model_type": "mistral4" })).is_none());
         assert!(declined_family(&json!({ "model_type": "mistral3" })).is_none());
         assert!(declined_family(&json!({ "model_type": "kimi_k2" })).is_none());
+        assert!(declined_family(&json!({ "model_type": "kimi_k25" })).is_none());
+        assert!(declined_family(&json!({ "model_type": "kimi_linear" })).is_none());
+        assert!(declined_family(&json!({ "model_type": "deepseek_v4" })).is_none());
+        assert!(declined_family(&json!({ "model_type": "qwen3_omni_moe" })).is_none());
         assert!(declined_family(&json!({ "model_type": "fish_omni" })).is_none());
+        assert!(declined_family(&json!({ "model_type": "fish_qwen3_omni" })).is_none());
+        for refused in [
+            "glm5_next",
+            "gemma3n",
+            "deepseek_vl",
+            "voxtral",
+            "minimax_m2",
+        ] {
+            assert!(
+                declined_family(&json!({ "model_type": refused })).is_some(),
+                "{refused} must remain declined"
+            );
+        }
+        assert!(
+            declined_family(&json!({
+                "model_type": "custom_ocr",
+                "architectures": ["LightOnOCRForConditionalGeneration"]
+            }))
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn wave_e_families_are_registered_and_lightonocr_remains_refused() {
+        for (mt, class, expected_id, expect_vision, expect_moe_offload) in [
+            (
+                "qwen2_5_omni",
+                "Qwen2_5OmniForConditionalGeneration",
+                "Qwen2",
+                true,
+                false,
+            ),
+            (
+                "qwen2_audio",
+                "Qwen2AudioForConditionalGeneration",
+                "Qwen2",
+                true,
+                false,
+            ),
+            (
+                "qwen3_omni_moe",
+                "Qwen3OmniMoeForConditionalGeneration",
+                "Qwen3MoE",
+                true,
+                true,
+            ),
+            (
+                "fish_qwen3_omni",
+                "FishQwen3OmniForConditionalGeneration",
+                "Qwen3Next",
+                true,
+                true,
+            ),
+            (
+                "kimi_k25",
+                "KimiK25ForConditionalGeneration",
+                "DeepSeek",
+                true,
+                true,
+            ),
+            (
+                "kimi_vl",
+                "KimiVlForConditionalGeneration",
+                "DeepSeek",
+                true,
+                true,
+            ),
+            (
+                "deepseek_v4",
+                "DeepseekV4ForCausalLM",
+                "DeepSeekV4",
+                false,
+                true,
+            ),
+            (
+                "deepseek_v41",
+                "DeepseekV41ForCausalLM",
+                "DeepSeekV4",
+                false,
+                true,
+            ),
+            (
+                "deepseek_v41_text",
+                "DeepseekV41ForCausalLM",
+                "DeepSeekV4",
+                false,
+                true,
+            ),
+            (
+                "memt_deepseek_v4",
+                "MemtDeepseekV4ForCausalLM",
+                "DeepSeekV4",
+                false,
+                true,
+            ),
+            (
+                "kimi_linear",
+                "KimiLinearForCausalLM",
+                "KimiLinear",
+                true,
+                true,
+            ),
+            (
+                "kimi_k3",
+                "KimiK3ForConditionalGeneration",
+                "KimiLinear",
+                true,
+                true,
+            ),
+            (
+                "kimi_k31",
+                "KimiK31ForConditionalGeneration",
+                "KimiLinear",
+                true,
+                true,
+            ),
+            ("mistral4", "Mistral4ForCausalLM", "Mistral4", true, true),
+            (
+                "mistral_large4",
+                "MistralLarge4ForConditionalGeneration",
+                "Mistral4",
+                true,
+                true,
+            ),
+        ] {
+            let spec = architecture_spec_for_model_type(mt)
+                .unwrap_or_else(|| panic!("{mt} must be registered"));
+            assert_eq!(spec.id, expected_id, "model_type={mt}");
+            assert_eq!(spec.supports_vision, expect_vision, "model_type={mt}");
+            assert_eq!(
+                spec.supports_moe_offload, expect_moe_offload,
+                "model_type={mt}"
+            );
+            assert_eq!(
+                architecture_spec_for_class(class).map(|s| s.id),
+                Some(expected_id),
+                "class={class}"
+            );
+            assert!(unsupported_family(mt, &[]).is_none(), "model_type={mt}");
+            assert!(
+                unsupported_family("", &[class.to_string()]).is_none(),
+                "class={class}"
+            );
+        }
+
+        let ds4 = architecture_spec_by_id("DeepSeekV4").unwrap();
+        assert!(ds4.capabilities.moe);
+        assert!(ds4.capabilities.ple);
+        assert!(ds4.capabilities.mtp);
+        assert!(
+            architecture_spec_by_id("MiniMaxM3")
+                .unwrap()
+                .supports_vision
+        );
+        assert!(architecture_spec_by_id("DeepSeek").unwrap().supports_vision);
+        assert!(architecture_spec_by_id("Qwen3MoE").unwrap().supports_vision);
+
+        let ocr = unsupported_family(
+            "custom",
+            &["LightOnOCRForConditionalGeneration".to_string()],
+        )
+        .expect("LightOnOCR must stay refused");
+        assert_eq!(ocr.family, "LightOnOCR");
+        assert!(architecture_spec_for_class("LightOnOCRForConditionalGeneration").is_none());
     }
 }

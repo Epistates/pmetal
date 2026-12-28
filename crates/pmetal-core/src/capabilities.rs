@@ -1227,22 +1227,32 @@ pub fn inspect_model_id(id: &str) -> ModelProfile {
     let lower = trimmed.to_ascii_lowercase();
     let refused_hint = {
         let normalized = lower.replace(['-', '/'], "_");
-        crate::model_type::refused_model_types()
-            .find(|(_, mt)| {
+        let tokens: Vec<&str> = normalized.split('_').collect();
+        let matches_tokens = |mt: &str| {
+            tokens
+                .windows(mt.split('_').count())
+                .any(|w| w.iter().copied().eq(mt.split('_')))
+        };
+        let best_refused = crate::model_type::refused_model_types()
+            .map(|(_, mt)| mt)
+            .filter(|mt| {
                 // Skip short generic tokens (`t5`, `qwen`, `bart`, ...) that
                 // commonly appear as substrings of unrelated supported IDs.
                 mt.len() >= 6
                     && !crate::model_type::is_supported_non_llm(mt, &[])
-                    && normalized
-                        .split('_')
-                        .collect::<Vec<_>>()
-                        .windows(mt.split('_').count())
-                        .any(|w| {
-                            let mut parts = mt.split('_');
-                            w.iter().all(|seg| parts.next() == Some(*seg))
-                        })
+                    && matches_tokens(mt)
             })
-            .map(|(_, mt)| mt)
+            .max_by_key(|mt| (mt.split('_').count(), mt.len()));
+        best_refused.filter(|r_mt| {
+            let r_key = (r_mt.split('_').count(), r_mt.len());
+            // Do not let a shorter refused prefix (`deepseek`, `minimax`,
+            // `nemotron`) shadow a more specific supported alias (`deepseek_v4`,
+            // `minimax_m3`, `nemotron_h`).
+            !crate::model_type::ARCHITECTURE_REGISTRY
+                .iter()
+                .flat_map(|spec| spec.model_types.iter().copied())
+                .any(|s_mt| (s_mt.split('_').count(), s_mt.len()) > r_key && matches_tokens(s_mt))
+        })
     };
     if let Some(hint) = refused_hint
         && let Some(refused) = declined_family(&serde_json::json!({ "model_type": hint }))
@@ -2221,8 +2231,87 @@ mod tests {
         assert_eq!(qe.category, ModelCategory::Embedding);
         assert_eq!(qe.architecture.as_deref(), Some("qwen3_embedding"));
 
-        let refused = inspect_model_id("deepseek-ai/deepseek_v4-preview");
-        assert_eq!(refused.category, ModelCategory::Refused);
+        // Still-refused families remain rejected by `inspect_model_id`.
+        for id in [
+            "zai-org/glm5_next-preview",
+            "google/gemma3n-e4b",
+            "deepseek-ai/deepseek_vl-7b",
+            "mistralai/voxtral-small",
+            "MiniMaxAI/minimax_m2-preview",
+        ] {
+            let refused = inspect_model_id(id);
+            assert_eq!(
+                refused.category,
+                ModelCategory::Refused,
+                "{id} must remain refused"
+            );
+        }
+
+        // Newly-supported families are no longer refused by `inspect_model_id`.
+        for id in [
+            "deepseek-ai/deepseek_v4-preview",
+            "moonshotai/kimi_k25",
+            "moonshotai/kimi_linear",
+            "mistralai/mistral4",
+            "Qwen/qwen3_omni_moe",
+        ] {
+            let profile = inspect_model_id(id);
+            assert_ne!(
+                profile.category,
+                ModelCategory::Refused,
+                "{id} must not be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn newly_supported_wave_e_families_resolve_cleanly_in_dir_inspection() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (mt, expected_family, expect_moe) in [
+            ("deepseek_v4", "DeepSeek", true),
+            ("deepseek_v41", "DeepSeek", true),
+            ("kimi_linear", "Kimi", true),
+            ("kimi_k3", "Kimi", true),
+            ("kimi_k25", "DeepSeek", true),
+            ("mistral4", "Mistral", true),
+            ("qwen2_5_omni", "Qwen 2 / 2.5", false),
+            ("qwen2_audio", "Qwen 2 / 2.5", false),
+            ("qwen3_omni_moe", "Qwen 3 MoE", true),
+            ("fish_qwen3_omni", "Qwen 3.5 / 3.6", false),
+        ] {
+            std::fs::write(
+                tmp.path().join("config.json"),
+                serde_json::json!({ "model_type": mt }).to_string(),
+            )
+            .unwrap();
+            let profile = inspect_model_dir(tmp.path(), false, Some("SafeTensors"), false, None);
+            assert_ne!(
+                profile.category,
+                ModelCategory::Refused,
+                "{mt} must not be refused"
+            );
+            assert_ne!(
+                profile.category,
+                ModelCategory::Unknown,
+                "{mt} must resolve cleanly"
+            );
+            assert_eq!(profile.family, expected_family, "model_type={mt}");
+            assert_eq!(profile.capabilities.moe, expect_moe, "model_type={mt}");
+        }
+
+        // LightOnOCR remains refused.
+        std::fs::write(
+            tmp.path().join("config.json"),
+            serde_json::json!({
+                "model_type": "custom_ocr",
+                "architectures": ["LightOnOCRForConditionalGeneration"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ocr = inspect_model_dir(tmp.path(), false, Some("SafeTensors"), false, None);
+        assert_eq!(ocr.category, ModelCategory::Refused);
+        assert_eq!(ocr.family, "LightOnOCR");
     }
 
     #[test]
