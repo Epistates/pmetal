@@ -15,8 +15,9 @@ use pmetal_lora::TrainableModel;
 use pmetal_models::dispatcher::CceLoss;
 use pmetal_runtime::compat::{Array, Dtype, Exception, FlattenedModuleParam, nn, transforms};
 use pmetal_runtime::nn::with_training_mode;
-use pmetal_runtime::training::{CrossEntropy, global_grad_norm_of};
+use pmetal_runtime::training::CrossEntropy;
 
+use super::compile::CompiledStepOps;
 use super::source::BatchView;
 use crate::Result;
 
@@ -123,10 +124,14 @@ enum ForwardKind<'a> {
     Packed {
         mask: Option<Array>,
         positions: &'a Array,
+        cu_seqlens: Option<&'a [i32]>,
     },
 }
 
-fn inputs(batch: BatchView<'_>) -> std::result::Result<Inputs<'_>, Exception> {
+fn inputs(
+    batch: BatchView<'_>,
+    use_varlen_packed: bool,
+) -> std::result::Result<Inputs<'_>, Exception> {
     Ok(match batch {
         BatchView::Padded(b) => Inputs {
             input_ids: b.input_ids.clone(),
@@ -136,11 +141,14 @@ fn inputs(batch: BatchView<'_>) -> std::result::Result<Inputs<'_>, Exception> {
                 None => ForwardKind::Text,
             },
         },
-        BatchView::Packed(p) => packed_inputs(p)?,
+        BatchView::Packed(p) => packed_inputs(p, use_varlen_packed)?,
     })
 }
 
-fn packed_inputs(p: &PackedTrainingBatch) -> std::result::Result<Inputs<'_>, Exception> {
+fn packed_inputs(
+    p: &PackedTrainingBatch,
+    use_varlen_packed: bool,
+) -> std::result::Result<Inputs<'_>, Exception> {
     let total = i32::try_from(p.total_tokens).map_err(|_| {
         Exception::custom(format!(
             "packed batch total_tokens {} exceeds i32::MAX",
@@ -148,24 +156,27 @@ fn packed_inputs(p: &PackedTrainingBatch) -> std::result::Result<Inputs<'_>, Exc
         ))
     })?;
     // Validate compact `cu_seqlens` segment boundaries fail-closed before
-    // building the device-side mask (never materializing an O(T²) host mask).
-    // Note: full model-layer dispatch directly into
-    // `pmetal_runtime::varlen_sdpa_kernel::varlen_sdpa_trainable` requires
-    // threading `cu_seqlens` through `TrainableModel::forward_with_positions`;
-    // until architectures accept `cu_seqlens` directly, multi-sequence batches
-    // construct their block-diagonal mask on-device via `PackedSegmentRanges`.
+    // dispatching either varlen packed SDPA or a device-side block-diagonal
+    // mask (never materializing an O(T²) host mask).
     pmetal_runtime::varlen_sdpa_kernel::validate_cu_seqlens(&p.cu_seqlens_raw, total)?;
     let segments = p.segment_ranges();
-    // Only a batch that combines sequences needs the block-diagonal mask; a
-    // single sequence takes the model's causal path.
-    let mask = if segments.num_sequences > 1 {
-        Some(
-            segments
-                .build_device_attention_mask()?
-                .reshape(&[1, 1, total, total]),
+    // Only a batch that combines sequences needs cross-sequence isolation; a
+    // single sequence takes the model's causal path. When the model honors
+    // thread-local `cu_seqlens` via `with_packed_cu_seqlens`, omit the dense
+    // O(T²) mask entirely and isolate segments per-chunk in `fused_sdpa`.
+    let (mask, cu_seqlens) = if use_varlen_packed && segments.num_sequences > 1 {
+        (None, Some(p.cu_seqlens_raw.as_slice()))
+    } else if segments.num_sequences > 1 {
+        (
+            Some(
+                segments
+                    .build_device_attention_mask()?
+                    .reshape(&[1, 1, total, total]),
+            ),
+            None,
         )
     } else {
-        None
+        (None, None)
     };
     Ok(Inputs {
         input_ids: p.input_ids.reshape(&[1, total]),
@@ -173,22 +184,29 @@ fn packed_inputs(p: &PackedTrainingBatch) -> std::result::Result<Inputs<'_>, Exc
         forward: ForwardKind::Packed {
             mask,
             positions: &p.position_ids,
+            cu_seqlens,
         },
     })
 }
 
 /// The loss and gradients of one micro-batch, in training mode, with NEFTune
 /// noise when the spec asks for it.
+///
+/// When `model.supports_varlen_packed_sdpa()` and the batch packs multiple
+/// sequences, wraps `pmetal_runtime::nn::with_packed_cu_seqlens` **outside**
+/// `loss_and_grad_fn` so gradient-checkpointing recomputation during backward
+/// still enforces strict cross-sequence isolation.
 pub(crate) fn loss_and_grads<M: TrainableModel>(
     model: &mut M,
     batch: BatchView<'_>,
     spec: &LossSpec,
 ) -> Result<MicroOutput> {
+    let use_varlen_packed = model.supports_varlen_packed_sdpa();
     let Inputs {
         input_ids,
         labels,
         forward,
-    } = inputs(batch)?;
+    } = inputs(batch, use_varlen_packed)?;
     if input_ids.dim(1) < 2 {
         return Ok(MicroOutput {
             loss_sum: Array::from_f32(0.0),
@@ -200,8 +218,12 @@ pub(crate) fn loss_and_grads<M: TrainableModel>(
     let ce = spec.cross_entropy();
     let cce = spec.cce_loss();
     let use_cce = spec.cut_cross_entropy;
-    let loss_count = count.clone();
+    let packed_cu_seqlens: Option<&[i32]> = match &forward {
+        ForwardKind::Packed { cu_seqlens, .. } => *cu_seqlens,
+        _ => None,
+    };
 
+    let loss_count = count.clone();
     let loss_fn = |model: &mut M,
                    (input_ids, labels): (&Array, &Array)|
      -> std::result::Result<Array, Exception> {
@@ -224,9 +246,9 @@ pub(crate) fn loss_and_grads<M: TrainableModel>(
             }
             let hidden = match &forward {
                 ForwardKind::Text => model.forward_hidden(input_ids, None),
-                ForwardKind::Packed { mask, positions } => {
-                    model.forward_hidden_with_positions(input_ids, mask.as_ref(), positions)
-                }
+                ForwardKind::Packed {
+                    mask, positions, ..
+                } => model.forward_hidden_with_positions(input_ids, mask.as_ref(), positions),
                 ForwardKind::Images(_) => unreachable!("handled above"),
             };
             // The head's loss is a mean; times the count it is the sum. When
@@ -238,9 +260,9 @@ pub(crate) fn loss_and_grads<M: TrainableModel>(
         let logits = match &forward {
             ForwardKind::Text => model.forward(input_ids, None),
             ForwardKind::Images(pixels) => model.forward_with_images(input_ids, None, Some(pixels)),
-            ForwardKind::Packed { mask, positions } => {
-                model.forward_with_positions(input_ids, mask.as_ref(), positions)
-            }
+            ForwardKind::Packed {
+                mask, positions, ..
+            } => model.forward_with_positions(input_ids, mask.as_ref(), positions),
         }
         .map_err(to_exception)?;
         let seq_len = logits.dim(1);
@@ -256,7 +278,15 @@ pub(crate) fn loss_and_grads<M: TrainableModel>(
         .neftune_alpha
         .is_some_and(|alpha| model.set_neftune_alpha(Some(alpha)));
     let mut loss_and_grad_fn = nn::value_and_grad(loss_fn);
-    let result = with_training_mode(|| loss_and_grad_fn(model, (&input_ids, &labels)));
+    // CRITICAL: wrap `with_packed_cu_seqlens` OUTSIDE `loss_and_grad_fn` so
+    // gradient-checkpointing recomputation during backward still enforces
+    // strict packed sequence isolation.
+    let result = with_training_mode(|| match packed_cu_seqlens {
+        Some(cu) => pmetal_runtime::nn::with_packed_cu_seqlens(cu, || {
+            loss_and_grad_fn(model, (&input_ids, &labels))
+        }),
+        None => loss_and_grad_fn(model, (&input_ids, &labels)),
+    });
     if noised {
         model.set_neftune_alpha(None);
     }
@@ -295,12 +325,29 @@ impl GradAccumulator {
 
     /// Fold in a micro-batch. The sums are f32 whatever the gradients' dtype.
     pub(crate) fn add(&mut self, out: MicroOutput) {
+        self.add_with_compiled(out, None);
+    }
+
+    /// Fold in a micro-batch, using Level 1 `CompiledStepOps::accum_add` when
+    /// available (with clean eager fallback on any error).
+    pub(crate) fn add_with_compiled(
+        &mut self,
+        out: MicroOutput,
+        mut compiled: Option<&mut CompiledStepOps>,
+    ) {
         let f32_ = Dtype::Float32.as_i32();
         match (&mut self.grads, &mut self.loss_sum, &mut self.count) {
             (Some(grads), Some(loss_sum), Some(count)) => {
                 for (key, grad) in out.grads {
                     match grads.get_mut(&key) {
-                        Some(held) => *held = held.add(&grad),
+                        Some(held) => {
+                            *held = match compiled.as_deref_mut() {
+                                Some(ops) => ops
+                                    .accum_add(held, &grad)
+                                    .unwrap_or_else(|_| held.add(&grad.as_dtype(f32_))),
+                                None => held.add(&grad),
+                            };
+                        }
                         None => {
                             grads.insert(key, grad.as_dtype(f32_));
                         }
@@ -335,31 +382,87 @@ impl GradAccumulator {
         Ok(())
     }
 
+    /// Take the raw accumulated `(grads, loss_sum, count)` and reset.
+    pub(crate) fn take_raw(&mut self) -> Option<(FlattenedModuleParam, Array, Array)> {
+        let grads = self.grads.take()?;
+        let loss_sum = self.loss_sum.take()?;
+        let count = self.count.take()?;
+        self.micro_batches = 0;
+        Some((grads, loss_sum, count))
+    }
+
     /// End the step: divide by the token count and clip to `max_norm` (off
     /// at 0 or below) in one multiplication per gradient, and reset.
     pub(crate) fn finish(&mut self, max_norm: f32) -> Option<Finished> {
+        self.finish_with_compiled(max_norm, None)
+    }
+
+    /// End the step, using Level 1 `CompiledStepOps` (`sq_norm_step`,
+    /// `clip_scalars`, `scale_grad`) when available with eager fallback.
+    pub(crate) fn finish_with_compiled(
+        &mut self,
+        max_norm: f32,
+        mut compiled: Option<&mut CompiledStepOps>,
+    ) -> Option<Finished> {
         let mut grads = self.grads.take()?;
         let loss_sum = self.loss_sum.take()?;
         let count = self.count.take()?;
         self.micro_batches = 0;
 
-        let has_tokens = count.gt(&Array::from_f32(0.0));
-        let safe_count = count.maximum(&Array::from_f32(1.0));
-        let inv = pmetal_runtime::compat::ops::where_fn(
-            &has_tokens,
-            &Array::from_f32(1.0).divide(&safe_count),
-            &Array::from_f32(0.0),
-        );
-        let (scale, grad_norm) = if max_norm > 0.0 {
-            let norm_sum = global_grad_norm_of(&grads);
-            let safe_norm = norm_sum.maximum(&Array::from_f32(1e-12));
-            let clip = Array::from_f32(max_norm).divide(&safe_norm);
-            (inv.minimum(&clip), Some(norm_sum.multiply(&inv)))
+        let (inv, scale, grad_norm) = if max_norm > 0.0 {
+            let f32_ = Dtype::Float32.as_i32();
+            let norm_sq = if let Some(ops) = compiled.as_deref_mut() {
+                let mut acc = Array::from_f32(0.0);
+                for grad in grads.values() {
+                    acc = ops
+                        .sq_norm_step(&acc, grad)
+                        .unwrap_or_else(|_| acc.add(&grad.as_dtype(f32_).square().sum_all()));
+                }
+                acc
+            } else {
+                let mut acc = Array::from_f32(0.0);
+                for grad in grads.values() {
+                    acc = acc.add(&grad.as_dtype(f32_).square().sum_all());
+                }
+                acc
+            };
+            let max_norm_arr = Array::from_f32(max_norm);
+            match compiled
+                .as_deref_mut()
+                .and_then(|ops| ops.clip_scalars(&count, &norm_sq, &max_norm_arr).ok())
+            {
+                Some((inv, scale, norm)) => (inv, scale, Some(norm)),
+                None => {
+                    let has_tokens = count.gt(&Array::from_f32(0.0));
+                    let safe_count = count.maximum(&Array::from_f32(1.0));
+                    let inv = pmetal_runtime::compat::ops::where_fn(
+                        &has_tokens,
+                        &Array::from_f32(1.0).divide(&safe_count),
+                        &Array::from_f32(0.0),
+                    );
+                    let norm_sum = norm_sq.sqrt();
+                    let safe_norm = norm_sum.maximum(&Array::from_f32(1e-12));
+                    let clip = max_norm_arr.divide(&safe_norm);
+                    (inv.clone(), inv.minimum(&clip), Some(norm_sum.multiply(&inv)))
+                }
+            }
         } else {
-            (inv.clone(), None)
+            let has_tokens = count.gt(&Array::from_f32(0.0));
+            let safe_count = count.maximum(&Array::from_f32(1.0));
+            let inv = pmetal_runtime::compat::ops::where_fn(
+                &has_tokens,
+                &Array::from_f32(1.0).divide(&safe_count),
+                &Array::from_f32(0.0),
+            );
+            (inv.clone(), inv, None)
         };
         for grad in grads.values_mut() {
-            *grad = grad.multiply(&scale);
+            *grad = match compiled.as_deref_mut() {
+                Some(ops) => ops
+                    .scale_grad(grad, &scale)
+                    .unwrap_or_else(|_| grad.multiply(&scale)),
+                None => grad.multiply(&scale),
+            };
         }
         Some(Finished {
             grads,
@@ -375,15 +478,53 @@ impl GradAccumulator {
         grads: &mut FlattenedModuleParam,
         max_norm: f32,
     ) -> Option<Array> {
+        Self::clip_averaged_grads_with_compiled(grads, max_norm, None)
+    }
+
+    /// Clip an already-averaged gradient map using Level 1 `CompiledStepOps`
+    /// when available, with clean eager fallback.
+    #[cfg(any(feature = "distributed", test))]
+    pub(crate) fn clip_averaged_grads_with_compiled(
+        grads: &mut FlattenedModuleParam,
+        max_norm: f32,
+        mut compiled: Option<&mut CompiledStepOps>,
+    ) -> Option<Array> {
         if max_norm <= 0.0 {
             return None;
         }
-        let norm = global_grad_norm_of(grads);
-        let clip = Array::from_f32(max_norm)
-            .divide(&norm)
-            .minimum(&Array::from_f32(1.0));
+        let (clip, norm) = if let Some(ops) = compiled.as_deref_mut() {
+            let f32_ = Dtype::Float32.as_i32();
+            let mut norm_sq = Array::from_f32(0.0);
+            for grad in grads.values() {
+                norm_sq = ops
+                    .sq_norm_step(&norm_sq, grad)
+                    .unwrap_or_else(|_| norm_sq.add(&grad.as_dtype(f32_).square().sum_all()));
+            }
+            let one = Array::from_f32(1.0);
+            let max_norm_arr = Array::from_f32(max_norm);
+            match ops.clip_scalars(&one, &norm_sq, &max_norm_arr) {
+                Ok((_, scale, norm)) => (scale, norm),
+                Err(_) => {
+                    let norm = norm_sq.sqrt();
+                    let safe_norm = norm.maximum(&Array::from_f32(1e-12));
+                    let clip = max_norm_arr.divide(&safe_norm).minimum(&one);
+                    (clip, norm)
+                }
+            }
+        } else {
+            let norm = pmetal_runtime::training::global_grad_norm_of(grads);
+            let clip = Array::from_f32(max_norm)
+                .divide(&norm)
+                .minimum(&Array::from_f32(1.0));
+            (clip, norm)
+        };
         for grad in grads.values_mut() {
-            *grad = grad.multiply(&clip);
+            *grad = match compiled.as_deref_mut() {
+                Some(ops) => ops
+                    .scale_grad(grad, &clip)
+                    .unwrap_or_else(|_| grad.multiply(&clip)),
+                None => grad.multiply(&clip),
+            };
         }
         Some(norm)
     }
@@ -392,6 +533,12 @@ impl GradAccumulator {
 /// Dispatch trainable variable-length packed attention directly through
 /// [`pmetal_runtime::varlen_sdpa_kernel::varlen_sdpa_trainable`], avoiding
 /// dense `O(T²)` attention masks for multi-sequence packed batches.
+///
+/// For whole-model training steps whose attention layers honor thread-local
+/// `cu_seqlens` (i.e. [`TrainableModel::supports_varlen_packed_sdpa`] returns
+/// `true`), the training loop instead wraps forward+backward in
+/// [`pmetal_runtime::nn::with_packed_cu_seqlens`] outside `value_and_grad` so
+/// gradient-checkpointing recomputation stays isolated per packed sequence.
 pub fn varlen_sdpa_packed_attention(
     q: &Array,
     k: &Array,

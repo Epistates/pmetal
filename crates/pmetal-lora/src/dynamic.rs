@@ -348,6 +348,10 @@ impl TrainableModel for DynamicLoraModel {
         TrainableModel::supports_packed_positions(&self.inner)
     }
 
+    fn supports_varlen_packed_sdpa(&self) -> bool {
+        TrainableModel::supports_varlen_packed_sdpa(&self.inner)
+    }
+
     fn has_recurrent_layers(&self) -> bool {
         TrainableModel::has_recurrent_layers(&self.inner)
     }
