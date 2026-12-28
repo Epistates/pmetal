@@ -195,9 +195,7 @@ fn decode_hex(hex: &str) -> Option<[u8; 32]> {
 }
 
 fn kv_fingerprint(cfg: &KVCacheConfig) -> KvConfigFingerprint {
-    let mut norm = cfg.clone();
-    norm.max_seq_len = 0;
-    KvConfigFingerprint::from_config_with(&norm, "", None)
+    KvConfigFingerprint::from_config_with(cfg, "", None)
 }
 
 /// Unified block-paged RAM + SSD prefix cache store.
@@ -548,7 +546,7 @@ impl PagedPrefixStore {
             },
             bs,
         );
-        let mut inserted = 0usize;
+        let mut pending_blocks: Vec<([u8; 32], LayerKvList)> = Vec::new();
         for (b_idx, hash) in hashes.into_iter().enumerate() {
             if let Some((_, pk)) = self.ram_slot_for(&hash) {
                 let _ = self.pool.insert_or_touch(pk, false);
@@ -558,14 +556,22 @@ impl PagedPrefixStore {
             let layers: LayerKvList = layer_kvs
                 .iter()
                 .map(|kv| {
-                    kv.as_ref().map(|(k, v)| {
-                        let (kb, vb) = (slice_axis(k, 2, start, end), slice_axis(v, 2, start, end));
-                        kb.eval();
-                        vb.eval();
-                        (kb, vb)
-                    })
+                    kv.as_ref()
+                        .map(|(k, v)| (slice_axis(k, 2, start, end), slice_axis(v, 2, start, end)))
                 })
                 .collect();
+            pending_blocks.push((hash, layers));
+        }
+        if !pending_blocks.is_empty() {
+            // Single batched eval across all block & layer slices to avoid per-slice sync stalls.
+            let to_eval: Vec<&Array> = pending_blocks
+                .iter()
+                .flat_map(|(_, layers)| layers.iter().flatten().flat_map(|(k, v)| [k, v]))
+                .collect();
+            pmetal_runtime::compat::eval(to_eval)?;
+        }
+        let mut inserted = 0usize;
+        for (hash, layers) in pending_blocks {
             if let Some(ssd) = self.ssd.as_mut() {
                 ssd.spill(hash, &layers);
             }

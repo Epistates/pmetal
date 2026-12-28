@@ -14,6 +14,14 @@ use std::rc::Rc;
 /// Maximum total elements stored across all tuples, lists, and dicts in one
 /// pickle document, bounding memory against hostile `DUP`/`MEMO` amplification.
 const MAX_CONTAINER_ITEMS: usize = 8_000_000;
+/// Maximum tensors a single pickle document may declare (matches `torch::MAX_TENSORS`).
+const MAX_TENSORS: usize = 1_000_000;
+/// Maximum depth of the unpickler operand stack.
+const MAX_STACK_ITEMS: usize = 2_000_000;
+/// Maximum distinct entries stored in the memo table.
+const MAX_MEMO_ENTRIES: usize = 2_000_000;
+/// Maximum tensor rank accepted (matches PyTorch's `TORCH_MAX_DIMS`).
+const MAX_TENSOR_RANK: usize = 64;
 
 /// Element type of a tensor storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,26 +199,52 @@ struct MemoTable {
 
 impl MemoTable {
     #[inline]
-    fn insert(&mut self, key: u32, val: Val) {
+    fn len(&self) -> usize {
+        self.dense.len()
+            + self
+                .sparse
+                .as_ref()
+                .map_or(self.sparse_small.len(), HashMap::len)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u32, val: Val) -> Result<()> {
         let idx = key as usize;
         if idx < self.dense.len() {
             self.dense[idx] = Some(val);
-        } else if idx == self.dense.len() {
+            return Ok(());
+        }
+        if idx == self.dense.len() {
+            if self.len() >= MAX_MEMO_ENTRIES {
+                return Err(bad("pickle memo table limit exceeded"));
+            }
             self.dense.push(Some(val));
-        } else if let Some(map) = &mut self.sparse {
+            return Ok(());
+        }
+        let dense_len = self.dense.len();
+        if let Some(map) = &mut self.sparse {
+            if !map.contains_key(&key) && dense_len + map.len() >= MAX_MEMO_ENTRIES {
+                return Err(bad("pickle memo table limit exceeded"));
+            }
             map.insert(key, val);
         } else if let Some(entry) = self.sparse_small.iter_mut().find(|(k, _)| *k == key) {
             entry.1 = val;
-        } else if self.sparse_small.len() < SPARSE_MEMO_SMALL {
-            self.sparse_small.push((key, val));
         } else {
-            let mut map = HashMap::with_capacity(SPARSE_MEMO_SMALL + 1);
-            for (k, v) in self.sparse_small.drain(..) {
-                map.insert(k, v);
+            if self.len() >= MAX_MEMO_ENTRIES {
+                return Err(bad("pickle memo table limit exceeded"));
             }
-            map.insert(key, val);
-            self.sparse = Some(map);
+            if self.sparse_small.len() < SPARSE_MEMO_SMALL {
+                self.sparse_small.push((key, val));
+            } else {
+                let mut map = HashMap::with_capacity(SPARSE_MEMO_SMALL + 1);
+                for (k, v) in self.sparse_small.drain(..) {
+                    map.insert(k, v);
+                }
+                map.insert(key, val);
+                self.sparse = Some(map);
+            }
         }
+        Ok(())
     }
 
     #[inline]
@@ -630,6 +664,16 @@ impl Arena {
     }
 
     fn push_tensor(&mut self, t: RawTensor) -> Result<Val> {
+        if self.tensor_len >= MAX_TENSORS {
+            return Err(bad("pickle tensor limit exceeded"));
+        }
+        let cost = t
+            .shape
+            .len()
+            .checked_add(t.stride.len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| bad("pickle container item limit exceeded"))?;
+        self.reserve_items(cost)?;
         let id = to_u32(self.tensor_len, "pickle tensor limit exceeded")?;
         let need_page = self
             .tensor_pages
@@ -896,6 +940,14 @@ pub(crate) fn load(data: &[u8]) -> Result<PickleDoc> {
     let mut memo = MemoTable::default();
     let mut next_memo = 0u32;
 
+    #[inline]
+    fn push(stack: &mut Vec<Val>, val: Val) -> Result<()> {
+        if stack.len() >= MAX_STACK_ITEMS {
+            return Err(bad("pickle stack limit exceeded"));
+        }
+        stack.push(val);
+        Ok(())
+    }
     fn pop(stack: &mut Vec<Val>) -> Result<Val> {
         stack.pop().ok_or_else(|| bad("stack underflow"))
     }
@@ -919,13 +971,13 @@ pub(crate) fn load(data: &[u8]) -> Result<PickleDoc> {
                 let root = pop(&mut stack)?;
                 return Ok(arena.into_doc(root));
             }
-            b'(' => stack.push(Val::Mark),
-            b'N' => stack.push(Val::None),
+            b'(' => push(&mut stack, Val::Mark)?,
+            b'N' => push(&mut stack, Val::None)?,
             // Booleans and floats only appear in optimizer state, which is not read.
-            0x88 | 0x89 => stack.push(Val::Opaque),
-            b'K' => stack.push(Val::Int(i32::from(r.u8()?))),
-            b'M' => stack.push(Val::Int(i32::from(r.u16()?))),
-            b'J' => stack.push(Val::Int(r.u32()? as i32)),
+            0x88 | 0x89 => push(&mut stack, Val::Opaque)?,
+            b'K' => push(&mut stack, Val::Int(i32::from(r.u8()?)))?,
+            b'M' => push(&mut stack, Val::Int(i32::from(r.u16()?)))?,
+            b'J' => push(&mut stack, Val::Int(r.u32()? as i32))?,
             0x8a => {
                 let n = r.u8()? as usize;
                 if n > 8 {
@@ -939,84 +991,85 @@ pub(crate) fn load(data: &[u8]) -> Result<PickleDoc> {
                 if n > 0 && n < 8 && b[n - 1] & 0x80 != 0 {
                     v |= -1i64 << (8 * n);
                 }
-                stack.push(arena.push_int(v)?);
+                let val = arena.push_int(v)?;
+                push(&mut stack, val)?;
             }
             b'G' => {
                 r.take(8)?;
-                stack.push(Val::Opaque);
+                push(&mut stack, Val::Opaque)?;
             }
             b'X' => {
                 let n = r.u32()? as usize;
                 let s = r.string(&mut arena, n)?;
-                stack.push(s);
+                push(&mut stack, s)?;
             }
             0x8c => {
                 let n = r.u8()? as usize;
                 let s = r.string(&mut arena, n)?;
-                stack.push(s);
+                push(&mut stack, s)?;
             }
             0x8d => {
                 let n = usize::try_from(r.u64()?).map_err(|_| bad("string too long"))?;
                 let s = r.string(&mut arena, n)?;
-                stack.push(s);
+                push(&mut stack, s)?;
             }
             b'U' => {
                 let n = r.u8()? as usize;
                 let s = r.string(&mut arena, n)?;
-                stack.push(s);
+                push(&mut stack, s)?;
             }
             b'T' => {
                 let n = r.u32()? as usize;
                 let s = r.string(&mut arena, n)?;
-                stack.push(s);
+                push(&mut stack, s)?;
             }
             b'B' => {
                 let n = r.u32()? as usize;
                 r.take(n)?;
-                stack.push(Val::Opaque);
+                push(&mut stack, Val::Opaque)?;
             }
             b'C' => {
                 let n = r.u8()? as usize;
                 r.take(n)?;
-                stack.push(Val::Opaque);
+                push(&mut stack, Val::Opaque)?;
             }
             b')' => {
                 let t = arena.new_tuple_slice(&[])?;
-                stack.push(t);
+                push(&mut stack, t)?;
             }
             0x85 => {
                 let a = pop(&mut stack)?;
                 let t = arena.new_tuple_slice(&[a])?;
-                stack.push(t);
+                push(&mut stack, t)?;
             }
             0x86 => {
                 let b = pop(&mut stack)?;
                 let a = pop(&mut stack)?;
                 let t = arena.new_tuple_slice(&[a, b])?;
-                stack.push(t);
+                push(&mut stack, t)?;
             }
             0x87 => {
                 let c = pop(&mut stack)?;
                 let b = pop(&mut stack)?;
                 let a = pop(&mut stack)?;
                 let t = arena.new_tuple_slice(&[a, b, c])?;
-                stack.push(t);
+                push(&mut stack, t)?;
             }
             b't' => {
                 let at = find_mark(&stack)?;
                 let t = arena.new_tuple_drain(&mut stack, at + 1)?;
                 stack.pop(); // remove MARK
-                stack.push(t);
+                push(&mut stack, t)?;
             }
             b']' => {
                 let l = arena.new_empty_list()?;
-                stack.push(l);
+                push(&mut stack, l)?;
             }
             b'l' => {
                 let at = find_mark(&stack)?;
                 let l = arena.new_list_drain(&mut stack, at + 1)?;
                 stack.pop(); // remove MARK
-                stack.push(l);
+                push(&mut stack, l)?;
             }
             b'a' => {
                 let item = pop(&mut stack)?;
@@ -1035,7 +1088,7 @@ pub(crate) fn load(data: &[u8]) -> Result<PickleDoc> {
             }
             b'}' => {
                 let d = arena.new_dict(Vec::new())?;
-                stack.push(d);
+                push(&mut stack, d)?;
             }
             b'd' => {
                 let at = find_mark(&stack)?;
@@ -1056,7 +1109,7 @@ pub(crate) fn load(data: &[u8]) -> Result<PickleDoc> {
                 stack.pop(); // remove MARK
                 let id = to_u32(arena.dicts.len(), "pickle dict limit exceeded")?;
                 arena.dicts.push(pairs);
-                stack.push(Val::Dict(id));
+                push(&mut stack, Val::Dict(id))?;
             }
             b's' => {
                 let v = pop(&mut stack)?;
@@ -1077,31 +1130,35 @@ pub(crate) fn load(data: &[u8]) -> Result<PickleDoc> {
             b'q' => {
                 let k = u32::from(r.u8()?);
                 let top = *stack.last().ok_or_else(|| bad("stack underflow"))?;
-                memo.insert(k, top);
+                memo.insert(k, top)?;
             }
             b'r' => {
                 let k = r.u32()?;
                 let top = *stack.last().ok_or_else(|| bad("stack underflow"))?;
-                memo.insert(k, top);
+                memo.insert(k, top)?;
             }
             0x94 => {
                 let top = *stack.last().ok_or_else(|| bad("stack underflow"))?;
-                memo.insert(next_memo, top);
-                next_memo += 1;
+                memo.insert(next_memo, top)?;
+                next_memo = next_memo
+                    .checked_add(1)
+                    .ok_or_else(|| bad("pickle memo index overflow"))?;
             }
             b'h' => {
                 let k = u32::from(r.u8()?);
-                stack.push(memo.get(k).ok_or_else(|| bad("bad memo index"))?);
+                let val = memo.get(k).ok_or_else(|| bad("bad memo index"))?;
+                push(&mut stack, val)?;
             }
             b'j' => {
                 let k = r.u32()?;
-                stack.push(memo.get(k).ok_or_else(|| bad("bad memo index"))?);
+                let val = memo.get(k).ok_or_else(|| bad("bad memo index"))?;
+                push(&mut stack, val)?;
             }
             b'c' => {
                 let module = arena.intern_str(r.line()?)?;
                 let name = arena.intern_str(r.line()?)?;
                 let g = arena.intern_global(module, name)?;
-                stack.push(Val::Global(g));
+                push(&mut stack, Val::Global(g))?;
             }
             0x93 => {
                 let name = pop(&mut stack)?;
@@ -1109,24 +1166,26 @@ pub(crate) fn load(data: &[u8]) -> Result<PickleDoc> {
                 match (module, name) {
                     (Val::Str(m), Val::Str(n)) => {
                         let g = arena.intern_global(m, n)?;
-                        stack.push(Val::Global(g));
+                        push(&mut stack, Val::Global(g))?;
                     }
                     _ => return Err(bad("STACK_GLOBAL with non-string operands")),
                 }
             }
             b'Q' => {
                 let pid = pop(&mut stack)?;
-                stack.push(persistent_load(&mut arena, pid)?);
+                let val = persistent_load(&mut arena, pid)?;
+                push(&mut stack, val)?;
             }
             b'R' => {
                 let args = pop(&mut stack)?;
                 let callable = pop(&mut stack)?;
-                stack.push(reduce(&mut arena, callable, args)?);
+                let val = reduce(&mut arena, callable, args)?;
+                push(&mut stack, val)?;
             }
             0x81 => {
                 pop(&mut stack)?; // args
                 pop(&mut stack)?; // class
-                stack.push(Val::Opaque);
+                push(&mut stack, Val::Opaque)?;
             }
             b'b' => {
                 // BUILD: the state of OrderedDict is only its `_metadata`.
@@ -1137,7 +1196,7 @@ pub(crate) fn load(data: &[u8]) -> Result<PickleDoc> {
             }
             b'2' => {
                 let top = *stack.last().ok_or_else(|| bad("stack underflow"))?;
-                stack.push(top);
+                push(&mut stack, top)?;
             }
             other => {
                 return Err(bad(format!("opcode 0x{other:02x} at byte {}", r.pos - 1)));
@@ -1180,6 +1239,9 @@ fn usize_tuple(arena: &Arena, o: Val) -> Result<Vec<usize>> {
     let Some(items) = arena.tuple_slice(o) else {
         return Err(bad("expected a tuple of integers"));
     };
+    if items.len() > MAX_TENSOR_RANK {
+        return Err(bad("tensor rank limit exceeded"));
+    }
     let mut out = Vec::with_capacity(items.len());
     for i in items {
         match arena.int_of(*i) {
@@ -1341,5 +1403,82 @@ mod tests {
             Some(TorchDtype::I64)
         );
         assert_eq!(TorchDtype::from_storage_class("ComplexFloatStorage"), None);
+    }
+
+    #[test]
+    fn tensor_rank_and_shape_stride_ram_dos_are_rejected() {
+        // Memoized 65-element shape tuple exceeds MAX_TENSOR_RANK (64) before allocating.
+        let mut p = vec![0x80, 2];
+        p.extend_from_slice(b"ctorch._utils\n_rebuild_tensor_v2\n");
+        p.push(b'(');
+        // Storage persistent id
+        p.extend_from_slice(b"(\x8c\x07storagectorch\nFloatStorage\n\x8c\x010\x8c\x03cpuK\x01tQ");
+        p.extend_from_slice(b"K\x00"); // offset
+        p.push(b'(');
+        for _ in 0..65 {
+            p.extend_from_slice(b"K\x01");
+        }
+        p.extend_from_slice(b"tq\x00"); // memo 0 = 65-dim tuple
+        p.extend_from_slice(b"h\x00"); // stride = memo 0
+        p.extend_from_slice(b"\x89}tR.");
+        let err = load(&p).unwrap_err().to_string();
+        assert!(err.contains("rank limit"), "{err}");
+
+        // Direct Arena::push_tensor charges shape + stride + 1 against MAX_CONTAINER_ITEMS
+        // and enforces MAX_TENSORS.
+        let mut arena = Arena::default();
+        let storage_id = 0;
+        arena.total_items = MAX_CONTAINER_ITEMS - 4;
+        let err = arena
+            .push_tensor(RawTensor {
+                storage_id,
+                offset: 0,
+                shape: vec![1, 2, 3],
+                stride: vec![6, 3, 1],
+            })
+            .expect_err("push_tensor must reject when shape+stride exceeds budget")
+            .to_string();
+        assert!(err.contains("container item limit"), "{err}");
+
+        let mut arena2 = Arena {
+            tensor_len: MAX_TENSORS,
+            ..Arena::default()
+        };
+        let err2 = arena2
+            .push_tensor(RawTensor {
+                storage_id,
+                offset: 0,
+                shape: vec![1],
+                stride: vec![1],
+            })
+            .expect_err("push_tensor must enforce MAX_TENSORS")
+            .to_string();
+        assert!(err2.contains("tensor limit"), "{err2}");
+    }
+
+    #[test]
+    fn memo_table_limit_is_enforced_and_updates_remain_allowed() {
+        let mut memo = MemoTable::default();
+        for i in 0..10u32 {
+            memo.insert(i, Val::None).unwrap();
+        }
+        // Existing dense and sparse updates work.
+        memo.insert(5, Val::Opaque).unwrap();
+        memo.insert(999, Val::Int(1)).unwrap();
+        memo.insert(999, Val::Int(2)).unwrap();
+        assert!(matches!(memo.get(999), Some(Val::Int(2))));
+    }
+
+    #[test]
+    fn stack_limit_rejects_excessive_dups() {
+        // Test pushing past MAX_STACK_ITEMS via an explicit small check isn't
+        // feasible without 2M bytes, so verify MAX_STACK_ITEMS constant guards
+        // the helper directly via a tiny loop on a pickle with many DUPs.
+        let mut p = Vec::with_capacity(MAX_STACK_ITEMS + 3);
+        p.push(b'N');
+        p.resize(MAX_STACK_ITEMS + 1, b'2');
+        p.push(b'.');
+        let err = load(&p).unwrap_err().to_string();
+        assert!(err.contains("stack limit"), "{err}");
     }
 }

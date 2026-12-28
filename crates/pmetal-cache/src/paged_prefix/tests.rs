@@ -199,3 +199,53 @@ fn ram_eviction_spills_to_ssd_and_survives_restart_with_promotion() {
         (768, 3, 0)
     );
 }
+
+#[test]
+fn ssd_startup_gcs_orphan_safetensors_and_load_rejects_wrong_dtype() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocks_dir = dir.path().join("blocks");
+    std::fs::create_dir_all(&blocks_dir).unwrap();
+    let orphan_name = format!("{}.safetensors", "ab".repeat(32));
+    let orphan_path = blocks_dir.join(orphan_name);
+    std::fs::write(&orphan_path, b"orphan").unwrap();
+    let unrelated = blocks_dir.join("notes.txt");
+    std::fs::write(&unrelated, b"keep").unwrap();
+
+    let cfg = PagedPrefixConfig::new(test_cfg(), 4).with_ssd_dir(dir.path().to_path_buf());
+    let mut store = PagedPrefixStore::open(cfg).unwrap();
+    assert!(!orphan_path.exists());
+    assert!(unrelated.exists());
+
+    // Store one fp32 block and reopen with fp16 config; dtype mismatch must miss.
+    let prompt: Vec<u32> = (1..=512).collect();
+    let key = PagedPrefixKey {
+        namespace: "dt",
+        cache_salt: None,
+        media_digest: None,
+        tokens: &prompt,
+    };
+    assert_eq!(
+        store
+            .insert_prefix_blocks(&key, &make_cache_tagged(512, 256))
+            .unwrap(),
+        2
+    );
+    store.flush();
+    drop(store);
+
+    let fp16_cfg = PagedPrefixConfig::new(
+        test_cfg().with_dtype(pmetal_runtime::compat::Dtype::Float16),
+        4,
+    )
+    .with_ssd_dir(dir.path().to_path_buf());
+    let mut reopened = PagedPrefixStore::open(fp16_cfg).unwrap();
+    let mut query = prompt.clone();
+    query.push(999);
+    let res = reopened
+        .lookup_prefix_blocks(&PagedPrefixKey {
+            tokens: &query,
+            ..key
+        })
+        .unwrap();
+    assert_eq!(res.matched_tokens, 0);
+}

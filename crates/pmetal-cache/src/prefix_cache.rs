@@ -745,17 +745,19 @@ impl PrefixCache {
                         .filter(|(pos, _)| *pos <= loaded.usable_len)
                         .map(|(pos, mc)| (*pos, mc.clone()))
                         .collect();
-                    self.insert_with_marks_internal(
-                        &loaded.tokens,
-                        &loaded.cache,
-                        loaded.recurrent_marks,
-                        cache_salt,
-                        media_digest,
-                        false,
-                    );
-                    // Guarantee promoted cache also uses a frozen shared prefix.
-                    let id = self.next_id.saturating_sub(1);
-                    restored.freeze_shared_prefix(id);
+                    let shared_id = self
+                        .insert_with_marks_internal(
+                            &loaded.tokens,
+                            &loaded.cache,
+                            loaded.recurrent_marks,
+                            cache_salt,
+                            media_digest,
+                            false,
+                        )
+                        .unwrap_or_else(|| self.alloc_id());
+                    // Guarantee promoted cache uses a unique frozen shared prefix id
+                    // (never aliasing `next_id - 1` when RAM insertion was skipped).
+                    restored.freeze_shared_prefix(shared_id);
                     self.hits = self.hits.saturating_add(1);
                     return Ok(PrefixLookupOutcome {
                         hit: Some(PrefixHit {
@@ -894,9 +896,9 @@ impl PrefixCache {
         cache_salt: u64,
         media_digest: Option<[u8; 32]>,
         allow_disk_only_if_disabled: bool,
-    ) {
+    ) -> Option<u64> {
         if tokens.is_empty() || (self.max_entries == 0 && self.disk.is_none()) {
-            return;
+            return None;
         }
         // A hybrid model's first layers may keep no KV, so the tokens its
         // attention layers hold are the longest of any layer's.
@@ -908,7 +910,7 @@ impl PrefixCache {
                 token_len = tokens.len(),
                 "skipping prefix save: the cache does not hold the tokens it was given"
             );
-            return;
+            return None;
         }
 
         marks.retain(|(pos, _)| *pos > 0 && *pos <= tokens.len());
@@ -955,7 +957,7 @@ impl PrefixCache {
             if allow_disk_only_if_disabled && let Some(disk) = &mut self.disk {
                 disk.store(tokens, cache, &deduped, &disk_ns);
             }
-            return;
+            return None;
         }
 
         let mut cached = cache.fork();
@@ -975,7 +977,7 @@ impl PrefixCache {
             if allow_disk_only_if_disabled && let Some(disk) = &mut self.disk {
                 disk.store(tokens, &cached, &deduped, &disk_ns);
             }
-            return;
+            return None;
         }
 
         if let Some(old_id) = matching_old_id {
@@ -1003,6 +1005,7 @@ impl PrefixCache {
         self.lru.insert((last_used, id));
         self.radix.insert(tokens, id, eligible);
         self.evict_to_budget();
+        Some(id)
     }
 
     fn evict_to_budget(&mut self) {
@@ -2259,5 +2262,84 @@ mod tests {
         let forged_media_ns = format!("a|salt=0000000000000000|media={}", "11".repeat(32));
         let forged_media = PrefixCache::disk_namespace_for(&forged_media_ns, 0, None);
         assert_ne!(a_media, forged_media);
+    }
+
+    #[test]
+    fn disk_promoted_entries_never_alias_shared_prefix_id_across_tenants() {
+        let cfg = KVCacheConfig::new(2, 64, 2, 8);
+        let tokens = [1u32, 2, 3, 4, 5, 6];
+        let query = [1u32, 2, 3, 4, 5, 6, 7];
+
+        let make_tenant_cache = |fill: f32| {
+            let mut c = KVCache::new(cfg.clone());
+            let k = Array::from_f32_slice(&[fill; 2 * 6 * 8], &[1, 2, 6, 8]);
+            let v = Array::from_f32_slice(&[fill * 10.0; 2 * 6 * 8], &[1, 2, 6, 8]);
+            c.update_and_fetch(0, &k, &v).unwrap();
+            c.update_and_fetch(1, &k, &v).unwrap();
+            c
+        };
+
+        // Case A: `max_entries == 0` (disk-only promotion skips RAM insertion).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mut pc = PrefixCache::new(0, 0);
+            pc.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
+            pc.insert_with_salt(&tokens, &make_tenant_cache(1.0), 100);
+            pc.insert_with_salt(&tokens, &make_tenant_cache(9.0), 200);
+            assert_eq!(pc.len(), 0);
+            assert_eq!(pc.disk_len(), 2);
+
+            let hit_a = pc
+                .find_longest_prefix_with_salt(&query, &cfg, None, 100)
+                .unwrap()
+                .expect("tenant A disk hit");
+            let hit_b = pc
+                .find_longest_prefix_with_salt(&query, &cfg, None, 200)
+                .unwrap()
+                .expect("tenant B disk hit");
+            assert_ne!(
+                hit_a.restored_cache.shared_prefix_id(),
+                hit_b.restored_cache.shared_prefix_id()
+            );
+
+            // Loading both into FusedBatchKVCache must keep each tenant's KV isolated.
+            let mut fused = crate::kv_cache::FusedBatchKVCache::new(cfg.clone(), 4).unwrap();
+            fused.load_slot(0, &hit_a.restored_cache).unwrap();
+            fused.load_slot(1, &hit_b.restored_cache).unwrap();
+            assert!(!fused.has_shared_prefix());
+            let new_k = Array::from_f32_slice(&[0.0f32; 2 * 2 * 8], &[2, 2, 1, 8]);
+            let new_v = Array::from_f32_slice(&[0.0f32; 2 * 2 * 8], &[2, 2, 1, 8]);
+            let (out_k, _, _) = fused
+                .update_and_fetch_batched(0, &[0, 1], &new_k, &new_v)
+                .unwrap();
+            let row0 = out_k.slice(&[0, 0, 0, 0], &[1, 1, 1, 1]);
+            let row1 = out_k.slice(&[1, 0, 0, 0], &[2, 1, 1, 1]);
+            assert_eq!(crate::test_utils::to_f32_vec_eval(&row0), vec![1.0]);
+            assert_eq!(crate::test_utils::to_f32_vec_eval(&row1), vec![9.0]);
+        }
+
+        // Case B: `max_bytes` smaller than entry (oversized entry skips RAM insertion).
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mut pc = PrefixCache::new(4, 1);
+            pc.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
+            pc.insert_with_salt(&tokens, &make_tenant_cache(2.0), 300);
+            pc.insert_with_salt(&tokens, &make_tenant_cache(8.0), 400);
+            assert_eq!(pc.len(), 0);
+            assert_eq!(pc.disk_len(), 2);
+
+            let hit_a = pc
+                .find_longest_prefix_with_salt(&query, &cfg, None, 300)
+                .unwrap()
+                .expect("tenant A disk hit");
+            let hit_b = pc
+                .find_longest_prefix_with_salt(&query, &cfg, None, 400)
+                .unwrap()
+                .expect("tenant B disk hit");
+            assert_ne!(
+                hit_a.restored_cache.shared_prefix_id(),
+                hit_b.restored_cache.shared_prefix_id()
+            );
+        }
     }
 }

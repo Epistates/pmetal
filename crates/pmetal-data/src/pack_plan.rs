@@ -3,8 +3,24 @@
 //! Operates strictly on sequence lengths so callers can plan packed rows and
 //! compute `cu_seqlens` without depending on runtime or tensor crates.
 
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap};
 use std::fmt;
+
+/// Policy for input sequences whose length exceeds the target row `width`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlongPolicy {
+    /// Bin-pack sequences with `width < len <= cap` into overflow rows of
+    /// capacity `cap`, truncating only sequences longer than `cap`.
+    #[default]
+    Overflow,
+    /// Truncate every sequence longer than `width` down to `width` so no row
+    /// exceeds `width`.
+    Truncate,
+    /// Drop every sequence longer than `width` instead of truncating or
+    /// emitting overflow rows.
+    Drop,
+}
 
 /// Bin-packing algorithm for grouping sequences into packed rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -233,28 +249,72 @@ impl<T: RemScalar> CompactFirstFit<T> {
 }
 
 /// Compact best-fit tracker for capacities up to 4,096 with non-zero item
-/// lengths: one remaining-capacity value per bin plus a 4,096-bit stack
-/// occupancy bitmap (`O(cap/64)` lookup, exact lowest-index tie breaking).
+/// lengths: a 4,096-bit stack occupancy bitmap plus `O(1)` per-bucket freelist
+/// heads (`BF16_EMPTY` = empty, unflagged = single row index, `BF16_MULTI_TAG`
+/// = index into a min-heap pool for colliding buckets). Preserves exact
+/// lowest-row-index tie breaking without any `O(N^2)` linear scan, using
+/// `u16` heads by default and promoting to `u32` only past 32,767 rows.
+const BF_EMPTY: u32 = u32::MAX;
+const BF_MULTI_TAG: u32 = 1 << 31;
+
 struct CompactBestFit<T: RemScalar> {
     cap: usize,
     words: usize,
-    rem: Vec<T>,
+    next_row: u32,
+    /// Single-occupant row index per remaining-capacity bucket, or `BF_EMPTY`,
+    /// or `BF_MULTI_TAG | slot` pointing into `multi`.
+    heads: Vec<u16>,
+    /// Overflow min-heaps for buckets that hold two or more rows.
+    multi: Vec<BinaryHeap<Reverse<u32>>>,
+    /// Fallback `u32` head table only if a caller creates `>= 32_767` rows.
+    heads_wide: Vec<u32>,
     bits: [u64; BF_BITSET_WORDS],
+    _marker: std::marker::PhantomData<T>,
 }
 
+const BF16_EMPTY: u16 = u16::MAX;
+const BF16_MULTI_TAG: u16 = 1 << 15;
+
 impl<T: RemScalar> CompactBestFit<T> {
-    fn new(cap: usize, est_bins: usize) -> Self {
+    fn new(cap: usize, _est_bins: usize) -> Self {
         Self {
             cap,
             words: cap.div_ceil(64).min(BF_BITSET_WORDS),
-            rem: Vec::with_capacity(est_bins),
+            next_row: 0,
+            heads: vec![BF16_EMPTY; cap],
+            multi: Vec::new(),
+            heads_wide: Vec::new(),
             bits: [0u64; BF_BITSET_WORDS],
+            _marker: std::marker::PhantomData,
         }
     }
 
     fn reset(&mut self) {
-        self.rem.clear();
+        self.next_row = 0;
+        if self.heads_wide.is_empty() {
+            self.heads.fill(BF16_EMPTY);
+        } else {
+            self.heads_wide.fill(BF_EMPTY);
+        }
+        for heap in &mut self.multi {
+            heap.clear();
+        }
         self.bits[..self.words].fill(0);
+    }
+
+    fn promote_to_wide(&mut self) {
+        let mut wide = Vec::with_capacity(self.cap);
+        for &h in &self.heads {
+            if h == BF16_EMPTY {
+                wide.push(BF_EMPTY);
+            } else if (h & BF16_MULTI_TAG) == 0 {
+                wide.push(u32::from(h));
+            } else {
+                wide.push(BF_MULTI_TAG | u32::from(h & !BF16_MULTI_TAG));
+            }
+        }
+        self.heads = Vec::new();
+        self.heads_wide = wide;
     }
 
     #[inline]
@@ -276,39 +336,124 @@ impl<T: RemScalar> CompactBestFit<T> {
         }
     }
 
+    #[inline]
+    fn push_multi(&mut self, first: u32, second: u32) -> usize {
+        if let Some(idx) = self.multi.iter().position(BinaryHeap::is_empty) {
+            let heap = &mut self.multi[idx];
+            heap.push(Reverse(first));
+            heap.push(Reverse(second));
+            idx
+        } else {
+            let mut heap = BinaryHeap::new();
+            heap.push(Reverse(first));
+            heap.push(Reverse(second));
+            let idx = self.multi.len();
+            self.multi.push(heap);
+            idx
+        }
+    }
+
+    #[inline]
+    fn push_bucket(&mut self, room: usize, row: u32) {
+        if self.heads_wide.is_empty() && row >= u32::from(BF16_MULTI_TAG) {
+            self.promote_to_wide();
+        }
+        if self.heads_wide.is_empty() {
+            let head = self.heads[room];
+            if head == BF16_EMPTY {
+                self.heads[room] = row as u16;
+                self.bits[room / 64] |= 1u64 << (room & 63);
+            } else if (head & BF16_MULTI_TAG) == 0 {
+                let slot = self.push_multi(u32::from(head), row);
+                if slot >= usize::from(BF16_MULTI_TAG) {
+                    self.promote_to_wide();
+                    self.heads_wide[room] = BF_MULTI_TAG | (slot as u32);
+                } else {
+                    self.heads[room] = BF16_MULTI_TAG | (slot as u16);
+                }
+            } else {
+                let slot = usize::from(head & !BF16_MULTI_TAG);
+                self.multi[slot].push(Reverse(row));
+            }
+        } else {
+            let head = self.heads_wide[room];
+            if head == BF_EMPTY {
+                self.heads_wide[room] = row;
+                self.bits[room / 64] |= 1u64 << (room & 63);
+            } else if (head & BF_MULTI_TAG) == 0 {
+                let slot = self.push_multi(head, row);
+                self.heads_wide[room] = BF_MULTI_TAG | (slot as u32);
+            } else {
+                let slot = (head & !BF_MULTI_TAG) as usize;
+                self.multi[slot].push(Reverse(row));
+            }
+        }
+    }
+
+    #[inline]
+    fn pop_bucket(&mut self, room: usize) -> u32 {
+        if self.heads_wide.is_empty() {
+            let head = self.heads[room];
+            if (head & BF16_MULTI_TAG) == 0 {
+                self.heads[room] = BF16_EMPTY;
+                self.bits[room / 64] &= !(1u64 << (room & 63));
+                u32::from(head)
+            } else {
+                let slot = usize::from(head & !BF16_MULTI_TAG);
+                let row = self.multi[slot].pop().map_or(BF_EMPTY, |Reverse(r)| r);
+                if self.multi[slot].len() == 1 {
+                    if let Some(Reverse(last)) = self.multi[slot].pop() {
+                        if last < u32::from(BF16_MULTI_TAG) {
+                            self.heads[room] = last as u16;
+                        } else {
+                            self.promote_to_wide();
+                            self.heads_wide[room] = last;
+                        }
+                    }
+                } else if self.multi[slot].is_empty() {
+                    self.heads[room] = BF16_EMPTY;
+                    self.bits[room / 64] &= !(1u64 << (room & 63));
+                }
+                row
+            }
+        } else {
+            let head = self.heads_wide[room];
+            if (head & BF_MULTI_TAG) == 0 {
+                self.heads_wide[room] = BF_EMPTY;
+                self.bits[room / 64] &= !(1u64 << (room & 63));
+                head
+            } else {
+                let slot = (head & !BF_MULTI_TAG) as usize;
+                let row = self.multi[slot].pop().map_or(BF_EMPTY, |Reverse(r)| r);
+                if self.multi[slot].len() == 1 {
+                    if let Some(Reverse(last)) = self.multi[slot].pop() {
+                        self.heads_wide[room] = last;
+                    }
+                } else if self.multi[slot].is_empty() {
+                    self.heads_wide[room] = BF_EMPTY;
+                    self.bits[room / 64] &= !(1u64 << (room & 63));
+                }
+                row
+            }
+        }
+    }
+
     fn place(&mut self, len: usize) -> usize {
         if let Some(room) = self.find_room(len) {
-            let mut first = 0usize;
-            let mut found = false;
-            let mut has_second = false;
-            for (r, &v) in self.rem.iter().enumerate() {
-                if v.to_usize() == room {
-                    if !found {
-                        first = r;
-                        found = true;
-                    } else {
-                        has_second = true;
-                        break;
-                    }
-                }
-            }
-            if !has_second {
-                self.bits[room / 64] &= !(1u64 << (room & 63));
-            }
+            let row = self.pop_bucket(room);
             let left = room - len;
-            self.rem[first] = T::from_usize(left);
             if left > 0 {
-                self.bits[left / 64] |= 1u64 << (left & 63);
+                self.push_bucket(left, row);
             }
-            first
+            row as usize
         } else {
-            let row = self.rem.len();
+            let row = self.next_row;
+            self.next_row += 1;
             let left = self.cap - len;
-            self.rem.push(T::from_usize(left));
             if left > 0 {
-                self.bits[left / 64] |= 1u64 << (left & 63);
+                self.push_bucket(left, row);
             }
-            row
+            row as usize
         }
     }
 }
@@ -892,6 +1037,26 @@ pub fn plan_bins(
     min_length: usize,
     algorithm: PackPlanAlgorithm,
 ) -> Result<PackPlan, PackPlanError> {
+    plan_bins_with_policy(
+        lengths,
+        width,
+        cap,
+        min_length,
+        algorithm,
+        OverlongPolicy::Overflow,
+    )
+}
+
+/// Plan packed bins from raw sequence lengths with an explicit
+/// [`OverlongPolicy`] governing sequences longer than `width`.
+pub fn plan_bins_with_policy(
+    lengths: &[usize],
+    width: usize,
+    cap: usize,
+    min_length: usize,
+    algorithm: PackPlanAlgorithm,
+    overlong_policy: OverlongPolicy,
+) -> Result<PackPlan, PackPlanError> {
     if width == 0 || width > u32::MAX as usize {
         return Err(PackPlanError::InvalidMaxLength(width));
     }
@@ -902,6 +1067,12 @@ pub fn plan_bins(
         return Err(PackPlanError::InvalidMaxSeqLength);
     }
 
+    let cap = match overlong_policy {
+        OverlongPolicy::Overflow => cap,
+        OverlongPolicy::Truncate => cap.min(width),
+        OverlongPolicy::Drop => cap,
+    };
+    let drop_overlong = overlong_policy == OverlongPolicy::Drop;
     let min_length = min_length.max(1);
     let half_w = width / 2;
     let half_c = cap / 2;
@@ -915,7 +1086,7 @@ pub fn plan_bins(
     let mut overflow_gt_half = 0usize;
 
     for &len in lengths {
-        if len < min_length {
+        if len < min_length || (drop_overlong && len > width) {
             dropped += 1;
             continue;
         }
@@ -944,7 +1115,7 @@ pub fn plan_bins(
         } else {
             0
         };
-        let o_rows = if overflow_count > 0 {
+        let o_rows = if overflow_count > 0 && !drop_overlong {
             count_greedy_slice(lengths, min_length, width, cap, true)
         } else {
             0
@@ -953,7 +1124,7 @@ pub fn plan_bins(
         if normal_count > 0 {
             emit_greedy_slice(lengths, min_length, width, cap, false, &mut bins);
         }
-        if overflow_count > 0 {
+        if overflow_count > 0 && !drop_overlong {
             emit_greedy_slice(lengths, min_length, width, cap, true, &mut bins);
         }
         bins
@@ -963,7 +1134,7 @@ pub fn plan_bins(
         let mut normal_idx: Vec<u16> = Vec::with_capacity(normal_count);
         let mut overflow_idx: Vec<u16> = Vec::with_capacity(overflow_count);
         for (index, &len) in lengths.iter().enumerate() {
-            if len < min_length {
+            if len < min_length || (drop_overlong && len > width) {
                 continue;
             }
             let capped = len.min(cap);
@@ -1018,7 +1189,7 @@ pub fn plan_bins(
         let mut normal_keys = Vec::with_capacity(normal_count);
         let mut overflow_keys = Vec::with_capacity(overflow_count);
         for (index, &len) in lengths.iter().enumerate() {
-            if len < min_length {
+            if len < min_length || (drop_overlong && len > width) {
                 continue;
             }
             let capped = len.min(cap) as u32;
@@ -1093,12 +1264,31 @@ pub(crate) struct RowPlan {
 
 /// Training consumes row membership directly. Avoid materializing a length
 /// array, computing totals and converting every row to a PackedBin and back.
+#[allow(dead_code)]
 pub(crate) fn plan_rows(
     lengths: impl ExactSizeIterator<Item = usize>,
     width: usize,
     cap: usize,
     min_length: usize,
     algorithm: PackPlanAlgorithm,
+) -> Result<RowPlan, PackPlanError> {
+    plan_rows_with_policy(
+        lengths,
+        width,
+        cap,
+        min_length,
+        algorithm,
+        OverlongPolicy::Overflow,
+    )
+}
+
+pub(crate) fn plan_rows_with_policy(
+    lengths: impl ExactSizeIterator<Item = usize>,
+    width: usize,
+    cap: usize,
+    min_length: usize,
+    algorithm: PackPlanAlgorithm,
+    overlong_policy: OverlongPolicy,
 ) -> Result<RowPlan, PackPlanError> {
     if width == 0 || width > u32::MAX as usize {
         return Err(PackPlanError::InvalidMaxLength(width));
@@ -1110,12 +1300,18 @@ pub(crate) fn plan_rows(
         return Err(PackPlanError::InvalidMaxSeqLength);
     }
 
+    let cap = match overlong_policy {
+        OverlongPolicy::Overflow => cap,
+        OverlongPolicy::Truncate => cap.min(width),
+        OverlongPolicy::Drop => cap,
+    };
+    let drop_overlong = overlong_policy == OverlongPolicy::Drop;
     let min_length = min_length.max(1);
     let (mut truncated, mut dropped) = (0, 0);
     let mut overflow_lens: Vec<(u32, usize)> = Vec::new();
     let mut lens: Vec<(u32, usize)> = Vec::with_capacity(lengths.len());
     for (index, len) in lengths.enumerate() {
-        if len < min_length {
+        if len < min_length || (drop_overlong && len > width) {
             dropped += 1;
             continue;
         }
@@ -1274,6 +1470,84 @@ mod tests {
             cu_seqlens(&[u32::MAX as usize, 1], 0),
             Err(PackPlanError::OffsetOverflow)
         );
+    }
+
+    #[test]
+    fn best_fit_bucket_freelist_matches_oracle_including_ties() {
+        for (count, max, cap, seed) in [(500, 30, 64, 11), (1500, 100, 128, 22), (400, 15, 16, 33)]
+        {
+            let mut lens: Vec<(u32, usize)> = random_lengths(count, max, seed)
+                .into_iter()
+                .enumerate()
+                .map(|(i, l)| (i as u32, l.min(cap)))
+                .collect();
+            lens.sort_unstable_by_key(|&(i, l)| (std::cmp::Reverse(l), i));
+            let mut oracle: Vec<(usize, Vec<u32>)> = Vec::new();
+            for &(idx, len) in &lens {
+                let mut best: Option<(usize, usize)> = None;
+                for (r, (used, _)) in oracle.iter().enumerate() {
+                    if *used + len <= cap {
+                        let rem = cap - (*used + len);
+                        if best.is_none_or(|(best_rem, _)| rem < best_rem) {
+                            best = Some((rem, r));
+                        }
+                    }
+                }
+                if let Some((_, r)) = best {
+                    oracle[r].0 += len;
+                    oracle[r].1.push(idx);
+                } else {
+                    oracle.push((len, vec![idx]));
+                }
+            }
+            let expected: Vec<Vec<u32>> = oracle.into_iter().map(|(_, row)| row).collect();
+            assert_eq!(plan_best_fit(&lens, cap), expected);
+        }
+    }
+
+    #[test]
+    fn plan_bins_overlong_policies_overflow_truncate_and_drop() {
+        let lengths = [100, 400, 500, 100];
+        let overflow = plan_bins_with_policy(
+            &lengths,
+            256,
+            1024,
+            1,
+            PackPlanAlgorithm::FirstFitDecreasing,
+            OverlongPolicy::Overflow,
+        )
+        .unwrap();
+        assert_eq!(overflow.truncated, 0);
+        assert_eq!(overflow.dropped, 0);
+        assert_eq!(overflow.bins.len(), 2);
+        assert_eq!(overflow.bins[1].total_tokens, 900);
+
+        let truncate = plan_bins_with_policy(
+            &lengths,
+            256,
+            1024,
+            1,
+            PackPlanAlgorithm::FirstFitDecreasing,
+            OverlongPolicy::Truncate,
+        )
+        .unwrap();
+        assert_eq!(truncate.truncated, 2);
+        assert_eq!(truncate.dropped, 0);
+        assert!(truncate.bins.iter().all(|b| b.total_tokens <= 256));
+
+        let drop = plan_bins_with_policy(
+            &lengths,
+            256,
+            1024,
+            1,
+            PackPlanAlgorithm::FirstFitDecreasing,
+            OverlongPolicy::Drop,
+        )
+        .unwrap();
+        assert_eq!(drop.truncated, 0);
+        assert_eq!(drop.dropped, 2);
+        assert_eq!(drop.bins.len(), 1);
+        assert_eq!(drop.bins[0].total_tokens, 200);
     }
 
     #[test]

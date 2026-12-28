@@ -210,6 +210,28 @@ impl QwenVlProcessorConfig {
                 "patch_size, merge_size and temporal_patch_size must be positive".into(),
             ));
         }
+        if config.do_rescale && !(config.rescale_factor.is_finite() && config.rescale_factor != 0.0)
+        {
+            return Err(MediaError::Config(
+                "rescale_factor must be finite and non-zero".into(),
+            ));
+        }
+        if config.do_normalize
+            && config
+                .image_std
+                .iter()
+                .any(|&s| !(s.is_finite() && s != 0.0))
+        {
+            return Err(MediaError::Config(
+                "image_std entries must be finite and non-zero".into(),
+            ));
+        }
+        if (video || config.do_sample_frames) && !(config.fps.is_finite() && config.fps > 0.0) {
+            return Err(MediaError::Config(format!(
+                "fps must be finite and positive, got {}",
+                config.fps
+            )));
+        }
         Ok(config)
     }
 
@@ -279,6 +301,12 @@ pub fn smart_resize_video(
     factor: usize,
     budget: PixelBudget,
 ) -> Result<(usize, usize)> {
+    if temporal_factor == 0 {
+        return Err(invalid("smart_resize_video temporal_factor must be >= 1"));
+    }
+    if factor == 0 {
+        return Err(invalid("smart_resize_video factor must be >= 1"));
+    }
     if num_frames < temporal_factor {
         return Err(invalid(format!(
             "t:{num_frames} must be larger than temporal_factor:{temporal_factor}"
@@ -418,6 +446,11 @@ impl QwenVlProcessor {
     /// Preprocess one image.
     pub fn preprocess_image(&self, image: &RgbImage) -> Result<ProcessedMedia> {
         let config = &self.image;
+        if config.patch_size == 0 || config.merge_size == 0 || config.temporal_patch_size == 0 {
+            return Err(invalid(
+                "patch_size, merge_size and temporal_patch_size must be positive",
+            ));
+        }
         let (height, width) = (image.height() as usize, image.width() as usize);
         let resized = if config.do_resize {
             let (h, w) = smart_resize(height, width, config.factor(), config.size)?;
@@ -425,7 +458,7 @@ impl QwenVlProcessor {
         } else {
             image.clone()
         };
-        let plane = normalize(&resized, config);
+        let plane = normalize(&resized, config)?;
         let (h, w) = (resized.height() as usize, resized.width() as usize);
         let frames = vec![&plane; config.temporal_patch_size];
         let (pixel_values, grid_h, grid_w) = patchify(&frames, h, w, config)?;
@@ -444,6 +477,11 @@ impl QwenVlProcessor {
             return (0..total).collect();
         }
         let source_fps = fps.unwrap_or(DEFAULT_VIDEO_FPS);
+        if !(source_fps.is_finite() && source_fps > 0.0)
+            || !(config.fps.is_finite() && config.fps > 0.0)
+        {
+            return Vec::new();
+        }
         let wanted = (total as f64 / source_fps * config.fps) as usize;
         let count = wanted
             .max(config.min_frames)
@@ -517,6 +555,17 @@ impl QwenVlProcessor {
         mut frame: impl FnMut(usize) -> Result<Cow<'a, RgbImage>>,
     ) -> Result<ProcessedMedia> {
         let config = &self.video;
+        if config.patch_size == 0 || config.merge_size == 0 || config.temporal_patch_size == 0 {
+            return Err(invalid(
+                "patch_size, merge_size and temporal_patch_size must be positive",
+            ));
+        }
+        if config.do_sample_frames && !(config.fps.is_finite() && config.fps > 0.0) {
+            return Err(invalid(format!(
+                "video config fps must be positive, got {}",
+                config.fps
+            )));
+        }
         if let Some(fps) = fps
             && !(fps.is_finite() && fps > 0.0)
         {
@@ -543,11 +592,11 @@ impl QwenVlProcessor {
                 if frame.dimensions() != size {
                     return Err(invalid("every frame of a video must be the same size"));
                 }
-                Ok(if config.do_resize {
+                if config.do_resize {
                     normalize(&resize(&frame, h, w, config.resample), config)
                 } else {
                     normalize(&frame, config)
-                })
+                }
             })
             .collect::<Result<_>>()?;
         // Pad to whole temporal groups with the last frame.
@@ -613,7 +662,20 @@ fn resize(image: &RgbImage, height: usize, width: usize, filter: ResampleFilter)
 /// `[3, H, W]` f32, rescaled and normalised the way the torchvision backend
 /// fuses the two: mean and std divided by the rescale factor, then one
 /// subtract and one divide.
-fn normalize(image: &RgbImage, config: &QwenVlProcessorConfig) -> Vec<f32> {
+fn normalize(image: &RgbImage, config: &QwenVlProcessorConfig) -> Result<Vec<f32>> {
+    if (config.do_rescale || config.do_normalize)
+        && !(config.rescale_factor.is_finite() && config.rescale_factor != 0.0)
+    {
+        return Err(invalid("rescale_factor must be finite and non-zero"));
+    }
+    if config.do_normalize
+        && config
+            .image_std
+            .iter()
+            .any(|&s| !(s.is_finite() && s != 0.0))
+    {
+        return Err(invalid("image_std entries must be finite and non-zero"));
+    }
     let (h, w) = (image.height() as usize, image.width() as usize);
     let inv_rescale = (1.0 / config.rescale_factor) as f32;
     let (mean, std): ([f32; 3], [f32; 3]) = match (config.do_rescale, config.do_normalize) {
@@ -625,6 +687,11 @@ fn normalize(image: &RgbImage, config: &QwenVlProcessorConfig) -> Vec<f32> {
         (true, false) => ([0.0; 3], [inv_rescale; 3]),
         (false, false) => ([0.0; 3], [1.0; 3]),
     };
+    if config.do_normalize && std.iter().any(|&s| !(s.is_finite() && s != 0.0)) {
+        return Err(invalid(
+            "effective normalization std must be finite and non-zero",
+        ));
+    }
     let raw = image.as_raw();
     let mut out = vec![0f32; 3 * h * w];
     for c in 0..3 {
@@ -640,7 +707,7 @@ fn normalize(image: &RgbImage, config: &QwenVlProcessorConfig) -> Vec<f32> {
             };
         }
     }
-    out
+    Ok(out)
 }
 
 /// Lay `frames` (each `[3, H, W]`, `frames.len()` a multiple of T) out as
@@ -785,32 +852,66 @@ pub fn expand_placeholders(
 // Image sources
 // ---------------------------------------------------------------------------
 
+/// Read and decode an image explicitly from a local filesystem path.
+///
+/// Use this only for trusted local paths (CLI arguments, dataset rows). For
+/// untrusted strings (API/model inputs such as `image_url`), use
+/// [`decode_image_base64_or_data_uri`] so callers cannot read arbitrary local
+/// files.
+pub fn load_image_file(path: &Path) -> Result<RgbImage> {
+    let bytes = std::fs::read(path).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
+    decode_image(&bytes)
+}
+
+/// Decode an image strictly from a base64 string or `data:image/...;base64,`
+/// URI.
+///
+/// Refuses URLs (`http://`, `https://`, `file://`) and never touches the local
+/// filesystem.
+pub fn decode_image_base64_or_data_uri(source: &str) -> Result<RgbImage> {
+    if source.starts_with("http://")
+        || source.starts_with("https://")
+        || source.starts_with("file://")
+    {
+        return Err(invalid(
+            "image URLs and file:// URIs are not allowed; send raw base64 or a data:image/...;base64, URI",
+        ));
+    }
+    let data = match source.strip_prefix("data:image/") {
+        Some(uri) => uri.split_once(',').map_or("", |(_, data)| data),
+        None => source,
+    };
+    let bytes = decode_base64(data).ok_or_else(|| {
+        invalid(format!(
+            "incorrect image source: must be a base64 encoded image or data URI, got {}",
+            truncate_for_error(source)
+        ))
+    })?;
+    decode_image(&bytes)
+}
+
 /// Decode an image from a string the way the reference processor reads one:
 /// a path to an existing file, or a base64 string, optionally a
 /// `data:image/...;base64,` URI. URLs are refused: fetch the image and send
 /// its bytes as base64.
+///
+/// Prefer [`load_image_file`] for trusted local paths and
+/// [`decode_image_base64_or_data_uri`] for untrusted API inputs so local file
+/// access stays explicit.
 pub fn load_image_source(source: &str) -> Result<RgbImage> {
-    if source.starts_with("http://") || source.starts_with("https://") {
+    if source.starts_with("http://")
+        || source.starts_with("https://")
+        || source.starts_with("file://")
+    {
         return Err(invalid(
             "image URLs are not fetched; send the image as a file path or base64 instead",
         ));
     }
-    let bytes = if Path::new(source).is_file() {
-        std::fs::read(source).map_err(|e| invalid(format!("{source}: {e}")))?
+    if Path::new(source).is_file() {
+        load_image_file(Path::new(source))
     } else {
-        let data = match source.strip_prefix("data:image/") {
-            Some(uri) => uri.split_once(',').map_or("", |(_, data)| data),
-            None => source,
-        };
-        decode_base64(data).ok_or_else(|| {
-            invalid(format!(
-                "incorrect image source: must be a path to an image file or a base64 encoded \
-                 image, got {}",
-                truncate_for_error(source)
-            ))
-        })?
-    };
-    decode_image(&bytes)
+        decode_image_base64_or_data_uri(source)
+    }
 }
 
 /// Decode image bytes (PNG, JPEG, WebP, ...) to RGB8.
@@ -1064,10 +1165,69 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
-        assert_eq!(load_image_source(&encoded).unwrap(), image);
+        assert_eq!(decode_image_base64_or_data_uri(&encoded).unwrap(), image);
         let uri = format!("data:image/png;base64,{encoded}");
-        assert_eq!(load_image_source(&uri).unwrap(), image);
-        assert!(load_image_source("https://example.com/a.png").is_err());
-        assert!(load_image_source("not an image").is_err());
+        assert_eq!(decode_image_base64_or_data_uri(&uri).unwrap(), image);
+        assert!(decode_image_base64_or_data_uri("https://example.com/a.png").is_err());
+        assert!(decode_image_base64_or_data_uri("file:///etc/passwd").is_err());
+        assert!(decode_image_base64_or_data_uri("not an image").is_err());
+
+        // Local file path must be rejected by the untrusted helper and accepted by load_image_file.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("img.png");
+        std::fs::write(&file, &png).unwrap();
+        assert!(decode_image_base64_or_data_uri(&file.to_string_lossy()).is_err());
+        assert_eq!(load_image_file(&file).unwrap(), image);
+        assert_eq!(load_image_source(&file.to_string_lossy()).unwrap(), image);
+    }
+
+    #[test]
+    fn zero_and_invalid_processor_params_are_rejected() {
+        assert!(smart_resize(32, 32, 0, budget(0, u64::MAX)).is_err());
+        assert!(smart_resize_video(4, 32, 32, 0, 16, budget(0, u64::MAX)).is_err());
+        assert!(smart_resize_video(4, 32, 32, 2, 0, budget(0, u64::MAX)).is_err());
+
+        let bad_std = serde_json::json!({
+            "patch_size": 16, "merge_size": 2, "temporal_patch_size": 2,
+            "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.0, 0.5]
+        });
+        assert!(QwenVlProcessorConfig::parse(&bad_std, false).is_err());
+
+        let bad_fps = serde_json::json!({
+            "patch_size": 16, "merge_size": 2, "temporal_patch_size": 2,
+            "fps": 0.0
+        });
+        assert!(QwenVlProcessorConfig::parse(&bad_fps, true).is_err());
+
+        let mut cfg = QwenVlProcessorConfig::parse(
+            &serde_json::json!({
+                "patch_size": 16, "merge_size": 2, "temporal_patch_size": 2,
+                "fps": 2.0
+            }),
+            true,
+        )
+        .unwrap();
+        cfg.image_std = [0.0; 3];
+        let img = RgbImage::from_pixel(32, 32, image::Rgb([1, 2, 3]));
+        assert!(normalize(&img, &cfg).is_err());
+
+        let processor = QwenVlProcessor {
+            image: QwenVlProcessorConfig::parse(&serde_json::json!({}), false).unwrap(),
+            video: {
+                let mut v = QwenVlProcessorConfig::parse(&serde_json::json!({}), true).unwrap();
+                v.fps = -1.0;
+                v
+            },
+        };
+        assert!(processor.sample_frame_indices(10, Some(24.0)).is_empty());
+        assert!(
+            processor
+                .preprocess_video(&VideoFrames {
+                    frames: vec![img.clone(); 4],
+                    fps: Some(24.0),
+                })
+                .is_err()
+        );
+        assert!(processor.sample_frame_indices(10, Some(0.0)).is_empty());
     }
 }

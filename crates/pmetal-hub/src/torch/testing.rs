@@ -9,10 +9,11 @@ pub fn stored_zip(entries: &[(&str, &[u8])], zip64: bool) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central = Vec::new();
     for (name, data) in entries {
+        let crc = super::zip::crc32_ieee(data);
         let offset = out.len() as u64;
         out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
         out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        out.extend_from_slice(&0u32.to_le_bytes()); // crc (unchecked)
+        out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -22,7 +23,7 @@ pub fn stored_zip(entries: &[(&str, &[u8])], zip64: bool) -> Vec<u8> {
 
         central.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
         central.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
         let extra: Vec<u8> = if zip64 {
             let mut e = vec![0x01, 0x00, 24, 0];
             e.extend_from_slice(&(data.len() as u64).to_le_bytes());

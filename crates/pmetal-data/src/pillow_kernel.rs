@@ -270,16 +270,36 @@ pub fn horizontal_row(row: &[u8], c: &AxisCoeffs, dst_row: &mut [u8]) {
 }
 
 /// Resample one output row `y` along y: `[src_h, width, 3]` → `[width, 3]`.
+///
+/// Inverts the loop order to sweep each source row sequentially in chunks of
+/// 192 bytes (64 RGB pixels) using stack-resident `i64` accumulators so LLVM
+/// auto-vectorizes the inner multiply-accumulate loop cleanly to NEON on
+/// `aarch64` with zero heap allocation and bit-exact integer arithmetic.
 pub fn vertical_row(src: &[u8], width: usize, y: usize, c: &AxisCoeffs, dst_row: &mut [u8]) {
+    const CHUNK_BYTES: usize = 192;
     let (first, taps) = c.taps_for(y);
-    for x in 0..width {
-        for ch in 0..3 {
-            let mut acc = c.round_bias();
-            for (i, &tap) in taps.iter().enumerate() {
-                acc += src[((first + i) * width + x) * 3 + ch] as i64 * tap;
+    let stride = width * 3;
+    let bias = c.round_bias();
+    let precision = c.precision;
+    let mut accs = [0i64; CHUNK_BYTES];
+
+    let mut col = 0usize;
+    while col < stride {
+        let len = (stride - col).min(CHUNK_BYTES);
+        let acc_chunk = &mut accs[..len];
+        acc_chunk.fill(bias);
+        for (i, &tap) in taps.iter().enumerate() {
+            let row_start = (first + i) * stride + col;
+            let src_chunk = &src[row_start..row_start + len];
+            for (acc, &px) in acc_chunk.iter_mut().zip(src_chunk) {
+                *acc += px as i64 * tap;
             }
-            dst_row[x * 3 + ch] = c.clip8(acc);
         }
+        let dst_chunk = &mut dst_row[col..col + len];
+        for (dst, &acc) in dst_chunk.iter_mut().zip(acc_chunk.iter()) {
+            *dst = (acc >> precision).clamp(0, 255) as u8;
+        }
+        col += len;
     }
 }
 

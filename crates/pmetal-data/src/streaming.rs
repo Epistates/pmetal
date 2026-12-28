@@ -393,11 +393,52 @@ impl ShardCursor {
 /// the corpus is empty, in which case it returns `None` immediately.
 pub struct StreamingShardReader {
     config: StreamConfig,
+    /// Canonical index into `config.shard_paths`.
     shard_idx: usize,
+    /// Ordered canonical shard indices assigned to this rank for the current epoch.
+    active_shard_order: Vec<usize>,
+    /// Index into `active_shard_order`.
+    order_pos: usize,
+    /// Distributed shard rank (0-indexed).
+    rank: usize,
+    /// Total distributed shard world size (>= 1).
+    world_size: usize,
+    /// Optional base seed for deterministic per-epoch shard shuffling.
+    shuffle_seed: Option<u64>,
+    /// Current epoch number (increments whenever `active_shard_order` wraps).
+    epoch: u64,
     cursor: ShardCursor,
     /// True when we're at the start of a new packed sequence (no EOS before
     /// the first document fragment).
     at_sequence_start: bool,
+}
+
+fn shard_order_for_epoch(
+    num_shards: usize,
+    rank: usize,
+    world_size: usize,
+    shuffle_seed: Option<u64>,
+    epoch: u64,
+) -> Vec<usize> {
+    let mut base: Vec<usize> = match shuffle_seed {
+        Some(seed) => {
+            let mixed = seed ^ epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            crate::shuffle::shuffled_indices(num_shards, mixed)
+        }
+        None => (0..num_shards).collect(),
+    };
+    if world_size <= 1 {
+        return base;
+    }
+    if num_shards < world_size {
+        return vec![base[rank % num_shards]];
+    }
+    base = base
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, idx)| (i % world_size == rank).then_some(idx))
+        .collect();
+    base
 }
 
 impl StreamingShardReader {
@@ -447,17 +488,101 @@ impl StreamingShardReader {
             }
         }
 
+        let active_shard_order: Vec<usize> = (0..config.shard_paths.len()).collect();
+        let order_pos = shard_idx;
+
         Ok(Self {
             config,
             shard_idx,
+            active_shard_order,
+            order_pos,
+            rank: 0,
+            world_size: 1,
+            shuffle_seed: None,
+            epoch: 0,
             cursor,
             at_sequence_start: true,
         })
     }
 
-    /// Advance to the next shard (wraps at end).
+    /// Partition shards across `world_size` distributed ranks so each rank
+    /// streams a disjoint subset of shards (wrapping if fewer shards than ranks).
+    pub fn with_sharding(mut self, rank: usize, world_size: usize) -> Result<Self, StreamError> {
+        if world_size == 0 || rank >= world_size {
+            return Err(StreamError::InvalidConfig(format!(
+                "rank ({rank}) must be < world_size ({world_size}) with world_size >= 1"
+            )));
+        }
+        self.rank = rank;
+        self.world_size = world_size;
+        self.rebuild_order();
+        Ok(self)
+    }
+
+    /// Deterministically shuffle shard order at every epoch boundary using
+    /// `seed` and starting at `epoch`.
+    pub fn with_epoch_shuffle(mut self, seed: u64, epoch: u64) -> Self {
+        self.shuffle_seed = Some(seed);
+        self.epoch = epoch;
+        self.rebuild_order();
+        self
+    }
+
+    fn rebuild_order(&mut self) {
+        self.active_shard_order = shard_order_for_epoch(
+            self.config.shard_paths.len(),
+            self.rank,
+            self.world_size,
+            self.shuffle_seed,
+            self.epoch,
+        );
+        if self.config.resume_from.is_some()
+            && let Some(pos) = self
+                .active_shard_order
+                .iter()
+                .position(|&idx| idx == self.shard_idx)
+        {
+            self.order_pos = pos;
+        } else {
+            self.order_pos = 0;
+            self.shard_idx = self.active_shard_order[0];
+            self.cursor = ShardCursor::new(self.config.shard_paths[self.shard_idx].clone(), 0, 0);
+        }
+    }
+
+    /// Current rank index (0-based).
+    pub fn rank(&self) -> usize {
+        self.rank
+    }
+
+    /// Configured world size.
+    pub fn world_size(&self) -> usize {
+        self.world_size
+    }
+
+    /// Current epoch index (incremented on shard wrap-around).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Advance to the next shard in this rank's active order (reshuffling on
+    /// epoch wrap-around when epoch shuffling is enabled).
     fn advance_shard(&mut self) -> Result<(), StreamError> {
-        self.shard_idx = (self.shard_idx + 1) % self.config.shard_paths.len();
+        self.order_pos += 1;
+        if self.order_pos >= self.active_shard_order.len() {
+            self.order_pos = 0;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.shuffle_seed.is_some() {
+                self.active_shard_order = shard_order_for_epoch(
+                    self.config.shard_paths.len(),
+                    self.rank,
+                    self.world_size,
+                    self.shuffle_seed,
+                    self.epoch,
+                );
+            }
+        }
+        self.shard_idx = self.active_shard_order[self.order_pos];
         self.cursor = ShardCursor::new(self.config.shard_paths[self.shard_idx].clone(), 0, 0);
         self.cursor.ensure_mapped()
     }
@@ -465,14 +590,15 @@ impl StreamingShardReader {
     /// Ensure `cursor.tokens_in_current_doc > 0`.
     ///
     /// Opens the next doc header (possibly spanning shard boundaries) until
-    /// one is found.  Returns `false` only if the entire corpus is empty.
+    /// one is found.  Returns `false` only if this rank's assigned shards are
+    /// all empty.
     fn ensure_doc(&mut self) -> Result<bool, StreamError> {
         if self.cursor.tokens_in_current_doc > 0 {
             return Ok(true);
         }
 
-        let start_shard = self.shard_idx;
-        let mut wrapped = false;
+        let max_advances = self.active_shard_order.len();
+        let mut advances = 0usize;
 
         loop {
             self.cursor.ensure_mapped()?;
@@ -481,15 +607,12 @@ impl StreamingShardReader {
                 return Ok(true);
             }
 
+            if advances >= max_advances {
+                return Ok(false);
+            }
             // Shard exhausted — move on.
             self.advance_shard()?;
-
-            if self.shard_idx == start_shard {
-                if wrapped {
-                    return Ok(false);
-                }
-                wrapped = true;
-            }
+            advances += 1;
         }
     }
 
@@ -897,5 +1020,61 @@ mod prefetch_tests {
         let first = iter.next().expect("error item yielded");
         assert!(matches!(first, Err(StreamError::TruncatedRecord { .. })));
         assert!(iter.next().is_none(), "stream stops after error");
+    }
+
+    #[test]
+    fn streaming_reader_sharding_and_epoch_shuffle_partition_and_advance_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shards = Vec::new();
+        for i in 0..4u32 {
+            let p = dir.path().join(format!("shard_{i:02}.bin"));
+            write_shard(&p, &[&[100 + i, 100 + i, 100 + i, 100 + i]]).unwrap();
+            shards.push(p);
+        }
+        let cfg = StreamConfig {
+            shard_paths: shards,
+            seq_len: 4,
+            batch_size: 1,
+            eos_token_id: 2,
+            resume_from: None,
+        };
+
+        // Invalid rank/world_size rejected.
+        assert!(
+            StreamingShardReader::new(cfg.clone())
+                .unwrap()
+                .with_sharding(2, 2)
+                .is_err()
+        );
+        assert!(
+            StreamingShardReader::new(cfg.clone())
+                .unwrap()
+                .with_sharding(0, 0)
+                .is_err()
+        );
+
+        // Disjoint shards across 2 ranks.
+        let mut r0 = StreamingShardReader::new(cfg.clone())
+            .unwrap()
+            .with_sharding(0, 2)
+            .unwrap()
+            .with_epoch_shuffle(123, 0);
+        let mut r1 = StreamingShardReader::new(cfg.clone())
+            .unwrap()
+            .with_sharding(1, 2)
+            .unwrap()
+            .with_epoch_shuffle(123, 0);
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            seen.push(r0.try_next_batch().unwrap().unwrap().0[0][0]);
+            seen.push(r1.try_next_batch().unwrap().unwrap().0[0][0]);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, vec![100, 101, 102, 103]);
+
+        // Wrapping past the rank's 2 shards increments epoch and reshuffles deterministically.
+        assert_eq!(r0.epoch(), 0);
+        let _ = r0.try_next_batch().unwrap().unwrap();
+        assert_eq!(r0.epoch(), 1);
     }
 }

@@ -15,7 +15,7 @@ use std::alloc::{Layout, dealloc};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 #[cfg(unix)]
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -141,8 +141,9 @@ unsafe impl Send for RawBlockSlab {}
 
 impl RawBlockSlab {
     fn free(self) {
-        let layout =
-            Layout::from_size_align(self.capacity, APPLE_PAGE_BYTES).expect("valid slab layout");
+        let Ok(layout) = Layout::from_size_align(self.capacity, APPLE_PAGE_BYTES) else {
+            return;
+        };
         // SAFETY: allocated with `Layout::from_size_align(self.capacity, APPLE_PAGE_BYTES)`
         // in `BlockSlabPool::acquire`.
         #[allow(unsafe_code)]
@@ -248,7 +249,7 @@ impl Drop for BlockIoPool {
 }
 
 impl BlockIoPool {
-    fn new(num_threads: usize) -> Self {
+    fn new(num_threads: usize) -> std::io::Result<Self> {
         let (task_tx, task_rx) = mpsc::channel::<BlockReadTask>();
         let task_rx = Arc::new(Mutex::new(task_rx));
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -270,15 +271,14 @@ impl BlockIoPool {
                         let res = do_pread_into(&task.file, task.offset, task.size, task.dst_addr);
                         let _ = task.result_tx.send((task.index, res));
                     }
-                })
-                .expect("spawn sparse-kv-io worker");
+                })?;
             workers.push(handle);
         }
-        Self {
+        Ok(Self {
             workers,
             task_tx,
             shutdown,
-        }
+        })
     }
 
     fn parallel_read_blocks(
@@ -405,6 +405,7 @@ pub struct SparseKvOffloadStore {
     geometry: SparseKvGeometry,
     pool: GlobalKvBlockPool,
     slot_arrays: Vec<Option<(Array, Array)>>,
+    slot_histories: Vec<Option<u64>>,
     histories: HashMap<(u64, u32), LayerHistoryState>,
     slabs: Arc<BlockSlabPool>,
     io_pool: BlockIoPool,
@@ -442,9 +443,10 @@ impl SparseKvOffloadStore {
             geometry,
             pool: GlobalKvBlockPool::new(cap),
             slot_arrays: vec![None; cap],
+            slot_histories: vec![None; cap],
             histories: HashMap::new(),
             slabs: Arc::new(BlockSlabPool::default()),
-            io_pool: BlockIoPool::new(io_threads),
+            io_pool: BlockIoPool::new(io_threads)?,
             ssd_writes: 0,
             ssd_reads: 0,
             ssd_bytes_written: 0,
@@ -484,13 +486,15 @@ impl SparseKvOffloadStore {
         if !self.histories.contains_key(&key) {
             self.pool.register_history(history_id);
             let file_path = self.dir.join(format!("h{history_id}_l{layer_idx}.kvpages"));
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
+            let mut opts = OpenOptions::new();
+            opts.create(true).truncate(true).read(true).write(true);
+            #[cfg(target_os = "macos")]
+            opts.custom_flags(libc::O_NOFOLLOW);
+            let file = opts
                 .open(&file_path)
                 .map_err(|e| Exception::custom(format!("open sparse KV file: {e}")))?;
+            #[cfg(target_os = "macos")]
+            crate::prefix_disk::set_f_nocache(&file);
             self.histories.insert(
                 key,
                 LayerHistoryState {
@@ -503,7 +507,9 @@ impl SparseKvOffloadStore {
                 },
             );
         }
-        Ok(self.histories.get_mut(&key).expect("inserted above"))
+        self.histories
+            .get_mut(&key)
+            .ok_or_else(|| Exception::custom("layer state missing after insert"))
     }
 
     fn validate_kv_pair(
@@ -655,17 +661,16 @@ impl SparseKvOffloadStore {
             new_v.as_dtype(self.geometry.dtype.as_i32())
         };
 
-        let (file, tail_k_combined, tail_v_combined, flushed_before, total_after) = {
+        let (file, tail_k_combined, tail_v_combined, flushed_before, total_before) = {
             let state = self.get_or_create_layer_state(history_id, layer_idx)?;
-            let combined_k = match state.tail_k.take() {
-                Some(prev) => ops::concatenate_axis(&[&prev, &k_typed], 2),
+            let combined_k = match state.tail_k.as_ref() {
+                Some(prev) => ops::concatenate_axis(&[prev, &k_typed], 2),
                 None => k_typed,
             };
-            let combined_v = match state.tail_v.take() {
-                Some(prev) => ops::concatenate_axis(&[&prev, &v_typed], 2),
+            let combined_v = match state.tail_v.as_ref() {
+                Some(prev) => ops::concatenate_axis(&[prev, &v_typed], 2),
                 None => v_typed,
             };
-            state.total_tokens += added;
             (
                 Arc::clone(&state.file),
                 combined_k,
@@ -680,24 +685,56 @@ impl SparseKvOffloadStore {
         let complete = combined_len / bt;
         let rem = combined_len % bt;
 
-        for local_blk in 0..complete {
+        // Transactional write: stage each block write + pool bind before advancing
+        // `flushed_blocks`, `total_tokens`, or discarding the previous tail.
+        for (flushed_ok, local_blk) in (0..complete).enumerate() {
             let block_id = (flushed_before + local_blk) as u32;
             let start = (local_blk * bt) as i32;
             let end = start + bt as i32;
             let k_blk = slice_axis(&tail_k_combined, 2, start, end);
             let v_blk = slice_axis(&tail_v_combined, 2, start, end);
 
-            let (k_slab, v_slab) = self.write_block_to_ssd(&file, block_id, &k_blk, &v_blk)?;
+            let (k_slab, v_slab) = match self.write_block_to_ssd(&file, block_id, &k_blk, &v_blk) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if flushed_ok > 0
+                        && let Some(state) = self.histories.get_mut(&(history_id, layer_idx))
+                    {
+                        let consumed = flushed_ok * bt;
+                        state.flushed_blocks = flushed_before + flushed_ok;
+                        let rem_start = consumed as i32;
+                        let rem_end = combined_len as i32;
+                        state.tail_k = Some(slice_axis(&tail_k_combined, 2, rem_start, rem_end));
+                        state.tail_v = Some(slice_axis(&tail_v_combined, 2, rem_start, rem_end));
+                        state.total_tokens = state.flushed_blocks * bt + (combined_len - consumed);
+                    }
+                    return Err(e);
+                }
+            };
             let key = BlockKey {
                 history_id,
                 layer_idx,
                 block_id,
             };
-            let (slot, _evicted) = self
-                .pool
-                .insert_or_touch(key, false)
-                .map_err(|e| Exception::custom(e.to_string()))?;
+            let (slot, _evicted) = match self.pool.insert_or_touch(key, false) {
+                Ok(res) => res,
+                Err(e) => {
+                    if flushed_ok > 0
+                        && let Some(state) = self.histories.get_mut(&(history_id, layer_idx))
+                    {
+                        let consumed = flushed_ok * bt;
+                        state.flushed_blocks = flushed_before + flushed_ok;
+                        let rem_start = consumed as i32;
+                        let rem_end = combined_len as i32;
+                        state.tail_k = Some(slice_axis(&tail_k_combined, 2, rem_start, rem_end));
+                        state.tail_v = Some(slice_axis(&tail_v_combined, 2, rem_start, rem_end));
+                        state.total_tokens = state.flushed_blocks * bt + (combined_len - consumed);
+                    }
+                    return Err(Exception::custom(e.to_string()));
+                }
+            };
             self.slot_arrays[slot.0 as usize] = Some((k_slab, v_slab));
+            self.slot_histories[slot.0 as usize] = Some(history_id);
         }
 
         let (new_tail_k, new_tail_v) = if rem > 0 {
@@ -711,11 +748,13 @@ impl SparseKvOffloadStore {
             (None, None)
         };
 
+        let total_after = total_before + added;
         let state = self
             .histories
             .get_mut(&(history_id, layer_idx))
-            .expect("layer state exists");
+            .ok_or_else(|| Exception::custom("layer state missing during append commit"))?;
         state.flushed_blocks += complete;
+        state.total_tokens = total_after;
         state.tail_k = new_tail_k;
         state.tail_v = new_tail_v;
         Ok(total_after)
@@ -749,13 +788,14 @@ impl SparseKvOffloadStore {
             .insert_or_touch(key, false)
             .map_err(|e| Exception::custom(e.to_string()))?;
         self.slot_arrays[slot.0 as usize] = Some((k_slab, v_slab));
+        self.slot_histories[slot.0 as usize] = Some(history_id);
 
         let min_blocks = (block_id as usize) + 1;
         let min_tokens = min_blocks * bt;
         let state = self
             .histories
             .get_mut(&(history_id, layer_idx))
-            .expect("layer state exists");
+            .ok_or_else(|| Exception::custom("layer state missing during warmup install"))?;
         state.flushed_blocks = state.flushed_blocks.max(min_blocks);
         state.total_tokens = state.total_tokens.max(min_tokens);
         Ok(slot)
@@ -802,7 +842,7 @@ impl SparseKvOffloadStore {
                 let state = self
                     .histories
                     .get_mut(&(history_id, layer_idx))
-                    .expect("layer state exists");
+                    .ok_or_else(|| Exception::custom("layer state missing during warmup seed"))?;
                 state.tail_k = Some(k_tail);
                 state.tail_v = Some(v_tail);
             } else {
@@ -813,7 +853,7 @@ impl SparseKvOffloadStore {
         let state = self
             .histories
             .get_mut(&(history_id, layer_idx))
-            .expect("layer state exists");
+            .ok_or_else(|| Exception::custom("layer state missing during warmup seed commit"))?;
         state.flushed_blocks = state.flushed_blocks.max(complete_blocks);
         state.total_tokens = state.total_tokens.max(total_tokens);
         Ok(())
@@ -869,42 +909,51 @@ impl SparseKvOffloadStore {
             (&historical[..pool_cap], &historical[pool_cap..])
         };
 
-        let plan = self
-            .pool
-            .plan_layer(history_id, layer_idx, pooled_req)
-            .map_err(|e| Exception::custom(e.to_string()))?;
+        // Phase 1: probe resident hits without mutating the pool, then acquire
+        // slabs and execute `pread` for both pooled misses and overflow blocks.
+        // Any slab allocation or I/O error leaves `self.pool` and `self.slot_arrays`
+        // completely untouched.
+        let miss_block_ids: Vec<u32> = pooled_req
+            .iter()
+            .copied()
+            .filter(|&blk_id| {
+                self.pool
+                    .peek_slot(BlockKey {
+                        history_id,
+                        layer_idx,
+                        block_id: blk_id,
+                    })
+                    .is_none()
+            })
+            .collect();
 
-        if !plan.misses.is_empty() {
-            let record_bytes = self.geometry.disk_record_bytes();
-            let payload_bytes = self.geometry.payload_bytes();
-            let mut offsets = Vec::with_capacity(plan.misses.len());
-            let mut slabs = Vec::with_capacity(plan.misses.len());
-            for miss in &plan.misses {
-                offsets.push(u64::from(miss.key.block_id) * record_bytes as u64);
+        let record_bytes = self.geometry.disk_record_bytes();
+        let payload_bytes = self.geometry.payload_bytes();
+        let mut miss_slabs_map: HashMap<u32, PageAlignedBlock> =
+            HashMap::with_capacity(miss_block_ids.len());
+        if !miss_block_ids.is_empty() {
+            let mut offsets = Vec::with_capacity(miss_block_ids.len());
+            let mut slabs = Vec::with_capacity(miss_block_ids.len());
+            for &blk_id in &miss_block_ids {
+                offsets.push(u64::from(blk_id) * record_bytes as u64);
                 let slab = self
                     .slabs
                     .acquire(record_bytes)
                     .map_err(|e| Exception::custom(format!("acquire KV page slab: {e}")))?;
                 slabs.push(slab);
             }
-
             self.io_pool
                 .parallel_read_blocks(&file, &offsets, &mut slabs, payload_bytes)
                 .map_err(|e| Exception::custom(format!("parallel sparse KV pread: {e}")))?;
-
-            self.ssd_reads += plan.misses.len() as u64;
-            self.ssd_bytes_read += (plan.misses.len() * payload_bytes) as u64;
-
-            for (miss, slab) in plan.misses.iter().zip(slabs) {
-                let (k_blk, v_blk) = self.wrap_slab_as_kv(Arc::new(slab));
-                self.slot_arrays[miss.slot.0 as usize] = Some((k_blk, v_blk));
+            self.ssd_reads += miss_block_ids.len() as u64;
+            self.ssd_bytes_read += (miss_block_ids.len() * payload_bytes) as u64;
+            for (blk_id, slab) in miss_block_ids.into_iter().zip(slabs) {
+                miss_slabs_map.insert(blk_id, slab);
             }
         }
 
         let mut overflow_pages: Vec<(u32, Array, Array)> = Vec::with_capacity(overflow_req.len());
         if !overflow_req.is_empty() {
-            let record_bytes = self.geometry.disk_record_bytes();
-            let payload_bytes = self.geometry.payload_bytes();
             let mut offsets = Vec::with_capacity(overflow_req.len());
             let mut slabs = Vec::with_capacity(overflow_req.len());
             for &blk_id in overflow_req {
@@ -924,6 +973,29 @@ impl SparseKvOffloadStore {
             for (&blk_id, slab) in overflow_req.iter().zip(slabs) {
                 let (k_blk, v_blk) = self.wrap_slab_as_kv(Arc::new(slab));
                 overflow_pages.push((blk_id, k_blk, v_blk));
+            }
+        }
+
+        // Phase 2: all I/O succeeded — commit pool bindings and slot arrays.
+        let plan = self
+            .pool
+            .plan_layer(history_id, layer_idx, pooled_req)
+            .map_err(|e| Exception::custom(e.to_string()))?;
+
+        for miss in &plan.misses {
+            if let Some(slab) = miss_slabs_map.remove(&miss.key.block_id) {
+                let (k_blk, v_blk) = self.wrap_slab_as_kv(Arc::new(slab));
+                self.slot_arrays[miss.slot.0 as usize] = Some((k_blk, v_blk));
+                self.slot_histories[miss.slot.0 as usize] = Some(history_id);
+            } else {
+                // Defensive rollback if pool state ever diverged from probe.
+                self.slot_arrays[miss.slot.0 as usize] = None;
+                self.slot_histories[miss.slot.0 as usize] = None;
+                self.pool.remove_key(miss.key);
+                return Err(Exception::custom(format!(
+                    "missing prefetched slab for block {}",
+                    miss.key.block_id
+                )));
             }
         }
 
@@ -1028,6 +1100,12 @@ impl SparseKvOffloadStore {
     /// Free all pool slots and SSD backing files belonging to `history_id`.
     pub fn free_history(&mut self, history_id: u64) {
         self.pool.free_history(history_id);
+        for (slot_idx, owner) in self.slot_histories.iter_mut().enumerate() {
+            if *owner == Some(history_id) {
+                *owner = None;
+                self.slot_arrays[slot_idx] = None;
+            }
+        }
         let keys: Vec<(u64, u32)> = self
             .histories
             .keys()
@@ -1279,5 +1357,49 @@ mod tests {
         let bad_k = Array::from_slice(&[0.0f32; 2 * 2 * 4], &[1, 2, 2, 4]); // head_dim 4 != 8
         let ok_v = Array::from_slice(&[0.0f32; 2 * 2 * 4], &[1, 2, 2, 4]);
         assert!(store.append_tokens(1, 0, &bad_k, &ok_v).is_err());
+    }
+
+    #[test]
+    fn gather_blocks_does_not_commit_pool_bindings_on_pread_error_and_free_clears_slot_arrays() {
+        let dir = tempfile::tempdir().unwrap();
+        let geom = SparseKvGeometry {
+            num_kv_heads: 1,
+            block_tokens: 4,
+            head_dim: 8,
+            value_head_dim: 8,
+            dtype: Dtype::Float32,
+        };
+        let mut store = SparseKvOffloadStore::open(dir.path().to_path_buf(), geom, 2).unwrap();
+        let kv = Array::from_slice(&[1.0f32; 4 * 8], &[1, 1, 4, 8]);
+        store.append_tokens(42, 0, &kv, &kv).unwrap();
+        store.append_tokens(42, 0, &kv, &kv).unwrap();
+        assert!(store.slot_arrays.iter().any(Option::is_some));
+
+        // Truncate backing file so subsequent pread fails with UnexpectedEof.
+        let path = dir.path().join("h42_l0.kvpages");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        // Force eviction of block 0 by inserting blocks 2 and 3.
+        store.pool.free_history(42);
+        store.pool.register_history(42);
+        assert!(store.gather_blocks(42, 0, &[0]).is_err());
+        assert!(
+            store
+                .pool
+                .peek_slot(BlockKey {
+                    history_id: 42,
+                    layer_idx: 0,
+                    block_id: 0,
+                })
+                .is_none()
+        );
+
+        // free_history clears held slot_arrays for that history.
+        store.free_history(42);
+        assert!(store.slot_arrays.iter().all(Option::is_none));
     }
 }

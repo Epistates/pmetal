@@ -487,15 +487,27 @@ impl MambaCacheEntry {
         };
 
         let verify_len = inputs.keys.dim(1) as usize;
-        let t = accepted_tokens.min(verify_len);
+        if accepted_tokens > verify_len {
+            return Err(Exception::custom(format!(
+                "MambaCacheEntry::rewind: accepted_tokens ({accepted_tokens}) exceeds verify_len ({verify_len})"
+            )));
+        }
+        let t = accepted_tokens;
 
         // ── SSM state replay ─────────────────────────────────────────────
-        let initial_ssm = snapshot.ssm_state.clone().ok_or_else(|| {
-            Exception::custom(
-                "MambaCacheEntry::rewind: snapshot.ssm_state is None; \
-                 cannot replay GDN without an initial state",
-            )
-        })?;
+        let initial_ssm = match snapshot.ssm_state.clone() {
+            Some(s) => s,
+            None => {
+                // If no prior SSM state existed (e.g. cold uninitialized snapshot),
+                // synthesize a zero state matching verify tensor geometry rather
+                // than failing when replaying from sequence start.
+                let b = inputs.keys.dim(0);
+                let hv = inputs.values.dim(2);
+                let dv = inputs.values.dim(3);
+                let dk = inputs.keys.dim(3);
+                ops::zeros(&[b, hv, dv, dk], inputs.values.dtype())
+            }
+        };
         let k_slice = slice_leading_time(&inputs.keys, t as i32);
         let v_slice = slice_leading_time(&inputs.values, t as i32);
         let g_slice = slice_leading_time(&inputs.g, t as i32);
@@ -516,18 +528,24 @@ impl MambaCacheEntry {
         //   [initial_conv_state || inputs.conv_input[:, :t]].
         if inputs.conv_kernel_size >= 1 {
             let keep = inputs.conv_kernel_size.saturating_sub(1);
-            let conv_input_prefix = slice_leading_time(&inputs.conv_input, t as i32);
-            let initial_conv = snapshot
-                .conv_state
-                .clone()
-                .unwrap_or_else(|| zero_conv_state(&inputs.conv_input, keep));
-            let extended = ops::concatenate_axis(&[&initial_conv, &conv_input_prefix], 1);
-            let b = extended.dim(0);
-            let ext_len = extended.dim(1);
-            let cd = extended.dim(2);
-            let keep_i32 = keep.min(ext_len as usize) as i32;
-            let start = (ext_len - keep_i32).max(0);
-            self.conv_state = Some(extended.slice(&[0, start, 0], &[b, ext_len, cd]));
+            if keep == 0 {
+                let b = inputs.conv_input.dim(0);
+                let cd = inputs.conv_input.dim(2);
+                self.conv_state = Some(ops::zeros(&[b, 0, cd], inputs.conv_input.dtype()));
+            } else {
+                let conv_input_prefix = slice_leading_time(&inputs.conv_input, t as i32);
+                let initial_conv = snapshot
+                    .conv_state
+                    .clone()
+                    .unwrap_or_else(|| zero_conv_state(&inputs.conv_input, keep));
+                let extended = ops::concatenate_axis(&[&initial_conv, &conv_input_prefix], 1);
+                let b = extended.dim(0);
+                let ext_len = extended.dim(1);
+                let cd = extended.dim(2);
+                let keep_i32 = keep.min(ext_len as usize) as i32;
+                let start = (ext_len - keep_i32).max(0);
+                self.conv_state = Some(extended.slice(&[0, start, 0], &[b, ext_len, cd]));
+            }
         } else {
             self.conv_state = snapshot.conv_state.clone();
         }
@@ -662,5 +680,36 @@ mod tests {
         let mut empty = MambaCacheEntry::default();
         let empty_snap = empty.snapshot();
         empty.rewind(&empty_snap, None, 3).unwrap();
+    }
+
+    #[test]
+    fn rewind_errors_on_accepted_exceeding_verify_len_and_handles_none_ssm_and_zero_kernel() {
+        let mut entry = MambaCacheEntry::default();
+        let snap = entry.snapshot(); // ssm_state == None, conv_state == None
+        let inputs = GdnVerifyInputs {
+            keys: ops::ones(&[1, 2, 1, 2], Dtype::Float32),
+            values: ops::ones(&[1, 2, 1, 2], Dtype::Float32),
+            g: ops::zeros(&[1, 2, 1], Dtype::Float32),
+            beta: Array::from_f32_slice(&[0.5, 0.5], &[1, 2, 1]),
+            conv_input: Array::from_f32_slice(&[1.0, 2.0, 3.0, 4.0], &[1, 2, 2]),
+            conv_kernel_size: 0,
+        };
+
+        // accepted_tokens > verify_len must error instead of silently clamping.
+        let err = entry.rewind(&snap, Some(&inputs), 3).unwrap_err();
+        assert!(err.to_string().contains("exceeds verify_len"), "{err}");
+
+        // Valid replay from ssm_state == None and conv_kernel_size == 0 succeeds.
+        entry.rewind(&snap, Some(&inputs), 2).unwrap();
+        assert!(entry.ssm_state.is_some());
+        assert!(entry.conv_state.is_none());
+
+        // conv_kernel_size == 1 produces empty [B, 0, conv_dim] conv state cleanly.
+        let inputs_k1 = GdnVerifyInputs {
+            conv_kernel_size: 1,
+            ..inputs
+        };
+        entry.rewind(&snap, Some(&inputs_k1), 1).unwrap();
+        assert_eq!(entry.conv_state.as_ref().unwrap().shape(), &[1, 0, 2]);
     }
 }

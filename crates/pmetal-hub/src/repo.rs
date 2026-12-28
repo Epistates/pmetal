@@ -129,15 +129,28 @@ impl RepoHandle {
 
     /// Every file of the repository at `commit`, with sizes and (for
     /// large-file-storage files) content hashes.
+    pub(crate) async fn list_files(
+        &self,
+        commit: &str,
+    ) -> std::result::Result<Vec<RepoFile>, ApiError> {
+        self.list_files_with_oids(commit)
+            .await
+            .map(|(files, _)| files)
+    }
+
+    /// Like [`Self::list_files`], also returning a map of repo-relative path to
+    /// 40-hex git blob SHA-1 OID for non-LFS files so `Verification::Sha256`
+    /// can verify configs, tokenizers, and other small files as well.
     ///
     /// The listing is read from the Hub's tree endpoint directly, page by
     /// page: the download client's typed listing drops the digest (the Hub
     /// names it `lfs.oid`), and a listing without digests would let a
     /// corrupted download pass `Verification::Sha256`.
-    pub(crate) async fn list_files(
+    pub(crate) async fn list_files_with_oids(
         &self,
         commit: &str,
-    ) -> std::result::Result<Vec<RepoFile>, ApiError> {
+    ) -> std::result::Result<(Vec<RepoFile>, std::collections::HashMap<String, String>), ApiError>
+    {
         let endpoint = self.options.resolved_endpoint();
         let kind = match self.kind {
             RepoKind::Model => "models",
@@ -149,6 +162,7 @@ impl RepoHandle {
         let mut url = first;
         let mut seen = std::collections::HashSet::new();
         let mut files = Vec::new();
+        let mut git_oids = std::collections::HashMap::new();
         for _ in 0..MAX_TREE_PAGES {
             let page = get_page(
                 &self.options,
@@ -158,12 +172,13 @@ impl RepoHandle {
                 Some(&self.id),
             )
             .await?;
-            for file in parse_tree_page(&page.body).map_err(|e| {
+            let (page_files, page_oids) = parse_tree_page_with_oids(&page.body).map_err(|e| {
                 ApiError::definite(PMetalError::Hub(format!(
                     "the Hub's file listing of {} is unreadable: {e}",
                     self.id
                 )))
-            })? {
+            })?;
+            for file in page_files {
                 // A listing that names a path out of the snapshot directory
                 // is hostile or broken; its files are never fetched, checked
                 // or removed.
@@ -171,10 +186,13 @@ impl RepoHandle {
                     tracing::warn!("{}: ignoring the unsafe path {:?}", self.id, file.path);
                     continue;
                 }
+                if let Some(oid) = page_oids.get(&file.path) {
+                    git_oids.insert(file.path.clone(), oid.clone());
+                }
                 files.push(file);
             }
             let Some(next) = page.next else {
-                return Ok(files);
+                return Ok((files, git_oids));
             };
             // The next page carries its own query (a cursor); the token goes
             // only to the Hub it was meant for.
@@ -233,6 +251,11 @@ impl RepoHandle {
         path: &str,
         local_only: bool,
     ) -> std::result::Result<PathBuf, HFError> {
+        if !crate::select::is_safe_relative_path(path) {
+            return Err(HFError::malformed_response(format!(
+                "refusing unsafe repository path {path:?}"
+            )));
+        }
         on_repo!(self, r => r
             .download_file()
             .filename(path)
@@ -246,7 +269,7 @@ impl RepoHandle {
     /// snapshot directory, and the lock/marker guard that it is still being
     /// filled. The caller checks what arrived (and runs any post-download
     /// conversion) before calling [`InProgress::finish`]; until then cache
-    /// lookups skip the snapshot and other downloaders cannot acquire it.
+    /// lookups skip the snapshot and other downloaders wait cleanly on the lock.
     pub(crate) async fn download_snapshot(
         &self,
         commit: &str,
@@ -254,10 +277,17 @@ impl RepoHandle {
         max_workers: Option<usize>,
         progress: Option<Progress>,
     ) -> Result<(PathBuf, InProgress)> {
+        for p in paths {
+            if !crate::select::is_safe_relative_path(p) {
+                return Err(PMetalError::InvalidArgument(format!(
+                    "unsafe repository path {p:?}"
+                )));
+            }
+        }
         let patterns: Vec<String> = paths.iter().map(|p| exact_glob(p)).collect();
         let cache_root = on_repo!(self, r => r.client().cache_dir().to_path_buf());
         let snapshot = snapshot_dir(&cache_root, &self.folder(), commit);
-        let mark = InProgress::begin(&snapshot)?;
+        let mark = InProgress::begin_async(&snapshot).await?;
         let downloaded = on_repo!(self, r => r
             .snapshot_download()
             .revision(commit.to_owned())
@@ -323,6 +353,7 @@ struct TreeEntry {
     #[serde(rename = "type")]
     kind: String,
     path: String,
+    oid: Option<String>,
     size: Option<u64>,
     lfs: Option<TreeLfs>,
 }
@@ -335,9 +366,19 @@ struct TreeLfs {
 }
 
 /// The files of one page of the tree endpoint's answer.
+#[cfg(test)]
 fn parse_tree_page(body: &[u8]) -> std::result::Result<Vec<RepoFile>, String> {
+    parse_tree_page_with_oids(body).map(|(files, _)| files)
+}
+
+/// Like [`parse_tree_page`], also returning validated 40-hex git blob SHA-1 OIDs
+/// for non-LFS entries.
+fn parse_tree_page_with_oids(
+    body: &[u8],
+) -> std::result::Result<(Vec<RepoFile>, std::collections::HashMap<String, String>), String> {
     let entries: Vec<TreeEntry> = serde_json::from_slice(body).map_err(|e| e.to_string())?;
     let mut files = Vec::new();
+    let mut git_oids = std::collections::HashMap::new();
     for entry in entries.into_iter().filter(|e| e.kind == "file") {
         let size = entry
             .size
@@ -351,13 +392,19 @@ fn parse_tree_page(body: &[u8]) -> std::result::Result<Vec<RepoFile>, String> {
             }
             Some(oid) => return Err(format!("{} has the malformed digest {oid:?}", entry.path)),
         };
+        if sha256.is_none()
+            && let Some(oid) = entry.oid
+            && crate::cache::is_commit_sha(&oid)
+        {
+            git_oids.insert(entry.path.clone(), oid.to_ascii_lowercase());
+        }
         files.push(RepoFile {
             path: entry.path,
             size,
             sha256,
         });
     }
-    Ok(files)
+    Ok((files, git_oids))
 }
 
 /// Whether a failure means the network (or the Hub) is unavailable, as opposed

@@ -129,7 +129,8 @@ fn template_kwargs_render_like_transformers() {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
-    });
+    })
+    .unwrap();
 }
 
 /// The rendering must depend on every kwarg the fixture varies: a renderer

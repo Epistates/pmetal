@@ -125,13 +125,14 @@ impl TorchArchive {
         let doc = pickle::load(pickle_bytes).map_err(|e| bad(path, e))?;
 
         let mut entries = Vec::new();
-        // Bound total tensor bytes per group relative to archive size to stop
-        // storage-aliasing disk bombs (e.g. 10,000 tensors aliasing one 100 MB
-        // storage entry). Legitimate weight tying (e.g. embed_tokens + lm_head)
-        // at most duplicates a small fraction of the file, well under 4x.
-        let max_group_bytes = (map.len() as u64).saturating_mul(4).max(64 * 1024 * 1024);
+        // Bound total tensor bytes globally across all groups relative to archive
+        // size to stop storage-aliasing disk bombs (e.g. 10,000 tensors or N
+        // wrapper groups aliasing one 100 MB storage entry). Legitimate weight
+        // tying (e.g. embed_tokens + lm_head) at most duplicates a small fraction
+        // of the file, well under 4x.
+        let max_total_bytes = (map.len() as u64).saturating_mul(4).max(64 * 1024 * 1024);
+        let mut total_bytes = 0u64;
         let mut collect = |group: Option<&str>, dict: &Obj| -> Result<()> {
-            let mut group_bytes = 0u64;
             for (name, value) in doc.dict_items(dict).unwrap_or_default() {
                 let (Some(name), Obj::Tensor(t)) = (name.as_str(), value) else {
                     // Non-tensor entries (`_metadata`, step counters) are not weights.
@@ -151,12 +152,14 @@ impl TorchArchive {
                 let byte_len = numel
                     .checked_mul(width)
                     .ok_or_else(|| bad(path, format!("tensor `{name}` byte size overflows")))?;
-                group_bytes = group_bytes.saturating_add(byte_len as u64);
-                if group_bytes > max_group_bytes {
+                total_bytes = total_bytes
+                    .checked_add(byte_len as u64)
+                    .ok_or_else(|| bad(path, "declared tensor bytes overflow archive limit"))?;
+                if total_bytes > max_total_bytes {
                     return Err(bad(
                         path,
                         format!(
-                            "declared tensor bytes ({group_bytes}) exceed archive amplification limit ({max_group_bytes})"
+                            "declared tensor bytes ({total_bytes}) exceed archive amplification limit ({max_total_bytes})"
                         ),
                     ));
                 }
