@@ -397,27 +397,27 @@ impl MllamaPrecomputedPositionEmbedding {
     /// `hidden_state`: `[rows, max_num_tiles, num_patches, hidden]`;
     /// `aspect_ratio_ids`: `[rows, 1]`.
     pub fn forward(&self, hidden_state: &Array, aspect_ratio_ids: &Array) -> Array {
+        let dt = hidden_state.dtype().as_i32();
         let gate_tanh = match self.gate.value.as_ref() {
-            Some(g) => ops::tanh(g),
-            None => Array::from_f32(0.0),
+            Some(g) => ops::tanh(g).as_dtype(dt),
+            None => Array::from_f32(0.0).as_dtype(dt),
         };
 
-        let ungated = Array::from_f32(1.0).subtract(&gate_tanh);
-        let position = self.embedding.as_ref().multiply(&ungated).reshape(&[
-            1,
-            1,
-            self.num_patches,
-            self.hidden_size,
-        ]);
+        let ungated = Array::from_f32(1.0).as_dtype(dt).subtract(&gate_tanh);
+        let position = self
+            .embedding
+            .as_ref()
+            .as_dtype(dt)
+            .multiply(&ungated)
+            .reshape(&[1, 1, self.num_patches, self.hidden_size]);
         let hidden_state = hidden_state.add(&position);
 
         let rows = hidden_state.dim(0);
-        let tile = self.tile_embedding.forward(aspect_ratio_ids).reshape(&[
-            rows,
-            self.max_num_tiles,
-            self.num_patches,
-            self.hidden_size,
-        ]);
+        let tile = self
+            .tile_embedding
+            .forward(aspect_ratio_ids)
+            .as_dtype(dt)
+            .reshape(&[rows, self.max_num_tiles, self.num_patches, self.hidden_size]);
         hidden_state.add(&tile.multiply(&gate_tanh))
     }
 }
@@ -638,6 +638,15 @@ pub fn aspect_ratio_attention_mask(
 ) -> Option<Array> {
     let rows = tile_mask.dim(0);
     let max_num_tiles = tile_mask.dim(1);
+
+    // When every tile is real and no alignment padding exists, skip the mask entirely.
+    if num_patches >= target_length {
+        let total = rows * max_num_tiles;
+        let real = tile_mask.as_type::<f32>().sum_all().item_f32();
+        if real >= (total as f32) - 0.5 {
+            return None;
+        }
+    }
 
     // keep[row, tile, pos] = tile is real AND pos is a real patch.
     let patch_keep = ops::less(
@@ -950,6 +959,19 @@ impl MllamaTextCrossAttention {
     ///   leading axis beyond the text batch collapses into the key sequence.
     /// * `mask`: optional additive `[batch, 1, seq, images · tiles · patches]`.
     pub fn forward(&self, x: &Array, cross_states: &Array, mask: Option<&Array>) -> Array {
+        self.forward_with_cache(x, cross_states, mask, None)
+    }
+
+    /// Cache projected vision `(k_norm(k_proj(cross_states)), v_proj(cross_states))`
+    /// inside the caller's otherwise-unused `KVCache` slot for this cross-attention
+    /// layer so decode steps never recompute `k_proj` / `k_norm` / `v_proj`.
+    pub fn forward_with_cache(
+        &self,
+        x: &Array,
+        cross_states: &Array,
+        mask: Option<&Array>,
+        cache: Option<(&mut KVCache, usize)>,
+    ) -> Array {
         let batch = x.dim(0);
         let seq = x.dim(1);
 
@@ -960,13 +982,43 @@ impl MllamaTextCrossAttention {
             .transpose_axes(&[0, 2, 1, 3]);
         let q = self.q_norm.forward(&q);
 
-        let kv = |p: &nn::Linear| {
-            p.forward(cross_states)
-                .reshape(&[batch, -1, self.num_kv_heads, self.head_dim])
-                .transpose_axes(&[0, 2, 1, 3])
+        let (k, v) = if let Some((kv_cache, layer_idx)) = cache
+            && kv_cache.config().mode == pmetal_cache::kv_cache::CacheMode::Standard
+            && kv_cache.config().sliding_window_for(layer_idx).is_none()
+            && layer_idx < kv_cache.config().num_layers
+        {
+            let expected_len = (cross_states.dim(0) * cross_states.dim(1)) / batch.max(1);
+            let cached_kv = kv_cache
+                .layer_prefix_and_tail(layer_idx)
+                .filter(|(ck, cv, len, tail)| {
+                    tail.is_none()
+                        && *len as i32 == expected_len
+                        && ck.dim(0) == batch
+                        && cv.dim(0) == batch
+                })
+                .map(|(ck, cv, _, _)| (ck, cv));
+            if let Some((ck, cv)) = cached_kv {
+                (ck, cv)
+            } else {
+                let kv = |p: &nn::Linear| {
+                    p.forward(cross_states)
+                        .reshape(&[batch, -1, self.num_kv_heads, self.head_dim])
+                        .transpose_axes(&[0, 2, 1, 3])
+                };
+                let k = self.k_norm.forward(&kv(&self.k_proj));
+                let v = kv(&self.v_proj);
+                kv_cache
+                    .update_and_fetch(layer_idx, &k, &v)
+                    .unwrap_or((k, v))
+            }
+        } else {
+            let kv = |p: &nn::Linear| {
+                p.forward(cross_states)
+                    .reshape(&[batch, -1, self.num_kv_heads, self.head_dim])
+                    .transpose_axes(&[0, 2, 1, 3])
+            };
+            (self.k_norm.forward(&kv(&self.k_proj)), kv(&self.v_proj))
         };
-        let k = self.k_norm.forward(&kv(&self.k_proj));
-        let v = kv(&self.v_proj);
 
         let mask = coerce_mask_dtype(&q, mask);
         let out = q.sdpa_with_mask(&k, &v, self.scaling, mask.as_ref());
@@ -1073,7 +1125,12 @@ impl MllamaTextDecoderLayer {
                 })?;
                 apply_gate(
                     &self.cross_attn_attn_gate,
-                    &cross_attn.forward(&normed, &cross.states, cross.mask.as_ref()),
+                    &cross_attn.forward_with_cache(
+                        &normed,
+                        &cross.states,
+                        cross.mask.as_ref(),
+                        cache,
+                    ),
                 )
             }
             (None, None) => {
@@ -1902,12 +1959,9 @@ mod tests {
     #[serial]
     fn attention_mask_masks_nothing_when_there_is_no_padding() {
         let tile_mask = Array::from_slice(&[1_i32, 1], &[1, 2]);
-        let mut mask = aspect_ratio_attention_mask(&tile_mask, 8, 8).unwrap();
-        mask.eval();
-        let v = mask.to_f32_vec(16 * 16).unwrap();
         assert!(
-            v.iter().all(|&x| x == 0.0),
-            "fully-real mask masked a position"
+            aspect_ratio_attention_mask(&tile_mask, 8, 8).is_none(),
+            "fully-real unpadded mask must be skipped"
         );
     }
 
@@ -2033,5 +2087,12 @@ mod tests {
             };
             assert_eq!(config.max_aspect_ratio_id(), want, "max {max_num_tiles}");
         }
+    }
+
+    #[test]
+    fn aspect_ratio_attention_mask_skips_when_unpadded() {
+        let tile_mask = Array::ones_f32(&[1, 2]);
+        assert!(aspect_ratio_attention_mask(&tile_mask, 8, 8).is_none());
+        assert!(aspect_ratio_attention_mask(&tile_mask, 6, 8).is_some());
     }
 }

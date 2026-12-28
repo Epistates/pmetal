@@ -511,6 +511,29 @@ impl DiffusionGemmaTextLayer {
         Ok((out, keys, values))
     }
 
+    pub fn forward_encoder_incremental(
+        &mut self,
+        x: &Array,
+        prev_keys: &Array,
+        prev_values: &Array,
+        mask: Option<&Array>,
+        offset: i32,
+    ) -> Result<(Array, Array, Array), Exception> {
+        let residual = x.clone();
+        let h = self.input_layernorm.forward(x);
+        let (attn_out, keys, values) = self.self_attn.forward_collect_kv_with_prefix(
+            &h,
+            prev_keys,
+            prev_values,
+            mask,
+            RopePositions::Offset(offset),
+        )?;
+        let h = self.post_attention_layernorm.forward(&attn_out);
+        let h = residual.add(&h);
+        let out = self.feed_forward(&h)?;
+        Ok((out, keys, values))
+    }
+
     /// Decoder forward: bidirectional self-attention over the canvas that
     /// also reads the encoder's (read-only) K/V for this layer. `mask` must
     /// be supplied explicitly (the decoder is never auto-causal).
@@ -615,11 +638,50 @@ impl DiffusionGemmaEncoderModel {
         &mut self,
         input_ids: &Array,
     ) -> Result<(Array, Vec<(Array, Array)>), Exception> {
-        let embeds = self
-            .embed_tokens
-            .forward(input_ids)
-            .multiply(&Array::from_f32(self.embed_scale));
+        let emb = self.embed_tokens.forward(input_ids);
+        let embeds = emb.multiply(&Array::from_f32(self.embed_scale).as_dtype(emb.dtype_raw()));
         self.forward_from_embeds(&embeds, None)
+    }
+
+    /// Incremental encoder forward extending `prev_kvs` with newly appended
+    /// tokens `new_ids` (recomputing only the new canvas block instead of the
+    /// full sequence).
+    pub fn forward_incremental(
+        &mut self,
+        new_ids: &Array,
+        prev_kvs: &[(Array, Array)],
+    ) -> Result<(Array, Vec<(Array, Array)>), Exception> {
+        let emb = self.embed_tokens.forward(new_ids);
+        let mut h = emb.multiply(&Array::from_f32(self.embed_scale).as_dtype(emb.dtype_raw()));
+        let offset = prev_kvs.iter().map(|(k, _)| k.dim(2)).max().unwrap_or(0);
+        let seq_len = new_ids.dim(1);
+        let mut kvs = Vec::with_capacity(self.layers.len());
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            let (prev_k, prev_v) = &prev_kvs[i];
+            let total_len = prev_k.dim(2) + seq_len;
+            let mask = if seq_len > 1 {
+                let q_pos = ops::arange_from(offset, offset + seq_len).reshape(&[1, 1, seq_len, 1]);
+                let k_pos = ops::arange_from(0, total_len).reshape(&[1, 1, 1, total_len]);
+                let mut valid = ops::less_equal(&k_pos, &q_pos);
+                if !self.config.is_full_attention(i) {
+                    let win = Array::from_i32(self.config.sliding_window);
+                    valid = ops::logical_and(&valid, &ops::less(&q_pos.subtract(&k_pos), &win));
+                }
+                let dt = h.dtype_raw();
+                Some(ops::where_fn(
+                    &valid,
+                    &Array::from_f32(0.0).as_dtype(dt),
+                    &Array::from_f32(f32::NEG_INFINITY).as_dtype(dt),
+                ))
+            } else {
+                None
+            };
+            let (next, k_all, v_all) =
+                layer.forward_encoder_incremental(&h, prev_k, prev_v, mask.as_ref(), offset)?;
+            kvs.push((k_all, v_all));
+            h = next;
+        }
+        Ok((self.norm.forward(&h), kvs))
     }
 
     /// Run the encoder layer stack from precomputed input embeddings (the shared
@@ -832,10 +894,9 @@ impl DiffusionGemmaDecoderModel {
         encoder_kvs: &[(Array, Array)],
         self_conditioning_logits: Option<&Array>,
     ) -> Result<Array, Exception> {
-        let inputs_embeds = self
-            .embed_tokens
-            .forward(decoder_input_ids)
-            .multiply(&Array::from_f32(self.embed_scale));
+        let emb = self.embed_tokens.forward(decoder_input_ids);
+        let emb_dtype = emb.dtype_raw();
+        let inputs_embeds = emb.multiply(&Array::from_f32(self.embed_scale).as_dtype(emb_dtype));
 
         // Soft embeddings from the previous step's logits (zeros on step 0):
         // `softmax(logits, fp32) @ embed_weight * embed_scale`.
@@ -843,8 +904,10 @@ impl DiffusionGemmaDecoderModel {
             Some(logits) => {
                 let probs = ops::softmax_axis(&logits.as_type::<f32>(), -1);
                 let weight = self.embed_tokens.weight.as_ref();
-                let probs = probs.as_dtype(weight.dtype().as_i32());
-                ops::matmul(&probs, weight).multiply(&Array::from_f32(self.embed_scale))
+                let w_dtype = weight.dtype().as_i32();
+                let probs = probs.as_dtype(w_dtype);
+                ops::matmul(&probs, weight)
+                    .multiply(&Array::from_f32(self.embed_scale).as_dtype(w_dtype))
             }
             None => ops::zeros_like(&inputs_embeds),
         };
@@ -986,9 +1049,18 @@ impl StableConfidentStopper {
     }
 
     /// `argmax_canvas` is `[1, canvas]`, `processed_logits` is `[1, canvas, vocab]`.
+    /// Evaluates argmax and mean entropy together in a single GPU sync, and
+    /// skips entropy evaluation altogether when stability isn't satisfied yet.
     fn should_stop(&mut self, argmax_canvas: &Array, processed_logits: &Array) -> bool {
-        let argmax = {
-            let a = argmax_canvas.as_type::<u32>();
+        let a = argmax_canvas.as_type::<u32>();
+        let mean_ent = categorical_entropy(processed_logits).mean_all();
+        // Check stability with a single combined eval on both tensors.
+        let need_entropy = self.stability_threshold <= 0
+            || self.history.len() >= self.stability_threshold as usize;
+        let argmax = if need_entropy {
+            let _ = pmetal_runtime::compat::transforms::eval([&a, &mean_ent]);
+            a.as_slice::<u32>().to_vec()
+        } else {
             a.eval();
             a.as_slice::<u32>().to_vec()
         };
@@ -1003,9 +1075,11 @@ impl StableConfidentStopper {
             self.history.remove(0);
         }
 
-        let mean_entropy = categorical_entropy(processed_logits).mean_all().item_f32();
-        let confident = mean_entropy < self.confidence_threshold;
-        stable && confident
+        if !stable {
+            return false;
+        }
+        let ent = mean_ent.item_f32();
+        ent < self.confidence_threshold
     }
 }
 
@@ -1223,9 +1297,22 @@ impl DiffusionGemmaForBlockDiffusion {
         };
 
         let mut sequence = input_ids.clone();
+        let mut enc_kvs_full: Option<Vec<(Array, Array)>> = None;
+        let mut prev_canvas: Option<Array> = None;
         for _block in 0..max_new_canvases {
-            let (_enc_hidden, kvs_full) = self.encoder.forward(&sequence)?;
-            let kvs = self.truncate_sliding_kvs(kvs_full);
+            let kvs_full = match (enc_kvs_full.as_ref(), prev_canvas.as_ref()) {
+                (Some(prev_kvs), Some(new_tokens)) => {
+                    let (_enc_hidden, next_kvs) =
+                        self.encoder.forward_incremental(new_tokens, prev_kvs)?;
+                    next_kvs
+                }
+                _ => {
+                    let (_enc_hidden, first_kvs) = self.encoder.forward(&sequence)?;
+                    first_kvs
+                }
+            };
+            let kvs = self.truncate_sliding_kvs(kvs_full.clone());
+            enc_kvs_full = Some(kvs_full);
 
             let mut current = uniform_canvas(next_draw());
             let mut argmax_canvas = current.clone();
@@ -1274,6 +1361,7 @@ impl DiffusionGemmaForBlockDiffusion {
             }
 
             sequence = ops::concatenate_axis(&[&sequence, &argmax_canvas], -1);
+            prev_canvas = Some(argmax_canvas.clone());
             if canvas_contains_eos(&argmax_canvas, &config.eos_token_ids) {
                 break;
             }

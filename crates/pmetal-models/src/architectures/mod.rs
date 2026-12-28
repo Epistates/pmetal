@@ -31,6 +31,7 @@ pub mod mistral;
 pub mod mixtral;
 pub mod mllama;
 pub mod modernbert;
+pub mod moe_common;
 pub mod muse_glimmer;
 pub mod nanbeige;
 pub mod nemotron_h;

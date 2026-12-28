@@ -215,25 +215,15 @@ impl Inkling2ShortConvolution {
     ) -> Result<Array, Exception> {
         let in_dtype = x.dtype_raw();
         let x_f32 = x.as_dtype(Dtype::Float32.as_i32());
-        let batch = x_f32.dim(0);
-        let seq_len = x_f32.dim(1);
         let channels = x_f32.dim(2);
 
         let context = prep_conv_context(&x_f32, self.kernel_size, mamba_cache, cache_slot)?;
-        let w_f32 = self.weight.as_ref().as_dtype(Dtype::Float32.as_i32());
-
-        let mut acc: Option<Array> = None;
-        for j in 0..self.kernel_size {
-            let ctx_slice = slice_axis(&context, 1, j, j + seq_len);
-            let tap = slice_axis(&w_f32, 1, j, j + 1).reshape(&[1, 1, channels]);
-            let term = ctx_slice.multiply(&tap);
-            acc = Some(match acc {
-                Some(sum) => sum.add(&term),
-                None => term,
-            });
-        }
-        let conv_out = acc
-            .unwrap_or_else(|| Array::zeros(&[batch, seq_len, channels], Dtype::Float32.as_i32()));
+        let w_f32 = self
+            .weight
+            .as_ref()
+            .as_dtype(Dtype::Float32.as_i32())
+            .reshape(&[channels, self.kernel_size, 1]);
+        let conv_out = pmetal_runtime::compat::ops::conv1d(&context, &w_f32, 1, 0, 1, channels);
         let denom = Array::from_f32(((self.kernel_size + 1) as f32).sqrt());
         let out = conv_out.add(&x_f32).divide(&denom);
         if in_dtype == Dtype::Float32.as_i32() {
@@ -780,27 +770,9 @@ impl Inkling2Attention {
             .transpose_axes(&[0, 2, 1])
             .expand_dims(-1);
 
-        let n_rep = self.num_heads / self.num_kv_heads;
-        let (k_rep, v_rep) = if n_rep == 1 {
-            (k_all, v_all)
-        } else {
-            let kr = k_all
-                .expand_dims(2)
-                .broadcast_to(&[batch, self.num_kv_heads, n_rep, kv_len, self.head_dim])
-                .reshape(&[batch, self.num_heads, kv_len, self.head_dim]);
-            let vr = v_all
-                .expand_dims(2)
-                .broadcast_to(&[batch, self.num_kv_heads, n_rep, kv_len, self.head_dim])
-                .reshape(&[batch, self.num_heads, kv_len, self.head_dim]);
-            (kr, vr)
-        };
-
-        let mut scores = q
-            .matmul(&k_rep.swap_axes(-1, -2))
-            .multiply(&Array::from_f32(self.scaling).as_dtype(q.dtype_raw()))
-            .add(&position_bias);
-
-        // Apply causal (+ sliding window) mask before sink concatenation.
+        // Apply causal (+ sliding window) mask and fold per-query sinks as a
+        // zero-valued virtual KV token so attention runs inside MLX's fused
+        // Metal SDPA kernel (with native GQA, no k_rep/v_rep copies).
         let mut valid = rel_dist.gt(&Array::from_int(-1));
         if let Some(w) = self.sliding_window {
             valid = valid.logical_and(&rel_dist.lt(&Array::from_int(w)));
@@ -816,8 +788,8 @@ impl Inkling2Attention {
             f32::NEG_INFINITY,
             Dtype::Float32.as_i32(),
         );
-        scores = valid_4d.where_cond(&scores.as_dtype(Dtype::Float32.as_i32()), &neg_inf);
-
+        let mut bias =
+            valid_4d.where_cond(&position_bias.as_dtype(Dtype::Float32.as_i32()), &neg_inf);
         if let Some(ext_mask) = mask {
             let ext_tail = if ext_mask.dim(-1) > kv_len {
                 let start = ext_mask.dim(-1) - kv_len;
@@ -825,14 +797,29 @@ impl Inkling2Attention {
             } else {
                 ext_mask.clone()
             };
-            scores = scores.add(&ext_tail.as_dtype(Dtype::Float32.as_i32()));
+            bias = bias.add(&ext_tail.as_dtype(Dtype::Float32.as_i32()));
         }
 
-        let combined = concatenate_axis(&[&scores, &sinks.as_dtype(Dtype::Float32.as_i32())], -1);
-        let probs_all = combined.softmax_precise(-1);
-        let probs = slice_axis(&probs_all, -1, 0, kv_len).as_dtype(q.dtype_raw());
-        let attn_out = probs
-            .matmul(&v_rep)
+        let k_sink = Array::zeros(
+            &[batch, self.num_kv_heads, 1, self.head_dim],
+            k_all.dtype_raw(),
+        );
+        let v_sink = Array::zeros(
+            &[batch, self.num_kv_heads, 1, self.head_dim],
+            v_all.dtype_raw(),
+        );
+        let k_with_sink = concatenate_axis(&[&k_all, &k_sink], 2);
+        let v_with_sink = concatenate_axis(&[&v_all, &v_sink], 2);
+        let bias_with_sink =
+            concatenate_axis(&[&bias, &sinks.as_dtype(Dtype::Float32.as_i32())], -1)
+                .as_dtype(q.dtype_raw());
+        let attn_out = q
+            .sdpa_with_mask(
+                &k_with_sink,
+                &v_with_sink,
+                self.scaling,
+                Some(&bias_with_sink),
+            )
             .transpose_axes(&[0, 2, 1, 3])
             .reshape(&[batch, q_len, self.num_heads * self.head_dim]);
 
@@ -1238,6 +1225,124 @@ impl Inkling2Experts {
     }
 }
 
+fn layer_weight_params(lw: &LayerWeight) -> ModuleParamRef<'_> {
+    let mut out = ModuleParamRef::new();
+    match lw {
+        LayerWeight::Dense(w) => {
+            out.insert("weight".into(), NestedValue::Value(w));
+        }
+        LayerWeight::Quantized {
+            weight,
+            scales,
+            biases,
+            tensor_scale,
+            ..
+        } => {
+            out.insert("weight".into(), NestedValue::Value(weight));
+            out.insert("scales".into(), NestedValue::Value(scales));
+            if let Some(b) = biases {
+                out.insert("biases".into(), NestedValue::Value(b));
+            }
+            if let Some(ts) = tensor_scale {
+                out.insert("tensor_scale".into(), NestedValue::Value(ts));
+            }
+        }
+    }
+    out
+}
+
+fn layer_weight_params_mut(lw: &mut LayerWeight) -> ModuleParamMut<'_> {
+    let mut out = ModuleParamMut::new();
+    match lw {
+        LayerWeight::Dense(w) => {
+            out.insert("weight".into(), NestedValue::Value(w));
+        }
+        LayerWeight::Quantized {
+            weight,
+            scales,
+            biases,
+            tensor_scale,
+            ..
+        } => {
+            out.insert("weight".into(), NestedValue::Value(weight));
+            out.insert("scales".into(), NestedValue::Value(scales));
+            if let Some(b) = biases {
+                out.insert("biases".into(), NestedValue::Value(b));
+            }
+            if let Some(ts) = tensor_scale {
+                out.insert("tensor_scale".into(), NestedValue::Value(ts));
+            }
+        }
+    }
+    out
+}
+
+fn layer_weight_param_count(lw: &LayerWeight) -> usize {
+    match lw {
+        LayerWeight::Dense(_) => 1,
+        LayerWeight::Quantized {
+            biases,
+            tensor_scale,
+            ..
+        } => 2 + usize::from(biases.is_some()) + usize::from(tensor_scale.is_some()),
+    }
+}
+
+impl ModuleParameters for Inkling2Experts {
+    fn num_parameters(&self) -> usize {
+        layer_weight_param_count(&self.gate)
+            + layer_weight_param_count(&self.up)
+            + layer_weight_param_count(&self.down)
+    }
+
+    fn parameters(&self) -> ModuleParamRef<'_> {
+        let mut out = ModuleParamRef::new();
+        out.insert(
+            "gate".into(),
+            NestedValue::Map(layer_weight_params(&self.gate)),
+        );
+        out.insert("up".into(), NestedValue::Map(layer_weight_params(&self.up)));
+        out.insert(
+            "down".into(),
+            NestedValue::Map(layer_weight_params(&self.down)),
+        );
+        out
+    }
+
+    fn trainable_parameters(&self) -> ModuleParamRef<'_> {
+        // Packed/stacked experts are held as frozen `LayerWeight`s.
+        ModuleParamRef::new()
+    }
+
+    fn parameters_mut(&mut self) -> ModuleParamMut<'_> {
+        let mut out = ModuleParamMut::new();
+        out.insert(
+            "gate".into(),
+            NestedValue::Map(layer_weight_params_mut(&mut self.gate)),
+        );
+        out.insert(
+            "up".into(),
+            NestedValue::Map(layer_weight_params_mut(&mut self.up)),
+        );
+        out.insert(
+            "down".into(),
+            NestedValue::Map(layer_weight_params_mut(&mut self.down)),
+        );
+        out
+    }
+
+    fn freeze_parameters(&mut self, _recursive: bool) {}
+    fn unfreeze_parameters(&mut self, _recursive: bool) {}
+
+    fn all_frozen(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    fn any_frozen(&self) -> Option<bool> {
+        Some(true)
+    }
+}
+
 /// Sparse MoE layer pairing [`Inkling2TopKRouter`] with [`Inkling2Experts`].
 #[derive(Debug, Clone)]
 pub struct Inkling2SparseMoeBlock {
@@ -1251,44 +1356,64 @@ pub struct Inkling2SparseMoeBlock {
 
 impl ModuleParameters for Inkling2SparseMoeBlock {
     fn num_parameters(&self) -> usize {
-        self.gate.num_parameters()
+        self.gate.num_parameters() + self.experts.num_parameters()
     }
 
     fn parameters(&self) -> ModuleParamRef<'_> {
         let mut out = ModuleParamRef::new();
         out.insert("gate".into(), NestedValue::Map(self.gate.parameters()));
+        out.insert(
+            "experts".into(),
+            NestedValue::Map(self.experts.parameters()),
+        );
         out
     }
 
     fn trainable_parameters(&self) -> ModuleParamRef<'_> {
         let mut out = ModuleParamRef::new();
-        out.insert(
-            "gate".into(),
-            NestedValue::Map(self.gate.trainable_parameters()),
-        );
+        let gate = self.gate.trainable_parameters();
+        if !gate.is_empty() {
+            out.insert("gate".into(), NestedValue::Map(gate));
+        }
+        let experts = self.experts.trainable_parameters();
+        if !experts.is_empty() {
+            out.insert("experts".into(), NestedValue::Map(experts));
+        }
         out
     }
 
     fn parameters_mut(&mut self) -> ModuleParamMut<'_> {
         let mut out = ModuleParamMut::new();
         out.insert("gate".into(), NestedValue::Map(self.gate.parameters_mut()));
+        out.insert(
+            "experts".into(),
+            NestedValue::Map(self.experts.parameters_mut()),
+        );
         out
     }
 
     fn freeze_parameters(&mut self, recursive: bool) {
         self.gate.freeze_parameters(recursive);
+        self.experts.freeze_parameters(recursive);
     }
 
     fn unfreeze_parameters(&mut self, recursive: bool) {
         self.gate.unfreeze_parameters(recursive);
+        self.experts.unfreeze_parameters(recursive);
     }
 
     fn all_frozen(&self) -> Option<bool> {
-        self.gate.all_frozen()
+        match (self.gate.all_frozen(), self.experts.all_frozen()) {
+            (Some(a), Some(b)) => Some(a && b),
+            (a, b) => a.or(b),
+        }
     }
 
     fn any_frozen(&self) -> Option<bool> {
-        self.gate.any_frozen()
+        match (self.gate.any_frozen(), self.experts.any_frozen()) {
+            (Some(a), Some(b)) => Some(a || b),
+            (a, b) => a.or(b),
+        }
     }
 }
 

@@ -16,8 +16,8 @@ use std::path::Path;
 use pmetal_cache::kv_cache::KVCache;
 use pmetal_cache::speculative::SpecCapture;
 use pmetal_runtime::compat::{
-    Array, Buffer, Dtype, Exception, Module, ModuleParamMut, ModuleParamRef, ModuleParameters,
-    VisitLinears, nn, ops,
+    Array, Exception, Module, ModuleParamMut, ModuleParamRef, ModuleParameters, VisitLinears, nn,
+    ops,
 };
 use pmetal_runtime::deepseek_native::{DeepseekRouting, ScoringFunc, TopkMethod};
 use pmetal_runtime::impl_module_params;
@@ -451,56 +451,64 @@ impl MiniCpm5MoeAttention {
 pub type MiniCpm5MoeMlp = SwiGluMlp;
 
 /// MiniCPM5-MoE FP32 sigmoid router with bias correction (`gate.weight`, `gate.e_score_correction_bias`).
-#[derive(Debug, Clone)]
-pub struct MiniCpm5MoeRouter {
-    /// `[n_routed_experts, hidden_size]`
-    pub weight: Array,
-    /// `[n_routed_experts]`
-    pub e_score_correction_bias: Buffer,
-    pub routing: DeepseekRouting,
-}
-impl_module_params!(MiniCpm5MoeRouter; weight, e_score_correction_bias);
-
-impl MiniCpm5MoeRouter {
-    pub fn new(
-        hidden_size: i32,
-        experts: i32,
-        routing: DeepseekRouting,
-    ) -> Result<Self, Exception> {
-        let bound = (hidden_size as f32).sqrt().recip();
-        Ok(Self {
-            weight: pmetal_runtime::compat::random::uniform_range(
-                -bound,
-                bound,
-                &[experts, hidden_size],
-                Dtype::Float32,
-            ),
-            e_score_correction_bias: Buffer(Array::zeros_f32(&[experts])),
-            routing,
-        })
-    }
-
-    /// Route `[tokens, hidden]` to `(expert_indices, expert_weights)` in `Float32`.
-    pub fn route(&self, x_flat: &Array) -> (Array, Array) {
-        let f32_dtype = Dtype::Float32.as_i32();
-        let logits = x_flat
-            .as_dtype(f32_dtype)
-            .matmul(&self.weight.as_dtype(f32_dtype).t());
-        self.routing.route(
-            &logits,
-            Some(&self.e_score_correction_bias.as_dtype(f32_dtype)),
-        )
-    }
-}
+pub type MiniCpm5MoeRouter = super::moe_common::MoeRouterHelper;
 
 /// Sparse MoE block: router + stacked `SwitchMlp` experts + optional shared experts.
 #[derive(Debug, Clone)]
 pub struct MiniCpm5MoeSparseBlock {
-    pub gate: MiniCpm5MoeRouter,
-    pub switch_mlp: SwitchMlp,
-    pub shared_experts: Option<MiniCpm5MoeMlp>,
+    pub inner: super::moe_common::UnifiedMoeBlock,
 }
-impl_module_params!(MiniCpm5MoeSparseBlock; gate, switch_mlp, shared_experts);
+impl std::ops::Deref for MiniCpm5MoeSparseBlock {
+    type Target = super::moe_common::UnifiedMoeBlock;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+impl std::ops::DerefMut for MiniCpm5MoeSparseBlock {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+impl VisitLinears for MiniCpm5MoeSparseBlock {
+    fn visit_linears_mut(&mut self, prefix: &str, f: &mut dyn FnMut(&str, &mut nn::Linear)) {
+        self.inner.visit_linears_mut(prefix, f);
+    }
+
+    fn visit_experts_mut(
+        &mut self,
+        prefix: &str,
+        top_k: usize,
+        f: &mut dyn FnMut(&str, usize, &mut pmetal_runtime::nn::moe::Linear),
+    ) {
+        self.inner.visit_experts_mut(prefix, top_k, f);
+    }
+}
+impl ModuleParameters for MiniCpm5MoeSparseBlock {
+    fn num_parameters(&self) -> usize {
+        self.inner.num_parameters()
+    }
+    fn parameters(&self) -> ModuleParamRef<'_> {
+        self.inner.parameters()
+    }
+    fn trainable_parameters(&self) -> ModuleParamRef<'_> {
+        self.inner.trainable_parameters()
+    }
+    fn parameters_mut(&mut self) -> ModuleParamMut<'_> {
+        self.inner.parameters_mut()
+    }
+    fn freeze_parameters(&mut self, recursive: bool) {
+        self.inner.freeze_parameters(recursive);
+    }
+    fn unfreeze_parameters(&mut self, recursive: bool) {
+        self.inner.unfreeze_parameters(recursive);
+    }
+    fn all_frozen(&self) -> Option<bool> {
+        self.inner.all_frozen()
+    }
+    fn any_frozen(&self) -> Option<bool> {
+        self.inner.any_frozen()
+    }
+}
 
 impl MiniCpm5MoeSparseBlock {
     pub fn new(config: &MiniCpm5MoeConfig) -> Result<Self, Exception> {
@@ -513,36 +521,29 @@ impl MiniCpm5MoeSparseBlock {
         } else {
             None
         };
-        Ok(Self {
-            gate: MiniCpm5MoeRouter::new(
-                config.hidden_size,
-                config.n_routed_experts,
-                config.routing(),
-            )?,
-            switch_mlp: SwitchMlp::new(
-                config.n_routed_experts,
-                config.hidden_size,
-                config.moe_intermediate_size,
-                config.num_experts_per_tok.max(1) as usize,
-            ),
+        let gate = super::moe_common::MoeRouterHelper::new(
+            config.hidden_size,
+            config.n_routed_experts,
+            true,
+            true,
+        )
+        .with_grouping(config.n_group, config.topk_group);
+        let inner = super::moe_common::UnifiedMoeBlock::new(
+            "minicpm5_moe",
+            config.hidden_size,
+            config.moe_intermediate_size,
+            config.n_routed_experts,
+            config.num_experts_per_tok,
+            config.norm_topk_prob,
+            config.routed_scaling_factor,
+            gate,
             shared_experts,
-        })
+        )?;
+        Ok(Self { inner })
     }
 
     pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
-        let shape = x.shape().to_vec();
-        let hidden = *shape.last().expect("rank >= 1");
-        let x_flat = x.reshape(&[-1, hidden]);
-        let (indices, weights) = self.gate.route(&x_flat);
-        let routed = self
-            .switch_mlp
-            .forward(&x_flat, &indices, &weights.as_dtype(x_flat.dtype_raw()))?
-            .reshape(&shape);
-        if let Some(ref mut shared) = self.shared_experts {
-            Ok(routed.add(&shared.forward(x)?))
-        } else {
-            Ok(routed)
-        }
+        self.inner.forward("minicpm5_moe", x)
     }
 }
 
@@ -556,85 +557,7 @@ pub enum MiniCpm5MoeFfn {
     Dense(MiniCpm5MoeMlp),
     Sparse(MiniCpm5MoeSparseBlock),
 }
-
-impl VisitLinears for MiniCpm5MoeFfn {
-    fn visit_linears_mut(&mut self, prefix: &str, f: &mut dyn FnMut(&str, &mut nn::Linear)) {
-        match self {
-            Self::Dense(mlp) => mlp.visit_linears_mut(prefix, f),
-            Self::Sparse(moe) => moe.visit_linears_mut(prefix, f),
-        }
-    }
-
-    fn visit_experts_mut(
-        &mut self,
-        prefix: &str,
-        top_k: usize,
-        f: &mut dyn FnMut(&str, usize, &mut pmetal_runtime::nn::moe::Linear),
-    ) {
-        match self {
-            Self::Dense(mlp) => mlp.visit_experts_mut(prefix, top_k, f),
-            Self::Sparse(moe) => moe.visit_experts_mut(prefix, top_k, f),
-        }
-    }
-}
-
-impl ModuleParameters for MiniCpm5MoeFfn {
-    fn num_parameters(&self) -> usize {
-        match self {
-            Self::Dense(m) => m.num_parameters(),
-            Self::Sparse(m) => m.num_parameters(),
-        }
-    }
-
-    fn parameters(&self) -> ModuleParamRef<'_> {
-        match self {
-            Self::Dense(m) => m.parameters(),
-            Self::Sparse(m) => m.parameters(),
-        }
-    }
-
-    fn trainable_parameters(&self) -> ModuleParamRef<'_> {
-        match self {
-            Self::Dense(m) => m.trainable_parameters(),
-            Self::Sparse(m) => m.trainable_parameters(),
-        }
-    }
-
-    fn parameters_mut(&mut self) -> ModuleParamMut<'_> {
-        match self {
-            Self::Dense(m) => m.parameters_mut(),
-            Self::Sparse(m) => m.parameters_mut(),
-        }
-    }
-
-    fn freeze_parameters(&mut self, recursive: bool) {
-        match self {
-            Self::Dense(m) => m.freeze_parameters(recursive),
-            Self::Sparse(m) => m.freeze_parameters(recursive),
-        }
-    }
-
-    fn unfreeze_parameters(&mut self, recursive: bool) {
-        match self {
-            Self::Dense(m) => m.unfreeze_parameters(recursive),
-            Self::Sparse(m) => m.unfreeze_parameters(recursive),
-        }
-    }
-
-    fn all_frozen(&self) -> Option<bool> {
-        match self {
-            Self::Dense(m) => m.all_frozen(),
-            Self::Sparse(m) => m.all_frozen(),
-        }
-    }
-
-    fn any_frozen(&self) -> Option<bool> {
-        match self {
-            Self::Dense(m) => m.any_frozen(),
-            Self::Sparse(m) => m.any_frozen(),
-        }
-    }
-}
+super::moe_common::impl_dense_or_moe_params!(MiniCpm5MoeFfn; Dense, Sparse);
 
 impl MiniCpm5MoeFfn {
     pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
@@ -1016,7 +939,7 @@ mod tests {
         let cfg = tiny_minicpm5_config();
         let mut model = MiniCpm5MoeForCausalLM::new(cfg).unwrap();
         if let MiniCpm5MoeFfn::Sparse(ref mut sparse) = model.model.layers[1].mlp {
-            sparse.gate.e_score_correction_bias = Buffer(Array::from_f32_slice(
+            sparse.gate.e_score_correction_bias.value = Some(Array::from_f32_slice(
                 &[0.5, -0.3, 0.2, -0.1, 0.4, 0.0, -0.2, 0.1],
                 &[8],
             ));

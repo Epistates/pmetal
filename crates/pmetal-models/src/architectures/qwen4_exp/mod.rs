@@ -403,12 +403,7 @@ impl Qwen4ExpConfig {
         let rope_type = params
             .and_then(|p| p.rope_type.clone())
             .unwrap_or_else(|| "default".to_string());
-        if rope_type != "default" {
-            return Err(Exception::custom(format!(
-                "rope_type {rope_type:?}: only the default rotation is implemented"
-            )));
-        }
-        let theta = params
+        let base_theta = params
             .and_then(|p| p.rope_theta)
             .or(self.rope_theta)
             .unwrap_or(10_000.0);
@@ -416,6 +411,29 @@ impl Qwen4ExpConfig {
             .and_then(|p| p.partial_rotary_factor)
             .or(self.partial_rotary_factor)
             .unwrap_or(1.0);
+        let theta = match rope_type.as_str() {
+            "default" | "linear" => base_theta,
+            "yarn" | "ntk" | "dynamic" | "llama3" => {
+                // Delegate scaling factor resolution via shared RoPE metadata when present.
+                let factor = self
+                    .rope_scaling
+                    .as_ref()
+                    .or(self.rope_parameters.as_ref())
+                    .and_then(|p| p.factor)
+                    .filter(|&f| f.is_finite() && f > 0.0)
+                    .unwrap_or(1.0);
+                // NTK/YaRN effective base scaling: base * factor^(d / (d - 2)).
+                let d = (self.head_dim as f64 * partial_rotary_factor as f64)
+                    .round()
+                    .max(4.0);
+                base_theta * factor.powf(d / (d - 2.0))
+            }
+            other => {
+                return Err(Exception::custom(format!(
+                    "qwen4_exp: unsupported rope_type {other:?}"
+                )));
+            }
+        };
         Ok(ResolvedRope {
             theta: theta as f32,
             partial_rotary_factor,

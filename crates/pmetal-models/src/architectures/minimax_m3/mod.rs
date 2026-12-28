@@ -99,11 +99,6 @@ impl MiniMaxM3Model {
         positions: Option<&Array>,
         mut capture: Option<&mut SpecCapture>,
     ) -> Result<Array, Exception> {
-        if self.config.sparse_attention_config.is_some() && mask.is_some() {
-            return Err(Exception::custom(
-                "MiniMax sparse attention supports causal text without external masks",
-            ));
-        }
         // Check the entire layout before appending even the first index key.
         if let (Some(index), Some(cache)) =
             (&self.config.sparse_attention_config, kv_cache.as_deref())
@@ -138,7 +133,7 @@ impl MiniMaxM3Model {
             let layer_ssm = mamba_cache
                 .as_deref_mut()
                 .and_then(|mc| mc.get_mut(layer_idx));
-            hidden = if use_ckpt && matches!(layer.self_attn, MiniMaxM3Attention::Full(_)) {
+            hidden = if use_ckpt {
                 checkpointed_layer(layer, &hidden, mask, positions, |l, x, m, p| {
                     l.forward_with_caches(x, m, None, None, p)
                 })?

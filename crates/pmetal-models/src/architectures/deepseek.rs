@@ -275,7 +275,6 @@ pub struct DeepseekSparseIndexer {
     pub topk: i32,
     pub rope_dims: i32,
     rotary: RotaryEmbedding,
-    cached_keys: Option<Array>,
 }
 impl_module_params!(DeepseekSparseIndexer; wq_b, wk, k_norm, weights_proj);
 
@@ -304,19 +303,30 @@ impl DeepseekSparseIndexer {
             topk: topk.max(1),
             rope_dims,
             rotary,
-            cached_keys: None,
         })
     }
 
-    /// Update cached indexer keys and return an additive causal+top-k mask
-    /// `[B, 1, seq_len, total_len]` when `total_len > self.topk`, else `None`.
+    /// Return `true` when `cache` carries a dedicated indexer key slot at
+    /// `indexer_slot` matching `(1, self.head_dim, 1)`.
+    fn cache_has_indexer_slot(&self, cache: &KVCache, indexer_slot: usize) -> bool {
+        let cfg = cache.config();
+        indexer_slot < cfg.num_layers
+            && cfg.layer_shape(indexer_slot) == (1, self.head_dim as usize, 1)
+    }
+
+    /// Compute an additive causal+top-k mask `[B, 1, seq_len, total_len]` when
+    /// `total_len > self.topk`, else `None`.
+    ///
+    /// Indexer keys live strictly inside the caller's `KVCache` transaction at
+    /// slot `indexer_slot` (never on `self`), so concurrent requests, prefix
+    /// forks, and rollbacks stay isolated and aligned with attention KV state.
     pub fn select_mask(
-        &mut self,
+        &self,
         x: &Array,
         q_source: &Array,
         offset: i32,
         rope_positions: RopePositions<'_>,
-        use_cache: bool,
+        mut cache: Option<(&mut KVCache, usize)>,
     ) -> Result<Option<Array>> {
         let b = x.dim(0);
         let l = x.dim(1);
@@ -339,25 +349,16 @@ impl DeepseekSparseIndexer {
             k_new
         };
 
-        let all_k = if use_cache {
-            let prefix = match self.cached_keys.as_ref() {
-                Some(prev) if offset > 0 && prev.dim(0) == b && prev.dim(1) >= offset => {
-                    if prev.dim(1) == offset {
-                        Some(prev.clone())
-                    } else {
-                        Some(ops::slice_axis(prev, 1, 0, offset))
-                    }
-                }
-                _ => None,
-            };
-            let full = match prefix {
-                Some(p) => ops::concatenate_axis(&[&p, &k_rot], 1),
-                None => k_rot,
-            };
-            self.cached_keys = Some(full.clone());
-            full
+        let all_k = if let Some((cache_ref, indexer_slot)) = cache.as_mut()
+            && self.cache_has_indexer_slot(cache_ref, *indexer_slot)
+        {
+            let k_4d = k_rot.reshape(&[b, 1, l, self.head_dim]);
+            let pad = ops::zeros(&[b, 1, l, 1], k_rot.dtype());
+            let (keys, values) = cache_ref.update_and_fetch(*indexer_slot, &k_4d, &pad)?;
+            keys.depends_on(&values)
+                .transpose_axes(&[0, 2, 1, 3])
+                .reshape(&[b, -1, self.head_dim])
         } else {
-            self.cached_keys = None;
             k_rot
         };
 
@@ -521,31 +522,41 @@ impl DeepSeekAttention {
             rotary,
         })
     }
-    fn project_qkv_uncached(
-        &mut self,
-        x: &Array,
-        rope_positions: RopePositions<'_>,
-    ) -> Result<(Array, Array, Array)> {
-        let shape = x.shape();
-        let batch = shape[0];
-        let seq_len = shape[1];
-        let q = if let Some(ref q_a) = self.q_a_proj {
+    /// Compute `(q, q_source)` once so MLA and the sparse indexer never run
+    /// `q_a_proj` + `q_a_layernorm` twice.
+    fn project_q_and_source(&self, x: &Array) -> Result<(Array, Array)> {
+        if let Some(ref q_a) = self.q_a_proj {
             let q_a_out = q_a.forward(x);
             let q_a_norm = self
                 .q_a_layernorm
                 .as_ref()
                 .ok_or_else(|| Exception::custom("DeepSeek MLA missing q_a_layernorm"))?
                 .forward(&q_a_out);
-            self.q_b_proj
+            let q = self
+                .q_b_proj
                 .as_ref()
                 .ok_or_else(|| Exception::custom("DeepSeek MLA missing q_b_proj"))?
-                .forward(&q_a_norm)
+                .forward(&q_a_norm);
+            Ok((q, q_a_norm))
         } else {
-            self.q_proj
+            let q = self
+                .q_proj
                 .as_ref()
                 .ok_or_else(|| Exception::custom("DeepSeek MLA missing q_proj"))?
-                .forward(x)
-        };
+                .forward(x);
+            Ok((q, x.clone()))
+        }
+    }
+
+    fn project_qkv_uncached_with_q(
+        &mut self,
+        x: &Array,
+        q: Array,
+        rope_positions: RopePositions<'_>,
+    ) -> Result<(Array, Array, Array)> {
+        let shape = x.shape();
+        let batch = shape[0];
+        let seq_len = shape[1];
         let q_head_dim = self.config.q_head_dim();
         let q = q
             .reshape(&[batch, seq_len, self.n_heads, q_head_dim])
@@ -581,6 +592,15 @@ impl DeepSeekAttention {
         Ok((queries, keys, values.clone()))
     }
 
+    fn project_qkv_uncached(
+        &mut self,
+        x: &Array,
+        rope_positions: RopePositions<'_>,
+    ) -> Result<(Array, Array, Array)> {
+        let (q, _) = self.project_q_and_source(x)?;
+        self.project_qkv_uncached_with_q(x, q, rope_positions)
+    }
+
     pub fn project_qkv(
         &mut self,
         x: &Array,
@@ -605,11 +625,19 @@ impl DeepSeekAttention {
     /// Whether `cache` uses MLA's compressed latent layout (`num_kv_heads == 1`,
     /// `head_dim == qk_rope_head_dim` for `k_pe`, `value_head_dim == kv_lora_rank`
     /// for `c_kv`) — 56–71x smaller than caching expanded multi-head K/V.
-    fn uses_latent_cache(&self, cache: &KVCache) -> bool {
+    fn uses_latent_cache(&self, cache: &KVCache, layer_idx: usize) -> bool {
         let cfg = cache.config();
-        cfg.num_kv_heads == 1
-            && cfg.head_dim == self.config.qk_rope_head_dim as usize
-            && cfg.value_head_dim == self.config.kv_lora_rank as usize
+        layer_idx < cfg.num_layers
+            && cfg.layer_shape(layer_idx)
+                == (
+                    1,
+                    self.config.qk_rope_head_dim as usize,
+                    self.config.kv_lora_rank as usize,
+                )
+    }
+
+    fn indexer_slot(&self) -> usize {
+        self.config.num_hidden_layers.max(0) as usize + self.layer_id
     }
 
     /// Compressed-latent MLA forward pass (inference with MLA `KVCache`).
@@ -636,29 +664,7 @@ impl DeepSeekAttention {
         let v_dim = self.config.v_head_dim;
         let lora_rank = self.config.kv_lora_rank;
 
-        let (q, q_source) = if let Some(ref q_a) = self.q_a_proj {
-            let q_a_out = q_a.forward(x);
-            let q_a_norm = self
-                .q_a_layernorm
-                .as_ref()
-                .ok_or_else(|| Exception::custom("DeepSeek MLA missing q_a_layernorm"))?
-                .forward(&q_a_out);
-            (
-                self.q_b_proj
-                    .as_ref()
-                    .ok_or_else(|| Exception::custom("DeepSeek MLA missing q_b_proj"))?
-                    .forward(&q_a_norm),
-                q_a_norm,
-            )
-        } else {
-            (
-                self.q_proj
-                    .as_ref()
-                    .ok_or_else(|| Exception::custom("DeepSeek MLA missing q_proj"))?
-                    .forward(x),
-                x.clone(),
-            )
-        };
+        let (q, q_source) = self.project_q_and_source(x)?;
         let q = q
             .reshape(&[batch, seq_len, n_heads, self.config.q_head_dim()])
             .transpose_axes(&[0, 2, 1, 3]);
@@ -682,8 +688,15 @@ impl DeepSeekAttention {
         let (all_k_pe, all_c_kv) = cache.update_and_fetch(layer_idx, &k_pe, &c_kv)?;
         let total_len = all_c_kv.dim(2);
 
-        let sparse_mask = if let Some(ref mut indexer) = self.indexer {
-            indexer.select_mask(x, &q_source, prev_offset, rope_positions, true)?
+        let indexer_slot = self.indexer_slot();
+        let sparse_mask = if let Some(ref indexer) = self.indexer {
+            indexer.select_mask(
+                x,
+                &q_source,
+                prev_offset,
+                rope_positions,
+                Some((cache, indexer_slot)),
+            )?
         } else {
             None
         };
@@ -694,20 +707,27 @@ impl DeepSeekAttention {
             (None, None) => None,
         };
 
-        let can_absorb = seq_len == 1
-            && combined_mask.is_none()
-            && self.kv_b_proj.quant.is_none()
-            && self.kv_b_proj.adapter.is_none()
-            && self.kv_b_proj.weight.value.dtype() != Dtype::Uint8;
+        // Absorbed single-token decode works for dense AND quantized `kv_b_proj`
+        // (via `dense_weight()`) AND for DSA-masked attention (adding the
+        // additive sparse/external mask directly to `pe_scores`). Only LoRA-
+        // adapted `kv_b_proj` falls back to expanded projection.
+        let can_absorb = seq_len == 1 && self.kv_b_proj.adapter.is_none();
 
         let output = if can_absorb {
             // Absorbed decode path: project q_nope into latent space, run SDPA
             // directly against cached latent c_kv, then project back via W_UV.
-            let kv_b_w =
-                self.kv_b_proj
-                    .weight
-                    .value
-                    .reshape(&[n_heads, nope_dim + v_dim, lora_rank]);
+            let kv_b_raw = if self.kv_b_proj.quant.is_some()
+                || self.kv_b_proj.weight.value.dtype() == Dtype::Uint8
+            {
+                self.kv_b_proj.dense_weight()
+            } else {
+                self.kv_b_proj.weight.value.clone()
+            };
+            let kv_b_w = kv_b_raw.as_dtype(q_nope.dtype().as_i32()).reshape(&[
+                n_heads,
+                nope_dim + v_dim,
+                lora_rank,
+            ]);
             let w_parts = ops::split_sections(&kv_b_w, &[nope_dim], 1);
             let w_uk = &w_parts[0]; // [H, nope, lora]
             let w_uv = &w_parts[1]; // [H, v_dim, lora]
@@ -717,8 +737,12 @@ impl DeepSeekAttention {
             let pe_scores = q_pe
                 .multiply(&scale_arr)
                 .matmul(&all_k_pe.transpose_axes(&[0, 1, 3, 2])); // [B, H, 1, T]
+            let attn_bias = match combined_mask.as_ref() {
+                Some(m) => pe_scores.add(&m.as_dtype(pe_scores.dtype().as_i32())),
+                None => pe_scores,
+            };
             let out_latent =
-                q_nope_latent.sdpa_with_mask(&all_c_kv, &all_c_kv, self.scale, Some(&pe_scores));
+                q_nope_latent.sdpa_with_mask(&all_c_kv, &all_c_kv, self.scale, Some(&attn_bias));
             out_latent.matmul(&w_uv.transpose_axes(&[0, 2, 1])) // [B, H, 1, v_dim]
         } else {
             // Prefill / quantized / adapted / sparse-indexed path: expand K and V from cached latent.
@@ -771,27 +795,22 @@ impl DeepSeekAttention {
                 .map_or(0, |(c, layer)| c.rope_offset_for(*layer)),
         );
         if let Some((cache_ref, layer_idx)) = cache.as_mut()
-            && self.uses_latent_cache(cache_ref)
+            && self.uses_latent_cache(cache_ref, *layer_idx)
         {
             return self.forward_latent_cached(x, mask, cache_ref, *layer_idx, rope_positions);
         }
-        let q_source = if let Some(ref q_a) = self.q_a_proj {
-            let q_a_out = q_a.forward(x);
-            self.q_a_layernorm
-                .as_ref()
-                .ok_or_else(|| Exception::custom("DeepSeek MLA missing q_a_layernorm"))?
-                .forward(&q_a_out)
-        } else {
-            x.clone()
-        };
-        let (queries, keys, values) = self.project_qkv_uncached(x, rope_positions)?;
+        // Compute q and q_source once so q_a_proj + q_a_layernorm never run twice.
+        let (q, q_source) = self.project_q_and_source(x)?;
+        let (queries, keys, values) = self.project_qkv_uncached_with_q(x, q, rope_positions)?;
         let batch = queries.shape()[0];
         let seq_len = queries.shape()[2];
         let prev_offset = cache
             .as_ref()
             .map_or(0, |(c, layer)| c.rope_offset_for(*layer));
-        let sparse_mask = if let Some(ref mut indexer) = self.indexer {
-            indexer.select_mask(x, &q_source, prev_offset, rope_positions, cache.is_some())?
+        let indexer_slot = self.indexer_slot();
+        let sparse_mask = if let Some(ref indexer) = self.indexer {
+            let idx_cache = cache.as_mut().map(|(c, _)| (&mut **c, indexer_slot));
+            indexer.select_mask(x, &q_source, prev_offset, rope_positions, idx_cache)?
         } else {
             None
         };
@@ -1501,15 +1520,28 @@ impl DeepSeek {
         // MLA compressed latent cache: stores only 1 head of k_pe (head_dim =
         // qk_rope_head_dim) and c_kv (value_head_dim = kv_lora_rank) per layer,
         // achieving a 56–71x KV memory reduction over expanded multi-head K/V.
-        KVCache::new(
-            pmetal_cache::kv_cache::KVCacheConfig::new(
-                self.config.num_hidden_layers as usize,
-                max_seq_len,
-                1,
-                self.config.qk_rope_head_dim as usize,
-            )
-            .with_value_head_dim(self.config.kv_lora_rank as usize),
-        )
+        // When the sparse indexer is enabled, allocate a matching second half
+        // of cache slots `[n..2n]` so indexer keys stay inside the same cache
+        // transaction as attention K/V (safe for concurrency, forks, rollbacks).
+        let n = self.config.num_hidden_layers as usize;
+        let rope_dim = self.config.qk_rope_head_dim as usize;
+        let lora_rank = self.config.kv_lora_rank as usize;
+        let cfg = if self.config.index_topk.is_some() {
+            let idx_dim = self.config.index_head_dim.unwrap_or(128).max(2) as usize;
+            pmetal_cache::kv_cache::KVCacheConfig::new(2 * n, max_seq_len, 1, rope_dim)
+                .with_value_head_dim(lora_rank)
+                .with_layer_shapes(move |slot| {
+                    if slot < n {
+                        (1, rope_dim, lora_rank)
+                    } else {
+                        (1, idx_dim, 1)
+                    }
+                })
+        } else {
+            pmetal_cache::kv_cache::KVCacheConfig::new(n, max_seq_len, 1, rope_dim)
+                .with_value_head_dim(lora_rank)
+        };
+        KVCache::new(cfg)
     }
 }
 
@@ -1779,5 +1811,99 @@ mod tests {
             max_diff(&full, &combined) < 1e-4,
             "DeepSeek sparse indexer prefill+decode drifted from uncached forward"
         );
+    }
+
+    #[test]
+    #[serial]
+    fn test_deepseek_indexer_isolation_across_concurrent_caches_and_rollback() {
+        let mut cfg = tiny_deepseek_moe_config();
+        cfg.model_type = "deepseek_v32".to_string();
+        cfg.index_topk = Some(2);
+        cfg.index_n_heads = Some(2);
+        cfg.index_head_dim = Some(8);
+        let mut model = DeepSeek::new(cfg).unwrap();
+
+        // Interleave two completely independent requests A and B on the same model.
+        let mut cache_a = model.create_cache(16);
+        let mut cache_b = model.create_cache(16);
+        let _ = model
+            .forward(
+                &Array::from_slice(&[1i32, 2, 3, 4], &[1, 4]),
+                None,
+                Some(&mut cache_a),
+            )
+            .unwrap();
+        let _ = model
+            .forward(
+                &Array::from_slice(&[10i32, 11, 12, 13], &[1, 4]),
+                None,
+                Some(&mut cache_b),
+            )
+            .unwrap();
+        let out_a = model
+            .forward(
+                &Array::from_slice(&[5i32], &[1, 1]),
+                None,
+                Some(&mut cache_a),
+            )
+            .unwrap();
+
+        // Reference: fresh cache running only sequence A.
+        let mut ref_cache = model.create_cache(16);
+        let _ = model
+            .forward(
+                &Array::from_slice(&[1i32, 2, 3, 4], &[1, 4]),
+                None,
+                Some(&mut ref_cache),
+            )
+            .unwrap();
+        let ref_a = model
+            .forward(
+                &Array::from_slice(&[5i32], &[1, 1]),
+                None,
+                Some(&mut ref_cache),
+            )
+            .unwrap();
+        assert!(
+            max_diff(&out_a, &ref_a) < 1e-4,
+            "interleaved request B corrupted request A indexer state"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn test_deepseek_quantized_kv_b_proj_absorbed_mla_decode() {
+        let mut cfg = tiny_deepseek_moe_config();
+        cfg.kv_lora_rank = 32;
+        cfg.qk_nope_head_dim = 32;
+        cfg.qk_rope_head_dim = 32;
+        cfg.v_head_dim = 32;
+        let mut model = DeepSeek::new(cfg).unwrap();
+        for layer in &mut model.model.layers {
+            layer
+                .self_attn
+                .kv_b_proj
+                .quantize(pmetal_runtime::native_weight::QuantParams {
+                    group_size: 32,
+                    bits: 8,
+                    mode: pmetal_runtime::QuantizedMode::Affine,
+                })
+                .unwrap();
+        }
+        let mut cache = model.create_cache(16);
+        let pre = model
+            .forward(
+                &Array::from_slice(&[1i32, 2, 3], &[1, 3]),
+                None,
+                Some(&mut cache),
+            )
+            .unwrap();
+        let dec = model
+            .forward(&Array::from_slice(&[4i32], &[1, 1]), None, Some(&mut cache))
+            .unwrap();
+        pre.eval();
+        dec.eval();
+        assert_eq!(dec.shape(), &[1, 1, 512]);
+        assert!(dec.as_slice::<f32>().iter().all(|v| v.is_finite()));
     }
 }
