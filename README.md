@@ -18,7 +18,7 @@ What sets it apart:
 - **Drafters trained on a Mac.** `train-mtp` and `train-draft` produce MTP predictors and DFlash block-diffusion drafts; `infer --mtp`, `infer --draft-model` and `dflash` use them for exact speculative decoding (every drafted token is verified).
 - **Packed weights stay packed.** NVFP4, FP8 and MXFP4 checkpoints run in their stored form, `--isq` adds dynamic layer-sensitivity in-situ quantization, MoE experts stream from SSD (direct GGUF or packed) with hardware-gated `--expert-prefetch`, and the KV cache can be TurboQuant-compressed to 2 to 4 bits.
 - **One server, three API families + built-in `/admin`.** OpenAI (`chat/completions`, `completions`, `responses`, `embeddings`, `rerank`, `audio/speech`, `audio/transcriptions`, `images/upscale`), Anthropic Messages, and native Ollama (`/api/*` and `/ollama/api/*`), with an embedded zero-CDN `/admin` control plane, block-paged RAM/SSD & VLM prefix caching, hot-swappable multi-LoRA adapters (`/v1/adapters`), tool calls, grammar-constrained JSON-schema output, vision input, adaptive speculation, and continuous batching.
-- **The Neural Engine, for training and inference.** Whole-model inference on the ANE (int8 and LUT4/LUT6 palettized weights, dynamic FP16 preflight scaling, multi-layer chunking, DFlash drafting), and a dynamic ANE training path.
+- **The Neural Engine, for training and inference.** Whole-model inference on the ANE (int8 and 6D LUT4/LUT6 palettized weights, dynamic FP16 preflight scaling, multi-layer chunking, DFlash drafting), and a dynamic ANE training path.
 - **Quantization you can budget.** GGUF output with importance matrices and KL-calibrated per-tensor types under a bits-per-weight target.
 - **Multi-Mac cluster & SSD layer streaming.** Thunderbolt 5 RDMA / JACCL capability probing (`cluster rdma`), unequal-RAM heterogeneous pipeline auto-sharding (`cluster plan`), ranked placement planning across `MlxJacclRdma`, `HybridJacclPp`, `MlxRing`, `DisaggregatedPd`, and zero-copy `SsdStreamed` (`cluster preview`), plus authenticated, encrypted Thunderbolt-preferred ring all-reduce for training (`ZeRO-1/2` and `DiLoCo` in `pmetal-distributed`).
 
@@ -107,7 +107,7 @@ pmetal infer --model Qwen/Qwen3.6-35B-A3B --mtp --mtp-model ./qwen-mtp --prompt 
 | `train-asr` | Fine-tune a Qwen3-ASR model on recordings and their transcripts |
 | `ollama` | Modelfile generation for Ollama |
 | `tui`, `dashboard` | The terminal UI; `dashboard` opens it on the Monitor tab |
-| `mcp` | MCP server over stdio (62 tools) |
+| `mcp` | MCP server over stdio (68 tools) |
 | `cluster` | Multi-Mac cluster: keys, RDMA/JACCL probe, heterogeneous `plan`, placement preview, discovery, status, benchmarks |
 | `info`, `memory`, `init`, `completions` | Device report, memory report, sample training config, shell completions |
 | `bench`, `bench-gen`, `bench-workload`, `bench-corpus`, `bench-gdn` | Training, generation, workload and kernel benchmarks |
@@ -123,7 +123,7 @@ pmetal infer --model Qwen/Qwen3.6-35B-A3B --mtp --mtp-model ./qwen-mtp --prompt 
 pmetal tui
 ```
 
-34 tabs covering all 28 job specs. Every job tab is a form built from the command's job spec; `S` shows the exact `pmetal` command and starts it as a supervised child process with a scrollable log, and quitting stops what you started.
+37 tabs covering all 28 job specs. Every job tab is a form built from the command's job spec; `S` shows the exact `pmetal` command and starts it as a supervised child process with a scrollable log, and quitting stops what you started.
 
 | Tab | Description |
 |-----|-------------|
@@ -155,7 +155,7 @@ cd crates/pmetal-gui && bun install && bun tauri dev
 
 ### MCP server
 
-`pmetal mcp` exposes 62 tools over stdio for Claude Desktop, Claude Code and other MCP clients: training, inference, model and dataset operations, device information and job control, with read-only resources and prompts. The tools are generated from the same job specs. See [`docs/cli/mcp.md`](docs/cli/mcp.md).
+`pmetal mcp` exposes 68 tools over stdio for Claude Desktop, Claude Code and other MCP clients: training, inference, model and dataset operations, device information and job control, with read-only resources and prompts. The tools are generated from the same job specs. See [`docs/cli/mcp.md`](docs/cli/mcp.md).
 
 ### Python
 
@@ -459,15 +459,18 @@ crates/
 ├── pmetal-vocoder      # BigVGAN neural vocoder & Qwen3-TTS 12 Hz codec
 ├── pmetal-speech       # Qwen3-TTS, Qwen3-ASR, Qwen3-ForcedAligner, speech fine-tuning
 ├── pmetal-image        # Kandinsky ImageSR 2.0, GIF/video super-resolution, FLUX primitives
+├── pmetal-music        # ACE-Music-V1-Flash text-to-song music synthesis
+├── pmetal-video        # Wan2.2 / Wan2.1 / LTX-Video generation pipeline
 ├── pmetal-serve        # OpenAI-, Anthropic-, Ollama-, and Audio-compatible HTTP server
 ├── pmetal-supervisor   # Runs pmetal commands as supervised child processes
-├── pmetal-mcp          # MCP server (62 tools)
+├── pmetal-mcp          # MCP server (68 tools)
+├── pmetal-ffi          # Standalone C99 ABI & SwiftPM bridge (PMetalKit), its own workspace
 ├── pmetal-py           # Python bindings (maturin / PyO3)
 ├── pmetal              # Umbrella crate: the CLI, the TUI and re-exports of the rest
 └── pmetal-gui          # Desktop app (Tauri + Svelte), its own workspace
 ```
 
-Cargo features of the umbrella crate (defaults: `cli`, `dashboard`, `trainer`, `lora`, `merge`, `vocoder`, `speech`, `image`, `ane`, `distributed`) are listed in [`docs/configuration/feature-flags.md`](docs/configuration/feature-flags.md).
+Cargo features of the umbrella crate (defaults: `cli`, `trainer`, `lora`, `merge`, `ane`; use `product` for the complete installer) are listed in [`docs/configuration/feature-flags.md`](docs/configuration/feature-flags.md).
 
 ## Documentation
 

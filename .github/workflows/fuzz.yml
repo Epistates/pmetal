@@ -8,6 +8,9 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+  schedule:
+    # Nightly 30-minute fuzzing campaign (3 minutes x 10 targets).
+    - cron: '23 3 * * *'
   workflow_dispatch:
     inputs:
       duration:
@@ -47,9 +50,9 @@ jobs:
   fuzz:
     name: Fuzz
     needs: changes
-    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.changes.outputs.fuzz != 'false') }}
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || needs.changes.outputs.fuzz != 'false') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -63,18 +66,29 @@ jobs:
           cache-shared-key: fuzz-nightly
           cache-all-crates: 'true'
 
+      - name: Restore fuzz corpus cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ runner.os }}-
+
       - name: Install cargo-fuzz
         uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           tool: cargo-fuzz@0.13.2
 
-      - name: Fuzz GGUF, Pickle, Safetensors & Chat Template Parsers
+      - name: Fuzz Parsers, Framing, Templates & Codecs
         env:
           EVENT: ${{ github.event_name }}
           INPUT_DURATION: ${{ github.event.inputs.duration }}
         run: |
           if [ "$EVENT" = "pull_request" ]; then
             target_time=15
+          elif [ "$EVENT" = "schedule" ]; then
+            # 10 targets x 180s = 30-minute nightly campaign
+            target_time=180
           elif [ "$EVENT" = "workflow_dispatch" ]; then
             target_time="${INPUT_DURATION:-90}"
           else
@@ -84,12 +98,20 @@ jobs:
           # whose default --target is *-musl (incompatible with ASan). Pin to the
           # nightly compiler's host triple explicitly.
           host=$(rustc +nightly -vV | sed -n 's/^host: //p')
-          cargo +nightly fuzz run --target "$host" gguf_reader -- -max_total_time="$target_time"
-          cargo +nightly fuzz run --target "$host" gguf_dequant -- -max_total_time="$target_time"
-          cargo +nightly fuzz run --target "$host" gguf_quantize -- -max_total_time="$target_time"
-          cargo +nightly fuzz run --target "$host" torch_pickle -- -max_total_time="$target_time"
-          cargo +nightly fuzz run --target "$host" safetensors_header -- -max_total_time="$target_time"
-          cargo +nightly fuzz run --target "$host" jinja_chat -- -max_total_time="$target_time"
+          for target in \
+            gguf_reader \
+            gguf_dequant \
+            gguf_quantize \
+            torch_pickle \
+            safetensors_header \
+            safetensors_index \
+            jinja_chat \
+            serve_stream \
+            distributed_wire \
+            tokenizer_parse; do
+            mkdir -p "fuzz/corpus/$target"
+            cargo +nightly fuzz run --target "$host" "$target" "fuzz/corpus/$target" -- -max_total_time="$target_time"
+          done
 
       - name: Upload crash artifacts
         if: failure()

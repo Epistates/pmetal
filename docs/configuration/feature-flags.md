@@ -36,6 +36,8 @@ Entries marked `Yes*` are not listed in `default` but arrive through one of thos
 | `video` | No | `pmetal-video` | Text-to-video and image-to-video generation (`pmetal video`, Wan2.2 / Wan2.1) |
 | `serve` | **No** | `pmetal-serve` | Text inference server. Enable media and distributed features separately. |
 | `mcp` | **No** | `pmetal-mcp` | MCP server for Claude Desktop (`pmetal mcp`) |
+| `product` | **No** | — | Complete release installer (`full`, `dashboard`, `serve`, `mcp`) |
+| `experimental-plugins` | **No** | — | Experimental native C-ABI plugin scaffolding (`cli`, `pmetal-runtime/experimental-plugins`) |
 | `full` | **No** | — | Every core/ML sub-crate (`core`, `gguf`, `metal`, `hub`, `distributed`, `runtime`, `cache`, `models`, `lora`, `data`, `trainer`, `distill`, `merge`, `vocoder`, `speech`, `image`, `music`, `video`, `ane`; excludes `cli`, `dashboard`, `supervisor`, `serve`, `mcp`, `native-only`, `japanese-word-timings`, `korean-word-timings`) |
 | `japanese-word-timings` | **No** | `pmetal-speech` | Word timings for Japanese (`pmetal transcribe --aligner`, and the server's transcription route); embeds the UniDic dictionary (about 190 MB), downloaded when the crate builds. Turns on `speech` |
 | `korean-word-timings` | **No** | `pmetal-speech` | Word timings for Korean (`pmetal transcribe --aligner`, and the server's transcription route); embeds the mecab-ko-dic dictionary (about 80 MB), downloaded when the crate builds. Turns on `speech` |
@@ -51,13 +53,16 @@ with either needs the network.
 ## Usage
 
 ```bash
-# Default features
+# Default features (cli, trainer, lora, merge, ane)
 cargo install pmetal
+
+# Complete installer (dashboard, media, distributed, serve, mcp)
+cargo install pmetal --features product
 
 # With specific features
 cargo install pmetal --features "merge,serve"
 
-# All features
+# All ML/core sub-crates (no cli/dashboard/serve/mcp)
 cargo install pmetal --features full
 
 # Minimal build (no ANE)

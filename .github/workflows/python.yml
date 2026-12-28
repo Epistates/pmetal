@@ -57,9 +57,9 @@ jobs:
           BINDINGS: ${{ steps.code.outputs.python_bindings }}
         run: |
           if [[ "$BINDINGS" == "true" || "$EVENT" == "workflow_dispatch" ]]; then
-            echo "versions=3.11 3.14 3.15" >> "$GITHUB_OUTPUT"
+            echo "versions=3.11 3.12 3.13 3.14 3.15" >> "$GITHUB_OUTPUT"
           else
-            echo "versions=3.11 3.15" >> "$GITHUB_OUTPUT"
+            echo "versions=3.11 3.12 3.13 3.15" >> "$GITHUB_OUTPUT"
           fi
 
   lint:
@@ -155,10 +155,9 @@ jobs:
           grep -q 'pmetal/pmetal.pyi$' <<<"$whl_listing"
 
       # Reuses staged _bin/pmetal, mlx.metallib, and target/wheel artifacts from the abi3 build;
-      # skipped on unrelated commits since release.yml builds 3.14t for releases.
-      - name: Build free-threaded wheel (Python 3.14t, optional)
+      # required whenever python bindings change or workflow_dispatch runs.
+      - name: Build free-threaded wheel (Python 3.14t, GIL off)
         if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.python_bindings == 'true' }}
-        continue-on-error: true
         run: |
           set -euo pipefail
           uv venv --python 3.14t .venv-314t
@@ -205,14 +204,13 @@ jobs:
 
       - name: Test free-threaded wheel (Python 3.14t, GIL off)
         if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.python_bindings == 'true' }}
-        continue-on-error: true
         run: |
           set -euo pipefail
           shopt -s nullglob
           whls=("$GITHUB_WORKSPACE"/target/wheels/*-cp314-cp314t-*.whl)
           if (( ${#whls[@]} == 0 )); then
-            echo "No free-threaded wheel built; skipping."
-            exit 0
+            echo "::error::Expected free-threaded Python 3.14t wheel to be built"
+            exit 1
           fi
           venv="$RUNNER_TEMP/venv-314t"
           uv venv --python 3.14t "$venv"

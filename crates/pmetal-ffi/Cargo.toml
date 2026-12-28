@@ -1,0 +1,26 @@
+[package]
+name = "pmetal-ffi"
+version = "0.10.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "Versioned C99 ABI and SwiftPM bridge for PMetal"
+publish = false
+
+# Standalone workspace root (excluded from the root workspace Cargo.toml, just
+# like crates/pmetal-gui/src-tauri and fuzz) so root workspace lockfiles,
+# publish order, and crates.io checks remain unaffected.
+[workspace]
+
+[lib]
+name = "pmetal_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+
+[lints.rust]
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_lifetimes = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

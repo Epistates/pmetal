@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Standalone versioned C99 ABI and SwiftPM wrapper (`crates/pmetal-ffi/`, `PMetalKit`) with opaque `PMetalEngine*`/`PMetalSession*` handles, `catch_unwind` panic boundaries, streaming token callback with cancellation flag, `AsyncThrowingStream` Swift API, and a C99 `clang` smoke test.
+- Expanded fuzzing suite (`fuzz/`): added `safetensors_index`, `serve_stream`, `distributed_wire`, and `tokenizer_parse` harnesses (10 targets total), switched `torch_pickle` to in-memory ZIP/ZIP64 parsing without temp files, exercised `tools`/`enable_thinking`/fuel limits in `jinja_chat`, and added corpus caching plus a scheduled nightly 30-minute campaign in `.github/workflows/fuzz.yml`.
+- Optional detached HMAC-SHA256 / Ed25519 signing and verification (`--sign-key`, `--sig-scheme`, `--sig-out`, `--verify-sig`) in `scripts/perf_receipt.py` and `scripts/quality_receipt.py` (backwards-compatible with `--verify`/`--qualify`).
+
+### Changed
+
+- Hardened macOS release signing in `.github/workflows/release.yml`: `.app` bundles are now verified, notarized, and stapled before creating, signing, notarizing, and stapling the final `.dmg` (failing hard if unsigned instead of skipping), and `epichord/mlx.metallib` is signed alongside `epichord`.
+- Hardened `scripts/epichord/stage.sh` to require pinned source/archive+SHA-256 or a pinned lockfile instead of blind unverified `cargo install`, and emit `SHA256SUMS` for staged artifacts.
+- Tightened `.github/workflows/python.yml` to test Python 3.12 and 3.13 across the matrix and removed `continue-on-error: true` on Python 3.14t free-threaded builds/tests.
+- Isolated `challenges/run.py --all` into its own CI job and added scheduled/manual macOS export interop verification (`scripts/check_exports.py`) in `.github/workflows/ci.yml`.
+- Replaced `shell=True` with `shlex.split` argv execution and scrubbed credential/secret environment variables from benchmark child processes in `scripts/perf_receipt.py`.
+- Reconciled `README.md`, `docs/configuration/feature-flags.md`, and `docs/models/supported.md` with current default features (`cli`, `trainer`, `lora`, `merge`, `ane`), `product`/`experimental-plugins` flags, workspace crates (`pmetal-music`, `pmetal-video`, standalone `pmetal-ffi`), 37 TUI tabs, 68 MCP tools, and ANE 6D LUT4/LUT6 support. (Note: Wave 1–3 runtime, core, kernel, model, serving, and CLI/TUI/MCP updates are tracked on their respective feature branches.)
+
 ## [0.10.0] - 2026-12-27
 
 ### Migration

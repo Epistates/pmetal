@@ -23,6 +23,7 @@ import math
 import os
 import platform
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -30,6 +31,123 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+
+_SECRET_ENV_NAMES = frozenset({
+    "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "PMETAL_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "CARGO_REGISTRY_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "PYPI_TOKEN",
+    "TWINE_PASSWORD",
+})
+_SECRET_ENV_PREFIXES = (
+    "AWS_",
+    "AZURE_",
+    "GCP_",
+    "APPLE_",
+    "TAURI_SIGNING_",
+    "PMETAL_SIGN_",
+)
+_SECRET_ENV_RE = re.compile(
+    r"(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL|ACCESS_KEY)(?:_|$)",
+    re.IGNORECASE,
+)
+
+
+def scrub_child_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of ``base_env`` with secret/credential variables removed."""
+    source = os.environ if base_env is None else base_env
+    cleaned: dict[str, str] = {}
+    for key, value in source.items():
+        upper = key.upper()
+        if (
+            upper in _SECRET_ENV_NAMES
+            or upper.startswith(_SECRET_ENV_PREFIXES)
+            or _SECRET_ENV_RE.search(upper)
+        ):
+            continue
+        cleaned[key] = value
+    cleaned["PMETAL_RECEIPT_TRACE"] = "1"
+    return cleaned
+
+
+def sign_receipt_bytes(data: bytes, key_path: Path, scheme: str) -> str:
+    """Sign canonical receipt bytes using HMAC-SHA256 (stdlib) or Ed25519 (openssl)."""
+    import base64
+
+    if scheme == "hmac-sha256":
+        import hmac
+
+        key = key_path.read_bytes().strip()
+        if not key:
+            raise ValueError("HMAC signing key file is empty")
+        return "hmac-sha256:" + hmac.new(key, data, hashlib.sha256).hexdigest()
+    if scheme == "ed25519":
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            msg_path = Path(tmp) / "receipt.bin"
+            sig_path = Path(tmp) / "receipt.sig"
+            msg_path.write_bytes(data)
+            subprocess.run(
+                [
+                    "openssl", "pkeyutl", "-sign",
+                    "-inkey", str(key_path),
+                    "-rawin",
+                    "-in", str(msg_path),
+                    "-out", str(sig_path),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            return "ed25519:" + base64.b64encode(sig_path.read_bytes()).decode("ascii")
+    raise ValueError(f"unsupported signature scheme: {scheme!r}")
+
+
+def verify_receipt_signature(data: bytes, signature: str, key_path: Path) -> bool:
+    """Verify a detached ``hmac-sha256:<hex>`` or ``ed25519:<b64>`` signature."""
+    import base64
+    import hmac
+
+    sig = signature.strip()
+    if sig.startswith("hmac-sha256:"):
+        key = key_path.read_bytes().strip()
+        if not key:
+            return False
+        expected = hmac.new(key, data, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig[len("hmac-sha256:"):], expected)
+    if sig.startswith("ed25519:"):
+        import tempfile
+
+        try:
+            raw_sig = base64.b64decode(sig[len("ed25519:"):], validate=True)
+        except ValueError:
+            return False
+        with tempfile.TemporaryDirectory() as tmp:
+            msg_path = Path(tmp) / "receipt.bin"
+            sig_path = Path(tmp) / "receipt.sig"
+            msg_path.write_bytes(data)
+            sig_path.write_bytes(raw_sig)
+            proc = subprocess.run(
+                [
+                    "openssl", "pkeyutl", "-verify",
+                    "-pubin",
+                    "-inkey", str(key_path),
+                    "-rawin",
+                    "-in", str(msg_path),
+                    "-sigfile", str(sig_path),
+                ],
+                check=False,
+                capture_output=True,
+            )
+            return proc.returncode == 0
+    return False
 
 
 RECEIPT_SCHEMA = "pmetal.perf_receipt.v3"
@@ -323,9 +441,12 @@ def normalize_trace(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def run_timed_command(cmd: str) -> dict[str, Any]:
+    argv = shlex.split(cmd)
+    if not argv:
+        raise ValueError("benchmark command must not be empty")
     t0 = time.perf_counter_ns()
-    proc = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, check=True,
-                          env={**os.environ, "PMETAL_RECEIPT_TRACE": "1"})
+    proc = subprocess.run(argv, shell=False, stdout=subprocess.PIPE, check=True,
+                          env=scrub_child_env())
     elapsed = (time.perf_counter_ns() - t0) / 1e6
     return {"elapsed_ms": elapsed, "trace": normalize_trace(json.loads(proc.stdout))}
 
@@ -666,6 +787,34 @@ def run_self_test() -> int:
     assert abs(stats["median_ms"] - 2.5) < 1e-9
     assert abs(stats["iqr_ms"] - 1.5) < 1e-9
 
+    # Child env scrubbing removes secret vars while keeping trace flag.
+    scrubbed = scrub_child_env({
+        "PATH": "/usr/bin",
+        "HF_TOKEN": "hf_secret",
+        "PMETAL_API_KEY": "pk_secret",
+        "AWS_SECRET_ACCESS_KEY": "aws_secret",
+        "OPENAI_API_KEY": "sk-secret",
+        "ANTHROPIC_API_KEY": "sk-ant-secret",
+        "APPLE_ID_PASSWORD": "pw",
+        "TERM": "xterm-256color",
+    })
+    assert scrubbed == {
+        "PATH": "/usr/bin",
+        "TERM": "xterm-256color",
+        "PMETAL_RECEIPT_TRACE": "1",
+    }, scrubbed
+
+    # HMAC-SHA256 sign/verify + tamper detection.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        key_file = Path(tmp) / "hmac.key"
+        key_file.write_bytes(b"test-signing-key-material")
+        payload_bytes = canonical_json_bytes(receipt)
+        sig = sign_receipt_bytes(payload_bytes, key_file, "hmac-sha256")
+        assert verify_receipt_signature(payload_bytes, sig, key_file) is True
+        assert verify_receipt_signature(payload_bytes + b" ", sig, key_file) is False
+
     print("perf_receipt.py self-test OK")
     return 0
 
@@ -678,6 +827,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verify", type=Path, help="Verify digest of an existing receipt JSON.")
     parser.add_argument("--snapshot", type=Path, help="Fingerprint local weights and tokenizer for qualification.")
     parser.add_argument("--qualify", type=Path, help="Require a measured v3 pass and recompute scores.")
+    parser.add_argument("--sign-key", type=Path, help="Private/HMAC key file for signing or verifying.")
+    parser.add_argument("--sig-scheme", choices=("hmac-sha256", "ed25519"), default="hmac-sha256",
+                        help="Signature scheme when using --sign-key.")
+    parser.add_argument("--sig-out", type=Path, help="Write detached signature to this path.")
+    parser.add_argument("--verify-sig", type=Path, help="Verify detached signature file alongside --verify/--qualify.")
     parser.add_argument("--name", default="benchmark", help="Benchmark name.")
     parser.add_argument("--pairs", type=int, default=6, help="Number of ABBA blocks.")
     parser.add_argument("--cmd-a", help="Baseline command to run for A slots.")
@@ -696,13 +850,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.verify or args.qualify:
         if args.verify and args.qualify:
             parser.error("choose one of --verify and --qualify")
+        if args.verify_sig and not args.sign_key:
+            parser.error("--verify-sig requires --sign-key")
         try:
             path = args.verify or args.qualify
             reader = gzip.open if path.suffix == ".gz" else open
             with reader(path, "rt", encoding="utf-8") as stream:
                 data = json.load(stream)
             ok = isinstance(data, dict) and (qualifies(data) if args.qualify else verify_receipt(data))
-        except (OSError, EOFError, ValueError, TypeError, RecursionError, zlib.error):
+            if ok and args.verify_sig:
+                sig_text = args.verify_sig.read_text(encoding="utf-8")
+                ok = verify_receipt_signature(canonical_json_bytes(data), sig_text, args.sign_key)
+        except (OSError, EOFError, ValueError, TypeError, RecursionError, zlib.error, subprocess.SubprocessError):
             ok = False
         if args.qualify:
             print("PASS" if ok else "UNQUALIFIED")
@@ -720,6 +879,9 @@ def main(argv: list[str] | None = None) -> int:
                                     args.baseline_sha, args.candidate_sha, args.min_speedup)
         else:
             parser.error("provide two commands or two timing series")
+        signature: str | None = None
+        if args.sign_key:
+            signature = sign_receipt_bytes(canonical_json_bytes(receipt), args.sign_key, args.sig_scheme)
     except (OSError, ValueError, subprocess.CalledProcessError, ArithmeticError) as exc:
         parser.error(str(exc))
     rendered = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
@@ -728,8 +890,13 @@ def main(argv: list[str] | None = None) -> int:
         writer = gzip.open if args.out.suffix == ".gz" else open
         with writer(args.out, "wt", encoding="utf-8") as stream:
             stream.write(rendered)
+        if signature is not None:
+            sig_path = args.sig_out or Path(str(args.out) + ".sig")
+            sig_path.write_text(signature + "\n", encoding="utf-8")
     else:
         sys.stdout.write(rendered)
+        if signature is not None and args.sig_out is not None:
+            args.sig_out.write_text(signature + "\n", encoding="utf-8")
     return 0 if receipt["comparison"]["passed"] else 1
 
 

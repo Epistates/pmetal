@@ -8,6 +8,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    # Weekly scheduled macOS export interop (PEFT + llama.cpp) verification.
+    - cron: '17 6 * * 0'
+  workflow_dispatch:
 
 # A new push to a pull request cancels its older run; pushes to main share a
 # branch queue without cancelling so cache saves and `before` diffs stay intact
@@ -70,9 +74,6 @@ jobs:
           cargo fmt --all -- --check
           cargo fmt --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml -- --check
           cargo fmt --manifest-path fuzz/Cargo.toml -- --check
-
-      - name: Verify standalone challenge oracles
-        run: python3 -I -B challenges/run.py --all
 
       - name: Check lockfiles
         run: |
@@ -139,6 +140,59 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: fuzz/Cargo.toml
+
+  # Isolated standalone challenge oracle suite (fast Linux job).
+  challenges:
+    name: Challenges
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify standalone challenge oracles
+        run: python3 -I -B challenges/run.py --all
+
+  # Scheduled / manual macOS export interop check (PEFT + llama.cpp).
+  export-interop:
+    name: Export Interop (macOS)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: mlx
+        uses: ./.github/actions/mlx-cache
+        with:
+          mode: restore
+          static: 'false'
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-shared-key: ci-mlx
+          cache-all-crates: 'true'
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Build CLI and verify PEFT + llama.cpp exports
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile ci -p pmetal
+          if command -v llama-server >/dev/null 2>&1; then
+            uv run --script scripts/check_exports.py --pmetal target/ci/pmetal
+          else
+            echo "::warning::llama-server not preinstalled; installing llama.cpp via Homebrew"
+            brew install llama.cpp
+            uv run --script scripts/check_exports.py --pmetal target/ci/pmetal
+          fi
 
   gui-frontend:
     name: GUI (Frontend)
@@ -275,7 +329,7 @@ jobs:
   # Stable summary check: a skipped job counts as passed, a failed/cancelled job fails the gate.
   ci:
     name: CI
-    needs: [changes, deny, gui-frontend, check]
+    needs: [changes, deny, challenges, gui-frontend, check]
     if: always()
     permissions: {}
     runs-on: ubuntu-latest
