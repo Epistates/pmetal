@@ -158,7 +158,7 @@ A `model_type` maps to exactly one architecture above or to none, so a family th
 
 The same is true of the rest of the Hub's trending families (MiMo, Hunyuan, OLMo, SmolLM3, EXAONE, Apertus, Falcon, ERNIE 4.5, Mamba/Jamba and others): a `model_type` outside the tables above is refused, not guessed.
 
-Quantized checkpoints load packed: MLX-quantized checkpoints (affine, mxfp4, nvfp4, mxfp8), NVIDIA ModelOpt NVFP4 and FP8, and gpt-oss MXFP4.
+Quantized checkpoints load packed: MLX-quantized checkpoints (affine, mxfp4, nvfp4, mxfp8), NVIDIA ModelOpt NVFP4 and FP8, and gpt-oss MXFP4. ANE whole-model inference supports int8 and 6D LUT4/LUT6 palettized weights.
 
 Gemma 4 MTP assistant checkpoints (`model_type = "gemma4_assistant"` and
 `gemma4_unified_assistant`) are supported as draft assistants via

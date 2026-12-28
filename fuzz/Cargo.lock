@@ -3010,10 +3010,14 @@ name = "pmetal-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "pmetal-core",
  "pmetal-data",
  "pmetal-gguf",
  "pmetal-hub",
  "safetensors",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

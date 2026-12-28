@@ -342,6 +342,81 @@ def verify_receipt(receipt: dict[str, Any]) -> bool:
     return digest.hexdigest() == expected
 
 
+def sign_receipt_bytes(data: bytes, key_path: Path, scheme: str) -> str:
+    """Sign canonical receipt bytes using HMAC-SHA256 (stdlib) or Ed25519 (openssl)."""
+    import base64
+
+    if scheme == "hmac-sha256":
+        import hmac
+
+        key = key_path.read_bytes().strip()
+        if not key:
+            raise ValueError("HMAC signing key file is empty")
+        return "hmac-sha256:" + hmac.new(key, data, hashlib.sha256).hexdigest()
+    if scheme == "ed25519":
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            msg_path = Path(tmp) / "receipt.bin"
+            sig_path = Path(tmp) / "receipt.sig"
+            msg_path.write_bytes(data)
+            subprocess.run(
+                [
+                    "openssl", "pkeyutl", "-sign",
+                    "-inkey", str(key_path),
+                    "-rawin",
+                    "-in", str(msg_path),
+                    "-out", str(sig_path),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            return "ed25519:" + base64.b64encode(sig_path.read_bytes()).decode("ascii")
+    raise ValueError(f"unsupported signature scheme: {scheme!r}")
+
+
+def verify_receipt_signature(data: bytes, signature: str, key_path: Path) -> bool:
+    """Verify a detached ``hmac-sha256:<hex>`` or ``ed25519:<b64>`` signature."""
+    import base64
+    import hmac
+
+    sig = signature.strip()
+    if sig.startswith("hmac-sha256:"):
+        key = key_path.read_bytes().strip()
+        if not key:
+            return False
+        expected = hmac.new(key, data, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig[len("hmac-sha256:"):], expected)
+    if sig.startswith("ed25519:"):
+        import subprocess
+        import tempfile
+
+        try:
+            raw_sig = base64.b64decode(sig[len("ed25519:"):], validate=True)
+        except ValueError:
+            return False
+        with tempfile.TemporaryDirectory() as tmp:
+            msg_path = Path(tmp) / "receipt.bin"
+            sig_path = Path(tmp) / "receipt.sig"
+            msg_path.write_bytes(data)
+            sig_path.write_bytes(raw_sig)
+            proc = subprocess.run(
+                [
+                    "openssl", "pkeyutl", "-verify",
+                    "-pubin",
+                    "-inkey", str(key_path),
+                    "-rawin",
+                    "-in", str(msg_path),
+                    "-sigfile", str(sig_path),
+                ],
+                check=False,
+                capture_output=True,
+            )
+            return proc.returncode == 0
+    return False
+
+
 def run_self_test() -> int:
     """Deterministic self-test covering KL/top-1 math, thresholds, and digest sealing."""
     ref = [[4.0, 1.0, 0.2], [0.1, 3.5, 0.4]]
@@ -385,6 +460,17 @@ def run_self_test() -> int:
     assert not any(bad["checks"].values())
     assert verify_receipt(bad) is True
 
+    # HMAC-SHA256 sign/verify + tamper detection
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        key_file = Path(tmp) / "hmac.key"
+        key_file.write_bytes(b"test-quality-signing-key")
+        payload_bytes = canonical_json_bytes(good)
+        sig = sign_receipt_bytes(payload_bytes, key_file, "hmac-sha256")
+        assert verify_receipt_signature(payload_bytes, sig, key_file) is True
+        assert verify_receipt_signature(payload_bytes + b"x", sig, key_file) is False
+
     print("quality_receipt.py self-test OK")
     return 0
 
@@ -397,6 +483,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verify", type=Path, help="Verify digest of an existing receipt JSON.")
     parser.add_argument("--evidence", type=Path, help="Paired logits and retrieval JSONL")
     parser.add_argument("--qualify", type=Path, help="Replay sealed receipt against --evidence")
+    parser.add_argument("--sign-key", type=Path, help="Private/HMAC key file for signing or verifying.")
+    parser.add_argument("--sig-scheme", choices=("hmac-sha256", "ed25519"), default="hmac-sha256",
+                        help="Signature scheme when using --sign-key.")
+    parser.add_argument("--sig-out", type=Path, help="Write detached signature to this path.")
+    parser.add_argument("--verify-sig", type=Path, help="Verify detached signature file alongside --verify/--qualify.")
     parser.add_argument("--name", default="quality_eval", help="Evaluation name.")
     parser.add_argument("--model-id", default="", help="Model identifier.")
     parser.add_argument("--quant-mode", default="", help="Quantization mode.")
@@ -418,12 +509,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.verify or args.qualify:
             if args.qualify and (args.verify or not args.evidence):
                 parser.error("use --qualify with --evidence and without --verify")
+            if args.verify_sig and not args.sign_key:
+                parser.error("--verify-sig requires --sign-key")
             data = json.loads((args.verify or args.qualify).read_text(encoding="utf-8"))
             if args.qualify:
                 ok = qualifies(data, args.evidence)
+                if ok and args.verify_sig:
+                    sig_text = args.verify_sig.read_text(encoding="utf-8")
+                    ok = verify_receipt_signature(canonical_json_bytes(data), sig_text, args.sign_key)
                 print("PASS" if ok else "UNQUALIFIED")
             else:
                 ok = verify_receipt(data)
+                if ok and args.verify_sig:
+                    sig_text = args.verify_sig.read_text(encoding="utf-8")
+                    ok = verify_receipt_signature(canonical_json_bytes(data), sig_text, args.sign_key)
                 print("VALID" if ok else "INVALID")
             return 0 if ok else 1
         metrics = (args.kl, args.top1, args.tool_margin, args.needle_recall)
@@ -439,14 +538,22 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error("provide --evidence or all four metrics")
             receipt = build_quality_receipt(kl_divergence=args.kl, top1_agreement=args.top1,
                 tool_call_logit_margin=args.tool_margin, needle_recall=args.needle_recall, **options)
+        signature: str | None = None
+        if args.sign_key:
+            signature = sign_receipt_bytes(canonical_json_bytes(receipt), args.sign_key, args.sig_scheme)
     except (OSError, ValueError, TypeError, KeyError, ArithmeticError, AttributeError) as exc:
         parser.error(str(exc))
     rendered = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(rendered, encoding="utf-8")
+        if signature is not None:
+            sig_path = args.sig_out or Path(str(args.out) + ".sig")
+            sig_path.write_text(signature + "\n", encoding="utf-8")
     else:
         sys.stdout.write(rendered)
+        if signature is not None and args.sig_out is not None:
+            args.sig_out.write_text(signature + "\n", encoding="utf-8")
     return 0 if receipt["passed"] else 1
 
 
