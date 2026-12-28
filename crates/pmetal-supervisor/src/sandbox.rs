@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-use rustix::process::{Resource, Rlimit, setrlimit};
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -439,11 +439,21 @@ impl PipeState {
     }
 }
 
-fn apply_rlimits(limits: &[(Resource, u64)]) -> std::io::Result<()> {
+/// Apply POSIX resource limits, clamping each requested soft/hard limit to
+/// the parent process's existing hard limit so containers with stricter caps
+/// do not fail with `EPERM`/`EINVAL`.
+///
+/// Async-signal-safe (calls only `getrlimit(2)` and `setrlimit(2)`).
+pub fn apply_rlimits(limits: &[(Resource, u64)]) -> std::io::Result<()> {
     for &(resource, value) in limits {
+        let existing = getrlimit(resource);
+        let clamped = match existing.maximum {
+            Some(hard) => value.min(hard),
+            None => value,
+        };
         let rlim = Rlimit {
-            current: Some(value),
-            maximum: Some(value),
+            current: Some(clamped),
+            maximum: Some(clamped),
         };
         setrlimit(resource, rlim)
             .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))?;
@@ -451,7 +461,8 @@ fn apply_rlimits(limits: &[(Resource, u64)]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn collect_rlimits(policy: &SandboxPolicy, timeout: Duration) -> Vec<(Resource, u64)> {
+/// Collect the POSIX `(Resource, u64)` limits implied by `policy` and `timeout`.
+pub fn collect_rlimits(policy: &SandboxPolicy, timeout: Duration) -> Vec<(Resource, u64)> {
     let mut out = Vec::with_capacity(5);
     let cpu_secs = policy
         .rlimits

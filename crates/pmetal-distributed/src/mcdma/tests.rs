@@ -293,6 +293,25 @@ fn mcdma_library_path_validation_rejects_untrusted_and_relative_paths() {
         // Group/world-writable library is always rejected.
         std::fs::set_permissions(&lib_path, std::fs::Permissions::from_mode(0o666)).unwrap();
         assert!(validate_mcdma_library_path(&lib_path, true).is_err());
+
+        // Symlink inside a trusted prefix pointing outside is rejected.
+        let trusted_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let target = outside_dir.path().join("evil.dylib");
+        std::fs::write(&target, b"evil").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = trusted_dir.path().join("libmcdma.dylib");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let trusted_prefix = trusted_dir.path().to_str().unwrap();
+        assert!(
+            super::fabric::validate_mcdma_library_path_with_prefixes(
+                &link,
+                false,
+                &[trusted_prefix]
+            )
+            .is_err(),
+            "symlink escaping trusted prefix must be rejected"
+        );
     }
 }
 

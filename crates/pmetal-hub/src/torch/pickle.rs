@@ -436,7 +436,7 @@ impl Arena {
     }
 
     fn new_tuple_slice(&mut self, items: &[Val]) -> Result<Val> {
-        self.reserve_items(items.len())?;
+        self.reserve_items(items.len().max(1))?;
         let len = to_u32(items.len(), "pickle tuple limit exceeded")?;
         let (page_id, offset) = self.alloc_tuple_slot(items.len())?;
         if !items.is_empty() {
@@ -449,7 +449,7 @@ impl Arena {
 
     fn new_tuple_drain(&mut self, stack: &mut Vec<Val>, start: usize) -> Result<Val> {
         let count = stack.len() - start;
-        self.reserve_items(count)?;
+        self.reserve_items(count.max(1))?;
         let len = to_u32(count, "pickle tuple limit exceeded")?;
         let (page_id, offset) = self.alloc_tuple_slot(count)?;
         if count > 0 {
@@ -461,6 +461,7 @@ impl Arena {
     }
 
     fn new_empty_list(&mut self) -> Result<Val> {
+        self.reserve_items(1)?;
         let id = to_u32(self.list_heads.len(), "pickle list limit exceeded")?;
         self.list_heads.push(ListHead {
             first: NO_CHUNK,
@@ -472,7 +473,7 @@ impl Arena {
     fn new_list_drain(&mut self, stack: &mut Vec<Val>, start: usize) -> Result<Val> {
         let id = to_u32(self.list_heads.len(), "pickle list limit exceeded")?;
         let count = stack.len() - start;
-        self.reserve_items(count)?;
+        self.reserve_items(count.max(1))?;
         if count == 0 {
             self.list_heads.push(ListHead {
                 first: NO_CHUNK,
@@ -541,7 +542,11 @@ impl Arena {
     }
 
     fn new_dict(&mut self, pairs: Vec<(Val, Val)>) -> Result<Val> {
-        self.reserve_items(pairs.len().saturating_mul(2))?;
+        self.reserve_items(pairs.len().saturating_mul(2).max(1))?;
+        self.push_dict_precharged(pairs)
+    }
+
+    fn push_dict_precharged(&mut self, pairs: Vec<(Val, Val)>) -> Result<Val> {
         let id = to_u32(self.dicts.len(), "pickle dict limit exceeded")?;
         self.dicts.push(pairs);
         Ok(Val::Dict(id))
@@ -1266,15 +1271,22 @@ fn reduce(arena: &mut Arena, callable: Val, args: Val) -> Result<Val> {
     match (module, name) {
         ("collections", "OrderedDict") => {
             let mut pairs = Vec::new();
+            let mut pair_count = 0usize;
             if let Some(&Val::List(list_id)) = arena.tuple_by_id(argv_id).first() {
-                let mut total = 0usize;
                 let mut cid = arena.list_heads[list_id as usize].first;
                 while cid != NO_CHUNK {
                     let chunk = &arena.list_chunks[cid as usize];
-                    total += chunk.items.len();
+                    for &pair in &chunk.items {
+                        if let Val::Tuple(kv_id) = pair
+                            && matches!(arena.tuple_by_id(kv_id), [_, _])
+                        {
+                            pair_count = pair_count.saturating_add(1);
+                        }
+                    }
                     cid = chunk.next;
                 }
-                pairs.reserve_exact(total);
+                arena.reserve_items(pair_count.saturating_mul(2).max(1))?;
+                pairs.reserve_exact(pair_count);
                 let mut cid = arena.list_heads[list_id as usize].first;
                 while cid != NO_CHUNK {
                     let chunk = &arena.list_chunks[cid as usize];
@@ -1287,8 +1299,10 @@ fn reduce(arena: &mut Arena, callable: Val, args: Val) -> Result<Val> {
                     }
                     cid = chunk.next;
                 }
+                arena.push_dict_precharged(pairs)
+            } else {
+                arena.new_dict(pairs)
             }
-            arena.new_dict(pairs)
         }
         ("torch._utils", "_rebuild_tensor_v2" | "_rebuild_tensor") => {
             let argv = arena.tuple_by_id(argv_id);
@@ -1467,6 +1481,46 @@ mod tests {
         memo.insert(999, Val::Int(1)).unwrap();
         memo.insert(999, Val::Int(2)).unwrap();
         assert!(matches!(memo.get(999), Some(Val::Int(2))));
+    }
+
+    #[test]
+    fn ordered_dict_dos_with_memoized_none_list_is_bounded() {
+        let mut arena = Arena::default();
+        let mod_id = arena.intern_str("collections").unwrap();
+        let name_id = arena.intern_str("OrderedDict").unwrap();
+        let gid = arena.intern_global(mod_id, name_id).unwrap();
+        let callable = Val::Global(gid);
+
+        // Build a list full of `None` (non-pair) entries and call OrderedDict(list)
+        // repeatedly while near MAX_CONTAINER_ITEMS: it must NOT reserve memory for
+        // `None` entries, and it must charge at least 1 item per OrderedDict call.
+        let list = arena.new_empty_list().unwrap();
+        let Val::List(list_id) = list else {
+            panic!("expected list");
+        };
+        let nones = vec![Val::None; 1024];
+        arena.list_append_slice(list_id, &nones).unwrap();
+        let args = arena.new_tuple_slice(&[list]).unwrap();
+
+        let before = arena.total_items;
+        let dict = reduce(&mut arena, callable, args).unwrap();
+        assert_eq!(arena.total_items, before + 1);
+        let Val::Dict(did) = dict else {
+            panic!("expected dict");
+        };
+        assert!(arena.dicts[did as usize].is_empty());
+
+        // Exhaust item budget and confirm another OrderedDict call is rejected.
+        arena.total_items = MAX_CONTAINER_ITEMS;
+        let err = reduce(&mut arena, callable, args)
+            .expect_err("empty OrderedDict must still respect container item limit")
+            .to_string();
+        assert!(err.contains("container item limit"), "{err}");
+
+        // Empty tuple and empty list also charge at least 1 item each.
+        arena.total_items = MAX_CONTAINER_ITEMS;
+        assert!(arena.new_tuple_slice(&[]).is_err());
+        assert!(arena.new_empty_list().is_err());
     }
 
     #[test]

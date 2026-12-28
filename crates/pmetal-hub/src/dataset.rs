@@ -374,7 +374,7 @@ pub async fn download_dataset_file(
         )));
     };
     let (snapshot, in_progress) = repo
-        .download_snapshot(
+        .download_snapshot_additive(
             &commit,
             &[filename.to_owned()],
             options.max_workers,

@@ -17,6 +17,25 @@ pub(crate) struct ActiveHistoryRecord {
     #[allow(dead_code)]
     pub command: Option<String>,
     pub state: String,
+    #[serde(skip)]
+    pub path: PathBuf,
+}
+
+fn validate_history_id(id: &str) -> io::Result<()> {
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.contains('\0')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid history record id {id:?}"),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -83,20 +102,31 @@ impl History {
         if !dir.is_dir() {
             return Ok(Vec::new());
         }
+        let dir_canon = dir.canonicalize()?;
         let mut active = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
+        for entry in std::fs::read_dir(&dir_canon)? {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&path) else {
+            let Ok(canon_path) = path.canonicalize() else {
                 continue;
             };
-            let Ok(rec) = serde_json::from_slice::<ActiveHistoryRecord>(&bytes) else {
+            if canon_path.parent() != Some(dir_canon.as_path()) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&canon_path) else {
                 continue;
             };
+            let Ok(mut rec) = serde_json::from_slice::<ActiveHistoryRecord>(&bytes) else {
+                continue;
+            };
+            if validate_history_id(&rec.id).is_err() {
+                continue;
+            }
             if matches!(rec.state.as_str(), "running" | "stopping") {
+                rec.path = canon_path;
                 active.push(rec);
             }
         }
@@ -104,7 +134,23 @@ impl History {
     }
 
     pub(crate) fn mark_orphan_recovered(dir: &Path, rec: &ActiveHistoryRecord) -> io::Result<()> {
-        let file = dir.canonicalize()?.join(format!("{}.json", rec.id));
+        validate_history_id(&rec.id)?;
+        let dir_canon = dir.canonicalize()?;
+        if rec.path.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing canonical history record path",
+            ));
+        }
+        let file = rec.path.canonicalize()?;
+        if file.parent() != Some(dir_canon.as_path())
+            || file.extension().and_then(|s| s.to_str()) != Some("json")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("history record path escapes {}", dir_canon.display()),
+            ));
+        }
         let history = Self {
             file,
             id: rec.id.clone(),
@@ -155,5 +201,63 @@ impl History {
         #[cfg(unix)]
         std::fs::File::open(dir)?.sync_all()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orphan_recovery_rejects_path_traversal_ids_and_escaping_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("history");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = root.path().join("outside.json");
+        std::fs::write(&outside, r#"{"id":"outside","state":"running"}"#).unwrap();
+
+        for bad_id in ["", ".", "..", "../outside", "sub/job", r"sub\job", "a..b"] {
+            let bad_rec = ActiveHistoryRecord {
+                id: bad_id.to_owned(),
+                pid: None,
+                pgid: None,
+                started_at: None,
+                command: None,
+                state: "running".to_owned(),
+                path: dir.join("valid.json"),
+            };
+            assert!(
+                History::mark_orphan_recovered(&dir, &bad_rec).is_err(),
+                "expected traversal id {bad_id:?} to be rejected"
+            );
+        }
+
+        // Write a valid-looking JSON file whose embedded id attempts traversal.
+        let poisoned = dir.join("poisoned.json");
+        std::fs::write(&poisoned, r#"{"id":"../outside","state":"running"}"#).unwrap();
+        assert!(History::list_active(&dir).unwrap().is_empty());
+
+        // Valid id pointing to an outside canonical path is rejected too.
+        let escaped = ActiveHistoryRecord {
+            id: "legit".to_owned(),
+            pid: None,
+            pgid: None,
+            started_at: None,
+            command: None,
+            state: "running".to_owned(),
+            path: outside.clone(),
+        };
+        assert!(History::mark_orphan_recovered(&dir, &escaped).is_err());
+
+        // A legitimate record discovered by `list_active` updates its canonical file.
+        let good = dir.join("job-1.json");
+        std::fs::write(&good, r#"{"id":"job-1","state":"running"}"#).unwrap();
+        let active = History::list_active(&dir).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].path, good.canonicalize().unwrap());
+        History::mark_orphan_recovered(&dir, &active[0]).unwrap();
+        let updated: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&good).unwrap()).unwrap();
+        assert_eq!(updated["state"], "recovered_orphan");
     }
 }

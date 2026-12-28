@@ -915,7 +915,7 @@ pub async fn download_file_with(
         )));
     };
     let (snapshot, in_progress) = repo
-        .download_snapshot(
+        .download_snapshot_additive(
             &commit,
             &[filename.to_owned()],
             options.max_workers,

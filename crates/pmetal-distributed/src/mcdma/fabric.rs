@@ -387,10 +387,18 @@ fn custom_lib_opt_in() -> bool {
 /// Validate that a candidate `libmcdma.dylib` path is safe to pass to `dlopen`.
 ///
 /// Rejects relative paths, `..` traversal components, non-regular files,
-/// group/world-writable binaries (on Unix), and paths outside trusted system
-/// directories unless `allow_custom` is explicitly enabled via
-/// [`MCDMA_ALLOW_CUSTOM_LIB_ENV`].
+/// group/world-writable binaries (on Unix), and paths whose canonical target
+/// falls outside trusted system directories unless `allow_custom` is explicitly
+/// enabled via [`MCDMA_ALLOW_CUSTOM_LIB_ENV`].
 pub fn validate_mcdma_library_path(path: &Path, allow_custom: bool) -> DistributedResult<PathBuf> {
+    validate_mcdma_library_path_with_prefixes(path, allow_custom, TRUSTED_MCDMA_LIB_PREFIXES)
+}
+
+pub(crate) fn validate_mcdma_library_path_with_prefixes(
+    path: &Path,
+    allow_custom: bool,
+    trusted_prefixes: &[&str],
+) -> DistributedResult<PathBuf> {
     if !path.is_absolute() {
         return Err(DistributedError::Config(format!(
             "refusing non-absolute MCDMA library path '{}'",
@@ -403,28 +411,41 @@ pub fn validate_mcdma_library_path(path: &Path, allow_custom: bool) -> Distribut
             path.display()
         )));
     }
-    let path_str = path.to_string_lossy();
-    let in_trusted_prefix = TRUSTED_MCDMA_LIB_PREFIXES
-        .iter()
-        .any(|prefix| path_str.starts_with(prefix));
-    if !allow_custom && !in_trusted_prefix {
-        return Err(DistributedError::Config(format!(
-            "refusing untrusted MCDMA library path '{}'; install under {:?} or set {}=1",
-            path.display(),
-            TRUSTED_MCDMA_LIB_PREFIXES,
-            MCDMA_ALLOW_CUSTOM_LIB_ENV
-        )));
+    // Canonicalize FIRST so symlinks inside a trusted prefix pointing outside
+    // cannot bypass the prefix or permission checks.
+    let canonical = std::fs::canonicalize(path).map_err(|e| {
+        DistributedError::Config(format!(
+            "cannot canonicalize MCDMA library '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if !allow_custom {
+        let in_trusted_prefix = trusted_prefixes.iter().any(|prefix| {
+            let prefix_path = Path::new(prefix);
+            let canon_prefix =
+                std::fs::canonicalize(prefix_path).unwrap_or_else(|_| prefix_path.to_path_buf());
+            canonical.starts_with(&canon_prefix)
+        });
+        if !in_trusted_prefix {
+            return Err(DistributedError::Config(format!(
+                "refusing untrusted MCDMA library path '{}' (resolved to '{}'); install under {:?} or set {}=1",
+                path.display(),
+                canonical.display(),
+                trusted_prefixes,
+                MCDMA_ALLOW_CUSTOM_LIB_ENV
+            )));
+        }
     }
-    let meta = std::fs::metadata(path).map_err(|e| {
+    let meta = std::fs::metadata(&canonical).map_err(|e| {
         DistributedError::Config(format!(
             "cannot stat MCDMA library '{}': {e}",
-            path.display()
+            canonical.display()
         ))
     })?;
     if !meta.is_file() {
         return Err(DistributedError::Config(format!(
             "MCDMA library path '{}' is not a regular file",
-            path.display()
+            canonical.display()
         )));
     }
     #[cfg(unix)]
@@ -434,17 +455,12 @@ pub fn validate_mcdma_library_path(path: &Path, allow_custom: bool) -> Distribut
         if mode & 0o022 != 0 {
             return Err(DistributedError::Config(format!(
                 "refusing group/world-writable MCDMA library '{}' (mode {:o})",
-                path.display(),
+                canonical.display(),
                 mode & 0o777
             )));
         }
     }
-    std::fs::canonicalize(path).map_err(|e| {
-        DistributedError::Config(format!(
-            "cannot canonicalize MCDMA library '{}': {e}",
-            path.display()
-        ))
-    })
+    Ok(canonical)
 }
 
 fn default_library_search_paths() -> Vec<PathBuf> {

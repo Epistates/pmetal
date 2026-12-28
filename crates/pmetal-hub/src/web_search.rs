@@ -695,6 +695,7 @@ async fn fetch_public_page_text(
         let host = current.host_str()?;
         let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
         let mut builder = reqwest::Client::builder()
+            .no_proxy()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(SEARCH_USER_AGENT);

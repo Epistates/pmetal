@@ -167,7 +167,17 @@ const IN_PROGRESS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_
 /// `.pmetal-incomplete` on disk.
 pub(crate) struct InProgress {
     marker: PathBuf,
+    wrote_marker: bool,
     _lock: std::fs::File,
+}
+
+fn has_non_metadata_entry(snapshot: &Path) -> bool {
+    std::fs::read_dir(snapshot).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            name != IN_PROGRESS_MARKER && name != IN_PROGRESS_LOCK
+        })
+    })
 }
 
 impl InProgress {
@@ -180,11 +190,31 @@ impl InProgress {
         Self::begin_with_timeout(snapshot, IN_PROGRESS_LOCK_TIMEOUT)
     }
 
+    /// Like [`Self::begin`], for an additive single-file fetch: if the
+    /// snapshot already exists and is either already complete (populated with
+    /// no marker) or already marked incomplete by another download, the
+    /// snapshot-wide marker is left untouched so aborting the fetch cannot
+    /// poison a complete snapshot and finishing it cannot prematurely clear an
+    /// incomplete full-snapshot download.
+    #[cfg(test)]
+    pub(crate) fn begin_additive(snapshot: &Path) -> std::io::Result<Self> {
+        Self::begin_inner(snapshot, IN_PROGRESS_LOCK_TIMEOUT, true)
+    }
+
     /// Like [`Self::begin`], with an explicit bounded lock-wait timeout.
     #[cfg(test)]
     pub(crate) fn begin_with_timeout(
         snapshot: &Path,
         timeout: std::time::Duration,
+    ) -> std::io::Result<Self> {
+        Self::begin_inner(snapshot, timeout, false)
+    }
+
+    #[cfg(test)]
+    fn begin_inner(
+        snapshot: &Path,
+        timeout: std::time::Duration,
+        additive: bool,
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(snapshot)?;
         let lock_path = snapshot.join(IN_PROGRESS_LOCK);
@@ -219,9 +249,15 @@ impl InProgress {
             }
         }
         let marker = snapshot.join(IN_PROGRESS_MARKER);
-        std::fs::write(&marker, format!("{}\n", std::process::id()))?;
+        let wrote_marker = if additive && (marker.exists() || has_non_metadata_entry(snapshot)) {
+            false
+        } else {
+            std::fs::write(&marker, format!("{}\n", std::process::id()))?;
+            true
+        };
         Ok(Self {
             marker,
+            wrote_marker,
             _lock: lock_file,
         })
     }
@@ -229,13 +265,29 @@ impl InProgress {
     /// Acquire the exclusive snapshot lock asynchronously without blocking a
     /// Tokio worker thread (backoff sleeps use `tokio::time::sleep`).
     pub(crate) async fn begin_async(snapshot: &Path) -> std::io::Result<Self> {
-        Self::begin_async_with_timeout(snapshot, IN_PROGRESS_LOCK_TIMEOUT).await
+        Self::begin_async_inner(snapshot, IN_PROGRESS_LOCK_TIMEOUT, false).await
+    }
+
+    /// Like [`Self::begin_async`], for an additive single-file fetch that
+    /// must not poison an already-complete cached snapshot or prematurely
+    /// clear an existing `.pmetal-incomplete` marker.
+    pub(crate) async fn begin_additive_async(snapshot: &Path) -> std::io::Result<Self> {
+        Self::begin_async_inner(snapshot, IN_PROGRESS_LOCK_TIMEOUT, true).await
     }
 
     /// Like [`Self::begin_async`], with an explicit bounded lock-wait timeout.
+    #[allow(dead_code)]
     pub(crate) async fn begin_async_with_timeout(
         snapshot: &Path,
         timeout: std::time::Duration,
+    ) -> std::io::Result<Self> {
+        Self::begin_async_inner(snapshot, timeout, false).await
+    }
+
+    async fn begin_async_inner(
+        snapshot: &Path,
+        timeout: std::time::Duration,
+        additive: bool,
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(snapshot)?;
         let lock_path = snapshot.join(IN_PROGRESS_LOCK);
@@ -270,17 +322,25 @@ impl InProgress {
             }
         }
         let marker = snapshot.join(IN_PROGRESS_MARKER);
-        std::fs::write(&marker, format!("{}\n", std::process::id()))?;
+        let wrote_marker = if additive && (marker.exists() || has_non_metadata_entry(snapshot)) {
+            false
+        } else {
+            std::fs::write(&marker, format!("{}\n", std::process::id()))?;
+            true
+        };
         Ok(Self {
             marker,
+            wrote_marker,
             _lock: lock_file,
         })
     }
 
     /// The download (and any post-download conversion) is complete and
-    /// verified: clear the mark and release the lock.
+    /// verified: clear the mark (if this guard created it) and release the lock.
     pub(crate) fn finish(self) {
-        let _ = std::fs::remove_file(&self.marker);
+        if self.wrote_marker {
+            let _ = std::fs::remove_file(&self.marker);
+        }
         // `_lock` drops here, releasing the advisory file lock.
     }
 }
@@ -591,6 +651,40 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         put_model(root.path(), SHA_A, false);
         assert!(find_cached_model_in(root.path(), "o/m", None).is_none());
+    }
+
+    #[test]
+    fn additive_in_progress_does_not_poison_complete_or_clear_incomplete_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let snap = put_model(root.path(), SHA_A, true);
+        // Aborting an additive single-file fetch into a complete snapshot must
+        // NOT write `.pmetal-incomplete`.
+        let mark = InProgress::begin_additive(&snap).unwrap();
+        drop(mark);
+        assert!(!snap.join(IN_PROGRESS_MARKER).exists());
+        assert_eq!(find_cached_model_in(root.path(), "o/m", None), Some(snap.clone()));
+
+        // Finishing an additive single-file fetch into an already-incomplete
+        // snapshot must NOT remove the existing `.pmetal-incomplete` marker.
+        let full_mark = InProgress::begin(&snap).unwrap();
+        drop(full_mark);
+        assert!(snap.join(IN_PROGRESS_MARKER).exists());
+        let additive = InProgress::begin_additive(&snap).unwrap();
+        additive.finish();
+        assert!(snap.join(IN_PROGRESS_MARKER).exists());
+        assert!(find_cached_model_in(root.path(), "o/m", None).is_none());
+
+        // An empty brand-new snapshot still gets marked until the fetch finishes.
+        let fresh = snapshot_dir(root.path(), "models--o--fresh", SHA_B);
+        let first = InProgress::begin_additive(&fresh).unwrap();
+        drop(first);
+        assert!(fresh.join(IN_PROGRESS_MARKER).exists());
+        let retry = InProgress::begin_additive(&fresh).unwrap();
+        assert!(fresh.join(IN_PROGRESS_MARKER).exists());
+        // `retry` saw the existing marker, so completing the full snapshot clears it.
+        drop(retry);
+        InProgress::begin(&fresh).unwrap().finish();
+        assert!(!fresh.join(IN_PROGRESS_MARKER).exists());
     }
 
     #[test]

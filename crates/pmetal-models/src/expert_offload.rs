@@ -392,6 +392,7 @@ impl SlabPool {
     }
 }
 
+#[derive(Clone, Copy)]
 struct CacheNode {
     key: (usize, usize),
     prev: Option<usize>,
@@ -468,6 +469,27 @@ impl RawArena {
         #[allow(unsafe_code)]
         unsafe {
             std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(off), expert_size)
+        }
+    }
+
+    fn copy_slot(&mut self, src_idx: usize, dst_idx: usize, expert_size: usize) {
+        if src_idx == dst_idx {
+            return;
+        }
+        let src_off = src_idx * self.slot_stride;
+        let dst_off = dst_idx * self.slot_stride;
+        debug_assert!(src_off + expert_size <= self.capacity);
+        debug_assert!(dst_off + expert_size <= self.capacity);
+        debug_assert!(src_off + expert_size <= dst_off || dst_off + expert_size <= src_off);
+        // SAFETY: `src_idx != dst_idx` ensures disjoint slot ranges within the
+        // exclusively owned allocation (`&mut self`).
+        #[allow(unsafe_code)]
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.ptr.as_ptr().add(src_off),
+                self.ptr.as_ptr().add(dst_off),
+                expert_size,
+            );
         }
     }
 
@@ -666,6 +688,80 @@ impl ExpertCache {
         Some(victim)
     }
 
+    fn relocate_node_links(&mut self, from: usize, to: usize, node: CacheNode) {
+        if let Some(slot) = self.map.get_mut(&node.key) {
+            *slot = to;
+        }
+        if let Some(p) = node.prev {
+            self.nodes[p].next = Some(to);
+        }
+        if let Some(n) = node.next {
+            self.nodes[n].prev = Some(to);
+        }
+        match self.policy {
+            ExpertCachePolicy::Lru => {
+                if self.head == Some(from) {
+                    self.head = Some(to);
+                }
+                if self.tail == Some(from) {
+                    self.tail = Some(to);
+                }
+            }
+            ExpertCachePolicy::Lfu => {
+                if let Some((head, tail)) = self.freq_lists.get_mut(&node.freq) {
+                    if *head == from {
+                        *head = to;
+                    }
+                    if *tail == from {
+                        *tail = to;
+                    }
+                }
+            }
+        }
+        self.nodes[to] = node;
+    }
+
+    /// Compact all live slots at `idx >= self.max_active_slots` into free slots
+    /// `< self.max_active_slots` and truncate `self.nodes` when the arena is
+    /// exclusively owned (no external zero-copy Metal view holds a clone).
+    fn compact_below_limit(&mut self) -> bool {
+        if Arc::get_mut(&mut self.arena).is_none() {
+            return false;
+        }
+        if self.nodes.len() <= self.max_active_slots {
+            return true;
+        }
+        let limit = self.max_active_slots;
+        let mut low_free = Vec::new();
+        for idx in self.free_slots.drain(..) {
+            if idx < limit {
+                low_free.push(idx);
+            }
+        }
+        let high_live: Vec<usize> = self
+            .map
+            .values()
+            .copied()
+            .filter(|&idx| idx >= limit)
+            .collect();
+        for from in high_live {
+            let Some(to) = low_free.pop() else {
+                // Should never happen because `self.map.len() <= limit`,
+                // but keep invariants intact if called unexpectedly.
+                self.free_slots = low_free;
+                return false;
+            };
+            if let Some(arena) = Arc::get_mut(&mut self.arena) {
+                arena.copy_slot(from, to, self.expert_size);
+            }
+            let node = self.nodes[from];
+            self.relocate_node_links(from, to, node);
+        }
+        self.free_slots = low_free;
+        self.nodes.truncate(limit);
+        true
+    }
+
     fn set_budget_bytes(&mut self, budget_bytes: usize) {
         let new_limit = (budget_bytes / self.expert_size).clamp(1, self.capacity_slots);
         self.max_active_slots = new_limit;
@@ -675,9 +771,13 @@ impl ExpertCache {
             };
             self.free_slots.push(victim);
         }
-        // Only advise the OS to reclaim unused tail pages when no external
-        // zero-copy Metal view holds a reference to `self.arena`.
-        if let Some(arena) = Arc::get_mut(&mut self.arena) {
+        // Compact live slots above `max_active_slots` down into free slots
+        // before advising the OS to reclaim tail pages, and never release tail
+        // pages while any live slot still resides at `idx >= max_active_slots`.
+        if self.compact_below_limit()
+            && self.map.values().all(|&idx| idx < self.max_active_slots)
+            && let Some(arena) = Arc::get_mut(&mut self.arena)
+        {
             let keep_bytes = self.max_active_slots.saturating_mul(arena.slot_stride);
             arena.release_tail_bytes(keep_bytes);
         }
@@ -805,70 +905,57 @@ impl ExpertCache {
             return;
         }
         // Only overwrite arena slots once no live zero-copy Metal view holds a clone.
-        let arena_exclusive = Arc::get_mut(&mut self.arena).is_some();
-        if let Some(idx) = self
-            .free_slots
-            .pop()
-            .filter(|_| self.map.len() < self.max_active_slots && arena_exclusive)
-        {
-            self.nodes[idx].key = key;
-            self.nodes[idx].prev = None;
-            self.nodes[idx].next = None;
-            self.nodes[idx].freq = 1;
-            if let Some(arena) = Arc::get_mut(&mut self.arena) {
-                arena
-                    .slot_slice_mut(idx, self.expert_size)
-                    .copy_from_slice(src);
+        if Arc::get_mut(&mut self.arena).is_none() {
+            return;
+        }
+        if self.nodes.len() > self.max_active_slots {
+            self.compact_below_limit();
+        }
+        let idx = if self.map.len() < self.max_active_slots {
+            if let Some(idx) = self.free_slots.pop() {
+                self.nodes[idx].key = key;
+                self.nodes[idx].prev = None;
+                self.nodes[idx].next = None;
+                self.nodes[idx].freq = 1;
+                idx
+            } else if self.nodes.len() < self.max_active_slots {
+                let idx = self.nodes.len();
+                self.nodes.push(CacheNode {
+                    key,
+                    prev: None,
+                    next: None,
+                    freq: 1,
+                });
+                idx
+            } else {
+                let Some(idx) = self.evict_one() else {
+                    return;
+                };
+                self.nodes[idx].key = key;
+                self.nodes[idx].freq = 1;
+                idx
             }
-            match self.policy {
-                ExpertCachePolicy::Lru => self.attach_head_lru(idx),
-                ExpertCachePolicy::Lfu => {
-                    self.attach_head_to_bucket(idx, 1);
-                    self.min_freq = 1;
-                }
-            }
-            self.map.insert(key, idx);
-        } else if self.nodes.len() < self.max_active_slots && arena_exclusive {
-            let idx = self.nodes.len();
-            if let Some(arena) = Arc::get_mut(&mut self.arena) {
-                arena
-                    .slot_slice_mut(idx, self.expert_size)
-                    .copy_from_slice(src);
-            }
-            self.nodes.push(CacheNode {
-                key,
-                prev: None,
-                next: None,
-                freq: 1,
-            });
-            match self.policy {
-                ExpertCachePolicy::Lru => self.attach_head_lru(idx),
-                ExpertCachePolicy::Lfu => {
-                    self.attach_head_to_bucket(idx, 1);
-                    self.min_freq = 1;
-                }
-            }
-            self.map.insert(key, idx);
-        } else if arena_exclusive {
+        } else {
             let Some(idx) = self.evict_one() else {
                 return;
             };
             self.nodes[idx].key = key;
             self.nodes[idx].freq = 1;
-            if let Some(arena) = Arc::get_mut(&mut self.arena) {
-                arena
-                    .slot_slice_mut(idx, self.expert_size)
-                    .copy_from_slice(src);
-            }
-            match self.policy {
-                ExpertCachePolicy::Lru => self.attach_head_lru(idx),
-                ExpertCachePolicy::Lfu => {
-                    self.attach_head_to_bucket(idx, 1);
-                    self.min_freq = 1;
-                }
-            }
-            self.map.insert(key, idx);
+            idx
+        };
+        if let Some(arena) = Arc::get_mut(&mut self.arena) {
+            arena
+                .slot_slice_mut(idx, self.expert_size)
+                .copy_from_slice(src);
         }
+        match self.policy {
+            ExpertCachePolicy::Lru => self.attach_head_lru(idx),
+            ExpertCachePolicy::Lfu => {
+                self.attach_head_to_bucket(idx, 1);
+                self.min_freq = 1;
+            }
+        }
+        self.map.insert(key, idx);
     }
 
     fn resident_mask_for_layer(&self, layer: usize, num_experts: usize) -> Vec<bool> {
@@ -2368,6 +2455,48 @@ mod tests {
             );
         }
         assert_eq!(ExpertOffloadOptions::default().prefetch, before);
+    }
+
+    #[test]
+    fn expert_cache_set_budget_bytes_compacts_hot_tail_slots_without_corruption() {
+        let expert_size = PAGE;
+        let mut cache =
+            ExpertCache::new(expert_size, expert_size * 4, ExpertCachePolicy::Lru, false).unwrap();
+        let payloads: Vec<Vec<u8>> = (0..4usize)
+            .map(|e| (0..expert_size).map(|i| ((e * 37 + i * 13) & 0xff) as u8).collect())
+            .collect();
+        for (e, payload) in payloads.iter().enumerate() {
+            cache.insert(0, e, payload);
+        }
+        let mut buf = vec![0u8; expert_size];
+        // Touch slots 2 and 3 so they are MRU and slots 0 and 1 are evicted.
+        assert!(cache.try_copy_into(0, 2, &mut buf));
+        assert_eq!(buf, payloads[2]);
+        assert!(cache.try_copy_into(0, 3, &mut buf));
+        assert_eq!(buf, payloads[3]);
+
+        // Shrink budget to 2 slots — slots 2 and 3 must be compacted below limit
+        // and retain their exact weight bytes after tail reclamation.
+        cache.set_budget_bytes(expert_size * 2);
+        assert_eq!(cache.map.len(), 2);
+        assert_eq!(cache.max_active_slots, 2);
+        assert!(cache.map.values().all(|&idx| idx < 2));
+        assert!(!cache.try_copy_into(0, 0, &mut buf));
+        assert!(!cache.try_copy_into(0, 1, &mut buf));
+        assert!(cache.try_copy_into(0, 2, &mut buf));
+        assert_eq!(buf, payloads[2]);
+        assert!(cache.try_copy_into(0, 3, &mut buf));
+        assert_eq!(buf, payloads[3]);
+
+        // Also verify free_slots are never leaked when inserting at full capacity
+        // or while an external zero-copy view holds a clone of the arena.
+        cache.insert(0, 4, &vec![0xaa; expert_size]);
+        assert_eq!(cache.map.len(), 2);
+        let free_before = cache.free_slots.len();
+        let _view = cache.try_external_view(0, 4).expect("external view");
+        cache.insert(0, 5, &vec![0xbb; expert_size]);
+        assert_eq!(cache.free_slots.len(), free_before);
+        assert!(!cache.try_copy_into(0, 5, &mut buf));
     }
 
     #[test]
