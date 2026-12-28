@@ -1,7 +1,7 @@
 use super::*;
 use crate::context::MetalContext;
 use crate::error::MetalError;
-use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandEncoder};
+use objc2_metal::{MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder};
 use std::sync::Arc;
 
 #[test]
@@ -249,4 +249,207 @@ fn default_split_alignment_matches_128_byte_cache_line() {
     let plan = split_columns(192, &CoExecConfig::default());
     plan.validate().unwrap();
     assert_eq!(plan.ane_cols % DEFAULT_SPLIT_ALIGNMENT, 0);
+}
+
+#[test]
+fn coexec_surface_f16_alignment_io_and_read_only_enforcement() {
+    let ctx = MetalContext::global().expect("MetalContext initialization");
+    let cols = 129usize;
+    let inner_dim = 32usize;
+    let surface = CoExecSurface::new_f16(&ctx, cols, inner_dim, false).unwrap();
+    assert!(surface.is_f16());
+    assert_eq!(surface.elem_bytes(), 2);
+    assert_eq!(surface.cols(), cols);
+    assert_eq!(surface.inner_dim(), inner_dim);
+    assert_eq!(surface.logical_len(), cols * inner_dim);
+
+    // 16-KiB page-aligned unified memory backing and identical pointer.
+    let raw_len = surface.raw_metal_buffer().length();
+    assert!(
+        raw_len.is_multiple_of(crate::buffer::APPLE_PAGE_SIZE),
+        "f16 CoExecSurface backing ({raw_len} B) must be 16-KiB page-aligned"
+    );
+    let iosurface_ptr = surface.surface().with_fp16(|s| s.as_ptr());
+    let metal_buf = surface.metal_buffer_f16().expect("f16 MetalBuffer view");
+    assert!(surface.metal_buffer_f32().is_none());
+    assert_eq!(metal_buf.as_slice().as_ptr(), iosurface_ptr);
+
+    // Full round-trip + dtype guards.
+    let data: Vec<u16> = (0..cols * inner_dim)
+        .map(|i| half::f16::from_f32((i as f32) * 0.0625 - 4.0).to_bits())
+        .collect();
+    surface.write_all_f16(&data).unwrap();
+    assert_eq!(&metal_buf.as_slice()[..data.len()], &data[..]);
+    assert_eq!(surface.read_all_f16().unwrap(), data);
+    assert!(matches!(
+        surface.read_all_f32(),
+        Err(MetalError::UnsupportedDtype(_))
+    ));
+    assert!(matches!(
+        surface.write_all_f32(&vec![0.0; cols * inner_dim]),
+        Err(MetalError::UnsupportedDtype(_))
+    ));
+
+    // Read-only f16 surface rejects writes cleanly.
+    let ro = CoExecSurface::new_f16(&ctx, 4, 8, true).unwrap();
+    let ro_err = ro
+        .write_all_f16(&[0u16; 32])
+        .expect_err("write_all_f16 must reject read-only surface");
+    assert!(matches!(ro_err, MetalError::InvalidConfig(_)));
+    let slice = ColumnSlice {
+        slice_index: 0,
+        start: 0,
+        len: 2,
+        target: CoExecBackend::Gpu,
+    };
+    let ro_slice_err = ro
+        .write_slice_f16(&slice, &[0u16; 16])
+        .expect_err("write_slice_f16 must reject read-only surface");
+    assert!(matches!(ro_slice_err, MetalError::InvalidConfig(_)));
+
+    // Poisoned f16 surface rejects reads and writes.
+    surface.mark_poisoned();
+    assert!(surface.read_all_f16().is_err());
+    assert!(surface.write_all_f16(&data).is_err());
+    assert!(surface.read_slice_f16(&slice, &mut vec![0u16; 2 * inner_dim]).is_err());
+    assert!(surface.write_slice_f16(&slice, &vec![0u16; 2 * inner_dim]).is_err());
+}
+
+#[test]
+fn execute_output_sliced_shape_validation_and_cpu_gpu_fallback_parity() {
+    let ctx = MetalContext::global().expect("MetalContext initialization");
+    let exec = AneGpuCoExecutor::with_default_config(Arc::clone(&ctx));
+
+    // Mismatched inner_dim is rejected.
+    let in_bad = exec.alloc_shared_surface_f16(16, 16, false).unwrap();
+    let out_bad = exec.alloc_shared_surface_f16(64, 32, false).unwrap();
+    let err = exec
+        .execute_output_sliced(&in_bad, &out_bad, |_, _, _| Ok(()), |_, _, _, _, _| Ok(()))
+        .expect_err("inner_dim mismatch must be rejected");
+    assert!(matches!(err, MetalError::InvalidConfig(_)));
+
+    // Rectangular [input_cols=16, inner_dim=32] -> [output_cols=129, inner_dim=32]
+    // projection across Auto and ForceCpuFence modes must match bit-for-bit.
+    let input_cols = 16usize;
+    let output_cols = 129usize;
+    let inner_dim = 32usize;
+    let input_data: Vec<u16> = (0..input_cols * inner_dim)
+        .map(|i| half::f16::from_f32(((i as f32) * 0.125).sin() * 2.0).to_bits())
+        .collect();
+    // Deterministic expected output row `r` is derived from input row `r % input_cols`.
+    let expected: Vec<u16> = (0..output_cols * inner_dim)
+        .map(|idx| {
+            let r = idx / inner_dim;
+            let c = idx % inner_dim;
+            input_data[(r % input_cols) * inner_dim + c]
+        })
+        .collect();
+
+    let mut outputs = Vec::new();
+    for pref in [SyncPreference::Auto, SyncPreference::ForceCpuFence] {
+        let cfg = CoExecConfig {
+            slice_width: 64,
+            ane_fraction: 0.5,
+            min_ane_width: 32,
+            split_alignment: 16,
+            sync_preference: pref,
+            handoff_timeout: Duration::from_secs(10),
+        };
+        let exec = AneGpuCoExecutor::new(Arc::clone(&ctx), cfg);
+        let input = exec
+            .alloc_shared_surface_f16(input_cols, inner_dim, false)
+            .unwrap();
+        let output = exec
+            .alloc_shared_surface_f16(output_cols, inner_dim, false)
+            .unwrap();
+        input.write_all_f16(&input_data).unwrap();
+        output
+            .write_all_f16(&vec![0xDEADu16; output_cols * inner_dim])
+            .unwrap();
+
+        let report = exec
+            .execute_output_sliced(
+                &input,
+                &output,
+                |inp, out, ane_slices| {
+                    let src = inp.read_all_f16()?;
+                    let mut buf = Vec::new();
+                    for slice in ane_slices {
+                        buf.resize(slice.element_len(inner_dim), 0);
+                        for local_r in 0..slice.len {
+                            let src_r = (slice.start + local_r) % input_cols;
+                            buf[local_r * inner_dim..(local_r + 1) * inner_dim].copy_from_slice(
+                                &src[src_r * inner_dim..(src_r + 1) * inner_dim],
+                            );
+                        }
+                        out.write_slice_f16(slice, &buf)?;
+                    }
+                    Ok(())
+                },
+                |_ctx, cb, inp, out, gpu_slices| {
+                    let blit = cb.blitCommandEncoder().ok_or(MetalError::EncoderCreation)?;
+                    let row_bytes = inner_dim * std::mem::size_of::<u16>();
+                    for slice in gpu_slices {
+                        for local_r in 0..slice.len {
+                            let dst_r = slice.start + local_r;
+                            let src_r = dst_r % input_cols;
+                            #[allow(unsafe_code)]
+                            // SAFETY: row offsets stay strictly within `input` (`[16, 32]`)
+                            // and `output` (`[129, 32]`) page-aligned f16 surfaces.
+                            unsafe {
+                                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                                    inp.raw_metal_buffer(),
+                                    src_r * row_bytes,
+                                    out.raw_metal_buffer(),
+                                    dst_r * row_bytes,
+                                    row_bytes,
+                                );
+                            }
+                        }
+                    }
+                    blit.endEncoding();
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        assert_eq!(report.plan.total_cols, output_cols);
+        assert!(report.plan.ane_cols > 0 && report.plan.gpu_cols > 0);
+        let got = output.read_all_f16().unwrap();
+        assert_eq!(got, expected);
+        outputs.push(got);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+}
+
+#[test]
+fn execute_output_sliced_rejects_poisoned_surface_and_quarantines_timeout() {
+    let ctx = MetalContext::global().expect("MetalContext initialization");
+    let exec = AneGpuCoExecutor::with_default_config(Arc::clone(&ctx));
+    let input = exec.alloc_shared_surface_f16(16, 32, false).unwrap();
+    let output = exec.alloc_shared_surface_f16(64, 32, false).unwrap();
+
+    // Simulated timeout poisons both surfaces.
+    let err = exec
+        .execute_output_sliced(
+            &input,
+            &output,
+            |_, _, _| Ok(()),
+            |_, _, _, _, _| {
+                Err(MetalError::GpuTimeout {
+                    operation_id: 7,
+                    timeout: Duration::from_millis(1),
+                })
+            },
+        )
+        .expect_err("simulated GpuTimeout must propagate");
+    assert!(matches!(err, MetalError::GpuTimeout { .. }));
+    assert!(input.is_poisoned());
+    assert!(output.is_poisoned());
+
+    // Subsequent calls reject quarantined surfaces immediately.
+    let err2 = exec
+        .execute_output_sliced(&input, &output, |_, _, _| Ok(()), |_, _, _, _, _| Ok(()))
+        .expect_err("poisoned surface must be rejected");
+    assert!(matches!(err2, MetalError::ExecutionFailed(_)));
 }
