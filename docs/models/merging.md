@@ -1,6 +1,6 @@
 # Model Merging
 
-Merge models with 18 strategies: SLERP, TIES, DARE, DELLA, Task Arithmetic, and more.
+Merge models with 19 strategies: SLERP, TIES, DARE, DELLA, Task Arithmetic, and more.
 
 PMetal streams merges tensor by tensor from memory-mapped checkpoints (peak memory is a few tensors, not the models), merges in f32, and writes atomic, indexed safetensors shards. FP8 checkpoints with block scales, layer-sliced frankenmerges, filter and layer-gradient parameters, and reproducible stochastic masks are supported.
 
@@ -28,7 +28,7 @@ PMetal streams merges tensor by tensor from memory-mapped checkpoints (peak memo
 | `ram_plus` | RAM+ variant |
 | `passthrough` | Layer passthrough composition |
 
-The command line, the terminal UI, the desktop app, the MCP server and the Python bindings all offer these sixteen: they read one list, the job spec's.
+The command line, the terminal UI, the desktop app, the MCP server and the Python bindings all offer these seventeen: they read one list, the job spec's.
 
 ## Library-Only Strategies
 
@@ -60,7 +60,7 @@ pmetal merge --model-a ft-1 --model-b ft-2 --base base --method dare_ties --dens
 - **Reproducibility**: `seed` fixes the DARE and DELLA masks; each tensor and model draws its own
 - **FP8 checkpoints**: E4M3 weights with `weight_scale_inv` block scales are dequantized on load
 - **Vocabulary mismatches**: `vocab_mismatch: truncate | extend`
-- **MoE routing caveat & alignment**: `pmetal_merge::moe_align` aligns expert permutations (`align_experts`), while full-model tensor-name merges combine expert `i` with expert `i` across checkpoints (`moe_merge_caveat` recommends base-relative task-vector methods or adapter merging for cross-run MoE checkpoints)
+- **MoE routing caveat & alignment**: `--align-moe-experts` (`pmetal_merge::moe_align::align_experts`) performs Hungarian expert permutation matching (per-expert and stacked 3D tensors); `--dry-run` plans without writing, and `--allow-mixed-dtype` merges heterogeneous checkpoints (`moe_merge_caveat` still recommends base-relative task-vector methods or adapter merging across unrelated runs).
 - **Breadcrumbs TIES consensus**: Available via `--method breadcrumbs_ties` or `BreadcrumbsMerge::with_ties()` in `pmetal-merge::methods`
 - **LoRA Fusing**: PEFT and `pmetal train` adapters, rsLoRA, DoRA, MLX-quantized bases (`streaming_lora_merge` accumulates adapter deltas in `f64`)
 

@@ -210,6 +210,10 @@ impl Utf8Stream {
         out
     }
 
+    pub(crate) fn finish(self) -> &'static str {
+        if self.pending_len > 0 { "\u{FFFD}" } else { "" }
+    }
+
     fn feed(&mut self, mut bytes: &[u8], mut emit: impl FnMut(&str)) {
         let old_len = self.pending_len as usize;
         if old_len > 0 {

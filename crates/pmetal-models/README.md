@@ -6,72 +6,49 @@ LLM architecture implementations with dynamic dispatch.
 
 This crate provides implementations of popular LLM architectures optimized for Apple Silicon. It includes a dynamic dispatch system that automatically detects and loads models based on their configuration.
 
-It sits between the runtime and the training and serving crates: it builds on `pmetal-runtime`, `pmetal-cache`, `pmetal-data`, `pmetal-gguf`, `pmetal-hub` and `pmetal-metal`, and `pmetal-lora`, `pmetal-trainer`, `pmetal-serve`, the `pmetal` CLI and the Python bindings load and run models through it. The fastest decode paths for Qwen 3 / 3.5, Gemma 4, DeepSeek, GPT-OSS and Llama 4 are standalone engines in `pmetal-runtime`, which the `pmetal` CLI selects where they apply; the architectures here are the ones training, adapters and the general path run on.
+It sits between the runtime and the training and serving crates: it builds on
+`pmetal-runtime`, `pmetal-native-models`, `pmetal-core`, `pmetal-data`,
+`pmetal-gguf`, `pmetal-metal`, and `pmetal-cache` (with no dependency on
+`pmetal-hub`). `pmetal-lora`, `pmetal-trainer`, `pmetal-serve`, `pmetal-ffi`
+(with `native`), the `pmetal` CLI, and the Python bindings run models through it.
+Compiled fast-path decode engines live in `pmetal-native-models` and are
+re-exported at `pmetal_models::native`.
 
 ## Supported Architectures
 
-### Dispatched Models (via `DynamicModel`)
+`DynamicModel` detects **36 architectures** (**20** MoE-offloadable) from
+`config.json` via exact `model_type` (or full `architectures` class name) lookup.
+Any unlisted family fails with `UnsupportedModel` naming the `model_type` — never
+guessed as a neighbor. See [`docs/models/supported.md`](../../docs/models/supported.md)
+for the complete `model_type` matrix and reference-client parity notes.
 
-These are the `ModelArchitecture` variants. Each is detected from `config.json` by an exact lookup of its `model_type`, or failing that of a whole `architectures` class name, and every one loads as a `DynamicModel`. A family not listed is refused with an `UnsupportedModel` error that names the `model_type` and lists these, never run as the nearest one:
+| Family | `ModelArchitecture` | Notable variants / capabilities |
+|--------|---------------------|--------------------------------|
+| Llama | `Llama`, `Llama4`*, `Mllama` | Llama 2–3.3, Llama 4 Scout/Maverick (vision + MoE), Llama 3.2 Vision |
+| Qwen | `Qwen2`, `Qwen3`, `Qwen3MoE`*, `Qwen3Next`*, `Qwen4Exp`* | Qwen 2/2.5/3 VL & Omni thinkers, Qwen 3.5/3.6/3.8 GDN + `fish_omni`, Qwen4 PLE |
+| DeepSeek / Kimi | `DeepSeek`*, `DeepSeekV4`*, `KimiLinear`* | V2/V3/R1/V3.2/GLM-5 DSA, Kimi K2/K2.5/VL, V4/V4.1 Flash (mHC, Engram), Kimi-Linear/K3 (KDA, BlockAttnRes, MoonViT) |
+| Mistral | `Mistral`, `Mistral4`*, `Mixtral`* | Mistral 7B, Mistral 3/Ministral 3/Pixtral, Mistral 4 (MLA+DSA, Pixtral), Mixtral 8x7B/8x22B |
+| Gemma | `Gemma`, `Gemma4`*, `DiffusionGemma` | Gemma 1–3 (lazy SigLIP vision), Gemma 4 dense/MoE (vision), DiffusionGemma |
+| Phi / Cohere / Granite | `Phi`, `Phi4`, `Cohere`, `Granite`* | Phi 3/3.5/4, Command R/R+/A, Granite 3.x/4.0/4.0-H (Mamba-2) |
+| Hybrid & MoE frontier | `NemotronH`*, `GptOss`*, `Olmoe`*, `Glm4Moe`*, `Inkling2`*, `MuseGlimmer`, `Nanbeige`, `Lfm2`, `Lfm2Moe`*, `Lfm3`, `MiniCpm5MoE`*, `Flint`*, `MiniMaxM3`*, `Step5`* | Hybrid Mamba/short-conv/lightning, vision (`Inkling2`, `MuseGlimmer`, `MiniMax-M3-VL`), looped depth (`Nanbeige`) |
+| Encoders | `Bert` | BERT, RoBERTa, XLM-RoBERTa, CamemBERT, DistilBERT, ModernBERT |
 
-| Architecture | `model_type` | Models |
-|-------------|--------------|--------|
-| `Llama` | `llama`, `llama3` | Llama 2, 3, 3.1, 3.2, 3.3 |
-| `Llama4` | `llama4`, `llama4_text` | Llama 4 Scout, Maverick |
-| `Mllama` | `mllama`, `mllama_text_model` | Llama 3.2 Vision |
-| `Qwen2` | `qwen2`, `qwen2_5` | Qwen 2, 2.5 |
-| `Qwen3` | `qwen3` | Qwen 3 |
-| `Qwen3MoE` | `qwen3_moe` | Qwen 3 MoE |
-| `Qwen3Next` | `qwen3_next`, `qwen3_5`, `qwen3.5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text`, `qwen3_6`, `qwen3.6`, `qwen3_6_text`, `qwen3_6_moe`, `qwen3_6_moe_text` | Qwen 3.5, 3.6, 3.8 (hybrid Gated DeltaNet and attention) |
-| `Qwen4Exp` | `qwen4_exp`, `qwen4_exp_text` | Qwen3.8-Flash-Next |
-| `Gemma` | `gemma`, `gemma2`, `gemma3`, `gemma3_text` | Gemma, Gemma 2, Gemma 3 |
-| `Gemma4` | `gemma4`, `gemma4_text`, `gemma4_unified`, `gemma4_unified_text` | Gemma 4, dense and MoE |
-| `DiffusionGemma` | `diffusion_gemma`, `diffusion_gemma_text` | DiffusionGemma (block-autoregressive diffusion) |
-| `Mistral` | `mistral` | Mistral 7B and the other dense Mistral decoders |
-| `Phi` | `phi3` | Phi 3, 3.5 |
-| `Phi4` | `phi4` | Phi 4 |
-| `DeepSeek` | `deepseek_v2`, `deepseek_v3`, `deepseek2` | DeepSeek V2, V3, R1 |
-| `Cohere` | `cohere`, `cohere2`, `command_r`, `command-r` | Command R |
-| `Granite` | `granite`, `granitemoe`, `granitemoeshared`, `granitemoehybrid` | Granite 3.x dense and MoE, 4.0 / 4.0-H (Mamba-2 hybrid), 4.1, 4.2 |
-| `NemotronH` | `nemotron_h`, `nemotronh`, `nemotron-h` | Nemotron-H (hybrid Mamba and attention) |
-| `GptOss` | `gpt_oss`, `gptoss`, `gpt-oss` | GPT-OSS 20B, 120B (MoE) |
-| `Bert` | `bert`, `roberta`, `xlm-roberta`, `xlm_roberta`, `camembert`, `distilbert`, `modernbert` | BERT, RoBERTa, XLM-RoBERTa, CamemBERT, DistilBERT, ModernBERT (encoder states and sequence classification) |
-
-## Sentence embeddings and cross-encoders
-
-Use `pooling::SentenceTransformerPipeline::from_dir` for a checkpoint with
-`modules.json`. Load the transformer from the directory given by
-`pipeline.config().transformer_path`. Pass its final hidden states and a
-pooling mask to `pipeline.forward`. If `include_prompt()` is false, mask prompt
-tokens only for pooling so the transformer can still attend to them.
-
-The pipeline concatenates branches in the checkpoint's order, applies Dense
-layers and then optional L2 normalization. `project` stops before normalization
-for callers doing dimensional truncation. `SentenceTransformerConfig::from_dir`
-remains a single-pooling API and reports an error for more complex heads.
-
-Use `EncoderModel::classify` for a sequence-classification checkpoint. It
-returns raw logits for a batch of jointly tokenized pairs. The regular encoder
-forward pass continues to return token states.
+`*` marks the **20** `MoeOffloadable` architectures supporting SSD/NVMe expert streaming.
+*(Note: `step5_preview` is explicitly refused pending checkpoint-specific operators.)*
 
 ## Features
 
-- **Dynamic Model Loading**: Auto-detect architecture from `config.json`; safetensors, PyTorch and GGUF checkpoints, MLX-quantized and NVIDIA ModelOpt (NVFP4, FP8) weights
-- **Unified Generation API**: `generate`, `generate_cached` and pipelined streaming decode for every `CausalLMModel`
-- **Sampling**: temperature, top-k, top-p, min-p, repetition, frequency and presence penalties, logit bias, seeded draws
-- **Speculative decoding**: DFlash block-diffusion drafters (both generations), tree verification (`ddtree`), and multi-token-prediction heads (Qwen 3.5's bundled predictor, Gemma 4's assistant)
-- **Decision models**: Clef and Clef-flash answer typed questions about a state in one forward pass (`decision`)
-- **SSD-offloaded experts**: routed experts of a sparse layer read from packed per-layer files, for MoE models larger than memory
-- **ModelThread**: one thread that owns a model and its arrays, for callers (a server) that must not touch them from several threads
-- **Diffusion**: DiffusionGemma block-autoregressive discrete-diffusion sampling
-- **Vision**: Llama 3.2 Vision, Gemma 4 and Qwen 3.5 vision towers
-- **Ollama Modelfile** generation and parsing, for exporting a trained model
+- **Dynamic Model Loading & Streaming ISQ**: auto-detect from `config.json`; safetensors, PyTorch (`pmetal-core::torch`), GGUF, MLX-quantized, NVIDIA ModelOpt (NVFP4/FP8), and layer-by-layer streaming in-situ quantization (`isq`: `Q4`/`Q6`/`Q8`/`Mxfp4`/`Nvfp4`/`DynamicQ4`/`DynamicQ8`/`Auto`)
+- **Unified Generation, Speculation & Decision**: `generate`, `generate_cached`, pipelined streaming decode, `ThinkingBudget`, DFlash drafters, tree verification (`ddtree`), MTP heads, and quantized-backbone Clef decision models (`decision` with on-demand LM-head row dequantization)
+- **Memory, Offload & TP Planning**: `load_policy`, `memory_budget`, `offload_plan` (`AdaptiveOffloadPlan`), `expert_prefetch` (`AsyncExpertPrefetcher`, `MarkovExpertPredictor`), direct GGUF expert streaming (`gguf_expert_stream`), transactional TP (`apply_sharding_plan`, `shard_for_tensor_parallel`), and `supports_varlen_packed_sdpa`
+- **Vision & Omni Towers**: Llama 3.2 Vision, Gemma 3 (`siglip_vision`), Gemma 4, Llama 4 (`llama4_vision`), Pixtral (`pixtral_vision`, Mistral 3/4), MoonViT (`moonvit_vision`, Kimi K2.5/VL/K3), MiniMax-M3-VL, Muse Glimmer (`glimmer_vision`), Inkling 2, and Qwen2/2.5/3-VL & Omni unwrapping
+- **Execution Backends**: `ModelThread`, optional Metal 4/MPP dispatch (`metal4_dispatch`), recurrent `looped_depth` (`Qwen4Exp`), `exlr8` v2/v4 trellis quantization, DiffusionGemma sampling, and Ollama Modelfile helpers
 
 ## Installation
 
 ```toml
 [dependencies]
-pmetal-models = "0.10"
+pmetal-models = "0.11"
 ```
 
 ## Usage
@@ -124,14 +101,14 @@ fn run(model_dir: &str, input_tokens: &[u32]) -> Result<Vec<u32>, Exception> {
 ## Loading Checkpoints
 
 `DynamicModel::load` reads safetensors (single file or sharded), PyTorch pickles
-(`pytorch_model.bin`, through the restricted reader in `pmetal_hub::torch`) and GGUF, and
+(`pytorch_model.bin`, through the restricted reader in `pmetal_core::torch`) and GGUF, and
 unpacks quantized checkpoints to dense tensors as it reads them: MLX affine and float modes
 (mxfp4, nvfp4, mxfp8, per-module widths included), NVIDIA ModelOpt and block-scaled FP8.
 For inference, `DynamicModel::load_with_options` with `keep_quantized` instead leaves an
 MLX-quantized checkpoint's projections, embedding tables and stacked experts packed on their
 layers, where MLX's quantized (gather) matmul reads them: a quarter of the memory and of the
-bytes a decode step reads. An architecture that cannot (Mllama, Qwen4-Exp, the encoder and
-diffusion models) unpacks and logs what it unpacked.
+bytes a decode step reads. Only three architectures (`Mllama`, `Bert`, `DiffusionGemma`)
+cannot keep weights packed and unpack with a log message (`Qwen4Exp` stays packed).
 
 A load must account for the whole model. It fails, naming the tensors and parameters, when a
 checkpoint tensor reaches no parameter or when a parameter is never filled; the only
@@ -139,6 +116,13 @@ exceptions are named in `ModelArchitecture::load_policy` with the reason each is
 (buffers the runtime computes itself, a tied head's spare copy, Cohere's bias-free
 LayerNorm, Llama 4's parameter-free QK norm). A checkpoint quantized with a method pmetal
 cannot read (GPTQ, AWQ, bitsandbytes and similar) is reported as that, not as noise.
+
+## Sentence embeddings and cross-encoders
+
+Use `pooling::SentenceTransformerPipeline::from_dir` for a checkpoint with `modules.json`
+(load the transformer from `pipeline.config().transformer_path`, pass final hidden states and
+pooling mask to `pipeline.forward`; `project` stops before L2 normalization). Use
+`EncoderModel::classify` for sequence-classification cross-encoder logits.
 
 ## Architecture Detection
 
@@ -179,36 +163,22 @@ fn detect(model_dir: &str) -> Result<ModelArchitecture, Exception> {
 
 | Module | Description |
 |--------|-------------|
-| `architectures/` | Model implementations (Llama, Qwen, etc.) |
-| `common` | Shared transformer primitives (norms, embeddings, attention helpers) |
-| `decoder_layer` | Generic `DecoderLayer` trait for layer-wise streaming and inspection |
-| `cache_policy` | Per-model KV cache layout and memory sizing policy |
-| `calibration` | Layer sensitivity and activation calibration helpers |
-| `decision` | Decision models (Clef): record encoding, the joint schema head, `/v1/systemone` |
-| `dispatcher` | Dynamic model loading and dispatch |
-| `fp8_utils` | FP8 weight unpacking and block-scale dequantization helpers |
-| `generation` | Token generation with sampling |
-| `layer_stream` | SSD-streamed layer execution (`SafetensorsLayerStreamer`) for models larger than memory |
-| `loader` | Reading checkpoints, unpacking quantization, assigning and auditing weights |
-| `moe_routing` | Shared MoE router dispatch and expert-load utilities |
-| `native` | Bridges to `pmetal-runtime` native decode engines |
-| `pack_experts` | Offline packing of MoE routed experts for SSD offload |
-| `pld` | Prompt Lookup Decoding (n-gram speculative drafting) |
-| `pooling` | Sentence-embedding pooling over hidden states |
-| `resolve` | Model config and weight resolution helpers |
-| `weight_format` | GGUF weight loading and tensor-name mapping |
-| `traits` | `CausalLMModel` and `ModelConfig` |
-| `dflash_*`, `ddtree`, `gemma4_mtp`, `mtp`, `qwen3_next_mtp`, `speculative`, `speculator` | Speculative decoding: DFlash drafters, tree verification, MTP heads, and rejection-sampling correction |
-| `expert_layout`, `expert_io`, `expert_offload` | SSD-offloaded routed experts |
-| `model_thread` | A thread that owns a model and its arrays |
-| `rl_generation` | Batched group sampling for GRPO-style training |
-| `ollama` | Ollama Modelfile generation and parsing |
+| `architectures/` | All 36 model implementations and vision towers |
+| `common`, `decoder_layer`, `moe_routing`, `projection`, `cache_policy` | Shared transformer primitives, norms, `DecoderLayer`, MoE routing, projections, and KV layout policies |
+| `dispatcher`, `resolve`, `loader`, `weight_format`, `fp8_utils`, `load_policy` | Dynamic model dispatch, checkpoint loading, GGUF mapping, FP8 unpacking, and load policies |
+| `isq`, `exlr8`, `calibration`, `memory_budget`, `offload_plan` | Streaming ISQ, EXLR8 v2/v4 trellis quant, calibration, unified memory budget, and adaptive offload planning |
+| `expert_layout`, `expert_io`, `expert_offload`, `expert_prefetch`, `expert_markov`, `gguf_expert_stream`, `pack_experts` | SSD/NVMe MoE expert packing, direct GGUF/safetensors streaming, async prefetch, and Markov prediction |
+| `layer_stream`, `looped_depth`, `metal4_dispatch`, `model_thread` | SSD layer streaming, `Qwen4Exp` looped depth, optional Metal 4/MPP dispatch, and dedicated `ModelThread` |
+| `generation`, `thinking_budget`, `rl_generation`, `pld`, `pld_index` | Generation loops, `ThinkingBudget`, batched RL sampling, and Prompt Lookup Decoding |
+| `dflash_*`, `ddtree`, `gemma4_mtp`, `mtp`, `qwen3_next_mtp`, `speculative`, `speculator` | Speculative decoding: DFlash drafters, tree verification, MTP heads, and rejection sampling |
+| `decision`, `pooling`, `ollama`, `traits` | Clef decision models (incl. quantized backbones), sentence embeddings, Modelfiles, and `CausalLMModel` / `ModelConfig` |
+| `native` | Re-exports `pmetal-native-models` compiled fast-path engines (Qwen3, Gemma 4, DeepSeek, GPT-OSS, Llama 4) plus `pmetal-runtime` native helpers |
 
 ## Feature flags
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `ane` | yes | Apple Neural Engine inference (`generate_cached_ane_streaming`, the ANE worker thread); turns on `pmetal-metal/ane` |
+| `ane` | yes | Apple Neural Engine inference (`generate_cached_ane_streaming`, ANE worker thread); enables `pmetal-metal/ane` and `pmetal-core/ane` |
 
 ## Requirements
 

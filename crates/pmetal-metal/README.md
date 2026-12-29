@@ -6,51 +6,27 @@ Metal GPU kernels and direct Apple Neural Engine programming for Apple Silicon.
 
 This crate provides custom Metal shaders for the operations the tensor runtime has no op for. Dense attention, RoPE, SwiGLU, LoRA and GEMM are deliberately not here: the runtime runs them in its lazy graph, with autodiff, and a hand-written kernel for any of them measured slower than the runtime op.
 
-It sits under the training and inference crates: `pmetal-trainer`, `pmetal-models` and `pmetal-mcp` depend on it, and the `pmetal` CLI and `pmetal-py` reach it through them. It needs only `pmetal-core` from the workspace. The whole crate is `cfg(target_os = "macos")`.
+It sits under the training and inference crates: `pmetal-trainer`, `pmetal-models`, `pmetal-mcp`, and `pmetal-py` depend on it, and the `pmetal` CLI reaches it through them. It needs only `pmetal-core` from the workspace. The whole crate is `cfg(target_os = "macos")`.
 
 ## Features
 
+- **Metal 4.0 / 4.1 & MPP / NAX kernels**: cooperative `mpp::tensor_ops::matmul2d` FP16/BF16 GEMM, Q4/Q8 decode GEMV, and NAX quantized matmul (`U4`/`I4`/`U8`/`I8` on MSL 4.0+; `U2`/`I2`/`MXFP4`/`FP8` on MSL 4.1+)
+- **Dynamic Metal 4 command encoding & profiling**: `Metal4CommandContext` / `Metal4ComputeEncoder` resolved via ObjC runtime reflection (no hard-linked macOS 26+ symbols), plus `TimelineProfiler` backed by `MTL4CounterHeap` with automatic Metal 3 / host fallback
 - **dW GEMM**: the f32 weight-gradient GEMM the ANE trainer batches into one command buffer
-- **Apple Neural Engine**: MIL program generation, IOSurface transfer, a compile-once training loop and the `AneLm` inference engine (prefill, decode and speculative verification on one set of kernels)
+- **Apple Neural Engine**: MIL 1.3 program generation, IOSurface transfer, compile-once training loop, `AneLm` inference (with pure-FP16 factored `SplitArgmaxHead`), and opt-in f16 output-sliced ANE+GPU co-execution (`ane::coexec`)
 - **CPU helpers**: vDSP and cblas wrappers (`accelerate`) and NEON f16/f32 bulk conversion (`neon_convert`)
-- **Device management**: a thread-safe `MetalContext` with a pipeline cache, typed `MetalBuffer`s over unified memory, `DeviceProperties` (`AppleGPUFamily`, `DeviceTier`, `MemoryBandwidthSource`, `supports_mpp()`, `batch_size_multiplier()`), and `CommandQueueExt`
+- **Device management**: thread-safe `MetalContext` with pipeline cache, typed `MetalBuffer`s over unified memory, `DeviceProperties` (`AppleGPUFamily`, `DeviceTier`, `MemoryBandwidthSource`, `supports_metal4()`, `supports_mpp()`, `batch_size_multiplier()`), residency/purgeable controls (`ResidencyPressure`, `PurgeableState`, `LatencyGuard`), and `CommandQueueExt`
 
-## Architecture
+## Modules
 
-```text
-pmetal-metal/
-├── src/
-│   ├── lib.rs            # Public modules and prelude
-│   ├── context.rs        # Thread-safe Metal device management, DeviceProperties, CommandQueueExt
-│   ├── chip.rs           # Apple Silicon chip topology, bandwidth, and ANE core table (internal)
-│   ├── buffer.rs         # Type-safe GPU buffer abstraction
-│   ├── pipeline.rs       # Compute pipeline management
-│   ├── error.rs          # MetalError and Result
-│   ├── msl_layout.rs     # Metal shading language layout helpers (internal)
-│   ├── accelerate.rs     # vDSP/cblas wrappers (RMSNorm, GEMM, etc.)
-│   ├── neon_convert.rs   # NEON f16 <-> f32 bulk conversion
-│   ├── kernels/
-│   │   ├── metal/        # .metal shader source files
-│   │   ├── metal4/       # Metal 4 / MPP shader source files (dw_gemm_metal4.metal)
-│   │   └── *.rs          # Rust wrappers for each kernel
-│   └── ane/              # Apple Neural Engine (feature-gated: `ane`)
-│       ├── mod.rs            # Module root and architecture diagram
-│       ├── runtime.rs        # Private API FFI (dlopen + objc2)
-│       ├── iosurface.rs      # IOSurface zero-copy (fp16 + fp32)
-│       ├── mil.rs            # MIL 1.3 program builder
-│       ├── kernel.rs         # Weight blobs, int8 quantization, RoPE helpers
-│       ├── fp16_preflight.rs # Dynamic FP16 preflight scaling
-│       ├── heterogeneous.rs  # Heterogeneous ANE+GPU execution helpers
-│       ├── palettize.rs      # LUT4/LUT6 weight palettization
-│       ├── dynamic_kernel.rs # Dynamic weight kernel generators (training)
-│       ├── dynamic_trainer/  # Compile-once training loop
-│       ├── checkpoint.rs     # ANE training checkpoint persistence (internal)
-│       ├── loss.rs           # Composable loss functions for the trainer
-│       ├── scratch.rs        # Pre-allocated scratch pool for the backward pass
-│       ├── extend.rs         # Multi-layer prefill/decode/verify kernels over an IOSurface KV cache
-│       ├── lm_head.rs        # ANE LM head projection and chunking
-│       └── lm.rs             # ANE text generation from a Hugging Face checkpoint
-```
+| Module | Description |
+|--------|-------------|
+| `context`, `buffer`, `pipeline`, `error` | Thread-safe `MetalContext`, `DeviceProperties`, `MetalBuffer`, pipeline cache, `MetalError`, residency/purgeable controls |
+| `metal4_encoder` | Dynamic Metal 4 command queue, allocator, buffer, argument table, and compute encoder (`Metal4CommandContext`, `Metal4ComputeEncoder`) |
+| `timeline` | `TimelineProfiler`, `StageTimer`, and `GpuCounterBackend` (`MTL4CounterHeap` on Metal 4, Metal 3 command-buffer timestamps, or host fallback) |
+| `kernels` | Metal 3 `DwGemm` + `BatchedCommandBuffer` and Metal 4/MPP/NAX wrappers (`kernels::metal4_ops`: `Metal4Matmul`, `Metal4QuantGemv`, `Metal4QuantMatmul`) |
+| `accelerate`, `neon_convert` | vDSP/cblas CPU helpers (RMSNorm, GEMM) and NEON f16 <-> f32 bulk conversion |
+| `ane` *(feature `ane`)* | Private `AppleNeuralEngine.framework` runtime, IOSurface pool, MIL 1.3 builder, FP16 preflight scaling, LUT4/LUT6 palettization, dynamic training loop, `AneLm` + `SplitArgmaxHead` (`lm_head`), and `coexec` (`AneGpuCoExecutor`) |
 
 ### ANE Dynamic Weight Pipeline
 
@@ -72,7 +48,7 @@ The ANE module provides a complete training and inference pipeline using Apple's
 
 ```toml
 [dependencies]
-pmetal-metal = "0.10"
+pmetal-metal = "0.11"
 ```
 
 ## Usage
@@ -134,10 +110,17 @@ Criterion benchmarks under `crates/pmetal-metal/benches/`:
 
 ## Kernels
 
-| Kernel | Memory | Description |
-|--------|--------|-------------|
-| `dw_gemm` | Shared | f32 weight-gradient GEMM for the ANE trainer |
+| Kernel | Standard | Description |
+|--------|----------|-------------|
+| `dw_gemm` | Metal 3 | f32 weight-gradient GEMM for the ANE trainer |
+| `dw_gemm_metal4` | Metal 4.0+ | MPP cooperative-tensor weight-gradient GEMM |
+| `matmul_f16_metal4` (`Metal4Matmul`) | Metal 4.0+ | FP16/BF16 64×64 cooperative `mpp::tensor_ops::matmul2d` GEMM |
+| `quant_gemv_metal4` (`Metal4QuantGemv`) | Metal 4.0+ | Q4/Q8 decode GEMV (FP16/BF16) |
+| `quant_matmul_nax_metal4` (`Metal4QuantMatmul`) | Metal 4.0 / 4.1+ | NAX quantized matmul (`U4`/`I4`/`U8`/`I8` on 4.0+; `U2`/`I2`/`MXFP4`/`FP8` on 4.1+) |
 
+`build.rs` auto-selects `-std=metal4.1` (`cfg(has_metal4_1)` on SDK >= 27.0) or `-std=metal4.0`
+(`cfg(has_metal4)` on SDK >= 26.2) and accepts `PMETAL_PREBUILT_METALLIB` /
+`PMETAL_PREBUILT_METAL4_METALLIB` to reuse precompiled shader libraries.
 The AdamW update is not here: it is one fused kernel inside `pmetal-runtime`'s `AdamW`.
 
 ## Requirements

@@ -1873,12 +1873,20 @@ fn loss_and_grads_guards_seq_len_one_and_all_ignored_labels() {
         assert_eq!(scalar(&out_short.loss_sum), 0.0);
         assert!(out_short.grads.is_empty());
 
-        // All -100 labels must not emit NaN even with CCE enabled.
+        // All -100 labels must not emit NaN even with CCE enabled. Without a
+        // pre-forward synchronous `count.eval()` stall, any returned gradients
+        // must be finite and identically zero.
         let ignored = row_batch(&[1, 2, 3, 4], &[-100, -100, -100, -100]);
         let out_ignored = loss_and_grads(&mut model, BatchView::Padded(&ignored), &spec).unwrap();
         assert_eq!(scalar(&out_ignored.count), 0.0);
         assert_eq!(scalar(&out_ignored.loss_sum), 0.0);
-        assert!(out_ignored.grads.is_empty());
+        for (name, grad) in &out_ignored.grads {
+            let max_abs = grad.abs().max(None).item_f32();
+            assert!(
+                max_abs == 0.0,
+                "expected zero gradient for all-ignored batch on `{name}`, got max_abs={max_abs}"
+            );
+        }
     }
 }
 
@@ -1939,9 +1947,8 @@ fn adaptive_lr_state_round_trips_through_train_state() {
     };
     ctrl.restore_state(&saved);
     let state = crate::checkpoint::TrainState {
-        optimizer: None,
-        loader: None,
         adaptive_lr: Some(ctrl.export_state()),
+        ..crate::checkpoint::TrainState::default()
     };
     state.write(dir.path()).unwrap();
 
@@ -1949,4 +1956,464 @@ fn adaptive_lr_state_round_trips_through_train_state() {
         .unwrap()
         .expect("train state should exist");
     assert_eq!(loaded.adaptive_lr, Some(saved));
+}
+
+// ---------------------------------------------------------------------------
+// Varlen packed SDPA parity & CompiledStepOps Level 1 / Level 2 tests
+// ---------------------------------------------------------------------------
+
+struct VarlenTestModel {
+    embed: Array,
+    wq: Array,
+    wk: Array,
+    wv: Array,
+    wo: Array,
+    lm_head: Array,
+    use_varlen: bool,
+    use_checkpoint: bool,
+    seen_mask_present: Vec<bool>,
+}
+
+impl VarlenTestModel {
+    fn new(use_varlen: bool, use_checkpoint: bool) -> Self {
+        let synth = |len: usize, seed: f32, shape: &[i32]| {
+            let vals: Vec<f32> = (0..len)
+                .map(|i| ((i as f32 * 0.13 + seed).sin()) * 0.25)
+                .collect();
+            Array::from_f32_slice(&vals, shape)
+        };
+        let vocab = 16;
+        let d = 32;
+        Self {
+            embed: synth((vocab * d) as usize, 0.1, &[vocab, d]),
+            wq: synth((d * d) as usize, 0.5, &[d, d]),
+            wk: synth((d * d) as usize, 1.1, &[d, d]),
+            wv: synth((d * d) as usize, 1.7, &[d, d]),
+            wo: synth((d * d) as usize, 2.3, &[d, d]),
+            lm_head: synth((d * vocab) as usize, 2.9, &[d, vocab]),
+            use_varlen,
+            use_checkpoint,
+            seen_mask_present: Vec::new(),
+        }
+    }
+
+    fn attn_block(
+        x: &Array,
+        wq: &Array,
+        wk: &Array,
+        wv: &Array,
+        wo: &Array,
+        mask: Option<&Array>,
+    ) -> Array {
+        let b = x.dim(0);
+        let t = x.dim(1);
+        let d = x.dim(2);
+        let n_heads = 2;
+        let head_dim = d / n_heads;
+        let q = x
+            .matmul(wq)
+            .reshape(&[b, t, n_heads, head_dim])
+            .transpose_axes(&[0, 2, 1, 3]);
+        let k = x
+            .matmul(wk)
+            .reshape(&[b, t, n_heads, head_dim])
+            .transpose_axes(&[0, 2, 1, 3]);
+        let v = x
+            .matmul(wv)
+            .reshape(&[b, t, n_heads, head_dim])
+            .transpose_axes(&[0, 2, 1, 3]);
+        let cfg = pmetal_runtime::nn::FusedAttentionConfig::new(n_heads, n_heads, head_dim)
+            .with_mask_type(pmetal_runtime::nn::AttentionMaskType::Causal);
+        let attn = pmetal_runtime::nn::fused_sdpa(&q, &k, &v, &cfg, mask)
+            .expect("fused_sdpa in VarlenTestModel");
+        attn.transpose_axes(&[0, 2, 1, 3])
+            .reshape(&[b, t, d])
+            .matmul(wo)
+            .add(x)
+    }
+}
+
+impl ModuleParameters for VarlenTestModel {
+    fn num_parameters(&self) -> usize {
+        6
+    }
+    fn parameters(&self) -> pmetal_runtime::compat::ModuleParamRef<'_> {
+        let mut m = pmetal_runtime::compat::ModuleParamRef::new();
+        for (k, v) in [
+            ("embed", &self.embed),
+            ("wq", &self.wq),
+            ("wk", &self.wk),
+            ("wv", &self.wv),
+            ("wo", &self.wo),
+            ("lm_head", &self.lm_head),
+        ] {
+            m.insert(
+                std::rc::Rc::from(k),
+                pmetal_runtime::compat::NestedValue::Value(v),
+            );
+        }
+        m
+    }
+    fn parameters_mut(&mut self) -> pmetal_runtime::compat::ModuleParamMut<'_> {
+        let mut m = pmetal_runtime::compat::ModuleParamMut::new();
+        for (k, v) in [
+            ("embed", &mut self.embed),
+            ("wq", &mut self.wq),
+            ("wk", &mut self.wk),
+            ("wv", &mut self.wv),
+            ("wo", &mut self.wo),
+            ("lm_head", &mut self.lm_head),
+        ] {
+            m.insert(
+                std::rc::Rc::from(k),
+                pmetal_runtime::compat::NestedValue::Value(v),
+            );
+        }
+        m
+    }
+    fn trainable_parameters(&self) -> pmetal_runtime::compat::ModuleParamRef<'_> {
+        self.parameters()
+    }
+    fn freeze_parameters(&mut self, _recursive: bool) {}
+    fn unfreeze_parameters(&mut self, _recursive: bool) {}
+    fn all_frozen(&self) -> Option<bool> {
+        Some(false)
+    }
+    fn any_frozen(&self) -> Option<bool> {
+        Some(false)
+    }
+}
+
+impl TrainableModel for VarlenTestModel {
+    fn forward(
+        &mut self,
+        input_ids: &Array,
+        mask: Option<&Array>,
+    ) -> std::result::Result<Array, pmetal_lora::LoraError> {
+        self.seen_mask_present.push(mask.is_some());
+        let x = self
+            .embed
+            .take_axis(&input_ids.reshape(&[-1]), 0)
+            .reshape(&[input_ids.dim(0), input_ids.dim(1), self.embed.dim(1)]);
+        let h = if self.use_checkpoint {
+            let mut inputs = vec![
+                x,
+                self.wq.clone(),
+                self.wk.clone(),
+                self.wv.clone(),
+                self.wo.clone(),
+            ];
+            let has_mask = mask.is_some();
+            if let Some(m) = mask {
+                inputs.push(m.clone());
+            }
+            let out = pmetal_runtime::inline_array::checkpoint_apply(&inputs, move |arrs| {
+                let m = has_mask.then(|| &arrs[5]);
+                vec![Self::attn_block(
+                    &arrs[0], &arrs[1], &arrs[2], &arrs[3], &arrs[4], m,
+                )]
+            });
+            out.into_iter().next().expect("checkpoint output")
+        } else {
+            Self::attn_block(&x, &self.wq, &self.wk, &self.wv, &self.wo, mask)
+        };
+        Ok(h.matmul(&self.lm_head))
+    }
+
+    fn forward_with_positions(
+        &mut self,
+        input_ids: &Array,
+        mask: Option<&Array>,
+        _position_ids: &Array,
+    ) -> std::result::Result<Array, pmetal_lora::LoraError> {
+        self.forward(input_ids, mask)
+    }
+
+    fn supports_packed_positions(&self) -> bool {
+        true
+    }
+
+    fn supports_varlen_packed_sdpa(&self) -> bool {
+        self.use_varlen
+    }
+
+    fn supports_gradient_checkpointing(&self) -> bool {
+        true
+    }
+
+    fn enable_gradient_checkpointing(&mut self, _layers_per_block: usize) {
+        self.use_checkpoint = true;
+    }
+
+    fn disable_gradient_checkpointing(&mut self) {
+        self.use_checkpoint = false;
+    }
+
+    fn num_trainable_params(&self) -> usize {
+        self.flatten_trainable_params()
+            .values()
+            .map(|a| a.size())
+            .sum()
+    }
+
+    fn lora_parameters(&self) -> FlattenedModuleParam {
+        self.flatten_trainable_params()
+    }
+
+    fn set_lora_parameters(&mut self, params: &FlattenedModuleParam) {
+        let mut flat = self.flatten_params_mut();
+        for (k, v) in params {
+            if let Some(slot) = flat.get_mut(k.as_ref()) {
+                **slot = v.clone();
+            }
+        }
+    }
+
+    fn save_lora_weights(
+        &self,
+        _path: impl AsRef<std::path::Path>,
+    ) -> std::result::Result<(), pmetal_lora::LoraError> {
+        Ok(())
+    }
+
+    fn load_lora_weights(
+        &mut self,
+        _path: impl AsRef<std::path::Path>,
+    ) -> std::result::Result<(), pmetal_lora::LoraError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn varlen_packed_sdpa_matches_dense_mask_loss_and_grads_with_checkpointing() {
+    let packed = two_sequence_packed_batch();
+    let spec = plain_spec();
+
+    // Baseline: dense device-side block-diagonal mask without checkpointing.
+    let mut dense_model = VarlenTestModel::new(false, false);
+    let dense_out = loss_and_grads(&mut dense_model, BatchView::Packed(&packed), &spec).unwrap();
+    assert_eq!(dense_model.seen_mask_present, vec![true]);
+    let dense_loss = scalar(&dense_out.loss_sum);
+
+    // Varlen packed SDPA (no dense mask), both without and with gradient checkpointing.
+    for use_ckpt in [false, true] {
+        let mut varlen_model = VarlenTestModel::new(true, use_ckpt);
+        let varlen_out =
+            loss_and_grads(&mut varlen_model, BatchView::Packed(&packed), &spec).unwrap();
+        assert!(
+            varlen_model.seen_mask_present.iter().all(|&m| !m),
+            "varlen packed path must omit dense mask (ckpt={use_ckpt}): {:?}",
+            varlen_model.seen_mask_present
+        );
+        let varlen_loss = scalar(&varlen_out.loss_sum);
+        assert!(
+            (varlen_loss - dense_loss).abs() < 1e-4,
+            "loss mismatch (ckpt={use_ckpt}): varlen={varlen_loss} vs dense={dense_loss}"
+        );
+        assert_eq!(varlen_out.grads.len(), dense_out.grads.len());
+        for (name, dg) in &dense_out.grads {
+            let vg = varlen_out.grads.get(name).expect("matching grad key");
+            let diff = max_abs(&vg.subtract(dg));
+            assert!(
+                diff < 1e-4,
+                "grad mismatch on `{name}` (ckpt={use_ckpt}): max_abs_diff={diff}"
+            );
+        }
+    }
+
+    // Strict sequence isolation under gradient checkpointing: altering seq 2
+    // tokens (with seq 2 labels ignored) must not affect seq 1 loss or grads.
+    let base_seq = PackedTrainingBatch {
+        input_ids: Array::from_i32_slice_shaped(&[1, 2, 3, 4, 5, 6, 7, 8], &[8]),
+        position_ids: Array::from_i32_slice_shaped(&[0, 1, 2, 3, 0, 1, 2, 3], &[8]),
+        cu_seqlens: Array::from_i32_slice_shaped(&[0, 4, 8], &[3]),
+        cu_seqlens_raw: vec![0, 4, 8],
+        labels: Array::from_i32_slice_shaped(&[2, 3, 4, -100, -100, -100, -100, -100], &[8]),
+        total_tokens: 8,
+        num_sequences: 2,
+        max_seqlen: 4,
+    };
+    let perturbed_seq2 = PackedTrainingBatch {
+        input_ids: Array::from_i32_slice_shaped(&[1, 2, 3, 4, 15, 14, 13, 12], &[8]),
+        position_ids: Array::from_i32_slice_shaped(&[0, 1, 2, 3, 0, 1, 2, 3], &[8]),
+        cu_seqlens: Array::from_i32_slice_shaped(&[0, 4, 8], &[3]),
+        cu_seqlens_raw: vec![0, 4, 8],
+        labels: Array::from_i32_slice_shaped(&[2, 3, 4, -100, -100, -100, -100, -100], &[8]),
+        total_tokens: 8,
+        num_sequences: 2,
+        max_seqlen: 4,
+    };
+    let mut m_a = VarlenTestModel::new(true, true);
+    let mut m_b = VarlenTestModel::new(true, true);
+    let out_a = loss_and_grads(&mut m_a, BatchView::Packed(&base_seq), &spec).unwrap();
+    let out_b = loss_and_grads(&mut m_b, BatchView::Packed(&perturbed_seq2), &spec).unwrap();
+    assert!((scalar(&out_a.loss_sum) - scalar(&out_b.loss_sum)).abs() < 1e-5);
+    for (name, ga) in &out_a.grads {
+        let gb = out_b.grads.get(name).expect("matching grad key");
+        let diff = max_abs(&ga.subtract(gb));
+        assert!(
+            diff < 1e-5,
+            "sequence leakage detected on `{name}` with checkpointing: diff={diff}"
+        );
+    }
+
+    // Verify `varlen_sdpa_packed_attention` matches `with_packed_cu_seqlens` + `fused_sdpa`.
+    let q = Array::from_f32_slice(
+        &(0..(2 * 8 * 16))
+            .map(|i| (i as f32 * 0.11).sin() * 0.3)
+            .collect::<Vec<_>>(),
+        &[1, 2, 8, 16],
+    );
+    let k = Array::from_f32_slice(
+        &(0..(2 * 8 * 16))
+            .map(|i| (i as f32 * 0.17).cos() * 0.3)
+            .collect::<Vec<_>>(),
+        &[1, 2, 8, 16],
+    );
+    let v = Array::from_f32_slice(
+        &(0..(2 * 8 * 16))
+            .map(|i| (i as f32 * 0.23).sin() * 0.3)
+            .collect::<Vec<_>>(),
+        &[1, 2, 8, 16],
+    );
+    let scale = 1.0 / 16.0f32.sqrt();
+    let direct = varlen_sdpa_packed_attention(&q, &k, &v, &packed, scale, None).unwrap();
+    let via_tls = pmetal_runtime::nn::with_packed_cu_seqlens(&packed.cu_seqlens_raw, || {
+        let cfg = pmetal_runtime::nn::FusedAttentionConfig::new(2, 2, 16)
+            .with_scale(scale)
+            .with_mask_type(pmetal_runtime::nn::AttentionMaskType::Causal);
+        pmetal_runtime::nn::fused_sdpa(&q, &k, &v, &cfg, None)
+    })
+    .unwrap();
+    assert!(max_abs(&direct.subtract(&via_tls)) < 1e-6);
+}
+
+#[test]
+fn compiled_level1_ops_match_eager_step_trajectory() {
+    use pmetal_runtime::compat::optimizers::Optimizer;
+    let dataset = create_dummy_dataset(4, 8);
+    let mut cfg = config_of(simple_training(Some(2)), 1, 8);
+    cfg.training.gradient_accumulation_steps = 2;
+    cfg.training.max_grad_norm = 0.5;
+    cfg.training.weight_decay = 0.01;
+    let loop_ = TrainingLoop::new(cfg).unwrap();
+
+    let mut eager_model = seeded_model(123);
+    let mut comp_model = seeded_model(123);
+    let mut eager_opt = loop_.build_optimizer(eager_model.output_projection_path());
+    let mut comp_opt = loop_.build_optimizer(comp_model.output_projection_path());
+    let mut eager_acc = GradAccumulator::default();
+    let mut comp_acc = GradAccumulator::default();
+    let mut ops = compile::CompiledStepOps::new().unwrap();
+
+    let mut loader = DataLoader::new(Arc::new(dataset), loop_.config.dataloader.clone(), None);
+    let spec = plain_spec();
+
+    let mut step = 0usize;
+    while let Some(batch) = loader.try_next_batch().unwrap() {
+        step += 1;
+        let out_e = loss_and_grads(&mut eager_model, BatchView::Padded(&batch), &spec).unwrap();
+        let out_c = loss_and_grads(&mut comp_model, BatchView::Padded(&batch), &spec).unwrap();
+        eager_acc.add(out_e);
+        comp_acc.add_with_compiled(out_c, Some(&mut ops));
+
+        if step % 2 == 0 {
+            let fin_e = eager_acc.finish(0.5).unwrap();
+            let fin_c = comp_acc.finish_with_compiled(0.5, Some(&mut ops)).unwrap();
+            assert!((scalar(&fin_e.loss) - scalar(&fin_c.loss)).abs() < 1e-5);
+            assert!(
+                (scalar(fin_e.grad_norm.as_ref().unwrap())
+                    - scalar(fin_c.grad_norm.as_ref().unwrap()))
+                .abs()
+                    < 1e-5
+            );
+            for (k, ge) in &fin_e.grads {
+                let gc = fin_c.grads.get(k).expect("grad key");
+                assert!(
+                    max_abs(&ge.subtract(gc)) < 1e-5,
+                    "accum/clip grad mismatch {k}"
+                );
+            }
+
+            eager_opt.update(&mut eager_model, fin_e.grads).unwrap();
+            comp_opt
+                .update_with_compiled(&mut comp_model, fin_c.grads, Some(&mut ops))
+                .unwrap();
+        }
+    }
+
+    let pe = eager_model.lora_parameters();
+    let pc = comp_model.lora_parameters();
+    for (k, ve) in &pe {
+        let vc = pc.get(k).expect("param key");
+        let diff = max_abs(&ve.subtract(vc));
+        assert!(diff < 1e-5, "param mismatch on `{k}`: {diff}");
+    }
+
+    // Verify clip_averaged_grads_with_compiled parity.
+    let mut g_eager = FlattenedModuleParam::new();
+    let mut g_comp = FlattenedModuleParam::new();
+    g_eager.insert(
+        std::rc::Rc::from("a"),
+        Array::from_f32_slice(&[3.0, 4.0], &[2]),
+    );
+    g_comp.insert(
+        std::rc::Rc::from("a"),
+        Array::from_f32_slice(&[3.0, 4.0], &[2]),
+    );
+    let ne = GradAccumulator::clip_averaged_grads_with_compiled(&mut g_eager, 1.0, None).unwrap();
+    let nc = GradAccumulator::clip_averaged_grads_with_compiled(&mut g_comp, 1.0, Some(&mut ops))
+        .unwrap();
+    assert!((scalar(&ne) - scalar(&nc)).abs() < 1e-6);
+    assert!(max_abs(&g_eager["a"].subtract(&g_comp["a"])) < 1e-6);
+    assert!(ops.all_active());
+}
+
+#[test]
+fn compiled_level2_compile_step_matches_eager_trajectory() {
+    let dataset = create_dummy_dataset(6, 8);
+
+    let run_once = |compile_step: bool| {
+        let mut model = seeded_model(77);
+        let mut training = simple_training(Some(3));
+        training.gradient_accumulation_steps = 2;
+        training.max_grad_norm = 0.5;
+        training.weight_decay = 0.01;
+        let mut cfg = config_of(training, 1, 8);
+        cfg.compile_step = compile_step;
+        let capture = MetricsCapture::default();
+        let mut training_loop = TrainingLoop::new(cfg).unwrap();
+        training_loop.add_callback(Box::new(capture.clone()));
+        training_loop
+            .run(&mut model, dataset.clone(), None, None)
+            .unwrap();
+        (capture.snapshot(), model.lora_parameters())
+    };
+
+    let (eager_metrics, eager_params) = run_once(false);
+    let (comp_metrics, comp_params) = run_once(true);
+    assert_eq!(eager_metrics.len(), comp_metrics.len());
+    assert_eq!(eager_metrics.len(), 3);
+
+    for (me, mc) in eager_metrics.iter().zip(&comp_metrics) {
+        assert!(
+            (me.loss - mc.loss).abs() < 1e-5,
+            "step {} loss mismatch: {} vs {}",
+            me.step,
+            me.loss,
+            mc.loss
+        );
+        let ge = me.grad_norm.unwrap();
+        let gc = mc.grad_norm.unwrap();
+        assert!(
+            (ge - gc).abs() < 1e-5,
+            "step {} grad_norm mismatch: {ge} vs {gc}",
+            me.step
+        );
+    }
+    for (k, ve) in &eager_params {
+        let vc = comp_params.get(k).expect("param key");
+        let diff = max_abs(&ve.subtract(vc));
+        assert!(diff < 1e-5, "param mismatch on `{k}`: {diff}");
+    }
 }

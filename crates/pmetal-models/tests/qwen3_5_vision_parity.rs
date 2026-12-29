@@ -379,7 +379,7 @@ fn dynamic_engine_matches_transformers() {
 #[test]
 #[serial]
 fn native_engine_matches_transformers() {
-    use pmetal_runtime::qwen3_native::{
+    use pmetal_native_models::qwen3_native::{
         NativeCache, embed_tokens, forward_embeddings_hidden, forward_step_hidden, load_config,
         load_model,
     };

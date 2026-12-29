@@ -46,6 +46,7 @@ fn environment(binary: PathBuf) -> Environment {
 /// drains with [`pump`].
 fn app_running(dir: &Path, body: &str) -> (App, mpsc::Receiver<AppMsg>) {
     let mut app = App::with_environment(environment(fake_pmetal(dir, body)));
+    app.warm_chat_enabled = false;
     let (tx, rx) = mpsc::channel(4096);
     app.attach(tx);
     (app, rx)
@@ -709,6 +710,127 @@ async fn esc_stops_a_generation_and_keeps_what_was_said() {
 }
 
 #[tokio::test]
+async fn warm_chat_probes_models_streams_utf8_and_cancels_on_esc() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        // 1. First /v1/models poll returns empty data (not ready yet).
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 2048];
+        let n = s1.read(&mut buf).await.unwrap();
+        let req1 = String::from_utf8_lossy(&buf[..n]);
+        assert!(req1.starts_with("GET /v1/models "));
+        assert!(req1.contains("Authorization: Bearer warm-key"));
+        let empty = r#"{"object":"list","data":[]}"#;
+        s1.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{empty}",
+                empty.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s1);
+
+        // 2. Second /v1/models poll returns a loaded model.
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let n = s2.read(&mut buf).await.unwrap();
+        let req2 = String::from_utf8_lossy(&buf[..n]);
+        assert!(req2.starts_with("GET /v1/models "));
+        assert!(req2.contains("Authorization: Bearer warm-key"));
+        let ready = r#"{"object":"list","data":[{"id":"m"}]}"#;
+        s2.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ready}",
+                ready.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(s2);
+
+        // 3. Chunked SSE chat stream splits a multi-byte UTF-8 character across chunks,
+        // then waits so the test can press Esc.
+        let (mut s3, _) = listener.accept().await.unwrap();
+        let n = s3.read(&mut buf).await.unwrap();
+        let req3 = String::from_utf8_lossy(&buf[..n]);
+        assert!(req3.starts_with("POST /v1/chat/completions "));
+        assert!(req3.contains("Authorization: Bearer warm-key"));
+        let line = "data: {\"choices\":[{\"delta\":{\"content\":\"hi café 🚀\"}}]}\n\n";
+        let bytes = line.as_bytes();
+        let split = line.find('🚀').unwrap() + 1;
+        let (c1, c2) = bytes.split_at(split);
+        let mut head = Vec::new();
+        head.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        head.extend_from_slice(format!("{:x}\r\n", c1.len()).as_bytes());
+        head.extend_from_slice(c1);
+        head.extend_from_slice(b"\r\n");
+        head.extend_from_slice(format!("{:x}\r\n", c2.len()).as_bytes());
+        head.extend_from_slice(c2);
+        head.extend_from_slice(b"\r\n");
+        s3.write_all(&head).await.unwrap();
+        s3.flush().await.unwrap();
+        let _ = release_rx.await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, mut rx) = app_running(dir.path(), "exit 0");
+    app.warm_chat_enabled = true;
+    app.switch_tab(Tab::Inference);
+    app.inference.model_id = Some("m".into());
+    let spec = app
+        .inference
+        .build_infer_spec("m".into(), "go".into(), None);
+    let session_key = crate::tui::warm_chat::session_key_for("m", None, &spec);
+    app.warm_chat_seq = 1;
+    app.warm_chat = Some(crate::tui::warm_chat::WarmChatSession {
+        id: 1,
+        session_key,
+        job_id: "warm-job-1".into(),
+        port,
+        api_key: "warm-key".into(),
+        ready: false,
+        in_flight: None,
+        pending_body: None,
+    });
+    let tx = app.tx.clone().unwrap();
+    crate::tui::warm_chat::spawn_health_probe(1, port, "warm-key".into(), tx);
+
+    typed(&mut app, "go");
+    key(&mut app, KeyCode::Enter);
+    assert!(app.inference.generating);
+    pump(&mut app, &mut rx, |a| {
+        a.inference
+            .messages
+            .last()
+            .is_some_and(|m| m.content == "hi café 🚀")
+    })
+    .await;
+    assert!(app.warm_chat.as_ref().unwrap().ready);
+
+    // Pressing Esc stops the stream and keeps the partial multi-byte reply intact.
+    key(&mut app, KeyCode::Esc);
+    assert!(!app.inference.generating);
+    assert_eq!(app.inference.messages.last().unwrap().content, "hi café 🚀");
+    assert!(
+        app.warm_chat.is_some(),
+        "warm session stays alive after Esc"
+    );
+    assert!(app.modal_stack.is_empty());
+
+    let _ = release_tx.send(());
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn sending_without_a_model_keeps_what_was_typed() {
     let mut app = App::with_environment(environment("pmetal".into()));
     app.switch_tab(Tab::Inference);
@@ -1122,5 +1244,35 @@ async fn the_footer_only_offers_keys_that_are_in_the_tables() {
                 .any(|b| b.footer == Some(label));
             assert!(in_tables, "{tab}: footer offers {key} {label}");
         }
+    }
+}
+
+#[tokio::test]
+async fn idle_tick_does_not_mark_app_dirty() {
+    let mut app = App::with_environment(environment(PathBuf::from("/bin/true")));
+    app.dirty = false;
+    app.handle_event(Event::Tick);
+    assert!(
+        !app.dirty,
+        "idle tick must not trigger unconditional redraw"
+    );
+}
+
+#[tokio::test]
+async fn follow_metrics_file_tracks_and_replaces_task_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let mut e = environment(PathBuf::from("/bin/true"));
+    e.metrics_file = Some(path);
+    let mut app = App::with_environment(e);
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    app.attach(tx);
+    app.follow_metrics_file();
+    assert!(app.metrics_task.is_some());
+    app.follow_metrics_file();
+    assert!(app.metrics_task.is_some());
+    if let Some(h) = app.metrics_task.take() {
+        h.abort();
     }
 }

@@ -1,0 +1,4 @@
+module CPMetal [system] {
+    header "pmetal.h"
+    export *
+}

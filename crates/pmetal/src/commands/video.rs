@@ -20,6 +20,7 @@ fn parse_scheduler(raw: &str) -> anyhow::Result<WanSchedulerKind> {
 }
 
 pub(crate) async fn run_video(spec: VideoSpec) -> anyhow::Result<()> {
+    let output_path = crate::commands::validate_output_path(&spec.output, "--output")?;
     let precision = WanPrecision::from_label(&spec.precision).map_err(anyhow::Error::msg)?;
     let scheduler = parse_scheduler(&spec.scheduler)?;
 
@@ -85,7 +86,7 @@ pub(crate) async fn run_video(spec: VideoSpec) -> anyhow::Result<()> {
     request.negative_prompt = spec.negative_prompt;
     request.image_path = spec.image.map(Into::into);
     request.last_image_path = spec.last_image.map(Into::into);
-    request.output_path = spec.output.into();
+    request.output_path = output_path;
     request.width = spec.width;
     request.height = spec.height;
     request.num_frames = spec.num_frames;
@@ -98,45 +99,53 @@ pub(crate) async fn run_video(spec: VideoSpec) -> anyhow::Result<()> {
     request.video_codec = spec.video_codec;
     request.video_crf = spec.video_crf;
 
-    let mut on_event = |ev: VideoEvent| match ev {
-        VideoEvent::Stage(stage) => {
-            let label = match stage {
-                VideoStage::EncodingText => "Encoding prompt...",
-                VideoStage::EncodingCondition => "Encoding conditioning image(s)...",
-                VideoStage::DenoisingHighNoise => "Denoising latents (expert 1 / high-noise)...",
-                VideoStage::DenoisingLowNoise => "Denoising latents (expert 2 / low-noise)...",
-                VideoStage::DecodingVideo => "Decoding latents via causal 3D VAE...",
-                VideoStage::WritingOutput => "Writing output frames...",
-            };
-            println!("{label}");
-        }
-        VideoEvent::Step {
-            step,
-            total_steps,
-            timestep,
-            expert,
-        } => {
-            if step == 1 || step == total_steps || step % 5 == 0 {
-                println!("Step {step}/{total_steps} (t={timestep:.3}, expert={expert})");
+    let report = tokio::task::spawn_blocking(move || {
+        let mut on_event = |ev: VideoEvent| match ev {
+            VideoEvent::Stage(stage) => {
+                let label = match stage {
+                    VideoStage::EncodingText => "Encoding prompt...",
+                    VideoStage::EncodingCondition => "Encoding conditioning image(s)...",
+                    VideoStage::DenoisingHighNoise => {
+                        "Denoising latents (expert 1 / high-noise)..."
+                    }
+                    VideoStage::DenoisingLowNoise => "Denoising latents (expert 2 / low-noise)...",
+                    VideoStage::DecodingVideo => "Decoding latents via causal 3D VAE...",
+                    VideoStage::WritingOutput => "Writing output frames...",
+                };
+                println!("{label}");
             }
-        }
-    };
+            VideoEvent::Step {
+                step,
+                total_steps,
+                timestep,
+                expert,
+            } => {
+                if step == 1 || step == total_steps || step % 5 == 0 {
+                    println!("Step {step}/{total_steps} (t={timestep:.3}, expert={expert})");
+                }
+            }
+        };
 
-    let report = if is_ltx_video_dir(&model_dir) {
-        let mut ltx = LtxVideoPipeline::from_dir(&model_dir, cfg).with_context(|| {
-            format!(
-                "failed to load LTX-Video bundle from {}",
-                model_dir.display()
-            )
-        })?;
-        println!("Loaded LTX-Video pipeline from {}", model_dir.display());
-        ltx.generate(&request, Some(&mut on_event))?
-    } else {
-        let mut pipeline = WanVideoPipeline::from_dir(&model_dir, cfg)
-            .with_context(|| format!("failed to load Wan bundle from {}", model_dir.display()))?;
-        println!("Loaded Wan variant: {}", pipeline.variant().as_str());
-        pipeline.generate(&request, Some(&mut on_event))?
-    };
+        let report = if is_ltx_video_dir(&model_dir) {
+            let mut ltx = LtxVideoPipeline::from_dir(&model_dir, cfg).with_context(|| {
+                format!(
+                    "failed to load LTX-Video bundle from {}",
+                    model_dir.display()
+                )
+            })?;
+            println!("Loaded LTX-Video pipeline from {}", model_dir.display());
+            ltx.generate(&request, Some(&mut on_event))?
+        } else {
+            let mut pipeline = WanVideoPipeline::from_dir(&model_dir, cfg).with_context(|| {
+                format!("failed to load Wan bundle from {}", model_dir.display())
+            })?;
+            println!("Loaded Wan variant: {}", pipeline.variant().as_str());
+            pipeline.generate(&request, Some(&mut on_event))?
+        };
+        Ok::<_, anyhow::Error>(report)
+    })
+    .await
+    .context("video generation task panicked")??;
 
     println!(
         "Wrote {}x{} {} frames @ {:.1} fps ({}) to {} in {:.2}s",

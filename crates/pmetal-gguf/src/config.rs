@@ -394,7 +394,7 @@ impl GgufArchConfig {
             "architectures",
             json!([map_architecture_class(&self.architecture)]),
         );
-        let optional: [(&str, Option<Value>); 34] = [
+        let optional: [(&str, Option<Value>); 43] = [
             ("_name_or_path", self.name.as_ref().map(|v| json!(v))),
             ("hidden_size", self.hidden_size.map(|v| json!(v))),
             (
@@ -479,8 +479,16 @@ impl GgufArchConfig {
                 self.expert_shared_count.map(|v| json!(v)),
             ),
             (
+                "shared_expert_intermediate_size",
+                self.expert_shared_feed_forward_length.map(|v| json!(v)),
+            ),
+            (
                 "first_k_dense_replace",
                 self.leading_dense_block_count.map(|v| json!(v)),
+            ),
+            (
+                "routed_scaling_factor",
+                self.expert_weights_scale.map(|v| json!(v)),
             ),
             ("q_lora_rank", self.attention_q_lora_rank.map(|v| json!(v))),
             (
@@ -488,9 +496,25 @@ impl GgufArchConfig {
                 self.attention_kv_lora_rank.map(|v| json!(v)),
             ),
             (
+                "key_length_mla",
+                self.attention_key_length_mla.map(|v| json!(v)),
+            ),
+            (
+                "value_length_mla",
+                self.attention_value_length_mla.map(|v| json!(v)),
+            ),
+            (
                 "full_attention_interval",
                 self.full_attention_interval.map(|v| json!(v)),
             ),
+            ("ssm_conv_kernel", self.ssm_conv_kernel.map(|v| json!(v))),
+            ("ssm_state_size", self.ssm_state_size.map(|v| json!(v))),
+            ("ssm_group_count", self.ssm_group_count.map(|v| json!(v))),
+            (
+                "ssm_time_step_rank",
+                self.ssm_time_step_rank.map(|v| json!(v)),
+            ),
+            ("ssm_inner_size", self.ssm_inner_size.map(|v| json!(v))),
             ("norm_topk_prob", self.expert_weights_norm.map(|v| json!(v))),
             ("gguf_file_type", self.file_type.map(|v| json!(v))),
             ("rope_scaling", self.rope_scaling.clone()),
@@ -946,6 +970,43 @@ mod tests {
         assert_eq!(json["architectures"][0], "Qwen3NextForCausalLM");
         assert_eq!(json["moe_intermediate_size"], 768);
         assert_eq!(json["full_attention_interval"], 4);
+        assert_eq!(json["ssm_conv_kernel"], 4);
+        assert_eq!(json["ssm_state_size"], 128);
+        assert_eq!(json["ssm_group_count"], 16);
+        assert_eq!(json["ssm_time_step_rank"], 32);
+        assert_eq!(json["ssm_inner_size"], 4096);
+    }
+
+    #[test]
+    fn test_config_to_json_emits_mla_and_moe_extras() {
+        let content = make_content(
+            "deepseek2",
+            vec![
+                (
+                    "deepseek2.expert_shared_feed_forward_length",
+                    MetadataValue::Uint32(1536),
+                ),
+                (
+                    "deepseek2.expert_weights_scale",
+                    MetadataValue::Float64(2.5),
+                ),
+                (
+                    "deepseek2.attention.key_length_mla",
+                    MetadataValue::Uint32(192),
+                ),
+                (
+                    "deepseek2.attention.value_length_mla",
+                    MetadataValue::Uint32(128),
+                ),
+            ],
+        );
+        let json = GgufArchConfig::from_gguf(&content)
+            .unwrap()
+            .to_config_json();
+        assert_eq!(json["shared_expert_intermediate_size"], 1536);
+        assert_eq!(json["routed_scaling_factor"], 2.5);
+        assert_eq!(json["key_length_mla"], 192);
+        assert_eq!(json["value_length_mla"], 128);
     }
 }
 

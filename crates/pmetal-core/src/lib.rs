@@ -30,6 +30,7 @@ pub mod control;
 mod error;
 pub mod events;
 pub mod fields;
+pub mod fit;
 pub mod format;
 pub mod jobs;
 pub mod logging;
@@ -40,6 +41,9 @@ pub mod safetensors_index;
 pub mod scheduler;
 mod secrets;
 pub mod sync;
+pub mod tensor_parallel;
+#[cfg(feature = "torch")]
+pub mod torch;
 mod training_info;
 mod traits;
 mod types;

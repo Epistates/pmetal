@@ -572,6 +572,11 @@ fn two_segment_sparse_sdpa_kernel() -> &'static MetalKernel {
 /// Supports any tensor with `ndim >= 1` (`[..., N]`) and returns `[..., K]`
 /// of dtype [`Dtype::Int32`].
 pub fn qsa_radix_select(scores: &InlineArray, top_k: i32) -> RuntimeResult<InlineArray> {
+    if scores.is_tracer() {
+        return Err(RuntimeError::CxxException(
+            "qsa_radix_select Metal kernel does not support autograd tracers".to_string(),
+        ));
+    }
     if scores.ndim() < 1 {
         return Err(RuntimeError::CxxException(
             "qsa_radix_select expects ndim >= 1".to_string(),
@@ -641,6 +646,11 @@ pub fn qsa_sparse_sdpa(
     query_offset: i32,
     is_causal: bool,
 ) -> RuntimeResult<InlineArray> {
+    if q.is_tracer() || k.is_tracer() || v.is_tracer() || block_indices.is_tracer() {
+        return Err(RuntimeError::CxxException(
+            "qsa_sparse_sdpa Metal kernel does not support autograd tracers".to_string(),
+        ));
+    }
     if q.ndim() != 4 || k.ndim() != 4 || v.ndim() != 4 || block_indices.ndim() != 4 {
         return Err(RuntimeError::CxxException(
             "qsa_sparse_sdpa expects 4D q, k, v, and block_indices".to_string(),
@@ -758,6 +768,16 @@ pub fn qsa_paged_sparse_sdpa(
     total_seq_len: i32,
     is_causal: bool,
 ) -> RuntimeResult<InlineArray> {
+    if q.is_tracer()
+        || k_pages.is_tracer()
+        || v_pages.is_tracer()
+        || physical_slots.is_tracer()
+        || logical_blocks.is_tracer()
+    {
+        return Err(RuntimeError::CxxException(
+            "qsa_paged_sparse_sdpa Metal kernel does not support autograd tracers".to_string(),
+        ));
+    }
     if q.ndim() != 4
         || k_pages.ndim() != 4
         || v_pages.ndim() != 4
@@ -900,6 +920,20 @@ pub fn qsa_two_segment_sparse_sdpa(
     block_size: i32,
     is_causal: bool,
 ) -> RuntimeResult<InlineArray> {
+    if q.is_tracer()
+        || k_prefix.is_tracer()
+        || v_prefix.is_tracer()
+        || k_tail.is_tracer()
+        || v_tail.is_tracer()
+        || block_indices.is_tracer()
+        || tail_lengths.is_tracer()
+        || query_offsets.is_tracer()
+    {
+        return Err(RuntimeError::CxxException(
+            "qsa_two_segment_sparse_sdpa Metal kernel does not support autograd tracers"
+                .to_string(),
+        ));
+    }
     if q.ndim() != 4
         || k_prefix.ndim() != 4
         || v_prefix.ndim() != 4

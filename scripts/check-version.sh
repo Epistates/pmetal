@@ -68,6 +68,12 @@ if [[ "$GUI_TAURI_CONF_VER" != "$WS_VER" ]]; then
     ERRORS=$((ERRORS + 1))
 fi
 
+FFI_VER=$(awk -F'"' '/^version = / { print $2; exit }' crates/pmetal-ffi/Cargo.toml)
+if [[ "$FFI_VER" != "$WS_VER" ]]; then
+    echo "FAIL: crates/pmetal-ffi/Cargo.toml version = \"$FFI_VER\" (expected \"$WS_VER\")"
+    ERRORS=$((ERRORS + 1))
+fi
+
 if ! grep -qF "[$WS_VER]" CHANGELOG.md; then
     echo "FAIL: CHANGELOG.md missing entry for [$WS_VER]"
     ERRORS=$((ERRORS + 1))

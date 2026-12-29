@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 
 const HEADER: &str = r#"
 #pragma METAL fp contract(off)
+#include <metal_simdgroup_matrix>
 "#;
 
 const SOURCE: &str = r#"
@@ -106,10 +107,9 @@ const GEMV_SOURCE: &str = r#"
 "#;
 
 const GEMM_SOURCE: &str = r#"
-    uint lx = thread_position_in_threadgroup.x;
-    uint ly = thread_position_in_threadgroup.y;
-    uint col_n = threadgroup_position_in_grid.x * 16u + lx;
-    uint row_m = threadgroup_position_in_grid.y * 16u + ly;
+    uint tid = thread_index_in_simdgroup;
+    uint n0 = threadgroup_position_in_grid.x * 16u;
+    uint m0 = threadgroup_position_in_grid.y * 16u;
     uint m_rows = uint(x_shape[0]);
     uint inp = uint(x_shape[1]);
     uint n_rows = uint(packed_shape[0]);
@@ -119,47 +119,81 @@ const GEMM_SOURCE: &str = r#"
     threadgroup float xs[16][16];
     threadgroup float ws[16][16];
 
-    float acc = 0.0f;
-    uint n0 = threadgroup_position_in_grid.x * 16u;
-    uint w_row = n0 + ly;
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     for (uint k0 = 0; k0 < inp; k0 += 16u) {
-        uint k_x = k0 + lx;
-        xs[ly][lx] = (row_m < m_rows && k_x < inp)
-            ? static_cast<float>(x[row_m * inp + k_x])
-            : 0.0f;
+        for (uint e = tid; e < 256u; e += 32u) {
+            uint r = e >> 4;
+            uint c = e & 15u;
+            uint row_m = m0 + r;
+            uint k_x = k0 + c;
+            xs[r][c] = (row_m < m_rows && k_x < inp)
+                ? static_cast<float>(x[row_m * inp + k_x])
+                : 0.0f;
 
-        if (w_row < n_rows && k_x < inp) {
-            uint word_col = k_x >> 3;
-            uint nibble = k_x & 7u;
-            uint32_t word = packed[w_row * words_per_row + word_col];
-            uint code = (word >> (4u * nibble)) & 0xFu;
-            float scale = static_cast<float>(absmax[w_row * groups_per_row + (k_x / uint(GROUP_SIZE))]);
-            ws[ly][lx] = static_cast<float>(table[code]) * scale;
-        } else {
-            ws[ly][lx] = 0.0f;
+            uint w_row = n0 + r;
+            if (w_row < n_rows && k_x < inp) {
+                uint word_col = k_x >> 3;
+                uint nibble = k_x & 7u;
+                uint32_t word = packed[w_row * words_per_row + word_col];
+                uint code = (word >> (4u * nibble)) & 0xFu;
+                float scale = static_cast<float>(absmax[w_row * groups_per_row + (k_x / uint(GROUP_SIZE))]);
+                ws[r][c] = static_cast<float>(table[code]) * scale;
+            } else {
+                ws[r][c] = 0.0f;
+            }
         }
-
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        #pragma unroll
-        for (uint kk = 0; kk < 16u; ++kk) {
-            acc = fma(xs[ly][kk], ws[lx][kk], acc);
-        }
+        simdgroup_float8x8 a00, a01, a10, a11;
+        simdgroup_float8x8 b00, b01, b10, b11;
+        simdgroup_load(a00, &xs[0][0], 16);
+        simdgroup_load(a01, &xs[0][8], 16);
+        simdgroup_load(a10, &xs[8][0], 16);
+        simdgroup_load(a11, &xs[8][8], 16);
+
+        // ws is stored [N_local, K_local]; transpose=true maps it to [K_local, N_local].
+        simdgroup_load(b00, &ws[0][0], 16, ulong2(0, 0), true);
+        simdgroup_load(b01, &ws[8][0], 16, ulong2(0, 0), true);
+        simdgroup_load(b10, &ws[0][8], 16, ulong2(0, 0), true);
+        simdgroup_load(b11, &ws[8][8], 16, ulong2(0, 0), true);
+
+        simdgroup_multiply_accumulate(acc00, a00, b00, acc00);
+        simdgroup_multiply_accumulate(acc00, a01, b10, acc00);
+        simdgroup_multiply_accumulate(acc01, a00, b01, acc01);
+        simdgroup_multiply_accumulate(acc01, a01, b11, acc01);
+        simdgroup_multiply_accumulate(acc10, a10, b00, acc10);
+        simdgroup_multiply_accumulate(acc10, a11, b10, acc10);
+        simdgroup_multiply_accumulate(acc11, a10, b01, acc11);
+        simdgroup_multiply_accumulate(acc11, a11, b11, acc11);
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (row_m < m_rows && col_n < n_rows) {
-        out[row_m * n_rows + col_n] = static_cast<T>(acc);
+    simdgroup_store(acc00, &xs[0][0], 16);
+    simdgroup_store(acc01, &xs[0][8], 16);
+    simdgroup_store(acc10, &xs[8][0], 16);
+    simdgroup_store(acc11, &xs[8][8], 16);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint e = tid; e < 256u; e += 32u) {
+        uint r = e >> 4;
+        uint c = e & 15u;
+        uint row_m = m0 + r;
+        uint col_n = n0 + c;
+        if (row_m < m_rows && col_n < n_rows) {
+            out[row_m * n_rows + col_n] = static_cast<T>(xs[r][c]);
+        }
     }
 "#;
 
 const GEMM_NT_SOURCE: &str = r#"
-    uint lx = thread_position_in_threadgroup.x;
-    uint ly = thread_position_in_threadgroup.y;
-    uint col_k = threadgroup_position_in_grid.x * 16u + lx;
-    uint row_m = threadgroup_position_in_grid.y * 16u + ly;
+    uint tid = thread_index_in_simdgroup;
+    uint k0 = threadgroup_position_in_grid.x * 16u;
+    uint m0 = threadgroup_position_in_grid.y * 16u;
     uint m_rows = uint(dy_shape[0]);
     uint n_rows = uint(dy_shape[1]);
     uint words_per_row = uint(packed_shape[1]);
@@ -169,38 +203,74 @@ const GEMM_NT_SOURCE: &str = r#"
     threadgroup float dys[16][16];
     threadgroup float ws[16][16];
 
-    float acc = 0.0f;
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     for (uint n0 = 0; n0 < n_rows; n0 += 16u) {
-        uint n_dy = n0 + lx;
-        dys[ly][lx] = (row_m < m_rows && n_dy < n_rows)
-            ? static_cast<float>(dy[row_m * n_rows + n_dy])
-            : 0.0f;
+        for (uint e = tid; e < 256u; e += 32u) {
+            uint r = e >> 4;
+            uint c = e & 15u;
+            uint row_m = m0 + r;
+            uint n_dy = n0 + c;
+            dys[r][c] = (row_m < m_rows && n_dy < n_rows)
+                ? static_cast<float>(dy[row_m * n_rows + n_dy])
+                : 0.0f;
 
-        uint w_row = n0 + ly;
-        if (w_row < n_rows && col_k < inp) {
-            uint word_col = col_k >> 3;
-            uint nibble = col_k & 7u;
-            uint32_t word = packed[w_row * words_per_row + word_col];
-            uint code = (word >> (4u * nibble)) & 0xFu;
-            float scale = static_cast<float>(absmax[w_row * groups_per_row + (col_k / uint(GROUP_SIZE))]);
-            ws[ly][lx] = static_cast<float>(table[code]) * scale;
-        } else {
-            ws[ly][lx] = 0.0f;
+            uint w_row = n0 + r;
+            uint col_k = k0 + c;
+            if (w_row < n_rows && col_k < inp) {
+                uint word_col = col_k >> 3;
+                uint nibble = col_k & 7u;
+                uint32_t word = packed[w_row * words_per_row + word_col];
+                uint code = (word >> (4u * nibble)) & 0xFu;
+                float scale = static_cast<float>(absmax[w_row * groups_per_row + (col_k / uint(GROUP_SIZE))]);
+                ws[r][c] = static_cast<float>(table[code]) * scale;
+            } else {
+                ws[r][c] = 0.0f;
+            }
         }
-
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        #pragma unroll
-        for (uint nn = 0; nn < 16u; ++nn) {
-            acc = fma(dys[ly][nn], ws[nn][lx], acc);
-        }
+        simdgroup_float8x8 a00, a01, a10, a11;
+        simdgroup_float8x8 b00, b01, b10, b11;
+        simdgroup_load(a00, &dys[0][0], 16);
+        simdgroup_load(a01, &dys[0][8], 16);
+        simdgroup_load(a10, &dys[8][0], 16);
+        simdgroup_load(a11, &dys[8][8], 16);
+
+        simdgroup_load(b00, &ws[0][0], 16);
+        simdgroup_load(b01, &ws[0][8], 16);
+        simdgroup_load(b10, &ws[8][0], 16);
+        simdgroup_load(b11, &ws[8][8], 16);
+
+        simdgroup_multiply_accumulate(acc00, a00, b00, acc00);
+        simdgroup_multiply_accumulate(acc00, a01, b10, acc00);
+        simdgroup_multiply_accumulate(acc01, a00, b01, acc01);
+        simdgroup_multiply_accumulate(acc01, a01, b11, acc01);
+        simdgroup_multiply_accumulate(acc10, a10, b00, acc10);
+        simdgroup_multiply_accumulate(acc10, a11, b10, acc10);
+        simdgroup_multiply_accumulate(acc11, a10, b01, acc11);
+        simdgroup_multiply_accumulate(acc11, a11, b11, acc11);
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (row_m < m_rows && col_k < inp) {
-        dx[row_m * inp + col_k] = static_cast<T>(acc);
+    simdgroup_store(acc00, &dys[0][0], 16);
+    simdgroup_store(acc01, &dys[0][8], 16);
+    simdgroup_store(acc10, &dys[8][0], 16);
+    simdgroup_store(acc11, &dys[8][8], 16);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint e = tid; e < 256u; e += 32u) {
+        uint r = e >> 4;
+        uint c = e & 15u;
+        uint row_m = m0 + r;
+        uint col_k = k0 + c;
+        if (row_m < m_rows && col_k < inp) {
+            dx[row_m * inp + col_k] = static_cast<T>(dys[r][c]);
+        }
     }
 "#;
 
@@ -455,14 +525,14 @@ pub(crate) fn gemm_4bit(
         x.reshape(&[m, inp])
     };
     let flat_out_shape = [m, rows];
-    let grid_x = ((rows + 15) / 16) * 16;
-    let grid_y = ((m + 15) / 16) * 16;
+    let grid_x = ((rows + 15) / 16) * 32;
+    let grid_y = (m + 15) / 16;
 
     let mut outputs = gemm_kernel().call(
         &[&x_2d, packed, absmax, table],
         &[(&flat_out_shape[..], dtype)],
         [grid_x, grid_y, 1],
-        [16, 16, 1],
+        [32, 1, 1],
         &[
             ("T", TemplateArg::Dtype(dtype)),
             ("GROUP_SIZE", TemplateArg::Int(group_size)),
@@ -523,14 +593,14 @@ pub(crate) fn gemm_4bit_nt(
         dy.reshape(&[m, rows])
     };
     let flat_out_shape = [m, inp];
-    let grid_x = ((inp + 15) / 16) * 16;
-    let grid_y = ((m + 15) / 16) * 16;
+    let grid_x = ((inp + 15) / 16) * 32;
+    let grid_y = (m + 15) / 16;
 
     let mut outputs = gemm_nt_kernel().call(
         &[&dy_2d, packed, absmax, table],
         &[(&flat_out_shape[..], dtype)],
         [grid_x, grid_y, 1],
-        [16, 16, 1],
+        [32, 1, 1],
         &[
             ("T", TemplateArg::Dtype(dtype)),
             ("GROUP_SIZE", TemplateArg::Int(group_size)),
@@ -580,13 +650,19 @@ pub(crate) fn linear_fused(
 ) -> RuntimeResult<InlineArray> {
     use std::ffi::CString;
 
-    let header_c = CString::new(HEADER).expect("no NUL in HEADER");
-    let gemv_c = CString::new(GEMV_SOURCE).expect("no NUL in GEMV_SOURCE");
-    let gemm_c = CString::new(GEMM_SOURCE).expect("no NUL in GEMM_SOURCE");
-    let gemm_nt_c = CString::new(GEMM_NT_SOURCE).expect("no NUL in GEMM_NT_SOURCE");
+    static HEADER_C: OnceLock<CString> = OnceLock::new();
+    static GEMV_C: OnceLock<CString> = OnceLock::new();
+    static GEMM_C: OnceLock<CString> = OnceLock::new();
+    static GEMM_NT_C: OnceLock<CString> = OnceLock::new();
+
+    let header_c = HEADER_C.get_or_init(|| CString::new(HEADER).expect("no NUL in HEADER"));
+    let gemv_c = GEMV_C.get_or_init(|| CString::new(GEMV_SOURCE).expect("no NUL in GEMV_SOURCE"));
+    let gemm_c = GEMM_C.get_or_init(|| CString::new(GEMM_SOURCE).expect("no NUL in GEMM_SOURCE"));
+    let gemm_nt_c =
+        GEMM_NT_C.get_or_init(|| CString::new(GEMM_NT_SOURCE).expect("no NUL in GEMM_NT_SOURCE"));
 
     InlineArray::codebook_linear_fused(
-        x, packed, absmax, table, group_size, dtype, &header_c, &gemv_c, &gemm_c, &gemm_nt_c,
+        x, packed, absmax, table, group_size, dtype, header_c, gemv_c, gemm_c, gemm_nt_c,
     )
 }
 
@@ -748,6 +824,7 @@ mod tests {
             quant: None,
             qat: None,
             tp: None,
+            multi_adapter: None,
         };
 
         let x = Array::from_f32_slice(
@@ -880,6 +957,7 @@ mod tests {
             quant: None,
             qat: None,
             tp: None,
+            multi_adapter: None,
         };
 
         let x = Array::from_f32_slice(
@@ -1003,6 +1081,7 @@ mod tests {
                 quant: None,
                 qat: None,
                 tp: None,
+                multi_adapter: None,
             };
 
             let x = Array::from_f32_slice(

@@ -19,6 +19,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::response::sse::Event;
@@ -30,40 +31,162 @@ use serde_json::{Map, Value, json};
 
 const MAX_CACHED_RESPONSES: usize = 256;
 const MAX_TRACKED_TENANTS: usize = 256;
+/// Global RAM ceiling across all tenants for cached `previous_response_id` conversations (256 MiB).
+pub const DEFAULT_MAX_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Default expiration time for cached `previous_response_id` conversations (1 hour).
+pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(3600);
 
 /// Maximum number of concurrent `/v1/responses` WebSocket connections.
 pub const MAX_CONCURRENT_WS_CONNECTIONS: usize = 64;
 
 /// Idle read timeout per WebSocket connection on `GET /v1/responses`.
-const WS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn estimate_message_bytes(msg: &ChatMessage) -> usize {
+    let mut bytes = std::mem::size_of::<ChatMessage>()
+        + msg.role.len()
+        + msg.content.len()
+        + msg.reasoning_content.as_deref().map_or(0, str::len)
+        + msg.tool_call_id.as_deref().map_or(0, str::len);
+    if let Some(ref calls) = msg.tool_calls {
+        for call in calls {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<ToolCall>())
+                .saturating_add(call.id.as_deref().map_or(0, str::len))
+                .saturating_add(call.tool_type.len())
+                .saturating_add(call.function.name.len())
+                .saturating_add(estimate_json_bytes(&call.function.arguments));
+        }
+    }
+    if let Some(ref parts) = msg.parts {
+        for part in parts {
+            bytes = bytes.saturating_add(estimate_json_bytes(part));
+        }
+    }
+    bytes
+}
+
+fn estimate_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(_) => 5,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len(),
+        Value::Array(items) => items.iter().map(estimate_json_bytes).sum(),
+        Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(estimate_json_bytes(v)))
+            .sum(),
+    }
+}
+
+fn estimate_conversation_bytes(conversation: &[ChatMessage]) -> usize {
+    conversation.iter().fold(0usize, |acc, m| {
+        acc.saturating_add(estimate_message_bytes(m))
+    })
+}
+
+struct CachedConversation {
+    messages: Vec<ChatMessage>,
+    approx_bytes: usize,
+    inserted_at: Instant,
+}
 
 #[derive(Default)]
 struct TenantHistory {
     order: VecDeque<String>,
-    entries: HashMap<String, Vec<ChatMessage>>,
+    entries: HashMap<String, CachedConversation>,
+    total_bytes: usize,
 }
 
 impl TenantHistory {
-    fn insert(&mut self, id: String, conversation: Vec<ChatMessage>) {
-        if !self.entries.contains_key(&id) {
-            while self.order.len() >= MAX_CACHED_RESPONSES {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.entries.remove(&oldest);
-                }
+    fn evict_expired(&mut self, now: Instant, ttl: Duration) -> usize {
+        let mut freed = 0usize;
+        self.order.retain(|id| {
+            let expired = self
+                .entries
+                .get(id)
+                .is_some_and(|e| now.saturating_duration_since(e.inserted_at) >= ttl);
+            if expired && let Some(removed) = self.entries.remove(id) {
+                freed = freed.saturating_add(removed.approx_bytes);
+                false
+            } else {
+                self.entries.contains_key(id)
             }
-            self.order.push_back(id.clone());
+        });
+        self.total_bytes = self.total_bytes.saturating_sub(freed);
+        freed
+    }
+
+    fn pop_oldest(&mut self) -> Option<usize> {
+        while let Some(oldest) = self.order.pop_front() {
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                return Some(removed.approx_bytes);
+            }
         }
-        self.entries.insert(id, conversation);
+        None
+    }
+
+    fn insert(
+        &mut self,
+        id: String,
+        messages: Vec<ChatMessage>,
+        approx_bytes: usize,
+        now: Instant,
+    ) -> isize {
+        let mut delta: isize = approx_bytes as isize;
+        if let Some(prev) = self.entries.remove(&id) {
+            delta -= prev.approx_bytes as isize;
+            self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);
+            self.order.retain(|existing| existing != &id);
+        }
+        while self.order.len() >= MAX_CACHED_RESPONSES {
+            if let Some(freed) = self.pop_oldest() {
+                delta -= freed as isize;
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(id.clone());
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.insert(
+            id,
+            CachedConversation {
+                messages,
+                approx_bytes,
+                inserted_at: now,
+            },
+        );
+        delta
     }
 }
 
-#[derive(Default)]
 struct MultiTenantResponseCache {
     tenant_order: VecDeque<[u8; 32]>,
     tenants: HashMap<[u8; 32], TenantHistory>,
+    total_bytes: usize,
+    max_bytes: usize,
+    ttl: Duration,
+}
+
+impl Default for MultiTenantResponseCache {
+    fn default() -> Self {
+        Self::with_limits(DEFAULT_MAX_CACHE_BYTES, DEFAULT_CACHE_TTL)
+    }
 }
 
 impl MultiTenantResponseCache {
+    fn with_limits(max_bytes: usize, ttl: Duration) -> Self {
+        Self {
+            tenant_order: VecDeque::new(),
+            tenants: HashMap::new(),
+            total_bytes: 0,
+            max_bytes,
+            ttl,
+        }
+    }
+
     fn touch_tenant(&mut self, tenant: [u8; 32]) {
         if let Some(pos) = self.tenant_order.iter().position(|t| *t == tenant) {
             self.tenant_order.remove(pos);
@@ -71,23 +194,125 @@ impl MultiTenantResponseCache {
         self.tenant_order.push_back(tenant);
     }
 
-    fn get(&self, tenant: &[u8; 32], id: &str) -> Option<Vec<ChatMessage>> {
-        self.tenants.get(tenant)?.entries.get(id).cloned()
+    fn evict_expired(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        let mut empty_tenants = Vec::new();
+        for (&tenant, history) in &mut self.tenants {
+            let freed = history.evict_expired(now, ttl);
+            self.total_bytes = self.total_bytes.saturating_sub(freed);
+            if history.entries.is_empty() {
+                empty_tenants.push(tenant);
+            }
+        }
+        for tenant in empty_tenants {
+            self.tenants.remove(&tenant);
+            self.tenant_order.retain(|t| *t != tenant);
+        }
+    }
+
+    fn get(&mut self, tenant: &[u8; 32], id: &str) -> Option<Vec<ChatMessage>> {
+        let now = Instant::now();
+        let ttl = self.ttl;
+        let history = self.tenants.get_mut(tenant)?;
+        let entry = history.entries.get(id)?;
+        if now.saturating_duration_since(entry.inserted_at) >= ttl {
+            if let Some(removed) = history.entries.remove(id) {
+                history.total_bytes = history.total_bytes.saturating_sub(removed.approx_bytes);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                history.order.retain(|k| k != id);
+            }
+            if history.entries.is_empty() {
+                self.tenants.remove(tenant);
+                self.tenant_order.retain(|t| t != tenant);
+            }
+            return None;
+        }
+        Some(entry.messages.clone())
+    }
+
+    fn per_tenant_cap(&self, tenant: &[u8; 32]) -> usize {
+        let active_tenants = self.tenants.len() + usize::from(!self.tenants.contains_key(tenant));
+        if active_tenants <= 1 {
+            self.max_bytes
+        } else {
+            (self.max_bytes / active_tenants.clamp(2, 4)).max(1)
+        }
     }
 
     fn insert(&mut self, tenant: [u8; 32], id: String, conversation: Vec<ChatMessage>) {
+        let now = Instant::now();
+        self.evict_expired(now);
+        let approx_bytes = estimate_conversation_bytes(&conversation);
+        if self.max_bytes == 0 || approx_bytes > self.max_bytes {
+            return;
+        }
+        let tenant_cap = self.per_tenant_cap(&tenant);
+        if approx_bytes > tenant_cap {
+            return;
+        }
         if !self.tenants.contains_key(&tenant) {
             while self.tenant_order.len() >= MAX_TRACKED_TENANTS {
-                if let Some(oldest_tenant) = self.tenant_order.pop_front() {
-                    self.tenants.remove(&oldest_tenant);
+                if let Some(oldest_tenant) = self.tenant_order.pop_front()
+                    && let Some(removed) = self.tenants.remove(&oldest_tenant)
+                {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.total_bytes);
                 }
             }
         }
         self.touch_tenant(tenant);
-        self.tenants
-            .entry(tenant)
-            .or_default()
-            .insert(id, conversation);
+        let delta =
+            self.tenants
+                .entry(tenant)
+                .or_default()
+                .insert(id, conversation, approx_bytes, now);
+        if delta >= 0 {
+            self.total_bytes = self.total_bytes.saturating_add(delta as usize);
+        } else {
+            self.total_bytes = self.total_bytes.saturating_sub(delta.unsigned_abs());
+        }
+        // Evict the inserting tenant's own oldest entries first to enforce its
+        // per-tenant byte cap before touching any other tenant.
+        if let Some(history) = self.tenants.get_mut(&tenant) {
+            while history.total_bytes > tenant_cap {
+                if let Some(freed) = history.pop_oldest() {
+                    self.total_bytes = self.total_bytes.saturating_sub(freed);
+                } else {
+                    break;
+                }
+            }
+            if history.entries.is_empty() {
+                self.tenants.remove(&tenant);
+                self.tenant_order.retain(|t| *t != tenant);
+            }
+        }
+        while self.total_bytes > self.max_bytes {
+            // Prefer evicting from the tenant holding the most bytes before
+            // evicting smaller tenants.
+            let target_tenant = self
+                .tenants
+                .iter()
+                .max_by_key(|(_, h)| h.total_bytes)
+                .map(|(&t, _)| t)
+                .or_else(|| self.tenant_order.front().copied());
+            let Some(victim_tenant) = target_tenant else {
+                self.total_bytes = 0;
+                break;
+            };
+            let Some(history) = self.tenants.get_mut(&victim_tenant) else {
+                self.tenant_order.retain(|t| *t != victim_tenant);
+                continue;
+            };
+            if let Some(freed) = history.pop_oldest() {
+                self.total_bytes = self.total_bytes.saturating_sub(freed);
+                if history.entries.is_empty() {
+                    self.tenants.remove(&victim_tenant);
+                    self.tenant_order.retain(|t| *t != victim_tenant);
+                }
+            } else {
+                self.tenants.remove(&victim_tenant);
+                self.tenant_order.retain(|t| *t != victim_tenant);
+            }
+        }
     }
 }
 
@@ -97,16 +322,32 @@ impl MultiTenantResponseCache {
 ///
 /// Entries are partitioned by the caller's SHA-256 API-key hash (or
 /// [`crate::auth_scope::ANONYMOUS_KEY_HASH`] on unauthenticated listeners) so
-/// one tenant can neither read nor evict another tenant's response history.
+/// one tenant can neither read nor evict another tenant's response history, and
+/// bounded by a global byte budget + TTL to prevent RAM exhaustion.
 #[derive(Default)]
 pub struct ResponseHistory {
     cache: Mutex<MultiTenantResponseCache>,
 }
 
 impl ResponseHistory {
+    /// Construct a cache with explicit global RAM byte budget and entry TTL.
+    pub fn with_limits(max_bytes: usize, ttl: Duration) -> Self {
+        Self {
+            cache: Mutex::new(MultiTenantResponseCache::with_limits(max_bytes, ttl)),
+        }
+    }
+
+    /// Current approximate RAM bytes occupied across all tenants.
+    pub fn total_bytes(&self) -> usize {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_bytes
+    }
+
     /// Retrieve a stored conversation scoped to `tenant_key_hash`.
     pub fn get_for_tenant(&self, tenant_key_hash: &[u8; 32], id: &str) -> Option<Vec<ChatMessage>> {
-        let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(tenant_key_hash, id)
     }
 
@@ -490,6 +731,13 @@ enum Open {
         text: String,
         index: usize,
     },
+    FunctionCall {
+        id: String,
+        call_id: String,
+        name: String,
+        arguments: String,
+        index: usize,
+    },
 }
 
 /// Builds the response and its streaming events from a choice's pieces; the
@@ -500,6 +748,8 @@ struct ResponseBuilder {
     echo: Echo,
     output: Vec<Value>,
     open: Option<Open>,
+    /// Call index for an open live-streamed `Open::FunctionCall`.
+    open_call_index: Option<usize>,
     sequence: u64,
     previous_response_id: Option<String>,
     store: bool,
@@ -521,6 +771,7 @@ impl ResponseBuilder {
             echo,
             output: Vec::new(),
             open: None,
+            open_call_index: None,
             sequence: 0,
             previous_response_id,
             store,
@@ -579,9 +830,10 @@ impl ResponseBuilder {
         ]
     }
 
-    /// Close the open reasoning or message item.
+    /// Close the open reasoning, message, or function_call item.
     fn close(&mut self) -> Vec<(String, Value)> {
         let mut events = Vec::new();
+        self.open_call_index = None;
         match self.open.take() {
             Some(Open::Reasoning { id, text, index }) => {
                 events.push(self.event(
@@ -613,6 +865,33 @@ impl ResponseBuilder {
                 let item = json!({
                     "id": id, "type": "message", "status": "completed", "role": "assistant",
                     "content": [part],
+                });
+                self.output.push(item.clone());
+                events.push(self.event(
+                    "response.output_item.done",
+                    json!({"output_index": index, "item": item}),
+                ));
+            }
+            Some(Open::FunctionCall {
+                id,
+                call_id,
+                name,
+                arguments,
+                index,
+            }) => {
+                let arguments = if arguments.is_empty() {
+                    "{}".to_string()
+                } else {
+                    arguments
+                };
+                events.push(self.event(
+                    "response.function_call_arguments.done",
+                    json!({"item_id": id, "output_index": index, "name": name,
+                           "arguments": arguments}),
+                ));
+                let item = json!({
+                    "id": id, "type": "function_call", "status": "completed",
+                    "call_id": call_id, "name": name, "arguments": arguments,
                 });
                 self.output.push(item.clone());
                 events.push(self.event(
@@ -721,6 +1000,54 @@ impl ResponseBuilder {
                     json!({"output_index": index, "item": item}),
                 ));
             }
+            Piece::ToolCallStart {
+                index: call_idx,
+                name,
+            } => {
+                events.extend(self.close());
+                let (id, index) = (item_id("fc"), self.output.len());
+                let call_id = new_call_id();
+                events.push(self.event(
+                    "response.output_item.added",
+                    json!({"output_index": index, "item": {
+                        "id": id, "type": "function_call", "status": "in_progress",
+                        "call_id": call_id, "name": name, "arguments": ""}}),
+                ));
+                self.open_call_index = Some(call_idx);
+                self.open = Some(Open::FunctionCall {
+                    id,
+                    call_id,
+                    name,
+                    arguments: String::new(),
+                    index,
+                });
+            }
+            Piece::ToolCallArgDelta {
+                index: call_idx,
+                delta,
+            } => {
+                if self.open_call_index == Some(call_idx)
+                    && !delta.is_empty()
+                    && let Some(Open::FunctionCall {
+                        id,
+                        arguments,
+                        index,
+                        ..
+                    }) = &mut self.open
+                {
+                    arguments.push_str(&delta);
+                    let (id, index) = (id.clone(), *index);
+                    events.push(self.event(
+                        "response.function_call_arguments.delta",
+                        json!({"item_id": id, "output_index": index, "delta": delta}),
+                    ));
+                }
+            }
+            Piece::ToolCallEnd { index: call_idx } => {
+                if self.open_call_index == Some(call_idx) {
+                    events.extend(self.close());
+                }
+            }
         }
         events
     }
@@ -809,6 +1136,7 @@ pub async fn responses(
         &run.prepared.prompt,
         &run.prepared.params,
         Some(&run.plan),
+        stream,
     )?;
 
     if stream {
@@ -1113,6 +1441,22 @@ where
                             }
                         }
                         crate::websocket::Opcode::Pong => {}
+                        crate::websocket::Opcode::Text | crate::websocket::Opcode::Binary => {
+                            let err = json!({
+                                "type": "error",
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "code": "response_in_progress",
+                                    "message": "cannot submit a new request while a response stream is in progress",
+                                }
+                            });
+                            if crate::websocket::write_text(writer, &err.to_string())
+                                .await
+                                .is_err()
+                            {
+                                return WsLoopAction::Break;
+                            }
+                        }
                         _ => {}
                     },
                     Some(Err(crate::websocket::WsError::Protocol { code, reason })) => {
@@ -1215,6 +1559,7 @@ async fn handle_ws_text_frame<W: tokio::io::AsyncWriteExt + Unpin>(
         &run.prepared.prompt,
         &run.prepared.params,
         Some(&run.plan),
+        true,
     ) {
         Ok(choice) => Box::pin(choice),
         Err(e) => {
@@ -1301,7 +1646,20 @@ async fn prepare_responses_run(
             })?;
         messages.extend(history);
     }
-    messages.extend(input_messages(req.instructions.as_deref(), &req.input)?);
+    let new_messages = input_messages(req.instructions.as_deref(), &req.input)?;
+    if let Some(first_new) = new_messages.first()
+        && first_new.role == "system"
+        && let Some(first_prev) = messages.first_mut()
+        && first_prev.role == "system"
+    {
+        // Replace the prior system instructions rather than injecting a
+        // duplicate mid-conversation `system` message when chaining
+        // `previous_response_id` with updated `instructions`.
+        *first_prev = first_new.clone();
+        messages.extend(new_messages.into_iter().skip(1));
+    } else {
+        messages.extend(new_messages);
+    }
     let tools = function_tools(req.tools.as_deref().unwrap_or_default())?;
     let plan = tool_plan(&req, tools, engine.tool_format())?;
     let format = response_format(req.text.as_ref())?;
@@ -1800,5 +2158,149 @@ mod tests {
             .expect("response persisted when store=true");
         assert_eq!(stored.len(), 2);
         assert_eq!(stored[1].content, "persisted");
+    }
+
+    #[test]
+    fn response_history_enforces_byte_budget_and_ttl() {
+        let history = ResponseHistory::with_limits(512, Duration::from_secs(60));
+        let tenant = [7u8; 32];
+        let mk = |fill: usize| vec![ChatMessage::text("user", "x".repeat(fill))];
+
+        history.insert_for_tenant(tenant, "r1".into(), mk(180));
+        history.insert_for_tenant(tenant, "r2".into(), mk(180));
+        assert!(history.total_bytes() <= 512);
+        // Inserting a third entry must evict the oldest to honor the byte cap.
+        history.insert_for_tenant(tenant, "r3".into(), mk(180));
+        assert!(history.total_bytes() <= 512);
+        assert!(history.get_for_tenant(&tenant, "r1").is_none());
+        assert!(history.get_for_tenant(&tenant, "r3").is_some());
+        // Single entry exceeding max_bytes is rejected without OOMing.
+        history.insert_for_tenant(tenant, "huge".into(), mk(2048));
+        assert!(history.get_for_tenant(&tenant, "huge").is_none());
+
+        // TTL expiry removes stale entries.
+        let expiring = ResponseHistory::with_limits(4096, Duration::from_millis(1));
+        expiring.insert_for_tenant(tenant, "old".into(), mk(16));
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(expiring.get_for_tenant(&tenant, "old").is_none());
+        assert_eq!(expiring.total_bytes(), 0);
+    }
+
+    #[test]
+    fn response_history_caps_per_tenant_bytes_before_cross_tenant_eviction() {
+        let history = ResponseHistory::with_limits(2048, Duration::from_secs(60));
+        let tenant_a = crate::auth_scope::sha256_key("sk-victim-a");
+        let tenant_b = crate::auth_scope::sha256_key("sk-flood-b");
+        let mk = |fill: usize| vec![ChatMessage::text("user", "y".repeat(fill))];
+
+        // Tenant A stores a single modest entry.
+        history.insert_for_tenant(tenant_a, "victim".into(), mk(64));
+        // Tenant B floods far more than max_bytes with many medium entries.
+        for i in 0..32 {
+            history.insert_for_tenant(tenant_b, format!("flood_{i}"), mk(128));
+        }
+        // Tenant B must also be unable to evict Tenant A with an oversized single entry.
+        history.insert_for_tenant(tenant_b, "oversized".into(), mk(1500));
+
+        assert!(history.total_bytes() <= 2048);
+        assert!(
+            history.get_for_tenant(&tenant_a, "victim").is_some(),
+            "tenant B byte flood must evict its own oldest entries, not tenant A"
+        );
+        assert!(history.get_for_tenant(&tenant_b, "flood_0").is_none());
+        assert!(history.get_for_tenant(&tenant_b, "oversized").is_none());
+        assert!(history.get_for_tenant(&tenant_b, "flood_31").is_some());
+    }
+
+    #[test]
+    fn responses_streams_live_function_call_deltas_and_closes_on_finish() {
+        let tok = Arc::new(pmetal_data::tokenizer::testing::byte_level_bpe(
+            &[],
+            &["<|im_start|>", "<tool_call>", "</tool_call>"],
+            None,
+        ));
+        let prompt = tok.encode_with_special_tokens("<|im_start|>").unwrap();
+        let mut asm = crate::assemble::Assembler::new(crate::assemble::AssemblerConfig {
+            tokenizer: Arc::clone(&tok),
+            prompt,
+            stops: Vec::new(),
+            tools: Some((
+                crate::tools::ToolFormat::Hermes,
+                crate::tools::ToolSet::default(),
+            )),
+            single_tool_call: false,
+            stream_tool_calls: true,
+        });
+        let mut builder = ResponseBuilder::new(dummy_echo(), true);
+        let _ = builder.start();
+        let mut early = Vec::new();
+        for id in tok
+            .encode_with_special_tokens(
+                "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Ber",
+            )
+            .unwrap()
+        {
+            for piece in asm.push(id, None) {
+                early.extend(builder.piece(piece));
+            }
+        }
+        assert!(
+            early
+                .iter()
+                .any(|(name, _)| name == "response.output_item.added")
+        );
+        let early_args: String = early
+            .iter()
+            .filter(|(name, _)| name == "response.function_call_arguments.delta")
+            .filter_map(|(_, body)| body["delta"].as_str())
+            .collect();
+        assert!(
+            early_args.contains("Ber"),
+            "expected live function_call_arguments.delta before </tool_call>, got {early:?}"
+        );
+        let mut tail = Vec::new();
+        for id in tok
+            .encode_with_special_tokens("lin\"}}</tool_call>")
+            .unwrap()
+        {
+            for piece in asm.push(id, None) {
+                tail.extend(builder.piece(piece));
+            }
+        }
+        let (rest, fin) = asm.finish("stop");
+        for piece in rest {
+            tail.extend(builder.piece(piece));
+        }
+        assert_eq!(fin.reason, "tool_calls");
+        assert!(tail.iter().any(|(name, body)| {
+            name == "response.function_call_arguments.done"
+                && body["arguments"].as_str() == Some(r#"{"city":"Berlin"}"#)
+        }));
+        assert!(
+            tail.iter()
+                .any(|(name, _)| name == "response.output_item.done")
+        );
+        let msg = output_items_to_assistant_message(&builder.output).expect("call persisted");
+        assert_eq!(
+            msg.tool_calls.unwrap()[0].function.arguments,
+            json!(r#"{"city":"Berlin"}"#)
+        );
+
+        // Truncated function_call closes cleanly on finish().
+        let mut trunc = ResponseBuilder::new(dummy_echo(), false);
+        let _ = trunc.start();
+        let _ = trunc.piece(Piece::ToolCallStart {
+            index: 0,
+            name: "ping".into(),
+        });
+        let fin_evs = trunc.finish(&dummy_done(), 5);
+        assert!(fin_evs.iter().any(|(n, b)| {
+            n == "response.function_call_arguments.done" && b["arguments"] == "{}"
+        }));
+        assert!(
+            fin_evs
+                .iter()
+                .any(|(n, _)| n == "response.output_item.done")
+        );
     }
 }

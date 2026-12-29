@@ -1,5 +1,6 @@
 use super::testing::{CheckpointLayout, FixtureTensor, checkpoint, stored_zip};
 use super::*;
+use std::path::{Path, PathBuf};
 
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let path = dir.join(name);
@@ -113,15 +114,19 @@ fn files_that_are_not_checkpoints_are_errors() {
 fn a_big_endian_checkpoint_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let good = checkpoint(&sample(), &CheckpointLayout::default());
-    let swapped = good
-        .windows(6)
-        .position(|w| w == b"little")
-        .map(|at| {
-            let mut bytes = good.clone();
-            bytes[at..at + 6].copy_from_slice(b"bigbig");
-            bytes
-        })
-        .unwrap();
+    // Recompute CRC-32 for the patched `byteorder` entry so the zip check
+    // passes and the big-endian check itself rejects the checkpoint.
+    let old_crc = pmetal_core::torch::crc32_ieee(b"little").to_le_bytes();
+    let new_crc = pmetal_core::torch::crc32_ieee(b"bigbig").to_le_bytes();
+    let mut swapped = good;
+    let at = swapped.windows(6).position(|w| w == b"little").unwrap();
+    swapped[at..at + 6].copy_from_slice(b"bigbig");
+    let mut pos = 0;
+    while let Some(rel) = swapped[pos..].windows(4).position(|w| w == old_crc) {
+        let hit = pos + rel;
+        swapped[hit..hit + 4].copy_from_slice(&new_crc);
+        pos = hit + 4;
+    }
     let err = TorchArchive::open(write(dir.path(), "be.bin", &swapped))
         .unwrap_err()
         .to_string();
@@ -307,12 +312,60 @@ fn converting_a_directory_without_pickles_is_an_error() {
 #[test]
 fn two_tensors_with_one_name_cannot_be_written() {
     let dir = tempfile::tempdir().unwrap();
-    let t = TorchTensor {
-        name: "w".into(),
-        dtype: TorchDtype::F32,
-        shape: vec![1],
-        data: &[0, 0, 0, 0],
-    };
+    let t = TorchTensor::from_parts("w".into(), TorchDtype::F32, vec![1], &[0, 0, 0, 0]);
     let err = write_safetensors(&[t.clone(), t], &dir.path().join("x.safetensors")).unwrap_err();
     assert!(err.to_string().contains("share a name"), "{err}");
+}
+
+#[test]
+fn amplification_limit_is_enforced_globally_across_groups() {
+    let dir = tempfile::tempdir().unwrap();
+    // Single 17 MiB storage entry aliased 2x in group `a` (34 MiB) and
+    // 3x in group `b` (51 MiB): each group alone is under 4x (~68 MiB),
+    // but the global total (85 MiB) exceeds the limit.
+    let elems = 17 * 1024 * 1024 / 4;
+    let storage = vec![0u8; elems * 4];
+    let mut pickle = vec![0x80, 2, b'}'];
+    let push_str = |p: &mut Vec<u8>, s: &str| {
+        p.push(b'X');
+        p.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        p.extend_from_slice(s.as_bytes());
+    };
+    let push_u32 = |p: &mut Vec<u8>, v: u32| {
+        p.push(b'J');
+        p.extend_from_slice(&v.to_le_bytes());
+    };
+    for (group, names) in [("a", &["t0", "t1"][..]), ("b", &["t2", "t3", "t4"][..])] {
+        push_str(&mut pickle, group);
+        pickle.push(b'}');
+        for name in names {
+            push_str(&mut pickle, name);
+            pickle.extend_from_slice(b"ctorch._utils\n_rebuild_tensor_v2\n((");
+            push_str(&mut pickle, "storage");
+            pickle.extend_from_slice(b"ctorch\nFloatStorage\n");
+            push_str(&mut pickle, "0");
+            push_str(&mut pickle, "cpu");
+            push_u32(&mut pickle, elems as u32);
+            pickle.extend_from_slice(b"tQ");
+            pickle.extend_from_slice(b"K\x00");
+            pickle.push(b'(');
+            push_u32(&mut pickle, elems as u32);
+            pickle.push(b't');
+            pickle.extend_from_slice(b"(K\x01t\x89}tRs");
+        }
+        pickle.push(b's');
+    }
+    pickle.push(b'.');
+
+    let zip = stored_zip(
+        &[
+            ("archive/data.pkl", &pickle),
+            ("archive/byteorder", b"little"),
+            ("archive/data/0", &storage),
+        ],
+        false,
+    );
+    let path = write(dir.path(), "alias_bomb.pt", &zip);
+    let err = TorchArchive::open(&path).unwrap_err().to_string();
+    assert!(err.contains("amplification limit"), "{err}");
 }

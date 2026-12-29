@@ -36,6 +36,7 @@
 //! # Ok::<(), pmetal_distill::DistillError>(())
 //! ```
 
+pub mod chunked;
 mod gkd;
 pub mod hidden_state;
 mod jensen_shannon;
@@ -47,6 +48,8 @@ mod skew_kl;
 mod soft_cross_entropy;
 mod sparse_kl;
 mod universal_logit;
+
+pub use chunked::{DEFAULT_CHUNK_TOKENS, chunked_jsd_loss, chunked_kl_loss, chunked_taid_loss};
 
 pub use gkd::{GkdLoss, GreedySampler, OnPolicySampler, TemperatureSampler};
 pub use hidden_state::HiddenStateLoss;
@@ -185,17 +188,42 @@ pub(crate) fn tempered_log_probs(logits: &Array, temperature: f32) -> Array {
 
 /// Temperature-softened f32 log-probabilities of a teacher/student pair, after
 /// [`align_vocab_with_k`] has given them a common vocabulary axis.
+///
+/// When vocab sizes differ, the student's log-probabilities are normalized
+/// using its **full-vocabulary** `logsumexp` (matching [`SparseKlLoss`]) so
+/// probability mass leaked outside the teacher's top-k is penalized properly.
+/// Out-of-range teacher token IDs are masked on both sides so they carry zero
+/// teacher weight and finite student log-probabilities.
 pub(crate) fn aligned_log_probs(
     teacher_logits: &Array,
     student_logits: &Array,
     temperature: f32,
     sparse_top_k: i32,
 ) -> Result<(Array, Array)> {
-    let (teacher, student, _) = align_vocab_with_k(teacher_logits, student_logits, sparse_top_k)?;
-    Ok((
-        tempered_log_probs(&teacher, temperature),
-        tempered_log_probs(&student, temperature),
-    ))
+    let teacher_vocab = teacher_logits.dim(-1) as usize;
+    let student_vocab = student_logits.dim(-1) as usize;
+    if teacher_vocab == student_vocab {
+        return Ok((
+            tempered_log_probs(teacher_logits, temperature),
+            tempered_log_probs(student_logits, temperature),
+        ));
+    }
+    let f32_ = Dtype::Float32.as_i32();
+    let inv_t = Array::from_f32(1.0 / temperature.max(1e-6));
+    let s_scaled = student_logits.as_dtype(f32_).multiply(&inv_t);
+    let s_lse = s_scaled.logsumexp(-1, true);
+    let (teacher, student_aligned, _) =
+        align_vocab_with_k(teacher_logits, student_logits, sparse_top_k)?;
+    let teacher_log_probs = tempered_log_probs(&teacher, temperature);
+    let s_aligned_scaled = student_aligned.as_dtype(f32_).multiply(&inv_t);
+    let neg_large = Array::from_f32(-1e9_f32 * (1.0 / temperature.max(1e-6)));
+    let is_masked = s_aligned_scaled.less_equal(&neg_large.multiply(&Array::from_f32(0.5)));
+    let student_log_probs = ops::where_fn(
+        &is_masked,
+        &Array::from_f32(-1e9_f32),
+        &s_aligned_scaled.subtract(&s_lse),
+    );
+    Ok((teacher_log_probs, student_log_probs))
 }
 
 /// Numerically stable `log(exp(a) + exp(b))` = `m + log(exp(a - m) + exp(b - m))`
@@ -648,5 +676,27 @@ mod tests {
         // student-aligned: indices < student_vocab so no masking expected
         let sa_vals: Vec<f32> = sa.clone().to_f32_vec(64).unwrap();
         assert!(sa_vals.iter().all(|v| v.is_finite()));
+    }
+
+    /// Cross-vocab `aligned_log_probs` must normalize the student by its
+    /// full-vocabulary `logsumexp` (not just the top-k gathered entries), so
+    /// probability mass placed on non-top-k tokens lowers student log-probs.
+    #[test]
+    #[serial]
+    fn aligned_log_probs_normalizes_student_over_full_vocab() {
+        let teacher = Array::from_f32_slice(&[10.0, 9.0, 0.0, 0.0, 0.0, 0.0], &[1, 1, 6]);
+        // Student puts huge mass on token 3 (outside teacher's top-2: {0, 1}).
+        let student = Array::from_f32_slice(&[1.0, 1.0, 1.0, 8.0], &[1, 1, 4]);
+        let (_t_lp, s_lp) = aligned_log_probs(&teacher, &student, 1.0, 2).unwrap();
+        s_lp.eval();
+        let vals = s_lp.as_slice::<f32>();
+        let lse = (3.0_f32 * 1.0_f32.exp() + 8.0_f32.exp()).ln();
+        let expected = 1.0 - lse;
+        for &v in vals {
+            assert!(
+                (v - expected).abs() < 1e-4,
+                "expected full-vocab log-prob {expected}, got {v} (vals={vals:?})"
+            );
+        }
     }
 }

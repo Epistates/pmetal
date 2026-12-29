@@ -60,6 +60,20 @@ _INTERRUPTED = 130
 atexit.register(_stop_all_jobs)
 
 
+def _settle_future(
+    fut: asyncio.Future[Any],
+    value: Any,
+    exc: BaseException | None = None,
+) -> None:
+    """Resolve an ``asyncio.Future`` on the event loop thread if still pending."""
+    if fut.done():
+        return
+    if exc is not None:
+        fut.set_exception(exc)
+    else:
+        fut.set_result(value)
+
+
 class JobError(PMetalError):
     """A ``pmetal`` subprocess job could not run, or did not succeed."""
 
@@ -361,9 +375,8 @@ class Job:
     async def wait_async(self, *, check: bool = True) -> JobResult:
         """Wait for a result. Cancelling the await stops the job."""
         try:
-            # Long jobs must not occupy the executor needed for cleanup.
-            while not self._native.finished():
-                await asyncio.sleep(0.05)
+            if not self._native.finished():
+                await self._native._wait_done_async()
             return self.wait(0, check=check)
         except asyncio.CancelledError:
             await self.aclose()
@@ -380,7 +393,7 @@ class Job:
                     yield event
                 if done:
                     return
-                await asyncio.sleep(0.05)
+                await self._native._wait_event_async(seen)
         except asyncio.CancelledError:
             await self.aclose()
             raise

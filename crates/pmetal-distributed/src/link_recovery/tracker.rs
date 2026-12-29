@@ -111,14 +111,23 @@ pub struct PeerHealthTracker {
 impl PeerHealthTracker {
     /// Create a tracker starting in [`PeerHealthState::Healthy`] at `epoch (0, 0)`.
     pub fn new(peer_rank: usize, policy: RecoveryPolicy, now: Instant) -> Self {
+        Self::with_epoch(peer_rank, policy, LinkEpoch::initial(), now)
+    }
+
+    /// Create a tracker starting in [`PeerHealthState::Healthy`] at `initial_epoch`.
+    pub fn with_epoch(
+        peer_rank: usize,
+        policy: RecoveryPolicy,
+        initial_epoch: LinkEpoch,
+        now: Instant,
+    ) -> Self {
         let quarantine = FlapQuarantine::from_policy(&policy);
-        let epoch = LinkEpoch::initial();
         Self {
             peer_rank,
             policy,
-            epoch,
+            epoch: initial_epoch,
             state: PeerHealthState::Healthy {
-                epoch,
+                epoch: initial_epoch,
                 last_seen: now,
                 rtt_us: None,
             },
@@ -299,6 +308,19 @@ impl PeerHealthTracker {
         validator: &dyn PeerRevalidator,
         now: Instant,
     ) -> DistributedResult<LinkEpoch> {
+        self.record_reconnected_at_epoch(peer, validator, self.epoch.epoch.saturating_add(1), now)
+    }
+
+    /// Like [`Self::record_reconnected`], but advances to at least
+    /// `negotiated_epoch` (never backwards: strictly greater than `self.epoch.epoch`
+    /// unless already at `u64::MAX`).
+    pub fn record_reconnected_at_epoch(
+        &mut self,
+        peer: &PeerIdentityCheck,
+        validator: &dyn PeerRevalidator,
+        negotiated_epoch: u64,
+        now: Instant,
+    ) -> DistributedResult<LinkEpoch> {
         if self.state.is_poisoned() {
             return Err(DistributedError::ChannelPoisoned);
         }
@@ -315,7 +337,8 @@ impl PeerHealthTracker {
             }
             return Err(err);
         }
-        self.epoch.advance_epoch();
+        let target = negotiated_epoch.max(self.epoch.epoch.saturating_add(1));
+        self.epoch = LinkEpoch::new(target, 0);
         self.consecutive_attempts = 0;
         self.last_activity = now;
         self.state = PeerHealthState::Healthy {

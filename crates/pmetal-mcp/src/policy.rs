@@ -63,15 +63,16 @@ impl PathPolicy {
         &self.roots
     }
 
-    /// This policy with `more` roots allowed too. Filesystem roots (`/`) are
-    /// ignored so a client cannot disable path containment via `file:///`.
+    /// This policy with `more` roots allowed too. Filesystem roots (`/`) and
+    /// broad system roots (`/etc`, `/Users`, `/System`, `/private/etc`, etc.)
+    /// are ignored so a client cannot disable path containment via `roots/list`.
     #[must_use]
     pub fn with_extra_roots(&self, more: impl IntoIterator<Item = PathBuf>) -> Self {
         let mut roots = self.roots.clone();
         roots.extend(
             more.into_iter()
                 .map(|r| path_check::resolve(&r, &self.cwd))
-                .filter(|r| r.parent().is_some()),
+                .filter(|r| !is_disallowed_extra_root(r)),
         );
         Self {
             roots,
@@ -84,14 +85,21 @@ impl PathPolicy {
     /// `field` names the parameter for the error.
     pub fn check_path(&self, field: &str, raw: &str) -> Result<PathBuf, String> {
         let expanded = pmetal_core::paths::expand_home(raw);
-        path_check::check_path_against_roots(
+        let checked = path_check::check_path_against_roots(
             field,
             raw,
             &expanded,
             &self.cwd,
             &self.roots,
             ROOTS_ENV,
-        )
+        )?;
+        if contains_sensitive_dotfile(&checked) {
+            return Err(format!(
+                "{field}: access to sensitive credential path `{}` is refused",
+                checked.display()
+            ));
+        }
+        Ok(checked)
     }
 
     /// A model or dataset reference: a Hub ID kept as it is, or a path that is
@@ -107,6 +115,71 @@ impl PathPolicy {
             ROOTS_ENV,
         )
     }
+}
+
+/// System trees that a client must never be allowed to grant via `roots/list`,
+/// matched by prefix so subdirectories like `/etc/ssh`, `/System/Library`, or
+/// `/private/etc/pam.d` are also refused.
+const DISALLOWED_EXTRA_PREFIX_ROOTS: &[&str] = &[
+    "/etc",
+    "/private/etc",
+    "/System",
+    "/Library",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/root",
+    "/var/db",
+    "/private/var/db",
+    "/var/root",
+    "/private/var/root",
+];
+
+/// Broad container directories that are refused when given directly, while
+/// specific subdirectories (e.g. `/Users/alice/project`) remain allowed.
+const DISALLOWED_EXTRA_EXACT_ROOTS: &[&str] = &[
+    "/Users",
+    "/home",
+    "/Volumes",
+    "/Applications",
+    "/var",
+    "/private/var",
+    "/private",
+    "/tmp",
+    "/private/tmp",
+    "/opt",
+    "/opt/homebrew",
+    "/Network",
+    "/cores",
+];
+
+/// Sensitive credential dotfiles/directories rejected under any path.
+const SENSITIVE_DOTFILES: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc"];
+
+fn contains_sensitive_dotfile(path: &Path) -> bool {
+    path.components().any(|comp| {
+        comp.as_os_str()
+            .to_str()
+            .is_some_and(|s| SENSITIVE_DOTFILES.contains(&s))
+    })
+}
+
+fn is_disallowed_extra_root(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    if contains_sensitive_dotfile(path) {
+        return true;
+    }
+    DISALLOWED_EXTRA_PREFIX_ROOTS
+        .iter()
+        .any(|blocked| path.starts_with(blocked))
+        || DISALLOWED_EXTRA_EXACT_ROOTS
+            .iter()
+            .any(|blocked| path == Path::new(blocked))
 }
 
 /// The directory a client's root names: a `file://` URI (as MCP roots are), on
@@ -301,5 +374,60 @@ mod tests {
         assert!(policy.check_path("p", target.to_str().unwrap()).is_err());
         let wider = policy.with_extra_roots([other]);
         assert!(wider.check_path("p", target.to_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn extra_roots_reject_filesystem_and_system_roots() {
+        let (_root_guard, root) = scratch("extra-sys");
+        let base = PathPolicy::new(root.clone(), vec![root.clone()]);
+        let widened = base.with_extra_roots([
+            PathBuf::from("/"),
+            PathBuf::from("/etc"),
+            PathBuf::from("/etc/ssh"),
+            PathBuf::from("/private/etc"),
+            PathBuf::from("/private/etc/pam.d"),
+            PathBuf::from("/Users"),
+            PathBuf::from("/Users/alice/.ssh"),
+            PathBuf::from("/Users/alice/.aws"),
+            PathBuf::from("/Users/alice/.gnupg"),
+            PathBuf::from("/System"),
+            PathBuf::from("/System/Library"),
+            PathBuf::from("/Library"),
+            PathBuf::from("/var"),
+            PathBuf::from("/var/db"),
+            PathBuf::from("/private/var"),
+            PathBuf::from("/private/var/db"),
+            PathBuf::from("/var/root"),
+            PathBuf::from("/private/var/root"),
+            PathBuf::from("/usr"),
+            PathBuf::from("/usr/local"),
+            PathBuf::from("/tmp"),
+        ]);
+        assert_eq!(widened.roots(), &[root]);
+        assert!(widened.check_path("p", "/etc/passwd").is_err());
+        assert!(widened.check_path("p", "/etc/ssh/sshd_config").is_err());
+        assert!(
+            widened
+                .check_path("p", "/System/Library/CoreServices")
+                .is_err()
+        );
+        assert!(widened.check_path("p", "/private/etc/pam.d/sudo").is_err());
+        assert!(
+            widened
+                .check_path("p", "/Users/someone/.ssh/id_rsa")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn extra_roots_allow_user_project_subdirectories_and_block_dotfiles_inside_root() {
+        let (_root_guard, root) = scratch("extra-proj");
+        let base = PathPolicy::new(root.clone(), vec![root.clone()]);
+        let project = PathBuf::from("/Users/alice/project");
+        let widened = base.with_extra_roots([project.clone()]);
+        assert!(widened.roots().contains(&project));
+        assert!(widened.check_path("p", ".ssh/id_rsa").is_err());
+        assert!(widened.check_path("p", ".aws/credentials").is_err());
+        assert!(widened.check_path("p", ".gnupg/secring.gpg").is_err());
     }
 }

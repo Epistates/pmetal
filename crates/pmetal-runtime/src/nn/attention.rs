@@ -17,7 +17,57 @@
 //! right, so a query shorter than its keys (the continuation of a cached
 //! prompt, or one decoded token) sees the most recent keys.
 
+use std::cell::RefCell;
+
 use crate::compat::{Array, Dtype, Exception};
+
+thread_local! {
+    static PACKED_CU_SEQLENS: RefCell<Option<Vec<i32>>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with packed cumulative sequence offsets (`cu_seqlens`) active on the
+/// current thread so [`fused_sdpa`] dispatches block-diagonal varlen attention
+/// without constructing an `O(T²)` mask. Restores the previous value on exit
+/// (including error or panic), so calls nest cleanly.
+pub fn with_packed_cu_seqlens<T>(
+    cu_seqlens: &[i32],
+    f: impl FnOnce() -> Result<T, Exception>,
+) -> Result<T, Exception> {
+    struct Restore(Option<Vec<i32>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PACKED_CU_SEQLENS.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = PACKED_CU_SEQLENS.with(|slot| slot.borrow_mut().replace(cu_seqlens.to_vec()));
+    let _restore = Restore(prev);
+    f()
+}
+
+/// Run `f` with thread-local packed `cu_seqlens` cleared (recursion guard for
+/// per-segment [`fused_sdpa`] calls inside `varlen_sdpa_trainable`).
+pub(crate) fn without_packed_cu_seqlens<T>(
+    f: impl FnOnce() -> Result<T, Exception>,
+) -> Result<T, Exception> {
+    struct Restore(Option<Vec<i32>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PACKED_CU_SEQLENS.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = PACKED_CU_SEQLENS.with(|slot| slot.borrow_mut().take());
+    let _restore = Restore(prev);
+    f()
+}
+
+/// Return a clone of the current thread's packed `cu_seqlens`, if any.
+pub fn current_packed_cu_seqlens() -> Option<Vec<i32>> {
+    PACKED_CU_SEQLENS.with(|slot| slot.borrow().clone())
+}
 
 /// Attention mask type for fused attention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -164,6 +214,31 @@ pub fn fused_sdpa(
     config: &FusedAttentionConfig,
     custom_mask: Option<&Array>,
 ) -> Result<Array, Exception> {
+    // Dispatch packed variable-length attention when thread-local `cu_seqlens`
+    // describes multiple packed segments.
+    if custom_mask.is_none()
+        && config.mask_type != AttentionMaskType::None
+        && queries.dim(2) == keys.dim(2)
+        && let Some(cu) = PACKED_CU_SEQLENS.with(|slot| {
+            let guard = slot.borrow();
+            guard.as_ref().filter(|cu| cu.len() > 2).cloned()
+        })
+    {
+        let window_size = match config.mask_type {
+            AttentionMaskType::SlidingWindow(w) if w > 0 => Some(w as usize),
+            _ => None,
+        };
+        return crate::varlen_sdpa_kernel::varlen_sdpa_trainable_with_softcap(
+            queries,
+            keys,
+            values,
+            &cu,
+            config.scale,
+            window_size,
+            config.logit_softcapping,
+        );
+    }
+
     // The first query in a cached chunk can reach at most window - 1
     // earlier keys. Drop the unreachable prefix before constructing a mask.
     // A single query then needs no mask, even far beyond the local window.

@@ -40,7 +40,7 @@ use super::CacheMode;
 
 /// Tokens a windowed buffer holds beyond what its next call needs, so it is
 /// compacted once per this many tokens instead of at every one.
-const WINDOW_SLACK: usize = 256;
+pub(super) const WINDOW_SLACK: usize = 256;
 
 /// A dense buffer grows to a multiple of this many tokens.
 const GROWTH_CHUNK: usize = 256;
@@ -661,22 +661,43 @@ impl DenseLayer {
 
     /// Compact the tree-verify suffix at `[past_length..past_length+tree_length]` down to
     /// `accepted_indices` placed contiguously at `past_length..past_length+accepted_indices.len()`.
+    ///
+    /// On windowed layers with evicted history, `past_length` is translated into
+    /// buffer coordinates (`past_length - self.evicted`) and rejected if it
+    /// reaches into the evicted range.
     pub(super) fn compact_tree_suffix(
         &mut self,
         past_length: usize,
         tree_length: usize,
         accepted_indices: &[usize],
+        window: Option<Window>,
     ) -> Result<(), Exception> {
         let total_held = self.prefix_len + self.filled;
-        if self.seen < past_length + tree_length || total_held < past_length + tree_length {
+        let slot_offset = if let Some(w) = window
+            && self.evicted > 0
+        {
+            if past_length < w.sinks + self.evicted {
+                return Err(Exception::custom(format!(
+                    "KV cache compact_tree_suffix: past_length={past_length} reaches into evicted window range [{}..{})",
+                    w.sinks,
+                    w.sinks + self.evicted
+                )));
+            }
+            self.evicted
+        } else {
+            0
+        };
+        let buf_past = past_length.saturating_sub(slot_offset);
+        if self.seen < past_length + tree_length || total_held < buf_past + tree_length {
             return Err(Exception::custom(format!(
-                "KV cache compact_tree_suffix: layer holds seen={}, filled={}, expected >= {}",
+                "KV cache compact_tree_suffix: layer holds seen={}, filled={}, evicted={}, expected >= {}",
                 self.seen,
                 total_held,
+                self.evicted,
                 past_length + tree_length
             )));
         }
-        if self.has_shared_prefix() {
+        if self.has_shared_prefix() && slot_offset == 0 {
             if past_length >= self.prefix_len {
                 let tail_past = past_length - self.prefix_len;
                 let gather_positions: Vec<i32> = accepted_indices
@@ -731,12 +752,13 @@ impl DenseLayer {
                         "KV cache compact_tree_suffix: index {idx} out of bounds for tree_length={tree_length}"
                     )));
                 }
-                Ok((past_length + idx) as i32)
+                Ok((buf_past + idx) as i32)
             })
             .collect::<Result<_, _>>()?;
-        let new_len = past_length + gather_positions.len();
+        let new_filled = buf_past + gather_positions.len();
+        let new_seen = past_length + gather_positions.len();
         if gather_positions.is_empty() {
-            self.filled = past_length;
+            self.filled = buf_past;
             self.seen = past_length;
             if self.seen == 0 {
                 self.reset();
@@ -749,16 +771,16 @@ impl DenseLayer {
             let gathered = b.take_axis(&gather_arr, 2);
             Some(b.slice_set(
                 &gathered,
-                &[0, 0, past_length as i32, 0],
-                &[b.dim(0), b.dim(1), new_len as i32, b.dim(3)],
+                &[0, 0, buf_past as i32, 0],
+                &[b.dim(0), b.dim(1), new_filled as i32, b.dim(3)],
             ))
         };
         let new_k = write_in_place(self.keys.as_ref());
         let new_v = write_in_place(self.values.as_ref());
         self.keys = new_k;
         self.values = new_v;
-        self.filled = new_len;
-        self.seen = new_len;
+        self.filled = new_filled;
+        self.seen = new_seen;
         Ok(())
     }
 

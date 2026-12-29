@@ -12,7 +12,7 @@ It sits near the top of the workspace: it trains the models `pmetal-lora` builds
 
 ```toml
 [dependencies]
-pmetal-trainer = "0.10"
+pmetal-trainer = "0.11"
 ```
 
 ## Training Methods
@@ -21,7 +21,8 @@ pmetal-trainer = "0.10"
 |--------|-------------|----------|
 | **SFT** | Supervised Fine-Tuning | General instruction tuning |
 | **LoRA / QLoRA / DoRA / rsLoRA** | Low-Rank Adaptation (`NF4`, `FP4`/`NVFP4`, `MXFP4`, `Int8` QLoRA) | Parameter-efficient fine-tuning |
-| **QAT** | Quantization-Aware Training (`QatOrchConfig`, `pmetal_lora::qat`) | STE fake-quantized LoRA, QLoRA, and full fine-tuning |
+| **QAT** | Quantization-Aware Training (`orchestrator::QatOrchConfig`, `pmetal_lora::qat`) | STE fake-quantized LoRA, QLoRA, and full fine-tuning |
+| **Continual Guard** | Crash-recoverable LoRA edits (`continual_guard::ContinualGuard`) | `PMCL` CRC-32 `DeltaJournal`, rollback, off-subject KL & anchor gates |
 | **Streamed LoRA** | Layer-streamed LoRA (`StreamedLoraTrainer`) | Fine-tuning models larger than unified memory |
 | **Full fine-tune** | Every weight trains; saves a whole model | Memory-checked up front (`full_finetune`) |
 | **DPO / Robust DPO / IPO / hinge** | Preference optimization against a reference | Pairwise preference data |
@@ -105,11 +106,13 @@ fn train(
 }
 ```
 
-`run` packs short sequences when `use_sequence_packing` is set and the model allows it, trains on
-this rank's share of the data under data parallelism, takes an optimizer step every
-`gradient_accumulation_steps` micro-batches (the mean gradient over all their tokens), and
-evaluates once per micro-batch. Drive the iteration yourself with
-`train_step(&mut model, &batch, &mut optimizer)` if you need control over batching.
+`run` packs short sequences when `use_sequence_packing` is set (automatically dispatching
+mask-free `with_packed_cu_seqlens` varlen SDPA whenever `model.supports_varlen_packed_sdpa()` is
+true, otherwise block-diagonal masks), runs Level 1 shapeless MLX-compiled step ops
+(`CompiledStepOps`, with optional fixed-shape Level 2 fusion via
+`TrainingLoopConfig::compile_step`), takes an optimizer step every `gradient_accumulation_steps`
+micro-batches, and evaluates once per micro-batch. Drive iteration manually with
+`train_step(&mut model, &batch, &mut optimizer)`.
 
 A configuration that cannot work is refused when the loop is built, not partway through a run:
 
@@ -291,14 +294,15 @@ fn score(model: DynamicModel, tokenizer: &Tokenizer, data: &TaskData) -> Result<
 
 | Module | Description |
 |--------|-------------|
-| `training_loop` | Main training orchestration |
+| `training_loop` | Main training orchestration, Level 1 (`CompiledStepOps`) & Level 2 (`compile_step`) step compilation, and varlen packed SDPA |
+| `continual_guard` | `ContinualGuard`, `ContinualGuardConfig`, `DeltaJournal` (`PMCL` CRC-32), snapshot/rollback, off-subject KL (`DEFAULT_OFF_SUBJECT_PROBES = 256`) & anchor gates |
 | `full_finetune` | Full-parameter fine-tuning save/load and weight plans |
 | `streamed_lora` | Layer-streamed LoRA memory budgeting, boundary checkpoints, and exact VJP |
 | `sft` | Shared `SftError` and `Result` types used across trainers (the SFT training loop is `training_loop::TrainingLoop`) |
 | `preference` | DPO, Robust DPO, IPO, hinge, SimPO, ORPO (`PreferenceTrainer`) and KTO (`KtoTrainer`) |
 | `grpo` | Group Relative Policy Optimization |
 | `ane_training` | ANE training loop (feature-gated: `ane`) |
-| `distillation` | Knowledge distillation orchestration |
+| `distillation` | Knowledge distillation orchestration (incl. `bind_resume_identity` and `run_offline_verified`) |
 | `rlkd` | Reinforcement Learning with Knowledge Distillation |
 | `embedding_trainer` | Sentence-transformer fine-tuning |
 | `contrastive_loss` | InfoNCE, MNRL, Triplet, CoSENT, and CosineSimilarity loss functions |
@@ -336,15 +340,34 @@ fn score(model: DynamicModel, tokenizer: &Tokenizer, data: &TaskData) -> Result<
 
 `pmetal train` starts from the `TrainSpec` defaults instead (a sequence length
 taken from the data, among others), which `TrainingJobConfig::from_spec` applies.
+Key `TrainingLoopConfig` fields include `use_cut_cross_entropy`, `loraplus_lr_ratio`,
+`embedding_lr`, `qat_delay_fraction`, and `compile_step` (Level 2 fixed-shape step fusion).
+
+## Projected sentence embeddings
+
+`EmbeddingTrainer::with_pipeline` prepares ordered pooling branches and Dense projections once
+(frozen by default; enable `EmbeddingTrainerConfig::builder().train_projections(true)` or
+`--train-projections` to train all existing Dense layers). Full fine-tunes write a complete
+sentence-transformers directory; `--lora --train-projections` writes both a PEFT adapter and the
+updated head (`modules.json`, `sentence_bert_config.json`, `1_Pooling/`, `*_Dense/`), which
+`pmetal serve --lora` / `--adapter` load directly or which you can export via
+`trainer.pipeline().unwrap().write_head(output, hidden_size, normalize)?`.
+
+## Distillation checkpoints
+
+`pmetal distill --resume` (`DistillationTrainer::resume_from`) restores student weights,
+optimizer state, loader position, and epoch seed, verified against input identities via
+`bind_resume_identity` / `run_offline_verified`. Keep data, teacher, optimizer, seed, batch size,
+and schedule unchanged; legacy checkpoints without optimizer state start with fresh moments.
 
 ## Feature flags
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `ane` | yes | Apple Neural Engine training (`AneTrainingLoop`, `DynamicAneTrainer`); turns on `pmetal-metal/ane` |
+| `ane` | yes | Apple Neural Engine training (`AneTrainingLoop`, `DynamicAneTrainer`); enables `pmetal-metal/ane` and `pmetal-core/ane` |
 | `hub` | yes | Resolve Hugging Face model and dataset ids through `pmetal-hub` |
-| `distributed` | no | Data-parallel gradient synchronisation (`DistributedGradientSync`), DiLoCo (`DiLoCoSync`), and ZeRO-1/2 sharding (`ZeroShardedSync`, `ZeROStage`) over `pmetal-distributed`, with optional compression. A process launched into an MLX distributed group averages gradients on the device instead |
-| `tensorboard` | no | A no-op, kept so manifests that name it still resolve |
+| `distributed` | no | Data-parallel gradient sync (`DistributedGradientSync`), DiLoCo (`DiLoCoSync`), and ZeRO-1/2 (`ZeroShardedSync`, `ZeROStage`) over `pmetal-distributed`, with optional compression |
+| `tensorboard` | no | No-op kept so manifests naming it still resolve |
 
 ## Requirements
 
@@ -354,40 +377,3 @@ taken from the data, among others), which `TrainingJobConfig::from_spec` applies
 ## License
 
 MIT OR Apache-2.0
-
-
-## Projected sentence embeddings
-
-`EmbeddingTrainer::with_pipeline` prepares ordered pooling branches and Dense
-projections once. Gradients pass through frozen projections by default.
-Set `EmbeddingTrainerConfig::builder().train_projections(true)` or pass
-`pmetal embed-train --train-projections` to optimize all existing Dense layers
-alongside the encoder or LoRA adapters. The trainer rejects this option for
-pipelines without a Dense layer. Training examples should include any task
-instructions the model expects.
-
-For a full fine-tune, load the output directory as a sentence-transformers
-model. With `--lora --train-projections`, the output contains both a PEFT
-adapter and the trained sentence-transformers head. The adapter weights alone
-omit the Dense updates. Pass the whole bundle to `pmetal serve --lora` or
-`--adapter NAME=PATH`. Both paths require matching pooling modes, prompt
-inclusion, normalization and projection dimensions. For a merged model,
-merge the PEFT adapter into a
-separate copy of the encoder, with encoder weights, configuration and tokenizer
-at its root. Copy `modules.json`, `sentence_bert_config.json`, `1_Pooling/`
-and every numbered `*_Dense/` directory from the adapter output into that
-root, replacing the previous head. Use this merged layout if the base model
-and trained head use different pooling, prompt inclusion or normalization.
-
-SDK callers can export the fitted head with
-`trainer.pipeline().unwrap().write_head(output, hidden_size, normalize)?`.
-The accessor returns the prepared pipeline, which holds the updated tensors.
-
-## Distillation checkpoints
-
-`pmetal distill --resume` restores the optimizer state and the loader's
-position and epoch seed together with the student weights. Use the same
-training data, teacher, optimizer, seed, batch size and schedule. The SDK
-equivalent is `DistillationTrainer::resume_from`. A legacy checkpoint
-without optimizer state starts with fresh moments. `set_progress` sets
-only the counters and discards pending resume state.

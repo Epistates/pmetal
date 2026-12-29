@@ -104,6 +104,7 @@ pub(crate) fn dequantize_block_q3_k(block: &[u8; 110], y: &mut [f32; QK_K]) {
 }
 
 /// Decode one Q4_K block (144 bytes: `d`, `dmin`, `scales[12]`, `qs[128]`).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(crate) fn dequantize_block_q4_k(block: &[u8; 144], y: &mut [f32; QK_K]) {
     let d = read_f16(block, 0);
     let min = read_f16(block, 2);
@@ -120,6 +121,7 @@ pub(crate) fn dequantize_block_q4_k(block: &[u8; 144], y: &mut [f32; QK_K]) {
 }
 
 /// Decode one Q5_K block (176 bytes: `d`, `dmin`, `scales[12]`, `qh[32]`, `qs[128]`).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(crate) fn dequantize_block_q5_k(block: &[u8; 176], y: &mut [f32; QK_K]) {
     let d = read_f16(block, 0);
     let min = read_f16(block, 2);
@@ -140,6 +142,7 @@ pub(crate) fn dequantize_block_q5_k(block: &[u8; 176], y: &mut [f32; QK_K]) {
 }
 
 /// Decode one Q6_K block (210 bytes: `ql[128]`, `qh[64]`, `scales[16]`, `d`).
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(crate) fn dequantize_block_q6_k(block: &[u8; 210], y: &mut [f32; QK_K]) {
     let d = read_f16(block, 208);
 

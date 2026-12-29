@@ -41,6 +41,78 @@ const MDNS_QUERY_INTERVAL_SECS: u64 = 60;
 /// Ping interval for connection health.
 const PING_INTERVAL_SECS: u64 = 15;
 
+/// Maximum number of concurrent connections awaiting identify attestation.
+/// Caps memory consumption from unauthenticated LAN connection floods.
+const MAX_UNATTESTED_PEERS: usize = 64;
+
+/// Maximum time a newly connected peer has to complete identify attestation
+/// before being disconnected and evicted from `unattested`.
+const ATTESTATION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bounded, expiring tracker for connections awaiting identify attestation.
+struct UnattestedTracker {
+    entries: HashMap<PeerId, (Option<SocketAddr>, tokio::time::Instant)>,
+    max_entries: usize,
+    timeout: Duration,
+}
+
+impl UnattestedTracker {
+    fn new(max_entries: usize, timeout: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries,
+            timeout,
+        }
+    }
+
+    /// Track `peer_id` as unattested. Returns `false` if the cap is reached
+    /// for a new peer (existing entries may refresh their address in place).
+    fn insert(
+        &mut self,
+        peer_id: PeerId,
+        addr: Option<SocketAddr>,
+        now: tokio::time::Instant,
+    ) -> bool {
+        if let Some(entry) = self.entries.get_mut(&peer_id) {
+            if addr.is_some() {
+                entry.0 = addr;
+            }
+            entry.1 = now;
+            return true;
+        }
+        if self.entries.len() >= self.max_entries {
+            return false;
+        }
+        self.entries.insert(peer_id, (addr, now));
+        true
+    }
+
+    fn remove(&mut self, peer_id: &PeerId) -> Option<Option<SocketAddr>> {
+        self.entries.remove(peer_id).map(|(addr, _)| addr)
+    }
+
+    /// Drain peers whose attestation deadline has elapsed.
+    fn take_expired(&mut self, now: tokio::time::Instant) -> Vec<PeerId> {
+        let timeout = self.timeout;
+        let expired: Vec<PeerId> = self
+            .entries
+            .iter()
+            .filter_map(|(peer_id, (_, connected_at))| {
+                (now.saturating_duration_since(*connected_at) >= timeout).then_some(*peer_id)
+            })
+            .collect();
+        for peer_id in &expired {
+            self.entries.remove(peer_id);
+        }
+        expired
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Events emitted by the discovery system.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -223,11 +295,26 @@ impl DiscoveryService {
         );
 
         // Connections whose identify message has not yet proved membership.
-        let mut unattested: HashMap<PeerId, Option<SocketAddr>> = HashMap::new();
+        let mut unattested = UnattestedTracker::new(MAX_UNATTESTED_PEERS, ATTESTATION_TIMEOUT);
+        let mut sweep_interval = tokio::time::interval(Duration::from_secs(1));
+        sweep_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         // Event loop
         loop {
-            match swarm.select_next_some().await {
+            let event = tokio::select! {
+                _ = sweep_interval.tick() => {
+                    for peer_id in unattested.take_expired(tokio::time::Instant::now()) {
+                        warn!(
+                            "Peer {} failed to attest within {:?}, disconnecting",
+                            peer_id, ATTESTATION_TIMEOUT
+                        );
+                        let _ = swarm.disconnect_peer_id(peer_id.as_libp2p());
+                    }
+                    continue;
+                }
+                event = swarm.select_next_some() => event,
+            };
+            match event {
                 SwarmEvent::Behaviour(PMetalBehaviourEvent::Mdns(event)) => {
                     self.handle_mdns_event(&mut swarm, event).await;
                 }
@@ -247,7 +334,21 @@ impl DiscoveryService {
                     let socket_addr = multiaddr_to_socket_addr(&addr);
                     if self.secret.is_some() {
                         // Not a member until its identify message attests.
-                        unattested.insert(peer_id, socket_addr);
+                        let now = tokio::time::Instant::now();
+                        for expired in unattested.take_expired(now) {
+                            warn!(
+                                "Peer {} failed to attest within {:?}, disconnecting",
+                                expired, ATTESTATION_TIMEOUT
+                            );
+                            let _ = swarm.disconnect_peer_id(expired.as_libp2p());
+                        }
+                        if !unattested.insert(peer_id, socket_addr, now) {
+                            warn!(
+                                "Unattested peer cap ({}) reached; disconnecting {}",
+                                MAX_UNATTESTED_PEERS, peer_id
+                            );
+                            let _ = swarm.disconnect_peer_id(peer_id.as_libp2p());
+                        }
                     } else {
                         self.mark_connected(peer_id, socket_addr).await;
                     }
@@ -439,7 +540,7 @@ impl DiscoveryService {
         &self,
         swarm: &mut Swarm<PMetalBehaviour>,
         event: identify::Event,
-        unattested: &mut HashMap<PeerId, Option<SocketAddr>>,
+        unattested: &mut UnattestedTracker,
     ) {
         if let identify::Event::Received {
             peer_id: raw_peer_id,
@@ -611,5 +712,30 @@ mod tests {
 
         assert_eq!(state.connected_count(), 1);
         assert_eq!(state.connected_socket_addrs().len(), 1);
+    }
+
+    #[test]
+    fn unattested_tracker_enforces_cap_and_timeout() {
+        let mut tracker = UnattestedTracker::new(2, Duration::from_secs(10));
+        let t0 = tokio::time::Instant::now();
+        let (p1, p2, p3) = (PeerId::random(), PeerId::random(), PeerId::random());
+        let addr: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+
+        assert!(tracker.insert(p1, Some(addr), t0));
+        // Duplicate connection from p1 refreshes in place without consuming a second slot.
+        assert!(tracker.insert(p1, Some(addr), t0));
+        assert_eq!(tracker.len(), 1);
+        assert!(tracker.insert(p2, Some(addr), t0 + Duration::from_secs(5)));
+        assert_eq!(tracker.len(), 2);
+        // Third distinct peer is rejected when at cap.
+        assert!(!tracker.insert(p3, Some(addr), t0 + Duration::from_secs(5)));
+        assert_eq!(tracker.len(), 2);
+
+        // After 10 s, only p1 has expired; freeing its slot allows p3.
+        let expired = tracker.take_expired(t0 + Duration::from_secs(10));
+        assert_eq!(expired, vec![p1]);
+        assert_eq!(tracker.len(), 1);
+        assert!(tracker.insert(p3, Some(addr), t0 + Duration::from_secs(10)));
+        assert_eq!(tracker.len(), 2);
     }
 }

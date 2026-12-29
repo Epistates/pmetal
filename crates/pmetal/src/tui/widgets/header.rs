@@ -98,9 +98,13 @@ impl Widget for Header<'_> {
         );
         let slots = tab_slots(bar.width, self.tabs, self.active_tab);
         for &(tab, from, to) in &slots {
-            let label = format!(" {} {} ", tab.icon(), tab);
+            let unavailable = !tab.is_available();
+            let icon = if unavailable { "×" } else { tab.icon() };
+            let label = format!(" {icon} {tab} ");
             let style = if tab == self.active_tab {
                 THEME.tab_active
+            } else if unavailable {
+                THEME.status_idle
             } else {
                 THEME.tab_inactive
             };

@@ -1,7 +1,7 @@
 //! Native-runtime [`DFlashTarget`] for Qwen3 / Qwen3.5.
 //!
 //! Routes the DFlash verify-step target forward through the fused
-//! `pmetal_runtime::qwen3_native::forward_step_with_capture` path instead
+//! `pmetal_native_models::qwen3_native::forward_step_with_capture` path instead
 //! of the dynamic `pmetal-models` forward. Two wins fall out:
 //!
 //! 1. **Speed** — the native path runs the parallel-replay verify
@@ -21,8 +21,10 @@ use std::path::Path;
 
 use pmetal_cache::kv_cache::{KVCache, MambaCache};
 use pmetal_cache::speculative::SpecCapture;
+use pmetal_native_models::qwen3_native::{
+    self, GdnReplay, GdnTreeReplay, NativeCache, NativeWeights,
+};
 use pmetal_runtime::compat::{Array, Exception};
-use pmetal_runtime::qwen3_native::{self, GdnReplay, GdnTreeReplay, NativeCache, NativeWeights};
 
 use crate::dflash_decoder::DFlashTarget;
 

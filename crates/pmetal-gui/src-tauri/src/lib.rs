@@ -29,21 +29,13 @@ const DOWNLOADS_AT_ONCE: usize = 3;
 /// Return a warning message when `path --version` reports a version different
 /// from this GUI build's `expected` version.
 fn check_cli_version_skew(path: &std::path::Path, expected: &str) -> Option<String> {
-    let out = std::process::Command::new(path)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    let reported =
+        state::run_probe_with_timeout(path, &["--version"], std::time::Duration::from_secs(5))?;
+    let reported = reported.trim();
+    if reported.is_empty() {
         return None;
     }
-    let reported = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let version = reported
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or(reported.as_str());
+    let version = reported.split_whitespace().nth(1).unwrap_or(reported);
     if version == expected {
         return None;
     }

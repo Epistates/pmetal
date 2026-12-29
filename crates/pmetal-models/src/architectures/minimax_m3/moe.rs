@@ -1,18 +1,17 @@
 use pmetal_cache::kv_cache::{KVCache, MambaCacheEntry};
-use pmetal_runtime::compat::{
-    Array, Dtype, Exception, Module, ModuleParamMut, ModuleParamRef, ModuleParameters, Param,
-    VisitLinears, nn,
-};
+use pmetal_runtime::compat::{Array, Exception, Module, nn};
 use pmetal_runtime::impl_module_params;
 
-use crate::common::switch_mlp::SwitchMlp;
+use crate::architectures::moe_common::{
+    MoeRouterHelper, UnifiedMoeBlock, impl_dense_or_moe_params,
+};
 use crate::common::{GqaAttentionConfig, SwiGluMlp, build_rms_norm_pair};
-use crate::moe_routing::{MoeRoutingOverride, topk_normalize_residency};
+use crate::moe_routing::MoeRoutingOverride;
 
 use super::attention::{MiniMaxM3Attention, MiniMaxM3LightningAttention};
 use super::config::MiniMaxM3Config;
 use super::sparse::{BlockIndexer, centered, init_centered};
-use pmetal_runtime::gpt_oss_native::glu;
+use pmetal_native_models::gpt_oss_native::glu;
 
 fn dense(m: &mut SwiGluMlp, x: &Array, act: Option<(f32, f32)>) -> Result<Array, Exception> {
     let Some((alpha, limit)) = act else {
@@ -23,133 +22,66 @@ fn dense(m: &mut SwiGluMlp, x: &Array, act: Option<(f32, f32)>) -> Result<Array,
     Module::forward(&mut m.down_proj, &glu(&gate, &up, alpha, limit))
 }
 
-/// MiniMax-M3 sparse MoE router (`mlp.gate.weight`).
-#[derive(Debug, Clone)]
-pub struct MiniMaxM3Router {
-    pub weight: Array,
-    pub e_score_correction_bias: Param<Option<Array>>,
-    pub use_sigmoid: bool,
-    input_precision: bool,
-}
-impl_module_params!(MiniMaxM3Router; weight, e_score_correction_bias);
-
-impl MiniMaxM3Router {
-    pub fn new(hidden_size: i32, num_experts: i32, use_sigmoid: bool, use_bias: bool) -> Self {
-        let bound = (hidden_size as f32).sqrt().recip();
-        let weight = pmetal_runtime::compat::random::uniform_range(
-            -bound,
-            bound,
-            &[num_experts, hidden_size],
-            Dtype::Float32,
-        );
-        let mut e_score_correction_bias =
-            Param::new(use_bias.then(|| Array::zeros_f32(&[num_experts])));
-        e_score_correction_bias.freeze();
-        Self {
-            weight,
-            e_score_correction_bias,
-            use_sigmoid,
-            input_precision: false,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn route(
-        &self,
-        x_flat: &Array,
-        resident_mask: Option<&Array>,
-        top_k: i32,
-        train_top_k: i32,
-        norm_topk_prob: bool,
-        norm_rescale: bool,
-        residency_bias: f32,
-    ) -> Result<(Array, Array), Exception> {
-        let out_dtype = x_flat.dtype_raw();
-        let f32_dtype = Dtype::Float32.as_i32();
-        let logits = if self.input_precision {
-            x_flat.matmul(&self.weight.t()).as_dtype(f32_dtype)
-        } else {
-            x_flat
-                .as_dtype(f32_dtype)
-                .matmul(&self.weight.as_dtype(f32_dtype).t())
-        };
-        if self.use_sigmoid {
-            let scores = nn::sigmoid(&logits);
-            let selection = match &self.e_score_correction_bias.value {
-                Some(b) => scores.add(&b.as_dtype(f32_dtype)),
-                None => scores.clone(),
-            };
-            let (inds, weights) = if residency_bias > 0.0 && resident_mask.is_some() {
-                topk_normalize_residency(
-                    &scores,
-                    Some(&selection),
-                    resident_mask,
-                    top_k,
-                    train_top_k,
-                    norm_topk_prob,
-                    norm_rescale,
-                    residency_bias,
-                )?
-            } else if self.input_precision && norm_topk_prob && !norm_rescale {
-                // Match the sparse tower's tie breaking and its denominator
-                // for very small sigmoid scores. Bias only affects selection.
-                let inds = pmetal_runtime::compat::ops::negative(&selection)
-                    .argpartition(top_k - 1, -1)
-                    .slice(&[0, 0], &[scores.dim(0), top_k])
-                    .stop_gradient()
-                    .as_type::<i32>();
-                let chosen = scores.take_along_axis(&inds, -1);
-                let denom = chosen.sum_axis(-1, true).add_scalar(1e-20);
-                (inds, chosen.divide(&denom))
-            } else {
-                let (inds, weights) = pmetal_runtime::native_moe::top_k_scores_residency(
-                    &scores,
-                    &selection,
-                    top_k,
-                    train_top_k,
-                    norm_topk_prob,
-                    norm_rescale,
-                );
-                (inds.as_type::<i32>(), weights)
-            };
-            Ok((
-                inds,
-                if self.input_precision {
-                    weights
-                } else {
-                    weights.as_dtype(out_dtype)
-                },
-            ))
-        } else {
-            Ok(pmetal_runtime::native_moe::route_top_k_residency(
-                &logits,
-                resident_mask,
-                top_k,
-                train_top_k,
-                norm_topk_prob,
-                norm_rescale,
-                residency_bias,
-                out_dtype,
-            ))
-        }
-    }
-}
+/// MiniMax-M3 sparse MoE router (`mlp.gate.weight` + optional `e_score_correction_bias`).
+pub type MiniMaxM3Router = MoeRouterHelper;
 
 /// MiniMax-M3 sparse MoE block (`mlp.gate`, `mlp.switch_mlp`, optional `mlp.shared_experts`).
 #[derive(Debug, Clone)]
 pub struct MiniMaxM3MoeBlock {
-    pub top_k: usize,
-    pub train_top_k: usize,
-    pub norm_topk_prob: bool,
-    pub norm_rescale: bool,
-    pub residency_bias: f32,
-    pub routed_scaling_factor: f32,
-    pub gate: MiniMaxM3Router,
-    pub switch_mlp: SwitchMlp,
-    pub shared_experts: Option<SwiGluMlp>,
+    pub inner: UnifiedMoeBlock,
     activation: Option<(f32, f32)>,
 }
-impl_module_params!(MiniMaxM3MoeBlock; gate, switch_mlp, shared_experts);
+impl std::ops::Deref for MiniMaxM3MoeBlock {
+    type Target = UnifiedMoeBlock;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+impl std::ops::DerefMut for MiniMaxM3MoeBlock {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+impl pmetal_runtime::compat::VisitLinears for MiniMaxM3MoeBlock {
+    fn visit_linears_mut(&mut self, prefix: &str, f: &mut dyn FnMut(&str, &mut nn::Linear)) {
+        self.inner.visit_linears_mut(prefix, f);
+    }
+
+    fn visit_experts_mut(
+        &mut self,
+        prefix: &str,
+        top_k: usize,
+        f: &mut dyn FnMut(&str, usize, &mut pmetal_runtime::nn::moe::Linear),
+    ) {
+        self.inner.visit_experts_mut(prefix, top_k, f);
+    }
+}
+impl pmetal_runtime::compat::ModuleParameters for MiniMaxM3MoeBlock {
+    fn num_parameters(&self) -> usize {
+        self.inner.num_parameters()
+    }
+    fn parameters(&self) -> pmetal_runtime::compat::ModuleParamRef<'_> {
+        self.inner.parameters()
+    }
+    fn trainable_parameters(&self) -> pmetal_runtime::compat::ModuleParamRef<'_> {
+        self.inner.trainable_parameters()
+    }
+    fn parameters_mut(&mut self) -> pmetal_runtime::compat::ModuleParamMut<'_> {
+        self.inner.parameters_mut()
+    }
+    fn freeze_parameters(&mut self, recursive: bool) {
+        self.inner.freeze_parameters(recursive);
+    }
+    fn unfreeze_parameters(&mut self, recursive: bool) {
+        self.inner.unfreeze_parameters(recursive);
+    }
+    fn all_frozen(&self) -> Option<bool> {
+        self.inner.all_frozen()
+    }
+    fn any_frozen(&self) -> Option<bool> {
+        self.inner.any_frozen()
+    }
+}
 
 impl MiniMaxM3MoeBlock {
     pub fn new(config: &MiniMaxM3Config) -> Result<Self, Exception> {
@@ -165,34 +97,30 @@ impl MiniMaxM3MoeBlock {
         } else {
             None
         };
+        let gate = MoeRouterHelper::new(
+            config.hidden_size,
+            num_experts,
+            config.router_activation == "sigmoid",
+            config.use_expert_bias,
+        )
+        .with_input_precision(config.sparse_attention_config.is_some());
+        let inner = UnifiedMoeBlock::new(
+            "minimax_m3",
+            config.hidden_size,
+            config.get_moe_intermediate_size(),
+            num_experts,
+            config.num_experts_per_tok,
+            config.norm_topk_prob,
+            config.routed_scaling_factor,
+            gate,
+            shared_experts,
+        )?;
         Ok(Self {
-            top_k: config.num_experts_per_tok as usize,
-            train_top_k: config.num_experts_per_tok as usize,
-            norm_topk_prob: config.norm_topk_prob,
-            norm_rescale: false,
-            residency_bias: 0.0,
-            routed_scaling_factor: config.routed_scaling_factor,
+            inner,
             activation: config
                 .sparse_attention_config
                 .as_ref()
                 .and(config.swiglu_alpha.zip(config.swiglu_limit)),
-            gate: {
-                let mut gate = MiniMaxM3Router::new(
-                    config.hidden_size,
-                    num_experts,
-                    config.router_activation == "sigmoid",
-                    config.use_expert_bias,
-                );
-                gate.input_precision = config.sparse_attention_config.is_some();
-                gate
-            },
-            switch_mlp: SwitchMlp::new(
-                num_experts,
-                config.hidden_size,
-                config.get_moe_intermediate_size(),
-                config.num_experts_per_tok as usize,
-            ),
-            shared_experts,
         })
     }
 
@@ -200,67 +128,16 @@ impl MiniMaxM3MoeBlock {
         &mut self,
         override_cfg: MoeRoutingOverride,
     ) -> Result<(), Exception> {
-        if let Some(k) = override_cfg.top_k {
-            let num_experts = self.gate.weight.dim(0);
-            if k <= 0 || k > num_experts {
-                return Err(Exception::custom(format!(
-                    "minimax_m3: moe_top_k {k} must be within 1..={num_experts}"
-                )));
-            }
-            self.top_k = k as usize;
-            self.switch_mlp.top_k = k as usize;
-        }
-        self.norm_rescale = override_cfg.norm_rescale;
-        self.residency_bias = override_cfg.residency_bias.max(0.0);
-        Ok(())
+        self.inner.set_routing_override("minimax_m3", override_cfg)
     }
 
     pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
-        let shape = x.shape().to_vec();
-        let hidden = *shape
-            .last()
-            .ok_or_else(|| Exception::custom("minimax_m3: empty input shape"))?;
-        let flat = x.reshape(&[-1, hidden]);
-        let resident_mask = if self.residency_bias > 0.0 {
-            let layer_idx = self.switch_mlp.offload_layer_index();
-            let num_experts = self.gate.weight.dim(0) as usize;
-            layer_idx.and_then(|li| {
-                self.switch_mlp
-                    .offloaded_experts()
-                    .and_then(|o| o.resident_expert_array(li, num_experts))
-            })
+        if let Some((alpha, limit)) = self.activation {
+            self.inner
+                .forward_with_activation("minimax_m3", x, |g, u| glu(g, u, alpha, limit))
         } else {
-            None
-        };
-        let (indices, weights) = self.gate.route(
-            &flat,
-            resident_mask.as_ref(),
-            self.top_k as i32,
-            self.train_top_k as i32,
-            self.norm_topk_prob,
-            self.norm_rescale,
-            self.residency_bias,
-        )?;
-        let mut routed = if let Some((alpha, limit)) = self.activation {
-            let weights = weights
-                .multiply(&Array::from_f32(self.routed_scaling_factor))
-                .as_dtype(flat.dtype_raw());
-            self.switch_mlp
-                .forward_with_activation(&flat, &indices, &weights, |g, u| {
-                    glu(g, u, alpha, limit)
-                })?
-        } else {
-            self.switch_mlp.forward(&flat, &indices, &weights)?
+            self.inner.forward("minimax_m3", x)
         }
-        .reshape(&shape);
-        if self.activation.is_none() && (self.routed_scaling_factor - 1.0).abs() > 1e-6 {
-            let scale = Array::from_f32(self.routed_scaling_factor).as_dtype(routed.dtype_raw());
-            routed = routed.multiply(&scale);
-        }
-        if let Some(ref mut shared) = self.shared_experts {
-            routed = routed.add(&dense(shared, x, self.activation)?);
-        }
-        Ok(routed)
     }
 }
 
@@ -271,85 +148,7 @@ pub enum MiniMaxM3FeedForward {
     Dense(SwiGluMlp),
     MoE(MiniMaxM3MoeBlock),
 }
-
-impl VisitLinears for MiniMaxM3FeedForward {
-    fn visit_linears_mut(&mut self, prefix: &str, f: &mut dyn FnMut(&str, &mut nn::Linear)) {
-        match self {
-            Self::Dense(m) => m.visit_linears_mut(prefix, f),
-            Self::MoE(m) => m.visit_linears_mut(prefix, f),
-        }
-    }
-
-    fn visit_experts_mut(
-        &mut self,
-        prefix: &str,
-        top_k: usize,
-        f: &mut dyn FnMut(&str, usize, &mut pmetal_runtime::nn::moe::Linear),
-    ) {
-        match self {
-            Self::Dense(m) => m.visit_experts_mut(prefix, top_k, f),
-            Self::MoE(m) => m.visit_experts_mut(prefix, top_k, f),
-        }
-    }
-}
-
-impl ModuleParameters for MiniMaxM3FeedForward {
-    fn num_parameters(&self) -> usize {
-        match self {
-            Self::Dense(m) => m.num_parameters(),
-            Self::MoE(m) => m.num_parameters(),
-        }
-    }
-
-    fn parameters(&self) -> ModuleParamRef<'_> {
-        match self {
-            Self::Dense(m) => m.parameters(),
-            Self::MoE(m) => m.parameters(),
-        }
-    }
-
-    fn trainable_parameters(&self) -> ModuleParamRef<'_> {
-        match self {
-            Self::Dense(m) => m.trainable_parameters(),
-            Self::MoE(m) => m.trainable_parameters(),
-        }
-    }
-
-    fn parameters_mut(&mut self) -> ModuleParamMut<'_> {
-        match self {
-            Self::Dense(m) => m.parameters_mut(),
-            Self::MoE(m) => m.parameters_mut(),
-        }
-    }
-
-    fn freeze_parameters(&mut self, recursive: bool) {
-        match self {
-            Self::Dense(m) => m.freeze_parameters(recursive),
-            Self::MoE(m) => m.freeze_parameters(recursive),
-        }
-    }
-
-    fn unfreeze_parameters(&mut self, recursive: bool) {
-        match self {
-            Self::Dense(m) => m.unfreeze_parameters(recursive),
-            Self::MoE(m) => m.unfreeze_parameters(recursive),
-        }
-    }
-
-    fn all_frozen(&self) -> Option<bool> {
-        match self {
-            Self::Dense(m) => m.all_frozen(),
-            Self::MoE(m) => m.all_frozen(),
-        }
-    }
-
-    fn any_frozen(&self) -> Option<bool> {
-        match self {
-            Self::Dense(m) => m.any_frozen(),
-            Self::MoE(m) => m.any_frozen(),
-        }
-    }
-}
+impl_dense_or_moe_params!(MiniMaxM3FeedForward; Dense, MoE);
 
 impl MiniMaxM3FeedForward {
     pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
@@ -459,7 +258,7 @@ impl MiniMaxM3DecoderLayer {
                 return Err(Exception::custom("MiniMax indexer requires GQA"));
             };
             let normed = centered(&self.input_layernorm, x);
-            let h = x.add(&indexer.forward(attn, &normed, kv_cache, positions)?);
+            let h = x.add(&indexer.forward(attn, &normed, mask, kv_cache, positions)?);
             let post = centered(&self.post_attention_layernorm, &h);
             let y = match &mut self.mlp {
                 MiniMaxM3FeedForward::Dense(m) => dense(m, &post, self.activation)?,

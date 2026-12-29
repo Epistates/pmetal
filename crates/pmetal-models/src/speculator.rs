@@ -205,7 +205,7 @@ impl DrafterManifest {
                 )));
             }
             let file_path = dir.join(rel);
-            let actual = pmetal_hub::sha256_file(&file_path).map_err(|e| {
+            let actual = sha256_file(&file_path).map_err(|e| {
                 Exception::custom(format!(
                     "drafter manifest failed to hash {}: {e}",
                     file_path.display()
@@ -219,6 +219,28 @@ impl DrafterManifest {
         }
         Ok(())
     }
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
 }
 
 /// Which drafter to load for a target.
@@ -853,7 +875,7 @@ mod tests {
         let weights_path = tmp.path().join("draft.safetensors");
         let bytes = b"dummy-drafter-weights";
         std::fs::write(&weights_path, bytes).unwrap();
-        let digest = pmetal_hub::sha256_file(&weights_path).unwrap();
+        let digest = sha256_file(&weights_path).unwrap();
 
         let mut sha256 = BTreeMap::new();
         sha256.insert("draft.safetensors".to_string(), digest.clone());

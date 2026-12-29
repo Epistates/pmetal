@@ -7,8 +7,10 @@ Configuration, job specs, events and shared types for the PMetal framework.
 Every other crate in the workspace speaks this one's types: the sections of a
 training config file, the job specs the CLI, TUI, GUI, MCP server and Python
 bindings all build jobs from, the events a job streams back, and the learning
-rate schedules. It depends on no other workspace crate except its own
-`#[derive(JobSpec)]` macro, `pmetal-core-derive`, which it re-exports.
+rate schedules, model-fit estimation, and restricted PyTorch checkpoint
+reading. It depends on no other workspace crate except its derive macro crate,
+`pmetal-core-derive`, re-exporting both `#[derive(JobSpec)]` and
+`#[derive(ConfigBuilder)]`.
 
 ## Features
 
@@ -41,7 +43,7 @@ rate schedules. It depends on no other workspace crate except its own
 
 ```toml
 [dependencies]
-pmetal-core = "0.10"
+pmetal-core = "0.11"
 ```
 
 ## Usage
@@ -127,23 +129,30 @@ assert_eq!(human_memory(16 << 30), "16.0 GB");
 | `fields` | `JobFields`, `FieldDescriptor` and form-text parsing helpers |
 | `events` | `JobEvent`, sinks (`JsonlSink`, `BroadcastSink`, `NullSink`), and JSONL codec |
 | `control` | Atomic learning-rate / checkpoint control file polled by running jobs |
-| `paths` | Home expansion, lexical path normalisation, Hub cache folder naming, and adapter discovery |
+| `paths` | Home expansion, lexical path normalisation, Hub cache folder naming, `CacheLocation`/`locate_in_cache`, and adapter discovery |
 | `constants` | Shared numeric tables (quantisation bytes per param, KV bytes per element) |
-| `defaults` | Canonical defaults shared across CLI, TUI, GUI, MCP, and trainers |
-| `scheduler` | `LearningRateScheduler` schedules (constant, linear, cosine, cosine with restarts, polynomial, WSD) |
+| `fit` | Device memory and decode-speed estimation (`DeviceSpec`, `ModelSpec`, `FitLevel`, `estimate_fit`) |
+| `capabilities` | Unified `ModelProfile` checkpoint capability and compatibility inspection across surfaces |
+| `tensor_parallel` | Runtime-agnostic tensor-parallel `ShardingDirective` and `ShardingPlan` |
+| `torch` | Restricted memory-mapped PyTorch `.pt`/`.bin` pickle/ZIP reader (`TorchArchive`, `TorchDtype`, `TorchTensor`; feature `torch`) |
+| `scheduler`, `lr_math` | `LearningRateScheduler` and stateless schedule math (constant, linear, cosine, restarts, polynomial, WSD) |
 | `adamw` | Host-side AdamW optimizer primitives |
-| `format` | Human-readable file size (`human_size`) and memory (`human_memory`) formatting |
+| `format`, `util` | Size/memory formatters (`human_size`, `human_memory`), JSON helpers, `max_abs_diff`, `default_true` |
 | `logging` | Unified `tracing` subscriber initialisation and private owner-only log rotation |
-| `model_type` | Canonical model architecture identifiers and classification |
+| `model_type` | 36-entry `ARCHITECTURE_REGISTRY` and explicit `declined_family` / `unsupported_family` refusal table |
 | `safetensors_index` | Safe, atomic `model.safetensors.index.json` parsing and writing |
 | `sync` | Poison-safe mutex helpers |
-| *(re-exported)* | `ModelConfig`, `LoraConfig`, `LoraBias`, `LoraInit`, `TrainingConfig`, `DatasetConfig`, `DistributedCompression`, `DistributedTrainingConfig`, `FullTrainingConfig`, `LoadedConfig`, `ConfigValidator`, `Dtype`, `Quantization`, `OptimizerType`, `LrSchedulerType`, `WsdDecayStyle`, `LearningRateScheduler`, `total_training_steps`, `warmup_steps_for`, `TrainingCallback`, `TrainingInfo`, `TrainingState`, `CheckpointMetadata`, `TRAINING_INFO_FILE`, `StepMetrics`, `EvalMetrics`, `LrControlCommand`, `LR_CONTROL_FILE`, `lr_control_path`, `write_lr_control`, `JobFields`, `FieldDescriptor`, `FieldKind`, `FieldShape`, `FieldError`, `DefaultValue`, `default_text`, `spec_from_text`, `JobSpec`, `JobEvent`, `JobKind`, `JobStatus`, `Phase`, `Progress`, `JobEventSink`, `JsonlSink`, `BroadcastSink`, `NullSink`, `write_event`, `parse_event`, `PMetalError`, `SecretString` |
+| *(re-exported configs)* | `ModelConfig`, `LoraConfig`, `LoraBias`, `LoraInit`, `TrainingConfig`, `DatasetConfig`, `DistributedCompression`, `DistributedTrainingConfig`, `FullTrainingConfig`, `LoadedConfig`, `ConfigValidator`, `ConfigBuilder`, `Dtype`, `Quantization`, `OptimizerType` |
+| *(re-exported schedules & jobs)* | `LrSchedulerType`, `WsdDecayStyle`, `LearningRateScheduler`, `total_training_steps`, `warmup_steps_for`, `JobSpec`, `JobFields`, `FieldDescriptor`, `FieldKind`, `FieldShape`, `FieldError`, `DefaultValue`, `default_text`, `spec_from_text`, `JobEvent`, `JobKind`, `JobStatus`, `Phase`, `Progress`, `JobEventSink`, `JsonlSink`, `BroadcastSink`, `NullSink`, `write_event`, `parse_event` |
+| *(re-exported callbacks & misc)* | `TrainingCallback`, `TrainingInfo`, `TrainingState`, `CheckpointMetadata`, `TRAINING_INFO_FILE`, `StepMetrics`, `EvalMetrics`, `LrControlCommand`, `LR_CONTROL_FILE`, `lr_control_path`, `write_lr_control`, `PMetalError`, `SecretString`, `ModelProfile` |
 
 ## Feature flags
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `ane` | yes | The `PMetalError::Ane` variant, for the Apple Neural Engine crates that report through this error type |
+| `ane` | yes | Enables the `PMetalError::Ane` variant for Apple Neural Engine crates |
+| `torch` | no | Enables `pub mod torch` (restricted memory-mapped PyTorch pickle/ZIP reader via `memmap2`) |
+| `torch-testing` | no | Enables `torch` plus `torch::testing` synthetic checkpoint builders (tests only) |
 
 ## Requirements
 

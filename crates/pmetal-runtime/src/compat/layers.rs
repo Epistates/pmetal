@@ -259,6 +259,8 @@ pub struct Linear {
     pub qat: Option<QatState>,
     /// Optional tensor-parallel sharding mode across an MLX distributed group.
     pub tp: Option<TpShard>,
+    /// Optional pre-packed multi-LoRA projection for zero-mutation batched serving.
+    pub multi_adapter: Option<Arc<super::multi_lora::MultiLoraProjection>>,
 }
 
 impl Linear {
@@ -387,6 +389,7 @@ impl Linear {
             quant: None,
             qat: None,
             tp: None,
+            multi_adapter: None,
         })
     }
 
@@ -399,6 +402,7 @@ impl Linear {
             quant: None,
             qat: None,
             tp: None,
+            multi_adapter: None,
         }
     }
 
@@ -504,15 +508,7 @@ impl Linear {
                             quant.dtype,
                         )
                     {
-                        return match self.adapter.as_deref() {
-                            None => match bias {
-                                Some(b) => y.add(b),
-                                None => y,
-                            },
-                            Some(adapter) => {
-                                adapter.apply_to_product(&x_t, y, &|| self.dense_weight(), bias)
-                            }
-                        };
+                        return self.apply_post_product(&x_t, y, &|| self.dense_weight(), bias);
                     }
                     if crate::codebook_kernel::can_use_gemv(
                         &x_t,
@@ -529,15 +525,7 @@ impl Linear {
                         quant.params.group_size,
                         quant.dtype,
                     ) {
-                        return match self.adapter.as_deref() {
-                            None => match bias {
-                                Some(b) => y.add(b),
-                                None => y,
-                            },
-                            Some(adapter) => {
-                                adapter.apply_to_product(&x_t, y, &|| self.dense_weight(), bias)
-                            }
-                        };
+                        return self.apply_post_product(&x_t, y, &|| self.dense_weight(), bias);
                     }
                     if crate::codebook_kernel::can_use_gemm(
                         &x_t,
@@ -554,24 +542,26 @@ impl Linear {
                         quant.params.group_size,
                         quant.dtype,
                     ) {
-                        return match self.adapter.as_deref() {
-                            None => match bias {
-                                Some(b) => y.add(b),
-                                None => y,
-                            },
-                            Some(adapter) => {
-                                adapter.apply_to_product(&x_t, y, &|| self.dense_weight(), bias)
-                            }
-                        };
+                        return self.apply_post_product(&x_t, y, &|| self.dense_weight(), bias);
                     }
                 }
                 let weight = self.dense_weight();
-                return match self.adapter.as_deref() {
-                    None => linear_forward_array(x, &weight, bias),
-                    Some(adapter) => adapter.apply(x, &weight, bias),
-                };
+                let y = linear_forward_array(x, &weight, None);
+                return self.apply_post_product(x, y, &|| weight.clone(), bias);
             }
             None => {
+                let can_use_external =
+                    !x.is_tracer() && !self.weight.value.is_tracer() && !crate::nn::is_training();
+                if can_use_external
+                    && let Some(y) =
+                        crate::external_linear::try_external_matmul(x, &self.weight.value)
+                {
+                    return self.apply_post_product(x, y, &|| self.weight.value.clone(), bias);
+                }
+                if self.multi_adapter.is_some() {
+                    let y = linear_forward_array(x, &self.weight.value, None);
+                    return self.apply_post_product(x, y, &|| self.weight.value.clone(), bias);
+                }
                 return match self.adapter.as_deref() {
                     None => linear_forward_array(x, &self.weight.value, bias),
                     Some(adapter) => adapter.apply(x, &self.weight.value, bias),
@@ -584,17 +574,50 @@ impl Linear {
         } else {
             x.as_dtype(quant.dtype.as_i32())
         };
-        let y = quant.project(&x, &self.weight.value);
+        let can_use_external =
+            !x.is_tracer() && !self.weight.value.is_tracer() && !crate::nn::is_training();
+        let y = if can_use_external
+            && quant.params.mode == QuantizedMode::Affine
+            && let Some(biases) = quant.biases.as_ref()
+            && let Some(y_ext) = crate::external_linear::try_external_quant_gemv(
+                &x,
+                &self.weight.value,
+                &quant.scales,
+                biases,
+                quant.params.bits,
+                quant.params.group_size,
+            ) {
+            y_ext
+        } else {
+            quant.project(&x, &self.weight.value)
+        };
         let y = match &quant.tensor_scale {
             Some(scale) => y.multiply(&scale.as_dtype(y.dtype().as_i32())),
             None => y,
         };
+        self.apply_post_product(&x, y, &|| self.dense_weight(), bias)
+    }
+
+    fn apply_post_product(
+        &self,
+        x: &Array,
+        y: Array,
+        dense_weight: &dyn Fn() -> Array,
+        bias: Option<&Array>,
+    ) -> Array {
+        if let Some(multi) = self.multi_adapter.as_ref()
+            && let Some(out) = super::multi_lora::with_active_lora_batch(|batch| {
+                batch.map(|b| multi.apply(x, y.clone(), bias, b))
+            })
+        {
+            return out;
+        }
         match self.adapter.as_deref() {
             None => match bias {
                 Some(b) => y.add(b),
                 None => y,
             },
-            Some(adapter) => adapter.apply_to_product(&x, y, &|| self.dense_weight(), bias),
+            Some(adapter) => adapter.apply_to_product(x, y, dense_weight, bias),
         }
     }
 

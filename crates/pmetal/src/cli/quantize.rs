@@ -138,6 +138,27 @@ pub enum QuantizeMethod {
     /// 4-bit non-linear with 256-weight super-blocks (~4.25 bpw)
     #[value(name = "iq4_xs")]
     Iq4Xs,
+    /// 3-bit importance-matrix vector quantization (~3.44 bpw)
+    #[value(name = "iq3_s")]
+    Iq3S,
+    /// 3-bit ultra-compact importance-matrix vector quantization (~3.06 bpw)
+    #[value(name = "iq3_xxs")]
+    Iq3Xxs,
+    /// 2-bit importance-matrix vector quantization (~2.56 bpw)
+    #[value(name = "iq2_s")]
+    Iq2S,
+    /// 2-bit extra-small importance-matrix vector quantization (~2.31 bpw)
+    #[value(name = "iq2_xs")]
+    Iq2Xs,
+    /// 2-bit ultra-compact importance-matrix vector quantization (~2.06 bpw)
+    #[value(name = "iq2_xxs")]
+    Iq2Xxs,
+    /// 1-bit importance-matrix vector quantization with per-subblock scales (~1.75 bpw)
+    #[value(name = "iq1_m")]
+    Iq1M,
+    /// 1-bit importance-matrix vector quantization (~1.56 bpw)
+    #[value(name = "iq1_s")]
+    Iq1S,
     /// 3-bit K-quant medium
     #[value(name = "q3_k_m")]
     Q3KM,
@@ -201,6 +222,13 @@ impl QuantizeMethod {
             Self::Q4_1 => Some(GgmlType::Q4_1),
             Self::Iq4Nl => Some(GgmlType::Iq4Nl),
             Self::Iq4Xs => Some(GgmlType::Iq4Xs),
+            Self::Iq3S => Some(GgmlType::Iq3S),
+            Self::Iq3Xxs => Some(GgmlType::Iq3Xxs),
+            Self::Iq2S => Some(GgmlType::Iq2S),
+            Self::Iq2Xs => Some(GgmlType::Iq2Xs),
+            Self::Iq2Xxs => Some(GgmlType::Iq2Xxs),
+            Self::Iq1M => Some(GgmlType::Iq1M),
+            Self::Iq1S => Some(GgmlType::Iq1S),
             // All Q3K size variants share the same K-quant block structure
             Self::Q3KM | Self::Q3KS | Self::Q3KL => Some(GgmlType::Q3K),
             Self::Q2K => Some(GgmlType::Q2K),

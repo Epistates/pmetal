@@ -32,6 +32,7 @@ pub use batched_command_buffer::BatchedCommandBuffer;
 pub use dw_gemm::{DwGemm, GPU_DW_MIN_DIM, ScratchPool};
 pub use metal4_ops::{
     MATMUL_METAL4_BM, MATMUL_METAL4_BN, MATMUL_METAL4_THREADS_PER_GROUP, Metal4Matmul,
-    Metal4MatmulDtype, Metal4QuantBits, Metal4QuantGemv, QGEMV_METAL4_MAX_M_TILE,
-    QGEMV_METAL4_SIMDGROUPS, QGEMV_METAL4_THREADS_PER_GROUP,
+    Metal4MatmulDtype, Metal4QuantBits, Metal4QuantDtype, Metal4QuantGemv, Metal4QuantMatmul,
+    Metal4QuantMatmulFormat, QGEMV_METAL4_MAX_M_TILE, QGEMV_METAL4_SIMDGROUPS,
+    QGEMV_METAL4_THREADS_PER_GROUP,
 };

@@ -162,11 +162,11 @@ fn check_dynamic(variant: &str) {
     );
 }
 
-/// The native engine (`pmetal_runtime::llama4_native`): a prefill, then a
+/// The native engine (`pmetal_native_models::llama4_native`): a prefill, then a
 /// cached decode through its compiled single-token graph and through the
 /// per-op path, which must agree with each other and with transformers.
 fn check_native(variant: &str) {
-    use pmetal_runtime::llama4_native::{NativeCache, forward_step, load_config, load_model};
+    use pmetal_native_models::llama4_native::{NativeCache, forward_step, load_config, load_model};
 
     let fx = checkpoint(variant);
     let config = load_config(fx.path()).expect("native config parses");
@@ -234,7 +234,7 @@ fn check_native(variant: &str) {
             &mut cache,
             &prompt,
             chunk,
-            pmetal_runtime::llama4_native::forward_step_last,
+            pmetal_native_models::llama4_native::forward_step_last,
         );
         drain_runtime("last-row prefill");
         assert_eq!(last.dim(0), 1);
@@ -301,7 +301,7 @@ fn native_llama4_moe_matches_transformers() {
 #[test]
 #[serial]
 fn native_llama4_runs_an_mlx_quantized_checkpoint() {
-    use pmetal_runtime::llama4_native::{NativeCache, forward_step, load_config, load_model};
+    use pmetal_native_models::llama4_native::{NativeCache, forward_step, load_config, load_model};
 
     const GROUP: i32 = 32;
     let source = load_shard(&fixture_path("llama4_native_weights.safetensors"));
@@ -394,7 +394,7 @@ fn native_llama4_runs_an_mlx_quantized_checkpoint() {
     let reference = load_shard(&fixture_path("llama4_native_reference.safetensors"));
     let ids = ref_tensor(&reference, "input_ids").clone();
     let t = ids.dim(1);
-    let run = |weights: &pmetal_runtime::llama4_native::NativeWeights, chunks: &[i32]| {
+    let run = |weights: &pmetal_native_models::llama4_native::NativeWeights, chunks: &[i32]| {
         let mut cache = NativeCache::new_empty(weights);
         let mut start = 0;
         let mut logits = Vec::new();

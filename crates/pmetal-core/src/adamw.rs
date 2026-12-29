@@ -77,14 +77,47 @@ pub fn adamw_update(w: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], s: &
     assert_eq!(n, m.len(), "first moment length");
     assert_eq!(n, v.len(), "second moment length");
 
-    for i in 0..n {
-        let gi = g[i];
-        let mi = m[i] + s.one_minus_beta1 * (gi - m[i]);
-        let vi = v[i] * s.beta2 + gi * gi * s.one_minus_beta2;
-        m[i] = mi;
-        v[i] = vi;
-        let denom = vi.sqrt() / s.bias_correction2_sqrt + s.eps;
-        w[i] = w[i] * s.decay - mi / denom * s.step_size;
+    let decay = s.decay;
+    let one_minus_beta1 = s.one_minus_beta1;
+    let beta2 = s.beta2;
+    let one_minus_beta2 = s.one_minus_beta2;
+    let step_size = s.step_size;
+    let inv_bc2_sqrt = s.bias_correction2_sqrt;
+    let eps = s.eps;
+
+    // Fixed-width chunked loop encourages SIMD auto-vectorization while
+    // keeping the exact per-element IEEE f32 operation order matching the
+    // fused Metal AdamW kernel.
+    const LANES: usize = 8;
+    let (w_chunks, w_rem) = w.as_chunks_mut::<LANES>();
+    let (g_chunks, g_rem) = g.as_chunks::<LANES>();
+    let (m_chunks, m_rem) = m.as_chunks_mut::<LANES>();
+    let (v_chunks, v_rem) = v.as_chunks_mut::<LANES>();
+    for (((wc, gc), mc), vc) in w_chunks
+        .iter_mut()
+        .zip(g_chunks.iter())
+        .zip(m_chunks.iter_mut())
+        .zip(v_chunks.iter_mut())
+    {
+        for k in 0..LANES {
+            let gi = gc[k];
+            let mi = mc[k] + one_minus_beta1 * (gi - mc[k]);
+            let vi = vc[k] * beta2 + gi * gi * one_minus_beta2;
+            mc[k] = mi;
+            vc[k] = vi;
+            let denom = vi.sqrt() / inv_bc2_sqrt + eps;
+            wc[k] = wc[k] * decay - mi / denom * step_size;
+        }
+    }
+
+    for i in 0..w_rem.len() {
+        let gi = g_rem[i];
+        let mi = m_rem[i] + one_minus_beta1 * (gi - m_rem[i]);
+        let vi = v_rem[i] * beta2 + gi * gi * one_minus_beta2;
+        m_rem[i] = mi;
+        v_rem[i] = vi;
+        let denom = vi.sqrt() / inv_bc2_sqrt + eps;
+        w_rem[i] = w_rem[i] * decay - mi / denom * step_size;
     }
 }
 

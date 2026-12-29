@@ -54,12 +54,17 @@
 //!
 //! # Scope
 //!
-//! Standard (non-quantized, non-sliding) caches only. TurboQuant, quantized
-//! and sliding-window requests stay on the per-slot path.
+//! Uniform full-history caches (`Standard`, `Quantized`,
+//! `AsymmetricQuantized`, and `TurboQuant`). Sliding-window and
+//! heterogeneous-shape caches stay on the per-slot path.
 
 use pmetal_runtime::compat::{Array, Dtype, Exception, ops};
+use pmetal_runtime::decode::quantized_sdpa_kv_with_mask;
+use pmetal_runtime::native_common::kv_cache::QuantizedTuple;
 
-use super::{KVCache, KVCacheConfig};
+use super::affine;
+use super::fused_turbo::BatchedTurboLayer;
+use super::{CacheMode, KVCache, KVCacheConfig, turboquant_row_bytes};
 
 /// Rows are allocated this many at a time.
 pub const ROW_STEP: usize = 4;
@@ -105,6 +110,283 @@ pub struct TwoSegmentBatchedKv {
     pub query_offsets: Array,
 }
 
+struct BatchedAffineSide {
+    bits: u8,
+    tuple: Option<QuantizedTuple>,
+}
+
+impl std::fmt::Debug for BatchedAffineSide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchedAffineSide")
+            .field("bits", &self.bits)
+            .field("allocated", &self.tuple.is_some())
+            .finish()
+    }
+}
+
+impl BatchedAffineSide {
+    fn new(bits: u8) -> Self {
+        Self { bits, tuple: None }
+    }
+
+    fn nbytes(&self) -> usize {
+        self.tuple.as_ref().map_or(0, |t| {
+            t.packed.nbytes() + t.scales.nbytes() + t.biases.nbytes()
+        })
+    }
+
+    fn clear(&mut self) {
+        self.tuple = None;
+    }
+
+    fn fit(
+        &mut self,
+        rows: usize,
+        capacity: usize,
+        heads: i32,
+        dim: i32,
+        group_size: usize,
+        scale_dtype: i32,
+    ) {
+        let rows_i = rows as i32;
+        let cap_i = capacity as i32;
+        let words = affine::packed_words(dim as usize, self.bits) as i32;
+        let groups = (dim as usize / group_size) as i32;
+        let target_packed = [rows_i, heads, cap_i, words];
+        let target_meta = [rows_i, heads, cap_i, groups];
+        match self.tuple.take() {
+            None => {
+                let s_dt = Dtype::from_raw(scale_dtype);
+                self.tuple = Some(QuantizedTuple {
+                    packed: ops::zeros(&target_packed, Dtype::Uint32),
+                    scales: ops::zeros(&target_meta, s_dt),
+                    biases: ops::zeros(&target_meta, s_dt),
+                });
+            }
+            Some(mut t) => {
+                let have_r = t.packed.dim(0);
+                let have_c = t.packed.dim(2);
+                let s_dt = Dtype::from_raw(t.scales.dtype_raw());
+                if have_c < cap_i {
+                    let extra_c = cap_i - have_c;
+                    let pp = ops::zeros(&[have_r, heads, extra_c, words], Dtype::Uint32);
+                    let sp = ops::zeros(&[have_r, heads, extra_c, groups], s_dt);
+                    let bp = ops::zeros(&[have_r, heads, extra_c, groups], s_dt);
+                    t.packed = ops::concatenate_axis(&[&t.packed, &pp], 2);
+                    t.scales = ops::concatenate_axis(&[&t.scales, &sp], 2);
+                    t.biases = ops::concatenate_axis(&[&t.biases, &bp], 2);
+                }
+                if have_r < rows_i {
+                    let extra_r = rows_i - have_r;
+                    let pp = ops::zeros(&[extra_r, heads, cap_i, words], Dtype::Uint32);
+                    let sp = ops::zeros(&[extra_r, heads, cap_i, groups], s_dt);
+                    let bp = ops::zeros(&[extra_r, heads, cap_i, groups], s_dt);
+                    t.packed = ops::concatenate_axis(&[&t.packed, &pp], 0);
+                    t.scales = ops::concatenate_axis(&[&t.scales, &sp], 0);
+                    t.biases = ops::concatenate_axis(&[&t.biases, &bp], 0);
+                }
+                self.tuple = Some(t);
+            }
+        }
+    }
+
+    fn write_slot_slice(
+        &mut self,
+        slot: i32,
+        heads: i32,
+        at: i32,
+        packed: &Array,
+        scales: &Array,
+        biases: &Array,
+    ) {
+        let len = packed.dim(2);
+        let t = self.tuple.as_mut().expect("affine side fitted");
+        let s_dt = t.scales.dtype_raw();
+        let scales = if scales.dtype_raw() == s_dt {
+            scales.clone()
+        } else {
+            scales.as_dtype(s_dt)
+        };
+        let biases = if biases.dtype_raw() == s_dt {
+            biases.clone()
+        } else {
+            biases.as_dtype(s_dt)
+        };
+        t.packed = t.packed.slice_set(
+            packed,
+            &[slot, 0, at, 0],
+            &[slot + 1, heads, at + len, packed.dim(3)],
+        );
+        t.scales = t.scales.slice_set(
+            &scales,
+            &[slot, 0, at, 0],
+            &[slot + 1, heads, at + len, scales.dim(3)],
+        );
+        t.biases = t.biases.slice_set(
+            &biases,
+            &[slot, 0, at, 0],
+            &[slot + 1, heads, at + len, biases.dim(3)],
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_active(
+        &mut self,
+        rows: usize,
+        heads: i32,
+        active_indices: &[usize],
+        positions: &[i32],
+        has_full_inactive: bool,
+        in_order: bool,
+        source: Option<&Array>,
+        packed: &Array,
+        scales: &Array,
+        biases: &Array,
+    ) {
+        let n_active = active_indices.len();
+        if n_active == 1 {
+            self.write_slot_slice(
+                active_indices[0] as i32,
+                heads,
+                positions[active_indices[0]],
+                packed,
+                scales,
+                biases,
+            );
+            return;
+        }
+        if has_full_inactive {
+            let pw = packed.dim(3);
+            let gw = scales.dim(3);
+            for (n, &slot_idx) in active_indices.iter().enumerate() {
+                let n_i = n as i32;
+                let p_row = packed.slice(&[n_i, 0, 0, 0], &[n_i + 1, heads, 1, pw]);
+                let s_row = scales.slice(&[n_i, 0, 0, 0], &[n_i + 1, heads, 1, gw]);
+                let b_row = biases.slice(&[n_i, 0, 0, 0], &[n_i + 1, heads, 1, gw]);
+                self.write_slot_slice(
+                    slot_idx as i32,
+                    heads,
+                    positions[slot_idx],
+                    &p_row,
+                    &s_row,
+                    &b_row,
+                );
+            }
+            return;
+        }
+
+        let t = self.tuple.as_mut().expect("affine side fitted");
+        let s_dt = t.scales.dtype_raw();
+        let spread = |new: &Array, last: i32, dtype: Dtype| -> Array {
+            let new = new.as_dtype(dtype.as_i32());
+            let Some(src) = source else { return new };
+            if in_order || n_active == rows {
+                return new.take_axis(src, 0);
+            }
+            let zero_row = ops::zeros(&[1, heads, 1, last], dtype);
+            ops::concatenate_axis(&[&new, &zero_row], 0).take_axis(src, 0)
+        };
+        let at = Array::from_i32_slice_shaped(positions, &[rows as i32, 1, 1, 1]).broadcast_to(&[
+            rows as i32,
+            heads,
+            1,
+            1,
+        ]);
+        let pw = packed.dim(3);
+        let gw = scales.dim(3);
+        let p_rows = spread(packed, pw, Dtype::Uint32);
+        let s_rows = spread(scales, gw, Dtype::from_raw(s_dt));
+        let b_rows = spread(biases, gw, Dtype::from_raw(s_dt));
+        t.packed =
+            t.packed
+                .put_along_axis_op(&at.broadcast_to(&[rows as i32, heads, 1, pw]), &p_rows, 2);
+        t.scales =
+            t.scales
+                .put_along_axis_op(&at.broadcast_to(&[rows as i32, heads, 1, gw]), &s_rows, 2);
+        t.biases =
+            t.biases
+                .put_along_axis_op(&at.broadcast_to(&[rows as i32, heads, 1, gw]), &b_rows, 2);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_active(
+        &self,
+        rows: i32,
+        heads: i32,
+        first: i32,
+        n_active: i32,
+        gather: Option<&Array>,
+        from: i32,
+        to: i32,
+    ) -> (Array, Array, Array) {
+        let t = self.tuple.as_ref().expect("affine side fitted");
+        let cut = |buf: &Array| -> Array {
+            let w = buf.dim(3);
+            if let Some(idx) = gather {
+                buf.slice(&[0, 0, from, 0], &[rows, heads, to, w])
+                    .take_axis(idx, 0)
+            } else {
+                buf.slice(&[first, 0, from, 0], &[first + n_active, heads, to, w])
+            }
+        };
+        (cut(&t.packed), cut(&t.scales), cut(&t.biases))
+    }
+}
+
+#[derive(Debug)]
+struct BatchedAffineLayer {
+    keys: BatchedAffineSide,
+    values: BatchedAffineSide,
+}
+
+impl BatchedAffineLayer {
+    fn new(key_bits: u8, value_bits: u8) -> Self {
+        Self {
+            keys: BatchedAffineSide::new(key_bits),
+            values: BatchedAffineSide::new(value_bits),
+        }
+    }
+
+    fn nbytes(&self) -> usize {
+        self.keys.nbytes() + self.values.nbytes()
+    }
+
+    fn clear(&mut self) {
+        self.keys.clear();
+        self.values.clear();
+    }
+}
+
+#[derive(Debug)]
+enum FusedStorage {
+    Dense {
+        /// Shared prefix ID when all active slots share one frozen prefix.
+        shared_prefix_id: Option<u64>,
+        /// Shared prefix token length (`0` when contiguous).
+        shared_prefix_len: usize,
+        /// Per-layer immutable shared prefix keys `[1, heads, prefix_len, head_dim]`.
+        prefix_keys: Vec<Option<Array>>,
+        /// Per-layer immutable shared prefix values `[1, heads, prefix_len, value_head_dim]`.
+        prefix_values: Vec<Option<Array>>,
+        /// Tracks whether each slot holds tokens backed by `shared_prefix_id`.
+        slot_has_shared_prefix: Vec<bool>,
+        /// Per-layer K buffer: `[rows, num_kv_heads, capacity, head_dim]`, once
+        /// the layer is first written.
+        layer_keys: Vec<Option<Array>>,
+        /// Per-layer V buffer: `[rows, num_kv_heads, capacity, value_head_dim]`.
+        layer_values: Vec<Option<Array>>,
+    },
+    Affine {
+        key_bits: u8,
+        value_bits: u8,
+        group_size: usize,
+        layers: Vec<BatchedAffineLayer>,
+    },
+    TurboQuant {
+        layers: Vec<BatchedTurboLayer>,
+    },
+}
+
 /// Fused per-layer batched KV cache.
 ///
 /// Offsets are `[num_layers][max_slots]` — each layer tracks its own
@@ -121,21 +403,7 @@ pub struct FusedBatchKVCache {
     /// Positions per row every layer's buffers have, or will have when next
     /// touched.
     capacity: usize,
-    /// Shared prefix ID when all active slots share one frozen prefix.
-    shared_prefix_id: Option<u64>,
-    /// Shared prefix token length (`0` when contiguous).
-    shared_prefix_len: usize,
-    /// Per-layer immutable shared prefix keys `[1, heads, prefix_len, head_dim]`.
-    prefix_keys: Vec<Option<Array>>,
-    /// Per-layer immutable shared prefix values `[1, heads, prefix_len, value_head_dim]`.
-    prefix_values: Vec<Option<Array>>,
-    /// Tracks whether each slot holds tokens backed by `shared_prefix_id`.
-    slot_has_shared_prefix: Vec<bool>,
-    /// Per-layer K buffer: `[rows, num_kv_heads, capacity, head_dim]`, once
-    /// the layer is first written.
-    layer_keys: Vec<Option<Array>>,
-    /// Per-layer V buffer: `[rows, num_kv_heads, capacity, value_head_dim]`.
-    layer_values: Vec<Option<Array>>,
+    storage: FusedStorage,
     /// Per-layer per-slot offsets: `offsets[layer_idx][batch_idx]`.
     offsets: Vec<Vec<usize>>,
     padding_mask: Option<PerStep>,
@@ -150,13 +418,13 @@ impl FusedBatchKVCache {
     /// Create an empty fused batched cache for up to `max_slots` requests.
     /// Nothing is allocated until requests arrive.
     ///
-    /// Only `CacheMode::Standard` is supported; other modes return an
-    /// `Exception`. Callers that need quantized or sliding caches must
-    /// fall back to the per-slot path.
+    /// Supports uniform full-history `Standard`, `Quantized`,
+    /// `AsymmetricQuantized`, and `TurboQuant` configurations (see
+    /// [`KVCacheConfig::supports_fused_batch`]).
     pub fn new(config: KVCacheConfig, max_slots: usize) -> Result<Self, Exception> {
-        if !config.is_full_dense() {
+        if !config.supports_fused_batch() {
             return Err(Exception::custom(format!(
-                "FusedBatchKVCache only supports CacheMode::Standard, got {:?}",
+                "FusedBatchKVCache does not support {:?} with per-layer windows or shapes",
                 config.mode,
             )));
         }
@@ -165,19 +433,82 @@ impl FusedBatchKVCache {
                 "FusedBatchKVCache::new: max_slots must be >= 1",
             ));
         }
+        let storage = match config.mode {
+            CacheMode::Standard => FusedStorage::Dense {
+                shared_prefix_id: None,
+                shared_prefix_len: 0,
+                prefix_keys: (0..config.num_layers).map(|_| None).collect(),
+                prefix_values: (0..config.num_layers).map(|_| None).collect(),
+                slot_has_shared_prefix: vec![false; max_slots],
+                layer_keys: (0..config.num_layers).map(|_| None).collect(),
+                layer_values: (0..config.num_layers).map(|_| None).collect(),
+            },
+            CacheMode::Quantized { bits, group_size } => {
+                validate_affine_config(&config, bits, bits, group_size)?;
+                FusedStorage::Affine {
+                    key_bits: bits,
+                    value_bits: bits,
+                    group_size,
+                    layers: (0..config.num_layers)
+                        .map(|_| BatchedAffineLayer::new(bits, bits))
+                        .collect(),
+                }
+            }
+            CacheMode::AsymmetricQuantized {
+                key_bits,
+                value_bits,
+                group_size,
+            } => {
+                validate_affine_config(&config, key_bits, value_bits, group_size)?;
+                FusedStorage::Affine {
+                    key_bits,
+                    value_bits,
+                    group_size,
+                    layers: (0..config.num_layers)
+                        .map(|_| BatchedAffineLayer::new(key_bits, value_bits))
+                        .collect(),
+                }
+            }
+            CacheMode::TurboQuant { config: tq } => {
+                if tq.is_mixed() {
+                    pmetal_runtime::turboquant::MixedTurboQuantState::new(
+                        config.head_dim,
+                        config.value_head_dim,
+                        tq,
+                    )
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                } else {
+                    tq.validate()
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                }
+                FusedStorage::TurboQuant {
+                    layers: (0..config.num_layers)
+                        .map(|_| {
+                            BatchedTurboLayer::new(
+                                tq,
+                                config.num_kv_heads,
+                                config.head_dim,
+                                config.value_head_dim,
+                                config.dtype,
+                                max_slots,
+                            )
+                        })
+                        .collect(),
+                }
+            }
+            other => {
+                return Err(Exception::custom(format!(
+                    "FusedBatchKVCache does not support {other:?}"
+                )));
+            }
+        };
         let offsets = (0..config.num_layers).map(|_| vec![0; max_slots]).collect();
         Ok(Self {
-            shared_prefix_id: None,
-            shared_prefix_len: 0,
-            prefix_keys: (0..config.num_layers).map(|_| None).collect(),
-            prefix_values: (0..config.num_layers).map(|_| None).collect(),
-            slot_has_shared_prefix: vec![false; max_slots],
-            layer_keys: (0..config.num_layers).map(|_| None).collect(),
-            layer_values: (0..config.num_layers).map(|_| None).collect(),
             config,
             max_slots,
             rows: 0,
             capacity: 0,
+            storage,
             offsets,
             padding_mask: None,
             positions: None,
@@ -205,34 +536,61 @@ impl FusedBatchKVCache {
     }
 
     /// Bytes of K/V the cache holds now (shared prefix counted once plus
-    /// private tails across rows).
+    /// private tails across rows; actual allocated device bytes for affine and
+    /// TurboQuant stores).
     pub fn memory_usage(&self) -> usize {
-        let shared_bytes: usize = self
-            .prefix_keys
-            .iter()
-            .flatten()
-            .map(Array::nbytes)
-            .sum::<usize>()
-            + self
-                .prefix_values
-                .iter()
-                .flatten()
-                .map(Array::nbytes)
-                .sum::<usize>();
-        shared_bytes + Self::bytes_for(&self.config, self.rows, self.capacity)
+        match &self.storage {
+            FusedStorage::Dense {
+                prefix_keys,
+                prefix_values,
+                ..
+            } => {
+                let shared_bytes: usize = prefix_keys
+                    .iter()
+                    .flatten()
+                    .map(Array::nbytes)
+                    .sum::<usize>()
+                    + prefix_values
+                        .iter()
+                        .flatten()
+                        .map(Array::nbytes)
+                        .sum::<usize>();
+                shared_bytes + Self::bytes_for(&self.config, self.rows, self.capacity)
+            }
+            FusedStorage::Affine { layers, .. } => {
+                layers.iter().map(BatchedAffineLayer::nbytes).sum()
+            }
+            FusedStorage::TurboQuant { layers } => {
+                layers.iter().map(BatchedTurboLayer::nbytes).sum()
+            }
+        }
     }
 
     /// Whether the batch is currently backed by a single immutable shared prefix
     /// with per-slot private tails.
     pub fn has_shared_prefix(&self) -> bool {
-        self.shared_prefix_id.is_some() && self.shared_prefix_len > 0
+        matches!(
+            &self.storage,
+            FusedStorage::Dense {
+                shared_prefix_id: Some(_),
+                shared_prefix_len,
+                ..
+            } if *shared_prefix_len > 0
+        )
     }
 
     fn is_slot_occupied(&self, batch_idx: usize) -> bool {
-        self.slot_has_shared_prefix
-            .get(batch_idx)
-            .copied()
-            .unwrap_or(false)
+        let has_prefix = match &self.storage {
+            FusedStorage::Dense {
+                slot_has_shared_prefix,
+                ..
+            } => slot_has_shared_prefix
+                .get(batch_idx)
+                .copied()
+                .unwrap_or(false),
+            _ => false,
+        };
+        has_prefix
             || self
                 .offsets
                 .iter()
@@ -246,10 +604,43 @@ impl FusedBatchKVCache {
             Dtype::Float32 => 4,
             _ => 2,
         };
-        let per_position = config.num_layers
-            * config.num_kv_heads
-            * (config.head_dim + config.value_head_dim)
-            * scalar;
+        let affine_row = |dim: usize, bits: u8, group_size: usize| {
+            let g = group_size.max(1);
+            4 * affine::packed_words(dim, bits) + 2 * scalar * dim.div_ceil(g)
+        };
+        let per_position = match config.mode {
+            CacheMode::Quantized { bits, group_size } => {
+                config.num_layers
+                    * config.num_kv_heads
+                    * (affine_row(config.head_dim, bits, group_size)
+                        + affine_row(config.value_head_dim, bits, group_size))
+            }
+            CacheMode::AsymmetricQuantized {
+                key_bits,
+                value_bits,
+                group_size,
+            } => {
+                config.num_layers
+                    * config.num_kv_heads
+                    * (affine_row(config.head_dim, key_bits, group_size)
+                        + affine_row(config.value_head_dim, value_bits, group_size))
+            }
+            CacheMode::TurboQuant { config: tq } => {
+                let dense_row = (config.head_dim + config.value_head_dim) * scalar;
+                let dense_tokens = (tq.sink_tokens + tq.recent_window.unwrap_or(0)).min(capacity);
+                let packed_row = turboquant_row_bytes(tq.keys, config.head_dim)
+                    + turboquant_row_bytes(tq.values, config.value_head_dim);
+                let per_head =
+                    dense_tokens * dense_row + capacity.saturating_sub(dense_tokens) * packed_row;
+                return rows * config.num_layers * config.num_kv_heads * per_head;
+            }
+            _ => {
+                config.num_layers
+                    * config.num_kv_heads
+                    * (config.head_dim + config.value_head_dim)
+                    * scalar
+            }
+        };
         rows * capacity * per_position
     }
 
@@ -328,14 +719,36 @@ impl FusedBatchKVCache {
                 *off = 0;
             }
         }
-        if let Some(flag) = self.slot_has_shared_prefix.get_mut(batch_idx) {
-            *flag = false;
-        }
-        if !(0..self.max_slots).any(|idx| self.is_slot_occupied(idx)) {
-            self.shared_prefix_id = None;
-            self.shared_prefix_len = 0;
-            self.prefix_keys.iter_mut().for_each(|p| *p = None);
-            self.prefix_values.iter_mut().for_each(|p| *p = None);
+        match &mut self.storage {
+            FusedStorage::Dense {
+                shared_prefix_id,
+                shared_prefix_len,
+                prefix_keys,
+                prefix_values,
+                slot_has_shared_prefix,
+                ..
+            } => {
+                if let Some(flag) = slot_has_shared_prefix.get_mut(batch_idx) {
+                    *flag = false;
+                }
+                let any_occupied = slot_has_shared_prefix.iter().any(|&f| f)
+                    || self
+                        .offsets
+                        .iter()
+                        .any(|layer| layer.iter().any(|&o| o > 0));
+                if !any_occupied {
+                    *shared_prefix_id = None;
+                    *shared_prefix_len = 0;
+                    prefix_keys.iter_mut().for_each(|p| *p = None);
+                    prefix_values.iter_mut().for_each(|p| *p = None);
+                }
+            }
+            FusedStorage::Affine { .. } => {}
+            FusedStorage::TurboQuant { layers } => {
+                for layer in layers.iter_mut() {
+                    layer.release_slot(batch_idx);
+                }
+            }
         }
         self.padding_mask = None;
         self.positions = None;
@@ -347,13 +760,35 @@ impl FusedBatchKVCache {
         if self.offsets.iter().flatten().any(|&o| o > 0) {
             return false;
         }
-        self.layer_keys.iter_mut().for_each(|b| *b = None);
-        self.layer_values.iter_mut().for_each(|b| *b = None);
-        self.prefix_keys.iter_mut().for_each(|b| *b = None);
-        self.prefix_values.iter_mut().for_each(|b| *b = None);
-        self.shared_prefix_id = None;
-        self.shared_prefix_len = 0;
-        self.slot_has_shared_prefix.fill(false);
+        match &mut self.storage {
+            FusedStorage::Dense {
+                shared_prefix_id,
+                shared_prefix_len,
+                prefix_keys,
+                prefix_values,
+                slot_has_shared_prefix,
+                layer_keys,
+                layer_values,
+            } => {
+                layer_keys.iter_mut().for_each(|b| *b = None);
+                layer_values.iter_mut().for_each(|b| *b = None);
+                prefix_keys.iter_mut().for_each(|b| *b = None);
+                prefix_values.iter_mut().for_each(|b| *b = None);
+                *shared_prefix_id = None;
+                *shared_prefix_len = 0;
+                slot_has_shared_prefix.fill(false);
+            }
+            FusedStorage::Affine { layers, .. } => {
+                for layer in layers.iter_mut() {
+                    layer.clear();
+                }
+            }
+            FusedStorage::TurboQuant { layers } => {
+                for layer in layers.iter_mut() {
+                    layer.clear();
+                }
+            }
+        }
         self.rows = 0;
         self.capacity = 0;
         self.padding_mask = None;
@@ -361,16 +796,24 @@ impl FusedBatchKVCache {
         true
     }
 
-    /// Bring layer `layer_idx`'s buffers to the cache's current `rows` and
+    /// Bring layer `layer_idx`'s dense buffers to the cache's current `rows` and
     /// `capacity`, allocating them on first use and growing them since.
     fn fit_layer(&mut self, layer_idx: usize) {
         let heads = self.config.num_kv_heads as i32;
         let (rows, capacity) = (self.rows as i32, self.capacity as i32);
         let dtype = self.config.dtype;
+        let FusedStorage::Dense {
+            layer_keys,
+            layer_values,
+            ..
+        } = &mut self.storage
+        else {
+            unreachable!("fit_layer only called for Dense storage");
+        };
         for (slot, dim) in [
-            (&mut self.layer_keys[layer_idx], self.config.head_dim as i32),
+            (&mut layer_keys[layer_idx], self.config.head_dim as i32),
             (
-                &mut self.layer_values[layer_idx],
+                &mut layer_values[layer_idx],
                 self.config.value_head_dim as i32,
             ),
         ] {
@@ -398,30 +841,48 @@ impl FusedBatchKVCache {
     /// Materialize any frozen shared prefix into contiguous per-row buffers so a
     /// heterogeneous request can share the batch.
     fn materialize_shared_prefix(&mut self) -> Result<(), Exception> {
-        if !self.has_shared_prefix() {
-            return Ok(());
-        }
-        let plen = self.shared_prefix_len;
+        let (plen, old_cap, rows, new_cap) = match &self.storage {
+            FusedStorage::Dense {
+                shared_prefix_id: Some(_),
+                shared_prefix_len,
+                ..
+            } if *shared_prefix_len > 0 => {
+                let plen = *shared_prefix_len;
+                let max_total = self.offsets.iter().flatten().copied().max().unwrap_or(plen);
+                let new_cap =
+                    round_up((max_total + 1).max(plen), CAPACITY_STEP).min(self.config.max_seq_len);
+                (plen, self.capacity, self.rows.max(1), new_cap)
+            }
+            _ => return Ok(()),
+        };
         let plen_i = plen as i32;
         let heads = self.config.num_kv_heads as i32;
         let (dk, dv) = (
             self.config.head_dim as i32,
             self.config.value_head_dim as i32,
         );
-        let max_total = self.offsets.iter().flatten().copied().max().unwrap_or(plen);
-        let old_cap = self.capacity;
-        let rows = self.rows.max(1);
         self.rows = rows;
-        let new_cap =
-            round_up((max_total + 1).max(plen), CAPACITY_STEP).min(self.config.max_seq_len);
         self.capacity = new_cap;
         let dtype = self.config.dtype;
 
+        let FusedStorage::Dense {
+            shared_prefix_id,
+            shared_prefix_len,
+            prefix_keys,
+            prefix_values,
+            slot_has_shared_prefix,
+            layer_keys,
+            layer_values,
+        } = &mut self.storage
+        else {
+            unreachable!("checked Dense above");
+        };
+
         for layer in 0..self.config.num_layers {
-            let pk = self.prefix_keys[layer].take();
-            let pv = self.prefix_values[layer].take();
-            let old_k = self.layer_keys[layer].take();
-            let old_v = self.layer_values[layer].take();
+            let pk = prefix_keys[layer].take();
+            let pv = prefix_values[layer].take();
+            let old_k = layer_keys[layer].take();
+            let old_v = layer_values[layer].take();
 
             let rebuild = |pref: Option<Array>, tail: Option<Array>, dim: i32| -> Option<Array> {
                 let pref = pref?;
@@ -454,13 +915,13 @@ impl FusedBatchKVCache {
                 Some(buf)
             };
 
-            self.layer_keys[layer] = rebuild(pk, old_k, dk);
-            self.layer_values[layer] = rebuild(pv, old_v, dv);
+            layer_keys[layer] = rebuild(pk, old_k, dk);
+            layer_values[layer] = rebuild(pv, old_v, dv);
         }
 
-        self.shared_prefix_id = None;
-        self.shared_prefix_len = 0;
-        self.slot_has_shared_prefix.fill(false);
+        *shared_prefix_id = None;
+        *shared_prefix_len = 0;
+        slot_has_shared_prefix.fill(false);
         self.padding_mask = None;
         self.positions = None;
         Ok(())
@@ -470,26 +931,201 @@ impl FusedBatchKVCache {
     /// prefix restored from the prefix cache) into row `batch_idx`, which
     /// then decodes on from it.
     ///
-    /// When all occupied slots share the same frozen prefix from `PrefixCache`,
-    /// the shared prefix segment is attached read-only with zero duplication and
-    /// only the private tail is written into `batch_idx`.
+    /// - For `Standard`, dense K/V are copied directly (or attached via
+    ///   zero-copy two-segment shared prefix when all active slots share it).
+    /// - For `Quantized` / `AsymmetricQuantized`, packed K/V tuples are read
+    ///   zero-copy via `export_active()` (no dequant/requant).
+    /// - For `TurboQuant`, cold packed stores, dense sink+ring stores, key
+    ///   frames, and (for mixed presets) channel-order permutations are copied
+    ///   zero-copy from the runtime snapshot.
     ///
     /// # Errors
-    /// When the cache is not a plain dense one, holds no tokens, or holds no
-    /// room for the next token; or `batch_idx` is out of range.
+    /// When the source mode or geometry does not match, holds no tokens, or
+    /// holds no room for the next token; or `batch_idx` is out of range.
     pub fn load_slot(&mut self, batch_idx: usize, source: &KVCache) -> Result<(), Exception> {
-        if !source.config().is_full_dense() {
-            return Err(Exception::custom(format!(
-                "FusedBatchKVCache::load_slot: a {:?} cache cannot be loaded into the fused one",
-                source.config().mode,
-            )));
-        }
         if batch_idx >= self.max_slots {
             return Err(Exception::custom(format!(
                 "FusedBatchKVCache: batch_idx {} out of range (max_slots {})",
                 batch_idx, self.max_slots,
             )));
         }
+        if !source.config().supports_fused_batch() || source.config().mode != self.config.mode {
+            return Err(Exception::custom(format!(
+                "FusedBatchKVCache::load_slot: cannot load {:?} cache into {:?}",
+                source.config().mode,
+                self.config.mode,
+            )));
+        }
+        if source.config().num_layers < self.config.num_layers
+            || source.config().num_kv_heads != self.config.num_kv_heads
+            || source.config().head_dim != self.config.head_dim
+            || source.config().value_head_dim != self.config.value_head_dim
+        {
+            return Err(Exception::custom(
+                "FusedBatchKVCache::load_slot: source geometry does not match fused cache",
+            ));
+        }
+
+        match &self.storage {
+            FusedStorage::Dense { .. } => self.load_dense_slot(batch_idx, source),
+            FusedStorage::Affine { .. } => self.load_affine_slot(batch_idx, source),
+            FusedStorage::TurboQuant { .. } => self.load_turbo_slot(batch_idx, source),
+        }
+    }
+
+    fn load_affine_slot(&mut self, batch_idx: usize, source: &KVCache) -> Result<(), Exception> {
+        let heads = self.config.num_kv_heads as i32;
+        let (dk, dv) = (self.config.head_dim, self.config.value_head_dim);
+        let (key_bits, value_bits, group_size) = match &self.storage {
+            FusedStorage::Affine {
+                key_bits,
+                value_bits,
+                group_size,
+                ..
+            } => (*key_bits, *value_bits, *group_size),
+            _ => unreachable!("load_affine_slot called on non-Affine storage"),
+        };
+        let mut exported = Vec::with_capacity(self.config.num_layers);
+        for layer in 0..self.config.num_layers {
+            let src_layer = source.quantized_layer(layer).ok_or_else(|| {
+                Exception::custom(format!(
+                    "FusedBatchKVCache::load_slot: source layer {layer} is not affine-quantized"
+                ))
+            })?;
+            let (pairs, offset, _dtype_raw) = src_layer.export_active().ok_or_else(|| {
+                Exception::custom(format!(
+                    "FusedBatchKVCache::load_slot: layer {layer} of the source holds no tokens"
+                ))
+            })?;
+            if offset + 1 > self.config.max_seq_len {
+                return Err(Exception::custom(format!(
+                    "FusedBatchKVCache: {} positions exceed max_seq_len {}",
+                    offset + 1,
+                    self.config.max_seq_len,
+                )));
+            }
+            let kp = &pairs[0].1;
+            let ks = &pairs[1].1;
+            let vp = &pairs[3].1;
+            let expected_kw = affine::packed_words(dk, key_bits) as i32;
+            let expected_vw = affine::packed_words(dv, value_bits) as i32;
+            if kp.shape() != [1, heads, offset as i32, expected_kw]
+                || vp.shape() != [1, heads, offset as i32, expected_vw]
+            {
+                return Err(Exception::custom(format!(
+                    "FusedBatchKVCache::load_slot: affine layer {layer} shape mismatch kp={:?} vp={:?}",
+                    kp.shape(),
+                    vp.shape(),
+                )));
+            }
+            let scale_dtype = ks.dtype_raw();
+            exported.push((pairs, offset, scale_dtype));
+        }
+
+        let longest = exported.iter().map(|(_, off, _)| *off).max().unwrap_or(0);
+        self.reserve_row(batch_idx)?;
+        self.reserve_positions(longest + 1)?;
+        let rows = self.rows;
+        let capacity = self.capacity;
+        let slot = batch_idx as i32;
+        let FusedStorage::Affine { layers, .. } = &mut self.storage else {
+            unreachable!("checked Affine above");
+        };
+        for (layer_idx, (pairs, offset, scale_dtype)) in exported.into_iter().enumerate() {
+            let [(_, kp), (_, ks), (_, kb), (_, vp), (_, vs), (_, vb)] = pairs;
+            let l = &mut layers[layer_idx];
+            l.keys
+                .fit(rows, capacity, heads, dk as i32, group_size, scale_dtype);
+            l.values
+                .fit(rows, capacity, heads, dv as i32, group_size, scale_dtype);
+            l.keys.write_slot_slice(slot, heads, 0, &kp, &ks, &kb);
+            l.values.write_slot_slice(slot, heads, 0, &vp, &vs, &vb);
+            self.offsets[layer_idx][batch_idx] = offset;
+        }
+        self.padding_mask = None;
+        self.positions = None;
+        Ok(())
+    }
+
+    fn load_turbo_slot(&mut self, batch_idx: usize, source: &KVCache) -> Result<(), Exception> {
+        let mut longest = 0usize;
+        let is_mixed = matches!(
+            self.config.mode,
+            CacheMode::TurboQuant { config } if config.is_mixed()
+        );
+        if is_mixed {
+            let mut snaps = Vec::with_capacity(self.config.num_layers);
+            for layer in 0..self.config.num_layers {
+                let src_layer = source.turboquant_layer(layer).ok_or_else(|| {
+                    Exception::custom(format!(
+                        "FusedBatchKVCache::load_slot: source layer {layer} is not TurboQuant"
+                    ))
+                })?;
+                let snap = src_layer.export_mixed_snapshot().ok_or_else(|| {
+                    Exception::custom(format!(
+                        "FusedBatchKVCache::load_slot: layer {layer} of the source holds no tokens"
+                    ))
+                })?;
+                if snap.offset + 1 > self.config.max_seq_len {
+                    return Err(Exception::custom(format!(
+                        "FusedBatchKVCache: {} positions exceed max_seq_len {}",
+                        snap.offset + 1,
+                        self.config.max_seq_len,
+                    )));
+                }
+                longest = longest.max(snap.offset);
+                snaps.push(snap);
+            }
+            self.reserve_row(batch_idx)?;
+            self.reserve_positions(longest + 1)?;
+            let rows = self.rows;
+            let FusedStorage::TurboQuant { layers } = &mut self.storage else {
+                unreachable!("checked TurboQuant above");
+            };
+            for (layer_idx, snap) in snaps.into_iter().enumerate() {
+                let offset = layers[layer_idx].load_mixed_slot(batch_idx, rows, snap)?;
+                self.offsets[layer_idx][batch_idx] = offset;
+            }
+        } else {
+            let mut snaps = Vec::with_capacity(self.config.num_layers);
+            for layer in 0..self.config.num_layers {
+                let src_layer = source.turboquant_layer(layer).ok_or_else(|| {
+                    Exception::custom(format!(
+                        "FusedBatchKVCache::load_slot: source layer {layer} is not TurboQuant"
+                    ))
+                })?;
+                let snap = src_layer.export_uniform_snapshot().ok_or_else(|| {
+                    Exception::custom(format!(
+                        "FusedBatchKVCache::load_slot: layer {layer} of the source holds no tokens"
+                    ))
+                })?;
+                if snap.offset + 1 > self.config.max_seq_len {
+                    return Err(Exception::custom(format!(
+                        "FusedBatchKVCache: {} positions exceed max_seq_len {}",
+                        snap.offset + 1,
+                        self.config.max_seq_len,
+                    )));
+                }
+                longest = longest.max(snap.offset);
+                snaps.push(snap);
+            }
+            self.reserve_row(batch_idx)?;
+            self.reserve_positions(longest + 1)?;
+            let rows = self.rows;
+            let FusedStorage::TurboQuant { layers } = &mut self.storage else {
+                unreachable!("checked TurboQuant above");
+            };
+            for (layer_idx, snap) in snaps.into_iter().enumerate() {
+                let offset = layers[layer_idx].load_uniform_slot(batch_idx, rows, snap)?;
+                self.offsets[layer_idx][batch_idx] = offset;
+            }
+        }
+        self.padding_mask = None;
+        self.positions = None;
+        Ok(())
+    }
+
+    fn load_dense_slot(&mut self, batch_idx: usize, source: &KVCache) -> Result<(), Exception> {
         let heads = self.config.num_kv_heads as i32;
         let (dk, dv) = (
             self.config.head_dim as i32,
@@ -503,8 +1139,17 @@ impl FusedBatchKVCache {
             && source.shared_prefix_len() > 0
         {
             let plen = source.shared_prefix_len();
-            let prefix_compatible = !other_occupied
-                || (self.shared_prefix_id == Some(pid) && self.shared_prefix_len == plen);
+            let prefix_compatible = match &self.storage {
+                FusedStorage::Dense {
+                    shared_prefix_id,
+                    shared_prefix_len,
+                    ..
+                } => {
+                    !other_occupied
+                        || (*shared_prefix_id == Some(pid) && *shared_prefix_len == plen)
+                }
+                _ => false,
+            };
             if prefix_compatible {
                 let mut two_seg_layers = Vec::with_capacity(self.config.num_layers);
                 let mut all_valid = true;
@@ -547,29 +1192,39 @@ impl FusedBatchKVCache {
                     self.reserve_positions((max_tail + 1).max(1))?;
                     let slot = batch_idx as i32;
                     for (layer, (pk, pv, tail)) in two_seg_layers.into_iter().enumerate() {
-                        if self.prefix_keys[layer].is_none() {
-                            self.prefix_keys[layer] = Some(pk);
-                        }
-                        if self.prefix_values[layer].is_none() {
-                            self.prefix_values[layer] = Some(pv);
-                        }
                         self.fit_layer(layer);
+                        let FusedStorage::Dense {
+                            prefix_keys,
+                            prefix_values,
+                            layer_keys,
+                            layer_values,
+                            ..
+                        } = &mut self.storage
+                        else {
+                            unreachable!("checked Dense above");
+                        };
+                        if prefix_keys[layer].is_none() {
+                            prefix_keys[layer] = Some(pk);
+                        }
+                        if prefix_values[layer].is_none() {
+                            prefix_values[layer] = Some(pv);
+                        }
                         if let Some((tk, tv, tlen)) = tail
                             && tlen > 0
                         {
                             let tlen_i = tlen as i32;
-                            let dtype_k = self.layer_keys[layer].as_ref().map(Array::dtype_raw);
-                            let dtype_v = self.layer_values[layer].as_ref().map(Array::dtype_raw);
+                            let dtype_k = layer_keys[layer].as_ref().map(Array::dtype_raw);
+                            let dtype_v = layer_values[layer].as_ref().map(Array::dtype_raw);
                             let tk = tk.as_dtype(dtype_k.expect("fitted"));
                             let tv = tv.as_dtype(dtype_v.expect("fitted"));
-                            let keys = self.layer_keys[layer].take().expect("fitted");
-                            let values = self.layer_values[layer].take().expect("fitted");
-                            self.layer_keys[layer] = Some(keys.slice_set(
+                            let keys = layer_keys[layer].take().expect("fitted");
+                            let values = layer_values[layer].take().expect("fitted");
+                            layer_keys[layer] = Some(keys.slice_set(
                                 &tk,
                                 &[slot, 0, 0, 0],
                                 &[slot + 1, heads, tlen_i, dk],
                             ));
-                            self.layer_values[layer] = Some(values.slice_set(
+                            layer_values[layer] = Some(values.slice_set(
                                 &tv,
                                 &[slot, 0, 0, 0],
                                 &[slot + 1, heads, tlen_i, dv],
@@ -579,9 +1234,17 @@ impl FusedBatchKVCache {
                             self.offsets[layer][batch_idx] = plen;
                         }
                     }
-                    self.shared_prefix_id = Some(pid);
-                    self.shared_prefix_len = plen;
-                    self.slot_has_shared_prefix[batch_idx] = true;
+                    if let FusedStorage::Dense {
+                        shared_prefix_id,
+                        shared_prefix_len,
+                        slot_has_shared_prefix,
+                        ..
+                    } = &mut self.storage
+                    {
+                        *shared_prefix_id = Some(pid);
+                        *shared_prefix_len = plen;
+                        slot_has_shared_prefix[batch_idx] = true;
+                    }
                     self.padding_mask = None;
                     self.positions = None;
                     return Ok(());
@@ -639,17 +1302,25 @@ impl FusedBatchKVCache {
                 self.config.head_dim as i32,
                 self.config.value_head_dim as i32,
             );
-            let dtype_k = self.layer_keys[layer].as_ref().map(Array::dtype_raw);
-            let dtype_v = self.layer_values[layer].as_ref().map(Array::dtype_raw);
+            let FusedStorage::Dense {
+                layer_keys,
+                layer_values,
+                ..
+            } = &mut self.storage
+            else {
+                unreachable!("checked Dense above");
+            };
+            let dtype_k = layer_keys[layer].as_ref().map(Array::dtype_raw);
+            let dtype_v = layer_values[layer].as_ref().map(Array::dtype_raw);
             let (k, v) = (
                 k.as_dtype(dtype_k.expect("fitted")),
                 v.as_dtype(dtype_v.expect("fitted")),
             );
-            let keys = self.layer_keys[layer].take().expect("fitted");
-            let values = self.layer_values[layer].take().expect("fitted");
-            self.layer_keys[layer] =
+            let keys = layer_keys[layer].take().expect("fitted");
+            let values = layer_values[layer].take().expect("fitted");
+            layer_keys[layer] =
                 Some(keys.slice_set(&k, &[slot, 0, 0, 0], &[slot + 1, heads, have_i, dk]));
-            self.layer_values[layer] =
+            layer_values[layer] =
                 Some(values.slice_set(&v, &[slot, 0, 0, 0], &[slot + 1, heads, have_i, dv]));
             self.offsets[layer][batch_idx] = have;
         }
@@ -726,12 +1397,22 @@ impl FusedBatchKVCache {
             return Ok(None);
         }
         let sorted = self.validate_append(layer_idx, active_indices, new_k, new_v)?;
-        let plen = self.shared_prefix_len;
+        let (plen, has_prefix_layer) = match &self.storage {
+            FusedStorage::Dense {
+                shared_prefix_len,
+                prefix_keys,
+                prefix_values,
+                ..
+            } => (
+                *shared_prefix_len,
+                prefix_keys[layer_idx].is_some() && prefix_values[layer_idx].is_some(),
+            ),
+            _ => unreachable!("checked has_shared_prefix above"),
+        };
         if active_indices
             .iter()
             .any(|&idx| self.offsets[layer_idx][idx] < plen)
-            || self.prefix_keys[layer_idx].is_none()
-            || self.prefix_values[layer_idx].is_none()
+            || !has_prefix_layer
         {
             self.materialize_shared_prefix()?;
             return Ok(None);
@@ -744,11 +1425,19 @@ impl FusedBatchKVCache {
             .iter()
             .map(|&i| (self.offsets[layer_idx][i] - plen) as i32)
             .collect();
-        let prefix_k = self.prefix_keys[layer_idx]
+        let FusedStorage::Dense {
+            prefix_keys,
+            prefix_values,
+            ..
+        } = &self.storage
+        else {
+            unreachable!("checked has_shared_prefix above");
+        };
+        let prefix_k = prefix_keys[layer_idx]
             .as_ref()
             .expect("prefix_keys present")
             .clone();
-        let prefix_v = self.prefix_values[layer_idx]
+        let prefix_v = prefix_values[layer_idx]
             .as_ref()
             .expect("prefix_values present")
             .clone();
@@ -784,6 +1473,12 @@ impl FusedBatchKVCache {
         new_k: &Array,
         new_v: &Array,
     ) -> Result<(Array, Array, Option<Array>), Exception> {
+        if !matches!(self.storage, FusedStorage::Dense { .. }) {
+            return Err(Exception::custom(
+                "FusedBatchKVCache::update_and_fetch_batched only supports CacheMode::Standard; \
+                 use attend_compressed_batched for quantized/TurboQuant caches",
+            ));
+        }
         let sorted = self.validate_append(layer_idx, active_indices, new_k, new_v)?;
         if self.has_shared_prefix() {
             self.materialize_shared_prefix()?;
@@ -804,6 +1499,252 @@ impl FusedBatchKVCache {
             Some(self.padding_mask(active_indices, &offsets, t_max as i32))
         };
         Ok((k, v, mask))
+    }
+
+    /// Append one decode token per active slot and attend `queries`
+    /// `[N_active, Hq, 1, D]` directly against the compressed cache.
+    ///
+    /// - Returns `Ok(None)` in `Standard` (dense) mode, or in `TurboQuant`
+    ///   mode when `logit_softcap` is `Some(_)` (leaving the cache untouched).
+    /// - Returns `Ok(Some(output))` `[N_active, Hq, 1, Dv]` in `Quantized`,
+    ///   `AsymmetricQuantized`, and `TurboQuant` modes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_compressed_batched(
+        &mut self,
+        layer_idx: usize,
+        active_indices: &[usize],
+        queries: &Array,
+        new_k: &Array,
+        new_v: &Array,
+        scale: f32,
+        sliding_window: Option<usize>,
+        logit_softcap: Option<f32>,
+    ) -> Result<Option<Array>, Exception> {
+        match &self.storage {
+            FusedStorage::Dense { .. } => return Ok(None),
+            FusedStorage::TurboQuant { .. } if logit_softcap.is_some() => return Ok(None),
+            _ => {}
+        }
+        let sorted = self.validate_append(layer_idx, active_indices, new_k, new_v)?;
+        let n_active = active_indices.len();
+        let heads = self.config.num_kv_heads as i32;
+        let d_k = self.config.head_dim as i32;
+        if queries.ndim() != 4
+            || queries.dim(0) != n_active as i32
+            || queries.dim(2) != 1
+            || queries.dim(3) != d_k
+            || queries.dim(1) <= 0
+            || queries.dim(1) % heads != 0
+        {
+            return Err(Exception::custom(format!(
+                "FusedBatchKVCache::attend_compressed_batched: queries {:?} do not fit \
+                 [{n_active}, {heads}*g, 1, {d_k}]",
+                queries.shape()
+            )));
+        }
+        for &idx in active_indices {
+            self.reserve_row(idx)?;
+        }
+        let deepest_active = active_indices
+            .iter()
+            .map(|&idx| self.offsets[layer_idx][idx])
+            .max()
+            .unwrap_or(0);
+        let t_max = deepest_active + 1;
+        self.reserve_positions(t_max)?;
+        let rows = self.rows;
+
+        match &mut self.storage {
+            FusedStorage::Dense { .. } => unreachable!("returned Ok(None) above"),
+            FusedStorage::Affine {
+                key_bits,
+                value_bits,
+                group_size,
+                layers,
+            } => {
+                let (key_bits, value_bits, group_size) = (*key_bits, *value_bits, *group_size);
+                let (kp, ks, kb) = new_k.quantize_weights(group_size as i32, i32::from(key_bits));
+                let (vp, vs, vb) = new_v.quantize_weights(group_size as i32, i32::from(value_bits));
+                let scale_dtype = ks.dtype_raw();
+                let d_v = self.config.value_head_dim as i32;
+                let layer = &mut layers[layer_idx];
+                layer
+                    .keys
+                    .fit(rows, self.capacity, heads, d_k, group_size, scale_dtype);
+                layer
+                    .values
+                    .fit(rows, self.capacity, heads, d_v, group_size, scale_dtype);
+
+                let position = |slot: usize| self.offsets[layer_idx][slot] as i32;
+                let has_full_inactive = n_active > 1
+                    && n_active < rows
+                    && (0..rows).any(|r| position(r) as usize >= self.capacity);
+                let in_order = sorted && n_active == rows;
+                let positions_vec = (0..rows).map(position).collect::<Vec<_>>();
+                let source = (n_active > 1 && !has_full_inactive && !in_order).then(|| {
+                    let mut source = vec![n_active as i32; rows];
+                    for (n, &slot) in active_indices.iter().enumerate() {
+                        source[slot] = n as i32;
+                    }
+                    Array::from_i32_slice(&source)
+                });
+                layer.keys.write_active(
+                    rows,
+                    heads,
+                    active_indices,
+                    &positions_vec,
+                    has_full_inactive,
+                    in_order,
+                    source.as_ref(),
+                    &kp,
+                    &ks,
+                    &kb,
+                );
+                layer.values.write_active(
+                    rows,
+                    heads,
+                    active_indices,
+                    &positions_vec,
+                    has_full_inactive,
+                    in_order,
+                    source.as_ref(),
+                    &vp,
+                    &vs,
+                    &vb,
+                );
+
+                for &idx in active_indices {
+                    self.offsets[layer_idx][idx] += 1;
+                }
+
+                let new_offsets: Vec<usize> = active_indices
+                    .iter()
+                    .map(|&i| self.offsets[layer_idx][i])
+                    .collect();
+                let (from, mask) = match sliding_window {
+                    None => {
+                        let need_mask = new_offsets.iter().any(|&o| o != t_max);
+                        let mask = if need_mask {
+                            let off_i32: Vec<i32> = new_offsets.iter().map(|&o| o as i32).collect();
+                            let offs =
+                                Array::from_i32_slice_shaped(&off_i32, &[n_active as i32, 1, 1, 1]);
+                            let pos = ops::arange_range(0, t_max as i32).reshape(&[
+                                1,
+                                1,
+                                1,
+                                t_max as i32,
+                            ]);
+                            let valid = ops::less(&pos, &offs);
+                            let q_dt = queries.dtype_raw();
+                            let zero = Array::from_f32(0.0).as_dtype(q_dt);
+                            let neg_inf = Array::from_f32(f32::NEG_INFINITY).as_dtype(q_dt);
+                            Some(ops::r#where(&valid, &zero, &neg_inf))
+                        } else {
+                            None
+                        };
+                        (0usize, mask)
+                    }
+                    Some(w) => {
+                        let w = w.max(1);
+                        let min_from = new_offsets
+                            .iter()
+                            .map(|&o| o.saturating_sub(w))
+                            .min()
+                            .unwrap_or(0);
+                        let slice_len = t_max - min_from;
+                        let uniform = new_offsets.iter().all(|&o| o == t_max);
+                        let mask = if uniform {
+                            None
+                        } else {
+                            let lo_i32: Vec<i32> = new_offsets
+                                .iter()
+                                .map(|&o| o.saturating_sub(w) as i32)
+                                .collect();
+                            let hi_i32: Vec<i32> = new_offsets.iter().map(|&o| o as i32).collect();
+                            let lo =
+                                Array::from_i32_slice_shaped(&lo_i32, &[n_active as i32, 1, 1, 1]);
+                            let hi =
+                                Array::from_i32_slice_shaped(&hi_i32, &[n_active as i32, 1, 1, 1]);
+                            let pos = ops::arange_range(min_from as i32, t_max as i32).reshape(&[
+                                1,
+                                1,
+                                1,
+                                slice_len as i32,
+                            ]);
+                            let valid = ops::logical_and(
+                                &ops::greater_equal(&pos, &lo),
+                                &ops::less(&pos, &hi),
+                            );
+                            let q_dt = queries.dtype_raw();
+                            let zero = Array::from_f32(0.0).as_dtype(q_dt);
+                            let neg_inf = Array::from_f32(f32::NEG_INFINITY).as_dtype(q_dt);
+                            Some(ops::r#where(&valid, &zero, &neg_inf))
+                        };
+                        (min_from, mask)
+                    }
+                };
+
+                let first = active_indices[0];
+                let consecutive = active_indices
+                    .iter()
+                    .enumerate()
+                    .all(|(row, &slot)| slot == first + row);
+                let gather = (!consecutive).then(|| {
+                    Array::from_i32_slice(
+                        &active_indices.iter().map(|&i| i as i32).collect::<Vec<_>>(),
+                    )
+                });
+                let (k_p, k_s, k_b) = layer.keys.fetch_active(
+                    rows as i32,
+                    heads,
+                    first as i32,
+                    n_active as i32,
+                    gather.as_ref(),
+                    from as i32,
+                    t_max as i32,
+                );
+                let (v_p, v_s, v_b) = layer.values.fetch_active(
+                    rows as i32,
+                    heads,
+                    first as i32,
+                    n_active as i32,
+                    gather.as_ref(),
+                    from as i32,
+                    t_max as i32,
+                );
+                let out = quantized_sdpa_kv_with_mask(
+                    queries,
+                    (&k_p, &k_s, &k_b),
+                    (&v_p, &v_s, &v_b),
+                    scale,
+                    1,
+                    queries.dim(1),
+                    heads,
+                    group_size as i32,
+                    i32::from(key_bits),
+                    i32::from(value_bits),
+                    None,
+                    mask.as_ref(),
+                    logit_softcap,
+                );
+                Ok(Some(out))
+            }
+            FusedStorage::TurboQuant { layers } => {
+                let out = layers[layer_idx].attend_batched(
+                    rows,
+                    active_indices,
+                    queries,
+                    new_k,
+                    new_v,
+                    scale,
+                    sliding_window,
+                )?;
+                for &idx in active_indices {
+                    self.offsets[layer_idx][idx] += 1;
+                }
+                Ok(Some(out))
+            }
+        }
     }
 
     // Reject malformed writes before materializing a shared prefix or
@@ -909,8 +1850,16 @@ impl FusedBatchKVCache {
             && n_active < rows
             && (0..rows).any(|r| position(r) as usize >= self.capacity);
         let in_order = sorted && n_active == rows;
-        let mut k_full = self.layer_keys[layer_idx].take().expect("fitted");
-        let mut v_full = self.layer_values[layer_idx].take().expect("fitted");
+        let FusedStorage::Dense {
+            layer_keys,
+            layer_values,
+            ..
+        } = &mut self.storage
+        else {
+            unreachable!("append_rows only called for Dense storage");
+        };
+        let mut k_full = layer_keys[layer_idx].take().expect("fitted");
+        let mut v_full = layer_values[layer_idx].take().expect("fitted");
         if n_active == 1 {
             // One row: a slice update in place, as a single request's cache
             // does, instead of a scatter over every row.
@@ -1000,11 +1949,50 @@ impl FusedBatchKVCache {
         };
         let k_out = rows_of(&k_full, d_k);
         let v_out = rows_of(&v_full, d_v);
-        self.layer_keys[layer_idx] = Some(k_full);
-        self.layer_values[layer_idx] = Some(v_full);
+        let FusedStorage::Dense {
+            layer_keys,
+            layer_values,
+            ..
+        } = &mut self.storage
+        else {
+            unreachable!("append_rows only called for Dense storage");
+        };
+        layer_keys[layer_idx] = Some(k_full);
+        layer_values[layer_idx] = Some(v_full);
 
         Ok((k_out, v_out, t_max))
     }
+}
+
+fn validate_affine_config(
+    config: &KVCacheConfig,
+    key_bits: u8,
+    value_bits: u8,
+    group_size: usize,
+) -> Result<(), Exception> {
+    if !affine::bits_supported(key_bits) || !affine::bits_supported(value_bits) {
+        return Err(Exception::custom(format!(
+            "FusedBatchKVCache: unsupported affine bits ({key_bits}, {value_bits}); supported {:?}",
+            affine::SUPPORTED_BITS
+        )));
+    }
+    if !affine::GROUP_SIZES.contains(&group_size) {
+        return Err(Exception::custom(format!(
+            "FusedBatchKVCache: unsupported affine group_size {group_size}; supported {:?}",
+            affine::GROUP_SIZES
+        )));
+    }
+    if config.head_dim == 0
+        || config.value_head_dim == 0
+        || config.head_dim % group_size != 0
+        || config.value_head_dim % group_size != 0
+    {
+        return Err(Exception::custom(format!(
+            "FusedBatchKVCache: head dims ({}, {}) must be positive multiples of group_size {group_size}",
+            config.head_dim, config.value_head_dim
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1028,8 +2016,10 @@ mod tests {
 
     #[test]
     fn fused_cache_rejects_non_standard_mode() {
-        let bad = cfg(1, 8, 1, 4).with_quantized(8, 64);
+        let bad = cfg(1, 8, 1, 4).with_sliding_window(4);
         assert!(FusedBatchKVCache::new(bad, 2).is_err());
+        let bad_rot = cfg(1, 8, 1, 4).with_rotating(4, 1);
+        assert!(FusedBatchKVCache::new(bad_rot, 2).is_err());
     }
 
     #[test]
@@ -1258,7 +2248,10 @@ mod tests {
             cache.load_slot(row, &source).unwrap();
         }
         let active = [0usize, 1, 2];
-        let address = |cache: &FusedBatchKVCache| cache.layer_keys[0].as_ref().unwrap().data_ptr();
+        let address = |cache: &FusedBatchKVCache| match &cache.storage {
+            FusedStorage::Dense { layer_keys, .. } => layer_keys[0].as_ref().unwrap().data_ptr(),
+            _ => unreachable!("expected Dense"),
+        };
         let mut moves = 0;
         for _ in 0..24 {
             let before = address(&cache);
@@ -1313,9 +2306,12 @@ mod tests {
             fused.load_slot(row, &slot_cache).unwrap();
         }
         assert!(fused.has_shared_prefix());
+        let stored_ptr = match &fused.storage {
+            FusedStorage::Dense { prefix_keys, .. } => prefix_keys[0].as_ref().unwrap().data_ptr(),
+            _ => unreachable!("expected Dense"),
+        };
         assert_eq!(
-            fused.prefix_keys[0].as_ref().unwrap().data_ptr(),
-            prefix_ptr,
+            stored_ptr, prefix_ptr,
             "shared prefix buffer must stay immutable at original pointer"
         );
         // Only the small private tail capacity (~64/256 positions) is allocated across rows,
@@ -1350,10 +2346,13 @@ mod tests {
             );
             assert!(fused.has_shared_prefix());
             assert_eq!(fused.offsets(), before);
-            assert_eq!(
-                fused.prefix_keys[0].as_ref().unwrap().data_ptr(),
-                prefix_ptr
-            );
+            let stored_ptr = match &fused.storage {
+                FusedStorage::Dense { prefix_keys, .. } => {
+                    prefix_keys[0].as_ref().unwrap().data_ptr()
+                }
+                _ => unreachable!("expected Dense"),
+            };
+            assert_eq!(stored_ptr, prefix_ptr);
         }
         let reordered = fused
             .update_and_fetch_two_segment_batched(0, &[3, 1, 0, 2], &nk, &nv)
@@ -1371,5 +2370,416 @@ mod tests {
         fused.load_slot(4, &other_src).unwrap();
         assert!(!fused.has_shared_prefix());
         assert_eq!(fused.offset(4), 10);
+    }
+
+    #[test]
+    fn is_full_dense_remains_standard_only_while_supports_fused_batch_allows_compressed() {
+        let std_cfg = KVCacheConfig::new(2, 256, 2, 64);
+        assert!(std_cfg.is_full_dense());
+        assert!(std_cfg.supports_fused_batch());
+
+        let q8 = std_cfg.clone().with_quantized(8, 64);
+        assert!(!q8.is_full_dense());
+        assert!(q8.supports_fused_batch());
+
+        let q4 = std_cfg.clone().with_quantized(4, 64);
+        assert!(!q4.is_full_dense());
+        assert!(q4.supports_fused_batch());
+
+        let asym = std_cfg.clone().with_asymmetric_quantized(8, 4, 64);
+        assert!(!asym.is_full_dense());
+        assert!(asym.supports_fused_batch());
+
+        let tq = std_cfg.clone().with_turboquant(4, 4);
+        assert!(!tq.is_full_dense());
+        assert!(tq.supports_fused_batch());
+
+        let sliding = std_cfg.clone().with_sliding_window(32);
+        assert!(!sliding.is_full_dense());
+        assert!(!sliding.supports_fused_batch());
+
+        let windowed = std_cfg
+            .clone()
+            .with_layer_windows(|i| (i == 0).then_some(32));
+        assert!(!windowed.is_full_dense());
+        assert!(!windowed.supports_fused_batch());
+
+        let hetero = std_cfg.with_layer_shapes(|i| if i == 0 { (2, 64, 64) } else { (1, 32, 32) });
+        assert!(!hetero.is_full_dense());
+        assert!(!hetero.supports_fused_batch());
+    }
+
+    #[test]
+    fn bytes_for_reports_compressed_memory_smaller_than_dense() {
+        let base = KVCacheConfig::new(4, 4096, 8, 128).with_dtype(Dtype::Bfloat16);
+        let dense_bytes = FusedBatchKVCache::bytes_for(&base, 4, 2048);
+        let q8_bytes = FusedBatchKVCache::bytes_for(&base.clone().with_quantized(8, 64), 4, 2048);
+        let q4_bytes = FusedBatchKVCache::bytes_for(&base.clone().with_quantized(4, 64), 4, 2048);
+        let asym_bytes = FusedBatchKVCache::bytes_for(
+            &base.clone().with_asymmetric_quantized(8, 4, 64),
+            4,
+            2048,
+        );
+        let tq_cfg = crate::kv_cache::TurboQuantConfig::uniform(4, 4)
+            .with_recent_window(Some(64))
+            .with_sink_tokens(4);
+        let tq_bytes =
+            FusedBatchKVCache::bytes_for(&base.clone().with_turboquant_config(tq_cfg), 4, 2048);
+        let tq_mixed_cfg = crate::kv_cache::TurboQuantConfig::preset_q3_5(128)
+            .with_recent_window(Some(64))
+            .with_sink_tokens(4);
+        let tq_mixed_bytes =
+            FusedBatchKVCache::bytes_for(&base.with_turboquant_config(tq_mixed_cfg), 4, 2048);
+
+        assert!(q8_bytes < dense_bytes, "q8={q8_bytes} dense={dense_bytes}");
+        assert!(asym_bytes < q8_bytes, "asym={asym_bytes} q8={q8_bytes}");
+        assert!(q4_bytes < asym_bytes, "q4={q4_bytes} asym={asym_bytes}");
+        assert!(tq_bytes < dense_bytes, "tq={tq_bytes} dense={dense_bytes}");
+        assert!(
+            tq_mixed_bytes < tq_bytes,
+            "tq_mixed={tq_mixed_bytes} tq={tq_bytes}"
+        );
+    }
+
+    #[test]
+    fn attend_compressed_batched_returns_none_in_dense_mode() {
+        let mut cache = FusedBatchKVCache::new(KVCacheConfig::new(1, 64, 2, 64), 2).unwrap();
+        cache.admit(0).unwrap();
+        let q = Array::zeros_f32(&[1, 4, 1, 64]);
+        let kv = Array::zeros_f32(&[1, 2, 1, 64]);
+        assert!(
+            cache
+                .attend_compressed_batched(0, &[0], &q, &kv, &kv, 0.125, None, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    fn run_affine_ragged_parity(config: KVCacheConfig, label: &str) {
+        let mut rng = Rng::new(101);
+        let h_kv = config.num_kv_heads;
+        let h_q = h_kv * 2; // exercise GQA broadcasting
+        let d = config.head_dim;
+        let scale = (d as f32).sqrt().recip();
+        let attn_cfg =
+            pmetal_runtime::nn::FusedAttentionConfig::new(h_q as i32, h_kv as i32, d as i32);
+        let lengths = [7usize, 3, 19];
+        let slots = [2usize, 0, 3]; // unsorted, non-contiguous
+
+        let mut fused = FusedBatchKVCache::new(config.clone(), 4).unwrap();
+        let mut per_slot: Vec<KVCache> = Vec::with_capacity(lengths.len());
+        for (&len, &slot) in lengths.iter().zip(&slots) {
+            let mut solo = KVCache::new(config.clone());
+            for layer in 0..config.num_layers {
+                let k = array(&rng.normals(len * h_kv * d, 0.5), &[1, h_kv, len, d]);
+                let v = array(&rng.normals(len * h_kv * d, 0.5), &[1, h_kv, len, d]);
+                solo.update_and_fetch(layer, &k, &v).unwrap();
+            }
+            fused.admit(slot).unwrap();
+            fused.load_slot(slot, &solo).unwrap();
+            assert_eq!(fused.offset(slot), len);
+            per_slot.push(solo);
+        }
+        assert!(fused.memory_usage() > 0);
+        let dense_equiv = KVCacheConfig::new(
+            config.num_layers,
+            config.max_seq_len,
+            config.num_kv_heads,
+            config.head_dim,
+        )
+        .with_dtype(config.dtype);
+        assert!(
+            fused.memory_usage()
+                < FusedBatchKVCache::bytes_for(&dense_equiv, fused.rows(), fused.capacity()),
+            "{label}: fused affine memory {} should be less than dense {}",
+            fused.memory_usage(),
+            FusedBatchKVCache::bytes_for(&dense_equiv, fused.rows(), fused.capacity())
+        );
+
+        // Run 4 decode steps including ragged subsets and unsorted active indices.
+        let schedules: [&[usize]; 4] = [&[0, 1, 2], &[2, 0, 1], &[2], &[0, 2]];
+        for (step, subset) in schedules.iter().enumerate() {
+            let active: Vec<usize> = subset.iter().map(|&i| slots[i]).collect();
+            for layer in 0..config.num_layers {
+                let mut q_all = Vec::with_capacity(subset.len() * h_q * d);
+                let mut k_all = Vec::with_capacity(subset.len() * h_kv * d);
+                let mut v_all = Vec::with_capacity(subset.len() * h_kv * d);
+                let mut expected_rows = Vec::with_capacity(subset.len());
+                for &req in *subset {
+                    let qv = rng.normals(h_q * d, 0.5);
+                    let kv = rng.normals(h_kv * d, 0.5);
+                    let vv = rng.normals(h_kv * d, 0.5);
+                    q_all.extend_from_slice(&qv);
+                    k_all.extend_from_slice(&kv);
+                    v_all.extend_from_slice(&vv);
+                    let q_i = array(&qv, &[1, h_q, 1, d]);
+                    let k_i = array(&kv, &[1, h_kv, 1, d]);
+                    let v_i = array(&vv, &[1, h_kv, 1, d]);
+                    let out_i = per_slot[req]
+                        .try_compressed_attention(layer, &q_i, &k_i, &v_i, &attn_cfg)
+                        .unwrap()
+                        .expect("affine compressed attention");
+                    expected_rows.push(to_f32_vec_eval(&out_i));
+                }
+                let n = subset.len();
+                let q_b = array(&q_all, &[n, h_q, 1, d]);
+                let k_b = array(&k_all, &[n, h_kv, 1, d]);
+                let v_b = array(&v_all, &[n, h_kv, 1, d]);
+                let out_b = fused
+                    .attend_compressed_batched(layer, &active, &q_b, &k_b, &v_b, scale, None, None)
+                    .unwrap()
+                    .expect("fused affine attention");
+                let got = to_f32_vec_eval(&out_b);
+                for (row, want) in expected_rows.iter().enumerate() {
+                    let row_got = &got[row * h_q * d..(row + 1) * h_q * d];
+                    let err = row_got
+                        .iter()
+                        .zip(want)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        err < 2e-4,
+                        "{label} step {step} layer {layer} row {row}: max err {err}"
+                    );
+                }
+            }
+        }
+        pmetal_runtime::check_unobserved_error().unwrap();
+    }
+
+    #[test]
+    fn affine_q8_ragged_parity_with_per_slot() {
+        let cfg = KVCacheConfig::new(2, 512, 2, 64).with_quantized(8, 64);
+        run_affine_ragged_parity(cfg, "q8");
+    }
+
+    #[test]
+    fn affine_q4_ragged_parity_with_per_slot() {
+        let cfg = KVCacheConfig::new(2, 512, 2, 64).with_quantized(4, 64);
+        run_affine_ragged_parity(cfg, "q4");
+    }
+
+    #[test]
+    fn affine_asymmetric_k8_v4_ragged_parity_with_per_slot() {
+        let cfg = KVCacheConfig::new(2, 512, 2, 64).with_asymmetric_quantized(8, 4, 64);
+        run_affine_ragged_parity(cfg, "k8v4");
+    }
+
+    #[test]
+    fn affine_sliding_window_and_full_inactive_guard() {
+        let mut rng = Rng::new(202);
+        let (h_kv, h_q, d) = (2usize, 4usize, 64usize);
+        let scale = (d as f32).sqrt().recip();
+        let cfg = KVCacheConfig::new(1, 32, h_kv, d).with_quantized(8, 64);
+        let mut fused = FusedBatchKVCache::new(cfg.clone(), 4).unwrap();
+        let mut solo_0 = KVCache::new(cfg.clone());
+        let mut solo_1 = KVCache::new(cfg.clone());
+        let mut solo_2 = KVCache::new(cfg.clone());
+
+        // Slot 2 sits at max_seq_len - 1 and receives one more token to hit capacity.
+        for (solo, slot, len) in [
+            (&mut solo_0, 0usize, 10usize),
+            (&mut solo_1, 1usize, 4usize),
+            (&mut solo_2, 2usize, 31usize),
+        ] {
+            let k = array(&rng.normals(len * h_kv * d, 0.5), &[1, h_kv, len, d]);
+            let v = array(&rng.normals(len * h_kv * d, 0.5), &[1, h_kv, len, d]);
+            solo.update_and_fetch(0, &k, &v).unwrap();
+            fused.admit(slot).unwrap();
+            fused.load_slot(slot, solo).unwrap();
+        }
+        // Advance slot 2 to max_seq_len (32).
+        let attn_cfg =
+            pmetal_runtime::nn::FusedAttentionConfig::new(h_q as i32, h_kv as i32, d as i32);
+        let q2 = array(&rng.normals(h_q * d, 0.5), &[1, h_q, 1, d]);
+        let k2 = array(&rng.normals(h_kv * d, 0.5), &[1, h_kv, 1, d]);
+        let v2 = array(&rng.normals(h_kv * d, 0.5), &[1, h_kv, 1, d]);
+        fused
+            .attend_compressed_batched(0, &[2], &q2, &k2, &v2, scale, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fused.offset(2), 32);
+
+        // Now decode slots [0, 1] while inactive slot 2 is at capacity (triggers
+        // `has_full_inactive` branch) with sliding_window = 5!
+        let win = 5usize;
+        let attn_win = attn_cfg.with_mask_type(
+            pmetal_runtime::nn::AttentionMaskType::SlidingWindow(win as i32),
+        );
+        let (mut qa, mut ka, mut va, mut want_rows) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for solo in [&mut solo_0, &mut solo_1] {
+            let qv = rng.normals(h_q * d, 0.5);
+            let kv = rng.normals(h_kv * d, 0.5);
+            let vv = rng.normals(h_kv * d, 0.5);
+            qa.extend_from_slice(&qv);
+            ka.extend_from_slice(&kv);
+            va.extend_from_slice(&vv);
+            let out_i = solo
+                .try_compressed_attention(
+                    0,
+                    &array(&qv, &[1, h_q, 1, d]),
+                    &array(&kv, &[1, h_kv, 1, d]),
+                    &array(&vv, &[1, h_kv, 1, d]),
+                    &attn_win,
+                )
+                .unwrap()
+                .unwrap();
+            want_rows.push(to_f32_vec_eval(&out_i));
+        }
+        let out = fused
+            .attend_compressed_batched(
+                0,
+                &[0, 1],
+                &array(&qa, &[2, h_q, 1, d]),
+                &array(&ka, &[2, h_kv, 1, d]),
+                &array(&va, &[2, h_kv, 1, d]),
+                scale,
+                Some(win),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let got = to_f32_vec_eval(&out);
+        for (row, want) in want_rows.iter().enumerate() {
+            let row_got = &got[row * h_q * d..(row + 1) * h_q * d];
+            let err = row_got
+                .iter()
+                .zip(want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err < 2e-4, "full-inactive sliding row {row}: max err {err}");
+        }
+        assert_eq!(
+            fused.offset(2),
+            32,
+            "full inactive slot must stay untouched"
+        );
+        pmetal_runtime::check_unobserved_error().unwrap();
+    }
+
+    fn run_turbo_ragged_parity(tq_cfg: crate::kv_cache::TurboQuantConfig, label: &str) {
+        let mut rng = Rng::new(303);
+        let (h_kv, h_q, d) = (2usize, 4usize, 64usize);
+        let scale = (d as f32).sqrt().recip();
+        let cfg = KVCacheConfig::new(2, 512, h_kv, d).with_turboquant_config(tq_cfg);
+        let attn_cfg =
+            pmetal_runtime::nn::FusedAttentionConfig::new(h_q as i32, h_kv as i32, d as i32);
+
+        // Ragged lengths: row 0 has cold+sinks+ring, row 1 is dense-only (0 cold!),
+        // row 2 has deep cold history with ring wrap-around.
+        let lengths = [48usize, 6, 80];
+        let slots = [2usize, 0, 1]; // unsorted, non-contiguous
+
+        let mut fused = FusedBatchKVCache::new(cfg.clone(), 4).unwrap();
+        let mut per_slot = Vec::with_capacity(lengths.len());
+        for (&len, &slot) in lengths.iter().zip(&slots) {
+            let mut solo = KVCache::new(cfg.clone());
+            for layer in 0..cfg.num_layers {
+                let k = array(&rng.normals(len * h_kv * d, 0.5), &[1, h_kv, len, d]);
+                let v = array(&rng.normals(len * h_kv * d, 0.5), &[1, h_kv, len, d]);
+                solo.update_and_fetch(layer, &k, &v).unwrap();
+            }
+            fused.admit(slot).unwrap();
+            fused.load_slot(slot, &solo).unwrap();
+            assert_eq!(fused.offset(slot), len);
+            per_slot.push(solo);
+        }
+
+        // Verify logit_softcap cleanly declines on TurboQuant without advancing offsets.
+        let q_probe = array(&rng.normals(h_q * d, 0.5), &[1, h_q, 1, d]);
+        let kv_probe = array(&rng.normals(h_kv * d, 0.5), &[1, h_kv, 1, d]);
+        assert!(
+            fused
+                .attend_compressed_batched(
+                    0,
+                    &[slots[0]],
+                    &q_probe,
+                    &kv_probe,
+                    &kv_probe,
+                    scale,
+                    None,
+                    Some(30.0)
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fused.offset(slots[0]), lengths[0]);
+
+        // Decode 20 steps so ring eviction fires on both fused and solo caches.
+        let schedules: [&[usize]; 3] = [&[0, 1, 2], &[2, 0, 1], &[1, 2]];
+        for step in 0..20usize {
+            let subset = schedules[step % schedules.len()];
+            let active: Vec<usize> = subset.iter().map(|&i| slots[i]).collect();
+            for layer in 0..cfg.num_layers {
+                let mut q_all = Vec::with_capacity(subset.len() * h_q * d);
+                let mut k_all = Vec::with_capacity(subset.len() * h_kv * d);
+                let mut v_all = Vec::with_capacity(subset.len() * h_kv * d);
+                let mut expected_rows = Vec::with_capacity(subset.len());
+                for &req in subset {
+                    let qv = rng.normals(h_q * d, 0.5);
+                    let kv = rng.normals(h_kv * d, 0.5);
+                    let vv = rng.normals(h_kv * d, 0.5);
+                    q_all.extend_from_slice(&qv);
+                    k_all.extend_from_slice(&kv);
+                    v_all.extend_from_slice(&vv);
+                    let out_i = per_slot[req]
+                        .try_compressed_attention(
+                            layer,
+                            &array(&qv, &[1, h_q, 1, d]),
+                            &array(&kv, &[1, h_kv, 1, d]),
+                            &array(&vv, &[1, h_kv, 1, d]),
+                            &attn_cfg,
+                        )
+                        .unwrap()
+                        .expect("turboquant compressed attention");
+                    expected_rows.push(to_f32_vec_eval(&out_i));
+                }
+                let n = subset.len();
+                let out_b = fused
+                    .attend_compressed_batched(
+                        layer,
+                        &active,
+                        &array(&q_all, &[n, h_q, 1, d]),
+                        &array(&k_all, &[n, h_kv, 1, d]),
+                        &array(&v_all, &[n, h_kv, 1, d]),
+                        scale,
+                        None,
+                        None,
+                    )
+                    .unwrap()
+                    .expect("fused turboquant attention");
+                let got = to_f32_vec_eval(&out_b);
+                for (row, want) in expected_rows.iter().enumerate() {
+                    let row_got = &got[row * h_q * d..(row + 1) * h_q * d];
+                    let err = row_got
+                        .iter()
+                        .zip(want)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        err < 2e-3,
+                        "{label} step {step} layer {layer} row {row}: max err {err}"
+                    );
+                }
+            }
+        }
+        pmetal_runtime::check_unobserved_error().unwrap();
+    }
+
+    #[test]
+    fn turboquant_uniform_ragged_parity_with_per_slot() {
+        let tq = crate::kv_cache::TurboQuantConfig::uniform(4, 4)
+            .with_recent_window(Some(16))
+            .with_sink_tokens(4);
+        run_turbo_ragged_parity(tq, "tq_uniform_4b");
+    }
+
+    #[test]
+    fn turboquant_mixed_q3_5_ragged_parity_with_per_slot() {
+        let tq = crate::kv_cache::TurboQuantConfig::preset_q3_5(64)
+            .with_recent_window(Some(16))
+            .with_sink_tokens(4);
+        run_turbo_ragged_parity(tq, "tq_mixed_q3_5");
     }
 }

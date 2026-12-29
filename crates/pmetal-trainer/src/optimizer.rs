@@ -33,7 +33,7 @@ use std::rc::Rc;
 
 use pmetal_runtime::compat::{
     Array, Exception, FlattenedModuleParam,
-    module::ModuleParameters,
+    module::{ModuleParameters, ModuleParametersExt},
     optimizers::{
         AdamW, AdamW8bit, AdamWBuilder, LrAdjust, Muon, MuonAdamW, Optimizer, OptimizerState,
         ScheduleFreeAdamW, StatefulOptimizer, Updatable, apply_updates,
@@ -527,6 +527,250 @@ impl ParamGroupOptimizer {
             ));
         }
         s
+    }
+
+    /// Execute a Level 2 fixed-shape fused AdamW step (`norm_sq -> clip ->
+    /// scale -> AdamW`) using `cache`. Returns `Ok(Some((loss, grad_norm)))`
+    /// when executed via `cache`, or `Ok(None)` when the caller should fall
+    /// back to Level 1 / eager (e.g. non-AdamW optimizer or trace error).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_fused_adamw_step<M: ModuleParameters>(
+        &mut self,
+        model: &mut M,
+        gradients: &FlattenedModuleParam,
+        loss_sum: &Array,
+        count: &Array,
+        max_norm: f32,
+        cache: &mut crate::training_loop::compile::CompiledStepCache,
+        qat_activated: bool,
+        neftune_alpha: Option<f32>,
+    ) -> Result<Option<(Array, Option<Array>)>> {
+        if self.kind != OptimizerType::AdamW {
+            return Ok(None);
+        }
+        pmetal_runtime::error::check_unobserved_error().map_err(|e| {
+            Exception::custom(format!(
+                "a bridge op failed before the optimizer update: {e}"
+            ))
+        })?;
+        for group in self.optimizers_mut() {
+            group.advance_step();
+        }
+        let f32_ = pmetal_runtime::compat::Dtype::Float32.as_i32();
+        let mut flat = model.flatten_params_mut();
+
+        // Collect matched keys in deterministic BTreeMap order and initialize
+        // missing moments / master weights.
+        let mut matched_keys: Vec<Rc<str>> = Vec::with_capacity(gradients.len());
+        let mut param_shapes: Vec<(Vec<i32>, i32)> = Vec::with_capacity(gradients.len());
+        let mut grad_dtypes: Vec<i32> = Vec::with_capacity(gradients.len());
+        let mut group_scalars: Vec<pmetal_runtime::optimizer::AdamWStepScalars> = Vec::new();
+        let mut group_of_param: Vec<usize> = Vec::with_capacity(gradients.len());
+        let mut owned_weights: Vec<Array> = Vec::with_capacity(gradients.len());
+        let mut owned_m: Vec<Array> = Vec::with_capacity(gradients.len());
+        let mut owned_v: Vec<Array> = Vec::with_capacity(gradients.len());
+        let mut grad_refs: Vec<&Array> = Vec::with_capacity(gradients.len());
+
+        for (key, grad) in gradients {
+            let Some(arr) = flat.get_mut(key.as_ref()) else {
+                continue;
+            };
+            let class = self.classify_param(key);
+            let group_wd = self.groups.weight_decay(class);
+            let wd = if pmetal_runtime::optimizer::excluded_from_weight_decay(key.as_ref()) {
+                0.0
+            } else {
+                group_wd
+            };
+            let TrainOptimizer::AdamW(opt) = self.group_mut(class) else {
+                return Ok(None);
+            };
+            let scalars = pmetal_runtime::optimizer::AdamWStepScalars::new(
+                opt.lr(),
+                wd,
+                0.9,
+                0.999,
+                1e-8,
+                opt.step_count(),
+            );
+            let g_idx = match group_scalars.iter().position(|s| *s == scalars) {
+                Some(idx) => idx,
+                None => {
+                    group_scalars.push(scalars);
+                    group_scalars.len() - 1
+                }
+            };
+            let shape = arr.shape().to_vec();
+            let state = opt.state_mut().entry(key.to_string()).or_insert_with(|| {
+                pmetal_runtime::optimizer::AdamState::new(
+                    Array::zeros(&shape, f32_),
+                    Array::zeros(&shape, f32_),
+                )
+            });
+            for moment in [&mut state.m, &mut state.v] {
+                if moment.dtype_raw() != f32_ {
+                    *moment = moment.as_dtype(f32_);
+                }
+            }
+            let weight = state.master.weight(arr);
+            matched_keys.push(key.clone());
+            param_shapes.push((shape, weight.dtype_raw()));
+            grad_dtypes.push(grad.dtype_raw());
+            group_of_param.push(g_idx);
+            owned_weights.push(weight);
+            owned_m.push(state.m.clone());
+            owned_v.push(state.v.clone());
+            grad_refs.push(grad);
+        }
+
+        if matched_keys.is_empty() {
+            return Ok(None);
+        }
+
+        let quads: Vec<(&Array, &Array, &Array, &Array)> = (0..matched_keys.len())
+            .map(|i| (&owned_weights[i], grad_refs[i], &owned_m[i], &owned_v[i]))
+            .collect();
+        let clip_enabled = max_norm > 0.0;
+        let key = crate::training_loop::compile::CompiledStepKey {
+            param_shapes,
+            grad_dtypes,
+            group_of_param,
+            n_groups: group_scalars.len(),
+            clip_enabled,
+            neftune_alpha_bits: neftune_alpha.map(f32::to_bits),
+            qat_activated,
+        };
+        let Ok((loss_mean, grad_norm, updated)) =
+            cache.run_adamw_step(key, loss_sum, count, max_norm, &quads, &group_scalars)
+        else {
+            // Note: `advance_step` was already called above; run eager fallback
+            // matching `GradAccumulator::finish` via `update_single` (no double advance).
+            let has_tokens = count.gt(&Array::from_f32(0.0));
+            let safe_count = count.maximum(&Array::from_f32(1.0));
+            let inv = pmetal_runtime::compat::ops::where_fn(
+                &has_tokens,
+                &Array::from_f32(1.0).divide(&safe_count),
+                &Array::from_f32(0.0),
+            );
+            let (scale, norm_out) = if clip_enabled {
+                let mut norm_sq = Array::from_f32(0.0);
+                for g in gradients.values() {
+                    norm_sq = norm_sq.add(&g.as_dtype(f32_).square().sum_all());
+                }
+                let norm_sum = norm_sq.sqrt();
+                let safe_norm = norm_sum.maximum(&Array::from_f32(1e-12));
+                let clip = Array::from_f32(max_norm).divide(&safe_norm);
+                (inv.minimum(&clip), Some(norm_sum.multiply(&inv)))
+            } else {
+                (inv.clone(), None)
+            };
+            for (k, g) in gradients {
+                if let Some(arr) = flat.get_mut(k.as_ref()) {
+                    let class = self.classify_param(k);
+                    self.group_mut(class).update_single(
+                        k,
+                        &g.as_dtype(f32_).multiply(&scale),
+                        arr,
+                    )?;
+                }
+            }
+            return Ok(Some((loss_sum.multiply(&inv), norm_out)));
+        };
+
+        for (k, (w_new, m_new, v_new)) in matched_keys.into_iter().zip(updated) {
+            if let Some(arr) = flat.get_mut(k.as_ref()) {
+                let class = self.classify_param(&k);
+                let TrainOptimizer::AdamW(opt) = self.group_mut(class) else {
+                    unreachable!("checked AdamW above");
+                };
+                if let Some(state) = opt.state_mut().get_mut(k.as_ref()) {
+                    state.m = m_new;
+                    state.v = v_new;
+                    state.master.commit(arr, w_new);
+                }
+            }
+        }
+        pmetal_runtime::error::check_unobserved_error()
+            .map_err(|e| Exception::custom(format!("compiled optimizer update failed: {e}")))?;
+
+        Ok(Some((loss_mean, clip_enabled.then_some(grad_norm))))
+    }
+
+    /// Update `model` using Level 1 compiled AdamW kernels when `self.kind` is
+    /// [`OptimizerType::AdamW`] and `compiled` is provided; otherwise falls
+    /// back cleanly to the eager [`Optimizer::update`] path.
+    pub(crate) fn update_with_compiled<M: ModuleParameters>(
+        &mut self,
+        model: &mut M,
+        gradients: FlattenedModuleParam,
+        compiled: Option<&mut crate::training_loop::compile::CompiledStepOps>,
+    ) -> Result<()> {
+        let Some(compiled) = compiled else {
+            return self.update(model, gradients);
+        };
+        if self.kind != OptimizerType::AdamW {
+            return self.update(model, gradients);
+        }
+        pmetal_runtime::error::check_unobserved_error().map_err(|e| {
+            Exception::custom(format!(
+                "a bridge op failed before the optimizer update: {e}"
+            ))
+        })?;
+        for group in self.optimizers_mut() {
+            group.advance_step();
+        }
+        let f32_ = pmetal_runtime::compat::Dtype::Float32.as_i32();
+        let mut flat = model.flatten_params_mut();
+        for (key, grad) in &gradients {
+            if let Some(arr) = flat.get_mut(key.as_ref()) {
+                let class = self.classify_param(key);
+                let group_wd = self.groups.weight_decay(class);
+                let wd = if pmetal_runtime::optimizer::excluded_from_weight_decay(key.as_ref()) {
+                    0.0
+                } else {
+                    group_wd
+                };
+                let group = self.group_mut(class);
+                let TrainOptimizer::AdamW(opt) = group else {
+                    group.update_single(key, grad, arr)?;
+                    continue;
+                };
+                let scalars = pmetal_runtime::optimizer::AdamWStepScalars::new(
+                    opt.lr(),
+                    wd,
+                    0.9,
+                    0.999,
+                    1e-8,
+                    opt.step_count(),
+                );
+                let shape = arr.shape().to_vec();
+                let state = opt.state_mut().entry(key.to_string()).or_insert_with(|| {
+                    pmetal_runtime::optimizer::AdamState::new(
+                        Array::zeros(&shape, f32_),
+                        Array::zeros(&shape, f32_),
+                    )
+                });
+                for moment in [&mut state.m, &mut state.v] {
+                    if moment.dtype_raw() != f32_ {
+                        *moment = moment.as_dtype(f32_);
+                    }
+                }
+                let weight = state.master.weight(arr);
+                match compiled.adamw_update(&weight, grad, &state.m, &state.v, &scalars) {
+                    Ok((w_new, m_new, v_new)) => {
+                        state.m = m_new;
+                        state.v = v_new;
+                        state.master.commit(arr, w_new);
+                    }
+                    Err(_) => {
+                        opt.update_single(key, grad, arr)?;
+                    }
+                }
+                pmetal_runtime::error::check_unobserved_error()
+                    .map_err(|e| Exception::custom(format!("optimizer update of `{key}`: {e}")))?;
+            }
+        }
+        Ok(())
     }
 }
 

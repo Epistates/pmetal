@@ -1,19 +1,23 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use std::io::Write;
+
+// Fuzz StoredZip directly from memory slices without creating /tmp files.
+#[path = "../../crates/pmetal-core/src/torch/zip.rs"]
+mod zip;
+use pmetal_core::{PMetalError, Result};
 
 fuzz_target!(|data: &[u8]| {
     pmetal_hub::torch::fuzz_unpickle(data);
 
-    // Also exercise full ZIP / ZIP64 container parsing via TorchArchive::open.
+    // Exercise full ZIP / ZIP64 central-directory, extra-field, and CRC-32 parsing in memory.
     if data.starts_with(b"PK") {
-        let path =
-            std::env::temp_dir().join(format!("pmetal-fuzz-torch-{}.pt", std::process::id()));
-        if let Ok(mut f) = std::fs::File::create(&path) {
-            let _ = f.write_all(data);
-            let _ = pmetal_hub::torch::TorchArchive::open(&path);
+        if let Ok(archive) = zip::StoredZip::parse(data) {
+            if let Some((root, pkl)) = archive.find_suffix("data.pkl") {
+                pmetal_hub::torch::fuzz_unpickle(pkl);
+                let _ = archive.entry(&format!("{root}/byteorder"));
+                let _ = archive.entry_range(&format!("{root}/data/0"));
+            }
         }
-        let _ = std::fs::remove_file(&path);
     }
 });

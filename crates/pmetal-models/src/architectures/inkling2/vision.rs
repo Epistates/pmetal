@@ -426,16 +426,14 @@ impl Inkling2VisionAttention {
                 .reshape(&[seq_len, self.num_heads, self.head_dim]);
 
         let (q_rot, k_rot) = apply_axial_vision_rope(&q, &k, cos_2d, sin_2d);
-        let q_h = q_rot.transpose_axes(&[1, 0, 2]); // [H, S, D]
-        let k_h = k_rot.transpose_axes(&[1, 0, 2]); // [H, S, D]
-        let v_h = v.transpose_axes(&[1, 0, 2]); // [H, S, D]
+        let q_h = q_rot.transpose_axes(&[1, 0, 2]).expand_dims(0); // [1, H, S, D]
+        let k_h = k_rot.transpose_axes(&[1, 0, 2]).expand_dims(0); // [1, H, S, D]
+        let v_h = v.transpose_axes(&[1, 0, 2]).expand_dims(0); // [1, H, S, D]
 
-        let in_dtype = q_h.dtype_raw();
-        let scale = Array::from_f32(self.scaling).as_dtype(in_dtype);
-        let scores = q_h.matmul(&k_h.swap_axes(-1, -2)).multiply(&scale);
-        let probs = scores.softmax_precise(-1).as_dtype(in_dtype);
-        let out = probs
-            .matmul(&v_h)
+        // Fused bidirectional Flash SDPA instead of eager O(L^2) matmul/softmax.
+        let out = q_h
+            .sdpa(&k_h, &v_h, self.scaling, "")
+            .squeeze(0)
             .transpose_axes(&[1, 0, 2])
             .reshape(&[seq_len, self.num_heads * self.head_dim]);
         Ok(self.out_proj.forward(&out))

@@ -81,10 +81,13 @@ read as `training.max_seq_len` when the training section leaves it out.
 | `r` | integer | `16` | LoRA rank |
 | `alpha` | float | `32.0` | LoRA scaling factor |
 | `dropout` | float | `0.0` | Dropout on the adapter input, in [0, 1) |
-| `target_modules` | list | `[]` (every linear layer) | Projections to adapt. Empty, or `all-linear`, adapts every linear layer (attention and MLP) but the output head, MoE routers and routed experts; name `lm_head` to adapt the head |
+| `target_modules` | list | `[]` (every linear layer) | Projections to adapt. Empty, or `all-linear`, adapts every linear layer (attention, MLP, and supported MoE routed experts on `visit_experts_mut` architectures) except `lm_head` and MoE routers; name `lm_head` to adapt the head |
 | `use_rslora` | bool | `false` | Scale by `alpha / sqrt(r)` |
 | `use_dora` | bool | `false` | Weight-decomposed LoRA |
 | `loraplus_lr_ratio` | float | unset | LoRA+ learning-rate ratio for the `B` matrices (the paper uses 16) |
+| `tune_vision` | bool | `true` | Adapt vision-tower projections on multimodal models |
+| `tune_projector` | bool | `true` | Adapt multimodal projector/merger layers |
+| `tune_language` | bool | `true` | Adapt language-backbone projections |
 | `bias` | string | `none` | Only `none` is implemented |
 | `init_lora_weights` | `true` or name | `true` | Initialisation of `A` and `B`: `true` or `standard` (`A` random, `B` zero), `pissa` (principal singular components), `olora` (QR factors), `loftq` (fitted to a quantizer; needs QLoRA, `pmetal train --quantization`). CLI: `--lora-init standard\|pissa\|olora\|loftq` |
 

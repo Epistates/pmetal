@@ -1,4 +1,4 @@
-//! The native DeepSeek engine (`pmetal_runtime::deepseek_native`) against the
+//! The native DeepSeek engine (`pmetal_native_models::deepseek_native`) against the
 //! authoritative Hugging Face `transformers` `DeepseekV3ForCausalLM` and
 //! `DeepseekV2ForCausalLM`.
 //!
@@ -26,12 +26,12 @@ use std::collections::HashMap;
 
 use common::{fixture_path, load_shard, ref_tensor};
 use pmetal_cache::test_utils::{ParityReport, Tolerance, argmax_last_axis, print_report_table};
+use pmetal_native_models::deepseek_native::{
+    NativeCache, NativeWeights, forward_step, forward_step_last, load_config, load_model,
+};
 use pmetal_runtime::InlineArray;
 use pmetal_runtime::compat::{Array, ops::slice_axis};
 use pmetal_runtime::decode::prefill_last_logits;
-use pmetal_runtime::deepseek_native::{
-    NativeCache, NativeWeights, forward_step, forward_step_last, load_config, load_model,
-};
 use serial_test::serial;
 
 /// fp32 against fp32. The reference's own fp32-vs-fp64 noise on these logits

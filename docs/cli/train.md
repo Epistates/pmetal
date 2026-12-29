@@ -52,6 +52,9 @@ pmetal train \
 | `--double-quant` | `false` | Pack `nf4`'s absmax values to 8 bits as well |
 | `--qat` | none | Quantization-Aware Training target scheme (STE fake quantization during training): `int4`, `int4-sym`, `int8`, `nf4`, `nf4-dq`, `nvfp4` or `mxfp4` |
 | `--qat-delay` | `0.0` | Fraction of steps to warm up before enabling QAT fake quantization (`0.0`..`0.95`, e.g. `0.8`) |
+| `--tune-vision` | `false` | For VLM training, train the vision encoder weights |
+| `--tune-projector` | `false` | For VLM training, train the vision-to-language projector weights |
+| `--tune-language` | `false` | For VLM training, train the language model layers |
 
 ### Full-parameter fine-tuning
 
@@ -238,15 +241,6 @@ Training produces, in the output directory:
 - `checkpoints/`: resumable checkpoints, one every `--save-steps` steps (`--resume` continues from the latest)
 - the file named by `--log-metrics`, when given: per-step metrics
 
-## See Also
-
-- [Configuration File](/configuration/config-file/): YAML config format
-- [Training Overview](/training/overview/): All training methods
-- [Supported Models](/models/supported/): LoRA-compatible architectures
-- [pmetal fuse](/cli/fuse/): Fold the adapter into the base model
-- [pmetal infer](/cli/infer/): Run the adapter (`--lora`)
-
-
 ### Streamed LoRA and restart compatibility
 
 Use `--stream-layers` for unquantized dense Llama, Mistral, Qwen2 and Qwen3
@@ -265,3 +259,11 @@ microbatches while the save interval counts optimizer updates. Preserve legacy
 runs separately. Strict resume requires input identities and a committed
 checkpoint. With retention enabled the current checkpoint always occupies
 one slot, even when the configured limit is zero.
+
+## See Also
+
+- [Configuration File](/configuration/config-file/): YAML config format
+- [Training Overview](/training/overview/): All training methods
+- [Supported Models](/models/supported/): LoRA-compatible architectures
+- [pmetal fuse](/cli/fuse/): Fold the adapter into the base model
+- [pmetal infer](/cli/infer/): Run the adapter (`--lora`)

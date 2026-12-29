@@ -60,12 +60,34 @@ pub enum ConstraintSpec {
     },
 }
 
+/// Maximum serialized byte size accepted for an incoming `json_schema` (256 KiB).
+pub const MAX_JSON_SCHEMA_BYTES: usize = 256 * 1024;
+
+/// Maximum wall-clock time allowed to compile a grammar before failing the
+/// request cleanly (`DEFAULT_GRAMMAR_COMPILE_TIMEOUT`).
+pub const DEFAULT_GRAMMAR_COMPILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Maximum number of allowed tokens to use the sparse index-scatter mask path
+/// instead of uploading a dense FP32 `[1, vocab]` vector (~600 KiB–1 MiB).
+const SPARSE_MASK_THRESHOLD: usize = 128;
+
 /// How much white space JSON output may have between its tokens: up to a
 /// line break and a deep indent. A model writes the layout it was trained on
 /// (compact, or indented by nesting depth), and an upper bound keeps one that
 /// has lost the thread from filling its budget with blanks, which unbounded
 /// white space would let it.
 const JSON_WHITESPACE: &str = "[\\n ]{0,24}";
+
+/// Validate that a `json_schema` payload fits within [`MAX_JSON_SCHEMA_BYTES`].
+pub fn validate_json_schema_size(schema: &Value) -> Result<(), String> {
+    let serialized_len = serde_json::to_vec(schema).map_err(|e| e.to_string())?.len();
+    if serialized_len > MAX_JSON_SCHEMA_BYTES {
+        return Err(format!(
+            "json_schema size ({serialized_len} bytes) exceeds limit of {MAX_JSON_SCHEMA_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
 
 /// `schema` with the layout rule of [`JSON_WHITESPACE`], unless it states its
 /// own `x-guidance`.
@@ -120,11 +142,12 @@ impl TokenizerEnv for PmetalTokEnv {
 
 /// Compiles grammars for one tokenizer; built once per engine.
 pub struct GrammarFactory {
-    factory: ParserFactory,
+    factory: Arc<ParserFactory>,
     /// Size of the token environment: the larger of the tokenizer's
     /// vocabulary and the model's output width.
     vocab: usize,
     eos: Vec<u32>,
+    compile_timeout: std::time::Duration,
 }
 
 impl GrammarFactory {
@@ -183,10 +206,17 @@ impl GrammarFactory {
         let mut factory = ParserFactory::new_simple(&env).map_err(|e| e.to_string())?;
         factory.quiet();
         Ok(Self {
-            factory,
+            factory: Arc::new(factory),
             vocab,
             eos,
+            compile_timeout: DEFAULT_GRAMMAR_COMPILE_TIMEOUT,
         })
+    }
+
+    /// Compile `spec` with an explicit schema-size cap and compilation timeout.
+    pub fn with_compile_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.compile_timeout = timeout;
+        self
     }
 
     /// Compile `spec` for a generation that continues `prompt`.
@@ -196,8 +226,9 @@ impl GrammarFactory {
     ///
     /// # Errors
     ///
-    /// The grammar does not compile (an unsupported schema keyword, a
-    /// malformed grammar, a limit exceeded); the message is the compiler's.
+    /// The grammar exceeds [`MAX_JSON_SCHEMA_BYTES`], times out during
+    /// compilation, or fails to compile (unsupported schema keyword, malformed
+    /// grammar, limit exceeded); the message is the compiler's.
     pub fn compile(
         &self,
         spec: &ConstraintSpec,
@@ -205,14 +236,42 @@ impl GrammarFactory {
         prompt: &[u32],
         thinks: bool,
     ) -> Result<Constraint, String> {
-        let parser = self
-            .factory
-            .create_parser(spec.grammar())
-            .map_err(|e| e.to_string())?;
-        let mut matcher = Matcher::new(Ok(parser));
-        // Computing the first mask now surfaces a grammar the lexer rejects
-        // as an error to the caller, not as a failure mid-generation.
-        matcher.compute_mask().map_err(|e| e.to_string())?;
+        if let ConstraintSpec::JsonSchema(schema) = spec {
+            validate_json_schema_size(schema)?;
+        }
+        let grammar = spec.grammar();
+        let factory = Arc::clone(&self.factory);
+        let timeout = self.compile_timeout;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("pmetal-grammar-compile".into())
+            .spawn(move || {
+                let res = factory
+                    .create_parser(grammar)
+                    .map_err(|e| e.to_string())
+                    .and_then(|parser| {
+                        let mut matcher = Matcher::new(Ok(parser));
+                        // Computing the first mask now surfaces a grammar the lexer rejects
+                        // as an error to the caller, not as a failure mid-generation.
+                        matcher.compute_mask().map_err(|e| e.to_string())?;
+                        Ok(matcher)
+                    });
+                let _ = tx.send(res);
+            })
+            .map_err(|e| format!("failed to spawn grammar compiler thread: {e}"))?;
+        let matcher = match rx.recv_timeout(timeout) {
+            Ok(Ok(matcher)) => matcher,
+            Ok(Err(e)) => return Err(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err(format!(
+                    "grammar compilation exceeded timeout of {}ms",
+                    timeout.as_millis()
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("grammar compiler thread exited unexpectedly".into());
+            }
+        };
         let mut splitter = ReasoningSplitter::new(tokenizer);
         splitter.prime(prompt);
         let (trigger_token, repeat_after_trigger) = match spec {
@@ -319,6 +378,7 @@ impl Constraint {
             vocab: self.inner.vocab,
             eos: self.inner.eos.clone(),
             mask_buf: Vec::new(),
+            neg_inf_cache: None,
             error: None,
         })
     }
@@ -336,6 +396,9 @@ struct GrammarProcessor {
     vocab: usize,
     eos: Vec<u32>,
     mask_buf: Vec<f32>,
+    /// Cached `[1, width]` vector of `-inf` reused by the sparse scatter path
+    /// so we avoid allocating or uploading ~1 MiB per token.
+    neg_inf_cache: Option<(usize, InlineArray)>,
     /// The grammar failed mid-generation (a limit was hit): from then on only
     /// the end-of-sequence tokens are allowed, so the reply ends here.
     error: Option<String>,
@@ -466,6 +529,81 @@ fn fill_mask_buf(mask: &SimpleVob, width: usize, mask_buf: &mut Vec<f32>) {
     }
 }
 
+/// Classify the active grammar bitmask for fast sparse/trivial mask application.
+enum MaskKind {
+    /// Every token strictly below `width` is allowed; skip masking entirely.
+    AllAllowed,
+    /// Zero tokens are allowed; emit all `-inf`.
+    NoneAllowed,
+    /// At most [`SPARSE_MASK_THRESHOLD`] tokens are allowed; upload only those
+    /// `i32` indices instead of a full dense `[1, width]` FP32 vector.
+    Sparse(Vec<i32>),
+    /// Many tokens allowed; reuse dense FP32 `mask_buf`.
+    Dense,
+}
+
+fn classify_mask(mask: &SimpleVob, width: usize) -> MaskKind {
+    let limit = mask.len().min(width);
+    if limit == 0 {
+        return MaskKind::NoneAllowed;
+    }
+    let words = mask.as_slice();
+    let full_words = (limit / 32).min(words.len());
+    let tail_bits = limit % 32;
+
+    let mut allowed = 0usize;
+    let mut sparse_ids: Vec<i32> = Vec::new();
+    let mut overflowed = false;
+
+    for (word_idx, &raw_word) in words[..full_words].iter().enumerate() {
+        let count = raw_word.count_ones() as usize;
+        allowed += count;
+        if !overflowed {
+            if allowed <= SPARSE_MASK_THRESHOLD {
+                let mut word = raw_word;
+                let base = (word_idx * 32) as i32;
+                while word != 0 {
+                    let bit = word.trailing_zeros() as i32;
+                    sparse_ids.push(base + bit);
+                    word &= word - 1;
+                }
+            } else {
+                overflowed = true;
+                sparse_ids.clear();
+            }
+        }
+    }
+    if tail_bits > 0 && full_words < words.len() {
+        let tail_mask = (1u32 << tail_bits) - 1;
+        let tail_word = words[full_words] & tail_mask;
+        allowed += tail_word.count_ones() as usize;
+        if !overflowed {
+            if allowed <= SPARSE_MASK_THRESHOLD {
+                let mut word = tail_word;
+                let base = (full_words * 32) as i32;
+                while word != 0 {
+                    let bit = word.trailing_zeros() as i32;
+                    sparse_ids.push(base + bit);
+                    word &= word - 1;
+                }
+            } else {
+                overflowed = true;
+                sparse_ids.clear();
+            }
+        }
+    }
+
+    if allowed == width {
+        MaskKind::AllAllowed
+    } else if allowed == 0 {
+        MaskKind::NoneAllowed
+    } else if !overflowed {
+        MaskKind::Sparse(sparse_ids)
+    } else {
+        MaskKind::Dense
+    }
+}
+
 impl LogitsProcessor for GrammarProcessor {
     fn process(&mut self, logits_2d: &InlineArray) -> InlineArray {
         let logits = logits_2d.as_dtype(Dtype::Float32.as_i32());
@@ -473,11 +611,48 @@ impl LogitsProcessor for GrammarProcessor {
             return logits;
         };
         let width = logits.dim(-1).max(0) as usize;
-        fill_mask_buf(&mask, width, &mut self.mask_buf);
-        logits.add(&InlineArray::from_f32_slice(
-            &self.mask_buf,
-            &[1, width as i32],
-        ))
+        match classify_mask(&mask, width) {
+            MaskKind::AllAllowed => logits,
+            MaskKind::NoneAllowed => self
+                .neg_inf_cache
+                .as_ref()
+                .filter(|(w, _)| *w == width)
+                .map(|(_, arr)| arr.clone())
+                .unwrap_or_else(|| {
+                    let arr =
+                        InlineArray::full(&[1, width as i32], f32::NEG_INFINITY, Dtype::Float32);
+                    self.neg_inf_cache = Some((width, arr.clone()));
+                    arr
+                }),
+            MaskKind::Sparse(ids) => {
+                let k = ids.len() as i32;
+                let neg_inf = self
+                    .neg_inf_cache
+                    .as_ref()
+                    .filter(|(w, _)| *w == width)
+                    .map(|(_, arr)| arr.clone())
+                    .unwrap_or_else(|| {
+                        let arr = InlineArray::full(
+                            &[1, width as i32],
+                            f32::NEG_INFINITY,
+                            Dtype::Float32,
+                        );
+                        self.neg_inf_cache = Some((width, arr.clone()));
+                        arr
+                    });
+                let idx = InlineArray::from_i32_slice(&ids).reshape(&[1, k]);
+                let zeros = InlineArray::zeros_f32(&[1, k]);
+                let mask_arr = neg_inf.put_along_axis_op(&idx, &zeros, -1);
+                logits.add(&mask_arr)
+            }
+            MaskKind::Dense => {
+                fill_mask_buf(&mask, width, &mut self.mask_buf);
+                logits.add(&InlineArray::from_f32_slice(
+                    &self.mask_buf,
+                    &[1, width as i32],
+                ))
+            }
+        }
     }
 
     fn accept(&mut self, token: u32) {
@@ -540,6 +715,7 @@ impl LogitsProcessor for GrammarProcessor {
             vocab: self.vocab,
             eos: self.eos.clone(),
             mask_buf: Vec::new(),
+            neg_inf_cache: None,
             error: self.error.clone(),
         })
     }
@@ -1487,5 +1663,38 @@ mod tests {
         assert_bit_exact(&buf, &naive_fill(&only_last, 33), "shrink width");
         fill_mask_buf(&empty, 100, &mut buf);
         assert_bit_exact(&buf, &naive_fill(&empty, 100), "grow width");
+    }
+
+    #[test]
+    fn json_schema_size_cap_and_sparse_mask_classification() {
+        let small = serde_json::json!({"type": "object"});
+        assert!(validate_json_schema_size(&small).is_ok());
+
+        let huge =
+            serde_json::json!({"type": "string", "description": "a".repeat(MAX_JSON_SCHEMA_BYTES)});
+        assert!(validate_json_schema_size(&huge).is_err());
+
+        let empty = SimpleVob::alloc(64);
+        assert!(matches!(classify_mask(&empty, 64), MaskKind::NoneAllowed));
+
+        let mut full = SimpleVob::alloc(64);
+        for i in 0..64 {
+            full.allow_token(i);
+        }
+        assert!(matches!(classify_mask(&full, 64), MaskKind::AllAllowed));
+
+        let mut sparse = SimpleVob::alloc(1024);
+        sparse.allow_token(3);
+        sparse.allow_token(900);
+        match classify_mask(&sparse, 1024) {
+            MaskKind::Sparse(ids) => assert_eq!(ids, vec![3, 900]),
+            _ => panic!("expected Sparse classification"),
+        }
+
+        let mut dense = SimpleVob::alloc(1024);
+        for i in 0..(SPARSE_MASK_THRESHOLD as u32 + 10) {
+            dense.allow_token(i);
+        }
+        assert!(matches!(classify_mask(&dense, 1024), MaskKind::Dense));
     }
 }

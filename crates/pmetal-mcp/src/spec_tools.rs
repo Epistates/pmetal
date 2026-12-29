@@ -66,8 +66,9 @@ pub trait SpecTool: Send + Sync {
 }
 
 /// A check on the spec after its paths are settled, for rules about a field's
-/// value that the spec itself cannot know (what a server may expose, say).
-pub type SpecCheck = fn(&Map<String, Value>) -> Result<(), String>;
+/// value that the spec itself cannot know (what a server may expose, inner
+/// paths inside config files, etc.).
+pub type SpecCheck = fn(&mut Map<String, Value>, &PathPolicy) -> Result<(), String>;
 
 /// Docs for the spec fields that several specs have and no descriptor shows.
 fn shared_doc(field: &str) -> Option<&'static str> {
@@ -242,7 +243,7 @@ impl<S: Spec> SpecEntry<S> {
         }
 
         if let Some(check) = self.config.check {
-            check(fields).map_err(McpError::invalid_params)?;
+            check(fields, policy).map_err(McpError::invalid_params)?;
         }
 
         let mut spec: S = serde_json::from_value(value.clone())
@@ -411,7 +412,8 @@ fn apply_policy(
 
 /// Each comma-separated entry of `list` is a path that must be allowed.
 /// For `tts_voice` and `adapter`, entries may take `NAME=PATH`, so only the path side
-/// after `=` is validated and normalized.
+/// after `=` is validated and normalized. For `lora`, entries may take `PATH:SCALE`
+/// where `SCALE` is a finite number, so only the path side before `:SCALE` is checked.
 fn check_list(name: &str, list: &str, policy: &PathPolicy) -> Result<String, String> {
     let mut out = Vec::new();
     for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
@@ -420,6 +422,12 @@ fn check_list(name: &str, list: &str, policy: &PathPolicy) -> Result<String, Str
         {
             let checked = policy.check_path(name, raw_path.trim())?;
             out.push(format!("{}={}", label.trim(), checked.display()));
+        } else if name == "lora"
+            && let Some((raw_path, scale)) = entry.rsplit_once(':')
+            && scale.trim().parse::<f64>().is_ok_and(f64::is_finite)
+        {
+            let checked = policy.check_path(name, raw_path.trim())?;
+            out.push(format!("{}:{}", checked.display(), scale.trim()));
         } else {
             out.push(policy.check_path(name, entry)?.display().to_string());
         }

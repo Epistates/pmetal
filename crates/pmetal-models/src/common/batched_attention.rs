@@ -253,6 +253,22 @@ pub fn batched_gqa_attn(
         &positions,
     );
 
+    if let Some(output) = cache.attend_compressed_batched(
+        layer_idx,
+        active_indices,
+        &queries,
+        &keys,
+        &values,
+        cfg.scale,
+        cfg.sliding_window.map(|w| w.max(0) as usize),
+        cfg.logit_softcap,
+    )? {
+        let output = output
+            .transpose_axes(&[0, 2, 1, 3])
+            .reshape(&[n_active, 1, -1]);
+        return Module::forward(o_proj, &output);
+    }
+
     if let Some(seg) =
         cache.update_and_fetch_two_segment_batched(layer_idx, active_indices, &keys, &values)?
     {

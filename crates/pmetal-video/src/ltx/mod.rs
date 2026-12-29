@@ -9,26 +9,28 @@ pub use model::{LtxTransformer3D, LtxVae3D};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use pmetal_image::{FlowMatchEulerDiscreteConfig, FlowMatchEulerDiscreteScheduler, T5EncoderModel};
+use pmetal_image::{
+    FlowMatchEulerDiscreteConfig, FlowMatchEulerDiscreteScheduler, T5EncoderModel,
+    deterministic_gaussian_noise,
+};
 use pmetal_runtime::compat::{Array, Dtype, ops};
 use pmetal_runtime::inline_array::clear_cache;
 
 use crate::config::{WanPipelineConfig, WanRequest, WanVariant};
 use crate::error::Result;
-use crate::pipeline::{
-    VideoEvent, VideoReport, VideoStage, deterministic_gaussian_noise, load_image_ndhwc_frame,
-    write_frames,
-};
+use crate::pipeline::{VideoEvent, VideoReport, VideoStage, load_image_ndhwc_frame, write_frames};
 
 /// Native Apple Silicon Lightricks LTX-Video pipeline (T2V & I2V).
 ///
-/// Note: I2V first-frame conditioning currently uses
-/// [`LtxVae3D::encode_first_frame_approx`], which applies `encoder.conv_in` +
-/// RMSNorm + SiLU + spatial pooling rather than the full causal 3D VAE encoder.
+/// Uses the full causal 3D encoder stack ([`LtxVae3D::encode_mode`]) for I2V
+/// first-frame conditioning when present, and reads `vae/config.json` metadata
+/// in `staged` mode without loading VAE weights alongside the transformer.
 pub struct LtxVideoPipeline {
     bundle_dir: PathBuf,
     config: WanPipelineConfig,
     scheduler_config: FlowMatchEulerDiscreteConfig,
+    transformer_config: Option<LtxTransformerConfig>,
+    vae_config: Option<LtxVaeConfig>,
     text_encoder: Option<T5EncoderModel>,
     transformer: Option<LtxTransformer3D>,
     vae: Option<LtxVae3D>,
@@ -63,6 +65,20 @@ impl LtxVideoPipeline {
     pub fn from_dir(dir: impl AsRef<Path>, config: WanPipelineConfig) -> Result<Self> {
         let bundle_dir = dir.as_ref().to_path_buf();
         let scheduler_config = load_ltx_scheduler_config(&bundle_dir)?;
+        let tx_cfg_path = bundle_dir.join("transformer").join("config.json");
+        let transformer_config = if tx_cfg_path.is_file() {
+            Some(crate::config::read_json::<LtxTransformerConfig>(
+                &tx_cfg_path,
+            )?)
+        } else {
+            None
+        };
+        let vae_cfg_path = bundle_dir.join("vae").join("config.json");
+        let vae_config = if vae_cfg_path.is_file() {
+            Some(crate::config::read_json::<LtxVaeConfig>(&vae_cfg_path)?)
+        } else {
+            None
+        };
         if !config.staged {
             let te_dir = bundle_dir.join("text_encoder");
             let tok = bundle_dir.join("tokenizer").join("tokenizer.json");
@@ -85,6 +101,8 @@ impl LtxVideoPipeline {
                 bundle_dir,
                 config,
                 scheduler_config,
+                transformer_config,
+                vae_config,
                 text_encoder,
                 transformer,
                 vae,
@@ -94,6 +112,8 @@ impl LtxVideoPipeline {
             bundle_dir,
             config,
             scheduler_config,
+            transformer_config,
+            vae_config,
             text_encoder: None,
             transformer: None,
             vae: None,
@@ -106,6 +126,8 @@ impl LtxVideoPipeline {
         transformer: LtxTransformer3D,
         vae: LtxVae3D,
     ) -> Self {
+        let transformer_config = Some(transformer.config().clone());
+        let vae_config = Some(vae.config().clone());
         Self {
             bundle_dir: PathBuf::new(),
             config: WanPipelineConfig {
@@ -113,6 +135,8 @@ impl LtxVideoPipeline {
                 ..WanPipelineConfig::default()
             },
             scheduler_config: FlowMatchEulerDiscreteConfig::default(),
+            transformer_config,
+            vae_config,
             text_encoder: Some(text_encoder),
             transformer: Some(transformer),
             vae: Some(vae),
@@ -188,36 +212,35 @@ impl LtxVideoPipeline {
         mut on_event: Option<&mut dyn FnMut(VideoEvent)>,
         start: Instant,
     ) -> Result<VideoReport> {
-        if self.transformer.is_none() {
-            self.transformer = Some(self.load_transformer()?);
-        }
-        let dit_cfg = self.transformer.as_ref().expect("loaded").config().clone();
-        let (spatial_ratio, temp_ratio) = {
-            if self.vae.is_none() && self.bundle_dir.join("vae").is_dir() {
-                self.vae = Some(self.load_vae()?);
-            }
-            if let Some(ref vae) = self.vae {
-                let st_scales = vae
-                    .config()
-                    .spatio_temporal_scaling
-                    .iter()
-                    .filter(|&&b| b)
-                    .count()
-                    .max(1);
-                let factor = (1usize << st_scales) * vae.config().patch_size.max(1);
-                let tfactor = 1usize << st_scales;
-                (factor as u32, tfactor)
-            } else {
-                (32u32, 8usize)
-            }
+        // Derive compression ratios from `vae/config.json` metadata without loading
+        // VAE weights alongside the transformer in `staged` mode.
+        let (spatial_ratio, temp_ratio) = if let Some(ref cfg) = self.vae_config {
+            (
+                cfg.spatial_scale_factor() as u32,
+                cfg.temporal_scale_factor(),
+            )
+        } else if let Some(ref vae) = self.vae {
+            (
+                vae.config().spatial_scale_factor() as u32,
+                vae.config().temporal_scale_factor(),
+            )
+        } else {
+            (32u32, 8usize)
         };
 
         let lat_h = (request.height / spatial_ratio).max(1) as usize;
         let lat_w = (request.width / spatial_ratio).max(1) as usize;
         let lat_f = ((request.num_frames.saturating_sub(1)) / temp_ratio + 1).max(1);
-        let c_lat = dit_cfg.in_channels;
+        let c_lat = self
+            .transformer
+            .as_ref()
+            .map(|d| d.config().in_channels)
+            .or_else(|| self.transformer_config.as_ref().map(|c| c.in_channels))
+            .or_else(|| self.vae_config.as_ref().map(|c| c.latent_channels))
+            .unwrap_or(128);
         let seq_len = lat_f * lat_h * lat_w;
 
+        // 1. Optional I2V first-frame conditioning (staged: runs & unloads VAE before transformer).
         let cond_first = if let Some(ref img_path) = request.image_path {
             if let Some(cb) = on_event.as_deref_mut() {
                 cb(VideoEvent::Stage(VideoStage::EncodingCondition));
@@ -226,21 +249,27 @@ impl LtxVideoPipeline {
                 self.vae = Some(self.load_vae()?);
             }
             let frame = load_image_ndhwc_frame(img_path, request.width, request.height)?;
-            Some(
-                self.vae
-                    .as_ref()
-                    .expect("just loaded")
-                    .encode_first_frame_approx(&frame, lat_h as i32, lat_w as i32)
-                    .reshape(&[1, (lat_h * lat_w) as i32, c_lat as i32]),
-            )
+            let vae = self.vae.as_ref().expect("just loaded");
+            let encoded = if vae.has_full_encoder() {
+                vae.encode_mode(&frame)?
+            } else {
+                vae.encode_first_frame_approx(&frame, lat_h as i32, lat_w as i32)
+            };
+            let tokens = encoded.reshape(&[1, (lat_h * lat_w) as i32, c_lat as i32]);
+            tokens.eval();
+            if self.config.staged {
+                self.vae = None;
+                clear_cache();
+            }
+            Some(tokens)
         } else {
             None
         };
-        if self.config.staged {
-            self.vae = None;
-            clear_cache();
-        }
 
+        // 2. Load transformer & denoise.
+        if self.transformer.is_none() {
+            self.transformer = Some(self.load_transformer()?);
+        }
         let noise_vec = deterministic_gaussian_noise(seq_len * c_lat, request.seed);
         let init_latents = Array::from_f32_slice(&noise_vec, &[1, seq_len as i32, c_lat as i32]);
 
@@ -259,6 +288,7 @@ impl LtxVideoPipeline {
             clear_cache();
         }
 
+        // 3. Load VAE & decode (honoring `config.vae_tiling`).
         if let Some(cb) = on_event.as_deref_mut() {
             cb(VideoEvent::Stage(VideoStage::DecodingVideo));
         }
@@ -268,7 +298,7 @@ impl LtxVideoPipeline {
         let vae = self.vae.as_ref().expect("just loaded");
         let latents_ndhwc =
             latents.reshape(&[1, lat_f as i32, lat_h as i32, lat_w as i32, c_lat as i32]);
-        let decoded = vae.decode(&latents_ndhwc)?;
+        let decoded = vae.decode_with_tiling(&latents_ndhwc, self.config.vae_tiling)?;
         decoded.eval();
         if self.config.staged {
             self.vae = None;
@@ -328,11 +358,11 @@ impl LtxVideoPipeline {
 
             let dit = self.transformer.as_ref().expect("loaded");
             let ts = Array::from_f32_slice(&[sigma], &[1]);
-            let v_cond = dit.forward(&latents, pos_emb, &ts, [lat_f, lat_h, lat_w]);
+            let v_cond = dit.forward(&latents, pos_emb, &ts, [lat_f, lat_h, lat_w])?;
             let velocity = if let Some(ne) = neg_emb
                 && request.guidance_scale > 1.0
             {
-                let v_uncond = dit.forward(&latents, ne, &ts, [lat_f, lat_h, lat_w]);
+                let v_uncond = dit.forward(&latents, ne, &ts, [lat_f, lat_h, lat_w])?;
                 let scale = Array::from_f32(request.guidance_scale);
                 v_uncond.add(&v_cond.subtract(&v_uncond).multiply(&scale))
             } else {
@@ -445,6 +475,7 @@ mod tests {
             caption_channels: 16,
             cross_attention_dim: 12,
             norm_eps: 1e-6,
+            ..Default::default()
         };
         let d = dit_cfg.inner_dim() as i32; // 12
         let mut dw = HashMap::new();
@@ -634,6 +665,7 @@ mod tests {
             caption_channels: 8,
             cross_attention_dim: 4,
             norm_eps: 1e-6,
+            ..Default::default()
         };
         let d = dit_cfg.inner_dim() as i32; // 4
         let mut dw = HashMap::new();
@@ -752,5 +784,35 @@ mod tests {
         f1.eval();
         assert_eq!(f0.as_slice::<f32>(), cond_vals.as_slice());
         assert!(f1.as_slice::<f32>().iter().any(|&v| v.abs() > 1e-3));
+    }
+
+    #[test]
+    fn staged_ltx_reads_vae_and_transformer_config_without_loading_weights() {
+        let dir = tempfile::tempdir().unwrap();
+        let tx_dir = dir.path().join("transformer");
+        let vae_dir = dir.path().join("vae");
+        std::fs::create_dir_all(&tx_dir).unwrap();
+        std::fs::create_dir_all(&vae_dir).unwrap();
+        std::fs::write(
+            tx_dir.join("config.json"),
+            r#"{"in_channels": 16, "out_channels": 16}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            vae_dir.join("config.json"),
+            r#"{"latent_channels": 16, "patch_size": 4, "spatio_temporal_scaling": [true, true, false]}"#,
+        )
+        .unwrap();
+
+        let cfg = WanPipelineConfig {
+            staged: true,
+            ..WanPipelineConfig::default()
+        };
+        let pipe = LtxVideoPipeline::from_dir(dir.path(), cfg).unwrap();
+        assert!(pipe.vae.is_none());
+        assert!(pipe.transformer.is_none());
+        assert_eq!(pipe.vae_config.as_ref().unwrap().spatial_scale_factor(), 16);
+        assert_eq!(pipe.vae_config.as_ref().unwrap().temporal_scale_factor(), 4);
+        assert_eq!(pipe.transformer_config.as_ref().unwrap().in_channels, 16);
     }
 }

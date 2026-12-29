@@ -1,4 +1,6 @@
 use crate::error::DistributedError;
+use crate::identity::NodeIdentity;
+use crate::peer::PeerId;
 use crate::secret::ClusterSecret;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -44,6 +46,17 @@ pub struct DistributedConfig {
     /// network can then read gradients and inject their own.
     #[serde(default)]
     pub allow_plaintext: bool,
+
+    /// Optional local Ed25519 node identity used to bind this rank to its
+    /// cryptographic [`PeerId`] during the TCP ring handshake. Never serialized.
+    #[serde(skip)]
+    pub identity: Option<NodeIdentity>,
+
+    /// Optional ordered list of expected Ed25519 [`PeerId`]s per rank. When
+    /// set, each authenticated TCP handshake rejects any peer whose signed
+    /// proof does not match the expected rank's `PeerId`.
+    #[serde(skip)]
+    pub peer_ids: Option<Vec<PeerId>>,
 }
 
 fn default_connection_timeout_ms() -> u64 {
@@ -65,6 +78,8 @@ impl DistributedConfig {
             max_retries: default_max_retries(),
             secret: None,
             allow_plaintext: false,
+            identity: None,
+            peer_ids: None,
         }
     }
 
@@ -91,7 +106,24 @@ impl DistributedConfig {
             max_retries: default_max_retries(),
             secret: None,
             allow_plaintext: false,
+            identity: None,
+            peer_ids: None,
         }
+    }
+
+    /// Bind the local rank to `identity` during authenticated ring handshakes.
+    #[must_use]
+    pub fn with_identity(mut self, identity: NodeIdentity) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    /// Enforce that every rank proves possession of the corresponding Ed25519
+    /// [`PeerId`] during authenticated ring handshakes.
+    #[must_use]
+    pub fn with_peer_ids(mut self, peer_ids: Vec<PeerId>) -> Self {
+        self.peer_ids = Some(peer_ids);
+        self
     }
 
     /// Authenticate and encrypt the links with `secret` rather than the
@@ -165,6 +197,35 @@ impl DistributedConfig {
                 "nodes list contains duplicate addresses".to_string(),
             )
             .into());
+        }
+
+        if let Some(peer_ids) = &self.peer_ids {
+            if peer_ids.len() != self.nodes.len() {
+                return Err(DistributedError::Config(format!(
+                    "peer_ids length ({}) must match nodes length ({})",
+                    peer_ids.len(),
+                    self.nodes.len()
+                ))
+                .into());
+            }
+            let unique_ids: HashSet<_> = peer_ids.iter().collect();
+            if unique_ids.len() != peer_ids.len() {
+                return Err(DistributedError::Config(
+                    "peer_ids list contains duplicate peer IDs".to_string(),
+                )
+                .into());
+            }
+            if let Some(identity) = &self.identity
+                && peer_ids[self.rank] != *identity.peer_id()
+            {
+                return Err(DistributedError::Config(format!(
+                    "local identity {} does not match peer_ids[{}] ({})",
+                    identity.peer_id(),
+                    self.rank,
+                    peer_ids[self.rank]
+                ))
+                .into());
+            }
         }
 
         Ok(())

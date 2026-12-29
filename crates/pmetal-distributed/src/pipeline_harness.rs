@@ -235,6 +235,8 @@ impl PipelineHarness {
             max_retries: cfg.max_retries,
             secret: cfg.secret.clone(),
             allow_plaintext: cfg.allow_plaintext,
+            identity: None,
+            peer_ids: None,
         };
         let security = LinkSecurity::from_config(&dist_cfg)?;
         let membership = membership.unwrap_or_else(|| RingMembership::from_config(&dist_cfg));
@@ -261,12 +263,12 @@ impl PipelineHarness {
                 .await
                 .map_err(|e| DistributedError::Protocol(format!("bind result_port: {e}")))?;
             let timeout = std::time::Duration::from_millis(cfg.connection_timeout_ms);
-            let params = LinkParams {
-                security: security.clone(),
-                channel: Channel::Results,
-                membership: membership.clone(),
-                peer_rank: world_size - 1,
-            };
+            let params = LinkParams::new(
+                security.clone(),
+                Channel::Results,
+                membership.clone(),
+                world_size - 1,
+            );
             let link = tokio::time::timeout(timeout, accept_authenticated(&listener, &params))
                 .await
                 .map_err(|_| {
@@ -285,12 +287,7 @@ impl PipelineHarness {
             if result_addrs.is_empty() {
                 return Err(DistributedError::Protocol("no rank-0 address known".into()));
             }
-            let params = LinkParams {
-                security: security.clone(),
-                channel: Channel::Results,
-                membership: membership.clone(),
-                peer_rank: 0,
-            };
+            let params = LinkParams::new(security.clone(), Channel::Results, membership.clone(), 0);
             // Retry until rank 0's listener is up.
             let link =
                 TcpTransport::connect_with_fallback(0, &result_addrs, cfg.max_retries, &params)

@@ -59,14 +59,19 @@ PMetal targets **Kandinsky ImageSR 2.0** (the 2D spatial model designed for imag
 
 Because `kandinsky-video-sr` relies on the temporal 3D Video KVAE, learned latent upscaler bank, and sparse CUDA `NABLA` kernels across whole 5–15 s clips, PMetal supports video clips today by streaming frames through the fast 1-step ImageSR 2.0 model on Apple Silicon without arbitrary 15-second clip caps or CUDA dependencies.
 
-## FLUX Diffusion Primitives
+## FLUX.1 Image Generation (`pmetal image`)
 
-`pmetal-image` also ships foundational rectified-flow diffusion modules ready for future latent T2I/img2img pipelines:
-- [`FlowMatchEulerDiscreteScheduler`](https://epistates.github.io/pmetal/pmetal_image/scheduler/struct.FlowMatchEulerDiscreteScheduler.html) (static and resolution-dependent dynamic logit-normal time shifting)
-- [`FluxTransformer2D`](https://epistates.github.io/pmetal/pmetal_image/flux_dit/struct.FluxTransformer2D.html) (double-stream joint text/image blocks + single-stream blocks + Q8/Q4/MXFP4/NVFP4 quantization)
-- [`FluxPipeline`](https://epistates.github.io/pmetal/pmetal_image/flux_pipeline/struct.FluxPipeline.html) (2×2 latent packing, T2I & img2img denoising from precomputed embeddings + `AutoencoderKl` decode)
+`pmetal-image` ships full end-to-end **FLUX.1** text-to-image and img2img generation via [`pmetal image`](/cli/image/), `POST /v1/images/generations`, and `POST /v1/images/edits`:
+- [`ClipTextModel` and `T5EncoderModel`](https://epistates.github.io/pmetal/pmetal_image/text_encoders/) (with staged encoder unloading)
+- [`FlowMatchEulerDiscreteScheduler`](https://epistates.github.io/pmetal/pmetal_image/scheduler/struct.FlowMatchEulerDiscreteScheduler.html) (static and dynamic logit-normal time shifting)
+- [`FluxTransformer2D`](https://epistates.github.io/pmetal/pmetal_image/flux_dit/struct.FluxTransformer2D.html) (double-stream + single-stream DiT blocks, GGUF/FP8/LoRA, `Q8`/`Q4`/`MXFP4`/`NVFP4`)
+- [`FluxPipeline`](https://epistates.github.io/pmetal/pmetal_image/flux_pipeline/struct.FluxPipeline.html) (end-to-end T2I/img2img, `generate_from_embeddings`, **TeaCache** `with_teacache` / `FluxStepCache`, and tiled VAE decode)
+
+For generative video (**Wan2.1 / Wan2.2** and **LTX-Video**, distinct from frame-wise ImageSR upscaling), see [`pmetal video`](/cli/video/) and `POST /v1/videos/generations`.
 
 ## See Also
 
+- [`pmetal image`](/cli/image/): FLUX.1 T2I/img2img CLI reference
+- [`pmetal video`](/cli/video/): Wan2.1/2.2 & LTX-Video generation CLI reference
 - [`pmetal upscale`](/cli/upscale/): full CLI flags and video/GIF/recursive examples
-- [`pmetal serve`](/cli/serve/#image-super-resolution): `POST /v1/images/upscale` HTTP & SSE API
+- [`pmetal serve`](/cli/serve/#image-super-resolution): `POST /v1/images/upscale`, `/v1/images/generations`, and `/v1/images/edits`

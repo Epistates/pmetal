@@ -674,7 +674,9 @@ impl PenaltyHistory {
         self.counts = self.counts.scatter_add_axis(safe_idx, &self.one_update, 0);
         self.updates_since_detach += 1;
         if self.updates_since_detach >= PENALTY_DETACH_INTERVAL {
-            self.counts.eval();
+            // Queue asynchronously instead of blocking the decode pipeline with
+            // a synchronous host-GPU eval() stall every 64 tokens.
+            self.counts.async_eval_ref();
             self.counts.detach();
             self.updates_since_detach = 0;
         }
@@ -1153,6 +1155,34 @@ pub fn quantized_sdpa_kv(
     value_bits: i32,
     sinks: Option<&InlineArray>,
 ) -> InlineArray {
+    quantized_sdpa_kv_with_mask(
+        queries, q_keys, q_values, scale, query_len, n_q_heads, n_kv_heads, group_size, key_bits,
+        value_bits, sinks, None, None,
+    )
+}
+
+/// [`quantized_sdpa_kv`] with an optional custom attention mask and Gemma-style
+/// logit softcapping (`cap * tanh(scores / cap)` applied before masking).
+///
+/// Handles 5D GQA reshape `[B, n_kv_heads, n_repeats, L, D]` when
+/// `n_q_heads > n_kv_heads`, broadcasting 2D `[ql, kl]` or 4D
+/// `[B|1, 1|n_q_heads, ql, kl]` additive or boolean masks cleanly.
+#[allow(clippy::too_many_arguments)]
+pub fn quantized_sdpa_kv_with_mask(
+    queries: &InlineArray,
+    q_keys: (&InlineArray, &InlineArray, &InlineArray),
+    q_values: (&InlineArray, &InlineArray, &InlineArray),
+    scale: f32,
+    query_len: i32,
+    n_q_heads: i32,
+    n_kv_heads: i32,
+    group_size: i32,
+    key_bits: i32,
+    value_bits: i32,
+    sinks: Option<&InlineArray>,
+    mask: Option<&InlineArray>,
+    logit_softcap: Option<f32>,
+) -> InlineArray {
     let b = queries.dim(0);
     let l = queries.dim(2);
     let d = queries.dim(3);
@@ -1196,8 +1226,46 @@ pub fn quantized_sdpa_kv(
         key_bits,
     );
 
-    // Apply causal mask for prefill, no mask for decode
-    let scores = if query_len > 1 {
+    // Apply logit softcapping before masking (matches Gemma 2/4 attention semantics).
+    let scores = match logit_softcap {
+        Some(cap) if cap > 0.0 && cap.is_finite() => {
+            let score_dt = scores.dtype_raw();
+            let f32_dt = crate::compat::Dtype::Float32.as_i32();
+            let sf = scores
+                .as_dtype(f32_dt)
+                .div_scalar(cap)
+                .tanh()
+                .mul_scalar(cap);
+            sf.as_dtype(score_dt)
+        }
+        _ => scores,
+    };
+
+    // Apply explicit mask when provided, else causal mask for prefill (`query_len > 1`).
+    let scores = if let Some(custom_mask) = mask {
+        let kl = scores.dim(-1);
+        let ql = scores.dim(-2);
+        let m = if n_repeats > 1 {
+            match custom_mask.ndim() {
+                2 => custom_mask.reshape(&[1, 1, 1, ql, kl]),
+                4 if custom_mask.dim(1) == 1 => {
+                    custom_mask.reshape(&[custom_mask.dim(0), 1, 1, ql, kl])
+                }
+                4 if custom_mask.dim(1) == n_q_heads => {
+                    custom_mask.reshape(&[custom_mask.dim(0), n_kv_heads, n_repeats, ql, kl])
+                }
+                _ => custom_mask.clone(),
+            }
+        } else {
+            custom_mask.clone()
+        };
+        if m.dtype() == crate::compat::Dtype::Bool {
+            let neg_inf = InlineArray::from_f32(f32::NEG_INFINITY).as_dtype(scores.dtype_raw());
+            m.where_cond(&scores, &neg_inf)
+        } else {
+            scores.add(&m.as_dtype(scores.dtype_raw()))
+        }
+    } else if query_len > 1 {
         // Build causal mask: q_indices[:, None] >= k_indices[None]
         let kl = scores.dim(-1); // total KV length
         let ql = scores.dim(-2); // query length
@@ -1715,7 +1783,7 @@ pub fn prime_generation<Weights, Cache>(
 
 /// Build the first decode graph. The caller submits it on the session's
 /// stream, choosing checked or unchecked submission.
-pub(crate) fn prepare_generation_sample<Weights, Cache>(
+pub fn prepare_generation_sample<Weights, Cache>(
     weights: &Weights,
     cache: &mut Cache,
     first_token: u32,
@@ -1790,12 +1858,13 @@ fn decode_from_primed_sample<Weights, Cache>(
     max_tokens: usize,
     sampler: DecodeSampler,
     log_stats: bool,
-    on_token: impl FnMut(u32) -> bool,
+    mut on_token: impl FnMut(u32) -> bool,
     forward_step: impl FnMut(&Weights, &InlineArray, &mut Cache) -> InlineArray,
     now: impl FnMut() -> std::time::Instant,
     mut read: impl FnMut(&InlineArray) -> u32,
 ) -> (Vec<u32>, Option<DecodeMetrics>) {
-    try_decode_from_primed_sample(
+    let mut collected = Vec::new();
+    let res = try_decode_from_primed_sample(
         tag,
         weights,
         cache,
@@ -1803,20 +1872,26 @@ fn decode_from_primed_sample<Weights, Cache>(
         max_tokens,
         sampler,
         log_stats,
-        on_token,
+        |tok| {
+            collected.push(tok);
+            on_token(tok)
+        },
         forward_step,
         now,
+        InlineArray::try_async_eval_ref,
+        InlineArray::try_eval,
         |y| {
-            y.async_eval_ref();
-            Ok(())
+            let tok = read(y);
+            crate::check_unobserved_error().map(|()| tok)
         },
-        |y| {
-            y.eval();
-            Ok(())
-        },
-        |y| Ok(read(y)),
-    )
-    .expect("infallible decode callbacks")
+    );
+    match res {
+        Ok(out) => out,
+        Err(err) => {
+            tracing::error!(tag, error = %err, "aborting decode loop on runtime error (refusing to emit placeholder token 0)");
+            (collected, None)
+        }
+    }
 }
 
 /// Checked counterpart to [`generate_from_primed_sample`]: verifies async
@@ -1898,6 +1973,7 @@ fn try_decode_from_primed_sample<Weights, Cache>(
             sync_eval(&current_y)?;
         }
         let token_val = try_read(&current_y)?;
+        crate::check_unobserved_error()?;
         if let Some(start) = t_step {
             step_times.push(now().duration_since(start));
         }

@@ -82,12 +82,13 @@ bridge_extern! {
         offset_arr: *const RawBuf,
     );
     pub(super) fn mlx_inline_cached_causal(dst: *mut RawBuf, q: *const RawBuf, k: *const RawBuf, v: *const RawBuf, scale: f32);
-    pub(super) fn mlx_inline_sdpa(
+    pub(super) fn mlx_inline_sdpa_window(
         dst: *mut RawBuf,
         q: *const RawBuf,
         k: *const RawBuf,
         v: *const RawBuf,
         scale: f32,
+        window_size: i32,
         mode: *const std::ffi::c_char,
     );
 
@@ -199,6 +200,7 @@ bridge_extern! {
     pub(super) fn mlx_inline_release_thread_streams();
     pub(super) fn mlx_inline_clear_cache();
     pub(super) fn mlx_inline_set_max_mb_per_buffer(mb: i32) -> i32;
+    pub(super) fn mlx_inline_set_config_int(name: *const std::ffi::c_char, val: i32) -> i32;
     pub(super) fn mlx_inline_enable_compile();
     pub(super) fn mlx_inline_disable_compile();
     pub(super) fn mlx_inline_graph_node_count(a: *const RawBuf) -> usize;
@@ -208,6 +210,7 @@ bridge_extern! {
     pub(super) fn mlx_inline_metal_stop_capture();
     pub(super) fn mlx_inline_set_metallib_path(path: *const std::ffi::c_char);
     pub(super) fn mlx_inline_metal_available() -> bool;
+    pub(super) fn mlx_inline_is_nax_available() -> bool;
     pub(super) fn mlx_inline_get_metallib_path() -> *const std::ffi::c_char;
     pub(super) fn mlx_inline_init_device();
 
@@ -862,7 +865,7 @@ bridge_extern! {
     pub(super) fn mlx_inline_save_safetensors(
         path: *const std::ffi::c_char,
         keys: *const *const std::ffi::c_char,
-        arrays: *const RawBuf,
+        arrays: *const *const RawBuf,
         count: i32,
     );
 
@@ -914,6 +917,13 @@ bridge_extern! {
     pub(super) fn mlx_inline_data_ptr(
         a: *const RawBuf,
         out_ptr: *mut *const std::ffi::c_void,
+    ) -> i32;
+    pub(super) fn mlx_inline_metal_buffer_info(
+        a: *const RawBuf,
+        out_mtl_buffer: *mut *mut std::ffi::c_void,
+        out_host_ptr: *mut *mut std::ffi::c_void,
+        out_offset_bytes: *mut usize,
+        out_nbytes: *mut usize,
     ) -> i32;
     pub(super) fn mlx_inline_array_id(a: *const RawBuf) -> usize;
     pub(super) fn mlx_inline_stop_gradient(dst: *mut RawBuf, a: *const RawBuf);

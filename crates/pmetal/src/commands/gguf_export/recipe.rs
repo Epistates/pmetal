@@ -167,6 +167,12 @@ impl Recipe {
             dtype = match method {
                 M::Q2K if self.n_gqa() >= 4 => T::Q4K,
                 M::Q2K => T::Q3K,
+                M::Iq1S | M::Iq1M if self.n_gqa() >= 4 => T::Q4K,
+                M::Iq1S | M::Iq1M => T::Q2K,
+                M::Iq2Xxs | M::Iq2Xs | M::Iq2S if self.n_gqa() >= 4 => T::Q4K,
+                M::Iq2Xxs | M::Iq2Xs | M::Iq2S => T::Q3K,
+                M::Iq3Xxs | M::Iq3S if nth < 2 => T::Q5K,
+                M::Iq3Xxs | M::Iq3S => T::Q4K,
                 M::Q3KM if nth < 2 => T::Q5K,
                 M::Q3KM => T::Q4K,
                 M::Q3KL => T::Q5K,
@@ -199,6 +205,10 @@ impl Recipe {
         } else if gguf_name.contains("ffn_down") {
             dtype = match method {
                 M::Q2K => T::Q3K,
+                M::Iq1S | M::Iq1M => T::Q2K,
+                M::Iq2Xxs | M::Iq2Xs | M::Iq2S => T::Q3K,
+                M::Iq3Xxs | M::Iq3S if layer < n_layers / 16 => T::Q5K,
+                M::Iq3Xxs | M::Iq3S => T::Q4K,
                 M::Q3KM if layer < n_layers / 16 => T::Q5K,
                 M::Q3KM => T::Q4K,
                 M::Q3KL => T::Q5K,
@@ -220,9 +230,10 @@ impl Recipe {
                 }
             } else {
                 match method {
-                    M::Q2K => T::Q3K,
-                    M::Q3KM => T::Q4K,
+                    M::Q2K | M::Iq2Xxs | M::Iq2Xs | M::Iq2S => T::Q3K,
+                    M::Q3KM | M::Iq3Xxs | M::Iq3S => T::Q4K,
                     M::Q3KL => T::Q5K,
+                    M::Iq1S | M::Iq1M => T::Q2K,
                     _ => dtype,
                 }
             };
@@ -637,6 +648,130 @@ mod tests {
             assert_eq!(
                 r.tensor_type("blk.10.ffn_up.weight", &[512, 256], GgmlType::Q4K),
                 GgmlType::Q4K
+            );
+        }
+    }
+
+    #[test]
+    fn iq1_to_iq3_presets_map_and_promote_sensitive_tensors() {
+        let cases = [
+            (
+                QuantizeMethod::Iq1S,
+                GgmlType::Iq1S,
+                GgmlType::Q2K,
+                GgmlType::Q2K,
+                GgmlType::Q2K,
+            ),
+            (
+                QuantizeMethod::Iq1M,
+                GgmlType::Iq1M,
+                GgmlType::Q2K,
+                GgmlType::Q2K,
+                GgmlType::Q2K,
+            ),
+            (
+                QuantizeMethod::Iq2Xxs,
+                GgmlType::Iq2Xxs,
+                GgmlType::Q3K,
+                GgmlType::Q3K,
+                GgmlType::Q3K,
+            ),
+            (
+                QuantizeMethod::Iq2Xs,
+                GgmlType::Iq2Xs,
+                GgmlType::Q3K,
+                GgmlType::Q3K,
+                GgmlType::Q3K,
+            ),
+            (
+                QuantizeMethod::Iq2S,
+                GgmlType::Iq2S,
+                GgmlType::Q3K,
+                GgmlType::Q3K,
+                GgmlType::Q3K,
+            ),
+            (
+                QuantizeMethod::Iq3Xxs,
+                GgmlType::Iq3Xxs,
+                GgmlType::Q4K,
+                GgmlType::Q4K,
+                GgmlType::Q4K,
+            ),
+            (
+                QuantizeMethod::Iq3S,
+                GgmlType::Iq3S,
+                GgmlType::Q4K,
+                GgmlType::Q4K,
+                GgmlType::Q4K,
+            ),
+        ];
+
+        for (method, base_ty, attn_v_mha, ffn_down_mid, attn_out_ty) in cases {
+            assert_eq!(method.to_ggml_type(), Some(base_ty));
+            // 32-layer MHA model (n_gqa = 1) with separate output head.
+            let r_mha = recipe(method, "llama", (32, 8, 8, 0, true), true);
+            assert_eq!(
+                r_mha.tensor_type("blk.10.attn_q.weight", &[512, 256], GgmlType::Q4K),
+                base_ty,
+                "{method:?} bulk tensor"
+            );
+            assert_eq!(
+                r_mha.tensor_type("blk.10.ffn_gate.weight", &[512, 256], GgmlType::Q4K),
+                base_ty,
+                "{method:?} ffn_gate"
+            );
+            assert_eq!(
+                r_mha.tensor_type("blk.10.attn_norm.weight", &[256], GgmlType::Q4K),
+                GgmlType::F32,
+                "{method:?} norm"
+            );
+            assert_eq!(
+                r_mha.tensor_type("output.weight", &[512, 256], GgmlType::Q4K),
+                GgmlType::Q6K,
+                "{method:?} output head"
+            );
+            assert_eq!(
+                r_mha.tensor_type("token_embd.weight", &[512, 256], GgmlType::Q4K),
+                base_ty,
+                "{method:?} untied embedding"
+            );
+            assert_eq!(
+                r_mha.tensor_type("blk.10.attn_v.weight", &[512, 256], GgmlType::Q4K),
+                attn_v_mha,
+                "{method:?} attn_v mid"
+            );
+            assert_eq!(
+                r_mha.tensor_type("blk.10.ffn_down.weight", &[512, 256], GgmlType::Q4K),
+                ffn_down_mid,
+                "{method:?} ffn_down mid"
+            );
+            assert_eq!(
+                r_mha.tensor_type("blk.10.attn_output.weight", &[512, 256], GgmlType::Q4K),
+                attn_out_ty,
+                "{method:?} attn_output"
+            );
+            if matches!(method, QuantizeMethod::Iq3Xxs | QuantizeMethod::Iq3S) {
+                assert_eq!(
+                    r_mha.tensor_type("blk.0.attn_v.weight", &[512, 256], GgmlType::Q4K),
+                    GgmlType::Q5K
+                );
+                assert_eq!(
+                    r_mha.tensor_type("blk.0.ffn_down.weight", &[512, 256], GgmlType::Q4K),
+                    GgmlType::Q5K
+                );
+            }
+
+            // GQA>=4 promotes attn_v to Q4K for all IQ1-IQ3 methods (and Q5K on early IQ3 layers).
+            let r_gqa = recipe(method, "llama", (32, 8, 2, 0, false), true);
+            assert_eq!(
+                r_gqa.tensor_type("token_embd.weight", &[512, 256], GgmlType::Q4K),
+                GgmlType::Q6K,
+                "{method:?} tied embedding head"
+            );
+            assert_eq!(
+                r_gqa.tensor_type("blk.10.attn_v.weight", &[512, 256], GgmlType::Q4K),
+                GgmlType::Q4K,
+                "{method:?} GQA attn_v mid"
             );
         }
     }

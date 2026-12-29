@@ -450,6 +450,7 @@ impl InferenceEngine {
             media_digest,
             cache_salt: 0,
             cache_why: None,
+            cached_tokens: None,
         })
     }
 

@@ -2,7 +2,103 @@
 
 use super::{json_bool, json_str, json_u32, json_usize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::Path;
+
+struct AddedTokenEntry {
+    content: String,
+    special: bool,
+}
+
+/// Vocabulary and added-token view parsed directly from `tokenizer.json`,
+/// avoiding a direct `tokenizers-legacy` dependency in `pmetal`.
+struct ParsedTokenizerJson {
+    base_vocab: HashMap<String, u32>,
+    added_tokens: HashMap<u32, AddedTokenEntry>,
+    vocab_with_added: HashMap<String, u32>,
+}
+
+impl ParsedTokenizerJson {
+    fn from_json(value: &serde_json::Value) -> Self {
+        let mut base_vocab = HashMap::new();
+        if let Some(vocab) = value.pointer("/model/vocab") {
+            if let Some(map) = vocab.as_object() {
+                base_vocab.reserve(map.len());
+                for (token, id_val) in map {
+                    if let Some(id) = id_val.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                        base_vocab.insert(token.clone(), id);
+                    }
+                }
+            } else if let Some(arr) = vocab.as_array() {
+                base_vocab.reserve(arr.len());
+                for (idx, entry) in arr.iter().enumerate() {
+                    if let (Some(token), Ok(id)) = (
+                        entry
+                            .as_array()
+                            .and_then(|p| p.first())
+                            .and_then(|v| v.as_str()),
+                        u32::try_from(idx),
+                    ) {
+                        base_vocab.insert(token.to_string(), id);
+                    }
+                }
+            }
+        }
+
+        let mut added_tokens = HashMap::new();
+        if let Some(added) = value.get("added_tokens").and_then(|v| v.as_array()) {
+            added_tokens.reserve(added.len());
+            for entry in added {
+                let Some(id) = entry
+                    .get("id")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok())
+                else {
+                    continue;
+                };
+                let Some(content) = entry.get("content").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let special = entry
+                    .get("special")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                added_tokens.insert(
+                    id,
+                    AddedTokenEntry {
+                        content: content.to_string(),
+                        special,
+                    },
+                );
+            }
+        }
+
+        let mut vocab_with_added = base_vocab.clone();
+        for (&id, entry) in &added_tokens {
+            vocab_with_added.insert(entry.content.clone(), id);
+        }
+
+        Self {
+            base_vocab,
+            added_tokens,
+            vocab_with_added,
+        }
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.vocab_with_added.len()
+    }
+
+    fn token_to_id(&self, token: &str) -> Option<u32> {
+        self.vocab_with_added.get(token).copied()
+    }
+
+    fn added_token_id(&self, token: &str) -> Option<u32> {
+        self.added_tokens
+            .iter()
+            .find_map(|(&id, entry)| (entry.content == token).then_some(id))
+    }
+}
 
 const TOKEN_TYPE_NORMAL: i32 = 1;
 const TOKEN_TYPE_CONTROL: i32 = 3;
@@ -179,9 +275,11 @@ fn known_pre_tokenizer(hash: &str) -> Option<&'static str> {
 /// the check text with its beginning-of-text token in front; hashed without
 /// it, the text matches another family's pre-tokenizer (`smaug-bpe`), whose
 /// splitting differs and so tokenizes differently in the engine.
-pub(super) fn pre_tokenizer_hash(tokenizer: &tokenizers_legacy::Tokenizer) -> Option<String> {
-    let ids = tokenizer.encode(LLAMA_PRETOKENIZER_CHECK, true).ok()?;
-    Some(hash_token_ids(ids.get_ids()))
+pub(super) fn pre_tokenizer_hash(tokenizer: &pmetal_data::Tokenizer) -> Option<String> {
+    let ids = tokenizer
+        .encode_with_special_tokens(LLAMA_PRETOKENIZER_CHECK)
+        .ok()?;
+    Some(hash_token_ids(&ids))
 }
 
 /// The hash of a list of token ids, as the reference spells the list.
@@ -191,7 +289,8 @@ pub(super) fn hash_token_ids(token_ids: &[u32]) -> String {
 }
 
 fn infer_pre_tokenizer(
-    tokenizer: &tokenizers_legacy::Tokenizer,
+    model_dir: &Path,
+    parsed: &ParsedTokenizerJson,
     config_json: Option<&serde_json::Value>,
     tokenizer_config: Option<&serde_json::Value>,
     tokenizer_json: &serde_json::Value,
@@ -200,7 +299,8 @@ fn infer_pre_tokenizer(
         return Some(value.to_string());
     }
 
-    let hash = pre_tokenizer_hash(tokenizer)?;
+    let encoder = pmetal_data::Tokenizer::from_model_dir(model_dir).ok()?;
+    let hash = pre_tokenizer_hash(&encoder)?;
     if let Some(pre) = known_pre_tokenizer(&hash) {
         return Some(pre.to_string());
     }
@@ -238,7 +338,7 @@ fn infer_pre_tokenizer(
         let has_begin_of_text = tokenizer_json
             .pointer("/model/vocab/<|begin_of_text|>")
             .is_some()
-            || tokenizer.token_to_id("<|begin_of_text|>").is_some();
+            || parsed.token_to_id("<|begin_of_text|>").is_some();
         if has_begin_of_text {
             return Some("llama-bpe".to_string());
         }
@@ -418,7 +518,7 @@ fn configured_token<'a>(
 /// a token marks a piece of text as the beginning of the sequence.
 fn special_token_id(
     kind: &str,
-    tokenizer: &tokenizers_legacy::Tokenizer,
+    parsed: &ParsedTokenizerJson,
     tokenizer_config: Option<&serde_json::Value>,
     special_tokens_map: Option<&serde_json::Value>,
     config_json: Option<&serde_json::Value>,
@@ -426,11 +526,10 @@ fn special_token_id(
 ) -> Option<u32> {
     let in_vocab = |id: u32| (id as usize) < vocab_size;
     if let Some(token) = configured_token(kind, tokenizer_config, special_tokens_map) {
-        let added = tokenizer
-            .get_added_tokens_decoder()
-            .into_iter()
-            .find_map(|(id, added)| (added.content == token).then_some(id));
-        if let Some(id) = added.or_else(|| tokenizer.token_to_id(token)) {
+        if let Some(id) = parsed
+            .added_token_id(token)
+            .or_else(|| parsed.token_to_id(token))
+        {
             return in_vocab(id).then_some(id);
         }
     }
@@ -474,24 +573,20 @@ fn is_byte_level(tokenizer_json: &serde_json::Value) -> bool {
 }
 
 /// The vocabulary of a byte-level BPE tokenizer, as `(tokens, types)`.
-fn byte_level_vocab(
-    tokenizer: &tokenizers_legacy::Tokenizer,
-    vocab_size: usize,
-) -> (Vec<String>, Vec<i32>) {
+fn byte_level_vocab(parsed: &ParsedTokenizerJson, vocab_size: usize) -> (Vec<String>, Vec<i32>) {
     let mut tokens = vec![String::new(); vocab_size];
     let mut types = vec![TOKEN_TYPE_UNUSED; vocab_size];
-    let added = tokenizer.get_added_tokens_decoder();
-    for (token, id) in tokenizer.get_vocab(true) {
+    for (token, &id) in &parsed.vocab_with_added {
         let idx = id as usize;
         if idx >= vocab_size {
             continue;
         }
-        let (text, kind) = match added.get(&id) {
+        let (text, kind) = match parsed.added_tokens.get(&id) {
             Some(added) if added.special || does_token_look_special(&added.content) => {
-                (token, TOKEN_TYPE_CONTROL)
+                (token.clone(), TOKEN_TYPE_CONTROL)
             }
             Some(_) => (token.replace('\u{2581}', " "), TOKEN_TYPE_USER_DEFINED),
-            None => (token, TOKEN_TYPE_NORMAL),
+            None => (token.clone(), TOKEN_TYPE_NORMAL),
         };
         tokens[idx] = text;
         types[idx] = kind;
@@ -524,7 +619,7 @@ struct SentencePieceVocab {
 /// Tokens the tokenizer added on top (Gemma's whitespace runs and image
 /// markers) override what the model has, as they do in Hugging Face.
 fn sentencepiece_vocab(
-    tokenizer: &tokenizers_legacy::Tokenizer,
+    parsed: &ParsedTokenizerJson,
     model_dir: &Path,
     vocab_size: usize,
 ) -> anyhow::Result<SentencePieceVocab> {
@@ -558,30 +653,30 @@ fn sentencepiece_vocab(
                 && token.ends_with('>')
                 && token[3..5].bytes().all(|b| b.is_ascii_hexdigit())
         };
-        for (token, id) in tokenizer.get_vocab(false) {
+        for (token, &id) in &parsed.base_vocab {
             let idx = id as usize;
             if idx < vocab_size {
-                types[idx] = if byte_piece(&token) {
+                types[idx] = if byte_piece(token) {
                     6
                 } else {
                     TOKEN_TYPE_NORMAL
                 };
                 scores[idx] = -(id as f32);
-                tokens[idx] = token;
+                tokens[idx] = token.clone();
             }
         }
     }
     // The added tokens: control when flagged (or spelled like one), else the
     // user-defined text they stand for, with SentencePiece's space marker
     // turned into the space it means.
-    for (id, added) in tokenizer.get_added_tokens_decoder() {
+    for (&id, added) in &parsed.added_tokens {
         let idx = id as usize;
         if idx >= vocab_size {
             continue;
         }
         if added.special || does_token_look_special(&added.content) {
             types[idx] = TOKEN_TYPE_CONTROL;
-            tokens[idx] = added.content;
+            tokens[idx] = added.content.clone();
         } else {
             types[idx] = TOKEN_TYPE_USER_DEFINED;
             tokens[idx] = added.content.replace('\u{2581}', " ");
@@ -616,30 +711,30 @@ pub(crate) fn add_tokenizer_metadata(
 
     let tokenizer_json_text = std::fs::read_to_string(&tokenizer_path)?;
     let tokenizer_json: serde_json::Value = serde_json::from_str(&tokenizer_json_text)?;
-    let tokenizer = tokenizers_legacy::Tokenizer::from_file(&tokenizer_path)
-        .map_err(|err| anyhow::anyhow!("Failed to load tokenizer.json: {err}"))?;
+    let parsed = ParsedTokenizerJson::from_json(&tokenizer_json);
     let tokenizer_config = read_json_file(&model_dir.join("tokenizer_config.json"))?;
     let special_tokens_map = read_json_file(&model_dir.join("special_tokens_map.json"))?;
 
     let vocab_size = config_json
         .and_then(|json| json_usize(json, "vocab_size"))
-        .unwrap_or_else(|| tokenizer.get_vocab_size(true));
+        .unwrap_or_else(|| parsed.vocab_size());
 
     let tokenizer_model = tokenizer_model_kind(&tokenizer_json, config_json);
     builder.add_string(pmetal_gguf::keys::TOKENIZER_MODEL, tokenizer_model.as_str());
 
     let mut add_space_prefix = None;
     let (tokens, types) = if tokenizer_model == "llama" && !is_unigram(&tokenizer_json) {
-        let vocab = sentencepiece_vocab(&tokenizer, model_dir, vocab_size)?;
+        let vocab = sentencepiece_vocab(&parsed, model_dir, vocab_size)?;
         builder.add_string(pmetal_gguf::keys::TOKENIZER_PRE, "default");
         builder.add_f32_array(pmetal_gguf::keys::TOKENIZER_SCORES, vocab.scores);
         add_space_prefix = vocab.add_dummy_prefix;
         (vocab.tokens, vocab.types)
     } else {
-        let (tokens, types) = byte_level_vocab(&tokenizer, vocab_size);
+        let (tokens, types) = byte_level_vocab(&parsed, vocab_size);
         if tokenizer_model == "gpt2" || tokenizer_model == "gemma4" {
             if let Some(pre) = infer_pre_tokenizer(
-                &tokenizer,
+                model_dir,
+                &parsed,
                 config_json,
                 tokenizer_config.as_ref(),
                 &tokenizer_json,
@@ -686,7 +781,7 @@ pub(crate) fn add_tokenizer_metadata(
     ] {
         if let Some(id) = special_token_id(
             kind,
-            &tokenizer,
+            &parsed,
             tokenizer_config.as_ref(),
             special_tokens_map.as_ref(),
             config_json,

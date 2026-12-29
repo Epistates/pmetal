@@ -593,7 +593,60 @@ fn checked_media(sources: &[MediaSource]) -> ServeResult<Vec<EncodedMedia>> {
     Ok(encoded)
 }
 
-/// Decode every image and video frame. CPU work, for the blocking pool.
+/// Global bounded LRU cache of decoded RGB image buffers shared across VLM turns.
+fn global_vision_cache() -> &'static std::sync::Mutex<VisionImageCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<VisionImageCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(VisionImageCache::new(VisionCacheConfig::default())))
+}
+
+/// Snapshot of the shared [`VisionImageCache`] used across VLM requests.
+pub fn vision_cache_stats() -> VisionCacheStats {
+    global_vision_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stats()
+}
+
+fn encode_cached_rgb(img: &RgbImage) -> Vec<u8> {
+    let raw = img.as_raw();
+    let mut buf = Vec::with_capacity(8 + raw.len());
+    buf.extend_from_slice(&img.width().to_le_bytes());
+    buf.extend_from_slice(&img.height().to_le_bytes());
+    buf.extend_from_slice(raw);
+    buf
+}
+
+fn decode_cached_rgb(buf: &[u8]) -> Option<RgbImage> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let w = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let h = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(3)?;
+    if buf.len() != 8 + expected {
+        return None;
+    }
+    RgbImage::from_raw(w, h, buf[8..].to_vec())
+}
+
+fn decode_image_cached(bytes: &[u8]) -> Result<RgbImage, String> {
+    let key = VisionImageCache::key_for(bytes);
+    if let Ok(mut cache) = global_vision_cache().lock()
+        && let Some(hit) = cache.get(&key)
+        && let Some(img) = decode_cached_rgb(hit)
+    {
+        return Ok(img);
+    }
+    let img = decode_image(bytes).map_err(|e| e.to_string())?;
+    if let Ok(mut cache) = global_vision_cache().lock() {
+        cache.insert(key, encode_cached_rgb(&img));
+    }
+    Ok(img)
+}
+
+/// Decode every image and video frame, reusing cached decoded RGB buffers
+/// across VLM turns via [`VisionImageCache`]. CPU work, for the blocking pool.
 ///
 /// What a request may ask for is bounded before anything is decoded: at most
 /// [`MAX_MEDIA_ITEMS`] images and frames, each at most [`MAX_IMAGE_PIXELS`],
@@ -602,7 +655,7 @@ pub fn decode_media(sources: &[MediaSource]) -> ServeResult<Vec<DecodedMedia>> {
     checked_media(sources)?
         .into_iter()
         .map(|source| match source {
-            EncodedMedia::Image(i, image) => decode_image(&image.bytes)
+            EncodedMedia::Image(i, image) => decode_image_cached(&image.bytes)
                 .map(DecodedMedia::Image)
                 .map_err(|e| bad(&format!("image {i}"), e)),
             EncodedMedia::Video(i, raw, fps) => {
@@ -610,7 +663,7 @@ pub fn decode_media(sources: &[MediaSource]) -> ServeResult<Vec<DecodedMedia>> {
                     .into_iter()
                     .enumerate()
                     .map(|(k, frame)| {
-                        decode_image(&frame.bytes)
+                        decode_image_cached(&frame.bytes)
                             .map_err(|e| bad(&format!("video {i}, frame {k}"), e))
                     })
                     .collect::<ServeResult<Vec<_>>>()?;

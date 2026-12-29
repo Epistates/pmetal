@@ -164,6 +164,27 @@ pub fn try_load_safetensors_filtered(
     Ok(result)
 }
 
+/// Deserialize every tensor from an in-memory safetensors payload without
+/// reopening the backing path.
+///
+/// Useful when callers have already opened a descriptor with `O_NOFOLLOW` /
+/// `F_NOCACHE` and verified its SHA-256 over the read bytes.
+pub fn try_load_safetensors_bytes(bytes: &[u8]) -> RuntimeResult<Vec<(String, InlineArray)>> {
+    let tensors = SafeTensors::deserialize(bytes)
+        .map_err(|e| load_error("<bytes>", format!("unreadable safetensors payload: {e}")))?;
+    let names = tensors.names();
+    let mut result = Vec::with_capacity(names.len());
+    for key in names {
+        let tensor = tensors
+            .tensor(key)
+            .map_err(|e| load_error("<bytes>", format!("tensor `{key}`: {e}")))?;
+        let array = inline_array_from_tensor_view(&tensor)
+            .map_err(|why| load_error("<bytes>", format!("tensor `{key}`: {why}")))?;
+        result.push((key.to_string(), array));
+    }
+    Ok(result)
+}
+
 fn load_safetensors_shard_fallback(path: &str) -> Result<Vec<(String, InlineArray)>, String> {
     let mapped = map_safetensors_file(path)?;
     let tensors = SafeTensors::deserialize(&mapped)
@@ -275,10 +296,12 @@ impl InlineArray {
             }
         }
         let key_ptrs: Vec<*const std::ffi::c_char> = c_keys.iter().map(|k| k.as_ptr()).collect();
-        // The arrays as a contiguous run of buffers, copied bitwise: the
-        // callee copies each array (a reference-count bump) and the
-        // originals outlive the call.
-        let raw_arrays: Vec<RawBuf> = entries.iter().map(|(_, a)| a.raw).collect();
+        // Pass pointers to the live InlineArray buffers instead of bitwise-copying
+        // non-trivially-copyable C++ mlx::core::array objects.
+        let array_ptrs: Vec<*const RawBuf> = entries
+            .iter()
+            .map(|(_, a)| &a.raw as *const RawBuf)
+            .collect();
         let count = i32::try_from(entries.len()).map_err(|_| {
             RuntimeError::CxxException("[save_safetensors] more than i32::MAX tensors".into())
         })?;
@@ -286,12 +309,13 @@ impl InlineArray {
         // not panic at the op.
         crate::expect_runtime_errors(|| {
             // SAFETY: `c_path` and every key are NUL-terminated and outlive
-            // the call; `raw_arrays` holds `count` initialised buffers.
+            // the call; `array_ptrs` holds `count` pointers to live initialized
+            // InlineArray buffers that outlive the call.
             unsafe {
                 mlx_inline_save_safetensors(
                     c_path.as_ptr(),
                     key_ptrs.as_ptr(),
-                    raw_arrays.as_ptr(),
+                    array_ptrs.as_ptr(),
                     count,
                 );
             }

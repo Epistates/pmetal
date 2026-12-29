@@ -118,6 +118,13 @@ pub fn uses_importance(dtype: GgmlType) -> bool {
             | GgmlType::Q4K
             | GgmlType::Q5K
             | GgmlType::Q6K
+            | GgmlType::Iq1S
+            | GgmlType::Iq1M
+            | GgmlType::Iq2Xxs
+            | GgmlType::Iq2Xs
+            | GgmlType::Iq2S
+            | GgmlType::Iq3Xxs
+            | GgmlType::Iq3S
             | GgmlType::Iq4Nl
             | GgmlType::Iq4Xs
     )
@@ -157,19 +164,51 @@ pub fn quantize_tensor(
             data.len()
         )));
     }
+    const PARALLEL_MIN_SCALAR: usize = 1 << 16;
     match dtype {
-        GgmlType::F32 => return Ok(data.iter().flat_map(|f| f.to_le_bytes()).collect()),
+        GgmlType::F32 => {
+            let mut out = vec![0u8; data.len() * 4];
+            if data.len() >= PARALLEL_MIN_SCALAR {
+                out.par_chunks_exact_mut(4)
+                    .zip(data.par_iter())
+                    .with_min_len(PARALLEL_MIN_SCALAR / 4)
+                    .for_each(|(dst, f)| dst.copy_from_slice(&f.to_le_bytes()));
+            } else {
+                for (dst, f) in out.as_chunks_mut::<4>().0.iter_mut().zip(data) {
+                    *dst = f.to_le_bytes();
+                }
+            }
+            return Ok(out);
+        }
         GgmlType::F16 => {
-            return Ok(data
-                .iter()
-                .flat_map(|&f| f16::from_f32(f).to_le_bytes())
-                .collect());
+            let mut out = vec![0u8; data.len() * 2];
+            if data.len() >= PARALLEL_MIN_SCALAR {
+                out.par_chunks_exact_mut(2)
+                    .zip(data.par_iter())
+                    .with_min_len(PARALLEL_MIN_SCALAR / 4)
+                    .for_each(|(dst, &f)| dst.copy_from_slice(&f16::from_f32(f).to_le_bytes()));
+            } else {
+                for (dst, &f) in out.as_chunks_mut::<2>().0.iter_mut().zip(data) {
+                    *dst = f16::from_f32(f).to_le_bytes();
+                }
+            }
+            return Ok(out);
         }
         GgmlType::Bf16 => {
-            return Ok(data
-                .iter()
-                .flat_map(|&f| half::bf16::from_f32(f).to_le_bytes())
-                .collect());
+            let mut out = vec![0u8; data.len() * 2];
+            if data.len() >= PARALLEL_MIN_SCALAR {
+                out.par_chunks_exact_mut(2)
+                    .zip(data.par_iter())
+                    .with_min_len(PARALLEL_MIN_SCALAR / 4)
+                    .for_each(|(dst, &f)| {
+                        dst.copy_from_slice(&half::bf16::from_f32(f).to_le_bytes());
+                    });
+            } else {
+                for (dst, &f) in out.as_chunks_mut::<2>().0.iter_mut().zip(data) {
+                    *dst = half::bf16::from_f32(f).to_le_bytes();
+                }
+            }
+            return Ok(out);
         }
         _ => {}
     }
@@ -266,6 +305,13 @@ fn row_quantizer(dtype: GgmlType) -> Option<(usize, usize, RowFn)> {
         GgmlType::Q5K => kq::quantize_q5_k,
         GgmlType::Q6K => kq::quantize_q6_k,
         GgmlType::Q8K => kq::quantize_q8_k,
+        GgmlType::Iq1S => crate::iq_encode::quantize_iq1_s,
+        GgmlType::Iq1M => crate::iq_encode::quantize_iq1_m,
+        GgmlType::Iq2Xxs => crate::iq_encode::quantize_iq2_xxs,
+        GgmlType::Iq2Xs => crate::iq_encode::quantize_iq2_xs,
+        GgmlType::Iq2S => crate::iq_encode::quantize_iq2_s,
+        GgmlType::Iq3Xxs => crate::iq_encode::quantize_iq3_xxs,
+        GgmlType::Iq3S => crate::iq_encode::quantize_iq3_s,
         GgmlType::Iq4Nl => crate::iq_quants::quantize_iq4_nl,
         GgmlType::Iq4Xs => crate::iq_quants::quantize_iq4_xs,
         _ => return None,
@@ -862,17 +908,23 @@ mod tests {
 
     #[test]
     fn unsupported_types_are_errors() {
-        for t in [
-            GgmlType::Iq2Xxs,
-            GgmlType::Iq1S,
-            GgmlType::Q4_0_4_4,
-            GgmlType::I8,
-        ] {
+        for t in [GgmlType::Q4_0_4_4, GgmlType::I8] {
             assert!(quantize(&[0.0; 256], t).is_err(), "{t:?}");
             assert!(!can_quantize(t), "{t:?}");
         }
-        assert!(can_quantize(GgmlType::Q4K));
-        assert!(can_quantize(GgmlType::F16));
+        for t in [
+            GgmlType::Q4K,
+            GgmlType::F16,
+            GgmlType::Iq1S,
+            GgmlType::Iq1M,
+            GgmlType::Iq2Xxs,
+            GgmlType::Iq2Xs,
+            GgmlType::Iq2S,
+            GgmlType::Iq3Xxs,
+            GgmlType::Iq3S,
+        ] {
+            assert!(can_quantize(t), "{t:?}");
+        }
     }
 
     #[test]
@@ -891,6 +943,13 @@ mod tests {
             GgmlType::Q8K,
             GgmlType::Iq4Nl,
             GgmlType::Iq4Xs,
+            GgmlType::Iq1S,
+            GgmlType::Iq1M,
+            GgmlType::Iq2Xxs,
+            GgmlType::Iq2Xs,
+            GgmlType::Iq2S,
+            GgmlType::Iq3Xxs,
+            GgmlType::Iq3S,
             GgmlType::Tq2_0,
             GgmlType::Mxfp4,
             GgmlType::Nvfp4,
@@ -962,6 +1021,13 @@ mod tests {
             GgmlType::Q6K,
             GgmlType::Iq4Nl,
             GgmlType::Iq4Xs,
+            GgmlType::Iq1S,
+            GgmlType::Iq1M,
+            GgmlType::Iq2Xxs,
+            GgmlType::Iq2Xs,
+            GgmlType::Iq2S,
+            GgmlType::Iq3Xxs,
+            GgmlType::Iq3S,
         ] {
             let plain = quantize_tensor(&data, dtype, n, None).unwrap();
             let weighted = quantize_tensor(&data, dtype, n, Some(&importance)).unwrap();
@@ -1025,6 +1091,13 @@ mod tests {
             GgmlType::Q8K,
             GgmlType::Iq4Nl,
             GgmlType::Iq4Xs,
+            GgmlType::Iq1S,
+            GgmlType::Iq1M,
+            GgmlType::Iq2Xxs,
+            GgmlType::Iq2Xs,
+            GgmlType::Iq2S,
+            GgmlType::Iq3Xxs,
+            GgmlType::Iq3S,
             GgmlType::Q1_0,
             GgmlType::Tq1_0,
             GgmlType::Tq2_0,
@@ -1082,5 +1155,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn k_quant_helpers_clamp_lower_bounds() {
+        let mut l = [0u8; 8];
+        let x = [-5.0f32, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 10.0];
+        let w = [1.0f32; 8];
+        let _scale = crate::k_quant_quantize::make_qp_quants(63, &x, &mut l, &w);
+        assert!(l.iter().all(|&q| q <= 63));
+        assert_eq!(l[0], 0);
+        assert_eq!(l[1], 0);
+
+        let mut laux = [0u8; 8];
+        let (s, m) = make_qkx2_quants(15, &x, &w, &mut l, &mut laux, ScaleSearch::IMPORTANCE);
+        assert!(s >= 0.0 && m >= 0.0, "s={s}, m={m}");
+
+        // Parallel F16/BF16 quantize matches serial length & values.
+        let large: Vec<f32> = (0..(1 << 17))
+            .map(|i| ((i % 97) as f32 - 48.0) * 0.1)
+            .collect();
+        let f16_bytes = quantize_tensor(&large, GgmlType::F16, 256, None).unwrap();
+        let bf16_bytes = quantize_tensor(&large, GgmlType::Bf16, 256, None).unwrap();
+        assert_eq!(f16_bytes.len(), large.len() * 2);
+        assert_eq!(bf16_bytes.len(), large.len() * 2);
+        assert_eq!(f16_bytes[0..2], f16::from_f32(large[0]).to_le_bytes());
+        assert_eq!(
+            bf16_bytes[0..2],
+            half::bf16::from_f32(large[0]).to_le_bytes()
+        );
     }
 }

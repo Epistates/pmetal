@@ -150,6 +150,9 @@ const IN_PROGRESS_MARKER: &str = ".pmetal-incomplete";
 /// Persistent advisory lockfile held for the lifetime of an [`InProgress`] guard.
 /// Never unlinked, so concurrent downloaders always coordinate on the same inode.
 const IN_PROGRESS_LOCK: &str = ".pmetal-incomplete.lock";
+/// Maximum time a concurrent downloader waits for another process/task holding
+/// the snapshot lock before returning `WouldBlock`.
+const IN_PROGRESS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// A snapshot a download has begun and not yet checked. Holds an advisory
 /// cross-process exclusive file lock alongside `.pmetal-incomplete`. The marker
@@ -164,12 +167,55 @@ const IN_PROGRESS_LOCK: &str = ".pmetal-incomplete.lock";
 /// `.pmetal-incomplete` on disk.
 pub(crate) struct InProgress {
     marker: PathBuf,
+    wrote_marker: bool,
     _lock: std::fs::File,
 }
 
+fn has_non_metadata_entry(snapshot: &Path) -> bool {
+    std::fs::read_dir(snapshot).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            name != IN_PROGRESS_MARKER && name != IN_PROGRESS_LOCK
+        })
+    })
+}
+
 impl InProgress {
-    /// Acquire the exclusive snapshot lock and mark `snapshot` as being downloaded.
+    /// Acquire the exclusive snapshot lock (waiting up to
+    /// [`IN_PROGRESS_LOCK_TIMEOUT`] with exponential backoff so concurrent
+    /// multi-rank or parallel callers coordinate cleanly) and mark `snapshot`
+    /// as being downloaded.
+    #[cfg(test)]
     pub(crate) fn begin(snapshot: &Path) -> std::io::Result<Self> {
+        Self::begin_with_timeout(snapshot, IN_PROGRESS_LOCK_TIMEOUT)
+    }
+
+    /// Like [`Self::begin`], for an additive single-file fetch: if the
+    /// snapshot already exists and is either already complete (populated with
+    /// no marker) or already marked incomplete by another download, the
+    /// snapshot-wide marker is left untouched so aborting the fetch cannot
+    /// poison a complete snapshot and finishing it cannot prematurely clear an
+    /// incomplete full-snapshot download.
+    #[cfg(test)]
+    pub(crate) fn begin_additive(snapshot: &Path) -> std::io::Result<Self> {
+        Self::begin_inner(snapshot, IN_PROGRESS_LOCK_TIMEOUT, true)
+    }
+
+    /// Like [`Self::begin`], with an explicit bounded lock-wait timeout.
+    #[cfg(test)]
+    pub(crate) fn begin_with_timeout(
+        snapshot: &Path,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Self> {
+        Self::begin_inner(snapshot, timeout, false)
+    }
+
+    #[cfg(test)]
+    fn begin_inner(
+        snapshot: &Path,
+        timeout: std::time::Duration,
+        additive: bool,
+    ) -> std::io::Result<Self> {
         std::fs::create_dir_all(snapshot)?;
         let lock_path = snapshot.join(IN_PROGRESS_LOCK);
         let lock_file = std::fs::OpenOptions::new()
@@ -178,31 +224,123 @@ impl InProgress {
             .write(true)
             .truncate(false)
             .open(&lock_path)?;
-        match lock_file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    format!(
-                        "snapshot {} is already being downloaded by another process or task",
-                        snapshot.display()
-                    ),
-                ));
+        let start = std::time::Instant::now();
+        let mut backoff = std::time::Duration::from_millis(10);
+        let max_backoff = std::time::Duration::from_millis(500);
+        loop {
+            match lock_file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let elapsed = start.elapsed();
+                    if elapsed >= timeout {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            format!(
+                                "snapshot {} is already being downloaded by another process or task (waited {elapsed:?})",
+                                snapshot.display()
+                            ),
+                        ));
+                    }
+                    let wait = backoff.min(timeout.saturating_sub(elapsed));
+                    std::thread::sleep(wait);
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
             }
-            Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
         let marker = snapshot.join(IN_PROGRESS_MARKER);
-        std::fs::write(&marker, format!("{}\n", std::process::id()))?;
+        let wrote_marker = if additive && (marker.exists() || has_non_metadata_entry(snapshot)) {
+            false
+        } else {
+            std::fs::write(&marker, format!("{}\n", std::process::id()))?;
+            true
+        };
         Ok(Self {
             marker,
+            wrote_marker,
+            _lock: lock_file,
+        })
+    }
+
+    /// Acquire the exclusive snapshot lock asynchronously without blocking a
+    /// Tokio worker thread (backoff sleeps use `tokio::time::sleep`).
+    pub(crate) async fn begin_async(snapshot: &Path) -> std::io::Result<Self> {
+        Self::begin_async_inner(snapshot, IN_PROGRESS_LOCK_TIMEOUT, false).await
+    }
+
+    /// Like [`Self::begin_async`], for an additive single-file fetch that
+    /// must not poison an already-complete cached snapshot or prematurely
+    /// clear an existing `.pmetal-incomplete` marker.
+    pub(crate) async fn begin_additive_async(snapshot: &Path) -> std::io::Result<Self> {
+        Self::begin_async_inner(snapshot, IN_PROGRESS_LOCK_TIMEOUT, true).await
+    }
+
+    /// Like [`Self::begin_async`], with an explicit bounded lock-wait timeout.
+    #[allow(dead_code)]
+    pub(crate) async fn begin_async_with_timeout(
+        snapshot: &Path,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Self> {
+        Self::begin_async_inner(snapshot, timeout, false).await
+    }
+
+    async fn begin_async_inner(
+        snapshot: &Path,
+        timeout: std::time::Duration,
+        additive: bool,
+    ) -> std::io::Result<Self> {
+        std::fs::create_dir_all(snapshot)?;
+        let lock_path = snapshot.join(IN_PROGRESS_LOCK);
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let start = std::time::Instant::now();
+        let mut backoff = std::time::Duration::from_millis(10);
+        let max_backoff = std::time::Duration::from_millis(500);
+        loop {
+            match lock_file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let elapsed = start.elapsed();
+                    if elapsed >= timeout {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            format!(
+                                "snapshot {} is already being downloaded by another process or task (waited {elapsed:?})",
+                                snapshot.display()
+                            ),
+                        ));
+                    }
+                    let wait = backoff.min(timeout.saturating_sub(elapsed));
+                    tokio::time::sleep(wait).await;
+                    backoff = backoff.saturating_mul(2).min(max_backoff);
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        let marker = snapshot.join(IN_PROGRESS_MARKER);
+        let wrote_marker = if additive && (marker.exists() || has_non_metadata_entry(snapshot)) {
+            false
+        } else {
+            std::fs::write(&marker, format!("{}\n", std::process::id()))?;
+            true
+        };
+        Ok(Self {
+            marker,
+            wrote_marker,
             _lock: lock_file,
         })
     }
 
     /// The download (and any post-download conversion) is complete and
-    /// verified: clear the mark and release the lock.
+    /// verified: clear the mark (if this guard created it) and release the lock.
     pub(crate) fn finish(self) {
-        let _ = std::fs::remove_file(&self.marker);
+        if self.wrote_marker {
+            let _ = std::fs::remove_file(&self.marker);
+        }
         // `_lock` drops here, releasing the advisory file lock.
     }
 }
@@ -388,47 +526,7 @@ pub fn find_cached_dataset(repo_id: &str) -> Option<PathBuf> {
     })
 }
 
-/// Where a path sits in a Hub cache.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct CacheLocation {
-    /// The cache directory (the one holding `models--owner--name`, the shared
-    /// `blobs/` store and `.locks`).
-    pub cache_root: PathBuf,
-    /// The repository folder (`models--owner--name`) the path is inside.
-    pub repo_dir: PathBuf,
-}
-
-impl CacheLocation {
-    /// Whether `file` is stored by this cache: inside the repository folder,
-    /// or in the cache-wide blob store that `huggingface_hub` shares between
-    /// repositories so a file is kept once however many repositories hold it.
-    ///
-    /// Both paths should be canonical: a snapshot file is a symlink into
-    /// `blobs/`, and it is what the link points at that has to be checked.
-    pub fn stores(&self, file: &Path) -> bool {
-        file.starts_with(&self.repo_dir) || file.starts_with(self.cache_root.join("blobs"))
-    }
-}
-
-/// The Hub cache a path lies in, if it lies in one: the nearest ancestor named
-/// like a cache repository folder (`models--…`, `datasets--…`, `spaces--…`)
-/// and the cache directory above it.
-///
-/// Purely lexical: the path is not touched, so canonicalise it first to see
-/// through symlinks.
-pub fn locate_in_cache(path: &Path) -> Option<CacheLocation> {
-    path.ancestors().find_map(|dir| {
-        let name = dir.file_name()?.to_str()?;
-        let is_repo = ["models--", "datasets--", "spaces--"]
-            .iter()
-            .any(|prefix| name.starts_with(prefix));
-        is_repo.then(|| CacheLocation {
-            cache_root: dir.parent().map(Path::to_path_buf).unwrap_or_default(),
-            repo_dir: dir.to_path_buf(),
-        })
-    })
-}
+pub use pmetal_core::paths::{CacheLocation, locate_in_cache};
 
 /// The top-level entries of a Hub cache directory that belong to the cache:
 /// repository folders and the lock directory.
@@ -516,6 +614,43 @@ mod tests {
     }
 
     #[test]
+    fn additive_in_progress_does_not_poison_complete_or_clear_incomplete_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let snap = put_model(root.path(), SHA_A, true);
+        // Aborting an additive single-file fetch into a complete snapshot must
+        // NOT write `.pmetal-incomplete`.
+        let mark = InProgress::begin_additive(&snap).unwrap();
+        drop(mark);
+        assert!(!snap.join(IN_PROGRESS_MARKER).exists());
+        assert_eq!(
+            find_cached_model_in(root.path(), "o/m", None),
+            Some(snap.clone())
+        );
+
+        // Finishing an additive single-file fetch into an already-incomplete
+        // snapshot must NOT remove the existing `.pmetal-incomplete` marker.
+        let full_mark = InProgress::begin(&snap).unwrap();
+        drop(full_mark);
+        assert!(snap.join(IN_PROGRESS_MARKER).exists());
+        let additive = InProgress::begin_additive(&snap).unwrap();
+        additive.finish();
+        assert!(snap.join(IN_PROGRESS_MARKER).exists());
+        assert!(find_cached_model_in(root.path(), "o/m", None).is_none());
+
+        // An empty brand-new snapshot still gets marked until the fetch finishes.
+        let fresh = snapshot_dir(root.path(), "models--o--fresh", SHA_B);
+        let first = InProgress::begin_additive(&fresh).unwrap();
+        drop(first);
+        assert!(fresh.join(IN_PROGRESS_MARKER).exists());
+        let retry = InProgress::begin_additive(&fresh).unwrap();
+        assert!(fresh.join(IN_PROGRESS_MARKER).exists());
+        // `retry` saw the existing marker, so completing the full snapshot clears it.
+        drop(retry);
+        InProgress::begin(&fresh).unwrap().finish();
+        assert!(!fresh.join(IN_PROGRESS_MARKER).exists());
+    }
+
+    #[test]
     fn a_snapshot_a_download_has_not_finished_is_not_cached() {
         let root = tempfile::tempdir().unwrap();
         let snap = put_model(root.path(), SHA_A, true);
@@ -532,9 +667,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let snap = put_model(root.path(), SHA_A, true);
         let first = InProgress::begin(&snap).unwrap();
-        let err = InProgress::begin(&snap)
+        let err = InProgress::begin_with_timeout(&snap, std::time::Duration::from_millis(60))
             .err()
-            .expect("second begin must block");
+            .expect("second begin must time out with WouldBlock");
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
         drop(first);
         // Dropping without finish keeps the marker so cache lookups still skip it.
@@ -543,6 +678,25 @@ mod tests {
         // The advisory lock was released on drop, so a retry can take over and finish.
         let retry = InProgress::begin(&snap).unwrap();
         retry.finish();
+        assert!(!snap.join(IN_PROGRESS_MARKER).exists());
+        assert_eq!(find_cached_model_in(root.path(), "o/m", None), Some(snap));
+    }
+
+    #[test]
+    fn in_progress_waits_for_concurrent_holder_and_succeeds() {
+        let root = tempfile::tempdir().unwrap();
+        let snap = put_model(root.path(), SHA_A, true);
+        let first = InProgress::begin(&snap).unwrap();
+        let snap_clone = snap.clone();
+        let handle = std::thread::spawn(move || {
+            let guard =
+                InProgress::begin_with_timeout(&snap_clone, std::time::Duration::from_secs(5))
+                    .expect("waiter must acquire lock once holder finishes");
+            guard.finish();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        first.finish();
+        handle.join().unwrap();
         assert!(!snap.join(IN_PROGRESS_MARKER).exists());
         assert_eq!(find_cached_model_in(root.path(), "o/m", None), Some(snap));
     }

@@ -19,7 +19,6 @@
 //!
 //! Every engine-side forward drains the bridge's error channel.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -104,11 +103,8 @@ fn model_dir() -> tempfile::TempDir {
 /// Word-level, one id per fixture vocab entry; the media tokens at the ids
 /// the fixture's config names.
 fn tokenizer() -> pmetal_data::Tokenizer {
-    use tokenizers_legacy::models::wordlevel::WordLevel;
-    use tokenizers_legacy::pre_tokenizers::whitespace::Whitespace;
-
     let named = [
-        ("<unk>", 0),
+        ("<unk>", 0u32),
         ("user", 1),
         ("assistant", 2),
         ("system", 3),
@@ -123,25 +119,42 @@ fn tokenizer() -> pmetal_data::Tokenizer {
         ("<s_turn>", 64),
         ("<e_turn>", 65),
     ];
-    let mut vocab: HashMap<String, u32> = (0..80).map(|i| (format!("t{i}"), i)).collect();
+    let mut vocab: serde_json::Map<String, serde_json::Value> = (0..80u32)
+        .map(|i| (format!("t{i}"), serde_json::Value::from(i)))
+        .collect();
     for (word, id) in named {
         vocab.remove(&format!("t{id}"));
-        vocab.insert(word.to_string(), id);
+        vocab.insert(word.to_string(), serde_json::Value::from(id));
     }
-    let model = WordLevel::builder()
-        .vocab(vocab.into_iter().collect())
-        .unk_token("<unk>".to_string())
-        .build()
-        .unwrap();
-    let mut tokenizer = tokenizers_legacy::Tokenizer::new(model);
-    tokenizer.with_pre_tokenizer(Some(Whitespace));
-    let specials: Vec<tokenizers_legacy::AddedToken> = named
+    let specials: Vec<serde_json::Value> = named
         .iter()
         .filter(|(word, _)| word.starts_with('<') && *word != "<unk>")
-        .map(|(word, _)| tokenizers_legacy::AddedToken::from(word.to_string(), true))
+        .map(|(word, id)| {
+            serde_json::json!({
+                "id": id,
+                "content": word,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            })
+        })
         .collect();
-    tokenizer.add_special_tokens(specials).unwrap();
-    pmetal_data::Tokenizer::from_bytes(tokenizer.to_string(false).unwrap().as_bytes()).unwrap()
+    let json = serde_json::json!({
+        "version": "1.0",
+        "added_tokens": specials,
+        "normalizer": null,
+        "pre_tokenizer": {"type": "Whitespace"},
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "WordLevel",
+            "vocab": vocab,
+            "unk_token": "<unk>"
+        }
+    });
+    pmetal_data::Tokenizer::from_bytes(json.to_string().as_bytes()).unwrap()
 }
 
 fn vision_engine(dir: &Path) -> InferenceEngine {

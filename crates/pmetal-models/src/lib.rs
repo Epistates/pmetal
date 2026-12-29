@@ -71,8 +71,11 @@ pub mod gguf_expert_stream;
 pub mod gguf_key_map;
 pub mod isq;
 pub mod layer_stream;
+pub mod load_policy;
 pub mod loader;
 pub mod looped_depth;
+pub mod memory_budget;
+pub mod metal4_dispatch;
 pub mod model_thread;
 pub mod moe_routing;
 pub mod mtp;
@@ -81,7 +84,13 @@ pub mod offload_plan;
 /// GPT-OSS, Llama 4) exposed alongside `architectures` / `DynamicModel` so
 /// `pmetal-models` serves as the single canonical model-layer entry point.
 pub mod native {
-    pub use pmetal_runtime::native::*;
+    pub use pmetal_native_models::{
+        checkpoint, deepseek, gemma4, generate, gpt_oss, llama4, qwen3,
+    };
+    pub use pmetal_runtime::{
+        native_common as common, native_loader as loader, native_moe as moe,
+        native_weight as weight,
+    };
 }
 pub mod ollama;
 pub mod pack_experts;
@@ -114,15 +123,17 @@ pub use gguf_expert_stream::{
     gguf_file_has_streamable_experts,
 };
 pub use isq::{
-    DynamicQuantPolicy, IsqMode, IsqReport, LayerSensitivity, apply_isq,
-    estimate_model_weight_bytes, resolve_auto_isq,
+    DynamicQuantPolicy, IsqMode, IsqReport, LayerSensitivity, StreamingIsqQuantizer, apply_isq,
+    apply_isq_with_imatrix, estimate_model_weight_bytes, resolve_auto_isq,
 };
 pub use layer_stream::{
     LayerManifest, LayerResidencyPlan, LayerStreamStats, PrefetchedLayer, SafetensorsLayerStreamer,
     StreamedLayerWeights, TensorSliceSpec,
 };
+pub use load_policy::{ModelLoadPolicy, ModelPlacement};
 pub use loader::*;
 pub use looped_depth::{LoopedDepthBridge, LoopedDepthConfig, LoopedDepthRuntime};
+pub use memory_budget::MemoryBudget;
 pub use offload_plan::{AdaptiveOffloadPlan, HardwareProfile, plan_moe_offload};
 pub use pld::{PldConfig, PromptLookupDrafter, generate_pld_streaming_with};
 pub use qwen3_next_mtp_engine::*;

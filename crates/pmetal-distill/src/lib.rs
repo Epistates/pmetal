@@ -92,7 +92,7 @@ pub use offline::{
     SparseLogits, SparseTargets, TeacherInputs,
 };
 pub use reasoning::RationaleLoss;
-pub use taid::{TaidConfig, TaidDistiller, TaidError, TaidLossOutput};
+pub use taid::{TaidConfig, TaidDistiller, TaidError, TaidLossOutput, TaidState};
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front
 /// page cannot drift away from its API. `cfg(doctest)` keeps the item out of

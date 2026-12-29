@@ -11,20 +11,21 @@ caches of attention layers, the recurrent state of linear-attention and Mamba
 layers, the reuse of a shared prompt prefix across requests, and what a target
 model records for speculative decoding.
 
-`pmetal-models`, `pmetal-lora`, `pmetal-trainer` and `pmetal-serve` build their
-decode paths on it.
+`pmetal-models`, `pmetal-lora`, `pmetal-trainer`, `pmetal-serve`, `pmetal-music`,
+`pmetal-speech`, and `pmetal-ffi` (with `native`) build their decode paths on it.
 
 ## Features
 
-- **KV cache**: standard, sliding-window, rotating (with attention sinks), affine-quantized, asymmetric-quantized, TurboQuant and recurrent-state caches, and a fused batched cache for continuous-batching decode
-- **Prefix cache**: the KV state of an already-prefilled prompt prefix, reused by the next request that shares it
-- **Speculative decoding state**: the hidden states a draft model reads and the recurrent-layer inputs a rollback replays
+- **KV cache**: standard, sliding-window, rotating (with attention sinks), affine-quantized, asymmetric-quantized, TurboQuant, and recurrent-state caches
+- **Quantized continuous batching**: `FusedBatchKVCache` supports `Standard`, `Quantized`, `AsymmetricQuantized`, and `TurboQuant` (`fused_turbo`) uniform full-history caches
+- **Prefix cache & SSD integrity**: in-memory prefix reuse, block-paged RAM+SSD caching (`paged_prefix`), SSD spill (`prefix_disk`), and sparse KV offload (`sparse_kv_store`) with rolling SHA-256 block chains, config fingerprinting, and atomic manifest writes
+- **Speculative decoding state**: hidden states a draft model reads and recurrent-layer inputs a rollback replays
 
 ## Installation
 
 ```toml
 [dependencies]
-pmetal-cache = "0.10"
+pmetal-cache = "0.11"
 ```
 
 ## Usage
@@ -77,8 +78,9 @@ assert_eq!(hit.restored_cache.seq_len(), 3);
 
 | Module | Description |
 |--------|-------------|
-| `kv_cache` | Key-value caches for inference |
+| `kv_cache` | Key-value caches for inference (incl. `FusedBatchKVCache` and `fused_turbo`) |
 | `paged_kv` | Global exact-LRU KV block pool (`GlobalKvBlockPool`) and layer cache planner |
+| `paged_prefix` | Unified block-paged RAM + SSD prefix cache with rolling SHA-256 block chains and atomic manifests |
 | `prefix_cache` | Prompt-prefix reuse |
 | `prefix_disk` | SSD-backed spill and reload tier for `PrefixCache` |
 | `sparse_kv_store` | 16 KiB page-aligned SSD sparse KV offload store |

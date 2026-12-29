@@ -414,3 +414,85 @@ async fn cached_scan_coalesces_concurrent_callers_and_remembers_empty() {
     assert_eq!(refreshed, vec!["model-a"]);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn config_caches_binary_info_without_respawning_subprocesses() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let count = dir.path().join("count.log");
+    let script = dir.path().join("pmetal");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho x >> {}\ncase \"$1\" in\n  --version) echo 'pmetal {}' ;;\n  --help) printf 'Commands:\\n  speak  TTS\\n  train  Train\\n' ;;\nesac\n",
+            count.display(),
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let paths = AppPaths {
+        settings: dir.path().join("config/config.json"),
+        output_root: dir.path().join("out"),
+        hub_cache: dir.path().join("hub"),
+    };
+    let state = AppState::new(
+        paths,
+        in_memory(),
+        Ok((script, pmetal_supervisor::BinarySource::ExplicitEnv)),
+        Downloads::new(1, sink()),
+    );
+
+    let first = state.config().await;
+    let second = state.config().await;
+    assert_eq!(first.binary_info, second.binary_info);
+    assert_eq!(first.binary_info.subcommands, vec!["speak", "train"]);
+    let runs = std::fs::read_to_string(&count).unwrap().lines().count();
+    assert_eq!(runs, 2, "expected exactly 1 --version + 1 --help probe");
+
+    // allowed_asset_roots must not spawn anything either.
+    let roots = state.allowed_asset_roots().await;
+    assert_eq!(roots.len(), 2);
+    assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn run_probe_with_timeout_drains_large_stdout_without_deadlock() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("big-probe");
+    // Emit 256 KiB of stdout (> pipe buffer capacity on macOS/Linux).
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env python3\nimport sys\nsys.stdout.write('A' * (256 * 1024))\nsys.stdout.flush()\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = run_probe_with_timeout(&script, &[], Duration::from_secs(5))
+        .expect("probe emitting >128 KiB stdout must not deadlock");
+    assert_eq!(out.len(), 256 * 1024);
+    assert!(out.bytes().all(|b| b == b'A'));
+
+    // Exceeding MAX_PROBE_OUTPUT_BYTES must still drain without deadlock and cap memory.
+    let huge_script = dir.path().join("huge-probe");
+    std::fs::write(
+        &huge_script,
+        "#!/usr/bin/env python3\nimport sys\nsys.stdout.write('B' * (2 * 1024 * 1024))\nsys.stdout.flush()\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&huge_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let capped = run_probe_with_timeout(&huge_script, &[], Duration::from_secs(5))
+        .expect("probe emitting >1 MiB stdout must not deadlock");
+    assert_eq!(capped.len(), MAX_PROBE_OUTPUT_BYTES);
+
+    // Hung probe must return None promptly on timeout.
+    let slow_script = dir.path().join("slow-probe");
+    std::fs::write(&slow_script, "#!/bin/sh\nsleep 10\n").unwrap();
+    std::fs::set_permissions(&slow_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let start = Instant::now();
+    assert!(run_probe_with_timeout(&slow_script, &[], Duration::from_millis(150)).is_none());
+    assert!(start.elapsed() < Duration::from_secs(3));
+}

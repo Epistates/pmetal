@@ -352,11 +352,66 @@ fn resolve_rev<'a>(repo: &'a Repo, rev: &str) -> Option<(String, &'a Commit)> {
     repo.commits.get(&sha).map(|c| (sha, c))
 }
 
+fn git_blob_oid_hex(bytes: &[u8]) -> String {
+    // Pure-Rust RFC 3174 SHA-1 of `"blob {len}\0" || bytes` matching real Hub non-LFS OIDs.
+    let mut state = [
+        0x6745_2301u32,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+    let mut msg = format!("blob {}\0", bytes.len()).into_bytes();
+    msg.extend_from_slice(bytes);
+    let bit_len = (msg.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (i, slot) in w[..16].iter_mut().enumerate() {
+            let b = i * 4;
+            *slot = u32::from_be_bytes([chunk[b], chunk[b + 1], chunk[b + 2], chunk[b + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = state;
+        for (i, &word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc_u32),
+                _ => (b ^ c ^ d, 0xca62_c1d6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    }
+    state.iter().map(|w| format!("{w:08x}")).collect()
+}
+
 fn tree_entry(path: &str, bytes: &[u8]) -> Value {
     // Everything over 1 KiB is "LFS", like the real Hub's large files.
     let mut entry = json!({
         "type": "file",
-        "oid": sha256_hex(bytes)[..40],
+        "oid": git_blob_oid_hex(bytes),
         "size": bytes.len(),
         "path": path,
     });

@@ -20,8 +20,11 @@
 use pmetal_data::chat_templates::{ChatTemplate, ChatTemplateType, ToolDefinition};
 use serde_json::{Map, Value};
 
-pub use crate::tool_stream::ToolFormat;
-use crate::tool_stream::{Segment, ToolScanner};
+use crate::tool_stream::{
+    ArgPrefixState, Segment, ToolScanner, check_json_object_prefix, extract_live_call_parts,
+    trailing_after_first_live_call,
+};
+pub use crate::tool_stream::{IncrementalToolCallStream, IncrementalToolEvent, ToolFormat};
 
 impl ToolFormat {
     /// The family whose calls this chat template renders and trains on, read
@@ -138,8 +141,14 @@ pub struct ParsedCall {
 pub enum ToolEvent {
     /// Reply text for `content`.
     Text(String),
-    /// A complete call.
+    /// A complete call (used for buffered, non-JSON, or repaired calls).
     Call(ParsedCall),
+    /// An eligible JSON-argument call opened with its resolved function name.
+    CallStart { index: usize, name: String },
+    /// Incremental raw JSON argument bytes for an open live-streamed call.
+    CallArgDelta { index: usize, delta: String },
+    /// An open live-streamed call has closed.
+    CallEnd { index: usize },
 }
 
 /// The tools a request offers: what a call's arguments are coerced against.
@@ -292,6 +301,14 @@ pub struct ToolStream {
     calls: CallReader,
 }
 
+/// State for an in-flight call whose `CallStart` has already been emitted.
+#[derive(Debug)]
+struct LiveCallState {
+    index: usize,
+    name_healed: bool,
+    arg_emitted_len: usize,
+}
+
 /// What a [`ToolStream`] makes of the segments its scanner cuts.
 #[derive(Debug)]
 struct CallReader {
@@ -305,6 +322,13 @@ struct CallReader {
     healed_calls: usize,
     /// Whether anything but whitespace has been seen outside a call.
     started: bool,
+    /// Emit live `CallStart` / `CallArgDelta` / `CallEnd` events for eligible
+    /// JSON-argument formats while the call block is still arriving.
+    stream_live: bool,
+    /// Whether grammar-constrained decoding guarantees valid JSON arguments.
+    grammar_constrained: bool,
+    /// Currently active live-streamed call, if any.
+    live: Option<LiveCallState>,
 }
 
 impl ToolStream {
@@ -318,8 +342,25 @@ impl ToolStream {
                 calls: 0,
                 healed_calls: 0,
                 started: false,
+                stream_live: false,
+                grammar_constrained: false,
+                live: None,
             },
         }
+    }
+
+    /// Enable live incremental `CallStart` / `CallArgDelta` / `CallEnd`
+    /// emission for eligible JSON-argument formats while a call block is open.
+    pub fn with_live_streaming(mut self, enabled: bool) -> Self {
+        self.calls.stream_live = enabled;
+        self
+    }
+
+    /// Record whether grammar-constrained decoding is active so live
+    /// argument streaming can begin at `{` without waiting for key validation.
+    pub fn with_grammar_constrained(mut self, constrained: bool) -> Self {
+        self.calls.grammar_constrained = constrained;
+        self
     }
 
     /// How many calls have been parsed.
@@ -339,6 +380,9 @@ impl ToolStream {
         let calls = &mut self.calls;
         self.scanner
             .push(text, |segment| calls.read(segment, &mut events));
+        if let Some(open) = self.scanner.open_call_buf() {
+            self.calls.emit_live_progress(open, false, &mut events);
+        }
         self.sync_started();
         events
     }
@@ -380,7 +424,84 @@ impl CallReader {
         }
     }
 
+    fn emit_live_progress(&mut self, buf: &str, final_flush: bool, events: &mut Vec<ToolEvent>) {
+        if !self.stream_live {
+            return;
+        }
+        let Some(parts) = extract_live_call_parts(self.format, buf, final_flush) else {
+            return;
+        };
+        if self.live.is_none() {
+            let Some(prefix) = parts.args_prefix else {
+                return;
+            };
+            if self.grammar_constrained {
+                if !prefix.starts_with('{') {
+                    return;
+                }
+            } else if check_json_object_prefix(prefix, final_flush || parts.args_closed)
+                != ArgPrefixState::Valid
+            {
+                return;
+            }
+            let (resolved_name, name_healed) = match resolve_tool_name(&parts.name, &self.tools) {
+                Some(fixed) => (fixed, true),
+                None => (parts.name, false),
+            };
+            let index = self.calls;
+            // Preserves CallReader's pending_space trimming before the first call.
+            self.started = true;
+            self.pending_space.clear();
+            self.live = Some(LiveCallState {
+                index,
+                name_healed,
+                arg_emitted_len: 0,
+            });
+            events.push(ToolEvent::CallStart {
+                index,
+                name: resolved_name,
+            });
+        }
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        if let Some(args_slice) = parts.args_prefix
+            && args_slice.len() > live.arg_emitted_len
+        {
+            let start = live.arg_emitted_len;
+            let mut end = args_slice.len();
+            while end > start && !args_slice.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end > start {
+                let delta = &args_slice[start..end];
+                live.arg_emitted_len = end;
+                events.push(ToolEvent::CallArgDelta {
+                    index: live.index,
+                    delta: delta.to_owned(),
+                });
+            }
+        }
+    }
+
     fn finish_call(&mut self, body: &str, events: &mut Vec<ToolEvent>) {
+        if self.live.is_some() {
+            self.emit_live_progress(body, true, events);
+            let live = self.live.take().expect("just checked");
+            if live.name_healed {
+                self.healed_calls += 1;
+            }
+            self.calls += 1;
+            events.push(ToolEvent::CallEnd { index: live.index });
+            // For formats without an end marker (`Llama3`, `Mistral`), any
+            // subsequent calls chained in the same block are emitted buffered.
+            if let Some(rest) = trailing_after_first_live_call(self.format, body)
+                && let Some((extra_calls, repaired)) = self.parse_body(rest, false)
+            {
+                self.push_calls(extra_calls, repaired, events);
+            }
+            return;
+        }
         match self.parse_body(body, false) {
             Some((calls, repaired)) => self.push_calls(calls, repaired, events),
             // Not a call after all: the marker and body were the model's text.
@@ -1540,5 +1661,87 @@ mod tests {
         );
         emitter.reset();
         assert_eq!(emitter.next_delta("{}").as_deref(), Some("{}"));
+    }
+
+    #[test]
+    fn live_tool_stream_emits_before_close_and_trims_pending_space() {
+        let tools = ToolSet::new(&[tool(
+            "get_weather",
+            serde_json::json!({"city": {"type": "string"}}),
+        )]);
+        let mut stream = ToolStream::new(ToolFormat::Hermes, tools).with_live_streaming(true);
+        let e1 = stream.push(
+            "Checking now.\n<tool_call>{\"name\":\"getWeather\",\"arguments\":{\"city\":\"San ",
+        );
+        assert_eq!(e1[0], ToolEvent::Text("Checking now.".into()));
+        assert!(
+            matches!(&e1[1], ToolEvent::CallStart { index: 0, name } if name == "get_weather"),
+            "expected resolved CallStart before closing tag, got {e1:?}"
+        );
+        assert!(
+            matches!(&e1[2], ToolEvent::CallArgDelta { index: 0, delta } if delta == "{\"city\":\"San "),
+            "expected live CallArgDelta before closing tag, got {e1:?}"
+        );
+        let e2 = stream.push("Francisco\"}}</tool_call>\n");
+        assert_eq!(
+            e2,
+            vec![
+                ToolEvent::CallArgDelta {
+                    index: 0,
+                    delta: "Francisco\"}".into(),
+                },
+                ToolEvent::CallEnd { index: 0 },
+            ]
+        );
+        assert!(stream.finish().is_empty());
+        assert_eq!(stream.calls(), 1);
+        assert_eq!(stream.healed_calls(), 1);
+    }
+
+    #[test]
+    fn live_tool_stream_blocks_bare_json_non_tool_and_malformed_json_fallback() {
+        let tools = ToolSet::new(&[tool(
+            "get_weather",
+            serde_json::json!({"city": {"type": "string"}}),
+        )]);
+        // Bare JSON that does not match an offered tool must remain plain text.
+        let mut bare = ToolStream::new(ToolFormat::Llama3, tools.clone()).with_live_streaming(true);
+        assert!(
+            bare.push("{\"name\":\"Alice\",\"parameters\":{\"city\":\"Paris\"}}")
+                .is_empty()
+        );
+        let fin = bare.finish();
+        assert_eq!(
+            fin,
+            vec![ToolEvent::Text(
+                "{\"name\":\"Alice\",\"parameters\":{\"city\":\"Paris\"}}".into()
+            )]
+        );
+        assert_eq!(bare.calls(), 0);
+
+        // Without grammar constraint, malformed JSON (`{'city': 'SF'}`) buffers
+        // and falls back to repaired ToolEvent::Call instead of irreversible deltas.
+        let mut bad = ToolStream::new(ToolFormat::Hermes, tools.clone()).with_live_streaming(true);
+        let mid = bad.push("<tool_call>{\"name\":\"get_weather\",\"arguments\":{'city': 'SF'}}");
+        assert!(
+            mid.is_empty(),
+            "expected malformed prefix to buffer, got {mid:?}"
+        );
+        let end = bad.push("</tool_call>");
+        assert_eq!(end, vec![call("get_weather", r#"{"city":"SF"}"#)]);
+        assert_eq!(bad.healed_calls(), 1);
+
+        // Chained Llama 3 calls separated by `;` emit call 0 live and call 1 buffered.
+        let mut llama = ToolStream::new(ToolFormat::Llama3, tools).with_live_streaming(true);
+        let l1 =
+            llama.push("<|python_tag|>{\"name\":\"get_weather\",\"parameters\":{\"city\":\"SF\"");
+        assert!(l1.iter().any(
+            |e| matches!(e, ToolEvent::CallStart { index: 0, name } if name == "get_weather")
+        ));
+        let _ = llama.push("}};{\"name\":\"get_weather\",\"parameters\":{\"city\":\"NYC\"}}");
+        let l_fin = llama.finish();
+        assert!(l_fin.contains(&ToolEvent::CallEnd { index: 0 }));
+        assert!(l_fin.contains(&call("get_weather", r#"{"city":"NYC"}"#)));
+        assert_eq!(llama.calls(), 2);
     }
 }

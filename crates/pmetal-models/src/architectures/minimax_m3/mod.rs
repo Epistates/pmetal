@@ -21,10 +21,18 @@ mod mixed;
 mod moe;
 mod sparse;
 pub(crate) mod stream;
+mod vision;
 
 pub use attention::{MiniMaxM3Attention, MiniMaxM3LightningAttention};
 pub use config::{MiniMaxM3Config, SparseAttentionConfig};
 pub use moe::{MiniMaxM3DecoderLayer, MiniMaxM3FeedForward, MiniMaxM3MoeBlock, MiniMaxM3Router};
+pub use vision::{
+    MiniMaxM3VLMultiModalProjector, MiniMaxM3VLPatchEmbed, MiniMaxM3VLPatchMerger,
+    MiniMaxM3VLVisionAttention, MiniMaxM3VLVisionBlock, MiniMaxM3VLVisionMlp,
+    MiniMaxM3VLVisionModel, MiniMaxM3VisionConfig, axial_rope_axis_dims, build_3d_axial_rope,
+    is_minimax_m3_vl_vision_key, sanitize_minimax_m3_vision_key,
+    sanitize_minimax_m3_vision_weights,
+};
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -94,16 +102,33 @@ impl MiniMaxM3Model {
         &mut self,
         input_ids: &Array,
         mask: Option<&Array>,
+        kv_cache: Option<&mut KVCache>,
+        mamba_cache: Option<&mut MambaCache>,
+        positions: Option<&Array>,
+        capture: Option<&mut SpecCapture>,
+    ) -> Result<Array, Exception> {
+        let hidden = Module::forward(&mut self.embed_tokens, input_ids)?;
+        self.forward_embeddings_with_caches(
+            &hidden,
+            mask,
+            kv_cache,
+            mamba_cache,
+            positions,
+            capture,
+        )
+    }
+
+    /// Run the decoder stack directly on pre-computed embeddings `[B, S, H]`,
+    /// validating sparse-attention KV/index cache slots before any write.
+    pub fn forward_embeddings_with_caches(
+        &mut self,
+        inputs_embeds: &Array,
+        mask: Option<&Array>,
         mut kv_cache: Option<&mut KVCache>,
         mut mamba_cache: Option<&mut MambaCache>,
         positions: Option<&Array>,
         mut capture: Option<&mut SpecCapture>,
     ) -> Result<Array, Exception> {
-        if self.config.sparse_attention_config.is_some() && mask.is_some() {
-            return Err(Exception::custom(
-                "MiniMax sparse attention supports causal text without external masks",
-            ));
-        }
         // Check the entire layout before appending even the first index key.
         if let (Some(index), Some(cache)) =
             (&self.config.sparse_attention_config, kv_cache.as_deref())
@@ -130,7 +155,7 @@ impl MiniMaxM3Model {
                 ));
             }
         }
-        let mut hidden = Module::forward(&mut self.embed_tokens, input_ids)?;
+        let mut hidden = inputs_embeds.clone();
         let use_ckpt = self.grad_checkpoint && kv_cache.is_none() && mamba_cache.is_none();
 
         for (layer_idx, layer) in self.layers.iter_mut().enumerate() {
@@ -138,7 +163,7 @@ impl MiniMaxM3Model {
             let layer_ssm = mamba_cache
                 .as_deref_mut()
                 .and_then(|mc| mc.get_mut(layer_idx));
-            hidden = if use_ckpt && matches!(layer.self_attn, MiniMaxM3Attention::Full(_)) {
+            hidden = if use_ckpt {
                 checkpointed_layer(layer, &hidden, mask, positions, |l, x, m, p| {
                     l.forward_with_caches(x, m, None, None, p)
                 })?
@@ -159,13 +184,17 @@ impl MiniMaxM3Model {
     }
 }
 
-/// Full MiniMax-M3 / MiniMax-M3.1-Flash causal language model.
+/// Full MiniMax-M3 / MiniMax-M3.1-Flash causal language model (with optional
+/// MiniMax-M3-VL vision tower, patch merger, and multimodal projector).
 #[derive(Debug, Clone)]
 pub struct MiniMaxM3ForCausalLM {
     pub model: MiniMaxM3Model,
     pub lm_head: Option<nn::Linear>,
+    pub vision_tower: Option<MiniMaxM3VLVisionModel>,
+    pub patch_merger: Option<MiniMaxM3VLPatchMerger>,
+    pub mm_projector: Option<MiniMaxM3VLMultiModalProjector>,
 }
-impl_module_params!(MiniMaxM3ForCausalLM; model, lm_head);
+impl_module_params!(MiniMaxM3ForCausalLM; model, lm_head, vision_tower, patch_merger, mm_projector);
 
 impl MiniMaxM3ForCausalLM {
     pub fn new(config: MiniMaxM3Config) -> Result<Self, Exception> {
@@ -176,7 +205,129 @@ impl MiniMaxM3ForCausalLM {
             config.tie_word_embeddings,
         )?;
         let model = MiniMaxM3Model::new(config)?;
-        Ok(Self { model, lm_head })
+        Ok(Self {
+            model,
+            lm_head,
+            vision_tower: None,
+            patch_merger: None,
+            mm_projector: None,
+        })
+    }
+
+    /// Construct for checkpoint loading with vision modules unattached (so
+    /// [`LoadPolicy::strict()`] validates only the text trunk) and placeholder
+    /// embedding / LM-head tensors to reduce peak memory before assignment.
+    pub fn new_for_loading(config: MiniMaxM3Config) -> Result<Self, Exception> {
+        config.validate()?;
+        let lm_head = (!config.tie_word_embeddings).then(nn::Linear::placeholder);
+        let mut model = MiniMaxM3Model::new(config)?;
+        model.embed_tokens = crate::common::placeholder_embedding();
+        Ok(Self {
+            model,
+            lm_head,
+            vision_tower: None,
+            patch_merger: None,
+            mm_projector: None,
+        })
+    }
+
+    /// Whether the vision tower, patch merger, and multimodal projector are all attached.
+    pub fn has_vision(&self) -> bool {
+        self.vision_tower.is_some() && self.patch_merger.is_some() && self.mm_projector.is_some()
+    }
+
+    /// Lazily attach the MiniMax-M3-VL vision tower, patch merger, and
+    /// multimodal projector (typically after strict text-trunk loading).
+    pub fn attach_vision(&mut self, vision_config: MiniMaxM3VisionConfig) -> Result<(), Exception> {
+        vision_config.validate()?;
+        let merge_size = self
+            .model
+            .config
+            .spatial_merge_size
+            .map(|m| m as i32)
+            .unwrap_or(vision_config.spatial_merge_size);
+        let proj_hidden = self
+            .model
+            .config
+            .projector_hidden_size
+            .unwrap_or(vision_config.out_hidden_size);
+        let tower = MiniMaxM3VLVisionModel::new(vision_config.clone())?;
+        let merger = MiniMaxM3VLPatchMerger::new(
+            vision_config.hidden_size,
+            merge_size,
+            vision_config.out_hidden_size,
+            vision_config.rms_norm_eps,
+        )?;
+        let projector = MiniMaxM3VLMultiModalProjector::new(
+            vision_config.out_hidden_size,
+            proj_hidden,
+            self.model.config.hidden_size,
+        )?;
+        self.vision_tower = Some(tower);
+        self.patch_merger = Some(merger);
+        self.mm_projector = Some(projector);
+        Ok(())
+    }
+
+    /// Run a multimodal forward pass: encode image/video patches (2D flattened
+    /// patches, 4D `[B, C, H, W]`, or 5D `[B, C, T, H, W]`), merge `m × m`
+    /// spatial neighborhoods, project to text `hidden_size`, scatter into
+    /// `image_token_id` positions, and run the text decoder with optional KV /
+    /// Mamba caches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_multimodal(
+        &mut self,
+        input_ids: &Array,
+        pixel_values: &Array,
+        grid_thw: &[[usize; 3]],
+        image_token_id: Option<i32>,
+        mask: Option<&Array>,
+        kv_cache: Option<&mut KVCache>,
+        mamba_cache: Option<&mut MambaCache>,
+        positions: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        let img_tok = image_token_id
+            .or(self.model.config.image_token_index)
+            .ok_or_else(|| {
+                Exception::custom(
+                    "MiniMaxM3ForCausalLM::forward_multimodal: image_token_id not provided and config.image_token_index is unset",
+                )
+            })?;
+        let tower = self.vision_tower.as_mut().ok_or_else(|| {
+            Exception::custom("MiniMaxM3ForCausalLM: vision_tower is not attached")
+        })?;
+        let merger = self.patch_merger.as_mut().ok_or_else(|| {
+            Exception::custom("MiniMaxM3ForCausalLM: patch_merger is not attached")
+        })?;
+        let projector = self.mm_projector.as_mut().ok_or_else(|| {
+            Exception::custom("MiniMaxM3ForCausalLM: mm_projector is not attached")
+        })?;
+        let (vision_hidden, effective_grids) = tower.forward(pixel_values, Some(grid_thw))?;
+        let merged = merger.forward(&vision_hidden, &effective_grids)?;
+        let image_features = projector.forward(&merged)?;
+        let text_embeds = Module::forward(&mut self.model.embed_tokens, input_ids)?;
+        if text_embeds.ndim() != 3 || text_embeds.dim(2) != image_features.dim(1) {
+            return Err(Exception::custom(format!(
+                "MiniMaxM3ForCausalLM::forward_multimodal: text embedding shape {:?} does not match projected image feature width {}",
+                text_embeds.shape(),
+                image_features.dim(1)
+            )));
+        }
+        let combined = super::llama4_vision::merge_image_features(
+            &text_embeds,
+            input_ids,
+            &image_features,
+            img_tok,
+        )?;
+        let hidden = self.model.forward_embeddings_with_caches(
+            &combined,
+            mask,
+            kv_cache,
+            mamba_cache,
+            positions,
+            None,
+        )?;
+        self.lm_head_forward(&hidden)
     }
 
     fn lm_head_forward(&mut self, hidden_states: &Array) -> Result<Array, Exception> {

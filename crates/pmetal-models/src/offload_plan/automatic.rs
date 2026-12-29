@@ -245,7 +245,7 @@ impl DynamicModel {
             ));
         }
         let footprint = inspect(dir, context, sequences)?;
-        let placement = footprint.place(budget, opts, &HardwareProfile::detect(None))?;
+        let placement = footprint.place(budget, opts, &HardwareProfile::detect(Some(dir)))?;
         tracing::info!(
             %arch,
             stream_experts = placement.stream.is_some(),

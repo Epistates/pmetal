@@ -18,11 +18,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::Path;
 
+/// Current schema version for [`FullTrainingConfig`].
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+fn default_schema_version() -> u32 {
+    CONFIG_SCHEMA_VERSION
+}
+
 /// The sections of a training config file.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, crate::ConfigBuilder)]
+#[derive(Debug, Clone, Serialize, Deserialize, crate::ConfigBuilder)]
 #[non_exhaustive]
 #[serde(deny_unknown_fields)]
 pub struct FullTrainingConfig {
+    /// Optional schema version for forward-compatible config migrations.
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     /// `model`: which checkpoint to train.
     #[serde(default)]
     pub model: ModelConfig,
@@ -35,6 +45,18 @@ pub struct FullTrainingConfig {
     /// `dataset`: what to train on.
     #[serde(default)]
     pub dataset: DatasetConfig,
+}
+
+impl Default for FullTrainingConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            model: ModelConfig::default(),
+            lora: LoraConfig::default(),
+            training: TrainingConfig::default(),
+            dataset: DatasetConfig::default(),
+        }
+    }
 }
 
 /// A config file read and checked, with what the loader changed on the way.
@@ -185,17 +207,27 @@ impl FullTrainingConfig {
                 )));
             }
         };
-        if let Some(unknown) = root.keys().find(|k| !SECTIONS.contains(&k.as_str())) {
+        if let Some(unknown) = root
+            .keys()
+            .find(|k| *k != "schema_version" && !SECTIONS.contains(&k.as_str()))
+        {
             return Err(PMetalError::Config(format!(
                 "unknown section `{unknown}`; a config file has: {}",
                 SECTIONS.join(", ")
             )));
         }
 
+        let schema_version = match root.remove("schema_version") {
+            None | Some(Value::Null) => CONFIG_SCHEMA_VERSION,
+            Some(v) => serde_json::from_value::<u32>(v)
+                .map_err(|e| PMetalError::Config(format!("`schema_version`: {e}")))?,
+        };
+
         let mut notes = Vec::new();
         migrate_legacy_keys(&mut root, &mut notes)?;
 
         let config = FullTrainingConfig {
+            schema_version,
             model: take_section(&mut root, "model")?,
             lora: take_section(&mut root, "lora")?,
             training: take_section(&mut root, "training")?,
@@ -492,7 +524,15 @@ dataset:
         let yaml = serde_saphyr::to_string(&FullTrainingConfig::default()).unwrap();
         let loaded = FullTrainingConfig::from_yaml(&yaml).unwrap();
         assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
+        assert_eq!(loaded.config.schema_version, CONFIG_SCHEMA_VERSION);
         let again = serde_saphyr::to_string(&loaded.config).unwrap();
         assert_eq!(again, yaml);
+    }
+
+    #[test]
+    fn schema_version_defaults_when_omitted_and_rejects_bad_type() {
+        let loaded = FullTrainingConfig::from_yaml("training:\n  batch_size: 2\n").unwrap();
+        assert_eq!(loaded.config.schema_version, CONFIG_SCHEMA_VERSION);
+        assert!(error("schema_version: not-a-number\n").contains("schema_version"));
     }
 }

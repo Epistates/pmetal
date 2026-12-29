@@ -77,14 +77,22 @@ pub(crate) fn stream_tokens(
         && engine.continuous_batching_depth() == (0, 0)
         && engine.queue_depth() == 0;
     // A request that scores its prompt needs every prompt position's logits,
-    // which a batch's prefill does not keep. The model thread groups
+    // which a batch's prefill does not keep. Disaggregated prefill also runs
+    // through the streaming path so remote KV transfers are never silently
+    // bypassed when continuous batching is enabled. The model thread groups
     // compatible adapter requests and serializes changes of weight set.
+    let use_disaggregated = engine.has_disaggregated_prefill()
+        && !prompt.has_media()
+        && params.prompt_logprobs_top_n.is_none()
+        && params.adapter.is_none()
+        && prompt.input_ids.len() > 1;
     if !prompt.has_media()
         && params.prompt_logprobs_top_n.is_none()
         && engine.continuous_batching_enabled()
         && !prefer_speculation
+        && !use_disaggregated
     {
-        return engine.generate_batched_with_salt(&prompt.input_ids, params, prompt.cache_salt());
+        return engine.generate_batched_prompt(prompt, params);
     }
     Ok(engine.generate_streaming_prompt(prompt, params))
 }
@@ -172,6 +180,8 @@ pub struct AppState {
     pub llm_pool: crate::models::LlmPool,
     /// Transparent LAN peer registry for `model@peer` aggregation and proxying.
     pub peers: crate::lan::PeerRegistry,
+    /// Optional sliding-window tool-call loop guard applied across endpoints.
+    pub tool_loop_guard: Option<crate::tool_loop_guard::ToolLoopGuardConfig>,
     /// Stateful Responses API conversation store for `previous_response_id`.
     pub response_history: crate::responses::ResponseHistory,
     /// Whether `web_search_options` triggers live `pmetal_hub::web_search` queries.
@@ -670,8 +680,10 @@ pub async fn get_model(
 /// Unload a dynamically pooled LLM from memory and clear freed Metal cache.
 pub async fn delete_model(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<impl IntoResponse, ServeError> {
+    state.security.check_admin(&headers)?;
     if state.unload_model(&id).await {
         Ok(Json(json!({
             "id": id,
@@ -1459,7 +1471,15 @@ pub async fn chat_completions(
     // Use request-time timestamp per OpenAI spec — not model creation time.
     let created = Utc::now().timestamp();
 
-    let choices = generate::start_choices(&state, &engine, &prompt, &params, Some(&tool_plan), n)?;
+    let choices = generate::start_choices(
+        &state,
+        &engine,
+        &prompt,
+        &params,
+        Some(&tool_plan),
+        n,
+        stream,
+    )?;
     let wants_logprobs = logprobs_top_n.is_some();
 
     if stream {
@@ -1515,6 +1535,8 @@ pub async fn chat_completions(
             })
             .collect();
         let mut opened_calls = vec![0usize; n];
+        let mut active_slots: Vec<std::collections::HashMap<usize, (usize, bool)>> =
+            (0..n).map(|_| std::collections::HashMap::new()).collect();
         let convert = {
             let chunk = chunk.clone();
             move |index: usize, event: ChoiceEvent, _totals: &mut StreamTotals| -> Vec<Event> {
@@ -1550,14 +1572,19 @@ pub async fn chat_completions(
                     }
                     // Only completions score their prompt.
                     ChoiceEvent::PromptLogprobs(_) => Vec::new(),
-                    ChoiceEvent::Piece(Piece::ToolCall(call)) => {
-                        let slot = opened_calls[index];
-                        opened_calls[index] += 1;
-                        tool_call_frames(slot, call)
-                            .into_iter()
-                            .map(|delta| frame(delta, None, None))
-                            .collect()
-                    }
+                    ChoiceEvent::Piece(
+                        piece @ (Piece::ToolCall(_)
+                        | Piece::ToolCallStart { .. }
+                        | Piece::ToolCallArgDelta { .. }
+                        | Piece::ToolCallEnd { .. }),
+                    ) => chat_tool_piece_deltas(
+                        &mut opened_calls[index],
+                        &mut active_slots[index],
+                        piece,
+                    )
+                    .into_iter()
+                    .map(|delta| frame(delta, None, None))
+                    .collect(),
                     ChoiceEvent::Done(done) => vec![frame(
                         ChatDelta::default(),
                         None,
@@ -1611,34 +1638,83 @@ pub async fn chat_completions(
     Ok(response)
 }
 
-/// The stream deltas that open a tool call and stream its arguments incrementally.
-fn tool_call_frames(slot: usize, call: ParsedCall) -> Vec<ChatDelta> {
-    let mut frames = Vec::new();
-    frames.push(ChatDelta {
+/// Map buffered and incrementally streamed tool-call [`Piece`]s into OpenAI
+/// `ChatDelta` frames, tracking `call_index -> (wire_slot, emitted_any_arg)`.
+fn chat_tool_piece_deltas(
+    opened_calls: &mut usize,
+    active_slots: &mut std::collections::HashMap<usize, (usize, bool)>,
+    piece: Piece,
+) -> Vec<ChatDelta> {
+    match piece {
+        Piece::ToolCall(call) => {
+            let slot = *opened_calls;
+            *opened_calls += 1;
+            tool_call_frames(slot, call)
+        }
+        Piece::ToolCallStart { index, name } => {
+            let slot = *opened_calls;
+            *opened_calls += 1;
+            active_slots.insert(index, (slot, false));
+            vec![tool_call_open_delta(slot, name)]
+        }
+        Piece::ToolCallArgDelta { index, delta } => {
+            if let Some((slot, emitted_any)) = active_slots.get_mut(&index)
+                && !delta.is_empty()
+            {
+                *emitted_any = true;
+                vec![tool_call_arg_delta(*slot, delta)]
+            } else {
+                Vec::new()
+            }
+        }
+        Piece::ToolCallEnd { index } => {
+            if let Some((slot, emitted_any)) = active_slots.remove(&index)
+                && !emitted_any
+            {
+                vec![tool_call_arg_delta(slot, "{}".to_string())]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn tool_call_open_delta(slot: usize, name: String) -> ChatDelta {
+    ChatDelta {
         tool_calls: Some(vec![ToolCallDelta {
             index: slot,
             id: Some(new_call_id()),
             kind: Some("function"),
             function: FunctionDelta {
-                name: Some(call.name),
+                name: Some(name),
                 arguments: Some(String::new()),
             },
         }]),
         ..ChatDelta::default()
-    });
+    }
+}
+
+fn tool_call_arg_delta(slot: usize, arguments: String) -> ChatDelta {
+    ChatDelta {
+        tool_calls: Some(vec![ToolCallDelta {
+            index: slot,
+            id: None,
+            kind: None,
+            function: FunctionDelta {
+                name: None,
+                arguments: Some(arguments),
+            },
+        }]),
+        ..ChatDelta::default()
+    }
+}
+
+/// The stream deltas that open a tool call and stream its arguments incrementally.
+fn tool_call_frames(slot: usize, call: ParsedCall) -> Vec<ChatDelta> {
+    let mut frames = vec![tool_call_open_delta(slot, call.name)];
     for piece in crate::tools::chunk_tool_argument_deltas(&call.arguments, 64) {
-        frames.push(ChatDelta {
-            tool_calls: Some(vec![ToolCallDelta {
-                index: slot,
-                id: None,
-                kind: None,
-                function: FunctionDelta {
-                    name: None,
-                    arguments: Some(piece),
-                },
-            }]),
-            ..ChatDelta::default()
-        });
+        frames.push(tool_call_arg_delta(slot, piece));
     }
     frames
 }
@@ -1810,6 +1886,7 @@ pub async fn completions(
             &prepared.params,
             None,
             n,
+            false,
         )?);
         echoes.extend(std::iter::repeat_n(text.clone(), n));
         prompt_ids.extend(std::iter::repeat_n(Arc::new(ids.clone()), n));
@@ -2568,5 +2645,122 @@ mod tests {
             })
             .collect();
         assert_eq!(joined, long_args);
+    }
+
+    #[test]
+    fn openai_chat_streams_incremental_tool_call_deltas_before_close_and_empty_args() {
+        let tok = std::sync::Arc::new(pmetal_data::tokenizer::testing::byte_level_bpe(
+            &[],
+            &["<|im_start|>", "<tool_call>", "</tool_call>"],
+            None,
+        ));
+        let prompt = tok.encode_with_special_tokens("<|im_start|>").unwrap();
+        let mut asm = crate::assemble::Assembler::new(crate::assemble::AssemblerConfig {
+            tokenizer: std::sync::Arc::clone(&tok),
+            prompt,
+            stops: Vec::new(),
+            tools: Some((
+                crate::tools::ToolFormat::Hermes,
+                crate::tools::ToolSet::default(),
+            )),
+            single_tool_call: false,
+            stream_tool_calls: true,
+        });
+        let mut opened_calls = 0usize;
+        let mut active_slots = std::collections::HashMap::new();
+        let mut early_deltas = Vec::new();
+        for id in tok
+            .encode_with_special_tokens(
+                "<tool_call>{\"name\":\"lookup\",\"arguments\":{\"city\":\"SF",
+            )
+            .unwrap()
+        {
+            for piece in asm.push(id, None) {
+                early_deltas.extend(chat_tool_piece_deltas(
+                    &mut opened_calls,
+                    &mut active_slots,
+                    piece,
+                ));
+            }
+        }
+        assert!(
+            early_deltas.iter().any(|d| {
+                d.tool_calls
+                    .as_ref()
+                    .and_then(|v| v.first())
+                    .and_then(|tc| tc.function.name.as_deref())
+                    == Some("lookup")
+            }),
+            "expected opening ToolCallDelta before </tool_call>, got {early_deltas:?}"
+        );
+        let early_args: String = early_deltas
+            .iter()
+            .filter_map(|d| {
+                d.tool_calls
+                    .as_ref()?
+                    .first()?
+                    .function
+                    .arguments
+                    .as_deref()
+            })
+            .collect();
+        assert!(
+            early_args.contains("SF"),
+            "expected live argument delta before </tool_call>, got {early_args:?}"
+        );
+        let mut tail_deltas = Vec::new();
+        for id in tok.encode_with_special_tokens("\"}}</tool_call>").unwrap() {
+            for piece in asm.push(id, None) {
+                tail_deltas.extend(chat_tool_piece_deltas(
+                    &mut opened_calls,
+                    &mut active_slots,
+                    piece,
+                ));
+            }
+        }
+        let (rest, fin) = asm.finish("stop");
+        for piece in rest {
+            tail_deltas.extend(chat_tool_piece_deltas(
+                &mut opened_calls,
+                &mut active_slots,
+                piece,
+            ));
+        }
+        assert_eq!(fin.reason, "tool_calls");
+        assert!(active_slots.is_empty());
+        let tail_args: String = tail_deltas
+            .iter()
+            .filter_map(|d| {
+                d.tool_calls
+                    .as_ref()?
+                    .first()?
+                    .function
+                    .arguments
+                    .as_deref()
+            })
+            .collect();
+        assert_eq!(format!("{early_args}{tail_args}"), r#"{"city":"SF"}"#);
+
+        // Empty ToolCallEnd emits "{}" so clients always receive valid JSON object args.
+        let mut empty_frames = chat_tool_piece_deltas(
+            &mut opened_calls,
+            &mut active_slots,
+            Piece::ToolCallStart {
+                index: 9,
+                name: "noop".into(),
+            },
+        );
+        empty_frames.extend(chat_tool_piece_deltas(
+            &mut opened_calls,
+            &mut active_slots,
+            Piece::ToolCallEnd { index: 9 },
+        ));
+        assert_eq!(
+            empty_frames[1].tool_calls.as_ref().unwrap()[0]
+                .function
+                .arguments
+                .as_deref(),
+            Some("{}")
+        );
     }
 }

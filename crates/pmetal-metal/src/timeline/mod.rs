@@ -442,23 +442,46 @@ impl TimelineProfiler {
 
     /// Write pretty-printed JSON timeline summary atomically to `path`.
     pub fn write_json_file(&self, path: &Path) -> Result<()> {
+        use std::io::Write as _;
+        static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
         let json = self.export_json()?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                MetalError::Internal(format!(
-                    "failed to create timeline directory {}: {e}",
-                    parent.display()
-                ))
-            })?;
-        }
-        std::fs::write(path, json).map_err(|e| {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| {
             MetalError::Internal(format!(
-                "failed to write timeline JSON to {}: {e}",
-                path.display()
+                "failed to create timeline directory {}: {e}",
+                parent.display()
             ))
-        })
+        })?;
+        let file_name = path
+            .file_name()
+            .map_or_else(|| "timeline.json".into(), |n| n.to_string_lossy());
+        let pid = std::process::id();
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(MetalError::Internal(format!(
+                "failed to atomically write timeline JSON to {}: {e}",
+                path.display()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -520,6 +543,34 @@ impl StageTimer<'_> {
             let delta_ns = ((end - start) * 1e9).max(0.0).round() as u64;
             active.gpu_duration_ns = active.gpu_duration_ns.saturating_add(delta_ns);
             active.has_gpu_timestamp = true;
+        }
+    }
+
+    /// Attach GPU execution duration resolved from a Metal 4 `MTL4CounterHeap`
+    /// `(start_slot, end_slot)` pair using `frequency_hz`.
+    ///
+    /// Invalidates nothing (caller manages heap lifetime); falls back cleanly
+    /// to host timing if resolution fails or ticks are inverted.
+    pub fn record_counter_heap_range(
+        &mut self,
+        heap: &counter_heap::Metal4CounterHeap,
+        start_slot: usize,
+        end_slot: usize,
+        frequency_hz: u64,
+    ) {
+        if self.active.is_none() || start_slot > end_slot {
+            return;
+        }
+        let Some(ticks) = heap.resolve_timestamps(start_slot..(end_slot + 1)) else {
+            return;
+        };
+        let (Some(&start_ticks), Some(&end_ticks)) = (ticks.first(), ticks.last()) else {
+            return;
+        };
+        if let Some(us) = counter_heap::ticks_to_duration_us(start_ticks, end_ticks, frequency_hz)
+            && let Ok(dur) = Duration::try_from_secs_f64(us / 1_000_000.0)
+        {
+            self.record_gpu_duration(dur);
         }
     }
 
@@ -619,8 +670,9 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
 pub mod counter_heap;
 
 pub use counter_heap::{
-    CounterSampleWindow, GpuCounterBackend, METAL4_COUNTER_HEAP_MIN_GEN, detect_counter_backend,
-    detect_counter_backend_for_context, resolve_counter_backend, ticks_to_duration_us,
+    CounterSampleWindow, GpuCounterBackend, METAL4_COUNTER_HEAP_MIN_GEN, Metal4CounterHeap,
+    detect_counter_backend, detect_counter_backend_for_context, resolve_counter_backend,
+    ticks_to_duration_us,
 };
 
 #[cfg(test)]

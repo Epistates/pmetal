@@ -12,7 +12,9 @@
 use super::config::CohereFeatureConfig;
 use crate::error::{Result, SpeechError};
 use pmetal_runtime::compat::{Array, Dtype, fft, ops};
-use pmetal_vocoder::audio::{MelConfig, MelNorm, hann_window, mel_filterbank, stft_power};
+use pmetal_vocoder::audio::{
+    MelConfig, MelNorm, frame_signal, hann_window, mel_filterbank, stft_power,
+};
 
 const EPSILON: f32 = 1e-5;
 const LOG_ZERO_GUARD_VALUE: f32 = 1.0 / 16_777_216.0; // 2^-24
@@ -122,14 +124,12 @@ impl CohereFeatures {
         let hop = self.config.hop_length;
         let frames_i32 = valid_frames as i32;
 
-        let wav = Array::from_f32_slice(signal, &[signal.len() as i32]);
-        let padded = ops::pad(&wav, &[(pad, pad)], None, None);
+        let wav = Array::from_f32_slice(signal, &[1, signal.len() as i32]);
+        let padded = ops::pad(&wav, &[(0, 0), (pad, pad)], None, None);
 
-        let index: Vec<i32> = (0..frames_i32)
-            .flat_map(|f| (0..n_fft).map(move |j| f * hop + j))
-            .collect();
-        let index = Array::from_i32_slice_shaped(&index, &[frames_i32, n_fft]);
-        let framed = padded.take_axis(&index, 0).multiply(&self.window); // [valid_frames, n_fft]
+        let framed = frame_signal(&padded, n_fft, hop, frames_i32)?
+            .reshape(&[frames_i32, n_fft])
+            .multiply(&self.window); // [valid_frames, n_fft]
 
         let spectrum = fft::rfft(&framed, Some(n_fft), -1);
         let power = stft_power(&spectrum)?; // [valid_frames, n_fft / 2 + 1]

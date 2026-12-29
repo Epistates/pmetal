@@ -5,8 +5,8 @@
 //! strictly along its ancestor chain (`parents[t]`, topological order with
 //! `parents[0] == -1`). These kernels evaluate the entire tree in one Metal
 //! dispatch while storing branch intermediate GDN states in threadgroup SRAM,
-//! leaving the pre-tree cache untouched until [`crate::qwen3_native::commit_tree_gdn`]
-//! advances only along the accepted path.
+//! leaving the pre-tree cache untouched until the caller commits only along the
+//! accepted path.
 
 use crate::InlineArray;
 use crate::compat::{Dtype, ops};
@@ -55,7 +55,8 @@ const CONV1D_TREE_SILU_SOURCE: &str = r#"
 
 const GDN_TREE_VERIFY_SOURCE: &str = r#"
     constexpr int n_per_t = Dk / 32;
-    threadgroup float tg_states[N * Dk];
+    threadgroup float tg_states[N_CAP * Dk];
+    int n_nodes = params[0];
     uint dk_idx = thread_position_in_threadgroup.x;
     uint dv_idx = thread_position_in_grid.y;
     uint hv_idx = thread_position_in_grid.z;
@@ -68,7 +69,7 @@ const GDN_TREE_VERIFY_SOURCE: &str = r#"
     for (int i = 0; i < n_per_t; ++i) {
         init_state[i] = static_cast<float>(state_in[state_base + uint(n_per_t * int(dk_idx) + i)]);
     }
-    for (int t = 0; t < N; ++t) {
+    for (int t = 0; t < n_nodes; ++t) {
         int p = parents[t];
         float st[n_per_t];
         if (p < 0) {
@@ -126,7 +127,7 @@ fn gdn_tree_verify_kernel() -> &'static MetalKernel {
     KERNEL.get_or_init(|| {
         MetalKernel::new(
             "pmetal_gdn_tree_verify",
-            &["q", "k", "v", "g", "beta", "state_in", "parents"],
+            &["q", "k", "v", "g", "beta", "state_in", "parents", "params"],
             &["y"],
             GDN_TREE_VERIFY_SOURCE,
             HEADER,
@@ -147,6 +148,32 @@ fn cast_if_needed(arr: &InlineArray, dtype: Dtype) -> InlineArray {
     }
 }
 
+/// Validate topological parent indices before dispatching Metal tree kernels
+/// so an out-of-bounds or cyclic `parents[t]` can never read past `tg_states`
+/// or `qkv` on GPU.
+///
+/// Requires `parents.len() == n`, `parents[t] == -1` or `0 <= parents[t] < t`
+/// (and `< n`).
+fn validate_tree_parents(parents: &[i32], n: usize, op: &str) -> RuntimeResult<()> {
+    if parents.len() != n {
+        return Err(RuntimeError::Config(format!(
+            "{op} parents length {} does not match node count {n}",
+            parents.len()
+        )));
+    }
+    for (t, &p) in parents.iter().enumerate() {
+        if p == -1 {
+            continue;
+        }
+        if p < 0 || (p as usize) >= t || (p as usize) >= n {
+            return Err(RuntimeError::Config(format!(
+                "{op} invalid parents[{t}]={p}: must be -1 or in 0..{t} (n={n})"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Depthwise causal conv1d + SiLU over a topologically sorted candidate tree.
 ///
 /// * `conv_state`: `[1, ck - 1, cd]` pre-tree convolution state
@@ -154,7 +181,7 @@ fn cast_if_needed(arr: &InlineArray, dtype: Dtype) -> InlineArray {
 /// * `weight`: `[cd, ck, 1]` depthwise conv weights
 /// * `parents`: `[n]` int32 topological parent indices (`parents[0] == -1`,
 ///   `0 <= parents[i] < i` for `i > 0`)
-pub(crate) fn conv1d_tree_silu(
+pub fn conv1d_tree_silu(
     conv_state: &InlineArray,
     qkv: &InlineArray,
     weight: &InlineArray,
@@ -189,6 +216,19 @@ pub(crate) fn conv1d_tree_silu(
         )));
     }
 
+    if parents.dtype() != Dtype::Int32 {
+        return Err(RuntimeError::Config(format!(
+            "conv1d_tree_silu parents must be int32, got {:?}",
+            parents.dtype()
+        )));
+    }
+    let parent_vals = parents.clone();
+    validate_tree_parents(
+        parent_vals.as_slice::<i32>(),
+        n as usize,
+        "conv1d_tree_silu",
+    )?;
+
     let dtype = qkv.dtype();
     if ck == 1 {
         let w = cast_if_needed(weight, dtype).reshape(&[1, 1, cd]);
@@ -199,7 +239,6 @@ pub(crate) fn conv1d_tree_silu(
         && !qkv.is_tracer()
         && !conv_state.is_tracer()
         && !weight.is_tracer()
-        && parents.dtype() == Dtype::Int32
     {
         let conv_state_t = cast_if_needed(conv_state, dtype);
         let weight_t = cast_if_needed(weight, dtype);
@@ -283,7 +322,7 @@ fn conv1d_tree_silu_fallback(
 /// * `beta`: `[1, N, Hv]`
 /// * `state_in`: `[1, Hv, Dv, Dk]`
 /// * `parents`: `[N]` int32 (`parents[0] == -1`, `0 <= parents[i] < i`)
-pub(crate) fn gdn_tree_verify(
+pub fn gdn_tree_verify(
     q: &InlineArray,
     k: &InlineArray,
     v: &InlineArray,
@@ -323,6 +362,17 @@ pub(crate) fn gdn_tree_verify(
         )));
     }
 
+    if parents.ndim() != 1 || parents.dim(0) != n || parents.dtype() != Dtype::Int32 {
+        return Err(RuntimeError::Config(format!(
+            "gdn_tree_verify parents must be [{} ] int32, got {:?} {:?}",
+            n,
+            parents.shape(),
+            parents.dtype()
+        )));
+    }
+    let parent_vals = parents.clone();
+    validate_tree_parents(parent_vals.as_slice::<i32>(), n as usize, "gdn_tree_verify")?;
+
     let in_dtype = q.dtype();
     let st_dtype = state_in.dtype();
     let tg_sram_bytes = (n as usize)
@@ -335,7 +385,6 @@ pub(crate) fn gdn_tree_verify(
         && dk % 32 == 0
         && dk <= 256
         && tg_sram_bytes <= MAX_TG_SRAM_BYTES
-        && parents.dtype() == Dtype::Int32
         && !q.is_tracer()
         && !k.is_tracer()
         && !v.is_tracer()
@@ -349,8 +398,13 @@ pub(crate) fn gdn_tree_verify(
         let beta_t = cast_if_needed(beta, in_dtype);
         let g_f32 = cast_if_needed(g, Dtype::Float32);
         let out_shape = [1, n, hv, dv];
+        let max_n = (MAX_TG_SRAM_BYTES / ((dk as usize) * std::mem::size_of::<f32>())) as i32;
+        // Bucket threadgroup SRAM capacity to powers of two and pass actual `n`
+        // via runtime `params`, cutting Metal shader JIT compilations from O(N) to O(log N).
+        let n_cap = (n as usize).next_power_of_two().min(max_n as usize) as i32;
+        let params = InlineArray::from_i32_slice_shaped(&[n], &[1]);
         let mut outputs = gdn_tree_verify_kernel().call(
-            &[q, &k_t, &v_t, &g_f32, &beta_t, state_in, parents],
+            &[q, &k_t, &v_t, &g_f32, &beta_t, state_in, parents, &params],
             &[(&out_shape[..], in_dtype)],
             [32, dv, hv],
             [32, 1, 1],
@@ -361,7 +415,7 @@ pub(crate) fn gdn_tree_verify(
                 ("Hv", TemplateArg::Int(hv)),
                 ("Dk", TemplateArg::Int(dk)),
                 ("Dv", TemplateArg::Int(dv)),
-                ("N", TemplateArg::Int(n)),
+                ("N_CAP", TemplateArg::Int(n_cap)),
             ],
         )?;
         return Ok(outputs.pop().expect("gdn_tree_verify returns one output"));
@@ -534,6 +588,43 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tree_kernels_reject_invalid_parents_before_dispatch() {
+        let n = 4i32;
+        let ck = 4i32;
+        let cd = 16i32;
+        let conv_state = InlineArray::zeros_f32(&[1, ck - 1, cd]);
+        let qkv = InlineArray::zeros_f32(&[1, n, cd]);
+        let weight = InlineArray::zeros_f32(&[cd, ck, 1]);
+
+        let hk = 1i32;
+        let hv = 1i32;
+        let dk = 32i32;
+        let dv = 32i32;
+        let q = InlineArray::zeros_f32(&[1, n, hk, dk]);
+        let k = InlineArray::zeros_f32(&[1, n, hk, dk]);
+        let v = InlineArray::zeros_f32(&[1, n, hv, dv]);
+        let g = InlineArray::zeros_f32(&[1, n, hv]);
+        let beta = InlineArray::zeros_f32(&[1, n, hv]);
+        let state = InlineArray::zeros_f32(&[1, hv, dv, dk]);
+
+        for bad in &[
+            [-1i32, 0, 2, 1], // forward ref p == t
+            [-1, 0, 5, 1],    // out of bounds p >= N
+            [-1, -2, 0, 1],   // negative != -1
+        ] {
+            let parents = InlineArray::from_i32_slice(bad);
+            assert!(
+                conv1d_tree_silu(&conv_state, &qkv, &weight, &parents).is_err(),
+                "conv1d_tree_silu should reject {bad:?}"
+            );
+            assert!(
+                gdn_tree_verify(&q, &k, &v, &g, &beta, &state, &parents).is_err(),
+                "gdn_tree_verify should reject {bad:?}"
+            );
         }
     }
 }

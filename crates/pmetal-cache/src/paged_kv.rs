@@ -13,7 +13,7 @@
 //!   request increments its generation counter so all of its slots become
 //!   immediately reclaimable at the cold end without scanning the pool.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// Number of slot positions stored in each cold-to-hot LRU descriptor chunk.
@@ -220,7 +220,6 @@ impl SlotMeta {
 
 #[derive(Debug, Clone, Copy)]
 struct HistoryEntry {
-    history_id: u64,
     generation: u64,
     pinned_head: u32,
 }
@@ -256,7 +255,7 @@ pub struct GlobalKvBlockPool {
     /// Intrusive singly-linked list head of reclaimed free slots (via `link_b`).
     free_head: u32,
     /// Active histories with generation token and intrusive pinned-list head.
-    histories: Vec<HistoryEntry>,
+    histories: HashMap<u64, HistoryEntry>,
     /// Reusable scratch buffer for large batches (`len > STACK_DEDUP_CAP`).
     scratch_resolved: Vec<(u32, u32)>,
     /// Reusable dedup set used only for large batches (`len > STACK_DEDUP_CAP`).
@@ -286,7 +285,7 @@ impl GlobalKvBlockPool {
             key_table: vec![0u32; table_cap],
             next_fresh_slot: 0,
             free_head: NO_SLOT,
-            histories: Vec::new(),
+            histories: HashMap::new(),
             scratch_resolved: Vec::new(),
             scratch_seen: HashSet::new(),
             next_generation: 1,
@@ -384,13 +383,6 @@ impl GlobalKvBlockPool {
         }
     }
 
-    #[inline]
-    fn find_history(&self, history_id: u64) -> Option<usize> {
-        self.histories
-            .iter()
-            .position(|h| h.history_id == history_id)
-    }
-
     fn next_mark(&mut self) -> u32 {
         if self.current_mark == u32::MAX {
             for slot in &mut self.slots {
@@ -423,16 +415,18 @@ impl GlobalKvBlockPool {
 
     /// Ensure `history_id` has an active generation token and return it.
     pub fn register_history(&mut self, history_id: u64) -> u64 {
-        if let Some(idx) = self.find_history(history_id) {
-            return self.histories[idx].generation;
+        if let Some(entry) = self.histories.get(&history_id) {
+            return entry.generation;
         }
         let generation = self.next_generation;
         self.next_generation = self.next_generation.saturating_add(1);
-        self.histories.push(HistoryEntry {
+        self.histories.insert(
             history_id,
-            generation,
-            pinned_head: NO_SLOT,
-        });
+            HistoryEntry {
+                generation,
+                pinned_head: NO_SLOT,
+            },
+        );
         generation
     }
 
@@ -444,11 +438,11 @@ impl GlobalKvBlockPool {
     /// slots (which are detached from the LRU chain) are reclaimed right away
     /// so pool capacity and `pinned_slots` never leak.
     pub fn free_history(&mut self, history_id: u64) {
-        let Some(idx) = self.find_history(history_id) else {
+        let Some(entry) = self.histories.remove(&history_id) else {
             self.next_generation = self.next_generation.saturating_add(1);
             return;
         };
-        let mut cur = self.histories.swap_remove(idx).pinned_head;
+        let mut cur = entry.pinned_head;
         // Advance generation monotonically so re-registering the same ID later
         // never aliases stale slots.
         self.next_generation = self.next_generation.saturating_add(1);
@@ -463,9 +457,9 @@ impl GlobalKvBlockPool {
 
     fn track_pinned(&mut self, history_id: u64, slot: PoolSlotId) {
         let s = slot.0;
-        let old_head = if let Some(idx) = self.find_history(history_id) {
-            let prev = self.histories[idx].pinned_head;
-            self.histories[idx].pinned_head = s;
+        let old_head = if let Some(entry) = self.histories.get_mut(&history_id) {
+            let prev = entry.pinned_head;
+            entry.pinned_head = s;
             prev
         } else {
             NO_SLOT
@@ -490,8 +484,8 @@ impl GlobalKvBlockPool {
         };
         if prev != NO_SLOT {
             self.slots[prev as usize].link_b = next;
-        } else if let Some(idx) = self.find_history(history_id) {
-            self.histories[idx].pinned_head = next;
+        } else if let Some(entry) = self.histories.get_mut(&history_id) {
+            entry.pinned_head = next;
         }
         if next != NO_SLOT {
             self.slots[next as usize].link_a = prev;
@@ -505,8 +499,8 @@ impl GlobalKvBlockPool {
             return false;
         }
         self.histories
-            .iter()
-            .any(|h| h.history_id == meta.history_id && h.generation == meta.generation)
+            .get(&meta.history_id)
+            .is_some_and(|h| h.generation == meta.generation)
     }
 
     fn detach_from_lru(&mut self, slot: PoolSlotId) {
@@ -788,36 +782,57 @@ impl GlobalKvBlockPool {
         Ok((slot, evicted))
     }
 
-    fn resolve_slice(
-        &mut self,
+    /// Reclaim a specific live or stale key from the pool, freeing its slot.
+    pub fn remove_key(&mut self, key: BlockKey) -> bool {
+        let Some(slot) = self.table_lookup(key) else {
+            return false;
+        };
+        self.reclaim_stale_slot(slot);
+        true
+    }
+
+    fn probe_slice(
+        &self,
         history_id: u64,
         layer_idx: u32,
-        mark: u32,
         resolved: &mut [(u32, u32)],
     ) -> (usize, usize) {
         let mut hits = 0usize;
-        let mut protected_count = 0usize;
+        let mut pinned_hits = 0usize;
         for entry in resolved.iter_mut() {
             let key = BlockKey {
                 history_id,
                 layer_idx,
                 block_id: entry.0,
             };
-            if let Some(slot) = self.table_lookup(key) {
-                if self.is_slot_live(slot) {
-                    self.move_to_hot_end(slot);
-                    if self.slots[slot.0 as usize].mark != mark {
-                        self.slots[slot.0 as usize].mark = mark;
-                        protected_count += 1;
-                    }
-                    hits += 1;
-                    entry.1 = slot.0;
-                    continue;
+            if let Some(slot) = self.table_lookup(key)
+                && self.is_slot_live(slot)
+            {
+                if self.slots[slot.0 as usize].is_pinned() {
+                    pinned_hits += 1;
                 }
-                self.reclaim_stale_slot(slot);
+                hits += 1;
+                entry.1 = slot.0;
             }
         }
-        (hits, protected_count)
+        (hits, pinned_hits)
+    }
+
+    fn promote_slice(&mut self, mark: u32, resolved: &[(u32, u32)]) -> usize {
+        let mut protected_count = 0usize;
+        for &(_, slot_raw) in resolved {
+            if slot_raw == NO_SLOT {
+                continue;
+            }
+            let slot = PoolSlotId(slot_raw);
+            self.move_to_hot_end(slot);
+            if !self.slots[slot.0 as usize].is_pinned() && self.slots[slot.0 as usize].mark != mark
+            {
+                self.slots[slot.0 as usize].mark = mark;
+                protected_count += 1;
+            }
+        }
+        protected_count
     }
 
     fn dedup_into_stack(requested: &[u32], out: &mut [(u32, u32); STACK_DEDUP_CAP]) -> usize {
@@ -845,71 +860,71 @@ impl GlobalKvBlockPool {
     /// (Resolve -> Access -> Emit).
     ///
     /// Hits in this call are promoted to the hot end and protected so misses in
-    /// the same `plan_layer` invocation can never evict them.
+    /// the same `plan_layer` invocation can never evict them. On
+    /// [`PoolExhausted`], no slots, LRU order, or statistics are mutated.
     pub fn plan_layer(
         &mut self,
         history_id: u64,
         layer_idx: u32,
         requested_blocks: &[u32],
     ) -> Result<LayerPlan, PoolExhausted> {
-        let generation = self.register_history(history_id);
         let mark = self.next_mark();
 
-        if requested_blocks.len() <= STACK_DEDUP_CAP {
-            let mut stack_buf = [(0u32, NO_SLOT); STACK_DEDUP_CAP];
-            let unique_len = Self::dedup_into_stack(requested_blocks, &mut stack_buf);
-            let (hits, mut protected_count) =
-                self.resolve_slice(history_id, layer_idx, mark, &mut stack_buf[..unique_len]);
-
-            let miss_count = unique_len - hits;
-            let mut slot_map = Vec::with_capacity(unique_len);
-            let mut misses = if miss_count == 0 {
-                Vec::new()
-            } else {
-                Vec::with_capacity(miss_count)
-            };
-            for &(blk, existing) in &stack_buf[..unique_len] {
-                if existing != NO_SLOT {
-                    slot_map.push((blk, PoolSlotId(existing)));
-                } else {
-                    let key = BlockKey {
-                        history_id,
-                        layer_idx,
-                        block_id: blk,
-                    };
-                    let (slot, evicted) = self.claim_slot(mark, protected_count)?;
-                    self.assign_slot(slot, key, generation, false);
-                    if self.slots[slot.0 as usize].mark != mark {
-                        self.slots[slot.0 as usize].mark = mark;
-                        protected_count += 1;
-                    }
-                    misses.push(BlockMiss { key, slot, evicted });
-                    slot_map.push((blk, slot));
+        let (hits, miss_count, resolved_owned, using_stack, stack_buf, unique_len) =
+            if requested_blocks.len() <= STACK_DEDUP_CAP {
+                let mut buf = [(0u32, NO_SLOT); STACK_DEDUP_CAP];
+                let n = Self::dedup_into_stack(requested_blocks, &mut buf);
+                let (h, ph) = self.probe_slice(history_id, layer_idx, &mut buf[..n]);
+                let unpinned_hits = h - ph;
+                let unavailable = self.pinned_slots + unpinned_hits;
+                let miss_count = n - h;
+                if miss_count > self.capacity_slots.saturating_sub(unavailable) {
+                    return Err(PoolExhausted {
+                        capacity_slots: self.capacity_slots,
+                        unavailable_slots: unavailable,
+                    });
                 }
-            }
-            self.hits += hits as u64;
-            self.misses += misses.len() as u64;
-            return Ok(LayerPlan {
-                slot_map,
-                misses,
-                hits,
-            });
-        }
+                (h, miss_count, Vec::new(), true, buf, n)
+            } else {
+                self.dedup_into_scratch(requested_blocks);
+                let n = self.scratch_resolved.len();
+                let mut scratch = std::mem::take(&mut self.scratch_resolved);
+                let (h, ph) = self.probe_slice(history_id, layer_idx, &mut scratch[..n]);
+                let unpinned_hits = h - ph;
+                let unavailable = self.pinned_slots + unpinned_hits;
+                let miss_count = n - h;
+                if miss_count > self.capacity_slots.saturating_sub(unavailable) {
+                    self.scratch_resolved = scratch;
+                    return Err(PoolExhausted {
+                        capacity_slots: self.capacity_slots,
+                        unavailable_slots: unavailable,
+                    });
+                }
+                (
+                    h,
+                    miss_count,
+                    scratch,
+                    false,
+                    [(0u32, NO_SLOT); STACK_DEDUP_CAP],
+                    n,
+                )
+            };
 
-        self.dedup_into_scratch(requested_blocks);
-        let unique_len = self.scratch_resolved.len();
-        let mut scratch = std::mem::take(&mut self.scratch_resolved);
-        let (hits, mut protected_count) =
-            self.resolve_slice(history_id, layer_idx, mark, &mut scratch[..unique_len]);
+        let generation = self.register_history(history_id);
+        let slice_ref: &[(u32, u32)] = if using_stack {
+            &stack_buf[..unique_len]
+        } else {
+            &resolved_owned[..unique_len]
+        };
+        let mut protected_count = self.promote_slice(mark, slice_ref);
 
-        let miss_count = unique_len - hits;
         let mut slot_map = Vec::with_capacity(unique_len);
         let mut misses = if miss_count == 0 {
             Vec::new()
         } else {
             Vec::with_capacity(miss_count)
         };
-        for &(blk, existing) in &scratch[..unique_len] {
+        for &(blk, existing) in slice_ref {
             if existing != NO_SLOT {
                 slot_map.push((blk, PoolSlotId(existing)));
             } else {
@@ -928,10 +943,11 @@ impl GlobalKvBlockPool {
                 slot_map.push((blk, slot));
             }
         }
-        self.scratch_resolved = scratch;
+        if !using_stack {
+            self.scratch_resolved = resolved_owned;
+        }
         self.hits += hits as u64;
         self.misses += misses.len() as u64;
-
         Ok(LayerPlan {
             slot_map,
             misses,
@@ -940,59 +956,68 @@ impl GlobalKvBlockPool {
     }
 
     /// Install warm-up blocks from prefill into the hot end of the pool,
-    /// deduplicating blocks that are already resident.
+    /// deduplicating blocks that are already resident. Atomic on
+    /// [`PoolExhausted`].
     pub fn install_warmup_blocks(
         &mut self,
         history_id: u64,
         layer_idx: u32,
         block_ids: &[u32],
     ) -> Result<Vec<BlockMiss>, PoolExhausted> {
-        let generation = self.register_history(history_id);
         let mark = self.next_mark();
 
-        if block_ids.len() <= STACK_DEDUP_CAP {
-            let mut stack_buf = [(0u32, NO_SLOT); STACK_DEDUP_CAP];
-            let unique_len = Self::dedup_into_stack(block_ids, &mut stack_buf);
-            let (hits, mut protected_count) =
-                self.resolve_slice(history_id, layer_idx, mark, &mut stack_buf[..unique_len]);
-            let miss_count = unique_len - hits;
-            let mut installed = if miss_count == 0 {
-                Vec::new()
+        let (miss_count, resolved_owned, using_stack, stack_buf, unique_len) =
+            if block_ids.len() <= STACK_DEDUP_CAP {
+                let mut buf = [(0u32, NO_SLOT); STACK_DEDUP_CAP];
+                let n = Self::dedup_into_stack(block_ids, &mut buf);
+                let (h, ph) = self.probe_slice(history_id, layer_idx, &mut buf[..n]);
+                let unpinned_hits = h - ph;
+                let unavailable = self.pinned_slots + unpinned_hits;
+                let miss_count = n - h;
+                if miss_count > self.capacity_slots.saturating_sub(unavailable) {
+                    return Err(PoolExhausted {
+                        capacity_slots: self.capacity_slots,
+                        unavailable_slots: unavailable,
+                    });
+                }
+                (miss_count, Vec::new(), true, buf, n)
             } else {
-                Vec::with_capacity(miss_count)
+                self.dedup_into_scratch(block_ids);
+                let n = self.scratch_resolved.len();
+                let mut scratch = std::mem::take(&mut self.scratch_resolved);
+                let (h, ph) = self.probe_slice(history_id, layer_idx, &mut scratch[..n]);
+                let unpinned_hits = h - ph;
+                let unavailable = self.pinned_slots + unpinned_hits;
+                let miss_count = n - h;
+                if miss_count > self.capacity_slots.saturating_sub(unavailable) {
+                    self.scratch_resolved = scratch;
+                    return Err(PoolExhausted {
+                        capacity_slots: self.capacity_slots,
+                        unavailable_slots: unavailable,
+                    });
+                }
+                (
+                    miss_count,
+                    scratch,
+                    false,
+                    [(0u32, NO_SLOT); STACK_DEDUP_CAP],
+                    n,
+                )
             };
-            for &(blk, existing) in &stack_buf[..unique_len] {
-                if existing != NO_SLOT {
-                    continue;
-                }
-                let key = BlockKey {
-                    history_id,
-                    layer_idx,
-                    block_id: blk,
-                };
-                let (slot, evicted) = self.claim_slot(mark, protected_count)?;
-                self.assign_slot(slot, key, generation, false);
-                if self.slots[slot.0 as usize].mark != mark {
-                    self.slots[slot.0 as usize].mark = mark;
-                    protected_count += 1;
-                }
-                installed.push(BlockMiss { key, slot, evicted });
-            }
-            return Ok(installed);
-        }
 
-        self.dedup_into_scratch(block_ids);
-        let unique_len = self.scratch_resolved.len();
-        let mut scratch = std::mem::take(&mut self.scratch_resolved);
-        let (hits, mut protected_count) =
-            self.resolve_slice(history_id, layer_idx, mark, &mut scratch[..unique_len]);
-        let miss_count = unique_len - hits;
+        let generation = self.register_history(history_id);
+        let slice_ref: &[(u32, u32)] = if using_stack {
+            &stack_buf[..unique_len]
+        } else {
+            &resolved_owned[..unique_len]
+        };
+        let mut protected_count = self.promote_slice(mark, slice_ref);
         let mut installed = if miss_count == 0 {
             Vec::new()
         } else {
             Vec::with_capacity(miss_count)
         };
-        for &(blk, existing) in &scratch[..unique_len] {
+        for &(blk, existing) in slice_ref {
             if existing != NO_SLOT {
                 continue;
             }
@@ -1009,7 +1034,9 @@ impl GlobalKvBlockPool {
             }
             installed.push(BlockMiss { key, slot, evicted });
         }
-        self.scratch_resolved = scratch;
+        if !using_stack {
+            self.scratch_resolved = resolved_owned;
+        }
         Ok(installed)
     }
 }
@@ -1217,5 +1244,50 @@ mod tests {
         let plan = pool.plan_layer(20, 0, &[0, 1, 2, 3]).unwrap();
         assert_eq!(plan.misses.len(), 4);
         assert_eq!(pool.stats().used_slots, 4);
+    }
+
+    #[test]
+    fn plan_layer_is_atomic_on_pool_exhausted() {
+        let mut pool = GlobalKvBlockPool::new(3);
+        let k0 = BlockKey {
+            history_id: 1,
+            layer_idx: 0,
+            block_id: 0,
+        };
+        let k1 = BlockKey {
+            history_id: 1,
+            layer_idx: 0,
+            block_id: 1,
+        };
+        let k2 = BlockKey {
+            history_id: 1,
+            layer_idx: 0,
+            block_id: 2,
+        };
+        pool.insert_or_touch(k0, true).unwrap();
+        pool.insert_or_touch(k1, true).unwrap();
+        pool.insert_or_touch(k2, false).unwrap();
+        let before_stats = pool.stats();
+
+        // Only 1 slot (k2) is unpinned, so requesting 2 misses MUST fail atomically
+        // without evicting k2 or incrementing hit/miss counters.
+        let err = pool.plan_layer(2, 0, &[10, 11]).unwrap_err();
+        assert_eq!(
+            err,
+            PoolExhausted {
+                capacity_slots: 3,
+                unavailable_slots: 2,
+            }
+        );
+        assert!(pool.peek_slot(k2).is_some());
+        assert!(
+            pool.peek_slot(BlockKey {
+                history_id: 2,
+                layer_idx: 0,
+                block_id: 10
+            })
+            .is_none()
+        );
+        assert_eq!(pool.stats(), before_stats);
     }
 }

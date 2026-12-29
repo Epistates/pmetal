@@ -21,6 +21,7 @@
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
+mod buffer;
 mod callbacks;
 mod config;
 mod dflash;
@@ -66,6 +67,7 @@ fn pmetal(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<callbacks::PyMetricsJsonCallback>()?;
 
     // Inference
+    m.add_class::<buffer::PyExternalBuffer>()?;
     m.add_class::<model::PyModel>()?;
     m.add_class::<model::PyTextStream>()?;
     m.add_class::<dflash::PyDFlashGenerator>()?;

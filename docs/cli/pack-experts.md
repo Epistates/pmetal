@@ -18,7 +18,7 @@ pmetal pack-experts --model <MODEL_DIR> [OPTIONS]
 |--------|---------|-------------|
 | `-m`, `--model` | required | Model directory (containing `config.json` and the safetensors) |
 | `-o`, `--output` | `./packed_experts` | Output directory for the packed expert files |
-| `-b`, `--bits` | `4` | Quantization bit width: `4` or `2` |
+| `-b`, `--bits` | `auto` | Quantization bit width: `8`, `4`, or `2` (defaults to auto selection) |
 
 ## Examples
 

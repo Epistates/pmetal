@@ -10,12 +10,12 @@
 //! Variants:
 //! - **Llama 4 Scout**: 109B total params (16 experts), 17B active, 10M context
 //! - **Llama 4 Maverick**: 402B total params (128 experts), 17B active, 1M context
+use pmetal_native_models::llama4_native::route_logits;
 use pmetal_runtime::compat::{
     Array, Dtype, Exception, Module, ModuleParamMut, ModuleParamRef, ModuleParameters, nn, ops,
 };
 use pmetal_runtime::decode::last_token_hidden;
 use pmetal_runtime::impl_module_params;
-use pmetal_runtime::llama4_native::route_logits;
 use pmetal_runtime::native_moe;
 use pmetal_runtime::native_weight::LayerWeight;
 
@@ -631,6 +631,9 @@ impl Llama4Attention {
         causal: bool,
     ) -> Option<Array> {
         let chunk = self.attention_chunk_size;
+        if chunk <= 0 {
+            return None;
+        }
         let f32_dtype = Dtype::Float32.as_i32();
         let q = match positions {
             RopePositions::Offset(offset) => {
@@ -786,10 +789,61 @@ impl Llama4Attention {
             _ => (k, v),
         };
 
+        // Chunked prefill fast path: when positions are contiguous and no
+        // external mask is supplied, split Q/K/V along chunk boundaries so
+        // every chunk runs mask-free Flash SDPA (avoiding O(L^2) mask tensors
+        // that hit gigabytes at long context).
+        if self.uses_rope
+            && !chunk_read
+            && mask.is_none()
+            && self.attention_chunk_size > 0
+            && let RopePositions::Offset(base_offset) = rope_positions
+            && base_offset + seq_len > self.attention_chunk_size
+        {
+            let chunk = self.attention_chunk_size;
+            let kv_total = k.dim(2);
+            let kv_base = if cached { 0 } else { base_offset };
+            let mut parts = Vec::new();
+            let mut q_pos = 0;
+            while q_pos < seq_len {
+                let abs_start = base_offset + q_pos;
+                let chunk_id = abs_start / chunk;
+                let chunk_abs_start = chunk_id * chunk;
+                let chunk_abs_end = chunk_abs_start + chunk;
+                let q_take = (chunk_abs_end - abs_start).min(seq_len - q_pos);
+                let k_start = (chunk_abs_start - kv_base).max(0);
+                let k_end = ((abs_start + q_take) - kv_base).min(kv_total);
+
+                let qc = ops::slice_axis(&q, 2, q_pos, q_pos + q_take);
+                let kc = ops::slice_axis(&k, 2, k_start, k_end);
+                let vc = ops::slice_axis(&v, 2, k_start, k_end);
+                let mask_type = if k_end - k_start == q_take {
+                    if q_take == 1 {
+                        AttentionMaskType::None
+                    } else {
+                        AttentionMaskType::Causal
+                    }
+                } else {
+                    AttentionMaskType::Causal
+                };
+                let attn_cfg =
+                    FusedAttentionConfig::new(self.n_heads, self.n_kv_heads, self.head_dim)
+                        .with_scale(self.scale)
+                        .with_mask_type(mask_type);
+                parts.push(fused_sdpa(&qc, &kc, &vc, &attn_cfg, None)?);
+                q_pos += q_take;
+            }
+            let refs: Vec<&Array> = parts.iter().collect();
+            let output = ops::concatenate_axis(&refs, 2)
+                .transpose_axes(&[0, 2, 1, 3])
+                .reshape(&[batch, seq_len, -1]);
+            return Module::forward(&mut self.o_proj, &output);
+        }
+
         // RoPE layers attend within their chunk of `attention_chunk_size`
         // positions (transformers' `create_chunked_causal_mask`, the
         // reference's `block_pos == 0`).
-        let chunk_mask = if self.uses_rope && !chunk_read {
+        let chunk_mask = if self.uses_rope && !chunk_read && self.attention_chunk_size > 0 {
             self.chunk_mask(
                 rope_positions,
                 seq_len,
@@ -949,11 +1003,21 @@ impl Llama4TextModel {
         &mut self,
         input_ids: &Array,
         mask: Option<&Array>,
+        cache: Option<&mut KVCache>,
+        position_ids: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        let hidden_states = Module::forward(&mut self.embed_tokens, input_ids)?;
+        self.forward_with_embeddings(hidden_states, mask, cache, position_ids)
+    }
+
+    /// Run decoder layers on pre-merged embeddings (used by Llama 4 VLM).
+    pub fn forward_with_embeddings(
+        &mut self,
+        mut hidden_states: Array,
+        mask: Option<&Array>,
         mut cache: Option<&mut KVCache>,
         position_ids: Option<&Array>,
     ) -> Result<Array, Exception> {
-        let mut hidden_states = Module::forward(&mut self.embed_tokens, input_ids)?;
-
         // Hoisted: the loop below borrows `self.layers` mutably.
         let grad_checkpoint = self.grad_checkpoint;
         for (idx, layer) in self.layers.iter_mut().enumerate() {
@@ -986,8 +1050,12 @@ pub struct Llama4ForCausalLM {
     /// `None` when `tie_word_embeddings` ties the head to the token
     /// embedding.
     pub lm_head: Option<nn::Linear>,
+    /// Optional Llama 4 tiled ViT vision tower (`vision_model.*`).
+    pub vision_model: Option<Box<super::llama4_vision::Llama4VisionModel>>,
+    /// Optional multimodal linear projector (`multi_modal_projector.*`).
+    pub multi_modal_projector: Option<Box<super::llama4_vision::Llama4MultiModalProjector>>,
 }
-impl_module_params!(Llama4ForCausalLM; model, lm_head);
+impl_module_params!(Llama4ForCausalLM; model, lm_head, vision_model, multi_modal_projector);
 
 impl Llama4ForCausalLM {
     pub fn new(config: Llama4TextConfig) -> Result<Self, Exception> {
@@ -1007,7 +1075,73 @@ impl Llama4ForCausalLM {
             config,
             model,
             lm_head,
+            vision_model: None,
+            multi_modal_projector: None,
         })
+    }
+
+    /// Attach a Llama 4 vision tower and multimodal projector.
+    pub fn attach_vision(
+        &mut self,
+        vision_config: super::llama4_vision::Llama4VisionConfig,
+    ) -> Result<(), Exception> {
+        let in_dim = vision_config.projector_input_dim;
+        let bias = vision_config.multi_modal_projector_bias;
+        let vision_model = super::llama4_vision::Llama4VisionModel::new(vision_config)?;
+        let projector = super::llama4_vision::Llama4MultiModalProjector::new(
+            in_dim,
+            self.config.hidden_size,
+            bias,
+        )?;
+        self.vision_model = Some(Box::new(vision_model));
+        self.multi_modal_projector = Some(Box::new(projector));
+        Ok(())
+    }
+
+    /// Whether a Llama 4 vision tower and multimodal projector are attached.
+    pub fn has_vision(&self) -> bool {
+        self.vision_model.is_some() && self.multi_modal_projector.is_some()
+    }
+
+    /// Multimodal forward pass: encodes tiles `[N_tiles, 3, tile, tile]`,
+    /// projects into text hidden size, merges into token embeddings at
+    /// `image_token_id` positions, and runs the Llama 4 MoE text trunk.
+    pub fn forward_with_images(
+        &mut self,
+        input_ids: &Array,
+        pixel_values: &Array,
+        image_token_id: i32,
+    ) -> Result<Array, Exception> {
+        let vision = self
+            .vision_model
+            .as_mut()
+            .ok_or_else(|| Exception::custom("Llama4ForCausalLM: no Llama4VisionModel attached"))?;
+        let projector = self.multi_modal_projector.as_mut().ok_or_else(|| {
+            Exception::custom("Llama4ForCausalLM: no Llama4MultiModalProjector attached")
+        })?;
+        let adapted = vision.forward(pixel_values)?;
+        let image_features = projector.forward(&adapted)?;
+        let text_embeds = Module::forward(&mut self.model.embed_tokens, input_ids)?;
+        let merged = super::llama4_vision::merge_image_features(
+            &text_embeds,
+            input_ids,
+            &image_features,
+            image_token_id,
+        )?;
+        let hidden = self
+            .model
+            .forward_with_embeddings(merged, None, None, None)?;
+        self.lm_head_forward(&hidden)
+    }
+
+    /// Multimodal forward pass consuming a [`pmetal_data::image_processing::Llama4ImageBatch`].
+    pub fn forward_with_image_batch(
+        &mut self,
+        input_ids: &Array,
+        batch: &pmetal_data::image_processing::Llama4ImageBatch,
+        image_token_id: i32,
+    ) -> Result<Array, Exception> {
+        self.forward_with_images(input_ids, &batch.pixel_values, image_token_id)
     }
 
     /// Project hidden states to vocabulary logits, through the LM head when
@@ -1567,5 +1701,63 @@ mod tests {
 
         let params = model.flatten_params();
         assert!(!params.is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn test_llama4_vlm_forward_with_vision_tower() {
+        use super::super::llama4_vision::Llama4VisionConfig;
+        let config = Llama4TextConfig {
+            hidden_size: 32,
+            intermediate_size: 24,
+            intermediate_size_mlp: 24,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 8,
+            num_local_experts: 2,
+            vocab_size: 64,
+            tie_word_embeddings: true,
+            ..Default::default()
+        };
+        let vision_cfg = Llama4VisionConfig {
+            hidden_size: 32,
+            intermediate_size: 64,
+            num_hidden_layers: 1,
+            num_attention_heads: 4, // head_dim = 8 (% 4 == 0)
+            num_channels: 3,
+            image_size: 16,
+            patch_size: 4, // 4x4 = 16 patches -> pixel_shuffle 0.5 -> 4 tokens/tile
+            norm_eps: 1e-5,
+            rope_theta: 10000.0,
+            projector_input_dim: 32,
+            projector_output_dim: 32,
+            pixel_shuffle_ratio: 0.5,
+            multi_modal_projector_bias: false,
+        };
+        let mut model = Llama4ForCausalLM::new(config).unwrap();
+        model.attach_vision(vision_cfg).unwrap();
+        assert!(model.has_vision());
+
+        // Wire Wave B1 Llama4ImageProcessor directly.
+        let proc = model
+            .vision_model
+            .as_ref()
+            .unwrap()
+            .image_processor()
+            .unwrap();
+        let img = image::DynamicImage::new_rgb8(16, 16);
+        let batch = proc.preprocess(&[img]).unwrap();
+        let n_img_tokens = batch.pixel_values.dim(0) as usize * 4;
+        let mut ids = vec![1_i32];
+        ids.extend(std::iter::repeat_n(63_i32, n_img_tokens));
+        ids.push(2_i32);
+        let input_ids = Array::from_slice(&ids, &[1, ids.len() as i32]);
+        let logits = model
+            .forward_with_image_batch(&input_ids, &batch, 63)
+            .unwrap();
+        logits.eval().unwrap();
+        assert_eq!(logits.shape(), &[1, ids.len() as i32, 64]);
+        assert!(logits.as_slice::<f32>().iter().all(|v| v.is_finite()));
     }
 }

@@ -26,12 +26,14 @@ preflight: fmt-check check-workspace-deps check-publish-order check-crates-io li
 # reach it. It needs its own invocation or it drifts unformatted.
 fmt:
     cargo fmt --all
+    cargo fmt --manifest-path crates/pmetal-ffi/Cargo.toml
     cargo fmt --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml
     cargo fmt --manifest-path fuzz/Cargo.toml
 
 # Check formatting without changing files (CI: check job)
 fmt-check:
     cargo fmt --all -- --check
+    cargo fmt --manifest-path crates/pmetal-ffi/Cargo.toml -- --check
     cargo fmt --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml -- --check
     cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
@@ -132,10 +134,11 @@ stage-gui-sidecar: build-cli
     scripts/epichord/stage.sh
     echo "Staged sidecars for $TRIPLE"
 
-# Build the Python wheel the way CI ships it: MLX linked statically, the `pmetal`
-# command line (which `pmetal.run` runs) and the metallib built with the
-# extension's MLX inside the package, and the unwinding `wheel` profile
-# (pyproject.toml), so a Rust panic is a Python exception. Output: target/wheels.
+# Build the Python wheel the way CI ships it: by default, the extension module
+# and bundled `pmetal` CLI share a single relocatable `_bin/libmlx.dylib` and
+# `_bin/mlx.metallib` (no duplicate static MLX copy). When `PMETAL_WHEEL_CLI_DIR`
+# points at a standalone static release CLI tarball, that exact CLI and
+# metallib are bundled instead. Output: target/wheels.
 #
 # With no `interpreter` the wheel is the abi3 one, for CPython 3.11 and later.
 # A free-threaded CPython cannot load that, and maturin builds a version-specific
@@ -147,18 +150,40 @@ build-wheel interpreter="":
     TRIPLE=$(rustc -vV | sed -n 's/^host: //p')
     MATURIN_ARGS=(--locked --target "$TRIPLE" --strip --out ../../target/wheels)
     if [[ -n "{{ interpreter }}" ]]; then MATURIN_ARGS+=(--interpreter "{{ interpreter }}"); fi
-    export PMETAL_MLX_STATIC=1
     PKG=crates/pmetal-py/py_src/pmetal
     mkdir -p "$PKG/_bin"
+    rm -f "$PKG/_bin/libmlx.dylib"
     # A release ships the exact CLI from its tarball, including its signature.
-    # Standalone Python builds still produce their own CLI.
+    # Standalone Python builds produce a relocatable CLI sharing one libmlx.dylib.
     if [[ -n "${PMETAL_WHEEL_CLI_DIR:-}" ]]; then
         CLI="$PMETAL_WHEEL_CLI_DIR/pmetal"
         METALLIB="$PMETAL_WHEEL_CLI_DIR/mlx.metallib"
+        if [[ -f "$PMETAL_WHEEL_CLI_DIR/libmlx.dylib" ]]; then
+            cp "$PMETAL_WHEEL_CLI_DIR/libmlx.dylib" "$PKG/_bin/libmlx.dylib"
+            export PMETAL_MLX_RELOCATABLE=1
+            unset PMETAL_MLX_STATIC
+        else
+            export PMETAL_MLX_STATIC=1
+            unset PMETAL_MLX_RELOCATABLE
+        fi
     else
-        cargo build --locked --profile wheel --target "$TRIPLE" -p pmetal --features product
+        export PMETAL_MLX_RELOCATABLE=1
+        unset PMETAL_MLX_STATIC
+        RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-rpath,@loader_path" \
+            cargo build --locked --profile wheel --target "$TRIPLE" -p pmetal --features product,no-embed-metallib
         CLI="target/$TRIPLE/wheel/pmetal"
         METALLIB=""
+        STAGED_DYLIB=$(ls -t target/"$TRIPLE"/wheel/build/pmetal-runtime-*/out/relocatable/libmlx.dylib 2>/dev/null | head -n 1 || true)
+        if [[ -z "$STAGED_DYLIB" || ! -f "$STAGED_DYLIB" ]]; then
+            echo "FAIL: missing staged relocatable libmlx.dylib for wheel" >&2
+            exit 1
+        fi
+        cp "$STAGED_DYLIB" "$PKG/_bin/libmlx.dylib"
+        DYLIB_ID=$(otool -D "$PKG/_bin/libmlx.dylib" | sed -n '2p')
+        if [[ "$DYLIB_ID" != "@rpath/libmlx.dylib" ]]; then
+            echo "FAIL: expected @rpath/libmlx.dylib install name, got $DYLIB_ID" >&2
+            exit 1
+        fi
     fi
     EXPECTED=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
     ACTUAL=$("$CLI" --version | awk 'NR == 1 {print $2}')
@@ -253,11 +278,12 @@ check-version:
 # Yanked crates are `just audit`'s job, not this one.
 check-lockfile:
     cargo metadata --locked --format-version 1 > /dev/null || (echo "FAIL: Cargo.lock is out of date -- run cargo update --workspace" && exit 1)
+    cargo metadata --locked --format-version 1 --manifest-path crates/pmetal-ffi/Cargo.toml > /dev/null || (echo "FAIL: crates/pmetal-ffi/Cargo.lock is out of date -- run cargo update --workspace --manifest-path crates/pmetal-ffi/Cargo.toml" && exit 1)
     cargo metadata --locked --format-version 1 --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml > /dev/null || (echo "FAIL: the GUI's Cargo.lock is out of date -- run cargo update --workspace --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml" && exit 1)
     cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null || (echo "FAIL: fuzz/Cargo.lock is out of date -- run cargo update --workspace --manifest-path fuzz/Cargo.toml" && exit 1)
-    @echo "Cargo.lock, the GUI's and fuzz's satisfy the manifests"
+    @echo "Cargo.lock, FFI, GUI, and fuzz satisfy the manifests"
 
-# Bump version across all crates (updates workspace, gui, changelog stub)
+# Bump version across all crates (updates workspace, gui, ffi, changelog stub)
 bump new_version:
     #!/usr/bin/env zsh
     set -euo pipefail
@@ -266,12 +292,15 @@ bump new_version:
     echo "Bumping $OLD -> $NEW"
     # Workspace Cargo.toml
     sed -i '' "s/version = \"$OLD\"/version = \"$NEW\"/g" Cargo.toml
+    # FFI
+    sed -i '' "s/version = \"$OLD\"/version = \"$NEW\"/" crates/pmetal-ffi/Cargo.toml
     # GUI
     sed -i '' "s/version = \"$OLD\"/version = \"$NEW\"/" crates/pmetal-gui/src-tauri/Cargo.toml
     sed -i '' "s/\"version\": \"$OLD\"/\"version\": \"$NEW\"/" crates/pmetal-gui/package.json
     sed -i '' "s/\"version\": \"$OLD\"/\"version\": \"$NEW\"/" crates/pmetal-gui/src-tauri/tauri.conf.json
-    # Update lockfiles across all three Cargo workspaces
+    # Update lockfiles across all four Cargo workspaces
     cargo update --workspace
+    cargo update --workspace --manifest-path crates/pmetal-ffi/Cargo.toml
     cargo update --workspace --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml
     cargo update --workspace --manifest-path fuzz/Cargo.toml
     echo "Bumped to $NEW -- update CHANGELOG.md before publishing"
@@ -328,12 +357,14 @@ deps:
 # The GUI and fuzz workspaces use the same policy.
 deny:
     cargo deny check
+    cargo deny --manifest-path crates/pmetal-ffi/Cargo.toml check
     cargo deny --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml check
     cargo deny --manifest-path fuzz/Cargo.toml check
 
 # Security advisories only, with deny.toml's reviewed ignores applied
 audit:
     cargo deny check advisories
+    cargo deny --manifest-path crates/pmetal-ffi/Cargo.toml check advisories
     cargo deny --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml check advisories
     cargo deny --manifest-path fuzz/Cargo.toml check advisories
 
@@ -354,14 +385,18 @@ bench-metal:
 
 # ─── Fuzzing ────────────────────────────────────────────────────────
 
-# Run GGUF, pickle, safetensors, and chat-template fuzz targets (CI: fuzz job)
+# Run all 10 fuzz targets (CI: fuzz job)
 fuzz duration="90":
     cargo +nightly fuzz run gguf_reader -- -max_total_time={{ duration }}
     cargo +nightly fuzz run gguf_dequant -- -max_total_time={{ duration }}
     cargo +nightly fuzz run gguf_quantize -- -max_total_time={{ duration }}
     cargo +nightly fuzz run torch_pickle -- -max_total_time={{ duration }}
     cargo +nightly fuzz run safetensors_header -- -max_total_time={{ duration }}
+    cargo +nightly fuzz run safetensors_index -- -max_total_time={{ duration }}
     cargo +nightly fuzz run jinja_chat -- -max_total_time={{ duration }}
+    cargo +nightly fuzz run serve_stream -- -max_total_time={{ duration }}
+    cargo +nightly fuzz run distributed_wire -- -max_total_time={{ duration }}
+    cargo +nightly fuzz run tokenizer_parse -- -max_total_time={{ duration }}
 
 # ─── Kani Verification ──────────────────────────────────────────────
 

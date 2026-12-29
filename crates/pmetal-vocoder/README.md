@@ -31,7 +31,7 @@ It computes on `pmetal-runtime` arrays and resolves Hugging Face ids through
 
 ```toml
 [dependencies]
-pmetal-vocoder = "0.10"
+pmetal-vocoder = "0.11"
 ```
 
 ## Usage
@@ -132,7 +132,7 @@ fn decode_codec(codes: &[Array]) -> pmetal_vocoder::Result<()> {
 
 ### Fine-tuning
 
-Requires the `train` feature (`pmetal-vocoder = { version = "0.10", features = ["train"] }`).
+Requires the `train` feature (`pmetal-vocoder = { version = "0.11", features = ["train"] }`).
 
 ```rust,no_run
 use pmetal_runtime::compat::Array;
@@ -161,13 +161,13 @@ fn fine_tune(dir: &Path, batches: &[(Array, Array)]) -> Result<()> {
 
 | Module | Contents |
 |--------|----------|
-| `generator` | `BigVGAN`: forward, `generate`, streaming and chunked synthesis, receptive field, loading and saving |
+| `generator` | `BigVGAN`: forward, `generate`, streaming and chunked synthesis, receptive field, `from_pretrained_with`, loading and saving |
 | `config` | `BigVGANConfig` presets (`v2_24khz_100band`, `v2_44khz_128band_512x`, ...), `ResBlockKind`, `ActivationType` |
-| `codec` | `Qwen3TtsCodec`, `Qwen3TtsCodecStream`, and `Qwen3TtsCodecEncoder` (Qwen3-TTS 12 Hz codec decoding & voice-cloning encoding) |
+| `codec` | `Qwen3TtsCodec`, `Qwen3TtsCodecStream`, and `Qwen3TtsCodecEncoder` (sliding-window KV caching for long-audio voice cloning) |
 | `nn` | `Conv1d` / `ConvTranspose1d` / `Conv2d` with weight norm, Snake and SnakeBeta, anti-aliased `Activation1d` with its fused kernel, `AMPBlock` (both layouts), Kaiser-sinc and `firwin2` filters |
 | `discriminator` | Multi-period, multi-resolution, multi-band and multi-scale sub-band CQT discriminators (`train` feature) |
 | `loss` | Least-squares GAN, feature matching, single-scale and multi-scale mel losses (`train` feature) |
-| `audio` | STFT and iSTFT, mel filterbank and BigVGAN front end, WAV & AudioToolbox I/O (`read_wav`, `write_wav_pcm16`, `read_audio`), sample-rate conversion, CQT (`train` feature) |
+| `audio` | STFT, fused Metal overlap-add ISTFT (`istft_overlap_add`), mel filterbank and BigVGAN front end, WAV & AudioToolbox I/O (`read_wav` incl. 24/32-bit float & `WAVE_FORMAT_EXTENSIBLE`, `write_wav_pcm16`, `write_wav_pcm16_interleaved`, `read_audio`), sample-rate conversion, CQT (`train` feature) |
 | `checkpoint` | `.pt` (restricted unpickler) and safetensors readers into a strict `StateDict` |
 | `train` | `GanTrainer`: the adversarial training loop, learning-rate schedule, gradient clipping, checkpoints (`train` feature) |
 | `error` | `VocoderError` and `Result` |

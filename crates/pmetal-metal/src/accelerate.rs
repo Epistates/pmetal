@@ -41,6 +41,18 @@ pub(crate) mod ffi {
             n: usize,
         );
 
+        /// Vector element-wise divide: C[i] = A[i] / B[i]
+        /// NOTE: `vDSP_vdiv(B, IB, A, IA, C, IC, N)` computes `C = A / B`!
+        pub fn vDSP_vdiv(
+            b: *const f32,
+            ib: isize,
+            a: *const f32,
+            ia: isize,
+            c: *mut f32,
+            ic: isize,
+            n: usize,
+        );
+
         /// Vector element-wise multiply: C[i] = A[i] * B[i]
         pub fn vDSP_vmul(
             a: *const f32,
@@ -269,9 +281,21 @@ pub fn gemm(
         rows.checked_mul(cols)
             .expect("gemm: matrix dimensions overflow")
     };
+    let mn = element_count(m, n);
     require_len("gemm", a.len(), element_count(m, k));
     require_len("gemm", b.len(), element_count(k, n));
-    require_len("gemm", c.len(), element_count(m, n));
+    require_len("gemm", c.len(), mn);
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        if beta == 0.0 {
+            c[..mn].fill(0.0);
+        } else if beta != 1.0 {
+            scale_inplace(&mut c[..mn], beta);
+        }
+        return;
+    }
     // BLAS takes 32-bit dimensions.
     for dimension in [m, n, k] {
         assert!(
@@ -335,8 +359,14 @@ pub fn gemm(
 ///
 /// `src` is `rows × cols` row-major, `dst` is `cols × rows` row-major.
 pub fn matrix_transpose(dst: &mut [f32], src: &[f32], rows: usize, cols: usize) {
-    require_len("matrix_transpose", src.len(), rows * cols);
-    require_len("matrix_transpose", dst.len(), rows * cols);
+    let n = rows
+        .checked_mul(cols)
+        .expect("matrix_transpose: dimensions overflow");
+    require_len("matrix_transpose", src.len(), n);
+    require_len("matrix_transpose", dst.len(), n);
+    if n == 0 {
+        return;
+    }
 
     #[cfg(target_os = "macos")]
     unsafe {
@@ -362,53 +392,63 @@ pub fn matrix_transpose(dst: &mut [f32], src: &[f32], rows: usize, cols: usize) 
 ///
 /// This matches the ANE reference `rmsnorm()` implementation using vDSP.
 pub fn rmsnorm(out: &mut [f32], x: &[f32], w: &[f32], dim: usize, seq: usize, eps: f32) {
-    require_len("rmsnorm", x.len(), dim * seq);
-    require_len("rmsnorm", out.len(), dim * seq);
+    let elems = dim.checked_mul(seq).expect("rmsnorm: dimensions overflow");
+    require_len("rmsnorm", x.len(), elems);
+    require_len("rmsnorm", out.len(), elems);
     require_len("rmsnorm", w.len(), dim);
+    if elems == 0 {
+        return;
+    }
 
     #[cfg(target_os = "macos")]
     {
-        let mut tmp = vec![0.0f32; seq];
-        let mut ss = vec![0.0f32; seq];
+        let n = i32::try_from(seq).expect("rmsnorm: seq exceeds i32::MAX for vvrsqrtf");
+        thread_local! {
+            static RMS_SCRATCH: std::cell::RefCell<(Vec<f32>, Vec<f32>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        RMS_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let (tmp, ss) = &mut *scratch;
+            tmp.resize(seq, 0.0);
+            ss.clear();
+            ss.resize(seq, 0.0);
 
-        // Accumulate x^2 across channels
-        for i in 0..dim {
-            let row = &x[i * seq..(i + 1) * seq];
-            unsafe {
-                ffi::vDSP_vmul(row.as_ptr(), 1, row.as_ptr(), 1, tmp.as_mut_ptr(), 1, seq);
-                ffi::vDSP_vadd(tmp.as_ptr(), 1, ss.as_ptr(), 1, ss.as_mut_ptr(), 1, seq);
+            // Accumulate x^2 across channels
+            for i in 0..dim {
+                let row = &x[i * seq..(i + 1) * seq];
+                unsafe {
+                    ffi::vDSP_vmul(row.as_ptr(), 1, row.as_ptr(), 1, tmp.as_mut_ptr(), 1, seq);
+                    ffi::vDSP_vadd(tmp.as_ptr(), 1, ss.as_ptr(), 1, ss.as_mut_ptr(), 1, seq);
+                }
             }
-        }
 
-        // ss = ss / dim + eps
-        let inv_d = 1.0f32 / dim as f32;
-        unsafe {
-            ffi::vDSP_vsmsa(ss.as_ptr(), 1, &inv_d, &eps, ss.as_mut_ptr(), 1, seq);
-        }
-
-        // ss = 1/sqrt(ss)
-        let n = seq as i32;
-        unsafe {
-            ffi::vvrsqrtf(ss.as_mut_ptr(), ss.as_ptr(), &n);
-        }
-
-        // out[d,:] = x[d,:] * ss * w[d]
-        for i in 0..dim {
-            let row_x = &x[i * seq..(i + 1) * seq];
-            let row_out = &mut out[i * seq..(i + 1) * seq];
+            // ss = ss / dim + eps
+            let inv_d = 1.0f32 / dim as f32;
             unsafe {
-                ffi::vDSP_vmul(
-                    row_x.as_ptr(),
-                    1,
-                    ss.as_ptr(),
-                    1,
-                    row_out.as_mut_ptr(),
-                    1,
-                    seq,
-                );
-                ffi::vDSP_vsmul(row_out.as_ptr(), 1, &w[i], row_out.as_mut_ptr(), 1, seq);
+                ffi::vDSP_vsmsa(ss.as_ptr(), 1, &inv_d, &eps, ss.as_mut_ptr(), 1, seq);
+                // ss = 1/sqrt(ss)
+                ffi::vvrsqrtf(ss.as_mut_ptr(), ss.as_ptr(), &n);
             }
-        }
+
+            // out[d,:] = x[d,:] * ss * w[d]
+            for i in 0..dim {
+                let row_x = &x[i * seq..(i + 1) * seq];
+                let row_out = &mut out[i * seq..(i + 1) * seq];
+                unsafe {
+                    ffi::vDSP_vmul(
+                        row_x.as_ptr(),
+                        1,
+                        ss.as_ptr(),
+                        1,
+                        row_out.as_mut_ptr(),
+                        1,
+                        seq,
+                    );
+                    ffi::vDSP_vsmul(row_out.as_ptr(), 1, &w[i], row_out.as_mut_ptr(), 1, seq);
+                }
+            }
+        });
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -442,119 +482,142 @@ pub fn rmsnorm_backward(
     seq: usize,
     eps: f32,
 ) {
-    require_len("rmsnorm_backward", x.len(), dim * seq);
-    require_len("rmsnorm_backward", dy.len(), dim * seq);
-    require_len("rmsnorm_backward", dx.len(), dim * seq);
+    let elems = dim
+        .checked_mul(seq)
+        .expect("rmsnorm_backward: dimensions overflow");
+    require_len("rmsnorm_backward", x.len(), elems);
+    require_len("rmsnorm_backward", dy.len(), elems);
+    require_len("rmsnorm_backward", dx.len(), elems);
     require_len("rmsnorm_backward", w.len(), dim);
     require_len("rmsnorm_backward", dw.len(), dim);
+    if elems == 0 {
+        return;
+    }
 
     #[cfg(target_os = "macos")]
     {
-        let mut tmp = vec![0.0f32; seq];
-        let mut ss = vec![0.0f32; seq];
+        let n = i32::try_from(seq).expect("rmsnorm_backward: seq exceeds i32::MAX for vvrsqrtf");
+        struct RmsBwdScratch {
+            tmp: Vec<f32>,
+            ss: Vec<f32>,
+            rrms: Vec<f32>,
+            dot: Vec<f32>,
+        }
+        thread_local! {
+            static RMS_BWD_SCRATCH: std::cell::RefCell<RmsBwdScratch> =
+                const {
+                    std::cell::RefCell::new(RmsBwdScratch {
+                        tmp: Vec::new(),
+                        ss: Vec::new(),
+                        rrms: Vec::new(),
+                        dot: Vec::new(),
+                    })
+                };
+        }
+        RMS_BWD_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let RmsBwdScratch { tmp, ss, rrms, dot } = &mut *scratch;
+            tmp.resize(seq, 0.0);
+            ss.clear();
+            ss.resize(seq, 0.0);
+            rrms.resize(seq, 0.0);
+            dot.clear();
+            dot.resize(seq, 0.0);
 
-        // Compute variance: ss = sum(x^2) / dim + eps
-        for i in 0..dim {
-            let row = &x[i * seq..(i + 1) * seq];
-            unsafe {
-                ffi::vDSP_vmul(row.as_ptr(), 1, row.as_ptr(), 1, tmp.as_mut_ptr(), 1, seq);
-                ffi::vDSP_vadd(tmp.as_ptr(), 1, ss.as_ptr(), 1, ss.as_mut_ptr(), 1, seq);
+            // Compute variance: ss = sum(x^2) / dim + eps
+            for i in 0..dim {
+                let row = &x[i * seq..(i + 1) * seq];
+                unsafe {
+                    ffi::vDSP_vmul(row.as_ptr(), 1, row.as_ptr(), 1, tmp.as_mut_ptr(), 1, seq);
+                    ffi::vDSP_vadd(tmp.as_ptr(), 1, ss.as_ptr(), 1, ss.as_mut_ptr(), 1, seq);
+                }
             }
-        }
-        let inv_d = 1.0f32 / dim as f32;
-        unsafe {
-            ffi::vDSP_vsmsa(ss.as_ptr(), 1, &inv_d, &eps, ss.as_mut_ptr(), 1, seq);
-        }
-
-        // rrms = 1/sqrt(variance)
-        let mut rrms = vec![0.0f32; seq];
-        let n = seq as i32;
-        unsafe {
-            ffi::vvrsqrtf(rrms.as_mut_ptr(), ss.as_ptr(), &n);
-        }
-
-        // dot = sum_d(dy[d,:] * x[d,:] * w[d])
-        let mut dot = vec![0.0f32; seq];
-        for i in 0..dim {
+            let inv_d = 1.0f32 / dim as f32;
             unsafe {
-                ffi::vDSP_vmul(
-                    dy[i * seq..].as_ptr(),
-                    1,
-                    x[i * seq..].as_ptr(),
-                    1,
-                    tmp.as_mut_ptr(),
-                    1,
-                    seq,
-                );
-                ffi::vDSP_vsma(
-                    tmp.as_ptr(),
-                    1,
-                    &w[i],
-                    dot.as_ptr(),
-                    1,
-                    dot.as_mut_ptr(),
-                    1,
-                    seq,
-                );
+                ffi::vDSP_vsmsa(ss.as_ptr(), 1, &inv_d, &eps, ss.as_mut_ptr(), 1, seq);
+                // rrms = 1/sqrt(variance)
+                ffi::vvrsqrtf(rrms.as_mut_ptr(), ss.as_ptr(), &n);
             }
-        }
 
-        // ss = rrms^2 / dim (for the correction term)
-        unsafe {
-            ffi::vDSP_vmul(rrms.as_ptr(), 1, rrms.as_ptr(), 1, ss.as_mut_ptr(), 1, seq);
-            ffi::vDSP_vsmul(ss.as_ptr(), 1, &inv_d, ss.as_mut_ptr(), 1, seq);
-        }
+            // dot = sum_d(dy[d,:] * x[d,:] * w[d])
+            for i in 0..dim {
+                unsafe {
+                    ffi::vDSP_vmul(
+                        dy[i * seq..].as_ptr(),
+                        1,
+                        x[i * seq..].as_ptr(),
+                        1,
+                        tmp.as_mut_ptr(),
+                        1,
+                        seq,
+                    );
+                    ffi::vDSP_vsma(
+                        tmp.as_ptr(),
+                        1,
+                        &w[i],
+                        dot.as_ptr(),
+                        1,
+                        dot.as_mut_ptr(),
+                        1,
+                        seq,
+                    );
+                }
+            }
 
-        // dot = dot * ss (correction factor)
-        unsafe {
-            ffi::vDSP_vmul(dot.as_ptr(), 1, ss.as_ptr(), 1, dot.as_mut_ptr(), 1, seq);
-        }
-
-        // dx[d,:] = w[d] * (dy[d,:] - x[d,:] * dot) * rrms
-        // dw[d] += sum_t(dy[d,t] * x[d,t] * rrms[t])
-        for i in 0..dim {
+            // ss = rrms^2 / dim (for the correction term)
             unsafe {
-                // tmp = x[d,:] * dot
-                ffi::vDSP_vmul(
-                    x[i * seq..].as_ptr(),
-                    1,
-                    dot.as_ptr(),
-                    1,
-                    tmp.as_mut_ptr(),
-                    1,
-                    seq,
-                );
-                // tmp = dy[d,:] - tmp  (note: vDSP_vsub does B - A)
-                ffi::vDSP_vsub(
-                    tmp.as_ptr(),
-                    1,
-                    dy[i * seq..].as_ptr(),
-                    1,
-                    tmp.as_mut_ptr(),
-                    1,
-                    seq,
-                );
-                // tmp = tmp * rrms
-                ffi::vDSP_vmul(tmp.as_ptr(), 1, rrms.as_ptr(), 1, tmp.as_mut_ptr(), 1, seq);
-                // dx[d,:] = tmp * w[d]
-                ffi::vDSP_vsmul(tmp.as_ptr(), 1, &w[i], dx[i * seq..].as_mut_ptr(), 1, seq);
-
-                // dw accumulation: tmp2 = dy[d,:] * x[d,:] * rrms
-                ffi::vDSP_vmul(
-                    dy[i * seq..].as_ptr(),
-                    1,
-                    x[i * seq..].as_ptr(),
-                    1,
-                    tmp.as_mut_ptr(),
-                    1,
-                    seq,
-                );
-                ffi::vDSP_vmul(tmp.as_ptr(), 1, rrms.as_ptr(), 1, tmp.as_mut_ptr(), 1, seq);
-                let mut s: f32 = 0.0;
-                ffi::vDSP_sve(tmp.as_ptr(), 1, &mut s, seq);
-                dw[i] += s;
+                ffi::vDSP_vmul(rrms.as_ptr(), 1, rrms.as_ptr(), 1, ss.as_mut_ptr(), 1, seq);
+                ffi::vDSP_vsmul(ss.as_ptr(), 1, &inv_d, ss.as_mut_ptr(), 1, seq);
+                // dot = dot * ss (correction factor)
+                ffi::vDSP_vmul(dot.as_ptr(), 1, ss.as_ptr(), 1, dot.as_mut_ptr(), 1, seq);
             }
-        }
+
+            // dx[d,:] = w[d] * (dy[d,:] - x[d,:] * dot) * rrms
+            // dw[d] += sum_t(dy[d,t] * x[d,t] * rrms[t])
+            for i in 0..dim {
+                unsafe {
+                    // tmp = x[d,:] * dot
+                    ffi::vDSP_vmul(
+                        x[i * seq..].as_ptr(),
+                        1,
+                        dot.as_ptr(),
+                        1,
+                        tmp.as_mut_ptr(),
+                        1,
+                        seq,
+                    );
+                    // tmp = dy[d,:] - tmp  (note: vDSP_vsub does B - A)
+                    ffi::vDSP_vsub(
+                        tmp.as_ptr(),
+                        1,
+                        dy[i * seq..].as_ptr(),
+                        1,
+                        tmp.as_mut_ptr(),
+                        1,
+                        seq,
+                    );
+                    // tmp = tmp * rrms
+                    ffi::vDSP_vmul(tmp.as_ptr(), 1, rrms.as_ptr(), 1, tmp.as_mut_ptr(), 1, seq);
+                    // dx[d,:] = tmp * w[d]
+                    ffi::vDSP_vsmul(tmp.as_ptr(), 1, &w[i], dx[i * seq..].as_mut_ptr(), 1, seq);
+
+                    // dw accumulation: tmp = dy[d,:] * x[d,:] * rrms
+                    ffi::vDSP_vmul(
+                        dy[i * seq..].as_ptr(),
+                        1,
+                        x[i * seq..].as_ptr(),
+                        1,
+                        tmp.as_mut_ptr(),
+                        1,
+                        seq,
+                    );
+                    ffi::vDSP_vmul(tmp.as_ptr(), 1, rrms.as_ptr(), 1, tmp.as_mut_ptr(), 1, seq);
+                    let mut s: f32 = 0.0;
+                    ffi::vDSP_sve(tmp.as_ptr(), 1, &mut s, seq);
+                    dw[i] += s;
+                }
+            }
+        });
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -607,8 +670,11 @@ pub fn cross_entropy_loss(
     vocab: usize,
     seq: usize,
 ) -> f32 {
-    require_len("cross_entropy_loss", logits.len(), vocab * seq);
-    require_len("cross_entropy_loss", dlogits.len(), vocab * seq);
+    let elems = vocab
+        .checked_mul(seq)
+        .expect("cross_entropy_loss: dimensions overflow");
+    require_len("cross_entropy_loss", logits.len(), elems);
+    require_len("cross_entropy_loss", dlogits.len(), elems);
     require_len("cross_entropy_loss", targets.len(), seq);
     assert!(
         targets
@@ -616,67 +682,77 @@ pub fn cross_entropy_loss(
             .all(|&t| t == IGNORE_INDEX || (t as usize) < vocab),
         "cross_entropy_loss: a target is outside the vocabulary of {vocab}"
     );
+    if elems == 0 {
+        return 0.0;
+    }
 
     let (n, inv_n) = counted_targets(targets);
     let mut total_loss = 0.0f32;
 
     #[cfg(target_os = "macos")]
     {
-        // Transpose [V,S] → [S,V] for contiguous per-position softmax
-        let mut buf = vec![0.0f32; seq * vocab];
-        unsafe {
-            ffi::vDSP_mtrans(logits.as_ptr(), 1, buf.as_mut_ptr(), 1, seq, vocab);
+        let len = i32::try_from(vocab).expect("cross_entropy_loss: vocab exceeds i32::MAX");
+        thread_local! {
+            static CE_SCRATCH: std::cell::RefCell<Vec<f32>> =
+                const { std::cell::RefCell::new(Vec::new()) };
         }
-
-        for t in 0..seq {
-            let row = &mut buf[t * vocab..(t + 1) * vocab];
-            if targets[t] == IGNORE_INDEX {
-                row.fill(0.0);
-                continue;
-            }
-
-            let tgt = targets[t] as usize;
-            // The target's logit under the row's max, and the log of the
-            // softmax's denominator: the loss is their difference, exact
-            // however improbable the target (`-ln(p + eps)` caps at -ln eps).
-            let shifted_target: f32;
-            let log_sum: f32;
+        CE_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            buf.resize(elems, 0.0);
+            // Transpose [V,S] → [S,V] for contiguous per-position softmax
             unsafe {
-                // max for numerical stability
-                let mut maxv: f32 = 0.0;
-                ffi::vDSP_maxv(row.as_ptr(), 1, &mut maxv, vocab);
-
-                // subtract max
-                let neg_max = -maxv;
-                ffi::vDSP_vsadd(row.as_ptr(), 1, &neg_max, row.as_mut_ptr(), 1, vocab);
-                shifted_target = row[tgt];
-
-                // exp
-                let len = vocab as i32;
-                ffi::vvexpf(row.as_mut_ptr(), row.as_ptr(), &len);
-
-                // sum and normalize
-                let mut sum: f32 = 0.0;
-                ffi::vDSP_sve(row.as_ptr(), 1, &mut sum, vocab);
-                log_sum = sum.ln();
-                let inv_sum = 1.0 / sum;
-                ffi::vDSP_vsmul(row.as_ptr(), 1, &inv_sum, row.as_mut_ptr(), 1, vocab);
+                ffi::vDSP_mtrans(logits.as_ptr(), 1, buf.as_mut_ptr(), 1, seq, vocab);
             }
 
-            // loss
-            total_loss += log_sum - shifted_target;
+            for t in 0..seq {
+                let row = &mut buf[t * vocab..(t + 1) * vocab];
+                if targets[t] == IGNORE_INDEX {
+                    row.fill(0.0);
+                    continue;
+                }
 
-            // gradient: softmax - one_hot, over the counted positions
-            row[tgt] -= 1.0;
+                let tgt = targets[t] as usize;
+                // The target's logit under the row's max, and the log of the
+                // softmax's denominator: the loss is their difference, exact
+                // however improbable the target (`-ln(p + eps)` caps at -ln eps).
+                let shifted_target: f32;
+                let log_sum: f32;
+                unsafe {
+                    // max for numerical stability
+                    let mut maxv: f32 = 0.0;
+                    ffi::vDSP_maxv(row.as_ptr(), 1, &mut maxv, vocab);
+
+                    // subtract max
+                    let neg_max = -maxv;
+                    ffi::vDSP_vsadd(row.as_ptr(), 1, &neg_max, row.as_mut_ptr(), 1, vocab);
+                    shifted_target = row[tgt];
+
+                    // exp
+                    ffi::vvexpf(row.as_mut_ptr(), row.as_ptr(), &len);
+
+                    // sum and normalize
+                    let mut sum: f32 = 0.0;
+                    ffi::vDSP_sve(row.as_ptr(), 1, &mut sum, vocab);
+                    log_sum = sum.ln();
+                    let inv_sum = 1.0 / sum;
+                    ffi::vDSP_vsmul(row.as_ptr(), 1, &inv_sum, row.as_mut_ptr(), 1, vocab);
+                }
+
+                // loss
+                total_loss += log_sum - shifted_target;
+
+                // gradient: softmax - one_hot, over the counted positions
+                row[tgt] -= 1.0;
+                unsafe {
+                    ffi::vDSP_vsmul(row.as_ptr(), 1, &inv_n, row.as_mut_ptr(), 1, vocab);
+                }
+            }
+
+            // Transpose back [S,V] → [V,S]
             unsafe {
-                ffi::vDSP_vsmul(row.as_ptr(), 1, &inv_n, row.as_mut_ptr(), 1, vocab);
+                ffi::vDSP_mtrans(buf.as_ptr(), 1, dlogits.as_mut_ptr(), 1, vocab, seq);
             }
-        }
-
-        // Transpose back [S,V] → [V,S]
-        unsafe {
-            ffi::vDSP_mtrans(buf.as_ptr(), 1, dlogits.as_mut_ptr(), 1, vocab, seq);
-        }
+        });
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -725,34 +801,75 @@ pub fn cross_entropy_loss(
 ///
 /// Computes softmax along the channel dimension for each sequence position.
 pub fn softmax_inplace(data: &mut [f32], dim: usize, seq: usize) {
-    require_len("softmax_inplace", data.len(), dim * seq);
+    let elems = dim
+        .checked_mul(seq)
+        .expect("softmax_inplace: dimensions overflow");
+    require_len("softmax_inplace", data.len(), elems);
+    if elems == 0 {
+        return;
+    }
 
-    for t in 0..seq {
-        // Find max
-        let mut maxv = f32::NEG_INFINITY;
-        for d in 0..dim {
-            maxv = maxv.max(data[d * seq + t]);
+    #[cfg(target_os = "macos")]
+    {
+        let dim_i32 = i32::try_from(dim).expect("softmax_inplace: dim exceeds i32::MAX");
+        let softmax_row = |row: &mut [f32]| unsafe {
+            let mut maxv: f32 = 0.0;
+            ffi::vDSP_maxv(row.as_ptr(), 1, &mut maxv, dim);
+            let neg_max = -maxv;
+            ffi::vDSP_vsadd(row.as_ptr(), 1, &neg_max, row.as_mut_ptr(), 1, dim);
+            ffi::vvexpf(row.as_mut_ptr(), row.as_ptr(), &dim_i32);
+            let mut sum: f32 = 0.0;
+            ffi::vDSP_sve(row.as_ptr(), 1, &mut sum, dim);
+            let inv_sum = 1.0 / sum;
+            ffi::vDSP_vsmul(row.as_ptr(), 1, &inv_sum, row.as_mut_ptr(), 1, dim);
+        };
+        if seq == 1 {
+            softmax_row(&mut data[..dim]);
+            return;
         }
-
-        // Exp and sum
-        let mut sum = 0.0f32;
-        for d in 0..dim {
-            let e = (data[d * seq + t] - maxv).exp();
-            data[d * seq + t] = e;
-            sum += e;
+        thread_local! {
+            static SM_SCRATCH: std::cell::RefCell<Vec<f32>> =
+                const { std::cell::RefCell::new(Vec::new()) };
         }
+        SM_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            buf.resize(elems, 0.0);
+            unsafe {
+                ffi::vDSP_mtrans(data.as_ptr(), 1, buf.as_mut_ptr(), 1, seq, dim);
+            }
+            for t in 0..seq {
+                softmax_row(&mut buf[t * dim..(t + 1) * dim]);
+            }
+            unsafe {
+                ffi::vDSP_mtrans(buf.as_ptr(), 1, data.as_mut_ptr(), 1, dim, seq);
+            }
+        });
+    }
 
-        // Normalize
-        let inv_sum = 1.0 / sum;
-        for d in 0..dim {
-            data[d * seq + t] *= inv_sum;
+    #[cfg(not(target_os = "macos"))]
+    {
+        for t in 0..seq {
+            let mut maxv = f32::NEG_INFINITY;
+            for d in 0..dim {
+                maxv = maxv.max(data[d * seq + t]);
+            }
+            let mut sum = 0.0f32;
+            for d in 0..dim {
+                let e = (data[d * seq + t] - maxv).exp();
+                data[d * seq + t] = e;
+                sum += e;
+            }
+            let inv_sum = 1.0 / sum;
+            for d in 0..dim {
+                data[d * seq + t] *= inv_sum;
+            }
         }
     }
 }
 
 /// SiLU activation in-place: `x[i] = x[i] * sigmoid(x[i])`.
 ///
-/// Uses vDSP for vectorized exp computation on macOS.
+/// Uses vDSP for vectorized exp and divide on macOS with thread-local scratch.
 pub fn silu_inplace(data: &mut [f32]) {
     let n = data.len();
     if n == 0 {
@@ -762,25 +879,25 @@ pub fn silu_inplace(data: &mut [f32]) {
     #[cfg(target_os = "macos")]
     {
         // sigmoid(x) = 1 / (1 + exp(-x))
-        // silu(x) = x * sigmoid(x)
-        let mut neg = vec![0.0f32; n];
-        let minus_one = -1.0f32;
-        unsafe {
-            ffi::vDSP_vsmul(data.as_ptr(), 1, &minus_one, neg.as_mut_ptr(), 1, n);
+        // silu(x) = x / (1 + exp(-x))
+        let ni = i32::try_from(n).expect("silu_inplace: len exceeds i32::MAX for vvexpf");
+        thread_local! {
+            static SILU_SCRATCH: std::cell::RefCell<Vec<f32>> =
+                const { std::cell::RefCell::new(Vec::new()) };
         }
-        let ni = n as i32;
-        unsafe {
-            ffi::vvexpf(neg.as_mut_ptr(), neg.as_ptr(), &ni);
-        }
-        let one = 1.0f32;
-        unsafe {
-            ffi::vDSP_vsadd(neg.as_ptr(), 1, &one, neg.as_mut_ptr(), 1, n);
-        }
-        // neg[i] = 1 + exp(-x[i]), so sigmoid = 1/neg
-        // silu = x / neg
-        for i in 0..n {
-            data[i] /= neg[i];
-        }
+        SILU_SCRATCH.with(|cell| {
+            let mut neg = cell.borrow_mut();
+            neg.resize(n, 0.0);
+            let minus_one = -1.0f32;
+            let one = 1.0f32;
+            unsafe {
+                ffi::vDSP_vsmul(data.as_ptr(), 1, &minus_one, neg.as_mut_ptr(), 1, n);
+                ffi::vvexpf(neg.as_mut_ptr(), neg.as_ptr(), &ni);
+                ffi::vDSP_vsadd(neg.as_ptr(), 1, &one, neg.as_mut_ptr(), 1, n);
+                // vDSP_vdiv(B, IB, A, IA, C, IC, N) => C = A / B = x / (1 + exp(-x))
+                ffi::vDSP_vdiv(neg.as_ptr(), 1, data.as_ptr(), 1, data.as_mut_ptr(), 1, n);
+            }
+        });
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -797,13 +914,26 @@ pub fn silu_inplace(data: &mut [f32]) {
 /// `embed` is `[vocab, dim]` row-major. Transposes from row-major embedding
 /// to channel-first output layout.
 pub fn embed_lookup(x: &mut [f32], embed: &[f32], tokens: &[u32], dim: usize, seq: usize) {
-    require_len("embed_lookup", x.len(), dim * seq);
+    let elems = dim
+        .checked_mul(seq)
+        .expect("embed_lookup: dimensions overflow");
+    require_len("embed_lookup", x.len(), elems);
     require_len("embed_lookup", tokens.len(), seq);
+    if elems == 0 {
+        return;
+    }
 
     for t in 0..seq {
         let tok = tokens[t] as usize;
+        let row_start = tok
+            .checked_mul(dim)
+            .expect("embed_lookup: token offset overflow");
+        let row_end = row_start
+            .checked_add(dim)
+            .expect("embed_lookup: token end offset overflow");
+        let row = &embed[row_start..row_end];
         for d in 0..dim {
-            x[d * seq + t] = embed[tok * dim + d];
+            x[d * seq + t] = row[d];
         }
     }
 }
@@ -812,13 +942,26 @@ pub fn embed_lookup(x: &mut [f32], embed: &[f32], tokens: &[u32], dim: usize, se
 ///
 /// `dx` is channel-first `[dim, seq]`, `d_embed` is `[vocab, dim]` row-major.
 pub fn embed_backward(d_embed: &mut [f32], dx: &[f32], tokens: &[u32], dim: usize, seq: usize) {
-    require_len("embed_backward", dx.len(), dim * seq);
+    let elems = dim
+        .checked_mul(seq)
+        .expect("embed_backward: dimensions overflow");
+    require_len("embed_backward", dx.len(), elems);
     require_len("embed_backward", tokens.len(), seq);
+    if elems == 0 {
+        return;
+    }
 
     for t in 0..seq {
         let tok = tokens[t] as usize;
+        let row_start = tok
+            .checked_mul(dim)
+            .expect("embed_backward: token offset overflow");
+        let row_end = row_start
+            .checked_add(dim)
+            .expect("embed_backward: token end offset overflow");
+        let row = &mut d_embed[row_start..row_end];
         for d in 0..dim {
-            d_embed[tok * dim + d] += dx[d * seq + t];
+            row[d] += dx[d * seq + t];
         }
     }
 }
@@ -1229,5 +1372,51 @@ mod tests {
     fn cross_entropy_rejects_a_target_outside_the_vocabulary() {
         let mut grad = vec![0.0f32; 6];
         cross_entropy_loss(&mut grad, &[0.0; 6], &[0, 3], 3, 2);
+    }
+
+    #[test]
+    fn gemm_short_circuits_zero_dimensions() {
+        let mut c = vec![2.0f32, -4.0, 6.0, 8.0];
+        // k == 0, beta == 0 -> zeroes C
+        gemm(&[], &[], &mut c, 2, 2, 0, 1.0, 0.0, false, false);
+        assert_eq!(c, vec![0.0; 4]);
+        // k == 0, beta == 0.5 -> scales C
+        let mut c2 = vec![2.0f32, -4.0, 6.0, 8.0];
+        gemm(&[], &[], &mut c2, 2, 2, 0, 3.0, 0.5, false, false);
+        assert_eq!(c2, vec![1.0, -2.0, 3.0, 4.0]);
+        // m == 0 or n == 0 -> no-op (after shape bounds validation)
+        let unused = vec![0.0f32; 16];
+        gemm(&[], &unused, &mut [], 0, 4, 4, 1.0, 0.0, false, false);
+        gemm(&unused, &[], &mut [], 4, 0, 4, 1.0, 0.0, false, false);
+    }
+
+    #[test]
+    fn silu_and_softmax_inplace_match_reference() {
+        let mut x = vec![-3.0f32, -1.0, 0.0, 1.0, 3.0, 5.0];
+        let expected: Vec<f32> = x.iter().map(|&v| v / (1.0 + (-v).exp())).collect();
+        silu_inplace(&mut x);
+        for (a, b) in x.iter().zip(&expected) {
+            assert!((a - b).abs() < 1e-5, "silu mismatch: {a} vs {b}");
+        }
+
+        let dim = 4;
+        let seq = 3;
+        let mut data = vec![
+            1.0f32, 2.0, -1.0, // ch 0
+            3.0, 0.0, 0.0, // ch 1
+            -2.0, 1.0, 2.0, // ch 2
+            0.5, -0.5, 1.5, // ch 3
+        ];
+        softmax_inplace(&mut data, dim, seq);
+        for t in 0..seq {
+            let sum: f32 = (0..dim).map(|d| data[d * seq + t]).sum();
+            assert!((sum - 1.0).abs() < 1e-5, "softmax sum at t={t}: {sum}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "overflow")]
+    fn rmsnorm_rejects_overflowing_dimensions() {
+        rmsnorm(&mut [], &[], &[], usize::MAX / 2 + 1, 2, 1e-6);
     }
 }

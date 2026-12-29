@@ -76,6 +76,7 @@ impl InferenceEngine {
             adapter: params.adapter,
             cache_salt: prompt.cache_salt,
             cache_why: prompt.cache_why.clone(),
+            cached_tokens: prompt.cached_tokens.clone(),
         }
     }
 
@@ -249,6 +250,7 @@ impl InferenceEngine {
                     return;
                 }
                 let mut embed = || -> ServeResult<Vec<Vec<f32>>> {
+                    state.flush_pending_decode();
                     let vocab = state.model.vocab_size() as u32;
                     if tokenized
                         .iter()
@@ -284,10 +286,12 @@ impl InferenceEngine {
                     // rows share its batch; a causal model's right-padding is
                     // out of its real tokens' reach.
                     let padding_mask = encoder.then_some(&mask);
-                    let hidden = state
-                        .model
-                        .forward_hidden(&ids, padding_mask)
-                        .map_err(ServeError::Model)?;
+                    let hidden =
+                        state
+                            .adapters
+                            .with_adapter_batch(adapter.as_deref(), batch, || {
+                                state.model.forward_hidden(&ids, padding_mask)
+                            })?;
                     // Prompts condition the transformer, but some checkpoints
                     // explicitly exclude them from the subsequent reduction.
                     let pool_mask = if tokenized.iter().any(|(_, n)| *n > 0) {
@@ -383,6 +387,7 @@ impl InferenceEngine {
                     Vec<pmetal_distributed::KvLayerChunk>,
                     u64,
                 )> {
+                    state.flush_pending_decode();
                     state.activate_adapter(None, &prefix_cache, &active_mirror)?;
                     let started = Instant::now();
                     let (mut cache, mut mamba) = Self::create_request_caches(
@@ -407,14 +412,15 @@ impl InferenceEngine {
                         let ids_i32: Vec<i32> = chunk_tokens.iter().map(|&t| t as i32).collect();
                         let ids = Array::from_slice(&ids_i32, &[1, ids_i32.len() as i32]);
                         let logits = state
-                            .model
-                            .forward_with_hybrid_cache(
-                                &ids,
-                                None,
-                                Some(&mut cache),
-                                mamba.as_mut(),
-                            )
-                            .map_err(ServeError::Model)?;
+                            .adapters
+                            .with_adapter_batch(None, 1, || {
+                                state.model.forward_with_hybrid_cache(
+                                    &ids,
+                                    None,
+                                    Some(&mut cache),
+                                    mamba.as_mut(),
+                                )
+                            })?;
                         logits.try_eval().map_err(|e| {
                             ServeError::Model(pmetal_runtime::compat::Exception::custom(
                                 e.to_string(),
@@ -651,6 +657,7 @@ impl InferenceEngine {
                     if tx.is_closed() {
                         return;
                     }
+                    state.flush_pending_decode();
                     let mut cache = state.model.create_cache(ctx.max_seq_len);
                     if let Err(error) = transfer.install(&mut cache, || tx.is_closed()) {
                         let _ = tx.try_send(TokenEvent::Error(error));

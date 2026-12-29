@@ -6,8 +6,8 @@
 
 use crate::runtime::inbox;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use pmetal_core::jobs::DflashSpec;
 use pmetal_models::dflash_decoder::{DFlashConfig, DFlashDecoder, DFlashOutput};
@@ -21,7 +21,7 @@ use pyo3::types::{PyDict, PyList};
 
 use crate::error::{backend_err, model_load_err};
 use crate::hub::{HubArgs, resolve_model};
-use crate::runtime::recv_interruptible;
+use crate::runtime::{call_interruptible, recv_interruptible};
 
 /// `pmetal dflash` draws from the target's own distribution, untruncated: no
 /// top-k, no top-p, no min-p, no repetition penalty. These are those
@@ -46,10 +46,25 @@ const DEFAULT_MIN_P: f32 = 0.0;
 /// ```
 #[pyclass(name = "DFlashGenerator", module = "pmetal", frozen)]
 pub struct PyDFlashGenerator {
-    thread: ModelThread<DFlashDecoder<DynamicModel>>,
+    thread: Mutex<Option<ModelThread<Option<DFlashDecoder<DynamicModel>>>>>,
+    active_cancel: Mutex<Option<Arc<AtomicBool>>>,
     target_path: PathBuf,
     draft_path: PathBuf,
     block_size: usize,
+}
+
+impl PyDFlashGenerator {
+    fn lock_thread(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<ModelThread<Option<DFlashDecoder<DynamicModel>>>>> {
+        self.thread.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn thread_handle(&self) -> PyResult<ModelThread<Option<DFlashDecoder<DynamicModel>>>> {
+        self.lock_thread()
+            .clone()
+            .ok_or_else(|| PyValueError::new_err("DFlashGenerator is closed"))
+    }
 }
 
 #[pymethods]
@@ -81,7 +96,7 @@ impl PyDFlashGenerator {
 
         crate::system::init_device(py)?;
         let (target, draft) = (target_path.clone(), draft_path.clone());
-        let started = py.detach(move || {
+        let started = call_interruptible(py, move || {
             ModelThread::spawn("pmetal-dflash", move || {
                 // `DFlashTarget` is implemented for the dispatcher, so any
                 // architecture with a hidden-state tap works as a target.
@@ -111,9 +126,9 @@ impl PyDFlashGenerator {
                         draft.config().vocab_size
                     ));
                 }
-                Ok(DFlashDecoder::new(target, draft))
+                Ok(Some(DFlashDecoder::new(target, draft)))
             })
-        });
+        })?;
         let thread = started.map_err(|e| match e {
             ModelThreadStartError::Init(msg) if msg.contains("does not match the draft") => {
                 PyValueError::new_err(format!("DFlashGenerator: {msg}"))
@@ -122,14 +137,57 @@ impl PyDFlashGenerator {
             other => backend_err(other),
         })?;
         let block_size = thread
-            .call(|decoder| decoder.draft().block_size())
-            .map_err(|_| thread_gone())?;
+            .call(|slot| slot.as_ref().map(|d| d.draft().block_size()))
+            .map_err(|_| thread_gone())?
+            .ok_or_else(thread_gone)?;
         Ok(Self {
-            thread,
+            thread: Mutex::new(Some(thread)),
+            active_cancel: Mutex::new(None),
             target_path,
             draft_path,
             block_size,
         })
+    }
+
+    /// Whether `close()` has been called on this generator.
+    #[getter]
+    fn closed(&self) -> bool {
+        self.lock_thread().is_none()
+    }
+
+    /// Release the target and draft models and their unified memory.
+    ///
+    /// Repeated calls are safe.
+    fn close(&self, py: Python<'_>) {
+        if let Some(cancel) = self
+            .active_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        let thread = self.lock_thread().take();
+        if let Some(thread) = thread {
+            py.detach(|| {
+                let _ = thread.call(|slot| {
+                    *slot = None;
+                    pmetal_runtime::inline_array::clear_cache();
+                });
+            });
+        }
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        if slf.closed() {
+            return Err(PyValueError::new_err("DFlashGenerator is closed"));
+        }
+        Ok(slf)
+    }
+
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&self, py: Python<'_>, _args: &Bound<'_, pyo3::types::PyTuple>) {
+        self.close(py);
     }
 
     /// The draft's block size: the most tokens one verify step can accept.
@@ -202,19 +260,32 @@ impl PyDFlashGenerator {
             ..DFlashConfig::new(generation)
         };
 
+        let thread = self.thread_handle()?;
+        *self.active_cancel.lock().unwrap_or_else(|p| p.into_inner()) = Some(cancel.clone());
         let (tx, rx) = inbox(1);
-        self.thread
-            .submit(move |decoder| {
-                let output = decoder
-                    .generate(&prompt_ids, &config)
-                    .map_err(|e| e.to_string());
+        thread
+            .submit(move |slot| {
+                let output = match slot.as_mut() {
+                    Some(decoder) => decoder
+                        .generate(&prompt_ids, &config)
+                        .map_err(|e| e.to_string()),
+                    None => Err("DFlashGenerator is closed".to_string()),
+                };
                 let _ = tx.send(output);
             })
             .map_err(|_| thread_gone())?;
 
-        let output: DFlashOutput = recv_interruptible(py, &rx, &cancel)?
-            .ok_or_else(thread_gone)?
-            .map_err(backend_err)?;
+        let waited = recv_interruptible(py, &rx, &cancel);
+        let mut active = self.active_cancel.lock().unwrap_or_else(|p| p.into_inner());
+        if active
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &cancel))
+        {
+            *active = None;
+        }
+        drop(active);
+
+        let output: DFlashOutput = waited?.ok_or_else(thread_gone)?.map_err(backend_err)?;
         Ok((
             PyList::new(py, output.tokens.iter())?,
             metrics_to_py(py, &output)?,

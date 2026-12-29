@@ -21,7 +21,7 @@ const ROTATION_SEED: u64 = 0x5442_5155_414e_544d;
 /// Gram-Schmidt QR decomposition of a Gaussian random matrix.
 ///
 /// Returns a row-major [dim × dim] orthogonal matrix Q (f32).
-pub(crate) fn generate_random_orthogonal(dim: usize, rng: &mut StdRng) -> Vec<f32> {
+pub fn generate_random_orthogonal(dim: usize, rng: &mut StdRng) -> Vec<f32> {
     let mut q = vec![0.0f64; dim * dim];
 
     for column in 0..dim {
@@ -73,8 +73,7 @@ pub(crate) fn rotation_matrix(dim: usize) -> Arc<Vec<f32>> {
 }
 
 /// Row-major [dim × dim] Gaussian random matrix for QJL projection.
-#[cfg(any(test, feature = "native-models"))]
-pub(crate) fn generate_random_projection(dim: usize, rng: &mut StdRng) -> Vec<f32> {
+pub fn generate_random_projection(dim: usize, rng: &mut StdRng) -> Vec<f32> {
     let mut projection = Vec::with_capacity(dim * dim);
     for _ in 0..(dim * dim) {
         projection.push(sample_standard_normal(rng));

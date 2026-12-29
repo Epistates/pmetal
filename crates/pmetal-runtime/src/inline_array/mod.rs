@@ -15,18 +15,19 @@ mod diagnostics;
 pub(crate) use diagnostics::set_max_mb_per_buffer;
 pub use diagnostics::{
     DeviceInfo, GenerationStream, ThreadStreams, WiredLimit, cache_limit, clear_cache,
-    default_cache_limit, device_info, disable_compile, enable_compile, eval_and_detach_many,
-    get_active_memory, get_cache_memory, get_max_recommended_size, get_memory_limit,
-    get_peak_memory, graph_desc_count, graph_dump, graph_node_count, init_device, metal_available,
-    metal_start_capture, metal_stop_capture, metallib_path, new_generation_stream,
-    release_thread_streams, reset_default_stream, reset_peak_memory, set_cache_limit,
-    set_generation_stream, set_memory_limit, set_metallib_path, set_wired_limit,
-    set_wired_limit_max, synchronize, validate_metallib, verify_buffer_layout,
+    default_cache_limit, device_info, disable_compile, enable_compile, enable_m5_nax_tuning,
+    eval_and_detach_many, get_active_memory, get_cache_memory, get_max_recommended_size,
+    get_memory_limit, get_peak_memory, graph_desc_count, graph_dump, graph_node_count, init_device,
+    is_nax_available, metal_available, metal_start_capture, metal_stop_capture, metallib_path,
+    new_generation_stream, recommended_nax_env, release_thread_streams, reset_default_stream,
+    reset_peak_memory, set_cache_limit, set_generation_stream, set_memory_limit, set_metallib_path,
+    set_wired_limit, set_wired_limit_max, synchronize, validate_metallib, verify_buffer_layout,
 };
 
 mod safetensors;
 pub use safetensors::{
-    load_safetensors_shard, random_seed, try_load_safetensors_filtered, try_load_safetensors_shard,
+    load_safetensors_shard, random_seed, try_load_safetensors_bytes, try_load_safetensors_filtered,
+    try_load_safetensors_shard,
 };
 
 mod autograd;
@@ -45,6 +46,7 @@ pub use fast::PadMode;
 mod gather;
 mod gdn_methods;
 mod interop;
+pub use interop::ExternalBufferView;
 mod metal_kernel;
 pub use metal_kernel::{MetalKernel, TemplateArg};
 mod ops;

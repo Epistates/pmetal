@@ -61,7 +61,7 @@ ICLR 2025 method: a logit-space intermediate target whose interpolation adapts t
 | `universal_logit` | Universal Logit Distillation for a teacher and student with different tokenizers; `--universal-logit-top-k` |
 | `taid` | Temporally Adaptive Interpolated Distillation (`TaidDistiller`) |
 
-The library adds hidden-state alignment (`HiddenStateLoss`: MSE, cosine, L1), sparse KL against an offline top-k cache (`SparseKlLoss`), unbiased sampled-token KL against an offline `sampled` cache (`SampledTokenKl`), full on-policy GKD blending (`GkdLoss`), and reasoning-span rationale losses (`RationaleLoss`, `OutcomeSupervisedRationaleLoss`, `generate_reasoning_mask`); see [`pmetal-distill`](https://github.com/Epistates/pmetal/tree/main/crates/pmetal-distill).
+The library adds memory-bounded chunked logit losses (`losses::chunked`: `chunked_kl_loss`, `chunked_jsd_loss`, `chunked_taid_loss`), hidden-state alignment (`HiddenStateLoss`: MSE, cosine, L1), sparse KL against an offline top-k cache (`SparseKlLoss`), unbiased sampled-token KL against an offline `sampled` cache (`SampledTokenKl`), full on-policy GKD blending (`GkdLoss`), and reasoning-span rationale losses (`RationaleLoss`, `OutcomeSupervisedRationaleLoss`, `generate_reasoning_mask`); see [`pmetal-distill`](https://github.com/Epistates/pmetal/tree/main/crates/pmetal-distill).
 
 ## Reasoning-Aware Distillation
 

@@ -22,7 +22,7 @@ pub fn kill_group(pid: u32) -> bool {
 /// Signal ONLY the process group `-pid` (never falling back to signalling
 /// `pid` individually). Safe to call after the group leader has been reaped
 /// to clean up surviving helpers without risking a recycled-PID collision.
-pub(crate) fn kill_group_only(pid: u32) -> bool {
+pub fn kill_group_only(pid: u32) -> bool {
     let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
         return false;
     };

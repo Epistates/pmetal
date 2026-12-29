@@ -432,6 +432,78 @@ fn moe_offload_dispatch_matches_registry_across_all_13_moe_architectures() {
             })
             .unwrap(),
         ),
+        DynamicModel::DeepSeekV4(
+            DeepSeekV4ForCausalLM::new(DeepSeekV4Config {
+                vocab_size: 32,
+                hidden_size: 16,
+                intermediate_size: 32,
+                moe_intermediate_size: 16,
+                num_hidden_layers: 1,
+                num_attention_heads: 2,
+                num_key_value_heads: Some(1),
+                head_dim: Some(8),
+                shared_kv_mqa: true,
+                use_mla: false,
+                qk_nope_head_dim: 4,
+                qk_rope_head_dim: 4,
+                v_head_dim: 8,
+                hc_mult: 2,
+                n_routed_experts: Some(2),
+                n_shared_experts: Some(1),
+                num_experts_per_tok: 1,
+                first_k_dense_replace: 0,
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+        DynamicModel::KimiLinear(
+            KimiLinearForCausalLM::new(KimiLinearConfig {
+                vocab_size: 32,
+                hidden_size: 16,
+                intermediate_size: 32,
+                moe_intermediate_size: 16,
+                num_hidden_layers: 2,
+                num_attention_heads: 2,
+                num_key_value_heads: Some(2),
+                linear_attn_config: Some(KimiLinearAttnConfig {
+                    num_heads: Some(2),
+                    head_dim: Some(8),
+                    short_conv_kernel_size: 4,
+                    full_attn_layers: vec![2],
+                    low_rank_dim: Some(8),
+                    ..Default::default()
+                }),
+                kv_lora_rank: 8,
+                q_lora_rank: Some(8),
+                qk_nope_head_dim: 4,
+                qk_rope_head_dim: 4,
+                v_head_dim: 8,
+                n_routed_experts: Some(2),
+                n_shared_experts: Some(1),
+                num_experts_per_tok: 1,
+                first_k_dense_replace: 0,
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
+        DynamicModel::Mistral4(
+            Mistral4ForCausalLM::new(Mistral4Config {
+                vocab_size: 32,
+                hidden_size: 16,
+                intermediate_size: 32,
+                moe_intermediate_size: 16,
+                num_hidden_layers: 1,
+                num_attention_heads: 2,
+                num_key_value_heads: Some(1),
+                head_dim: Some(8),
+                n_routed_experts: Some(2),
+                n_shared_experts: Some(1),
+                num_experts_per_tok: 1,
+                first_k_dense_replace: 0,
+                ..Default::default()
+            })
+            .unwrap(),
+        ),
     ];
 
     let mut seen_moe = std::collections::HashSet::new();
@@ -453,7 +525,7 @@ fn moe_offload_dispatch_matches_registry_across_all_13_moe_architectures() {
         assert!(model.num_parameters() > 0);
         seen_moe.insert(arch.identifier());
     }
-    assert_eq!(seen_moe.len(), 17, "must test all 17 MoE architectures");
+    assert_eq!(seen_moe.len(), 20, "must test all 20 MoE architectures");
 
     let registry_moe: std::collections::HashSet<&str> = ModelArchitecture::ALL
         .iter()
@@ -551,4 +623,82 @@ fn frontier_four_families_resolve_build_and_forward_via_dynamic_model() {
         logits.eval();
         assert_eq!(logits.shape(), &[1, 4, 32]);
     }
+}
+
+#[test]
+#[serial_test::serial]
+fn wave_e3_architectures_and_omni_wrappers_dispatch_end_to_end() {
+    let cases = [
+        (
+            ModelArchitecture::DeepSeekV4,
+            r#"{"model_type":"deepseek_v41","text_config":{"vocab_size":32,"hidden_size":16,"intermediate_size":32,"moe_intermediate_size":16,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"use_mla":true,"shared_kv_mqa":false,"kv_lora_rank":8,"q_lora_rank":8,"qk_nope_head_dim":4,"qk_rope_head_dim":4,"v_head_dim":4,"hc_mult":2,"n_routed_experts":2,"n_shared_experts":1,"num_experts_per_tok":1,"scoring_func":"sqrtsoftplus","layer_types":["mla_sparse","mla"]}}"#,
+        ),
+        (
+            ModelArchitecture::KimiLinear,
+            r#"{"model_type":"kimi_k3","text_config":{"vocab_size":32,"hidden_size":16,"intermediate_size":32,"moe_intermediate_size":16,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":2,"kv_lora_rank":8,"q_lora_rank":8,"qk_nope_head_dim":4,"qk_rope_head_dim":4,"v_head_dim":8,"mla_output_gate":true,"kda_full_rank_gate":true,"use_attn_res":true,"attn_res_block_size":2,"linear_attn_config":{"num_heads":2,"head_dim":8,"short_conv_kernel_size":4,"full_attn_layers":[2],"use_full_rank_gate":true},"n_routed_experts":2,"n_shared_experts":1,"num_experts_per_tok":1}}"#,
+        ),
+        (
+            ModelArchitecture::Mistral4,
+            r#"{"model_type":"mistral4","text_config":{"vocab_size":32,"hidden_size":16,"intermediate_size":32,"moe_intermediate_size":16,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":2,"kv_lora_rank":8,"q_lora_rank":8,"qk_nope_head_dim":4,"qk_rope_head_dim":4,"v_head_dim":4,"n_routed_experts":2,"n_shared_experts":1,"num_experts_per_tok":1}}"#,
+        ),
+        (
+            ModelArchitecture::Qwen3MoE,
+            r#"{"model_type":"qwen3_omni_moe","thinker_config":{"text_config":{"vocab_size":32,"hidden_size":16,"intermediate_size":32,"moe_intermediate_size":16,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,"num_experts":2,"num_experts_per_tok":1}}}"#,
+        ),
+    ];
+
+    let ids = Array::from_slice(&[1_i32, 3, 5, 7], &[1, 4]);
+    for (expected_arch, cfg_json) in cases {
+        let parsed = expected_arch.parse_config_json(cfg_json).unwrap();
+        assert!(parsed.is_object(), "{expected_arch:?}");
+        let mut model = DynamicModel::from_config(cfg_json).unwrap();
+        assert_eq!(model.architecture(), expected_arch);
+        assert_eq!(model.vocab_size(), 32);
+        assert_eq!(model.hidden_size(), 16);
+        assert!(!model.has_vision_encoder());
+
+        let logits = model.forward(&ids, None).unwrap();
+        logits.eval();
+        assert_eq!(logits.shape(), &[1, 4, 32]);
+
+        let mut kv = model.create_cache(16);
+        let mut mamba = model.create_mamba_cache();
+        let last = model
+            .forward_with_hybrid_cache_last(&ids, None, Some(&mut kv), mamba.as_mut())
+            .unwrap();
+        last.eval();
+        assert_eq!(last.shape(), &[1, 1, 32]);
+    }
+
+    // Verify load_policy exemptions for memt_deepseek_v4 and Omni thinkers.
+    let ds4_policy = ModelArchitecture::DeepSeekV4.load_policy();
+    assert!(
+        ds4_policy
+            .unused_tensors
+            .iter()
+            .any(|e| e.pattern == "memt.*")
+    );
+    let omni_policy = ModelArchitecture::Qwen3MoE.load_policy();
+    assert!(
+        omni_policy
+            .unused_tensors
+            .iter()
+            .any(|e| e.pattern == "thinker.audio_tower.*")
+    );
+    assert!(
+        omni_policy
+            .unused_tensors
+            .iter()
+            .any(|e| e.pattern == "talker.*")
+    );
+
+    // Verify minimax_m3_vl wrapper preserves vision_config and multimodal metadata.
+    let mm_vl = r#"{"model_type":"minimax_m3_vl","image_token_index":99,"spatial_merge_size":2,"projector_hidden_size":24,"vision_config":{"hidden_size":16,"intermediate_size":32,"num_hidden_layers":1,"num_attention_heads":2,"out_hidden_size":16,"patch_size":4,"spatial_merge_size":2},"text_config":{"vocab_size":32,"hidden_size":16,"intermediate_size":32,"moe_intermediate_size":16,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":8,"num_local_experts":2,"num_experts_per_tok":1,"sparse_attention_config":{"use_sparse_attention":true,"sparse_index_dim":8,"sparse_num_index_heads":2,"sparse_block_size":4,"sparse_topk_blocks":1,"sparse_score_type":"softmax","sparse_init_block":1,"sparse_local_block":1,"sparse_attention_freq":[1],"sparse_disable_index_value":[0]}}}"#;
+    let parsed_mm = ModelArchitecture::MiniMaxM3
+        .parse_config_json(mm_vl)
+        .unwrap();
+    assert!(parsed_mm.get("vision_config").is_some());
+    assert_eq!(parsed_mm["image_token_index"], 99);
+    assert_eq!(parsed_mm["spatial_merge_size"], 2);
+    assert_eq!(parsed_mm["projector_hidden_size"], 24);
 }

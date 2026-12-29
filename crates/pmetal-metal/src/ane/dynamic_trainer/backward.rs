@@ -50,10 +50,11 @@ impl DynamicAneTrainer {
         // 1. dffn @ W2^T → dsilu_raw (fused ANE kernel)
         io.ffn_bwd_w2t_in
             .write_packed_f32(dx, &[(&self.layer_weights[l].w2, h)], d, s);
-        kernels.ffn_bwd_w2t.evaluate(
-            &[io.ffn_bwd_w2t_in.as_ptr()],
-            &[io.ffn_bwd_w2t_out.as_ptr()],
-        )?;
+        let ffn_bwd_w2t = kernels
+            .ffn_bwd_w2t
+            .as_ref()
+            .ok_or_else(|| MetalError::InvalidConfig("ffn_bwd_w2t kernel not compiled".into()))?;
+        ffn_bwd_w2t.evaluate(&[&io.ffn_bwd_w2t_in], &[&io.ffn_bwd_w2t_out])?;
         io.ffn_bwd_w2t_out
             .read_f32(scratch.get_mut(ids.dsilu_raw), 0, h, s);
 
@@ -125,10 +126,11 @@ impl DynamicAneTrainer {
             h,
             s,
         );
-        kernels.ffn_bwd_w13t.evaluate(
-            &[io.ffn_bwd_w13t_in.as_ptr()],
-            &[io.ffn_bwd_w13t_out.as_ptr()],
-        )?;
+        let ffn_bwd_w13t = kernels
+            .ffn_bwd_w13t
+            .as_ref()
+            .ok_or_else(|| MetalError::InvalidConfig("ffn_bwd_w13t kernel not compiled".into()))?;
+        ffn_bwd_w13t.evaluate(&[&io.ffn_bwd_w13t_in], &[&io.ffn_bwd_w13t_out])?;
         io.ffn_bwd_w13t_out
             .read_f32(scratch.get_mut(ids.dx_ffn), 0, d, s);
 
@@ -362,7 +364,7 @@ impl DynamicAneTrainer {
             let bwd1_model = kernels.sdpa_bwd1.as_ref().ok_or_else(|| {
                 MetalError::InvalidConfig("Fused sdpa_bwd1 kernel not compiled".into())
             })?;
-            bwd1_model.evaluate(&[io.sdpa_bwd1_in.as_ptr()], &[io.sdpa_bwd1_out.as_ptr()])?;
+            bwd1_model.evaluate(&[&io.sdpa_bwd1_in], &[&io.sdpa_bwd1_out])?;
 
             io.sdpa_bwd1_out
                 .read_fp16_as_f32(scratch.get_mut(ids.dv), 0, kvd, s);
@@ -391,7 +393,7 @@ impl DynamicAneTrainer {
             let bwd2_model = kernels.sdpa_bwd2.as_ref().ok_or_else(|| {
                 MetalError::InvalidConfig("Fused sdpa_bwd2 kernel not compiled".into())
             })?;
-            bwd2_model.evaluate(&[io.sdpa_bwd2_in.as_ptr()], &[io.sdpa_bwd2_out.as_ptr()])?;
+            bwd2_model.evaluate(&[&io.sdpa_bwd2_in], &[&io.sdpa_bwd2_out])?;
 
             io.sdpa_bwd2_out
                 .read_fp16_as_f32(scratch.get_mut(ids.dq), 0, qd, s);

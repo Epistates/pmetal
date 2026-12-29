@@ -1,6 +1,8 @@
 //! The supervisor: starts `pmetal` subcommands, owns them until they end.
 
 use std::collections::{HashMap, VecDeque};
+use std::fs::OpenOptions;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,10 +13,11 @@ use chrono::{DateTime, Utc};
 use pmetal_core::StepMetrics;
 use pmetal_core::events::{CompletionSummary, JobEvent, MetricPayload};
 use pmetal_core::sync::locked;
+use rustix::fs::OFlags;
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::group::{kill_group, kill_group_only, terminate_group};
 use crate::history::History;
@@ -236,6 +239,9 @@ pub struct StepPage {
 struct JobState {
     history_write_failed: bool,
     status: ProcessStatus,
+    /// Guarded under the same mutex as `status` so signaling checks and reaping
+    /// are strictly atomic with respect to one another.
+    reaped: bool,
     finished_at: Option<DateTime<Utc>>,
     metrics: JobMetrics,
     phase: Option<String>,
@@ -256,9 +262,7 @@ struct Job {
     state: Mutex<JobState>,
     logs: Mutex<LogBuffer>,
     history: Option<History>,
-    /// Set as soon as `child.wait()` reaps the leader PID, preventing delayed
-    /// `SIGKILL` or `kill_all_now()` from signalling a recycled PID.
-    reaped: AtomicBool,
+    done_tx: watch::Sender<bool>,
     events: broadcast::Sender<Event>,
 }
 
@@ -358,14 +362,139 @@ impl Drop for SpawnSlotGuard<'_> {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        // The last handle is gone: no child outlives it. Never signal a job
-        // whose leader was already reaped (avoids signalling a recycled PID).
+        // The last handle is gone: no child outlives it. Guard `status` and
+        // `reaped` under the same mutex so we never signal a recycled PID.
         for job in locked(&self.jobs).values() {
-            if job.status().is_active() && !job.reaped.load(Ordering::SeqCst) {
+            let state = locked(&job.state);
+            if state.status.is_active() && !state.reaped {
                 kill_group(job.pid);
             }
         }
     }
+}
+
+/// Resolve a potentially non-existent path lexically on top of the canonical
+/// form of its deepest existing ancestor, so confinement can be checked before
+/// calling `create_dir_all`.
+fn resolve_with_existing_prefix(path: &Path) -> Result<PathBuf, Error> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| Error::Io(format!("cannot read current dir: {e}")))?
+            .join(path)
+    };
+    let mut existing = abs.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name);
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    let mut resolved = existing
+        .canonicalize()
+        .map_err(|e| Error::Io(format!("cannot resolve {}: {e}", path.display())))?;
+    for part in tail.into_iter().rev() {
+        if part == ".." {
+            if !resolved.pop() {
+                return Err(Error::Io(format!(
+                    "invalid log file path {}",
+                    path.display()
+                )));
+            }
+        } else if part != "." {
+            resolved.push(part);
+        }
+    }
+    Ok(resolved)
+}
+
+/// Confine and truncate a `metrics_file` / `events_file` safely:
+/// - Refuse symlinks (`O_NOFOLLOW`) so a symlink cannot clobber an external file.
+/// - When `output` is specified, require the target file to live inside `output`
+///   BEFORE calling `create_dir_all` on its parent.
+/// - When `output` is unset, refuse to truncate an existing regular file unless
+///   its extension is `.jsonl`.
+fn prepare_log_file(file: &Path, output: Option<&Path>) -> Result<(), Error> {
+    if file
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+        && output.is_some()
+    {
+        return Err(Error::Io(format!(
+            "refusing log file path {} containing '..' traversal",
+            file.display()
+        )));
+    }
+    let out_canon = if let Some(out) = output {
+        let canon = if out.exists() {
+            out.canonicalize()
+                .map_err(|e| Error::Io(format!("cannot resolve {}: {e}", out.display())))?
+        } else {
+            resolve_with_existing_prefix(out)?
+        };
+        let pre_resolved = resolve_with_existing_prefix(file)?;
+        if !pre_resolved.starts_with(&canon) {
+            return Err(Error::Io(format!(
+                "refusing to truncate log file {} outside job output directory {}",
+                file.display(),
+                out.display()
+            )));
+        }
+        if !out.exists() {
+            std::fs::create_dir_all(out)
+                .map_err(|e| Error::Io(format!("cannot create {}: {e}", out.display())))?;
+        }
+        Some(
+            out.canonicalize()
+                .map_err(|e| Error::Io(format!("cannot resolve {}: {e}", out.display())))?,
+        )
+    } else {
+        None
+    };
+
+    let parent = file.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Error::Io(format!("cannot create {}: {e}", parent.display())))?;
+    }
+    let canon_parent = parent
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()
+        .map_err(|e| Error::Io(format!("cannot resolve {}: {e}", file.display())))?;
+    let file_name = file
+        .file_name()
+        .ok_or_else(|| Error::Io(format!("invalid log file path {}", file.display())))?;
+    let resolved = canon_parent.join(file_name);
+
+    if let Some(out_canon) = out_canon {
+        if !resolved.starts_with(&out_canon) {
+            return Err(Error::Io(format!(
+                "refusing to truncate log file {} outside job output directory {}",
+                file.display(),
+                out_canon.display()
+            )));
+        }
+    } else if file.exists() && file.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+        return Err(Error::Io(format!(
+            "refusing to truncate existing non-.jsonl file {}",
+            file.display()
+        )));
+    }
+
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+        .open(&resolved)
+        .map_err(|e| Error::Io(format!("cannot create {}: {e}", file.display())))?;
+    Ok(())
 }
 
 /// Starts `pmetal` subcommands as child processes and owns them until they end.
@@ -434,6 +563,33 @@ impl Supervisor {
         self.inner.events.subscribe()
     }
 
+    /// Inspect `history_dir` for jobs left in `running`/`stopping` state after
+    /// an earlier supervisor crash, verify each candidate's start time before
+    /// signalling its process group, and mark the record `recovered_orphan`.
+    /// Returns the number of orphan records processed.
+    pub async fn recover_orphans(&self) -> Result<usize, Error> {
+        let Some(dir) = self.inner.history_dir.clone() else {
+            return Ok(0);
+        };
+        tokio::task::spawn_blocking(move || -> Result<usize, Error> {
+            let active = History::list_active(&dir)
+                .map_err(|e| Error::Io(format!("cannot read history {}: {e}", dir.display())))?;
+            let mut recovered = 0usize;
+            for rec in active {
+                if let (Some(pgid), Some(recorded_start)) = (rec.pgid.or(rec.pid), rec.started_at)
+                    && process_start_matches(rec.pid.unwrap_or(pgid), recorded_start)
+                {
+                    kill_group_only(pgid);
+                }
+                let _ = History::mark_orphan_recovered(&dir, &rec);
+                recovered += 1;
+            }
+            Ok(recovered)
+        })
+        .await
+        .map_err(|e| Error::Io(format!("orphan recovery task failed: {e}")))?
+    }
+
     fn get(&self, id: &str) -> Result<Arc<Job>, Error> {
         locked(&self.inner.jobs)
             .get(id)
@@ -461,8 +617,28 @@ impl Supervisor {
         }
     }
 
-    /// Start a job. Must be called from within a tokio runtime. Returns its id.
-    pub fn spawn(&self, request: JobRequest) -> Result<JobId, Error> {
+    fn reserve_slot(&self) -> Result<SpawnSlotGuard<'_>, Error> {
+        let guard = locked(&self.inner.jobs);
+        let running = guard.values().filter(|j| j.status().is_active()).count()
+            + self.inner.pending_spawns.load(Ordering::Acquire);
+        if running >= self.inner.limits.max_running {
+            return Err(Error::TooManyRunning {
+                running,
+                limit: self.inner.limits.max_running,
+            });
+        }
+        self.inner.pending_spawns.fetch_add(1, Ordering::AcqRel);
+        Ok(SpawnSlotGuard(&self.inner.pending_spawns))
+    }
+
+    fn finish_spawn(
+        &self,
+        id: JobId,
+        request: JobRequest,
+        mut child: tokio::process::Child,
+        pid: u32,
+        history: Option<History>,
+    ) -> JobId {
         let JobRequest {
             subcommand,
             argv,
@@ -470,95 +646,24 @@ impl Supervisor {
             metrics_file,
             events_file,
             deltas,
-            env,
+            ..
         } = request;
-        let id = uuid::Uuid::new_v4().to_string();
-
-        let mut cmd = Command::new(&self.inner.binary);
-        cmd.arg(&subcommand)
-            .args(&argv)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // Output goes to a pipe, not a terminal: colour codes in it are noise.
-            .env("NO_COLOR", "1")
-            .envs(env)
-            // A handle dropped without a stop must not leave a run behind.
-            .kill_on_drop(true);
-        // Its own process group: a stop signals the group, so helpers the job
-        // spawned go with it.
-        #[cfg(unix)]
-        cmd.process_group(0);
-
-        // Reserve a slot under the lock so two concurrent spawns cannot both
-        // pass the cap, then drop the lock before blocking FS I/O and fork/exec.
-        let _slot = {
-            let guard = locked(&self.inner.jobs);
-            let running = guard.values().filter(|j| j.status().is_active()).count()
-                + self.inner.pending_spawns.load(Ordering::Acquire);
-            if running >= self.inner.limits.max_running {
-                return Err(Error::TooManyRunning {
-                    running,
-                    limit: self.inner.limits.max_running,
-                });
-            }
-            self.inner.pending_spawns.fetch_add(1, Ordering::AcqRel);
-            SpawnSlotGuard(&self.inner.pending_spawns)
-        };
-
-        let history = self
-            .inner
-            .history_dir
-            .as_deref()
-            .map(|dir| History::begin(dir, &id))
-            .transpose()
-            .map_err(|e| Error::Io(format!("cannot record job {id}: {e}")))?;
-        let mut launch = || -> Result<_, Error> {
-            // Start both files empty so a rerun into the same directory is not
-            // read as this run's steps.
-            for file in [&metrics_file, &events_file].into_iter().flatten() {
-                if let Some(parent) = file.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        Error::Io(format!("cannot create {}: {e}", parent.display()))
-                    })?;
-                }
-                std::fs::write(file, b"")
-                    .map_err(|e| Error::Io(format!("cannot create {}: {e}", file.display())))?;
-            }
-
-            let child = cmd.spawn().map_err(|e| {
-                Error::Io(format!(
-                    "failed to spawn {} {subcommand}: {e}",
-                    self.inner.binary.display()
-                ))
-            })?;
-            let pid = child.id().ok_or_else(|| {
-                Error::Io("the job exited before it could be tracked".to_string())
-            })?;
-            Ok((child, pid))
-        };
-        let (mut child, pid) = launch().map_err(|error| {
-            if let Some(record) = &history
-                && let Err(write) = record.spawn_failed()
-            {
-                return Error::Io(format!("{error}. History update for {id} failed: {write}"));
-            }
-            error
-        })?;
-
+        let started_at = Utc::now();
         let mut full_args = vec![subcommand.clone()];
         full_args.extend(argv);
+        let (done_tx, _) = watch::channel(false);
         let job = Arc::new(Job {
             id: id.clone(),
             command: subcommand,
             args: redact_argv(&full_args),
             output,
-            started_at: Utc::now(),
+            started_at,
             pid,
             deltas,
             state: Mutex::new(JobState {
                 history_write_failed: false,
                 status: ProcessStatus::Running,
+                reaped: false,
                 finished_at: None,
                 metrics: JobMetrics::default(),
                 phase: None,
@@ -568,7 +673,7 @@ impl Supervisor {
             }),
             logs: Mutex::new(LogBuffer::default()),
             history,
-            reaped: AtomicBool::new(false),
+            done_tx,
             events: self.inner.events.clone(),
         });
         {
@@ -576,7 +681,6 @@ impl Supervisor {
             guard.insert(id.clone(), job.clone());
             self.prune(&mut guard);
         }
-        drop(_slot);
 
         job.emit(EventKind::Started);
         let stdout = child.stdout.take();
@@ -586,7 +690,144 @@ impl Supervisor {
             events: events_file,
         };
         tokio::spawn(supervise(job, child, stdout, stderr, files));
-        Ok(id)
+        id
+    }
+
+    fn build_command(&self, request: &JobRequest) -> Command {
+        let mut cmd = Command::new(&self.inner.binary);
+        cmd.arg(&request.subcommand)
+            .args(&request.argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // Output goes to a pipe, not a terminal: colour codes in it are noise.
+            .env("NO_COLOR", "1")
+            .envs(request.env.iter().cloned())
+            // A handle dropped without a stop must not leave a run behind.
+            .kill_on_drop(true);
+        // Its own process group: a stop signals the group, so helpers the job
+        // spawned go with it.
+        #[cfg(unix)]
+        cmd.process_group(0);
+        cmd
+    }
+
+    /// Start a job without blocking the Tokio worker thread on `History::begin`
+    /// or log-file preparation. Returns its id.
+    pub async fn spawn_async(&self, request: JobRequest) -> Result<JobId, Error> {
+        let _slot = self.reserve_slot()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let history_dir = self.inner.history_dir.clone();
+        let subcommand = request.subcommand.clone();
+        let output = request.output.clone();
+        let metrics_file = request.metrics_file.clone();
+        let events_file = request.events_file.clone();
+        let id_clone = id.clone();
+
+        let (history, files_err) = tokio::task::spawn_blocking(move || {
+            let history = history_dir
+                .as_deref()
+                .map(|dir| History::begin(dir, &id_clone, &subcommand))
+                .transpose()
+                .map_err(|e| Error::Io(format!("cannot record job {id_clone}: {e}")))?;
+            let prep = (|| -> Result<(), Error> {
+                for file in [&metrics_file, &events_file].into_iter().flatten() {
+                    prepare_log_file(file, output.as_deref())?;
+                }
+                Ok(())
+            })();
+            Ok::<_, Error>((history, prep.err()))
+        })
+        .await
+        .map_err(|e| Error::Io(format!("spawn preparation failed: {e}")))??;
+
+        let mut cmd = self.build_command(&request);
+        let launch_res = match files_err {
+            Some(e) => Err(e),
+            None => cmd
+                .spawn()
+                .map_err(|e| {
+                    Error::Io(format!(
+                        "failed to spawn {} {}: {e}",
+                        self.inner.binary.display(),
+                        request.subcommand
+                    ))
+                })
+                .and_then(|child| {
+                    let pid = child.id().ok_or_else(|| {
+                        Error::Io("the job exited before it could be tracked".to_string())
+                    })?;
+                    Ok((child, pid))
+                }),
+        };
+        let (child, pid) = match launch_res {
+            Ok(pair) => pair,
+            Err(error) => {
+                if let Some(record) = history {
+                    let failed = tokio::task::spawn_blocking(move || record.spawn_failed()).await;
+                    if let Ok(Err(write)) = failed {
+                        return Err(Error::Io(format!(
+                            "{error}. History update for {id} failed: {write}"
+                        )));
+                    }
+                }
+                return Err(error);
+            }
+        };
+
+        let job_id = self.finish_spawn(id, request, child, pid, history);
+        drop(_slot);
+        Ok(job_id)
+    }
+
+    /// Start a job. Must be called from within a tokio runtime. Returns its id.
+    ///
+    /// Prefer [`spawn_async`](Self::spawn_async) inside async handlers so
+    /// durable history creation runs on `spawn_blocking`.
+    pub fn spawn(&self, request: JobRequest) -> Result<JobId, Error> {
+        let _slot = self.reserve_slot()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut cmd = self.build_command(&request);
+
+        let history = self
+            .inner
+            .history_dir
+            .as_deref()
+            .map(|dir| History::begin(dir, &id, &request.subcommand))
+            .transpose()
+            .map_err(|e| Error::Io(format!("cannot record job {id}: {e}")))?;
+
+        let mut launch = || -> Result<_, Error> {
+            for file in [&request.metrics_file, &request.events_file]
+                .into_iter()
+                .flatten()
+            {
+                prepare_log_file(file, request.output.as_deref())?;
+            }
+            let child = cmd.spawn().map_err(|e| {
+                Error::Io(format!(
+                    "failed to spawn {} {}: {e}",
+                    self.inner.binary.display(),
+                    request.subcommand
+                ))
+            })?;
+            let pid = child.id().ok_or_else(|| {
+                Error::Io("the job exited before it could be tracked".to_string())
+            })?;
+            Ok((child, pid))
+        };
+        let (child, pid) = launch().map_err(|error| {
+            if let Some(record) = &history
+                && let Err(write) = record.spawn_failed()
+            {
+                return Error::Io(format!("{error}. History update for {id} failed: {write}"));
+            }
+            error
+        })?;
+
+        let job_id = self.finish_spawn(id, request, child, pid, history);
+        drop(_slot);
+        Ok(job_id)
     }
 
     /// Stop a running job: SIGTERM to its process group, SIGKILL if it is still
@@ -598,7 +839,7 @@ impl Supervisor {
         {
             let mut state = locked(&job.state);
             match state.status {
-                ProcessStatus::Running if job.reaped.load(Ordering::SeqCst) => {
+                ProcessStatus::Running if state.reaped => {
                     return Err(Error::NotRunning);
                 }
                 ProcessStatus::Running => state.status = ProcessStatus::Stopping,
@@ -614,14 +855,12 @@ impl Supervisor {
     /// still active if the limit passed first.
     pub async fn wait(&self, id: &str, limit: Duration) -> Result<ProcessStatus, Error> {
         let job = self.get(id)?;
-        let deadline = tokio::time::Instant::now() + limit;
-        loop {
-            let status = job.status();
-            if !status.is_active() || tokio::time::Instant::now() >= deadline {
-                return Ok(status);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut rx = job.done_tx.subscribe();
+        if *rx.borrow() {
+            return Ok(job.status());
         }
+        let _ = tokio::time::timeout(limit, rx.wait_for(|done| *done)).await;
+        Ok(job.status())
     }
 
     /// How long after a stop a job is certain to be gone: the grace period
@@ -641,7 +880,7 @@ impl Supervisor {
         for job in &active {
             let needs_terminate = {
                 let mut state = locked(&job.state);
-                if state.status == ProcessStatus::Running && !job.reaped.load(Ordering::SeqCst) {
+                if state.status == ProcessStatus::Running && !state.reaped {
                     state.status = ProcessStatus::Stopping;
                     true
                 } else {
@@ -653,10 +892,16 @@ impl Supervisor {
             }
         }
         let deadline = tokio::time::Instant::now() + self.stop_deadline();
-        while active.iter().any(|j| j.status().is_active())
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        for job in &active {
+            let mut rx = job.done_tx.subscribe();
+            if *rx.borrow() {
+                continue;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = tokio::time::timeout(remaining, rx.wait_for(|done| *done)).await;
         }
     }
 
@@ -667,7 +912,7 @@ impl Supervisor {
     pub fn kill_all_now(&self) {
         for job in locked(&self.inner.jobs).values() {
             let mut state = locked(&job.state);
-            if state.status.is_active() && !job.reaped.load(Ordering::SeqCst) {
+            if state.status.is_active() && !state.reaped {
                 state.status = ProcessStatus::Stopping;
                 kill_group(job.pid);
             }
@@ -752,16 +997,55 @@ impl Supervisor {
 /// SIGTERM the job's process group, then SIGKILL it after `grace` if it is
 /// still running.
 fn terminate(job: Arc<Job>, grace: Duration) {
-    if job.reaped.load(Ordering::SeqCst) {
-        return;
+    {
+        let state = locked(&job.state);
+        if state.reaped {
+            return;
+        }
+        terminate_group(job.pid);
     }
-    terminate_group(job.pid);
     tokio::spawn(async move {
-        tokio::time::sleep(grace).await;
-        if job.status().is_active() && !job.reaped.load(Ordering::SeqCst) {
+        let mut rx = job.done_tx.subscribe();
+        if tokio::time::timeout(grace, rx.wait_for(|done| *done))
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        let state = locked(&job.state);
+        if state.status.is_active() && !state.reaped {
             kill_group(job.pid);
         }
     });
+}
+
+/// Best-effort verification that `pid` is still the same process recorded at
+/// `recorded_start` (avoiding PID-reuse kills during orphan recovery).
+fn process_start_matches(pid: u32, recorded_start: DateTime<Utc>) -> bool {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // `ps -o lstart=` format under LC_ALL=C and TZ=UTC: "Mon Dec 28 15:37:32 2026"
+    let Ok(naive) = chrono::NaiveDateTime::parse_from_str(trimmed, "%a %b %e %H:%M:%S %Y") else {
+        return false;
+    };
+    let ps_utc = naive.and_utc();
+    // Exact UTC match within 10 s tolerance; never signal a process started well
+    // after or before the recorded start timestamp.
+    (ps_utc - recorded_start).num_seconds().abs() <= 10
 }
 
 struct Files {
@@ -777,6 +1061,22 @@ async fn supervise(
     stderr: Option<tokio::process::ChildStderr>,
     files: Files,
 ) {
+    // Persist `{pid, pgid, started_at, command}` off the Tokio worker thread
+    // and retain the updated record so `finish()` preserves those fields.
+    let mut history = job.history.clone();
+    if let Some(mut record) = history.take() {
+        let pid = job.pid;
+        let started = job.started_at;
+        let updated = tokio::task::spawn_blocking(move || {
+            let _ = record.record_spawn(pid, pid, started);
+            record
+        })
+        .await;
+        if let Ok(rec) = updated {
+            history = Some(rec);
+        }
+    }
+
     let out_task = stdout.map(|s| tokio::spawn(read_stream(job.clone(), s, Stream::Stdout)));
     let err_task = stderr.map(|s| tokio::spawn(read_stream(job.clone(), s, Stream::Stderr)));
     let tail_done = Arc::new(AtomicBool::new(false));
@@ -787,24 +1087,31 @@ async fn supervise(
         .collect();
 
     let exit = child.wait().await;
-    // Mark leader as reaped immediately so delayed SIGKILL / kill_all_now()
-    // cannot signal a recycled PID while we drain pipes and tail files.
-    job.reaped.store(true, Ordering::SeqCst);
+    // Mark leader as reaped immediately under the same mutex used by signaling
+    // paths so delayed SIGKILL / kill_all_now() cannot signal a recycled PID.
+    {
+        let mut state = locked(&job.state);
+        state.reaped = true;
+    }
 
-    // The pipes close when every process holding them is gone. A helper that
-    // outlived the job keeps them open, so the wait for them is bounded, and
-    // what is left of the group is killed.
-    let mut leftovers = false;
-    for task in [out_task, err_task].into_iter().flatten() {
+    // Drain stdout and stderr concurrently so one stalled pipe does not consume
+    // the entire grace budget before the other stream is checked.
+    async fn drain_one(task: Option<tokio::task::JoinHandle<()>>) -> bool {
+        let Some(task) = task else {
+            return false;
+        };
         let abort = task.abort_handle();
         if tokio::time::timeout(DRAIN_GRACE, task).await.is_err() {
             abort.abort();
-            leftovers = true;
+            true
+        } else {
+            false
         }
     }
-    if leftovers {
-        kill_group_only(job.pid);
-    }
+    let (_out_leftover, _err_leftover) = tokio::join!(drain_one(out_task), drain_one(err_task));
+    // Always clean up any surviving process-group members once the leader exits.
+    kill_group_only(job.pid);
+
     tail_done.store(true, Ordering::SeqCst);
     for task in tail_tasks {
         let _ = task.await;
@@ -834,7 +1141,7 @@ async fn supervise(
     };
     let finished_at = Utc::now();
     let mut history_write_failed = false;
-    if let Some(record) = job.history.clone() {
+    if let Some(record) = history {
         let outcome = status.clone();
         history_write_failed = !matches!(
             tokio::task::spawn_blocking(move || record.finish(&outcome, finished_at)).await,
@@ -847,6 +1154,7 @@ async fn supervise(
         state.status = status.clone();
         state.finished_at = Some(finished_at);
     }
+    let _ = job.done_tx.send(true);
     job.emit(EventKind::Exited(status));
 }
 
@@ -879,9 +1187,18 @@ async fn read_stream<R: tokio::io::AsyncRead + Unpin>(job: Arc<Job>, mut stream:
         }
         lines.feed(&chunk[..n], |line| job.line(which, &line));
     }
-    let rest = filter.finish();
-    if !rest.is_empty() {
-        job.emit(EventKind::Delta(rest));
+    if job.deltas && which == Stream::Stdout {
+        let tail_utf8 = text.finish();
+        if !tail_utf8.is_empty() {
+            let delta = filter.push(tail_utf8);
+            if !delta.is_empty() {
+                job.emit(EventKind::Delta(delta));
+            }
+        }
+        let rest = filter.finish();
+        if !rest.is_empty() {
+            job.emit(EventKind::Delta(rest));
+        }
     }
     lines.finish(|line| job.line(which, &line));
 }

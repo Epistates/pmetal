@@ -65,11 +65,8 @@ async fn a_peer_without_the_secret_is_rejected_and_the_acceptor_carries_on() {
         world_size: 2,
         digest: [3; 32],
     };
-    let params = |security: LinkSecurity, rank, peer_rank| LinkParams {
-        security,
-        channel: Channel::Ring,
-        membership: membership(rank),
-        peer_rank,
+    let params = |security: LinkSecurity, rank, peer_rank| {
+        LinkParams::new(security, Channel::Ring, membership(rank), peer_rank)
     };
     let accept_params = params(LinkSecurity::Authenticated(secret.clone()), 1, 0);
     let acceptor =
@@ -109,15 +106,17 @@ async fn disagreeing_ring_membership_fails_the_handshake_with_the_reason() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let security = fresh_security();
-    let params = |rank, peer_rank, digest| LinkParams {
-        security: security.clone(),
-        channel: Channel::Ring,
-        membership: RingMembership {
-            rank,
-            world_size: 2,
-            digest,
-        },
-        peer_rank,
+    let params = |rank, peer_rank, digest| {
+        LinkParams::new(
+            security.clone(),
+            Channel::Ring,
+            RingMembership {
+                rank,
+                world_size: 2,
+                digest,
+            },
+            peer_rank,
+        )
     };
     let accept_params = params(1, 0, [2; 32]);
     let acceptor =
@@ -143,15 +142,17 @@ async fn a_peer_that_is_the_wrong_rank_is_refused() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let security = fresh_security();
-    let params = |rank, peer_rank| LinkParams {
-        security: security.clone(),
-        channel: Channel::Ring,
-        membership: RingMembership {
-            rank,
-            world_size: 3,
-            digest: [5; 32],
-        },
-        peer_rank,
+    let params = |rank, peer_rank| {
+        LinkParams::new(
+            security.clone(),
+            Channel::Ring,
+            RingMembership {
+                rank,
+                world_size: 3,
+                digest: [5; 32],
+            },
+            peer_rank,
+        )
     };
     // The acceptor (rank 1) expects rank 0 but the dialer claims to be rank 2.
     let accept_params = params(1, 0);
@@ -178,15 +179,17 @@ async fn a_channel_mismatch_is_refused() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let security = fresh_security();
-    let params = |channel| LinkParams {
-        security: security.clone(),
-        channel,
-        membership: RingMembership {
-            rank: 0,
-            world_size: 1,
-            digest: [0; 32],
-        },
-        peer_rank: 0,
+    let params = |channel| {
+        LinkParams::new(
+            security.clone(),
+            channel,
+            RingMembership {
+                rank: 0,
+                world_size: 1,
+                digest: [0; 32],
+            },
+            0,
+        )
     };
     let accept_params = params(Channel::Activations);
     let acceptor =
@@ -234,11 +237,8 @@ async fn attack(attack: Attack, messages: &[Vec<u8>]) -> Vec<Result<Vec<u8>, Str
         world_size: 2,
         digest: [9; 32],
     };
-    let params = |rank, peer_rank| LinkParams {
-        security: security.clone(),
-        channel: Channel::Ring,
-        membership: membership(rank),
-        peer_rank,
+    let params = |rank, peer_rank| {
+        LinkParams::new(security.clone(), Channel::Ring, membership(rank), peer_rank)
     };
 
     let server_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -263,14 +263,17 @@ async fn attack(attack: Attack, messages: &[Vec<u8>]) -> Vec<Result<Vec<u8>, Str
         tokio::spawn(async move {
             let _ = tokio::io::copy(&mut server_r, &mut client_w).await;
         });
-        // The handshake message goes through at once (the server's reply is
-        // what lets the dialer start sending); only the data is held back.
-        let mut len = [0u8; 2];
-        client_r.read_exact(&mut len).await.unwrap();
-        let mut handshake = len.to_vec();
-        handshake.resize(2 + u16::from_le_bytes(len) as usize, 0);
-        client_r.read_exact(&mut handshake[2..]).await.unwrap();
-        server_w.write_all(&handshake).await.unwrap();
+        // Both handshake messages (Noise NNpsk0 msg1 + encrypted RankAuth frame)
+        // go through at once (the server's reply is what lets the dialer start
+        // sending data); only the data frames are held back.
+        for _ in 0..2 {
+            let mut len = [0u8; 2];
+            client_r.read_exact(&mut len).await.unwrap();
+            let mut handshake = len.to_vec();
+            handshake.resize(2 + u16::from_le_bytes(len) as usize, 0);
+            client_r.read_exact(&mut handshake[2..]).await.unwrap();
+            server_w.write_all(&handshake).await.unwrap();
+        }
         let mut recorded = Vec::new();
         client_r.read_to_end(&mut recorded).await.unwrap();
         let mut frames = split_frames(&recorded);
@@ -438,15 +441,17 @@ async fn connect_falls_back_when_first_fabric_unreachable() {
     let endpoints = vec![unreachable, working_addr];
 
     let security = fresh_security();
-    let params = |rank, peer_rank| LinkParams {
-        security: security.clone(),
-        channel: Channel::Ring,
-        membership: RingMembership {
-            rank,
-            world_size: 2,
-            digest: [1; 32],
-        },
-        peer_rank,
+    let params = |rank, peer_rank| {
+        LinkParams::new(
+            security.clone(),
+            Channel::Ring,
+            RingMembership {
+                rank,
+                world_size: 2,
+                digest: [1; 32],
+            },
+            peer_rank,
+        )
     };
     let accept_params = params(1, 0);
     let accepting =

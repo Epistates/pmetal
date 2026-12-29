@@ -107,13 +107,19 @@ fn load_image(item: &Value, sources: MediaSources, at: &str) -> Result<RgbImage,
             "{at}: an image must be a string (base64, a data URI, or a file path)"
         ))
     })?;
-    if sources == MediaSources::InlineOnly && std::path::Path::new(source).is_file() {
-        return Err(DecisionError::Request(format!(
-            "{at}: local file paths are not read here; send the image as base64"
-        )));
+    match sources {
+        MediaSources::InlineOnly => qwen_vl_processing::decode_image_base64_or_data_uri(source)
+            .map_err(|e| DecisionError::Request(format!("{at}: {e}"))),
+        MediaSources::AllowPaths => {
+            if std::path::Path::new(source).is_file() {
+                qwen_vl_processing::load_image_file(std::path::Path::new(source))
+                    .map_err(|e| DecisionError::Request(format!("{at}: {e}")))
+            } else {
+                qwen_vl_processing::decode_image_base64_or_data_uri(source)
+                    .map_err(|e| DecisionError::Request(format!("{at}: {e}")))
+            }
+        }
     }
-    qwen_vl_processing::load_image_source(source)
-        .map_err(|e| DecisionError::Request(format!("{at}: {e}")))
 }
 
 fn load_video(item: &Value, sources: MediaSources, at: &str) -> Result<VideoFrames, DecisionError> {

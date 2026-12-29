@@ -19,10 +19,10 @@ browse its tools or use ⌘K to find a page or local model.
 | **Dashboard** | Models on this Mac, what is running, the device |
 | **Jobs** | Every job since the app was opened, with progress, output and the result |
 | **Train** | Fine-tune (LoRA, QLoRA, full), GRPO, RLKD, preference tuning, distillation, embedding training, pretraining, Voice (`train-tts`), Transcription (`train-asr`) |
-| **Run** | Chat, the OpenAI/Anthropic/Ollama-compatible server, DFlash decoding, Speak (`speak`), Transcribe (`transcribe`), Upscale (`upscale`) |
+| **Run** | Chat, the OpenAI/Anthropic/Ollama-compatible server, DFlash decoding, Image (`image`, FLUX.1), Video (`video`, Wan2.1/2.2 & LTX-Video), Compose (`compose`, ACE-Music), Speak (`speak`), Transcribe (`transcribe`), Upscale (`upscale`) |
 | **Models**, **Datasets** | What is on this Mac, search and download from the Hub, fit estimates |
-| **Tools** | Merge, fuse an adapter, quantize, importance matrix (`imatrix`), write an Ollama Modelfile, pack experts |
-| **Measure** | Perplexity, training throughput, a real workload |
+| **Tools** | Merge, fuse an adapter, quantize, importance matrix (`imatrix`), write an Ollama Modelfile, pack experts, verify checkpoint (`verify`), upload to Hub (`upload`) |
+| **Measure** | Perplexity, training throughput, corpus (`bench_corpus`), decode speed (`bench_gen`), GDN kernel (`bench_gdn`), real workload |
 | **Advanced** | MTP and draft training, diffusion LoRA, tokenize, vocode, decide |
 | **Infrastructure** | Cluster topology, placement, node startup, native plugins and MCP servers |
 | **Settings** | Theme, Hugging Face token (Keychain), model folders |
@@ -75,14 +75,14 @@ bun tauri build
 ```text
 pmetal-gui/
 ├── src/                    # Svelte frontend
-│   ├── routes/             # Dashboard, Jobs, Models, Datasets, Chat (/inference), Settings, /run/<job>
-│   ├── lib/                # api.ts (the command contract), stores, forms, nav, components
+│   ├── routes/             # Dashboard, Jobs, Models, Datasets, Chat (/inference), Serve, Cluster, Plugins, Settings, /run/<job>
+│   ├── lib/                # api.ts (command contract), stores, forms, nav, components (incl. chat/, WorkflowWizard, MemoryTelemetry)
 │   │   └── specs.generated.ts  # field names of every job, generated from the specs
 │   └── app.html
 ├── src-tauri/              # Rust backend (its own Cargo workspace)
 │   ├── src/
 │   │   ├── lib.rs          # Builder, start-up, orderly exit
-│   │   ├── commands.rs     # Tauri commands, thin wrappers (including run_sandboxed_tool)
+│   │   ├── commands/       # Tauri command modules (chat, downloads, jobs, models, ops, system, tests)
 │   │   ├── error.rs        # Typed GUI error responses
 │   │   ├── state.rs        # AppState: settings, token, models, jobs, downloads
 │   │   ├── jobs/           # kinds (spec to LaunchPlan), JobHub over the supervisor
@@ -94,8 +94,9 @@ pmetal-gui/
 │   │   ├── secrets.rs      # the Hugging Face token, in the Keychain
 │   │   ├── settings.rs     # the settings file
 │   │   ├── paths.rs        # which locations a job may write to
+│   │   ├── path_guard.rs   # pure-std APFS case-insensitive & symlink-aware protected path guard
 │   │   ├── logging.rs      # the app's log file, and what a crash leaves behind
-│   │   └── inference.rs    # chat: `pmetal infer --messages-file`, run by a supervisor of its own
+│   │   └── inference.rs    # warm loopback `pmetal serve` chat + one-shot `infer` fallback for media
 │   ├── build.rs            # declares the commands, so capabilities can name them
 │   ├── capabilities/       # what the window may call
 │   └── tauri.conf.json     # CSP and window
@@ -132,14 +133,14 @@ before using speech. The workspace debug CLI finds the staged worker under `targ
 
 ### Chat
 
-A reply is `pmetal infer --messages-file`, run by the supervisor like every other job: the
-conversation (the system message first, then the turns) is written to a private file that goes when
-the reply ends, and the command answers it. What it prints is read as it arrives: the reasoning of a
-thinking model streams apart from the answer, and the statistics come from the command's own
-footer. Stop sends the command the signal that ends a generation after the token in flight, and the
-text so far is kept. Nothing in the app loads a model or samples a token, so a chat answers exactly
-as `pmetal infer` does with the same settings. Chats run under a supervisor of their own, so a reply
-is not listed as a job, takes none of the jobs' slots and is not stopped with them.
+By default, Chat runs against a **persistent warm supervised `pmetal serve` process**
+bound to loopback with an ephemeral bearer token, keeping weights and KV prefix cache
+loaded across turns (restarting automatically when model or load settings change; Stop
+drops the active SSE stream while keeping the model warm). Turns with local image or
+video frame directories fall back transparently to one-shot `pmetal infer --messages-file`.
+Chats use modular components (`ChatHeaderBar`, `ChatMessageList`, `ChatComposer`,
+`ChatParamsPanel`) with TTFT/tok/s metrics and parsed tool calls, under a supervisor
+separate from background jobs.
 
 ### Security
 
@@ -147,10 +148,16 @@ is not listed as a job, takes none of the jobs' slots and is not stopped with th
   never sent to the window after it is entered, never logged, and given to jobs through their
   environment (`HF_TOKEN`), not their arguments. A token an earlier version wrote to the settings
   file is moved to the Keychain at first start.
-- Each `#[tauri::command]` in `src/commands.rs` is parsed by `build.rs` into the generated permissions, and the window's capability allows it by name. The window has no file system, shell, opener or updater access; folders are chosen through backend commands (with `run_sandboxed_tool` executing tools under Seatbelt confinement). Tests (`src-tauri/src/tests.rs`) tie the capability file, the handler list, the CSP and the updater state to the code.
+- Each `#[tauri::command]` under `src/commands/` is parsed by `build.rs` into generated permissions,
+  and the window's capability allows it by name. The window has no file system, shell, opener, or
+  updater access; `run_sandboxed_tool` executes tools under Seatbelt confinement and requires a
+  single-use backend approval token (`ToolApprovals` / `ParsedToolCall::approval_token` bound to
+  `(tool, arguments)`). Tests (`src-tauri/src/tests.rs`) tie capabilities, handlers, CSP, and
+  updater state to the code.
 - The CSP is `default-src 'none'`, scripts from the app only, connections to the app's IPC only.
-- Paths are checked in the backend: outputs cannot climb out with `..` or name a system folder,
-  and deleting a model is limited to the folders the app manages.
+- Paths are checked by `path_guard.rs` (APFS case-insensitive + symlink-aware blocking of system
+  folders and private dotfiles like `~/.ssh`, `~/.aws`); outputs cannot climb out with `..`, and
+  deleting a model is limited to folders the app manages.
 
 ### Updates
 

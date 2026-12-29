@@ -99,11 +99,11 @@ struct ThinkingBudgetProcessor {
 
 impl LogitsProcessor for ThinkingBudgetProcessor {
     fn process(&mut self, logits_2d: &InlineArray) -> InlineArray {
-        let logits = logits_2d.as_dtype(Dtype::Float32.as_i32());
         if self.done || !self.splitter.in_reasoning() || self.reasoning_tokens < self.budget_tokens
         {
-            return logits;
+            return logits_2d.clone();
         }
+        let logits = logits_2d.as_dtype(Dtype::Float32.as_i32());
         let width = logits.dim(-1).max(0) as usize;
         let forced: Vec<u32> = match self.active_close {
             Some(tok) if (tok as usize) < width => vec![tok],
@@ -174,7 +174,7 @@ impl LogitsProcessor for ThinkingBudgetProcessor {
     }
 
     fn needs_host_tokens(&self) -> bool {
-        true
+        !self.done
     }
 
     fn fork(&self) -> Box<dyn LogitsProcessor> {

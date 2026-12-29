@@ -175,3 +175,25 @@ async fn every_parameter_is_documented_and_every_required_one_is_listed() {
         assert!(!cli.example_invocations(&h.dir).is_empty());
     }
 }
+
+#[tokio::test]
+async fn ollama_omitted_output_defaults_are_checked_against_roots() {
+    let h = Harness::with_cwd_outside_the_roots(r#"for a in "$@"; do printf '%s\n' "$a"; done"#);
+    for (tool, args) in [
+        ("ollama_create", json!({"name": "m", "base": "llama3"})),
+        ("ollama_modelfile", json!({"base": "llama3"})),
+    ] {
+        let err = h.call_err(tool, args).await;
+        assert!(
+            err.contains("output") && err.contains("outside the directories"),
+            "{tool}: {err}"
+        );
+    }
+
+    let ok_h = harness();
+    let got = argv(&ok_h, "ollama_modelfile", json!({"base": "llama3"})).await;
+    assert!(
+        got.contains(&format!("--output={}", ok_h.path("Modelfile"))),
+        "{got:?}"
+    );
+}

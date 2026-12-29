@@ -83,7 +83,9 @@ fn normalize_kohya_key(raw: &str) -> String {
     {
         // Convert underscore-delimited Kohya names (including FLUX double/single
         // blocks and Kandinsky/Diffusers blocks) to dotted Diffusers paths.
-        return rest
+        // Map `_txt_attn_` to its distinct Diffusers `add_*` / `to_add_out` names
+        // BEFORE `_img_attn_` so text and image attention adapters never collide.
+        let mapped = rest
             .replace("visual_transformer_blocks_", "visual_transformer_blocks.")
             .replace("single_transformer_blocks_", "single_transformer_blocks.")
             .replace("transformer_blocks_", "transformer_blocks.")
@@ -91,8 +93,23 @@ fn normalize_kohya_key(raw: &str) -> String {
             .replace("single_blocks_", "single_transformer_blocks.")
             .replace("_self_attention_", ".self_attention.")
             .replace("_feed_forward_", ".feed_forward.")
+            .replace("_txt_attn_add_q_proj", ".attn.add_q_proj")
+            .replace("_txt_attn_add_k_proj", ".attn.add_k_proj")
+            .replace("_txt_attn_add_v_proj", ".attn.add_v_proj")
+            .replace("_txt_attn_to_add_out", ".attn.to_add_out")
+            .replace("_txt_attn_to_out.0", ".attn.to_add_out")
+            .replace("_txt_attn_to_out_0", ".attn.to_add_out")
+            .replace("_txt_attn_to_q", ".attn.add_q_proj")
+            .replace("_txt_attn_to_k", ".attn.add_k_proj")
+            .replace("_txt_attn_to_v", ".attn.add_v_proj")
+            .replace("_txt_attn_q_proj", ".attn.add_q_proj")
+            .replace("_txt_attn_k_proj", ".attn.add_k_proj")
+            .replace("_txt_attn_v_proj", ".attn.add_v_proj")
+            .replace("_txt_attn_proj", ".attn.to_add_out")
+            .replace("_txt_attn_", ".attn.add_")
+            .replace("_img_attn_to_out_0", ".attn.to_out.0")
+            .replace("_img_attn_proj", ".attn.to_out.0")
             .replace("_img_attn_", ".attn.")
-            .replace("_txt_attn_", ".attn.")
             .replace("_img_mlp_", ".ff.")
             .replace("_txt_mlp_", ".ff_context.")
             .replace("_attn_", ".attn.")
@@ -100,6 +117,7 @@ fn normalize_kohya_key(raw: &str) -> String {
             .replace("_linear1", ".linear1")
             .replace("_linear2", ".linear2")
             .replace("_modulation_lin", ".norm.linear");
+        return mapped;
     }
     s.to_string()
 }
@@ -335,5 +353,91 @@ mod tests {
         for (&got, &want) in w.as_slice::<f32>().iter().zip(expected.iter()) {
             assert!((got - want).abs() < 1e-5, "got={got}, want={want}");
         }
+    }
+
+    #[test]
+    fn kohya_flux_txt_and_img_attn_keys_do_not_collide() {
+        assert_eq!(
+            normalize_kohya_key("lora_unet_double_blocks_0_img_attn_to_q"),
+            "transformer_blocks.0.attn.to_q"
+        );
+        assert_eq!(
+            normalize_kohya_key("lora_unet_double_blocks_0_txt_attn_to_q"),
+            "transformer_blocks.0.attn.add_q_proj"
+        );
+        assert_eq!(
+            normalize_kohya_key("lora_unet_double_blocks_0_txt_attn_to_k"),
+            "transformer_blocks.0.attn.add_k_proj"
+        );
+        assert_eq!(
+            normalize_kohya_key("lora_unet_double_blocks_0_txt_attn_to_v"),
+            "transformer_blocks.0.attn.add_v_proj"
+        );
+        assert_eq!(
+            normalize_kohya_key("lora_unet_double_blocks_0_txt_attn_to_out_0"),
+            "transformer_blocks.0.attn.to_add_out"
+        );
+        assert_eq!(
+            normalize_kohya_key("lora_unet_double_blocks_0_txt_attn_proj"),
+            "transformer_blocks.0.attn.to_add_out"
+        );
+        assert_eq!(
+            normalize_kohya_key("lora_unet_double_blocks_0_txt_attn_add_q_proj"),
+            "transformer_blocks.0.attn.add_q_proj"
+        );
+        assert_eq!(
+            normalize_kohya_key("lora_unet_double_blocks_0_img_attn_to_out_0"),
+            "transformer_blocks.0.attn.to_out.0"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lora_path = tmp.path().join("flux_dual.safetensors");
+        let a_img = InlineArray::from_f32_slice(&[1.0, 0.0, 0.0, 1.0], &[2, 2]);
+        let b_img = InlineArray::from_f32_slice(&[2.0, 0.0, 0.0, 2.0], &[2, 2]);
+        let a_txt = InlineArray::from_f32_slice(&[1.0, 0.0, 0.0, 1.0], &[2, 2]);
+        let b_txt = InlineArray::from_f32_slice(&[-3.0, 0.0, 0.0, -3.0], &[2, 2]);
+        let refs = [
+            (
+                "lora_unet_double_blocks_0_img_attn_to_q.lora_down.weight",
+                &a_img,
+            ),
+            (
+                "lora_unet_double_blocks_0_img_attn_to_q.lora_up.weight",
+                &b_img,
+            ),
+            (
+                "lora_unet_double_blocks_0_txt_attn_to_q.lora_down.weight",
+                &a_txt,
+            ),
+            (
+                "lora_unet_double_blocks_0_txt_attn_to_q.lora_up.weight",
+                &b_txt,
+            ),
+        ];
+        InlineArray::save_safetensors(lora_path.to_str().unwrap(), &refs).unwrap();
+
+        let lora = DiffusionLora::from_file(&lora_path, 1.0).unwrap();
+        assert_eq!(lora.len(), 2, "img_attn and txt_attn must not collide");
+
+        let mut base = HashMap::new();
+        base.insert(
+            "transformer_blocks.0.attn.to_q.weight".to_string(),
+            Array::zeros_f32(&[2, 2]),
+        );
+        base.insert(
+            "transformer_blocks.0.attn.add_q_proj.weight".to_string(),
+            Array::zeros_f32(&[2, 2]),
+        );
+        let applied = lora.apply_to_tensors(&mut base).unwrap();
+        assert_eq!(applied, 2);
+
+        let img_w = base.get("transformer_blocks.0.attn.to_q.weight").unwrap();
+        let txt_w = base
+            .get("transformer_blocks.0.attn.add_q_proj.weight")
+            .unwrap();
+        img_w.eval();
+        txt_w.eval();
+        assert_eq!(img_w.as_slice::<f32>(), &[2.0, 0.0, 0.0, 2.0]);
+        assert_eq!(txt_w.as_slice::<f32>(), &[-3.0, 0.0, 0.0, -3.0]);
     }
 }

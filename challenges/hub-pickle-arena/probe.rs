@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::hint::black_box;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::Relaxed};
 
-#[path = "../../crates/pmetal-hub/src/torch/pickle.rs"]
+pub use pmetal_core::{PMetalError, Result};
+
+#[path = "../../crates/pmetal-core/src/torch/pickle.rs"]
 mod pickle;
 use pickle::{Obj, PickleDoc, TorchDtype, load};
 

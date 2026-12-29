@@ -100,17 +100,18 @@ static const char* TURBOQUANT_ATTENTION_PARTIALS_SOURCE = R"(
     threadgroup float lds_cbk[1u << kBk];
     threadgroup float lds_cbv[1u << kBv];
 
-    const int n_cold = params[0];
-    const int n_sink = params[1];
+    const int n_cold_default = params[0];
+    const int n_sink_default = params[1];
     const int ring_cap = params[2];
-    const int ring_start = params[3];
-    const int ring_len = params[4];
+    const int ring_start_default = params[3];
+    const int ring_len_default = params[4];
     const int tokens_per_block = params[5];
     const int blocks_cold = params[6];
     const float qscale = as_type<float>(params[7]);
     const uint cap_cold = (uint)params[8];
     const uint cap_dense = (uint)params[9];
     const uint n_blocks = (uint)params[10];
+    const bool has_batch_meta = params[15] != 0;
 
     const uint blk = threadgroup_position_in_grid.x;
     const uint kv = threadgroup_position_in_grid.y;
@@ -119,10 +120,17 @@ static const char* TURBOQUANT_ATTENTION_PARTIALS_SOURCE = R"(
     const uint hk = kv % kHkv;
     const uint r0 = batch * (kHkv * kG) + hk * kG;
 
+    const int n_cold = has_batch_meta ? batch_meta[(ulong)batch * 6u + 0u] : n_cold_default;
+    const int n_sink = has_batch_meta ? batch_meta[(ulong)batch * 6u + 1u] : n_sink_default;
+    const int ring_start = has_batch_meta ? batch_meta[(ulong)batch * 6u + 2u] : ring_start_default;
+    const int ring_len = has_batch_meta ? batch_meta[(ulong)batch * 6u + 3u] : ring_len_default;
+    const int cold_first = has_batch_meta ? batch_meta[(ulong)batch * 6u + 4u] : params[12];
+    const int dense_first = has_batch_meta ? batch_meta[(ulong)batch * 6u + 5u] : params[13];
+
     const bool cold = (int)blk < blocks_cold;
     const int n_dense = n_sink + ring_len;
     const int seg_blk = cold ? (int)blk : (int)blk - blocks_cold;
-    const int t_begin = (cold ? params[12] : params[13]) + seg_blk * tokens_per_block;
+    const int t_begin = (cold ? cold_first : dense_first) + seg_blk * tokens_per_block;
     const int t_end = min(t_begin + tokens_per_block, cold ? n_cold : n_dense);
 
     if (cold) {
@@ -170,6 +178,23 @@ static const char* TURBOQUANT_ATTENTION_PARTIALS_SOURCE = R"(
         for (uint g = 0u; g < kG; ++g) {
             row_shift[r0 + g] = shift[g];
         }
+    }
+
+    if (t_begin >= t_end) {
+        for (uint g = 0u; g < kG; ++g) {
+            const ulong cell = (ulong)(r0 + g) * n_blocks + blk;
+            if (lane == 0u) {
+                part_m[cell] = -INFINITY;
+                part_l[cell] = 0.0f;
+            }
+            for (uint i = 0u; i < kVpl; ++i) {
+                const uint d = lane * kVpl + i;
+                if (d < kDv) {
+                    part_acc[cell * kDv + d] = 0.0f;
+                }
+            }
+        }
+        return;
     }
 
     float m[kG];
@@ -440,7 +465,7 @@ static mlx::core::fast::CustomKernelFunction& get_attention_partials_kernel(cons
         it = kernels->emplace(tag, mlx::core::fast::metal_kernel(
             "turboquant_attention_partials_" + tag,
             {"q", "q_rot", "k_packed", "k_scale", "v_packed", "v_scale",
-             "cb_k", "cb_v", "dense_k", "dense_v", "params", "center"},
+             "cb_k", "cb_v", "dense_k", "dense_v", "params", "center", "batch_meta"},
             {"part_acc", "part_m", "part_l", "row_shift"},
             TURBOQUANT_ATTENTION_PARTIALS_SOURCE,
             "",
@@ -508,11 +533,11 @@ static const char* TURBOQUANT_MIXED_ATTENTION_PARTIALS_SOURCE = R"(
     threadgroup float lds_cbv_out[1u << kBvOut];
     threadgroup float lds_cbv_reg[1u << kBvReg];
 
-    const int n_cold = params[0];
-    const int n_sink = params[1];
+    const int n_cold_default = params[0];
+    const int n_sink_default = params[1];
     const int ring_cap = params[2];
-    const int ring_start = params[3];
-    const int ring_len = params[4];
+    const int ring_start_default = params[3];
+    const int ring_len_default = params[4];
     const int tokens_per_block = params[5];
     const int blocks_cold = params[6];
     const float qscale = as_type<float>(params[7]);
@@ -520,6 +545,7 @@ static const char* TURBOQUANT_MIXED_ATTENTION_PARTIALS_SOURCE = R"(
     const uint cap_dense = (uint)params[9];
     const uint n_blocks = (uint)params[10];
     const uint cap_cold_reg = (uint)params[15];
+    const bool has_batch_meta = params[16] != 0;
 
     const uint blk = threadgroup_position_in_grid.x;
     const uint kv = threadgroup_position_in_grid.y;
@@ -528,10 +554,17 @@ static const char* TURBOQUANT_MIXED_ATTENTION_PARTIALS_SOURCE = R"(
     const uint hk = kv % kHkv;
     const uint r0 = batch * (kHkv * kG) + hk * kG;
 
+    const int n_cold = has_batch_meta ? batch_meta[(ulong)batch * 6u + 0u] : n_cold_default;
+    const int n_sink = has_batch_meta ? batch_meta[(ulong)batch * 6u + 1u] : n_sink_default;
+    const int ring_start = has_batch_meta ? batch_meta[(ulong)batch * 6u + 2u] : ring_start_default;
+    const int ring_len = has_batch_meta ? batch_meta[(ulong)batch * 6u + 3u] : ring_len_default;
+    const int cold_first = has_batch_meta ? batch_meta[(ulong)batch * 6u + 4u] : params[12];
+    const int dense_first = has_batch_meta ? batch_meta[(ulong)batch * 6u + 5u] : params[13];
+
     const bool cold = (int)blk < blocks_cold;
     const int n_dense = n_sink + ring_len;
     const int seg_blk = cold ? (int)blk : (int)blk - blocks_cold;
-    const int t_begin = (cold ? params[12] : params[13]) + seg_blk * tokens_per_block;
+    const int t_begin = (cold ? cold_first : dense_first) + seg_blk * tokens_per_block;
     const int t_end = min(t_begin + tokens_per_block, cold ? n_cold : n_dense);
 
     if (cold) {
@@ -580,6 +613,23 @@ static const char* TURBOQUANT_MIXED_ATTENTION_PARTIALS_SOURCE = R"(
         }
     }
 
+    if (t_begin >= t_end) {
+        for (uint g = 0u; g < kG; ++g) {
+            const ulong cell = (ulong)(r0 + g) * n_blocks + blk;
+            if (lane == 0u) {
+                part_m[cell] = -INFINITY;
+                part_l[cell] = 0.0f;
+            }
+            for (uint i = 0u; i < kVpl; ++i) {
+                const uint d = lane * kVpl + i;
+                if (d < kDv) {
+                    part_acc[cell * kDv + d] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
     float m[kG];
     float l[kG];
     float acc[kG][kVpl];
@@ -615,19 +665,10 @@ static const char* TURBOQUANT_MIXED_ATTENTION_PARTIALS_SOURCE = R"(
 
                 // Outlier key channels [0 .. kDOut).
                 {
-                    const device uint* row = k_packed_out + tok_out * kWkOut;
+                    auto row = k_packed_out + tok_out * kWkOut;
                     uint wv[kWkOut];
-                    const device packed_uint4* row4 = (const device packed_uint4*)row;
                     #pragma clang loop unroll(full)
-                    for (uint w = 0u; w + 4u <= kWkOut; w += 4u) {
-                        const packed_uint4 v4 = row4[w / 4u];
-                        wv[w] = v4[0];
-                        wv[w + 1u] = v4[1];
-                        wv[w + 2u] = v4[2];
-                        wv[w + 3u] = v4[3];
-                    }
-                    #pragma clang loop unroll(full)
-                    for (uint w = (kWkOut / 4u) * 4u; w < kWkOut; ++w) {
+                    for (uint w = 0u; w < kWkOut; ++w) {
                         wv[w] = row[w];
                     }
                     #pragma clang loop unroll(full)
@@ -653,19 +694,10 @@ static const char* TURBOQUANT_MIXED_ATTENTION_PARTIALS_SOURCE = R"(
 
                 // Regular key channels [kDOut .. kD).
                 {
-                    const device uint* row = k_packed_reg + tok_reg * kWkReg;
+                    auto row = k_packed_reg + tok_reg * kWkReg;
                     uint wv[kWkReg];
-                    const device packed_uint4* row4 = (const device packed_uint4*)row;
                     #pragma clang loop unroll(full)
-                    for (uint w = 0u; w + 4u <= kWkReg; w += 4u) {
-                        const packed_uint4 v4 = row4[w / 4u];
-                        wv[w] = v4[0];
-                        wv[w + 1u] = v4[1];
-                        wv[w + 2u] = v4[2];
-                        wv[w + 3u] = v4[3];
-                    }
-                    #pragma clang loop unroll(full)
-                    for (uint w = (kWkReg / 4u) * 4u; w < kWkReg; ++w) {
+                    for (uint w = 0u; w < kWkReg; ++w) {
                         wv[w] = row[w];
                     }
                     #pragma clang loop unroll(full)
@@ -744,8 +776,8 @@ static const char* TURBOQUANT_MIXED_ATTENTION_PARTIALS_SOURCE = R"(
             if (cold) {
                 const ulong tok_out = (ulong)kv * cap_cold_out + (uint)tj;
                 const ulong tok_reg = (ulong)kv * cap_cold_reg + (uint)tj;
-                const device uint* vrow_out = v_packed_out + tok_out * kWvOut;
-                const device uint* vrow_reg = v_packed_reg + tok_reg * kWvReg;
+                auto vrow_out = v_packed_out + tok_out * kWvOut;
+                auto vrow_reg = v_packed_reg + tok_reg * kWvReg;
                 for (uint i = 0u; i < kVpl; ++i) {
                     const uint d = lane * kVpl + i;
                     if (d < kDvOut) {
@@ -908,7 +940,7 @@ static mlx::core::fast::CustomKernelFunction& get_mixed_attention_partials_kerne
              "k_packed_out", "k_scale_out", "k_packed_reg", "k_scale_reg",
              "v_packed_out", "v_scale_out", "v_packed_reg", "v_scale_reg",
              "cb_k_out", "cb_k_reg", "cb_v_out", "cb_v_reg",
-             "dense_k", "dense_v", "params", "center"},
+             "dense_k", "dense_v", "params", "center", "batch_meta"},
             {"part_acc", "part_m", "part_l", "row_shift"},
             TURBOQUANT_MIXED_ATTENTION_PARTIALS_SOURCE,
             "",
@@ -934,7 +966,7 @@ static mlx::core::fast::CustomKernelFunction& get_mixed_attention_merge_kernel()
 
 extern "C" {
 
-int mlx_inline_turboquant_attention_partials(
+int mlx_inline_turboquant_attention_partials_batched(
     mlx_inline_array*       out_acc,
     mlx_inline_array*       out_m,
     mlx_inline_array*       out_l,
@@ -951,6 +983,7 @@ int mlx_inline_turboquant_attention_partials(
     const mlx_inline_array* dense_v,
     const mlx_inline_array* params,
     const mlx_inline_array* center,
+    const mlx_inline_array* batch_meta,
     uint32_t                dim,
     uint32_t                value_dim,
     uint32_t                key_bits,
@@ -989,11 +1022,18 @@ int mlx_inline_turboquant_attention_partials(
         }
         const array& qa = as_arr(q);
         const array& da = as_arr(dense_k);
+        const array& pa = as_arr(params);
+        const array params_padded = pa.size() >= 16
+            ? pa
+            : concatenate({pa, zeros({16 - (int)pa.size()}, int32)}, 0);
+        const array meta = batch_meta != nullptr
+            ? as_arr(batch_meta)
+            : zeros({1, 6}, int32);
         const std::string tag = dtype_tag(qa.dtype()) + "_" + dtype_tag(da.dtype()) + "_" +
                                 dtype_tag(as_arr(dense_v).dtype());
         auto outputs = get_attention_partials_kernel(tag)(
             {qa, as_arr(q_rot), as_arr(k_packed), as_arr(k_scale), as_arr(v_packed), as_arr(v_scale),
-             as_arr(cb_k), as_arr(cb_v), da, as_arr(dense_v), as_arr(params), as_arr(center)},
+             as_arr(cb_k), as_arr(cb_v), da, as_arr(dense_v), params_padded, as_arr(center), meta},
             {{(int)n_rows, (int)n_blocks, (int)value_dim}, {(int)n_rows, (int)n_blocks},
              {(int)n_rows, (int)n_blocks}, {(int)n_rows}},
             {float32, float32, float32, float32},
@@ -1018,6 +1058,41 @@ int mlx_inline_turboquant_attention_partials(
     bridge_placeholder(out_l);
     bridge_placeholder(out_row_shift);
     return 1;
+}
+
+int mlx_inline_turboquant_attention_partials(
+    mlx_inline_array*       out_acc,
+    mlx_inline_array*       out_m,
+    mlx_inline_array*       out_l,
+    mlx_inline_array*       out_row_shift,
+    const mlx_inline_array* q,
+    const mlx_inline_array* q_rot,
+    const mlx_inline_array* k_packed,
+    const mlx_inline_array* k_scale,
+    const mlx_inline_array* v_packed,
+    const mlx_inline_array* v_scale,
+    const mlx_inline_array* cb_k,
+    const mlx_inline_array* cb_v,
+    const mlx_inline_array* dense_k,
+    const mlx_inline_array* dense_v,
+    const mlx_inline_array* params,
+    const mlx_inline_array* center,
+    uint32_t                dim,
+    uint32_t                value_dim,
+    uint32_t                key_bits,
+    uint32_t                value_bits,
+    uint32_t                kv_heads,
+    uint32_t                groups,
+    uint32_t                n_rows,
+    uint32_t                n_kv_rows,
+    uint32_t                n_blocks)
+{
+    return mlx_inline_turboquant_attention_partials_batched(
+        out_acc, out_m, out_l, out_row_shift,
+        q, q_rot, k_packed, k_scale, v_packed, v_scale,
+        cb_k, cb_v, dense_k, dense_v, params, center, nullptr,
+        dim, value_dim, key_bits, value_bits, kv_heads, groups,
+        n_rows, n_kv_rows, n_blocks);
 }
 
 int mlx_inline_turboquant_attention_merge(
@@ -1062,7 +1137,7 @@ int mlx_inline_turboquant_attention_merge(
     return 1;
 }
 
-int mlx_inline_turboquant_mixed_attention_partials(
+int mlx_inline_turboquant_mixed_attention_partials_batched(
     mlx_inline_array*       out_acc,
     mlx_inline_array*       out_m,
     mlx_inline_array*       out_l,
@@ -1085,6 +1160,7 @@ int mlx_inline_turboquant_mixed_attention_partials(
     const mlx_inline_array* dense_v,
     const mlx_inline_array* params,
     const mlx_inline_array* center,
+    const mlx_inline_array* batch_meta,
     uint32_t                dim_out,
     uint32_t                dim_reg,
     uint32_t                value_dim_out,
@@ -1131,6 +1207,13 @@ int mlx_inline_turboquant_mixed_attention_partials(
         }
         const array& qa = as_arr(q);
         const array& da = as_arr(dense_k);
+        const array& pa = as_arr(params);
+        const array params_padded = pa.size() >= 17
+            ? pa
+            : concatenate({pa, zeros({17 - (int)pa.size()}, int32)}, 0);
+        const array meta = batch_meta != nullptr
+            ? as_arr(batch_meta)
+            : zeros({1, 6}, int32);
         const std::string tag = dtype_tag(qa.dtype()) + "_" + dtype_tag(da.dtype()) + "_" +
                                 dtype_tag(as_arr(dense_v).dtype());
         auto outputs = get_mixed_attention_partials_kernel(tag)(
@@ -1138,7 +1221,7 @@ int mlx_inline_turboquant_mixed_attention_partials(
              as_arr(k_packed_out), as_arr(k_scale_out), as_arr(k_packed_reg), as_arr(k_scale_reg),
              as_arr(v_packed_out), as_arr(v_scale_out), as_arr(v_packed_reg), as_arr(v_scale_reg),
              as_arr(cb_k_out), as_arr(cb_k_reg), as_arr(cb_v_out), as_arr(cb_v_reg),
-             da, as_arr(dense_v), as_arr(params), as_arr(center)},
+             da, as_arr(dense_v), params_padded, as_arr(center), meta},
             {{(int)n_rows, (int)n_blocks, (int)value_dim}, {(int)n_rows, (int)n_blocks},
              {(int)n_rows, (int)n_blocks}, {(int)n_rows}},
             {float32, float32, float32, float32},
@@ -1166,6 +1249,55 @@ int mlx_inline_turboquant_mixed_attention_partials(
     bridge_placeholder(out_l);
     bridge_placeholder(out_row_shift);
     return 1;
+}
+
+int mlx_inline_turboquant_mixed_attention_partials(
+    mlx_inline_array*       out_acc,
+    mlx_inline_array*       out_m,
+    mlx_inline_array*       out_l,
+    mlx_inline_array*       out_row_shift,
+    const mlx_inline_array* q,
+    const mlx_inline_array* q_rot,
+    const mlx_inline_array* k_packed_out,
+    const mlx_inline_array* k_scale_out,
+    const mlx_inline_array* k_packed_reg,
+    const mlx_inline_array* k_scale_reg,
+    const mlx_inline_array* v_packed_out,
+    const mlx_inline_array* v_scale_out,
+    const mlx_inline_array* v_packed_reg,
+    const mlx_inline_array* v_scale_reg,
+    const mlx_inline_array* cb_k_out,
+    const mlx_inline_array* cb_k_reg,
+    const mlx_inline_array* cb_v_out,
+    const mlx_inline_array* cb_v_reg,
+    const mlx_inline_array* dense_k,
+    const mlx_inline_array* dense_v,
+    const mlx_inline_array* params,
+    const mlx_inline_array* center,
+    uint32_t                dim_out,
+    uint32_t                dim_reg,
+    uint32_t                value_dim_out,
+    uint32_t                value_dim_reg,
+    uint32_t                key_bits_out,
+    uint32_t                key_bits_reg,
+    uint32_t                value_bits_out,
+    uint32_t                value_bits_reg,
+    uint32_t                kv_heads,
+    uint32_t                groups,
+    uint32_t                n_rows,
+    uint32_t                n_kv_rows,
+    uint32_t                n_blocks)
+{
+    return mlx_inline_turboquant_mixed_attention_partials_batched(
+        out_acc, out_m, out_l, out_row_shift,
+        q, q_rot,
+        k_packed_out, k_scale_out, k_packed_reg, k_scale_reg,
+        v_packed_out, v_scale_out, v_packed_reg, v_scale_reg,
+        cb_k_out, cb_k_reg, cb_v_out, cb_v_reg,
+        dense_k, dense_v, params, center, nullptr,
+        dim_out, dim_reg, value_dim_out, value_dim_reg,
+        key_bits_out, key_bits_reg, value_bits_out, value_bits_reg,
+        kv_heads, groups, n_rows, n_kv_rows, n_blocks);
 }
 
 int mlx_inline_turboquant_mixed_attention_merge(

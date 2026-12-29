@@ -871,8 +871,28 @@ async fn tokio_main(
         #[cfg(feature = "experimental-plugins")]
         Commands::Plugin { action } => match action {
             PluginAction::New { name, output } => {
+                if name.is_empty()
+                    || name == "."
+                    || name == ".."
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    anyhow::bail!(
+                        "invalid plugin name '{name}': use only ASCII letters, digits, '-' or '_'"
+                    );
+                }
                 let parent = output.unwrap_or_else(|| PathBuf::from("."));
+                if parent.to_string_lossy().contains('\0') {
+                    anyhow::bail!("--output must not contain NUL bytes");
+                }
                 let dest = parent.join(&name);
+                if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+                    if meta.file_type().is_symlink() {
+                        anyhow::bail!("destination '{}' is a symlink", dest.display());
+                    }
+                    anyhow::bail!("destination '{}' already exists", dest.display());
+                }
                 pmetal_runtime::plugin_abi::scaffold_rust_plugin(&name, &dest)?;
                 println!(
                     "Scaffolded PMETAL_PLUGIN_ABI_V1 plugin crate at {}",

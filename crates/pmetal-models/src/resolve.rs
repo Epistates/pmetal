@@ -278,7 +278,10 @@ mod tests {
                 | ModelArchitecture::Lfm2Moe
                 | ModelArchitecture::Flint
                 | ModelArchitecture::MiniMaxM3
-                | ModelArchitecture::Step5 => {}
+                | ModelArchitecture::Step5
+                | ModelArchitecture::DeepSeekV4
+                | ModelArchitecture::KimiLinear
+                | ModelArchitecture::Mistral4 => {}
             }
         }
         let distinct: std::collections::HashSet<_> = ModelArchitecture::ALL
@@ -320,12 +323,8 @@ mod tests {
     #[test]
     fn a_name_containing_a_family_is_not_that_family() {
         for model_type in [
-            "qwen3_omni_moe",
             "qwen2_moe",
-            "mistral3",
             "mistral_custom",
-            "deepseek_v4",
-            "deepseek_v41",
             "gemma3n",
             "phi3_v",
             "llama_custom",
@@ -339,8 +338,6 @@ mod tests {
             );
         }
         for class in [
-            "Qwen3OmniMoeForConditionalGeneration",
-            "Mistral3ForConditionalGeneration",
             "LlavaLlamaForCausalLM",
             "MemTQwen3_5MoeForCausalLM",
             "Phi3VForCausalLM",
@@ -386,12 +383,11 @@ mod tests {
 
     #[test]
     fn a_refused_family_is_named_with_its_model_type_and_the_supported_list() {
-        let err =
-            ModelArchitecture::resolve("pixtral", &archs(&["PixtralForConditionalGeneration"]))
-                .expect_err("refused");
+        let err = ModelArchitecture::resolve("llava", &archs(&["LlavaForConditionalGeneration"]))
+            .expect_err("refused");
         let text = err.to_string();
-        assert!(text.contains("\"pixtral\""), "{text}");
-        assert!(text.contains("Pixtral"), "{text}");
+        assert!(text.contains("\"llava\""), "{text}");
+        assert!(text.contains("LLaVA"), "{text}");
         assert!(text.contains("not supported yet"), "{text}");
         assert!(text.contains("Supported families:"), "{text}");
         assert!(text.contains("Llama [llama]"), "{text}");
@@ -419,21 +415,33 @@ mod tests {
 
     #[test]
     fn the_model_type_decides_over_the_class_names() {
-        // Kimi K2 declares the DeepSeek-V3 class and is not DeepSeek-V3.
+        // Kimi K2 text routes to DeepSeek MLA+MoE trunk.
         let kimi = json!({"model_type": "kimi_k2", "architectures": ["DeepseekV3ForCausalLM"]});
-        let err = ModelArchitecture::resolve_config(&kimi).expect_err("refused");
-        assert_eq!(err.family, Some("Kimi K2 / K3"));
-        // A wrapper is its own type, not the tower inside it.
+        assert_eq!(
+            ModelArchitecture::resolve_config(&kimi).unwrap(),
+            ModelArchitecture::DeepSeek
+        );
+        // A wrapper routes to its top-level type (Kimi K2.5 -> DeepSeek with MoonViT).
         let wrapped = json!({
             "model_type": "kimi_k25",
             "architectures": ["KimiK25ForConditionalGeneration"],
             "text_config": {"model_type": "kimi_k2"},
         });
         assert_eq!(
-            ModelArchitecture::resolve_config(&wrapped)
+            ModelArchitecture::resolve_config(&wrapped).unwrap(),
+            ModelArchitecture::DeepSeek
+        );
+        // A refused wrapper is still declined by its top-level type.
+        let refused_wrapped = json!({
+            "model_type": "llava",
+            "architectures": ["LlavaForConditionalGeneration"],
+            "text_config": {"model_type": "llama"},
+        });
+        assert_eq!(
+            ModelArchitecture::resolve_config(&refused_wrapped)
                 .expect_err("refused")
                 .model_type,
-            "kimi_k25"
+            "llava"
         );
         // An unknown type with a class pmetal knows whole still resolves.
         let custom = json!({"model_type": "my_finetune", "architectures": ["LlamaForCausalLM"]});
@@ -485,7 +493,7 @@ mod tests {
     /// the same types.
     #[test]
     fn the_native_qwen35_engine_and_the_dispatcher_name_the_same_types() {
-        use pmetal_runtime::qwen3_native::family::is_qwen35_family;
+        use pmetal_native_models::qwen3_native::family::is_qwen35_family;
         for &(name, arch) in supported_model_types() {
             assert_eq!(
                 is_qwen35_family(name),

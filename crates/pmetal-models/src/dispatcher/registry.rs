@@ -329,6 +329,12 @@ define_dynamic_model! {
     MiniMaxM3(MiniMaxM3ForCausalLM) { moe_offload: true },
     /// StepFun Step-5-Preview GQA + sparse MoE + optional sliding window (`step5`).
     Step5(Step5ForCausalLM) { moe_offload: true },
+    /// DeepSeek-V4 / V4.1 Flash with mHC, Engram, sparse MLA / shared-KV MQA, and MoE.
+    DeepSeekV4(DeepSeekV4ForCausalLM) { moe_offload: true },
+    /// Kimi-Linear / Kimi-K3 / K3.1 hybrid KDA + MLA + MoE with optional BlockAttnRes and MoonViT.
+    KimiLinear(KimiLinearForCausalLM) { moe_offload: true },
+    /// Mistral 4 / Mistral Large 4 (MLA + DSA sparse indexer or GQA + MoE + optional Pixtral).
+    Mistral4(Mistral4ForCausalLM) { moe_offload: true },
 }
 
 impl std::fmt::Debug for DynamicModel {

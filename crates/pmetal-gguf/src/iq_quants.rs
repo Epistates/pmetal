@@ -37,8 +37,10 @@ pub use crate::iq_dequant::{IQ1S_DELTA, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 pub(crate) use crate::iq_dequant::{
     dequantize_block_iq1_m, dequantize_block_iq1_s, dequantize_block_iq2_s,
     dequantize_block_iq2_xs, dequantize_block_iq2_xxs, dequantize_block_iq3_s,
-    dequantize_block_iq3_xxs, dequantize_block_iq4_nl, dequantize_block_iq4_xs,
+    dequantize_block_iq3_xxs,
 };
+#[cfg(any(not(target_arch = "aarch64"), test))]
+pub(crate) use crate::iq_dequant::{dequantize_block_iq4_nl, dequantize_block_iq4_xs};
 
 /// Block size for IQ4_NL (32 elements per block, like Q4_0).
 pub const QK4_NL: usize = 32;

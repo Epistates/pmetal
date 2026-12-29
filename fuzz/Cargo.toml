@@ -14,10 +14,14 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+pmetal-core = { path = "../crates/pmetal-core", default-features = false }
 pmetal-data = { path = "../crates/pmetal-data", default-features = false }
 pmetal-gguf = { path = "../crates/pmetal-gguf" }
 pmetal-hub = { path = "../crates/pmetal-hub" }
 safetensors = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2"
 
 [[bin]]
 name = "gguf_reader"
@@ -50,8 +54,32 @@ test = false
 doc = false
 
 [[bin]]
+name = "safetensors_index"
+path = "fuzz_targets/safetensors_index.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "jinja_chat"
 path = "fuzz_targets/jinja_chat.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "serve_stream"
+path = "fuzz_targets/serve_stream.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "distributed_wire"
+path = "fuzz_targets/distributed_wire.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "tokenizer_parse"
+path = "fuzz_targets/tokenizer_parse.rs"
 test = false
 doc = false
 

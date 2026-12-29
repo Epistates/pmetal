@@ -13,12 +13,16 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use pmetal_supervisor::{
-    Error as SupervisorError, EventKind, Limits, ProcessStatus, Stream, Supervisor, redact_secrets,
+    Error as SupervisorError, Event, EventKind, Limits, ProcessStatus, Stream, Supervisor,
+    redact_secrets,
 };
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::Notify;
+use tokio::sync::broadcast::{Receiver, error::RecvError};
 use turbomcp::prelude::*;
 
 pub use pmetal_supervisor::{
@@ -98,6 +102,11 @@ pub struct JobManager {
     /// Runs the commands that go to completion (see the module docs).
     commands: Supervisor,
     limits: JobLimits,
+    /// Unified GPU concurrency accounting across background jobs and blocking
+    /// commands, guarded with `spawn_lock` during check+reserve.
+    active_blocking: Arc<AtomicUsize>,
+    spawn_lock: std::sync::Mutex<()>,
+    slot_freed: Arc<Notify>,
 }
 
 impl Default for JobManager {
@@ -136,7 +145,29 @@ impl JobManager {
             supervisor,
             commands,
             limits,
+            active_blocking: Arc::new(AtomicUsize::new(0)),
+            spawn_lock: std::sync::Mutex::new(()),
+            slot_freed: Arc::new(Notify::new()),
         }
+    }
+
+    /// Subscribe to lifecycle events from the background job supervisor.
+    pub fn subscribe(&self) -> Receiver<Event> {
+        self.supervisor.subscribe()
+    }
+
+    /// Number of currently active background jobs.
+    fn active_jobs(&self) -> usize {
+        self.supervisor
+            .list()
+            .iter()
+            .filter(|j| j.status.is_active())
+            .count()
+    }
+
+    /// Number of currently active blocking commands.
+    pub fn active_blocking_count(&self) -> usize {
+        self.active_blocking.load(Ordering::SeqCst)
     }
 
     /// The `pmetal` binary jobs and commands run.
@@ -150,13 +181,62 @@ impl JobManager {
     }
 
     /// Start a job. Returns its ID.
+    ///
+    /// Enforces the unified concurrency budget across both background jobs and
+    /// blocking commands (`active_jobs + active_blocking < max_running`).
     pub async fn spawn(&self, request: JobRequest) -> McpResult<String> {
+        let _guard = self
+            .spawn_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active_total = self.active_jobs() + self.active_blocking_count();
+        if active_total >= self.limits.max_running {
+            return Err(McpError::invalid_request(format!(
+                "Too many jobs running ({active_total} active; limit is {}). \
+                 Stop one with stop_job, wait for a blocking command to finish, \
+                 or raise the limit with PMETAL_MCP_MAX_JOBS.",
+                self.limits.max_running
+            )));
+        }
         self.supervisor.spawn(request).map_err(|e| match e {
             SupervisorError::TooManyRunning { .. } => McpError::invalid_request(format!(
                 "{e} Stop one with stop_job, or raise the limit with PMETAL_MCP_MAX_JOBS."
             )),
             other => mcp_error(other),
         })
+    }
+
+    /// Reserve one slot from the unified GPU concurrency budget for a blocking
+    /// command, waiting until `active_jobs + active_blocking < max_running` or
+    /// the request is cancelled.
+    async fn acquire_blocking_slot(&self, ctx: &CallToolContext) -> McpResult<BlockingSlot<'_>> {
+        let mut job_events = self.supervisor.subscribe();
+        let mut tick = tokio::time::interval(POLL);
+        loop {
+            if ctx.base.cancellation.is_cancelled() {
+                return Err(crate::results::cancelled_error("the request was cancelled"));
+            }
+            {
+                let _guard = self
+                    .spawn_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let total = self.active_jobs() + self.active_blocking.load(Ordering::SeqCst);
+                if total < self.limits.max_running {
+                    self.active_blocking.fetch_add(1, Ordering::SeqCst);
+                    return Ok(BlockingSlot { manager: self });
+                }
+            }
+            tokio::select! {
+                _ = self.slot_freed.notified() => {}
+                event = job_events.recv() => {
+                    if matches!(event, Err(RecvError::Closed)) {
+                        return Err(McpError::internal("the server is shutting down"));
+                    }
+                }
+                _ = tick.tick() => {}
+            }
+        }
     }
 
     /// Stop a running job: SIGTERM to its process group, SIGKILL if it is still
@@ -202,6 +282,7 @@ impl JobManager {
         let (command, args) = argv
             .split_first()
             .ok_or_else(|| McpError::internal("no command to run"))?;
+        let _blocking_slot = self.acquire_blocking_slot(ctx).await?;
         // Listening before starting, so no output is missed.
         let mut events = self.commands.subscribe();
         let id = self
@@ -362,6 +443,18 @@ enum Outcome {
     Exited(ProcessStatus),
     Cancelled,
     TimedOut,
+}
+
+/// Releases one slot of the unified GPU concurrency budget when dropped.
+struct BlockingSlot<'a> {
+    manager: &'a JobManager,
+}
+
+impl Drop for BlockingSlot<'_> {
+    fn drop(&mut self) {
+        self.manager.active_blocking.fetch_sub(1, Ordering::SeqCst);
+        self.manager.slot_freed.notify_waiters();
+    }
 }
 
 /// Stops a command when the request that started it is dropped.

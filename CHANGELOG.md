@@ -5,7 +5,49 @@ All notable changes to PMetal will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.11.0] - 2026-12-28
+
+### Migration
+
+- **Native LLM engines extracted to `pmetal-native-models`**: `deepseek_native`, `gemma4_native`, `gpt_oss_native`, `llama4_native`, `qwen3_native`, `native_checkpoint`, and `pmetal_runtime::native::*` moved from `pmetal-runtime` into the new `pmetal-native-models` crate (enabled transitively by `pmetal`'s `models` and `native-only` features; `pmetal-runtime`'s `native-models` feature is now a deprecated no-op). Update Rust imports from `pmetal_runtime::*_native` to `pmetal_native_models::*_native`.
+- **Leaner dependency graph (`pmetal-models`, `pmetal-core`, `pmetal-data`)**: severed `pmetal-models -> pmetal-hub`; moved `fit` and the restricted PyTorch pickle/ZIP reader (`torch`, gated behind `feature = "torch"`) into `pmetal-core` (re-exported by `pmetal-hub`). `pmetal-data` now gates Arrow/Parquet/CSV/`flate2`/`memmap2` behind a default-on `datasets` feature; inference crates disable it (`default-features = false, features = ["runtime"]`).
+- **Tokenizer migration**: removed `tokenizers-legacy` from the CLI, server, and `pmetal-speech` (`cohere_asr` and `WhisperAsr` now use `tokenizers 1.0.1`). `tokenizers-legacy` (`0.23.2`) remains isolated solely inside `pmetal-data` for SFT byte offsets.
+- **Stricter MCP server defaults**: external MCP client tools (`mcp_external_tools`, `mcp_external_call`) now require `PMETAL_MCP_ALLOW_EXTERNAL_MCP=1`; `start_serve` auto-mints an ephemeral `PMETAL_API_KEY` (passed via env, never argv) when unset and gates non-loopback `host`, `prefill_bind`, `prefill_peer`, `peer`, `lan`, and `web_search` behind `PMETAL_MCP_ALLOW_REMOTE_BIND=1`; `merge_models` refuses YAML `config` files over MCP; `PathPolicy` blocks sensitive credential dotfiles (`.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.netrc`) and broad system roots via `roots/list`; `PMETAL_MCP_READ_ONLY=1` disables all non-read-only tools.
+
+### Added
+
+- **Frontier LLM, VLM & omni architectures (`pmetal-core`, `pmetal-models`, `pmetal-speech`, `pmetal-data`)**:
+  - **DeepSeek-V4 / V4.1 Flash** (`deepseek_v4`, `deepseek_v41`, `deepseek_v41_text`, `memt_deepseek_v4`): mHC residual expansion, Engram n-gram memory, sparse MLA / shared-KV MQA, `sqrtsoftplus` / `hash_moe` routing, and SSD expert offloading.
+  - **Kimi-Linear / K3 / K3.1** (`kimi_linear`, `kimi_k3`, `kimi_k31`) and **Kimi K2 / K2.5 / Kimi-VL** (`kimi_k2`, `kimi_k25`, `kimi_vl`): 4D chunkwise KDA prefill, hybrid KDA + MLA + MoE, optional BlockAttnRes, and lazy **MoonViT** vision tower.
+  - **Mistral 3 / Ministral 3 / Pixtral** (`mistral3`, `ministral`, `ministral3`, `pixtral`) and **Mistral 4 / Mistral Large 4** (`mistral4`, `mistral_large4`): QK-norm / per-layer SWA, MLA + DSA sparse indexer with cross-layer KV/index sharing, MoE, and lazy Pixtral vision.
+  - **Vision & omni towers**: Gemma 3 lazy SigLIP vision (`siglip_vision`), Llama 4 vision (`Llama4ImageProcessor`), MiniMax-M3-VL (`minimax_m3_vl`) vision tower/patch merger/projector, and **Qwen3-Omni** (`qwen3_omni_moe`, `qwen2_5_omni`, `qwen2_audio`, `fish_qwen3_omni`) pipeline, MoE talker, and audio M-RoPE. *(Note: frontier/omni additions follow published reference-client specifications and are verified on synthetic miniature fixtures pending full local checkpoints.)*
+- **Metal 4.1, Apple10 NAX & ANE (`pmetal-metal`, `pmetal-runtime`, `pmetal-models`)**:
+  - MSL 4.1 NAX quantized matmul (`quant_matmul_nax_metal4.metal`), dynamic Metal 4 command encoder (`metal4_encoder.rs`), `MTL4CounterHeap` timeline backend, raw-buffer offsets, and `metal4_dispatch` hook.
+  - MLX 0.33 NAX JIT preambles unlocked on macOS SDK >= 26.2 via `FetchContent` `PATCH_COMMAND` (`patch_nax.cmake`) while keeping macOS 14.0 deployment compatibility, with `is_nax_available()` and `enable_m5_nax_tuning()`.
+  - Pure-FP16 ANE `SplitArgmaxHead` (factored `G x B` in-graph argmax, verified on macOS 27.2.1 ANECompiler) and opt-in f16 output-sliced ANE+GPU co-execution (`ane::coexec`).
+- **Runtime kernels, quantized batched serving & caching (`pmetal-runtime`, `pmetal-cache`, `pmetal-serve`, `pmetal-models`)**:
+  - Native Affine and TurboQuant support in `FusedBatchKVCache` (`fused_turbo.rs`) with quantized batched attention.
+  - Zero-mutation batched multi-LoRA (`lora_bgmv_kernel`, `ActiveLoraBatch`) and automatic tensor-parallel sharding plans in `pmetal-serve` continuous batching.
+  - Runtime-parameterized SDPA, batched/tree GDN, 4D chunkwise KDA, GPU Qwen4 n-gram hash kernel, varlen packed SDPA, `IncrementalDecoder` (`pmetal-data`), and `IncrementalToolCallStream` across OpenAI Chat, Anthropic Messages, and OpenAI Responses SSE streams.
+  - Streaming in-situ quantization (`--isq`), quantized Clef decision backbones (on-demand LM-head row dequantization), and unified `LoadPolicy` / `MemoryBudget`.
+- **GGUF ultra-low-bit IQ1–IQ3 quantization (`pmetal-gguf`, `pmetal`, `pmetal-core`)**: implemented `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, and `IQ3_S` encoders (`iq_encode.rs`), AArch64 NEON SIMD dequantization (`neon.rs`), and CLI/spec recipes with sensitive-tensor promotion (33 GGUF methods total).
+- **Multi-Mac cluster inference (`pmetal-distributed`, `pmetal`, `pmetal-serve`)**: added `pmetal cluster infer` (layer-sharded pipeline-parallel and hybrid JACCL tensor-parallel inference via `DynamicModelStageExecutor` and `HybridJacclPpOrchestrator`), expanded `tensor_parallel::plan` (DeepSeekV4, KimiLinear `plan_kda`, Mistral4), GPU-resident collectives (`mlx-collectives`), and parallelized AEAD transport.
+- **Training acceleration (`pmetal-lora`, `pmetal-trainer`, `pmetal-distill`)**: packed varlen SDPA (`supports_varlen_packed_sdpa`), Level 1 (`CompiledStepOps`) & Level 2 (`compile_step`) compiled step execution, `continual_guard` (`DeltaJournal` crash-recoverable rollback & regression gates), chunked distillation losses (`losses::chunked`), and MoE QLoRA / expert `alpha_pattern` persistence.
+- **Standalone C99 ABI & SwiftPM wrapper (`crates/pmetal-ffi/`, `PMetalKit`)**: versioned C99 ABI (`pmetal.h`), opaque `PMetalEngine*`/`PMetalSession*` handles, `catch_unwind` panic boundaries, streaming token callback with cancellation flag, `AsyncThrowingStream` Swift API, and `--features native` MLX inference wiring.
+- **Warm TUI/GUI chat & Python SDK upgrades (`pmetal`, `pmetal-gui`, `pmetal-py`)**: persistent loopback warm `pmetal serve` chat in TUI and desktop GUI (plus `WorkflowWizard`, `MemoryTelemetry`, modular chat UI), full `PMetalError` exception hierarchy, zero-copy `ExternalBuffer` (DLPack & PEP 3118), async streaming, Unsloth parity expansions, and shared relocatable `libmlx.dylib` wheel packaging (`just build-wheel`).
+- **Fuzzing, signed receipts & media parity**: expanded `fuzz/` to 10 harnesses (added `safetensors_index`, `serve_stream`, `distributed_wire`, `tokenizer_parse`; in-memory ZIP/ZIP64 `torch_pickle`; nightly 30-minute campaign); added optional detached HMAC-SHA256 / Ed25519 signing and verification in `scripts/perf_receipt.py` and `scripts/quality_receipt.py`; added real-weight parity harnesses for image, music, video, Whisper, and Kokoro.
+
+### Changed
+
+- Consolidated MoE routing into `moe_common.rs` across 13+ architectures; deduplicated `pmetal-serve` SSE assembly and wired paged prefix reuse + async decode pipelining.
+- Hardened audio, speech, image, and video pipelines on Metal/MLX (`pmetal vocode` now accepts any audio format via `read_audio` up to 600 s alongside `.safetensors` mel spectrograms; FLUX.1, Wan2.1/2.2, LTX-Video, BigVGAN, Whisper, Kokoro, ACE-Music upgrades).
+- Aligned 6 workspace dependency pins offline (removing 11 duplicate crates); hardened macOS release signing/notarization in `.github/workflows/release.yml`, pinned checksums in `scripts/epichord/stage.sh`, tightened Python 3.12/3.13/3.14t CI, isolated `challenges/run.py --all` in CI, wired standalone `pmetal-ffi` into version/format/clippy/test/deny checks, and replaced `shell=True` with `shlex.split` + env scrubbing in `scripts/perf_receipt.py`.
+
+### Fixed
+
+- Fixed C++/MLX error propagation across bridge ops, Metal 4 Q4/Q8 OOB reads and `dw_gemm` overlap, 6D LUT4/LUT6 ANE weight packing, transactional KV/SSD prefix integrity & TOCTOU races, FFI ABI leaks, and `cache_budget` recent-window alignment.
+- Security & DoS hardening across `pmetal-supervisor` (`rlimits`, `kill_group_only`, secret redaction), `pmetal-mcp`, `pmetal-serve`, `pmetal-gui`, `pmetal-hub` (pickle/ZIP/SSRF/traversal), `pmetal-models` (expert offload bounds), and `pmetal plugin new`.
+- Fixed ANE single-load lifecycle, DLPack/PEP 3118 buffer safety in `pmetal-py`, expert `alpha_pattern` LoRA save scaling, strict trainer checkpoint resume, offline distillation caches, GGUF/merge/MoE-alignment edge cases, `JobSpec` compile-time validation (`trybuild`), hub ref persistence, Gemma 3 lazy vision attach, and C++/rustdoc/stub drift.
 
 ## [0.10.0] - 2026-12-27
 

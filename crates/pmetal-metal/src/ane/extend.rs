@@ -357,7 +357,7 @@ fn emit_projection_weight(
                 &[rows, cols, 1, 1],
                 bits.mil_index_dtype(),
                 &path,
-                &[rows, 1, 1, 1, bits.entries()],
+                &[rows, 1, 1, 1, bits.entries(), 1],
                 &lut_path,
             );
             weights.add(&path, pal.indices_blob());
@@ -374,7 +374,7 @@ fn emit_projection_weight(
 /// RMS passes `sqrt(65504 / n)`, 5 for a 2560-wide model, and a real model's
 /// residual stream goes far past that. ε is carried exactly, as `ε / m²`.
 #[allow(clippy::too_many_arguments)]
-fn emit_rmsnorm(
+pub(crate) fn emit_rmsnorm(
     p: &mut MilProgram,
     x: &str,
     out: &str,
@@ -728,6 +728,8 @@ pub struct ExtendModel {
     v_cache: Vec<IoSurface>,
     /// The residual stream, ping-ponged between chunks.
     x: [IoSurface; 2],
+    /// Index of the `x` surface holding the latest call's output.
+    last_cur: usize,
     cos: IoSurface,
     sin: IoSurface,
     mask: IoSurface,
@@ -786,6 +788,7 @@ impl ExtendModel {
             k_cache: (0..n_layers).map(caches).collect::<Result<_>>()?,
             v_cache: (0..n_layers).map(caches).collect::<Result<_>>()?,
             x: [IoSurface::for_tensor(d, w)?, IoSurface::for_tensor(d, w)?],
+            last_cur: 0,
             cos: IoSurface::for_tensor(cfg.head_dim / 2, w)?,
             sin: IoSurface::for_tensor(cfg.head_dim / 2, w)?,
             mask: IoSurface::for_tensor(1, l)?,
@@ -814,10 +817,33 @@ impl ExtendModel {
         self.pos = self.pos.min(pos);
     }
 
+    /// Borrow the `IoSurface` holding the `[1, dim, 1, width]` residual stream
+    /// produced by the most recent [`extend`](Self::extend) or
+    /// [`extend_to_surface`](Self::extend_to_surface) call (zero-copy handoff
+    /// into an LM head kernel).
+    pub fn last_hidden_surface(&self) -> &IoSurface {
+        &self.x[self.last_cur]
+    }
+
     /// Run `n` tokens' hidden states, channel-first `[dim, n]` in `x`,
     /// through every layer at positions `position()..position() + n`, and
     /// return the residual stream after the last layer, `[dim, n]`.
     pub fn extend(&mut self, x: &[f32], n: usize) -> Result<Vec<f32>> {
+        let (d, w) = (self.cfg.dim, self.cfg.width);
+        let cur_surface = self.extend_to_surface(x, n)?;
+        let mut out = vec![0.0f32; d * w];
+        cur_surface.read_fp16_as_f32(&mut out, 0, d, w);
+        let mut hidden = vec![0.0f32; d * n];
+        for c in 0..d {
+            hidden[c * n..(c + 1) * n].copy_from_slice(&out[c * w..c * w + n]);
+        }
+        Ok(hidden)
+    }
+
+    /// Run `n` tokens' hidden states through every layer and return the final
+    /// `[1, dim, 1, width]` output [`IoSurface`] directly without copying back
+    /// to CPU memory.
+    pub fn extend_to_surface(&mut self, x: &[f32], n: usize) -> Result<&IoSurface> {
         let (d, w, l, kvd) = (
             self.cfg.dim,
             self.cfg.width,
@@ -858,17 +884,14 @@ impl ExtendModel {
 
         let mut cur = 0;
         for chunk in &self.chunks {
-            let mut inputs = vec![
-                self.x[cur].as_ptr(),
-                self.cos.as_ptr(),
-                self.sin.as_ptr(),
-                self.mask.as_ptr(),
-            ];
-            inputs.extend(chunk.layers.clone().map(|i| self.k_cache[i].as_ptr()));
-            inputs.extend(chunk.layers.clone().map(|i| self.v_cache[i].as_ptr()));
-            let mut outputs = vec![chunk.kv_out.as_ptr()];
-            outputs.extend(chunk.tap_out.as_ref().map(IoSurface::as_ptr));
-            outputs.push(self.x[1 - cur].as_ptr());
+            let mut inputs: Vec<&IoSurface> = vec![&self.x[cur], &self.cos, &self.sin, &self.mask];
+            inputs.extend(chunk.layers.clone().map(|i| &self.k_cache[i]));
+            inputs.extend(chunk.layers.clone().map(|i| &self.v_cache[i]));
+            let mut outputs: Vec<&IoSurface> = vec![&chunk.kv_out];
+            if let Some(ref tap_out) = chunk.tap_out {
+                outputs.push(tap_out);
+            }
+            outputs.push(&self.x[1 - cur]);
             chunk.model.evaluate(&inputs, &outputs)?;
             cur = 1 - cur;
 
@@ -898,14 +921,8 @@ impl ExtendModel {
         }
         self.pos += n;
         self.last_n = n;
-
-        let mut out = vec![0.0f32; d * w];
-        self.x[cur].read_fp16_as_f32(&mut out, 0, d, w);
-        let mut hidden = vec![0.0f32; d * n];
-        for c in 0..d {
-            hidden[c * n..(c + 1) * n].copy_from_slice(&out[c * w..c * w + n]);
-        }
-        Ok(hidden)
+        self.last_cur = cur;
+        Ok(&self.x[cur])
     }
 
     /// Layers tapped.
@@ -925,19 +942,37 @@ impl ExtendModel {
         let (d, w) = (self.cfg.dim, self.cfg.width);
         let row = self.n_taps * d;
         let mut out = vec![0.0f32; tokens.len() * row];
+        let mut tmp_bits = Vec::new();
+        let mut tmp_f32 = Vec::new();
         let mut base = 0;
         for chunk in &self.chunks {
             let Some(surface) = &chunk.tap_out else {
                 continue;
             };
+            let n_ch = chunk.taps * d;
             surface.with_fp16(|bits| {
-                for ch in 0..chunk.taps * d {
+                if w == 1 && tokens == (0..1) {
+                    crate::neon_convert::f16_to_f32_bulk(
+                        &bits[..n_ch],
+                        &mut out[base..base + n_ch],
+                    );
+                } else {
+                    tmp_bits.resize(n_ch, 0);
+                    tmp_f32.resize(n_ch, 0.0);
                     for (r, t) in tokens.clone().enumerate() {
-                        out[r * row + base + ch] = half::f16::from_bits(bits[ch * w + t]).to_f32();
+                        for ch in 0..n_ch {
+                            tmp_bits[ch] = bits[ch * w + t];
+                        }
+                        crate::neon_convert::f16_to_f32_bulk(
+                            &tmp_bits[..n_ch],
+                            &mut tmp_f32[..n_ch],
+                        );
+                        let dst = &mut out[r * row + base..r * row + base + n_ch];
+                        dst.copy_from_slice(&tmp_f32[..n_ch]);
                     }
                 }
             });
-            base += chunk.taps * d;
+            base += n_ch;
         }
         out
     }

@@ -626,6 +626,7 @@ pub struct DFlashDecoder<T: DFlashTarget> {
     draft: DFlashDraft,
     target_layer_ids: Vec<usize>,
     force_block_verify: bool,
+    stochastic_tree_verify: bool,
 }
 
 impl<T: DFlashTarget> DFlashDecoder<T> {
@@ -643,7 +644,17 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
             draft,
             target_layer_ids,
             force_block_verify: false,
+            stochastic_tree_verify: false,
         }
+    }
+
+    /// Enable stochastic tree verification in [`Self::generate_ddtree_with`]
+    /// when a non-greedy sampler is supplied, instead of falling back to linear
+    /// DFlash verification.
+    #[must_use]
+    pub fn with_stochastic_tree_verify(mut self, enabled: bool) -> Self {
+        self.stochastic_tree_verify = enabled;
+        self
     }
 
     /// Opt into batched verification even for targets whose batched logits
@@ -1163,7 +1174,7 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
             || tree_budget == 0
             || self.draft.is_dflash2()
             || self.draft.is_dspark()
-            || !sampler.is_plain_argmax()
+            || (!sampler.is_plain_argmax() && !self.stochastic_tree_verify)
         {
             return self.generate_with(prompt, config, sampler, on_token);
         }
@@ -1266,7 +1277,14 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
                 Some(&mut run.kv_cache),
                 &mut run.capture,
             )?;
-            let verifier_tokens = argmax_last_axis(&verify_logits)?;
+            let verifier_tokens = if self.stochastic_tree_verify && !run.sampler.is_plain_argmax() {
+                let mut tree_sampler = run.sampler.fork();
+                let logits_2d = verify_logits.reshape(&[tree_length as i32, verify_logits.dim(-1)]);
+                let sampled = read_tokens(&tree_sampler.sample_block(&logits_2d))?;
+                sampled.into_iter().map(|t| t as i32).collect()
+            } else {
+                argmax_last_axis(&verify_logits)?
+            };
             let verifier_hidden_all = run.capture.stack_hidden()?;
 
             // ── Walk the verified path ──────────────────────────────
@@ -1608,6 +1626,9 @@ impl DFlashTarget for DynamicModel {
             // comes from images, so a text-only draft model cannot mirror it.
             Self::Mllama(_) => Err(dflash_architecture_unsupported("Mllama")),
             Self::Inkling2(_) => Err(dflash_architecture_unsupported("Inkling2")),
+            Self::DeepSeekV4(_) => Err(dflash_architecture_unsupported("DeepSeekV4")),
+            Self::KimiLinear(_) => Err(dflash_architecture_unsupported("KimiLinear")),
+            Self::Mistral4(_) => Err(dflash_architecture_unsupported("Mistral4")),
             Self::Bert(_) | Self::DiffusionGemma(_) => Err(Exception::custom(
                 "DFlashTarget: BERT / DiffusionGemma are not causal LMs and cannot serve as DFlash targets",
             )),
@@ -1750,6 +1771,9 @@ impl DFlashTarget for DynamicModel {
             }
             Self::Mllama(_) => Err(dflash_architecture_unsupported("Mllama")),
             Self::Inkling2(_) => Err(dflash_architecture_unsupported("Inkling2")),
+            Self::DeepSeekV4(_) => Err(dflash_architecture_unsupported("DeepSeekV4")),
+            Self::KimiLinear(_) => Err(dflash_architecture_unsupported("KimiLinear")),
+            Self::Mistral4(_) => Err(dflash_architecture_unsupported("Mistral4")),
             Self::Bert(_) | Self::DiffusionGemma(_) => Err(Exception::custom(
                 "DFlashTarget: BERT / DiffusionGemma are not causal LMs",
             )),
@@ -1972,6 +1996,27 @@ impl DFlashTarget for DynamicModel {
                 Some(capture),
             )?,
             Self::Step5(m) => m.model.forward_with_capture(
+                input_ids,
+                Some(attention_mask),
+                kv_cache,
+                Some(&pos_1d),
+                Some(capture),
+            )?,
+            Self::Mixtral(m) => m.model.forward_with_capture(
+                input_ids,
+                Some(attention_mask),
+                kv_cache,
+                Some(&pos_1d),
+                Some(capture),
+            )?,
+            Self::Olmoe(m) => m.model.forward_with_capture(
+                input_ids,
+                Some(attention_mask),
+                kv_cache,
+                Some(&pos_1d),
+                Some(capture),
+            )?,
+            Self::Glm4Moe(m) => m.model.forward_with_capture(
                 input_ids,
                 Some(attention_mask),
                 kv_cache,

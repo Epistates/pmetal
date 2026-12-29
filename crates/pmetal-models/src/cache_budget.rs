@@ -2,7 +2,7 @@
 //! cache-mode selection math.
 //!
 //! [`crate::cache_policy`] converts `pmetal_cache`, `pmetal_runtime`, and
-//! `pmetal_hub` types at the boundary and delegates every calculation here so
+//! `pmetal_core` types at the boundary and delegates every calculation here so
 //! the offline `models-cache-policy` challenge can compile this module
 //! standalone without any external crate.
 
@@ -26,7 +26,8 @@ pub const FP16_BYTES_PER_PARAM: f64 = 2.0;
 pub const DEFAULT_SINK_TOKENS: usize = 4;
 
 /// Default TurboQuant recent window kept dense at the tail of the sequence.
-pub const DEFAULT_RECENT_WINDOW: usize = 8192;
+/// Must match `pmetal_runtime::turboquant::DEFAULT_RECENT_WINDOW`.
+pub const DEFAULT_RECENT_WINDOW: usize = 512;
 
 /// Bit widths MLX's affine quantizer packs.
 #[allow(dead_code)]
@@ -229,7 +230,7 @@ pub struct CacheModeSelectionSpec {
     pub working_set_bytes: Option<u64>,
 }
 
-/// Pure-`std` mirror of `pmetal_hub::fit::KvShape`.
+/// Pure-`std` mirror of `pmetal_core::fit::KvShape`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvShapeSpec {
     pub full_layers: u64,

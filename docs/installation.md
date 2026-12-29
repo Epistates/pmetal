@@ -143,9 +143,19 @@ To reproduce the release bundle locally, including the sidecar:
 just build-gui-bundle
 ```
 
+- **Build & NAX JIT**: On macOS SDK >= 26.2, `pmetal-runtime`'s build script automatically unlocks MLX 0.33 NAX JIT preambles while keeping deployment target at macOS 14.0 (`mlx.metallib` stays Metal 3.1 compatible).
+
+## Desktop GUI
+
+The desktop app ships as a `PMetal.app` DMG on the [Releases](https://github.com/Epistates/pmetal/releases) page (macOS 14+, Apple Silicon). It bundles the release `pmetal` CLI as a sidecar alongside `mlx.metallib` and Epichord. To reproduce the release bundle locally:
+
+```bash
+just build-gui-bundle
+```
+
 ## Python SDK
 
-The Python SDK is one abi3 wheel for CPython 3.11 and later, built with maturin and PyO3. It is not published to PyPI yet, so build it from a checkout:
+The Python SDK covers CPython 3.11–3.15 (`abi3` wheel) plus a dedicated free-threaded CPython 3.14t wheel (`just build-wheel python3.14t`). Install with `pip install pmetal` when published, or build from a checkout with maturin:
 
 ```bash
 cd crates/pmetal-py
@@ -153,13 +163,21 @@ pip install maturin
 maturin develop --profile wheel
 ```
 
-`just build-wheel` builds the wheel the way a release ships it (MLX linked statically, the command line and the metallib inside the package) into `target/wheels/`. The extension uses the unwinding `wheel` profile so Python can handle Rust panics as exceptions. Release builds set `PMETAL_WHEEL_CLI_DIR` to the extracted CLI archive directory to ship the same executable in all three distributions.
+`just build-wheel` builds a wheel into `target/wheels/` sharing one relocatable `libmlx.dylib` (`@rpath/libmlx.dylib`, `PMETAL_MLX_RELOCATABLE=1` + `no-embed-metallib`) between the extension module and bundled `pmetal` CLI alongside `mlx.metallib`. Release CI sets `PMETAL_WHEEL_CLI_DIR` to reuse the signed release CLI (linking statically when no `libmlx.dylib` accompanies it). The `wheel` profile keeps `panic = "unwind"` so Rust panics become Python exceptions.
 
 Then in Python:
 
 ```python
 import pmetal
 print(pmetal.__version__)
+```
+
+## C99 & SwiftPM (`pmetal-ffi` / `PMetalKit`)
+
+For native C, C++, or Swift apps, `crates/pmetal-ffi` is a standalone workspace providing a versioned C99 ABI (`include/pmetal.h`) and SwiftPM package (`Package.swift` / `PMetalKit`). Build with `--features native` for full MLX inference with streaming callbacks and cancellation:
+
+```bash
+cargo build --manifest-path crates/pmetal-ffi/Cargo.toml --release --features native --lib
 ```
 
 ## Verify Installation

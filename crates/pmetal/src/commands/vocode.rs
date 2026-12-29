@@ -6,33 +6,37 @@ use std::time::Instant;
 use anyhow::Context;
 use pmetal_core::jobs::VocodeSpec;
 use pmetal_runtime::compat::Array;
-use pmetal_vocoder::audio::{MelFrontEnd, Resampler, read_wav, to_pcm16, write_wav_pcm16};
+use pmetal_vocoder::audio::{MelFrontEnd, Resampler, read_audio, to_pcm16, write_wav_pcm16};
 use pmetal_vocoder::{BigVGAN, BigVGANConfig};
+
+/// Maximum duration accepted when decoding an input recording (seconds).
+const MAX_VOCODE_SECONDS: f64 = 600.0;
 
 /// What the input file holds.
 enum Input {
-    /// A recording: re-synthesized through the model's own mel front end.
-    Wav,
+    /// A recording (WAV/MP3/M4A/FLAC/etc.): re-synthesized through the model's
+    /// own mel front end.
+    Audio,
     /// A log-mel spectrogram, `[bins, frames]`.
     Mel,
 }
 
 fn input_kind(path: &Path) -> Input {
-    let is_wav = path
+    let is_mel = path
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("wave"));
-    if is_wav { Input::Wav } else { Input::Mel }
+        .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"));
+    if is_mel { Input::Mel } else { Input::Audio }
 }
 
 /// The log-mel spectrogram `[1, bins, frames]` the input stands for under
 /// `config`.
 fn mel_for(path: &Path, config: &BigVGANConfig) -> anyhow::Result<Array> {
     let mel = match input_kind(path) {
-        Input::Wav => {
+        Input::Audio => {
             let bytes = std::fs::read(path)
                 .with_context(|| format!("--input: could not read '{}'", path.display()))?;
-            let wav = read_wav(&bytes).with_context(|| {
-                format!("--input: '{}' is not a usable WAV file", path.display())
+            let wav = read_audio(&bytes, MAX_VOCODE_SECONDS).with_context(|| {
+                format!("--input: '{}' is not a usable audio file", path.display())
             })?;
             let mut samples = wav.mono();
             anyhow::ensure!(
@@ -169,7 +173,7 @@ mod tests {
     }
 
     fn output(dir: &Path) -> pmetal_vocoder::audio::Wav {
-        read_wav(&std::fs::read(dir.join("out.wav")).unwrap()).unwrap()
+        pmetal_vocoder::audio::read_wav(&std::fs::read(dir.join("out.wav")).unwrap()).unwrap()
     }
 
     #[tokio::test]
@@ -260,7 +264,7 @@ mod tests {
             "{:#}",
             run_vocode(spec(dir.path(), "bad.wav")).await.unwrap_err()
         );
-        assert!(err.contains("bad.wav") && err.contains("WAV"), "{err}");
+        assert!(err.contains("bad.wav") && err.contains("audio"), "{err}");
         assert!(
             !dir.path().join("out.wav").exists(),
             "nothing is written on failure"

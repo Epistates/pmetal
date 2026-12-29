@@ -33,7 +33,7 @@ use pmetal_models::{GenerationOutput, generate_cached_ane_streaming, is_ane_infe
 use pmetal_runtime::compat::{Array, Dtype, ModuleParameters as _};
 use pmetal_runtime::decode::DecodeSampler;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -415,7 +415,7 @@ pub struct InferenceEngine {
     /// Its entries are only touched on the model thread.
     prefix_cache: Arc<Mutex<pmetal_cache::prefix_cache::PrefixCache>>,
     /// Optional unified block-paged RAM/SSD prefix store (dense `CacheMode::Standard`).
-    paged_prefix: Arc<Mutex<Option<pmetal_cache::paged_prefix::PagedPrefixStore>>>,
+    paged_prefix: SharedPagedPrefixSlot,
     /// Lock-free cumulative block-paged RAM hit and SSD promotion counters for Prometheus.
     paged_prefix_counters: Arc<PagedPrefixCounters>,
     /// Shared queue budget across the model mailbox and the pump's pending queue.
@@ -430,7 +430,12 @@ pub struct InferenceEngine {
     speculation: Mutex<Option<SpeculationInfo>>,
     /// Mirror of the currently active LoRA adapter on the model thread (`None`
     /// = unmodified base model weights), readable without blocking the thread.
+    /// Currently active adapter mirror for single-request / legacy fused mode.
     active_adapter: Arc<Mutex<Option<String>>>,
+    /// Mirror of `AdapterRuntime::is_multi_lora_active()` so continuous batch
+    /// admission lifts the global single-adapter conflict check when
+    /// zero-mutation multi-LoRA is active.
+    multi_lora_active: Arc<AtomicBool>,
     /// Detected architecture / family / quantization / load-time metadata for
     /// discovery endpoints (`/api/tags`, `/api/show`, `/api/ps`).
     model_meta: ModelMetadata,
@@ -715,6 +720,31 @@ impl EngineState {
             .is_some_and(|pump| pump.active_slots() > 0 || pump.pending_depth() > 0)
     }
 
+    fn has_active_adapter_name(&self, name: &str) -> bool {
+        let Some(adapter_id) = self.adapters.id_of(name) else {
+            return false;
+        };
+        self.continuous
+            .as_ref()
+            .and_then(|pump| pump.lock().ok())
+            .is_some_and(|pump| pump.has_active_adapter(adapter_id))
+    }
+
+    /// Block until any in-flight pipelined continuous-batching decode step
+    /// finishes before a foreground job touches `state.model`.
+    fn flush_pending_decode(&mut self) {
+        if let Some(pump) = self.continuous.as_ref()
+            && let Ok(mut pump) = pump.lock()
+        {
+            let mut forward = ModelForward {
+                model: &mut self.model,
+            };
+            pump.flush_pending_decode_with(&mut forward);
+            self.continuous_depth
+                .update(pump.active_slots(), pump.pending_depth());
+        }
+    }
+
     fn sync_active_adapter(&self, mirror: &Mutex<Option<String>>) {
         if let Ok(mut guard) = mirror.lock() {
             *guard = self.adapters.active_name().map(str::to_owned);
@@ -727,11 +757,25 @@ impl EngineState {
         prefix_cache: &Arc<Mutex<PrefixCache>>,
         mirror: &Mutex<Option<String>>,
     ) -> ServeResult<()> {
+        let _ = self.activate_adapter_with_binding(requested, prefix_cache, mirror)?;
+        Ok(())
+    }
+
+    fn activate_adapter_with_binding(
+        &mut self,
+        requested: Option<&str>,
+        prefix_cache: &Arc<Mutex<PrefixCache>>,
+        mirror: &Mutex<Option<String>>,
+    ) -> ServeResult<(u32, Option<uuid::Uuid>)> {
         let has_active = self.has_continuous_work();
         self.adapters
             .activate(requested, &mut self.model, prefix_cache, has_active)?;
         self.sync_active_adapter(mirror);
-        Ok(())
+        if self.adapters.is_multi_lora_active() {
+            self.adapters.adapter_binding(requested)
+        } else {
+            Ok((0, None))
+        }
     }
 }
 
@@ -873,6 +917,9 @@ pub struct PreparedPrompt {
     cache_salt: u64,
     /// Optional lock-free observer capturing [`pmetal_cache::prefix_cache::CacheWhy::to_u8`].
     cache_why: Option<Arc<std::sync::atomic::AtomicU8>>,
+    /// Optional lock-free observer capturing the restored prefix token count
+    /// post-prefill (used by Anthropic streaming `message_start`).
+    cached_tokens: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl PreparedPrompt {
@@ -884,6 +931,7 @@ impl PreparedPrompt {
             media_digest: None,
             cache_salt: 0,
             cache_why: None,
+            cached_tokens: None,
         }
     }
 
@@ -924,6 +972,19 @@ impl PreparedPrompt {
         let slot = Arc::new(std::sync::atomic::AtomicU8::new(0));
         self.cache_why = Some(Arc::clone(&slot));
         slot
+    }
+
+    /// Attach a lock-free observer slot that receives the restored prefix token
+    /// count once prefix lookup completes (before the first output token is sent).
+    pub(crate) fn attach_cached_tokens(&mut self) -> Arc<std::sync::atomic::AtomicUsize> {
+        let slot = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        self.cached_tokens = Some(Arc::clone(&slot));
+        slot
+    }
+
+    /// Return the attached cached-token observer, if any.
+    pub(crate) fn cached_tokens_slot(&self) -> Option<Arc<std::sync::atomic::AtomicUsize>> {
+        self.cached_tokens.clone()
     }
 
     /// Whether the prompt carries images or videos. Such a prompt runs on the
@@ -1127,7 +1188,7 @@ fn continuous_step(state: &mut EngineState) -> Background {
     let mut forward = ModelForward {
         model: &mut state.model,
     };
-    let result = pump.tick(&mut forward);
+    let result = pump.tick_pipelined(&mut forward);
     state
         .continuous_depth
         .update(pump.active_slots(), pump.pending_depth());
@@ -1211,6 +1272,11 @@ where
 const DEFAULT_PREFIX_CACHE_ENTRIES: usize = 16;
 const DEFAULT_PREFIX_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024; // 2 GiB
 
+/// Shared slot holding the active block-paged RAM/SSD prefix store so both the
+/// single-request path and `ContinuousPump` share the same store instance.
+pub(super) type SharedPagedPrefixSlot =
+    Arc<Mutex<Option<Arc<Mutex<pmetal_cache::paged_prefix::PagedPrefixStore>>>>>;
+
 /// What a GPU request needs on the model thread, besides the model.
 #[derive(Clone)]
 struct GpuRequestContext {
@@ -1219,8 +1285,9 @@ struct GpuRequestContext {
     cache_request: CacheModeRequest,
     tokenizer: Arc<pmetal_data::Tokenizer>,
     prefix_cache: Arc<Mutex<pmetal_cache::prefix_cache::PrefixCache>>,
-    paged_prefix: Arc<Mutex<Option<pmetal_cache::paged_prefix::PagedPrefixStore>>>,
+    paged_prefix: SharedPagedPrefixSlot,
     paged_prefix_counters: Arc<PagedPrefixCounters>,
+    /// Currently active adapter mirror for single-request / legacy fused mode.
     active_adapter: Arc<Mutex<Option<String>>>,
 }
 
@@ -1246,6 +1313,7 @@ struct GpuRequest {
     cache_salt: u64,
     /// Optional lock-free observer slot for `CacheWhy`.
     cache_why: Option<Arc<std::sync::atomic::AtomicU8>>,
+    cached_tokens: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 mod config;

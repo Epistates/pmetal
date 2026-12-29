@@ -16,13 +16,17 @@ use pmetal_distributed::heterogeneous::{
     ModelMemorySpec, parse_peer_spec, plan_heterogeneous_pipeline,
 };
 use pmetal_distributed::namespace::{CURRENT_WIRE_VERSION, WireCompatibilityTag};
-use pmetal_distributed::pipeline::PipelineGenerationLoop;
+use pmetal_distributed::pipeline::{
+    HybridJacclPpConfig, HybridJacclPpOrchestrator, PipelineSamplingConfig, PipelineStageConfig,
+    PipelineStageExecutor,
+};
 use pmetal_distributed::pipeline_harness::{PipelineHarness, PipelineHarnessConfig};
 use pmetal_distributed::rdma::LocalRdmaCapabilities;
 use pmetal_distributed::shard_plan::{
     ModelWorkloadSpec, PlacementNodeState, preview_cluster_placements,
 };
 use pmetal_distributed::topology::NodeProfile;
+use pmetal_distributed::{ActivationMessage, DistributedError, DistributedResult};
 use pmetal_distributed::{ClusterSecret, DistributedBackend, McdmaAvailability};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,7 +35,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::cli::cluster::{
-    BenchArgs, ClusterDiscoveryArgs, ClusterSubcommand, InitArgs, JoinArgs, KeygenArgs,
+    BenchArgs, ClusterDiscoveryArgs, ClusterSubcommand, InferArgs, InitArgs, JoinArgs, KeygenArgs,
     PipelineBenchArgs, PlanArgs, PreviewArgs, RdmaArgs, StatusArgs, UpArgs,
 };
 
@@ -51,6 +55,7 @@ pub async fn run(cmd: ClusterSubcommand) -> Result<()> {
         ClusterSubcommand::Status(args) => run_status(args).await,
         ClusterSubcommand::Bench(args) => run_bench(args).await,
         ClusterSubcommand::PipelineBench(args) => run_pipeline_bench(args).await,
+        ClusterSubcommand::Infer(args) => run_infer(args).await,
         ClusterSubcommand::Keygen(args) => run_keygen(args),
         ClusterSubcommand::Init(args) => run_init(args),
         ClusterSubcommand::Join(args) => run_join(args),
@@ -804,6 +809,76 @@ async fn run_bench(args: BenchArgs) -> Result<()> {
     Ok(())
 }
 
+struct BenchStageExecutor {
+    config: PipelineStageConfig,
+    hidden_dim: usize,
+    vocab: usize,
+}
+
+impl BenchStageExecutor {
+    fn synthetic_msg(&self, nonce: u64) -> ActivationMessage {
+        let shape = if self.config.is_last {
+            vec![1u32, 1, self.vocab.max(1) as u32]
+        } else {
+            vec![1u32, 1, self.hidden_dim.max(1) as u32]
+        };
+        let elems = shape
+            .iter()
+            .fold(1usize, |a, &d| a.saturating_mul(d as usize));
+        ActivationMessage {
+            nonce,
+            layer_id: self.config.layer_range.end.saturating_sub(1) as u32,
+            shape,
+            dtype: DtypeTag::Float32,
+            data: vec![0u8; elems * 4],
+        }
+    }
+}
+
+impl PipelineStageExecutor for BenchStageExecutor {
+    fn stage_config(&self) -> &PipelineStageConfig {
+        &self.config
+    }
+
+    fn forward_stage<'life0, 'life1, 'async_trait>(
+        &'life0 mut self,
+        activation: &'life1 ActivationMessage,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = DistributedResult<ActivationMessage>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let msg = self.synthetic_msg(activation.nonce);
+        Box::pin(async move { Ok(msg) })
+    }
+
+    fn forward_next_token<'life0, 'async_trait>(
+        &'life0 mut self,
+        _token_id: u32,
+        nonce: u64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = DistributedResult<ActivationMessage>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        let msg = self.synthetic_msg(nonce);
+        Box::pin(async move { Ok(msg) })
+    }
+}
+
 async fn run_pipeline_bench(args: PipelineBenchArgs) -> Result<()> {
     let gradient_port = args.activation_port.checked_add(100).ok_or_else(|| {
         anyhow::anyhow!(
@@ -854,18 +929,39 @@ async fn run_pipeline_bench(args: PipelineBenchArgs) -> Result<()> {
         local_rank, world_size, layer_range
     );
 
-    if local_rank == 0 {
-        let mut gen_loop = PipelineGenerationLoop::new(harness.stage, args.tokens, vec![u32::MAX]);
+    let local_stage = harness.plan.local_stage().clone();
+    let pp_cfg = HybridJacclPpConfig::new(
+        local_stage.clone(),
+        0,
+        1,
+        local_rank,
+        world_size,
+        args.tokens,
+        vec![u32::MAX],
+        args.vocab as u32,
+    )
+    .map_err(|e| anyhow::anyhow!("hybrid PP config invalid: {e}"))?;
+    let executor = BenchStageExecutor {
+        config: local_stage,
+        hidden_dim: args.hidden_dim,
+        vocab: args.vocab,
+    };
+    let mut orchestrator = HybridJacclPpOrchestrator::new(pp_cfg, harness.stage, executor);
 
-        // Stub hidden state: zero-filled f32 [1, 1, hidden_dim].
-        let hidden: Vec<u8> = vec![0u8; args.hidden_dim * 4];
-        let shape = [1u32, 1, args.hidden_dim as u32];
+    if local_rank == 0 {
+        let initial = ActivationMessage {
+            nonce: 0,
+            layer_id: 0,
+            shape: vec![1u32, 1, args.hidden_dim as u32],
+            dtype: DtypeTag::Float32,
+            data: vec![0u8; args.hidden_dim * 4],
+        };
 
         let start = std::time::Instant::now();
-        let tokens = gen_loop
-            .generate_first_shard(&hidden, &shape, args.vocab as u32)
+        let tokens = orchestrator
+            .run_prompt(initial)
             .await
-            .context("first-shard generate")?;
+            .context("hybrid PP first-shard generate")?;
         let elapsed = start.elapsed();
 
         let elapsed_secs = elapsed.as_secs_f64();
@@ -883,50 +979,197 @@ async fn run_pipeline_bench(args: PipelineBenchArgs) -> Result<()> {
                 "tokens_per_sec": tps,
                 "hidden_dim": args.hidden_dim,
                 "vocab": args.vocab,
+                "executor": "synthetic-transport-bench",
             });
             println!("{}", serde_json::to_string_pretty(&json)?);
         } else {
             println!(
-                "Generated {} tokens in {:.2} ms ({:.2} tok/s, stub forward)",
+                "Generated {} tokens in {:.2} ms ({:.2} tok/s, synthetic transport bench via HybridJacclPpOrchestrator)",
                 tokens.len(),
                 elapsed.as_secs_f64() * 1000.0,
                 tps,
             );
         }
     } else {
-        // Non-zero ranks: receive activation, forward hidden state to next rank,
-        // or return a sampled token id from the final rank.
-        let is_last = harness.plan.local_stage().is_last;
-        let mut gen_loop = PipelineGenerationLoop::new(harness.stage, 0, vec![]);
-        let hidden_bytes = (!is_last).then(|| vec![0u8; args.hidden_dim * 4]);
-
-        let mut iters = 0usize;
-        while iters < args.tokens {
-            let msg = match gen_loop.stage.recv_from_prev().await {
-                Ok(m) => m,
-                Err(_) => break,
-            };
-            let nonce = msg.nonce;
-            if is_last {
-                let token: u32 = 0;
-                gen_loop
-                    .stage
-                    .send_result(&token.to_le_bytes(), &[1], nonce)
-                    .await
-                    .context("send_result")?;
-            } else if let Some(ref hidden) = hidden_bytes {
-                let last_layer = gen_loop.stage.config().layer_range.end.saturating_sub(1) as u32;
-                gen_loop
-                    .stage
-                    .send_to_next(hidden, &[1, 1, args.hidden_dim as u32], nonce, last_layer)
-                    .await
-                    .context("send_to_next")?;
-            }
-            iters += 1;
-        }
+        orchestrator
+            .run_worker_loop()
+            .await
+            .map_err(|e| match e {
+                DistributedError::Protocol(ref s) if s.contains("closed") => e,
+                other => other,
+            })
+            .context("hybrid PP worker loop")?;
         if !args.json {
-            println!("rank {} served {} iterations", local_rank, iters);
+            println!(
+                "rank {} finished HybridJacclPpOrchestrator worker loop",
+                local_rank
+            );
         }
+    }
+
+    Ok(())
+}
+
+async fn run_infer(args: InferArgs) -> Result<()> {
+    use pmetal::distributed_stage::{
+        DynamicModelStageExecutor, StageLoadConfig, encode_prompt_tokens,
+        read_checkpoint_stage_meta,
+    };
+    use std::io::Write as _;
+
+    let wire_dtype = match args.wire_dtype.as_str() {
+        "f16" => DtypeTag::Float16,
+        "bf16" => DtypeTag::BFloat16,
+        "f32" => DtypeTag::Float32,
+        other => anyhow::bail!("unsupported --wire-dtype '{other}' (expected f16, bf16, or f32)"),
+    };
+    let codec = match wire_dtype {
+        DtypeTag::Float16 => ActivationCodec::Float16,
+        _ => ActivationCodec::None,
+    };
+    let meta = read_checkpoint_stage_meta(&args.model)
+        .map_err(|e| anyhow::anyhow!("failed to inspect checkpoint metadata: {e}"))?;
+
+    let gradient_port = args.activation_port.checked_add(100).ok_or_else(|| {
+        anyhow::anyhow!(
+            "--activation-port {} must be <= 65435 so gradient_port does not overflow u16",
+            args.activation_port
+        )
+    })?;
+    let cfg = discovery_config(&args.discovery, gradient_port);
+    let backend = join_cluster(
+        cfg,
+        args.discovery.min_peers,
+        Duration::from_secs(args.discovery.timeout_secs),
+    )
+    .await
+    .context("failed to join cluster for inference")?;
+
+    let world = backend.world_size();
+    if world < 2 {
+        anyhow::bail!("cluster infer requires at least 2 ranks (got {})", world);
+    }
+
+    let harness_cfg = PipelineHarnessConfig {
+        num_layers: meta.num_layers,
+        activation_port: args.activation_port,
+        result_port: args.result_port,
+        wire_dtype,
+        codec,
+        connection_timeout_ms: 30_000,
+        max_retries: 60,
+        ..PipelineHarnessConfig::default()
+    };
+    let harness = PipelineHarness::start(backend, harness_cfg)
+        .await
+        .context("pipeline harness start")?;
+    let local_rank = harness.plan.local_rank;
+    let world_size = harness.plan.world_size();
+    let local_stage = harness.plan.local_stage().clone();
+
+    let tokenizer = if local_rank == 0 {
+        Some(
+            pmetal_data::Tokenizer::from_model_dir(&args.model)
+                .map_err(|e| anyhow::anyhow!("failed to load tokenizer: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let prompt_ids = if let Some(ref tok) = tokenizer {
+        tok.encode(&args.prompt)
+            .map_err(|e| anyhow::anyhow!("failed to tokenize prompt: {e}"))?
+    } else {
+        Vec::new()
+    };
+    let max_seq_len = prompt_ids.len().saturating_add(args.max_tokens).max(16) + 64;
+
+    let executor = DynamicModelStageExecutor::load(StageLoadConfig {
+        model_dir: args.model.clone(),
+        stage_config: local_stage.clone(),
+        max_seq_len,
+        keep_quantized: true,
+        tp_group_size: args.tp_size.max(1),
+        tp_group: None,
+    })
+    .map_err(|e| anyhow::anyhow!("failed to load pipeline stage: {e}"))?;
+
+    let mut stop_tokens = Vec::new();
+    if let Some(ref tok) = tokenizer
+        && let Some(eos) = tok.eos_token_id()
+    {
+        stop_tokens.push(eos);
+    }
+    let mut pp_cfg = HybridJacclPpConfig::new(
+        local_stage,
+        0,
+        args.tp_size.max(1),
+        local_rank,
+        world_size,
+        args.max_tokens,
+        stop_tokens,
+        meta.vocab_size,
+    )
+    .map_err(|e| anyhow::anyhow!("hybrid PP config invalid: {e}"))?;
+    if args.temperature.is_some() || args.top_p.is_some() {
+        let mut sampling =
+            PipelineSamplingConfig::new(args.temperature.unwrap_or(0.0), args.top_p.unwrap_or(1.0));
+        if let Some(seed) = args.seed {
+            sampling = sampling.with_seed(seed);
+        }
+        pp_cfg = pp_cfg.with_sampling(sampling);
+    }
+    let mut orchestrator = HybridJacclPpOrchestrator::new(pp_cfg, harness.stage, executor);
+
+    if local_rank == 0 {
+        let init = encode_prompt_tokens(&prompt_ids, 1);
+        let start = std::time::Instant::now();
+        let tok_ref = tokenizer.as_ref();
+        let json_mode = args.json;
+        let tokens = orchestrator
+            .run_prompt_streaming(init, |tok_id| {
+                if !json_mode
+                    && let Some(tok) = tok_ref
+                    && let Ok(piece) = tok.decode(&[tok_id])
+                {
+                    print!("{piece}");
+                    let _ = std::io::stdout().flush();
+                }
+            })
+            .await
+            .context("hybrid PP inference failed")?;
+        let elapsed = start.elapsed();
+        let decoded = tokenizer
+            .as_ref()
+            .and_then(|t| t.decode(&tokens).ok())
+            .unwrap_or_default();
+        if args.json {
+            let tps = if elapsed.as_secs_f64() > 0.0 {
+                tokens.len() as f64 / elapsed.as_secs_f64()
+            } else {
+                0.0
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "rank": 0,
+                    "world_size": world_size,
+                    "tp_size": args.tp_size.max(1),
+                    "prompt_tokens": prompt_ids.len(),
+                    "generated_tokens": tokens.len(),
+                    "token_ids": tokens,
+                    "text": decoded,
+                    "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
+                    "tokens_per_sec": tps,
+                }))?
+            );
+        } else {
+            println!();
+        }
+    } else {
+        orchestrator
+            .run_worker_loop()
+            .await
+            .context("hybrid PP worker loop")?;
     }
 
     Ok(())

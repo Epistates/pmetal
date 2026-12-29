@@ -173,7 +173,7 @@ private:
 // intentionally heap-leaked so cross-DSO static destruction at process exit
 // can never race libmlx teardown.
 using CompiledFn = std::function<std::vector<array>(const std::vector<array>&)>;
-static constexpr std::size_t kMaxCompiledEntries = 64;
+static constexpr std::size_t kMaxCompiledEntries = 256;
 
 static inline std::shared_ptr<CompiledFn> make_shared_compiled(
     CompiledFn fn,
@@ -307,7 +307,8 @@ struct RuntimeGradScope {
 static inline array bridge_sdpa(const array& q, const array& k, const array& v, float scale,
                                 const std::string& mask_mode,
                                 const std::optional<array>& mask,
-                                const std::optional<array>& sinks) {
+                                const std::optional<array>& sinks,
+                                int window_size = -1) {
     namespace mx = mlx::core;
     if (!mask && pmetal_runtime_grad_depth() > 0 && (sinks || q.shape(2) <= 8)) {
         const int q_len = q.shape(2);
@@ -319,10 +320,10 @@ static inline array bridge_sdpa(const array& q, const array& k, const array& v, 
                   mx::expand_dims(mx::arange(k_len, mx::int32), 0))
             : mx::ones({q_len, k_len}, mx::bool_);
         return mx::fast::scaled_dot_product_attention(
-            q, k, v, scale, /*window_size=*/-1, "", std::optional<array>(explicit_mask), sinks);
+            q, k, v, scale, window_size, "", std::optional<array>(explicit_mask), sinks);
     }
     return mx::fast::scaled_dot_product_attention(
-        q, k, v, scale, /*window_size=*/-1, mask_mode, mask, sinks);
+        q, k, v, scale, window_size, mask_mode, mask, sinks);
 }
 
 // ---------------------------------------------------------------------------

@@ -41,5 +41,9 @@ workspace = true
 name = "integration_golden"
 path = "tests/integration_golden.rs"
 
+[[test]]
+name = "real_weights"
+path = "tests/real_weights.rs"
+
 [package.metadata.docs.rs]
 targets = ["aarch64-apple-darwin"]

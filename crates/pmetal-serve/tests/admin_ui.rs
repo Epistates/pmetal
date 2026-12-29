@@ -34,8 +34,8 @@ fn write_scoped_keys_file() -> (tempfile::TempDir, std::path::PathBuf) {
 
 #[test]
 fn admin_routes_are_classified_as_admin_scope() {
-    assert_eq!(required_scope(&Method::GET, "/admin"), ApiKeyScope::ADMIN);
-    assert_eq!(required_scope(&Method::GET, "/admin/"), ApiKeyScope::ADMIN);
+    assert_eq!(required_scope(&Method::GET, "/admin"), ApiKeyScope::NONE);
+    assert_eq!(required_scope(&Method::GET, "/admin/"), ApiKeyScope::NONE);
     assert_eq!(
         required_scope(&Method::GET, "/admin/api/overview"),
         ApiKeyScope::ADMIN
@@ -116,13 +116,11 @@ async fn admin_html_serves_strict_headers_and_zero_external_assets_or_inner_html
 
 #[tokio::test]
 async fn admin_unauthenticated_guards_block_remote_and_cross_site_requests() {
-    // Non-loopback unauthenticated listener refuses /admin and /admin/api/overview.
+    // Non-loopback unauthenticated listener serves the static /admin shell so
+    // browsers can enter an admin key, while strictly refusing /admin/api/overview.
     let remote_cfg = ServeConfig::builder().host("0.0.0.0").port(8080).build();
     let remote_router = loopback_router(&remote_cfg);
-    assert_eq!(
-        get(&remote_router, "/admin").await.status,
-        StatusCode::UNAUTHORIZED
-    );
+    assert_eq!(get(&remote_router, "/admin").await.status, StatusCode::OK);
     assert_eq!(
         get(&remote_router, "/admin/api/overview").await.status,
         StatusCode::UNAUTHORIZED
@@ -174,7 +172,11 @@ async fn admin_scoped_auth_enforces_401_403_200_and_never_leaks_secrets() {
     let infer_header = format!("Bearer {SYNTH_INFER_KEY}");
     let admin_header = format!("Bearer {SYNTH_ADMIN_KEY}");
 
-    for path in ["/admin", "/admin/api/overview"] {
+    // Static /admin HTML shell renders publicly so browsers can enter an admin key.
+    assert_eq!(get(&router, "/admin").await.status, StatusCode::OK);
+    assert_eq!(get(&router, "/admin/").await.status, StatusCode::OK);
+
+    for path in ["/admin/api/overview"] {
         // Missing key -> 401
         let unauth = get(&router, path).await;
         assert_eq!(unauth.status, StatusCode::UNAUTHORIZED, "path={path}");

@@ -29,7 +29,7 @@
 //! destination, so a crash or an error never leaves a half-written model
 //! under the final name.
 
-use crate::reader::{MAX_ALIGNMENT, MAX_ARRAY_LENGTH, MAX_STRING_LENGTH};
+use crate::reader::{MAX_ALIGNMENT, MAX_ARRAY_DEPTH, MAX_ARRAY_LENGTH, MAX_STRING_LENGTH};
 use crate::{
     GGUF_DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUF_VERSION, GgmlType, MetadataValue, MetadataValueType,
     TensorInfo,
@@ -345,7 +345,7 @@ impl<W: Write> GgufStreamWriter<W> {
                     key.len()
                 )));
             }
-            validate_metadata_value(key, value)?;
+            validate_metadata_value(key, value, 0)?;
         }
 
         // Assign offsets: each tensor starts at an aligned offset.
@@ -486,6 +486,191 @@ impl GgufFileWriter {
     }
 }
 
+/// Writes a GGUF model across one or more atomic split shards matching
+/// [`crate::GgufModel`]'s split convention (`split.no`, `split.count`,
+/// `split.tensors.count`, and `<prefix>-00001-of-NNNNN.gguf` naming).
+///
+/// When all tensors fit into a single shard (`max_shard_bytes` is not
+/// exceeded), the file is written directly to `dest` without `split.*` keys.
+/// Otherwise, tensors are partitioned greedily in declaration order and each
+/// shard is finalized atomically as its last tensor is written.
+pub struct GgufSplitWriter {
+    shard_paths: Vec<PathBuf>,
+    shard_plans: Vec<(BTreeMap<String, MetadataValue>, Vec<TensorInfo>)>,
+    shard_remaining: Vec<usize>,
+    current_writer: Option<GgufFileWriter>,
+    current_shard: usize,
+    alignment: u32,
+}
+
+impl GgufSplitWriter {
+    /// Plan shards and open the first shard's temporary file.
+    pub fn create(
+        dest: impl AsRef<Path>,
+        metadata: &BTreeMap<String, MetadataValue>,
+        tensors: Vec<TensorInfo>,
+        max_shard_bytes: u64,
+        alignment: u32,
+    ) -> Result<Self> {
+        validate_alignment(alignment)?;
+        if max_shard_bytes == 0 {
+            return Err(PMetalError::InvalidArgument(
+                "max_shard_bytes must be greater than zero".into(),
+            ));
+        }
+
+        // Validate tensor declarations and assign to shards greedily.
+        let mut names = HashSet::with_capacity(tensors.len());
+        let mut groups: Vec<Vec<TensorInfo>> = Vec::new();
+        let mut current: Vec<TensorInfo> = Vec::new();
+        let mut current_bytes = 0u64;
+        for info in tensors {
+            let size = validate_tensor(&info)?;
+            if !names.insert(info.name.clone()) {
+                return Err(PMetalError::InvalidArgument(format!(
+                    "Duplicate GGUF tensor name: {}",
+                    info.name
+                )));
+            }
+            let padded = align_offset_checked(size, u64::from(alignment))?;
+            if !current.is_empty() && current_bytes.saturating_add(padded) > max_shard_bytes {
+                groups.push(current);
+                current = Vec::new();
+                current_bytes = 0;
+            }
+            current_bytes = current_bytes.saturating_add(padded);
+            current.push(info);
+        }
+        if !current.is_empty() || groups.is_empty() {
+            groups.push(current);
+        }
+
+        let shard_count = u16::try_from(groups.len()).map_err(|_| {
+            PMetalError::InvalidArgument(format!(
+                "GGUF split requires {} shards, exceeding u16::MAX",
+                groups.len()
+            ))
+        })?;
+        let total_tensors: usize = groups.iter().map(Vec::len).sum();
+        let dest = dest.as_ref().to_path_buf();
+
+        let shard_paths: Vec<PathBuf> = if shard_count == 1 {
+            vec![dest]
+        } else {
+            let dir = match dest.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let stem = dest
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_suffix(".gguf"))
+                .unwrap_or("model");
+            (1..=shard_count)
+                .map(|i| dir.join(format!("{stem}-{i:05}-of-{shard_count:05}.gguf")))
+                .collect()
+        };
+
+        let mut shard_plans = Vec::with_capacity(groups.len());
+        let mut shard_remaining = Vec::with_capacity(groups.len());
+        for (idx, group) in groups.into_iter().enumerate() {
+            let mut shard_meta = if idx == 0 {
+                metadata.clone()
+            } else {
+                let mut m = BTreeMap::new();
+                if let Some(arch) = metadata.get(crate::keys::GENERAL_ARCHITECTURE) {
+                    m.insert(crate::keys::GENERAL_ARCHITECTURE.to_string(), arch.clone());
+                }
+                if let Some(align) = metadata.get(crate::keys::GENERAL_ALIGNMENT) {
+                    m.insert(crate::keys::GENERAL_ALIGNMENT.to_string(), align.clone());
+                }
+                m
+            };
+            if shard_count > 1 {
+                shard_meta.insert("split.no".to_string(), MetadataValue::Uint16(idx as u16));
+                shard_meta.insert(
+                    "split.count".to_string(),
+                    MetadataValue::Uint16(shard_count),
+                );
+                let count_val = match i32::try_from(total_tensors) {
+                    Ok(v) => MetadataValue::Int32(v),
+                    Err(_) => MetadataValue::Int64(total_tensors as i64),
+                };
+                shard_meta.insert("split.tensors.count".to_string(), count_val);
+            }
+            shard_remaining.push(group.len());
+            shard_plans.push((shard_meta, group));
+        }
+
+        let (first_meta, first_tensors) = &shard_plans[0];
+        let current_writer = Some(GgufFileWriter::create(
+            &shard_paths[0],
+            first_meta,
+            first_tensors.clone(),
+            alignment,
+        )?);
+
+        Ok(Self {
+            shard_paths,
+            shard_plans,
+            shard_remaining,
+            current_writer,
+            current_shard: 0,
+            alignment,
+        })
+    }
+
+    /// Output shard paths in `split.no` order.
+    pub fn shard_paths(&self) -> &[PathBuf] {
+        &self.shard_paths
+    }
+
+    /// Write the next declared tensor, automatically finalizing the current
+    /// shard and opening the next when a shard boundary is reached.
+    pub fn write_tensor(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        if self.current_shard >= self.shard_plans.len() {
+            return Err(PMetalError::InvalidArgument(format!(
+                "tensor {name} was not declared"
+            )));
+        }
+        while self.current_writer.is_none() {
+            let idx = self.current_shard;
+            let (meta, tensors) = &self.shard_plans[idx];
+            self.current_writer = Some(GgufFileWriter::create(
+                &self.shard_paths[idx],
+                meta,
+                tensors.clone(),
+                self.alignment,
+            )?);
+        }
+        let writer = self.current_writer.as_mut().ok_or_else(|| {
+            PMetalError::InvalidArgument("GGUF split writer is already finished".into())
+        })?;
+        writer.write_tensor(name, data)?;
+        self.shard_remaining[self.current_shard] -= 1;
+        if self.shard_remaining[self.current_shard] == 0 {
+            if let Some(finished) = self.current_writer.take() {
+                finished.finish()?;
+            }
+            self.current_shard += 1;
+        }
+        Ok(())
+    }
+
+    /// Finalize any remaining shard and return all written shard paths.
+    pub fn finish(mut self) -> Result<Vec<PathBuf>> {
+        if let Some(rem) = self.shard_remaining.iter().find(|&&r| r > 0) {
+            return Err(PMetalError::InvalidArgument(format!(
+                "GGUF split writer finished with {rem} declared tensor(s) unwritten"
+            )));
+        }
+        if let Some(writer) = self.current_writer.take() {
+            writer.finish()?;
+        }
+        Ok(self.shard_paths)
+    }
+}
+
 fn validate_alignment(alignment: u32) -> Result<()> {
     if alignment == 0 || u64::from(alignment) > MAX_ALIGNMENT || !alignment.is_power_of_two() {
         return Err(PMetalError::InvalidArgument(format!(
@@ -547,7 +732,7 @@ fn validate_tensor(info: &TensorInfo) -> Result<u64> {
     })
 }
 
-fn validate_metadata_value(key: &str, value: &MetadataValue) -> Result<()> {
+fn validate_metadata_value(key: &str, value: &MetadataValue, depth: u8) -> Result<()> {
     match value {
         MetadataValue::String(s) if s.len() > MAX_STRING_LENGTH => {
             Err(PMetalError::InvalidArgument(format!(
@@ -555,6 +740,11 @@ fn validate_metadata_value(key: &str, value: &MetadataValue) -> Result<()> {
             )))
         }
         MetadataValue::Array(arr) => {
+            if depth >= MAX_ARRAY_DEPTH {
+                return Err(PMetalError::InvalidArgument(format!(
+                    "GGUF array {key} exceeds maximum nesting depth of {MAX_ARRAY_DEPTH}"
+                )));
+            }
             if arr.len() > MAX_ARRAY_LENGTH {
                 return Err(PMetalError::InvalidArgument(format!(
                     "GGUF array {key} has {} elements, exceeding {MAX_ARRAY_LENGTH}",
@@ -569,7 +759,8 @@ fn validate_metadata_value(key: &str, value: &MetadataValue) -> Result<()> {
                     )));
                 }
             }
-            arr.iter().try_for_each(|e| validate_metadata_value(key, e))
+            arr.iter()
+                .try_for_each(|e| validate_metadata_value(key, e, depth + 1))
         }
         _ => Ok(()),
     }
@@ -906,5 +1097,54 @@ mod tests {
         let content = GgufContent::from_file(&dest).unwrap();
         assert_eq!(content.num_tensors(), 1);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn writer_enforces_max_array_depth() {
+        let mut val = MetadataValue::Uint8(1);
+        for _ in 0..=MAX_ARRAY_DEPTH {
+            val = MetadataValue::Array(vec![val]);
+        }
+        let mut builder = GgufBuilder::with_model("llama", "m");
+        builder.add_metadata("deep", val);
+        assert!(builder.build_to_bytes().is_err());
+    }
+
+    #[test]
+    fn split_writer_round_trips_through_gguf_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("split-model.gguf");
+        let mut meta = BTreeMap::new();
+        meta.insert(
+            crate::keys::GENERAL_ARCHITECTURE.to_string(),
+            MetadataValue::String("llama".into()),
+        );
+        let tensors = vec![
+            TensorInfo::new("t0", vec![1, 32], GgmlType::F32),
+            TensorInfo::new("t1", vec![1, 32], GgmlType::F32),
+            TensorInfo::new("t2", vec![1, 32], GgmlType::Q8_0),
+        ];
+        // Force 2 shards: shard 0 gets t0 (128 B); shard 1 gets t1 (128 B) + t2 (64 B padded).
+        let mut writer = GgufSplitWriter::create(&base, &meta, tensors, 192, 32).unwrap();
+        assert_eq!(writer.shard_paths().len(), 2);
+        let f0: Vec<u8> = (0..32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        let f1: Vec<u8> = (32..64).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        let q2 = vec![5u8; 34];
+        writer.write_tensor("t0", &f0).unwrap();
+        writer.write_tensor("t1", &f1).unwrap();
+        writer.write_tensor("t2", &q2).unwrap();
+        let paths = writer.finish().unwrap();
+        assert_eq!(paths.len(), 2);
+
+        let model = crate::GgufModel::open(&paths[0]).unwrap();
+        assert_eq!(model.tensor_names().count(), 3);
+        assert_eq!(model.tensor_data("t0").unwrap(), f0.as_slice());
+        assert_eq!(model.tensor_data("t1").unwrap(), f1.as_slice());
+        assert_eq!(model.tensor_data("t2").unwrap(), q2.as_slice());
+        assert_eq!(model.metadata_content().get_u64("split.count"), Some(2));
+        assert_eq!(
+            model.metadata_content().get_u64("split.tensors.count"),
+            Some(3)
+        );
     }
 }

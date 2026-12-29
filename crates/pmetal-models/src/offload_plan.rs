@@ -533,80 +533,19 @@ fn inspect_checkpoint_sizes(model_dir: &Path, experts_dir: Option<&Path>) -> Che
 
 fn read_safetensors_tensor_sizes(path: &Path) -> std::io::Result<Vec<(String, u64)>> {
     let mut file = std::fs::File::open(path)?;
-    let mut len_buf = [0u8; 8];
-    file.read_exact(&mut len_buf)?;
-    let header_len = u64::from_le_bytes(len_buf);
-    if header_len == 0 || header_len > 128 * 1024 * 1024 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid safetensors header length",
-        ));
-    }
-    let mut header_bytes = vec![0u8; header_len as usize];
-    file.read_exact(&mut header_bytes)?;
-    let meta: serde_json::Value = serde_json::from_slice(&header_bytes)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let Some(obj) = meta.as_object() else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::with_capacity(obj.len());
-    for (name, info) in obj {
-        if name == "__metadata__" {
-            continue;
-        }
-        if let Some(offsets) = info.get("data_offsets").and_then(|v| v.as_array())
-            && offsets.len() == 2
-            && let (Some(start), Some(end)) = (offsets[0].as_u64(), offsets[1].as_u64())
-        {
-            out.push((name.clone(), end.saturating_sub(start)));
-        }
-    }
-    Ok(out)
+    let (_, metadata) = pmetal_runtime::safetensors_header::read(&mut file)?;
+    Ok(metadata
+        .tensors()
+        .into_iter()
+        .map(|(name, info)| {
+            let size = (info.data_offsets.1 as u64).saturating_sub(info.data_offsets.0 as u64);
+            (name, size)
+        })
+        .collect())
 }
 
 fn estimate_kv_bytes(model_dir: &Path, context_len: usize) -> u64 {
-    let Ok(raw) = std::fs::read_to_string(model_dir.join("config.json")) else {
-        return 256 * MIB;
-    };
-    let Ok(root) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return 256 * MIB;
-    };
-    let cfg = root.get("text_config").unwrap_or(&root);
-    let num_layers = cfg
-        .get("num_hidden_layers")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(32);
-    let attn_interval = cfg
-        .get("full_attention_interval")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1)
-        .max(1);
-    let attn_layers = if cfg.get("linear_num_key_heads").is_some() {
-        (num_layers / attn_interval).max(1)
-    } else {
-        num_layers
-    };
-    let kv_heads = cfg
-        .get("num_key_value_heads")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(2);
-    let head_dim = cfg.get("head_dim").and_then(|v| v.as_u64()).unwrap_or(128);
-    // MiniMax stores one extra index key and a single dummy value per layer.
-    let index_bytes = cfg
-        .pointer("/sparse_attention_config/sparse_index_dim")
-        .and_then(|v| v.as_u64())
-        .map_or(0, |dim| {
-            dim.saturating_add(1)
-                .saturating_mul(2)
-                .saturating_mul(num_layers)
-        });
-    // 2 tensors (K+V) * 2 bytes (bf16/fp16) per token per attention layer.
-    attn_layers
-        .saturating_mul(kv_heads)
-        .saturating_mul(head_dim)
-        .saturating_mul(4)
-        .saturating_add(index_bytes)
-        .saturating_mul(context_len as u64)
+    crate::memory_budget::MemoryBudget::estimate_kv_from_config(model_dir, context_len)
 }
 
 fn probe_dir_read_gbps(dir: &Path) -> Option<f64> {
@@ -628,6 +567,8 @@ fn probe_dir_read_gbps(dir: &Path) -> Option<f64> {
                 })
         })?;
     let mut file = std::fs::File::open(target).ok()?;
+    // Bypass the unified buffer cache so probes reflect real NVMe bandwidth.
+    crate::expert_io::set_file_nocache(&file);
     let mut buf = vec![0u8; PROBE_READ_BYTES];
     let started = Instant::now();
     let n = file.read(&mut buf).ok()?;
@@ -651,12 +592,13 @@ mod tests {
         )
         .unwrap();
         let header = serde_json::to_vec(&serde_json::json!({
-            "model.layers.2.feed_forward.experts.gate_up_proj":{"data_offsets":[0,512]},
-            "model.layers.5.feed_forward.experts.gate_up_proj":{"data_offsets":[512,1024]},
-            "model.layers.5.feed_forward.shared_experts.gate_proj.weight":{"data_offsets":[1024,1088]}
+            "model.layers.2.feed_forward.experts.gate_up_proj":{"dtype":"U8","shape":[512],"data_offsets":[0,512]},
+            "model.layers.5.feed_forward.experts.gate_up_proj":{"dtype":"U8","shape":[512],"data_offsets":[512,1024]},
+            "model.layers.5.feed_forward.shared_experts.gate_proj.weight":{"dtype":"U8","shape":[64],"data_offsets":[1024,1088]}
         })).unwrap();
         let mut data = (header.len() as u64).to_le_bytes().to_vec();
         data.extend(header);
+        data.resize(data.len() + 1088, 0);
         std::fs::write(dir.path().join("model.safetensors"), data).unwrap();
         let sizes = inspect_checkpoint_sizes(dir.path(), Some(dir.path()));
         assert_eq!(sizes.resident_base_bytes, 64);
@@ -673,14 +615,15 @@ mod tests {
         )
         .unwrap();
         let header=serde_json::to_vec(&serde_json::json!({
-            "language_model.model.layers.1.block_sparse_moe.experts.0.w1.weight_packed":{"data_offsets":[0,512]},
-            "language_model.model.layers.1.block_sparse_moe.experts.0.w1.weight_scale":{"data_offsets":[512,576]},
-            "language_model.model.layers.1.block_sparse_moe.experts.0.w1.weight_global_scale":{"data_offsets":[576,580]},
-            "language_model.model.layers.1.block_sparse_moe.experts.0.w1.input_global_scale":{"data_offsets":[580,584]},
-            "language_model.model.layers.1.block_sparse_moe.shared_experts.gate_proj.weight":{"data_offsets":[584,648]}
+            "language_model.model.layers.1.block_sparse_moe.experts.0.w1.weight_packed":{"dtype":"U8","shape":[512],"data_offsets":[0,512]},
+            "language_model.model.layers.1.block_sparse_moe.experts.0.w1.weight_scale":{"dtype":"U8","shape":[64],"data_offsets":[512,576]},
+            "language_model.model.layers.1.block_sparse_moe.experts.0.w1.weight_global_scale":{"dtype":"U8","shape":[4],"data_offsets":[576,580]},
+            "language_model.model.layers.1.block_sparse_moe.experts.0.w1.input_global_scale":{"dtype":"U8","shape":[4],"data_offsets":[580,584]},
+            "language_model.model.layers.1.block_sparse_moe.shared_experts.gate_proj.weight":{"dtype":"U8","shape":[64],"data_offsets":[584,648]}
         })).unwrap();
         let mut data = (header.len() as u64).to_le_bytes().to_vec();
         data.extend(header);
+        data.resize(data.len() + 648, 0);
         std::fs::write(dir.path().join("model.safetensors"), data).unwrap();
         let sizes = inspect_checkpoint_sizes(dir.path(), Some(dir.path()));
         assert_eq!(sizes.resident_base_bytes, 64);

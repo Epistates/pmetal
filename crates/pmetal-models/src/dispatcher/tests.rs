@@ -699,3 +699,259 @@ fn incompatible_extracted_towers_are_identified_before_allocation() {
         );
     }
 }
+
+#[test]
+fn sharded_streaming_isq_matches_post_load_apply_isq() {
+    use pmetal_runtime::compat::ModuleParametersExt;
+    use tempfile::tempdir;
+
+    let cfg = LlamaConfig {
+        model_type: "llama".to_string(),
+        vocab_size: 128,
+        hidden_size: 128,
+        intermediate_size: 256,
+        num_hidden_layers: 3,
+        num_attention_heads: 4,
+        num_key_value_heads: Some(2),
+        head_dim: Some(32),
+        max_position_embeddings: 64,
+        rms_norm_eps: 1e-5,
+        rope_theta: 10_000.0,
+        rope_scaling: None,
+        rope_parameters: None,
+        hidden_act: "silu".to_string(),
+        tie_word_embeddings: false,
+    };
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        serde_json::to_string(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    // Split model tensors across two safetensors shards.
+    let src = DynamicModel::Llama(LlamaForCausalLM::new(cfg).unwrap());
+    let flat = src.flatten_params();
+    let mut shard1: Vec<(String, Array)> = Vec::new();
+    let mut shard2: Vec<(String, Array)> = Vec::new();
+    let mut weight_map = serde_json::Map::new();
+    let mut total_size = 0usize;
+    for (k, v) in flat {
+        let name = k.to_string();
+        total_size += v.nbytes();
+        if name.contains("layers.0.") || name.contains("embed_tokens") {
+            weight_map.insert(name.clone(), "model-00001-of-00002.safetensors".into());
+            shard1.push((name, v));
+        } else {
+            weight_map.insert(name.clone(), "model-00002-of-00002.safetensors".into());
+            shard2.push((name, v));
+        }
+    }
+    let s1_refs: Vec<(&str, &Array)> = shard1.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    let s2_refs: Vec<(&str, &Array)> = shard2.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    Array::save_safetensors(
+        dir.path()
+            .join("model-00001-of-00002.safetensors")
+            .to_str()
+            .unwrap(),
+        &s1_refs,
+    )
+    .unwrap();
+    Array::save_safetensors(
+        dir.path()
+            .join("model-00002-of-00002.safetensors")
+            .to_str()
+            .unwrap(),
+        &s2_refs,
+    )
+    .unwrap();
+    let index = serde_json::json!({
+        "metadata": { "total_size": total_size },
+        "weight_map": weight_map,
+    });
+    std::fs::write(
+        dir.path().join("model.safetensors.index.json"),
+        serde_json::to_string(&index).unwrap(),
+    )
+    .unwrap();
+
+    // Streaming ISQ load across shards.
+    let (mut streamed, report) = DynamicModel::load_with_options_and_report(
+        dir.path(),
+        DynamicModelLoadOptions {
+            isq: crate::isq::IsqMode::DynamicQ4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let streamed_report = report.expect("streaming ISQ should return an IsqReport");
+    assert_eq!(
+        streamed_report.resolved_mode,
+        crate::isq::IsqMode::DynamicQ4
+    );
+    assert!(streamed_report.quantized_layers > 0);
+    assert!(streamed_report.bytes_after < streamed_report.bytes_before);
+
+    // Dense load + post-load apply_isq.
+    let mut dense =
+        DynamicModel::load_with_options(dir.path(), DynamicModelLoadOptions::default()).unwrap();
+    let post_report =
+        crate::isq::apply_isq(&mut dense, crate::isq::IsqMode::DynamicQ4, None).unwrap();
+    assert_eq!(
+        streamed_report.quantized_layers,
+        post_report.quantized_layers
+    );
+
+    let input = Array::from_i32_slice_shaped(&[1, 5, 9, 13], &[1, 4]);
+    let y_streamed = streamed.forward(&input, None).unwrap();
+    let y_post = dense.forward(&input, None).unwrap();
+    y_streamed.eval();
+    y_post.eval();
+    let max_diff = y_streamed.subtract(&y_post).abs().max(None).item_f32();
+    assert!(
+        max_diff <= 1e-5,
+        "streaming ISQ logits diverged from post-load apply_isq: max_diff={max_diff}"
+    );
+}
+
+#[test]
+fn layer_range_pipeline_matches_full_forward_for_tied_and_untied_models() {
+    use pmetal_runtime::compat::ModuleParametersExt;
+    use tempfile::tempdir;
+
+    for tie_word_embeddings in [false, true] {
+        let cfg = LlamaConfig {
+            model_type: "llama".to_string(),
+            vocab_size: 64,
+            hidden_size: 32,
+            intermediate_size: 64,
+            num_hidden_layers: 3,
+            num_attention_heads: 4,
+            num_key_value_heads: Some(2),
+            head_dim: Some(8),
+            max_position_embeddings: 32,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            rope_scaling: None,
+            rope_parameters: None,
+            hidden_act: "silu".to_string(),
+            tie_word_embeddings,
+        };
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_string(&cfg).unwrap(),
+        )
+        .unwrap();
+        let mut full = DynamicModel::Llama(LlamaForCausalLM::new(cfg).unwrap());
+        let flat = full.flatten_params();
+        let entries: Vec<(&str, &Array)> = flat.iter().map(|(k, v)| (k.as_ref(), v)).collect();
+        Array::save_safetensors(
+            dir.path().join("model.safetensors").to_str().unwrap(),
+            &entries,
+        )
+        .unwrap();
+
+        let mut stage0 = DynamicModel::load_layer_range(
+            dir.path(),
+            0..1,
+            true,
+            false,
+            DynamicModelLoadOptions::default(),
+        )
+        .unwrap();
+        let mut stage1 = DynamicModel::load_layer_range(
+            dir.path(),
+            1..3,
+            false, // tied models must still load embed_tokens automatically when load_head=true
+            true,
+            DynamicModelLoadOptions::default(),
+        )
+        .unwrap();
+
+        let input = Array::from_i32_slice_shaped(&[2, 7, 11], &[1, 3]);
+        let want = full.forward(&input, None).unwrap();
+        let h0 = stage0.embed_tokens(&input).unwrap();
+        let h0 = stage0
+            .forward_layer_range(&h0, 0..1, None, None, None)
+            .unwrap();
+        let h1 = stage1
+            .forward_layer_range(&h0, 1..3, None, None, None)
+            .unwrap();
+        let got = stage1.apply_final_norm_and_head(&h1).unwrap();
+        want.eval();
+        got.eval();
+        let max_diff = want.subtract(&got).abs().max(None).item_f32();
+        assert!(
+            max_diff <= 1e-5,
+            "pipeline stage mismatch (tied={tie_word_embeddings}): max_diff={max_diff}"
+        );
+    }
+}
+
+#[test]
+fn apply_sharding_plan_is_transactional_and_gates_varlen_sdpa() {
+    use pmetal_core::tensor_parallel::{ShardingDirective, ShardingPlan};
+
+    let cfg = LlamaConfig {
+        model_type: "llama".to_string(),
+        vocab_size: 64,
+        hidden_size: 64,
+        intermediate_size: 128,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_key_value_heads: Some(2),
+        head_dim: Some(16),
+        max_position_embeddings: 32,
+        rms_norm_eps: 1e-5,
+        rope_theta: 10_000.0,
+        rope_scaling: None,
+        rope_parameters: None,
+        hidden_act: "silu".to_string(),
+        tie_word_embeddings: false,
+    };
+    let mut model = DynamicModel::Llama(LlamaForCausalLM::new(cfg).unwrap());
+    assert!(model.supports_varlen_packed_sdpa());
+
+    let gpt_oss = DynamicModel::from_config(
+        r#"{
+            "model_type": "gpt_oss",
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "num_local_experts": 4,
+            "num_experts_per_tok": 2
+        }"#,
+    )
+    .unwrap();
+    assert!(!gpt_oss.supports_varlen_packed_sdpa());
+
+    let group = Arc::new(Group::init(false).unwrap_or_else(|_| panic!("Group::init failed")));
+    // Invalid axis directive must fail closed without mutating earlier valid projections.
+    let mut bad_plan = ShardingPlan::new();
+    bad_plan.add(
+        "model.layers.0.self_attn.q_proj.weight",
+        ShardingDirective::AllToSharded { axis: 0 },
+    );
+    bad_plan.add(
+        "model.layers.0.self_attn.o_proj.weight",
+        ShardingDirective::ShardedToAll { axis: 0 }, // invalid: must be axis 1
+    );
+    assert!(model.apply_sharding_plan(&bad_plan, group.clone()).is_err());
+
+    let mut good_plan = ShardingPlan::new();
+    good_plan.add(
+        "model.layers.0.self_attn.q_proj.weight",
+        ShardingDirective::AllToSharded { axis: 0 },
+    );
+    good_plan.add(
+        "model.layers.0.self_attn.o_proj.weight",
+        ShardingDirective::ShardedToAll { axis: 1 },
+    );
+    let applied = model.apply_sharding_plan(&good_plan, group).unwrap();
+    assert_eq!(applied, 2);
+}

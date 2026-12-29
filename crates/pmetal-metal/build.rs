@@ -5,11 +5,14 @@
 //!
 //! Supports dual compilation:
 //! - Metal 3 (macOS 14.0+): All shaders in src/kernels/metal/
-//! - Metal 4 (macOS 26.2+): MPP/NAX shaders in src/kernels/metal4/
+//! - Metal 4 (macOS 26.2+ / macOS 27.0+): MPP/NAX shaders in src/kernels/metal4/
 //!   (`dw_gemm_metal4.metal`, `matmul_f16_metal4.metal`,
-//!   `quant_gemv_metal4.metal`, and any additional `.metal` shaders in that
-//!   directory). Only compiled when `-std=metal4.0` is supported
-//!   (`metal_version >= 400`) and SDK >= 26.2; skipped cleanly with zero
+//!   `quant_gemv_metal4.metal`, `quant_matmul_nax_metal4.metal`, and any
+//!   additional `.metal` shaders in that directory). Compiled with
+//!   `-std=metal4.1` / `air64-apple-macos27.0` when `metal_version >= 410` and
+//!   SDK >= 27.0 (emitting `cfg(has_metal4_1)` and `cfg(has_metal4)`), or
+//!   `-std=metal4.0` / `air64-apple-macos26.2` when `metal_version >= 400` and
+//!   SDK >= 26.2 (emitting `cfg(has_metal4)`); skipped cleanly with zero
 //!   warnings or errors on macOS 14–15 / Metal 3 toolchains.
 //!
 //! Each shader is compiled on its own thread, and a shader whose source, shared
@@ -30,8 +33,9 @@ fn main() {
     let shaders_dir = manifest_dir.join("src").join("kernels").join("metal");
     let metal4_dir = manifest_dir.join("src").join("kernels").join("metal4");
 
-    // Declare has_metal4 cfg for check-cfg lint
+    // Declare has_metal4 and has_metal4_1 cfgs for check-cfg lint
     println!("cargo::rustc-check-cfg=cfg(has_metal4)");
+    println!("cargo::rustc-check-cfg=cfg(has_metal4_1)");
 
     // docs.rs documents the crate on a Linux host with no Metal compiler. An
     // empty library keeps `include_bytes!` compiling; rustdoc never runs it.
@@ -52,8 +56,11 @@ fn main() {
 
     // Optional prebuilt metallib override (analogous to PMETAL_MLX_PREFIX in
     // pmetal-runtime): allows reproducible builds or environments without the
-    // Metal compiler component to supply a pre-compiled `pmetal_kernels.metallib`.
+    // Metal compiler component to supply a pre-compiled `pmetal_kernels.metallib`
+    // (and optional `pmetal_kernels_metal4.metallib` via
+    // `PMETAL_PREBUILT_METAL4_METALLIB` or a sibling file).
     println!("cargo:rerun-if-env-changed=PMETAL_PREBUILT_METALLIB");
+    println!("cargo:rerun-if-env-changed=PMETAL_PREBUILT_METAL4_METALLIB");
     if let Ok(prebuilt) = env::var("PMETAL_PREBUILT_METALLIB") {
         let src = PathBuf::from(&prebuilt);
         println!("cargo:rerun-if-changed={}", src.display());
@@ -63,6 +70,23 @@ fn main() {
                 src.display()
             )
         });
+        let metal4_src = env::var("PMETAL_PREBUILT_METAL4_METALLIB")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| {
+                let sibling = src.with_file_name("pmetal_kernels_metal4.metallib");
+                sibling.is_file().then_some(sibling)
+            });
+        if let Some(m4) = metal4_src {
+            println!("cargo:rerun-if-changed={}", m4.display());
+            fs::copy(&m4, out_dir.join("pmetal_kernels_metal4.metallib")).unwrap_or_else(|e| {
+                panic!(
+                    "Failed to copy PMETAL_PREBUILT_METAL4_METALLIB from {}: {e}",
+                    m4.display()
+                )
+            });
+            println!("cargo:rustc-cfg=has_metal4");
+        }
         link_macos_frameworks();
         return;
     }
@@ -91,6 +115,7 @@ fn main() {
             &toolchain,
             &shaders_dir,
             &out_dir,
+            "-std=metal3.1",
             "air64-apple-macos14.0",
             "pmetal_kernels",
             &compiler_id,
@@ -102,13 +127,20 @@ fn main() {
         );
     }
 
-    // Compile Metal 4 / MPP shaders (conditional on `-std=metal4.0` + SDK >= 26.2)
-    // Compiles all `src/kernels/metal4/*.metal` shaders (`dw_gemm_metal4.metal`,
-    // `matmul_f16_metal4.metal`, `quant_gemv_metal4.metal`, etc.) into
+    // Compile Metal 4 / MPP shaders (MSL 4.1 on macOS 27.0+, MSL 4.0 on macOS 26.2+)
+    // Compiles all `src/kernels/metal4/*.metal` shaders into
     // `pmetal_kernels_metal4.metallib`; skipped cleanly with zero warnings or
     // errors on macOS 14–15 / non-Metal-4 toolchains (M1–M4).
-    let has_metal4 = metal_version >= 400 && sdk_version >= 26.2;
-    if has_metal4 && metal4_dir.exists() {
+    let metal4_target = if metal_version >= 410 && sdk_version >= (27, 0) {
+        Some(("-std=metal4.1", "air64-apple-macos27.0", true))
+    } else if metal_version >= 400 && sdk_version >= (26, 2) {
+        Some(("-std=metal4.0", "air64-apple-macos26.2", false))
+    } else {
+        None
+    };
+    if let Some((std_flag, target_triple, is_metal4_1)) = metal4_target
+        && metal4_dir.exists()
+    {
         let mut metal4_files: Vec<PathBuf> = metal_sources(&metal4_dir).collect();
         metal4_files.sort();
         if !metal4_files.is_empty() {
@@ -117,19 +149,25 @@ fn main() {
                 &toolchain,
                 &metal4_dir,
                 &out_dir,
-                "air64-apple-macos26.2",
+                std_flag,
+                target_triple,
                 "pmetal_kernels_metal4",
                 &compiler_id,
             );
             println!("cargo:rustc-cfg=has_metal4");
+            if is_metal4_1 {
+                println!("cargo:rustc-cfg=has_metal4_1");
+            }
             let compiled_names: Vec<String> = metal4_files
                 .iter()
                 .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                 .collect();
             println!(
-                "cargo:warning=Metal 4 / MPP shaders compiled ({} files: {}; Metal version {metal_version}, SDK {sdk_version})",
+                "cargo:warning=Metal 4 / MPP shaders compiled ({} files: {}; {std_flag}, {target_triple}, Metal version {metal_version}, SDK {}.{})",
                 compiled_names.len(),
                 compiled_names.join(", "),
+                sdk_version.0,
+                sdk_version.1,
             );
         }
     }
@@ -232,12 +270,12 @@ fn run_metal(
 /// `__METAL_VERSION__` is determined by the chosen `-std=` flag. Without one,
 /// the compiler falls back to its default (e.g. `metal3.1` on many SDKs even
 /// when `metal4.0` is available), so a bare `metal -E` returns 310 on SDK 26+.
-/// We probe by requesting `-std=metal4.0` explicitly: if the compiler accepts,
-/// it preprocesses `__METAL_VERSION__` to `400`; otherwise it errors and we
-/// fall back to probing `metal3.1`. Returns 0 when nothing works (should be
-/// rare — means the toolchain is broken, not just old).
+/// We probe `-std=metal4.1`, `-std=metal4.0`, and `-std=metal3.1` explicitly:
+/// the highest accepted standard preprocesses `__METAL_VERSION__` (`410`,
+/// `400`, or `310`). Returns 0 when nothing works (should be rare — means the
+/// toolchain is broken, not just old).
 fn detect_metal_version(toolchain: &MetalToolchain) -> u32 {
-    for std_flag in ["metal4.0", "metal3.1"] {
+    for std_flag in ["metal4.1", "metal4.0", "metal3.1"] {
         let std_arg = format!("-std={std_flag}");
         let output = run_metal(
             toolchain,
@@ -269,8 +307,9 @@ fn compiler_identity(toolchain: &MetalToolchain) -> String {
         .unwrap_or_default()
 }
 
-/// Detect macOS SDK version (e.g. `14.5`, `26.2`, or `26.2.1` -> `26.2`).
-fn detect_sdk_version() -> f64 {
+/// Detect macOS SDK version as `(major, minor)` (e.g. `26.2.1` -> `(26, 2)`,
+/// `26.12` -> `(26, 12)` without floating-point rounding bugs).
+fn detect_sdk_version() -> (u32, u32) {
     let output = Command::new("xcrun")
         .args(["-sdk", "macosx", "--show-sdk-version"])
         .output();
@@ -279,14 +318,17 @@ fn detect_sdk_version() -> f64 {
         Ok(o) if o.status.success() => {
             let version_str = String::from_utf8_lossy(&o.stdout).trim().to_string();
             let mut parts = version_str.split('.');
-            let major = parts.next().and_then(|s| s.parse::<f64>().ok());
+            let major = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
             let minor = parts
                 .next()
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            major.map_or(0.0, |m| m + minor / 10.0)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            (major, minor)
         }
-        _ => 0.0,
+        _ => (0, 0),
     }
 }
 
@@ -464,19 +506,13 @@ fn compile_metal_shaders(
     toolchain: &MetalToolchain,
     shaders_dir: &Path,
     out_dir: &Path,
+    std_flag: &str,
     target: &str,
     lib_name: &str,
     compiler_id: &str,
 ) -> PathBuf {
     let cache_root = out_dir.join(".cache");
     fs::create_dir_all(&cache_root).expect("Failed to create shader compiler cache");
-
-    // Determine metal language standard from target
-    let std_flag = if target.contains("macos26") {
-        "-std=metal4.0"
-    } else {
-        "-std=metal3.1"
-    };
 
     let mut metal_files: Vec<PathBuf> = metal_sources(shaders_dir).collect();
     metal_files.sort();

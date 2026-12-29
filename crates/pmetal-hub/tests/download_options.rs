@@ -447,13 +447,15 @@ async fn sha256_verification_catches_a_same_length_corruption() {
     let (hub, cache) = hub_with_model("o/m").await;
     hub.corrupt_downloads("o/m", "model.safetensors");
 
-    // The size check cannot see a flipped byte; that is what Sha256 is for.
-    let size_only = download_model_with("o/m", &options(&hub, cache.path())).await;
+    // The size check cannot see a flipped byte; that is what Sha256 (now default) is for.
+    let mut size_opts = options(&hub, cache.path());
+    size_opts.verify = Verification::Size;
+    let size_only = download_model_with("o/m", &size_opts).await;
     assert!(size_only.is_ok(), "{size_only:?}");
 
     let cache = tempfile::tempdir().unwrap();
-    let mut opts = options(&hub, cache.path());
-    opts.verify = Verification::Sha256;
+    let opts = options(&hub, cache.path());
+    assert_eq!(opts.verify, Verification::Sha256);
     let err = download_model_with("o/m", &opts).await.unwrap_err();
     let message = err.to_string();
     assert!(

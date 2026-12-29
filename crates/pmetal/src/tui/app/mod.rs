@@ -149,6 +149,25 @@ pub struct App {
     pub(crate) header_width: u16,
     metrics_file: Option<PathBuf>,
     history_roots: Option<Vec<PathBuf>>,
+    /// Tracked task following `--metrics-file`, aborted on restart or exit.
+    pub(crate) metrics_task: Option<tokio::task::JoinHandle<()>>,
+    /// Persistent warm loopback `pmetal serve` session for TUI chat.
+    pub(crate) warm_chat: Option<crate::tui::warm_chat::WarmChatSession>,
+    pub(crate) warm_chat_seq: u64,
+    /// Whether chat turns should use the warm loopback `pmetal serve` session
+    /// (always `true` in production; disabled in one-shot `infer` unit tests).
+    pub(crate) warm_chat_enabled: bool,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(handle) = self.metrics_task.take() {
+            handle.abort();
+        }
+        if let Some(mut warm) = self.warm_chat.take() {
+            warm.abort_stream();
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -216,6 +235,10 @@ impl App {
             header_width: 0,
             metrics_file: env.metrics_file,
             history_roots,
+            metrics_task: None,
+            warm_chat: None,
+            warm_chat_seq: 0,
+            warm_chat_enabled: true,
         }
     }
 
@@ -278,6 +301,12 @@ impl App {
             self.dirty = true;
             let _ = session.terminal().draw(|frame| self.draw(frame));
         }
+        if let Some(handle) = self.metrics_task.take() {
+            handle.abort();
+        }
+        if let Some(mut warm) = self.warm_chat.take() {
+            warm.abort_stream();
+        }
         if let Some(hub) = &self.hub {
             hub.supervisor().shutdown().await;
         }
@@ -331,34 +360,59 @@ impl App {
 
     /// Handle one event.
     pub(crate) fn handle_event(&mut self, event: Event) {
-        match event {
-            Event::Key(key) => self.handle_key(key),
-            Event::Mouse(mouse) => self.handle_mouse(mouse),
-            Event::Paste(text) => self.handle_paste(&text),
-            Event::Resize => {}
+        let needs_draw = match event {
+            Event::Key(key) => {
+                self.handle_key(key);
+                true
+            }
+            Event::Mouse(mouse) => {
+                self.handle_mouse(mouse);
+                true
+            }
+            Event::Paste(text) => {
+                self.handle_paste(&text);
+                true
+            }
+            Event::Resize => true,
             Event::Tick => self.on_tick(),
-            Event::Terminate => self.begin_quit(),
-            Event::App(msg) => self.handle_app_msg(msg),
+            Event::Terminate => {
+                self.begin_quit();
+                true
+            }
+            Event::App(msg) => {
+                self.handle_app_msg(msg);
+                true
+            }
+        };
+        if needs_draw {
+            self.dirty = true;
         }
-        self.dirty = true;
     }
 
     /// Called on each tick (200 ms).
-    fn on_tick(&mut self) {
+    fn on_tick(&mut self) -> bool {
         self.tick_count += 1;
+        let mut changed = false;
         if self
             .notice
             .as_ref()
             .is_some_and(|(_, since)| since.elapsed() > NOTICE_FOR)
         {
             self.notice = None;
+            changed = true;
         }
-        // A job's last event may have been lost; its state is not.
-        self.reconcile_jobs();
+        // A job's last event may have been lost; its state has not.
+        if self.reconcile_jobs() {
+            changed = true;
+        }
+        if self.running_jobs() > 0 || self.inference.generating {
+            changed = true;
+        }
         // Memory use is read every two seconds while the System tab is open.
         if self.active_tab == Tab::Device && self.tick_count % 10 == 0 {
             self.sample_memory();
         }
+        changed
     }
 
     /// Show a note in the footer for a few seconds.
@@ -436,7 +490,21 @@ impl App {
             Tab::Inference => (&mut self.inference).render(content_area, buf),
             Tab::Jobs => (&mut self.jobs).render(content_area, buf),
             form => {
-                if let Some(tab) = self.forms.get_mut(form) {
+                if let Some(feat) = form.feature_requirement() {
+                    let [banner, body] =
+                        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)])
+                            .areas(content_area);
+                    Paragraph::new(Line::from(Span::styled(
+                        format!(
+                            " Feature disabled in this build — rebuild with --features {feat} "
+                        ),
+                        THEME.text_warning,
+                    )))
+                    .render(banner, buf);
+                    if let Some(tab) = self.forms.get_mut(form) {
+                        tab.render(body, buf, &telemetry);
+                    }
+                } else if let Some(tab) = self.forms.get_mut(form) {
                     tab.render(content_area, buf, &telemetry);
                 }
             }

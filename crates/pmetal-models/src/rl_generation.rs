@@ -268,12 +268,30 @@ impl BatchedRlGenerator {
         let mut sequences: Vec<Vec<u32>> = vec![prompt_tokens.to_vec(); batch];
         let mut stopped_by_token = vec![false; batch];
         let mut finished = vec![max_new == 0; batch];
+        // Async-pipeline GPU decode: kick off evaluation of `tokens` immediately
+        // so the host processes the previous step's tokens concurrently with the
+        // next Metal forward pass.
+        ops::async_eval([&tokens]);
         for step in 0..max_new {
-            // The tokens of this step, on the host: one read for the batch.
-            tokens.eval();
+            let current_tokens = tokens;
+            let next_tokens = if step + 1 < max_new {
+                let input = current_tokens
+                    .as_dtype(pmetal_runtime::compat::Dtype::Int32.as_i32())
+                    .reshape(&[batch as i32, 1]);
+                let logits = forward_fn(&input, &mut cache, state.as_mut())?;
+                let next = sampler.sample(&ops::select_axis(&logits, 0, 1));
+                ops::async_eval([&next]);
+                Some(next)
+            } else {
+                None
+            };
+
+            // The tokens of this step, on the host: one read for the batch while
+            // the GPU already works on `next_tokens`.
+            current_tokens.eval();
             pmetal_runtime::check_unobserved_error()
                 .map_err(|e| Exception::custom(format!("rollout sampling: {e}")))?;
-            let drawn: Vec<u32> = tokens.as_slice::<u32>().to_vec();
+            let drawn: Vec<u32> = current_tokens.as_slice::<u32>().to_vec();
             for (row, &token) in drawn.iter().enumerate() {
                 if finished[row] {
                     continue;
@@ -286,15 +304,13 @@ impl BatchedRlGenerator {
                     finished[row] = true;
                 }
             }
-            if finished.iter().all(|&f| f) || step + 1 == max_new {
+            if finished.iter().all(|&f| f) {
                 break;
             }
-
-            // One forward for the whole batch: row i takes its own token.
-            let input = tokens.as_dtype(pmetal_runtime::compat::Dtype::Int32.as_i32());
-            let input = input.reshape(&[batch as i32, 1]);
-            let logits = forward_fn(&input, &mut cache, state.as_mut())?;
-            tokens = sampler.sample(&ops::select_axis(&logits, 0, 1));
+            let Some(next) = next_tokens else {
+                break;
+            };
+            tokens = next;
         }
 
         let num_generated: Vec<usize> = sequences.iter().map(|s| s.len() - prompt_len).collect();

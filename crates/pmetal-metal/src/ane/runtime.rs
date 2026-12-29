@@ -77,8 +77,16 @@ pub struct AneAbiCapabilities {
     pub has_unload_qos: bool,
     /// `_ANEInMemoryModel` instances respond to `-compiledModelExists`.
     pub has_cached_check: bool,
+    /// `_ANEInMemoryModel` instances respond to `-hexStringIdentifier`.
+    pub has_hex_identifier: bool,
+    /// `_ANEInMemoryModel` instances respond to `-setDescriptor:`.
+    pub has_set_descriptor: bool,
+    /// `_ANEInMemoryModel` instances respond to `-model`.
+    pub has_inner_model: bool,
     /// `_ANEIOSurfaceObject` responds to `+objectWithIOSurface:`.
     pub has_iosurface_wrapper: bool,
+    /// `_ANERequest` responds to `+requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:`.
+    pub has_request_factory: bool,
     /// `_ANEPerformanceStats` class is present.
     pub has_perf_stats: bool,
     /// Missing required selectors (empty when fully compatible).
@@ -153,6 +161,7 @@ impl AneRuntime {
             descriptor_class,
             model_class,
             io_surface_class,
+            request_class,
             perf_stats_class.is_some(),
         );
         if !abi.is_compatible() {
@@ -345,6 +354,7 @@ fn probe_abi_capabilities(
     descriptor_class: &'static AnyClass,
     model_class: &'static AnyClass,
     io_surface_class: &'static AnyClass,
+    request_class: &'static AnyClass,
     has_perf_stats: bool,
 ) -> AneAbiCapabilities {
     let has_descriptor_factory = class_responds_to(
@@ -358,7 +368,14 @@ fn probe_abi_capabilities(
         instances_respond_to(model_class, sel!(evaluateWithQoS:options:request:error:));
     let has_unload_qos = instances_respond_to(model_class, sel!(unloadWithQoS:error:));
     let has_cached_check = instances_respond_to(model_class, sel!(compiledModelExists));
+    let has_hex_identifier = instances_respond_to(model_class, sel!(hexStringIdentifier));
+    let has_set_descriptor = instances_respond_to(model_class, sel!(setDescriptor:));
+    let has_inner_model = instances_respond_to(model_class, sel!(model));
     let has_iosurface_wrapper = class_responds_to(io_surface_class, sel!(objectWithIOSurface:));
+    let has_request_factory = class_responds_to(
+        request_class,
+        sel!(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
+    );
 
     let mut missing_required = Vec::new();
     for (present, label) in [
@@ -383,9 +400,17 @@ fn probe_abi_capabilities(
             "_ANEInMemoryModel -evaluateWithQoS:options:request:error:",
         ),
         (has_unload_qos, "_ANEInMemoryModel -unloadWithQoS:error:"),
+        (has_cached_check, "_ANEInMemoryModel -compiledModelExists"),
+        (has_hex_identifier, "_ANEInMemoryModel -hexStringIdentifier"),
+        (has_set_descriptor, "_ANEInMemoryModel -setDescriptor:"),
+        (has_inner_model, "_ANEInMemoryModel -model"),
         (
             has_iosurface_wrapper,
             "_ANEIOSurfaceObject +objectWithIOSurface:",
+        ),
+        (
+            has_request_factory,
+            "_ANERequest +requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:",
         ),
     ] {
         if !present {
@@ -401,7 +426,11 @@ fn probe_abi_capabilities(
         has_eval_qos,
         has_unload_qos,
         has_cached_check,
+        has_hex_identifier,
+        has_set_descriptor,
+        has_inner_model,
         has_iosurface_wrapper,
+        has_request_factory,
         has_perf_stats,
         missing_required,
     }
@@ -697,31 +726,65 @@ impl AneModel {
         locked(&self.staging).request_cache.request_len()
     }
 
-    /// Build a request and evaluate the model.
-    ///
-    /// `inputs` and `outputs` are IOSurface references for data transfer.
-    pub fn evaluate(&self, inputs: &[*mut c_void], outputs: &[*mut c_void]) -> Result<()> {
-        self.evaluate_inner(inputs, outputs, false).map(|_| ())
+    /// Build a request and evaluate the model safely over live [`crate::ane::iosurface::IoSurface`] handles.
+    pub fn evaluate(
+        &self,
+        inputs: &[&crate::ane::iosurface::IoSurface],
+        outputs: &[&crate::ane::iosurface::IoSurface],
+    ) -> Result<()> {
+        let in_ptrs: Vec<*mut c_void> = inputs.iter().map(|s| s.as_ptr()).collect();
+        let out_ptrs: Vec<*mut c_void> = outputs.iter().map(|s| s.as_ptr()).collect();
+        // SAFETY: all pointers come from borrowed live `IoSurface` instances.
+        unsafe { self.evaluate_inner(&in_ptrs, &out_ptrs, false) }.map(|_| ())
     }
 
-    /// Evaluate the model and collect hardware performance stats.
+    /// Evaluate the model safely over live [`crate::ane::iosurface::IoSurface`] handles and collect
+    /// hardware performance stats.
     ///
-    /// Returns the performance stats including hardware execution time.
-    /// Requires the ANE perf stats class to be available (always true on M1+).
-    /// Falls back to regular evaluation silently if the class is absent.
+    /// Falls back gracefully (returning `hw_execution_time_ns == 0`) if the
+    /// platform does not expose `_ANEPerformanceStats`.
     pub fn evaluate_with_stats(
+        &self,
+        inputs: &[&crate::ane::iosurface::IoSurface],
+        outputs: &[&crate::ane::iosurface::IoSurface],
+    ) -> Result<AnePerformanceStats> {
+        let in_ptrs: Vec<*mut c_void> = inputs.iter().map(|s| s.as_ptr()).collect();
+        let out_ptrs: Vec<*mut c_void> = outputs.iter().map(|s| s.as_ptr()).collect();
+        // SAFETY: all pointers come from borrowed live `IoSurface` instances.
+        unsafe { self.evaluate_inner(&in_ptrs, &out_ptrs, true) }
+    }
+
+    /// Build a request and evaluate the model from raw `IOSurfaceRef` pointers.
+    ///
+    /// # Safety
+    /// Every pointer in `inputs` and `outputs` must be a valid, live, non-null
+    /// `IOSurfaceRef` sized for the model's corresponding tensor layout for the
+    /// duration of this call.
+    pub unsafe fn evaluate_raw(
+        &self,
+        inputs: &[*mut c_void],
+        outputs: &[*mut c_void],
+    ) -> Result<()> {
+        unsafe { self.evaluate_inner(inputs, outputs, false) }.map(|_| ())
+    }
+
+    /// Raw-pointer variant of [`evaluate_with_stats`](Self::evaluate_with_stats).
+    ///
+    /// # Safety
+    /// Same preconditions as [`evaluate_raw`](Self::evaluate_raw).
+    pub unsafe fn evaluate_raw_with_stats(
         &self,
         inputs: &[*mut c_void],
         outputs: &[*mut c_void],
     ) -> Result<AnePerformanceStats> {
-        self.evaluate_inner(inputs, outputs, true)
+        unsafe { self.evaluate_inner(inputs, outputs, true) }
     }
 
     /// Evaluate, restriding any packed surface the model expects padded:
     /// inputs are copied into staging surfaces laid out the model's way, and
     /// outputs are copied back after. Surfaces that already match pass
     /// through untouched, so on layouts without padding this costs nothing.
-    fn evaluate_inner(
+    unsafe fn evaluate_inner(
         &self,
         inputs: &[*mut c_void],
         outputs: &[*mut c_void],
@@ -1015,14 +1078,14 @@ impl RequestBuilder {
 
 impl Drop for AneModel {
     /// Release cached requests/surface wrappers first, then unload the model
-    /// from ANE hardware and release it.
+    /// from ANE hardware and release it inside an autoreleasepool.
     fn drop(&mut self) {
         locked(&self.staging).request_cache.clear();
-        unsafe {
+        objc2::rc::autoreleasepool(|_| unsafe {
             let mut error: *mut NSError = std::ptr::null_mut();
             let _: Bool = msg_send![self.model, unloadWithQoS: ANE_QOS, error: &mut error];
             let _: () = msg_send![self.model, release];
-        }
+        });
     }
 }
 
@@ -1854,7 +1917,7 @@ mod tests {
         let output = IoSurface::for_tensor(c, sp).unwrap();
         input.write_f32_as_fp16(&x, c, sp);
         model
-            .evaluate(&[input.as_ptr()], &[output.as_ptr()])
+            .evaluate(&[&input], &[&output])
             .expect("ANE evaluation");
         let mut got = vec![0.0f32; c * sp];
         output.read_fp16_as_f32(&mut got, 0, c, sp);
@@ -1906,9 +1969,7 @@ mod tests {
         input.write_f32_as_fp16(&x, c, sp);
         let run = |model: &AneModel| {
             let output = IoSurface::for_tensor(c, sp).unwrap();
-            model
-                .evaluate(&[input.as_ptr()], &[output.as_ptr()])
-                .unwrap();
+            model.evaluate(&[&input], &[&output]).unwrap();
             let mut y = vec![0.0f32; c * sp];
             output.read_fp16_as_f32(&mut y, 0, c, sp);
             y
@@ -2235,11 +2296,103 @@ mod tests {
         // An ANE is present, so a failed evaluation is a failure, not a skip:
         // skipping here is how Code=42 on macOS 27 passed unnoticed (#34).
         model
-            .evaluate(&[input.as_ptr()], &[output.as_ptr()])
+            .evaluate(&[&input], &[&output])
             .expect("ANE evaluation");
         let mut values = [0.0f32; 4];
         output.read_f32(&mut values, 0, 1, 4);
         // The program casts through fp16, which represents these exactly.
         assert_eq!(values, input_values, "evaluation round-trips");
+    }
+
+    #[test]
+    #[ignore = "probes whether private ANE compiler accepts and numerically matches palettized LUT4/LUT6 blobs on this macOS build"]
+    fn test_lut4_and_lut6_ane_compile_probe() {
+        let rt = match AneRuntime::global() {
+            Ok(rt) => rt,
+            Err(MetalError::AneNotAvailable) => return,
+            Err(e) => panic!("Unexpected ANE runtime error: {e}"),
+        };
+        let (rows, cols, width) = (16usize, 32usize, 4usize);
+        let weights: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.05)
+            .collect();
+        let x: Vec<f32> = (0..cols * width)
+            .map(|i| ((i % 11) as f32 - 5.0) * 0.1)
+            .collect();
+        let input = IoSurface::for_tensor(cols, width).unwrap();
+        let output = IoSurface::for_tensor(rows, width).unwrap();
+        input.write_f32_as_fp16(&x, cols, width);
+
+        for (bits, dtype) in [
+            (
+                crate::ane::palettize::LutBits::Lut4,
+                crate::ane::kernel::BLOB_UINT4,
+            ),
+            (
+                crate::ane::palettize::LutBits::Lut6,
+                crate::ane::kernel::BLOB_UINT6,
+            ),
+        ] {
+            let pal = crate::ane::palettize::palettize_rows(&weights, rows, cols, bits, None, 8);
+            let deq = pal.dequantize();
+            let mut p = crate::ane::mil::MilProgram::new(cols, width);
+            p.emit_conv_constants();
+            p.emit_lut_weight_const(
+                "w",
+                &[rows, cols, 1, 1],
+                bits.mil_index_dtype(),
+                "@model_path/weights/idx.bin",
+                &[rows, 1, 1, 1, bits.entries(), 1],
+                "@model_path/weights/lut.bin",
+            );
+            p.emit_conv("y", &[1, rows, 1, width], "w", "x");
+            let mil = p.finalize("y");
+            let mut wd = WeightDict::new();
+            wd.add(
+                "@model_path/weights/idx.bin",
+                crate::ane::kernel::WeightBlob::from_raw_typed(&pal.pack_indices(), dtype),
+            );
+            wd.add("@model_path/weights/lut.bin", pal.lut_blob());
+            let model = rt
+                .compile(mil.as_bytes(), Some(&wd))
+                .expect("6D LUT conv must compile on ANE");
+            model
+                .evaluate(&[&input], &[&output])
+                .expect("eval LUT conv");
+            let mut got = vec![0.0f32; rows * width];
+            output.read_fp16_as_f32(&mut got, 0, rows, width);
+            let mut expected = vec![0.0f32; rows * width];
+            for r in 0..rows {
+                for t in 0..width {
+                    let mut sum = 0.0f32;
+                    for c in 0..cols {
+                        sum += deq[r * cols + c] * x[c * width + t];
+                    }
+                    expected[r * width + t] = sum;
+                }
+            }
+            let max_diff = max_abs_diff(&got, &expected);
+            eprintln!("ANE {bits:?} (dtype={dtype}, 6D LUT) eval: max |ane - cpu| = {max_diff:.6}");
+            assert!(
+                max_diff < 5e-3,
+                "ANE {bits:?} numerical mismatch: max_diff={max_diff}"
+            );
+        }
+
+        // Also check whether pure-FP16 factored split_lm_head_argmax compiles on ANE.
+        let final_norm = vec![1.0f32; cols];
+        let ko_int8 = crate::ane::lm_head::build_split_lm_head_argmax_mil(
+            &final_norm,
+            1e-6,
+            &weights,
+            rows,
+            cols,
+            width,
+            crate::ane::extend::WeightFormat::Int8,
+        );
+        match rt.compile(ko_int8.mil_text.as_bytes(), Some(&ko_int8.weights)) {
+            Ok(_) => eprintln!("ANE probe Int8 split_lm_head_argmax: COMPILED OK"),
+            Err(e) => eprintln!("ANE probe Int8 split_lm_head_argmax: REJECTED ({e})"),
+        }
     }
 }

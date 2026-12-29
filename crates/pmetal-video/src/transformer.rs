@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
 
 use pmetal_image::QuantizationMode;
 use pmetal_image::gguf::load_gguf_tensors_with_packing;
@@ -18,6 +19,7 @@ use pmetal_image::weights::{
     SavedQuantConfig, cast_if_needed, ensure_all_consumed, expect_shape, find_gguf_file,
     load_component_tensors, load_linear_maybe_quantized, take_tensor,
 };
+use pmetal_image::{layer_norm, rms_norm, sinusoidal_timestep};
 use pmetal_runtime::QuantizedMode;
 use pmetal_runtime::compat::nn::Linear;
 use pmetal_runtime::compat::{Array, Dtype, ops};
@@ -158,40 +160,19 @@ pub(crate) fn normalize_wan_key(raw: &str) -> String {
 }
 
 fn sinusoidal_timestep_embedding(timesteps: &Array, freq_dim: usize) -> Array {
-    let half = freq_dim / 2;
-    let inv_freq: Vec<f32> = (0..half)
-        .map(|i| (-WAN_ROPE_THETA.ln() * (i as f64) / (half as f64)).exp() as f32)
-        .collect();
-    let freqs = Array::from_slice(&inv_freq, &[1, half as i32]);
-    let ts = cast_if_needed(timesteps.reshape(&[-1, 1]), Dtype::Float32);
-    let args = ts.multiply(&freqs);
-    // flip_sin_to_cos = True -> [cos, sin]
-    ops::concatenate_owned_axis(&[args.cos(), args.sin()], -1)
+    sinusoidal_timestep(timesteps, freq_dim)
 }
 
 fn rms_norm_f32(x: &Array, weight: &Array, eps: f32) -> Array {
-    let in_dtype = x.dtype();
-    let x_f32 = cast_if_needed(x.clone(), Dtype::Float32);
-    let rms = x_f32
-        .square()
-        .mean_axis(-1, true)
-        .add(&Array::from_f32(eps))
-        .sqrt();
-    let normed = cast_if_needed(x_f32.divide(&rms), in_dtype);
-    normed.multiply(weight)
+    rms_norm(x, weight, eps)
 }
 
 fn layer_norm_f32_unaffine(x: &Array, eps: f32) -> Array {
-    let x_f32 = cast_if_needed(x.clone(), Dtype::Float32);
-    let mean = x_f32.mean_axis(-1, true);
-    let diff = x_f32.subtract(&mean);
-    let var = diff.square().mean_axis(-1, true);
-    diff.divide(&var.add(&Array::from_f32(eps)).sqrt())
+    layer_norm(x, None, None, eps)
 }
 
 fn layer_norm_f32_affine(x: &Array, w: &Array, b: &Array, eps: f32) -> Array {
-    let normed = layer_norm_f32_unaffine(x, eps);
-    normed.multiply(w).add(b)
+    layer_norm(x, Some(w), Some(b), eps)
 }
 
 /// Precompute 3D Wan RoPE `(cos, sin)` tables `[N, head_dim / 2]` matching `WanRotaryPosEmbed`.
@@ -642,6 +623,8 @@ impl WanBlock {
     }
 }
 
+pub(crate) type RopeCache = Mutex<HashMap<(usize, usize, usize), (Array, Array)>>;
+
 /// Wan2.1 / Wan2.2 3D patch Diffusion Transformer.
 pub struct WanTransformer3D {
     /// Loaded transformer configuration.
@@ -653,6 +636,7 @@ pub struct WanTransformer3D {
     scale_shift_table: Array,
     proj_out: Linear,
     dtype: Dtype,
+    rope_cache: RopeCache,
 }
 
 impl WanTransformer3D {
@@ -761,7 +745,19 @@ impl WanTransformer3D {
             scale_shift_table,
             proj_out,
             dtype,
+            rope_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn get_or_compute_rope(&self, pf: usize, ph: usize, pw: usize) -> (Array, Array) {
+        let mut cache = self
+            .rope_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .entry((pf, ph, pw))
+            .or_insert_with(|| compute_wan_rope_3d(self.config.effective_head_dim(), pf, ph, pw))
+            .clone()
     }
 
     /// Run a forward denoising prediction in **NDHWC** layout:
@@ -786,12 +782,8 @@ impl WanTransformer3D {
         let (pf, ph_p, pw_p) = (f / pt, h / ph, w / pw);
         let seq_len = (pf * ph_p * pw_p) as usize;
 
-        let (rope_cos, rope_sin) = compute_wan_rope_3d(
-            self.config.effective_head_dim(),
-            pf as usize,
-            ph_p as usize,
-            pw_p as usize,
-        );
+        let (rope_cos, rope_sin) =
+            self.get_or_compute_rope(pf as usize, ph_p as usize, pw_p as usize);
 
         let x_in = cast_if_needed(hidden_states.clone(), self.dtype);
         let patched = x_in

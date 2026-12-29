@@ -5,7 +5,7 @@
 // AudioToolbox is a C API: every call below crosses it.
 #![allow(unsafe_code)]
 
-use super::wav::{Wav, read_wav, wav_header_frames};
+use super::wav::{Wav, decode_parsed_wav, parse_wav};
 use crate::error::{Result, VocoderError};
 use objc2_audio_toolbox::{
     AudioFileClose, AudioFileID, AudioFileOpenWithCallbacks, AudioFileTypeID, ExtAudioFileDispose,
@@ -34,7 +34,7 @@ fn audio_error(message: impl Into<String>) -> VocoderError {
 
 /// Decode `bytes`, a file in any format macOS reads, into interleaved float
 /// samples at the file's own rate and channel count: a WAVE file with
-/// [`read_wav`], anything else with AudioToolbox. Audio longer than
+/// [`super::wav::read_wav`], anything else with AudioToolbox. Audio longer than
 /// `max_seconds` is refused as it decodes, so a small compressed file can't
 /// grow into more memory than the caller allows.
 pub fn read_audio(bytes: &[u8], max_seconds: f64) -> Result<Wav> {
@@ -44,15 +44,21 @@ pub fn read_audio(bytes: &[u8], max_seconds: f64) -> Result<Wav> {
         )));
     }
     let wav = if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-        if let Some((frames, sample_rate)) = wav_header_frames(bytes)? {
-            let seconds = frames as f64 / f64::from(sample_rate.max(1));
-            if seconds > max_seconds {
-                return Err(audio_error(format!(
-                    "the audio runs longer than {max_seconds:.0} s"
-                )));
+        let parsed = parse_wav(bytes)?;
+        if parsed.bytes_per_sample().is_some() {
+            if let Some(frames) = parsed.frames() {
+                let seconds = frames as f64 / f64::from(parsed.sample_rate.max(1));
+                if seconds > max_seconds {
+                    return Err(audio_error(format!(
+                        "the audio runs longer than {max_seconds:.0} s"
+                    )));
+                }
             }
+            decode_parsed_wav(&parsed)?
+        } else {
+            // Non-PCM / compressed WAV (e.g. ADPCM, mu-law, A-law): fall back to AudioToolbox.
+            decode(bytes, max_seconds)?
         }
-        read_wav(bytes)?
     } else {
         decode(bytes, max_seconds)?
     };
@@ -111,6 +117,23 @@ unsafe extern "C-unwind" fn byte_count(client: NonNull<c_void>) -> i64 {
 /// An open AudioFile, closed when dropped. Lifetime `'a` binds it to the
 /// `Source` passed to `AudioFileOpenWithCallbacks`.
 struct File<'a>(AudioFileID, PhantomData<&'a Source<'a>>);
+
+impl<'a> File<'a> {
+    /// Wrap this open `AudioFileID` in an `ExtAudioFile` whose lifetime is bound
+    /// to `&'a self`, guaranteeing the reader drops before the underlying file.
+    fn wrap(&'a self) -> Result<Reader<'a>> {
+        let mut ext: ExtAudioFileRef = std::ptr::null_mut();
+        // SAFETY: `self.0` is open and outlives `Reader<'a>` by lifetime `'a`.
+        check(
+            unsafe { ExtAudioFileWrapAudioFileID(self.0, false, NonNull::from(&mut ext)) },
+            "reading the audio",
+        )?;
+        if ext.is_null() {
+            return Err(audio_error("AudioToolbox returned a null ExtAudioFileRef"));
+        }
+        Ok(Reader(ext, PhantomData))
+    }
+}
 
 impl Drop for File<'_> {
     fn drop(&mut self) {
@@ -190,16 +213,7 @@ fn max_frames_for(max_seconds: f64, rate: f64) -> Result<usize> {
 fn decode(bytes: &[u8], max_seconds: f64) -> Result<Wav> {
     let source = Source { bytes };
     let file = open(&source)?;
-    let mut ext: ExtAudioFileRef = std::ptr::null_mut();
-    // SAFETY: `file` is open; `Reader<'_>` borrows `file` so it drops before it.
-    check(
-        unsafe { ExtAudioFileWrapAudioFileID(file.0, false, NonNull::from(&mut ext)) },
-        "reading the audio",
-    )?;
-    if ext.is_null() {
-        return Err(audio_error("AudioToolbox returned a null ExtAudioFileRef"));
-    }
-    let reader = Reader(ext, PhantomData);
+    let reader = file.wrap()?;
 
     let mut format = AudioStreamBasicDescription {
         mSampleRate: 0.0,
@@ -398,5 +412,30 @@ mod security_tests {
         assert!(max_frames_for(f64::MAX, 48_000.0).is_err());
         assert!(max_frames_for(1e20, 48_000.0).is_err());
         assert_eq!(max_frames_for(1.25, 16_000.0).unwrap(), 20_000);
+    }
+
+    #[test]
+    fn non_pcm_wav_falls_back_to_audiotoolbox() {
+        // Tag 2 (MS-ADPCM) is rejected by read_wav, so read_audio must route it
+        // to AudioToolbox rather than returning read_wav's "unsupported sample format".
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&40u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes()); // ADPCM
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8_000u32.to_le_bytes());
+        wav.extend_from_slice(&4_000u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&4u32.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 4]);
+        let err = read_audio(&wav, 10.0).unwrap_err().to_string();
+        assert!(
+            err.contains("AudioToolbox"),
+            "expected AudioToolbox fallback error, got: {err}"
+        );
     }
 }

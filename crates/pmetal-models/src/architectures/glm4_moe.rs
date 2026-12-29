@@ -9,14 +9,16 @@
 //! - SSD/NVMe `OffloadedExperts` and `MoeRoutingOverride` (`residency_bias`) support
 
 use pmetal_cache::kv_cache::KVCache;
-use pmetal_runtime::compat::{
-    Array, Exception, ModuleParamMut, ModuleParamRef, ModuleParameters, VisitLinears, nn,
-};
+use pmetal_native_models::deepseek_native::ScoringFunc;
+use pmetal_runtime::compat::{Array, Exception, nn};
 use pmetal_runtime::decode::last_token_hidden;
 use pmetal_runtime::impl_module_params;
 use pmetal_runtime::rope::{RopeConfig, RotaryEmbedding};
 use serde::{Deserialize, Serialize};
 
+use super::moe_common::{
+    MoeRouterHelper, impl_dense_or_moe_params, resident_expert_mask, scale_routed_output,
+};
 use crate::common::switch_mlp::SwitchMlp;
 use crate::common::{
     GqaAttention, GqaAttentionConfig, build_gated_mlp_linears, build_lm_head, build_rms_norm,
@@ -89,6 +91,18 @@ pub struct Glm4MoeConfig {
     /// Scaling factor applied to routed expert output.
     #[serde(default = "default_routed_scaling_factor")]
     pub routed_scaling_factor: f32,
+    /// Router scoring function (HF GLM-4.5/4.6/4.7 default: `sigmoid`).
+    #[serde(default)]
+    pub scoring_func: Option<ScoringFunc>,
+    /// Number of expert groups for grouped top-k routing (`1` disables grouping).
+    #[serde(default = "default_one")]
+    pub n_group: i32,
+    /// Number of top groups retained when `n_group > 1`.
+    #[serde(default = "default_one")]
+    pub topk_group: i32,
+    /// Whether the router carries an `e_score_correction_bias` buffer (defaults to `true` for sigmoid).
+    #[serde(default)]
+    pub use_expert_bias: Option<bool>,
     /// Tie output head to embeddings.
     #[serde(default)]
     pub tie_word_embeddings: bool,
@@ -130,6 +144,9 @@ fn default_norm_topk_prob() -> bool {
 fn default_routed_scaling_factor() -> f32 {
     1.0
 }
+fn default_one() -> i32 {
+    1
+}
 
 impl Default for Glm4MoeConfig {
     fn default() -> Self {
@@ -156,6 +173,10 @@ impl Default for Glm4MoeConfig {
             mlp_only_layers: Vec::new(),
             norm_topk_prob: default_norm_topk_prob(),
             routed_scaling_factor: default_routed_scaling_factor(),
+            scoring_func: None,
+            n_group: default_one(),
+            topk_group: default_one(),
+            use_expert_bias: None,
             tie_word_embeddings: false,
             rope_scaling: None,
             rope_parameters: None,
@@ -189,6 +210,15 @@ impl Glm4MoeConfig {
         };
         let dim = ((self.head_dim() as f32) * factor).round() as i32;
         (dim & !1).max(2)
+    }
+
+    pub fn use_sigmoid_routing(&self) -> bool {
+        !matches!(self.scoring_func, Some(ScoringFunc::Softmax))
+    }
+
+    pub fn uses_expert_bias(&self) -> bool {
+        self.use_expert_bias
+            .unwrap_or_else(|| self.use_sigmoid_routing())
     }
 
     pub fn use_moe_at(&self, layer_idx: usize) -> bool {
@@ -261,52 +291,10 @@ impl Glm4MoeDenseMlp {
     }
 }
 
-/// GLM-4.5 MoE router projection (`mlp.gate.weight`).
-#[derive(Debug, Clone)]
-pub struct Glm4MoeRouter {
-    pub weight: Array,
-}
-impl_module_params!(Glm4MoeRouter; weight);
+/// GLM-4.5 / 4.6 / 4.7 MoE router (`mlp.gate.weight` + `mlp.gate.e_score_correction_bias`).
+pub type Glm4MoeRouter = MoeRouterHelper;
 
-impl Glm4MoeRouter {
-    fn new(hidden_size: i32, num_experts: i32) -> Self {
-        let bound = (hidden_size as f32).sqrt().recip();
-        Self {
-            weight: pmetal_runtime::compat::random::uniform_range(
-                -bound,
-                bound,
-                &[num_experts, hidden_size],
-                pmetal_runtime::compat::Dtype::Float32,
-            ),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn route(
-        &self,
-        x: &Array,
-        resident_mask: Option<&Array>,
-        top_k: i32,
-        train_top_k: i32,
-        norm_topk_prob: bool,
-        norm_rescale: bool,
-        residency_bias: f32,
-    ) -> (Array, Array) {
-        let logits = x.matmul(&self.weight.as_dtype(x.dtype().as_i32()).t());
-        pmetal_runtime::native_moe::route_top_k_residency(
-            &logits,
-            resident_mask,
-            top_k,
-            train_top_k,
-            norm_topk_prob,
-            norm_rescale,
-            residency_bias,
-            x.dtype().as_i32(),
-        )
-    }
-}
-
-/// GLM-4.5 MoE routed + shared experts block.
+/// GLM-4.5 / 4.6 / 4.7 MoE routed + shared experts block.
 #[derive(Debug, Clone)]
 pub struct Glm4MoeBlock {
     pub top_k: usize,
@@ -333,6 +321,24 @@ impl Glm4MoeBlock {
                 config.num_experts_per_tok
             )));
         }
+        let use_sigmoid = config.use_sigmoid_routing();
+        let n_group = config.n_group.max(1);
+        let topk_group = config.topk_group.max(1);
+        if use_sigmoid && n_group > 1 {
+            if num_experts % n_group != 0 {
+                return Err(Exception::custom(format!(
+                    "glm4_moe config: n_routed_experts {num_experts} does not divide into n_group {n_group}"
+                )));
+            }
+            if topk_group > n_group
+                || config.num_experts_per_tok > topk_group * (num_experts / n_group)
+            {
+                return Err(Exception::custom(format!(
+                    "glm4_moe config: topk_group {topk_group} / n_group {n_group} cannot hold top_k {}",
+                    config.num_experts_per_tok
+                )));
+            }
+        }
         let shared_experts = match config.n_shared_experts {
             Some(n) if n > 0 => Some(Glm4MoeDenseMlp::new(
                 config.hidden_size,
@@ -340,6 +346,13 @@ impl Glm4MoeBlock {
             )?),
             _ => None,
         };
+        let gate = MoeRouterHelper::new(
+            config.hidden_size,
+            num_experts,
+            use_sigmoid,
+            config.uses_expert_bias(),
+        )
+        .with_grouping(n_group, topk_group);
         Ok(Self {
             top_k: config.num_experts_per_tok as usize,
             train_top_k: config.num_experts_per_tok as usize,
@@ -347,7 +360,7 @@ impl Glm4MoeBlock {
             norm_rescale: false,
             residency_bias: 0.0,
             routed_scaling_factor: config.routed_scaling_factor,
-            gate: Glm4MoeRouter::new(config.hidden_size, num_experts),
+            gate,
             switch_mlp: SwitchMlp::new(
                 num_experts,
                 config.hidden_size,
@@ -362,36 +375,28 @@ impl Glm4MoeBlock {
         &mut self,
         override_cfg: crate::moe_routing::MoeRoutingOverride,
     ) -> Result<(), Exception> {
-        if let Some(k) = override_cfg.top_k {
-            let num_experts = self.gate.weight.dim(0);
-            if k <= 0 || k > num_experts {
-                return Err(Exception::custom(format!(
-                    "moe_top_k {k} must be within 1..={num_experts}"
-                )));
-            }
-            self.top_k = k as usize;
-            self.switch_mlp.top_k = k as usize;
-        }
-        self.norm_rescale = override_cfg.norm_rescale;
-        self.residency_bias = override_cfg.residency_bias.max(0.0);
-        Ok(())
+        super::moe_common::apply_routing_override(
+            "glm4_moe",
+            self.gate.weight.dim(0),
+            &mut self.top_k,
+            &mut self.norm_rescale,
+            &mut self.residency_bias,
+            &mut self.switch_mlp,
+            override_cfg,
+        )
     }
 
     pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
         let shape = x.shape().to_vec();
-        let hidden = shape[shape.len() - 1];
+        let hidden = *shape
+            .last()
+            .ok_or_else(|| Exception::custom("glm4_moe: empty input shape"))?;
         let flat = x.reshape(&[-1, hidden]);
-        let resident_mask = if self.residency_bias > 0.0 {
-            let layer_idx = self.switch_mlp.offload_layer_index();
-            let num_experts = self.gate.weight.dim(0) as usize;
-            layer_idx.and_then(|li| {
-                self.switch_mlp
-                    .offloaded_experts()
-                    .and_then(|o| o.resident_expert_array(li, num_experts))
-            })
-        } else {
-            None
-        };
+        let resident_mask = resident_expert_mask(
+            &self.switch_mlp,
+            self.gate.weight.dim(0) as usize,
+            self.residency_bias,
+        );
         let (indices, weights) = self.gate.route(
             &flat,
             resident_mask.as_ref(),
@@ -400,14 +405,13 @@ impl Glm4MoeBlock {
             self.norm_topk_prob,
             self.norm_rescale,
             self.residency_bias,
+        )?;
+        let mut routed = scale_routed_output(
+            self.switch_mlp
+                .forward(&flat, &indices, &weights)?
+                .reshape(&shape),
+            self.routed_scaling_factor,
         );
-        let mut routed = self
-            .switch_mlp
-            .forward(&flat, &indices, &weights)?
-            .reshape(&shape);
-        if (self.routed_scaling_factor - 1.0).abs() > 1e-6 {
-            routed = routed.multiply(&Array::from_f32(self.routed_scaling_factor));
-        }
         if let Some(ref mut shared) = self.shared_experts {
             let shared_out = shared.forward(x)?;
             routed = routed.add(&shared_out);
@@ -423,85 +427,7 @@ pub enum Glm4MoeFeedForward {
     Dense(Glm4MoeDenseMlp),
     MoE(Glm4MoeBlock),
 }
-
-impl VisitLinears for Glm4MoeFeedForward {
-    fn visit_linears_mut(&mut self, prefix: &str, f: &mut dyn FnMut(&str, &mut nn::Linear)) {
-        match self {
-            Self::Dense(m) => m.visit_linears_mut(prefix, f),
-            Self::MoE(m) => m.visit_linears_mut(prefix, f),
-        }
-    }
-
-    fn visit_experts_mut(
-        &mut self,
-        prefix: &str,
-        top_k: usize,
-        f: &mut dyn FnMut(&str, usize, &mut pmetal_runtime::nn::moe::Linear),
-    ) {
-        match self {
-            Self::Dense(m) => m.visit_experts_mut(prefix, top_k, f),
-            Self::MoE(m) => m.visit_experts_mut(prefix, top_k, f),
-        }
-    }
-}
-
-impl ModuleParameters for Glm4MoeFeedForward {
-    fn num_parameters(&self) -> usize {
-        match self {
-            Self::Dense(m) => m.num_parameters(),
-            Self::MoE(m) => m.num_parameters(),
-        }
-    }
-
-    fn parameters(&self) -> ModuleParamRef<'_> {
-        match self {
-            Self::Dense(m) => m.parameters(),
-            Self::MoE(m) => m.parameters(),
-        }
-    }
-
-    fn parameters_mut(&mut self) -> ModuleParamMut<'_> {
-        match self {
-            Self::Dense(m) => m.parameters_mut(),
-            Self::MoE(m) => m.parameters_mut(),
-        }
-    }
-
-    fn trainable_parameters(&self) -> ModuleParamRef<'_> {
-        match self {
-            Self::Dense(m) => m.trainable_parameters(),
-            Self::MoE(m) => m.trainable_parameters(),
-        }
-    }
-
-    fn freeze_parameters(&mut self, recursive: bool) {
-        match self {
-            Self::Dense(m) => m.freeze_parameters(recursive),
-            Self::MoE(m) => m.freeze_parameters(recursive),
-        }
-    }
-
-    fn unfreeze_parameters(&mut self, recursive: bool) {
-        match self {
-            Self::Dense(m) => m.unfreeze_parameters(recursive),
-            Self::MoE(m) => m.unfreeze_parameters(recursive),
-        }
-    }
-
-    fn all_frozen(&self) -> Option<bool> {
-        match self {
-            Self::Dense(m) => m.all_frozen(),
-            Self::MoE(m) => m.all_frozen(),
-        }
-    }
-
-    fn any_frozen(&self) -> Option<bool> {
-        match self {
-            Self::Dense(m) => m.any_frozen(),
-            Self::MoE(m) => m.any_frozen(),
-        }
-    }
-}
+impl_dense_or_moe_params!(Glm4MoeFeedForward; Dense, MoE);
 
 impl Glm4MoeFeedForward {
     pub fn forward(&mut self, x: &Array) -> Result<Array, Exception> {
@@ -849,6 +775,10 @@ mod tests {
             mlp_only_layers: Vec::new(),
             norm_topk_prob: true,
             routed_scaling_factor: 1.0,
+            scoring_func: None,
+            n_group: 1,
+            topk_group: 1,
+            use_expert_bias: None,
             tie_word_embeddings: false,
             rope_scaling: None,
             rope_parameters: None,
@@ -911,5 +841,41 @@ mod tests {
         let logits = model.forward(&input_ids, None, None).unwrap();
         logits.eval();
         assert_eq!(logits.shape(), &[1, 4, cfg.vocab_size]);
+    }
+
+    #[test]
+    #[serial]
+    fn test_glm4_moe_sigmoid_bias_and_grouped_topk_and_dtype_preservation() {
+        let mut cfg = tiny_glm4_moe_config();
+        cfg.n_routed_experts = Some(8);
+        cfg.num_experts_per_tok = 2;
+        cfg.n_group = 2;
+        cfg.topk_group = 1;
+        cfg.routed_scaling_factor = 2.5;
+        cfg.scoring_func = Some(ScoringFunc::Sigmoid);
+        let mut block = Glm4MoeBlock::new(&cfg).unwrap();
+        assert!(block.gate.use_sigmoid);
+        assert!(block.gate.e_score_correction_bias.value.is_some());
+        // Verify huge bias steers expert selection into group 1 (experts 4..8)
+        let bias = Array::from_f32_slice(&[0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 0.0, 0.0], &[8]);
+        block.gate.e_score_correction_bias.value = Some(bias);
+        let x = Array::zeros(
+            &[2, cfg.hidden_size],
+            pmetal_runtime::compat::Dtype::Bfloat16.as_i32(),
+        );
+        let (inds, weights) = block.gate.route(&x, None, 2, 2, true, false, 0.0).unwrap();
+        inds.eval();
+        weights.eval();
+        assert_eq!(weights.dtype(), pmetal_runtime::compat::Dtype::Bfloat16);
+        let chosen = inds.as_slice::<i32>();
+        assert!(chosen.iter().all(|&e| e == 4 || e == 5), "got {chosen:?}");
+        // Verify routed_scaling_factor preserves Bfloat16 residual dtype (no f32 promotion)
+        let bf16 = pmetal_runtime::compat::Dtype::Bfloat16.as_i32();
+        for (_, p) in pmetal_runtime::compat::ModuleParametersExt::flatten_params_mut(&mut block) {
+            *p = p.as_dtype(bf16);
+        }
+        let out = block.forward(&x).unwrap();
+        out.eval();
+        assert_eq!(out.dtype(), pmetal_runtime::compat::Dtype::Bfloat16);
     }
 }

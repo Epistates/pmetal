@@ -3,6 +3,7 @@ resolver = "2"
 exclude = ["fuzz", "crates/pmetal-gui/src-tauri"]
 members = [
     "crates/pmetal-runtime",
+    "crates/pmetal-native-models",
     "crates/pmetal-core",
     "crates/pmetal-core-derive",
     "crates/pmetal-metal",
@@ -29,7 +30,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -39,30 +40,31 @@ categories = ["science", "algorithms"]
 
 [workspace.dependencies]
 # Internal crates
-pmetal-runtime = { path = "crates/pmetal-runtime", version = "0.10.0" }
-pmetal-core = { path = "crates/pmetal-core", version = "0.10.0", default-features = false }
-pmetal-core-derive = { path = "crates/pmetal-core-derive", version = "0.10.0" }
-pmetal-metal = { path = "crates/pmetal-metal", version = "0.10.0", default-features = false }
-pmetal-cache = { path = "crates/pmetal-cache", version = "0.10.0" }
-pmetal-models = { path = "crates/pmetal-models", version = "0.10.0" }
-pmetal-lora = { path = "crates/pmetal-lora", version = "0.10.0" }
-pmetal-data = { path = "crates/pmetal-data", version = "0.10.0" }
-pmetal-trainer = { path = "crates/pmetal-trainer", version = "0.10.0" }
-pmetal-hub = { path = "crates/pmetal-hub", version = "0.10.0" }
-pmetal-gguf = { path = "crates/pmetal-gguf", version = "0.10.0" }
-pmetal-vocoder = { path = "crates/pmetal-vocoder", version = "0.10.0" }
-pmetal-speech = { path = "crates/pmetal-speech", version = "0.10.0" }
-pmetal-music = { path = "crates/pmetal-music", version = "0.10.0" }
-pmetal-image = { path = "crates/pmetal-image", version = "0.10.0" }
-pmetal-video = { path = "crates/pmetal-video", version = "0.10.0" }
-pmetal-merge = { path = "crates/pmetal-merge", version = "0.10.0" }
-pmetal-distill = { path = "crates/pmetal-distill", version = "0.10.0" }
-pmetal-distributed = { path = "crates/pmetal-distributed", version = "0.10.0" }
-pmetal-serve = { path = "crates/pmetal-serve", version = "0.10.0", default-features = false }
-pmetal-mcp = { path = "crates/pmetal-mcp", version = "0.10.0" }
-pmetal-supervisor = { path = "crates/pmetal-supervisor", version = "0.10.0" }
+pmetal-runtime = { path = "crates/pmetal-runtime", version = "0.11.0" }
+pmetal-native-models = { path = "crates/pmetal-native-models", version = "0.11.0" }
+pmetal-core = { path = "crates/pmetal-core", version = "0.11.0", default-features = false }
+pmetal-core-derive = { path = "crates/pmetal-core-derive", version = "0.11.0" }
+pmetal-metal = { path = "crates/pmetal-metal", version = "0.11.0", default-features = false }
+pmetal-cache = { path = "crates/pmetal-cache", version = "0.11.0" }
+pmetal-models = { path = "crates/pmetal-models", version = "0.11.0" }
+pmetal-lora = { path = "crates/pmetal-lora", version = "0.11.0" }
+pmetal-data = { path = "crates/pmetal-data", version = "0.11.0" }
+pmetal-trainer = { path = "crates/pmetal-trainer", version = "0.11.0" }
+pmetal-hub = { path = "crates/pmetal-hub", version = "0.11.0" }
+pmetal-gguf = { path = "crates/pmetal-gguf", version = "0.11.0" }
+pmetal-vocoder = { path = "crates/pmetal-vocoder", version = "0.11.0" }
+pmetal-speech = { path = "crates/pmetal-speech", version = "0.11.0" }
+pmetal-music = { path = "crates/pmetal-music", version = "0.11.0" }
+pmetal-image = { path = "crates/pmetal-image", version = "0.11.0" }
+pmetal-video = { path = "crates/pmetal-video", version = "0.11.0" }
+pmetal-merge = { path = "crates/pmetal-merge", version = "0.11.0" }
+pmetal-distill = { path = "crates/pmetal-distill", version = "0.11.0" }
+pmetal-distributed = { path = "crates/pmetal-distributed", version = "0.11.0" }
+pmetal-serve = { path = "crates/pmetal-serve", version = "0.11.0", default-features = false }
+pmetal-mcp = { path = "crates/pmetal-mcp", version = "0.11.0" }
+pmetal-supervisor = { path = "crates/pmetal-supervisor", version = "0.11.0" }
 # The CLI crate, as a library. Renamed because pmetal-py's own lib is `pmetal`.
-pmetal-lib = { package = "pmetal", path = "crates/pmetal", version = "0.10.0", default-features = false }
+pmetal-lib = { package = "pmetal", path = "crates/pmetal", version = "0.11.0", default-features = false }
 
 # Every external dependency of every member is declared here, once, and
 # members take it with `dep = { workspace = true }` (adding features locally
@@ -81,9 +83,9 @@ async-trait = "0.1"
 axum = "0.8"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-tower-http = "0.7"
+tower-http = "0.6"
 # Prometheus / OpenMetrics instrumentation (pmetal-serve `/metrics`)
-prometheus-client = "0.26"
+prometheus-client = "0.25"
 # Grammar-constrained decoding (pmetal-serve): JSON-schema and Lark grammars
 # compiled to token masks.
 llguidance = "1.11"
@@ -97,7 +99,7 @@ schemars = { version = "1.2", features = ["derive"] }
 # Peer discovery and networking (pmetal-distributed)
 libp2p = "0.57"
 petgraph = "0.8"
-if-addrs = "0.16"
+if-addrs = "0.15"
 sha3 = "0.12"
 # Noise handshake and AEAD framing of the ring's TCP links (pmetal-distributed)
 snow = "0.10"
@@ -193,8 +195,8 @@ rayon = "1"
 rand = "0.10.5"
 byteorder = "1.5"
 indicatif = "0.18"
-dirs = "7"
-walkdir = "3"
+dirs = "6"
+walkdir = "2"
 memmap2 = "0.9.12"
 chrono = "0.4.46"
 # Every decoder `image` has, without its default `avif` feature: that one is an
@@ -214,7 +216,7 @@ uuid = "1.30"
 # Splits a user's command line into arguments without a shell (pmetal-trainer rewards)
 shlex = "2.0"
 # JSON Schema validation (pmetal-trainer's schema reward); no HTTP: a schema never fetches
-jsonschema = { version = "0.67", default-features = false }
+jsonschema = { version = "0.65", default-features = false }
 # Japanese and Korean word splitting for the forced aligner (pmetal-speech's
 # `japanese-word-timings` and `korean-word-timings`, which embed a dictionary)
 lindera = { version = "7.4", default-features = false }

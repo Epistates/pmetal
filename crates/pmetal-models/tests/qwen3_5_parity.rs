@@ -2,7 +2,7 @@
 //! 3.6 and 3.8 dense) against the authoritative Hugging Face `transformers`
 //! `Qwen3_5ForConditionalGeneration` oracle, on both of pmetal's engines: the
 //! `DynamicModel` path (`architectures/qwen3_next.rs`) and the native bridge
-//! (`pmetal_runtime::qwen3_native`), which is what `pmetal infer` runs.
+//! (`pmetal_native_models::qwen3_native`), which is what `pmetal infer` runs.
 //!
 //! Each fixture is a whole checkpoint directory from transformers 5.19 (torch
 //! 2.14.1, seed 7): the nested `config.json` Qwen
@@ -361,7 +361,9 @@ fn dynamic_mtp(profile: &str) {
 // ---------------------------------------------------------------------------
 
 fn native_prefill_and_decode(profile: &str) {
-    use pmetal_runtime::qwen3_native::{NativeCache, forward_step_hidden, load_config, load_model};
+    use pmetal_native_models::qwen3_native::{
+        NativeCache, forward_step_hidden, load_config, load_model,
+    };
 
     let fx = checkpoint(profile);
     let config = load_config(fx.path()).expect("native config parses");
@@ -417,9 +419,11 @@ fn native_prefill_and_decode(profile: &str) {
 /// be `transformers`'.
 fn native_chunked_prefill(profile: &str) {
     use pmetal_cache::test_utils::to_f32_vec_eval;
+    use pmetal_native_models::qwen3_native::prefill_last_logits;
+    use pmetal_native_models::qwen3_native::{
+        NativeCache, forward_step_last, load_config, load_model,
+    };
     use pmetal_runtime::decode::prompt_tokens_to_input;
-    use pmetal_runtime::qwen3_native::prefill_last_logits;
-    use pmetal_runtime::qwen3_native::{NativeCache, forward_step_last, load_config, load_model};
 
     let fx = checkpoint(profile);
     let config = load_config(fx.path()).expect("native config parses");
@@ -471,7 +475,9 @@ fn native_chunked_prefill(profile: &str) {
 #[serial]
 fn swish_native_forked_prefix_continues_to_the_whole_prompts_logits() {
     use pmetal_cache::test_utils::to_f32_vec_eval;
-    use pmetal_runtime::qwen3_native::{NativeCache, load_config, load_model, prefill_last_logits};
+    use pmetal_native_models::qwen3_native::{
+        NativeCache, load_config, load_model, prefill_last_logits,
+    };
 
     let fx = checkpoint("swish");
     let config = load_config(fx.path()).expect("native config parses");
@@ -512,11 +518,11 @@ fn swish_native_forked_prefix_continues_to_the_whole_prompts_logits() {
 #[serial]
 fn swish_native_quantized_kv_prefill_does_not_depend_on_the_passes() {
     use pmetal_cache::test_utils::{max_abs_diff, to_f32_vec_eval};
-    use pmetal_runtime::decode::prompt_tokens_to_input;
-    use pmetal_runtime::qwen3_native::prefill_last_logits;
-    use pmetal_runtime::qwen3_native::{
+    use pmetal_native_models::qwen3_native::prefill_last_logits;
+    use pmetal_native_models::qwen3_native::{
         NativeCache, QuantCacheConfig, forward_step_last, load_config, load_model,
     };
+    use pmetal_runtime::decode::prompt_tokens_to_input;
 
     let fx = checkpoint("swish");
     let config = load_config(fx.path()).expect("native config parses");
@@ -585,7 +591,7 @@ fn swish_native_quantized_kv_prefill_does_not_depend_on_the_passes() {
 #[serial]
 fn swish_native_benchmark_trial_runs_on_the_cache_it_is_given() {
     use pmetal_cache::test_utils::to_f32_vec_eval;
-    use pmetal_runtime::qwen3_native::{
+    use pmetal_native_models::qwen3_native::{
         NativeCache, QuantCacheConfig, benchmark_trial, load_config, load_model,
     };
 

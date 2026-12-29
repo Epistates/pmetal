@@ -12,11 +12,14 @@ use pmetal_runtime::compat::{
     transforms,
 };
 
+use super::compile::{CompiledStepCache, CompiledStepOps};
 use super::source::{BatchSource, BatchView};
 use super::step::loss_and_grads;
 use super::{AdaptiveAction, StepStats, TrainingLoop};
 use crate::checkpoint::TrainState;
-use crate::step_check::{check_step, eval_and_check_step, materialize_step};
+use crate::step_check::check_step;
+#[cfg(feature = "distributed")]
+use crate::step_check::{eval_and_check_step, materialize_step};
 use crate::{CheckpointManager, ParamGroupOptimizer, Result, SftError};
 
 /// What a micro-batch did.
@@ -99,7 +102,7 @@ impl TrainingLoop {
             source,
             checkpoints: checkpoint_manager,
             eval,
-            best_eval_loss: f64::MAX,
+            best_eval_loss: self.best_eval_loss,
         };
 
         // Continue from a checkpoint [`Self::resume_from`] loaded.
@@ -162,6 +165,19 @@ impl TrainingLoop {
             }
         }
 
+        // Construct Level 1 shapeless compiled ops (and optional Level 2
+        // fixed-shape step cache) locally inside `run` so `CompiledFn` never
+        // lives in a `static`/`OnceLock` or on `TrainingLoop` (preserving
+        // `Send` moveability and avoiding cross-DSO atexit hazards).
+        let mut compiled_ops = match CompiledStepOps::new() {
+            Ok(ops) => Some(ops),
+            Err(e) => {
+                tracing::warn!("CompiledStepOps unavailable ({e}); continuing with eager step ops");
+                None
+            }
+        };
+        let mut step_cache = self.config.compile_step.then(CompiledStepCache::new);
+
         let first_epoch = self.epoch;
         'epochs: for epoch in first_epoch..num_epochs {
             self.epoch = epoch;
@@ -187,6 +203,12 @@ impl TrainingLoop {
                     if !qat_activated && self.step >= activate_at {
                         let layers = run.model.set_qat_enabled(true);
                         qat_activated = true;
+                        if let Some(cache) = step_cache.as_mut() {
+                            cache.invalidate_if_mode_changed(
+                                qat_activated,
+                                self.config.training.neftune_noise_alpha.map(|a| a as f32),
+                            );
+                        }
                         tracing::info!(
                             "Delayed QAT activated at micro-step {}/{}: enabled STE fake quantization on {} layers",
                             self.step,
@@ -196,7 +218,14 @@ impl TrainingLoop {
                     }
                 }
                 run.optimizer.set_learning_rate(self.get_learning_rate());
-                let outcome = self.micro_step(run.model, micro.view(), &mut run.optimizer)?;
+                let outcome = self.micro_step_compiled(
+                    run.model,
+                    micro.view(),
+                    &mut run.optimizer,
+                    compiled_ops.as_mut(),
+                    step_cache.as_mut(),
+                    qat_activated,
+                )?;
                 if outcome.updated
                     && self.after_update(&mut run, outcome.stats, total_micro_batches)?
                         == Flow::Stop
@@ -211,7 +240,7 @@ impl TrainingLoop {
         run.optimizer.eval_weights(run.model);
         let trainable = run.model.flatten_trainable_params();
         transforms::eval(trainable.values())?;
-        self.finish_pending_checkpoint();
+        self.finish_pending_checkpoint()?;
 
         tracing::info!(
             "Training complete: {} steps, {:.4} final loss",
@@ -270,6 +299,16 @@ impl TrainingLoop {
             stats.efficiency * 100.0,
             stats.avg_sequences_per_batch
         );
+        if stats.truncated_sequences > 0 || stats.dropped_sequences > 0 {
+            tracing::warn!(
+                truncated = stats.truncated_sequences,
+                dropped = stats.dropped_sequences,
+                max_seq_len = self.config.dataloader.max_seq_len,
+                "Sequence packing truncated {} sequence(s) and dropped {} sequence(s)",
+                stats.truncated_sequences,
+                stats.dropped_sequences
+            );
+        }
         if stats.max_sequences_per_batch <= 1 {
             tracing::info!(
                 "Sequence packing produced only single-sequence rows; training on unpacked \
@@ -353,6 +392,21 @@ impl TrainingLoop {
         self.step = metadata.step;
         self.epoch = metadata.epoch;
         self.running_loss = metadata.running_loss;
+        if let Some(best) = state
+            .as_ref()
+            .and_then(|s| s.best_eval_loss)
+            .or(metadata.best_val_loss)
+        {
+            self.best_eval_loss = best;
+        }
+        if let Some(tokens) = state.as_ref().and_then(|s| s.total_tokens) {
+            self.total_tokens = tokens;
+        }
+        let rng_seed = state
+            .as_ref()
+            .and_then(|s| s.rng_seed)
+            .unwrap_or(metadata.seed);
+        pmetal_runtime::compat::random::seed(rng_seed.wrapping_add(metadata.step as u64));
         let saved_adaptive_lr = state.as_ref().and_then(|s| s.adaptive_lr.clone());
         self.pending_resume = state;
         if let (Some(ctrl), Some(ctrl_state)) =
@@ -406,6 +460,15 @@ impl TrainingLoop {
             );
         }
         let out = loss_and_grads(model, batch, &spec)?;
+        // Surface any bridge error from forward/backward immediately before
+        // `CompiledStepOps` runs, so a compiled op can never observe and
+        // swallow an earlier failure as a compile fallback.
+        pmetal_runtime::error::check_unobserved_error().map_err(|e| {
+            SftError::Mlx(pmetal_runtime::compat::Exception::custom(format!(
+                "training step {} failed: {e}",
+                self.step + 1
+            )))
+        })?;
         let micro_loss = out
             .loss_sum
             .divide(&out.count.maximum(&Array::from_f32(1.0)));
@@ -413,26 +476,58 @@ impl TrainingLoop {
 
         let updated = self.should_apply_gradients();
         let (loss, grad_norm) = if updated {
-            self.apply_step(model, optimizer)?
+            let max_norm = self.config.training.max_grad_norm as f32;
+            #[cfg(feature = "distributed")]
+            let defer_clip = self.distributed.is_some() || self.zero.is_some();
+            #[cfg(not(feature = "distributed"))]
+            let defer_clip = false;
+
+            let Some(mut finished) =
+                self.accumulator
+                    .finish(if defer_clip { 0.0 } else { max_norm })
+            else {
+                return Err(SftError::Mlx(pmetal_runtime::compat::Exception::custom(
+                    "no gradients to apply",
+                )));
+            };
+            let mut grads = finished.grads;
+            #[cfg(feature = "distributed")]
+            if let Some(ref mut dist) = self.distributed {
+                crate::distributed_bridge::block_on(dist.sync_gradients(&mut grads))?;
+                finished.grad_norm =
+                    super::step::GradAccumulator::clip_averaged_grads(&mut grads, max_norm);
+            }
+            let grad_norm_arr = finished.grad_norm.take();
+            optimizer
+                .update(model, std::mem::take(&mut grads))
+                .map_err(|e| {
+                    SftError::Mlx(pmetal_runtime::compat::Exception::custom(format!(
+                        "training step {} failed: {e}",
+                        self.step + 1
+                    )))
+                })?;
+            let trainable = model.flatten_trainable_params();
+            let mut arrays: Vec<&Array> =
+                Vec::with_capacity(2 + trainable.len() + optimizer.updatable_states_len());
+            arrays.push(&finished.loss);
+            if let Some(ref g) = grad_norm_arr {
+                arrays.push(g);
+            }
+            arrays.extend(trainable.values());
+            arrays.extend(optimizer.updatable_states());
+            transforms::eval(arrays)?;
+            let loss_val = check_step(self.step + 1, finished.loss.item_f32())?;
+            let norm_val = grad_norm_arr
+                .as_ref()
+                .map(|n| crate::step_check::check_grad_norm(self.step + 1, n.item_f32()))
+                .transpose()?;
+            (loss_val, norm_val)
         } else {
-            // More micro-batches follow: evaluate what is held, which frees
-            // this micro-batch's graph, and read its loss.
             self.accumulator.eval_held(&[&micro_loss])?;
             (check_step(self.step + 1, micro_loss.item_f32())?, None)
         };
 
-        self.step += 1;
-        self.total_tokens += tokens;
-        self.tokens_since_log += tokens;
-        // Adaptive EMA: tracks early convergence without a 100-step lag while
-        // still smoothing late-run noise (floor alpha = 0.05 ≈ 20-step window).
-        let ema_alpha = (1.0 / self.step as f64).max(0.05);
-        self.running_loss = if self.step == 1 {
-            f64::from(loss)
-        } else {
-            (1.0 - ema_alpha) * self.running_loss + ema_alpha * f64::from(loss)
-        };
-
+        self.record_micro_step(tokens, loss);
         Ok(StepOutcome {
             stats: StepStats {
                 step: self.step,
@@ -446,13 +541,106 @@ impl TrainingLoop {
         })
     }
 
+    fn micro_step_compiled<M>(
+        &mut self,
+        model: &mut M,
+        batch: BatchView<'_>,
+        optimizer: &mut ParamGroupOptimizer,
+        compiled_ops: Option<&mut CompiledStepOps>,
+        step_cache: Option<&mut CompiledStepCache>,
+        qat_activated: bool,
+    ) -> Result<StepOutcome>
+    where
+        M: TrainableModel,
+    {
+        let start = Instant::now();
+        let tokens = batch.tokens();
+        let images = matches!(batch, BatchView::Padded(b) if b.pixel_values.is_some());
+        let spec = self.loss_spec(model, images);
+
+        if self.step <= 1 {
+            tracing::debug!(
+                step = self.step,
+                tokens,
+                "micro_step: computing loss and gradients"
+            );
+        }
+        let out = loss_and_grads(model, batch, &spec)?;
+        // Surface any bridge error from forward/backward immediately before
+        // `CompiledStepOps` runs, so a compiled op can never observe and
+        // swallow an earlier failure as a compile fallback.
+        pmetal_runtime::error::check_unobserved_error().map_err(|e| {
+            SftError::Mlx(pmetal_runtime::compat::Exception::custom(format!(
+                "training step {} failed: {e}",
+                self.step + 1
+            )))
+        })?;
+        let micro_loss = out
+            .loss_sum
+            .divide(&out.count.maximum(&Array::from_f32(1.0)));
+        let mut compiled_ops = compiled_ops;
+        self.accumulator
+            .add_with_compiled(out, compiled_ops.as_deref_mut());
+
+        let updated = self.should_apply_gradients();
+        let (loss, grad_norm) = if updated {
+            self.apply_step_param_groups(
+                model,
+                optimizer,
+                compiled_ops,
+                step_cache,
+                qat_activated,
+                spec.neftune_alpha,
+            )?
+        } else {
+            // More micro-batches follow: evaluate what is held, which frees
+            // this micro-batch's graph, and read its loss.
+            self.accumulator.eval_held(&[&micro_loss])?;
+            (check_step(self.step + 1, micro_loss.item_f32())?, None)
+        };
+
+        self.record_micro_step(tokens, loss);
+        Ok(StepOutcome {
+            stats: StepStats {
+                step: self.step,
+                loss,
+                learning_rate: self.get_learning_rate(),
+                tokens,
+                grad_norm,
+                step_time_ms: start.elapsed().as_millis() as u64,
+            },
+            updated,
+        })
+    }
+
+    fn record_micro_step(&mut self, tokens: usize, loss: f32) {
+        self.step += 1;
+        self.total_tokens += tokens;
+        self.tokens_since_log += tokens;
+        // Adaptive EMA: tracks early convergence without a 100-step lag while
+        // still smoothing late-run noise (floor alpha = 0.05 ≈ 20-step window).
+        let ema_alpha = (1.0 / self.step as f64).max(0.05);
+        self.running_loss = if self.step == 1 {
+            f64::from(loss)
+        } else {
+            (1.0 - ema_alpha) * self.running_loss + ema_alpha * f64::from(loss)
+        };
+    }
+
     /// Finish the optimizer step in progress: clip, exchange with the other
     /// ranks, update, and evaluate everything in one call. Returns the
     /// step's mean loss and, when clipping is on, its gradient norm.
-    fn apply_step<M, O>(&mut self, model: &mut M, optimizer: &mut O) -> Result<(f32, Option<f32>)>
+    fn apply_step_param_groups<M>(
+        &mut self,
+        model: &mut M,
+        optimizer: &mut ParamGroupOptimizer,
+        mut compiled_ops: Option<&mut CompiledStepOps>,
+        step_cache: Option<&mut CompiledStepCache>,
+        qat_activated: bool,
+        neftune_alpha: Option<f32>,
+    ) -> Result<(f32, Option<f32>)>
     where
         M: TrainableModel,
-        O: Optimizer + Updatable,
     {
         let max_norm = self.config.training.max_grad_norm as f32;
         #[cfg(feature = "distributed")]
@@ -460,11 +648,75 @@ impl TrainingLoop {
         #[cfg(not(feature = "distributed"))]
         let defer_clip = false;
 
+        // Level 2 opt-in fixed-shape fused step: norm_sq -> clip -> scale -> AdamW.
+        if !defer_clip
+            && let Some(cache) = step_cache
+            && let Some((raw_grads, loss_sum, count)) = self.accumulator.take_raw()
+        {
+            match optimizer.apply_fused_adamw_step(
+                model,
+                &raw_grads,
+                &loss_sum,
+                &count,
+                max_norm,
+                cache,
+                qat_activated,
+                neftune_alpha,
+            )? {
+                Some((loss_arr, grad_norm_arr)) => {
+                    let (loss, norm) = {
+                        let trainable = model.flatten_trainable_params();
+                        let mut arrays: Vec<&Array> = Vec::with_capacity(
+                            2 + trainable.len() + optimizer.updatable_states_len(),
+                        );
+                        arrays.push(&loss_arr);
+                        if let Some(ref g) = grad_norm_arr {
+                            arrays.push(g);
+                        }
+                        arrays.extend(trainable.values());
+                        arrays.extend(optimizer.updatable_states());
+                        transforms::eval(arrays)?;
+                        let loss_val = check_step(self.step + 1, loss_arr.item_f32())?;
+                        let norm_val = grad_norm_arr
+                            .as_ref()
+                            .map(|n| {
+                                crate::step_check::check_grad_norm(self.step + 1, n.item_f32())
+                            })
+                            .transpose()?;
+                        (loss_val, norm_val)
+                    };
+                    #[cfg(feature = "distributed")]
+                    if let Some(ref mut diloco) = self.diloco {
+                        let mut params = model.flatten_trainable_params();
+                        if let Some(stats) = diloco.step_and_maybe_sync_blocking(&mut params)? {
+                            tracing::info!(
+                                round = stats.round,
+                                pseudo_grad_norm = format!("{:.4}", stats.pseudo_gradient_norm),
+                                bytes_sent = stats.bytes_sent,
+                                "DiLoCo outer synchronization complete"
+                            );
+                            model.set_lora_parameters(&params);
+                            materialize_step(model, optimizer)?;
+                        }
+                    }
+                    return Ok((loss, norm));
+                }
+                None => {
+                    // Non-AdamW or empty gradients: restore accumulator and use Level 1 / eager.
+                    self.accumulator.add(super::step::MicroOutput {
+                        loss_sum,
+                        count,
+                        grads: raw_grads,
+                    });
+                }
+            }
+        }
+
         #[cfg_attr(not(feature = "distributed"), allow(unused_mut))]
-        let Some(mut finished) = self
-            .accumulator
-            .finish(if defer_clip { 0.0 } else { max_norm })
-        else {
+        let Some(mut finished) = self.accumulator.finish_with_compiled(
+            if defer_clip { 0.0 } else { max_norm },
+            compiled_ops.as_deref_mut(),
+        ) else {
             return Err(SftError::Mlx(pmetal_runtime::compat::Exception::custom(
                 "no gradients to apply",
             )));
@@ -493,21 +745,20 @@ impl TrainingLoop {
         #[cfg(feature = "distributed")]
         if let Some(ref mut dist) = self.distributed {
             crate::distributed_bridge::block_on(dist.sync_gradients(&mut grads))?;
-            finished.grad_norm =
-                super::step::GradAccumulator::clip_averaged_grads(&mut grads, max_norm);
+            finished.grad_norm = super::step::GradAccumulator::clip_averaged_grads_with_compiled(
+                &mut grads,
+                max_norm,
+                compiled_ops.as_deref_mut(),
+            );
         }
 
-        // Validate loss and gradient norm BEFORE applying the optimizer update
-        // so a NaN/Inf batch stops cleanly without poisoning weights or moments.
-        let (loss, norm) = eval_and_check_step(
-            self.step + 1,
-            &finished.loss,
-            finished.grad_norm.as_ref(),
-            std::iter::empty(),
-        )?;
-
+        // Apply the optimizer update, then materialize loss, optional grad_norm,
+        // updated trainable parameters, and optimizer states in ONE GPU sync
+        // per optimizer step (checking finiteness immediately after so a
+        // NaN/Inf step aborts before any checkpoint is written).
+        let grad_norm_arr = finished.grad_norm.take();
         optimizer
-            .update(model, std::mem::take(&mut grads))
+            .update_with_compiled(model, std::mem::take(&mut grads), compiled_ops)
             .map_err(|e| {
                 SftError::Mlx(pmetal_runtime::compat::Exception::custom(format!(
                     "training step {} failed: {e}",
@@ -515,8 +766,24 @@ impl TrainingLoop {
                 )))
             })?;
 
-        // Materialize the parameters the optimizer changed and its state.
-        materialize_step(model, optimizer)?;
+        let (loss, norm) = {
+            let trainable = model.flatten_trainable_params();
+            let mut arrays: Vec<&Array> =
+                Vec::with_capacity(2 + trainable.len() + optimizer.updatable_states_len());
+            arrays.push(&finished.loss);
+            if let Some(ref g) = grad_norm_arr {
+                arrays.push(g);
+            }
+            arrays.extend(trainable.values());
+            arrays.extend(optimizer.updatable_states());
+            transforms::eval(arrays)?;
+            let loss_val = check_step(self.step + 1, finished.loss.item_f32())?;
+            let norm_val = grad_norm_arr
+                .as_ref()
+                .map(|n| crate::step_check::check_grad_norm(self.step + 1, n.item_f32()))
+                .transpose()?;
+            (loss_val, norm_val)
+        };
 
         // DiLoCo: after H local inner optimizer steps, exchange averaged
         // pseudo-gradients with outer Nesterov momentum and reload global weights.
@@ -783,6 +1050,7 @@ impl TrainingLoop {
         let mut saved_checkpoint = false;
         if metrics.loss < run.best_eval_loss {
             run.best_eval_loss = metrics.loss;
+            self.best_eval_loss = metrics.loss;
             if self.is_checkpoint_master() && run.checkpoints.is_some() {
                 self.save_run_checkpoint(run, true, Some(metrics.loss))?;
                 saved_checkpoint = true;
@@ -826,6 +1094,10 @@ impl TrainingLoop {
             optimizer: Some(run.optimizer.export_state()),
             loader: Some(run.source.state()),
             adaptive_lr: self.adaptive_lr.as_ref().map(|c| c.export_state()),
+            best_eval_loss: (run.best_eval_loss < f64::MAX).then_some(run.best_eval_loss),
+            total_tokens: Some(self.total_tokens),
+            rng_seed: Some(self.config.dataloader.seed),
+            taid: None,
         };
         let saved =
             self.save_checkpoint_with_state(run.model, manager, is_best, eval_loss, Some(state));

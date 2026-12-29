@@ -36,6 +36,17 @@ int32_t mlx_inline_item_i32(mlx_inline_array* a);
 size_t mlx_inline_size(const mlx_inline_array* a);
 size_t mlx_inline_nbytes(const mlx_inline_array* a);
 int mlx_inline_data_ptr(const mlx_inline_array* a, const void** out_ptr);
+// Query zero-copy buffer handles for an already-evaluated contiguous array.
+// Returns 0 on success, -1 if unevaluated, non-contiguous, or not backed by a buffer.
+// `out_mtl_buffer` receives the underlying backend buffer handle (MTL::Buffer* on Metal),
+// `out_host_ptr` receives the base unified-memory pointer, `out_offset_bytes` the byte
+// offset into that buffer, and `out_nbytes` the logical tensor byte length.
+int mlx_inline_metal_buffer_info(
+    const mlx_inline_array* a,
+    void** out_mtl_buffer,
+    void** out_host_ptr,
+    size_t* out_offset_bytes,
+    size_t* out_nbytes);
 // Stable identity for the underlying lazy array desc. Safe on unevaluated
 // arrays — returns `uintptr_t(array_desc_.get())` without materialization.
 uintptr_t mlx_inline_array_id(const mlx_inline_array* a);

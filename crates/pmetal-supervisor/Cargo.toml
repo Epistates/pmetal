@@ -20,13 +20,13 @@ pmetal-core = { workspace = true }
 anstream = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 dirs = { workspace = true }
-rustix = { workspace = true }
+rustix = { workspace = true, features = ["fs", "event"] }
 schemars = { workspace = true, features = ["chrono04"], optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["rt", "fs", "io-util", "process", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "fs", "io-util", "macros", "process", "sync", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]

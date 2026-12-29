@@ -126,9 +126,17 @@ lists no roots starts the server in `/`, set `PMETAL_MCP_ROOTS` in the server's 
 | `PMETAL_MCP_MAX_BLOCKING` | Blocking tool calls that may run at once |
 | `PMETAL_MCP_TIMEOUT_SECS` | Longest a command that runs to completion may take (default 3600) |
 | `PMETAL_MCP_CHAT_TIMEOUT_SECS` | Longest a `chat` or `decide` request to a server may take (default 600) |
-| `PMETAL_MCP_ALLOW_REMOTE_BIND` | Set to `1` to let `start_serve` bind to an address other than this machine's own |
+| `PMETAL_MCP_READ_ONLY` | Set to `1` to disable all non-read-only tools |
+| `PMETAL_MCP_ALLOW_EXTERNAL_MCP` | Set to `1` to enable `mcp_external_tools` and `mcp_external_call` against `~/.pmetal/mcp.json` |
+| `PMETAL_MCP_ALLOW_REMOTE_BIND` | Set to `1` to let `start_serve` bind non-loopback addresses, enable LAN peer federation/mDNS discovery, or allow `--web-search` live retrieval |
 | `PMETAL_MCP_ALLOW_REWARD_CMD` | Set to `1` to allow `grpo` external `reward_cmd` / `env_cmd` shell commands |
 | `PMETAL_BIN` | The `pmetal` binary to run (default: the one next to the server, else on `PATH`) |
+
+Additional path and credential guards:
+
+- **Sensitive dotfiles** (`.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.netrc`) are rejected anywhere in a resolved path, even inside an allowed root. Client roots returned by MCP `roots/list` are cached and invalidated on `notifications/roots/list_changed`.
+- **YAML config validation**: `merge_models` refuses YAML `--config` recipes over MCP (pass `model_a`, `model_b`, `base`, and `output` directly so every path is checked against allowed roots), and `train` validates paths inside supplied YAML configs.
+- **Auto-minted API keys**: when `start_serve` starts without `PMETAL_API_KEY` set in the parent environment, the server mints a random key and passes it only through the child's `PMETAL_API_KEY` environment variable (never on argv).
 
 Jobs run in their own process group, under the same supervisor the TUI uses. Stopping a
 job signals the group and returns once the process has exited, and the server stops every

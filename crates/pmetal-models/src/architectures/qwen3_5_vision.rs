@@ -237,8 +237,10 @@ impl Qwen3_5MultimodalConfig {
                  no vision tower",
             ));
         }
+        let thinker = config.get("thinker_config").filter(|v| v.is_object());
         let vision = config
             .get("vision_config")
+            .or_else(|| thinker.and_then(|t| t.get("vision_config")))
             .filter(|v| v.is_object())
             .ok_or_else(|| {
                 Exception::custom("config.json has no vision_config: this is a text-only model")
@@ -246,6 +248,7 @@ impl Qwen3_5MultimodalConfig {
         let id = |key: &str, default: u32| -> u32 {
             config
                 .get(key)
+                .or_else(|| thinker.and_then(|t| t.get(key)))
                 .and_then(|v| v.as_u64())
                 .map_or(default, |v| v as u32)
         };
@@ -255,6 +258,11 @@ impl Qwen3_5MultimodalConfig {
             && let Some(text_hidden) = config
                 .get("hidden_size")
                 .or_else(|| config.get("text_config").and_then(|t| t.get("hidden_size")))
+                .or_else(|| {
+                    thinker
+                        .and_then(|t| t.get("text_config"))
+                        .and_then(|t| t.get("hidden_size"))
+                })
                 .and_then(|v| v.as_u64())
         {
             vision.out_hidden_size = text_hidden as usize;
@@ -332,6 +340,9 @@ pub fn is_qwen3_5_vision_model_type(model_type: &str) -> bool {
             | "qwen3_6_moe"
             | "qwen4_exp"
             | "qwen4_moe"
+            | "qwen2_5_omni"
+            | "qwen3_omni_moe"
+            | "fish_qwen3_omni"
     )
 }
 
@@ -419,11 +430,12 @@ pub struct Qwen3_5VisionModel {
 }
 
 /// The prefix the vision tower's tensors carry in a released checkpoint.
-const PREFIXES: [&str; 4] = [
+const PREFIXES: [&str; 5] = [
     "model.visual.",
     "visual.",
     "vision_tower.",
     "model.vision_tower.",
+    "thinker.visual.",
 ];
 
 const LAYER_NORM_EPS: f32 = 1e-6;
@@ -553,20 +565,71 @@ impl Qwen3_5VisionModel {
     }
 
     /// Install weights keyed relative to the tower (`patch_embed.proj.weight`,
-    /// `blocks.0.attn.qkv.weight`, ...). Every tensor must be present with
-    /// its expected shape and every given tensor must be consumed.
+    /// `blocks.0.attn.qkv.weight`, ...). Supports both floating-point and
+    /// MLX-affine-quantized vision linears (`*.scales` / `*.biases`). Every
+    /// tensor must be present with its expected shape and every given tensor
+    /// must be consumed.
     pub fn load_weights(&mut self, mut weights: HashMap<String, Array>) -> Result<(), Exception> {
-        if let Some(key) = weights
-            .keys()
-            .find(|k| k.ends_with(".scales") || k.ends_with(".weight_scale_inv"))
-        {
-            return Err(Exception::custom(format!(
-                "quantized vision tensors ({key}) are not supported; the vision tower loads \
-                 from a bf16/f16/f32 checkpoint"
-            )));
-        }
         let c = self.config.clone();
         let h = c.hidden_size as i32;
+        // Pre-unpack any quantized vision linear tensors (e.g. MLX 4/8-bit
+        // `.weight` + `.scales` + optional `.biases`) using standard MLX
+        // affine dequantization when group_size can be inferred.
+        let quant_bases: Vec<String> = weights
+            .keys()
+            .filter_map(|k| k.strip_suffix(".scales").map(str::to_string))
+            .collect();
+        for base in quant_bases {
+            let w_key = format!("{base}.weight");
+            let s_key = format!("{base}.scales");
+            let b_key = format!("{base}.biases");
+            let (Some(w), Some(scales)) = (weights.remove(&w_key), weights.remove(&s_key)) else {
+                return Err(Exception::custom(format!(
+                    "vision tower: incomplete quantized tensor group for {base}"
+                )));
+            };
+            let biases = weights.remove(&b_key);
+            if w.ndim() != 2 || scales.ndim() != 2 || scales.dim(1) <= 0 {
+                return Err(Exception::custom(format!(
+                    "vision tower: unsupported quantized shape for {base}: w={:?}, s={:?}",
+                    w.shape(),
+                    scales.shape()
+                )));
+            }
+            let packed_cols = w.dim(1) as i64;
+            let num_groups = scales.dim(1) as i64;
+            // Infer bits and group_size from standard MLX uint32 packing:
+            // packed_cols = in_features * bits / 32, num_groups = in_features / group_size
+            let mut resolved = None;
+            for bits in [4i32, 8, 6, 2, 3] {
+                if (packed_cols * 32) % i64::from(bits) == 0 {
+                    let in_features = (packed_cols * 32) / i64::from(bits);
+                    if in_features % num_groups == 0 {
+                        let gs = (in_features / num_groups) as i32;
+                        if matches!(gs, 32 | 64 | 128) {
+                            resolved = Some((gs, bits));
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some((group_size, bits)) = resolved else {
+                return Err(Exception::custom(format!(
+                    "vision tower: could not infer (group_size, bits) for {base}: w={:?}, s={:?}",
+                    w.shape(),
+                    scales.shape()
+                )));
+            };
+            let biases_arr =
+                biases.unwrap_or_else(|| Array::zeros(scales.shape(), scales.dtype().as_i32()));
+            let unpacked = w.dequantize(&scales, &biases_arr, group_size, bits);
+            weights.insert(w_key, unpacked);
+        }
+        if let Some(key) = weights.keys().find(|k| k.ends_with(".weight_scale_inv")) {
+            return Err(Exception::custom(format!(
+                "quantized FP8 vision tensor ({key}) requires block-scale dequantization"
+            )));
+        }
         let validate = |key: &str, array: Array, shape: &[i32]| -> Result<Array, Exception> {
             if !matches!(
                 array.dtype(),
@@ -1435,6 +1498,224 @@ pub fn rope_index(
     })
 }
 
+/// Default temporal M-RoPE rate (position IDs per second) for Qwen2.5-Omni
+/// and Qwen3-Omni.
+pub const OMNI_POSITION_ID_PER_SECONDS: f64 = 25.0;
+
+/// Qwen2.5-Omni / Qwen3-Omni 3-D M-RoPE (`get_rope_index`) extending
+/// [`rope_index`] with audio token runs.
+///
+/// * Text runs advance `(t, h, w)` together by the run length.
+/// * Image runs consume the next `[t, h, w]` grid from `image_grids`, lay out
+///   `t * (h/m) * (w/m)` tokens at `current + (ti, row, col)`, and advance
+///   `current` by `max(h, w) / m`.
+/// * Standalone audio runs consume the next length from `audio_lengths`, lay
+///   out tokens linearly across `(t, h, w)` starting at `current`, and advance
+///   `current` by `audio_len`.
+/// * Video runs support both timestamp- or audio-interleaved single frames
+///   (`run == (h/m) * (w/m)`) and contiguous multi-frame blocks
+///   (`run == t * (h/m) * (w/m)`). When `video_second_per_grid` is provided
+///   for a contiguous multi-frame video, temporal offsets are scaled by
+///   `second_per_grid * position_id_per_seconds` (truncated to integer IDs,
+///   matching PyTorch `.long()`).
+#[allow(clippy::too_many_arguments)]
+pub fn rope_index_with_audio(
+    input_ids: &[u32],
+    image_grids: &[[usize; 3]],
+    video_grids: &[[usize; 3]],
+    audio_lengths: &[usize],
+    spatial_merge_size: usize,
+    image_token_id: u32,
+    video_token_id: u32,
+    audio_token_id: u32,
+    position_id_per_seconds: f64,
+    video_second_per_grid: Option<&[f64]>,
+) -> Result<MropePositions, Exception> {
+    let m = spatial_merge_size;
+    let modality = |id: u32| -> u8 {
+        if id == image_token_id {
+            1
+        } else if id == video_token_id {
+            2
+        } else if id == audio_token_id {
+            3
+        } else {
+            0
+        }
+    };
+    let mut images = image_grids.iter();
+    let mut audios = audio_lengths.iter().copied();
+    let mut vid_idx = 0usize;
+    let mut vid_remaining = 0usize;
+    let mut vid_active: Option<[usize; 3]> = None;
+
+    let len = input_ids.len();
+    let mut axes: [Vec<i32>; 3] = [
+        Vec::with_capacity(len),
+        Vec::with_capacity(len),
+        Vec::with_capacity(len),
+    ];
+    let mut current: i64 = 0;
+    let mut i = 0;
+    while i < len {
+        let kind = modality(input_ids[i]);
+        let run = input_ids[i..]
+            .iter()
+            .take_while(|&&id| modality(id) == kind)
+            .count();
+        match kind {
+            0 => {
+                for offset in 0..run as i64 {
+                    for axis in &mut axes {
+                        axis.push((current + offset) as i32);
+                    }
+                }
+                current += run as i64;
+            }
+            1 => {
+                let &[t, h, w] = images.next().ok_or_else(|| {
+                    Exception::custom("the prompt has more image token runs than images were given")
+                })?;
+                let (gh, gw) = (h / m, w / m);
+                if run != t * gh * gw {
+                    return Err(Exception::custom(format!(
+                        "a run of {run} image tokens does not match its {t}x{h}x{w} grid ({} tokens)",
+                        t * gh * gw
+                    )));
+                }
+                for ti in 0..t {
+                    for row in 0..gh {
+                        for col in 0..gw {
+                            axes[0].push((ti as i64 + current) as i32);
+                            axes[1].push((row as i64 + current) as i32);
+                            axes[2].push((col as i64 + current) as i32);
+                        }
+                    }
+                }
+                current += (h.max(w) / m) as i64;
+            }
+            2 => {
+                if vid_remaining == 0 {
+                    let &[t, h, w] = video_grids.get(vid_idx).ok_or_else(|| {
+                        Exception::custom(
+                            "the prompt has more video token runs than video frames were given",
+                        )
+                    })?;
+                    let sec = video_second_per_grid.and_then(|s| s.get(vid_idx).copied());
+                    vid_idx += 1;
+                    let (gh, gw) = (h / m, w / m);
+                    let frame_tokens = gh * gw;
+                    if run == t * frame_tokens {
+                        let scale = sec.map(|s| s * position_id_per_seconds);
+                        for ti in 0..t {
+                            let t_offset = match scale {
+                                Some(sc) if sc.is_finite() && sc > 0.0 => (ti as f64 * sc) as i64,
+                                _ => ti as i64,
+                            };
+                            for row in 0..gh {
+                                for col in 0..gw {
+                                    axes[0].push((current + t_offset) as i32);
+                                    axes[1].push((current + row as i64) as i32);
+                                    axes[2].push((current + col as i64) as i32);
+                                }
+                            }
+                        }
+                        let max_t = if t == 0 {
+                            0
+                        } else {
+                            match scale {
+                                Some(sc) if sc.is_finite() && sc > 0.0 => {
+                                    ((t - 1) as f64 * sc) as i64
+                                }
+                                _ => (t - 1) as i64,
+                            }
+                        };
+                        current += (max_t + 1).max(gh as i64).max(gw as i64);
+                    } else if run == frame_tokens {
+                        for row in 0..gh {
+                            for col in 0..gw {
+                                axes[0].push(current as i32);
+                                axes[1].push((current + row as i64) as i32);
+                                axes[2].push((current + col as i64) as i32);
+                            }
+                        }
+                        current += gh.max(gw) as i64;
+                        if t > 1 {
+                            vid_active = Some([t, h, w]);
+                            vid_remaining = t - 1;
+                        }
+                    } else {
+                        return Err(Exception::custom(format!(
+                            "a run of {run} video tokens does not match its {t}x{h}x{w} grid ({} per video, {frame_tokens} per frame)",
+                            t * frame_tokens
+                        )));
+                    }
+                } else {
+                    let [_, h, w] = vid_active.expect("vid_active set when vid_remaining > 0");
+                    let (gh, gw) = (h / m, w / m);
+                    let frame_tokens = gh * gw;
+                    if run != frame_tokens {
+                        return Err(Exception::custom(format!(
+                            "a run of {run} video frame tokens does not match its 1x{h}x{w} grid ({frame_tokens} tokens)"
+                        )));
+                    }
+                    for row in 0..gh {
+                        for col in 0..gw {
+                            axes[0].push(current as i32);
+                            axes[1].push((current + row as i64) as i32);
+                            axes[2].push((current + col as i64) as i32);
+                        }
+                    }
+                    current += gh.max(gw) as i64;
+                    vid_remaining -= 1;
+                }
+            }
+            _ => {
+                let audio_len = audios.next().ok_or_else(|| {
+                    Exception::custom(
+                        "the prompt has more audio token runs than audio lengths were given",
+                    )
+                })?;
+                if run != audio_len {
+                    return Err(Exception::custom(format!(
+                        "a run of {run} audio tokens does not match its audio length ({audio_len})"
+                    )));
+                }
+                for offset in 0..audio_len as i64 {
+                    for axis in &mut axes {
+                        axis.push((current + offset) as i32);
+                    }
+                }
+                current += audio_len as i64;
+            }
+        }
+        i += run;
+    }
+    if images.next().is_some()
+        || audios.next().is_some()
+        || vid_remaining != 0
+        || vid_idx != video_grids.len()
+    {
+        return Err(Exception::custom(
+            "more images, video frames, or audio segments were given than the prompt has token runs for",
+        ));
+    }
+    let next_position = axes
+        .iter()
+        .flat_map(|axis| axis.iter().copied())
+        .max()
+        .map_or(0, |max| max + 1);
+    let mut positions = Vec::with_capacity(3 * len);
+    for axis in axes {
+        positions.extend(axis);
+    }
+    Ok(MropePositions {
+        positions,
+        len,
+        next_position,
+    })
+}
+
 fn gather_media_mask_and_indices(
     input_ids: &[u32],
     image_rows: usize,
@@ -1623,5 +1904,145 @@ mod tests {
         assert_eq!(mask.shape(), &[1, 4, 1]);
         assert_eq!(scattered.len(), 2);
         assert_eq!(scattered[0].shape(), &[1, 4, 32]);
+    }
+
+    #[test]
+    fn thinker_visual_prefix_is_recognized() {
+        assert!(PREFIXES.contains(&"thinker.visual."));
+    }
+
+    #[test]
+    fn rope_index_with_audio_text_image_audio_video() {
+        // Token IDs: text=1..8, img=9, vid=10, aud=11.
+        // Layout:
+        // - 2 text tokens: (0,0,0), (1,1,1) -> current=2
+        // - 1 image [1,4,4] (merge=2 -> 2x2=4 tokens):
+        //     t=[2,2,2,2], h=[2,2,3,3], w=[2,3,2,3] -> current=4
+        // - 3 standalone audio tokens:
+        //     t=[4,5,6], h=[4,5,6], w=[4,5,6] -> current=7
+        // - 1 text token: (7,7,7) -> current=8
+        // - interleaved video [2,4,4] (2 frames of 2x2=4 tokens) with 2 audio tokens between frames:
+        //     frame0: t=[8,8,8,8], h=[8,8,9,9], w=[8,9,8,9] -> current=10
+        //     audio:  t=[10,11], h=[10,11], w=[10,11] -> current=12
+        //     frame1: t=[12,12,12,12], h=[12,12,13,13], w=[12,13,12,13] -> current=14
+        // - 2 text tokens: (14,14,14), (15,15,15) -> next=16
+        let ids = [
+            1, 2, // text (2)
+            9, 9, 9, 9, // image (4)
+            11, 11, 11, // audio (3)
+            3,  // text (1)
+            10, 10, 10, 10, // video frame 0 (4)
+            11, 11, // audio-in-video (2)
+            10, 10, 10, 10, // video frame 1 (4)
+            4, 5, // text (2)
+        ];
+        let pos = rope_index_with_audio(
+            &ids,
+            &[[1, 4, 4]],
+            &[[2, 4, 4]],
+            &[3, 2],
+            2,
+            9,
+            10,
+            11,
+            OMNI_POSITION_ID_PER_SECONDS,
+            None,
+        )
+        .unwrap();
+        let axis = |a: usize| &pos.positions[a * ids.len()..(a + 1) * ids.len()];
+        assert_eq!(
+            axis(0),
+            &[
+                0, 1, // text
+                2, 2, 2, 2, // image
+                4, 5, 6, // audio
+                7, // text
+                8, 8, 8, 8, // video frame 0
+                10, 11, // audio-in-video
+                12, 12, 12, 12, // video frame 1
+                14, 15, // text
+            ]
+        );
+        assert_eq!(
+            axis(1),
+            &[
+                0, 1, // text
+                2, 2, 3, 3, // image
+                4, 5, 6, // audio
+                7, // text
+                8, 8, 9, 9, // video frame 0
+                10, 11, // audio-in-video
+                12, 12, 13, 13, // video frame 1
+                14, 15, // text
+            ]
+        );
+        assert_eq!(
+            axis(2),
+            &[
+                0, 1, // text
+                2, 3, 2, 3, // image
+                4, 5, 6, // audio
+                7, // text
+                8, 9, 8, 9, // video frame 0
+                10, 11, // audio-in-video
+                12, 13, 12, 13, // video frame 1
+                14, 15, // text
+            ]
+        );
+        assert_eq!(pos.next_position, 16);
+    }
+
+    #[test]
+    fn rope_index_with_audio_scales_contiguous_video_t_axis() {
+        // Multi-frame contiguous video [3, 4, 4] (merge=2 -> 2x2 per frame, 12 tokens)
+        // at 25 Hz with 0.2 s per grid -> 5 positions per frame on the T-axis.
+        let ids = [1, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 2];
+        let pos = rope_index_with_audio(
+            &ids,
+            &[],
+            &[[3, 4, 4]],
+            &[],
+            2,
+            9,
+            10,
+            11,
+            OMNI_POSITION_ID_PER_SECONDS,
+            Some(&[0.2]),
+        )
+        .unwrap();
+        let axis = |a: usize| &pos.positions[a * ids.len()..(a + 1) * ids.len()];
+        assert_eq!(axis(0), &[0, 1, 1, 1, 1, 6, 6, 6, 6, 11, 11, 11, 11, 12]);
+        assert_eq!(axis(1), &[0, 1, 1, 2, 2, 1, 1, 2, 2, 1, 1, 2, 2, 12]);
+        assert_eq!(axis(2), &[0, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 12]);
+        assert_eq!(pos.next_position, 13);
+    }
+
+    #[test]
+    fn rope_index_with_audio_rejects_mismatched_lengths() {
+        assert!(
+            rope_index_with_audio(&[11, 11, 11], &[], &[], &[2], 2, 9, 10, 11, 25.0, None).is_err()
+        );
+        assert!(rope_index_with_audio(&[11], &[], &[], &[], 2, 9, 10, 11, 25.0, None).is_err());
+        assert!(rope_index_with_audio(&[1, 2], &[], &[], &[2], 2, 9, 10, 11, 25.0, None).is_err());
+    }
+
+    #[test]
+    fn rope_index_with_audio_matches_rope_index_without_audio() {
+        let ids = [5, 6, 9, 9, 9, 9, 9, 9, 7, 10, 10, 10, 10, 8];
+        let base = rope_index(&ids, &[[1, 4, 6]], &[[1, 4, 4]], 2, 9, 10).unwrap();
+        let ext = rope_index_with_audio(
+            &ids,
+            &[[1, 4, 6]],
+            &[[1, 4, 4]],
+            &[],
+            2,
+            9,
+            10,
+            11,
+            OMNI_POSITION_ID_PER_SECONDS,
+            None,
+        )
+        .unwrap();
+        assert_eq!(base, ext);
     }
 }

@@ -173,7 +173,7 @@ fn modelopt_qwen3_5_projections_stay_packed_beside_the_experts() {
     for (key, value) in &dense_shard {
         // The fixture may spell a module with its wrapper's prefix; the model's
         // paths are the canonical ones.
-        let canonical = pmetal_runtime::qwen3_native::family::canonical_checkpoint_key(key);
+        let canonical = pmetal_native_models::qwen3_native::family::canonical_checkpoint_key(key);
         let is_projection = canonical
             .strip_suffix(".weight")
             .is_some_and(|m| projections.iter().any(|p| p == m));

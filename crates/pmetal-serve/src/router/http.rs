@@ -14,7 +14,7 @@ use futures::{StreamExt as _, TryStreamExt as _};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::server::{ServeConfig, harden, warn_if_exposed};
+use crate::server::{SecurityPolicy, ServeConfig, harden_with_security, warn_if_exposed};
 use crate::types::{ModelInfo, ModelListResponse};
 
 use super::*;
@@ -26,6 +26,7 @@ use super::*;
 struct RouterHttpState<B: RouterBackend> {
     router: Arc<ModelRouter<B>>,
     client: reqwest::Client,
+    security: SecurityPolicy,
 }
 
 impl<B: RouterBackend> Clone for RouterHttpState<B> {
@@ -33,6 +34,7 @@ impl<B: RouterBackend> Clone for RouterHttpState<B> {
         Self {
             router: Arc::clone(&self.router),
             client: self.client.clone(),
+            security: self.security.clone(),
         }
     }
 }
@@ -50,8 +52,13 @@ pub fn build_model_router_app<B: RouterBackend>(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
+    let security = SecurityPolicy::from_config(config);
 
-    let state = RouterHttpState { router, client };
+    let state = RouterHttpState {
+        router,
+        client,
+        security: security.clone(),
+    };
 
     let app = Router::new()
         .route("/health", get(health_handler::<B>))
@@ -67,7 +74,7 @@ pub fn build_model_router_app<B: RouterBackend>(
         .route("/api/embed", post(proxy_json_handler::<B>))
         .route("/api/embeddings", post(proxy_json_handler::<B>));
 
-    harden(app, config).with_state(state)
+    harden_with_security(app, config, security).with_state(state)
 }
 
 /// Start the process-isolated router HTTP server with background idle/crash
@@ -163,8 +170,10 @@ async fn list_models_handler<B: RouterBackend>(
 
 async fn unload_model_handler<B: RouterBackend>(
     State(state): State<RouterHttpState<B>>,
+    headers: HeaderMap,
     AxumPath(model_id): AxumPath<String>,
 ) -> Result<impl IntoResponse, ServeError> {
+    state.security.check_admin(&headers)?;
     let trimmed = model_id.trim_start_matches('/');
     state
         .router

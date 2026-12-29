@@ -28,6 +28,21 @@ fn default_cross_attention_dim() -> usize {
 fn default_norm_eps() -> f32 {
     1e-6
 }
+fn default_patch_size() -> usize {
+    1
+}
+fn default_patch_size_t() -> usize {
+    1
+}
+fn default_rope_theta() -> f64 {
+    10_000.0
+}
+fn default_max_pos() -> [f64; 3] {
+    [20.0, 2048.0, 2048.0]
+}
+fn default_rope_interpolation_scale() -> [f64; 3] {
+    [8.0 / 24.0, 32.0, 32.0]
+}
 fn default_vae_in_channels() -> usize {
     3
 }
@@ -93,6 +108,41 @@ pub struct LtxTransformerConfig {
     /// Norm epsilon (`1e-6`).
     #[serde(default = "default_norm_eps")]
     pub norm_eps: f32,
+    /// Spatial patch size applied to latent grid coordinates in 3D RoPE (`1`).
+    #[serde(default = "default_patch_size")]
+    pub patch_size: usize,
+    /// Temporal patch size applied to latent frame coordinates in 3D RoPE (`1`).
+    #[serde(default = "default_patch_size_t")]
+    pub patch_size_t: usize,
+    /// Base frequency theta for fractional 3D RoPE (`10000.0`).
+    #[serde(default = "default_rope_theta")]
+    pub rope_theta: f64,
+    /// Normalization maxima `[max_seconds, max_height_px, max_width_px]` for fractional 3D RoPE.
+    #[serde(default = "default_max_pos")]
+    pub max_pos: [f64; 3],
+    /// Per-axis coordinate scaling `[t_scale, h_scale, w_scale]` (default `[8/24, 32, 32]`).
+    #[serde(default = "default_rope_interpolation_scale")]
+    pub rope_interpolation_scale: [f64; 3],
+}
+
+impl Default for LtxTransformerConfig {
+    fn default() -> Self {
+        Self {
+            in_channels: default_in_channels(),
+            out_channels: default_out_channels(),
+            num_attention_heads: default_heads(),
+            attention_head_dim: default_head_dim(),
+            num_layers: default_layers(),
+            caption_channels: default_caption_channels(),
+            cross_attention_dim: default_cross_attention_dim(),
+            norm_eps: default_norm_eps(),
+            patch_size: default_patch_size(),
+            patch_size_t: default_patch_size_t(),
+            rope_theta: default_rope_theta(),
+            max_pos: default_max_pos(),
+            rope_interpolation_scale: default_rope_interpolation_scale(),
+        }
+    }
 }
 
 impl LtxTransformerConfig {
@@ -135,6 +185,30 @@ pub struct LtxVaeConfig {
     /// Norm epsilon (`1e-6`).
     #[serde(default = "default_norm_eps")]
     pub norm_eps: f32,
+}
+
+impl LtxVaeConfig {
+    /// Total spatial compression factor (`2^(#spatio_temporal) * patch_size`).
+    pub fn spatial_scale_factor(&self) -> usize {
+        let st_scales = self
+            .spatio_temporal_scaling
+            .iter()
+            .filter(|&&b| b)
+            .count()
+            .max(1);
+        (1usize << st_scales) * self.patch_size.max(1)
+    }
+
+    /// Total temporal compression factor (`2^(#spatio_temporal)`).
+    pub fn temporal_scale_factor(&self) -> usize {
+        let st_scales = self
+            .spatio_temporal_scaling
+            .iter()
+            .filter(|&&b| b)
+            .count()
+            .max(1);
+        1usize << st_scales
+    }
 }
 
 impl Default for LtxVaeConfig {

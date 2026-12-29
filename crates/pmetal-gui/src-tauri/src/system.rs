@@ -263,7 +263,7 @@ mod tests {
     fn a_declined_architecture_is_reported_beside_its_fit() {
         let device = DeviceSpec::from_device(64 << 30, 400.0, true);
         let config = serde_json::json!({
-            "model_type": "mistral3", "hidden_size": 4096, "num_hidden_layers": 36,
+            "model_type": "glm5_next", "hidden_size": 4096, "num_hidden_layers": 36,
             "intermediate_size": 12288, "num_attention_heads": 32,
             "num_key_value_heads": 8, "vocab_size": 151936,
         });
@@ -272,7 +272,17 @@ mod tests {
         assert!(
             info.unsupported
                 .as_deref()
-                .is_some_and(|r| r.contains("Mistral3"))
+                .is_some_and(|r| r.contains("GLM-5"))
+        );
+        let ds4 = serde_json::json!({
+            "model_type": "deepseek_v4", "hidden_size": 4096, "num_hidden_layers": 36,
+            "intermediate_size": 12288, "num_attention_heads": 32,
+            "num_key_value_heads": 8, "vocab_size": 151936,
+        });
+        assert!(
+            fit(&pmetal::hub::model_spec_from_config(&ds4, None), &device)
+                .unsupported
+                .is_none()
         );
         assert!(
             fit(&ModelSpec::new(0.5, "fp16"), &device)

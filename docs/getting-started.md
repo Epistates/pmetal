@@ -63,7 +63,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-The server speaks the OpenAI Chat Completions, Completions, Responses, Embeddings, Audio Speech/Transcriptions, and Image Upscale (`/v1/images/upscale`) APIs, the Anthropic Messages API, `/v1/systemone` for Clef decision models, and the native Ollama API (`/api/*`), with hot-swappable multi-LoRA adapters (`/v1/adapters`), and listens on loopback unless you pass `--host`.
+The server speaks the OpenAI Chat Completions, Completions, Responses (HTTP SSE + WebSocket), Embeddings, Rerank (`/v1/rerank`), Audio (Speech, Transcriptions, Music), Images (`generations`, `edits`, `upscale`), and Video (`generations`) APIs, the Anthropic Messages API, `/v1/systemone` for Clef decision models, native Ollama (`/api/*`), and an embedded `/admin` control plane — with zero-mutation batched multi-LoRA (`/v1/adapters`) and incremental tool-call streaming, listening on loopback by default.
 
 ## Use the SDK
 
@@ -99,7 +99,7 @@ result = pmetal.finetune(
 ## Explore Further
 
 - **[CLI Reference](/cli/train/)**: Command reference
-- **[Rust SDK Guides](/sdk/overview/)**: Overview, inference & serving, training & adaptation, speech & distributed, advanced APIs
+- **[Rust SDK Guides](/sdk/overview/)**: Overview, inference & serving, C99/SwiftPM (`pmetal-ffi` / `PMetalKit`), training & adaptation, speech & distributed, advanced APIs
 - **[Python SDK](/python/quick-start/)**: PyO3 bindings
 - **[Training Methods](/training/overview/)**: SFT, DPO, GRPO, distillation, and more
 - **[Supported Models](/models/supported/)**: All supported architectures

@@ -7,6 +7,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use super::core::validate_model_id;
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -22,10 +23,25 @@ pub struct SubprocessConfig {
     pub extra_args: Vec<String>,
     /// Extra environment variables passed to each child worker.
     pub env: Vec<(String, String)>,
-    /// Polling cadence while waiting for a newly spawned worker's `/health`.
+    /// Polling cadence while waiting for a newly spawned worker's readiness.
     pub health_poll_interval: Duration,
     /// Optional total unified memory override (for testing/containers).
     pub total_memory_override: Option<u64>,
+    /// Optional allowlist of directory roots that local filesystem model paths
+    /// must reside inside (configured via `PMETAL_MODEL_ROOTS` when unset).
+    /// Empty `Some(vec![])` forbids all local filesystem paths.
+    pub allowed_model_roots: Option<Vec<PathBuf>>,
+}
+
+fn env_allowed_model_roots() -> Option<Vec<PathBuf>> {
+    let raw = std::env::var("PMETAL_MODEL_ROOTS").ok()?;
+    let roots: Vec<PathBuf> = raw
+        .split([':', ','])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    Some(roots)
 }
 
 impl Default for SubprocessConfig {
@@ -37,8 +53,52 @@ impl Default for SubprocessConfig {
             env: Vec::new(),
             health_poll_interval: Duration::from_millis(100),
             total_memory_override: None,
+            allowed_model_roots: env_allowed_model_roots(),
         }
     }
+}
+
+/// Validate a model identifier or local path against optional allowed roots.
+///
+/// Rejects path traversal, rejects local filesystem paths outside
+/// `allowed_roots` (including symlink escapes via `canonicalize`), while still
+/// permitting HuggingFace repo IDs (`org/repo`) when they do not resolve to a
+/// local path.
+pub fn validate_model_path_allowed(
+    model_id: &str,
+    allowed_roots: Option<&[PathBuf]>,
+) -> Result<(), RouterError> {
+    let trimmed = validate_model_id(model_id)?;
+    let path = Path::new(trimmed);
+    let looks_local = path.is_absolute()
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with('~')
+        || path.exists();
+    if !looks_local {
+        return Ok(());
+    }
+    let Some(roots) = allowed_roots else {
+        return Ok(());
+    };
+    if roots.is_empty() {
+        return Err(RouterError::InvalidModelId(format!(
+            "local model path `{trimmed}` is disallowed (PMETAL_MODEL_ROOTS is empty)"
+        )));
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|e| {
+        RouterError::InvalidModelId(format!("local model path `{trimmed}` is unreadable: {e}"))
+    })?;
+    for root in roots {
+        if let Ok(canon_root) = std::fs::canonicalize(root)
+            && canonical.starts_with(&canon_root)
+        {
+            return Ok(());
+        }
+    }
+    Err(RouterError::InvalidModelId(format!(
+        "local model path `{trimmed}` is outside allowed model roots"
+    )))
 }
 
 /// Process handle owning a child `pmetal serve` subprocess.
@@ -68,12 +128,76 @@ impl Drop for SubprocessHandle {
     }
 }
 
+/// Non-blocking cached view of OS available memory refreshed via
+/// `tokio::task::spawn_blocking` so `available_memory_bytes()` never blocks an
+/// async Tokio worker thread running `vm_stat`.
+#[derive(Default)]
+struct CachedOsMemory {
+    bytes: AtomicU64,
+    has_value: AtomicBool,
+    refreshing: AtomicBool,
+    last_refresh_ms: AtomicU64,
+    epoch: Option<Instant>,
+}
+
+impl CachedOsMemory {
+    const REFRESH_INTERVAL_MS: u64 = 500;
+
+    fn new() -> Self {
+        Self {
+            bytes: AtomicU64::new(0),
+            has_value: AtomicBool::new(false),
+            refreshing: AtomicBool::new(false),
+            last_refresh_ms: AtomicU64::new(0),
+            epoch: Some(Instant::now()),
+        }
+    }
+
+    fn read_and_schedule_refresh(self: &Arc<Self>) -> Option<u64> {
+        let now_ms = self
+            .epoch
+            .map_or(0, |e| e.elapsed().as_millis().min(u64::MAX as u128) as u64);
+        let last = self.last_refresh_ms.load(Ordering::Relaxed);
+        let stale = !self.has_value.load(Ordering::Acquire)
+            || now_ms.saturating_sub(last) >= Self::REFRESH_INTERVAL_MS;
+        if stale && !self.refreshing.swap(true, Ordering::AcqRel) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let this = Arc::clone(self);
+                handle.spawn(async move {
+                    let res = tokio::task::spawn_blocking(query_os_available_memory_bytes).await;
+                    if let Ok(Some(avail)) = res {
+                        this.bytes.store(avail, Ordering::Release);
+                        this.has_value.store(true, Ordering::Release);
+                    }
+                    let done_ms = this
+                        .epoch
+                        .map_or(0, |e| e.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                    this.last_refresh_ms.store(done_ms, Ordering::Release);
+                    this.refreshing.store(false, Ordering::Release);
+                });
+            } else {
+                // Outside an async runtime: refresh synchronously once.
+                if let Some(avail) = query_os_available_memory_bytes() {
+                    self.bytes.store(avail, Ordering::Release);
+                    self.has_value.store(true, Ordering::Release);
+                }
+                self.last_refresh_ms.store(now_ms, Ordering::Release);
+                self.refreshing.store(false, Ordering::Release);
+            }
+        }
+        self.has_value
+            .load(Ordering::Acquire)
+            .then(|| self.bytes.load(Ordering::Acquire))
+    }
+}
+
 /// [`RouterBackend`] implementation that launches isolated `pmetal serve`
 /// subprocesses on ephemeral `127.0.0.1` ports.
 pub struct SubprocessBackend {
     config: SubprocessConfig,
     client: reqwest::Client,
     tracked_worker_bytes: Arc<AtomicU64>,
+    os_mem_cache: Arc<CachedOsMemory>,
 }
 
 impl SubprocessBackend {
@@ -89,6 +213,7 @@ impl SubprocessBackend {
             config,
             client,
             tracked_worker_bytes: Arc::new(AtomicU64::new(0)),
+            os_mem_cache: Arc::new(CachedOsMemory::new()),
         }
     }
 }
@@ -200,7 +325,7 @@ impl RouterBackend for SubprocessBackend {
             .config
             .total_memory_override
             .or_else(pmetal_runtime::memory::get_system_memory);
-        let os_avail = query_os_available_memory_bytes();
+        let os_avail = self.os_mem_cache.read_and_schedule_refresh();
         match (os_avail, total) {
             (Some(avail), Some(tot)) => avail.min(tot.saturating_sub(tracked)),
             (Some(avail), None) => avail,
@@ -239,6 +364,7 @@ impl RouterBackend for SubprocessBackend {
         startup_timeout: Duration,
     ) -> BoxFuture<'a, Result<(WorkerEndpoint, Self::Handle), RouterError>> {
         Box::pin(async move {
+            validate_model_path_allowed(model_id, self.config.allowed_model_roots.as_deref())?;
             let model_owned = model_id.to_owned();
             let addr = reserve_ephemeral_loopback_port().map_err(|_| RouterError::SpawnFailed {
                 model: model_owned.clone(),
@@ -288,7 +414,9 @@ impl RouterBackend for SubprocessBackend {
             };
 
             let base_url = format!("http://{addr}");
-            let health_url = format!("{base_url}/health");
+            // Poll `/v1/models` instead of `/health`: `/health` returns 200
+            // immediately while the model is still loading weights into memory.
+            let ready_url = format!("{base_url}/v1/models");
             let deadline = Instant::now() + startup_timeout;
             let poll = self
                 .config
@@ -313,8 +441,18 @@ impl RouterBackend for SubprocessBackend {
                     });
                 }
 
-                if let Ok(resp) = self.client.get(&health_url).send().await
+                if let Ok(resp) = self
+                    .client
+                    .get(&ready_url)
+                    .bearer_auth(&auth_token)
+                    .send()
+                    .await
                     && resp.status().is_success()
+                    && let Ok(body) = resp.json::<serde_json::Value>().await
+                    && body
+                        .get("data")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|models| !models.is_empty())
                 {
                     let endpoint = WorkerEndpoint {
                         model_id: model_owned,
@@ -331,7 +469,7 @@ impl RouterBackend for SubprocessBackend {
                     return Err(RouterError::SpawnFailed {
                         model: model_owned,
                         reason: format!(
-                            "worker pid {pid} did not become healthy within {}s",
+                            "worker pid {pid} did not become ready within {}s",
                             startup_timeout.as_secs()
                         ),
                     });

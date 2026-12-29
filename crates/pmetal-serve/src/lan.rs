@@ -1015,6 +1015,49 @@ fn is_proxyable_inference_path(path: &str) -> bool {
     )
 }
 
+/// Zero-allocation byte scan: return `true` only if `bytes` appears to contain
+/// a JSON `"model": "<name>@<peer>"` field, avoiding full JSON re-parsing when
+/// `@` only occurs inside prompt text, emails, or code snippets.
+pub(crate) fn body_targets_peer_model(bytes: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"\"model\"";
+    let mut i = 0;
+    while i + NEEDLE.len() < bytes.len() {
+        let Some(rel) = bytes[i..].windows(NEEDLE.len()).position(|w| w == NEEDLE) else {
+            return false;
+        };
+        let mut pos = i + rel + NEEDLE.len();
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] != b':' {
+            i = pos;
+            continue;
+        }
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] != b'"' {
+            i = pos;
+            continue;
+        }
+        pos += 1;
+        let val_start = pos;
+        while pos < bytes.len() && bytes[pos] != b'"' {
+            if bytes[pos] == b'\\' {
+                pos += 2;
+                continue;
+            }
+            if bytes[pos] == b'@' && pos > val_start {
+                return true;
+            }
+            pos += 1;
+        }
+        i = pos.saturating_add(1);
+    }
+    false
+}
+
 /// Middleware that transparently forwards allowlisted inference JSON `POST`
 /// requests targeting `<model>@<peer>` to the matching LAN peer before local
 /// route handling.
@@ -1043,7 +1086,7 @@ pub(crate) async fn proxy_middleware(
         // Carry ErrorInfo so outer `shape_errors` formats OpenAI/Anthropic/Ollama consistently.
         return ServeError::PayloadTooLarge.into_response();
     };
-    if bytes.contains(&b'@')
+    if body_targets_peer_model(&bytes)
         && let Ok(parsed) = serde_json::from_slice::<Value>(&bytes)
         && let Some(model) = parsed
             .get("model")
@@ -1069,6 +1112,17 @@ pub(crate) async fn proxy_middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_targets_peer_model_skips_at_in_prompt_content() {
+        assert!(!body_targets_peer_model(
+            br#"{"model":"qwen3","messages":[{"role":"user","content":"email me at a@b.com"}]}"#
+        ));
+        assert!(body_targets_peer_model(
+            br#"{"model": "qwen3-32b@studio", "messages": []}"#
+        ));
+        assert!(!body_targets_peer_model(br#"{"model":"@studio"}"#));
+    }
 
     #[test]
     fn split_and_advertise_model_at_peer() {

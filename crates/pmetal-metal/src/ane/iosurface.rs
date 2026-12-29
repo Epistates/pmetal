@@ -58,22 +58,61 @@ pub struct IoSurface {
 unsafe impl Send for IoSurface {}
 unsafe impl Sync for IoSurface {}
 
-/// Retained `IOSurfaceRef` backing kept alive until a zero-copy `MTLBuffer` is dropped.
+/// Retained `IOSurfaceRef` backing kept alive (and locked) until a zero-copy
+/// `MTLBuffer` is dropped.
 struct IoSurfaceBacking {
+    lock: Option<SurfaceLockGuard>,
     surface: *mut c_void,
 }
 
-// SAFETY: `IOSurface` is kernel reference-counted shared memory (`CFRetain` / `CFRelease` are thread-safe).
+// SAFETY: `IOSurface` is kernel reference-counted shared memory (`CFRetain` /
+// `CFRelease` are thread-safe) and `SurfaceLockGuard` releases the kernel lock
+// in `Drop` before `CFRelease`.
 unsafe impl Send for IoSurfaceBacking {}
 unsafe impl Sync for IoSurfaceBacking {}
 
 impl Drop for IoSurfaceBacking {
     fn drop(&mut self) {
+        // Unlock strictly BEFORE releasing the CoreFoundation reference.
+        if let Some(lock) = self.lock.take() {
+            drop(lock);
+        }
         if !self.surface.is_null() {
             unsafe {
                 ffi::CFRelease(self.surface as *const c_void);
             }
         }
+    }
+}
+
+/// Safe read-only guard pairing an `IoSurface` `RwLockReadGuard` with a
+/// zero-copy [`MetalBuffer`](crate::buffer::MetalBuffer).
+///
+/// While this guard is alive, CPU writers on the parent [`IoSurface`]
+/// (`write_*`, `with_fp16_mut`) are blocked by the `RwLock`, preventing data
+/// races against the GPU buffer view.
+pub struct IoSurfaceMetalGuard<'a, T: Copy + zerocopy::FromBytes + zerocopy::IntoBytes> {
+    // Declared before `_access_guard` so the MetalBuffer (and its IOSurface
+    // lock + CFRetain) drop before releasing the RwLock read guard.
+    buffer: crate::buffer::MetalBuffer<T>,
+    _access_guard: std::sync::RwLockReadGuard<'a, ()>,
+}
+
+impl<T: Copy + zerocopy::FromBytes + zerocopy::IntoBytes> std::ops::Deref
+    for IoSurfaceMetalGuard<'_, T>
+{
+    type Target = crate::buffer::MetalBuffer<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.buffer
+    }
+}
+
+impl<T: Copy + zerocopy::FromBytes + zerocopy::IntoBytes> IoSurfaceMetalGuard<'_, T> {
+    /// Borrow the underlying read-only zero-copy `MetalBuffer`.
+    #[inline]
+    pub fn buffer(&self) -> &crate::buffer::MetalBuffer<T> {
+        &self.buffer
     }
 }
 
@@ -84,6 +123,11 @@ struct SurfaceLockGuard {
     options: u32,
     base: *mut u8,
 }
+
+// SAFETY: IOSurface kernel lock/unlock operates on the kernel-backed surface
+// handle and may be paired across threads when released by `IoSurfaceBacking`.
+unsafe impl Send for SurfaceLockGuard {}
+unsafe impl Sync for SurfaceLockGuard {}
 
 impl SurfaceLockGuard {
     unsafe fn lock_raw(surface: *mut c_void, options: u32, require_non_null: bool) -> Self {
@@ -222,18 +266,52 @@ impl IoSurface {
         self.size_bytes
     }
 
+    /// Safely borrow this IOSurface's unified-memory backing as a read-only
+    /// zero-copy [`MetalBuffer`](crate::buffer::MetalBuffer).
+    ///
+    /// Holds both the `IoSurface` `RwLockReadGuard` and the kernel
+    /// `IOSurfaceLock(kIOSurfaceLockReadOnly)` across `newBufferWithBytesNoCopy`
+    /// and for the entire lifetime of the returned guard.
+    pub fn borrow_metal_buffer_read_only<T: Copy + zerocopy::FromBytes + zerocopy::IntoBytes>(
+        &self,
+        ctx: &crate::context::MetalContext,
+    ) -> Result<IoSurfaceMetalGuard<'_, T>> {
+        let access_guard = self.access.read().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `access_guard` prevents concurrent CPU writers through
+        // `IoSurface` for the lifetime of the guard, and `read_only = true`
+        // prevents mutable access through `MetalBuffer`.
+        let buffer = unsafe { self.as_metal_buffer_no_copy::<T>(ctx, true)? };
+        Ok(IoSurfaceMetalGuard {
+            buffer,
+            _access_guard: access_guard,
+        })
+    }
+
     /// Wrap this IOSurface's unified-memory backing as a zero-copy
     /// [`MetalBuffer`](crate::buffer::MetalBuffer) (`newBufferWithBytesNoCopy`).
     ///
     /// The returned buffer retains the underlying `IOSurfaceRef` independently
-    /// of `self` via `CFRetain` and releases it only after the `MTLBuffer`
-    /// drops. `buf.len()` spans the full page-aligned `IOSurface` allocation
+    /// of `self` via `CFRetain` and keeps the `IOSurfaceLock` held across
+    /// `newBufferWithBytesNoCopy` and for the entire lifetime of the `MTLBuffer`,
+    /// unlocking strictly before `CFRelease` when the buffer drops.
+    /// `buf.len()` spans the full page-aligned `IOSurface` allocation
     /// (`IOSurfaceGetAllocSize / size_of::<T>()`), while logical tensor elements
     /// occupy the first `self.size_bytes() / size_of::<T>()` entries.
     ///
-    /// Callers must synchronize any in-flight GPU command buffers before reading
-    /// or writing through `IoSurface` CPU accessors.
-    pub fn as_metal_buffer_no_copy<T: Copy + zerocopy::FromBytes + zerocopy::IntoBytes>(
+    /// For safe, guard-backed read-only access prefer
+    /// [`borrow_metal_buffer_read_only`](Self::borrow_metal_buffer_read_only).
+    ///
+    /// # Safety
+    ///
+    /// Because the returned [`crate::buffer::MetalBuffer`] outlives `&self` without holding
+    /// `self.access`, callers must ensure:
+    /// - No conflicting mutable CPU access occurs through `IoSurface` accessors
+    ///   (`write_*`, `with_fp16_mut`) while the returned buffer is read or
+    ///   mutated via `MetalBuffer`.
+    /// - All in-flight GPU command buffers referencing the buffer are
+    ///   synchronized before reading or writing through `IoSurface` CPU
+    ///   accessors or ANE evaluations.
+    pub unsafe fn as_metal_buffer_no_copy<T: Copy + zerocopy::FromBytes + zerocopy::IntoBytes>(
         &self,
         ctx: &crate::context::MetalContext,
         read_only: bool,
@@ -268,25 +346,33 @@ impl IoSurface {
         } else {
             0
         };
-        let raw_ptr = {
-            let _guard = self.access.read().unwrap_or_else(|e| e.into_inner());
-            let lock_guard = unsafe { SurfaceLockGuard::lock_raw(self.surface, lock_opts, true) };
-            lock_guard.base
+        // Keep the IOSurface locked across `newBufferWithBytesNoCopy` AND for
+        // the entire lifetime of the returned MTLBuffer (unlocked in
+        // `IoSurfaceBacking::drop` strictly before `CFRelease`).
+        let lock_guard = unsafe { SurfaceLockGuard::lock_raw(self.surface, lock_opts, true) };
+        let ptr = match std::ptr::NonNull::new(lock_guard.base.cast::<T>()) {
+            Some(ptr) => ptr,
+            None => {
+                drop(lock_guard);
+                return Err(MetalError::InvalidConfig(
+                    "IOSurfaceGetBaseAddress returned null".to_string(),
+                ));
+            }
         };
-        let ptr = std::ptr::NonNull::new(raw_ptr.cast::<T>()).ok_or_else(|| {
-            MetalError::InvalidConfig("IOSurfaceGetBaseAddress returned null".to_string())
-        })?;
         let retained = unsafe { ffi::CFRetain(self.surface as *const c_void) };
         if retained.is_null() {
+            drop(lock_guard);
             return Err(MetalError::InvalidConfig(
                 "CFRetain on IOSurface returned null".to_string(),
             ));
         }
         let backing = std::sync::Arc::new(IoSurfaceBacking {
+            lock: Some(lock_guard),
             surface: self.surface,
         });
-        // SAFETY: `ptr` points to the page-aligned IOSurface allocation of
-        // `alloc_size` bytes kept alive by `backing` until `MTLBuffer` drops.
+        // SAFETY: `ptr` points to the locked, page-aligned IOSurface allocation
+        // of `alloc_size` bytes kept alive and locked by `backing` until
+        // `MTLBuffer` drops.
         unsafe { crate::buffer::MetalBuffer::from_ptr_no_copy(ctx, ptr, len, backing, read_only) }
     }
 
@@ -955,9 +1041,12 @@ mod tests {
             .collect();
         surface.write_f32_at(0, &data, channels, spatial);
 
-        let mut buf = surface
-            .as_metal_buffer_no_copy::<f32>(&ctx, false)
-            .expect("zero-copy MTLBuffer from IOSurface");
+        // SAFETY: no concurrent CPU or GPU access occurs during this test.
+        let mut buf = unsafe {
+            surface
+                .as_metal_buffer_no_copy::<f32>(&ctx, false)
+                .expect("zero-copy MTLBuffer from IOSurface")
+        };
         assert!(buf.len() >= channels * spatial);
 
         // Pointer identity proves zero-copy unified memory sharing
@@ -988,10 +1077,11 @@ mod tests {
         let data: Vec<f32> = (0..32).map(|i| i as f32 * 0.5).collect();
         surface.write_f32_at(0, &data, 4, 8);
 
-        let buf = surface.as_metal_buffer_no_copy::<f32>(&ctx, true).unwrap();
+        let buf = surface.borrow_metal_buffer_read_only::<f32>(&ctx).unwrap();
         assert!(buf.len() >= crate::buffer::APPLE_PAGE_SIZE / 4);
+        assert_eq!(&buf.as_slice()[..32], &data[..]);
+        // Confirm `IoSurface::with_fp16` (shared read) works while read-only guard lives.
         let surface_ptr = surface.with_fp16(|s| s.as_ptr().cast::<f32>());
         assert_eq!(buf.as_slice().as_ptr(), surface_ptr);
-        assert_eq!(&buf.as_slice()[..32], &data[..]);
     }
 }

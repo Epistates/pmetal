@@ -115,7 +115,7 @@ A command's fields, defaults, ranges and checks live in its job spec under `crat
 - Maintain existing test coverage.
 - Use descriptive test names: `test_<function>_<scenario>_<expected>`
 - Tests that touch the GPU run single-threaded (`just test` does this).
-- **Fuzzing:** the GGUF and PyTorch unpickler decoders have fuzz targets (`gguf_reader`, `gguf_dequant`, `gguf_quantize`, `torch_pickle`), and CI runs all four targets on every PR.
+- **Fuzzing:** 10 fuzz targets cover GGUF, PyTorch pickle/ZIP, safetensors headers/indexes, Jinja chat templates, serving streams, distributed wire framing, and tokenizers (`just fuzz` runs all 10).
   - To run fuzz tests locally, install the nightly toolchain and `cargo-fuzz`:
     ```bash
     cargo +nightly install cargo-fuzz
@@ -127,6 +127,8 @@ A command's fields, defaults, ranges and checks live in its job spec under `crat
 
 When contributing Metal kernels:
 - Check first that the tensor runtime has no op that does the job: dense attention, RoPE, SwiGLU, LoRA and GEMM run as runtime ops, and hand-written kernels for them measured slower and were removed
+- Add Metal 4.0/4.1 NAX shaders under `pmetal-metal/src/kernels/metal4/` or runtime ops via `pmetal-runtime`'s `MetalKernel`
+- Verify all 5 gates of the [Kernel Contract](docs/kernel-contract.md) (`cargo test -p pmetal-runtime --test kernel_contract`)
 - Follow Metal Best Practices Guide
 - Use appropriate data types for precision/performance tradeoffs
 - Document thread group size assumptions
@@ -136,46 +138,50 @@ When contributing Metal kernels:
 
 ```
 crates/
-├── pmetal-runtime/     # Tensor runtime: arrays, autodiff, native engines, optimizers, custom Metal kernels
-├── pmetal-core/        # Core types, traits, configurations, the job specs
-├── pmetal-core-derive/ # Derive macro for the job specs
-├── pmetal-metal/       # Metal context, ANE runtime and kernels
-├── pmetal-cache/       # KV caches, prefix reuse, speculative-decoding state
-├── pmetal-models/      # LLM architectures and the dispatcher
-├── pmetal-lora/        # LoRA/QLoRA as a property of Linear
-├── pmetal-trainer/     # Training loops (SFT, preference, GRPO, MTP, ...)
-├── pmetal-data/        # Dataset processing, chat templates, tokenization
-├── pmetal-hub/         # Hugging Face Hub integration
-├── pmetal-distill/     # Knowledge distillation (incl. TAID)
-├── pmetal-merge/       # Model merging and LoRA fusing
-├── pmetal-gguf/        # GGUF reader, writer and quantization
-├── pmetal-distributed/ # Distributed training (mDNS, ring all-reduce)
-├── pmetal-vocoder/     # BigVGAN neural vocoder & Qwen3-TTS 12 Hz codec
-├── pmetal-speech/      # Qwen3-TTS, Qwen3-ASR, Qwen3-ForcedAligner, speech fine-tuning
-├── pmetal-image/       # Kandinsky ImageSR 2.0, GIF/video super-resolution, FLUX primitives
-├── pmetal-serve/       # OpenAI-, Anthropic-, Ollama-, and Audio-compatible inference server
-├── pmetal-supervisor/  # Runs pmetal commands as supervised child processes
-├── pmetal-mcp/         # MCP server
-├── pmetal-py/          # Python bindings (maturin/PyO3)
-├── pmetal/             # Umbrella crate: the CLI, the TUI and re-exports
-└── pmetal-gui/         # Desktop GUI (Tauri + Svelte), its own workspace
+├── pmetal-runtime/       # Tensor runtime: arrays, autodiff, MLX/NAX JIT, optimizers, custom Metal kernels
+├── pmetal-native-models/ # Compiled fast-path native LLM engines (Qwen3/3.5/4, Gemma 4, DeepSeek, GPT-OSS, Llama 4)
+├── pmetal-core/          # Core types, configs, job specs, fit, restricted PyTorch reader
+├── pmetal-core-derive/   # Derive macros for JobSpec and ConfigBuilder
+├── pmetal-metal/         # Metal 3/4/4.1 context, NAX kernels, ANE runtime and co-execution
+├── pmetal-cache/         # KV caches (incl. quantized/TurboQuant fused batch), prefix reuse, spec state
+├── pmetal-models/        # 36 LLM/VLM/omni architectures, dispatcher, streaming ISQ
+├── pmetal-lora/          # LoRA/QLoRA/QAT adapters attached to DynamicModel
+├── pmetal-trainer/       # Training loops (SFT, preference, GRPO, MTP, continual_guard, ...)
+├── pmetal-data/          # Dataset processing (datasets feature), chat templates, tokenization
+├── pmetal-hub/           # Hugging Face Hub client and artifact transactions
+├── pmetal-distill/       # Knowledge distillation (incl. TAID and chunked losses)
+├── pmetal-merge/         # Model merging (19 strategies) and LoRA fusing
+├── pmetal-gguf/          # GGUF reader, writer, NEON dequant, and 33 quantization methods (incl. IQ1–IQ3)
+├── pmetal-distributed/   # Ring all-reduce, TB5 RDMA/JACCL, tensor parallelism, hybrid PP+TP
+├── pmetal-vocoder/       # BigVGAN neural vocoder & Qwen3-TTS 12 Hz codec
+├── pmetal-speech/        # Qwen3-TTS/ASR/Omni, Kokoro-82M, Whisper, Cohere Transcribe 2.0, Fish Omni
+├── pmetal-image/         # FLUX.1 T2I/img2img, Kandinsky ImageSR 2.0, GIF/video super-resolution
+├── pmetal-music/         # ACE-Music-V1-Flash text-to-song composition
+├── pmetal-video/         # Wan2.1/Wan2.2 & LTX-Video generation pipelines
+├── pmetal-serve/         # OpenAI-, Anthropic-, Ollama-, and Media-compatible HTTP/WS server
+├── pmetal-supervisor/    # Supervised pmetal child processes, history/orphan recovery, Seatbelt sandbox
+├── pmetal-mcp/           # MCP server (68 tools)
+├── pmetal-py/            # Python bindings (maturin/PyO3)
+├── pmetal/               # Umbrella crate: CLI, TUI, and re-exports
+├── pmetal-ffi/           # Standalone C99 ABI & SwiftPM bridge (PMetalKit), own workspace
+└── pmetal-gui/           # Desktop GUI (Tauri + Svelte), own workspace
 ```
 
 ### Adding a New Model Architecture
 
-1. Implement the model in `pmetal-models/src/architectures/`, with its config parsing (see `traits.rs` for `CausalLMModel`)
-2. Add the variant, `model_type` detection and the load and forward arms in `dispatcher/mod.rs`
-3. LoRA and QLoRA need no per-architecture wrapper: adapters attach to the model's `Linear` layers through `pmetal-lora`'s `AdaptedModel`, so check that the module's parameter names and gradient checkpointing work with it
-4. Add tests: forward pass and generation, and a parity check against reference outputs for a small config (the existing architectures are checked against `transformers`)
-5. Update the model support tables (`README.md`, `docs/models/supported.md`, `crates/pmetal-models/README.md`)
+1. Register the architecture, `model_type` aliases, and flags in `crates/pmetal-core/src/model_type.rs` (`ARCHITECTURE_REGISTRY`)
+2. Implement the model in `pmetal-models/src/architectures/` (see `traits.rs` for `CausalLMModel`)
+3. Wire it into `pmetal-models/src/dispatcher/` (`registry.rs`, `load.rs`, `exec.rs`, `capabilities.rs`) and optionally `crates/pmetal-distributed/src/tensor_parallel/plan.rs` for tensor parallelism
+4. LoRA and QLoRA attach automatically via `pmetal-lora`'s `AdaptedModel`; check parameter names and gradient checkpointing
+5. Add tests: forward pass, generation, and parity check against reference outputs (`transformers`)
+6. Update the model support tables (`README.md`, `docs/models/supported.md`, `crates/pmetal-models/README.md`)
 
 ### Adding a New Metal Kernel
 
-1. Create the `.metal` shader in `pmetal-metal/src/kernels/metal/`
-2. Add Rust bindings in `pmetal-metal/src/kernels/`
-3. Register the kernel in `mod.rs`
-4. Add benchmarks if performance-critical
-5. Document expected inputs/outputs and thread group configuration
+1. Check that the tensor runtime has no op that does the job
+2. Add the `.metal` shader under `pmetal-metal/src/kernels/metal/` (or `metal4/` for MSL 4.0/4.1 NAX) or via `pmetal-runtime`'s `MetalKernel`
+3. Add Rust bindings, register in `mod.rs`, and verify all 5 gates of the [Kernel Contract](docs/kernel-contract.md)
+4. Add benchmarks if performance-critical and document threadgroup assumptions
 
 ## Performance Considerations
 

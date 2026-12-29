@@ -4,7 +4,7 @@ Embed PMetal's generation engines, speculative decoders, Neural Engine inference
 
 ## 1. Unified Inference Pipeline (`InferenceRunner`)
 
-`pmetal::inference_runner::InferenceRunner` is the exact pipeline used by `pmetal infer`, the TUI, and the GUI. It handles Hub resolution, chat-template detection, thinking-tag splitting, sampling defaults from `generation_config.json`, stop tokens, KV cache quantization / TurboQuant, LoRA adapters, ANE weights, and speculative decoding.
+`pmetal::inference_runner::InferenceRunner` is the exact pipeline used by `pmetal infer`, the TUI, and the GUI. It handles Hub resolution, chat-template detection, thinking-tag splitting, sampling defaults from `generation_config.json`, stop tokens, streaming ISQ (`DynamicModelLoadOptions::with_isq`), KV cache quantization / TurboQuant, LoRA adapters, ANE weights, and speculative decoding. For ultra-lean compiled native decode without `pmetal-models`/`pmetal-cache`, embed `pmetal-native-models` (`native-only`). On M5/Apple10 GPUs, `pmetal_runtime::inline_array::{is_nax_available, enable_m5_nax_tuning}` and `pmetal_models::metal4_dispatch` expose NAX detection/tuning and Metal 4 dispatch hooks.
 
 ```rust,no_run
 use pmetal::hub::resolve_model_path;
@@ -80,7 +80,7 @@ async fn direct_generate() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 3. Apple Neural Engine (ANE) Inference & Weight Formats
 
-With the `ane` feature enabled, `generate_cached_ane_streaming_with_weights` runs the entire transformer on the Apple Neural Engine with selectable weight compression (`WeightFormat::Fp16`, `WeightFormat::Int8`, `WeightFormat::Lut6`, `WeightFormat::Lut4`):
+With the `ane` feature enabled, `generate_cached_ane_streaming_with_weights` runs the entire transformer on the Apple Neural Engine with selectable weight compression (`WeightFormat::Fp16`, `WeightFormat::Int8`, `WeightFormat::Lut6`, `WeightFormat::Lut4`), pure-FP16 chunked **`SplitArgmaxHead`** (`AneSplitLmHeadPlan`, avoiding 128K–262K-vocab IOSurface transfers), and opt-in f16 output-sliced ANE+GPU co-execution (`AneGpuCoExecutor`):
 
 ```rust,no_run
 use pmetal_metal::ane::extend::WeightFormat;
@@ -111,7 +111,9 @@ For models larger than unified memory, `pmetal_models::layer_stream::Safetensors
 
 ## 5. Embedding the HTTP Server (`pmetal-serve`)
 
-`pmetal-serve` exposes an Axum router supporting OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/images/upscale`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), native Ollama (`/api/*`), hot-swappable multi-LoRA adapters (`/v1/adapters`), Prometheus (`/metrics`), and cluster diagnostics (`/v1/cluster/*`).
+`pmetal-serve` exposes an Axum router supporting OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses` HTTP SSE & WebSocket, `/v1/embeddings`, `/v1/rerank`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/audio/music`, `/v1/images/generations`, `/v1/images/edits`, `/v1/images/upscale`, `/v1/videos/generations`), Anthropic (`/v1/messages`, `/v1/messages/count_tokens`), native Ollama (`/api/*`), hot-swappable multi-LoRA adapters (`/v1/adapters`), embedded `/admin`, Prometheus (`/metrics`), and cluster diagnostics (`/v1/cluster/*`).
+
+In continuous batching, `FusedBatchKVCache` supports `Standard`, `Quantized`, `AsymmetricQuantized`, and `TurboQuant` uniform full-history caches alongside zero-mutation **batched multi-LoRA** (`ActiveLoraBatch` / `lora_bgmv_kernel`). `IncrementalToolCallStream` parses tool deltas across OpenAI, Anthropic, and Responses SSE, and distributed launches automatically run `tensor_parallel::plan::build_plan` + `DynamicModel::apply_sharding_plan`.
 
 ### Standard Embedded Server with Pre-Loaded LoRA Adapters
 
@@ -189,4 +191,12 @@ async fn run_supervised_job() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+```
+
+## 7. C99 ABI & SwiftPM (`pmetal-ffi` / `PMetalKit`)
+
+For native C, C++, or Swift applications, the standalone workspace `crates/pmetal-ffi` ships a versioned C99 ABI (`include/pmetal.h`, `PMetalEngine*` / `PMetalSession*`, streaming token callback with atomic cancel flag, `catch_unwind` panic boundaries) and SwiftPM wrapper `PMetalKit` (`AsyncThrowingStream<String, Error>` with `Task` cancellation). Enable `--features native` for full MLX inference:
+
+```bash
+cargo build --manifest-path crates/pmetal-ffi/Cargo.toml --release --features native --lib
 ```

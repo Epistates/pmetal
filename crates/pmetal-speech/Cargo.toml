@@ -29,13 +29,13 @@ pmetal-runtime = { workspace = true }
 pmetal-core = { workspace = true }
 pmetal-models = { workspace = true }
 pmetal-cache = { workspace = true }
-pmetal-data = { workspace = true }
+pmetal-data = { workspace = true, default-features = false, features = ["runtime"] }
 pmetal-vocoder = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokenizers-legacy = { workspace = true }
+tokenizers = { workspace = true }
 lindera = { workspace = true, optional = true }
 
 [dev-dependencies]

@@ -13,7 +13,7 @@ use crate::transport::{TransportReceiver, TransportSender};
 /// - 4 bytes: layer_id (u32, the layer index that produced this activation)
 /// - 4 bytes: ndim (u32, number of shape dimensions)
 /// - ndim * 4 bytes: shape dimensions (u32 each)
-/// - 1 byte: dtype tag (0=f16, 1=f32, 2=bf16)
+/// - 1 byte: dtype tag (0=f16, 1=f32, 2=bf16, 3=u32)
 /// - N bytes: tensor data
 #[derive(Debug, Clone)]
 pub struct ActivationMessage {
@@ -37,6 +37,7 @@ pub enum DtypeTag {
     Float16 = 0,
     Float32 = 1,
     BFloat16 = 2,
+    Uint32 = 3,
 }
 
 impl DtypeTag {
@@ -44,7 +45,7 @@ impl DtypeTag {
     pub fn element_size(self) -> usize {
         match self {
             Self::Float16 | Self::BFloat16 => 2,
-            Self::Float32 => 4,
+            Self::Float32 | Self::Uint32 => 4,
         }
     }
 
@@ -53,6 +54,7 @@ impl DtypeTag {
             0 => Ok(Self::Float16),
             1 => Ok(Self::Float32),
             2 => Ok(Self::BFloat16),
+            3 => Ok(Self::Uint32),
             _ => Err(DistributedError::Protocol(format!(
                 "unknown dtype tag: {v}"
             ))),
@@ -287,5 +289,41 @@ mod tests {
         };
 
         ActivationMessage::deserialize(&msg.serialize()).unwrap();
+    }
+
+    #[test]
+    fn uint32_dtype_tag_roundtrip_and_byte_size() {
+        assert_eq!(DtypeTag::Uint32 as u8, 3);
+        assert_eq!(DtypeTag::from_u8(3).unwrap(), DtypeTag::Uint32);
+        assert_eq!(DtypeTag::Uint32.element_size(), 4);
+
+        let tokens: [u32; 3] = [1, 42, 128_256];
+        let data: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let msg = ActivationMessage {
+            nonce: 7,
+            layer_id: 0,
+            shape: vec![1, 3],
+            dtype: DtypeTag::Uint32,
+            data: data.clone(),
+        };
+
+        let bytes = msg.serialize();
+        let roundtripped = ActivationMessage::deserialize(&bytes).unwrap();
+        assert_eq!(roundtripped.dtype, DtypeTag::Uint32);
+        assert_eq!(roundtripped.shape, vec![1, 3]);
+        assert_eq!(roundtripped.data, data);
+
+        // Wrong byte length for Uint32 must be rejected.
+        let bad = ActivationMessage {
+            nonce: 7,
+            layer_id: 0,
+            shape: vec![1, 3],
+            dtype: DtypeTag::Uint32,
+            data: vec![0u8; 6],
+        };
+        assert!(matches!(
+            ActivationMessage::deserialize(&bad.serialize()).unwrap_err(),
+            DistributedError::Protocol(_)
+        ));
     }
 }

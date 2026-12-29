@@ -22,6 +22,8 @@ LEAVES = [
     "BackendError",
     "OutOfMemoryError",
     "CancelledError",
+    "IoError",
+    "UnsupportedOperationError",
 ]
 
 
@@ -38,6 +40,8 @@ def test_errors_that_stand_for_a_builtin_are_that_builtin_too():
     assert issubclass(pmetal.SpecValidationError, pmetal.ConfigError)
     assert issubclass(pmetal.SerializationError, ValueError)
     assert issubclass(pmetal.OutOfMemoryError, MemoryError)
+    assert issubclass(pmetal.IoError, OSError)
+    assert issubclass(pmetal.UnsupportedOperationError, NotImplementedError)
     assert issubclass(pmetal.UnsupportedArchitectureError, pmetal.ModelLoadError)
     assert issubclass(pmetal.CliNotFoundError, FileNotFoundError)
     assert issubclass(pmetal.JobFailedError, pmetal.JobError) and issubclass(pmetal.JobError, pmetal.PMetalError)
@@ -45,7 +49,10 @@ def test_errors_that_stand_for_a_builtin_are_that_builtin_too():
 
 def test_errors_are_not_runtime_errors():
     # The old bindings raised RuntimeError for everything.
+    # Exception: Python's built-in NotImplementedError subclasses RuntimeError.
     for name in LEAVES:
+        if name == "UnsupportedOperationError":
+            continue
         assert not issubclass(getattr(pmetal, name), RuntimeError), name
 
 
@@ -61,8 +68,10 @@ def test_failures_from_rust_arrive_as_their_own_type(tiny_model, tmp_path):
         pmetal.TrainSpec().normalize()
     with pytest.raises(pmetal.HubError):
         pmetal.download_model("org/never-cached", offline=True, cache_dir=tmp_path)
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(FileNotFoundError) as missing:
         pmetal.Model.load(tmp_path / "missing")
+    assert isinstance(missing.value, pmetal.PMetalError)
+    assert isinstance(missing.value, OSError)
     broken = tmp_path / "broken"
     broken.mkdir()
     (broken / "tokenizer.json").write_text("{ not json")

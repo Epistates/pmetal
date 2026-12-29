@@ -1273,7 +1273,7 @@ void mlx_inline_compiled_moe_layer_fixed(
                 auto inds = slice(all_inds, {0, expert_count - TOPK}, {B * S, expert_count});
                 auto scores = take_along_axis(gates, inds, -1);
                 if (NORM_TOPK) {
-                    scores = divide(scores, sum(scores, {-1}, true));
+                    scores = divide(scores, sum(scores, -1, true));
                 }
                 scores = astype(scores, x.dtype());
 
@@ -1287,7 +1287,7 @@ void mlx_inline_compiled_moe_layer_fixed(
                 auto y_exp =
                     squeeze(gather_mm(x_act, moe_down_w, std::nullopt, rhs_indices, false), 2);
                 auto scores_exp = reshape(scores, {B * S, TOPK, 1});
-                auto y_routed = sum(multiply(y_exp, scores_exp), {-2}, false);
+                auto y_routed = sum(multiply(y_exp, scores_exp), -2, false);
 
                 auto sh_gate = matmul(x_flat, shared_gate_w);
                 auto sh_up = matmul(x_flat, shared_up_w);
@@ -1402,7 +1402,7 @@ void mlx_inline_compiled_moe_layer_qweight_fixed(
                 auto inds = slice(all_inds, {0, NE - TOPK}, {B * S, NE});
                 auto scores = take_along_axis(gates, inds, -1);
                 if (NORM_TOPK) {
-                    scores = divide(scores, maximum(sum(scores, {-1}, true), array(1e-8f)));
+                    scores = divide(scores, maximum(sum(scores, -1, true), array(1e-8f)));
                 }
                 scores = astype(scores, x.dtype());
 
@@ -1415,7 +1415,7 @@ void mlx_inline_compiled_moe_layer_qweight_fixed(
                 auto y_exp = squeeze(
                     qproj_gather_mm(x_act, p(12), p(13), p(14), p(15), inds, s_mdown), 2);
                 auto scores_exp = reshape(scores, {B * S, TOPK, 1});
-                auto y_out = sum(multiply(y_exp, scores_exp), {-2}, false);
+                auto y_out = sum(multiply(y_exp, scores_exp), -2, false);
 
                 if (HAS_SHARED) {
                     auto sh_gate = qproj_matmul(
@@ -1828,7 +1828,7 @@ void mlx_inline_compiled_gemma4_shared_attn_decode(
                       q_sig, o_sig};
         auto compiled = cache.get_or_compile(
             key,
-            [NH = n_heads, NKV = n_kv, HD = head_dim, RD = rope_dims, L = cache_len,
+            [NH = n_heads, HD = head_dim, RD = rope_dims, L = cache_len,
              SW = sliding_window, HAS_FREQS = (has_freqs == 1),
              INE = in_norm_eps, QNE = q_norm_eps, PNE = post_norm_eps, RBASE = rope_base,
              QS = q_sig, OS = o_sig]
@@ -2210,8 +2210,15 @@ int mlx_inline_compile_call(
             input_arrs.push_back(as_arr(inputs[i]));
         }
 
+        pmetal_runtime_clear_error_internal();
         auto results = invoke_compiled(h->fn, input_arrs);
 
+        if (pmetal_runtime_last_error_code() != 0) {
+            // Preserve the closure's recorded error without clearing it.
+            // Return before placement-new so RAII destroys `results` cleanly.
+            if (n_outputs_written) *n_outputs_written = 0;
+            return -1;
+        }
         if (static_cast<int>(results.size()) > n_outputs_max) {
             throw std::invalid_argument(
                 "the compiled closure returned " + std::to_string(results.size())
@@ -2222,7 +2229,6 @@ int mlx_inline_compile_call(
             new (outputs[i].buf) array(std::move(results[i]));
         }
         if (n_outputs_written) *n_outputs_written = n;
-        pmetal_runtime_clear_error_internal();
         return 0;
     } catch (const std::exception& e) {
         pmetal_runtime_set_last_error("compile_call", e.what());

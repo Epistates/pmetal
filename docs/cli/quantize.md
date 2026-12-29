@@ -1,6 +1,6 @@
 # pmetal quantize
 
-Quantize a model to GGUF (26 methods) or to MLX safetensors.
+Quantize a model to GGUF (33 methods) or to MLX safetensors.
 
 The default output is a GGUF file for efficient inference. The default method, `dynamic`, mixes precisions per tensor and is guided by an importance matrix when `--imatrix` gives one, or when `--calibration-dataset` measures one in the same run. `--kl-calibrate` picks each tensor's type by measuring the KL divergence the quantization costs. `--format mlx` writes MLX-format safetensors instead, with per-tensor bit allocation.
 
@@ -29,6 +29,8 @@ pmetal quantize \
 | `--calibration-chunks` | `0` | Calibration chunks to run (0 runs all the data makes) |
 | `--lora` | none | LoRA adapter to fuse before quantizing (GGUF only) |
 | `--kl-calibrate` | `false` | Choose each tensor's quantization type by KL-divergence calibration |
+| `--kl-validate` | `false` | Report post-quantization logit-space KL divergence and top-1 flip rate |
+| `--ple-precision` | `auto` | Per-Layer Embedding / n-gram table precision: `auto`, `bf16`, `f16`, `q8`, `q6`, `q5`, or `q4` |
 | `--target-bpw` | none | Target average bits per weight, for KL calibration (e.g. `4.5`) and for MLX bit allocation |
 | `--kl-threshold` | `0.01` | Quality-loss threshold for KL calibration |
 | `--importance-percentile` | `0.2` | Fraction of highest-importance tensors promoted to high precision in dynamic quantization |
@@ -57,7 +59,10 @@ These are the values `--method` accepts.
 | `iq4_xs` | Non-linear 4-bit lookup with super-block scales (~4.25 bpw) |
 | `q4_0` / `q4_1` | Legacy 4-bit symmetric / affine |
 | `q3_k_l` / `q3_k_m` / `q3_k_s` | 3-bit K-quant large / medium / small |
-| `q2_k` | 2-bit K-quant, lowest quality |
+| `iq3_s` / `iq3_xxs` | Non-linear 3-bit importance-weighted grid quantization |
+| `iq2_s` / `iq2_xs` / `iq2_xxs` | Non-linear 2-bit importance-weighted grid quantization |
+| `iq1_m` / `iq1_s` | Non-linear 1-bit importance-weighted grid quantization |
+| `q2_k` | 2-bit K-quant, lowest linear quality |
 | `q1_0` | 1-bit sign |
 | `tq1_0` / `tq2_0` | Ternary 1.69-bit / 2.06-bit |
 | `mxfp4` / `nvfp4` | Block-floating 4-bit |

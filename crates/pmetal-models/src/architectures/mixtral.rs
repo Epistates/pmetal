@@ -162,6 +162,7 @@ fn build_mixtral_attention(config: &MixtralConfig) -> Result<MixtralAttention, E
         config.num_kv_heads(),
         config.head_dim(),
     )
+    .with_sliding_window(config.sliding_window, config.sliding_window.is_some())
     .build(config.rotary()?)
 }
 
@@ -663,5 +664,16 @@ mod tests {
         let logits = model.forward(&input_ids, None, None).unwrap();
         logits.eval();
         assert_eq!(logits.shape(), &[1, 4, cfg.vocab_size]);
+    }
+
+    #[test]
+    fn test_mixtral_sliding_window_is_wired_into_attention() {
+        let mut cfg = tiny_mixtral_config();
+        cfg.sliding_window = Some(4);
+        let model = MixtralForCausalLM::new(cfg).unwrap();
+        for layer in &model.model.layers {
+            assert_eq!(layer.self_attn.sliding_window, Some(4));
+            assert!(layer.self_attn.apply_windowed_mask);
+        }
     }
 }

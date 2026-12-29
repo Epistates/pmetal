@@ -63,7 +63,7 @@ const NONE: Penalties = Penalties {
 };
 
 fn native(penalties: Penalties) -> Vec<u32> {
-    use pmetal_runtime::qwen3_native::{
+    use pmetal_native_models::qwen3_native::{
         NativeCache, generate, load_config, load_model, prefill_first_token,
     };
     let dir = checkpoint();

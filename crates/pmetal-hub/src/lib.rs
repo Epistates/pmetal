@@ -21,7 +21,7 @@ mod cache;
 mod client;
 mod dataset;
 mod download;
-pub mod fit;
+pub use pmetal_core::fit;
 pub mod local;
 mod progress;
 mod repo;
@@ -41,7 +41,7 @@ pub use cache::*;
 pub use client::HubOptions;
 pub use dataset::*;
 pub use download::*;
-pub use fit::*;
+pub use pmetal_core::fit::*;
 /// The shard index reader and writer, from `pmetal-core`, for crates that reach
 /// the hub but not the core crate directly.
 pub use pmetal_core::safetensors_index;

@@ -21,7 +21,7 @@ pmetal vocode \
 | Option | Default | Description |
 |--------|---------|-------------|
 | `-m`, `--model` | required | A BigVGAN release (`nvidia/bigvgan_v2_24khz_100band_256x`) or a directory with its `config.json` and `bigvgan_generator.pt` or `model.safetensors` |
-| `-i`, `--input` | required | The WAV file or mel spectrogram |
+| `-i`, `--input` | required | Audio file (WAV, FLAC, MP3, M4A/MP4, Ogg/Opus, AIFF, or CAF, ≤ 600 s) or `.safetensors` mel spectrogram |
 | `-o`, `--output` | required | The 16-bit mono WAV file to write, at the model's sampling rate |
 | `--chunk-frames` | `0` | Synthesize this many mel frames at a time; the output is the same and memory follows the chunk. `0` does it in one pass |
 
@@ -29,7 +29,7 @@ pmetal vocode \
 
 | Input | What happens |
 |-------|--------------|
-| A `.wav` file | Mixed down to mono, resampled to the model's rate if it differs, turned into a log-mel spectrogram by the model's own front end, and synthesized back. A round trip: it shows what the vocoder does to a recording. |
+| An audio file | Decoded via `read_audio` (WAV, FLAC, MP3, AAC/ALAC in M4A/MP4, Opus in Ogg, AIFF, or CAF; up to 600 s), mixed down to mono, resampled to the model's rate if it differs, turned into a log-mel spectrogram by the model's own front end, and synthesized back. A round trip: it shows what the vocoder does to a recording. |
 | A safetensors file | Holds the log-mel spectrogram of a text-to-speech model as `mel`, `[bins, frames]` (or `[batch, bins, frames]`); a file with one tensor needs no name. The bin count must be the model's. |
 
 The output is `frames * hop` samples long.

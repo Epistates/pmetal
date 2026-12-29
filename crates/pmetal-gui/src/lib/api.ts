@@ -599,6 +599,7 @@ export interface ParsedToolCall {
   id: string;
   name: string;
   arguments: string;
+  approval_token?: string | null;
 }
 
 export interface ToolCitation {
@@ -745,8 +746,18 @@ export const probeLocalServe = (args: {
   });
 export const stopChat = (sessionId?: string) =>
   invoke<void>('stop_chat', { sessionId: sessionId ?? null });
-export const runSandboxedTool = (tool: string, args: Record<string, unknown>) =>
-  invoke<ToolExecResult>('run_sandboxed_tool', { tool, arguments: args });
+export const runSandboxedTool = (
+  tool: string,
+  args: Record<string, unknown>,
+  approvalToken?: string | null,
+  approved = false,
+) =>
+  invoke<ToolExecResult>('run_sandboxed_tool', {
+    tool,
+    arguments: args,
+    approvalToken: approvalToken ?? null,
+    approved,
+  });
 
 // =============================================================================
 // Events

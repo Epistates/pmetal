@@ -700,32 +700,56 @@ pub async fn messages(
     )
     .await?;
     prompt.set_cache_salt(state.derive_cache_salt(&headers, auth.as_ref()));
+    let cached_tokens_slot = prompt.attach_cached_tokens();
     let prompt_tokens = prompt.input_ids.len();
 
     let request_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
     let model_id = resolved.model_id;
-    let choice = generate::start_choice(&state, &engine, &prompt, &params, Some(&tool_plan))?;
+    let choice = generate::start_choice(
+        &state,
+        &engine,
+        &prompt,
+        &params,
+        Some(&tool_plan),
+        req.stream.unwrap_or(false),
+    )?;
 
     if req.stream.unwrap_or(false) {
-        let start = MessageEvent::MessageStart {
-            message: MessagesResponse {
-                id: request_id,
-                message_type: "message",
-                role: "assistant",
-                content: Vec::new(),
-                model: model_id,
-                stop_reason: None,
-                stop_sequence: None,
-                usage: AnthropicUsage::new(prompt_tokens, 1),
-            },
-        };
+        let mut message_started = false;
+        let start_id = request_id.clone();
+        let start_model = model_id.clone();
         let mut blocks = BlockStream::default();
         let convert = move |_: usize, event: ChoiceEvent, _: &mut StreamTotals| -> Vec<Event> {
+            let mut out = Vec::new();
+            if !message_started {
+                message_started = true;
+                let cached = match &event {
+                    ChoiceEvent::Done(done) => done
+                        .metrics
+                        .as_ref()
+                        .map_or(0, |m| m.cached_prompt_tokens)
+                        .max(cached_tokens_slot.load(std::sync::atomic::Ordering::Acquire)),
+                    _ => cached_tokens_slot.load(std::sync::atomic::Ordering::Acquire),
+                };
+                let start = MessageEvent::MessageStart {
+                    message: MessagesResponse {
+                        id: start_id.clone(),
+                        message_type: "message",
+                        role: "assistant",
+                        content: Vec::new(),
+                        model: start_model.clone(),
+                        stop_reason: None,
+                        stop_sequence: None,
+                        usage: AnthropicUsage::new(prompt_tokens, 1).with_cache_read(cached),
+                    },
+                };
+                out.push(encode_event(&start));
+            }
             match event {
                 ChoiceEvent::Piece(piece) => {
-                    blocks.events(piece).iter().map(encode_event).collect()
+                    out.extend(blocks.events(piece).iter().map(encode_event));
                 }
-                ChoiceEvent::PromptLogprobs(_) => Vec::new(),
+                ChoiceEvent::PromptLogprobs(_) => {}
                 ChoiceEvent::Done(done) => {
                     let mut events = blocks.closing();
                     events.push(MessageEvent::MessageDelta {
@@ -741,19 +765,13 @@ pub async fn messages(
                         },
                     });
                     events.push(MessageEvent::MessageStop);
-                    events.iter().map(encode_event).collect()
+                    out.extend(events.iter().map(encode_event));
                 }
-                ChoiceEvent::Failed(failure) => vec![error_event(&failure)],
+                ChoiceEvent::Failed(failure) => out.push(error_event(&failure)),
             }
+            out
         };
-        let body = merged_sse(
-            permit,
-            vec![encode_event(&start)],
-            vec![choice],
-            1,
-            convert,
-            |_| Vec::new(),
-        );
+        let body = merged_sse(permit, Vec::new(), vec![choice], 1, convert, |_| Vec::new());
         return Ok(Sse::new(body)
             .keep_alive(
                 KeepAlive::new().event(Event::default().event("ping").data(r#"{"type": "ping"}"#)),
@@ -762,7 +780,9 @@ pub async fn messages(
     }
 
     let reply = generate::collect(choice).await?;
-    let done = reply.done.clone().expect("a finished choice");
+    let done = reply.done.clone().ok_or_else(|| {
+        ServeError::Internal("generation stream ended without a terminal Done event".into())
+    })?;
     let mut content = Vec::new();
     if !reply.reasoning.is_empty() {
         content.push(ResponseContentBlock::Thinking {
@@ -813,7 +833,9 @@ enum OpenBlock {
     None,
     Thinking,
     Text,
-    ToolUse,
+    ToolUse {
+        call_index: usize,
+    },
 }
 
 /// Opens, fills and closes a stream's content blocks: a `thinking` block
@@ -825,6 +847,8 @@ struct BlockStream {
     /// The index the next block takes.
     next: usize,
     opened_any: bool,
+    /// Whether at least one `input_json_delta` has been emitted for the open `ToolUse`.
+    tool_emitted_any_arg: bool,
 }
 
 impl BlockStream {
@@ -848,8 +872,11 @@ impl BlockStream {
             Piece::ToolCall(call) => {
                 // A call is a block of its own, however many came before.
                 self.switch(OpenBlock::None, None, &mut events);
+                self.tool_emitted_any_arg = false;
                 self.switch(
-                    OpenBlock::ToolUse,
+                    OpenBlock::ToolUse {
+                        call_index: usize::MAX,
+                    },
                     Some(ResponseContentBlock::ToolUse {
                         id: tool_use_id(),
                         name: call.name.clone(),
@@ -858,11 +885,50 @@ impl BlockStream {
                     &mut events,
                 );
                 for partial_json in crate::tools::chunk_tool_argument_deltas(&call.arguments, 64) {
+                    self.tool_emitted_any_arg = true;
                     events.push(MessageEvent::ContentBlockDelta {
                         index: self.index(),
                         delta: DeltaBlock::InputJson { partial_json },
                     });
                 }
+            }
+            Piece::ToolCallStart { index, name } => {
+                self.switch(OpenBlock::None, None, &mut events);
+                self.tool_emitted_any_arg = false;
+                self.switch(
+                    OpenBlock::ToolUse { call_index: index },
+                    Some(ResponseContentBlock::ToolUse {
+                        id: tool_use_id(),
+                        name,
+                        input: json!({}),
+                    }),
+                    &mut events,
+                );
+            }
+            Piece::ToolCallArgDelta { index, delta } => {
+                if self.open == (OpenBlock::ToolUse { call_index: index }) && !delta.is_empty() {
+                    self.tool_emitted_any_arg = true;
+                    events.push(MessageEvent::ContentBlockDelta {
+                        index: self.index(),
+                        delta: DeltaBlock::InputJson {
+                            partial_json: delta,
+                        },
+                    });
+                }
+            }
+            Piece::ToolCallEnd { index }
+                if self.open == (OpenBlock::ToolUse { call_index: index }) =>
+            {
+                if !self.tool_emitted_any_arg {
+                    self.tool_emitted_any_arg = true;
+                    events.push(MessageEvent::ContentBlockDelta {
+                        index: self.index(),
+                        delta: DeltaBlock::InputJson {
+                            partial_json: "{}".into(),
+                        },
+                    });
+                }
+                self.switch(OpenBlock::None, None, &mut events);
             }
             _ => {}
         }
@@ -891,7 +957,7 @@ impl BlockStream {
         start: Option<ResponseContentBlock>,
         events: &mut Vec<MessageEvent>,
     ) {
-        if self.open == to && to != OpenBlock::ToolUse {
+        if self.open == to && !matches!(to, OpenBlock::ToolUse { .. }) {
             return;
         }
         if self.open != OpenBlock::None {
@@ -909,6 +975,7 @@ impl BlockStream {
                 index: self.index(),
             });
             self.open = OpenBlock::None;
+            self.tool_emitted_any_arg = false;
         }
         if to == OpenBlock::None {
             return;
@@ -1222,5 +1289,82 @@ mod tests {
             .collect();
         assert!(deltas.len() >= 2, "expected multiple incremental deltas");
         assert_eq!(deltas.concat(), long_args);
+    }
+
+    #[test]
+    fn anthropic_streams_live_tool_call_deltas_and_closes_truncated_block() {
+        let tok = Arc::new(pmetal_data::tokenizer::testing::byte_level_bpe(
+            &[],
+            &["<|im_start|>", "<tool_call>", "</tool_call>"],
+            None,
+        ));
+        let prompt = tok.encode_with_special_tokens("<|im_start|>").unwrap();
+        let mut asm = crate::assemble::Assembler::new(crate::assemble::AssemblerConfig {
+            tokenizer: Arc::clone(&tok),
+            prompt,
+            stops: Vec::new(),
+            tools: Some((
+                crate::tools::ToolFormat::Hermes,
+                crate::tools::ToolSet::default(),
+            )),
+            single_tool_call: false,
+            stream_tool_calls: true,
+        });
+        let mut blocks = BlockStream::default();
+        let mut early = Vec::new();
+        for id in tok
+            .encode_with_special_tokens(
+                "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Par",
+            )
+            .unwrap()
+        {
+            for piece in asm.push(id, None) {
+                early.extend(blocks.events(piece));
+            }
+        }
+        assert!(early.iter().any(|e| matches!(
+            e,
+            MessageEvent::ContentBlockStart {
+                content_block: ResponseContentBlock::ToolUse { name, .. },
+                ..
+            } if name == "get_weather"
+        )));
+        let early_json: String = early
+            .iter()
+            .filter_map(|e| match e {
+                MessageEvent::ContentBlockDelta {
+                    delta: DeltaBlock::InputJson { partial_json },
+                    ..
+                } => Some(partial_json.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            early_json.contains("Par"),
+            "expected live input_json_delta before </tool_call>, got {early_json:?}"
+        );
+        // Simulate max_tokens truncation: closing() must close the open ToolUse block.
+        let closed = blocks.closing();
+        assert!(
+            closed
+                .iter()
+                .any(|e| matches!(e, MessageEvent::ContentBlockStop { index: 0 }))
+        );
+
+        // Empty ToolCallEnd emits "{}" before stopping the block.
+        let mut empty_blocks = BlockStream::default();
+        let mut empty_evs = empty_blocks.events(Piece::ToolCallStart {
+            index: 0,
+            name: "ping".into(),
+        });
+        empty_evs.extend(empty_blocks.events(Piece::ToolCallEnd { index: 0 }));
+        assert_eq!(
+            shape(&empty_evs),
+            vec![
+                ("tool_use".to_string(), 0),
+                ("input_json_delta".to_string(), 0),
+                ("content_block_stop".to_string(), 0),
+            ]
+        );
     }
 }

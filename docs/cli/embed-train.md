@@ -37,6 +37,7 @@ pmetal embed-train \
 | `--lora` | `false` | Train LoRA adapters on every linear layer and save them as an adapter instead of fine-tuning the whole encoder |
 | `--lora-r` | `16` | LoRA rank (with `--lora`) |
 | `--lora-alpha` | `32.0` | LoRA alpha (with `--lora`) |
+| `--train-projections` | `false` | Train the checkpoint's Dense projection layers jointly with the encoder or LoRA adapters (with `--lora`, also exports the updated head beside the adapter) |
 
 ## Dataset Formats
 

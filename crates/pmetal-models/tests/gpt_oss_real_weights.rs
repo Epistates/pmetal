@@ -128,7 +128,9 @@ fn report(engine: &str, how: &str, got: &Array, r: &Reference) {
 #[serial]
 #[ignore = "requires PMETAL_GPT_OSS_DIR, PMETAL_GPT_OSS_REFERENCE and the 13 GB release"]
 fn native_gpt_oss_20b_decodes_as_transformers() {
-    use pmetal_runtime::gpt_oss_native::{NativeCache, forward_step, load_config, load_model};
+    use pmetal_native_models::gpt_oss_native::{
+        NativeCache, forward_step, load_config, load_model,
+    };
 
     let r = reference().expect("PMETAL_GPT_OSS_DIR and PMETAL_GPT_OSS_REFERENCE must be set");
     let config = load_config(&r.dir).expect("config");

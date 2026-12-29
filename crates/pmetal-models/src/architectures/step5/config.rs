@@ -48,15 +48,36 @@ pub struct Step5Config {
     /// RoPE base frequency.
     #[serde(default = "default_rope_theta")]
     pub rope_theta: f32,
+    /// Optional per-layer RoPE base frequencies (`Step-5-Preview`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_thetas: Option<Vec<f32>>,
     /// Fraction of `head_dim` rotated by RoPE (`1.0` = full RoPE).
     #[serde(default = "default_partial_rotary_factor")]
     pub partial_rotary_factor: f32,
+    /// Optional per-layer partial rotary fractions (`Step-5-Preview`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_rotary_factors: Option<Vec<f32>>,
     /// Enable additive biases on Q/K/V projections.
     #[serde(default)]
     pub attention_bias: bool,
     /// Apply per-head Q/K RMSNorm before RoPE.
     #[serde(default = "default_true", alias = "qk_norm")]
     pub use_qk_norm: bool,
+    /// Enable per-head sigmoid attention output gating (`gate_proj`).
+    #[serde(default, alias = "gated_attention")]
+    pub use_head_wise_attn_gate: bool,
+    /// Optional SwiGLU clamp limit for Step-5-Preview experts/MLPs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swiglu_limit: Option<f32>,
+    /// Optional SwiGLU alpha slope when clipped SwiGLU is enabled (defaults to `1.702`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swiglu_alpha: Option<f32>,
+    /// Whether the MoE router uses sigmoid scoring + `e_score_correction_bias`.
+    #[serde(default)]
+    pub use_expert_bias: bool,
+    /// Router activation (`"softmax"` or `"sigmoid"`).
+    #[serde(default = "default_router_activation")]
+    pub router_activation: String,
     /// Optional sliding window size for local attention layers.
     #[serde(default)]
     pub sliding_window: Option<i32>,
@@ -153,6 +174,9 @@ fn default_first_k_dense_replace() -> i32 {
 fn default_routed_scaling_factor() -> f32 {
     1.0
 }
+fn default_router_activation() -> String {
+    "softmax".to_string()
+}
 fn default_true() -> bool {
     true
 }
@@ -173,9 +197,16 @@ impl Default for Step5Config {
             max_position_embeddings: default_max_position_embeddings(),
             rms_norm_eps: default_rms_norm_eps(),
             rope_theta: default_rope_theta(),
+            rope_thetas: None,
             partial_rotary_factor: default_partial_rotary_factor(),
+            partial_rotary_factors: None,
             attention_bias: false,
             use_qk_norm: true,
+            use_head_wise_attn_gate: false,
+            swiglu_limit: None,
+            swiglu_alpha: None,
+            use_expert_bias: false,
+            router_activation: default_router_activation(),
             sliding_window: None,
             sliding_window_pattern: None,
             layer_types: None,
@@ -220,13 +251,67 @@ impl Step5Config {
     }
 
     pub fn rotary_dim(&self) -> i32 {
-        let factor = if self.partial_rotary_factor <= 0.0 || self.partial_rotary_factor > 1.0 {
-            1.0
+        self.rotary_dim_for(0)
+    }
+
+    pub fn partial_rotary_factor_for(&self, layer_idx: usize) -> f32 {
+        if let Some(ref factors) = self.partial_rotary_factors
+            && let Some(&f) = factors.get(layer_idx)
+        {
+            return f;
+        }
+        let kind = if self.sliding_window_for(layer_idx).is_some() {
+            "sliding_attention"
         } else {
-            self.partial_rotary_factor
+            "full_attention"
         };
+        if let Some(f) = self
+            .rope_parameters
+            .as_ref()
+            .and_then(|rp| rp.get(kind))
+            .and_then(|e| e.get("partial_rotary_factor"))
+            .and_then(|v| v.as_f64())
+        {
+            return f as f32;
+        }
+        self.partial_rotary_factor
+    }
+
+    pub fn rope_theta_for(&self, layer_idx: usize) -> f64 {
+        if let Some(ref thetas) = self.rope_thetas
+            && let Some(&t) = thetas.get(layer_idx)
+        {
+            return f64::from(t);
+        }
+        let kind = if self.sliding_window_for(layer_idx).is_some() {
+            "sliding_attention"
+        } else {
+            "full_attention"
+        };
+        if let Some(t) = self
+            .rope_parameters
+            .as_ref()
+            .and_then(|rp| rp.get(kind))
+            .and_then(|e| e.get("rope_theta"))
+            .and_then(|v| v.as_f64())
+        {
+            return t;
+        }
+        f64::from(self.rope_theta)
+    }
+
+    pub fn rotary_dim_for(&self, layer_idx: usize) -> i32 {
+        let raw = self.partial_rotary_factor_for(layer_idx);
+        let factor = if raw <= 0.0 || raw > 1.0 { 1.0 } else { raw };
         let dim = ((self.head_dim() as f32) * factor).round() as i32;
         (dim & !1).max(2)
+    }
+
+    /// Optional `(alpha, limit)` parameters when clipped SwiGLU is configured.
+    pub fn clipped_swiglu(&self) -> Option<(f32, f32)> {
+        self.swiglu_limit
+            .filter(|&l| l > 0.0)
+            .map(|limit| (self.swiglu_alpha.unwrap_or(1.702), limit))
     }
 
     /// Effective sliding-window size for `layer_idx` (`None` = full causal attention).
@@ -343,13 +428,23 @@ impl Step5Config {
     }
 
     pub fn rotary(&self) -> Result<RotaryEmbedding, Exception> {
+        self.rotary_for(0)
+    }
+
+    pub fn rotary_for(&self, layer_idx: usize) -> Result<RotaryEmbedding, Exception> {
+        let kind = if self.sliding_window_for(layer_idx).is_some() {
+            "sliding_attention"
+        } else {
+            "full_attention"
+        };
+        let per_type_params = self.rope_parameters.as_ref().and_then(|rp| rp.get(kind));
         crate::common::rotary_embedding(
             &self.model_type,
-            self.rotary_dim(),
+            self.rotary_dim_for(layer_idx),
             RopeConfig {
                 rope_scaling: self.rope_scaling.as_ref(),
-                rope_parameters: self.rope_parameters.as_ref(),
-                rope_theta: Some(f64::from(self.rope_theta)),
+                rope_parameters: per_type_params.or(self.rope_parameters.as_ref()),
+                rope_theta: Some(self.rope_theta_for(layer_idx)),
                 max_position_embeddings: Some(f64::from(self.max_position_embeddings)),
                 ..RopeConfig::default()
             },

@@ -475,3 +475,54 @@ fn music_sampling_config_serde_round_trip() {
     let back: MusicSamplingConfig = serde_json::from_str(&json).expect("de");
     assert_eq!(back, cfg);
 }
+
+#[test]
+fn music_report_to_wav_bytes_round_trips_stereo_via_vocoder() {
+    let report = pmetal_music::MusicReport {
+        plan_text: "bpm: 120\n".to_string(),
+        metadata: pmetal_music::PlanMetadata {
+            bpm: Some(120.0),
+            ..Default::default()
+        },
+        condition: DitCondition {
+            caption: "synthwave".to_string(),
+            lyrics: "[Instrumental]".to_string(),
+            duration_seconds: 1.0,
+            bpm: Some(120.0),
+            timesignature: Some("4".to_string()),
+            keyscale: Some("A minor".to_string()),
+            vocal_language: Some("zxx".to_string()),
+        },
+        abc_score: None,
+        music_tokens: vec![1, 2, 3],
+        sample_rate: SAMPLE_RATE,
+        channels: CHANNELS,
+        pcm_i16: vec![1000, -1000, 4000, -4000, 0, 1234],
+        seconds_elapsed: 0.1,
+    };
+    let wav_bytes = report.to_wav_bytes().expect("stereo wav bytes");
+    let decoded = pmetal_vocoder::audio::read_wav(&wav_bytes).expect("read back wav");
+    assert_eq!((decoded.sample_rate, decoded.channels), (SAMPLE_RATE, 2));
+    assert_eq!(decoded.frames(), 3);
+    for (got, want) in decoded.samples.iter().zip(report.pcm_i16) {
+        assert!((got - f32::from(want) / 32768.0).abs() < 1e-7);
+    }
+}
+
+#[test]
+fn timeline_accept_latent_skips_decode_for_staged_pipeline() {
+    let mut tl = MusicTimeline::new(16, 42);
+    tl.push_tokens(&vec![5; 900]);
+    tl.finish();
+    let mut windows = 0usize;
+    while let Some(spec) = tl.next_window() {
+        windows += 1;
+        let lat = Array::zeros_f32(&[(spec.end - spec.start) as i32, 128]);
+        tl.accept_latent(&spec, &lat).expect("accept_latent");
+    }
+    assert_eq!(windows, 2);
+    assert_eq!(tl.emitted_frames(), 900);
+    assert_eq!(tl.emitted_samples(), 0);
+    let full = tl.take_latent().expect("full latent");
+    assert_eq!(full.shape(), &[900, 128]);
+}

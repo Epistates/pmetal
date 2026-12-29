@@ -1,0 +1,5 @@
+error: `argv` flag `-f` must start with `--`, have a name, and contain no whitespace
+ --> tests/ui/bad_argv_prefix.rs:6:44
+  |
+6 |     #[job(label = "L", group = "G", argv = "-f")]
+  |                                            ^^^^

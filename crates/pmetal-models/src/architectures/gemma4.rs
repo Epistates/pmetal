@@ -346,12 +346,12 @@ impl Gemma4Config {
     }
 
     /// Layer `layer_idx`'s rotation, resolved the way the native engine
-    /// resolves it ([`pmetal_runtime::gemma4_native::gemma4_layer_rope`]):
+    /// resolves it ([`pmetal_native_models::gemma4_native::gemma4_layer_rope`]):
     /// an unsupported `rope_type` is an error naming it.
     pub fn layer_rope(
         &self,
         layer_idx: usize,
-    ) -> Result<pmetal_runtime::gemma4_native::Gemma4LayerRope, Exception> {
+    ) -> Result<pmetal_native_models::gemma4_native::Gemma4LayerRope, Exception> {
         let is_full = self.is_full_attention(layer_idx);
         let (default_base, default_frac) = if is_full {
             (default_rope_theta_global(), 0.25)
@@ -365,7 +365,7 @@ impl Gemma4Config {
                 &rp.sliding_attention
             }
         });
-        pmetal_runtime::gemma4_native::gemma4_layer_rope(
+        pmetal_native_models::gemma4_native::gemma4_layer_rope(
             self.layer_head_dim(layer_idx),
             cfg.and_then(|c| c.rope_type.as_deref()),
             cfg.and_then(|c| c.rope_theta).unwrap_or(default_base),
@@ -427,11 +427,7 @@ impl Gemma4Config {
                  moe_intermediate_size are missing from the config.",
             ));
         }
-        if self.use_double_wide_mlp.unwrap_or(false) {
-            return Err(Exception::custom(
-                "Gemma 4 double-wide MLP is not ported yet.",
-            ));
-        }
+        // `use_double_wide_mlp` doubles intermediate_size on KV-shared layers.
         Ok(())
     }
 }
@@ -552,23 +548,25 @@ impl Gemma4PerLayerInputs {
         let mask = ops::logical_and(&ge_zero, &lt_vocab);
         let safe_input_ids = mask.where_cond(input_ids, &ops::zeros_like(input_ids));
 
-        let per_layer_embeds = match &self.disk_embed_tokens {
+        let per_layer_raw = match &self.disk_embed_tokens {
             Some(disk) => disk
                 .gather_array(&safe_input_ids)
                 .map_err(|e| Exception::custom(format!("Gemma 4 disk PLE lookup failed: {e}")))?,
             None => self.embed_tokens.forward(&safe_input_ids),
-        }
-        .multiply(&Array::from_f32(self.embed_scale))
-        .reshape(&[
-            input_ids.dim(0),
-            input_ids.dim(1),
-            self.num_layers,
-            self.per_layer_dim,
-        ]);
-        let projection = self
-            .model_projection
-            .forward(inputs_embeds)
-            .multiply(&Array::from_f32(self.projection_scale))
+        };
+        let embed_dtype = per_layer_raw.dtype_raw();
+        let per_layer_embeds = per_layer_raw
+            .multiply(&Array::from_f32(self.embed_scale).as_dtype(embed_dtype))
+            .reshape(&[
+                input_ids.dim(0),
+                input_ids.dim(1),
+                self.num_layers,
+                self.per_layer_dim,
+            ]);
+        let proj_raw = self.model_projection.forward(inputs_embeds);
+        let proj_dtype = proj_raw.dtype_raw();
+        let projection = proj_raw
+            .multiply(&Array::from_f32(self.projection_scale).as_dtype(proj_dtype))
             .reshape(&[
                 input_ids.dim(0),
                 input_ids.dim(1),
@@ -576,9 +574,10 @@ impl Gemma4PerLayerInputs {
                 self.per_layer_dim,
             ]);
         let projection = self.projection_norm.forward(&projection);
+        let out_dtype = projection.dtype_raw();
         Ok(projection
-            .add(&per_layer_embeds)
-            .multiply(&Array::from_f32(self.input_scale)))
+            .add(&per_layer_embeds.as_dtype(out_dtype))
+            .multiply(&Array::from_f32(self.input_scale).as_dtype(out_dtype)))
     }
 }
 
@@ -627,13 +626,20 @@ impl_module_params!(Gemma4Mlp; gate_proj, up_proj, down_proj);
 
 impl Gemma4Mlp {
     pub fn new(config: &Gemma4Config) -> Result<Self, Exception> {
-        let gate_proj = nn::LinearBuilder::new(config.hidden_size, config.intermediate_size)
+        Self::new_with_intermediate(config, config.intermediate_size)
+    }
+
+    pub fn new_with_intermediate(
+        config: &Gemma4Config,
+        intermediate_size: i32,
+    ) -> Result<Self, Exception> {
+        let gate_proj = nn::LinearBuilder::new(config.hidden_size, intermediate_size)
             .bias(false)
             .build()?;
-        let up_proj = nn::LinearBuilder::new(config.hidden_size, config.intermediate_size)
+        let up_proj = nn::LinearBuilder::new(config.hidden_size, intermediate_size)
             .bias(false)
             .build()?;
-        let down_proj = nn::LinearBuilder::new(config.intermediate_size, config.hidden_size)
+        let down_proj = nn::LinearBuilder::new(intermediate_size, config.hidden_size)
             .bias(false)
             .build()?;
         Ok(Self {
@@ -718,9 +724,9 @@ impl Gemma4Router {
     /// weights already renormalised and per-expert-scaled.
     pub fn route(&mut self, hidden_flat: &Array) -> Result<(Array, Array), Exception> {
         let normed = rms_norm_noscale(hidden_flat, self.eps);
-        let scaled = normed
-            .multiply(self.scale.as_ref())
-            .multiply(&Array::from_f32(self.scalar_root_size));
+        let scaled_base = normed.multiply(self.scale.as_ref());
+        let scaled = scaled_base
+            .multiply(&Array::from_f32(self.scalar_root_size).as_dtype(scaled_base.dtype_raw()));
         let scores = self.proj.forward(&scaled);
         let scores_f32 = scores.as_type::<f32>();
         let probs = ops::softmax_axis(&scores_f32, -1);
@@ -1443,6 +1449,23 @@ impl Gemma4Attention {
         let v = ops::concatenate_axis(&[encoder_values, &v], 2);
         self.attend(&q, &k, &v, mask)
     }
+
+    /// Incremental causal encoder attention extending cached prefix K/V with
+    /// newly appended tokens, returning `(output, k_all, v_all)`.
+    pub fn forward_collect_kv_with_prefix(
+        &mut self,
+        x: &Array,
+        prefix_keys: &Array,
+        prefix_values: &Array,
+        mask: Option<&Array>,
+        rope_positions: RopePositions<'_>,
+    ) -> Result<(Array, Array, Array), Exception> {
+        let (q, k_new, v_new) = self.project_qkv(x, rope_positions)?;
+        let k_all = ops::concatenate_axis(&[prefix_keys, &k_new], 2);
+        let v_all = ops::concatenate_axis(&[prefix_values, &v_new], 2);
+        let output = self.attend(&q, &k_all, &v_all, mask)?;
+        Ok((output, k_all, v_all))
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -1483,12 +1506,19 @@ impl_module_params!(
 
 impl Gemma4DecoderLayer {
     pub fn new(config: &Gemma4Config, layer_idx: usize) -> Result<Self, Exception> {
+        let kv_shared_source_layer = config.kv_shared_source_layer(layer_idx);
+        let intermediate =
+            if config.use_double_wide_mlp.unwrap_or(false) && kv_shared_source_layer.is_some() {
+                config.intermediate_size * 2
+            } else {
+                config.intermediate_size
+            };
         Ok(Self {
             input_layernorm: Gemma4RmsNorm::new(config.hidden_size, config.rms_norm_eps),
             self_attn: Gemma4Attention::new(config, layer_idx)?,
             post_attention_layernorm: Gemma4RmsNorm::new(config.hidden_size, config.rms_norm_eps),
             pre_feedforward_layernorm: Gemma4RmsNorm::new(config.hidden_size, config.rms_norm_eps),
-            mlp: Gemma4Mlp::new(config)?,
+            mlp: Gemma4Mlp::new_with_intermediate(config, intermediate)?,
             post_feedforward_layernorm: Gemma4RmsNorm::new(config.hidden_size, config.rms_norm_eps),
             per_layer_input_block: if config.uses_per_layer_inputs() {
                 Some(Gemma4PerLayerInputBlock::new(config)?)
@@ -1501,7 +1531,7 @@ impl Gemma4DecoderLayer {
                 None
             },
             layer_scalar: Param::new(Array::ones_f32(&[1])),
-            kv_shared_source_layer: config.kv_shared_source_layer(layer_idx),
+            kv_shared_source_layer,
         })
     }
 
@@ -1749,18 +1779,37 @@ impl Gemma4Model {
             )
             && image_mask.as_type::<f32>().sum_all().item_f32() > 0.0
         {
-            if cache.as_ref().is_some_and(|c| c.seq_len() > 0) {
-                return Err(Exception::custom(
-                    "Gemma 4 multimodal bidirectional prefill requires a fresh KV cache (offset == 0)",
-                ));
-            }
+            let prefix_len = cache.as_ref().map_or(0, |c| c.seq_len() as i32);
             let block_ids = super::gemma4_vision::derive_image_block_ids(&image_mask);
             let (full_m, sliding_m) = super::gemma4_vision::build_multimodal_masks(
                 &block_ids,
                 self.config.sliding_window,
                 inputs_embeds.dtype(),
             );
-            (Some(full_m), Some(sliding_m))
+            if prefix_len == 0 {
+                (Some(full_m), Some(sliding_m))
+            } else {
+                // Multi-turn image prefill: every new token may attend to cached
+                // prefix tokens (bounded by sliding_window on local layers), while
+                // keeping bidirectional attention strictly inside each new image block.
+                let batch = inputs_embeds.dim(0);
+                let out_dtype = inputs_embeds.dtype().as_i32();
+                let prefix_full =
+                    ops::zeros(&[batch, 1, seq_len, prefix_len], inputs_embeds.dtype());
+                let full_cat = ops::concatenate_axis(&[&prefix_full, &full_m], -1);
+
+                let q_pos =
+                    ops::arange_from(prefix_len, prefix_len + seq_len).reshape(&[1, 1, seq_len, 1]);
+                let k_pos = ops::arange_from(0, prefix_len).reshape(&[1, 1, 1, prefix_len]);
+                let win = Array::from_i32(self.config.sliding_window);
+                let in_window = ops::less(&q_pos.subtract(&k_pos), &win);
+                let zero = Array::from_f32(0.0).as_dtype(out_dtype);
+                let neg_inf = Array::from_f32(f32::NEG_INFINITY).as_dtype(out_dtype);
+                let prefix_sliding = ops::where_fn(&in_window, &zero, &neg_inf)
+                    .broadcast_to(&[batch, 1, seq_len, prefix_len]);
+                let sliding_cat = ops::concatenate_axis(&[&prefix_sliding, &sliding_m], -1);
+                (Some(full_cat), Some(sliding_cat))
+            }
         } else {
             (None, None)
         };
@@ -2190,7 +2239,7 @@ fn fuse_stacked_experts(weights: &mut HashMap<String, Array>) {
 ///
 /// Keys arrive in any of the released layouts and are normalised onto the bare
 /// `model.*` text tower by
-/// [`pmetal_runtime::gemma4_native::normalize_checkpoint_key`]; vision and
+/// [`pmetal_native_models::gemma4_native::normalize_checkpoint_key`]; vision and
 /// audio weights are skipped. Experts may be fused (`gate_up_proj`) or stacked
 /// per projection (`switch_glu`).
 ///
@@ -2205,12 +2254,12 @@ pub fn load_gemma4_weights(
     let mut report = LoadReport::default();
 
     // Strip the multimodal prefix + skip vision / audio tower entries. The
-    // rule lives in `pmetal_runtime::gemma4_native` so the native engine and
+    // rule lives in `pmetal_native_models::gemma4_native` so the native engine and
     // this loader accept exactly the same set of checkpoints.
     let mut normalized: HashMap<String, Array> = raw_weights
         .iter()
         .filter_map(|(key, value)| {
-            pmetal_runtime::gemma4_native::normalize_checkpoint_key(key)
+            pmetal_native_models::gemma4_native::normalize_checkpoint_key(key)
                 .map(|stripped| (stripped, value.clone()))
         })
         .collect();
@@ -3285,6 +3334,33 @@ mod moe_tests {
                 .to_string()
                 .contains("Gemma 4 disk PLE lookup failed"),
             "unexpected error: {fwd_err}"
+        );
+    }
+
+    #[test]
+    fn test_gemma4_double_wide_mlp_and_ple_bf16_dtype() {
+        let mut config = tiny_config(false);
+        config.num_hidden_layers = 4;
+        config.num_kv_shared_layers = Some(2);
+        config.use_double_wide_mlp = Some(true);
+
+        let model = Gemma4ForCausalLM::new(config.clone()).unwrap();
+        // Layers 0..2 own KV -> normal intermediate_size; layers 2..4 share KV -> 2x.
+        assert_eq!(
+            model.model.layers[0].mlp.gate_proj.weight.dim(0),
+            config.intermediate_size
+        );
+        assert_eq!(
+            model.model.layers[1].mlp.gate_proj.weight.dim(0),
+            config.intermediate_size
+        );
+        assert_eq!(
+            model.model.layers[2].mlp.gate_proj.weight.dim(0),
+            config.intermediate_size * 2
+        );
+        assert_eq!(
+            model.model.layers[3].mlp.gate_proj.weight.dim(0),
+            config.intermediate_size * 2
         );
     }
 }

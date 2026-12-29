@@ -414,8 +414,8 @@ fn unit_lower_inv_kernel() -> &'static crate::MetalKernel {
                 out[base + ulong(i) * ulong(C) + ulong(j)] = 0.0f;
             }
             out[base + ulong(j) * ulong(C) + ulong(j)] = 1.0f;
-            if (C <= 128) {
-                float col[128];
+            if (C <= 32) {
+                float col[32];
                 col[j] = 1.0f;
                 for (uint i = j + 1; i < C; ++i) {
                     float acc = 0.0f;
@@ -428,6 +428,8 @@ fn unit_lower_inv_kernel() -> &'static crate::MetalKernel {
                     out[row_base + ulong(j)] = val;
                 }
             } else {
+                // Avoid a 128-element private register array spill on Apple GPUs
+                // for larger chunks by reading previously stored column entries.
                 for (uint i = j + 1; i < C; ++i) {
                     float acc = 0.0f;
                     ulong row_base = base + ulong(i) * ulong(C);
@@ -608,165 +610,133 @@ fn gated_delta_chunk_ops_impl(
         (q.clone(), k.clone(), v.clone(), g, beta)
     };
 
-    // Transpose to [B, H, T, D] for batched matmul
-    let q = q.transpose_axes(&[0, 2, 1, 3]); // [B, H, T_padded, Dk]
-    let k = k.transpose_axes(&[0, 2, 1, 3]); // [B, H, T_padded, Dk]
-    let v = v.transpose_axes(&[0, 2, 1, 3]); // [B, H, T_padded, Dv]
-    let g = g.transpose_axes(&[0, 2, 1]); // [B, H, T_padded]
-    let beta = beta.transpose_axes(&[0, 2, 1]); // [B, H, T_padded]
+    // Transpose to [B, H, T_padded, D] and chunk into [B, H, N, C, ...]
+    let q = q
+        .transpose_axes(&[0, 2, 1, 3])
+        .reshape(&[b, h, n_chunks, c, dk]); // [B, H, N, C, Dk]
+    let k = k
+        .transpose_axes(&[0, 2, 1, 3])
+        .reshape(&[b, h, n_chunks, c, dk]); // [B, H, N, C, Dk]
+    let v = v
+        .transpose_axes(&[0, 2, 1, 3])
+        .reshape(&[b, h, n_chunks, c, dv]); // [B, H, N, C, Dv]
+    let g = g.transpose_axes(&[0, 2, 1]).reshape(&[b, h, n_chunks, c]); // [B, H, N, C]
+    let beta = beta
+        .transpose_axes(&[0, 2, 1])
+        .reshape(&[b, h, n_chunks, c]); // [B, H, N, C]
 
-    // Identity matrix for WY factorization (reused across chunks)
-    let eye = ops::eye(c, Dtype::Float32); // [C, C]
-    let bh = b * h;
-
-    // ========================================================================
-    // Phase 1: Precompute per-chunk data (state-independent) and collect
-    //          (I+A) matrices for batched tri_inv.
-    // ========================================================================
-    struct ChunkPrecomp {
-        q_c: Array,            // [B, H, C, Dk]
-        k_c: Array,            // [B, H, C, Dk]
-        beta_v: Array,         // [B, H, C, Dv]
-        beta_gamma_row: Array, // [B, H, 1, C]
-        gamma_init: Array,     // [B, H, C]
-        gamma_total: Array,    // [B, H]
-        gamma_last: Array,     // [B, H, C]
-        qk_decay: Array,       // [B, H, C, C]
-    }
-
-    let mut chunks: Vec<ChunkPrecomp> = Vec::with_capacity(n_chunks as usize);
-    let mut i_plus_a_list: Vec<Array> = Vec::with_capacity(n_chunks as usize);
-
-    for ci in 0..n_chunks {
-        let start = ci * c;
-        let end = start + c;
-
-        // Extract chunk data via slice
-        let q_c = q.slice(&[0, 0, start, 0], &[b, h, end, q.dim(3)]); // [B, H, C, Dk]
-        let k_c = k.slice(&[0, 0, start, 0], &[b, h, end, k.dim(3)]); // [B, H, C, Dk]
-        let v_c = v.slice(&[0, 0, start, 0], &[b, h, end, v.dim(3)]); // [B, H, C, Dv]
-        let g_c = g.slice(&[0, 0, start], &[b, h, end]); // [B, H, C]
-        let beta_c = beta.slice(&[0, 0, start], &[b, h, end]); // [B, H, C]
-
-        // Decay matrix: clamp log result (not exp-space input) to prevent -inf/NaN in f16
-        let log_g_c = g_c.log(); // [B, H, C]
-        let log_g_c = ops::maximum(&log_g_c, &Array::from_f32(-30.0)); // Clamp log-space
-        let cs = log_g_c.cumsum(-1); // [B, H, C]
-        let decay_c = chunk_decay_matrix(&log_g_c)?; // [B, H, C, C]
-
-        let gamma_init = cs.exp(); // [B, H, C]
-
-        let cs_last = cs.slice(&[0, 0, c - 1], &[b, h, c]).squeeze(-1); // [B, H]
-        let gamma_total = cs_last.exp(); // [B, H]
-
-        let cs_last_exp = ops::expand_dims(&cs_last, -1); // [B, H, 1]
-        let gamma_last = cs_last_exp.subtract(&cs).exp(); // [B, H, C]
-
-        // WY factorization: build (I + A) matrix
-        let k_c_t = k_c.transpose_axes(&[0, 1, 3, 2]); // [B, H, Dk, C]
-        let kk_t = ops::matmul(&k_c, &k_c_t); // [B, H, C, C]
-        let beta_col = ops::expand_dims(&beta_c, -1); // [B, H, C, 1]
-        let a_mat = ops::tril(&beta_col.multiply(&decay_c).multiply(&kk_t), -1);
-        let i_plus_a = a_mat.add(&eye); // [B, H, C, C]
-
-        // Precompute beta*v and beta*gamma_init (both state-independent)
-        let beta_v = beta_col.multiply(&v_c); // [B, H, C, Dv]
-        let beta_gamma = beta_c.multiply(&gamma_init); // [B, H, C]
-        let beta_gamma_row = ops::expand_dims(&beta_gamma, -2); // [B, H, 1, C]
-
-        // Precompute intra-chunk decay-weighted QK^T
-        let qk_t = ops::matmul(&q_c, &k_c_t); // [B, H, C, C]
-        let qk_decay = ops::tril(&decay_c.multiply(&qk_t), 0); // [B, H, C, C]
-
-        // Flatten (I+A) to [B*H, C, C] for batched tri_inv
-        i_plus_a_list.push(i_plus_a.reshape(&[bh, c, c]));
-
-        chunks.push(ChunkPrecomp {
-            q_c,
-            k_c,
-            beta_v,
-            beta_gamma_row,
-            gamma_init,
-            gamma_total,
-            gamma_last,
-            qk_decay,
-        });
-    }
+    let eye_c = ops::eye(c, Dtype::Float32); // [C, C]
 
     // ========================================================================
-    // Phase 2: Single batched tri_inv call (1 CPU sync instead of N).
+    // Phase 1 (batched across all N chunks): decay matrices, WY system,
+    //          and state-independent factors.
     // ========================================================================
-    let i_plus_a_refs: Vec<&Array> = i_plus_a_list.iter().collect();
-    let batched_ipa = ops::concatenate_axis(&i_plus_a_refs, 0); // [N*B*H, C, C]
-    let batched_inv = unit_lower_inverse(&batched_ipa);
+    let log_g = ops::maximum(&g.log(), &Array::from_f32(-30.0)); // [B, H, N, C]
+    let cs = log_g.cumsum(-1); // [B, H, N, C]
+    let decay = chunk_decay_matrix(&log_g)?; // [B, H, N, C, C]
 
-    // Split back per-chunk and precompute delta_v, t_inv_bg
-    struct ChunkInvData {
-        delta_v: Array,  // [B, H, C, Dv]  = T_inv @ beta_v
-        t_inv_bg: Array, // [B, H, C, C]   = T_inv * beta_gamma_row
-    }
+    let gamma_init = cs.exp(); // [B, H, N, C]
+    let cs_last = cs.slice(&[0, 0, 0, c - 1], &[b, h, n_chunks, c]); // [B, H, N, 1]
+    let gamma_total = cs_last.exp(); // [B, H, N, 1]
+    let gamma_last = cs_last.subtract(&cs).exp(); // [B, H, N, C]
 
-    let mut inv_data: Vec<ChunkInvData> = Vec::with_capacity(n_chunks as usize);
-    for ci in 0..n_chunks {
-        let ci = ci as usize;
-        let start = (ci as i32) * bh;
-        let end = start + bh;
-        let inv_c_dim = batched_inv.dim(1);
-        let t_inv = batched_inv
-            .slice(&[start, 0, 0], &[end, inv_c_dim, inv_c_dim])
-            .reshape(&[b, h, c, c]); // [B, H, C, C]
+    let k_t = k.transpose_axes(&[0, 1, 2, 4, 3]); // [B, H, N, Dk, C]
+    let kk_t = ops::matmul(&k, &k_t); // [B, H, N, C, C]
+    let beta_col = ops::expand_dims(&beta, -1); // [B, H, N, C, 1]
+    let a_mat = ops::tril(&beta_col.multiply(&decay).multiply(&kk_t), -1);
+    let i_plus_a = a_mat.add(&eye_c); // [B, H, N, C, C]
 
-        let delta_v = ops::matmul(&t_inv, &chunks[ci].beta_v); // [B, H, C, Dv]
-        let t_inv_bg = t_inv.multiply(&chunks[ci].beta_gamma_row); // [B, H, C, C]
-
-        inv_data.push(ChunkInvData { delta_v, t_inv_bg });
-    }
+    let beta_v = beta_col.multiply(&v); // [B, H, N, C, Dv]
+    let beta_gamma_row = ops::expand_dims(&beta.multiply(&gamma_init), -2); // [B, H, N, 1, C]
+    let k_last = ops::expand_dims(&gamma_last, -1).multiply(&k); // [B, H, N, C, Dk]
+    let q_scaled = ops::expand_dims(&gamma_init, -1).multiply(&q); // [B, H, N, C, Dk]
+    let qk_decay = ops::tril(&decay.multiply(&ops::matmul(&q, &k_t)), 0); // [B, H, N, C, C]
 
     // ========================================================================
-    // Phase 3: State-dependent sequential loop (N steps, no CPU syncs).
+    // Phase 2 (batched across all N chunks): WY inverse, u, w.
     // ========================================================================
-    let mut state = state.clone(); // [B, H, Dv, Dk]
-    let mut y_chunks = Vec::with_capacity(n_chunks as usize);
+    let t_inv = unit_lower_inverse(&i_plus_a); // [B, H, N, C, C]
+    let u = ops::matmul(&t_inv, &beta_v); // [B, H, N, C, Dv]
+    let w = ops::matmul(&t_inv.multiply(&beta_gamma_row), &k); // [B, H, N, C, Dk]
 
-    for ci in 0..n_chunks as usize {
-        let chunk = &chunks[ci];
-        let inv = &inv_data[ci];
+    // ========================================================================
+    // Phase 3: Compute incoming state S_c for every chunk and final state S_N.
+    //
+    // Stage 2 (gated): O(log N) Blelloch work-efficient parallel scan over
+    //   M_c = gamma_total_c * I - w_c^T @ k_last_c   [B, H, N, Dk, Dk]
+    //   B_c = u_c^T @ k_last_c                       [B, H, N, Dv, Dk]
+    // where S_{c+1} = S_c @ M_c + B_c.
+    //
+    // Stage 1 (default): sequential 2 matmuls/chunk:
+    //   v_new_c = u_c - w_c @ S_c^T
+    //   S_{c+1} = gamma_total_c * S_c + v_new_c^T @ k_last_c
+    // ========================================================================
+    let use_blelloch = n_chunks >= 8
+        && dk <= 128
+        && (b as i64 * h as i64 * n_chunks as i64 * dk as i64 * dk as i64) <= 64_000_000;
 
-        // State-dependent terms
-        let state_t = state.transpose_axes(&[0, 1, 3, 2]); // [B, H, Dk, Dv]
-        let ks = ops::matmul(&chunk.k_c, &state_t); // [B, H, C, Dv]
+    let (s_in_all, v_new_all, final_state) = if use_blelloch {
+        let eye_dk = ops::eye(dk, Dtype::Float32); // [Dk, Dk]
+        let w_t = w.transpose_axes(&[0, 1, 2, 4, 3]); // [B, H, N, Dk, C]
+        let u_t = u.transpose_axes(&[0, 1, 2, 4, 3]); // [B, H, N, Dv, C]
+        let gamma_exp = ops::expand_dims(&gamma_total, -1); // [B, H, N, 1, 1]
+        let m_all = gamma_exp
+            .multiply(&eye_dk)
+            .subtract(&ops::matmul(&w_t, &k_last)); // [B, H, N, Dk, Dk]
+        let b_all = ops::matmul(&u_t, &k_last); // [B, H, N, Dv, Dk]
 
-        // delta = T_inv @ beta_v - T_inv_bg @ (K @ S^T)
-        let delta_s = ops::matmul(&inv.t_inv_bg, &ks); // [B, H, C, Dv]
-        let delta = inv.delta_v.subtract(&delta_s); // [B, H, C, Dv]
+        let (s_in_all, final_state) = blelloch_affine_scan(state, &m_all, &b_all, &eye_dk);
+        let s_in_t = s_in_all.transpose_axes(&[0, 1, 2, 4, 3]); // [B, H, N, Dk, Dv]
+        let v_new_all = u.subtract(&ops::matmul(&w, &s_in_t)); // [B, H, N, C, Dv]
+        (s_in_all, v_new_all, final_state)
+    } else {
+        let mut cur_state = state.clone(); // [B, H, Dv, Dk]
+        let mut s_in_list = Vec::with_capacity(n_chunks as usize);
+        let mut v_new_list = Vec::with_capacity(n_chunks as usize);
 
-        // Inter-chunk output: y_inter = Γ_init * (Q @ S^T)
-        let qs = ops::matmul(&chunk.q_c, &state_t); // [B, H, C, Dv]
-        let gamma_init_exp = ops::expand_dims(&chunk.gamma_init, -1); // [B, H, C, 1]
-        let y_inter = gamma_init_exp.multiply(&qs); // [B, H, C, Dv]
+        for ci in 0..n_chunks {
+            let next_ci = ci + 1;
+            let u_c = u
+                .slice(&[0, 0, ci, 0, 0], &[b, h, next_ci, c, dv])
+                .squeeze(2); // [B, H, C, Dv]
+            let w_c = w
+                .slice(&[0, 0, ci, 0, 0], &[b, h, next_ci, c, dk])
+                .squeeze(2); // [B, H, C, Dk]
+            let k_last_c = k_last
+                .slice(&[0, 0, ci, 0, 0], &[b, h, next_ci, c, dk])
+                .squeeze(2); // [B, H, C, Dk]
+            let gt_c = gamma_total
+                .slice(&[0, 0, ci, 0], &[b, h, next_ci, 1])
+                .reshape(&[b, h, 1, 1]);
 
-        // Intra-chunk output: y_intra = qk_decay @ δ
-        let y_intra = ops::matmul(&chunk.qk_decay, &delta); // [B, H, C, Dv]
+            s_in_list.push(cur_state.clone());
 
-        y_chunks.push(y_inter.add(&y_intra)); // [B, H, C, Dv]
+            let state_t = cur_state.transpose_axes(&[0, 1, 3, 2]); // [B, H, Dk, Dv]
+            let v_new_c = u_c.subtract(&ops::matmul(&w_c, &state_t)); // [B, H, C, Dv]
+            let v_new_t = v_new_c.transpose_axes(&[0, 1, 3, 2]); // [B, H, Dv, C]
+            cur_state = gt_c
+                .multiply(&cur_state)
+                .add(&ops::matmul(&v_new_t, &k_last_c));
 
-        // State propagation: S_{c+1} = Γ_total * S_c + (Γ_last * δ)^T @ K
-        let gamma_last_exp = ops::expand_dims(&chunk.gamma_last, -1); // [B, H, C, 1]
-        let delta_weighted = gamma_last_exp.multiply(&delta); // [B, H, C, Dv]
-        let dw_t = delta_weighted.transpose_axes(&[0, 1, 3, 2]); // [B, H, Dv, C]
-        let state_update = ops::matmul(&dw_t, &chunk.k_c); // [B, H, Dv, Dk]
+            v_new_list.push(v_new_c);
+        }
 
-        let gamma_total_exp = chunk.gamma_total.reshape(&[b, h, 1, 1]);
-        state = gamma_total_exp.multiply(&state).add(&state_update);
-    }
+        let s_in_all = ops::stack_axis(&s_in_list, 2); // [B, H, N, Dv, Dk]
+        let v_new_all = ops::stack_axis(&v_new_list, 2); // [B, H, N, C, Dv]
+        (s_in_all, v_new_all, cur_state)
+    };
 
-    // Concatenate chunk outputs: [B, H, T_padded, Dv]
-    let y_refs: Vec<&Array> = y_chunks.iter().collect();
-    let y = ops::concatenate_axis(&y_refs, 2);
+    // ========================================================================
+    // Phase 4 (batched across all N chunks): inter-chunk and intra-chunk output.
+    // ========================================================================
+    let s_in_t = s_in_all.transpose_axes(&[0, 1, 2, 4, 3]); // [B, H, N, Dk, Dv]
+    let y_inter = ops::matmul(&q_scaled, &s_in_t); // [B, H, N, C, Dv]
+    let y_intra = ops::matmul(&qk_decay, &v_new_all); // [B, H, N, C, Dv]
+    let y = y_inter.add(&y_intra).reshape(&[b, h, t_padded, dv]);
 
     // Trim padding
     let y = if pad_len > 0 {
-        y.slice(&[0, 0, 0, 0], &[b, h, t, y.dim(3)])
+        y.slice(&[0, 0, 0, 0], &[b, h, t, dv])
     } else {
         y
     };
@@ -774,7 +744,437 @@ fn gated_delta_chunk_ops_impl(
     // Transpose back to [B, T, H, Dv]
     let y = y.transpose_axes(&[0, 2, 1, 3]);
 
-    Ok((y, state))
+    Ok((y, final_state))
+}
+
+/// Compute the causal lower-triangular decay-weighted matmul for 4D KDA:
+///
+/// ```text
+/// M[i, j] = Σ_d lhs[i, d] · exp(cs_g[i, d] - cs_g[j, d]) · k[j, d]   (i > j)
+/// M[i, i] = Σ_d lhs[i, d] · k[i, d]                                  (if include_diag)
+/// M[i, j] = 0                                                        (i < j)
+/// ```
+///
+/// Uses an exact `log₂(C)` dyadic block decomposition anchored at the end of
+/// each left sub-block so every exponent is `<= 0` when `g_log <= 0` — zero
+/// overflow, zero `0 · inf = NaN`, `O(C² Dk)` work, no `[C, C, Dk]` allocation,
+/// and exact autograd VJP through standard ops.
+fn kda_causal_decay_matmul(lhs: &Array, k: &Array, cs_g: &Array, include_diag: bool) -> Array {
+    let b = lhs.dim(0);
+    let h = lhs.dim(1);
+    let n = lhs.dim(2);
+    let c = lhs.dim(3);
+    let dk = lhs.dim(4);
+    debug_assert!(c > 0 && (c as usize).is_power_of_two());
+
+    let mut diag_blocks = if include_diag {
+        lhs.multiply(k)
+            .sum_axis(-1, false)
+            .reshape(&[b, h, n, c, 1, 1])
+    } else {
+        ops::zeros(&[b, h, n, c, 1, 1], Dtype::Float32)
+    };
+
+    let mut s = 1_i32;
+    while s < c {
+        let n_pairs = c / (2 * s);
+        let top_left = diag_blocks
+            .reshape(&[b, h, n, n_pairs, 2, s, s])
+            .slice(&[0, 0, 0, 0, 0, 0, 0], &[b, h, n, n_pairs, 1, s, s])
+            .squeeze(4);
+        let bot_right = diag_blocks
+            .reshape(&[b, h, n, n_pairs, 2, s, s])
+            .slice(&[0, 0, 0, 0, 1, 0, 0], &[b, h, n, n_pairs, 2, s, s])
+            .squeeze(4);
+
+        let lhs_p = lhs.reshape(&[b, h, n, n_pairs, 2, s, dk]);
+        let k_p = k.reshape(&[b, h, n, n_pairs, 2, s, dk]);
+        let g_p = cs_g.reshape(&[b, h, n, n_pairs, 2, s, dk]);
+
+        let g_left = g_p
+            .slice(&[0, 0, 0, 0, 0, 0, 0], &[b, h, n, n_pairs, 1, s, dk])
+            .squeeze(4);
+        let g_right = g_p
+            .slice(&[0, 0, 0, 0, 1, 0, 0], &[b, h, n, n_pairs, 2, s, dk])
+            .squeeze(4);
+        let anchor = g_left.slice(&[0, 0, 0, 0, s - 1, 0], &[b, h, n, n_pairs, s, dk]);
+
+        let lhs_right = lhs_p
+            .slice(&[0, 0, 0, 0, 1, 0, 0], &[b, h, n, n_pairs, 2, s, dk])
+            .squeeze(4);
+        let k_left = k_p
+            .slice(&[0, 0, 0, 0, 0, 0, 0], &[b, h, n, n_pairs, 1, s, dk])
+            .squeeze(4);
+
+        // With g_log <= 0, cs_g is non-increasing so both differences are <= 0.
+        let lhs_r_scaled = lhs_right.multiply(&g_right.subtract(&anchor).exp());
+        let k_l_scaled = k_left.multiply(&anchor.subtract(&g_left).exp());
+        let bot_left = ops::matmul(
+            &lhs_r_scaled,
+            &k_l_scaled.transpose_axes(&[0, 1, 2, 3, 5, 4]),
+        );
+
+        let top_right = ops::zeros(&[b, h, n, n_pairs, s, s], Dtype::Float32);
+        let top = ops::concatenate_axis(&[&top_left, &top_right], -1);
+        let bot = ops::concatenate_axis(&[&bot_left, &bot_right], -1);
+        diag_blocks = ops::concatenate_axis(&[&top, &bot], -2);
+        s *= 2;
+    }
+
+    diag_blocks.squeeze(3) // [B, H, N, C, C]
+}
+
+/// Chunkwise parallel Kimi Delta Attention (4D per-channel diagonal decay).
+///
+/// Handles per-key-dimension log-decay `g_log: [B, T, Hv, Dk]` (with
+/// `beta: [B, T, Hv]`) using the WY factorization over chunks of size `C`
+/// (rounded up to a power of 2 in `16..=512`), exact dyadic intra-chunk decay
+/// matmuls (overflow-free for any `g_log <= 0`), and inter-chunk state
+/// propagation (with Blelloch parallel scan when `N >= 8`).
+///
+/// # Arguments
+/// * `q`, `k` - Shape `[B, T, Hk, Dk]` (GQA expanded internally)
+/// * `v` - Shape `[B, T, Hv, Dv]`
+/// * `g_log` - Log-space per-channel decay, shape `[B, T, Hv, Dk]` (`g = exp(g_log)`)
+/// * `beta` - Beta gate, shape `[B, T, Hv]`
+/// * `state` - Initial state `[B, Hv, Dv, Dk]`
+/// * `mask` - Optional mask `[B, T]` (1=valid, 0=padded)
+#[allow(clippy::too_many_arguments)]
+fn gated_delta_kda_chunk_ops(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    g_log: &Array,
+    beta: &Array,
+    state: &Array,
+    mask: Option<&Array>,
+    chunk_size: i32,
+) -> Result<(Array, Array), Exception> {
+    if needs_widening(&[q, k, v, g_log, beta], Some(state)) {
+        let (y, new_state) = gated_delta_kda_chunk_ops(
+            &to_f32(q),
+            &to_f32(k),
+            &to_f32(v),
+            &to_f32(g_log),
+            &to_f32(beta),
+            &to_f32(state),
+            mask,
+            chunk_size,
+        )?;
+        return Ok((
+            y.as_dtype(q.dtype().as_i32()),
+            new_state.as_dtype(state.dtype().as_i32()),
+        ));
+    }
+
+    let b = q.dim(0);
+    let t = q.dim(1);
+    let hk = q.dim(2);
+    let dk = q.dim(3);
+    let hv = v.dim(2);
+    let dv = v.dim(3);
+    let c = (sanitize_gdn_chunk_size(chunk_size) as usize)
+        .next_power_of_two()
+        .min(512) as i32;
+
+    // Handle GQA: repeat q, k along head dim if Hv > Hk
+    let repeat_factor = hv / hk;
+    let (q_rep, k_rep);
+    let (q, k) = if repeat_factor > 1 {
+        q_rep = ops::repeat_axis(q.clone(), repeat_factor, 2);
+        k_rep = ops::repeat_axis(k.clone(), repeat_factor, 2);
+        (&q_rep, &k_rep)
+    } else {
+        (q, k)
+    };
+    let h = hv;
+
+    // Apply mask: g_log=0 (no decay) and beta=0 (no update) for masked positions
+    let (g_log, beta) = if let Some(mask) = mask {
+        let mask_exp_3d = ops::expand_dims(mask, -1); // [B, T, 1]
+        let mask_exp_4d = ops::expand_dims(&mask_exp_3d, -1); // [B, T, 1, 1]
+        let zeros_g = ops::zeros(g_log.shape(), g_log.dtype());
+        let zeros_b = ops::zeros(beta.shape(), beta.dtype());
+        let g_log = ops::where_fn(&mask_exp_4d, g_log, &zeros_g);
+        let beta = ops::where_fn(&mask_exp_3d, beta, &zeros_b);
+        (g_log, beta)
+    } else {
+        (g_log.clone(), beta.clone())
+    };
+
+    // Pad T to be divisible by C if needed
+    let pad_len = (c - (t % c)) % c;
+    let t_padded = t + pad_len;
+    let n_chunks = t_padded / c;
+
+    let (q, k, v, g_log, beta) = if pad_len > 0 {
+        let q_pad = ops::zeros(&[b, pad_len, h, dk], q.dtype());
+        let k_pad = ops::zeros(&[b, pad_len, h, dk], k.dtype());
+        let v_pad = ops::zeros(&[b, pad_len, h, dv], v.dtype());
+        let g_pad = ops::zeros(&[b, pad_len, h, dk], g_log.dtype());
+        let beta_pad = ops::zeros(&[b, pad_len, h], beta.dtype());
+
+        let q = ops::concatenate_axis(&[q, &q_pad], 1);
+        let k = ops::concatenate_axis(&[k, &k_pad], 1);
+        let v = ops::concatenate_axis(&[v, &v_pad], 1);
+        let g_log = ops::concatenate_axis(&[&g_log, &g_pad], 1);
+        let beta = ops::concatenate_axis(&[&beta, &beta_pad], 1);
+        (q, k, v, g_log, beta)
+    } else {
+        (q.clone(), k.clone(), v.clone(), g_log, beta)
+    };
+
+    // Transpose to [B, H, T_padded, ...] and chunk into [B, H, N, C, ...]
+    let q = q
+        .transpose_axes(&[0, 2, 1, 3])
+        .reshape(&[b, h, n_chunks, c, dk]);
+    let k = k
+        .transpose_axes(&[0, 2, 1, 3])
+        .reshape(&[b, h, n_chunks, c, dk]);
+    let v = v
+        .transpose_axes(&[0, 2, 1, 3])
+        .reshape(&[b, h, n_chunks, c, dv]);
+    let g_log = g_log
+        .transpose_axes(&[0, 2, 1, 3])
+        .reshape(&[b, h, n_chunks, c, dk]);
+    let beta = beta
+        .transpose_axes(&[0, 2, 1])
+        .reshape(&[b, h, n_chunks, c]);
+
+    let eye_c = ops::eye(c, Dtype::Float32);
+
+    // Phase 1: per-channel cumulative log-decay and dyadic decay matmuls
+    let cs = g_log.cumsum(-2); // [B, H, N, C, Dk]
+    let gamma_init = cs.exp(); // [B, H, N, C, Dk]
+    let cs_last = cs.slice(&[0, 0, 0, c - 1, 0], &[b, h, n_chunks, c, dk]); // [B, H, N, 1, Dk]
+    let gamma_total = cs_last.exp(); // [B, H, N, 1, Dk]
+    let gamma_last = cs_last.subtract(&cs).exp(); // [B, H, N, C, Dk]
+
+    let beta_col = ops::expand_dims(&beta, -1); // [B, H, N, C, 1]
+    let kk_decay = kda_causal_decay_matmul(&k, &k, &cs, false); // [B, H, N, C, C]
+    let a_mat = beta_col.multiply(&kk_decay);
+    let i_plus_a = a_mat.add(&eye_c);
+
+    let beta_v = beta_col.multiply(&v); // [B, H, N, C, Dv]
+    let k_init = gamma_init.multiply(&k); // [B, H, N, C, Dk]
+    let k_last = gamma_last.multiply(&k); // [B, H, N, C, Dk]
+    let q_scaled = gamma_init.multiply(&q); // [B, H, N, C, Dk]
+    let qk_decay = kda_causal_decay_matmul(&q, &k, &cs, true); // [B, H, N, C, C]
+
+    // Phase 2: WY inverse, u, w
+    let t_inv = unit_lower_inverse(&i_plus_a); // [B, H, N, C, C]
+    let u = ops::matmul(&t_inv, &beta_v); // [B, H, N, C, Dv]
+    let w = ops::matmul(&t_inv, &beta_col.multiply(&k_init)); // [B, H, N, C, Dk]
+
+    // Phase 3: inter-chunk state propagation
+    let use_blelloch = n_chunks >= 8
+        && dk <= 128
+        && (b as i64 * h as i64 * n_chunks as i64 * dk as i64 * dk as i64) <= 64_000_000;
+
+    let (s_in_all, v_new_all, final_state) = if use_blelloch {
+        let eye_dk = ops::eye(dk, Dtype::Float32); // [Dk, Dk]
+        let w_t = w.transpose_axes(&[0, 1, 2, 4, 3]); // [B, H, N, Dk, C]
+        let u_t = u.transpose_axes(&[0, 1, 2, 4, 3]); // [B, H, N, Dv, C]
+        // gamma_total [B, H, N, 1, Dk] * eye_dk [Dk, Dk] => diag(gamma_total) [B, H, N, Dk, Dk]
+        let m_all = gamma_total
+            .multiply(&eye_dk)
+            .subtract(&ops::matmul(&w_t, &k_last));
+        let b_all = ops::matmul(&u_t, &k_last); // [B, H, N, Dv, Dk]
+
+        let (s_in_all, final_state) = blelloch_affine_scan(state, &m_all, &b_all, &eye_dk);
+        let s_in_t = s_in_all.transpose_axes(&[0, 1, 2, 4, 3]); // [B, H, N, Dk, Dv]
+        let v_new_all = u.subtract(&ops::matmul(&w, &s_in_t)); // [B, H, N, C, Dv]
+        (s_in_all, v_new_all, final_state)
+    } else {
+        let mut cur_state = state.clone(); // [B, H, Dv, Dk]
+        let mut s_in_list = Vec::with_capacity(n_chunks as usize);
+        let mut v_new_list = Vec::with_capacity(n_chunks as usize);
+
+        for ci in 0..n_chunks {
+            let next_ci = ci + 1;
+            let u_c = u
+                .slice(&[0, 0, ci, 0, 0], &[b, h, next_ci, c, dv])
+                .squeeze(2); // [B, H, C, Dv]
+            let w_c = w
+                .slice(&[0, 0, ci, 0, 0], &[b, h, next_ci, c, dk])
+                .squeeze(2); // [B, H, C, Dk]
+            let k_last_c = k_last
+                .slice(&[0, 0, ci, 0, 0], &[b, h, next_ci, c, dk])
+                .squeeze(2); // [B, H, C, Dk]
+            let gt_c = gamma_total.slice(&[0, 0, ci, 0, 0], &[b, h, next_ci, 1, dk]);
+            let gt_c = gt_c.reshape(&[b, h, 1, dk]); // [B, H, 1, Dk]
+
+            s_in_list.push(cur_state.clone());
+
+            let state_t = cur_state.transpose_axes(&[0, 1, 3, 2]); // [B, H, Dk, Dv]
+            let v_new_c = u_c.subtract(&ops::matmul(&w_c, &state_t)); // [B, H, C, Dv]
+            let v_new_t = v_new_c.transpose_axes(&[0, 1, 3, 2]); // [B, H, Dv, C]
+            cur_state = gt_c
+                .multiply(&cur_state)
+                .add(&ops::matmul(&v_new_t, &k_last_c));
+
+            v_new_list.push(v_new_c);
+        }
+
+        let s_in_all = ops::stack_axis(&s_in_list, 2); // [B, H, N, Dv, Dk]
+        let v_new_all = ops::stack_axis(&v_new_list, 2); // [B, H, N, C, Dv]
+        (s_in_all, v_new_all, cur_state)
+    };
+
+    // Phase 4: inter-chunk and intra-chunk output
+    let s_in_t = s_in_all.transpose_axes(&[0, 1, 2, 4, 3]); // [B, H, N, Dk, Dv]
+    let y_inter = ops::matmul(&q_scaled, &s_in_t); // [B, H, N, C, Dv]
+    let y_intra = ops::matmul(&qk_decay, &v_new_all); // [B, H, N, C, Dv]
+    let y = y_inter.add(&y_intra).reshape(&[b, h, t_padded, dv]);
+
+    let y = if pad_len > 0 {
+        y.slice(&[0, 0, 0, 0], &[b, h, t, dv])
+    } else {
+        y
+    };
+
+    Ok((y.transpose_axes(&[0, 2, 1, 3]), final_state))
+}
+
+/// Top-level Kimi Delta Attention (KDA) update accepting precomputed 4D
+/// log-decay `g_log: [B, T, Hv, Dk]` and `beta: [B, T, Hv]`.
+///
+/// Dispatches to the chunkwise parallel 4D KDA algorithm when `T` exceeds the
+/// runtime chunk size, and to the sequential/decode recurrence otherwise.
+///
+/// # Arguments
+/// * `q`, `k` - Query/key projections, shape `[B, T, Hk, Dk]`
+/// * `v` - Value projection, shape `[B, T, Hv, Dv]`
+/// * `g_log` - Per-channel log-space decay (`g = exp(g_log)`), shape `[B, T, Hv, Dk]`
+/// * `beta` - Beta gate (already sigmoid'd), shape `[B, T, Hv]`
+/// * `state` - Optional initial state `[B, Hv, Dv, Dk]`
+/// * `mask` - Optional mask `[B, T]`
+///
+/// # Returns
+/// (output `[B, T, Hv, Dv]`, final_state `[B, Hv, Dv, Dk]`)
+pub fn kimi_delta_attention_update(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    g_log: &Array,
+    beta: &Array,
+    state: Option<&Array>,
+    mask: Option<&Array>,
+) -> Result<(Array, Array), Exception> {
+    if g_log.ndim() != 4 {
+        return Err(Exception::custom(format!(
+            "kimi_delta_attention_update expects 4D g_log [B, T, Hv, Dk], got {:?}",
+            g_log.shape()
+        )));
+    }
+    if beta.ndim() != 3 {
+        return Err(Exception::custom(format!(
+            "kimi_delta_attention_update expects 3D beta [B, T, Hv], got {:?}",
+            beta.shape()
+        )));
+    }
+
+    let init_state;
+    let state_ref = match state {
+        Some(s) => s,
+        None => {
+            init_state = ops::zeros(&[q.dim(0), v.dim(2), v.dim(3), q.dim(3)], q.dtype());
+            &init_state
+        }
+    };
+
+    let t = q.dim(1);
+    if let Some(chunk_size) = resolve_chunk_size_override(None, t)
+        && t > chunk_size
+    {
+        return gated_delta_kda_chunk_ops(q, k, v, g_log, beta, state_ref, mask, chunk_size);
+    }
+
+    let g = g_log.exp();
+    gated_delta_ops(q, k, v, &g, beta, Some(state_ref), mask)
+}
+
+/// Work-efficient `O(N)` work, `O(log N)` depth Blelloch parallel exclusive
+/// prefix scan for the affine state recurrence:
+///
+/// ```text
+/// S_{c+1} = S_c @ M_c + B_c    (c = 0..N)
+/// ```
+///
+/// Returns `(S_in, S_N)` where `S_in` has shape `[B, H, N, Dv, Dk]` containing
+/// `[S_0, S_1, ..., S_{N-1}]` and `S_N` has shape `[B, H, Dv, Dk]`.
+fn blelloch_affine_scan(
+    s_init: &Array,
+    m: &Array,
+    b_term: &Array,
+    eye_dk: &Array,
+) -> (Array, Array) {
+    let b = m.dim(0);
+    let h = m.dim(1);
+    let n = m.dim(2);
+    let dk = m.dim(3);
+    let dv = b_term.dim(3);
+
+    // Pad chunk axis up to next power of 2 with identity (I, 0).
+    let p = (n as usize).next_power_of_two() as i32;
+    let (mut m_cur, mut b_cur) = if p > n {
+        let pad = p - n;
+        let m_pad = ops::broadcast_to(eye_dk, &[b, h, pad, dk, dk]);
+        let b_pad = ops::zeros(&[b, h, pad, dv, dk], Dtype::Float32);
+        (
+            ops::concatenate_axis(&[m, &m_pad], 2),
+            ops::concatenate_axis(&[b_term, &b_pad], 2),
+        )
+    } else {
+        (m.clone(), b_term.clone())
+    };
+
+    // Upsweep: reduce adjacent pairs, saving left children for the downsweep.
+    let mut left_children: Vec<(Array, Array)> = Vec::new();
+    let mut cur_len = p;
+    while cur_len > 1 {
+        let half = cur_len / 2;
+        let m_even = m_cur
+            .reshape(&[b, h, half, 2, dk, dk])
+            .slice(&[0, 0, 0, 0, 0, 0], &[b, h, half, 1, dk, dk])
+            .squeeze(3);
+        let m_odd = m_cur
+            .reshape(&[b, h, half, 2, dk, dk])
+            .slice(&[0, 0, 0, 1, 0, 0], &[b, h, half, 2, dk, dk])
+            .squeeze(3);
+        let b_even = b_cur
+            .reshape(&[b, h, half, 2, dv, dk])
+            .slice(&[0, 0, 0, 0, 0, 0], &[b, h, half, 1, dv, dk])
+            .squeeze(3);
+        let b_odd = b_cur
+            .reshape(&[b, h, half, 2, dv, dk])
+            .slice(&[0, 0, 0, 1, 0, 0], &[b, h, half, 2, dv, dk])
+            .squeeze(3);
+
+        m_cur = ops::matmul(&m_even, &m_odd);
+        b_cur = ops::matmul(&b_even, &m_odd).add(&b_odd);
+        left_children.push((m_even, b_even));
+        cur_len = half;
+    }
+
+    // Final state after all chunks (identity padding leaves the root exact).
+    let s_root = ops::expand_dims(s_init, 2); // [B, H, 1, Dv, Dk]
+    let final_state = ops::matmul(&s_root, &m_cur).add(&b_cur).squeeze(2); // [B, H, Dv, Dk]
+
+    // Downsweep: propagate incoming states S directly (avoids M-M matmuls).
+    let mut s_cur = s_root; // [B, H, 1, Dv, Dk]
+    while let Some((m_left, b_left)) = left_children.pop() {
+        let s_right = ops::matmul(&s_cur, &m_left).add(&b_left);
+        let cur_half = s_cur.dim(2);
+        s_cur = ops::stack_axis(&[s_cur, s_right], 3).reshape(&[b, h, cur_half * 2, dv, dk]);
+    }
+
+    let s_in_all = if p > n {
+        s_cur.slice(&[0, 0, 0, 0, 0], &[b, h, n, dv, dk])
+    } else {
+        s_cur
+    };
+    (s_in_all, final_state)
 }
 
 // ============================================================================
@@ -935,7 +1335,13 @@ fn gated_delta_dispatch(
     if let Some(chunk_size) = resolve_chunk_size_override(chunk_size_override, t)
         && t > chunk_size
     {
-        return gated_delta_chunk_ops_impl(q, k, v, g, beta, state, mask, chunk_size);
+        if g.ndim() == 3 {
+            return gated_delta_chunk_ops_impl(q, k, v, g, beta, state, mask, chunk_size);
+        }
+        if g.ndim() == 4 {
+            let g_log = ops::maximum(&g.log(), &Array::from_f32(-30.0));
+            return gated_delta_kda_chunk_ops(q, k, v, &g_log, beta, state, mask, chunk_size);
+        }
     }
     gated_delta_ops(q, k, v, g, beta, Some(state), mask)
 }

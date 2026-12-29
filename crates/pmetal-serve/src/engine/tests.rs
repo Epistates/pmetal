@@ -1,8 +1,6 @@
 use super::*;
 use pmetal_models::architectures::llama::{LlamaConfig, LlamaForCausalLM};
 use pmetal_models::architectures::nemotron_h::{NemotronHConfig, NemotronHForCausalLM};
-use tokenizers_legacy::models::wordlevel::WordLevel;
-use tokenizers_legacy::pre_tokenizers::whitespace::Whitespace;
 
 /// A single-file model (a GGUF) has no sibling configuration to read, and
 /// serving it is not a warning about a directory it is not.
@@ -643,24 +641,22 @@ async fn requests_from_every_thread_share_one_model() {
 }
 
 fn test_tokenizer() -> pmetal_data::Tokenizer {
-    let model = WordLevel::builder()
-        .vocab(
-            [
-                ("<unk>".to_string(), 0),
-                ("alpha".to_string(), 1),
-                ("beta".to_string(), 2),
-                ("gamma".to_string(), 3),
-            ]
-            .into_iter()
-            .collect(),
-        )
-        .unk_token("<unk>".to_string())
-        .build()
-        .expect("wordlevel");
-    let mut tokenizer = tokenizers_legacy::Tokenizer::new(model);
-    tokenizer.with_pre_tokenizer(Some(Whitespace));
-    let json = tokenizer.to_string(false).expect("serialize tokenizer");
-    pmetal_data::Tokenizer::from_bytes(json.as_bytes()).expect("wrapper tokenizer")
+    pmetal_data::Tokenizer::from_bytes(
+        br#"{
+            "version": "1.0",
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"<unk>": 0, "alpha": 1, "beta": 2, "gamma": 3},
+                "unk_token": "<unk>"
+            }
+        }"#,
+    )
+    .expect("wrapper tokenizer")
 }
 
 fn detect_stop_sequence_suffix<'a>(
@@ -706,26 +702,22 @@ fn detect_stop_sequence_suffix_matches_multi_token_tail() {
 /// A tokenizer whose tokens are pieces of words and whose decoding
 /// joins them with nothing between, as a byte-level BPE's does.
 fn subword_tokenizer() -> pmetal_data::Tokenizer {
-    let model = WordLevel::builder()
-        .vocab(
-            [
-                ("<unk>".to_string(), 0),
-                ("so".to_string(), 1),
-                (" E".to_string(), 2),
-                ("ND".to_string(), 3),
-                (" END".to_string(), 4),
-                ("ne".to_string(), 5),
-            ]
-            .into_iter()
-            .collect(),
-        )
-        .unk_token("<unk>".to_string())
-        .build()
-        .expect("wordlevel");
-    let mut tokenizer = tokenizers_legacy::Tokenizer::new(model);
-    tokenizer.with_decoder(Some(tokenizers_legacy::decoders::fuse::Fuse::new()));
-    let json = tokenizer.to_string(false).expect("serialize tokenizer");
-    pmetal_data::Tokenizer::from_bytes(json.as_bytes()).expect("wrapper tokenizer")
+    pmetal_data::Tokenizer::from_bytes(
+        br#"{
+            "version": "1.0",
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": {"type": "Fuse"},
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"<unk>": 0, "so": 1, " E": 2, "ND": 3, " END": 4, "ne": 5},
+                "unk_token": "<unk>"
+            }
+        }"#,
+    )
+    .expect("wrapper tokenizer")
 }
 
 /// A stop sequence that starts in the middle of a token is still a stop:

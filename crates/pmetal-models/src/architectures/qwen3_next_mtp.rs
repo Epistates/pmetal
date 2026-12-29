@@ -12,9 +12,9 @@ use std::{
 };
 
 use pmetal_cache::kv_cache::{KVCache, KVCacheConfig};
+use pmetal_native_models::qwen3_native::family::canonical_checkpoint_key;
 use pmetal_runtime::compat::{Array, Exception, Module, ModuleParametersExt, nn, ops, transforms};
 use pmetal_runtime::impl_module_params;
-use pmetal_runtime::qwen3_native::family::canonical_checkpoint_key;
 
 use super::qwen3_next::{Qwen3NextConfig, Qwen3NextDecoderLayer, Qwen3NextRoutedExpertMode};
 
@@ -189,7 +189,7 @@ pub fn has_qwen3_next_mtp_weights(model_dir: impl AsRef<Path>) -> Result<bool, E
             let torch = dir.join("pytorch_model.bin");
             if torch.try_exists()? {
                 let archive =
-                    pmetal_hub::torch::TorchArchive::open(&torch).map_err(Error::other)?;
+                    pmetal_core::torch::TorchArchive::open(&torch).map_err(Error::other)?;
                 return Ok(archive
                     .tensors(None)
                     .map_err(Error::other)?

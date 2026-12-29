@@ -4,11 +4,11 @@
 //! stack-allocated handle with no per-op heap allocation, over MLX's lazy
 //! graph today, reached through `extern "C"` calls into this crate's C++.
 //! On it sit compiled graphs ([`CompiledFn`]), autodiff
-//! ([`value_and_grad`](inline_array::value_and_grad)), the native inference
-//! engines, the decode sampler, optimizers, the TurboQuant KV cache and
-//! pmetal's own Metal kernels. MLX is an implementation detail behind this
-//! API, kept where it is the best choice and replaced by our own kernels where
-//! they are faster or more correct.
+//! ([`value_and_grad`](inline_array::value_and_grad)), the decode sampler,
+//! optimizers, the TurboQuant KV cache and pmetal's own Metal kernels (the 5
+//! compiled native LLM engines live in `pmetal-native-models`). MLX is an
+//! implementation detail behind this API, kept where it is the best choice and
+//! replaced by our own kernels where they are faster or more correct.
 //!
 //! The [`compat`] module builds the model-facing API on top of it (`Array`,
 //! `Dtype`, `Module`, `ModuleParameters`, optimizers, layers, etc.), so model
@@ -61,10 +61,13 @@ pub mod logits_processor;
 mod adamw_kernel;
 mod codebook_kernel;
 pub mod exlr8_kernel;
+pub mod external_linear;
 pub mod gdn_chunk_kernel;
-mod gdn_packed;
-pub(crate) mod gdn_tree_kernel;
+pub mod gdn_packed;
+pub mod gdn_tree_kernel;
 pub mod hadamard;
+pub mod lora_bgmv_kernel;
+pub mod ngram_hash_kernel;
 pub mod optimizer;
 pub mod qsa_kernel;
 pub(crate) mod softcap_sdpa_kernel;
@@ -88,41 +91,9 @@ pub mod turboquant_dispatch;
 pub mod native_weight;
 pub use native_weight::{EmbeddingWeight, LayerWeight, QuantParams};
 
-#[cfg(feature = "native-models")]
-pub mod native_checkpoint;
-#[cfg(feature = "native-models")]
 pub mod native_common;
-#[cfg(feature = "native-models")]
 pub mod native_loader;
-#[cfg(feature = "native-models")]
 pub mod native_moe;
-
-#[cfg(feature = "native-models")]
-pub mod deepseek_native;
-#[cfg(feature = "native-models")]
-pub mod gemma4_native;
-#[cfg(feature = "native-models")]
-pub mod gpt_oss_native;
-#[cfg(feature = "native-models")]
-pub mod llama4_native;
-#[cfg(feature = "native-models")]
-pub mod qwen3_native;
-
-/// Unified facade grouping all compiled fast-path native inference engines and
-/// shared weight/cache helpers under one namespace (`pmetal_runtime::native::*`).
-#[cfg(feature = "native-models")]
-pub mod native {
-    pub use crate::deepseek_native as deepseek;
-    pub use crate::gemma4_native as gemma4;
-    pub use crate::gpt_oss_native as gpt_oss;
-    pub use crate::llama4_native as llama4;
-    pub use crate::native_checkpoint as checkpoint;
-    pub use crate::native_common as common;
-    pub use crate::native_loader as loader;
-    pub use crate::native_moe as moe;
-    pub use crate::native_weight as weight;
-    pub use crate::qwen3_native as qwen3;
-}
 
 #[cfg(test)]
 mod f64_reference;

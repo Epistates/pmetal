@@ -1,6 +1,6 @@
 //! GGUF checkpoint loading (`DynamicModel::load_gguf`).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::architectures::*;
@@ -11,26 +11,29 @@ use pmetal_runtime::compat::{Array, Exception, ModuleParameters, VisitLinears};
 use super::load_helpers::{eval_module_parameters_batched, load_checked};
 use super::{DynamicModel, DynamicModelLoadOptions, ModelArchitecture};
 
-fn is_quantized_gguf_linear(proj_path: &str, quantized_tensors: &HashSet<String>) -> bool {
-    if quantized_tensors.contains(&format!("{proj_path}.weight")) {
-        return true;
+fn quantized_gguf_dtype(
+    proj_path: &str,
+    quantized_tensors: &HashMap<String, pmetal_gguf::GgmlType>,
+) -> Option<pmetal_gguf::GgmlType> {
+    if let Some(&dt) = quantized_tensors.get(&format!("{proj_path}.weight")) {
+        return Some(dt);
     }
     if let Some(prefix) = proj_path
         .strip_suffix(".q_proj")
         .or_else(|| proj_path.strip_suffix(".k_proj"))
         .or_else(|| proj_path.strip_suffix(".v_proj"))
-        && quantized_tensors.contains(&format!("{prefix}.qkv_proj.weight"))
+        && let Some(&dt) = quantized_tensors.get(&format!("{prefix}.qkv_proj.weight"))
     {
-        return true;
+        return Some(dt);
     }
     if let Some(prefix) = proj_path
         .strip_suffix(".gate_proj")
         .or_else(|| proj_path.strip_suffix(".up_proj"))
-        && quantized_tensors.contains(&format!("{prefix}.gate_up_proj.weight"))
+        && let Some(&dt) = quantized_tensors.get(&format!("{prefix}.gate_up_proj.weight"))
     {
-        return true;
+        return Some(dt);
     }
-    false
+    None
 }
 
 impl DynamicModel {
@@ -90,7 +93,8 @@ impl DynamicModel {
                 model.set_looped_depth(loop_cfg)?;
             }
             if options.isq.is_active() {
-                let report = crate::isq::apply_isq(&mut model, options.isq, None)?;
+                let report =
+                    crate::isq::apply_isq(&mut model, options.isq, options.isq_working_set_bytes)?;
                 tracing::info!(
                     requested = %report.requested_mode,
                     resolved = %report.resolved_mode,
@@ -114,7 +118,7 @@ impl DynamicModel {
             arch = ModelArchitecture::Mixtral;
         }
 
-        let (mut weights, quantized_tensors) = WeightLoader::load_gguf_with_quantized_set(path)
+        let (mut weights, quantized_tensors) = WeightLoader::load_gguf_with_quant_dtypes(path)
             .map_err(|e| Exception::custom(format!("GGUF: {e}")))?;
 
         crate::weight_format::remap_gguf_moe_weights(arch, &mut weights);
@@ -250,8 +254,11 @@ impl DynamicModel {
                 let config = crate::weight_format::gemma4_config_from_path(path)
                     .map_err(|e| Exception::custom(format!("GGUF: {e}")))?;
                 let mut model = crate::architectures::gemma4::Gemma4ForCausalLM::new(config)?;
-                crate::architectures::gemma4::load_gemma4_weights(&mut model, &weights)
-                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let policy = ModelArchitecture::Gemma4.load_policy();
+                load_checked(&mut model, path, &policy, |model| {
+                    crate::architectures::gemma4::load_gemma4_weights(model, &weights)
+                        .map_err(|e| Exception::custom(e.to_string()))
+                })?;
                 eval_module_parameters_batched(&model)?;
                 Self::Gemma4(model)
             }
@@ -339,15 +346,16 @@ impl DynamicModel {
                 if pack_err.is_some()
                     || linear.quant.is_some()
                     || output_path.as_deref() == Some(proj_path)
-                    || linear.shape().1 % 64 != 0
-                    || !is_quantized_gguf_linear(proj_path, &quantized_tensors)
                 {
                     return;
                 }
-                let params = pmetal_runtime::native_weight::QuantParams {
-                    group_size: 64,
-                    bits: 8,
-                    mode: pmetal_runtime::QuantizedMode::Affine,
+                let Some(gguf_dtype) = quantized_gguf_dtype(proj_path, &quantized_tensors) else {
+                    return;
+                };
+                let Some(params) =
+                    WeightLoader::gguf_to_mlx_quant_params(gguf_dtype, linear.shape().1)
+                else {
+                    return;
                 };
                 match linear.quantize(params) {
                     Ok(()) => {
@@ -371,14 +379,58 @@ impl DynamicModel {
             }
         }
 
-        if options.moe_routing.is_active() {
-            model.set_moe_routing_override(options.moe_routing)?;
-        }
-        if let Some(loop_cfg) = options.looped_depth {
-            model.set_looped_depth(loop_cfg)?;
-        }
+        // Stream ISQ per-tensor/expert immediately when requested so dense
+        // GGUF intermediates are quantized and released before final eval.
+        let mut gguf_isq_applied = false;
         if options.isq.is_active() {
-            let report = crate::isq::apply_isq(&mut model, options.isq, None)?;
+            let output_path = model.output_projection_path();
+            let est_bytes = crate::isq::estimate_model_weight_bytes(&mut model);
+            let mut max_layer: Option<usize> = None;
+            model.visit_linears_mut("", &mut |proj_path, _| {
+                let mut segs = proj_path.split('.');
+                while let Some(seg) = segs.next() {
+                    if matches!(seg, "layers" | "blocks" | "h")
+                        && let Some(next) = segs.next()
+                        && let Ok(idx) = next.parse::<usize>()
+                    {
+                        max_layer = Some(max_layer.map_or(idx, |cur| cur.max(idx)));
+                    }
+                }
+            });
+            let num_layers = max_layer.map_or(0, |idx| idx.saturating_add(1));
+            let mut quantizer = crate::isq::StreamingIsqQuantizer::new(
+                options.isq,
+                num_layers,
+                est_bytes,
+                options.isq_working_set_bytes,
+                output_path,
+            );
+            if quantizer.resolved_mode().is_active() {
+                let mut quant_err: Option<Exception> = None;
+                model.visit_linears_mut("", &mut |proj_path, linear| {
+                    if quant_err.is_some() {
+                        return;
+                    }
+                    if let Err(e) = quantizer.quantize_linear_in_place(proj_path, linear) {
+                        quant_err = Some(e);
+                    }
+                });
+                if quant_err.is_none() {
+                    model.visit_experts_mut("", 1, &mut |expert_path, _, expert| {
+                        if quant_err.is_some() {
+                            return;
+                        }
+                        if let Err(e) = quantizer.quantize_expert_in_place(expert_path, expert) {
+                            quant_err = Some(e);
+                        }
+                    });
+                }
+                if let Some(err) = quant_err {
+                    return Err(err);
+                }
+                pmetal_runtime::inline_array::clear_cache();
+            }
+            let report = quantizer.into_report();
             tracing::info!(
                 requested = %report.requested_mode,
                 resolved = %report.resolved_mode,
@@ -387,9 +439,23 @@ impl DynamicModel {
                 skipped_layers = report.skipped_layers,
                 bytes_before = report.bytes_before,
                 bytes_after = report.bytes_after,
-                "Applied in-situ quantization"
+                "Applied streaming GGUF in-situ quantization"
             );
+            gguf_isq_applied = true;
         }
+
+        // Materialize parameters in bounded batches for every architecture
+        // (including arms that did not call `eval_module_parameters_batched`
+        // inside the match above) to avoid leaving huge lazy load graphs live.
+        eval_module_parameters_batched(&model)?;
+
+        if options.moe_routing.is_active() {
+            model.set_moe_routing_override(options.moe_routing)?;
+        }
+        if let Some(loop_cfg) = options.looped_depth {
+            model.set_looped_depth(loop_cfg)?;
+        }
+        let _ = gguf_isq_applied;
 
         Ok(model)
     }

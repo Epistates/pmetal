@@ -6,5 +6,4 @@
 //! drifted in subtle ways. New shared native-engine helpers should land here so
 //! the per-arch files stay focused on what genuinely differs.
 
-pub mod generate;
 pub mod kv_cache;

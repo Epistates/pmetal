@@ -8,22 +8,51 @@ use pmetal_runtime::compat::Exception;
 
 use super::ModelArchitecture;
 
-/// Name the text trunk gives a Qwen2-VL / Qwen2.5-VL / Qwen3-VL checkpoint key,
-/// or `None` for vision tower keys (`visual.*`, `model.visual.*`).
+/// Name the text trunk gives a Qwen2-VL / Qwen2.5-VL / Qwen3-VL / Omni
+/// checkpoint key, or `None` for vision, audio, talker, or vocoder tower keys.
 pub(super) fn qwen_vl_text_key(key: &str) -> Option<String> {
     if key.starts_with("visual.")
         || key.starts_with("model.visual.")
         || key.starts_with("vision_tower.")
         || key.starts_with("model.vision_tower.")
+        || key.starts_with("thinker.visual.")
+        || key.starts_with("thinker.audio_tower.")
+        || key.starts_with("audio_tower.")
+        || key.starts_with("model.audio_tower.")
+        || key.starts_with("talker.")
+        || key.starts_with("code2wav.")
+        || key.starts_with("token2wav.")
     {
         return None;
     }
-    Some(pmetal_runtime::qwen3_native::family::canonical_checkpoint_key(key))
+    Some(pmetal_native_models::qwen3_native::family::canonical_checkpoint_key(key))
 }
 
 pub(super) fn has_vision_config(config_content: &str) -> bool {
     config_value(config_content)
-        .map(|v| v.get("vision_config").is_some_and(|vc| vc.is_object()))
+        .map(|v| {
+            v.get("vision_config").is_some_and(|vc| vc.is_object())
+                || v.get("thinker_config")
+                    .and_then(|t| t.get("vision_config"))
+                    .is_some_and(|vc| vc.is_object())
+        })
+        .unwrap_or(false)
+}
+
+pub(super) fn has_omni_config(config_content: &str) -> bool {
+    config_value(config_content)
+        .map(|v| {
+            v.get("thinker_config").is_some_and(|t| t.is_object())
+                || v.get("audio_config").is_some_and(|a| a.is_object())
+                || v.get("model_type")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|mt| {
+                        matches!(
+                            mt.trim().to_ascii_lowercase().as_str(),
+                            "qwen3_omni_moe" | "qwen2_5_omni" | "qwen2_audio" | "fish_qwen3_omni"
+                        )
+                    })
+        })
         .unwrap_or(false)
 }
 
@@ -137,31 +166,56 @@ pub(super) fn unwrap_text_config(
     config_content: &str,
 ) -> Result<std::borrow::Cow<'_, str>, Exception> {
     let config_json = config_value(config_content)?;
-    if config_json.get("text_config").is_some() && config_json.get("hidden_size").is_none() {
-        // `tie_word_embeddings` of a wrapper sits beside `text_config`, and
-        // governs the text model's head when the text config says nothing: a
-        // model that read only the inner config would build an untied head the
-        // checkpoint has no tensor for.
-        let mut text = config_json["text_config"].clone();
-        if let (Some(obj), Some(tie)) =
-            (text.as_object_mut(), config_json.get("tie_word_embeddings"))
-        {
-            obj.entry("tie_word_embeddings")
-                .or_insert_with(|| tie.clone());
+    if config_json.get("hidden_size").is_none() {
+        let thinker = config_json.get("thinker_config").filter(|v| v.is_object());
+        let text_source = thinker
+            .and_then(|t| t.get("text_config"))
+            .filter(|v| v.is_object())
+            .or_else(|| config_json.get("text_config").filter(|v| v.is_object()))
+            .or_else(|| thinker.filter(|t| t.get("hidden_size").is_some()));
+        if let Some(source) = text_source {
+            // `tie_word_embeddings` of a wrapper sits beside `text_config` (or
+            // on `thinker_config`), and governs the text model's head when the
+            // text config says nothing.
+            let mut text = source.clone();
+            if let Some(obj) = text.as_object_mut() {
+                if let Some(tie) = thinker
+                    .and_then(|t| t.get("tie_word_embeddings"))
+                    .or_else(|| config_json.get("tie_word_embeddings"))
+                {
+                    obj.entry("tie_word_embeddings")
+                        .or_insert_with(|| tie.clone());
+                }
+                // Preserve MiniMax-M3-VL wrapper identity and multimodal fields
+                // across serialization so `parse_config_json` and `load` keep
+                // vision config intact.
+                if config_json["model_type"] == "minimax_m3_vl" {
+                    obj.entry("model_type")
+                        .or_insert_with(|| config_json["model_type"].clone());
+                    for field in [
+                        "vision_config",
+                        "image_token_index",
+                        "spatial_merge_size",
+                        "projector_hidden_size",
+                    ] {
+                        if let Some(val) = config_json.get(field) {
+                            obj.entry(field).or_insert_with(|| val.clone());
+                        }
+                    }
+                    if !obj.contains_key("image_token_index")
+                        && let Some(val) = config_json.get("image_token_id")
+                    {
+                        obj.entry("image_token_index")
+                            .or_insert_with(|| val.clone());
+                    }
+                }
+            }
+            let inner =
+                serde_json::to_string(&text).map_err(|e| Exception::custom(e.to_string()))?;
+            return Ok(std::borrow::Cow::Owned(inner));
         }
-        // MiniMax's sparse tower declares only a class. Retain the wrapper
-        // identity across serialization instead of defaulting to hybrid M3.
-        if config_json["model_type"] == "minimax_m3_vl"
-            && let Some(obj) = text.as_object_mut()
-        {
-            obj.entry("model_type")
-                .or_insert_with(|| config_json["model_type"].clone());
-        }
-        let inner = serde_json::to_string(&text).map_err(|e| Exception::custom(e.to_string()))?;
-        Ok(std::borrow::Cow::Owned(inner))
-    } else {
-        Ok(std::borrow::Cow::Borrowed(config_content))
     }
+    Ok(std::borrow::Cow::Borrowed(config_content))
 }
 
 impl ModelArchitecture {
@@ -180,6 +234,38 @@ impl ModelArchitecture {
                 "the multi-token-prediction head some Nemotron 3 releases bundle; the model \
                  does not run it",
             )]),
+            Self::DeepSeekV4 => policy.allowing_unused_tensors(&[
+                Exemption::new(
+                    "memt.*",
+                    "memory-tuning head tensors bundled with memt_deepseek_v4 checkpoints",
+                ),
+                Exemption::new(
+                    "memory_tuning.*",
+                    "memory-tuning head tensors bundled with memt_deepseek_v4 checkpoints",
+                ),
+            ]),
+            Self::Qwen3MoE | Self::Qwen2 | Self::Qwen3Next => policy.allowing_unused_tensors(&[
+                Exemption::new(
+                    "thinker.audio_tower.*",
+                    "Omni audio encoder tower is loaded by pmetal-speech, not DynamicModel",
+                ),
+                Exemption::new(
+                    "audio_tower.*",
+                    "audio encoder tower is loaded by pmetal-speech, not DynamicModel",
+                ),
+                Exemption::new(
+                    "talker.*",
+                    "Omni speech talker is loaded by pmetal-speech, not DynamicModel",
+                ),
+                Exemption::new(
+                    "code2wav.*",
+                    "Omni speech vocoder is loaded by pmetal-speech, not DynamicModel",
+                ),
+                Exemption::new(
+                    "token2wav.*",
+                    "Omni speech vocoder is loaded by pmetal-speech, not DynamicModel",
+                ),
+            ]),
             _ => policy,
         }
     }
@@ -227,7 +313,10 @@ impl ModelArchitecture {
                 let parsed = parse_gemma_config(config_content)?;
                 serde_json::to_value(&parsed).map_err(|e| Exception::custom(e.to_string()))
             }
-            Self::Mistral => round_trip!(MistralConfig, config_content),
+            Self::Mistral => {
+                let parsed = parse_mistral_config(config_content)?;
+                serde_json::to_value(&parsed).map_err(|e| Exception::custom(e.to_string()))
+            }
             Self::Phi | Self::Phi4 => round_trip!(PhiConfig, config_content),
             Self::DeepSeek => {
                 serde_json::to_value(DeepSeekConfig::from_config_json(config_content)?)
@@ -289,6 +378,18 @@ impl ModelArchitecture {
             Self::Flint => round_trip!(FlintConfig, config_content),
             Self::MiniMaxM3 => round_trip!(MiniMaxM3Config, &nested),
             Self::Step5 => round_trip!(Step5Config, &nested),
+            Self::DeepSeekV4 => {
+                serde_json::to_value(DeepSeekV4Config::from_config_json(config_content)?)
+                    .map_err(|e| Exception::custom(e.to_string()))
+            }
+            Self::KimiLinear => {
+                serde_json::to_value(KimiLinearConfig::from_config_json(config_content)?)
+                    .map_err(|e| Exception::custom(e.to_string()))
+            }
+            Self::Mistral4 => {
+                serde_json::to_value(Mistral4Config::from_config_json(config_content)?)
+                    .map_err(|e| Exception::custom(e.to_string()))
+            }
         }
     }
 
@@ -399,6 +500,9 @@ pub fn parse_gemma_config(config_content: &str) -> Result<GemmaConfig, Exception
             })
             .unwrap_or(&stated),
     };
+    let vision_cfg = root.get("vision_config").filter(|v| v.is_object()).cloned();
+    let image_token_index = root.get("image_token_index").cloned();
+    let mm_tokens_per_image = root.get("mm_tokens_per_image").cloned();
     let mut text = if root.get("hidden_size").is_none() && root.get("text_config").is_some() {
         root["text_config"].take()
     } else {
@@ -409,6 +513,15 @@ pub fn parse_gemma_config(config_content: &str) -> Result<GemmaConfig, Exception
         .ok_or_else(|| Exception::custom("expected a Gemma text configuration object"))?;
     if !model_type.is_empty() {
         obj.insert("model_type".into(), model_type.into());
+    }
+    if let Some(vc) = vision_cfg {
+        obj.entry("vision_config").or_insert(vc);
+    }
+    if let Some(idx) = image_token_index {
+        obj.entry("image_token_index").or_insert(idx);
+    }
+    if let Some(toks) = mm_tokens_per_image {
+        obj.entry("mm_tokens_per_image").or_insert(toks);
     }
     // Upstream uses hidden_activation. Converted checkpoints can also
     // carry the old hidden_act alias. Serde rejects both together.
@@ -454,4 +567,35 @@ pub fn parse_gemma_config(config_content: &str) -> Result<GemmaConfig, Exception
         ));
     }
     Ok(config)
+}
+
+/// Parse a Mistral / Ministral 3 / Mistral 3 / Pixtral configuration,
+/// unwrapping `text_config` when wrapped while preserving `vision_config`,
+/// `image_token_index`, and `spatial_merge_size`.
+pub fn parse_mistral_config(config_content: &str) -> Result<MistralConfig, Exception> {
+    let mut root = config_value(config_content)?;
+    let vision_cfg = root.get("vision_config").filter(|v| v.is_object()).cloned();
+    let image_token_index = root.get("image_token_index").cloned();
+    let spatial_merge_size = root.get("spatial_merge_size").cloned();
+    let tie = root.get("tie_word_embeddings").cloned();
+    let mut text = if root.get("hidden_size").is_none() && root.get("text_config").is_some() {
+        root["text_config"].take()
+    } else {
+        root
+    };
+    if let Some(obj) = text.as_object_mut() {
+        if let Some(vc) = vision_cfg {
+            obj.entry("vision_config").or_insert(vc);
+        }
+        if let Some(idx) = image_token_index {
+            obj.entry("image_token_index").or_insert(idx);
+        }
+        if let Some(m) = spatial_merge_size {
+            obj.entry("spatial_merge_size").or_insert(m);
+        }
+        if let Some(t) = tie {
+            obj.entry("tie_word_embeddings").or_insert(t);
+        }
+    }
+    serde_json::from_value(text).map_err(|e| Exception::custom(e.to_string()))
 }

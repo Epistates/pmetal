@@ -1,6 +1,7 @@
 //! Forward execution, KV/Mamba cache construction, and streaming generation.
 
 use crate::architectures::EncoderModel;
+use crate::decoder_layer::DecoderLayer;
 use crate::generation::{GenerationConfig, GenerationOutput};
 use crate::traits::ModelConfig;
 use pmetal_cache::kv_cache::{
@@ -13,9 +14,184 @@ use pmetal_runtime::decode::last_token_hidden;
 use super::DynamicModel;
 
 impl DynamicModel {
+    /// Embed token IDs into hidden states `[B, L, hidden]`, applying any
+    /// architecture-specific embedding scale (`Gemma`, `Granite`).
+    pub fn embed_tokens(&mut self, input_ids: &Array) -> Result<Array, Exception> {
+        use pmetal_runtime::compat::Module;
+        match self {
+            Self::Llama(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
+            Self::Mistral(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
+            Self::Qwen2(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
+            Self::Qwen3(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
+            Self::Phi(m) | Self::Phi4(m) => Ok(m.model.embed_tokens.forward(input_ids)),
+            Self::Cohere(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
+            Self::Gemma(m) => {
+                let scale = m.model.config.embedding_scale();
+                Ok(Module::forward(&mut m.model.embed_tokens, input_ids)?.mul_scalar(scale))
+            }
+            Self::Granite(m) => {
+                let scale = m.model.config.embedding_multiplier;
+                Ok(Module::forward(&mut m.model.embed_tokens, input_ids)?.mul_scalar(scale))
+            }
+            Self::Qwen3MoE(m) => Module::forward(&mut m.model.embed_tokens, input_ids),
+            other => Err(Exception::custom(format!(
+                "embed_tokens pipeline helper is not implemented for {:?}",
+                other.architecture()
+            ))),
+        }
+    }
+
+    /// Run a contiguous slice `layer_range` of decoder layers over `hidden`.
+    ///
+    /// Used by pipeline-parallel execution stages: stage 0 runs
+    /// `embed_tokens` + `forward_layer_range(0..k, ...)`, intermediate stages
+    /// run `forward_layer_range(k..m, ...)`, and the final stage runs
+    /// `forward_layer_range(m..L, ...)` + `apply_final_norm_and_head`.
+    pub fn forward_layer_range(
+        &mut self,
+        hidden: &Array,
+        layer_range: std::ops::Range<usize>,
+        mask: Option<&Array>,
+        mut cache: Option<&mut KVCache>,
+        positions: Option<&Array>,
+    ) -> Result<Array, Exception> {
+        let mut h = hidden.clone();
+        macro_rules! run_range {
+            ($layers:expr, $total:expr, $name:literal) => {{
+                if layer_range.start > layer_range.end || layer_range.end > $total {
+                    return Err(Exception::custom(format!(
+                        "forward_layer_range: {:?} out of bounds for {}-layer {}",
+                        layer_range, $total, $name
+                    )));
+                }
+                for idx in layer_range {
+                    let c = cache.as_deref_mut().map(|c| (c, idx));
+                    h = $layers[idx].forward_with_cache(&h, mask, c, positions)?;
+                }
+                Ok(h)
+            }};
+        }
+        match self {
+            Self::Llama(m) => {
+                let n = m.model.layers.len();
+                run_range!(m.model.layers, n, "Llama")
+            }
+            Self::Mistral(m) => {
+                let n = m.model.layers.len();
+                run_range!(m.model.layers, n, "Mistral")
+            }
+            Self::Qwen2(m) => {
+                let n = m.model.layers.len();
+                run_range!(m.model.layers, n, "Qwen2")
+            }
+            Self::Qwen3(m) => {
+                let n = m.model.layers.len();
+                run_range!(m.model.layers, n, "Qwen3")
+            }
+            Self::Phi(m) | Self::Phi4(m) => {
+                let n = m.model.layers.len();
+                run_range!(m.model.layers, n, "Phi")
+            }
+            Self::Cohere(m) => {
+                let n = m.model.layers.len();
+                run_range!(m.model.layers, n, "Cohere")
+            }
+            Self::Gemma(m) => {
+                if let Some(layers) = m.model.layers.gemma1.as_mut() {
+                    let n = layers.len();
+                    run_range!(layers, n, "Gemma")
+                } else if let Some(layers) = m.model.layers.gemma2.as_mut() {
+                    let n = layers.len();
+                    run_range!(layers, n, "Gemma2")
+                } else {
+                    Err(Exception::custom("Gemma model has no decoder layers"))
+                }
+            }
+            Self::Granite(m) => {
+                if m.config.has_mamba_layers() {
+                    return Err(Exception::custom(
+                        "forward_layer_range does not support Mamba-hybrid Granite configs",
+                    ));
+                }
+                let n = m.model.layers.len();
+                run_range!(m.model.layers, n, "Granite")
+            }
+            Self::Qwen3MoE(m) => {
+                let n = m.model.layers.len();
+                run_range!(m.model.layers, n, "Qwen3MoE")
+            }
+            other => Err(Exception::custom(format!(
+                "forward_layer_range is not implemented for {:?}",
+                other.architecture()
+            ))),
+        }
+    }
+
+    /// Apply the model's final normalization and LM head (tied or untied, plus
+    /// architecture-specific logit scaling/softcapping) to hidden states.
+    pub fn apply_final_norm_and_head(&mut self, hidden: &Array) -> Result<Array, Exception> {
+        use pmetal_runtime::compat::Module;
+        match self {
+            Self::Llama(m) => {
+                let normed = Module::forward(&mut m.model.norm, hidden)?;
+                crate::common::project_lm_head(m.lm_head.as_mut(), &m.model.embed_tokens, &normed)
+            }
+            Self::Mistral(m) => {
+                let normed = Module::forward(&mut m.model.norm, hidden)?;
+                crate::common::project_lm_head(m.lm_head.as_mut(), &m.model.embed_tokens, &normed)
+            }
+            Self::Qwen2(m) => {
+                let normed = Module::forward(&mut m.model.norm, hidden)?;
+                crate::common::project_lm_head(m.lm_head.as_mut(), &m.model.embed_tokens, &normed)
+            }
+            Self::Qwen3(m) => {
+                let normed = Module::forward(&mut m.model.norm, hidden)?;
+                crate::common::project_lm_head(m.lm_head.as_mut(), &m.model.embed_tokens, &normed)
+            }
+            Self::Phi(m) | Self::Phi4(m) => {
+                let normed = m.model.norm.forward(hidden)?;
+                m.project_logits(&normed)
+            }
+            Self::Cohere(m) => {
+                let normed = Module::forward(&mut m.model.norm, hidden)?;
+                let logits = crate::common::project_lm_head(
+                    m.lm_head.as_mut(),
+                    &m.model.embed_tokens,
+                    &normed,
+                )?;
+                Ok(logits.mul_scalar(m.config.logit_scale))
+            }
+            Self::Gemma(m) => {
+                let normed = m.model.norm.forward(hidden)?;
+                let logits = m.model.embed_tokens.as_linear(&normed);
+                match m.model.config.final_logit_softcapping {
+                    Some(cap) if cap != 0.0 => Ok(pmetal_runtime::nn::softcap(&logits, cap)),
+                    _ => Ok(logits),
+                }
+            }
+            Self::Granite(m) => {
+                let normed = Module::forward(&mut m.model.norm, hidden)?;
+                let logits = crate::common::project_lm_head(
+                    m.lm_head.as_mut(),
+                    &m.model.embed_tokens,
+                    &normed,
+                )?;
+                Ok(logits.mul_scalar(m.config.logits_scaling.recip()))
+            }
+            Self::Qwen3MoE(m) => {
+                let normed = Module::forward(&mut m.model.norm, hidden)?;
+                crate::common::project_lm_head(m.lm_head.as_mut(), &m.model.embed_tokens, &normed)
+            }
+            other => Err(Exception::custom(format!(
+                "apply_final_norm_and_head is not implemented for {:?}",
+                other.architecture()
+            ))),
+        }
+    }
+
     pub fn forward(&mut self, input_ids: &Array, mask: Option<&Array>) -> Result<Array, Exception> {
         dispatch_groups!(self;
-            [Llama, Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Qwen4Exp, Gemma4, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5]
+            [Llama, Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Qwen4Exp, Gemma4, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5, DeepSeekV4, KimiLinear, Mistral4]
                 => |m| m.forward(input_ids, mask),
             [Llama4, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, Cohere, Granite, GptOss]
                 => |m| m.forward(input_ids, mask, None);
@@ -130,7 +306,7 @@ impl DynamicModel {
         mask: Option<&Array>,
     ) -> Result<Array, Exception> {
         dispatch_groups!(self;
-            [Llama, Qwen2, Qwen3Next, Qwen4Exp, Mistral, Gemma, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5]
+            [Llama, Qwen2, Qwen3Next, Qwen4Exp, Mistral, Gemma, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5, DeepSeekV4]
                 => |m| m.model.forward(input_ids, mask),
             [Llama4, Qwen3, Qwen3MoE, DeepSeek, Cohere, Granite, GptOss]
                 => |m| m.model.forward(input_ids, mask, None),
@@ -146,6 +322,8 @@ impl DynamicModel {
             // Text-only trunk, as for `forward`.
             Self::Mllama(m) => m.forward_hidden(input_ids, mask),
             Self::Inkling2(m) => m.forward_hidden(input_ids, mask, None, None),
+            Self::KimiLinear(m) => m.model.forward(input_ids, mask, None, None),
+            Self::Mistral4(m) => m.model.forward_with_cache(input_ids, mask, None, None),
         )
     }
 
@@ -213,12 +391,15 @@ impl DynamicModel {
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Gemma, Mistral, Phi, Phi4,
                 DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, MuseGlimmer, Nanbeige, MiniCpm5MoE, Flint, MiniMaxM3, Step5
             ] => |m| m.forward_with_cache_last(input_ids, mask, cache);
+            Self::DeepSeekV4(m) => Ok(last_token_hidden(&m.forward_with_caches(input_ids, mask, cache)?)),
+            Self::Mistral4(m) => Ok(last_token_hidden(&m.forward_with_cache(input_ids, mask, cache)?)),
             Self::NemotronH(_)
             | Self::Qwen3Next(_)
             | Self::Qwen4Exp(_)
             | Self::Inkling2(_)
             | Self::Lfm3(_)
             | Self::Lfm2(_) | Self::Lfm2Moe(_)
+            | Self::KimiLinear(_)
             | Self::Bert(_)
             | Self::DiffusionGemma(_) => Ok(last_token_hidden(
                 &self.forward_with_cache(input_ids, mask, cache)?,
@@ -235,8 +416,9 @@ impl DynamicModel {
         dispatch_groups!(self;
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Gemma, Mistral, Phi, Phi4,
-                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, MuseGlimmer, Nanbeige, MiniCpm5MoE, Flint, MiniMaxM3, Step5
+                DeepSeek, Cohere, Granite, GptOss, Gemma4, Mllama, MuseGlimmer, Nanbeige, MiniCpm5MoE, Flint, MiniMaxM3, Step5, Mistral4
             ] => |m| m.forward_with_cache(input_ids, mask, cache);
+            Self::DeepSeekV4(m) => m.forward_with_caches(input_ids, mask, cache),
             // Hybrid recurrent+attention models require both a KV cache and a
             // Mamba/GDN state cache. Use `forward_with_hybrid_cache` instead.
             Self::NemotronH(_)
@@ -244,7 +426,8 @@ impl DynamicModel {
             | Self::Qwen4Exp(_)
             | Self::Inkling2(_)
             | Self::Lfm3(_)
-            | Self::Lfm2(_) | Self::Lfm2Moe(_) => {
+            | Self::Lfm2(_) | Self::Lfm2Moe(_)
+            | Self::KimiLinear(_) => {
                 Err(Exception::custom(
                     "Hybrid architecture requires both KV and Mamba caches. \
                      Use DynamicModel::forward_with_hybrid_cache with both \
@@ -323,7 +506,7 @@ impl DynamicModel {
 
     fn create_cache_layout(&self, max_seq_len: usize) -> KVCache {
         dispatch_groups!(self;
-            [Llama, Gemma, Mistral, Phi, Phi4, DeepSeek, Granite, Qwen4Exp, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5, Qwen3Next]
+            [Llama, Gemma, Mistral, Phi, Phi4, DeepSeek, Granite, Qwen4Exp, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5, Qwen3Next, DeepSeekV4, Mistral4]
                 => |m| m.create_cache(max_seq_len),
             [Qwen2, Qwen3, NemotronH] => |m| KVCache::new(KVCacheConfig::new(
                 m.config().num_hidden_layers() as usize,
@@ -387,6 +570,7 @@ impl DynamicModel {
                     tc.get_head_dim() as usize,
                 ))
             }
+            Self::KimiLinear(m) => m.create_cache(max_seq_len).kv,
         )
     }
 
@@ -427,6 +611,7 @@ impl DynamicModel {
             Self::Lfm3(m) => Some(m.create_mamba_cache()),
             Self::Lfm2(m) | Self::Lfm2Moe(m) => Some(m.create_mamba_cache()),
             Self::MiniMaxM3(m) => m.create_mamba_cache(),
+            Self::KimiLinear(m) => Some(MambaCache::new(m.model.config.num_hidden_layers as usize)),
             // Only a Granite with Mamba layers; plain and MoE Granite are
             // attention-only.
             Self::Granite(m) => m.create_mamba_cache(),
@@ -452,6 +637,9 @@ impl DynamicModel {
             }
             Self::MiniMaxM3(m) => {
                 m.forward_with_hybrid_cache(input_ids, mask, kv_cache, mamba_cache)
+            }
+            Self::KimiLinear(m) => {
+                m.forward_with_split_caches(input_ids, mask, kv_cache, mamba_cache, None)
             }
             Self::Granite(m) => m.forward_with_hybrid_cache(input_ids, mask, kv_cache, mamba_cache),
             _ => self.forward_with_cache(input_ids, mask, kv_cache),
@@ -486,6 +674,13 @@ impl DynamicModel {
             Self::MiniMaxM3(m) => {
                 m.forward_with_hybrid_cache_last(input_ids, mask, kv_cache, mamba_cache)
             }
+            Self::KimiLinear(m) => Ok(last_token_hidden(&m.forward_with_split_caches(
+                input_ids,
+                mask,
+                kv_cache,
+                mamba_cache,
+                None,
+            )?)),
             _ => self.forward_with_cache_last(input_ids, mask, kv_cache),
         }
     }

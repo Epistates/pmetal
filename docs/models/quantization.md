@@ -6,13 +6,13 @@ GGUF and MLX quantization, importance matrices and KL-calibrated per-tensor type
 
 ## GGUF Methods
 
-26 methods:
+33 methods:
 
 | Group | `--method` values |
 |-------|-------------------|
 | Adaptive | `dynamic` (default): mixed precision, with the type of each tensor chosen per layer (guided by an importance matrix when given) |
 | K-quants | `q2_k`, `q3_k_s`, `q3_k_m`, `q3_k_l`, `q4_k_s`, `q4_k_m`, `q5_k_s`, `q5_k_m`, `q6_k` |
-| Non-linear 4-bit | `iq4_nl` (about 4.5 bits per weight), `iq4_xs` (about 4.25) |
+| Non-linear IQ1–IQ4 | `iq1_s`, `iq1_m`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq3_xxs`, `iq3_s`, `iq4_nl` (~4.5 bpw), `iq4_xs` (~4.25 bpw) |
 | Legacy | `q4_0`, `q4_1`, `q5_0`, `q5_1`, `q8_0`, `q8_1` |
 | Low-bit | `q1_0`, `tq1_0`, `tq2_0` |
 | Block floating point | `mxfp4`, `nvfp4` |
@@ -26,7 +26,9 @@ The size suffixes follow GGUF naming: `s` small, `m` medium (the usual choice), 
 
 A K-quant method names a mix, not one type. `q3_k_m` stores most tensors in Q3_K and keeps the ones that matter most at more bits: `attn_v` in Q5_K for the first two layers and Q4_K after, `ffn_down` in Q5_K for the first sixteenth of the layers and Q4_K after, `attn_output` in Q4_K, and the output head in Q6_K. `q4_k_m` and `q5_k_m` raise `attn_v` and `ffn_down` to Q6_K in the first and last eighth of the layers and every third layer between. The mix is the reference quantizer's for every method, layer by layer, including the special cases for 80-layer grouped-query models and eight-expert models, so a file is the same size and quality as the one that quantizer writes under the same name. A model whose head is tied to its embedding has no `output.weight`, and the embedding is then stored as a head, in Q6_K.
 
-`iq4_nl` and `iq4_xs` store four-bit indices into a fixed non-linear table of 16 values, spaced more finely near zero where most weights are. At a similar size they usually reconstruct a tensor more closely than the linear 4-bit formats, and they benefit most from an importance matrix.
+`iq1_*` through `iq4_*` store indices into non-linear lookup/grid tables (`pmetal-gguf::iq_encode`
+with recipe sensitive-tensor promotion), reconstructing tensors more closely than linear formats
+at comparable bit budgets; they benefit most from an importance matrix (`--imatrix` or `--calibration-dataset`).
 
 ## Importance Matrix
 
@@ -51,7 +53,7 @@ A measured matrix is reusable: it depends on the model and the data, not on the 
 
 ## KL-Calibrated Quantization
 
-`--kl-calibrate` chooses each tensor's quantization type by measuring the damage (NRMSE and cosine distance) rather than by a fixed rule. `--target-bpw` sets an average bits-per-weight budget, and `--kl-threshold` (default 0.01) the quality-loss threshold:
+`--kl-calibrate` chooses each tensor's quantization type by measuring reconstruction damage (NRMSE and cosine distance) under `--target-bpw` and `--kl-threshold` (default `0.01`). Add `--kl-validate` for post-quantization logit-space KL divergence and top-1 flip rate, and `--ple-precision auto|bf16|f16|q8|q6|q5|q4` to control Per-Layer Embedding / n-gram table precision independently.
 
 ```bash
 pmetal quantize --model ./output --output model.gguf --kl-calibrate --target-bpw 4.5
@@ -67,7 +69,11 @@ pmetal quantize --model ./output --output ./model-mlx --format mlx --bits 4
 
 ## GGUF as Input
 
-`pmetal infer`, `pmetal eval` and `pmetal serve` load a GGUF file directly, including one written by `pmetal quantize`, for the architectures listed under [GGUF Checkpoints](/models/supported/#gguf-checkpoints). The tensors are dequantized on load, so perplexity on a GGUF is the perplexity of the quantized weights: a good check that a quantization lost little is `pmetal eval` on the safetensors model and on its GGUF.
+`pmetal infer`, `pmetal eval` and `pmetal serve` load a GGUF file directly, including one written by `pmetal quantize`, for the architectures listed under [GGUF Checkpoints](/models/supported/#gguf-checkpoints). Under default inference (`keep_quantized`), compatible GGUF tensors repack into MLX quantized projections (`gguf_to_mlx_quant_params`); `--isq` applies streaming in-situ quantization during load.
+
+## Streaming In-Situ Quantization (ISQ)
+
+Pass `--isq off|q4|q6|q8|mxfp4|nvfp4|dynamic-q4|dynamic-q8|auto` to `pmetal infer` or `pmetal serve` to quantize dense safetensors and GGUF checkpoints layer by layer during load (`StreamingIsqQuantizer`), avoiding a full-model dense memory peak while preserving `lm_head`, embeddings, norms, routers, and boundary `o_proj`/`down_proj` layers.
 
 ## Quantized Checkpoints as Input
 
@@ -85,7 +91,10 @@ Converts to FP8 (E4M3) at load time for approximately 2x memory reduction.
 
 ## KV Cache Quantization
 
-Separately from weights, `pmetal infer` and `pmetal serve` can compress the KV cache: `--kv-quant 8|4|0` (affine, with `--kv-group-size` and optional asymmetric `--kv-k-bits` / `--kv-v-bits`, plus `--kv-qjl` and `--kv-quant-preset q2_5|q3_5`), or `--kv-turboquant` (rotated, bit-packed keys and values; native Qwen3, Qwen3.5 and Llama 4 engines) with the `--kv-turboquant-preset q2_5|q3_5` mixed-bit presets. `--no-kv-quant` (or `--kv-quant 0`) keeps the cache in fp16.
+Separately from weights, `pmetal infer` and `pmetal serve` compress the KV cache:
+
+- Affine quantization: `--kv-quant 2|3|4|5|6|8` (`pmetal infer` rejects `0` — use `--no-kv-quant` to keep FP16; `pmetal serve` accepts `0` or `--no-kv-quant`), with `--kv-group-size`, asymmetric `--kv-k-bits` / `--kv-v-bits`, `--kv-qjl`, and `--kv-quant-preset q2_5|q3_5`.
+- TurboQuant: `--kv-turboquant` (rotated, bit-packed keys and values, plus `q2_5|q3_5` mixed-precision presets). Both Affine and TurboQuant now run natively inside `FusedBatchKVCache` for continuous batching in `pmetal serve`, scaling admission budgets by compressed bytes per token.
 
 ## See Also
 

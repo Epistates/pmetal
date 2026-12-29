@@ -172,15 +172,56 @@ pub struct WeightLoader;
 impl WeightLoader {
     /// Load weights from GGUF format.
     ///
+    /// Map a GGUF tensor quantization type to matching MLX affine quantization
+    /// parameters so native GGUF bit precision is preserved when repacking.
+    pub fn gguf_to_mlx_quant_params(
+        dtype: pmetal_gguf::GgmlType,
+        in_dim: i32,
+    ) -> Option<pmetal_runtime::native_weight::QuantParams> {
+        use pmetal_gguf::GgmlType;
+        let bits = match dtype {
+            GgmlType::Q2K
+            | GgmlType::Iq2Xxs
+            | GgmlType::Iq2Xs
+            | GgmlType::Iq2S
+            | GgmlType::Iq1S
+            | GgmlType::Iq1M => 2,
+            GgmlType::Q3K | GgmlType::Iq3Xxs | GgmlType::Iq3S => 3,
+            GgmlType::Q4_0 | GgmlType::Q4_1 | GgmlType::Q4K | GgmlType::Iq4Nl | GgmlType::Iq4Xs => {
+                4
+            }
+            GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q5K => 5,
+            GgmlType::Q6K => 6,
+            GgmlType::Q8_0 | GgmlType::Q8_1 | GgmlType::Q8K => 8,
+            _ => return None,
+        };
+        let group_size = if in_dim > 0 && in_dim % 64 == 0 {
+            64
+        } else if in_dim > 0 && in_dim % 32 == 0 {
+            32
+        } else {
+            return None;
+        };
+        Some(pmetal_runtime::native_weight::QuantParams {
+            group_size,
+            bits,
+            mode: pmetal_runtime::QuantizedMode::Affine,
+        })
+    }
+
     /// Load a GGUF checkpoint into HuggingFace-named tensors, preserving native
-    /// precision (`F32`/`F16`/`BF16`) and converting quantized 2D weights to
-    /// `BF16` instead of keeping everything as `F32`.
-    ///
-    /// Returns `(weights, quantized_tensor_names)` where `quantized_tensor_names`
-    /// records the 2D quantized weights eligible for packed inference.
-    pub fn load_gguf_with_quantized_set(
+    /// precision (`F32`/`F16`/`BF16`) and returning the original [`pmetal_gguf::GgmlType`]
+    /// of each quantized 2D tensor so callers can repack at matching bit-width.
+    #[allow(clippy::type_complexity)]
+    pub fn load_gguf_with_quant_dtypes(
         path: impl AsRef<Path>,
-    ) -> Result<(HashMap<String, Array>, HashSet<String>), WeightFormatError> {
+    ) -> Result<
+        (
+            HashMap<String, Array>,
+            HashMap<String, pmetal_gguf::GgmlType>,
+        ),
+        WeightFormatError,
+    > {
         let path = path.as_ref();
 
         let gguf_path = resolve_gguf_path(path)?;
@@ -192,7 +233,7 @@ impl WeightLoader {
         let gemma = GemmaGguf::of(model.architecture());
 
         let mut weights = HashMap::new();
-        let mut quantized_tensors = HashSet::new();
+        let mut quantized_tensors = HashMap::new();
 
         // Load and dequantize each tensor, in on-disk order
         let tensor_names: Vec<String> = model
@@ -260,7 +301,7 @@ impl WeightLoader {
                     let arr = Array::from_slice(&floats, &shape).as_dtype(Dtype::Bfloat16.as_i32());
                     arr.eval();
                     if shape.len() == 2 {
-                        quantized_tensors.insert(hf_name.clone());
+                        quantized_tensors.insert(hf_name.clone(), tensor_info.dtype);
                     }
                     arr
                 }
@@ -270,6 +311,19 @@ impl WeightLoader {
         }
 
         Ok((weights, quantized_tensors))
+    }
+
+    /// Load a GGUF checkpoint into HuggingFace-named tensors, preserving native
+    /// precision (`F32`/`F16`/`BF16`) and converting quantized 2D weights to
+    /// `BF16` instead of keeping everything as `F32`.
+    ///
+    /// Returns `(weights, quantized_tensor_names)` where `quantized_tensor_names`
+    /// records the 2D quantized weights eligible for packed inference.
+    pub fn load_gguf_with_quantized_set(
+        path: impl AsRef<Path>,
+    ) -> Result<(HashMap<String, Array>, HashSet<String>), WeightFormatError> {
+        let (weights, dtypes) = Self::load_gguf_with_quant_dtypes(path)?;
+        Ok((weights, dtypes.into_keys().collect()))
     }
 
     /// Load a GGUF checkpoint and map tensor names to HuggingFace format.
@@ -2252,5 +2306,27 @@ mod tests {
     fn find_gguf_file_in_empty_dir_fails() {
         let dir = tempfile::tempdir().unwrap();
         assert!(find_gguf_file_in_dir(dir.path()).is_err());
+    }
+
+    #[test]
+    fn gguf_to_mlx_quant_params_preserves_native_bit_widths() {
+        use pmetal_gguf::GgmlType;
+        assert_eq!(
+            WeightLoader::gguf_to_mlx_quant_params(GgmlType::Q4K, 256).map(|p| p.bits),
+            Some(4)
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_mlx_quant_params(GgmlType::Q6K, 256).map(|p| p.bits),
+            Some(6)
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_mlx_quant_params(GgmlType::Q8_0, 256).map(|p| p.bits),
+            Some(8)
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_mlx_quant_params(GgmlType::Q4K, 32).map(|p| p.group_size),
+            Some(32)
+        );
+        assert!(WeightLoader::gguf_to_mlx_quant_params(GgmlType::F16, 256).is_none());
     }
 }

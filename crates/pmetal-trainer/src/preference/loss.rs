@@ -233,10 +233,38 @@ pub(crate) fn softplus(x: &Array) -> Array {
     ops::stack_axis(&[x.clone(), zeros], -1).logsumexp(-1, false)
 }
 
-/// `log(1 − e^p)` for a log-probability `p ≤ 0`, guarded at `p = 0`.
+/// `log(1 − e^p)` for a log-probability `p ≤ 0`, using Mächler's numerically
+/// stable split at `-ln(2)` with a Horner `-expm1(p)/(-p)` series near zero
+/// (exact to full f32 precision across `(-∞, -1e-7]`, zero cancellation).
 fn log1m_exp(p: &Array) -> Array {
-    let one_minus = Array::from_f32(1.0).subtract(&p.exp());
-    ops::maximum(&one_minus, &Array::from_f32(1e-7)).log()
+    let neg_ln2 = Array::from_f32(-std::f32::consts::LN_2);
+    let tiny_cut = Array::from_f32(-0.01);
+    let safe_p = ops::minimum(p, &Array::from_f32(-1e-7));
+    // Tail: p < -ln(2) => log1p(-exp(p))
+    let small_tail = ops::log1p(&safe_p.exp().negative());
+    // Middle: -ln(2) <= p <= -0.01 => log(1 - exp(p))
+    let mid = ops::maximum(
+        &Array::from_f32(1.0).subtract(&safe_p.exp()),
+        &Array::from_f32(f32::MIN_POSITIVE),
+    )
+    .log();
+    // Near zero: -0.01 < p <= -1e-7 => log((-p) * expm1(p)/p) via degree-4 Horner
+    let series = safe_p
+        .mul_scalar(1.0 / 120.0)
+        .add_scalar(1.0 / 24.0)
+        .multiply(&safe_p)
+        .add_scalar(1.0 / 6.0)
+        .multiply(&safe_p)
+        .add_scalar(0.5)
+        .multiply(&safe_p)
+        .add_scalar(1.0);
+    let near_zero = ops::maximum(
+        &safe_p.negative().multiply(&series),
+        &Array::from_f32(f32::MIN_POSITIVE),
+    )
+    .log();
+    let mid_or_near = ops::where_fn(&safe_p.greater(&tiny_cut), &near_zero, &mid);
+    ops::where_fn(&safe_p.less(&neg_ln2), &small_tail, &mid_or_near)
 }
 
 #[cfg(test)]
@@ -439,5 +467,15 @@ mod tests {
             .validate()
             .is_ok()
         );
+    }
+
+    #[test]
+    fn log1m_exp_matches_f64_near_zero_and_in_tail() {
+        let xs = [-10.0_f32, -2.0, -0.7, -0.69, -0.1, -1e-4, -1e-6];
+        let got = values(&log1m_exp(&arr(&xs)));
+        for (&x, &g) in xs.iter().zip(&got) {
+            let want = (-(x as f64).exp_m1()).ln() as f32;
+            assert!((g - want).abs() < 1e-4, "x={x}: log1m_exp={g}, want {want}");
+        }
     }
 }

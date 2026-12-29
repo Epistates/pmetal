@@ -98,6 +98,7 @@ pub struct LmStageResult {
 
 struct StageVocab {
     allowed_ids: Option<Vec<i32>>,
+    allowed_arr: Option<Array>,
     index_of: HashMap<i32, i32>,
 }
 
@@ -105,6 +106,7 @@ impl StageVocab {
     fn full() -> Self {
         Self {
             allowed_ids: None,
+            allowed_arr: None,
             index_of: HashMap::new(),
         }
     }
@@ -115,8 +117,10 @@ impl StageVocab {
             .enumerate()
             .map(|(i, &tok)| (tok, i as i32))
             .collect();
+        let allowed_arr = Some(Array::from_i32_slice(&allowed_ids));
         Self {
             allowed_ids: Some(allowed_ids),
+            allowed_arr,
             index_of,
         }
     }
@@ -125,6 +129,13 @@ impl StageVocab {
         match &self.allowed_ids {
             Some(ids) => ids[idx as usize],
             None => idx,
+        }
+    }
+
+    fn to_target_gpu(&self, idx: &Array) -> Array {
+        match &self.allowed_arr {
+            Some(table) => table.take_axis(idx, 0),
+            None => idx.clone(),
         }
     }
 
@@ -712,33 +723,76 @@ impl AceMusicLm {
                 let mut draft_stage_ids = Vec::with_capacity(current_k);
                 let mut draft_target_ids = Vec::with_capacity(current_k);
                 let mut q_rows = Vec::with_capacity(current_k);
-                let mut prev_tok = anchor;
+                let penalty_active = sampling.window > 0 && (sampling.penalty - 1.0).abs() >= 1e-7;
 
-                for pos in 0..current_k {
-                    let mut row_logits = base_logits
-                        .slice(&[pos as i32, 0], &[pos as i32 + 1, v_size])
-                        .reshape(&[1, v_size]);
-                    let prev_arr = Array::from_i32_slice(&[prev_tok]);
-                    let bias = self
-                        .drafter
-                        .as_mut()
-                        .expect("drafter")
-                        .markov_head
-                        .step_bias(&prev_arr)?;
-                    row_logits = row_logits.add(&bias);
-                    let q_row = logits_to_probs(
-                        &row_logits,
-                        &history_indices,
-                        Some(&draft_stage_ids),
-                        sampling,
-                        pos,
-                    )?;
-                    let choice_idx = rng.sample_1d(&q_row.reshape(&[v_size]))?;
-                    let target_tok = vocab.to_target(choice_idx);
-                    draft_stage_ids.push(choice_idx);
-                    draft_target_ids.push(target_tok);
-                    q_rows.push(q_row);
-                    prev_tok = target_tok;
+                if !penalty_active {
+                    // Pipeline all `current_k` draft steps entirely on GPU without
+                    // per-token `idx.eval()` stalls, then materialize once.
+                    let mut stage_arrs = Vec::with_capacity(current_k);
+                    let mut target_arrs = Vec::with_capacity(current_k);
+                    let mut prev_arr = Array::from_i32_slice(&[anchor]);
+                    for pos in 0..current_k {
+                        let mut row_logits = base_logits
+                            .slice(&[pos as i32, 0], &[pos as i32 + 1, v_size])
+                            .reshape(&[1, v_size]);
+                        let bias = self
+                            .drafter
+                            .as_mut()
+                            .expect("drafter")
+                            .markov_head
+                            .step_bias(&prev_arr)?;
+                        row_logits = row_logits.add(&bias);
+                        let q_row = logits_to_probs(&row_logits, &[], None, sampling, pos)?;
+                        let choice_arr = rng.sample_1d_async(&q_row.reshape(&[v_size]));
+                        let target_arr = vocab.to_target_gpu(&choice_arr);
+                        stage_arrs.push(choice_arr);
+                        target_arrs.push(target_arr.clone());
+                        q_rows.push(q_row);
+                        prev_arr = target_arr;
+                    }
+                    let s_refs: Vec<&Array> = stage_arrs.iter().collect();
+                    let t_refs: Vec<&Array> = target_arrs.iter().collect();
+                    let s_cat = ops::concatenate_axis(&s_refs, 0);
+                    let t_cat = ops::concatenate_axis(&t_refs, 0);
+                    ops::async_eval([&s_cat, &t_cat]);
+                    s_cat.eval();
+                    t_cat.eval();
+                    draft_stage_ids.extend_from_slice(s_cat.as_slice::<i32>());
+                    draft_target_ids.extend_from_slice(t_cat.as_slice::<i32>());
+                } else {
+                    // Repetition penalty depends on previous drafted indices, so
+                    // overlap `async_eval` of the current choice with building the
+                    // next row's Markov bias slice.
+                    let mut prev_arr = Array::from_i32_slice(&[anchor]);
+                    for pos in 0..current_k {
+                        let mut row_logits = base_logits
+                            .slice(&[pos as i32, 0], &[pos as i32 + 1, v_size])
+                            .reshape(&[1, v_size]);
+                        let bias = self
+                            .drafter
+                            .as_mut()
+                            .expect("drafter")
+                            .markov_head
+                            .step_bias(&prev_arr)?;
+                        row_logits = row_logits.add(&bias);
+                        let q_row = logits_to_probs(
+                            &row_logits,
+                            &history_indices,
+                            Some(&draft_stage_ids),
+                            sampling,
+                            pos,
+                        )?;
+                        let choice_arr = rng.sample_1d_async(&q_row.reshape(&[v_size]));
+                        let target_arr = vocab.to_target_gpu(&choice_arr);
+                        ops::async_eval([&choice_arr, &target_arr, &q_row]);
+                        choice_arr.eval();
+                        let choice_idx = choice_arr.item::<i32>().clamp(0, (v_size - 1).max(0));
+                        let target_tok = vocab.to_target(choice_idx);
+                        draft_stage_ids.push(choice_idx);
+                        draft_target_ids.push(target_tok);
+                        q_rows.push(q_row);
+                        prev_arr = target_arr;
+                    }
                 }
                 let q_refs: Vec<&Array> = q_rows.iter().collect();
                 let q_probs = ops::concatenate_axis(&q_refs, 0);
@@ -879,7 +933,8 @@ impl AceMusicLm {
             });
         }
 
-        // Target-only decoding fallback.
+        // Target-only decoding fallback with `async_eval` pipelining so each
+        // forward pass overlaps reading the previous 4-byte token id.
         let logits = self.model.forward_with_cache_last(
             &prompt_arr,
             None,
@@ -888,41 +943,121 @@ impl AceMusicLm {
         )?;
         let first_logits = logits.reshape(&[1, logits.dim(2)]);
         let probs = logits_to_probs(&first_logits, &history_indices, None, sampling, 0)?;
-        let mut current_idx = rng.sample_1d(&probs.reshape(&[probs.dim(1)]))?;
-        let mut current_tok = vocab.to_target(current_idx);
+        let mut pending_idx = rng.sample_1d_async(&probs.reshape(&[probs.dim(1)]));
+        ops::async_eval([&pending_idx]);
         let mut new_tokens = 0usize;
 
+        let penalty_active = sampling.window > 0 && (sampling.penalty - 1.0).abs() >= 1e-7;
         loop {
-            if let Some(stopped) = self.commit_batch(
-                &[current_tok],
-                &[current_idx],
-                ids,
-                &mut history_indices,
-                sampling.window,
-                text_marker,
-                stop_ids,
-                &mut new_tokens,
-                on_commit,
-            )? {
-                return Ok(StageSampleOutput {
-                    new_tokens,
-                    stopped_on: stopped,
-                });
+            if !penalty_active {
+                let next_tok_gpu = vocab.to_target_gpu(&pending_idx).reshape(&[1, 1]);
+                let next_pending = if new_tokens + 1 < remaining {
+                    let next_logits = self
+                        .model
+                        .forward_with_cache(
+                            &next_tok_gpu,
+                            None,
+                            Some(&mut kv_cache),
+                            Some(&mut mamba_cache),
+                        )?
+                        .reshape(&[1, -1]);
+                    let next_probs = logits_to_probs(&next_logits, &[], None, sampling, 0)?;
+                    let ni = rng.sample_1d_async(&next_probs.reshape(&[next_probs.dim(1)]));
+                    ops::async_eval([&ni]);
+                    Some(ni)
+                } else {
+                    None
+                };
+
+                pending_idx.eval();
+                let current_idx = pending_idx.item::<i32>();
+                let current_tok = vocab.to_target(current_idx);
+                if let Some(stopped) = self.commit_batch(
+                    &[current_tok],
+                    &[current_idx],
+                    ids,
+                    &mut history_indices,
+                    sampling.window,
+                    text_marker,
+                    stop_ids,
+                    &mut new_tokens,
+                    on_commit,
+                )? {
+                    return Ok(StageSampleOutput {
+                        new_tokens,
+                        stopped_on: stopped,
+                    });
+                }
+                if new_tokens >= remaining {
+                    return Ok(StageSampleOutput {
+                        new_tokens,
+                        stopped_on: None,
+                    });
+                }
+                let Some(ni) = next_pending else {
+                    return Ok(StageSampleOutput {
+                        new_tokens,
+                        stopped_on: None,
+                    });
+                };
+                pending_idx = ni;
+            } else {
+                // Overlap GPU `forward_with_cache` on `pending_idx` with reading
+                // `current_idx`, then apply repetition penalty using updated history.
+                let next_tok_gpu = vocab.to_target_gpu(&pending_idx).reshape(&[1, 1]);
+                let next_logits_opt = if new_tokens + 1 < remaining {
+                    let nl = self
+                        .model
+                        .forward_with_cache(
+                            &next_tok_gpu,
+                            None,
+                            Some(&mut kv_cache),
+                            Some(&mut mamba_cache),
+                        )?
+                        .reshape(&[1, -1]);
+                    ops::async_eval([&nl]);
+                    Some(nl)
+                } else {
+                    None
+                };
+
+                pending_idx.eval();
+                let current_idx = pending_idx.item::<i32>();
+                let current_tok = vocab.to_target(current_idx);
+                if let Some(stopped) = self.commit_batch(
+                    &[current_tok],
+                    &[current_idx],
+                    ids,
+                    &mut history_indices,
+                    sampling.window,
+                    text_marker,
+                    stop_ids,
+                    &mut new_tokens,
+                    on_commit,
+                )? {
+                    return Ok(StageSampleOutput {
+                        new_tokens,
+                        stopped_on: stopped,
+                    });
+                }
+                if new_tokens >= remaining {
+                    return Ok(StageSampleOutput {
+                        new_tokens,
+                        stopped_on: None,
+                    });
+                }
+                let Some(next_logits) = next_logits_opt else {
+                    return Ok(StageSampleOutput {
+                        new_tokens,
+                        stopped_on: None,
+                    });
+                };
+                let next_probs =
+                    logits_to_probs(&next_logits, &history_indices, None, sampling, 0)?;
+                let ni = rng.sample_1d_async(&next_probs.reshape(&[next_probs.dim(1)]));
+                ops::async_eval([&ni]);
+                pending_idx = ni;
             }
-            if new_tokens >= remaining {
-                return Ok(StageSampleOutput {
-                    new_tokens,
-                    stopped_on: None,
-                });
-            }
-            let step_arr = Array::from_i32_slice_shaped(&[current_tok], &[1, 1]);
-            let logits = self
-                .model
-                .forward_with_cache(&step_arr, None, Some(&mut kv_cache), Some(&mut mamba_cache))?
-                .reshape(&[1, -1]);
-            let probs = logits_to_probs(&logits, &history_indices, None, sampling, 0)?;
-            current_idx = rng.sample_1d(&probs.reshape(&[probs.dim(1)]))?;
-            current_tok = vocab.to_target(current_idx);
         }
     }
 

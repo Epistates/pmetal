@@ -240,6 +240,42 @@ impl JobHub {
         &self.shared.supervisor
     }
 
+    /// Ports currently owned by active `JobHub`-managed `pmetal serve` instances.
+    pub fn active_serve_ports(&self) -> Vec<u16> {
+        let meta = locked(&self.shared.meta);
+        let mut ports = Vec::new();
+        for (id, m) in meta.iter() {
+            if m.kind != "serve" {
+                continue;
+            }
+            let active = self
+                .shared
+                .supervisor
+                .summary(id)
+                .is_ok_and(|s| s.status.is_active());
+            if !active {
+                continue;
+            }
+            if let Some(url) = m.serve_url.as_deref()
+                && let Some(port) = url
+                    .rsplit(':')
+                    .next()
+                    .and_then(|s| s.split('/').next())
+                    .and_then(|s| s.parse::<u16>().ok())
+                && !ports.contains(&port)
+            {
+                ports.push(port);
+            }
+            if let Some(port_str) = m.exclusive.as_deref().and_then(|e| e.strip_prefix("port:"))
+                && let Ok(port) = port_str.parse::<u16>()
+                && !ports.contains(&port)
+            {
+                ports.push(port);
+            }
+        }
+        ports
+    }
+
     /// Start `kind` from the text entered in its form. `token` is given to the
     /// job as `HF_TOKEN`.
     pub fn start(
@@ -269,15 +305,12 @@ impl JobHub {
         if matches!(kind, "speak" | "transcribe")
             && values.get("epichord").is_some_and(|v| v == "true")
         {
-            let supported = std::process::Command::new(binary)
-                .args([kind, "--help"])
-                .output()
-                .is_ok_and(|out| {
-                    out.status.success()
-                        && String::from_utf8_lossy(&out.stdout)
-                            .split_whitespace()
-                            .any(|arg| arg == "--epichord")
-                });
+            let supported = crate::state::run_probe_with_timeout(
+                binary,
+                &[kind, "--help"],
+                Duration::from_secs(5),
+            )
+            .is_some_and(|out| out.split_whitespace().any(|arg| arg == "--epichord"));
             if !supported {
                 return Err(StartError::Message(AppError::new(format!(
                     "{} does not advertise {kind} --epichord. Disable Use Epichord or set PMETAL_BIN to an updated CLI and restart.",

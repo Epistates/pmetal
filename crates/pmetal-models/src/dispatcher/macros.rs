@@ -99,19 +99,36 @@ macro_rules! simple_new {
 /// `$new` accepts any callable returning `Result<Model, Exception>` — most
 /// architectures pass `TypeName::new`; Qwen3 passes `Qwen3ForCausalLM::new_for_loading`.
 macro_rules! simple_load {
-    ($config_ty:ty, $new:expr, $content:expr, $model_dir:expr, $variant:ident, $options:expr) => {{
+    ($config_ty:ty, $new:expr, $content:expr, $model_dir:expr, $variant:ident, $options:expr, $report_slot:expr) => {{
         let config: $config_ty =
             json5::from_str($content).map_err(|e| Exception::custom(e.to_string()))?;
         let mut model = ($new)(config)?;
-        load_generic_weights_with(
-            &mut model,
-            $model_dir,
-            &ModelArchitecture::$variant
-                .load_policy()
-                .keeping_quantized($options.keep_quantized),
-        )
-        .map_err(|e| Exception::custom(e.to_string()))?;
-        eval_module_parameters_batched(&model)?;
-        Ok(Self::$variant(model))
+        let policy = ModelArchitecture::$variant
+            .load_policy()
+            .keeping_quantized($options.keep_quantized);
+        if $options.isq.is_active() {
+            let mut probe = Self::$variant(model);
+            let output_path = probe.output_projection_path();
+            let report = match &mut probe {
+                Self::$variant(inner) => crate::loader::load_generic_weights_streaming_isq(
+                    inner,
+                    $model_dir,
+                    &policy,
+                    $options.isq,
+                    $options.isq_working_set_bytes,
+                    output_path,
+                )
+                .map_err(|e| Exception::custom(e.to_string()))?,
+                _ => unreachable!(),
+            };
+            $report_slot = report;
+            eval_module_parameters_batched(&probe)?;
+            Ok(probe)
+        } else {
+            load_generic_weights_with(&mut model, $model_dir, &policy)
+                .map_err(|e| Exception::custom(e.to_string()))?;
+            eval_module_parameters_batched(&model)?;
+            Ok(Self::$variant(model))
+        }
     }};
 }

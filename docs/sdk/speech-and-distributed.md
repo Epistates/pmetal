@@ -4,7 +4,7 @@ Programmatic text-to-speech, speech-to-text, forced alignment, speech fine-tunin
 
 ## 1. Speech Synthesis, Transcription & Fine-Tuning (`pmetal-speech`)
 
-`pmetal-speech` runs Qwen3-TTS, Qwen3-ASR, and Qwen3-ForcedAligner natively on Apple Silicon, backed by the causal 12 Hz speech codec and AudioToolbox decoder in `pmetal-vocoder`.
+`pmetal-speech` runs **Qwen3-TTS**, **Kokoro-82M** (`KokoroTts`), **Qwen3-ASR** (with **Qwen3-ForcedAligner**), **OpenAI Whisper** (`WhisperAsr`), **Cohere Transcribe 2.0** (`CohereAsr`), **Fish Audio Realtime1-Mini-Thinker** (`FishOmniThinker`), and **Qwen3-Omni** (`Qwen3OmniPipeline`: `OmniThinker`, `OmniTalker`, `Code2WavBackend`) natively on Apple Silicon, backed by `pmetal-vocoder`'s 12 Hz codec, fused Metal ISTFT, and AudioToolbox decoder.
 
 ### Streaming Text-to-Speech (CustomVoice, VoiceDesign, and Voice Cloning)
 
@@ -91,15 +91,16 @@ fn inspect_rdma() {
 }
 ```
 
-### Ranked Placement Planning & Disaggregated Prefill/Decode
+### Ranked Placement Planning, Tensor Parallelism & Hybrid PP+TP
 
 - **`pmetal_distributed::shard_plan`**: Plans memory- and bandwidth-weighted heterogeneous layer placements across mixed Apple Silicon Macs (`LocalMetal`, `MlxJacclRdma`, `HybridJacclPp`, `MlxRing`, `DisaggregatedPd`, and zero-copy `SsdStreamed`).
+- **`pmetal_distributed::tensor_parallel::plan::build_plan` & `pmetal::distributed_stage`**: Generates shard plans (incl. DeepSeekV4, KimiLinear `plan_kda`, Mistral4) applied via `DynamicModel::apply_sharding_plan`, and executes real layer-sharded pipeline-parallel and hybrid JACCL-TP inference (`HybridJacclPpOrchestrator`, `DynamicModelStageExecutor`, `DtypeTag::Uint32`, backing `pmetal cluster infer`).
 - **`pmetal_distributed::disaggregated`**: Streams KV-cache layer chunks and recurrent Mamba/GDN states over TCP between prefill and decode workers (`DisaggregatedPrefillServer`, `DisaggregatedDecodeClient`, `KvWireCodec::Raw` or `KvWireCodec::SymmetricInt8 { group_size }`).
-- **`pmetal_distributed::election` & `namespace`**: Session-epoch leader election with macOS sleep/wake holdback and wire-schema / ABI compatibility validation across cluster peers.
+- **`pmetal_distributed::election` & `namespace`**: Session-epoch leader election with macOS sleep/wake holdback, Noise/AEAD auth (`cluster keygen` / `init` / `join`), and wire-schema / ABI compatibility validation across cluster peers.
 
 ## 3. Programmatic Model Merging & LoRA Fusing (`pmetal-merge`)
 
-`pmetal-merge` supports 18 merging strategies (Linear, SLERP, TIES, DARE-TIES, DARE-Linear, DELLA, DELLA-Linear, Task Arithmetic, Breadcrumbs, Model Stock, Consensus, Multi-SLERP, Nearswap, Passthrough, RAM, RAM+, and more) with tensor-by-tensor memory-mapped streaming:
+`pmetal-merge` supports **19 merging strategies** (17 CLI/spec + library/YAML-only `Fisher` and `RegMean`, including `breadcrumbs_ties`) with tensor-by-tensor memory-mapped streaming and Hungarian MoE expert alignment (`pmetal_merge::moe_align::align_experts`):
 
 ```rust,no_run
 use pmetal_merge::{MergeConfig, MergeMethodConfig, MergeParameters, ModelConfig, run_merge};

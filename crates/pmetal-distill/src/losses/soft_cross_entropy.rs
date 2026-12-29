@@ -63,9 +63,16 @@ impl DistillLoss for SoftCrossEntropyLoss {
             self.sparse_top_k,
         )?;
         let teacher_probs = teacher_log_probs.exp();
+        let zero = Array::from_f32(0.0);
+        // Guard `0 * (-inf) = NaN` for masked/out-of-range tokens where teacher_probs == 0.
+        let safe_student_lp = pmetal_runtime::compat::ops::where_fn(
+            &teacher_probs.greater(&zero),
+            &student_log_probs,
+            &zero,
+        );
 
         let ce_per_token = teacher_probs
-            .multiply(&student_log_probs)
+            .multiply(&safe_student_lp)
             .sum_axes(&[-1], false)
             .negative();
 

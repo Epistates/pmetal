@@ -21,7 +21,6 @@ mod generation_stream_threads;
 mod gradient_checkpointing;
 mod logit_row_stats;
 mod metal_kernel;
-#[cfg(feature = "native-models")]
 mod moe_prefill_bench;
 mod multi_axis_shape_ops;
 mod random_sampling;

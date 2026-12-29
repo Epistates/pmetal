@@ -7,7 +7,8 @@ use crate::loader::{Exemption, LoadPolicy, ParamSnapshot, load_generic_weights_w
 use pmetal_runtime::compat::{Array, Exception, ModuleParametersExt, VisitLinears};
 
 use super::config::{
-    parse_gemma_config, qwen_vl_text_key, resolve_architecture, unwrap_text_config,
+    parse_gemma_config, parse_mistral_config, qwen_vl_text_key, resolve_architecture,
+    unwrap_text_config,
 };
 use super::{DynamicModel, ModelArchitecture};
 
@@ -41,6 +42,8 @@ pub struct DynamicModelLoadOptions {
     /// Optional in-situ quantization mode applied after loading weights
     /// (`off`, `q4`, `q6`, `q8`, `mxfp4`, `nvfp4`, `dynamic-q4`, `dynamic-q8`, `auto`).
     pub isq: crate::isq::IsqMode,
+    /// Optional explicit working-set budget in bytes for `IsqMode::Auto`.
+    pub isq_working_set_bytes: Option<u64>,
 }
 
 pub(super) fn eval_module_parameters_batched(
@@ -106,24 +109,44 @@ pub(super) fn load_qwen_dense_or_vl<M>(
     model_dir: &Path,
     options: &DynamicModelLoadOptions,
     has_vision: bool,
-) -> Result<(), Exception>
+    output_projection_path: Option<String>,
+) -> Result<Option<crate::isq::IsqReport>, Exception>
 where
     M: ModuleParametersExt + pmetal_runtime::compat::VisitLinears,
 {
     let mut policy = arch.load_policy().keeping_quantized(options.keep_quantized);
     if !has_vision {
-        return load_generic_weights_with(model, model_dir, &policy)
+        if options.isq.is_active() {
+            return crate::loader::load_generic_weights_streaming_isq(
+                model,
+                model_dir,
+                &policy,
+                options.isq,
+                options.isq_working_set_bytes,
+                output_projection_path,
+            )
             .map_err(|e| Exception::custom(e.to_string()));
+        }
+        load_generic_weights_with(model, model_dir, &policy)
+            .map_err(|e| Exception::custom(e.to_string()))?;
+        return Ok(None);
     }
     for pat in [
         "visual.*",
         "model.visual.*",
         "vision_tower.*",
         "model.vision_tower.*",
+        "thinker.visual.*",
+        "thinker.audio_tower.*",
+        "audio_tower.*",
+        "model.audio_tower.*",
+        "talker.*",
+        "code2wav.*",
+        "token2wav.*",
     ] {
         policy.unused_tensors.push(Exemption::new(
             pat,
-            "vision tower tensors are loaded separately by Qwen3_5Vision",
+            "vision/audio/talker tower tensors are loaded separately from the text decoder",
         ));
     }
     crate::loader::load_prepared(model, model_dir, &policy, |weights, packed| {
@@ -133,7 +156,8 @@ where
             .filter_map(|(k, v)| qwen_vl_text_key(&k).map(|nk| (nk, v)))
             .collect())
     })
-    .map_err(|e| Exception::custom(e.to_string()))
+    .map_err(|e| Exception::custom(e.to_string()))?;
+    Ok(None)
 }
 
 pub(super) fn load_with_stacked_experts_filtered<M: ModuleParametersExt + VisitLinears>(
@@ -265,14 +289,9 @@ impl DynamicModel {
             ModelArchitecture::Gemma => Ok(Self::Gemma(GemmaForCausalLM::new(
                 parse_gemma_config(config_content)?,
             )?)),
-            ModelArchitecture::Mistral => {
-                simple_new!(
-                    MistralConfig,
-                    MistralForCausalLM::new,
-                    config_content,
-                    Mistral
-                )
-            }
+            ModelArchitecture::Mistral => Ok(Self::Mistral(MistralForCausalLM::new(
+                parse_mistral_config(config_content)?,
+            )?)),
             ModelArchitecture::Phi => {
                 simple_new!(PhiConfig, PhiForCausalLM::new, config_content, Phi)
             }
@@ -395,6 +414,15 @@ impl DynamicModel {
                 let effective = unwrap_text_config(config_content)?;
                 simple_new!(Step5Config, Step5ForCausalLM::new, &effective, Step5)
             }
+            ModelArchitecture::DeepSeekV4 => Ok(Self::DeepSeekV4(DeepSeekV4ForCausalLM::new(
+                DeepSeekV4Config::from_config_json(config_content)?,
+            )?)),
+            ModelArchitecture::KimiLinear => Ok(Self::KimiLinear(KimiLinearForCausalLM::new(
+                KimiLinearConfig::from_config_json(config_content)?,
+            )?)),
+            ModelArchitecture::Mistral4 => Ok(Self::Mistral4(Mistral4ForCausalLM::new(
+                Mistral4Config::from_config_json(config_content)?,
+            )?)),
         }
     }
 

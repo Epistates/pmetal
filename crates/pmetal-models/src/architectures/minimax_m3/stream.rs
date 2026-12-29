@@ -119,15 +119,19 @@ pub(super) fn resident(dir: &Path) -> Result<HashMap<String, Array>> {
             .iter()
             .map(|&x| i32::try_from(x))
             .collect::<Result<Vec<_>, _>>()?;
-        let last = shape
-            .last_mut()
-            .context("expected non-scalar resident tensor")?;
-        *last = last
-            .checked_mul(unit as i32)
-            .context("tensor byte width overflow")?;
         let mut bytes = vec![0; s.size];
         s.read(&pool, &mut bytes)?;
-        let value = Array::from_u8_slice(&bytes, &shape).view(ty);
+        let value = if let Some(last) = shape.last_mut() {
+            *last = last
+                .checked_mul(unit as i32)
+                .context("tensor byte width overflow")?;
+            Array::from_u8_slice(&bytes, &shape).view(ty)
+        } else {
+            // 0-D scalar tensor: reinterpret `unit` bytes and squeeze back to rank-0.
+            Array::from_u8_slice(&bytes, &[unit as i32])
+                .view(ty)
+                .reshape(&[])
+        };
         tensors.insert(key, value);
     }
     Ok(tensors)
@@ -293,6 +297,67 @@ impl ExpertStream {
         ))
     }
 
+    /// Validate that `slots` has distinct slot indices and compute checked offsets.
+    fn validate_slots(&self, slots: &[(usize, usize)]) -> std::io::Result<()> {
+        let mut seen = Vec::with_capacity(slots.len());
+        for &(slot, _) in slots {
+            let start = slot.checked_mul(self.size).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("slot index {slot} overflows record size {}", self.size),
+                )
+            })?;
+            start.checked_add(self.size).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("slot range for slot {slot} overflows usize"),
+                )
+            })?;
+            seen.push(slot);
+        }
+        seen.sort_unstable();
+        for pair in seen.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("overlapping duplicate expert slot {}", pair[0]),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Bounds-checked safe wrapper around [`Self::read_slots`].
+    #[allow(dead_code, unsafe_code)]
+    pub(crate) fn read_slots_checked(
+        &self,
+        layer: usize,
+        slots: &[(usize, usize)],
+        dst: &mut [u8],
+    ) -> std::io::Result<()> {
+        self.validate_slots(slots)?;
+        for &(slot, _) in slots {
+            let end = slot
+                .checked_mul(self.size)
+                .and_then(|start| start.checked_add(self.size))
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "slot offset overflow")
+                })?;
+            if end > dst.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "slot {slot} end {end} exceeds destination buffer {}",
+                        dst.len()
+                    ),
+                ));
+            }
+        }
+        // SAFETY: validate_slots proved distinct slots and the loop above proved every
+        // [slot*size, (slot+1)*size) lies within `dst`.
+        unsafe { self.read_slots(layer, slots, dst.as_mut_ptr()) }
+    }
+
     /// # Safety
     /// Each slot must refer to a distinct, writable record in dst until return.
     #[allow(unsafe_code)]
@@ -302,13 +367,16 @@ impl ExpertStream {
         slots: &[(usize, usize)],
         dst: *mut u8,
     ) -> std::io::Result<()> {
+        self.validate_slots(slots)?;
         let mut requests = Vec::with_capacity(6 * slots.len());
         for &(slot, id) in slots {
             let projections = self
                 .records
                 .get(&(layer, id))
                 .ok_or_else(|| std::io::Error::other(format!("unknown expert {layer}/{id}")))?;
-            let mut pos = slot * self.size;
+            let mut pos = slot.checked_mul(self.size).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "slot offset overflow")
+            })?;
             for p in projections {
                 for span in [&p.weight, &p.scales] {
                     requests.push(span.request(dst.wrapping_add(pos)));
@@ -449,11 +517,25 @@ mod tests {
         let path = dir.join("model.safetensors");
         let file = File::options().write(true).open(path).unwrap();
         file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        let err = format!("{:#}", ExpertStream::open(dir, &cfg).unwrap_err());
         assert!(
-            ExpertStream::open(dir, &cfg)
-                .unwrap_err()
-                .to_string()
-                .contains("truncated")
+            err.contains("truncated") || err.contains("payload length does not match header"),
+            "unexpected truncation error: {err}"
         );
+    }
+
+    #[test]
+    fn read_slots_checked_rejects_overlap_and_short_buffer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let cfg = fixture(dir, 2.);
+        let (src, layout) = ExpertStream::open(dir, &cfg).unwrap();
+        let mut buf = vec![0u8; 2 * layout.expert_size];
+        let dup_err = src
+            .read_slots_checked(1, &[(0, 1), (0, 2)], &mut buf)
+            .unwrap_err();
+        assert!(dup_err.to_string().contains("overlapping"));
+        let oob_err = src.read_slots_checked(1, &[(2, 1)], &mut buf).unwrap_err();
+        assert!(oob_err.to_string().contains("exceeds"));
     }
 }

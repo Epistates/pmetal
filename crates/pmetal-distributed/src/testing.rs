@@ -67,18 +67,8 @@ pub(crate) async fn tcp_link_pair(security: LinkSecurity) -> (Link, Link) {
         world_size: 2,
         digest: [7; 32],
     };
-    let dial = LinkParams {
-        security: security.clone(),
-        channel: Channel::Ring,
-        membership: membership(0),
-        peer_rank: 1,
-    };
-    let accept = LinkParams {
-        security,
-        channel: Channel::Ring,
-        membership: membership(1),
-        peer_rank: 0,
-    };
+    let dial = LinkParams::new(security.clone(), Channel::Ring, membership(0), 1);
+    let accept = LinkParams::new(security, Channel::Ring, membership(1), 0);
     let accepting = tokio::spawn(async move {
         accept_authenticated(&listener, &accept)
             .await

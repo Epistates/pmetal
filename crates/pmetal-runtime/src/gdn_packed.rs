@@ -59,7 +59,7 @@ const SOURCE: &str = r#"
     for (uint i = 0; i < 32; ++i) next_state[base+i] = mem[i];
 "#;
 
-pub(crate) fn prefill(
+pub fn prefill(
     q: &InlineArray,
     k: &InlineArray,
     v: &InlineArray,
@@ -89,6 +89,17 @@ pub(crate) fn prefill(
     {
         return Err(RuntimeError::CxxException(
             "invalid packed GDN geometry or state precision".into(),
+        ));
+    }
+    if q.is_tracer()
+        || k.is_tracer()
+        || v.is_tracer()
+        || g.is_tracer()
+        || beta.is_tracer()
+        || state.is_tracer()
+    {
+        return Err(RuntimeError::CxxException(
+            "packed GDN Metal kernel does not support autograd tracers".into(),
         ));
     }
     static KERNEL: OnceLock<MetalKernel> = OnceLock::new();

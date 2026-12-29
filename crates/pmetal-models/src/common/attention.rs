@@ -367,7 +367,7 @@ pub fn rotate_qk_with_mrope(
     interleaved: bool,
 ) -> (Array, Array) {
     if let Some(pos) = positions.filter(|p| p.ndim() == 2 && p.dim(0) == 3) {
-        let tables = pmetal_runtime::qwen3_native::mrope::MropeTables::new_with_layout(
+        let tables = pmetal_native_models::qwen3_native::mrope::MropeTables::new_with_layout(
             pos,
             rotary,
             section,

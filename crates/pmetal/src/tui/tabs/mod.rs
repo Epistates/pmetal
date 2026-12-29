@@ -22,7 +22,7 @@ pub use datasets::{DatasetEntry, DatasetPeek, DatasetsTab};
 #[cfg(test)]
 pub use datasets::{DatasetSource, Readiness as DatasetReadiness};
 pub use device::{DeviceInfo, DeviceTab, read_memory_in_use};
-pub use inference::{InferenceFocus, InferenceTab};
+pub use inference::{ChatMessage, ChatRole, InferenceFocus, InferenceTab};
 pub use jobs::{JobEntry, JobsTab, Selection as JobSelection, history_roots, scan_history};
 pub use models::{
     ModelEntry, ModelSource, ModelsTab, fit_style, is_lora_adapter, query_device_spec,
@@ -343,6 +343,48 @@ impl Tab {
             self,
             Tab::Dashboard | Tab::Device | Tab::Models | Tab::Datasets | Tab::Inference | Tab::Jobs
         )
+    }
+
+    /// Cargo feature required by this tab's command when disabled in the
+    /// current build, or `None` if available.
+    pub fn feature_requirement(self) -> Option<&'static str> {
+        match self {
+            Tab::Training
+            | Tab::EmbedTrain
+            | Tab::Pretrain
+            | Tab::Distillation
+            | Tab::Rlkd
+            | Tab::Grpo
+            | Tab::Preference
+            | Tab::TrainMtp
+            | Tab::TrainDraft
+            | Tab::TrainDiffusion
+            | Tab::Bench
+            | Tab::Eval
+                if !cfg!(feature = "trainer") =>
+            {
+                Some("trainer")
+            }
+            Tab::TrainTts | Tab::TrainAsr
+                if !cfg!(all(feature = "speech", feature = "trainer")) =>
+            {
+                Some("speech,trainer")
+            }
+            Tab::Serve if !cfg!(feature = "serve") => Some("serve"),
+            Tab::Speak | Tab::Transcribe if !cfg!(feature = "speech") => Some("speech"),
+            Tab::Image | Tab::Upscale if !cfg!(feature = "image") => Some("image"),
+            Tab::Compose if !cfg!(feature = "music") => Some("music"),
+            Tab::Video if !cfg!(feature = "video") => Some("video"),
+            Tab::Vocode if !cfg!(feature = "vocoder") => Some("vocoder"),
+            Tab::Fuse if !cfg!(feature = "lora") => Some("lora"),
+            Tab::Merge if !cfg!(feature = "merge") => Some("merge"),
+            _ => None,
+        }
+    }
+
+    /// Whether this tab's backing command is compiled into this binary.
+    pub fn is_available(self) -> bool {
+        self.feature_requirement().is_none()
     }
 }
 

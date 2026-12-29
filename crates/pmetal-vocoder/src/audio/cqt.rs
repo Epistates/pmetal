@@ -163,7 +163,7 @@ impl Cqt {
     /// an im2col buffer thousands of times the signal's size (gigabytes for a
     /// third of a second of audio), while the gathered frames are only
     /// `fft_len / hop` times the signal.
-    fn octave(&self, x: &Array, hop: i32) -> Array {
+    fn octave(&self, x: &Array, hop: i32) -> Result<Array> {
         let (batch, samples) = (x.dim(0), x.dim(1));
         let (pad, n) = (self.fft_len / 2, self.fft_len);
         let padded = ops::pad(
@@ -173,11 +173,8 @@ impl Cqt {
             None,
         );
         let frames = (samples + 2 * pad - n) / hop + 1;
-        let index: Vec<i32> = (0..frames)
-            .flat_map(|f| (0..n).map(move |j| f * hop + j))
-            .collect();
-        let index = Array::from_i32_slice_shaped(&index, &[frames, n]);
-        padded.take_axis(&index, 1).matmul(&self.kernel_matrix)
+        let framed = crate::audio::frame_signal(&padded, n, hop, frames)?;
+        Ok(framed.matmul(&self.kernel_matrix))
     }
 
     /// The complex CQT of `signal` (`[batch, samples]` or `[samples]`) as
@@ -216,7 +213,7 @@ impl Cqt {
             o.reshape(&[batch, frames, 2, self.n_filters])
                 .transpose_axes(&[0, 1, 3, 2])
         };
-        let mut octaves = vec![to_bins(self.octave(&x, hop))];
+        let mut octaves = vec![to_bins(self.octave(&x, hop)?)];
         for _ in 1..self.n_octaves {
             hop /= 2;
             if hop < 1 {
@@ -225,7 +222,7 @@ impl Cqt {
                 ));
             }
             x = self.decimate(&x, &self.lowpass, 2);
-            octaves.push(to_bins(self.octave(&x, hop)));
+            octaves.push(to_bins(self.octave(&x, hop)?));
         }
         let frames = octaves[0].dim(1);
         if octaves.iter().any(|o| o.dim(1) != frames) {

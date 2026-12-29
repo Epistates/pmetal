@@ -65,12 +65,19 @@ impl std::fmt::Display for GgufVersion {
     }
 }
 
-/// Maximum allowed string length in GGUF metadata (1 GiB).
+/// Maximum allowed string length in GGUF metadata (64 MiB).
 ///
 /// A string is additionally limited to the bytes left in the file, so this
-/// only bounds what a *valid* but enormous file may carry (a full tokenizer
-/// JSON runs to tens of megabytes).
-pub const MAX_STRING_LENGTH: usize = 1 << 30;
+/// bounds what a *valid* file may carry (even large tokenizer JSONs fit
+/// comfortably within 64 MiB).
+pub const MAX_STRING_LENGTH: usize = 64 * 1024 * 1024;
+
+/// Maximum decoded in-memory size of all metadata entries combined (256 MiB).
+///
+/// Because each element of a decoded `MetadataValue::Array` occupies
+/// `size_of::<MetadataValue>()` bytes (32 bytes on 64-bit targets), a dense
+/// array of 1-byte scalars would otherwise amplify memory usage by 32×.
+pub const MAX_METADATA_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum allowed array length in GGUF metadata (16 million elements).
 ///
@@ -196,6 +203,14 @@ pub enum GgufReadError {
     ArrayNestingTooDeep {
         /// Maximum allowed nesting depth.
         max: u8,
+    },
+    /// Decoded metadata memory exceeded the safety budget.
+    #[error("Decoded GGUF metadata memory ({used} bytes) exceeds maximum of {max} bytes")]
+    MetadataTooLarge {
+        /// Bytes that would be required.
+        used: usize,
+        /// Maximum allowed bytes.
+        max: usize,
     },
     /// Integer overflow in size calculation.
     #[error("Integer overflow in tensor size calculation")]
@@ -513,11 +528,13 @@ fn parse_header<R: Read>(
         reader.remaining,
     )?;
 
+    let mut metadata_budget = MetadataBudget::new(MAX_METADATA_MEMORY_BYTES);
     let mut metadata = HashMap::with_capacity(metadata_kv_count as usize);
     for _ in 0..metadata_kv_count {
-        let key = read_string(reader, version)?;
+        let key = read_string_budgeted(reader, version, &mut metadata_budget)?;
+        metadata_budget.charge(std::mem::size_of::<MetadataValue>())?;
         let value_type = reader.read_u32::<LittleEndian>()?;
-        let value = read_value(reader, value_type, version, 0)?;
+        let value = read_value(reader, value_type, version, 0, &mut metadata_budget)?;
         if metadata.insert(key.clone(), value).is_some() {
             return Err(GgufReadError::DuplicateMetadataKey(key));
         }
@@ -710,6 +727,37 @@ fn validate_tensor_shape(info: &TensorInfo) -> Result<(), GgufReadError> {
     Ok(())
 }
 
+/// Tracks decoded heap bytes allocated for GGUF metadata so compact arrays of
+/// 1-byte scalars cannot trigger 32× `MetadataValue` memory amplification.
+struct MetadataBudget {
+    used: usize,
+    max: usize,
+}
+
+impl MetadataBudget {
+    fn new(max: usize) -> Self {
+        Self { used: 0, max }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), GgufReadError> {
+        let next = self
+            .used
+            .checked_add(bytes)
+            .ok_or(GgufReadError::MetadataTooLarge {
+                used: usize::MAX,
+                max: self.max,
+            })?;
+        if next > self.max {
+            return Err(GgufReadError::MetadataTooLarge {
+                used: next,
+                max: self.max,
+            });
+        }
+        self.used = next;
+        Ok(())
+    }
+}
+
 /// Read a GGUF string, limited by the bytes left in the file.
 fn read_string<R: Read>(
     reader: &mut Bounded<'_, R>,
@@ -740,6 +788,16 @@ fn read_string<R: Read>(
     String::from_utf8(bytes).map_err(|_| GgufReadError::InvalidUtf8)
 }
 
+fn read_string_budgeted<R: Read>(
+    reader: &mut Bounded<'_, R>,
+    version: GgufVersion,
+    budget: &mut MetadataBudget,
+) -> Result<String, GgufReadError> {
+    let s = read_string(reader, version)?;
+    budget.charge(s.len())?;
+    Ok(s)
+}
+
 /// The fewest bytes one element of a metadata type occupies in the file, used
 /// to bound an array's length by what the file has left.
 fn min_encoded_size(value_type: u32, version: GgufVersion) -> Result<u64, GgufReadError> {
@@ -756,7 +814,7 @@ fn min_encoded_size(value_type: u32, version: GgufVersion) -> Result<u64, GgufRe
     })
 }
 
-/// Read a metadata value with size validation.
+/// Read a metadata value with size and decoded-memory validation.
 ///
 /// `depth` tracks the current array nesting depth and must be `0` at the
 /// top level. Returns [`GgufReadError::ArrayNestingTooDeep`] if the depth
@@ -766,6 +824,7 @@ fn read_value<R: Read>(
     value_type: u32,
     version: GgufVersion,
     depth: u8,
+    budget: &mut MetadataBudget,
 ) -> Result<MetadataValue, GgufReadError> {
     let value = match value_type {
         0 => MetadataValue::Uint8(reader.read_u8()?),
@@ -781,7 +840,7 @@ fn read_value<R: Read>(
             // The spec defines a bool as 0 or 1.
             _ => return Err(GgufReadError::InvalidValueType(7)),
         },
-        8 => MetadataValue::String(read_string(reader, version)?),
+        8 => MetadataValue::String(read_string_budgeted(reader, version, budget)?),
         9 => {
             if depth >= MAX_ARRAY_DEPTH {
                 return Err(GgufReadError::ArrayNestingTooDeep {
@@ -802,10 +861,17 @@ fn read_value<R: Read>(
                 });
             }
             check_fits("array length", len, min_size, reader.remaining)?;
+            let elem_bytes = (len as usize)
+                .checked_mul(std::mem::size_of::<MetadataValue>())
+                .ok_or(GgufReadError::MetadataTooLarge {
+                    used: usize::MAX,
+                    max: budget.max,
+                })?;
+            budget.charge(elem_bytes)?;
 
             let mut elements = Vec::with_capacity(len as usize);
             for _ in 0..len {
-                elements.push(read_value(reader, elem_type, version, depth + 1)?);
+                elements.push(read_value(reader, elem_type, version, depth + 1, budget)?);
             }
             MetadataValue::Array(elements)
         }
@@ -982,6 +1048,30 @@ mod tests {
             read(bytes).unwrap_err(),
             GgufReadError::ArrayNestingTooDeep { .. }
         ));
+    }
+
+    #[test]
+    fn metadata_budget_blocks_u8_array_amplification() {
+        let mut bytes = Vec::new();
+        // `value_type == 9` is already parsed by caller; payload begins with elem_type and len.
+        bytes.write_u32::<LittleEndian>(0).unwrap(); // of u8 (1 byte each)
+        bytes.write_u64::<LittleEndian>(64).unwrap();
+        bytes.resize(bytes.len() + 64, 7);
+        let mut cursor = Cursor::new(bytes.as_slice());
+        let mut bounded = Bounded {
+            inner: &mut cursor,
+            remaining: bytes.len() as u64,
+        };
+        let mut budget = MetadataBudget::new(1024);
+        assert!(matches!(
+            read_value(&mut bounded, 9, GgufVersion::V3, 0, &mut budget),
+            Err(GgufReadError::MetadataTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn string_cap_is_64_mib() {
+        assert_eq!(MAX_STRING_LENGTH, 64 * 1024 * 1024);
     }
 
     #[test]

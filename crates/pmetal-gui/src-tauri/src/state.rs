@@ -4,8 +4,10 @@
 //! with a rule in it (what may be deleted, what a path must be, where the
 //! token goes) can be tested without a window.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use pmetal::core::SecretString;
 use serde::{Deserialize, Serialize};
@@ -129,12 +131,272 @@ impl<T: Clone> CachedScan<T> {
     }
 }
 
+const CLI_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PROBE_OUTPUT_BYTES: usize = 1024 * 1024;
+const TOOL_APPROVAL_TTL: Duration = Duration::from_secs(10 * 60);
+const MAX_PENDING_TOOL_APPROVALS: usize = 256;
+
+#[derive(Debug, Clone)]
+struct PendingToolApproval {
+    tool: String,
+    arguments_key: String,
+    expires_at: Instant,
+}
+
+/// Canonical JSON encoding for stable argument comparison regardless of object key order.
+fn canonical_json_key(value: &serde_json::Value) -> String {
+    fn sort_value(v: &serde_json::Value) -> serde_json::Value {
+        match v {
+            serde_json::Value::Object(map) => {
+                let mut sorted: std::collections::BTreeMap<String, serde_json::Value> =
+                    std::collections::BTreeMap::new();
+                for (k, val) in map {
+                    sorted.insert(k.clone(), sort_value(val));
+                }
+                let mut out = serde_json::Map::with_capacity(sorted.len());
+                for (k, val) in sorted {
+                    out.insert(k, val);
+                }
+                serde_json::Value::Object(out)
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(sort_value).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    serde_json::to_string(&sort_value(value)).unwrap_or_default()
+}
+
+/// Backend-enforced, single-use, expiring approval tokens bound to `(tool, arguments)`.
+/// Ensures compromised or buggy webview JS cannot invoke `run_sandboxed_tool` arbitrarily
+/// or tamper with tool arguments after the model emits a call.
+#[derive(Default)]
+pub struct ToolApprovals {
+    pending: Mutex<HashMap<String, PendingToolApproval>>,
+}
+
+impl ToolApprovals {
+    pub fn issue(&self, tool: &str, arguments: &serde_json::Value) -> String {
+        self.issue_with_ttl(tool, arguments, TOOL_APPROVAL_TTL)
+    }
+
+    pub fn issue_with_ttl(
+        &self,
+        tool: &str,
+        arguments: &serde_json::Value,
+        ttl: Duration,
+    ) -> String {
+        let now = Instant::now();
+        let token = uuid::Uuid::new_v4().to_string();
+        let entry = PendingToolApproval {
+            tool: tool.trim().to_owned(),
+            arguments_key: canonical_json_key(arguments),
+            expires_at: now + ttl,
+        };
+        if let Ok(mut map) = self.pending.lock() {
+            map.retain(|_, v| v.expires_at > now);
+            while map.len() >= MAX_PENDING_TOOL_APPROVALS {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.expires_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            map.insert(token.clone(), entry);
+        }
+        token
+    }
+
+    pub fn consume(
+        &self,
+        token: Option<&str>,
+        tool: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<()> {
+        let token = token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AppError::new("Tool execution requires a valid backend-issued approval token.")
+            })?;
+        let now = Instant::now();
+        let mut map = self
+            .pending
+            .lock()
+            .map_err(|_| AppError::new("Tool approval store is unavailable."))?;
+        map.retain(|_, v| v.expires_at > now);
+        let entry = map.remove(token).ok_or_else(|| {
+            AppError::new("Tool approval token is invalid, expired, or has already been used.")
+        })?;
+        if entry.tool != tool.trim() {
+            return Err(AppError::new(
+                "Tool approval token does not match the requested tool.",
+            ));
+        }
+        if entry.arguments_key != canonical_json_key(arguments) {
+            return Err(AppError::new(
+                "Tool approval token does not match the requested tool arguments.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Run a CLI subprocess probe with a bounded timeout while draining `stdout`
+/// concurrently so output exceeding the OS pipe buffer cannot deadlock.
+pub(crate) fn run_probe_with_timeout(
+    path: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    use std::io::Read;
+
+    let mut child = std::process::Command::new(path)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = MAX_PROBE_OUTPUT_BYTES.saturating_sub(captured.len());
+                    if remaining > 0 {
+                        let take = n.min(remaining);
+                        captured.extend_from_slice(&buf[..take]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        captured
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let status = status?;
+    if !status.success() {
+        return None;
+    }
+    let bytes = reader.join().ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn parse_help_subcommands(help: &str) -> Vec<String> {
+    let mut subs = Vec::new();
+    let mut in_commands = false;
+    for line in help.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Commands:" {
+            in_commands = true;
+            continue;
+        }
+        if in_commands {
+            if trimmed.is_empty() || !line.starts_with(' ') {
+                if trimmed == "Options:" || trimmed == "Arguments:" {
+                    break;
+                }
+                continue;
+            }
+            if let Some(cmd) = trimmed.split_whitespace().next()
+                && cmd != "help"
+                && !subs.iter().any(|existing| existing == cmd)
+            {
+                subs.push(cmd.to_string());
+            }
+        }
+    }
+    subs
+}
+
+fn inspect_binary_with_timeout(
+    located: std::result::Result<(PathBuf, pmetal_supervisor::BinarySource), String>,
+) -> pmetal_supervisor::BinaryInfo {
+    let expected_version = env!("CARGO_PKG_VERSION").to_string();
+    match located {
+        Err(err) => pmetal_supervisor::BinaryInfo {
+            path: None,
+            source: pmetal_supervisor::BinarySource::Missing,
+            version: None,
+            expected_version,
+            subcommands: Vec::new(),
+            warning: Some(err.clone()),
+            error: Some(err),
+        },
+        Ok((path, source)) => {
+            let version = run_probe_with_timeout(&path, &["--version"], CLI_PROBE_TIMEOUT)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let subcommands = run_probe_with_timeout(&path, &["--help"], CLI_PROBE_TIMEOUT)
+                .map(|help| parse_help_subcommands(&help))
+                .unwrap_or_default();
+            let mut warnings = Vec::new();
+            if let Some(ref v) = version
+                && !v.contains(&expected_version)
+            {
+                warnings.push(format!(
+                    "Active binary reports `{v}` (expected `{expected_version}` from `{}`). Some newer subcommands or flags may fail until `cargo build -p pmetal --features full` updates your binary.",
+                    path.display()
+                ));
+            }
+            if !subcommands.is_empty() && !subcommands.iter().any(|c| c == "speak") {
+                warnings.push(format!(
+                    "Binary `{}` appears built without multimodal/speech subcommands (e.g. `speak`). Rebuild with `--features full`.",
+                    path.display()
+                ));
+            }
+            pmetal_supervisor::BinaryInfo {
+                path: Some(path.display().to_string()),
+                source,
+                version,
+                expected_version,
+                subcommands,
+                warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
+                error: None,
+            }
+        }
+    }
+}
+
 pub struct AppState {
     pub paths: AppPaths,
     settings: RwLock<Settings>,
     pub token: HfToken,
     pub jobs: JobHub,
     binary_source: pmetal_supervisor::BinarySource,
+    binary_info_cache: tokio::sync::OnceCell<pmetal_supervisor::BinaryInfo>,
+    token_set_cache: RwLock<Option<bool>>,
+    pub tool_approvals: std::sync::Arc<ToolApprovals>,
     models: CachedScan<CachedModel>,
     datasets: CachedScan<CachedDatasetInfo>,
     gpu_ready: tokio::sync::OnceCell<()>,
@@ -170,8 +432,11 @@ impl AppState {
             Ok((path, source)) => (Ok(path), source),
             Err(reason) => (Err(reason), pmetal_supervisor::BinarySource::Missing),
         };
+        let tool_approvals = std::sync::Arc::new(ToolApprovals::default());
         Self {
             binary_source,
+            binary_info_cache: tokio::sync::OnceCell::new(),
+            token_set_cache: RwLock::new(None),
             jobs: JobHub::new(binary.clone(), paths.output_root.clone()),
             paths,
             settings: RwLock::new(settings),
@@ -180,7 +445,8 @@ impl AppState {
             datasets: CachedScan::default(),
             gpu_ready: tokio::sync::OnceCell::new(),
             downloads,
-            chat: Chat::new(binary.clone()),
+            chat: Chat::new_with_approvals(binary.clone(), tool_approvals.clone()),
+            tool_approvals,
             notes: Mutex::new(notes),
             binary,
         }
@@ -219,28 +485,55 @@ impl AppState {
 
     // ----- settings -----------------------------------------------------
 
+    /// Allowlisted filesystem roots for asset preview and inline image reads.
+    /// Does not touch Keychain or spawn CLI subprocesses.
+    pub async fn allowed_asset_roots(&self) -> Vec<PathBuf> {
+        let mut allowed = vec![self.paths.output_root.clone(), self.paths.hub_cache.clone()];
+        let custom_dirs = self.settings.read().await.custom_model_dirs.clone();
+        for dir in custom_dirs {
+            allowed.push(pmetal::core::paths::expand_home(&dir));
+        }
+        allowed
+    }
+
+    async fn cached_binary_info(&self) -> pmetal_supervisor::BinaryInfo {
+        let selected = self.binary.clone().map(|path| (path, self.binary_source));
+        let fallback_err = self.binary.as_ref().err().cloned();
+        let fallback_path = self.binary.as_ref().ok().map(|p| p.display().to_string());
+        self.binary_info_cache
+            .get_or_init(|| async move {
+                tokio::task::spawn_blocking(move || inspect_binary_with_timeout(selected))
+                    .await
+                    .unwrap_or_else(|_| pmetal_supervisor::BinaryInfo {
+                        path: fallback_path,
+                        source: pmetal_supervisor::BinarySource::Missing,
+                        version: None,
+                        expected_version: env!("CARGO_PKG_VERSION").to_string(),
+                        subcommands: Vec::new(),
+                        warning: None,
+                        error: fallback_err,
+                    })
+            })
+            .await
+            .clone()
+    }
+
+    async fn cached_token_is_set(&self) -> bool {
+        if let Some(cached) = *self.token_set_cache.read().await {
+            return cached;
+        }
+        let store = self.token.clone();
+        let present = tokio::task::spawn_blocking(move || store.is_set())
+            .await
+            .unwrap_or(false);
+        *self.token_set_cache.write().await = Some(present);
+        present
+    }
+
     pub async fn config(&self) -> ConfigView {
         let settings = self.settings.read().await.clone();
-        let token = self.token.clone();
-        let selected = self.binary.clone().map(|path| (path, self.binary_source));
-        let (hf_token_set, binary_info) = tokio::task::spawn_blocking(move || {
-            (token.is_set(), pmetal_supervisor::inspect_binary(selected))
-        })
-        .await
-        .unwrap_or_else(|_| {
-            (
-                false,
-                pmetal_supervisor::BinaryInfo {
-                    path: self.binary.as_ref().ok().map(|p| p.display().to_string()),
-                    source: pmetal_supervisor::BinarySource::Missing,
-                    version: None,
-                    expected_version: env!("CARGO_PKG_VERSION").to_string(),
-                    subcommands: Vec::new(),
-                    warning: None,
-                    error: self.binary.as_ref().err().cloned(),
-                },
-            )
-        });
+        let (hf_token_set, binary_info) =
+            tokio::join!(self.cached_token_is_set(), self.cached_binary_info());
         ConfigView {
             default_model: settings.default_model,
             theme: settings.theme,
@@ -287,6 +580,7 @@ impl AppState {
         tokio::task::spawn_blocking(move || store.set(&token))
             .await
             .map_err(|e| AppError::new(e.to_string()))??;
+        *self.token_set_cache.write().await = Some(true);
         // A token saved here supersedes one that failed to migrate.
         if let Ok(mut notes) = self.notes.lock() {
             notes.retain(|n| !n.contains("Hugging Face token"));
@@ -299,6 +593,7 @@ impl AppState {
         tokio::task::spawn_blocking(move || store.clear())
             .await
             .map_err(|e| AppError::new(e.to_string()))??;
+        *self.token_set_cache.write().await = Some(false);
         Ok(self.config().await)
     }
 

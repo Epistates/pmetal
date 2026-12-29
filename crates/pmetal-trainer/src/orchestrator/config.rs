@@ -362,6 +362,7 @@ pub(super) fn build_training_loop_config(
         loraplus_lr_ratio: full_config.lora.loraplus_lr_ratio,
         use_cut_cross_entropy: dispatch.cut_cross_entropy,
         qat_delay_fraction: None,
+        compile_step: false,
         #[cfg(feature = "distributed")]
         distributed: dispatch.distributed.clone(),
     }

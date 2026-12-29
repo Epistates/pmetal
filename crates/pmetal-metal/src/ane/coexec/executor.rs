@@ -103,17 +103,32 @@ impl AneGpuCoExecutor {
         CoExecSurface::new_f32(&self.ctx, cols, inner_dim, read_only)
     }
 
+    /// Allocate a zero-copy 16-KiB page-aligned `[cols, inner_dim]` `f16` shared surface.
+    pub fn alloc_shared_surface_f16(
+        &self,
+        cols: usize,
+        inner_dim: usize,
+        read_only: bool,
+    ) -> Result<CoExecSurface> {
+        CoExecSurface::new_f16(&self.ctx, cols, inner_dim, read_only)
+    }
+
     /// Wrap an existing page-aligned [`IoSurface`] as a zero-copy `MetalBuffer<f32>`.
-    pub fn wrap_iosurface_no_copy(
+    ///
+    /// # Safety
+    /// Same preconditions as [`IoSurface::as_metal_buffer_no_copy`].
+    #[allow(unsafe_code)]
+    pub unsafe fn wrap_iosurface_no_copy(
         &self,
         surface: &IoSurface,
         read_only: bool,
     ) -> Result<MetalBuffer<f32>> {
-        surface.as_metal_buffer_no_copy::<f32>(&self.ctx, read_only)
+        // SAFETY: caller upholds `IoSurface::as_metal_buffer_no_copy` contract.
+        unsafe { surface.as_metal_buffer_no_copy::<f32>(&self.ctx, read_only) }
     }
 
     /// Execute column-sliced prefill concurrently across ANE and Metal GPU over
-    /// zero-copy shared surfaces (`input` and `output`).
+    /// zero-copy shared `f32` surfaces (`input` and `output`) with matching shapes.
     ///
     /// - `ane_fn` executes every [`super::CoExecBackend::Ane`] slice using `input.surface()`
     ///   and `output.surface()`.
@@ -149,13 +164,71 @@ impl AneGpuCoExecutor {
                 output.inner_dim()
             )));
         }
+        let in_buf = input.metal_buffer_f32().ok_or_else(|| {
+            MetalError::UnsupportedDtype(
+                "execute_column_sliced requires f32 input CoExecSurface".to_string(),
+            )
+        })?;
+        let out_buf = output.metal_buffer_f32().ok_or_else(|| {
+            MetalError::UnsupportedDtype(
+                "execute_column_sliced requires f32 output CoExecSurface".to_string(),
+            )
+        })?;
+
+        self.execute_output_sliced(input, output, ane_fn, |ctx, cb, _inp, _out, gpu_slices| {
+            gpu_fn(ctx, cb, in_buf, out_buf, gpu_slices)
+        })
+    }
+
+    /// Execute a rectangular output-sliced projection
+    /// `[input_cols, inner_dim] -> [output_cols, inner_dim]` concurrently across
+    /// ANE and Metal GPU over zero-copy shared (`f32` or `f16`) surfaces.
+    ///
+    /// Validates `input.inner_dim() == output.inner_dim()` and that neither
+    /// surface is poisoned, then partitions `output.cols()` across ANE and GPU.
+    ///
+    /// - `ane_fn` executes every [`super::CoExecBackend::Ane`] slice of `output`.
+    /// - `gpu_fn` encodes Metal commands for every [`super::CoExecBackend::Gpu`]
+    ///   slice of `output` into the supplied `MTLCommandBuffer` (using
+    ///   `input.raw_metal_buffer()` / `output.raw_metal_buffer()` or typed
+    ///   accessors) without committing `cb`.
+    pub fn execute_output_sliced<AneFn, GpuFn>(
+        &self,
+        input: &CoExecSurface,
+        output: &CoExecSurface,
+        ane_fn: AneFn,
+        gpu_fn: GpuFn,
+    ) -> Result<CoExecReport>
+    where
+        AneFn: FnOnce(&CoExecSurface, &CoExecSurface, &[ColumnSlice]) -> Result<()> + Send,
+        GpuFn: FnOnce(
+                &MetalContext,
+                &ProtocolObject<dyn MTLCommandBuffer>,
+                &CoExecSurface,
+                &CoExecSurface,
+                &[ColumnSlice],
+            ) -> Result<()>
+            + Send,
+    {
+        if input.inner_dim() != output.inner_dim() {
+            return Err(MetalError::InvalidConfig(format!(
+                "coexec input inner_dim {} and output inner_dim {} must match",
+                input.inner_dim(),
+                output.inner_dim()
+            )));
+        }
+        if input.is_poisoned() || output.is_poisoned() {
+            return Err(MetalError::ExecutionFailed(
+                "CoExecSurface quarantined after GPU handoff timeout".to_string(),
+            ));
+        }
 
         let total_start = Instant::now();
-        let total_cols = input.cols();
+        let total_cols = output.cols();
         let plan = self.split_columns(total_cols);
         plan.validate()?;
 
-        if total_cols == 0 || input.inner_dim() == 0 {
+        if total_cols == 0 || output.inner_dim() == 0 {
             return Ok(CoExecReport {
                 plan,
                 sync_mode: self.sync_mode(),
@@ -180,13 +253,7 @@ impl AneGpuCoExecutor {
                     scope.spawn(move || -> Result<Duration> {
                         let t0 = Instant::now();
                         let cb = ctx.command_queue().new_command_buffer()?;
-                        gpu_fn(
-                            ctx,
-                            &cb,
-                            input.metal_buffer(),
-                            output.metal_buffer(),
-                            gpu_slices_ref,
-                        )?;
+                        gpu_fn(ctx, &cb, input, output, gpu_slices_ref)?;
                         let encoded_event = fence.encode_signal_on_command_buffer(&cb, ticket);
                         cb.commit();
                         fence.wait_for_handoff(ticket, timeout, Some(&cb), encoded_event)?;
@@ -220,16 +287,12 @@ impl AneGpuCoExecutor {
                 (ane_out, gpu_out)
             });
 
+        if matches!(gpu_res, Err(MetalError::GpuTimeout { .. })) {
+            input.mark_poisoned();
+            output.mark_poisoned();
+        }
         let ane_duration = ane_res?;
-        let gpu_duration = match gpu_res {
-            Ok(d) => d,
-            Err(err @ MetalError::GpuTimeout { .. }) => {
-                input.mark_poisoned();
-                output.mark_poisoned();
-                return Err(err);
-            }
-            Err(err) => return Err(err),
-        };
+        let gpu_duration = gpu_res?;
 
         Ok(CoExecReport {
             plan,

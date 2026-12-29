@@ -43,7 +43,28 @@ use minijinja::{Environment, Error, ErrorKind, Value};
 use serde::Serialize;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io;
+use std::ops::Range;
 use std::sync::Arc;
+
+/// Maximum rendered chat template output size in bytes (8 MiB).
+///
+/// Prevents doubling-loop DoS attacks in untrusted `tokenizer_config.json`
+/// templates while remaining far larger than any legitimate chat prompt.
+pub const MAX_RENDER_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum container nesting depth permitted by `tojson`.
+const MAX_TOJSON_DEPTH: usize = 64;
+
+/// Maximum recursion depth allowed for Jinja macro/include evaluation.
+const MAX_JINJA_RECURSION_DEPTH: usize = 128;
+
+/// Evaluation fuel budget for Jinja template rendering.
+const JINJA_FUEL_LIMIT: u64 = 1_000_000;
+
+/// Context variable names injected when preserving `{% generation %}` spans.
+const GEN_OPEN_VAR: &str = "__pmetal_gen_open";
+const GEN_CLOSE_VAR: &str = "__pmetal_gen_close";
 
 /// Context names `apply_chat_template` binds itself. A template kwarg of the
 /// same name is a `TypeError` there ("got multiple values for keyword
@@ -137,11 +158,74 @@ const TEMPLATE_NAME: &str = "chat_template";
 thread_local! {
     /// The environments built so far, by template source, cached per thread so
     /// Rayon dataset workers never contend on a global lock.
-    static ENVIRONMENTS: RefCell<HashMap<Arc<str>, Arc<Environment<'static>>>> =
+    static ENVIRONMENTS: RefCell<HashMap<EnvKey, Arc<Environment<'static>>>> =
         RefCell::new(HashMap::new());
     /// Thread-local `YYYY-MM-DD` override for `strftime_now` so tests can
     /// freeze dates without mutating process-global environment variables.
     static FROZEN_DATE: RefCell<Option<jiff::civil::Date>> = const { RefCell::new(None) };
+    /// Remaining cumulative `tojson` output byte budget for the active render.
+    static TOJSON_REMAINING_BYTES: RefCell<Option<usize>> = const { RefCell::new(None) };
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct EnvKey {
+    src: Arc<str>,
+    preserve_generation: bool,
+}
+
+struct ToJsonBudgetGuard {
+    prev: Option<usize>,
+}
+
+impl ToJsonBudgetGuard {
+    fn new(limit: usize) -> Self {
+        let prev = TOJSON_REMAINING_BYTES.with(|cell| cell.replace(Some(limit)));
+        Self { prev }
+    }
+}
+
+impl Drop for ToJsonBudgetGuard {
+    fn drop(&mut self) {
+        TOJSON_REMAINING_BYTES.with(|cell| cell.replace(self.prev));
+    }
+}
+
+struct BoundedWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl BoundedWriter {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes,
+        }
+    }
+
+    fn into_string(self) -> Result<String, String> {
+        String::from_utf8(self.buf).map_err(|e| format!("render: invalid UTF-8 output: {e}"))
+    }
+}
+
+impl io::Write for BoundedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "chat template output exceeded maximum size of {} bytes",
+                    self.max_bytes
+                ),
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 struct FrozenDateGuard {
@@ -162,12 +246,15 @@ impl Drop for FrozenDateGuard {
 }
 
 /// Run `f` on the current thread with `strftime_now` frozen at `date` (`YYYY-MM-DD`, UTC midnight).
-pub fn with_frozen_date<R>(date: &str, f: impl FnOnce() -> R) -> R {
+///
+/// # Errors
+/// Returns an error if `date` is not a valid `YYYY-MM-DD` civil date.
+pub fn with_frozen_date<R>(date: &str, f: impl FnOnce() -> R) -> Result<R, String> {
     let parsed = date
         .parse::<jiff::civil::Date>()
-        .unwrap_or_else(|e| panic!("invalid frozen_date {date:?}: {e}"));
+        .map_err(|e| format!("invalid frozen_date {date:?}: {e}"))?;
     let _guard = FrozenDateGuard::set(Some(parsed));
-    f()
+    Ok(f())
 }
 
 /// Most distinct templates kept compiled per thread; a thread that renders
@@ -175,28 +262,40 @@ pub fn with_frozen_date<R>(date: &str, f: impl FnOnce() -> R) -> R {
 const MAX_CACHED_TEMPLATES: usize = 32;
 
 /// The environment holding `jinja_src`, compiled once per thread and shared.
-fn environment_for(jinja_src: &str) -> Result<Arc<Environment<'static>>, String> {
-    if let Some(env) = ENVIRONMENTS.with(|cache| cache.borrow().get(jinja_src).map(Arc::clone)) {
+fn environment_for(
+    jinja_src: &str,
+    preserve_generation: bool,
+) -> Result<Arc<Environment<'static>>, String> {
+    let lookup = EnvKey {
+        src: Arc::from(jinja_src),
+        preserve_generation,
+    };
+    if let Some(env) = ENVIRONMENTS.with(|cache| cache.borrow().get(&lookup).map(Arc::clone)) {
         return Ok(env);
     }
-    let env = Arc::new(build_environment(jinja_src)?);
+    let env = Arc::new(build_environment(jinja_src, preserve_generation)?);
     ENVIRONMENTS.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.len() >= MAX_CACHED_TEMPLATES {
             cache.clear();
         }
-        cache.insert(Arc::from(jinja_src), Arc::clone(&env));
+        cache.insert(lookup, Arc::clone(&env));
     });
     Ok(env)
 }
 
 /// An environment configured the way transformers compiles chat templates,
 /// with `jinja_src` registered in it.
-fn build_environment(jinja_src: &str) -> Result<Environment<'static>, String> {
+fn build_environment(
+    jinja_src: &str,
+    preserve_generation: bool,
+) -> Result<Environment<'static>, String> {
     let mut env = Environment::new();
-    // Bound evaluation fuel so untrusted `tokenizer_config.json` chat templates
-    // cannot hang or DoS the process with exponential loops or deep recursion.
-    env.set_fuel(Some(1_000_000));
+    // Bound evaluation fuel and recursion depth so untrusted
+    // `tokenizer_config.json` chat templates cannot hang or DoS the process
+    // with exponential loops or deep macro recursion.
+    env.set_fuel(Some(JINJA_FUEL_LIMIT));
+    env.set_recursion_limit(MAX_JINJA_RECURSION_DEPTH);
     // transformers compiles chat templates with `trim_blocks=True,
     // lstrip_blocks=True`: the newline after a block tag and the whitespace
     // before one are dropped. Templates that write every tag with `-` render
@@ -235,20 +334,42 @@ fn build_environment(jinja_src: &str) -> Result<Environment<'static>, String> {
 
     env.add_filter("dictsort", py_dictsort);
 
-    let preprocessed = strip_generation_tags(jinja_src);
+    let preprocessed = rewrite_generation_tags(jinja_src, preserve_generation);
     env.add_template_owned(TEMPLATE_NAME, preprocessed.into_owned())
         .map_err(|e| format!("compile: {e}"))?;
     Ok(env)
 }
 
-/// Strip Hugging Face's `{% generation %}` / `{% endgeneration %}` block tags.
+/// Return whether `jinja_src` contains any `{% generation %}` /
+/// `{% endgeneration %}` block tag.
+pub(crate) fn has_generation_tags(src: &str) -> bool {
+    if !src.contains("generation") {
+        return false;
+    }
+    let mut rest = src;
+    while let Some(open) = rest.find("{%") {
+        let after_open = &rest[open + 2..];
+        let Some(close) = after_open.find("%}") else {
+            break;
+        };
+        let keyword = after_open[..close].trim_matches(|c: char| c == '-' || c.is_whitespace());
+        if keyword == "generation" || keyword == "endgeneration" {
+            return true;
+        }
+        rest = &after_open[close + 2..];
+    }
+    false
+}
+
+/// Rewrite Hugging Face's `{% generation %}` / `{% endgeneration %}` block tags.
 ///
-/// Transformers uses those tags solely to track which output tokens came from
-/// assistant turns for training loss masking; during string rendering they are
-/// transparent wrappers. `minijinja` rejects unknown tags at compile time, so
-/// removing the tags (along with whitespace trimmed by `-` modifiers) produces
-/// the exact string Transformers renders.
-fn strip_generation_tags(src: &str) -> std::borrow::Cow<'_, str> {
+/// When `preserve_markers` is `false`, the tags are stripped so during string
+/// rendering they act as transparent wrappers (honoring `-` trim modifiers).
+/// When `preserve_markers` is `true`, each tag is replaced with a variable
+/// interpolation emitting the caller-supplied collision-free sentinel marker,
+/// honoring both explicit `-` modifiers and `trim_blocks` / `lstrip_blocks`, so
+/// training loss spans can be recovered in a single Jinja render pass.
+fn rewrite_generation_tags(src: &str, preserve_markers: bool) -> std::borrow::Cow<'_, str> {
     if !src.contains("generation") {
         return std::borrow::Cow::Borrowed(src);
     }
@@ -268,13 +389,30 @@ fn strip_generation_tags(src: &str) -> std::borrow::Cow<'_, str> {
             changed = true;
             let before = if trim_left {
                 rest[..open].trim_end()
+            } else if preserve_markers {
+                strip_lstrip_block(&rest[..open])
             } else {
                 &rest[..open]
             };
             out.push_str(before);
+            if preserve_markers {
+                let var = if keyword == "generation" {
+                    GEN_OPEN_VAR
+                } else {
+                    GEN_CLOSE_VAR
+                };
+                out.push_str("{{ ");
+                out.push_str(var);
+                out.push_str(" }}");
+            }
             rest = &after_open[close + 2..];
             if trim_right {
                 rest = rest.trim_start();
+            } else if preserve_markers {
+                rest = rest
+                    .strip_prefix("\r\n")
+                    .or_else(|| rest.strip_prefix('\n'))
+                    .unwrap_or(rest);
             }
         } else {
             let tag_end = open + 2 + close + 2;
@@ -288,6 +426,140 @@ fn strip_generation_tags(src: &str) -> std::borrow::Cow<'_, str> {
         out.push_str(rest);
         std::borrow::Cow::Owned(out)
     }
+}
+
+/// Apply Jinja `lstrip_blocks` semantics: strip leading spaces/tabs immediately
+/// before a block tag when nothing else precedes it on that line.
+fn strip_lstrip_block(before: &str) -> &str {
+    let line_start = before.rfind('\n').map_or(0, |idx| idx + 1);
+    if before[line_start..]
+        .bytes()
+        .all(|b| b == b' ' || b == b'\t')
+    {
+        &before[..line_start]
+    } else {
+        before
+    }
+}
+
+/// Choose a pair of sentinel markers that do not appear anywhere in the
+/// template source or serialized inputs.
+fn choose_generation_markers(
+    jinja_src: &str,
+    messages: &[JinjaMessage],
+    options: &JinjaRenderOptions,
+) -> (String, String) {
+    let mut attempt = 0u64;
+    loop {
+        let open = format!("\u{E000}PM_GEN_O_{attempt}\u{E001}");
+        let close = format!("\u{E000}PM_GEN_C_{attempt}\u{E001}");
+        if !inputs_contain_markers(jinja_src, messages, options, &open, &close) {
+            return (open, close);
+        }
+        attempt += 1;
+    }
+}
+
+fn inputs_contain_markers(
+    jinja_src: &str,
+    messages: &[JinjaMessage],
+    options: &JinjaRenderOptions,
+    open: &str,
+    close: &str,
+) -> bool {
+    let hit = |s: &str| s.contains(open) || s.contains(close);
+    let value_hit = |v: &serde_json::Value| {
+        let s = v.to_string();
+        hit(&s)
+    };
+    if hit(jinja_src)
+        || options.bos_token.as_deref().is_some_and(hit)
+        || options.eos_token.as_deref().is_some_and(hit)
+    {
+        return true;
+    }
+    if messages.iter().any(|m| {
+        hit(&m.role)
+            || value_hit(&m.content)
+            || m.reasoning_content.as_deref().is_some_and(hit)
+            || m.tool_call_id.as_deref().is_some_and(hit)
+            || m.tool_calls
+                .as_ref()
+                .is_some_and(|calls| calls.iter().any(value_hit))
+    }) {
+        return true;
+    }
+    if options
+        .tools
+        .as_ref()
+        .is_some_and(|tools| tools.iter().any(value_hit))
+    {
+        return true;
+    }
+    options
+        .template_kwargs
+        .iter()
+        .any(|(k, v)| hit(k) || value_hit(v))
+}
+
+/// Strip sentinel markers emitted by rewritten `{% generation %}` tags in a
+/// single linear pass and return the clean string along with the byte ranges
+/// of each generation block.
+fn extract_generation_spans(
+    raw: &str,
+    open_marker: &str,
+    close_marker: &str,
+) -> Result<(String, Vec<Range<usize>>), String> {
+    let mut clean = String::with_capacity(raw.len());
+    let mut spans = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut rest = raw;
+
+    loop {
+        let next_open = rest.find(open_marker);
+        let next_close = rest.find(close_marker);
+        match (next_open, next_close) {
+            (None, None) => {
+                clean.push_str(rest);
+                break;
+            }
+            (Some(o), None) => {
+                clean.push_str(&rest[..o]);
+                stack.push(clean.len());
+                rest = &rest[o + open_marker.len()..];
+            }
+            (None, Some(c)) => {
+                clean.push_str(&rest[..c]);
+                let start = stack.pop().ok_or_else(|| {
+                    "render: unmatched {% endgeneration %} tag in chat template".to_string()
+                })?;
+                if stack.is_empty() {
+                    spans.push(start..clean.len());
+                }
+                rest = &rest[c + close_marker.len()..];
+            }
+            (Some(o), Some(c)) if o < c => {
+                clean.push_str(&rest[..o]);
+                stack.push(clean.len());
+                rest = &rest[o + open_marker.len()..];
+            }
+            (Some(_), Some(c)) => {
+                clean.push_str(&rest[..c]);
+                let start = stack.pop().ok_or_else(|| {
+                    "render: unmatched {% endgeneration %} tag in chat template".to_string()
+                })?;
+                if stack.is_empty() {
+                    spans.push(start..clean.len());
+                }
+                rest = &rest[c + close_marker.len()..];
+            }
+        }
+    }
+
+    if !stack.is_empty() {
+        return Err("render: unclosed {% generation %} tag in chat template".to_string());
+    }
+    Ok((clean, spans))
 }
 
 /// Jinja2 `dictsort(value, case_sensitive=false, by='key', reverse=false)` filter.
@@ -364,6 +636,32 @@ pub fn render_chat_template(
     messages: &[JinjaMessage],
     options: &JinjaRenderOptions,
 ) -> Result<String, String> {
+    render_chat_template_inner(jinja_src, messages, options, None)
+}
+
+/// Render a chat template in a single Jinja pass while preserving exact byte
+/// ranges produced inside `{% generation %} ... {% endgeneration %}` blocks.
+pub(crate) fn render_chat_template_with_generation_spans(
+    jinja_src: &str,
+    messages: &[JinjaMessage],
+    options: &JinjaRenderOptions,
+) -> Result<(String, Vec<Range<usize>>), String> {
+    let (open_marker, close_marker) = choose_generation_markers(jinja_src, messages, options);
+    let raw = render_chat_template_inner(
+        jinja_src,
+        messages,
+        options,
+        Some((open_marker.as_str(), close_marker.as_str())),
+    )?;
+    extract_generation_spans(&raw, &open_marker, &close_marker)
+}
+
+fn render_chat_template_inner(
+    jinja_src: &str,
+    messages: &[JinjaMessage],
+    options: &JinjaRenderOptions,
+    markers: Option<(&str, &str)>,
+) -> Result<String, String> {
     if let Some(key) = options
         .template_kwargs
         .keys()
@@ -374,7 +672,7 @@ pub fn render_chat_template(
         ));
     }
 
-    let env = environment_for(jinja_src)?;
+    let env = environment_for(jinja_src, markers.is_some())?;
     let tmpl = env
         .get_template(TEMPLATE_NAME)
         .map_err(|e| format!("lookup: {e}"))?;
@@ -413,15 +711,23 @@ pub fn render_chat_template(
             Value::from(options.add_generation_prompt),
         ),
     ]);
+    if let Some((open_marker, close_marker)) = markers {
+        ctx.retain(|(existing, _)| existing != GEN_OPEN_VAR && existing != GEN_CLOSE_VAR);
+        ctx.push((GEN_OPEN_VAR.into(), Value::from(open_marker)));
+        ctx.push((GEN_CLOSE_VAR.into(), Value::from(close_marker)));
+    }
 
     let _frozen_guard = options
         .frozen_date
         .as_deref()
         .and_then(|v| v.parse::<jiff::civil::Date>().ok())
         .map(|d| FrozenDateGuard::set(Some(d)));
+    let _tojson_guard = ToJsonBudgetGuard::new(MAX_RENDER_OUTPUT_BYTES);
 
-    tmpl.render(Value::from_pairs(ctx))
-        .map_err(|e| format!("render: {e}"))
+    let mut writer = BoundedWriter::new(MAX_RENDER_OUTPUT_BYTES);
+    tmpl.render_captured_to(Value::from_pairs(ctx), &mut writer)
+        .map_err(|e| format!("render: {e}"))?;
+    writer.into_string()
 }
 
 /// `tojson` as transformers installs it: Python's
@@ -489,15 +795,24 @@ fn py_tojson(value: &Value, kwargs: Kwargs) -> Result<Value, Error> {
         _ if indent.is_some() => (",".to_string(), ": ".to_string()),
         _ => (", ".to_string(), ": ".to_string()),
     };
-    let dumper = PyJsonDumper {
+    let remaining = TOJSON_REMAINING_BYTES
+        .with(|cell| *cell.borrow())
+        .unwrap_or(MAX_RENDER_OUTPUT_BYTES);
+    let mut dumper = PyJsonDumper {
         ensure_ascii: ensure_ascii.unwrap_or(false),
         indent,
         item_sep,
         key_sep,
         sort_keys: sort_keys.unwrap_or(false),
+        remaining_bytes: remaining,
     };
     let mut out = String::new();
     dumper.write(value, 0, &mut out)?;
+    TOJSON_REMAINING_BYTES.with(|cell| {
+        if let Some(slot) = cell.borrow_mut().as_mut() {
+            *slot = dumper.remaining_bytes;
+        }
+    });
     Ok(Value::from_safe_string(out))
 }
 
@@ -508,63 +823,115 @@ struct PyJsonDumper {
     item_sep: String,
     key_sep: String,
     sort_keys: bool,
+    remaining_bytes: usize,
 }
 
 impl PyJsonDumper {
-    fn newline(&self, level: usize, out: &mut String) {
-        if let Some(indent) = &self.indent {
-            out.push('\n');
-            for _ in 0..level {
-                out.push_str(indent);
-            }
+    #[inline]
+    fn push_str(&mut self, out: &mut String, s: &str) -> Result<(), Error> {
+        if s.len() > self.remaining_bytes {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                format!(
+                    "tojson: cumulative output exceeded {} bytes limit",
+                    MAX_RENDER_OUTPUT_BYTES
+                ),
+            ));
         }
+        self.remaining_bytes -= s.len();
+        out.push_str(s);
+        Ok(())
     }
 
-    fn write(&self, value: &Value, level: usize, out: &mut String) -> Result<(), Error> {
+    #[inline]
+    fn push_char(&mut self, out: &mut String, c: char) -> Result<(), Error> {
+        let len = c.len_utf8();
+        if len > self.remaining_bytes {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                format!(
+                    "tojson: cumulative output exceeded {} bytes limit",
+                    MAX_RENDER_OUTPUT_BYTES
+                ),
+            ));
+        }
+        self.remaining_bytes -= len;
+        out.push(c);
+        Ok(())
+    }
+
+    fn newline(&mut self, level: usize, out: &mut String) -> Result<(), Error> {
+        if let Some(indent) = self.indent.clone() {
+            self.push_char(out, '\n')?;
+            for _ in 0..level {
+                self.push_str(out, &indent)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, value: &Value, level: usize, out: &mut String) -> Result<(), Error> {
+        if level > MAX_TOJSON_DEPTH {
+            return Err(Error::new(
+                ErrorKind::InvalidOperation,
+                format!("tojson: maximum nesting depth of {MAX_TOJSON_DEPTH} exceeded"),
+            ));
+        }
         match value.kind() {
-            ValueKind::None => out.push_str("null"),
+            ValueKind::None => self.push_str(out, "null")?,
             ValueKind::Undefined => {
                 return Err(Error::new(
                     ErrorKind::InvalidOperation,
                     "tojson: Undefined is not JSON serializable",
                 ));
             }
-            ValueKind::Bool => out.push_str(if value.is_true() { "true" } else { "false" }),
-            ValueKind::Number if value.is_integer() => out.push_str(&value.to_string()),
-            ValueKind::Number => out.push_str(&py_float_repr(f64::try_from(value.clone())?)),
-            ValueKind::String => self.write_str(value.as_str().unwrap_or_default(), out),
+            ValueKind::Bool => {
+                self.push_str(out, if value.is_true() { "true" } else { "false" })?
+            }
+            ValueKind::Number if value.is_integer() => {
+                let s = value.to_string();
+                self.push_str(out, &s)?;
+            }
+            ValueKind::Number => {
+                let s = py_float_repr(f64::try_from(value.clone())?);
+                self.push_str(out, &s)?;
+            }
+            ValueKind::String => self.write_str(value.as_str().unwrap_or_default(), out)?,
             ValueKind::Seq | ValueKind::Iterable => {
                 let items: Vec<Value> = value.try_iter()?.collect();
                 if items.is_empty() {
-                    out.push_str("[]");
+                    self.push_str(out, "[]")?;
                     return Ok(());
                 }
-                out.push('[');
+                self.push_char(out, '[')?;
+                let item_sep = self.item_sep.clone();
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
-                        out.push_str(&self.item_sep);
+                        self.push_str(out, &item_sep)?;
                     }
-                    self.newline(level + 1, out);
+                    self.newline(level + 1, out)?;
                     self.write(item, level + 1, out)?;
                 }
-                self.newline(level, out);
-                out.push(']');
+                self.newline(level, out)?;
+                self.push_char(out, ']')?;
             }
             ValueKind::Map => {
                 let mut keys: Vec<Value> = value.try_iter()?.collect();
                 if keys.is_empty() {
-                    out.push_str("{}");
+                    self.push_str(out, "{}")?;
                     return Ok(());
                 }
                 if self.sort_keys {
                     keys.sort();
                 }
-                out.push('{');
+                self.push_char(out, '{')?;
+                let item_sep = self.item_sep.clone();
+                let key_sep = self.key_sep.clone();
                 for (i, key) in keys.iter().enumerate() {
                     if i > 0 {
-                        out.push_str(&self.item_sep);
+                        self.push_str(out, &item_sep)?;
                     }
-                    self.newline(level + 1, out);
+                    self.newline(level + 1, out)?;
                     // json.dumps coerces None / bool / number keys to strings.
                     let key_str = match key.kind() {
                         ValueKind::String => key.as_str().unwrap_or_default().to_string(),
@@ -572,12 +939,12 @@ impl PyJsonDumper {
                         ValueKind::Bool => (if key.is_true() { "true" } else { "false" }).into(),
                         _ => key.to_string(),
                     };
-                    self.write_str(&key_str, out);
-                    out.push_str(&self.key_sep);
+                    self.write_str(&key_str, out)?;
+                    self.push_str(out, &key_sep)?;
                     self.write(&value.get_item(key)?, level + 1, out)?;
                 }
-                self.newline(level, out);
-                out.push('}');
+                self.newline(level, out)?;
+                self.push_char(out, '}')?;
             }
             _ => {
                 return Err(Error::new(
@@ -589,28 +956,31 @@ impl PyJsonDumper {
         Ok(())
     }
 
-    fn write_str(&self, s: &str, out: &mut String) {
-        out.push('"');
+    fn write_str(&mut self, s: &str, out: &mut String) -> Result<(), Error> {
+        self.push_char(out, '"')?;
         for c in s.chars() {
             match c {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                '\u{08}' => out.push_str("\\b"),
-                '\u{0c}' => out.push_str("\\f"),
-                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                '"' => self.push_str(out, "\\\"")?,
+                '\\' => self.push_str(out, "\\\\")?,
+                '\n' => self.push_str(out, "\\n")?,
+                '\r' => self.push_str(out, "\\r")?,
+                '\t' => self.push_str(out, "\\t")?,
+                '\u{08}' => self.push_str(out, "\\b")?,
+                '\u{0c}' => self.push_str(out, "\\f")?,
+                c if (c as u32) < 0x20 => {
+                    self.push_str(out, &format!("\\u{:04x}", c as u32))?;
+                }
                 c if self.ensure_ascii && !c.is_ascii() => {
                     let mut units = [0u16; 2];
                     for unit in c.encode_utf16(&mut units) {
-                        out.push_str(&format!("\\u{unit:04x}"));
+                        self.push_str(out, &format!("\\u{unit:04x}"))?;
                     }
                 }
-                c => out.push(c),
+                c => self.push_char(out, c)?,
             }
         }
-        out.push('"');
+        self.push_char(out, '"')?;
+        Ok(())
     }
 }
 
@@ -846,19 +1216,24 @@ mod tests {
             let second = render_chat_template(src, &[], &JinjaRenderOptions::default()).unwrap();
             let nested = with_frozen_date("2030-12-31", || {
                 render_chat_template(src, &[], &JinjaRenderOptions::default()).unwrap()
-            });
+            })
+            .unwrap();
             let after_nested =
                 render_chat_template(src, &[], &JinjaRenderOptions::default()).unwrap();
             assert_eq!(after_nested, "2025-01-15");
             (first, second, nested)
-        });
+        })
+        .unwrap();
         assert_eq!(a, "2025-01-15");
         assert_eq!(b, "2025-01-15");
         assert_eq!(inner, "2030-12-31");
 
+        // Invalid dates return Err instead of panicking.
+        assert!(with_frozen_date("not-a-date", || ()).is_err());
+
         // Unwinding from a panic restores the previous thread-local override.
         let panicked = std::panic::catch_unwind(|| {
-            with_frozen_date("1999-09-09", || -> () {
+            let _ = with_frozen_date("1999-09-09", || -> () {
                 panic!("boom");
             });
         });
@@ -866,6 +1241,55 @@ mod tests {
 
         let after = render_chat_template(src, &[], &JinjaRenderOptions::default()).unwrap();
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn doubling_loop_and_tojson_depth_are_bounded() {
+        let doubling = r#"{% set ns = namespace(s="x") %}{% for i in range(25) %}{% set ns.s = ns.s ~ ns.s %}{% endfor %}{{ ns.s }}"#;
+        assert!(render_chat_template(doubling, &[], &JinjaRenderOptions::default()).is_err());
+
+        let mut nested = serde_json::json!(1);
+        for _ in 0..80 {
+            nested = serde_json::json!([nested]);
+        }
+        assert!(
+            render_with_kwargs("{{ v | tojson }}", serde_json::json!({ "v": nested })).is_err()
+        );
+
+        let spam = r#"{% for i in range(10000) %}{{ "0123456789abcdef" * 64 }}{% endfor %}"#;
+        assert!(render_chat_template(spam, &[], &JinjaRenderOptions::default()).is_err());
+    }
+
+    #[test]
+    fn generation_spans_preserved_in_single_pass() {
+        let src = r#"{%- for m in messages -%}
+{%- if m.role == "assistant" -%}{%- generation -%}{{ m.content }}<|end|>{%- endgeneration -%}{%- else -%}{{ m.content }}|{%- endif -%}
+{%- endfor -%}"#;
+        assert!(has_generation_tags(src));
+        let (text, spans) = render_chat_template_with_generation_spans(
+            src,
+            &[
+                JinjaMessage::user("q1"),
+                JinjaMessage::assistant("a1"),
+                JinjaMessage::user("q2"),
+                JinjaMessage::assistant("a2"),
+            ],
+            &JinjaRenderOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(text, "q1|a1<|end|>q2|a2<|end|>");
+        let slices: Vec<&str> = spans.into_iter().map(|r| &text[r]).collect();
+        assert_eq!(slices, vec!["a1<|end|>", "a2<|end|>"]);
+
+        let unbalanced = "{% generation %}oops";
+        assert!(
+            render_chat_template_with_generation_spans(
+                unbalanced,
+                &[],
+                &JinjaRenderOptions::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]

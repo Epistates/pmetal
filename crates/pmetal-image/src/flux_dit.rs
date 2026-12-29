@@ -764,6 +764,30 @@ impl FluxSingleStreamBlock {
     }
 }
 
+/// Reusable per-trajectory TeaCache / first-block residual cache for [`FluxTransformer2D`].
+#[derive(Debug, Default)]
+pub struct FluxStepCache {
+    prev_first_residual: Option<Array>,
+    prev_tail_residual: Option<Array>,
+    shape_key: Option<(i32, i32, i32)>,
+    accumulated_rel_l1: f32,
+}
+
+impl FluxStepCache {
+    /// Create an empty cache for a single denoising trajectory.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clear all cached residuals and reset accumulated relative L1 drift.
+    pub fn reset(&mut self) {
+        self.prev_first_residual = None;
+        self.prev_tail_residual = None;
+        self.shape_key = None;
+        self.accumulated_rel_l1 = 0.0;
+    }
+}
+
 /// FLUX.1 Multi-Modal Diffusion Transformer (`FluxTransformer2DModel`).
 #[derive(Debug)]
 pub struct FluxTransformer2D {
@@ -948,6 +972,42 @@ impl FluxTransformer2D {
         lat_h: usize,
         lat_w: usize,
     ) -> Result<Array> {
+        let (out, _hit) = self.forward_with_cache(
+            hidden_states,
+            encoder_hidden_states,
+            pooled_projections,
+            timestep,
+            guidance,
+            lat_h,
+            lat_w,
+            None,
+            0.0,
+            false,
+        )?;
+        Ok(out)
+    }
+
+    /// Forward pass with optional TeaCache / first-block residual caching.
+    ///
+    /// When `cache` is `Some` and `threshold > 0.0` (and `allow_skip` is `true`),
+    /// runs the first double block to measure relative L1 drift of its residual;
+    /// if the accumulated drift stays below `threshold`, the remaining double and
+    /// single blocks are skipped by reusing the previous step's tail residual.
+    /// Returns `(velocity, cache_hit)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_cache(
+        &self,
+        hidden_states: &Array,
+        encoder_hidden_states: &Array,
+        pooled_projections: &Array,
+        timestep: f32,
+        guidance: f32,
+        lat_h: usize,
+        lat_w: usize,
+        cache: Option<&mut FluxStepCache>,
+        threshold: f32,
+        allow_skip: bool,
+    ) -> Result<(Array, bool)> {
         let img_len = (lat_h * lat_w) as i32;
         if hidden_states.dim(1) != img_len || hidden_states.dim(2) != self.config.in_channels as i32
         {
@@ -957,6 +1017,7 @@ impl FluxTransformer2D {
                 hidden_states.shape()
             )));
         }
+        let batch = hidden_states.dim(0);
         let txt_len = encoder_hidden_states.dim(1) as usize;
         let temb_f32 = self
             .time_text_embed
@@ -965,32 +1026,106 @@ impl FluxTransformer2D {
         let img_in = cast_if_needed(hidden_states.clone(), self.compute_dtype);
         let txt_in = cast_if_needed(encoder_hidden_states.clone(), self.compute_dtype);
 
-        let mut img_f32 = self
+        let img_embed = self
             .x_embedder
             .forward(&img_in)
             .as_dtype(Dtype::Float32.as_i32());
-        let mut txt_f32 = self
+        let txt_embed = self
             .context_embedder
             .forward(&txt_in)
             .as_dtype(Dtype::Float32.as_i32());
 
         let rope = self.get_or_compute_rope(txt_len, lat_h, lat_w);
-        for blk in &self.blocks {
-            (img_f32, txt_f32) =
-                blk.forward(&img_f32, &txt_f32, &temb_f32, &rope, self.compute_dtype)?;
-        }
+        let shape_key = (batch, img_len, txt_len as i32);
 
-        let mut joint = ops::concatenate_owned_axis(&[txt_f32, img_f32], 1);
-        for blk in &self.single_blocks {
-            joint = blk.forward(&joint, &temb_f32, &rope, self.compute_dtype)?;
-        }
+        let (img_out_f32, cache_hit) = if let Some(c) = cache
+            && threshold > 0.0
+            && !self.blocks.is_empty()
+        {
+            let (first_img, first_txt) = self.blocks[0].forward(
+                &img_embed,
+                &txt_embed,
+                &temb_f32,
+                &rope,
+                self.compute_dtype,
+            )?;
+            let first_res = first_img.subtract(&img_embed);
 
-        let batch = joint.dim(0);
-        let dim = joint.dim(2);
-        let img_out_f32 = joint.slice(
-            &[0, txt_len as i32, 0],
-            &[batch, txt_len as i32 + img_len, dim],
-        );
+            let can_compare = c.shape_key == Some(shape_key)
+                && c.prev_first_residual.is_some()
+                && c.prev_tail_residual.is_some();
+
+            let mut use_cached = false;
+            if can_compare && allow_skip {
+                let prev_first = c
+                    .prev_first_residual
+                    .as_ref()
+                    .expect("checked is_some above");
+                let num = first_res.subtract(prev_first).abs_val().mean_all();
+                let den = prev_first.abs_val().mean_all();
+                num.eval();
+                den.eval();
+                let denom = den.item_f32().max(1e-6);
+                let rel_l1 = num.item_f32() / denom;
+                if rel_l1.is_finite() {
+                    c.accumulated_rel_l1 += rel_l1;
+                    if c.accumulated_rel_l1 < threshold {
+                        use_cached = true;
+                    }
+                }
+            }
+
+            if use_cached {
+                let prev_tail = c
+                    .prev_tail_residual
+                    .as_ref()
+                    .expect("checked is_some above");
+                (img_embed.add(prev_tail), true)
+            } else {
+                let mut img_f32 = first_img;
+                let mut txt_f32 = first_txt;
+                for blk in &self.blocks[1..] {
+                    (img_f32, txt_f32) =
+                        blk.forward(&img_f32, &txt_f32, &temb_f32, &rope, self.compute_dtype)?;
+                }
+                let mut joint = ops::concatenate_owned_axis(&[txt_f32, img_f32], 1);
+                for blk in &self.single_blocks {
+                    joint = blk.forward(&joint, &temb_f32, &rope, self.compute_dtype)?;
+                }
+                let dim = joint.dim(2);
+                let out_img = joint.slice(
+                    &[0, txt_len as i32, 0],
+                    &[batch, txt_len as i32 + img_len, dim],
+                );
+                let tail_res = out_img.subtract(&img_embed);
+                first_res.eval();
+                tail_res.eval();
+                c.prev_first_residual = Some(first_res);
+                c.prev_tail_residual = Some(tail_res);
+                c.shape_key = Some(shape_key);
+                c.accumulated_rel_l1 = 0.0;
+                (out_img, false)
+            }
+        } else {
+            let mut img_f32 = img_embed;
+            let mut txt_f32 = txt_embed;
+            for blk in &self.blocks {
+                (img_f32, txt_f32) =
+                    blk.forward(&img_f32, &txt_f32, &temb_f32, &rope, self.compute_dtype)?;
+            }
+            let mut joint = ops::concatenate_owned_axis(&[txt_f32, img_f32], 1);
+            for blk in &self.single_blocks {
+                joint = blk.forward(&joint, &temb_f32, &rope, self.compute_dtype)?;
+            }
+            let dim = joint.dim(2);
+            (
+                joint.slice(
+                    &[0, txt_len as i32, 0],
+                    &[batch, txt_len as i32 + img_len, dim],
+                ),
+                false,
+            )
+        };
 
         // Diffusers AdaLayerNormContinuous: mod yields (scale, shift)
         let mod_out = ops::split(&self.norm_out_linear.forward(&temb_f32.fused_silu()), 2, -1);
@@ -1000,7 +1135,7 @@ impl FluxTransformer2D {
             FLUX_NORM_EPS,
             self.compute_dtype,
         );
-        Ok(self.proj_out.forward(&final_normed))
+        Ok((self.proj_out.forward(&final_normed), cache_hit))
     }
 }
 

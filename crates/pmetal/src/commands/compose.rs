@@ -10,6 +10,7 @@ use pmetal_music::{
 };
 
 pub(crate) async fn run_compose(spec: ComposeSpec) -> anyhow::Result<()> {
+    let output_path = crate::commands::validate_output_path(&spec.output, "--output")?;
     let precision = MusicPrecision::parse(&spec.precision).map_err(anyhow::Error::msg)?;
     let sampler = DitSamplerKind::parse(&spec.sampler).map_err(anyhow::Error::msg)?;
 
@@ -35,8 +36,12 @@ pub(crate) async fn run_compose(spec: ComposeSpec) -> anyhow::Result<()> {
     let model_path = Path::new(&spec.model);
     let mut pipeline = if model_path.is_dir() {
         tracing::info!("Loading ACE-Music bundle from {}", model_path.display());
-        AceMusicPipeline::from_dir(model_path, pipe_cfg)
-            .with_context(|| format!("failed to load ACE-Music model from '{}'", spec.model))?
+        let dir = model_path.to_path_buf();
+        let display_model = spec.model.clone();
+        tokio::task::spawn_blocking(move || AceMusicPipeline::from_dir(&dir, pipe_cfg))
+            .await
+            .context("ACE-Music load task panicked")?
+            .with_context(|| format!("failed to load ACE-Music model from '{display_model}'"))?
     } else {
         tracing::info!("Resolving ACE-Music model '{}'", spec.model);
         let dl_opts = DownloadOptions::default();
@@ -63,42 +68,48 @@ pub(crate) async fn run_compose(spec: ComposeSpec) -> anyhow::Result<()> {
     request.streaming = !spec.full_context;
     request.fixed_window = spec.fixed_window;
 
-    let mut total_pcm_samples = 0usize;
-    let report = pipeline.compose(
-        &request,
-        Some(&mut |ev| match ev {
-            MusicEvent::Metadata { metadata, .. } => {
-                println!(
-                    "Plan: duration={:?}s bpm={:?} key={:?} ts={:?} lang={:?}",
-                    metadata.duration,
-                    metadata.bpm,
-                    metadata.keyscale,
-                    metadata.timesignature,
-                    metadata.language
-                );
-            }
-            MusicEvent::StageEnd {
-                stage,
-                tokens,
-                seconds,
-            } => {
-                println!("Stage {stage:?}: {tokens} tokens in {seconds:.2}s");
-            }
-            MusicEvent::PcmChunk { samples, .. } => {
-                total_pcm_samples += samples.len() / 2;
-            }
-            MusicEvent::AbcDelta { .. } | MusicEvent::MusicTokens { .. } => {}
-        }),
-    )?;
+    let want_music = request.music;
+    let (report, total_pcm_samples) = tokio::task::spawn_blocking(move || {
+        let mut total_pcm_samples = 0usize;
+        let report = pipeline.compose(
+            &request,
+            Some(&mut |ev| match ev {
+                MusicEvent::Metadata { metadata, .. } => {
+                    println!(
+                        "Plan: duration={:?}s bpm={:?} key={:?} ts={:?} lang={:?}",
+                        metadata.duration,
+                        metadata.bpm,
+                        metadata.keyscale,
+                        metadata.timesignature,
+                        metadata.language
+                    );
+                }
+                MusicEvent::StageEnd {
+                    stage,
+                    tokens,
+                    seconds,
+                } => {
+                    println!("Stage {stage:?}: {tokens} tokens in {seconds:.2}s");
+                }
+                MusicEvent::PcmChunk { samples, .. } => {
+                    total_pcm_samples += samples.len() / 2;
+                }
+                MusicEvent::AbcDelta { .. } | MusicEvent::MusicTokens { .. } => {}
+            }),
+        )?;
+        Ok::<_, anyhow::Error>((report, total_pcm_samples))
+    })
+    .await
+    .context("ACE-Music compose task panicked")??;
 
-    if request.music && !report.pcm_i16.is_empty() {
-        report
-            .write_wav(&spec.output)
-            .with_context(|| format!("failed to write WAV output to '{}'", spec.output))?;
+    if want_music && !report.pcm_i16.is_empty() {
+        report.write_wav(&output_path).with_context(|| {
+            format!("failed to write WAV output to '{}'", output_path.display())
+        })?;
         println!(
             "Wrote {:.2}s 48 kHz stereo WAV to {} ({} frames, {:.2}s elapsed)",
             report.duration_seconds(),
-            spec.output,
+            output_path.display(),
             total_pcm_samples.max(report.pcm_i16.len() / 2),
             report.seconds_elapsed
         );

@@ -305,6 +305,7 @@ const BATCHED_DECODE_SOURCE: &str = r#"
     int S_prefix = k_prefix_shape[2];
     int S_tail = k_tail_shape[2];
 
+    int B_TILE = iparams[4];
     uint b0 = tile_idx * uint(B_TILE);
     if (b0 >= B || hq >= Hq) {
         return;
@@ -318,35 +319,49 @@ const BATCHED_DECODE_SOURCE: &str = r#"
     float cap = fparams[1];
     uint hkv = hq / (Hq / Hkv);
 
-    float q_reg[B_TILE][K_ELEMS];
-    float acc_reg[B_TILE][V_ELEMS];
-    float m_arr[B_TILE];
-    float l_arr[B_TILE];
-    int t_len[B_TILE];
-    int p_start[B_TILE];
-    int p_end[B_TILE];
-    int lt_start[B_TILE];
-    int lt_end[B_TILE];
+    float q_reg[B_CAP][K_ELEMS];
+    float acc_reg[B_CAP][V_ELEMS];
+    float m_arr[B_CAP];
+    float l_arr[B_CAP];
+    threadgroup int t_len[B_CAP];
+    threadgroup int p_start[B_CAP];
+    threadgroup int p_end[B_CAP];
+    threadgroup int lt_start[B_CAP];
+    threadgroup int lt_end[B_CAP];
+    threadgroup int union_p_start_tg;
+    threadgroup int union_p_end_tg;
 
-    int union_p_start = S_prefix;
-    int union_p_end = 0;
+    if (lane == 0u) {
+        int ups = S_prefix;
+        int upe = 0;
+        for (int bi = 0; bi < active_b; ++bi) {
+            uint b = b0 + uint(bi);
+            int tl = max(0, min(S_tail, tail_lengths[b]));
+            t_len[bi] = tl;
+            int total_len = S_prefix + tl;
+            int q_pos = query_offsets[b];
+            int upper_lim = (IsCausal != 0) ? min(total_len, q_pos + 1) : total_len;
+            int lower_lim = (Window > 0) ? max(0, q_pos - Window + 1) : 0;
+            int ps = clamp(lower_lim, 0, S_prefix);
+            int pe = clamp(upper_lim, 0, S_prefix);
+            p_start[bi] = ps;
+            p_end[bi] = pe;
+            lt_start[bi] = clamp(lower_lim - S_prefix, 0, tl);
+            lt_end[bi] = clamp(upper_lim - S_prefix, 0, tl);
+            if (ps < pe) {
+                ups = min(ups, ps);
+                upe = max(upe, pe);
+            }
+        }
+        union_p_start_tg = ups;
+        union_p_end_tg = upe;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int union_p_start = union_p_start_tg;
+    int union_p_end = union_p_end_tg;
 
     for (int bi = 0; bi < active_b; ++bi) {
         uint b = b0 + uint(bi);
-        t_len[bi] = max(0, min(S_tail, tail_lengths[b]));
-        int total_len = S_prefix + t_len[bi];
-        int q_pos = query_offsets[b];
-        int upper_lim = (IsCausal != 0) ? min(total_len, q_pos + 1) : total_len;
-        int lower_lim = (Window > 0) ? max(0, q_pos - Window + 1) : 0;
-        p_start[bi] = clamp(lower_lim, 0, S_prefix);
-        p_end[bi] = clamp(upper_lim, 0, S_prefix);
-        lt_start[bi] = clamp(lower_lim - S_prefix, 0, t_len[bi]);
-        lt_end[bi] = clamp(upper_lim - S_prefix, 0, t_len[bi]);
-        if (p_start[bi] < p_end[bi]) {
-            union_p_start = min(union_p_start, p_start[bi]);
-            union_p_end = max(union_p_end, p_end[bi]);
-        }
-
         int64_t q_row_base = int64_t(b) * q_strides[0] + int64_t(hq) * q_strides[1];
         int64_t q_d_stride = q_strides[3];
         for (int e = 0; e < K_ELEMS; ++e) {
@@ -475,6 +490,7 @@ const SPLITK_GENERAL_SOURCE: &str = r#"
     int S_prefix = k_prefix_shape[2];
     int S_tail = k_tail_shape[2];
 
+    int Splits = iparams[3];
     uint b = bz / Q;
     uint q_idx = bz % Q;
     if (b >= B || hq >= Hq || int(split_idx) >= Splits) {
@@ -620,6 +636,8 @@ const BATCHED_SPLITK_SOURCE: &str = r#"
     int S_prefix = k_prefix_shape[2];
     int S_tail = k_tail_shape[2];
 
+    int Splits = iparams[3];
+    int B_TILE = iparams[4];
     uint b0 = tile_idx * uint(B_TILE);
     if (b0 >= B || hq >= Hq || int(split_idx) >= Splits) {
         return;
@@ -637,35 +655,49 @@ const BATCHED_SPLITK_SOURCE: &str = r#"
     int c_start = int(split_idx) * chunk;
     int c_end = min(S_prefix, c_start + chunk);
 
-    float q_reg[B_TILE][K_ELEMS];
-    float acc_reg[B_TILE][V_ELEMS];
-    float m_arr[B_TILE];
-    float l_arr[B_TILE];
-    int t_len[B_TILE];
-    int p_start[B_TILE];
-    int p_end[B_TILE];
-    int lt_start[B_TILE];
-    int lt_end[B_TILE];
+    float q_reg[B_CAP][K_ELEMS];
+    float acc_reg[B_CAP][V_ELEMS];
+    float m_arr[B_CAP];
+    float l_arr[B_CAP];
+    threadgroup int t_len[B_CAP];
+    threadgroup int p_start[B_CAP];
+    threadgroup int p_end[B_CAP];
+    threadgroup int lt_start[B_CAP];
+    threadgroup int lt_end[B_CAP];
+    threadgroup int union_p_start_tg;
+    threadgroup int union_p_end_tg;
 
-    int union_p_start = c_end;
-    int union_p_end = c_start;
+    if (lane == 0u) {
+        int ups = c_end;
+        int upe = c_start;
+        for (int bi = 0; bi < active_b; ++bi) {
+            uint b = b0 + uint(bi);
+            int tl = max(0, min(S_tail, tail_lengths[b]));
+            t_len[bi] = tl;
+            int total_len = S_prefix + tl;
+            int q_pos = query_offsets[b];
+            int upper_lim = (IsCausal != 0) ? min(total_len, q_pos + 1) : total_len;
+            int lower_lim = (Window > 0) ? max(0, q_pos - Window + 1) : 0;
+            int ps = max(clamp(lower_lim, 0, S_prefix), c_start);
+            int pe = min(clamp(upper_lim, 0, S_prefix), c_end);
+            p_start[bi] = ps;
+            p_end[bi] = pe;
+            lt_start[bi] = (int(split_idx) == Splits - 1) ? clamp(lower_lim - S_prefix, 0, tl) : 0;
+            lt_end[bi] = (int(split_idx) == Splits - 1) ? clamp(upper_lim - S_prefix, 0, tl) : 0;
+            if (ps < pe) {
+                ups = min(ups, ps);
+                upe = max(upe, pe);
+            }
+        }
+        union_p_start_tg = ups;
+        union_p_end_tg = upe;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int union_p_start = union_p_start_tg;
+    int union_p_end = union_p_end_tg;
 
     for (int bi = 0; bi < active_b; ++bi) {
         uint b = b0 + uint(bi);
-        t_len[bi] = max(0, min(S_tail, tail_lengths[b]));
-        int total_len = S_prefix + t_len[bi];
-        int q_pos = query_offsets[b];
-        int upper_lim = (IsCausal != 0) ? min(total_len, q_pos + 1) : total_len;
-        int lower_lim = (Window > 0) ? max(0, q_pos - Window + 1) : 0;
-        p_start[bi] = max(clamp(lower_lim, 0, S_prefix), c_start);
-        p_end[bi] = min(clamp(upper_lim, 0, S_prefix), c_end);
-        lt_start[bi] = (int(split_idx) == Splits - 1) ? clamp(lower_lim - S_prefix, 0, t_len[bi]) : 0;
-        lt_end[bi] = (int(split_idx) == Splits - 1) ? clamp(upper_lim - S_prefix, 0, t_len[bi]) : 0;
-        if (p_start[bi] < p_end[bi]) {
-            union_p_start = min(union_p_start, p_start[bi]);
-            union_p_end = max(union_p_end, p_end[bi]);
-        }
-
         int64_t q_row_base = int64_t(b) * q_strides[0] + int64_t(hq) * q_strides[1];
         int64_t q_d_stride = q_strides[3];
         for (int e = 0; e < K_ELEMS; ++e) {
@@ -790,6 +822,7 @@ const SPLITK_REDUCE_SOURCE: &str = r#"
     uint B = uint(partial_m_shape[0]);
     uint Hq = uint(partial_m_shape[1]);
     uint Q = uint(partial_m_shape[2]);
+    int Splits = partial_m_shape[3];
     if (b >= B || hq >= Hq || q_idx >= Q) {
         return;
     }
@@ -949,15 +982,26 @@ fn splitk_reduce_kernel() -> &'static MetalKernel {
     })
 }
 
-fn clamp_batch_tile(b: i32, max_dim: i32, tuning: AppleGpuTuning) -> i32 {
-    let dim_cap = if max_dim > 256 {
+fn dim_batch_cap(max_dim: i32, tuning: AppleGpuTuning) -> i32 {
+    if max_dim > 256 {
         2
     } else if max_dim > 128 {
         if tuning.max_batch_tile >= 12 { 6 } else { 4 }
     } else {
         tuning.max_batch_tile
-    };
-    b.min(dim_cap).max(1)
+    }
+}
+
+fn select_b_cap(b_tile: i32, dim_cap: i32) -> i32 {
+    if dim_cap <= 4 || b_tile > 4 {
+        dim_cap
+    } else {
+        4
+    }
+}
+
+fn clamp_batch_tile(b: i32, max_dim: i32, tuning: AppleGpuTuning) -> i32 {
+    b.min(dim_batch_cap(max_dim, tuning)).max(1)
 }
 
 fn choose_splits(
@@ -1000,6 +1044,18 @@ pub fn two_segment_sdpa(
     sliding_window: Option<i32>,
     logit_softcap: Option<f32>,
 ) -> RuntimeResult<InlineArray> {
+    if q.is_tracer()
+        || k_prefix.is_tracer()
+        || v_prefix.is_tracer()
+        || k_tail.is_tracer()
+        || v_tail.is_tracer()
+        || tail_lengths.is_some_and(InlineArray::is_tracer)
+        || query_offsets.is_some_and(InlineArray::is_tracer)
+    {
+        return Err(RuntimeError::CxxException(
+            "two_segment_sdpa Metal kernel does not support autograd tracers".to_string(),
+        ));
+    }
     if q.ndim() != 4
         || k_prefix.ndim() != 4
         || v_prefix.ndim() != 4
@@ -1139,21 +1195,25 @@ pub fn two_segment_sdpa(
         Some(c) if c > 0.0 && c.is_finite() => (1i32, c),
         _ => (0i32, 1.0f32),
     };
-    let iparams =
-        InlineArray::from_i32_slice_shaped(&[i32::from(is_causal), window, has_softcap], &[3]);
     let fparams = InlineArray::from_slice(&[scale, cap], &[2]);
 
     let tuning = AppleGpuTuning::detect();
     let max_dim = d.max(dv);
+    let dim_cap = dim_batch_cap(max_dim, tuning);
 
     // Path 1: Batched decode (Q == 1, B >= 2, shared prefix Bp == 1) coalescing
     // multiple private tails over one shared prefix read.
     if q_len == 1 && b >= 2 && bp == 1 {
         let b_tile = clamp_batch_tile(b, max_dim, tuning);
+        let b_cap = select_b_cap(b_tile, dim_cap);
         let num_tiles = (b + b_tile - 1) / b_tile;
         if s_prefix >= 1024 {
             let splits = choose_splits(s_prefix, num_tiles, hq, 1, tuning);
             if splits >= 2 {
+                let iparams = InlineArray::from_i32_slice_shaped(
+                    &[i32::from(is_causal), window, has_softcap, splits, b_tile],
+                    &[5],
+                );
                 let mut partials = batched_splitk_kernel().call(
                     &[
                         q,
@@ -1177,8 +1237,7 @@ pub fn two_segment_sdpa(
                         ("T", TemplateArg::Dtype(out_dtype)),
                         ("D", TemplateArg::Int(d)),
                         ("Dv", TemplateArg::Int(dv)),
-                        ("B_TILE", TemplateArg::Int(b_tile)),
-                        ("Splits", TemplateArg::Int(splits)),
+                        ("B_CAP", TemplateArg::Int(b_cap)),
                     ],
                 )?;
                 let part_l = partials.pop().ok_or_else(|| {
@@ -1204,7 +1263,6 @@ pub fn two_segment_sdpa(
                     &[
                         ("T", TemplateArg::Dtype(out_dtype)),
                         ("Dv", TemplateArg::Int(dv)),
-                        ("Splits", TemplateArg::Int(splits)),
                     ],
                 )?;
                 return out.pop().ok_or_else(|| {
@@ -1213,6 +1271,10 @@ pub fn two_segment_sdpa(
             }
         }
 
+        let iparams = InlineArray::from_i32_slice_shaped(
+            &[i32::from(is_causal), window, has_softcap, 1, b_tile],
+            &[5],
+        );
         let mut outputs = batched_decode_kernel().call(
             &[
                 q,
@@ -1232,7 +1294,7 @@ pub fn two_segment_sdpa(
                 ("T", TemplateArg::Dtype(out_dtype)),
                 ("D", TemplateArg::Int(d)),
                 ("Dv", TemplateArg::Int(dv)),
-                ("B_TILE", TemplateArg::Int(b_tile)),
+                ("B_CAP", TemplateArg::Int(b_cap)),
             ],
         )?;
         return outputs.pop().ok_or_else(|| {
@@ -1245,6 +1307,10 @@ pub fn two_segment_sdpa(
     if s_prefix >= 1024 && q_len <= 8 {
         let splits = choose_splits(s_prefix, b, hq, q_len, tuning);
         if splits >= 2 {
+            let iparams = InlineArray::from_i32_slice_shaped(
+                &[i32::from(is_causal), window, has_softcap, splits, 1],
+                &[5],
+            );
             let mut partials = splitk_general_kernel().call(
                 &[
                     q,
@@ -1268,7 +1334,6 @@ pub fn two_segment_sdpa(
                     ("T", TemplateArg::Dtype(out_dtype)),
                     ("D", TemplateArg::Int(d)),
                     ("Dv", TemplateArg::Int(dv)),
-                    ("Splits", TemplateArg::Int(splits)),
                 ],
             )?;
             let part_l = partials.pop().ok_or_else(|| {
@@ -1297,7 +1362,6 @@ pub fn two_segment_sdpa(
                 &[
                     ("T", TemplateArg::Dtype(out_dtype)),
                     ("Dv", TemplateArg::Int(dv)),
-                    ("Splits", TemplateArg::Int(splits)),
                 ],
             )?;
             return out.pop().ok_or_else(|| {
@@ -1307,6 +1371,10 @@ pub fn two_segment_sdpa(
     }
 
     // Path 3: General suffix prefill / short prefix decode.
+    let iparams = InlineArray::from_i32_slice_shaped(
+        &[i32::from(is_causal), window, has_softcap, 1, 1],
+        &[5],
+    );
     let grid_x = q_len.checked_mul(32).ok_or_else(|| {
         RuntimeError::CxxException("two_segment_sdpa general grid overflow".to_string())
     })?;
@@ -1572,6 +1640,80 @@ mod tests {
                     assert!(
                         err < tol,
                         "s_prefix={s_prefix} row={row} window={window:?} softcap={softcap:?}: err={err}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_segment_sdpa_sweeps_batch_2_to_12_and_long_prefixes() {
+        let (hq, hkv, d, dv) = (4i32, 2i32, 64i32, 64i32);
+        let scale = (d as f32).powf(-0.5);
+        let max_tail = 7i32;
+
+        for s_prefix in [1024i32, 1536, 2048, 4096] {
+            let kp = InlineArray::from_slice(
+                &synth((hkv * s_prefix * d) as usize, 0.17),
+                &[1, hkv, s_prefix, d],
+            )
+            .as_dtype(Dtype::Float16.as_i32());
+            let vp = InlineArray::from_slice(
+                &synth((hkv * s_prefix * dv) as usize, 0.29),
+                &[1, hkv, s_prefix, dv],
+            )
+            .as_dtype(Dtype::Float16.as_i32());
+
+            for b in 2..=12i32 {
+                let tail_lens: Vec<i32> = (0..b).map(|i| (i % 6) + 1).collect();
+                let kt = InlineArray::from_slice(
+                    &synth((b * hkv * max_tail * d) as usize, 0.37),
+                    &[b, hkv, max_tail, d],
+                )
+                .as_dtype(Dtype::Float16.as_i32());
+                let vt = InlineArray::from_slice(
+                    &synth((b * hkv * max_tail * dv) as usize, 0.43),
+                    &[b, hkv, max_tail, dv],
+                )
+                .as_dtype(Dtype::Float16.as_i32());
+                let q =
+                    InlineArray::from_slice(&synth((b * hq * d) as usize, 0.53), &[b, hq, 1, d])
+                        .as_dtype(Dtype::Float16.as_i32());
+
+                let tl_arr = InlineArray::from_i32_slice(&tail_lens);
+                let q_offs: Vec<i32> = tail_lens.iter().map(|&tl| s_prefix + tl - 1).collect();
+                let qo_arr = InlineArray::from_i32_slice(&q_offs);
+
+                let got = two_segment_sdpa(
+                    &q,
+                    &kp,
+                    &vp,
+                    &kt,
+                    &vt,
+                    Some(&tl_arr),
+                    Some(&qo_arr),
+                    scale,
+                    true,
+                    None,
+                    None,
+                )
+                .unwrap();
+
+                // Verify first, middle, and last row against single-stream reference.
+                for row in [0, b / 2, b - 1] {
+                    let tl = tail_lens[row as usize];
+                    let q_row = q.slice(&[row, 0, 0, 0], &[row + 1, hq, 1, d]);
+                    let kt_row = kt.slice(&[row, 0, 0, 0], &[row + 1, hkv, tl, d]);
+                    let vt_row = vt.slice(&[row, 0, 0, 0], &[row + 1, hkv, tl, dv]);
+                    let ref_row = two_segment_sdpa(
+                        &q_row, &kp, &vp, &kt_row, &vt_row, None, None, scale, true, None, None,
+                    )
+                    .unwrap();
+                    let got_row = got.slice(&[row, 0, 0, 0], &[row + 1, hq, 1, dv]);
+                    let err = max_abs_diff(&got_row, &ref_row);
+                    assert!(
+                        err < 5e-3,
+                        "sweep s_prefix={s_prefix} b={b} row={row}: err={err}"
                     );
                 }
             }

@@ -23,10 +23,8 @@ struct Case {
 }
 
 fn nfc(text: &str) -> String {
-    use tokenizers_legacy::{NormalizedString, Normalizer, normalizers::NFC};
-    let mut normalized = NormalizedString::from(text);
-    NFC.normalize(&mut normalized).expect("NFC");
-    normalized.get().to_owned()
+    use tokenizers::{normalizers::NFC, pipeline::Normalize};
+    NFC.normalize(text).expect("NFC").into_owned()
 }
 
 fn fixture_dir() -> PathBuf {

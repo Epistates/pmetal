@@ -13,6 +13,10 @@ import JobMonitor from './JobMonitor.svelte';
 import LossChart from './LossChart.svelte';
 import ConfirmDialog from './ConfirmDialog.svelte';
 import ImageCompareSlider from './ImageCompareSlider.svelte';
+import MemoryTelemetry from './MemoryTelemetry.svelte';
+import WorkflowWizard from './WorkflowWizard.svelte';
+import ChatHeaderBar from './chat/ChatHeaderBar.svelte';
+import ChatComposer from './chat/ChatComposer.svelte';
 import { formsStore } from '../stores.svelte';
 
 mock.module('$app/state', () => ({
@@ -219,5 +223,70 @@ describe('ImageCompareSlider and JobPage', () => {
       formsStore.forms = prevForms;
       formsStore.loaded = prevLoaded;
     }
+  });
+});
+
+describe('Guided workflow, telemetry, and chat subcomponents', () => {
+  test('WorkflowWizard renders all 5 pipeline stages', () => {
+    const { body } = render(WorkflowWizard);
+    for (const stage of ['Dataset', 'Train', 'Evaluate', 'Fuse / GGUF', 'Chat']) {
+      expect(body).toContain(stage);
+    }
+  });
+
+  test('MemoryTelemetry renders live telemetry header and controls', () => {
+    const { body } = render(MemoryTelemetry, { props: { compact: true } });
+    expect(body).toContain('Unified memory');
+    expect(body).toContain('Pause');
+    expect(body).toContain('Refresh');
+  });
+
+  test('ChatHeaderBar and ChatComposer render cleanly', () => {
+    const header = render(ChatHeaderBar, {
+      props: {
+        models: [],
+        trainedAdapters: [],
+        selectedModel: '',
+        loraPath: '',
+        loraCustomPath: false,
+        maxTokens: 1024,
+        showParams: false,
+        showThinking: true,
+        compareAb: false,
+        enableWebSearch: false,
+        enablePython: false,
+        enableBash: false,
+        toolApprovalMode: 'ask',
+        autoTuneBadge: '',
+        resolvedDefaults: null,
+        onNormalizeMaxTokens() {},
+        onClearChat() {},
+      },
+    }).body;
+    expect(header).toContain('inf-model');
+    expect(header).toContain('Params');
+
+    const composer = render(ChatComposer, {
+      props: {
+        userInput: '',
+        selectedModel: '',
+        selectedProfile: null,
+        incompatibleChatModel: false,
+        compatibleCount: 0,
+        nonChatCount: 0,
+        hasMessages: false,
+        attachedImageUrls: [],
+        showVisionInput: true,
+        inferenceStatus: 'idle',
+        isGenerating: false,
+        onAttachImage() {},
+        onClearImages() {},
+        onSend() {},
+        onStop() {},
+        onKeyDown() {},
+      },
+    }).body;
+    expect(composer).toContain('inf-input');
+    expect(composer).toContain('Send message');
   });
 });

@@ -27,10 +27,11 @@ pub enum Verification {
     /// Trust the transfer.
     None,
     /// Every file is present and exactly the size the Hub lists. Cheap.
-    #[default]
     Size,
-    /// As `Size`, and large files are hashed (SHA-256) against the digest the
-    /// Hub lists. Reads every byte back from disk.
+    /// As `Size`, and every file with a digest is hashed against what the Hub
+    /// lists: SHA-256 for LFS/Xet files and git blob SHA-1 OID for non-LFS
+    /// JSON/tokenizer/config files.
+    #[default]
     Sha256,
 }
 
@@ -216,7 +217,7 @@ async fn fetch_model(
     }
 
     let repo = RepoHandle::model(&options.hub, model_id)?;
-    let plan = match plan_for(&repo, options).await {
+    let plan = match plan_for_with_oids(&repo, options).await {
         Ok(plan) => plan,
         Err(PlanError::Unreachable(e)) => {
             // The Hub cannot be reached: the last copy cached for this name
@@ -229,6 +230,7 @@ async fn fetch_model(
         }
         Err(PlanError::Failed(e)) => return Err(e),
     };
+    let (plan, git_oids) = plan;
 
     let short_commit: String = plan.commit.chars().take(8).collect();
     tracing::info!(
@@ -245,7 +247,13 @@ async fn fetch_model(
         .download_snapshot(&plan.commit, &paths, options.max_workers, progress)
         .await?;
 
-    check_downloaded(&snapshot, &plan.model.files, options.verify)?;
+    check_downloaded_async(
+        &snapshot,
+        &plan.model.files,
+        Some(&git_oids),
+        options.verify,
+    )
+    .await?;
     if let SelectedWeights::Gguf { .. } = plan.model.weights {
         ensure_gguf_config(&snapshot, &plan.model);
     }
@@ -327,6 +335,13 @@ pub async fn download_ace_music_model(
     options: &DownloadOptions,
 ) -> Result<PathBuf> {
     crate::repo::validate_repo_id(model_id)?;
+    if let Some(dir) = preferred_lm_dir
+        && !crate::select::is_safe_relative_path(dir)
+    {
+        return Err(PMetalError::InvalidArgument(format!(
+            "unsafe ACE-Music LM directory {dir:?}"
+        )));
+    }
     let cache_root = options.hub.resolved_cache_dir();
     let revision = options.revision.as_deref();
 
@@ -368,8 +383,19 @@ pub async fn download_ace_music_model(
         .resolve_commit(revision)
         .await
         .map_err(|e| repo.error(&e))?;
-    let files = repo.list_files(&commit).await.map_err(|e| e.error)?;
+    let (files, git_oids) = repo
+        .list_files_with_oids(&commit)
+        .await
+        .map_err(|e| e.error)?;
     let model = crate::select::plan_ace_music_model(&files, preferred_lm_dir, include_drafter)?;
+    for f in &model.files {
+        if !crate::select::is_safe_relative_path(&f.path) {
+            return Err(PMetalError::Hub(format!(
+                "refusing unsafe ACE-Music file path {:?}",
+                f.path
+            )));
+        }
+    }
 
     let progress = options
         .progress
@@ -379,7 +405,8 @@ pub async fn download_ace_music_model(
     let (snapshot, in_progress) = repo
         .download_snapshot(&commit, &paths, options.max_workers, progress)
         .await?;
-    check_downloaded(&snapshot, &model.files, options.verify)?;
+    check_downloaded_async(&snapshot, &model.files, Some(&git_oids), options.verify).await?;
+    verify_nested_weight_headers(&snapshot, &model, model_id)?;
     let ref_name = match revision {
         Some(r) if is_commit_sha(r) => None,
         Some(r) => Some(r),
@@ -424,6 +451,15 @@ async fn plan_for(
     repo: &RepoHandle,
     options: &DownloadOptions,
 ) -> std::result::Result<DownloadPlan, PlanError> {
+    plan_for_with_oids(repo, options)
+        .await
+        .map(|(plan, _)| plan)
+}
+
+async fn plan_for_with_oids(
+    repo: &RepoHandle,
+    options: &DownloadOptions,
+) -> std::result::Result<(DownloadPlan, std::collections::HashMap<String, String>), PlanError> {
     let classify = |e: hf_hub::HFError| {
         if is_network_unavailable(&e) {
             PlanError::Unreachable(repo.error(&e))
@@ -435,7 +471,7 @@ async fn plan_for(
         .resolve_commit(options.revision.as_deref())
         .await
         .map_err(classify)?;
-    let files = repo.list_files(&commit).await.map_err(|e| {
+    let (files, git_oids) = repo.list_files_with_oids(&commit).await.map_err(|e| {
         if e.unreachable {
             PlanError::Unreachable(e.error)
         } else {
@@ -461,11 +497,14 @@ async fn plan_for(
         options.gguf_quant.as_deref(),
     )
     .map_err(|e| PlanError::Failed(PMetalError::Hub(format!("{}: {e}", repo.id))))?;
-    Ok(DownloadPlan {
-        repo_id: repo.id.clone(),
-        commit,
-        model,
-    })
+    Ok((
+        DownloadPlan {
+            repo_id: repo.id.clone(),
+            commit,
+            model,
+        },
+        git_oids,
+    ))
 }
 
 fn cached_or_offline_error(
@@ -503,10 +542,42 @@ fn cached_or_offline_error(
 }
 
 /// Check every planned file arrived with the size (and, if asked, the hash)
+/// the Hub listed, running disk reads and digest calculations on a blocking
+/// thread so Tokio worker threads never stall.
+pub(crate) async fn check_downloaded_async(
+    snapshot: &Path,
+    planned: &[RepoFile],
+    git_oids: Option<&std::collections::HashMap<String, String>>,
+    verify: Verification,
+) -> Result<()> {
+    if verify == Verification::None {
+        return Ok(());
+    }
+    let snapshot = snapshot.to_path_buf();
+    let planned = planned.to_vec();
+    let git_oids = git_oids.cloned();
+    tokio::task::spawn_blocking(move || {
+        check_downloaded_with_oids(&snapshot, &planned, git_oids.as_ref(), verify)
+    })
+    .await
+    .map_err(|e| PMetalError::Hub(format!("download verification was interrupted: {e}")))?
+}
+
+/// Check every planned file arrived with the size (and, if asked, the hash)
 /// the Hub listed.
+#[cfg(test)]
 pub(crate) fn check_downloaded(
     snapshot: &Path,
     planned: &[RepoFile],
+    verify: Verification,
+) -> Result<()> {
+    check_downloaded_with_oids(snapshot, planned, None, verify)
+}
+
+fn check_downloaded_with_oids(
+    snapshot: &Path,
+    planned: &[RepoFile],
+    git_oids: Option<&std::collections::HashMap<String, String>>,
     verify: Verification,
 ) -> Result<()> {
     if verify == Verification::None {
@@ -523,17 +594,33 @@ pub(crate) fn check_downloaded(
                 meta.len(),
                 file.size
             )),
-            Ok(_) => match (&file.sha256, verify) {
-                (Some(expected), Verification::Sha256) => match sha256_of(&path) {
-                    Ok(actual) if actual.eq_ignore_ascii_case(expected) => None,
-                    Ok(actual) => Some(format!(
-                        "{} has SHA-256 {actual}, the Hub lists {expected}",
-                        file.path
-                    )),
-                    Err(e) => Some(format!("{}: {e}", file.path)),
-                },
-                _ => None,
-            },
+            Ok(meta) => {
+                if verify == Verification::Sha256 {
+                    if let Some(expected) = &file.sha256 {
+                        match sha256_of(&path) {
+                            Ok(actual) if actual.eq_ignore_ascii_case(expected) => None,
+                            Ok(actual) => Some(format!(
+                                "{} has SHA-256 {actual}, the Hub lists {expected}",
+                                file.path
+                            )),
+                            Err(e) => Some(format!("{}: {e}", file.path)),
+                        }
+                    } else if let Some(expected_oid) = git_oids.and_then(|m| m.get(&file.path)) {
+                        match git_blob_oid_of(&path, meta.len()) {
+                            Ok(actual) if actual.eq_ignore_ascii_case(expected_oid) => None,
+                            Ok(actual) => Some(format!(
+                                "{} has git blob OID {actual}, the Hub lists {expected_oid}",
+                                file.path
+                            )),
+                            Err(e) => Some(format!("{}: {e}", file.path)),
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
         };
         if let Some(problem) = problem {
             // A file that is not what the Hub listed (a transfer that stored
@@ -615,6 +702,130 @@ fn discard_cached_file(snapshot: &Path, path: &Path) {
     }
 }
 
+/// Minimal streaming RFC 3174 SHA-1 hasher for git blob OID verification
+/// (no extra external crate required).
+struct Sha1Hasher {
+    state: [u32; 5],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha1Hasher {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6745_2301,
+                0xefcd_ab89,
+                0x98ba_dcfe,
+                0x1032_5476,
+                0xc3d2_e1f0,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
+        let mut w = [0u32; 80];
+        for (i, slot) in w[..16].iter_mut().enumerate() {
+            let b = i * 4;
+            *slot = u32::from_be_bytes([block[b], block[b + 1], block[b + 2], block[b + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
+        for (i, &word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc_u32),
+                _ => (b ^ c ^ d, 0xca62_c1d6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.state, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finish_hex(mut self) -> String {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..].fill(0);
+            Self::compress(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress(&mut self.state, &self.buf);
+        let mut out = String::with_capacity(40);
+        for word in self.state {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{word:08x}");
+        }
+        out
+    }
+}
+
+/// Git blob SHA-1 OID (`SHA-1("blob <size>\0" || content)`) of a file, as lowercase hex.
+pub(crate) fn git_blob_oid_of(path: &Path, size: u64) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha1Hasher::new();
+    let header = format!("blob {size}\0");
+    hasher.update(header.as_bytes());
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finish_hex())
+}
+
 /// SHA-256 of a file, as lowercase hex.
 pub(crate) fn sha256_of(path: &Path) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
@@ -671,20 +882,64 @@ pub async fn download_file(
 }
 
 /// [`download_file`] with explicit [`DownloadOptions`] (only the connection
-/// settings and the revision apply). Offline, the cached copy or an error.
+/// settings, revision, worker count, verification and progress apply).
+/// Offline, the cached copy or an error.
 pub async fn download_file_with(
     model_id: &str,
     filename: &str,
     options: &DownloadOptions,
 ) -> Result<PathBuf> {
+    if !crate::select::is_safe_relative_path(filename) {
+        return Err(PMetalError::InvalidArgument(format!(
+            "unsafe file path {filename:?}"
+        )));
+    }
     let repo = RepoHandle::model(&options.hub, model_id)?;
-    repo.download_file(
-        options.revision.as_deref(),
-        filename,
-        options.hub.is_offline(),
-    )
-    .await
-    .map_err(|e| repo.error(&e))
+    if options.hub.is_offline() {
+        return repo
+            .download_file(options.revision.as_deref(), filename, true)
+            .await
+            .map_err(|e| repo.error(&e));
+    }
+    let commit = repo
+        .resolve_commit(options.revision.as_deref())
+        .await
+        .map_err(|e| repo.error(&e))?;
+    let (files, git_oids) = repo
+        .list_files_with_oids(&commit)
+        .await
+        .map_err(|e| e.error)?;
+    let Some(planned) = files.into_iter().find(|f| f.path == filename) else {
+        return Err(PMetalError::Hub(format!(
+            "file '{filename}' was not found in {model_id} at {commit}"
+        )));
+    };
+    let (snapshot, in_progress) = repo
+        .download_snapshot_additive(
+            &commit,
+            &[filename.to_owned()],
+            options.max_workers,
+            progress_handle(&options.progress),
+        )
+        .await?;
+    check_downloaded_async(&snapshot, &[planned], Some(&git_oids), options.verify).await?;
+    let ref_name = match options.revision.as_deref() {
+        Some(r) if is_commit_sha(r) => None,
+        Some(r) => Some(r),
+        None => Some("main"),
+    };
+    if let Some(name) = ref_name
+        && let Err(e) = write_ref(
+            &options.hub.resolved_cache_dir(),
+            &repo.folder(),
+            name,
+            &commit,
+        )
+    {
+        tracing::warn!("Could not record {name} for {model_id}: {e}");
+    }
+    in_progress.finish();
+    Ok(snapshot.join(filename))
 }
 
 /// Tokenizer and chat template paths relative to a model repository.
@@ -750,14 +1005,14 @@ pub async fn download_tokenizer_with(model_id: &str, options: &DownloadOptions) 
             .resolve_commit(revision)
             .await
             .map_err(|e| (repo.error(&e), is_network_unavailable(&e)))?;
-        let files = repo
-            .list_files(&commit)
+        let (files, git_oids) = repo
+            .list_files_with_oids(&commit)
             .await
             .map_err(|e| (e.error, e.unreachable))?;
-        Ok::<_, (PMetalError, bool)>((commit, files))
+        Ok::<_, (PMetalError, bool)>((commit, files, git_oids))
     }
     .await;
-    let (commit, files) = match listed {
+    let (commit, files, git_oids) = match listed {
         Ok(listed) => listed,
         Err((e, true)) => {
             // The Hub cannot be reached: a tokenizer already cached beats failing.
@@ -786,7 +1041,7 @@ pub async fn download_tokenizer_with(model_id: &str, options: &DownloadOptions) 
             progress_handle(&options.progress),
         )
         .await?;
-    check_downloaded(&snapshot, &wanted, options.verify)?;
+    check_downloaded_async(&snapshot, &wanted, Some(&git_oids), options.verify).await?;
     let ref_name = match revision {
         Some(r) if is_commit_sha(r) => None,
         Some(r) => Some(r),
@@ -1032,5 +1287,55 @@ mod tests {
             .to_string();
         assert!(err.contains("gguf/bad.gguf"), "{err}");
         assert!(!gguf_dir.path().join("gguf/bad.gguf").exists());
+    }
+
+    #[test]
+    fn default_verification_is_sha256_and_git_blob_oid_catches_non_lfs_corruption() {
+        assert_eq!(Verification::default(), Verification::Sha256);
+
+        // Known git hash-object vectors and multi-block SHA-1 vector.
+        let mut h_abc = Sha1Hasher::new();
+        h_abc.update(b"abc");
+        assert_eq!(
+            h_abc.finish_hex(),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        let mut h_long = Sha1Hasher::new();
+        h_long.update(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+        assert_eq!(
+            h_long.finish_hex(),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+
+        let content = b"hello\n";
+        let dir = snapshot_with(&[("config.json", content)]);
+        let expected_oid = "ce013625030ba8dba906f756967f9e9ca394464a";
+        assert_eq!(
+            git_blob_oid_of(&dir.path().join("config.json"), content.len() as u64).unwrap(),
+            expected_oid
+        );
+
+        let planned = [listed("config.json", content.len() as u64, None)];
+        let oids =
+            std::collections::HashMap::from([("config.json".to_owned(), expected_oid.to_owned())]);
+        check_downloaded_with_oids(dir.path(), &planned, Some(&oids), Verification::Sha256)
+            .unwrap();
+
+        let bad_dir = snapshot_with(&[("config.json", b"Hello\n")]);
+        let err =
+            check_downloaded_with_oids(bad_dir.path(), &planned, Some(&oids), Verification::Sha256)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("git blob OID"), "{err}");
+        assert!(!bad_dir.path().join("config.json").exists());
+    }
+
+    #[tokio::test]
+    async fn download_file_with_rejects_unsafe_relative_path() {
+        let err = download_file_with("o/m", "../etc/passwd", &DownloadOptions::default())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unsafe"), "{err}");
     }
 }

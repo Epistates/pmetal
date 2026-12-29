@@ -11,6 +11,7 @@ use pmetal_trainer::eval::{self, LoadedModel, Metric, Task, TaskData, TaskOption
 use serde_json::{Value, json};
 
 /// The model being scored: the checkpoint alone, or with an adapter attached.
+#[allow(clippy::large_enum_variant)]
 enum EvalModel {
     Base(DynamicModel),
     Adapted(DynamicLoraModel),

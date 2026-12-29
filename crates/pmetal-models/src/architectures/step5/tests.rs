@@ -16,9 +16,16 @@ fn tiny_step5_config() -> Step5Config {
         max_position_embeddings: 64,
         rms_norm_eps: 1e-5,
         rope_theta: 1_000_000.0,
+        rope_thetas: None,
         partial_rotary_factor: 1.0,
+        partial_rotary_factors: None,
         attention_bias: false,
         use_qk_norm: true,
+        use_head_wise_attn_gate: false,
+        swiglu_limit: None,
+        swiglu_alpha: None,
+        use_expert_bias: false,
+        router_activation: "softmax".to_string(),
         sliding_window: Some(3),
         sliding_window_pattern: Some(2),
         layer_types: None,
@@ -154,4 +161,36 @@ fn step5_sanitize_and_placeholder_offload() {
     assert!(!model.requires_expert_offloading());
     model.use_placeholder_experts();
     assert!(model.requires_expert_offloading());
+}
+
+#[test]
+#[serial_test::serial]
+fn step5_preview_invariants_per_layer_rope_gate_bias_and_clipped_swiglu() {
+    let mut cfg = tiny_step5_config();
+    cfg.rope_thetas = Some(vec![10_000.0, 500_000.0, 1_000_000.0]);
+    cfg.partial_rotary_factors = Some(vec![0.5, 1.0, 0.5]);
+    cfg.use_head_wise_attn_gate = true;
+    cfg.use_expert_bias = true;
+    cfg.router_activation = "sigmoid".to_string();
+    cfg.swiglu_limit = Some(7.0);
+    cfg.swiglu_alpha = Some(1.702);
+
+    assert_eq!(cfg.rope_theta_for(0), 10_000.0);
+    assert_eq!(cfg.rope_theta_for(1), 500_000.0);
+    assert_eq!(cfg.rotary_dim_for(0), 4);
+    assert_eq!(cfg.rotary_dim_for(1), 8);
+
+    let mut model = Step5ForCausalLM::new(cfg.clone()).unwrap();
+    assert!(model.model.layers[0].self_attn.gate_proj.is_some());
+    if let Step5FeedForward::MoE(ref mut moe) = model.model.layers[1].mlp {
+        assert!(moe.gate.use_sigmoid);
+        assert!(moe.gate.e_score_correction_bias.value.is_some());
+        moe.gate.e_score_correction_bias.value =
+            Some(Array::from_f32_slice(&[0.0, 0.0, 10.0, 10.0], &[4]));
+    }
+    let ids = Array::from_i32_slice(&[1, 2, 3, 4]).reshape(&[1, 4]);
+    let out = model.forward(&ids, None).unwrap();
+    out.eval();
+    assert_eq!(out.shape(), &[1, 4, cfg.vocab_size]);
+    assert!(out.as_slice::<f32>().iter().all(|v| v.is_finite()));
 }

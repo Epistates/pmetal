@@ -1,6 +1,7 @@
 //! Cold SSD tier for [`PagedPrefixStore`](super::PagedPrefixStore).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -8,8 +9,8 @@ use std::thread::JoinHandle;
 use std::{fs, io};
 
 use pmetal_runtime::compat::{Array, Dtype};
-use pmetal_runtime::inline_array::try_load_safetensors_shard;
-use safetensors::tensor::{Dtype as SafeDtype, TensorView, serialize_to_file};
+use pmetal_runtime::inline_array::try_load_safetensors_bytes;
+use safetensors::tensor::{Dtype as SafeDtype, TensorView, serialize};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -17,7 +18,9 @@ use super::{
     is_valid_sha256_hex,
 };
 use crate::kv_cache::KVCacheConfig;
-use crate::prefix_disk::KvConfigFingerprint;
+use crate::prefix_disk::{
+    KvConfigFingerprint, open_readonly_nofollow_nocache, write_bytes_nofollow_nocache,
+};
 
 const MANIFEST_VERSION: u32 = 1;
 pub(super) fn block_path(blocks_dir: &Path, hex: &str) -> Option<PathBuf> {
@@ -78,13 +81,17 @@ fn write_block_file(blocks_dir: &Path, max_bytes: usize, job: SpillJob) -> Spill
     else {
         return (job.hash, None);
     };
-    if serialize_to_file(views, None, &tmp).is_err() || fs::rename(&tmp, &final_path).is_err() {
-        let _ = fs::remove_file(&tmp);
+    let Ok(encoded) = serialize(views, None) else {
+        return (job.hash, None);
+    };
+    let bytes = encoded.len();
+    if max_bytes > 0 && bytes > max_bytes {
         return (job.hash, None);
     }
-    let bytes = fs::metadata(&final_path).map_or(0, |m| m.len() as usize);
-    if max_bytes > 0 && bytes > max_bytes {
-        let _ = fs::remove_file(&final_path);
+    if write_bytes_nofollow_nocache(&tmp, &encoded).is_err()
+        || fs::rename(&tmp, &final_path).is_err()
+    {
+        let _ = fs::remove_file(&tmp);
         return (job.hash, None);
     }
     (
@@ -102,6 +109,7 @@ pub(super) struct SsdTier {
     root_dir: PathBuf,
     blocks_dir: PathBuf,
     max_bytes: usize,
+    queue_depth: usize,
     pub(super) current_bytes: usize,
     clock: u64,
     pub(super) index: HashMap<[u8; 32], ManifestEntry>,
@@ -148,7 +156,8 @@ impl SsdTier {
                 }
             }
         }
-        let (job_tx, job_rx) = mpsc::sync_channel::<SpillJob>(queue_depth.max(1));
+        let queue_depth = queue_depth.max(1);
+        let (job_tx, job_rx) = mpsc::sync_channel::<SpillJob>(queue_depth);
         let (outcome_tx, outcome_rx) = mpsc::channel::<SpillResult>();
         let inflight = Arc::new((Mutex::new(0usize), Condvar::new()));
         let (w_inf, w_dir) = (Arc::clone(&inflight), blocks_dir.clone());
@@ -166,6 +175,7 @@ impl SsdTier {
             root_dir,
             blocks_dir,
             max_bytes,
+            queue_depth,
             current_bytes: 0,
             clock: 0,
             index: HashMap::new(),
@@ -201,6 +211,20 @@ impl SsdTier {
                 }
             }
         }
+        // Garbage-collect orphan `<sha256>.safetensors` files not referenced by manifest.
+        if let Ok(entries) = fs::read_dir(&tier.blocks_dir) {
+            for item in entries.flatten() {
+                let path = item.path();
+                if item.file_type().is_ok_and(|ty| ty.is_file())
+                    && let Some(name) = path.file_name().and_then(|s| s.to_str())
+                    && let Some(hex) = name.strip_suffix(".safetensors")
+                    && is_valid_sha256_hex(hex)
+                    && decode_hex(hex).is_some_and(|h| !tier.index.contains_key(&h))
+                {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
         tier.evict_to_budget();
         Ok(tier)
     }
@@ -231,6 +255,28 @@ impl SsdTier {
             return;
         }
         let Some(tx) = &self.job_tx else { return };
+        // Check bounded queue capacity and budget estimate BEFORE calling the
+        // synchronous `to_raw_bytes()` GPU->CPU transfer.
+        {
+            let g = self.inflight.0.lock().unwrap_or_else(|e| e.into_inner());
+            if *g >= self.queue_depth {
+                self.dropped = self.dropped.saturating_add(1);
+                return;
+            }
+        }
+        let mut estimated_bytes = 0usize;
+        for kv in layers.iter().flatten() {
+            let (k, v) = kv;
+            if dtype_to_safe(k.dtype()).is_none() || dtype_to_safe(v.dtype()).is_none() {
+                return;
+            }
+            estimated_bytes = estimated_bytes
+                .saturating_add(k.nbytes())
+                .saturating_add(v.nbytes());
+        }
+        if estimated_bytes == 0 || (self.max_bytes > 0 && estimated_bytes > self.max_bytes) {
+            return;
+        }
         let (mut populated_layers, mut tensors) = (Vec::new(), Vec::new());
         for (idx, kv) in layers.iter().enumerate() {
             let Some((k, v)) = kv else { continue };
@@ -280,7 +326,22 @@ impl SsdTier {
     ) -> Option<LayerKvList> {
         let meta = self.index.get(&hash)?.clone();
         let path = block_path(&self.blocks_dir, &meta.hash_hex)?;
-        let Ok(loaded) = try_load_safetensors_shard(path.to_str()?) else {
+        // Enforce O_NOFOLLOW + F_NOCACHE on the descriptor and read directly
+        // from the opened handle so we preserve F_NOCACHE and avoid reopen TOCTOU.
+        let Ok(mut file) = open_readonly_nofollow_nocache(&path) else {
+            self.remove(&hash, true);
+            return None;
+        };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            self.remove(&hash, true);
+            return None;
+        }
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_err() {
+            self.remove(&hash, true);
+            return None;
+        }
+        let Ok(loaded) = try_load_safetensors_bytes(&bytes) else {
             self.remove(&hash, true);
             return None;
         };
@@ -302,7 +363,8 @@ impl SsdTier {
                         && v.dim(2) == bs
                         && k.dim(3) == cfg.head_dim as i32
                         && v.dim(3) == cfg.value_head_dim as i32
-                        && k.dtype() == v.dtype()
+                        && k.dtype() == cfg.dtype
+                        && v.dtype() == cfg.dtype
                 });
             let Some((k, v)) = pair else {
                 self.remove(&hash, true);
@@ -365,7 +427,7 @@ impl SsdTier {
             std::process::id(),
             TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        if fs::write(&tmp, &bytes).is_ok()
+        if write_bytes_nofollow_nocache(&tmp, &bytes).is_ok()
             && fs::rename(&tmp, self.root_dir.join("manifest.json")).is_ok()
         {
             self.manifest_dirty = false;

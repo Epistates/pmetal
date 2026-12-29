@@ -184,6 +184,36 @@ impl MultiHeadAttention {
             .reshape(&[b, sq, self.n_heads * self.head_dim]);
         self.out_proj.forward(&attn)
     }
+
+    fn forward_with_kv_attn(
+        &self,
+        q_src: &Array,
+        k: &Array,
+        v: &Array,
+        mask: Option<&Array>,
+    ) -> (Array, Array) {
+        let b = q_src.dim(0);
+        let sq = q_src.dim(1);
+        let q = self
+            .q_proj
+            .forward(q_src)
+            .reshape(&[b, sq, self.n_heads, self.head_dim])
+            .transpose_axes(&[0, 2, 1, 3]);
+        let scores = q
+            .matmul(&k.transpose_axes(&[0, 1, 3, 2]))
+            .multiply(&cast_if_needed(Array::from_f32(self.scale), q.dtype()));
+        let scores = match mask {
+            Some(m) => scores.add(m),
+            None => scores,
+        };
+        let weights = nn::softmax(&cast_if_needed(scores, Dtype::Float32), -1);
+        let ctx = cast_if_needed(weights.clone(), v.dtype())
+            .matmul(v)
+            .transpose_axes(&[0, 2, 1, 3])
+            .reshape(&[b, sq, self.n_heads * self.head_dim]);
+        let head_avg = weights.mean_axis(1, false); // [B, sq, sk]
+        (self.out_proj.forward(&ctx), head_avg)
+    }
 }
 
 #[derive(Debug)]
@@ -316,7 +346,8 @@ impl DecoderLayer {
         self_kv: &mut Option<(Array, Array)>,
         cross_kv: &(Array, Array),
         causal_mask: Option<&Array>,
-    ) -> Array {
+        capture_cross_attn: bool,
+    ) -> (Array, Option<Array>) {
         let n1 = self.self_attn_ln.forward(x);
         let (k_new, v_new) = self.self_attn.project_kv(&n1);
         let (k, v) = match self_kv.take() {
@@ -331,14 +362,22 @@ impl DecoderLayer {
         let x = x.add(&attn_out);
 
         let n2 = self.cross_attn_ln.forward(&x);
-        let cross_out = self
-            .cross_attn
-            .forward_with_kv(&n2, &cross_kv.0, &cross_kv.1, None);
+        let (cross_out, cross_weights) = if capture_cross_attn {
+            let (out, w) =
+                self.cross_attn
+                    .forward_with_kv_attn(&n2, &cross_kv.0, &cross_kv.1, None);
+            (out, Some(w))
+        } else {
+            let out = self
+                .cross_attn
+                .forward_with_kv(&n2, &cross_kv.0, &cross_kv.1, None);
+            (out, None)
+        };
         let x = x.add(&cross_out);
 
         let n3 = self.final_ln.forward(&x);
         let h = nn::gelu(&self.fc1.forward(&n3));
-        x.add(&self.fc2.forward(&h))
+        (x.add(&self.fc2.forward(&h)), cross_weights)
     }
 }
 
@@ -524,11 +563,24 @@ impl WhisperModel {
     }
 
     /// Run one decoder forward pass on `token_ids` (`[B, S]`) and return logits `[B, S, vocab]`.
+    #[cfg(test)]
     pub(crate) fn decode_step(
         &self,
         token_ids: &Array,
         cache: &mut WhisperKvCache,
     ) -> Result<Array> {
+        let (logits, _) = self.decode_step_with_attn(token_ids, cache, false)?;
+        Ok(logits)
+    }
+
+    /// Run one decoder forward pass optionally returning layer-averaged
+    /// cross-attention weights `[B, S, enc_frames]` for DTW word alignment.
+    pub(crate) fn decode_step_with_attn(
+        &self,
+        token_ids: &Array,
+        cache: &mut WhisperKvCache,
+        capture_cross_attn: bool,
+    ) -> Result<(Array, Option<Array>)> {
         let s = token_ids.dim(1);
         if cache.offset + s > self.config.max_target_positions as i32 {
             return Err(SpeechError::Request(format!(
@@ -555,13 +607,30 @@ impl WhisperModel {
             None
         };
 
+        let mut attn_acc: Option<Array> = None;
+        let mut attn_count = 0u32;
         for (i, layer) in self.decoder_layers.iter().enumerate() {
-            h = layer.forward_step(&h, &mut cache.self_kv[i], &cache.cross_kv[i], mask.as_ref());
+            let (next_h, cross_w) = layer.forward_step(
+                &h,
+                &mut cache.self_kv[i],
+                &cache.cross_kv[i],
+                mask.as_ref(),
+                capture_cross_attn,
+            );
+            h = next_h;
+            if let Some(w) = cross_w {
+                attn_acc = Some(match attn_acc {
+                    Some(acc) => acc.add(&w),
+                    None => w,
+                });
+                attn_count += 1;
+            }
         }
         cache.offset += s;
 
+        let cross_attn_avg = attn_acc.map(|acc| acc.divide(&Array::from_f32(attn_count as f32)));
         let ln = self.decoder_ln.forward(&h);
         let head = self.proj_out.as_ref().unwrap_or(&self.embed_tokens);
-        Ok(ln.matmul(&head.transpose_axes(&[1, 0])))
+        Ok((ln.matmul(&head.transpose_axes(&[1, 0])), cross_attn_avg))
     }
 }

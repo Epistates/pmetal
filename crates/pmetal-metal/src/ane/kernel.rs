@@ -134,14 +134,18 @@ impl WeightBlob {
     }
 }
 
-/// Blob dtype codes, the byte after the magic (as CoreML's `weight.bin` uses
-/// them).
+/// Blob dtype codes, the byte after the magic (as CoreML's `MILBlob::BlobDataType`
+/// in `weight.bin` defines them).
+///
+/// NOTE: `5` is `BFloat16` and `6` is `Int16` in CoreML's `MILBlob::BlobDataType`,
+/// NOT `UInt4`/`UInt6`. Sub-byte palettized LUT index codes are `UInt4 = 11` and
+/// `UInt6 = 15`.
 const BLOB_FP16: u8 = 1;
 const BLOB_INT8: u8 = 4;
-/// Packed unsigned 4-bit LUT index blob code.
-pub(crate) const BLOB_UINT4: u8 = 5;
-/// Packed unsigned 6-bit LUT index blob code.
-pub(crate) const BLOB_UINT6: u8 = 6;
+/// Packed unsigned 4-bit LUT index blob code (`MILBlob::BlobDataType::UInt4`).
+pub(crate) const BLOB_UINT4: u8 = 11;
+/// Packed unsigned 6-bit LUT index blob code (`MILBlob::BlobDataType::UInt6`).
+pub(crate) const BLOB_UINT6: u8 = 15;
 
 /// Quantize `[rows, cols]` row-major weights to int8, symmetric per row (per
 /// output channel): `w[r, c] ≈ scale[r] * q[r, c]`. The scale is rounded to

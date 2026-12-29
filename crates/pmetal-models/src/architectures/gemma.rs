@@ -105,6 +105,15 @@ pub struct GemmaConfig {
     /// `full_attention` / `sliding_attention`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rope_parameters: Option<serde_json::Value>,
+    /// Optional image placeholder token id (Gemma 3 VLM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_token_index: Option<i32>,
+    /// Soft image tokens emitted per image after projector pooling (Gemma 3 VLM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mm_tokens_per_image: Option<i32>,
+    /// Optional SigLIP vision tower config (Gemma 3 VLM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_config: Option<super::siglip_vision::SiglipVisionConfig>,
 }
 
 fn default_model_type() -> String {
@@ -239,6 +248,9 @@ impl Default for GemmaConfig {
             is_gemma3: false,
             rope_scaling: None,
             rope_parameters: None,
+            image_token_index: None,
+            mm_tokens_per_image: None,
+            vision_config: None,
         }
     }
 }
@@ -765,6 +777,110 @@ impl GemmaModel {
         })
     }
 
+    /// Construct with 1-element placeholder parameters for low-peak-RAM loading.
+    pub fn new_for_loading(config: GemmaConfig) -> Result<Self, Exception> {
+        let embed_tokens = crate::common::placeholder_embedding();
+        let placeholder_gemma_norm = |eps: f32| GemmaRmsNorm {
+            weight: pmetal_runtime::compat::Param::new(Array::zeros_f32(&[1])),
+            eps,
+        };
+        let n_heads = config.num_attention_heads;
+        let n_kv_heads = config.num_kv_heads();
+        let head_dim = config.get_head_dim();
+        let scale = config.attention_scale();
+        let build_attn = |layer_idx: usize| -> Result<GemmaAttention, Exception> {
+            let is_local_attention = if config.is_gemma3 {
+                (layer_idx as i32 + 1) % config.sliding_window_pattern != 0
+            } else {
+                config.is_gemma2 && (layer_idx % 2 == 0)
+            };
+            let rotary = config.rotary(is_local_attention)?;
+            let (q_norm, k_norm) = if config.is_gemma3 {
+                (
+                    Some(placeholder_gemma_norm(config.rms_norm_eps)),
+                    Some(placeholder_gemma_norm(config.rms_norm_eps)),
+                )
+            } else {
+                (None, None)
+            };
+            Ok(GemmaAttention {
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                scale,
+                logit_softcapping: config.attn_logit_softcapping,
+                rotary,
+                layer_idx,
+                is_local_attention,
+                sliding_window: config.sliding_window,
+                q_proj: nn::Linear::placeholder(),
+                k_proj: nn::Linear::placeholder(),
+                v_proj: nn::Linear::placeholder(),
+                o_proj: nn::Linear::placeholder(),
+                q_norm,
+                k_norm,
+            })
+        };
+        let build_mlp = || GemmaMLP {
+            gate_proj: nn::Linear::placeholder(),
+            up_proj: nn::Linear::placeholder(),
+            down_proj: nn::Linear::placeholder(),
+            hidden_act: config.hidden_act.clone(),
+        };
+        let use_gemma2_layers = config.is_gemma2 || config.is_gemma3;
+        let layers = if use_gemma2_layers {
+            GemmaLayers {
+                gemma1: None,
+                gemma2: Some(
+                    (0..config.num_hidden_layers)
+                        .map(|i| {
+                            Ok(Gemma2DecoderLayer {
+                                self_attn: build_attn(i as usize)?,
+                                mlp: build_mlp(),
+                                input_layernorm: placeholder_gemma_norm(config.rms_norm_eps),
+                                post_attention_layernorm: placeholder_gemma_norm(
+                                    config.rms_norm_eps,
+                                ),
+                                pre_feedforward_layernorm: placeholder_gemma_norm(
+                                    config.rms_norm_eps,
+                                ),
+                                post_feedforward_layernorm: placeholder_gemma_norm(
+                                    config.rms_norm_eps,
+                                ),
+                            })
+                        })
+                        .collect::<Result<Vec<_>, Exception>>()?,
+                ),
+            }
+        } else {
+            GemmaLayers {
+                gemma1: Some(
+                    (0..config.num_hidden_layers)
+                        .map(|i| {
+                            Ok(GemmaDecoderLayer {
+                                self_attn: build_attn(i as usize)?,
+                                mlp: build_mlp(),
+                                input_layernorm: placeholder_gemma_norm(config.rms_norm_eps),
+                                post_attention_layernorm: placeholder_gemma_norm(
+                                    config.rms_norm_eps,
+                                ),
+                            })
+                        })
+                        .collect::<Result<Vec<_>, Exception>>()?,
+                ),
+                gemma2: None,
+            }
+        };
+        let norm = placeholder_gemma_norm(config.rms_norm_eps);
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            norm,
+            grad_checkpoint: false,
+        })
+    }
+
     impl_model_forwards!();
 
     /// Forward pass with optional hidden-state capture for DFlash
@@ -790,11 +906,23 @@ impl GemmaModel {
         )?;
         let effective_mask = causal_mask.as_ref().or(mask);
 
+        self.forward_with_embeddings(hidden_states, effective_mask, cache, positions, capture)
+    }
+
+    /// Run decoder layers on pre-merged embeddings (used by Gemma 3 VLM).
+    pub fn forward_with_embeddings(
+        &mut self,
+        mut hidden_states: Array,
+        mask: Option<&Array>,
+        cache: Option<&mut KVCache>,
+        positions: Option<&Array>,
+        capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
+    ) -> Result<Array, Exception> {
         if let Some(ref mut layers) = self.layers.gemma1 {
             hidden_states = run_decoder_layers(
                 layers,
                 hidden_states,
-                effective_mask,
+                mask,
                 cache,
                 positions,
                 self.grad_checkpoint,
@@ -804,7 +932,7 @@ impl GemmaModel {
             hidden_states = run_decoder_layers(
                 layers,
                 hidden_states,
-                effective_mask,
+                mask,
                 cache,
                 positions,
                 self.grad_checkpoint,
@@ -821,15 +949,104 @@ impl GemmaModel {
 pub struct GemmaForCausalLM {
     /// Base model.
     pub model: GemmaModel,
+    /// Optional SigLIP vision encoder (Gemma 3 VLM checkpoints).
+    pub vision_tower: Option<Box<super::siglip_vision::SiglipVisionModel>>,
+    /// Optional multimodal projector pooling SigLIP patches into text width.
+    pub multi_modal_projector: Option<Box<super::siglip_vision::Gemma3MultiModalProjector>>,
     // Note: LM head is tied to embedding weights. Gemma always ties embeddings.
 }
-impl_module_params!(GemmaForCausalLM; model);
+impl_module_params!(GemmaForCausalLM; model, vision_tower, multi_modal_projector);
 
 impl GemmaForCausalLM {
     /// Create a new Gemma model with LM head.
     pub fn new(config: GemmaConfig) -> Result<Self, Exception> {
+        let vcfg = config.vision_config.clone();
         let model = GemmaModel::new(config)?;
-        Ok(Self { model })
+        let mut this = Self {
+            model,
+            vision_tower: None,
+            multi_modal_projector: None,
+        };
+        if let Some(vcfg) = vcfg {
+            this.attach_vision(vcfg)?;
+        }
+        Ok(this)
+    }
+
+    /// Construct with placeholder weights for low-peak-RAM loading.
+    pub fn new_for_loading(config: GemmaConfig) -> Result<Self, Exception> {
+        let model = GemmaModel::new_for_loading(config)?;
+        Ok(Self {
+            model,
+            vision_tower: None,
+            multi_modal_projector: None,
+        })
+    }
+
+    /// Attach a SigLIP vision encoder and Gemma 3 multimodal projector.
+    pub fn attach_vision(
+        &mut self,
+        vcfg: super::siglip_vision::SiglipVisionConfig,
+    ) -> Result<(), Exception> {
+        let tower = super::siglip_vision::SiglipVisionModel::new(vcfg.clone())?;
+        let tokens_per_image = self.model.config.mm_tokens_per_image.unwrap_or(256);
+        let tokens_per_side = (tokens_per_image as f64).sqrt().round() as i32;
+        let projector = super::siglip_vision::Gemma3MultiModalProjector::new(
+            vcfg.hidden_size,
+            self.model.config.hidden_size,
+            vcfg.patches_per_side(),
+            tokens_per_side,
+            self.model.config.rms_norm_eps,
+        )?;
+        self.vision_tower = Some(Box::new(tower));
+        self.multi_modal_projector = Some(Box::new(projector));
+        Ok(())
+    }
+
+    /// Whether a Gemma 3 vision tower and multimodal projector are attached.
+    pub fn has_vision(&self) -> bool {
+        self.vision_tower.is_some() && self.multi_modal_projector.is_some()
+    }
+
+    /// Multimodal forward pass for Gemma 3 VLM: encodes `pixel_values`, pools
+    /// and projects vision tokens, merges them into scaled text embeddings at
+    /// `image_token_id` positions, and runs the decoder under Gemma 3's hybrid
+    /// causal + bidirectional intra-image attention mask.
+    pub fn forward_with_images(
+        &mut self,
+        input_ids: &Array,
+        pixel_values: &Array,
+        image_token_id: i32,
+    ) -> Result<Array, Exception> {
+        let tower = self.vision_tower.as_mut().ok_or_else(|| {
+            Exception::custom("GemmaForCausalLM: no SigLIP vision_tower attached")
+        })?;
+        let projector = self.multi_modal_projector.as_ref().ok_or_else(|| {
+            Exception::custom("GemmaForCausalLM: no Gemma3MultiModalProjector attached")
+        })?;
+        let vision_hidden = tower.forward(pixel_values)?;
+        let image_features = projector.forward(&vision_hidden)?;
+        let text_embeds = Module::forward(&mut self.model.embed_tokens, input_ids)?
+            .mul_scalar(self.model.config.embedding_scale());
+        let merged = super::llama4_vision::merge_image_features(
+            &text_embeds,
+            input_ids,
+            &image_features,
+            image_token_id,
+        )?;
+        let ids_i32 = input_ids.as_dtype(Dtype::Int32.as_i32());
+        ids_i32.eval();
+        let is_img: Vec<bool> = ids_i32
+            .as_slice::<i32>()
+            .iter()
+            .map(|&id| id == image_token_id)
+            .collect();
+        let mask = super::siglip_vision::build_gemma3_image_attention_mask(&is_img)
+            .as_dtype(merged.dtype_raw());
+        let hidden = self
+            .model
+            .forward_with_embeddings(merged, Some(&mask), None, None, None)?;
+        Ok(self.lm_head(&hidden))
     }
 
     /// Apply the tied LM head, then Gemma2's final logit softcapping
@@ -1370,5 +1587,66 @@ mod tests {
         let logits = model.forward(&input_ids, None).unwrap();
 
         assert_eq!(logits.shape(), &[1, 4, 1000]);
+    }
+
+    #[test]
+    fn test_gemma3_bidirectional_intra_image_mask() {
+        use super::super::siglip_vision::build_gemma3_image_attention_mask;
+        // [text, img1, img1, text, img2, img2]
+        let is_img = [false, true, true, false, true, true];
+        let mask = build_gemma3_image_attention_mask(&is_img);
+        mask.eval();
+        let vals = mask.as_slice::<f32>();
+        let at = |r: usize, c: usize| vals[r * 6 + c];
+        // Text token 0 cannot attend to future image tokens.
+        assert!(at(0, 1).is_infinite() && at(0, 1).is_sign_negative());
+        // Intra-image bidirectional: token 1 <-> token 2.
+        assert_eq!(at(1, 2), 0.0);
+        assert_eq!(at(2, 1), 0.0);
+        // Image span 1 cannot attend to image span 2 (distinct images).
+        assert!(at(1, 4).is_infinite() && at(1, 4).is_sign_negative());
+        // Image span 2 IS bidirectional internally and can attend causally to span 1.
+        assert_eq!(at(4, 5), 0.0);
+        assert_eq!(at(4, 1), 0.0);
+    }
+
+    #[test]
+    #[serial]
+    fn test_gemma3_vlm_forward_with_siglip_vision() {
+        use super::super::siglip_vision::SiglipVisionConfig;
+        let vision_cfg = SiglipVisionConfig {
+            hidden_size: 32,
+            intermediate_size: 64,
+            num_hidden_layers: 1,
+            num_attention_heads: 4,
+            num_channels: 3,
+            image_size: 16,
+            patch_size: 4, // 4x4 = 16 patches -> avg pool 2x2 -> 4 soft tokens
+            layer_norm_eps: 1e-6,
+            hidden_act: "gelu_pytorch_tanh".to_string(),
+        };
+        let config = GemmaConfig {
+            model_type: "gemma3".to_string(),
+            is_gemma3: true,
+            sliding_window: Some(8),
+            sliding_window_pattern: 2,
+            image_token_index: Some(99),
+            mm_tokens_per_image: Some(4),
+            vision_config: Some(vision_cfg),
+            ..small_config()
+        };
+        let mut model = GemmaForCausalLM::new(config).unwrap();
+        assert!(model.has_vision());
+        let _proc = model.vision_tower.as_ref().unwrap().image_processor();
+
+        let pixel_values = pmetal_runtime::compat::random::normal(&[1, 3, 16, 16], Dtype::Float32);
+        let input_ids =
+            pmetal_runtime::compat::Array::from_slice(&[1_i32, 99, 99, 99, 99, 2], &[1, 6]);
+        let logits = model
+            .forward_with_images(&input_ids, &pixel_values, 99)
+            .unwrap();
+        logits.eval().unwrap();
+        assert_eq!(logits.shape(), &[1, 6, 1000]);
+        assert!(logits.as_slice::<f32>().iter().all(|v| v.is_finite()));
     }
 }

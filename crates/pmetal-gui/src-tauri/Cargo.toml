@@ -1,6 +1,6 @@
 [package]
 name = "pmetal-gui"
-version = "0.10.0"
+version = "0.11.0"
 description = "PMetal - Apple Silicon ML Training Suite"
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -50,7 +50,7 @@ uuid = { version = "1.30", features = ["v4", "serde"] }
 tracing = "0.1"
 
 # Utilities
-dirs = "7"
+dirs = "6"
 # Enable only the foundation crates the GUI uses directly; heavy training,
 # model, serving, speech and distributed crates run inside the supervised
 # `pmetal` CLI subprocess rather than being linked into the desktop binary.

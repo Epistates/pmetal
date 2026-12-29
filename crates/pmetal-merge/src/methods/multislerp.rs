@@ -82,6 +82,15 @@ pub fn multislerp(
     if tensors.len() == 1 {
         return Ok(tensors[0].clone());
     }
+    if let Some((idx, &w)) = weights
+        .iter()
+        .enumerate()
+        .find(|(_, w)| !w.is_finite() || **w < 0.0)
+    {
+        return Err(MergeError::InvalidConfig(format!(
+            "Multi-SLERP: weight[{idx}] must be finite and non-negative, got {w}"
+        )));
+    }
 
     let weights: Vec<f32> = if normalize_weights {
         let total: f32 = weights.iter().sum();
@@ -181,7 +190,11 @@ pub fn multislerp(
                 None => log,
             });
         }
-        let gradient = gradient.expect("at least one direction");
+        let Some(gradient) = gradient else {
+            return Err(MergeError::InvalidConfig(
+                "Multi-SLERP: all directions are antipodal to the current iterate".to_string(),
+            ));
+        };
         let step = dot(&gradient, &gradient).max(0.0).sqrt();
         if step < TOLERANCE {
             break;
@@ -308,6 +321,15 @@ mod tests {
         // Length should ≈ 1.0 (avg_norm of two unit vectors = 1)
         let len = (r[0] * r[0] + r[1] * r[1]).sqrt();
         assert!((len - 1.0).abs() < 1e-4, "expected len≈1, got {}", len);
+    }
+
+    #[test]
+    fn test_multislerp_rejects_negative_and_non_finite_weights() {
+        let a = Array::from_f32_slice(&[1.0_f32, 0.0], &[2]);
+        let b = Array::from_f32_slice(&[0.0_f32, 1.0], &[2]);
+        assert!(multislerp(&[a.clone(), b.clone()], &[-0.5, 1.5], None, true, 1e-8).is_err());
+        assert!(multislerp(&[a.clone(), b.clone()], &[f32::NAN, 1.0], None, true, 1e-8).is_err());
+        assert!(multislerp(&[a, b], &[f32::INFINITY, 1.0], None, false, 1e-8).is_err());
     }
 
     #[test]

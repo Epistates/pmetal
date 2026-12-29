@@ -21,6 +21,7 @@
 #endif
 #include <unistd.h>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <typeinfo>
@@ -106,6 +107,26 @@ namespace {
 // zeros, a later `[matmul]` failure), results that are silently wrong unless
 // every op is checked. Nothing recovers from it in process, so it is reported
 // once, loudly. Runs only after an op has failed.
+//
+// Transient OOM or GPU-reset errors must NEVER abort a live server: we both
+// mark `g_device_initialized_ok = true` once device creation succeeds and
+// restrict `std::abort()` strictly to metallib-load / unusable-library errors.
+static bool is_metallib_load_error(const std::string& reason) noexcept {
+    std::string lower;
+    try {
+        lower.reserve(reason.size());
+        for (unsigned char c : reason) {
+            lower.push_back(static_cast<char>(std::tolower(c)));
+        }
+    } catch (...) {
+        return false;
+    }
+    return lower.find("metallib") != std::string::npos
+        || lower.find("metal library") != std::string::npos
+        || lower.find("default library") != std::string::npos
+        || lower.find("failed to load library") != std::string::npos;
+}
+
 static void abort_if_device_unusable() noexcept {
     if (g_probing_device
         || g_device_initialized_ok.load(std::memory_order_relaxed)
@@ -124,6 +145,9 @@ static void abort_if_device_unusable() noexcept {
         }
     } catch (...) {
         reason = "unknown C++ exception";
+    }
+    if (!is_metallib_load_error(reason)) {
+        return;
     }
     const char* in_use = mlx_inline_get_metallib_path();
     std::fprintf(stderr,
@@ -447,6 +471,18 @@ void mlx_inline_sdpa(mlx_inline_array* dst,
         std::string mode = mask_mode ? mask_mode : "";
         new (dst->buf) array(bridge_sdpa(
             as_arr(q), as_arr(k), as_arr(v), scale, mode, std::nullopt, std::nullopt));
+    });
+}
+
+void mlx_inline_sdpa_window(mlx_inline_array* dst,
+                            const mlx_inline_array* q, const mlx_inline_array* k,
+                            const mlx_inline_array* v, float scale, int window_size,
+                            const char* mask_mode) {
+    BRIDGE_TRY_DST("sdpa_window", dst, {
+        std::string mode = mask_mode ? mask_mode : "";
+        new (dst->buf) array(bridge_sdpa(
+            as_arr(q), as_arr(k), as_arr(v), scale, mode, std::nullopt, std::nullopt,
+            window_size));
     });
 }
 
@@ -918,16 +954,16 @@ void mlx_inline_synchronize(void) {
 
 void mlx_inline_release_thread_streams(void) {
     BRIDGE_GUARD("release_thread_streams", {
-        // Whatever this thread queued has to finish before its streams go.
-        mlx::core::synchronize();
-        // `clear_streams` also empties MLX's compile cache, which every
-        // thread shares; a thread that is calling a compiled function holds
-        // this lock.
-        CompileCacheLock cache_lock;
-        mlx::core::clear_streams();
-        // The generation stream was among them; it is made again on demand.
-        delete generation_stream_;
-        generation_stream_ = nullptr;
+        // Synchronize and release only this thread's generation stream.
+        // Do NOT call process-wide `mlx::core::clear_streams()`, which clears
+        // all threads' streams and wipes live compile caches.
+        if (generation_stream_) {
+            mlx::core::synchronize(*generation_stream_);
+            delete generation_stream_;
+            generation_stream_ = nullptr;
+        } else {
+            mlx::core::synchronize();
+        }
     });
 }
 
@@ -949,6 +985,23 @@ int mlx_inline_set_max_mb_per_buffer(int mb) {
     });
 #else
     (void)mb;
+#endif
+    return status;
+}
+
+int mlx_inline_set_config_int(const char* name, int val) {
+    int status = 0;
+#if PMETAL_HAS_MLX_CONFIG
+    BRIDGE_GUARD("set_config_int", {
+        if (name == nullptr) {
+            throw std::invalid_argument("config name must not be null");
+        }
+        mlx::core::config::update(name, val);
+        status = 1;
+    });
+#else
+    (void)name;
+    (void)val;
 #endif
     return status;
 }

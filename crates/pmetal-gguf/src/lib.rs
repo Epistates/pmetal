@@ -53,12 +53,15 @@ mod dynamic_plan;
 mod fp4;
 pub mod imatrix;
 mod iq_dequant;
+mod iq_encode;
 mod iq_grids;
 pub mod iq_quants;
 mod k_quant_dequant;
 mod k_quant_quantize;
 pub mod k_quants;
 mod model;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 pub mod quantize;
 pub mod reader;
 pub mod tokenizer;
@@ -69,7 +72,7 @@ pub use dynamic::{LogitKldMetrics, compute_logit_kld_metrics};
 pub use model::{GgufModel, GgufPathResolution, first_shard_path, resolve_gguf_path};
 pub use reader::{
     GgufContent, GgufReadError, GgufVersion, MAX_ARRAY_LENGTH, MAX_METADATA_COUNT,
-    MAX_STRING_LENGTH, MAX_TENSOR_COUNT, MAX_TENSOR_DIMS,
+    MAX_METADATA_MEMORY_BYTES, MAX_STRING_LENGTH, MAX_TENSOR_COUNT, MAX_TENSOR_DIMS,
 };
 pub use types::*;
 pub use writer::*;

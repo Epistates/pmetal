@@ -40,10 +40,22 @@ pub fn save_best_snapshot(checkpoint_dir: &Path, weights: &FlattenedModuleParam)
         ))
     })?;
 
-    // The save is atomic (written beside the file and renamed over it).
     let final_path = checkpoint_dir.join("best_snapshot.safetensors");
+    let tmp_path = temp_sibling_path(&final_path);
     let entries: Vec<(&str, &Array)> = weights.iter().map(|(k, v)| (k.as_ref(), v)).collect();
-    Array::save_safetensors(path_as_str(&final_path)?, &entries).map_err(Exception::from)?;
+    let save_res = (|| -> Result<()> {
+        Array::save_safetensors(path_as_str(&tmp_path)?, &entries).map_err(Exception::from)?;
+        File::open(&tmp_path)
+            .and_then(|f| f.sync_all())
+            .map_err(SftError::Io)?;
+        fs::rename(&tmp_path, &final_path).map_err(SftError::Io)?;
+        sync_dir(checkpoint_dir).map_err(SftError::Io)?;
+        Ok(())
+    })();
+    if save_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return save_res;
+    }
 
     tracing::debug!("Persisted best snapshot to {:?}", final_path);
     Ok(())
@@ -93,6 +105,14 @@ pub struct TrainState {
     pub loader: Option<LoaderState>,
     /// Adaptive LR controller state for exact resume across rollbacks and reductions.
     pub adaptive_lr: Option<crate::adaptive_lr::AdaptiveLrState>,
+    /// Best evaluation loss observed prior to this checkpoint.
+    pub best_eval_loss: Option<f64>,
+    /// Cumulative tokens processed prior to this checkpoint.
+    pub total_tokens: Option<usize>,
+    /// Base RNG seed used by the run (combined with step on resume).
+    pub rng_seed: Option<u64>,
+    /// Optional stateful TAID schedule state for distillation checkpoints.
+    pub taid: Option<pmetal_distill::TaidState>,
 }
 
 /// The optimizer's tensors, beside the weights.
@@ -113,6 +133,18 @@ struct TrainStateJson {
     /// Adaptive LR controller state (optional for backward compatibility).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     adaptive_lr: Option<crate::adaptive_lr::AdaptiveLrState>,
+    /// Best evaluation loss seen so far (optional for backward compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    best_eval_loss: Option<f64>,
+    /// Cumulative tokens processed so far (optional for backward compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    total_tokens: Option<usize>,
+    /// RNG seed for reproducible resume (optional for backward compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rng_seed: Option<u64>,
+    /// TAID distillation state (optional for backward compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    taid: Option<pmetal_distill::TaidState>,
 }
 
 /// Schema version recorded in transactional checkpoint `COMMIT` markers.
@@ -282,6 +314,10 @@ impl TrainState {
             optimizer_scalars: Default::default(),
             loader: self.loader,
             adaptive_lr: self.adaptive_lr.clone(),
+            best_eval_loss: self.best_eval_loss,
+            total_tokens: self.total_tokens,
+            rng_seed: self.rng_seed,
+            taid: self.taid.clone(),
         };
         if let Some(state) = &self.optimizer {
             json.optimizer_kind = Some(state.kind.clone());
@@ -343,6 +379,10 @@ impl TrainState {
             optimizer,
             loader: json.loader,
             adaptive_lr: json.adaptive_lr,
+            best_eval_loss: json.best_eval_loss,
+            total_tokens: json.total_tokens,
+            rng_seed: json.rng_seed,
+            taid: json.taid,
         }))
     }
 }

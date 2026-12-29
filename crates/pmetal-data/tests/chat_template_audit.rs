@@ -363,7 +363,8 @@ fn chat_template_audit() {
     // the expected prompt ids.
     let reports: Vec<ModelReport> = with_frozen_date("2026-04-14", || {
         entries.iter().map(|d| run_audit_on(d)).collect()
-    });
+    })
+    .unwrap();
 
     println!(
         "\n{:50} | {:10} | {:18} | {:10} | sampling",

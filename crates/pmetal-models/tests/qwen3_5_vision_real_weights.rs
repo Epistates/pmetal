@@ -169,7 +169,7 @@ fn real_checkpoint_matches_transformers() {
 
     // Native engine: prefill, then greedy decode.
     {
-        use pmetal_runtime::qwen3_native::{
+        use pmetal_native_models::qwen3_native::{
             NativeCache, embed_tokens, forward_embeddings_hidden, forward_step_hidden, load_config,
             load_model,
         };

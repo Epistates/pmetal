@@ -71,7 +71,8 @@ impl TurboQuantTensorConfig {
 pub const DEFAULT_SINK_TOKENS: usize = 4;
 
 /// Default size of the recent-token window kept uncompressed.
-pub const DEFAULT_RECENT_WINDOW: usize = 8192;
+/// Override via [`TurboQuantConfig::recent_window`] for larger dense windows.
+pub const DEFAULT_RECENT_WINDOW: usize = 512;
 
 /// Minimum sample for key-frame calibration.
 pub(super) const FRAME_MIN_TOKENS: usize = 16;

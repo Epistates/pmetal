@@ -73,6 +73,21 @@ pub struct MistralConfig {
     /// Tie word embeddings.
     #[serde(default)]
     pub tie_word_embeddings: bool,
+    /// Optional per-head QK RMSNorm (Ministral 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_qk_norm: Option<bool>,
+    /// Optional per-layer attention type (`"sliding_attention"` / `"full_attention"`, Ministral 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_types: Option<Vec<String>>,
+    /// Optional image placeholder token id (Mistral 3 / Pixtral).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_token_index: Option<i32>,
+    /// Optional patch spatial merge factor (Mistral 3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spatial_merge_size: Option<i32>,
+    /// Optional Pixtral vision encoder config (Mistral 3 / Pixtral).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_config: Option<super::pixtral_vision::PixtralVisionConfig>,
 }
 
 fn default_model_type() -> String {
@@ -131,6 +146,25 @@ impl MistralConfig {
         self.head_dim
             .unwrap_or(self.hidden_size / self.num_attention_heads)
     }
+
+    /// Sliding window for a given decoder layer, honouring `layer_types` on Ministral 3.
+    pub fn sliding_window_for(&self, layer_idx: usize) -> Option<i32> {
+        if let Some(ref types) = self.layer_types
+            && let Some(t) = types.get(layer_idx)
+        {
+            return if t == "sliding_attention" {
+                self.sliding_window
+            } else {
+                None
+            };
+        }
+        self.sliding_window
+    }
+
+    /// Whether any decoder layer uses sliding-window attention.
+    pub fn has_sliding_window(&self) -> bool {
+        (0..self.num_hidden_layers.max(0) as usize).any(|i| self.sliding_window_for(i).is_some())
+    }
 }
 
 impl Default for MistralConfig {
@@ -153,11 +187,16 @@ impl Default for MistralConfig {
             rope_parameters: None,
             hidden_act: "silu".to_string(),
             tie_word_embeddings: false,
+            use_qk_norm: None,
+            layer_types: None,
+            image_token_index: None,
+            spatial_merge_size: None,
+            vision_config: None,
         }
     }
 }
 
-/// Mistral attention layer with sliding window support.
+/// Mistral attention layer with sliding window and optional Ministral 3 QK-norm.
 #[derive(Debug, Clone)]
 pub struct MistralAttention {
     /// Number of attention heads.
@@ -181,12 +220,21 @@ pub struct MistralAttention {
     pub v_proj: nn::Linear,
     /// Output projection.
     pub o_proj: nn::Linear,
+    /// Optional per-head query RMSNorm (Ministral 3).
+    pub q_norm: Option<nn::RmsNorm>,
+    /// Optional per-head key RMSNorm (Ministral 3).
+    pub k_norm: Option<nn::RmsNorm>,
 }
-impl_module_params!(MistralAttention; q_proj, k_proj, v_proj, o_proj);
+impl_module_params!(MistralAttention; q_proj, k_proj, v_proj, o_proj, q_norm, k_norm);
 
 impl MistralAttention {
     /// Create a new attention layer.
     pub fn new(config: &MistralConfig) -> Result<Self, Exception> {
+        Self::new_for_layer(config, 0)
+    }
+
+    /// Create a new attention layer honoring per-layer `layer_types`.
+    pub fn new_for_layer(config: &MistralConfig, layer_idx: usize) -> Result<Self, Exception> {
         let n_heads = config.num_attention_heads;
         let n_kv_heads = config.num_kv_heads();
         let head_dim = config.get_head_dim();
@@ -200,18 +248,28 @@ impl MistralAttention {
             false,
             false,
         )?;
+        let (q_norm, k_norm) = if config.use_qk_norm.unwrap_or(false) {
+            (
+                Some(build_rms_norm(head_dim, config.rms_norm_eps)?),
+                Some(build_rms_norm(head_dim, config.rms_norm_eps)?),
+            )
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
             n_heads,
             n_kv_heads,
             head_dim,
             scale,
-            sliding_window: config.sliding_window,
+            sliding_window: config.sliding_window_for(layer_idx),
             rotary,
             q_proj,
             k_proj,
             v_proj,
             o_proj,
+            q_norm,
+            k_norm,
         })
     }
 
@@ -228,6 +286,8 @@ impl MistralAttention {
         cache: Option<(&mut KVCache, usize)>,
         positions: Option<&Array>,
     ) -> Result<Array, Exception> {
+        let q_norm = &mut self.q_norm;
+        let k_norm = &mut self.k_norm;
         gqa_sdpa_forward(
             x,
             &mut self.q_proj,
@@ -249,7 +309,17 @@ impl MistralAttention {
             mask,
             cache,
             positions,
-            |q, k| Ok((q, k)),
+            |q, k| {
+                let q = match q_norm {
+                    Some(n) => Module::forward(n, &q)?,
+                    None => q,
+                };
+                let k = match k_norm {
+                    Some(n) => Module::forward(n, &k)?,
+                    None => k,
+                };
+                Ok((q, k))
+            },
         )
     }
 }
@@ -264,8 +334,13 @@ pub type MistralDecoderLayer = PreNormDecoderLayer<MistralAttention, MistralMLP>
 impl MistralDecoderLayer {
     /// Create a new decoder layer.
     pub fn new(config: &MistralConfig) -> Result<Self, Exception> {
+        Self::new_for_layer(config, 0)
+    }
+
+    /// Create a new decoder layer for `layer_idx`.
+    pub fn new_for_layer(config: &MistralConfig, layer_idx: usize) -> Result<Self, Exception> {
         Self::new_rms_norm(
-            MistralAttention::new(config)?,
+            MistralAttention::new_for_layer(config, layer_idx)?,
             MistralMLP::new(config)?,
             config.hidden_size,
             config.rms_norm_eps,
@@ -297,11 +372,63 @@ impl MistralModel {
         let embed_tokens = nn::Embedding::new(config.vocab_size, config.hidden_size)?;
 
         let layers = (0..config.num_hidden_layers)
-            .map(|_| MistralDecoderLayer::new(&config))
+            .map(|i| MistralDecoderLayer::new_for_layer(&config, i as usize))
             .collect::<Result<Vec<_>, _>>()?;
 
         let norm = build_rms_norm(config.hidden_size, config.rms_norm_eps)?;
 
+        Ok(Self {
+            config,
+            embed_tokens,
+            layers,
+            norm,
+            grad_checkpoint: false,
+            stream: None,
+        })
+    }
+
+    /// Construct with 1-element placeholder parameters for low-peak-RAM loading.
+    pub fn new_for_loading(config: MistralConfig) -> Result<Self, Exception> {
+        let embed_tokens = crate::common::placeholder_embedding();
+        let n_heads = config.num_attention_heads;
+        let n_kv_heads = config.num_kv_heads();
+        let head_dim = config.get_head_dim();
+        let scale = (head_dim as f32).sqrt().recip();
+        let rotary = config.rotary()?;
+        let layers = (0..config.num_hidden_layers)
+            .map(|i| {
+                let (q_norm, k_norm) = if config.use_qk_norm.unwrap_or(false) {
+                    (
+                        Some(crate::common::placeholder_rms_norm(config.rms_norm_eps)),
+                        Some(crate::common::placeholder_rms_norm(config.rms_norm_eps)),
+                    )
+                } else {
+                    (None, None)
+                };
+                MistralDecoderLayer {
+                    self_attn: MistralAttention {
+                        n_heads,
+                        n_kv_heads,
+                        head_dim,
+                        scale,
+                        sliding_window: config.sliding_window_for(i as usize),
+                        rotary: rotary.clone(),
+                        q_proj: nn::Linear::placeholder(),
+                        k_proj: nn::Linear::placeholder(),
+                        v_proj: nn::Linear::placeholder(),
+                        o_proj: nn::Linear::placeholder(),
+                        q_norm,
+                        k_norm,
+                    },
+                    mlp: SwiGluMlp::new_for_loading(),
+                    input_layernorm: crate::common::placeholder_rms_norm(config.rms_norm_eps),
+                    post_attention_layernorm: crate::common::placeholder_rms_norm(
+                        config.rms_norm_eps,
+                    ),
+                }
+            })
+            .collect();
+        let norm = crate::common::placeholder_rms_norm(config.rms_norm_eps);
         Ok(Self {
             config,
             embed_tokens,
@@ -330,15 +457,27 @@ impl MistralModel {
         let causal_mask = resolve_causal_mask(
             mask.is_some(),
             cache.is_some(),
-            self.config.sliding_window.is_none(),
+            !self.config.has_sliding_window(),
             input_ids.dim(1),
         )?;
         let effective_mask = causal_mask.as_ref().or(mask);
+        self.forward_with_embeddings(hidden_states, effective_mask, cache, positions, capture)
+    }
+
+    /// Run decoder layers on pre-merged embeddings (used by Mistral 3 / Pixtral).
+    pub fn forward_with_embeddings(
+        &mut self,
+        hidden_states: Array,
+        mask: Option<&Array>,
+        cache: Option<&mut KVCache>,
+        positions: Option<&Array>,
+        capture: Option<&mut pmetal_cache::speculative::SpecCapture>,
+    ) -> Result<Array, Exception> {
         let hidden_states = crate::dense_stream::run(
             self.stream.as_ref(),
             &mut self.layers,
             hidden_states,
-            effective_mask,
+            mask,
             cache,
             positions,
             self.grad_checkpoint,
@@ -349,15 +488,20 @@ impl MistralModel {
     }
 }
 
-/// Mistral model with language modeling head.
+/// Mistral model with language modeling head (and optional Pixtral vision tower
+/// for Mistral 3 / Ministral 3 / Pixtral checkpoints).
 #[derive(Debug, Clone)]
 pub struct MistralForCausalLM {
     /// Base model.
     pub model: MistralModel,
     /// LM head (optional, may share weights with embeddings).
     pub lm_head: Option<nn::Linear>,
+    /// Optional Pixtral vision tower (`vision_tower.*`).
+    pub vision_tower: Option<Box<super::pixtral_vision::PixtralVisionModel>>,
+    /// Optional Mistral 3 patch-merge multimodal projector (`multi_modal_projector.*`).
+    pub multi_modal_projector: Option<Box<super::pixtral_vision::Mistral3MultiModalProjector>>,
 }
-impl_module_params!(MistralForCausalLM; model, lm_head);
+impl_module_params!(MistralForCausalLM; model, lm_head, vision_tower, multi_modal_projector);
 
 impl MistralForCausalLM {
     /// Create a new Mistral model with LM head.
@@ -367,8 +511,101 @@ impl MistralForCausalLM {
             config.vocab_size,
             config.tie_word_embeddings,
         )?;
+        let (vision_tower, multi_modal_projector) = if let Some(ref vcfg) = config.vision_config {
+            let mut vcfg = vcfg.clone();
+            if let Some(m) = config.spatial_merge_size {
+                vcfg.spatial_merge_size = m;
+            }
+            let merge = vcfg.spatial_merge_size;
+            let tower = super::pixtral_vision::PixtralVisionModel::new(vcfg.clone())?;
+            let projector = super::pixtral_vision::Mistral3MultiModalProjector::new(
+                vcfg.hidden_size,
+                config.hidden_size,
+                merge,
+                config.rms_norm_eps,
+            )?;
+            (Some(Box::new(tower)), Some(Box::new(projector)))
+        } else {
+            (None, None)
+        };
         let model = MistralModel::new(config)?;
-        Ok(Self { model, lm_head })
+        Ok(Self {
+            model,
+            lm_head,
+            vision_tower,
+            multi_modal_projector,
+        })
+    }
+
+    /// Construct with placeholder weights for low-peak-RAM loading.
+    pub fn new_for_loading(config: MistralConfig) -> Result<Self, Exception> {
+        let lm_head = (!config.tie_word_embeddings).then(nn::Linear::placeholder);
+        let model = MistralModel::new_for_loading(config)?;
+        Ok(Self {
+            model,
+            lm_head,
+            vision_tower: None,
+            multi_modal_projector: None,
+        })
+    }
+
+    /// Whether a Pixtral vision tower and Mistral 3 projector are attached.
+    pub fn has_vision(&self) -> bool {
+        self.vision_tower.is_some() && self.multi_modal_projector.is_some()
+    }
+
+    /// Attach a Pixtral vision tower and Mistral 3 projector after text load.
+    pub fn attach_vision(
+        &mut self,
+        vision_config: super::pixtral_vision::PixtralVisionConfig,
+    ) -> Result<(), Exception> {
+        let merge = vision_config.spatial_merge_size;
+        let v_hidden = vision_config.hidden_size;
+        let tower = super::pixtral_vision::PixtralVisionModel::new(vision_config)?;
+        let projector = super::pixtral_vision::Mistral3MultiModalProjector::new(
+            v_hidden,
+            self.model.config.hidden_size,
+            merge,
+            self.model.config.rms_norm_eps,
+        )?;
+        self.vision_tower = Some(Box::new(tower));
+        self.multi_modal_projector = Some(Box::new(projector));
+        Ok(())
+    }
+
+    /// Multimodal forward pass for Mistral 3 / Pixtral supporting variable
+    /// aspect-ratio images.
+    pub fn forward_with_images(
+        &mut self,
+        input_ids: &Array,
+        images: &[Array],
+        image_token_id: i32,
+    ) -> Result<Array, Exception> {
+        let tower = self.vision_tower.as_mut().ok_or_else(|| {
+            Exception::custom("MistralForCausalLM: no PixtralVisionModel attached")
+        })?;
+        let projector = self.multi_modal_projector.as_mut().ok_or_else(|| {
+            Exception::custom("MistralForCausalLM: no Mistral3MultiModalProjector attached")
+        })?;
+        let (feats, grids) = tower.forward_images(images)?;
+        let projected = projector.forward_images(&feats, &grids)?;
+        let text_embeds = Module::forward(&mut self.model.embed_tokens, input_ids)?;
+        let merged = super::llama4_vision::merge_image_features(
+            &text_embeds,
+            input_ids,
+            &projected,
+            image_token_id,
+        )?;
+        let causal_mask = resolve_causal_mask(
+            false,
+            false,
+            !self.model.config.has_sliding_window(),
+            input_ids.dim(1),
+        )?;
+        let hidden =
+            self.model
+                .forward_with_embeddings(merged, causal_mask.as_ref(), None, None, None)?;
+        self.lm_head_forward(&hidden)
     }
 
     impl_causal_lm_forwards!(lm_head_forward);
@@ -419,8 +656,8 @@ impl MistralForCausalLM {
                     &mut layer.self_attn.k_proj,
                     &mut layer.self_attn.v_proj,
                     &mut layer.self_attn.o_proj,
-                    None,
-                    None,
+                    layer.self_attn.q_norm.as_mut(),
+                    layer.self_attn.k_norm.as_mut(),
                     &mut layer.post_attention_layernorm,
                     &mut layer.mlp,
                     &attn_cfg,
@@ -568,5 +805,70 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(diff < 1e-4, "mistral cached decode diff={diff}");
+    }
+
+    #[test]
+    #[serial]
+    fn test_ministral3_qk_norm_and_per_layer_swa() {
+        let config = MistralConfig {
+            model_type: "ministral3".to_string(),
+            sliding_window: Some(3),
+            use_qk_norm: Some(true),
+            layer_types: Some(vec![
+                "sliding_attention".to_string(),
+                "full_attention".to_string(),
+            ]),
+            ..small_config()
+        };
+        let mut model = MistralForCausalLM::new(config).unwrap();
+        assert_eq!(model.model.layers[0].self_attn.sliding_window, Some(3));
+        assert_eq!(model.model.layers[1].self_attn.sliding_window, None);
+        assert!(model.model.layers[0].self_attn.q_norm.is_some());
+        assert!(model.model.layers[0].self_attn.k_norm.is_some());
+
+        let ids = Array::from_slice(&[1_i32, 2, 3, 4, 5], &[1, 5]);
+        let logits = model.forward(&ids, None).unwrap();
+        logits.eval().unwrap();
+        assert_eq!(logits.shape(), &[1, 5, 1000]);
+        assert!(logits.as_slice::<f32>().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    #[serial]
+    fn test_mistral3_pixtral_variable_aspect_ratio_vlm_forward() {
+        use super::super::pixtral_vision::PixtralVisionConfig;
+        use pmetal_runtime::compat::Dtype;
+        let vision_cfg = PixtralVisionConfig {
+            hidden_size: 32,
+            intermediate_size: 64,
+            num_hidden_layers: 1,
+            num_attention_heads: 4, // head_dim = 8 (% 4 == 0)
+            num_channels: 3,
+            image_size: 32,
+            patch_size: 4,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+            spatial_merge_size: 2,
+        };
+        let config = MistralConfig {
+            model_type: "mistral3".to_string(),
+            image_token_index: Some(999),
+            spatial_merge_size: Some(2),
+            vision_config: Some(vision_cfg),
+            ..small_config()
+        };
+        let mut model = MistralForCausalLM::new(config).unwrap();
+        assert!(model.has_vision());
+
+        // Variable aspect-ratio images: 8x16 (2x4 patches -> 1x2 merged = 2) and 16x8 (4x2 -> 2x1 = 2).
+        let img1 = pmetal_runtime::compat::random::normal(&[1, 3, 8, 16], Dtype::Float32);
+        let img2 = pmetal_runtime::compat::random::normal(&[1, 3, 16, 8], Dtype::Float32);
+        let input_ids = Array::from_slice(&[1_i32, 999, 999, 2, 999, 999, 3], &[1, 7]);
+        let logits = model
+            .forward_with_images(&input_ids, &[img1, img2], 999)
+            .unwrap();
+        logits.eval().unwrap();
+        assert_eq!(logits.shape(), &[1, 7, 1000]);
+        assert!(logits.as_slice::<f32>().iter().all(|v| v.is_finite()));
     }
 }

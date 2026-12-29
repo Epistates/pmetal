@@ -117,7 +117,7 @@ pub fn run_merge(config: &MergeConfig) -> Result<PathBuf> {
     let mut tensor_names = collect_tensor_names(&loaders, &base_loader);
     info!("Found {} tensors to merge", tensor_names.len());
 
-    let moe_present = contains_moe_experts(&tensor_names);
+    let moe_present = crate::moe_align::contains_any_moe_tensors(&tensor_names);
     if moe_present && !config.align_moe_experts {
         warn!(
             method = method.name(),
@@ -158,11 +158,15 @@ pub fn run_merge(config: &MergeConfig) -> Result<PathBuf> {
     let sidecar_dir = sidecar_source(config)?;
 
     // Tied lm_head ↔ embed_tokens: when `config.json` advertises the tie
-    // AND both tensors live on disk, drop the alias so we merge once.
-    // HF loaders re-tie at `from_pretrained()`.
+    // AND both tensors live on disk with identical bytes, drop the alias so we
+    // merge once and never silently discard an untied `lm_head`.
+    let primary_loader = base_loader.as_ref().or_else(|| loaders.first());
     if let Some(skip) = sidecar_dir.as_deref().and_then(|src| {
         let names: HashSet<String> = tensor_names.iter().cloned().collect();
-        crate::loader::detect_tied_embeddings(src, &names)
+        match primary_loader {
+            Some(l) => crate::loader::detect_tied_embeddings_verified(src, l, &names),
+            None => crate::loader::detect_tied_embeddings(src, &names),
+        }
     }) {
         let (canonical, alias) = skip;
         info!(
@@ -174,7 +178,8 @@ pub fn run_merge(config: &MergeConfig) -> Result<PathBuf> {
 
     let output_path = output_dir(config);
     let target_dtype = crate::loader::parse_dtype(&config.dtype)?;
-    let mut writer = open_writer(config, &output_path, target_dtype)?;
+    let provenance = build_merge_provenance(config, method.name());
+    let mut writer = open_writer(config, &output_path, target_dtype, provenance)?;
 
     // Gradient-valued parameters need the layer count: the highest layer
     // index seen, plus one.
@@ -195,18 +200,44 @@ pub fn run_merge(config: &MergeConfig) -> Result<PathBuf> {
     };
     let mut edits = ConfigEdits::default();
 
-    // Process each tensor
+    // Process each tensor in shard-offset order, advising the OS as shards
+    // begin and finish and periodically clearing MLX's allocator cache.
+    const CACHE_CLEAR_INTERVAL: usize = 32;
+    let total_loaders = loaders.len() + usize::from(base_loader.is_some());
+    let mut active_shards: Vec<Option<usize>> = vec![None; total_loaders];
     let total = tensor_names.len();
     for (idx, name) in tensor_names.iter().enumerate() {
         if idx % 100 == 0 || idx + 1 == total {
             info!("Processing tensor {}/{}: {}", idx + 1, total, name);
+        }
+        // Track active shard per loader for sequential read-ahead and eviction.
+        for (l_idx, loader) in loaders.iter().chain(base_loader.iter()).enumerate() {
+            if let Some(shard_idx) = loader.file_index_of(name) {
+                if active_shards[l_idx] != Some(shard_idx) {
+                    if let Some(prev) = active_shards[l_idx] {
+                        loader.advise_shard_dontneed(prev);
+                    }
+                    loader.advise_shard_sequential(shard_idx);
+                    active_shards[l_idx] = Some(shard_idx);
+                }
+            }
         }
         let (merged, vocab_rows) = flat.merge_tensor(name)?;
         if let Some(rows) = vocab_rows {
             edits.vocab_rows = Some(edits.vocab_rows.map_or(rows, |r| r.max(rows)));
         }
         emit_tensor(name, &merged, config, writer.as_mut())?;
+        drop(merged);
+        if (idx + 1) % CACHE_CLEAR_INTERVAL == 0 {
+            pmetal_runtime::inline_array::clear_cache();
+        }
     }
+    for (l_idx, loader) in loaders.iter().chain(base_loader.iter()).enumerate() {
+        if let Some(prev) = active_shards[l_idx] {
+            loader.advise_shard_dontneed(prev);
+        }
+    }
+    pmetal_runtime::inline_array::clear_cache();
 
     if config.dry_run {
         info!(
@@ -234,16 +265,55 @@ fn output_dir(config: &MergeConfig) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("merged_model"))
 }
 
+/// Build structured safetensors `__metadata__` provenance keys.
+fn build_merge_provenance(config: &MergeConfig, method_name: &str) -> HashMap<String, String> {
+    let mut meta = HashMap::new();
+    meta.insert("pmetal.merge.method".to_string(), method_name.to_string());
+    let sources: Vec<String> = if !config.models.is_empty() {
+        config.models.iter().map(|m| m.model.clone()).collect()
+    } else if let Some(slices) = config.slices.as_ref() {
+        slices
+            .iter()
+            .flat_map(|s| s.sources.iter().map(|src| src.model.clone()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if let Ok(json) = serde_json::to_string(&sources) {
+        meta.insert("pmetal.merge.sources".to_string(), json);
+    }
+    let weights: Vec<f32> = if !config.models.is_empty() {
+        config
+            .models
+            .iter()
+            .map(|m| config.parameters.merge_with(&m.parameters).weight())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !weights.is_empty() {
+        if let Ok(json) = serde_json::to_string(&weights) {
+            meta.insert("pmetal.merge.weights".to_string(), json);
+        }
+    }
+    if let Some(seed) = config.parameters.seed {
+        meta.insert("pmetal.merge.seed".to_string(), seed.to_string());
+    }
+    meta.insert("pmetal.merge.lora_fold".to_string(), "false".to_string());
+    meta
+}
+
 /// The output writer, or `None` for a dry run.
 fn open_writer(
     config: &MergeConfig,
     output_path: &Path,
     dtype: pmetal_runtime::compat::Dtype,
+    provenance: HashMap<String, String>,
 ) -> Result<Option<TensorWriter>> {
     if config.dry_run {
         return Ok(None);
     }
-    let mut writer = TensorWriter::with_dtype(output_path, dtype)?;
+    let mut writer = TensorWriter::with_dtype(output_path, dtype)?.with_metadata(provenance);
     if let Some(limit) = config.max_shard_size {
         let limit = usize::try_from(limit)
             .map_err(|_| MergeError::InvalidConfig(format!("max_shard_size {limit} too large")))?;
@@ -500,16 +570,22 @@ fn load_base_model(config: &MergeConfig) -> Result<Option<SafetensorsLoader>> {
     }
 }
 
-/// Collect all tensor names across all models, sorted.
+/// Collect all tensor names across all models in shard-offset order (for
+/// sequential disk I/O rather than alphabetical thrashing across shards).
 fn collect_tensor_names(
     loaders: &[SafetensorsLoader],
     base_loader: &Option<SafetensorsLoader>,
 ) -> Vec<String> {
-    let mut all_names = BTreeSet::new();
-    for loader in loaders.iter().chain(base_loader.iter()) {
-        all_names.extend(loader.tensor_names());
+    let mut seen = HashSet::new();
+    let mut ordered = Vec::new();
+    for loader in base_loader.iter().chain(loaders.iter()) {
+        for name in loader.tensor_names_in_shard_order() {
+            if seen.insert(name.clone()) {
+                ordered.push(name);
+            }
+        }
     }
-    all_names.into_iter().collect()
+    ordered
 }
 
 /// The inputs of a flat merge, tensor by tensor.
@@ -555,6 +631,7 @@ impl FlatMerge<'_> {
                 let mut tensor = loader.load_tensor(&lookup_name)?;
                 if let Some(a) = self.alignment {
                     tensor = a.permute_router_tensor(model_idx, name, tensor);
+                    tensor = a.permute_stacked_expert_tensor(model_idx, name, tensor);
                 }
                 tensors.push(tensor);
                 params.push(
@@ -851,7 +928,9 @@ pub fn run_merge_sliced(config: &MergeConfig) -> Result<PathBuf> {
 
     let output_path = output_dir(config);
     let target_dtype = crate::loader::parse_dtype(&config.dtype)?;
-    let mut writer = open_writer(config, &output_path, target_dtype)?;
+    let method_label = create_merge_method(&config.merge_method).name();
+    let provenance = build_merge_provenance(config, method_label);
+    let mut writer = open_writer(config, &output_path, target_dtype, provenance)?;
     let sidecar_dir = sidecar_source(config)?;
 
     let global_base_loader: Option<SafetensorsLoader> = match &config.base_model {
@@ -903,8 +982,8 @@ pub fn run_merge_sliced(config: &MergeConfig) -> Result<PathBuf> {
             out_start + n_layers
         );
 
-        let first_names = src_loaders[0].tensor_names();
-        let slice_moe_present = contains_moe_experts(&first_names);
+        let first_names = src_loaders[0].tensor_names_in_shard_order();
+        let slice_moe_present = crate::moe_align::contains_any_moe_tensors(&first_names);
         if slice_moe_present && !config.align_moe_experts && src_loaders.len() > 1 {
             warn!(
                 slice = slice_idx,
@@ -913,25 +992,29 @@ pub fn run_merge_sliced(config: &MergeConfig) -> Result<PathBuf> {
                 moe_merge_caveat()
             );
         }
-        let slice_alignment =
-            if slice_moe_present && config.align_moe_experts && src_loaders.len() > 1 {
-                let mut all_loaders: Vec<&dyn TensorLoader> =
-                    Vec::with_capacity(src_loaders.len() + 1);
-                if let Some(b) = base_loader {
-                    all_loaders.push(b);
-                }
-                for l in &src_loaders {
-                    all_loaders.push(l);
-                }
-                let a = crate::moe_align::align_experts(&all_loaders)?;
-                info!(
-                    "slice[{slice_idx}]: MoE alignment computed across {} models",
-                    a.permutations.len()
-                );
-                Some(a)
-            } else {
-                None
-            };
+        let slice_alignment = if slice_moe_present
+            && config.align_moe_experts
+            && src_loaders.len() > 1
+        {
+            let mut all_loaders: Vec<&dyn TensorLoader> = Vec::with_capacity(src_loaders.len() + 1);
+            let mut layer_starts: Vec<usize> = Vec::with_capacity(src_loaders.len() + 1);
+            if let Some(b) = base_loader {
+                all_loaders.push(b);
+                layer_starts.push(slice.sources[0].layer_range.0);
+            }
+            for (l, src) in src_loaders.iter().zip(&slice.sources) {
+                all_loaders.push(l);
+                layer_starts.push(src.layer_range.0);
+            }
+            let a = crate::moe_align::align_experts_sliced(&all_loaders, &layer_starts, n_layers)?;
+            info!(
+                "slice[{slice_idx}]: MoE alignment computed across {} models",
+                a.permutations.len()
+            );
+            Some(a)
+        } else {
+            None
+        };
         let base_offset = usize::from(base_loader.is_some());
 
         let mut slice_tensor_count = 0usize;
@@ -967,7 +1050,9 @@ pub fn run_merge_sliced(config: &MergeConfig) -> Result<PathBuf> {
                     let raw_src_name = format!("{prefix}.{}.{suffix}", src.layer_range.0 + delta);
                     let model_idx = src_idx + base_offset;
                     let lookup_name = match slice_alignment.as_ref() {
-                        Some(a) => a.remap_tensor_name(model_idx, &raw_src_name),
+                        Some(a) => {
+                            a.remap_tensor_name_for_layer(model_idx, first_layer, &raw_src_name)
+                        }
                         None => raw_src_name.clone(),
                     };
                     if loader.has_tensor(&lookup_name) {
@@ -977,7 +1062,12 @@ pub fn run_merge_sliced(config: &MergeConfig) -> Result<PathBuf> {
                         ));
                         let mut tensor = loader.load_tensor(&lookup_name)?;
                         if let Some(a) = slice_alignment.as_ref() {
-                            tensor = a.permute_router_tensor(model_idx, &raw_src_name, tensor);
+                            tensor = a.permute_router_or_stacked_at_layer(
+                                model_idx,
+                                first_layer,
+                                &raw_src_name,
+                                tensor,
+                            );
                         }
                         tensors.push(tensor);
                         per_src_params.push(effective_params.merge_with(&src.parameters));
@@ -1032,9 +1122,14 @@ pub fn run_merge_sliced(config: &MergeConfig) -> Result<PathBuf> {
                     &effective_params,
                 )?;
                 emit_tensor(&out_name, &merged, config, writer.as_mut())?;
+                drop(merged);
                 slice_tensor_count += 1;
+                if slice_tensor_count % 32 == 0 {
+                    pmetal_runtime::inline_array::clear_cache();
+                }
             }
         }
+        pmetal_runtime::inline_array::clear_cache();
         info!("slice[{slice_idx}] complete: {slice_tensor_count} layer tensors written");
     }
 
@@ -1055,30 +1150,34 @@ pub fn run_merge_sliced(config: &MergeConfig) -> Result<PathBuf> {
     }
     if let Some(skip) = sidecar_dir.as_deref().and_then(|src| {
         let names: HashSet<String> = non_layer.keys().cloned().collect();
-        crate::loader::detect_tied_embeddings(src, &names)
+        crate::loader::detect_tied_embeddings_verified(src, &first_source, &names)
     }) {
         info!("tied embeddings detected: skipping alias {}", skip.1);
         non_layer.remove(&skip.1);
     }
-    let mut non_layer_tensors: Vec<(String, Array)> = Vec::with_capacity(non_layer.len());
-    for (name, loader) in &non_layer {
-        non_layer_tensors.push((name.clone(), loader.load_tensor(name)?));
-    }
-    // Reconcile vocabulary row mismatches across input embeddings and output
-    // `lm_head` when the first and last slices come from models with different
-    // vocab sizes.
-    let vocab_indices: Vec<usize> = non_layer_tensors
-        .iter()
-        .enumerate()
-        .filter(|(_, (name, _))| is_vocab_tensor(name))
-        .map(|(idx, _)| idx)
+    // Stream non-vocab non-layer tensors one at a time; only hold vocab tensors
+    // together when reconciling mismatched input/output vocabulary rows.
+    let vocab_names: Vec<String> = non_layer
+        .keys()
+        .filter(|n| is_vocab_tensor(n))
+        .cloned()
         .collect();
+    let total_non_layer = non_layer.len();
     let mut reconciled_vocab_rows: Option<usize> = None;
-    if vocab_indices.len() >= 2 {
-        let mut vocab_arrays: Vec<Array> = vocab_indices
+    for (name, loader) in &non_layer {
+        if vocab_names.len() >= 2 && is_vocab_tensor(name) {
+            continue;
+        }
+        let tensor = loader.load_tensor(name)?;
+        emit_tensor(name, &tensor, config, writer.as_mut())?;
+        drop(tensor);
+        debug!("Copied non-layer tensor: {name}");
+    }
+    if vocab_names.len() >= 2 {
+        let mut vocab_arrays: Vec<Array> = vocab_names
             .iter()
-            .map(|&idx| non_layer_tensors[idx].1.clone())
-            .collect();
+            .map(|name| non_layer[name].load_tensor(name))
+            .collect::<Result<_>>()?;
         let mut none_base: Option<Array> = None;
         reconciled_vocab_rows = align_vocab_rows(
             "embed_tokens/lm_head",
@@ -1086,17 +1185,17 @@ pub fn run_merge_sliced(config: &MergeConfig) -> Result<PathBuf> {
             &mut none_base,
             config.vocab_mismatch,
         )?;
-        if reconciled_vocab_rows.is_some() {
-            for (&idx, aligned) in vocab_indices.iter().zip(vocab_arrays) {
-                non_layer_tensors[idx].1 = aligned;
-            }
+        for (name, tensor) in vocab_names.iter().zip(vocab_arrays) {
+            emit_tensor(name, &tensor, config, writer.as_mut())?;
+            debug!("Copied non-layer vocab tensor: {name}");
         }
+    } else if vocab_names.len() == 1 {
+        let name = &vocab_names[0];
+        let tensor = non_layer[name].load_tensor(name)?;
+        emit_tensor(name, &tensor, config, writer.as_mut())?;
     }
-    for (name, tensor) in &non_layer_tensors {
-        emit_tensor(name, tensor, config, writer.as_mut())?;
-        debug!("Copied non-layer tensor: {name}");
-    }
-    info!("Copied {} non-layer tensors", non_layer_tensors.len());
+    pmetal_runtime::inline_array::clear_cache();
+    info!("Copied {total_non_layer} non-layer tensors");
 
     if config.dry_run {
         info!("Dry-run slice merge complete: no output written");

@@ -41,15 +41,9 @@ Gate 5 forces every kernel test harness to generate asymmetric, non-zero, non-co
 
 ## Running the Kernel Contract Tests
 
-Note: `crates/pmetal-runtime/Cargo.toml` sets `autotests = false`. Register:
-
-```toml
-[[test]]
-name = "kernel_contract"
-path = "tests/kernel_contract.rs"
-```
-
-Then run:
+The harness is registered in `crates/pmetal-runtime/Cargo.toml` and verifies
+`hadamard_transform`, `Rotary` inverse frequencies, and `exlr8_kernel`
+dequant/GEMV/matmul against FP64 host references:
 
 ```bash
 cargo test -p pmetal-runtime --test kernel_contract

@@ -1,20 +1,20 @@
 # pmetal-core-derive
 
-The `#[derive(JobSpec)]` macro behind PMetal's job specs.
+Procedural derive macros behind PMetal's job specs (`#[derive(JobSpec)]`) and
+`#[non_exhaustive]` configuration builders (`#[derive(ConfigBuilder)]`).
 
 ## Overview
 
 Every `pmetal` subcommand has a spec struct in `pmetal-core` (`TrainSpec`,
-`ServeSpec`, `MergeSpec`, ...). The derive turns the attributes on a spec's
-fields into an implementation of `pmetal_core::JobFields`, so the command
-line, the TUI, the GUI, the MCP server and the Python bindings all read one
-description of a job: its form fields (label, group, kind, default, range),
-the `argv` that reproduces it, and its validation.
+`ServeSpec`, `MergeSpec`, ...). `#[derive(JobSpec)]` turns field attributes
+into an implementation of `pmetal_core::JobFields`, so the CLI, TUI, GUI, MCP
+server, and Python bindings read one description of a job: its form fields,
+`argv` generation, and validation. `#[derive(ConfigBuilder)]` generates fluent
+`<Struct>Builder` types for PMetal's `#[non_exhaustive]` config structs.
 
-You do not depend on this crate directly. `pmetal-core` re-exports the macro as
-`pmetal_core::JobSpec`, and the generated code names everything through
-`::pmetal_core` and `::std`, so a crate that uses the derive needs
-`pmetal-core` and nothing else.
+You do not depend on this crate directly. `pmetal-core` re-exports both macros
+as `pmetal_core::JobSpec` and `pmetal_core::ConfigBuilder`, and generated code
+paths everything through `::pmetal_core` and `::std`.
 
 ## Features
 
@@ -145,10 +145,42 @@ assert_eq!(
 );
 ```
 
+### Fluent config builders (`#[derive(ConfigBuilder)]`)
+
+Generates `<Struct>Builder` with setters for every `pub` field (`impl Into<_>`
+for `String`/`PathBuf`, `<field>_opt(Option<T>)` alongside `<field>(T)` for
+`Option<T>` fields), `Default`, `build()`, and `From<Builder>` — without
+requiring `Clone` or `Debug` on the target struct (and rejecting a field named
+`build`).
+
+```rust
+use pmetal_core::ConfigBuilder;
+
+#[derive(ConfigBuilder)]
+#[non_exhaustive]
+pub struct EngineOptions {
+    pub model: String,
+    pub layers: usize,
+    pub seed: Option<u64>,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self { model: String::new(), layers: 32, seed: None }
+    }
+}
+
+let opts = EngineOptions::builder().model("Qwen/Qwen3-0.6B").seed(42).build();
+assert_eq!(opts.model, "Qwen/Qwen3-0.6B");
+assert_eq!(opts.layers, 32);
+assert_eq!(opts.seed, Some(42));
+```
+
 ## Attributes
 
-- **`#[spec(...)]`**: `kind` (`JobKind` variant), `subcommand` (CLI name), and optional `events` (sets `JobFields::REPORTS_EVENTS` for `--log-events`).
-- **`#[job(...)]`**: `label`, `group`, `help`, `argv`, `default` / `default_int` / `default_float` / `default_bool`, `kind`, `enum_options`, `min`, `max`, `flag`, `invert`, `valued`, `always`, `csv`, `repeat`, `required`, `skip_descriptor`, `skip_argv`. Full descriptions live in this crate's rustdoc.
+- **`#[spec(...)]`**: `kind` (`JobKind` variant), `subcommand` (CLI name), optional `verb` (human-readable action), and optional `events` (sets `JobFields::REPORTS_EVENTS` for `--log-events`; also emits `OUTPUT_FIELD` / `LOG_METRICS_FIELD` constants where applicable).
+- **`#[job(...)]`**: `label`, `group`, `help`, `argv`, `default` / `default_int` / `default_float` / `default_bool`, `kind`, `widget`, `enum_options`, `accepts`, `visible_when`, `positional`, `min`, `max`, `flag`, `invert`, `valued`, `always`, `csv`, `repeat`, `required`, `skip_descriptor`, `skip_argv`.
+- **Compile-time checks**: validates `visible_when` sibling references, propagates `#[cfg(...)]` attributes, and rejects NaN/Inf float defaults or bounds. Full details live in this crate's rustdoc.
 
 ## Requirements
 

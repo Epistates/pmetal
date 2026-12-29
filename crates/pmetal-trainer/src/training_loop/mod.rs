@@ -45,6 +45,7 @@ use pmetal_runtime::compat::{Array, Exception, indexing::argmax_axis};
 use crate::checkpoint::TrainState;
 use crate::{CheckpointManager, CheckpointMetadata, Result, SftError};
 
+pub mod compile;
 mod run;
 mod source;
 pub(crate) mod step;
@@ -52,6 +53,7 @@ pub(crate) mod step;
 mod tests;
 
 pub(crate) use step::LossSpec;
+pub use step::varlen_sdpa_packed_attention;
 
 /// Training loop configuration.
 #[derive(Debug, Clone, pmetal_core::ConfigBuilder)]
@@ -119,6 +121,15 @@ pub struct TrainingLoopConfig {
     /// model via [`TrainableModel::set_qat_enabled`] once `step >= total * frac`.
     pub qat_delay_fraction: Option<f32>,
 
+    /// Opt-in Level 2 fixed-shape step compilation via MLX `compile()`.
+    ///
+    /// When `true`, the training loop caches a fixed-shape compiled
+    /// `value_and_grad` trace locally for the duration of [`TrainingLoop::run`],
+    /// automatically invalidating it whenever `qat_activated` or
+    /// `neftune_alpha` changes and falling back to eager execution on any trace
+    /// error. Defaults to `false`.
+    pub compile_step: bool,
+
     /// Distributed training configuration.
     /// When set, gradients are synchronized across multiple nodes after each
     /// accumulation cycle, enabling data-parallel training over a home cluster.
@@ -142,6 +153,7 @@ impl Default for TrainingLoopConfig {
             use_cut_cross_entropy: false,
             pack_max_seq_len: None,
             qat_delay_fraction: None,
+            compile_step: false,
             #[cfg(feature = "distributed")]
             distributed: None,
         }
@@ -238,6 +250,8 @@ pub struct TrainingLoop {
     pub(crate) epoch: usize,
     /// Running loss (EMA).
     pub(crate) running_loss: f64,
+    /// Best evaluation loss seen so far (persisted across resume).
+    pub(crate) best_eval_loss: f64,
     /// Total tokens processed.
     pub(crate) total_tokens: usize,
     /// The micro-batches of the optimizer step in progress.
@@ -312,6 +326,7 @@ impl TrainingLoop {
             step: 0,
             epoch: 0,
             running_loss: 0.0,
+            best_eval_loss: f64::MAX,
             total_tokens: 0,
             accumulator: step::GradAccumulator::default(),
             tokens_since_log: 0,
@@ -898,10 +913,9 @@ impl TrainingLoop {
     {
         dataloader.reset(None);
 
-        let mut total_loss = 0.0;
+        let mut weighted_loss_sum = 0.0_f64;
         let mut total_correct = 0_u64;
         let mut total_tokens = 0_u64;
-        let mut num_batches = 0;
 
         while let Some(batch) = dataloader
             .try_next_batch()
@@ -923,18 +937,20 @@ impl TrainingLoop {
                 step::IGNORE_INDEX,
             );
             loss.eval();
-            total_loss += loss.item::<f32>() as f64;
+            let batch_loss = loss.item::<f32>() as f64;
 
-            // Compute token-level accuracy
+            // Compute token-level accuracy and valid token count for exact
+            // token-weighted mean evaluation loss across uneven batches.
             let (correct, tokens) = Self::compute_accuracy(&logits, &batch.labels)?;
-            total_correct += correct;
-            total_tokens += tokens;
-
-            num_batches += 1;
+            if tokens > 0 {
+                weighted_loss_sum += batch_loss * tokens as f64;
+                total_correct += correct;
+                total_tokens += tokens;
+            }
         }
 
-        let avg_loss = if num_batches > 0 {
-            total_loss / num_batches as f64
+        let avg_loss = if total_tokens > 0 {
+            weighted_loss_sum / total_tokens as f64
         } else {
             0.0
         };
@@ -1114,7 +1130,7 @@ impl TrainingLoop {
     ) -> Result<()> {
         // Wait for any previous background writer before starting a new one so
         // handles never detach and concurrent writes cannot race on disk.
-        self.finish_pending_checkpoint();
+        self.finish_pending_checkpoint()?;
 
         {
             let mut arrays: Vec<&Array> = lora_params.values().collect();
@@ -1157,14 +1173,21 @@ impl TrainingLoop {
         Ok(())
     }
 
-    /// Wait for the checkpoint being written, if one is, and report how it went.
-    pub(crate) fn finish_pending_checkpoint(&mut self) {
+    /// Wait for the checkpoint being written, if one is, and propagate any
+    /// write failure or thread panic instead of swallowing it.
+    pub(crate) fn finish_pending_checkpoint(&mut self) -> Result<()> {
         if let Some(handle) = self.pending_checkpoint.take() {
             match handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::warn!("Checkpoint write failed: {e}"),
-                Err(_) => tracing::warn!("Checkpoint thread panicked"),
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(SftError::Io(std::io::Error::other(format!(
+                    "async checkpoint write failed: {e}"
+                )))),
+                Err(_) => Err(SftError::Io(std::io::Error::other(
+                    "async checkpoint writer thread panicked",
+                ))),
             }
+        } else {
+            Ok(())
         }
     }
 }

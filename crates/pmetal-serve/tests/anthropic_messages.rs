@@ -96,10 +96,15 @@ async fn a_stream_follows_anthropic_s_event_order() {
     let start: Value = serde_json::from_str(&events[0].1).unwrap();
     assert_eq!(start["message"]["content"], json!([]));
     assert!(start["message"]["stop_reason"].is_null());
-    assert_eq!(
-        start["message"]["usage"]["input_tokens"],
-        whole["usage"]["input_tokens"]
-    );
+    // Anthropic reports uncached `input_tokens` plus `cache_read_input_tokens`
+    // separately; the stream reuses the exact same prompt from the preceding
+    // non-streaming request, so their sum matches the cold total.
+    let stream_input = start["message"]["usage"]["input_tokens"].as_u64().unwrap();
+    let stream_cached = start["message"]["usage"]["cache_read_input_tokens"]
+        .as_u64()
+        .unwrap();
+    let whole_input = whole["usage"]["input_tokens"].as_u64().unwrap();
+    assert_eq!(stream_input + stream_cached, whole_input);
     let text: String = reply
         .sse_json()
         .iter()

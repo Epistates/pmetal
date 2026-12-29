@@ -1074,3 +1074,188 @@ fn unit_lower_inverse_handles_correlated_chunk_64_and_128_without_overflow() {
         );
     }
 }
+
+/// 4D chunkwise KDA matches sequential `gated_delta_ops` (and the f64
+/// reference) across `T ∈ {1, 17, 64, 130}`, with and without initial state
+/// and mask, and also routes through `gated_delta_dispatch` safely.
+#[test]
+#[serial]
+fn kda_4d_matches_sequential_across_lengths_state_and_mask() {
+    for t in [1usize, 17, 64, 130] {
+        let spec = Spec {
+            vector_gate: true,
+            ..Spec::new(2, t, 2, 16, 4, 8)
+        };
+        let c = case(spec, 100 + t as u64);
+        let g_log_vals: Vec<f64> = c.g.iter().map(|&x| x.ln()).collect();
+        let g_log_arr = arr(&g_log_vals, &[c.b, c.t, c.hv, c.dk]);
+        let q = arr(&c.q, &[c.b, c.t, c.hk, c.dk]);
+        let k = arr(&c.k, &[c.b, c.t, c.hk, c.dk]);
+        let v = arr(&c.v, &[c.b, c.t, c.hv, c.dv]);
+        let g = arr(&c.g, &[c.b, c.t, c.hv, c.dk]);
+        let beta = arr(&c.beta, &[c.b, c.t, c.hv]);
+        let state = arr(&c.state, &[c.b, c.hv, c.dv, c.dk]);
+
+        // Without mask, with initial state
+        let (seq_y, seq_s) = gated_delta_ops(&q, &k, &v, &g, &beta, Some(&state), None).unwrap();
+        let (kda_y, kda_s) =
+            kimi_delta_attention_update(&q, &k, &v, &g_log_arr, &beta, Some(&state), None).unwrap();
+        // Force chunked path even for small T to exercise dyadic matmul at T=17, 64
+        let (chk_y, chk_s) =
+            gated_delta_kda_chunk_ops(&q, &k, &v, &g_log_arr, &beta, &state, None, 16).unwrap();
+        drain();
+        assert_close(
+            &format!("T={t} kda y vs seq"),
+            &vec_of(&kda_y),
+            &vec_of(&seq_y),
+            1e-4,
+        );
+        assert_close(
+            &format!("T={t} kda s vs seq"),
+            &vec_of(&kda_s),
+            &vec_of(&seq_s),
+            1e-4,
+        );
+        assert_close(
+            &format!("T={t} chunk16 y vs seq"),
+            &vec_of(&chk_y),
+            &vec_of(&seq_y),
+            1e-4,
+        );
+        assert_close(
+            &format!("T={t} chunk16 s vs seq"),
+            &vec_of(&chk_s),
+            &vec_of(&seq_s),
+            1e-4,
+        );
+
+        // Without initial state
+        let (seq_y0, seq_s0) = gated_delta_ops(&q, &k, &v, &g, &beta, None, None).unwrap();
+        let (kda_y0, kda_s0) =
+            kimi_delta_attention_update(&q, &k, &v, &g_log_arr, &beta, None, None).unwrap();
+        drain();
+        assert_close(
+            &format!("T={t} no-state y"),
+            &vec_of(&kda_y0),
+            &vec_of(&seq_y0),
+            1e-4,
+        );
+        assert_close(
+            &format!("T={t} no-state s"),
+            &vec_of(&kda_s0),
+            &vec_of(&seq_s0),
+            1e-4,
+        );
+
+        // With mask (row 0 all valid, row 1 masks last third)
+        let mut mask_bool = vec![true; c.b * c.t];
+        let keep = (c.t * 2) / 3;
+        for ti in keep..c.t {
+            mask_bool[c.t + ti] = false;
+        }
+        let m32: Vec<f32> = mask_bool
+            .iter()
+            .map(|&x| if x { 1.0 } else { 0.0 })
+            .collect();
+        let mask_arr =
+            Array::from_f32_slice(&m32, &[c.b as i32, c.t as i32]).as_dtype(Dtype::Bool.as_i32());
+
+        let (seq_ym, seq_sm) =
+            gated_delta_ops(&q, &k, &v, &g, &beta, Some(&state), Some(&mask_arr)).unwrap();
+        let (kda_ym, kda_sm) = kimi_delta_attention_update(
+            &q,
+            &k,
+            &v,
+            &g_log_arr,
+            &beta,
+            Some(&state),
+            Some(&mask_arr),
+        )
+        .unwrap();
+        let (chk_ym, chk_sm) =
+            gated_delta_kda_chunk_ops(&q, &k, &v, &g_log_arr, &beta, &state, Some(&mask_arr), 16)
+                .unwrap();
+        drain();
+        let zero_masked = |mut vals: Vec<f64>| {
+            let per_pos = c.hv * c.dv;
+            for (pos, &valid) in mask_bool.iter().enumerate() {
+                if !valid {
+                    vals[pos * per_pos..(pos + 1) * per_pos].fill(0.0);
+                }
+            }
+            vals
+        };
+        assert_close(
+            &format!("T={t} masked kda y"),
+            &zero_masked(vec_of(&kda_ym)),
+            &zero_masked(vec_of(&seq_ym)),
+            1e-4,
+        );
+        assert_close(
+            &format!("T={t} masked kda s"),
+            &vec_of(&kda_sm),
+            &vec_of(&seq_sm),
+            1e-4,
+        );
+        assert_close(
+            &format!("T={t} masked chunk16 y"),
+            &zero_masked(vec_of(&chk_ym)),
+            &zero_masked(vec_of(&seq_ym)),
+            1e-4,
+        );
+        assert_close(
+            &format!("T={t} masked chunk16 s"),
+            &vec_of(&chk_sm),
+            &vec_of(&seq_sm),
+            1e-4,
+        );
+    }
+
+    // Verify gated_delta_with_gates routes 4D g > chunk_size cleanly (no 3D crash)
+    let spec = Spec {
+        vector_gate: true,
+        ..Spec::new(1, 130, 2, 16, 4, 8)
+    };
+    let c = case(spec, 230);
+    let q = arr(&c.q, &[c.b, c.t, c.hk, c.dk]);
+    let k = arr(&c.k, &[c.b, c.t, c.hk, c.dk]);
+    let v = arr(&c.v, &[c.b, c.t, c.hv, c.dv]);
+    let g = arr(&c.g, &[c.b, c.t, c.hv, c.dk]);
+    let beta = arr(&c.beta, &[c.b, c.t, c.hv]);
+    let state = arr(&c.state, &[c.b, c.hv, c.dv, c.dk]);
+    let (seq_y, seq_s) = gated_delta_ops(&q, &k, &v, &g, &beta, Some(&state), None).unwrap();
+    let (disp_y, disp_s) = gated_delta_with_gates(&q, &k, &v, &g, &beta, &state, None).unwrap();
+    drain();
+    assert_close("dispatch 4D y", &vec_of(&disp_y), &vec_of(&seq_y), 1e-4);
+    assert_close("dispatch 4D s", &vec_of(&disp_s), &vec_of(&seq_s), 1e-4);
+}
+
+/// Extreme decay (forgetful channels where naive `exp(G_i - G_ref)` overflows
+/// f32) stays finite and exact through the dyadic 4D KDA chunk path.
+#[test]
+#[serial]
+fn kda_4d_forgetful_head_stays_finite_and_matches_sequential() {
+    let spec = Spec {
+        vector_gate: true,
+        ..Spec::new(1, 80, 2, 16, 4, 8)
+    };
+    let mut c = case(spec, 305);
+    let mut rng = Rng(99);
+    c.g.iter_mut()
+        .for_each(|g| *g = round32(0.005 + 0.045 * rng.uniform()));
+    let g_log_vals: Vec<f64> = c.g.iter().map(|&x| x.ln()).collect();
+    let g_log_arr = arr(&g_log_vals, &[c.b, c.t, c.hv, c.dk]);
+    let q = arr(&c.q, &[c.b, c.t, c.hk, c.dk]);
+    let k = arr(&c.k, &[c.b, c.t, c.hk, c.dk]);
+    let v = arr(&c.v, &[c.b, c.t, c.hv, c.dv]);
+    let g = arr(&c.g, &[c.b, c.t, c.hv, c.dk]);
+    let beta = arr(&c.beta, &[c.b, c.t, c.hv]);
+    let state = arr(&c.state, &[c.b, c.hv, c.dv, c.dk]);
+
+    let (seq_y, seq_s) = gated_delta_ops(&q, &k, &v, &g, &beta, Some(&state), None).unwrap();
+    let (kda_y, kda_s) =
+        kimi_delta_attention_update(&q, &k, &v, &g_log_arr, &beta, Some(&state), None).unwrap();
+    drain();
+    assert_close("forgetful kda y", &vec_of(&kda_y), &vec_of(&seq_y), 1e-4);
+    assert_close("forgetful kda s", &vec_of(&kda_s), &vec_of(&seq_s), 1e-4);
+}

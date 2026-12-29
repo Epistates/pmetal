@@ -7,7 +7,7 @@ use pmetal_runtime::native_common::kv_cache::QuantizedTuple;
 use pmetal_runtime::nn::{AttentionMaskType, FusedAttentionConfig};
 use serde::{Deserialize, Serialize};
 
-use super::affine::AffineLayer;
+use super::affine::{self, AffineLayer};
 use super::dense::{DenseLayer, Window};
 use super::turbo::{TurboLayer, TurboShared};
 use super::{CacheMode, KVCacheConfig};
@@ -490,24 +490,29 @@ impl KVCache {
     /// populated layer down to the accepted branch positions `accepted_indices`, placed
     /// contiguously at `past_length..past_length+accepted_indices.len()`.
     ///
-    /// Supported only on non-windowed dense KV caches (`CacheMode::Standard`).
+    /// Supported on dense and windowed (sliding/rotating/layer-window) caches.
     pub fn compact_tree_suffix(
         &mut self,
         past_length: usize,
         tree_length: usize,
         accepted_indices: &[usize],
     ) -> Result<(), Exception> {
-        if self.quantized_layers.is_some() || self.turboquant_layers.is_some() || self.windowed {
+        if self.quantized_layers.is_some() || self.turboquant_layers.is_some() {
             return Err(Exception::custom(
-                "KVCache::compact_tree_suffix requires CacheMode::Standard",
+                "KVCache::compact_tree_suffix requires dense or windowed KV caches",
             ));
         }
         if tree_length == 0 {
             return Ok(());
         }
-        for layer in &mut self.layer_caches {
+        for (idx, layer) in self.layer_caches.iter_mut().enumerate() {
             if !layer.is_empty() {
-                layer.compact_tree_suffix(past_length, tree_length, accepted_indices)?;
+                layer.compact_tree_suffix(
+                    past_length,
+                    tree_length,
+                    accepted_indices,
+                    self.config.layer_window(idx),
+                )?;
             }
         }
         self.total_tokens = past_length + accepted_indices.len();
@@ -733,6 +738,16 @@ impl KVCache {
         self.layer_caches.get(layer_idx)?.key_buffer()
     }
 
+    /// Borrow a layer's affine-quantized storage when the cache is affine.
+    pub(super) fn quantized_layer(&self, layer_idx: usize) -> Option<&AffineLayer> {
+        self.quantized_layers.as_ref()?.get(layer_idx)
+    }
+
+    /// Borrow a layer's TurboQuant storage when the cache is TurboQuant.
+    pub(super) fn turboquant_layer(&self, layer_idx: usize) -> Option<&TurboLayer> {
+        self.turboquant_layers.as_ref()?.get(layer_idx)
+    }
+
     /// The absolute position of this layer's next token, for RoPE.
     ///
     /// **Per layer, and read before that layer's own
@@ -894,6 +909,12 @@ impl KVCache {
                 config.num_layers
             )));
         }
+        if total_tokens > config.max_seq_len {
+            return Err(Exception::custom(format!(
+                "KV cache import: total_tokens {total_tokens} exceeds max_seq_len {}",
+                config.max_seq_len
+            )));
+        }
         if total_tokens > 0
             && layer_metas
                 .iter()
@@ -927,6 +948,22 @@ impl KVCache {
                                 config.max_seq_len
                             )));
                         }
+                        if dtype_raw != config.dtype.as_i32() {
+                            return Err(Exception::custom(format!(
+                                "KV cache import: affine dtype_raw {dtype_raw} does not match config dtype {:?}",
+                                config.dtype
+                            )));
+                        }
+                        let (heads, kd, vd) = config.layer_shape(idx);
+                        if group_size == 0 || kd % group_size != 0 || vd % group_size != 0 {
+                            return Err(Exception::custom(format!(
+                                "KV cache import: head dims ({kd}, {vd}) not divisible by group_size {group_size}"
+                            )));
+                        }
+                        let expected_k_packed = affine::packed_words(kd, key_bits) as i32;
+                        let expected_v_packed = affine::packed_words(vd, value_bits) as i32;
+                        let expected_k_groups = (kd / group_size) as i32;
+                        let expected_v_groups = (vd / group_size) as i32;
                         let req = |suffix: &str| -> Result<Array, Exception> {
                             tensors
                                 .get(&format!("kv.l{idx}.{suffix}"))
@@ -947,23 +984,30 @@ impl KVCache {
                             scales: req("v.scales")?,
                             biases: req("v.biases")?,
                         };
-                        for (name, arr) in [
-                            ("k.packed", &k_tuple.packed),
-                            ("k.scales", &k_tuple.scales),
-                            ("k.biases", &k_tuple.biases),
-                            ("v.packed", &v_tuple.packed),
-                            ("v.scales", &v_tuple.scales),
-                            ("v.biases", &v_tuple.biases),
+                        for (name, arr, expected_last, is_packed) in [
+                            ("k.packed", &k_tuple.packed, expected_k_packed, true),
+                            ("k.scales", &k_tuple.scales, expected_k_groups, false),
+                            ("k.biases", &k_tuple.biases, expected_k_groups, false),
+                            ("v.packed", &v_tuple.packed, expected_v_packed, true),
+                            ("v.scales", &v_tuple.scales, expected_v_groups, false),
+                            ("v.biases", &v_tuple.biases, expected_v_groups, false),
                         ] {
+                            let dtype_ok = if is_packed {
+                                arr.dtype() == pmetal_runtime::compat::Dtype::Uint32
+                            } else {
+                                arr.dtype() == config.dtype
+                            };
                             if arr.ndim() != 4
-                                || arr.dim(0) <= 0
-                                || arr.dim(1) != config.layer_shape(idx).0 as i32
+                                || arr.dim(0) != 1
+                                || arr.dim(1) != heads as i32
                                 || (arr.dim(2) as usize) < offset
+                                || arr.dim(3) != expected_last
+                                || !dtype_ok
                             {
                                 return Err(Exception::custom(format!(
-                                    "KV cache import: invalid shape {:?} for kv.l{idx}.{name} (offset={offset}, heads={})",
+                                    "KV cache import: invalid tensor kv.l{idx}.{name} shape={:?} dtype={:?} (expected last={expected_last}, heads={heads}, offset={offset})",
                                     arr.shape(),
-                                    config.layer_shape(idx).0
+                                    arr.dtype(),
                                 )));
                             }
                         }
@@ -1008,21 +1052,27 @@ impl KVCache {
                         let v = req("v")?;
                         if k.ndim() != 4
                             || v.ndim() != 4
-                            || k.dim(0) <= 0
-                            || k.dim(0) != v.dim(0)
+                            || k.dim(0) != 1
+                            || v.dim(0) != 1
                             || k.dim(1) != heads as i32
                             || v.dim(1) != heads as i32
                             || k.dim(2) != v.dim(2)
                             || k.dim(3) != kd as i32
                             || v.dim(3) != vd as i32
+                            || k.dtype() != config.dtype
+                            || v.dtype() != config.dtype
+                            || seen > config.max_seq_len
                             || filled > k.dim(2) as usize
                             || filled > seen
                             || evicted > seen
                         {
                             return Err(Exception::custom(format!(
-                                "KV cache import: invalid dense tensor shape/bounds k={:?} v={:?} (filled={filled}, seen={seen}, evicted={evicted})",
+                                "KV cache import: invalid dense tensor shape/dtype/bounds k={:?}({:?}) v={:?}({:?}) (filled={filled}, seen={seen}, evicted={evicted}, max_seq_len={})",
                                 k.shape(),
-                                v.shape()
+                                k.dtype(),
+                                v.shape(),
+                                v.dtype(),
+                                config.max_seq_len,
                             )));
                         }
                         cache.layer_caches[idx] =

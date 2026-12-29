@@ -68,14 +68,20 @@ mod quantizer;
 mod state;
 mod store;
 
-pub use cache::QuantizedKvCache;
+pub use attention::{
+    BatchedDecodeArgs, TurboQuantBatchRow, batched_decode_attention,
+    batched_decode_attention_with_key_scale, first_visible,
+};
+pub use cache::{QuantizedKvCache, UniformTurboSnapshot};
 pub use config::{
     DEFAULT_RECENT_WINDOW, DEFAULT_SINK_TOKENS, TurboQuantConfig, TurboQuantTensorConfig,
 };
 pub use math::{beta_codebook, generate_rademacher_signs, signed_fwht_forward};
-#[cfg(any(test, feature = "native-models"))]
-pub(crate) use math::{generate_random_orthogonal, generate_random_projection};
-pub use mixed::{MixedQuantizedKvCache, MixedTurboQuantState};
+pub use math::{generate_random_orthogonal, generate_random_projection};
+pub use mixed::{
+    MixedBatchedDecodeArgs, MixedQuantizedKvCache, MixedTurboQuantState, MixedTurboSnapshot,
+    batched_decode_attention_mixed,
+};
 pub use quantizer::{Encoded, Quantizer, words_per_row};
 pub use state::TurboQuantState;
 

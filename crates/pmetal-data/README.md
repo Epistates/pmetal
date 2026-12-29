@@ -6,33 +6,21 @@ Dataset loading and preprocessing for LLM training.
 
 This crate provides data loading, preprocessing, and batching utilities optimized for LLM fine-tuning. It supports multiple dataset formats and includes advanced features like sequence packing and chat template application.
 
-`pmetal-trainer`, `pmetal-models`, `pmetal-serve`, the `pmetal` CLI and the Python bindings use it for datasets, tokenizers, chat templates and image preprocessing. It depends on `pmetal-core`, `pmetal-gguf` (GGUF tokenizers) and `pmetal-runtime` (batches are runtime arrays).
+`pmetal-trainer`, `pmetal-models`, `pmetal-serve`, `pmetal-speech`, `pmetal-ffi`, the `pmetal` CLI, and the Python bindings use it for datasets, tokenizers, chat templates, and image preprocessing. Inference-only crates enable `runtime` without `datasets` to drop Arrow, Parquet, CSV, `flate2`, and `memmap2`. It depends on `pmetal-core`, `pmetal-gguf`, and (with `runtime`) `pmetal-runtime`.
 
 ## Tokenizer compatibility
 
 | Checkpoint | Encoding and decoding | Source spans for training |
 | --- | --- | --- |
-| Canonical `tokenizer.json` version 2.0 | Tokenizers 1.x | Verified byte-level reconstruction or a matching version 1.0 companion at `tokenizer-compat/tokenizer.json` |
-| Version 1.0 and reconstructed GGUF | Tokenizers 0.23 | Native offsets |
+| Canonical `tokenizer.json` v2.0 | `tokenizers 1.0` | Verified byte-level reconstruction or matching v1.0 companion at `tokenizer-compat/tokenizer.json` |
+| Version 1.0 & reconstructed GGUF | `tokenizers-legacy` (`0.23.2`) | Native offsets |
 
-Use `Tokenizer::from_model_dir` to apply the checkpoint's special tokens and BOS
-policy. Use `Tokenizer::chat_template` for its default and tool-use templates.
-The offset API rejects rows when reconstruction cannot account for the original
-text or the companion produces different token IDs. Plain inference does not
-require an offset companion.
-
-Serialized legacy tokenizers can retain a previous batch's padding and
-truncation settings. Loading a snapshot clears those settings for encoding,
-offset calculation and pair processing. Apply limits with
-`encode_with_special_tokens_bounded` or `encode_pairs_bounded`. The latter
-tokenizes a shared query once and clips each document within the pair
-template. Construct padding and attention masks together after tokenization.
-
-For Rust callers, `Tokenizer::inner()` now returns a `TokenizerEngine`.
-Use `.canonical()` or `.legacy()` for backend-specific operations. Corpus
-tokenization accepts the engine and the original 0.23 tokenizer. When constructing
-a `ChatTemplate` with a struct literal, initialize `tool_use_jinja_source` and
-`special_tokens` or use the defaults from `ChatTemplate::new`.
+`pmetal-data` is the sole workspace crate retaining `tokenizers-legacy`, isolated behind
+`TokenizerEngine` (`Tokenizer::inner().canonical()` / `.legacy()`) for SentencePiece/WordPiece/BERT
+training byte offsets that `tokenizers 1.0` omits. Use `Tokenizer::from_model_dir` to apply the
+checkpoint's special tokens and BOS policy, `encode_with_special_tokens_bounded` /
+`encode_pairs_bounded` to cap token lengths cleanly without leaking prior padding state, and
+`IncrementalDecoder` for UTF-8-safe streaming token decoding without split-codepoint `U+FFFD`.
 
 ## Supported Formats
 
@@ -71,14 +59,14 @@ and CSV readers keep a columnar batch and convert each requested row on demand.
 - **Streaming Corpora**: `streaming::tokenize_corpus` and a resumable shard reader for pretraining
 - **Tokenizer Integration**: HuggingFace tokenizers, including the tokenizer a GGUF-only checkpoint carries in its metadata (`gguf_tokenizer::build_tokenizer`)
 - **Chat templates**: a model's own Jinja template, executed as shipped (`jinja_chat`), with built-in renderings for base models; `ReasoningSplitter` and `StreamFormatter` separate a thinking model's reasoning from its answer in a token stream
-- **Image preprocessing for vision models**: fixed-size and SigLIP, Gemma 4 patch-budget, Llama 3.2 Vision tiled and Qwen 3.5 image and video processors, on a Pillow-exact resampler (`pillow_resample`) so a model sees the pixels its reference processor produces
+- **Image and video preprocessing**: fixed-size and SigLIP, Gemma 4 patch-budget, Llama 3.2 Vision tiled, `Llama4ImageProcessor`, Qwen 3.5 image/video, and `GlimmerVideoProcessor` on a Pillow-exact resampler (`pillow_resample`)
 - **Sampling presets**: stop tokens and the sampling defaults a model family's card recommends (`inference_config`)
 
 ## Installation
 
 ```toml
 [dependencies]
-pmetal-data = "0.10"
+pmetal-data = "0.11"
 ```
 
 ## Usage
@@ -238,63 +226,33 @@ fn format(model_dir: &Path) -> pmetal_core::Result<(Vec<u32>, Vec<i64>)> {
 A tokenizer also reports the span of the text each token covers
 (`Tokenizer::encode_with_offsets`) and encodes a dataset in parallel (`encode_batch`).
 
-## Dataset Format Examples
-
-### ShareGPT
-```json
-{
-  "conversations": [
-    {"from": "human", "value": "What is 2+2?"},
-    {"from": "gpt", "value": "2+2 equals 4."}
-  ]
-}
-```
-
-### Alpaca
-```json
-{
-  "instruction": "Summarize the following text.",
-  "input": "Lorem ipsum...",
-  "output": "A summary of the text."
-}
-```
-
-### Messages
-```json
-{
-  "messages": [
-    {"role": "system", "content": "You are helpful."},
-    {"role": "user", "content": "Hello!"},
-    {"role": "assistant", "content": "Hi!"}
-  ]
-}
-```
-
 ## Modules
 
-| Module | Description |
-|--------|-------------|
-| `dataset` | Dataset abstractions (`TrainingDataset`, `EmbeddingDataset`), loading, mixing and deduplication |
-| `rows` | Rows of any dataset container (JSONL, JSON, Parquet, Arrow, CSV, shard directories) |
-| `dataloader` | Batching, sharding, resumable epochs |
-| `doc_ingest` | Raw document ingestion (`.txt`, `.md`, `.pdf`, `.html`, `.csv`, `.json`, `.yaml`, `.docx`/`.rtf`) into fine-tuning/pretraining JSONL |
-| `packing` | Sequence packing utilities |
-| `calibration` | Fixed-length token chunks for importance-matrix calibration runs |
-| `streaming` | Pretraining shards: tokenize a corpus, read it back resumably |
-| `chat_templates`, `jinja_chat` | Conversation formatting: template detection, response masks, upstream Jinja execution |
-| `tokenizer`, `gguf_tokenizer` | Tokenizer integration, and rebuilding one from GGUF metadata |
-| `stream_format`, `infer_stream` | Splitting a reasoning channel from the answer in a token stream, and parsing `pmetal infer` stream output/stats |
-| `inference_config` | Stop tokens and per-family sampling presets |
-| `image_processing`, `qwen_vl_processing`, `pillow_resample` | Image and video preprocessing for vision models |
+| Module | Features | Description |
+|--------|----------|-------------|
+| `dataset`, `rows` | `datasets` | `TrainingDataset`, `EmbeddingDataset`, loading/mixing/dedup, and columnar container readers (JSONL, JSON, Parquet, Arrow, CSV, shard dirs) |
+| `doc_ingest`, `calibration`, `streaming` | `datasets` | Raw document ingestion, imatrix calibration token chunks, and resumable pretraining shards |
+| `dataloader`, `packing` | `runtime` + `datasets` | Batching, sharding, resumable epochs, and runtime sequence packing |
+| `pack_plan` | *(always)* | Pure-`std` sequence packing planner (`PackPlan`, `OverlongPolicy`, `plan_bins`, `cu_seqlens`) |
+| `chat_templates`, `jinja_chat` | *(always)* | Conversation formatting, response masks, and upstream Jinja execution |
+| `tokenizer`, `gguf_tokenizer` | *(always)* | `Tokenizer`, `TokenizerEngine`, `IncrementalDecoder`, and GGUF tokenizer reconstruction |
+| `stream_format`, `infer_stream`, `inference_config` | *(always)* | Reasoning/answer stream splitting, `pmetal infer` output parsing, and per-family sampling presets |
+| `image_processing`, `qwen_vl_processing`, `glimmer_image`, `pillow_resample` | `runtime` | Vision and video preprocessing (`Llama4ImageProcessor`, `GlimmerVideoProcessor`, Pillow-exact resampling) |
 
 ## Feature flags
 
-None.
+`default = ["runtime", "datasets"]`. Inference-only crates use `default-features = false, features = ["runtime"]` to omit Arrow, Parquet, CSV, `flate2`, and `memmap2`.
+
+| Feature | Default | Description |
+|---------|---------|-------------|
+| `runtime` | yes | Enables `pmetal-runtime` batching, packing, and vision/video preprocessing (`dataloader`, `packing`, `image_processing`, `qwen_vl_processing`, `glimmer_image`) |
+| `datasets` | yes | Enables Arrow, Parquet, CSV, `flate2`, and `memmap2` readers (`dataset`, `rows`, `doc_ingest`, `calibration`, `streaming`) |
 
 ## Requirements
 
 - Rust 1.95 or later
-- Apple Silicon Mac: batches are `pmetal-runtime` arrays
+- With `default-features = false`: builds on any platform (no `pmetal-runtime` or Arrow dependency)
+- With `runtime`: Apple Silicon Mac (batches are `pmetal-runtime` arrays)
 
 ## License
 

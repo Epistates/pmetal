@@ -1476,7 +1476,7 @@ dependencies = [
  "serde_derive",
  "serde_json",
  "tinytemplate",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -1501,7 +1501,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tinytemplate",
- "walkdir 2.5.1",
+ "walkdir",
 ]
 
 [[package]]
@@ -1967,15 +1967,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dirs"
-version = "7.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d57d423b3c82e89b9a24ca3091fee61f456a26edbd28d26c65906f4bc1dcd8f"
-dependencies = [
- "dirs-sys",
-]
-
-[[package]]
 name = "dirs-sys"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2250,17 +2241,6 @@ name = "fancy-regex"
 version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
-dependencies = [
- "bit-set 0.8.0",
- "regex-automata",
- "regex-syntax",
-]
-
-[[package]]
-name = "fancy-regex"
-version = "0.21.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
 dependencies = [
  "bit-set 0.8.0",
  "regex-automata",
@@ -3213,16 +3193,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "if-addrs"
-version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66e27d2dfde140aa27f47efd755d684f7149e8144084b1ccca0c09870b1fca05"
-dependencies = [
- "libc",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "if-watch"
 version = "3.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3232,7 +3202,7 @@ dependencies = [
  "core-foundation 0.9.4",
  "fnv",
  "futures",
- "if-addrs 0.15.0",
+ "if-addrs",
  "ipnet",
  "log",
  "netlink-packet-core",
@@ -3630,42 +3600,14 @@ dependencies = [
  "fancy-regex 0.20.2",
  "getrandom 0.3.4",
  "itoa",
- "jsonschema-graph 0.65.0",
- "jsonschema-regex 0.65.0",
- "jsonschema-value 0.65.0",
+ "jsonschema-graph",
+ "jsonschema-regex",
+ "jsonschema-value",
  "num-bigint 0.4.8",
  "num-integer",
  "num-traits",
  "percent-encoding",
- "referencing 0.65.0",
- "regex",
- "serde",
- "serde_json",
- "strum",
- "unicode-general-category",
- "uuid-simd",
-]
-
-[[package]]
-name = "jsonschema"
-version = "0.67.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "061b5844292e0a0d04dd380535a212efb4bf30a8fc1bb08bbef2a91f2dd880fd"
-dependencies = [
- "ahash",
- "bytecount",
- "data-encoding",
- "email_address",
- "fancy-regex 0.21.0",
- "itoa",
- "jsonschema-graph 0.67.0",
- "jsonschema-regex 0.67.0",
- "jsonschema-value 0.67.0",
- "num-bigint 0.4.8",
- "num-integer",
- "num-traits",
- "percent-encoding",
- "referencing 0.67.0",
+ "referencing",
  "regex",
  "serde",
  "serde_json",
@@ -3681,20 +3623,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1b933a381d46fa64864c0f9ed8655bb9d57def0cd41345002e03364fca17f731"
 dependencies = [
  "ahash",
- "jsonschema-value 0.65.0",
- "referencing 0.65.0",
- "serde_json",
-]
-
-[[package]]
-name = "jsonschema-graph"
-version = "0.67.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "562c65aecec1eaa9953d8e7bda8d1c45a62f99a25604bd40d7fb25013c9f185d"
-dependencies = [
- "ahash",
- "jsonschema-value 0.67.0",
- "referencing 0.67.0",
+ "jsonschema-value",
+ "referencing",
  "serde_json",
 ]
 
@@ -3708,15 +3638,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jsonschema-regex"
-version = "0.67.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b5be83ca0dc377cc2faa38cfe82265c72a27fb84f520c86f0c3840624320b45"
-dependencies = [
- "regex-syntax",
-]
-
-[[package]]
 name = "jsonschema-value"
 version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3725,20 +3646,6 @@ dependencies = [
  "ahash",
  "bytecount",
  "getrandom 0.3.4",
- "memchr",
- "num-traits",
- "serde_json",
- "zmij",
-]
-
-[[package]]
-name = "jsonschema-value"
-version = "0.67.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19679c4dfd7c10a27432b8159b09c5ab068b16e3f4d345553923cf52b5faaec2"
-dependencies = [
- "ahash",
- "bytecount",
  "memchr",
  "num-traits",
  "serde_json",
@@ -4116,7 +4023,7 @@ dependencies = [
  "libp2p-ping",
  "libp2p-swarm",
  "pin-project",
- "prometheus-client 0.25.2",
+ "prometheus-client",
  "web-time",
 ]
 
@@ -4437,7 +4344,7 @@ dependencies = [
  "derivre",
  "indexmap",
  "rayon",
- "referencing 0.65.0",
+ "referencing",
  "regex-syntax",
  "serde",
  "serde_json",
@@ -5740,7 +5647,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -5749,7 +5656,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "crossterm",
- "dirs 7.0.0",
+ "dirs",
  "flate2",
  "futures",
  "half",
@@ -5771,6 +5678,7 @@ dependencies = [
  "pmetal-metal",
  "pmetal-models",
  "pmetal-music",
+ "pmetal-native-models",
  "pmetal-runtime",
  "pmetal-serve",
  "pmetal-speech",
@@ -5787,17 +5695,16 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
- "tokenizers 0.23.2",
  "tokio",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
- "walkdir 3.1.1",
+ "walkdir",
 ]
 
 [[package]]
 name = "pmetal-cache"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "libc",
  "pmetal-runtime",
@@ -5811,10 +5718,11 @@ dependencies = [
 
 [[package]]
 name = "pmetal-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "chrono",
- "dirs 7.0.0",
+ "dirs",
+ "memmap2",
  "pmetal-core-derive",
  "secrecy",
  "serde",
@@ -5830,7 +5738,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-core-derive"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5839,7 +5747,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-data"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -5871,7 +5779,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-distill"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "bitcode",
  "memmap2",
@@ -5889,15 +5797,15 @@ dependencies = [
 
 [[package]]
 name = "pmetal-distributed"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "bitcode",
- "dirs 7.0.0",
+ "dirs",
  "futures",
  "half",
- "if-addrs 0.16.0",
+ "if-addrs",
  "libp2p",
  "petgraph",
  "pmetal-core",
@@ -5919,7 +5827,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-gguf"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "byteorder",
  "half",
@@ -5934,10 +5842,10 @@ dependencies = [
 
 [[package]]
 name = "pmetal-hub"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64 0.23.1",
- "dirs 7.0.0",
+ "dirs",
  "futures",
  "hf-hub",
  "memmap2",
@@ -5953,12 +5861,12 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "walkdir 3.1.1",
+ "walkdir",
 ]
 
 [[package]]
 name = "pmetal-image"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "image",
  "pmetal-gguf",
@@ -5975,7 +5883,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-lora"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "pmetal-cache",
  "pmetal-core",
@@ -5989,7 +5897,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-mcp"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "pmetal-core",
  "pmetal-hub",
@@ -6009,7 +5917,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-merge"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "criterion 0.8.2",
  "half",
@@ -6032,11 +5940,11 @@ dependencies = [
 
 [[package]]
 name = "pmetal-metal"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "block2",
  "criterion 0.8.2",
- "dirs 7.0.0",
+ "dirs",
  "dispatch2",
  "half",
  "memmap2",
@@ -6055,7 +5963,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-models"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6066,13 +5974,14 @@ dependencies = [
  "pmetal-core",
  "pmetal-data",
  "pmetal-gguf",
- "pmetal-hub",
  "pmetal-metal",
+ "pmetal-native-models",
  "pmetal-runtime",
  "safetensors",
  "serde",
  "serde_json",
  "serial_test",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.24",
  "tracing",
@@ -6080,7 +5989,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-music"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "pmetal-cache",
  "pmetal-core",
@@ -6101,8 +6010,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "pmetal-native-models"
+version = "0.11.0"
+dependencies = [
+ "half",
+ "pmetal-runtime",
+ "rand 0.10.5",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "pmetal-py"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "pmetal",
@@ -6123,7 +6046,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-runtime"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cc",
  "cmake",
@@ -6143,7 +6066,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-serve"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -6155,7 +6078,7 @@ dependencies = [
  "hyper-util",
  "image",
  "json5",
- "jsonschema 0.67.0",
+ "jsonschema",
  "llguidance",
  "pmetal-cache",
  "pmetal-core-derive",
@@ -6169,7 +6092,7 @@ dependencies = [
  "pmetal-speech",
  "pmetal-video",
  "pmetal-vocoder",
- "prometheus-client 0.26.0",
+ "prometheus-client",
  "reqwest",
  "serde",
  "serde_json",
@@ -6177,17 +6100,16 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.24",
- "tokenizers 0.23.2",
  "tokio",
  "tower",
- "tower-http 0.7.1",
+ "tower-http",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "pmetal-speech"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "lindera",
  "pmetal-cache",
@@ -6201,16 +6123,16 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.24",
- "tokenizers 0.23.2",
+ "tokenizers 1.0.1",
 ]
 
 [[package]]
 name = "pmetal-supervisor"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anstream",
  "chrono",
- "dirs 7.0.0",
+ "dirs",
  "pmetal-core",
  "rustix",
  "schemars",
@@ -6224,14 +6146,14 @@ dependencies = [
 
 [[package]]
 name = "pmetal-trainer"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "chrono",
  "crc",
  "image",
  "indicatif",
- "jsonschema 0.67.0",
+ "jsonschema",
  "pmetal-cache",
  "pmetal-core",
  "pmetal-data",
@@ -6263,7 +6185,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-video"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "image",
  "pmetal-image",
@@ -6277,7 +6199,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-vocoder"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "half",
  "objc2-audio-toolbox",
@@ -6478,18 +6400,6 @@ name = "prometheus-client"
 version = "0.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6d150ad7bf80e60f45769d18a0a8c01028ab8f56355f33ed7bfce3a31f82e696"
-dependencies = [
- "dtoa",
- "itoa",
- "parking_lot 0.12.5",
- "prometheus-client-derive-encode",
-]
-
-[[package]]
-name = "prometheus-client"
-version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f021d42d29841d029b61b45a25a7ef94feaf1d744913e59665103333a56045b8"
 dependencies = [
  "dtoa",
  "itoa",
@@ -7138,22 +7048,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "referencing"
-version = "0.67.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99d1575e5d3d1e095cf0ef4921d921074813f9599aa22ce3b2b9ed70a07d7c2d"
-dependencies = [
- "ahash",
- "fluent-uri",
- "hashbrown 0.17.2",
- "itoa",
- "micromap",
- "parking_lot 0.12.5",
- "percent-encoding",
- "serde_json",
-]
-
-[[package]]
 name = "regex"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7227,7 +7121,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -7829,7 +7723,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32824fab5e16e6c4d86dc1ba84489390419a39f97699852b66480bb87d297ed8"
 dependencies = [
  "bstr",
- "dirs 6.0.0",
+ "dirs",
  "os_str_bytes",
 ]
 
@@ -8743,29 +8637,13 @@ dependencies = [
  "futures-util",
  "http",
  "http-body",
+ "http-body-util",
  "pin-project-lite",
  "tower",
  "tower-layer",
  "tower-service",
- "url",
-]
-
-[[package]]
-name = "tower-http"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
-dependencies = [
- "bitflags 2.13.2",
- "bytes",
- "http",
- "http-body",
- "http-body-util",
- "percent-encoding",
- "pin-project-lite",
- "tower-layer",
- "tower-service",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -8918,7 +8796,7 @@ checksum = "ff2946a89169ee6090931bc2289b3e108e5e60f213e66f01a965bcfde1655b2e"
 dependencies = [
  "async-trait",
  "futures",
- "jsonschema 0.65.0",
+ "jsonschema",
  "moka",
  "parking_lot 0.13.0",
  "rustix",
@@ -8956,7 +8834,7 @@ dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.4",
  "hmac",
- "jsonschema 0.65.0",
+ "jsonschema",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -9030,7 +8908,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.4",
  "hmac",
- "jsonschema 0.65.0",
+ "jsonschema",
  "moka",
  "parking_lot 0.13.0",
  "percent-encoding",
@@ -9378,18 +9256,6 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
-]
-
-[[package]]
-name = "walkdir"
-version = "3.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
-dependencies = [
- "cc",
- "libc",
- "same-file",
- "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -10126,7 +9992,7 @@ dependencies = [
  "bytes",
  "colored",
  "const-str 1.1.0",
- "dirs 6.0.0",
+ "dirs",
  "futures",
  "jiff 1.1.1",
  "konst",

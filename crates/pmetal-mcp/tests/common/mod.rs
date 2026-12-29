@@ -15,8 +15,7 @@ use pmetal_mcp::policy::PathPolicy;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use turbomcp::{
-    IntoServerBuilder as _, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    Transport as _,
+    JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, Transport as _,
 };
 
 /// How the test client answers `roots/list` requests from the server.
@@ -89,6 +88,7 @@ pub struct Harness {
     conn: Mutex<Option<Connection>>,
     roots: Arc<Mutex<RootsPolicy>>,
     notifications: Arc<Mutex<Vec<(String, Value)>>>,
+    roots_calls: Arc<AtomicU64>,
     init_lock: tokio::sync::Mutex<()>,
     /// The directories above, removed when the harness drops (after the server).
     _scratch: Vec<Scratch>,
@@ -155,6 +155,7 @@ impl Harness {
             conn: Mutex::new(None),
             roots: Arc::new(Mutex::new(roots_policy)),
             notifications: Arc::new(Mutex::new(Vec::new())),
+            roots_calls: Arc::new(AtomicU64::new(0)),
             init_lock: tokio::sync::Mutex::new(()),
             _scratch: scratch,
         }
@@ -165,10 +166,11 @@ impl Harness {
         if let Some(conn) = slot.as_ref() {
             return conn.tx.clone();
         }
-        let mut transport = turbomcp::testing::serve(self.server.clone().into_server());
+        let mut transport = turbomcp::testing::serve(self.server.into_server_with_roots_cache());
         let (tx, mut rx) =
             mpsc::unbounded_channel::<(JsonRpcMessage, Option<oneshot::Sender<Value>>)>();
         let pump_roots = self.roots.clone();
+        let pump_roots_calls = self.roots_calls.clone();
         let pump_notes = self.notifications.clone();
         let pump = tokio::spawn(async move {
             let mut pending: HashMap<String, oneshot::Sender<Value>> = HashMap::new();
@@ -198,6 +200,7 @@ impl Harness {
                         }
                         Ok(Some(JsonRpcMessage::Request(srv_req))) => {
                             if srv_req.method == "roots/list" {
+                                pump_roots_calls.fetch_add(1, Ordering::SeqCst);
                                 let policy = pump_roots.lock().unwrap().clone();
                                 if let RootsPolicy::Respond(uris) = policy {
                                     let resp = JsonRpcResponse::success(
@@ -228,6 +231,24 @@ impl Harness {
     /// Update how the test client answers `roots/list`.
     pub fn set_roots(&self, policy: RootsPolicy) {
         *self.roots.lock().unwrap() = policy;
+    }
+
+    /// Number of `roots/list` requests sent by the server so far.
+    pub fn roots_list_calls(&self) -> u64 {
+        self.roots_calls.load(Ordering::SeqCst)
+    }
+
+    /// Send `notifications/roots/list_changed` from the client to the server.
+    pub fn notify_roots_changed(&self) {
+        let tx = self.ensure_transport();
+        tx.send((
+            JsonRpcMessage::Notification(JsonRpcNotification::new(
+                "notifications/roots/list_changed",
+                Some(json!({})),
+            )),
+            None,
+        ))
+        .expect("harness pump alive");
     }
 
     /// Notifications received from the server so far.

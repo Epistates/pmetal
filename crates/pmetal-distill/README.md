@@ -6,13 +6,13 @@ Knowledge distillation losses for training on Apple Silicon.
 
 This crate provides knowledge distillation utilities for training smaller student models to mimic larger teacher models. Every loss is an expression over `pmetal-runtime` arrays, so it runs on the GPU and the student is trained by differentiating it. The teacher is always a constant: no loss sends gradient into it.
 
-`pmetal-trainer` builds its distillation trainers on it (`DistillationTrainer`, the RLKD and cross-vocabulary paths), and the `pmetal` CLI exposes them as `pmetal distill`. It depends only on `pmetal-runtime` from the workspace.
+`pmetal-trainer` builds its distillation trainers on it (`DistillationTrainer`, the RLKD and cross-vocabulary paths), and the `pmetal` CLI exposes them as `pmetal distill`. At runtime it depends only on `pmetal-runtime` from the workspace (plus proc-macro `pmetal-core-derive`).
 
 ## Installation
 
 ```toml
 [dependencies]
-pmetal-distill = "0.10"
+pmetal-distill = "0.11"
 ```
 
 ## Loss Functions
@@ -32,17 +32,17 @@ pmetal-distill = "0.10"
 | **Hidden State MSE / Cosine / L1** | Layer alignment, with a token mask |
 
 `Distiller::compute_loss` multiplies the soft loss by `T²`, as in Hinton et
-al. (2015), so its gradient keeps the same scale as the temperature changes
-(a loss that never softens a distribution, such as logit MSE, opts out).
+al. (2015), so its gradient keeps the same scale as temperature changes;
+`UniversalLogitLoss` overrides `temperature_scale(T) = T` (linear), and losses
+that never soften a distribution (such as logit MSE) opt out.
 
 ## Features
 
-- **TAID**: Temporally Adaptive Interpolated Distillation (Shing et al., ICLR 2025) — `TaidDistiller`: a logit-space intermediate target whose interpolation `t` adapts to the student's progress
-- **Offline Distillation**: top-k, sampled, int8 or int4 teacher logits cached per sequence (`LogitCache`, `LogitCompressor`); a top-k cache is read back sparse (`SparseLogits`) and trained on with `Distiller::compute_loss_sparse`; a sampled cache (Random-Sampling KD, Anshumann et al., 2025: draws from the teacher, an unbiased estimate where the top-k is biased) is read back as `SparseTargets` and trained on with `Distiller::compute_loss_sampled`
-- **Cross-Vocabulary Distillation**: for models that share a tokenizer but differ in embedding padding, the losses compare on the teacher's top-k ids (or `align_vocab_truncate` keeps the whole common vocabulary); for models with different tokenizers use `UniversalLogitLoss`
-- **Progressive Distillation**: temperature annealing schedules
-- **Layer Matching**: align intermediate representations
-- **Reasoning-Aware**: entropy-weighted rationale distillation and a reasoning-span mask (`generate_reasoning_mask`)
+- **Memory-bounded chunked losses (`losses::chunked`)**: `chunked_kl_loss`, `chunked_jsd_loss`, and `chunked_taid_loss` (`DEFAULT_CHUNK_TOKENS = 256`) compute exact f32 divergences in `O(chunk_tokens * V)` memory instead of materializing full `[B, S, V]` buffers on 128K–262K vocabularies
+- **TAID**: Temporally Adaptive Interpolated Distillation (Shing et al., ICLR 2025) — `TaidDistiller` with `TaidConfig::with_temperature` and serializable `TaidState` (`state()` / `restore_state()`); `Distiller::new_stateless` rejects stateful `LossType::Taid` at construction
+- **Offline Distillation & Sharded Mmap Cache**: top-k, sampled, int8, or int4 teacher logits cached per sequence (`LogitCache`, `LogitCompressor`) plus sharded mmap storage (`ShardedLogitCacheWriter` / `ShardedLogitCacheReader`, `shard_XXXXXX.pmcache`, IEEE CRC-32 checksums, exclusive writer lock, 512 MiB default shard limit) and `TeacherInputs` provenance verification (`bind_inputs`, `verify_inputs`, `validate_encoding`)
+- **Cross-Vocabulary Distillation**: top-k id alignment (`align_vocab_truncate`) for shared tokenizers or `UniversalLogitLoss` for different tokenizers
+- **Progressive Distillation, Layer Matching & Reasoning-Aware**: temperature annealing schedules, `HiddenStateLoss` with optional trainable projection (`Option<Param<Array>>`), and entropy-weighted rationale masks (`generate_reasoning_mask`)
 
 ## Usage
 
@@ -106,10 +106,10 @@ For end-to-end model training, use the `pmetal distill` CLI or
 
 | Module | Description |
 |--------|-------------|
-| `losses` | Loss function implementations (`KlDivergenceLoss`, `JensenShannonLoss`, `JsdSkewedLoss`, `SkewKlLoss`, `SoftCrossEntropyLoss`, `MseLoss`, `SampledTokenKl`, `UniversalLogitLoss`, `GkdLoss`, `SparseKlLoss`, `HiddenStateLoss`) |
-| `taid` | Temporally Adaptive Interpolated Distillation (`TaidDistiller`, `TaidConfig`) |
+| `losses` | Loss functions (`KlDivergenceLoss`, `JensenShannonLoss`, `JsdSkewedLoss`, `SkewKlLoss`, `SoftCrossEntropyLoss`, `MseLoss`, `SampledTokenKl`, `UniversalLogitLoss`, `GkdLoss`, `SparseKlLoss`, `HiddenStateLoss`) and `losses::chunked` (`chunked_kl_loss`, `chunked_jsd_loss`, `chunked_taid_loss`) |
+| `taid` | Temporally Adaptive Interpolated Distillation (`TaidDistiller`, `TaidConfig`, `TaidState`) |
 | `reasoning` | Rationale distillation for reasoning models (`RationaleLoss`, `OutcomeSupervisedRationaleLoss`, `generate_reasoning_mask`) |
-| *(re-exported)* | `DistillConfig`, `OfflineConfig`, `DistillerBuilder`, `LogitCache`, `LogitCompressor`, `CacheMetadata`, `CompressedLogits`, `SparseLogits`, `SparseTargets`, `DistillError` |
+| *(re-exported)* | `DistillConfig`, `OfflineConfig`, `DistillerBuilder`, `LogitCache`, `ShardedLogitCacheWriter`, `ShardedLogitCacheReader`, `TeacherInputs`, `LogitCompressor`, `CacheMetadata`, `CompressedLogits`, `SparseLogits`, `SparseTargets`, `DistillError` |
 
 ## Configuration
 

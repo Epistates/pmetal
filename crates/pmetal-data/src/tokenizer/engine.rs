@@ -1,4 +1,9 @@
 //! Keep format-specific APIs behind one tokenizer interface.
+//!
+//! `pmetal-data` is the sole crate in the workspace that still depends on
+//! `tokenizers-legacy` (`tokenizers 0.23.2` with `onig`), because `tokenizers 1.0.1`
+//! does not expose original-text byte offsets for SentencePiece, WordPiece, or
+//! BERT SFT loss masking (nor arbitrary legacy Hub regexes).
 
 mod pair;
 
@@ -88,8 +93,23 @@ impl TokenizerEngine {
                 {
                     return Err(error(legacy_error));
                 }
-                let tokenizer = tokenizers::from_json(std::str::from_utf8(bytes).map_err(error)?)
-                    .map_err(error)?;
+                let raw = std::str::from_utf8(bytes).map_err(error)?;
+                // Strip any saved fixed padding/truncation on canonical 2.0
+                // files, matching `from_snapshot` for legacy tokenizers.
+                let mut stripped: Option<String> = None;
+                if raw.contains("\"padding\"") || raw.contains("\"truncation\"") {
+                    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw)
+                        && let Some(obj) = value.as_object_mut()
+                    {
+                        let removed_pad = obj.remove("padding").is_some();
+                        let removed_trunc = obj.remove("truncation").is_some();
+                        if removed_pad || removed_trunc {
+                            stripped = Some(serde_json::to_string(&value).map_err(error)?);
+                        }
+                    }
+                }
+                let json = stripped.as_deref().unwrap_or(raw);
+                let tokenizer = tokenizers::from_json(json).map_err(error)?;
                 Ok(Self {
                     backend: Backend::Canonical {
                         tokenizer,
@@ -146,12 +166,17 @@ impl TokenizerEngine {
             Backend::Legacy(t) => t
                 .encode_fast("", true)
                 .is_ok_and(|e| e.get_ids().first() == Some(&id)),
-            Backend::Canonical { tokenizer, .. } => tokenizer
-                .get_post_processor()
-                .single()
-                .prefix
-                .first()
-                .is_some_and(|&(token, _)| u32::from(token) == id),
+            Backend::Canonical {
+                tokenizer, prepend, ..
+            } => match prepend {
+                Some(bos) => *bos == id,
+                None => tokenizer
+                    .get_post_processor()
+                    .single()
+                    .prefix
+                    .first()
+                    .is_some_and(|&(token, _)| u32::from(token) == id),
+            },
         }
     }
 
@@ -212,11 +237,22 @@ impl TokenizerEngine {
     pub fn save(&self, path: impl AsRef<Path>, pretty: bool) -> Result<()> {
         match &self.backend {
             Backend::Legacy(t) => t.save(path, pretty).map_err(error),
-            Backend::Canonical { tokenizer, .. } => {
+            Backend::Canonical {
+                tokenizer, prepend, ..
+            } => {
                 let json = tokenizers::to_json(tokenizer).map_err(error)?;
-                if pretty {
-                    let value: serde_json::Value = serde_json::from_str(&json).map_err(error)?;
-                    std::fs::write(path, serde_json::to_vec_pretty(&value).map_err(error)?)?;
+                if pretty || prepend.is_some() {
+                    let mut value: serde_json::Value =
+                        serde_json::from_str(&json).map_err(error)?;
+                    if let Some(bos_id) = *prepend {
+                        inject_canonical_bos_prefix(&mut value, bos_id)?;
+                    }
+                    let bytes = if pretty {
+                        serde_json::to_vec_pretty(&value).map_err(error)?
+                    } else {
+                        serde_json::to_vec(&value).map_err(error)?
+                    };
+                    std::fs::write(path, bytes)?;
                 } else {
                     std::fs::write(path, json)?;
                 }
@@ -303,7 +339,10 @@ impl TokenizerEngine {
             Backend::Canonical {
                 tokenizer, prepend, ..
             } => {
-                let options = EncodeOptions::default().with_add_special_tokens(add);
+                let options = EncodeOptions::default()
+                    .with_add_special_tokens(add)
+                    .without_padding()
+                    .without_truncation();
                 let encodings = tokenizer.encode(texts, &options).wait().map_err(error)?;
                 Ok(encodings
                     .into_iter()
@@ -393,6 +432,40 @@ impl TokenizerEngine {
     }
 }
 
+fn inject_canonical_bos_prefix(value: &mut serde_json::Value, bos_id: u32) -> Result<()> {
+    let root = value
+        .as_object_mut()
+        .ok_or_else(|| error("canonical tokenizer JSON must be an object"))?;
+    let piece = serde_json::json!({ "ids": [bos_id] });
+    match root.get_mut("post_processor") {
+        Some(serde_json::Value::Object(pp))
+            if pp.get("type").and_then(serde_json::Value::as_str) == Some("TemplateProcessing") =>
+        {
+            for key in ["single", "pair"] {
+                if let Some(serde_json::Value::Array(arr)) = pp.get_mut(key) {
+                    arr.insert(0, piece.clone());
+                }
+            }
+        }
+        Some(serde_json::Value::Null) | None => {
+            root.insert(
+                "post_processor".to_string(),
+                serde_json::json!({
+                    "type": "TemplateProcessing",
+                    "single": [piece.clone(), { "seq": "A" }],
+                    "pair": [piece, { "seq": "A" }, { "seq": "B" }],
+                }),
+            );
+        }
+        Some(other) => {
+            return Err(error(format!(
+                "cannot persist prepended BOS into unsupported post_processor: {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl std::fmt::Debug for TokenizerEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TokenizerEngine")
@@ -438,6 +511,47 @@ mod tests {
             }
         }
         assert!(current.encode_batch::<&str>(&[], true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn canonical_strips_saved_padding_truncation_and_persists_prepended_bos() {
+        let source = byte_level_bpe(&["h i"], &["<bos>"], None);
+        let bos_id = source.inner().token_to_id("<bos>").unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&canonical_json(&source)).unwrap();
+        json["padding"] = serde_json::json!({
+            "strategy": { "Fixed": 16 },
+            "direction": "Right",
+            "pad_to_multiple_of": null,
+            "pad_id": 0,
+            "pad_type_id": 0,
+            "pad_token": "<bos>"
+        });
+        json["truncation"] = serde_json::json!({
+            "direction": "Right",
+            "max_length": 1,
+            "strategy": "LongestFirst",
+            "stride": 0
+        });
+        let mut engine = TokenizerEngine::from_bytes(json.to_string().as_bytes()).unwrap();
+        let canonical = engine.canonical().unwrap();
+        assert!(canonical.get_padding().is_none());
+        assert!(canonical.get_truncation().is_none());
+
+        assert!(!engine.adds_bos(bos_id));
+        engine.prepend_bos("<bos>".into(), bos_id).unwrap();
+        assert!(engine.adds_bos(bos_id));
+        // A different token ID must report false when prepend overrides the prefix.
+        assert!(!engine.adds_bos(bos_id.wrapping_add(1)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("tokenizer.json");
+        engine.save(&saved, false).unwrap();
+        let reloaded = TokenizerEngine::from_file(&saved).unwrap();
+        assert!(reloaded.adds_bos(bos_id));
+        assert_eq!(
+            reloaded.encode("hi", true).unwrap(),
+            engine.encode("hi", true).unwrap()
+        );
     }
 
     #[test]

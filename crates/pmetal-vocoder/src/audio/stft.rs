@@ -4,9 +4,212 @@
 //! spectrograms match the reference vocoder's front end bin for bin.
 
 use crate::error::{Result, VocoderError};
-use crate::nn::overlap_add;
 use pmetal_runtime::compat::ops::{self, PadMode as MlxPad};
 use pmetal_runtime::compat::{Array, Dtype, fft};
+use pmetal_runtime::{MetalKernel, TemplateArg};
+use std::sync::OnceLock;
+
+/// Maximum `i32` index elements allocated per gather chunk (`4 MiB`).
+const MAX_FRAME_INDEX_ELEMS: usize = 1_048_576;
+
+const ISTFT_OLA_KERNEL_SRC: &str = r#"
+// Inputs:
+//   frames: [C, F, NFFT] float32 time-domain frames from irfft
+//   window: [NFFT] float32 analysis/synthesis window
+// Output:
+//   out: [OUT_LEN, C] float32 overlap-add waveform (or [C, OUT_LEN] when TRANSPOSE_OUT != 0)
+uint s = thread_position_in_grid.x;
+uint ch = thread_position_in_grid.y;
+uint out_len = uint(OUT_LEN);
+uint C = frames_shape[0];
+if (s >= out_len || ch >= C) return;
+
+uint F = frames_shape[1];
+int u = int(s) + START_OFFSET;
+int k_start = (u >= NFFT) ? ((u - NFFT) / HOP + 1) : 0;
+int k_end = u / HOP;
+if (k_end >= int(F)) k_end = int(F) - 1;
+
+float num = 0.0f;
+float den = 0.0f;
+uint ch_base = ch * F * uint(NFFT);
+for (int k = k_start; k <= k_end; ++k) {
+    int tau = u - k * HOP;
+    if (tau >= 0 && tau < NFFT) {
+        float w = window[tau];
+        float y = frames[ch_base + uint(k) * uint(NFFT) + uint(tau)];
+        num += y * w;
+        den += w * w;
+    }
+}
+float val = (den > 1e-11f) ? (num / den) : 0.0f;
+if (TRANSPOSE_OUT != 0) {
+    out[ch * out_len + s] = val;
+} else {
+    out[s * C + ch] = val;
+}
+"#;
+
+fn istft_ola_kernel() -> Result<&'static MetalKernel> {
+    static K: OnceLock<MetalKernel> = OnceLock::new();
+    if let Some(k) = K.get() {
+        return Ok(k);
+    }
+    let created = MetalKernel::new(
+        "pmetal_vocoder_istft_overlap_add_v1",
+        &["frames", "window"],
+        &["out"],
+        ISTFT_OLA_KERNEL_SRC,
+        "",
+    )
+    .map_err(|e| VocoderError::Audio(format!("ISTFT overlap-add kernel: {e}")))?;
+    Ok(K.get_or_init(|| created))
+}
+
+fn run_istft_ola(
+    frames: &Array,
+    window: &Array,
+    nfft: i32,
+    hop: i32,
+    out_len: i32,
+    start_offset: i32,
+    transpose_out: bool,
+) -> Result<Array> {
+    let ch = frames.dim(0);
+    let out_shape = if transpose_out {
+        [ch, out_len]
+    } else {
+        [out_len, ch]
+    };
+    if out_len <= 0 || ch <= 0 {
+        return Ok(ops::zeros(&out_shape, Dtype::Float32));
+    }
+    let frames_f32 = if frames.dtype() != Dtype::Float32 {
+        frames.as_dtype(Dtype::Float32)
+    } else {
+        frames.clone()
+    };
+    let window_f32 = if window.dtype() != Dtype::Float32 {
+        window.as_dtype(Dtype::Float32)
+    } else {
+        window.clone()
+    };
+    let kernel = istft_ola_kernel()?;
+    let outs = kernel
+        .call(
+            &[&frames_f32, &window_f32],
+            &[(&out_shape, Dtype::Float32)],
+            [out_len, ch, 1],
+            [256, 1, 1],
+            &[
+                ("NFFT", TemplateArg::Int(nfft)),
+                ("HOP", TemplateArg::Int(hop)),
+                ("OUT_LEN", TemplateArg::Int(out_len)),
+                ("START_OFFSET", TemplateArg::Int(start_offset)),
+                ("TRANSPOSE_OUT", TemplateArg::Int(i32::from(transpose_out))),
+            ],
+        )
+        .map_err(|e| VocoderError::Audio(format!("ISTFT overlap-add launch: {e}")))?;
+    outs.into_iter()
+        .next()
+        .ok_or_else(|| VocoderError::Audio("ISTFT overlap-add kernel returned no output".into()))
+}
+
+/// Fused centered Hann-window ISTFT overlap-add on Metal.
+///
+/// * `frames` - `[channels, num_frames, nfft]` float32 time-domain frames from `irfft`.
+/// * `window` - `[nfft]` float32 synthesis window.
+///
+/// Returns `[out_len, channels]` float32 waveform centered at offset `nfft / 2`.
+pub fn istft_overlap_add(
+    frames: &Array,
+    window: &Array,
+    nfft: i32,
+    hop: i32,
+    out_len: i32,
+) -> Result<Array> {
+    if nfft < 1 || hop < 1 {
+        return Err(VocoderError::Audio(format!(
+            "invalid ISTFT overlap-add settings (nfft {nfft}, hop {hop})"
+        )));
+    }
+    run_istft_ola(frames, window, nfft, hop, out_len, nfft / 2, false)
+}
+
+/// Cut `signal` (`[batch, samples]`) into `frames` overlapping windows of length
+/// `frame_len` spaced by `hop`, returning `[batch, frames, frame_len]`.
+///
+/// Uses zero-index strided slices when `frame_len` is a small multiple of `hop`,
+/// and chunked GPU-side `arange` offsets otherwise, avoiding large CPU `Vec<i32>`
+/// gather buffers on long audio.
+pub fn frame_signal(signal: &Array, frame_len: i32, hop: i32, frames: i32) -> Result<Array> {
+    if signal.ndim() != 2 {
+        return Err(VocoderError::Audio(format!(
+            "frame_signal expects [batch, samples], got shape {:?}",
+            signal.shape()
+        )));
+    }
+    if frame_len < 1 || hop < 1 || frames < 1 {
+        return Err(VocoderError::Audio(format!(
+            "invalid frame_signal settings (frame_len {frame_len}, hop {hop}, frames {frames})"
+        )));
+    }
+    let batch = signal.dim(0);
+    let samples = signal.dim(1);
+    let needed = (i64::from(frames) - 1) * i64::from(hop) + i64::from(frame_len);
+    if needed > i64::from(samples) {
+        return Err(VocoderError::Audio(format!(
+            "frame_signal needs at least {needed} samples for {frames} frames (len {frame_len}, hop {hop}), got {samples}"
+        )));
+    }
+
+    // Fast path: exact block-aligned framing with zero index tensor allocation.
+    if frame_len % hop == 0 {
+        let blocks = frame_len / hop;
+        if blocks <= 32 {
+            let span = frames * hop;
+            let mut parts = Vec::with_capacity(blocks as usize);
+            for b in 0..blocks {
+                let start = b * hop;
+                parts.push(
+                    ops::slice_axis(signal, 1, start, start + span).reshape(&[batch, frames, hop]),
+                );
+            }
+            if parts.len() == 1 {
+                return Ok(parts.pop().unwrap_or_else(|| signal.clone()));
+            }
+            let refs: Vec<&Array> = parts.iter().collect();
+            return Ok(ops::concatenate_axis(&refs, 2));
+        }
+    }
+
+    // General path: chunked GPU-side index generation (bounded index buffer).
+    let chunk_frames = (MAX_FRAME_INDEX_ELEMS / (frame_len as usize)).max(1) as i32;
+    let offsets = ops::arange(frame_len, Dtype::Int32).reshape(&[1, frame_len]);
+    let hop_arr = Array::from_i32(hop);
+    let mut chunks = Vec::with_capacity((frames.div_euclid(chunk_frames) + 1) as usize);
+    let mut start = 0i32;
+    while start < frames {
+        let count = chunk_frames.min(frames - start);
+        let sig_start = start * hop;
+        let sig_end = (start + count - 1) * hop + frame_len;
+        let sig_slice = ops::slice_axis(signal, 1, sig_start, sig_end);
+        let starts = ops::arange(count, Dtype::Int32)
+            .multiply(&hop_arr)
+            .reshape(&[count, 1]);
+        let idx = starts.add(&offsets);
+        chunks.push(sig_slice.take_axis(&idx, 1));
+        start += count;
+    }
+    if chunks.len() == 1 {
+        Ok(chunks
+            .pop()
+            .ok_or_else(|| VocoderError::Audio("frame_signal produced no chunks".into()))?)
+    } else {
+        let refs: Vec<&Array> = chunks.iter().collect();
+        Ok(ops::concatenate_axis(&refs, 1))
+    }
+}
 
 /// STFT configuration.
 #[derive(Debug, Clone)]
@@ -183,13 +386,7 @@ fn windowed_frames(signal: &Array, config: &StftConfig) -> Result<Array> {
         )));
     }
 
-    // Gather every frame at once: index[f, j] = f * hop + j.
-    let n = config.n_fft;
-    let index: Vec<i32> = (0..frames)
-        .flat_map(|f| (0..n).map(move |j| f * config.hop_length + j))
-        .collect();
-    let index = Array::from_i32_slice_shaped(&index, &[frames, n]);
-    let framed = signal.take_axis(&index, 1); // [batch, frames, n_fft]
+    let framed = frame_signal(&signal, config.n_fft, config.hop_length, frames)?;
     Ok(framed.multiply(&fft_window(config)?))
 }
 
@@ -289,29 +486,14 @@ pub fn istft(stft_matrix: &Array, config: &StftConfig, length: Option<i32>) -> R
     let window = fft_window(config)?;
 
     let time = fft::irfft(&spec.transpose_axes(&[0, 2, 1]), Some(n), -1); // [batch, frames, n]
-    let windowed = time.multiply(&window).reshape(&[batch, frames, n, 1]);
-    let signal = overlap_add(&windowed, hop).reshape(&[batch, -1]);
-
-    let window_sq = window.multiply(&window).reshape(&[1, 1, n, 1]);
-    let window_sq = ops::broadcast_to(&window_sq, &[1, frames, n, 1]);
-    let envelope = overlap_add(&window_sq, hop).reshape(&[1, -1]);
-
-    // Frames at the very edges are covered by a single window tail; leave
-    // samples where the envelope vanishes untouched rather than divide by ~0.
-    let safe = ops::maximum(&envelope, &Array::from_f32(1e-11));
-    let mut out = signal.divide(&safe);
-
-    let total = out.dim(1);
-    let start = if config.center { n / 2 } else { 0 };
-    let end = match length {
-        Some(l) => start + l,
-        None if config.center => total - n / 2,
+    let total = (frames - 1) * hop + n;
+    let start_offset = if config.center { n / 2 } else { 0 };
+    let out_len = match length {
+        Some(l) => l,
+        None if config.center => (total - 2 * (n / 2)).max(0),
         None => total,
     };
-    if end > total {
-        out = ops::pad(&out, &[(0, 0), (0, end - total)], None, None);
-    }
-    out = ops::slice_axis(&out, 1, start, end);
+    let out = run_istft_ola(&time, &window, n, hop, out_len, start_offset, true)?;
     Ok(if unbatched {
         out.squeeze_axes(&[0])
     } else {

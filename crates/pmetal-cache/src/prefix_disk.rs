@@ -6,19 +6,90 @@
 //! on disk.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use pmetal_runtime::compat::{Array, Dtype};
-use pmetal_runtime::inline_array::try_load_safetensors_shard;
-use safetensors::tensor::{Dtype as SafeDtype, TensorView, serialize_to_file};
+use pmetal_runtime::inline_array::try_load_safetensors_bytes;
+use safetensors::tensor::{Dtype as SafeDtype, TensorView, serialize};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::kv_cache::{CacheMode, ExportedLayerMeta, KVCache, KVCacheConfig, MambaCache};
+
+/// Disable unified buffer cache (UBC) polling for large SSD cache reads/writes
+/// on macOS so cold KV shards never evict active model weights or KV pages.
+#[cfg(target_os = "macos")]
+pub(crate) fn set_f_nocache(file: &File) {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `file` owns a valid open file descriptor for the duration of this
+    // call; `F_NOCACHE` accepts an integer flag and has no pointer preconditions.
+    #[allow(unsafe_code)]
+    unsafe {
+        let _ = libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+    }
+}
+
+pub(crate) fn open_readonly_nofollow_nocache(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let file = opts.open(path)?;
+    #[cfg(target_os = "macos")]
+    set_f_nocache(&file);
+    Ok(file)
+}
+
+pub(crate) fn write_bytes_nofollow_nocache(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let mut file = opts.open(path)?;
+    #[cfg(target_os = "macos")]
+    set_f_nocache(&file);
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let sum = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for b in sum {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn sha256_hex_file_nofollow_nocache(path: &Path) -> io::Result<(String, u64)> {
+    let mut file = open_readonly_nofollow_nocache(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    let sum = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in sum {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok((hex, total))
+}
 
 /// Default bounded queue depth for background SSD prefix-cache spills.
 pub const DEFAULT_MAX_INFLIGHT_WRITES: usize = 4;
@@ -51,6 +122,10 @@ pub(crate) enum ModeFingerprint {
 }
 
 /// Serializable mirror of [`KVCacheConfig`].
+///
+/// Intentionally excludes `max_seq_len` so context-length tuning does not
+/// invalidate persisted SSD caches (individual restored entries are still
+/// bounds-checked against the caller's active `max_seq_len` on import).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct KvConfigFingerprint {
     #[serde(default)]
@@ -58,7 +133,6 @@ pub(crate) struct KvConfigFingerprint {
     #[serde(default)]
     pub(crate) mamba_num_layers: Option<usize>,
     pub(crate) num_layers: usize,
-    pub(crate) max_seq_len: usize,
     pub(crate) num_kv_heads: usize,
     pub(crate) head_dim: usize,
     pub(crate) value_head_dim: usize,
@@ -103,7 +177,6 @@ impl KvConfigFingerprint {
             model_namespace: model_namespace.to_owned(),
             mamba_num_layers,
             num_layers: cfg.num_layers,
-            max_seq_len: cfg.max_seq_len,
             num_kv_heads: cfg.num_kv_heads,
             head_dim: cfg.head_dim,
             value_head_dim: cfg.value_head_dim,
@@ -118,6 +191,7 @@ impl KvConfigFingerprint {
 struct DiskSidecar {
     version: u32,
     digest: String,
+    payload_sha256: String,
     tokens: Vec<u32>,
     kv_config: KvConfigFingerprint,
     total_tokens: usize,
@@ -131,7 +205,7 @@ struct DiskSidecar {
     last_used: u64,
 }
 
-const SIDECAR_VERSION: u32 = 2;
+const SIDECAR_VERSION: u32 = 3;
 
 pub(crate) use crate::radix_index::{RadixEntryMeta, RadixNode, common_prefix};
 
@@ -284,7 +358,25 @@ fn execute_write_job(job: WriteJob) -> WriteOutcome {
         }
     };
 
-    if let Err(e) = serialize_to_file(views, None, &tmp_weights) {
+    let encoded = match serialize(views, None) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(
+                target: "pmetal_cache::prefix_disk",
+                digest = %job.digest,
+                error = %e,
+                "failed serializing async prefix cache safetensors shard"
+            );
+            return WriteOutcome::Skipped { digest: job.digest };
+        }
+    };
+    let disk_bytes = encoded.len();
+    if job.max_bytes > 0 && disk_bytes > job.max_bytes {
+        return WriteOutcome::Skipped { digest: job.digest };
+    }
+    let payload_sha256 = sha256_hex_bytes(&encoded);
+
+    if let Err(e) = write_bytes_nofollow_nocache(&tmp_weights, &encoded) {
         tracing::warn!(
             target: "pmetal_cache::prefix_disk",
             path = %tmp_weights.display(),
@@ -305,15 +397,10 @@ fn execute_write_job(job: WriteJob) -> WriteOutcome {
         return WriteOutcome::Skipped { digest: job.digest };
     }
 
-    let disk_bytes = fs::metadata(&final_weights).map_or(0, |m| m.len() as usize);
-    if job.max_bytes > 0 && disk_bytes > job.max_bytes {
-        let _ = fs::remove_file(&final_weights);
-        return WriteOutcome::Skipped { digest: job.digest };
-    }
-
     let sidecar = DiskSidecar {
         version: SIDECAR_VERSION,
         digest: job.digest.clone(),
+        payload_sha256,
         tokens: job.tokens,
         kv_config: job.kv_fp,
         total_tokens: job.total_tokens,
@@ -338,7 +425,7 @@ fn execute_write_job(job: WriteJob) -> WriteOutcome {
             return WriteOutcome::Skipped { digest: job.digest };
         }
     };
-    if let Err(e) = fs::write(&tmp_sidecar, &json_bytes) {
+    if let Err(e) = write_bytes_nofollow_nocache(&tmp_sidecar, &json_bytes) {
         tracing::warn!(
             target: "pmetal_cache::prefix_disk",
             path = %tmp_sidecar.display(),
@@ -648,24 +735,25 @@ impl PrefixDiskTier {
                     safetensors_files.push(path);
                 }
                 "json" => {
-                    let raw = match fs::read(&path) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            tracing::warn!(
-                                target: "pmetal_cache::prefix_disk",
-                                path = %path.display(),
-                                error = %e,
-                                "removing unreadable prefix sidecar"
-                            );
-                            let _ = fs::remove_file(&path);
-                            continue;
-                        }
-                    };
+                    let mut raw = Vec::new();
+                    if let Err(e) = open_readonly_nofollow_nocache(&path)
+                        .and_then(|mut f| f.read_to_end(&mut raw))
+                    {
+                        tracing::warn!(
+                            target: "pmetal_cache::prefix_disk",
+                            path = %path.display(),
+                            error = %e,
+                            "removing unreadable prefix sidecar"
+                        );
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
                     let sidecar = match serde_json::from_slice::<DiskSidecar>(&raw) {
                         Ok(s)
                             if s.version == SIDECAR_VERSION
                                 && !s.tokens.is_empty()
                                 && s.digest == digest
+                                && crate::paged_prefix::is_valid_sha256_hex(&s.payload_sha256)
                                 && Self::entry_digest(&s.tokens, &s.kv_config)
                                     .is_ok_and(|d| d == digest) =>
                         {
@@ -693,15 +781,22 @@ impl PrefixDiskTier {
                         }
                     };
                     let weights_path = path.with_extension("safetensors");
-                    if !weights_path
+                    let payload_ok = weights_path
                         .symlink_metadata()
                         .is_ok_and(|m| m.is_file() && m.len() == sidecar.bytes as u64)
-                    {
+                        && sha256_hex_file_nofollow_nocache(&weights_path).is_ok_and(
+                            |(actual_sha, actual_len)| {
+                                actual_len == sidecar.bytes as u64
+                                    && actual_sha == sidecar.payload_sha256
+                            },
+                        );
+                    if !payload_ok {
                         tracing::warn!(
                             target: "pmetal_cache::prefix_disk",
                             path = %path.display(),
-                            "removing prefix sidecar with missing or inconsistent shard"
+                            "removing prefix sidecar with missing or corrupted shard"
                         );
+                        let _ = fs::remove_file(&weights_path);
                         let _ = fs::remove_file(&path);
                         continue;
                     }
@@ -887,6 +982,11 @@ impl PrefixDiskTier {
             return;
         }
 
+        let estimated_bytes: usize = all_tensors.iter().map(|(_, a)| a.nbytes()).sum();
+        if self.max_bytes > 0 && estimated_bytes > self.max_bytes {
+            return;
+        }
+
         if self.async_writer.is_some() {
             let Some(blobs) = snapshot_tensors(all_tensors) else {
                 return;
@@ -917,115 +1017,48 @@ impl PrefixDiskTier {
             return;
         }
 
-        let tmp_weights = self.dir.join(format!("{digest}.tmp.safetensors"));
-        let final_weights = self.dir.join(format!("{digest}.safetensors"));
-        let Some(tmp_str) = tmp_weights.to_str() else {
-            tracing::warn!(
-                target: "pmetal_cache::prefix_disk",
-                path = %tmp_weights.display(),
-                "non-UTF8 path for disk prefix cache shard"
-            );
+        let Some(blobs) = snapshot_tensors(all_tensors) else {
             return;
         };
-        let refs: Vec<(&str, &Array)> = all_tensors
-            .iter()
-            .map(|(name, arr)| (name.as_str(), arr))
-            .collect();
-        if let Err(e) = Array::save_safetensors(tmp_str, &refs) {
-            tracing::warn!(
-                target: "pmetal_cache::prefix_disk",
-                path = %tmp_weights.display(),
-                error = %e,
-                "failed saving prefix cache safetensors shard"
-            );
-            let _ = fs::remove_file(&tmp_weights);
-            return;
-        }
-        if let Err(e) = fs::rename(&tmp_weights, &final_weights) {
-            tracing::warn!(
-                target: "pmetal_cache::prefix_disk",
-                path = %final_weights.display(),
-                error = %e,
-                "failed renaming temporary prefix cache shard"
-            );
-            let _ = fs::remove_file(&tmp_weights);
-            return;
-        }
-
-        let disk_bytes = fs::metadata(&final_weights).map_or(0, |m| m.len() as usize);
-        if self.max_bytes > 0 && disk_bytes > self.max_bytes {
-            let _ = fs::remove_file(&final_weights);
-            return;
-        }
-
         let last_used = self.tick();
-        let sidecar = DiskSidecar {
-            version: SIDECAR_VERSION,
+        let outcome = execute_write_job(WriteJob {
+            dir: self.dir.clone(),
             digest: digest.clone(),
             tokens: tokens.to_vec(),
-            kv_config: kv_fp,
+            kv_fp,
             total_tokens: exported.total_tokens,
             token_count_layer: exported.token_count_layer,
             layer_metas: exported.layers,
             mamba_num_layers,
             mark_positions: mark_positions.clone(),
             mark_slots,
-            bytes: disk_bytes,
+            max_bytes: self.max_bytes,
             last_used,
-        };
-
-        let tmp_sidecar = self.dir.join(format!("{digest}.tmp.json"));
-        let final_sidecar = self.dir.join(format!("{digest}.json"));
-        let json_bytes = match serde_json::to_vec(&sidecar) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(
-                    target: "pmetal_cache::prefix_disk",
-                    error = %e,
-                    "failed serializing prefix cache sidecar"
-                );
-                let _ = fs::remove_file(&final_weights);
-                return;
-            }
-        };
-        if let Err(e) = fs::write(&tmp_sidecar, &json_bytes) {
-            tracing::warn!(
-                target: "pmetal_cache::prefix_disk",
-                path = %tmp_sidecar.display(),
-                error = %e,
-                "failed writing temporary prefix sidecar"
+            blobs,
+        });
+        if let WriteOutcome::Stored {
+            digest,
+            sidecar,
+            weights_path,
+            sidecar_path,
+        } = outcome
+        {
+            let id = self.alloc_id();
+            self.current_bytes = self.current_bytes.saturating_add(sidecar.bytes);
+            self.digest_to_id.insert(digest, id);
+            self.lru.insert((last_used, id));
+            let eligible = is_prefix_eligible(tokens, &mark_positions);
+            self.radix.insert(tokens, id, eligible);
+            self.entries.insert(
+                id,
+                DiskEntry {
+                    sidecar: *sidecar,
+                    weights_path,
+                    sidecar_path,
+                },
             );
-            let _ = fs::remove_file(&tmp_sidecar);
-            let _ = fs::remove_file(&final_weights);
-            return;
+            self.evict_to_budget();
         }
-        if let Err(e) = fs::rename(&tmp_sidecar, &final_sidecar) {
-            tracing::warn!(
-                target: "pmetal_cache::prefix_disk",
-                path = %final_sidecar.display(),
-                error = %e,
-                "failed renaming prefix sidecar"
-            );
-            let _ = fs::remove_file(&tmp_sidecar);
-            let _ = fs::remove_file(&final_weights);
-            return;
-        }
-
-        let id = self.alloc_id();
-        self.current_bytes = self.current_bytes.saturating_add(disk_bytes);
-        self.digest_to_id.insert(digest, id);
-        self.lru.insert((last_used, id));
-        let eligible = is_prefix_eligible(tokens, &mark_positions);
-        self.radix.insert(tokens, id, eligible);
-        self.entries.insert(
-            id,
-            DiskEntry {
-                sidecar,
-                weights_path: final_weights,
-                sidecar_path: final_sidecar,
-            },
-        );
-        self.evict_to_budget();
     }
 
     fn touch(&mut self, id: u64) {
@@ -1090,8 +1123,33 @@ impl PrefixDiskTier {
         {
             return None;
         }
-        let path_str = weights_path.to_str()?;
-        let loaded_vec = match try_load_safetensors_shard(path_str) {
+        let payload_bytes = open_readonly_nofollow_nocache(&weights_path)
+            .and_then(|mut file| {
+                let meta = file.metadata()?;
+                if !meta.is_file() || meta.len() != sidecar.bytes as u64 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected prefix cache shard type or length",
+                    ));
+                }
+                let mut bytes = Vec::with_capacity(sidecar.bytes);
+                file.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })
+            .ok()
+            .filter(|bytes| {
+                bytes.len() == sidecar.bytes && sha256_hex_bytes(bytes) == sidecar.payload_sha256
+            });
+        let Some(payload_bytes) = payload_bytes else {
+            tracing::warn!(
+                target: "pmetal_cache::prefix_disk",
+                path = %weights_path.display(),
+                "evicting tampered or corrupted prefix cache shard (SHA-256 mismatch)"
+            );
+            self.remove_entry(id);
+            return None;
+        };
+        let loaded_vec = match try_load_safetensors_bytes(&payload_bytes) {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(
@@ -1171,12 +1229,17 @@ mod tests {
     #[test]
     fn entry_digest_is_length_prefixed_and_deterministic() {
         let cfg_a = crate::kv_cache::KVCacheConfig::new(2, 128, 2, 16);
-        let cfg_b = crate::kv_cache::KVCacheConfig::new(2, 256, 2, 16);
+        let cfg_same_ctx_diff = crate::kv_cache::KVCacheConfig::new(2, 4096, 2, 16);
+        let cfg_b = crate::kv_cache::KVCacheConfig::new(2, 128, 4, 16);
         let fp_a = KvConfigFingerprint::from_config_with(&cfg_a, "model-a", None);
+        let fp_ctx = KvConfigFingerprint::from_config_with(&cfg_same_ctx_diff, "model-a", None);
         let fp_b = KvConfigFingerprint::from_config_with(&cfg_b, "model-a", None);
 
+        // Changing `max_seq_len` must not invalidate persisted SSD caches.
+        assert_eq!(fp_a, fp_ctx);
+
         let d1 = PrefixDiskTier::entry_digest(&[1, 2, 3], &fp_a).unwrap();
-        let d2 = PrefixDiskTier::entry_digest(&[1, 2, 3], &fp_a).unwrap();
+        let d2 = PrefixDiskTier::entry_digest(&[1, 2, 3], &fp_ctx).unwrap();
         let d_tok = PrefixDiskTier::entry_digest(&[1, 2, 3, 4], &fp_a).unwrap();
         let d_fp = PrefixDiskTier::entry_digest(&[1, 2, 3], &fp_b).unwrap();
 
@@ -1184,5 +1247,39 @@ mod tests {
         assert_eq!(d1, d2);
         assert_ne!(d1, d_tok);
         assert_ne!(d1, d_fp);
+    }
+
+    #[test]
+    fn scan_and_load_reject_tampered_safetensors_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::kv_cache::KVCacheConfig::new(1, 32, 2, 4);
+        let mut cache = KVCache::new(cfg.clone());
+        let k = Array::from_f32_slice(&[1.0f32; 2 * 4 * 4], &[1, 2, 4, 4]);
+        let v = Array::from_f32_slice(&[2.0f32; 2 * 4 * 4], &[1, 2, 4, 4]);
+        cache.update_and_fetch(0, &k, &v).unwrap();
+
+        let tokens = [1u32, 2, 3, 4];
+        {
+            let mut tier = PrefixDiskTier::open(dir.path().to_path_buf(), 0).unwrap();
+            tier.store(&tokens, &cache, &[], "ns");
+            assert_eq!(tier.len(), 1);
+        }
+
+        // Flip a byte inside the stored `.safetensors` file (keeping identical file length).
+        let shard = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
+            .expect("safetensors shard");
+        let mut bytes = fs::read(&shard).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&shard, &bytes).unwrap();
+
+        // Reopening must detect the SHA-256 mismatch and remove both shard and sidecar.
+        let reopened = PrefixDiskTier::open(dir.path().to_path_buf(), 0).unwrap();
+        assert_eq!(reopened.len(), 0);
+        assert!(!shard.exists());
     }
 }

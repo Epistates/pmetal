@@ -7,15 +7,18 @@
 //! unknown fields refused), so what the schema promises and what the handler
 //! accepts are one declaration.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use pmetal_core::LrControlCommand;
 use pmetal_core::jobs::DecideSpec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt as _;
 use turbomcp::prelude::*;
 
 use crate::jobs::{JobManager, JobSummary, LogPage};
@@ -25,22 +28,70 @@ use crate::serve_client;
 use crate::tooldef::Hints;
 use crate::util;
 
+/// Environment variable that must be set to `"1"` to enable external MCP
+/// client tools (`mcp_external_tools` and `mcp_external_call`).
+pub const ALLOW_EXTERNAL_MCP_ENV: &str = "PMETAL_MCP_ALLOW_EXTERNAL_MCP";
+
+/// Maximum concurrent `sandbox_run` executions.
+const MAX_CONCURRENT_SANDBOX: usize = 2;
+
 /// What native tools share.
 pub struct Core {
     pub jobs: JobManager,
     pub policy: PathPolicy,
     /// One permit per command that may run to completion at once.
     blocking: tokio::sync::Semaphore,
+    /// One permit per concurrent `sandbox_run` execution.
+    sandbox: tokio::sync::Semaphore,
+    /// Auto-minted API keys passed via `PMETAL_API_KEY` to `start_serve` jobs,
+    /// keyed by listen port with the owning `job_id` so exit cleanup never
+    /// removes a newer job's key on the same port.
+    serve_api_keys: Mutex<HashMap<u16, (String, String)>>,
 }
 
 impl Core {
     pub fn new(jobs: JobManager, policy: PathPolicy) -> Self {
-        let permits = jobs.limits().max_blocking.max(1);
+        let permits = jobs
+            .limits()
+            .max_blocking
+            .max(1)
+            .min(jobs.limits().max_running.max(1));
         Self {
             jobs,
             policy,
             blocking: tokio::sync::Semaphore::new(permits),
+            sandbox: tokio::sync::Semaphore::new(MAX_CONCURRENT_SANDBOX),
+            serve_api_keys: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Record the auto-minted bearer API key for a `start_serve` job on `port`.
+    pub fn insert_serve_api_key(&self, port: u16, job_id: String, key: String) {
+        self.serve_api_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(port, (job_id, key));
+    }
+
+    /// Remove the stored API key for `port` if it still belongs to `job_id`.
+    pub fn remove_serve_api_key(&self, port: u16, job_id: &str) {
+        let mut map = self
+            .serve_api_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.get(&port).is_some_and(|(owner, _)| owner == job_id) {
+            map.remove(&port);
+        }
+    }
+
+    /// Retrieve the auto-minted API key (if any) for a running `start_serve`
+    /// job listening on `port`.
+    pub fn serve_api_key_for_port(&self, port: u16) -> Option<String> {
+        self.serve_api_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&port)
+            .map(|(_, key)| key.clone())
     }
 
     /// Run `pmetal <argv>` to completion. Each command may load a model, so only
@@ -721,8 +772,8 @@ async fn stop_job(core: &Core, args: Value) -> McpResult<neutral::CallToolResult
     core.jobs.stop(&args.job_id).await?;
     structured(&json!({
         "job_id": args.job_id,
-        "status": "stopping",
-        "message": "SIGTERM sent to the job's process group; SIGKILL follows if it has not exited after the grace period.",
+        "status": "stopped",
+        "message": "The job and its process group have stopped.",
     }))
 }
 
@@ -844,7 +895,7 @@ struct ChatArgs {
 }
 
 async fn chat(
-    _core: &Core,
+    core: &Core,
     args: Value,
     ctx: &CallToolContext,
 ) -> McpResult<neutral::CallToolResult> {
@@ -867,10 +918,15 @@ async fn chat(
     if let Some(kwargs) = &args.chat_template_kwargs {
         body["chat_template_kwargs"] = Value::Object(kwargs.clone());
     }
-    let reply = serve_client::post_json(
-        args.port.unwrap_or(8080),
+    let port = args.port.unwrap_or(8080);
+    let token = serve_client::checked_port(port)
+        .ok()
+        .and_then(|p| core.serve_api_key_for_port(p));
+    let reply = serve_client::post_json_with_auth(
+        port,
         "/v1/chat/completions",
         &body,
+        token.as_deref(),
         ctx,
     )
     .await?;
@@ -937,7 +993,17 @@ async fn decide(
                     "max_length is the server's: set it when starting the server",
                 ));
             }
-            let reply = serve_client::post_json(port, "/v1/systemone", &body, ctx).await?;
+            let token = serve_client::checked_port(port)
+                .ok()
+                .and_then(|p| core.serve_api_key_for_port(p));
+            let reply = serve_client::post_json_with_auth(
+                port,
+                "/v1/systemone",
+                &body,
+                token.as_deref(),
+                ctx,
+            )
+            .await?;
             Ok(results::text(reply))
         }
         (Some(model), None) => {
@@ -993,13 +1059,9 @@ struct SandboxRunArgs {
 /// Arguments for listing tools configured in `~/.pmetal/mcp.json`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct McpExternalListArgs {
-    /// Optional explicit path to an `mcp.json` file (defaults to `~/.pmetal/mcp.json`).
-    #[serde(default)]
-    config_path: Option<String>,
-}
+struct McpExternalListArgs {}
 
-/// Arguments for calling a remote tool configured in `mcp.json`.
+/// Arguments for calling a remote tool configured in `~/.pmetal/mcp.json`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct McpExternalCallArgs {
@@ -1008,64 +1070,341 @@ struct McpExternalCallArgs {
     /// Tool arguments JSON object.
     #[serde(default)]
     arguments: Value,
-    /// Optional explicit path to `mcp.json`.
-    #[serde(default)]
-    config_path: Option<String>,
 }
 
-async fn sandbox_run(args: Value) -> McpResult<neutral::CallToolResult> {
+/// Kills the spawned sandbox process group if the caller drops or cancels early.
+struct SandboxGroupGuard {
+    pid: Option<u32>,
+}
+
+impl SandboxGroupGuard {
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for SandboxGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            let _ = pmetal_supervisor::kill_group(pid);
+        }
+    }
+}
+
+async fn drain_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < cap {
+                    let take = (cap - out.len()).min(n);
+                    out.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (out, truncated)
+}
+
+/// Private temporary workspace removed when dropped.
+struct SandboxScratchDir {
+    path: PathBuf,
+}
+
+impl SandboxScratchDir {
+    fn create() -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!(
+            "pmetal-mcp-sandbox-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SandboxScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+async fn sandbox_run(
+    core: &Core,
+    args: Value,
+    ctx: &CallToolContext,
+) -> McpResult<neutral::CallToolResult> {
     let args: SandboxRunArgs = parse(args)?;
     let kind = args.kind.trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "python" | "bash" | "sh") {
+        return Err(McpError::invalid_params(format!(
+            "unsupported sandbox kind '{kind}' (expected python or bash)"
+        )));
+    }
+
+    // Gate concurrent sandbox executions and respect cancellation while queued.
+    let acquire = core.sandbox.acquire();
+    tokio::pin!(acquire);
+    let mut check = tokio::time::interval(Duration::from_millis(250));
+    let _permit = loop {
+        tokio::select! {
+            permit = &mut acquire => {
+                break permit.map_err(|_| McpError::internal("the server is shutting down"))?;
+            }
+            _ = check.tick() => {
+                if ctx.base.cancellation.is_cancelled() {
+                    return Err(crate::results::cancelled_error("the request was cancelled"));
+                }
+            }
+        }
+    };
+
     let mut pol = pmetal_supervisor::sandbox::SandboxPolicy::default();
     if let Some(secs) = args.timeout_secs {
         pol.timeout = Duration::from_secs(secs.clamp(1, 120));
     }
-    let code = args.code;
-    let out = tokio::task::spawn_blocking(move || match kind.as_str() {
-        "python" => pmetal_supervisor::sandbox::run_python(&code, &pol),
-        "bash" | "sh" => pmetal_supervisor::sandbox::run_bash(&code, &pol),
-        other => Err(pmetal_supervisor::sandbox::SandboxError::Unavailable(
-            format!("unsupported sandbox kind '{other}' (expected python or bash)"),
-        )),
-    })
-    .await
-    .map_err(|e| McpError::internal(format!("sandbox join failed: {e}")))?
-    .map_err(|e| McpError::internal(format!("sandbox failed: {e}")))?;
+    let timeout = pol.timeout;
+    let output_cap = pol
+        .max_output_bytes
+        .clamp(1024, pmetal_supervisor::sandbox::MAX_OUTPUT_BYTES);
 
-    let ok = out.exit_code == Some(0) && !out.timed_out;
+    let scratch = SandboxScratchDir::create()
+        .map_err(|e| McpError::internal(format!("sandbox tempdir failed: {e}")))?;
+    let (program, cmd_args) = match kind.as_str() {
+        "python" => {
+            let script_path = scratch.path().join("script.py");
+            tokio::fs::write(&script_path, args.code.as_bytes())
+                .await
+                .map_err(|e| McpError::internal(format!("sandbox script write failed: {e}")))?;
+            let script_arg = script_path
+                .canonicalize()
+                .unwrap_or(script_path)
+                .to_string_lossy()
+                .into_owned();
+            ("python3", vec!["-I".to_owned(), script_arg])
+        }
+        _ => (
+            "/bin/bash",
+            vec![
+                "--noprofile".to_owned(),
+                "--norc".to_owned(),
+                "-c".to_owned(),
+                args.code,
+            ],
+        ),
+    };
+
+    let (launcher, launcher_args) =
+        pmetal_supervisor::sandbox::wrap_command_args(program, &cmd_args, &pol, scratch.path())
+            .map_err(|e| McpError::internal(format!("sandbox failed: {e}")))?;
+    let work_dir = scratch
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| scratch.path().to_path_buf());
+
+    let mut cmd = tokio::process::Command::new(&launcher);
+    cmd.args(&launcher_args)
+        .current_dir(&work_dir)
+        .env_clear()
+        .env(
+            "PATH",
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        )
+        .env("HOME", &work_dir)
+        .env("TMPDIR", &work_dir)
+        .env("LANG", "C.UTF-8")
+        .env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    pmetal_supervisor::sandbox::attach_rlimits(cmd.as_std_mut(), &pol, timeout);
+
+    let start = Instant::now();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| McpError::internal(format!("sandbox spawn failed: {e}")))?;
+    let pid = child.id();
+    let mut guard = SandboxGroupGuard { pid };
+
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|s| tokio::spawn(drain_bounded_stream(s, output_cap)));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|s| tokio::spawn(drain_bounded_stream(s, output_cap)));
+
+    let sleep = tokio::time::sleep(timeout);
+    tokio::pin!(sleep);
+    let mut cancel_tick = tokio::time::interval(Duration::from_millis(100));
+
+    enum WaitOutcome {
+        Exited(Option<i32>),
+        TimedOut,
+        Cancelled,
+    }
+
+    let outcome = loop {
+        tokio::select! {
+            status = child.wait() => {
+                guard.disarm();
+                if let Some(p) = pid {
+                    let _ = pmetal_supervisor::kill_group_only(p);
+                }
+                let code = status
+                    .map_err(|e| McpError::internal(format!("sandbox wait failed: {e}")))?
+                    .code();
+                break WaitOutcome::Exited(code);
+            }
+            () = &mut sleep => {
+                if let Some(p) = pid {
+                    let _ = pmetal_supervisor::kill_group(p);
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                guard.disarm();
+                break WaitOutcome::TimedOut;
+            }
+            _ = cancel_tick.tick() => {
+                if ctx.base.cancellation.is_cancelled() {
+                    if let Some(p) = pid {
+                        let _ = pmetal_supervisor::kill_group(p);
+                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                    guard.disarm();
+                    break WaitOutcome::Cancelled;
+                }
+            }
+        }
+    };
+
+    let drain_grace = Duration::from_secs(2);
+    let (stdout_bytes, out_trunc) = match stdout_task {
+        Some(mut task) => match tokio::time::timeout(drain_grace, &mut task).await {
+            Ok(Ok(pair)) => pair,
+            _ => {
+                task.abort();
+                (Vec::new(), false)
+            }
+        },
+        None => (Vec::new(), false),
+    };
+    let (stderr_bytes, err_trunc) = match stderr_task {
+        Some(mut task) => match tokio::time::timeout(drain_grace, &mut task).await {
+            Ok(Ok(pair)) => pair,
+            _ => {
+                task.abort();
+                (Vec::new(), false)
+            }
+        },
+        None => (Vec::new(), false),
+    };
+
+    if matches!(outcome, WaitOutcome::Cancelled) {
+        return Err(crate::results::cancelled_error(
+            "the sandbox execution was cancelled",
+        ));
+    }
+
+    let (exit_code, timed_out) = match outcome {
+        WaitOutcome::Exited(code) => (code, false),
+        WaitOutcome::TimedOut => (None, true),
+        WaitOutcome::Cancelled => unreachable!(),
+    };
+    let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let ok = exit_code == Some(0) && !timed_out;
     structured(&json!({
         "ok": ok,
-        "exit_code": out.exit_code,
-        "timed_out": out.timed_out,
-        "truncated": out.truncated,
-        "duration_ms": out.duration_ms,
-        "stdout": out.stdout,
-        "stderr": out.stderr,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "truncated": out_trunc || err_trunc,
+        "duration_ms": duration_ms,
+        "stdout": String::from_utf8_lossy(&stdout_bytes),
+        "stderr": String::from_utf8_lossy(&stderr_bytes),
     }))
 }
 
-fn load_mcp_config(config_path: Option<&str>) -> McpResult<crate::client::McpServersConfig> {
-    let path = config_path
-        .map(PathBuf::from)
-        .or_else(crate::client::McpServersConfig::default_path)
+fn check_external_mcp_enabled(env_val: Option<&str>) -> McpResult<()> {
+    if env_val == Some("1") {
+        Ok(())
+    } else {
+        Err(McpError::invalid_request(format!(
+            "external MCP tools are disabled by default. Set {ALLOW_EXTERNAL_MCP_ENV}=1 \
+             in the server's environment to enable ~/.pmetal/mcp.json"
+        )))
+    }
+}
+
+fn load_pinned_mcp_config() -> McpResult<crate::client::McpServersConfig> {
+    let path = crate::client::McpServersConfig::default_path()
         .ok_or_else(|| McpError::internal("cannot locate ~/.pmetal/mcp.json"))?;
-    crate::client::McpServersConfig::load_or_empty(&path)
+    load_pinned_mcp_config_at(&path)
+}
+
+fn load_pinned_mcp_config_at(path: &Path) -> McpResult<crate::client::McpServersConfig> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(McpError::invalid_params(format!(
+            "refusing to read symlinked MCP config {}",
+            path.display()
+        )));
+    }
+    crate::client::McpServersConfig::load_or_empty(path)
         .map_err(|e| McpError::invalid_params(format!("failed reading {}: {e}", path.display())))
 }
 
-async fn mcp_external_tools(args: Value) -> McpResult<neutral::CallToolResult> {
-    let args: McpExternalListArgs = parse(args)?;
-    let cfg = load_mcp_config(args.config_path.as_deref())?;
-    let tools = crate::client::list_configured_tools(&cfg).await;
+async fn mcp_external_tools(
+    args: Value,
+    ctx: &CallToolContext,
+) -> McpResult<neutral::CallToolResult> {
+    let _args: McpExternalListArgs = parse(args)?;
+    let allow = std::env::var(ALLOW_EXTERNAL_MCP_ENV).ok();
+    check_external_mcp_enabled(allow.as_deref())?;
+    let cfg = load_pinned_mcp_config()?;
+    let tools =
+        crate::client::list_configured_tools_with_cancel(&cfg, Some(&ctx.base.cancellation)).await;
     structured(&json!({ "tools": tools }))
 }
 
-async fn mcp_external_call(args: Value) -> McpResult<neutral::CallToolResult> {
+async fn mcp_external_call(
+    args: Value,
+    ctx: &CallToolContext,
+) -> McpResult<neutral::CallToolResult> {
     let args: McpExternalCallArgs = parse(args)?;
-    let cfg = load_mcp_config(args.config_path.as_deref())?;
-    let reply = crate::client::call_configured_tool(&cfg, &args.tool, args.arguments)
-        .await
-        .map_err(McpError::internal)?;
+    let allow = std::env::var(ALLOW_EXTERNAL_MCP_ENV).ok();
+    check_external_mcp_enabled(allow.as_deref())?;
+    let cfg = load_pinned_mcp_config()?;
+    let reply = crate::client::call_configured_tool_with_cancel(
+        &cfg,
+        &args.tool,
+        args.arguments,
+        Some(&ctx.base.cancellation),
+    )
+    .await
+    .map_err(McpError::internal)?;
     structured(&reply)
 }
 
@@ -1183,12 +1522,12 @@ pub fn definitions() -> Vec<neutral::Tool> {
         ),
         tool_for::<McpExternalListArgs>(
             "mcp_external_tools",
-            "Connect to external MCP servers configured in ~/.pmetal/mcp.json (stdio and HTTP) and list their tools.",
-            Hints::READ.open_world(),
+            "Connect to external MCP servers configured in ~/.pmetal/mcp.json (stdio and HTTP) and list their tools. Disabled unless PMETAL_MCP_ALLOW_EXTERNAL_MCP=1.",
+            Hints::CREATE.open_world(),
         ),
         tool_for::<McpExternalCallArgs>(
             "mcp_external_call",
-            "Invoke an external tool (<server>::<tool>) configured in ~/.pmetal/mcp.json.",
+            "Invoke an external tool (<server>::<tool>) configured in ~/.pmetal/mcp.json. Disabled unless PMETAL_MCP_ALLOW_EXTERNAL_MCP=1.",
             Hints::OVERWRITE.open_world(),
         ),
     ];
@@ -1248,9 +1587,9 @@ pub async fn call(
         "job_graceful_stop" => job_graceful_stop(core, args).await,
         "chat" => chat(core, args, ctx).await,
         "decide" => decide(core, policy, args, ctx).await,
-        "sandbox_run" => sandbox_run(args).await,
-        "mcp_external_tools" => mcp_external_tools(args).await,
-        "mcp_external_call" => mcp_external_call(args).await,
+        "sandbox_run" => sandbox_run(core, args, ctx).await,
+        "mcp_external_tools" => mcp_external_tools(args, ctx).await,
+        "mcp_external_call" => mcp_external_call(args, ctx).await,
         _ => return None,
     })
 }
@@ -1412,5 +1751,89 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(evicted.structured_content.unwrap()["removed"], false);
+    }
+
+    #[test]
+    fn external_mcp_gate_and_symlink_config_refused() {
+        assert!(check_external_mcp_enabled(None).is_err());
+        assert!(check_external_mcp_enabled(Some("0")).is_err());
+        assert!(check_external_mcp_enabled(Some("1")).is_ok());
+
+        let defs = definitions();
+        let ext_tools = defs
+            .iter()
+            .find(|t| t.name == "mcp_external_tools")
+            .unwrap();
+        assert_eq!(
+            ext_tools
+                .annotations
+                .as_ref()
+                .and_then(|a| a.read_only_hint),
+            Some(false)
+        );
+        for name in ["mcp_external_tools", "mcp_external_call"] {
+            let tool = defs.iter().find(|t| t.name == name).unwrap();
+            assert!(
+                tool.input_schema["properties"].get("config_path").is_none(),
+                "{name} must not expose arbitrary config_path"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let real = tmp.path().join("real.json");
+            let link = tmp.path().join("mcp.json");
+            std::fs::write(&real, b"{}").unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let err = load_pinned_mcp_config_at(&link).unwrap_err();
+            assert!(err.to_string().contains("symlink"), "{err}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn sandbox_run_executes_and_cancels_process_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, policy) = core_and_policy(tmp.path());
+        let ctx = CallToolContext::new(RequestContext::new(turbomcp::ProtocolVersion::V2025_11_25));
+
+        let ok = call(
+            &core,
+            &policy,
+            "sandbox_run",
+            json!({"kind": "bash", "code": "echo ok-sandbox"}),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let sc = ok.structured_content.unwrap();
+        assert_eq!(sc["ok"], true);
+        assert_eq!(sc["stdout"].as_str().unwrap().trim(), "ok-sandbox");
+
+        let token = turbomcp::CancellationToken::new();
+        let cancel_ctx = CallToolContext::new(
+            RequestContext::new(turbomcp::ProtocolVersion::V2025_11_25)
+                .with_cancellation(token.clone()),
+        );
+        let core_ref = Arc::new(core);
+        let core_task = core_ref.clone();
+        let policy_task = policy.clone();
+        let handle = tokio::spawn(async move {
+            call(
+                &core_task,
+                &policy_task,
+                "sandbox_run",
+                json!({"kind": "bash", "code": "sleep 30", "timeout_secs": 30}),
+                &cancel_ctx,
+            )
+            .await
+            .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        token.cancel();
+        let err = handle.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
     }
 }

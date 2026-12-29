@@ -19,6 +19,24 @@ impl DynamicModel {
         matches!(self, Self::Mllama(_))
     }
 
+    /// Whether a vision encoder / multimodal tower is currently attached to
+    /// this loaded model instance.
+    pub fn has_vision_encoder(&self) -> bool {
+        match self {
+            Self::Llama4(m) => m.has_vision(),
+            Self::Gemma(m) => m.has_vision(),
+            Self::Mistral(m) => m.has_vision(),
+            Self::DeepSeek(m) => m.has_vision(),
+            Self::KimiLinear(m) => m.has_vision(),
+            Self::Mistral4(m) => m.has_vision(),
+            Self::MiniMaxM3(m) => m.has_vision(),
+            Self::Qwen3MoE(m) => m.has_vision(),
+            Self::DiffusionGemma(m) => m.encoder.vision_tower.is_some(),
+            Self::Mllama(_) => true,
+            _ => false,
+        }
+    }
+
     /// Shard supported architectures (`Llama`, `Qwen3`, dense `Gemma4`) across
     /// Megatron-style tensor-parallel `group`.
     ///
@@ -159,6 +177,256 @@ impl DynamicModel {
         dispatch_grad_checkpoint_models!(ref self)
     }
 
+    /// The token-embedding layer (shared reference), for architectures that
+    /// have a single one.
+    fn token_embedding_ref(&self) -> Option<&nn::Embedding> {
+        dispatch_groups!(self;
+            [
+                Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Qwen4Exp, Gemma,
+                Gemma4, Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, Inkling2,
+                MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5,
+                DeepSeekV4, KimiLinear, Mistral4
+            ] => |m| Some(&m.model.embed_tokens);
+            Self::NemotronH(m) => Some(&m.backbone.embeddings),
+            Self::Mllama(m) => Some(&m.language_model.embed_tokens),
+            Self::Bert(_) | Self::DiffusionGemma(_) => None,
+        )
+    }
+
+    /// Gather and (when quantized) dequantize only the requested rows `[N]`
+    /// from the LM head or tied embedding table, returning `[N, hidden]`.
+    pub fn gather_lm_head_rows(&self, ids: &Array) -> Result<Array, Exception> {
+        let ids_1d = ids.reshape(&[-1]).as_dtype(Dtype::Int32.as_i32());
+        if let Some(linear) = self.lm_head_layer() {
+            if let Some(quant) = linear.quant.as_ref() {
+                let rows = linear.weight.value.take_axis(&ids_1d, 0);
+                let row_scales = quant.scales.take_axis(&ids_1d, 0);
+                let row_biases = quant.biases.as_ref().map(|b| b.take_axis(&ids_1d, 0));
+                let mut deq = rows.dequantize_mode(
+                    &row_scales,
+                    row_biases.as_ref(),
+                    quant.params.group_size,
+                    quant.params.bits,
+                    quant.params.mode,
+                );
+                if let Some(scale) = quant.tensor_scale.as_ref() {
+                    let dtype = deq.dtype_raw();
+                    deq = deq
+                        .as_dtype(Dtype::Float32.as_i32())
+                        .multiply(scale)
+                        .as_dtype(dtype);
+                }
+                return Ok(deq);
+            }
+            let w = linear.effective_weight().ok_or_else(|| {
+                Exception::custom("LM head does not expose a single effective weight matrix")
+            })?;
+            return Ok(w.take_axis(&ids_1d, 0));
+        }
+
+        if let Some(emb) = self.token_embedding_ref() {
+            if let Some(quant) = emb.quant.as_ref() {
+                let rows = emb.weight.value.take_axis(&ids_1d, 0);
+                let row_scales = quant.scales.take_axis(&ids_1d, 0);
+                let row_biases = quant.biases.as_ref().map(|b| b.take_axis(&ids_1d, 0));
+                let mut deq = rows.dequantize_mode(
+                    &row_scales,
+                    row_biases.as_ref(),
+                    quant.params.group_size,
+                    quant.params.bits,
+                    quant.params.mode,
+                );
+                if let Some(scale) = quant.tensor_scale.as_ref() {
+                    let dtype = deq.dtype_raw();
+                    deq = deq
+                        .as_dtype(Dtype::Float32.as_i32())
+                        .multiply(scale)
+                        .as_dtype(dtype);
+                }
+                return Ok(deq);
+            }
+            let raw = emb.weight.value.take_axis(&ids_1d, 0);
+            if raw.dtype() == Dtype::Uint8 {
+                return ops::from_fp8(&raw, Dtype::Bfloat16);
+            }
+            return Ok(raw);
+        }
+
+        let head = self
+            .lm_head_weight()
+            .ok_or_else(|| Exception::custom("model has no LM head or tied embedding table"))?;
+        Ok(head.take_axis(&ids_1d, 0))
+    }
+
+    /// Whether this architecture's self-attention layers exclusively dispatch
+    /// through `fused_sdpa` and can safely accept varlen packed attention masks.
+    pub fn supports_varlen_packed_sdpa(&self) -> bool {
+        match self {
+            Self::Llama(_)
+            | Self::Mistral(_)
+            | Self::Qwen2(_)
+            | Self::Qwen3(_)
+            | Self::Qwen3MoE(_)
+            | Self::Gemma(_)
+            | Self::Phi(_)
+            | Self::Phi4(_)
+            | Self::Cohere(_)
+            | Self::Nanbeige(_)
+            | Self::Olmoe(_)
+            | Self::Gemma4(_)
+            | Self::Bert(_) => true,
+            Self::Granite(m) => !m.config.has_mamba_layers(),
+            // Keep GptOss (attention sinks) and unverified custom/hybrid attention false.
+            _ => false,
+        }
+    }
+
+    /// Apply a declarative [`ShardingPlan`](pmetal_core::tensor_parallel::ShardingPlan)
+    /// transactionally across `group`.
+    ///
+    /// Performs a read-only dry-run validation of every matching projection and
+    /// head divisibility before mutating any weights. Returns the number of
+    /// linear projections sharded. Fails closed on unsupported
+    /// `ExpertSharded` directives or invalid axis/divisibility constraints.
+    pub fn apply_sharding_plan(
+        &mut self,
+        plan: &pmetal_core::tensor_parallel::ShardingPlan,
+        group: Arc<Group>,
+    ) -> Result<usize, Exception> {
+        use pmetal_core::tensor_parallel::ShardingDirective;
+        use pmetal_runtime::compat::VisitLinears;
+        use std::collections::{HashMap, HashSet};
+
+        let rank = group.rank();
+        let raw_world = group.size();
+        let world_size = raw_world.max(1);
+        let lookup = |path: &str| -> &ShardingDirective {
+            let weight_key = format!("{path}.weight");
+            if let Some(d) = plan.directives.get(&weight_key) {
+                d
+            } else {
+                plan.get(path)
+            }
+        };
+
+        #[derive(Clone, Copy)]
+        enum PlannedOp {
+            Column,
+            Row,
+        }
+
+        // Phase 1: read-only validation dry-run.
+        let mut ops_map: HashMap<String, PlannedOp> = HashMap::new();
+        let mut sharded_attn_layers: HashSet<usize> = HashSet::new();
+        let mut dry_err: Option<Exception> = None;
+
+        self.visit_linears_mut("", &mut |proj_path, linear| {
+            if dry_err.is_some() {
+                return;
+            }
+            match lookup(proj_path) {
+                ShardingDirective::Replicated => {}
+                ShardingDirective::AllToSharded { axis } => {
+                    if *axis != 0 {
+                        dry_err = Some(Exception::custom(format!(
+                            "apply_sharding_plan: {proj_path} AllToSharded requires axis=0, got axis={axis}"
+                        )));
+                        return;
+                    }
+                    if let Err(e) = linear.validate_shard_column(rank, raw_world) {
+                        dry_err = Some(e);
+                        return;
+                    }
+                    if proj_path.contains(".self_attn.")
+                        && let Some(idx) = extract_layer_idx_from_path(proj_path)
+                    {
+                        sharded_attn_layers.insert(idx);
+                    }
+                    ops_map.insert(proj_path.to_string(), PlannedOp::Column);
+                }
+                ShardingDirective::ShardedToAll { axis } => {
+                    if *axis != 1 {
+                        dry_err = Some(Exception::custom(format!(
+                            "apply_sharding_plan: {proj_path} ShardedToAll requires axis=1, got axis={axis}"
+                        )));
+                        return;
+                    }
+                    if let Err(e) = linear.validate_shard_row(rank, raw_world) {
+                        dry_err = Some(e);
+                        return;
+                    }
+                    if proj_path.contains(".self_attn.")
+                        && let Some(idx) = extract_layer_idx_from_path(proj_path)
+                    {
+                        sharded_attn_layers.insert(idx);
+                    }
+                    ops_map.insert(proj_path.to_string(), PlannedOp::Row);
+                }
+                ShardingDirective::ExpertSharded { total_experts } => {
+                    dry_err = Some(Exception::custom(format!(
+                        "apply_sharding_plan: ExpertSharded (total_experts={total_experts}) is invalid on dense Linear {proj_path}"
+                    )));
+                }
+            }
+        });
+        if dry_err.is_none() {
+            let arch = self.architecture();
+            self.visit_experts_mut("", 0, &mut |expert_path, _, _| {
+                if dry_err.is_some() {
+                    return;
+                }
+                match lookup(expert_path) {
+                    ShardingDirective::Replicated => {}
+                    ShardingDirective::ExpertSharded { total_experts } => {
+                        dry_err = Some(Exception::custom(format!(
+                            "apply_sharding_plan: ExpertSharded (total_experts={total_experts}) is not supported for {arch} expert stack {expert_path}"
+                        )));
+                    }
+                    other => {
+                        dry_err = Some(Exception::custom(format!(
+                            "apply_sharding_plan: directive {other:?} is not supported for {arch} expert stack {expert_path}"
+                        )));
+                    }
+                }
+            });
+        }
+        if let Some(err) = dry_err {
+            return Err(err);
+        }
+
+        // Validate head divisibility before mutating any attention projections.
+        if world_size > 1 && !sharded_attn_layers.is_empty() {
+            validate_sharded_head_counts(self, &sharded_attn_layers, world_size)?;
+        }
+
+        // Phase 2: apply validated sharding mutations.
+        let mut applied = 0usize;
+        let mut apply_err: Option<Exception> = None;
+        self.visit_linears_mut("", &mut |proj_path, linear| {
+            if apply_err.is_some() {
+                return;
+            }
+            let Some(op) = ops_map.get(proj_path) else {
+                return;
+            };
+            let res = match op {
+                PlannedOp::Column => linear.shard_column(group.clone()),
+                PlannedOp::Row => linear.shard_row(group.clone()),
+            };
+            match res {
+                Ok(()) => applied += 1,
+                Err(e) => apply_err = Some(e),
+            }
+        });
+        if let Some(err) = apply_err {
+            return Err(err);
+        }
+        if world_size > 1 && !sharded_attn_layers.is_empty() {
+            divide_sharded_head_counts(self, &sharded_attn_layers, world_size);
+        }
+        Ok(applied)
+    }
+
     /// The token-embedding layer, for architectures that have a single one.
     ///
     /// The input embedding is where NEFTune noise goes, and where a caller that
@@ -169,7 +437,8 @@ impl DynamicModel {
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Qwen4Exp, Gemma,
                 Gemma4, Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, Inkling2,
-                MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5
+                MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5,
+                DeepSeekV4, KimiLinear, Mistral4
             ] => |m| Some(&mut m.model.embed_tokens);
             Self::NemotronH(m) => Some(&mut m.backbone.embeddings),
             Self::Mllama(m) => Some(&mut m.language_model.embed_tokens),
@@ -183,7 +452,8 @@ impl DynamicModel {
             [
                 Llama, Llama4, Qwen2, Qwen3, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, Qwen3Next, Qwen4Exp,
                 Mistral, Phi, Phi4, DeepSeek, Cohere, Granite, GptOss, NemotronH,
-                MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5
+                MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5,
+                DeepSeekV4, KimiLinear, Mistral4
             ] => |m| m.lm_head.as_ref();
             Self::Mllama(m) => Some(&m.lm_head),
             Self::Inkling2(m) => Some(&m.lm_head),
@@ -235,6 +505,11 @@ impl DynamicModel {
             Self::Gemma(m) => (1.0, m.model.config.final_logit_softcapping),
             Self::Gemma4(m) => (1.0, m.config.final_logit_softcapping),
             Self::Inkling2(m) => (1.0, Some(m.config.final_logit_softcapping)),
+            // `softcap(logits * output_multiplier, final_logit_softcapping)`.
+            Self::MuseGlimmer(m) => (
+                m.model.config.output_multiplier,
+                Some(m.model.config.final_logit_softcapping),
+            ),
             Self::Bert(_) | Self::DiffusionGemma(_) => return None,
             _ => (1.0, None),
         };
@@ -329,7 +604,7 @@ impl DynamicModel {
             // as plain RoPE and disagree with the model's own serial decode;
             // `BatchedGqaAttnCfg::for_rotary` refuses if one slips through.
             Self::Llama(m) => m.has_scalar_rope(),
-            Self::Mistral(m) => m.config().sliding_window.is_none() && m.has_scalar_rope(),
+            Self::Mistral(m) => !m.config().has_sliding_window() && m.has_scalar_rope(),
             Self::Qwen2(m) => !m.config().use_sliding_window && m.has_scalar_rope(),
             Self::Qwen3(m) => !m.config.use_sliding_window && m.has_scalar_rope(),
             // Qwen3-MoE reuses the GQA attention block (with qk-norm); the
@@ -505,9 +780,41 @@ impl DynamicModel {
         }
     }
 
+    /// Access the underlying [`DeepSeek`] model (including Kimi-K2.5 / Kimi-VL MoonViT).
+    pub fn as_deepseek_mut(&mut self) -> Option<&mut DeepSeek> {
+        match self {
+            Self::DeepSeek(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Access the underlying [`KimiLinearForCausalLM`] model (including Kimi-K3 / K3.1 MoonViT).
+    pub fn as_kimi_linear_mut(&mut self) -> Option<&mut KimiLinearForCausalLM> {
+        match self {
+            Self::KimiLinear(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Access the underlying [`Mistral4ForCausalLM`] model (including Pixtral vision).
+    pub fn as_mistral4_mut(&mut self) -> Option<&mut Mistral4ForCausalLM> {
+        match self {
+            Self::Mistral4(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Access the underlying [`MiniMaxM3ForCausalLM`] model (including MiniMax-M3-VL vision).
+    pub fn as_minimax_m3_mut(&mut self) -> Option<&mut MiniMaxM3ForCausalLM> {
+        match self {
+            Self::MiniMaxM3(m) => Some(m),
+            _ => None,
+        }
+    }
+
     pub fn vocab_size(&self) -> i32 {
         dispatch_groups!(self;
-            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5]
+            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5, DeepSeekV4, KimiLinear, Mistral4]
                 => |m| m.config().vocab_size(),
             [Llama4, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, Cohere, Granite, Gemma4, Qwen4Exp]
                 => |m| m.config.vocab_size;
@@ -521,7 +828,7 @@ impl DynamicModel {
 
     pub fn hidden_size(&self) -> i32 {
         dispatch_groups!(self;
-            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5]
+            [Qwen2, Qwen3, Gemma, Mistral, Phi, Phi4, NemotronH, Qwen3Next, Inkling2, MuseGlimmer, Nanbeige, Lfm3, MiniCpm5MoE, Lfm2, Lfm2Moe, Flint, MiniMaxM3, Step5, DeepSeekV4, KimiLinear, Mistral4]
                 => |m| m.config().hidden_size(),
             [Llama4, Qwen3MoE, Mixtral, Olmoe, Glm4Moe, DeepSeek, Cohere, Granite, Gemma4, Qwen4Exp]
                 => |m| m.config.hidden_size;
@@ -591,5 +898,253 @@ impl DynamicModel {
     pub fn requires_expert_offloading(&self) -> bool {
         self.as_moe_offloadable()
             .is_some_and(crate::common::MoeOffloadable::requires_expert_offloading)
+    }
+}
+
+fn extract_layer_idx_from_path(path: &str) -> Option<usize> {
+    let mut segs = path.split('.');
+    while let Some(seg) = segs.next() {
+        if matches!(seg, "layers" | "blocks" | "h")
+            && let Some(next) = segs.next()
+            && let Ok(idx) = next.parse::<usize>()
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn validate_sharded_head_counts(
+    model: &DynamicModel,
+    layers: &std::collections::HashSet<usize>,
+    world_size: i32,
+) -> Result<(), Exception> {
+    let check = |idx: usize, nh: i32, nkv: i32| -> Result<(), Exception> {
+        if nh % world_size != 0 || nkv % world_size != 0 {
+            return Err(Exception::custom(format!(
+                "apply_sharding_plan: layer {idx} head counts ({nh}, {nkv}) are not divisible by world_size={world_size}"
+            )));
+        }
+        Ok(())
+    };
+    match model {
+        DynamicModel::Llama(m) => {
+            for &i in layers {
+                if let Some(l) = m.model.layers.get(i) {
+                    check(i, l.self_attn.n_heads, l.self_attn.n_kv_heads)?;
+                }
+            }
+        }
+        DynamicModel::Mistral(m) => {
+            for &i in layers {
+                if let Some(l) = m.model.layers.get(i) {
+                    check(i, l.self_attn.n_heads, l.self_attn.n_kv_heads)?;
+                }
+            }
+        }
+        DynamicModel::Qwen2(m) => {
+            for &i in layers {
+                if let Some(l) = m.model.layers.get(i) {
+                    check(i, l.self_attn.n_heads, l.self_attn.n_kv_heads)?;
+                }
+            }
+        }
+        DynamicModel::Qwen3(m) => {
+            for &i in layers {
+                if let Some(l) = m.model.layers.get(i) {
+                    check(i, l.self_attn.n_heads, l.self_attn.n_kv_heads)?;
+                }
+            }
+        }
+        DynamicModel::Gemma(m) => {
+            for &i in layers {
+                if let Some(ls) = &m.model.layers.gemma1
+                    && let Some(l) = ls.get(i)
+                {
+                    check(i, l.self_attn.n_heads, l.self_attn.n_kv_heads)?;
+                } else if let Some(ls) = &m.model.layers.gemma2
+                    && let Some(l) = ls.get(i)
+                {
+                    check(i, l.self_attn.n_heads, l.self_attn.n_kv_heads)?;
+                }
+            }
+        }
+        DynamicModel::Phi(m) | DynamicModel::Phi4(m) => {
+            for &i in layers {
+                if let Some(l) = m.model.layers.get(i) {
+                    check(i, l.self_attn.n_heads, l.self_attn.n_kv_heads)?;
+                }
+            }
+        }
+        DynamicModel::Cohere(m) => {
+            for &i in layers {
+                if let Some(l) = m.model.layers.get(i) {
+                    check(i, l.self_attn.n_heads, l.self_attn.n_kv_heads)?;
+                }
+            }
+        }
+        DynamicModel::Granite(m) => {
+            for &i in layers {
+                if let Some(l) = m.model.layers.get(i)
+                    && let Some(attn) = &l.self_attn
+                {
+                    check(i, attn.n_heads, attn.n_kv_heads)?;
+                }
+            }
+        }
+        DynamicModel::Gemma4(m) => {
+            for &i in layers {
+                if let Some(l) = m.model.layers.get(i) {
+                    check(i, l.self_attn.n_heads, l.self_attn.n_kv_heads)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn divide_sharded_head_counts(
+    model: &mut DynamicModel,
+    layers: &std::collections::HashSet<usize>,
+    world_size: i32,
+) {
+    match model {
+        DynamicModel::Llama(m) => {
+            for &i in layers {
+                if let Some(l) = m.model.layers.get_mut(i) {
+                    l.self_attn.n_heads /= world_size;
+                    l.self_attn.n_kv_heads /= world_size;
+                }
+            }
+            if layers.len() == m.model.layers.len() {
+                m.model.config.num_attention_heads /= world_size;
+                if let Some(kv) = m.model.config.num_key_value_heads.as_mut() {
+                    *kv /= world_size;
+                }
+            }
+        }
+        DynamicModel::Mistral(m) => {
+            for &i in layers {
+                if let Some(l) = m.model.layers.get_mut(i) {
+                    l.self_attn.n_heads /= world_size;
+                    l.self_attn.n_kv_heads /= world_size;
+                }
+            }
+            if layers.len() == m.model.layers.len() {
+                m.model.config.num_attention_heads /= world_size;
+                if let Some(kv) = m.model.config.num_key_value_heads.as_mut() {
+                    *kv /= world_size;
+                }
+            }
+        }
+        DynamicModel::Qwen2(m) => {
+            for &i in layers {
+                if let Some(l) = m.model.layers.get_mut(i) {
+                    l.self_attn.n_heads /= world_size;
+                    l.self_attn.n_kv_heads /= world_size;
+                }
+            }
+            if layers.len() == m.model.layers.len() {
+                m.model.config.num_attention_heads /= world_size;
+                if let Some(kv) = m.model.config.num_key_value_heads.as_mut() {
+                    *kv /= world_size;
+                }
+            }
+        }
+        DynamicModel::Qwen3(m) => {
+            for &i in layers {
+                if let Some(l) = m.model.layers.get_mut(i) {
+                    l.self_attn.n_heads /= world_size;
+                    l.self_attn.n_kv_heads /= world_size;
+                }
+            }
+            if layers.len() == m.model.layers.len() {
+                m.config.num_attention_heads /= world_size;
+                if let Some(kv) = m.config.num_key_value_heads.as_mut() {
+                    *kv /= world_size;
+                }
+            }
+        }
+        DynamicModel::Gemma(m) => {
+            let total = m.model.layers.gemma1.as_ref().map_or_else(
+                || m.model.layers.gemma2.as_ref().map_or(0, Vec::len),
+                Vec::len,
+            );
+            for &i in layers {
+                if let Some(ls) = m.model.layers.gemma1.as_mut()
+                    && let Some(l) = ls.get_mut(i)
+                {
+                    l.self_attn.n_heads /= world_size;
+                    l.self_attn.n_kv_heads /= world_size;
+                } else if let Some(ls) = m.model.layers.gemma2.as_mut()
+                    && let Some(l) = ls.get_mut(i)
+                {
+                    l.self_attn.n_heads /= world_size;
+                    l.self_attn.n_kv_heads /= world_size;
+                }
+            }
+            if layers.len() == total {
+                m.model.config.num_attention_heads /= world_size;
+                if let Some(kv) = m.model.config.num_key_value_heads.as_mut() {
+                    *kv /= world_size;
+                }
+            }
+        }
+        DynamicModel::Phi(m) | DynamicModel::Phi4(m) => {
+            for &i in layers {
+                if let Some(l) = m.model.layers.get_mut(i) {
+                    l.self_attn.n_heads /= world_size;
+                    l.self_attn.n_kv_heads /= world_size;
+                }
+            }
+            if layers.len() == m.model.layers.len() {
+                m.model.config.num_attention_heads /= world_size;
+                m.model.config.num_key_value_heads /= world_size;
+            }
+        }
+        DynamicModel::Cohere(m) => {
+            for &i in layers {
+                if let Some(l) = m.model.layers.get_mut(i) {
+                    l.self_attn.n_heads /= world_size;
+                    l.self_attn.n_kv_heads /= world_size;
+                }
+            }
+            if layers.len() == m.model.layers.len() {
+                m.model.config.num_attention_heads /= world_size;
+                m.model.config.num_key_value_heads /= world_size;
+                m.config.num_attention_heads /= world_size;
+                m.config.num_key_value_heads /= world_size;
+            }
+        }
+        DynamicModel::Granite(m) => {
+            for &i in layers {
+                if let Some(l) = m.model.layers.get_mut(i)
+                    && let Some(attn) = l.self_attn.as_mut()
+                {
+                    attn.n_heads /= world_size;
+                    attn.n_kv_heads /= world_size;
+                }
+            }
+            if layers.len() == m.model.layers.len() {
+                m.model.config.num_attention_heads /= world_size;
+                m.model.config.num_key_value_heads /= world_size;
+                m.config.num_attention_heads /= world_size;
+                m.config.num_key_value_heads /= world_size;
+            }
+        }
+        DynamicModel::Gemma4(m) => {
+            for &i in layers {
+                if let Some(l) = m.model.layers.get_mut(i) {
+                    l.self_attn.n_heads /= world_size;
+                    l.self_attn.n_kv_heads /= world_size;
+                }
+            }
+            if layers.len() == m.model.layers.len() {
+                m.config.num_attention_heads /= world_size;
+                m.config.num_key_value_heads /= world_size;
+            }
+        }
+        _ => {}
     }
 }

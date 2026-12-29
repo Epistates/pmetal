@@ -23,51 +23,17 @@ Single-pass benchmarks on Apple Silicon are noisy due to thermal throttling, uni
 
 ### What a receipt proves
 
-Performance commands must each write one JSON trace to stdout. The collector enables
-`PMETAL_RECEIPT_TRACE=1` for child processes. **Use only public benchmark prompts.**
-Prompt and output IDs are reversible. Receipts also contain the model path and system
-metadata. Use a shareable path before collecting and review the file before posting.
-
-The comparison measures process wall time including interpreter startup, loading,
-tokenization and generation. It cannot establish a sustained decode throughput win.
-Every run must use the same local snapshot, prompt IDs, greedy settings and termination
-reason. The per-side build and output IDs must remain stable across warm-ups and trials.
-Digest verification accepts old receipts. Publication additionally requires v3
-`--qualify`, which recomputes the result from at least six complete blocks, requires
-identical generated IDs and enforces a speedup threshold of at least 1.0.
-Both the pooled speedup and the lower endpoint of the paired interval must meet the threshold.
-Each block yields a ratio of summed baseline time to summed candidate time. The collector
-uses a two-sided binomial sign interval for the median ratio with at least 95% coverage
-under independent blocks with a common median. Six blocks is the minimum for finite
-bounds. Correlated thermal drift can invalidate that assumption. Separate phase ratios
-are diagnostic only. Zero-duration phases have no ratio.
-
-On macOS, the collector checks load before every launch, including warm-ups.
-It waits 1.25 seconds per sample for up to five samples. The final sample
-must show at most 250% aggregate CPU, at most 30% GPU and normal memory
-pressure. Missing or incomplete readings and unresolved contention prevent
-qualification. The collector keeps all trials for diagnosis. These snapshots
-cannot detect every interruption during execution.
-
-Qualification requires `--snapshot`. The collector hashes top-level checkpoint,
-tokenizer and configuration files before and after the run outside timed regions.
-Use a dedicated snapshot directory. Manual timing imports cannot qualify. A digest can be recomputed by anyone. Reviewers
-must reproduce the run and verify the checkpoint revision and software provenance.
-Quality qualification requires a separate JSONL file containing aligned full-vocabulary
-logits and exact retrieval results. Each line needs a unique case ID. Provide
-reference and candidate values in identical tokenizer order at the same teacher-forced
-position. The tool margin compares the target logit to the strongest other candidate.
-The evaluator uses forward KL, exact argmax agreement and exact string retrieval.
-A minimal format example follows. Real submissions need representative workloads,
-pinned dataset splits and tokenizer revisions. Share only redistributable evidence.
+- **Privacy & scope**: Performance commands write one JSON trace to stdout (`PMETAL_RECEIPT_TRACE=1`). **Use only public benchmark prompts** — prompt/output IDs are reversible, and receipts include model paths and host metadata. Comparisons measure process wall time (startup, load, tokenize, generate), not sustained decode throughput alone.
+- **Statistical qualification (`--qualify`)**: Requires identical snapshots (`--snapshot` hashes top-level config/tokenizer/checkpoint files outside timed regions), prompt IDs, greedy settings, and termination reason across at least **6 complete ABBA blocks**. Both pooled speedup and the lower bound of the two-sided binomial sign interval for the median block ratio (≥ 95% coverage) must be ≥ 1.0. Phase ratios are diagnostic only.
+- **Host contention checks (macOS)**: Before every launch (incl. warm-ups), the collector polls up to 5× at 1.25 s intervals; the final sample must report ≤ 250% aggregate CPU, ≤ 30% GPU, and normal memory pressure. All trials stay in the receipt for diagnosis.
+- **Quality evidence & digests**: Quality qualification requires a separate JSONL file with aligned full-vocabulary logits and exact retrieval results (unique `id`, identical tokenizer order). A plain SHA-256 digest can be recomputed by anyone; both scripts also support optional **detached cryptographic signing** (`--sign-key`, `--sig-scheme hmac-sha256|ed25519`, `--sig-out`, `--verify-sig`) using `hmac` or `openssl pkeyutl`. Share only redistributable evidence.
 
 ```jsonl
 {"id":"call-1","kind":"logits","reference":[0,2],"candidate":[0,2],"tool_token":1}
 {"id":"depth-50","kind":"needle","expected":"42","actual":"42"}
 ```
 
-The file digest and case counts are sealed into the receipt. Replaying with
-`--qualify` enforces the standard thresholds. Imported summaries are for exploration.
+The file digest and case counts are sealed into the receipt; replaying with `--qualify` enforces standard thresholds. Imported summaries are for exploration only.
 
 ### Local interoperability and prefill checks
 
@@ -125,10 +91,12 @@ python3 scripts/quality_receipt.py --name model_eval --model-id "$MODEL" \
   --quant-mode q4 --evidence cases.jsonl --out quality_receipt.json
 python3 scripts/quality_receipt.py --qualify quality_receipt.json --evidence cases.jsonl
 
-# Verify digests before opening an issue
+# Verify digests (and optional detached signatures) before opening an issue
 python3 scripts/perf_receipt.py --verify perf_receipt.json
 python3 scripts/perf_receipt.py --qualify perf_receipt.json
 python3 scripts/quality_receipt.py --verify quality_receipt.json
+# Optional signing: add --sign-key key.pem --sig-scheme ed25519 --sig-out receipt.sig
+# Optional verification: --verify-sig receipt.sig --sign-key pub.pem --sig-scheme ed25519
 ```
 
 ---
@@ -173,4 +141,4 @@ Before opening a **Benchmark Receipt** issue:
 - [ ] Apple Silicon chip, unified RAM, macOS version, and Xcode/Metal version are filled in.
 - [ ] PMetal commit SHA, exact CLI command(s), model ID, and quant/ISQ mode are recorded.
 - [ ] If comparing against `mlx-lm`, `oMLX`, `llama.cpp`, `Strata`, or `TensorFold`, competitor version and command are included verbatim.
-- [ ] Full JSON receipt is pasted into the issue form without editing any fields after sealing.
+- [ ] Full JSON receipt is pasted into the issue form without editing any fields after sealing (attach detached `.sig` if signed).

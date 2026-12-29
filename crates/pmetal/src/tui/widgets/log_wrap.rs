@@ -8,6 +8,27 @@ use std::collections::VecDeque;
 /// Maximum entries stored in one chunk of the ring buffer.
 const CHUNK_CAP: usize = 256;
 
+/// Default total byte ceiling for stored log text (4 MiB).
+pub const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum bytes retained for a single log line (64 KiB).
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
+fn truncate_line_utf8(mut text: String, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    const SUFFIX: &str = "... [truncated]";
+    let keep = max_bytes.saturating_sub(SUFFIX.len());
+    let mut end = keep.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push_str(SUFFIX);
+    text
+}
+
 /// One line of a log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
@@ -24,7 +45,10 @@ pub struct LogBuffer {
     head: usize,
     /// Total live entries across all chunks.
     len: usize,
+    /// Total live text bytes across all chunks.
+    bytes: usize,
     cap: usize,
+    max_bytes: usize,
     /// Rows scrolled back from the newest; 0 follows the log.
     back: usize,
     /// Lines dropped from the front to stay under the cap.
@@ -35,13 +59,20 @@ pub struct LogBuffer {
 }
 
 impl LogBuffer {
-    /// A log buffer that keeps at most `cap` lines.
+    /// A log buffer that keeps at most `cap` lines and `DEFAULT_MAX_BYTES` bytes.
     pub fn new(cap: usize) -> Self {
+        Self::with_max_bytes(cap, DEFAULT_MAX_BYTES)
+    }
+
+    /// A log buffer that keeps at most `cap` lines and `max_bytes` text bytes.
+    pub fn with_max_bytes(cap: usize, max_bytes: usize) -> Self {
         Self {
             chunks: VecDeque::new(),
             head: 0,
             len: 0,
+            bytes: 0,
             cap: cap.max(1),
+            max_bytes: max_bytes.max(1),
             back: 0,
             dropped: 0,
             width: 80,
@@ -49,7 +80,9 @@ impl LogBuffer {
     }
 
     pub fn push(&mut self, text: impl Into<String>, stderr: bool) {
-        let text = text.into();
+        let line_cap = MAX_LINE_BYTES.min(self.max_bytes.max(32));
+        let text = truncate_line_utf8(text.into(), line_cap);
+        let added_bytes = text.len();
         if self.back > 0 {
             // Hold the reader's place: what they are looking at moves up by
             // the rows the new line adds.
@@ -76,7 +109,13 @@ impl LogBuffer {
             last.push(LogEntry { text, stderr });
         }
         self.len += 1;
-        while self.len > self.cap {
+        self.bytes += added_bytes;
+        while self.len > self.cap || (self.len > 1 && self.bytes > self.max_bytes) {
+            if let Some(front) = self.chunks.front()
+                && let Some(evicted) = front.get(self.head)
+            {
+                self.bytes = self.bytes.saturating_sub(evicted.text.len());
+            }
             self.head += 1;
             self.len -= 1;
             self.dropped += 1;
@@ -93,6 +132,7 @@ impl LogBuffer {
         self.chunks.clear();
         self.head = 0;
         self.len = 0;
+        self.bytes = 0;
         self.back = 0;
         self.dropped = 0;
     }
@@ -419,4 +459,35 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
     }
     rows.push(text[row_start..].to_owned());
     rows
+}
+
+#[cfg(test)]
+mod byte_bound_tests {
+    use super::*;
+
+    #[test]
+    fn evicts_oldest_entries_when_byte_budget_exceeded() {
+        let mut buf = LogBuffer::with_max_bytes(100, 30);
+        buf.push("0123456789", false);
+        buf.push("abcdefghij", false);
+        buf.push("KLMNOPQRST", false);
+        buf.push("UVWXYZ0123", false);
+        assert!(buf.bytes <= 30);
+        assert_eq!(buf.len(), 3);
+        assert_eq!(buf.dropped(), 1);
+        assert_eq!(
+            buf.tail_text(3),
+            vec!["abcdefghij", "KLMNOPQRST", "UVWXYZ0123"]
+        );
+    }
+
+    #[test]
+    fn truncates_oversized_utf8_line_safely() {
+        let mut buf = LogBuffer::with_max_bytes(10, 64);
+        buf.push("é".repeat(100), false);
+        assert_eq!(buf.len(), 1);
+        let line = buf.tail_text(1)[0];
+        assert!(line.ends_with("... [truncated]"));
+        assert!(line.len() <= 64);
+    }
 }

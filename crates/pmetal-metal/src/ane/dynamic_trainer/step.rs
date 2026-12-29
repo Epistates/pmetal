@@ -85,21 +85,10 @@ impl DynamicAneTrainer {
             );
             self.last_timings.rmsnorm_us += rms_start.elapsed().as_micros() as u64;
 
-            // Classifier + loss + backward over the whole vocabulary.
-            accelerate::gemm(
-                &self.embed_weights,
-                &bufs.x_final,
-                &mut bufs.logits,
-                v,
-                s,
-                d,
-                1.0,
-                0.0,
-                false,
-                false,
-            );
-
-            bufs.dlogits.fill(0.0);
+            // Classifier + loss + backward. When a VocabMap is installed with
+            // `compact_vocab < vocab_size`, gather only the active embedding
+            // rows for the classifier GEMM and cross-entropy pass, then scatter
+            // embedding gradients back to full-vocab ids.
             let grad_scale = self.grad_scale() * weight;
             let loss_fn = self.loss_fn.as_mut().ok_or_else(|| {
                 MetalError::InvalidConfig(
@@ -107,36 +96,127 @@ impl DynamicAneTrainer {
                         .into(),
                 )
             })?;
-            let output =
-                loss_fn.compute(&bufs.logits, &targets, v, s, grad_scale, &mut bufs.dlogits);
-            let (loss, tokens) = (output.loss, output.tokens);
+            let (loss, tokens) = if let Some(ref vm) = self.vocab_map
+                && vm.compact_vocab > 0
+                && vm.compact_vocab < v
+            {
+                let cv = vm.compact_vocab;
+                bufs.compact_embed.resize(cv * d, 0.0);
+                bufs.compact_embed_grad.clear();
+                bufs.compact_embed_grad.resize(cv * d, 0.0);
+                for (ci, &full_id) in vm.compact_to_full.iter().enumerate() {
+                    bufs.compact_embed[ci * d..(ci + 1) * d]
+                        .copy_from_slice(&self.embed_weights[full_id * d..(full_id + 1) * d]);
+                }
+                let compact_targets: Vec<u32> = target_tokens
+                    .iter()
+                    .map(|&t| {
+                        if t == IGNORE_TARGET {
+                            IGNORE_INDEX
+                        } else {
+                            u32::from(t)
+                        }
+                    })
+                    .collect();
+                accelerate::gemm(
+                    &bufs.compact_embed,
+                    &bufs.x_final,
+                    &mut bufs.logits[..cv * s],
+                    cv,
+                    s,
+                    d,
+                    1.0,
+                    0.0,
+                    false,
+                    false,
+                );
+                bufs.dlogits[..cv * s].fill(0.0);
+                let output = loss_fn.compute(
+                    &bufs.logits[..cv * s],
+                    &compact_targets,
+                    cv,
+                    s,
+                    grad_scale,
+                    &mut bufs.dlogits[..cv * s],
+                );
+                accelerate::gemm(
+                    &bufs.compact_embed,
+                    &bufs.dlogits[..cv * s],
+                    &mut bufs.dx,
+                    d,
+                    s,
+                    cv,
+                    1.0,
+                    0.0,
+                    true,
+                    false,
+                );
+                accelerate::gemm(
+                    &bufs.dlogits[..cv * s],
+                    &bufs.x_final,
+                    &mut bufs.compact_embed_grad,
+                    cv,
+                    d,
+                    s,
+                    1.0,
+                    0.0,
+                    false,
+                    true,
+                );
+                for (ci, &full_id) in vm.compact_to_full.iter().enumerate() {
+                    let src = &bufs.compact_embed_grad[ci * d..(ci + 1) * d];
+                    let dst = &mut self.embed_grad[full_id * d..(full_id + 1) * d];
+                    for (g, &cg) in dst.iter_mut().zip(src.iter()) {
+                        *g += cg;
+                    }
+                }
+                (output.loss, output.tokens)
+            } else {
+                accelerate::gemm(
+                    &self.embed_weights,
+                    &bufs.x_final,
+                    &mut bufs.logits,
+                    v,
+                    s,
+                    d,
+                    1.0,
+                    0.0,
+                    false,
+                    false,
+                );
 
-            accelerate::gemm(
-                &self.embed_weights,
-                &bufs.dlogits,
-                &mut bufs.dx,
-                d,
-                s,
-                v,
-                1.0,
-                0.0,
-                true,
-                false,
-            );
+                bufs.dlogits.fill(0.0);
+                let output =
+                    loss_fn.compute(&bufs.logits, &targets, v, s, grad_scale, &mut bufs.dlogits);
 
-            // Full embed gradient accumulation (stays on CPU — too large for GPU scratch)
-            accelerate::gemm(
-                &bufs.dlogits,
-                &bufs.x_final,
-                &mut self.embed_grad,
-                v,
-                d,
-                s,
-                1.0,
-                1.0,
-                false,
-                true,
-            );
+                accelerate::gemm(
+                    &self.embed_weights,
+                    &bufs.dlogits,
+                    &mut bufs.dx,
+                    d,
+                    s,
+                    v,
+                    1.0,
+                    0.0,
+                    true,
+                    false,
+                );
+
+                // Full embed gradient accumulation (stays on CPU — too large for GPU scratch)
+                accelerate::gemm(
+                    &bufs.dlogits,
+                    &bufs.x_final,
+                    &mut self.embed_grad,
+                    v,
+                    d,
+                    s,
+                    1.0,
+                    1.0,
+                    false,
+                    true,
+                );
+                (output.loss, output.tokens)
+            };
 
             // Final RMSNorm backward
             bufs.dy_final.copy_from_slice(&bufs.dx);
@@ -151,10 +231,47 @@ impl DynamicAneTrainer {
                 self.config.rms_norm_eps,
             );
 
-            // Per-layer backward (reverse order, timed)
+            // Per-layer backward (reverse order, timed).
+            // Commit each layer's GPU dW GEMM batch asynchronously right after
+            // encoding it so GPU dW executes concurrently with the next layer's
+            // ANE dx backward pass. Every layer writes to its own `layer_grads[l]`
+            // buffers and fresh `ScratchPool` slots, so there is zero aliasing.
             let bwd_start = std::time::Instant::now();
+            let mut in_flight_gpu = Vec::new();
+            let mut first_err: Option<MetalError> = None;
             for l in (0..self.config.n_layers).rev() {
-                self.backward_layer(l, &mut bufs.dx, batch)?;
+                if let Err(e) = self.backward_layer(l, &mut bufs.dx, batch) {
+                    first_err = Some(e);
+                    break;
+                }
+                if self.gpu_dw.is_some()
+                    && batch.as_ref().is_some_and(|b| b.dispatch_count() > 0)
+                    && let Some(layer_batch) = batch.take()
+                {
+                    match layer_batch.execute_async() {
+                        Ok(cb) => in_flight_gpu.push(cb),
+                        Err(e) => {
+                            first_err = Some(e);
+                            break;
+                        }
+                    }
+                    if l > 0
+                        && let Some(ref ctx) = self.metal_ctx
+                    {
+                        *batch = BatchedCommandBuffer::new(ctx.clone()).ok();
+                    }
+                }
+            }
+            for cb in in_flight_gpu {
+                objc2_metal::MTLCommandBuffer::waitUntilCompleted(&*cb);
+                if first_err.is_none()
+                    && let Some(error) = objc2_metal::MTLCommandBuffer::error(&*cb)
+                {
+                    first_err = Some(MetalError::ExecutionFailed(error.to_string()));
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
             }
             self.last_timings.ane_bwd_us += bwd_start.elapsed().as_micros() as u64;
 
