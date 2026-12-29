@@ -8,3 +8,11 @@ id = "generic-api-key"
 condition = "AND"
 paths = ['''^docs/audits/m4-max-collector-smoke\.json$''']
 regexes = ['''^09bba6dc4b5ff6947db5dcb17dcc1ee3e14199f7c3311247dc1337770f0854a1$''']
+
+# Synthetic multiline PEM test fixture in the supervisor redactor unit test.
+[[rules]]
+id = "private-key"
+[[rules.allowlists]]
+condition = "AND"
+paths = ['''^crates/pmetal-supervisor/src/redact\.rs$''']
+regexes = ['''MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M[\s\S]*secondBase64BodyLineThatMustNeverLeak1234567890''']
