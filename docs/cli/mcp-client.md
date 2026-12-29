@@ -5,8 +5,8 @@ Connect to external Model Context Protocol (MCP) servers configured in `~/.pmeta
 ## Usage
 
 ```bash
-pmetal mcp-client list
-pmetal mcp-client call <SERVER::TOOL> --args '{"key":"value"}'
+pmetal mcp-client list [--config <PATH>]
+pmetal mcp-client call <SERVER::TOOL> --args '{"key":"value"}' [--config <PATH>]
 ```
 
 ## Subcommands
@@ -15,3 +15,10 @@ pmetal mcp-client call <SERVER::TOOL> --args '{"key":"value"}'
 |------------|-------------|
 | `list` | Connect to enabled servers in `mcp.json` and list discovered `<server>::<tool>` definitions |
 | `call <SERVER::TOOL>` | Invoke a remote tool with a JSON `--args` payload |
+
+## Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `-c`, `--config <PATH>` | `~/.pmetal/mcp.json` | Alternate MCP client configuration file for `list` or `call` |
+| `--args <JSON>` | `{}` | JSON arguments object for `call` |

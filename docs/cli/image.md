@@ -16,7 +16,7 @@ pmetal image --input init.png --prompt "watercolor painting" --strength 0.65 --o
 |--------|---------|-------------|
 | `-m`, `--model` | `black-forest-labs/FLUX.1-schnell` | Hugging Face repo ID or local Diffusers/GGUF bundle |
 | `-p`, `--prompt` | required | Text prompt describing the generated or edited image |
-| `-o`, `--output` | `output.png` | Destination image path (`.png`, `.jpg`, `.webp`) |
+| `-o`, `--output` | `./output.png` | Destination image path (`.png`, `.jpg`, `.webp`) |
 | `-i`, `--input` | none | Optional input image path for image-to-image editing |
 | `--strength` | `0.65` | Img2img edit strength in `(0, 1]` |
 | `--width` | `1024` | Output width (positive multiple of `16`) |
@@ -25,3 +25,5 @@ pmetal image --input init.png --prompt "watercolor painting" --strength 0.65 --o
 | `--guidance-scale` | `3.5` | Guidance embedding scale when supported |
 | `--seed` | `42` | Deterministic RNG seed |
 | `--quant` | `q4` | Weight quantization: `none`, `q8`, `q4`, `mxfp4`, or `nvfp4` |
+| `--lora` | none | LoRA adapter `.safetensors` path, optionally suffixed with `:SCALE` (e.g. `style.safetensors:0.8`); repeatable |
+| `--transformer-gguf` | none | Optional GGUF transformer file overriding `transformer/*.safetensors` |

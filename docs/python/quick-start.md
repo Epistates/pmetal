@@ -7,7 +7,7 @@ It needs macOS 14 or later on Apple Silicon.
 
 ## Installation
 
-The wheel is not on PyPI yet, so build it from a checkout with [maturin](https://www.maturin.rs):
+Install `pmetal` when released on PyPI (`pip install pmetal`), or build from a checkout with [maturin](https://www.maturin.rs):
 
 ```bash
 cd crates/pmetal-py
@@ -15,7 +15,7 @@ pip install maturin
 maturin develop --profile wheel
 ```
 
-`just build-wheel` builds the wheel a release ships, with the `pmetal` command line and the Metal library inside the package.
+`just build-wheel` builds the `abi3` wheel (CPython 3.11–3.15) sharing one relocatable `libmlx.dylib` between the extension and bundled CLI (`just build-wheel python3.14t` builds the free-threaded CPython 3.14t wheel with `PYTHON_GIL=0`). See [Full Control](/python/full-control/) for zero-copy `ExternalBuffer` (`memoryview` / DLPack) and async streaming.
 
 ## Fine-Tuning
 

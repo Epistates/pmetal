@@ -45,19 +45,24 @@ MLX keeps the GPU buffers it frees for reuse, a cache it fills up to its whole m
 
 `PMETAL_CACHE_LIMIT_MB` sets the default for every command (megabytes, or `unbounded` for MLX's own limit), and `pmetal serve --cache-limit` overrides it. In the SDK, `pmetal_runtime::memory::set_buffer_cache_limit` sets the limit, and a limit set there always stands; `usize::MAX` leaves the cache unbounded. A larger limit can be a little faster for work that reuses the same large buffers step after step, such as training on batches of one fixed length.
 
-## M5: NAX & Metal 4 / MPP
+## M5: NAX & Metal 4.0 / 4.1 / MPP
 
-M5-generation GPUs (Apple10) have neural accelerator units in each GPU core, reached through Metal 4 / Metal Performance Primitives (`Metal 4.0`, macOS 26.2+). PMetal's runtime uses MLX's NAX kernels for matrix multiplication, quantized matmul, and attention on M5+, alongside PMetal's Metal 4 / MPP `dw_gemm_accum_metal4` kernel in `pmetal-metal` for ANE weight-gradient accumulation. Detection (`MetalContext::supports_mpp()`) and the runtime apply the same gate, so both agree on which device takes the NAX / Metal 4 path.
+M5-generation GPUs (Apple10, arch gen 17) include neural accelerators in each GPU core accessed via Metal 4 / Metal Performance Primitives:
+
+- **MSL 4.0 vs 4.1**: `pmetal-metal/build.rs` auto-targets `-std=metal4.1` (`cfg(has_metal4_1)`, macOS 27.0+) or `-std=metal4.0` (`cfg(has_metal4)`, macOS 26.2+), compiling `dw_gemm_metal4`, `matmul_f16_metal4`, `quant_gemv_metal4`, and `quant_matmul_nax_metal4` (`U4`/`I4`/`U8`/`I8` on 4.0+; `U2`/`I2`/`MXFP4`/`FP8` on 4.1+).
+- **Runtime-reflected Metal 4 encoding & profiling**: `Metal4CommandContext` (`MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4ArgumentTable`) and `MTL4CounterHeap` in `pmetal-metal` resolve dynamically via ObjC reflection (no hard-linked macOS 26+ symbols), with automatic Metal 3 / host fallback. `pmetal_models::metal4_dispatch` provides the optional `ExternalLinearAccelerator` hook.
+- **MLX 0.33 NAX JIT unlock**: `crates/pmetal-runtime/cmake/patch_nax.cmake` enables MLX's NAX JIT preambles on SDK >= 26.2 while keeping `CMAKE_OSX_DEPLOYMENT_TARGET=14.0` (AOT `mlx.metallib` stays Metal 3.1 compatible). `pmetal_runtime::inline_array::{is_nax_available, enable_m5_nax_tuning}` exposes detection and tuning (`MLX_ENABLE_INT8_QMM=1`, `MLX_METAL_FAST_SYNCH=1`).
+- **Capability gates**: `MetalContext::supports_metal4()` and `supports_mpp()` agree with `pmetal info` and the runtime NAX gate.
 
 ## ANE (Apple Neural Engine)
 
-PMetal's ANE pipeline uses Apple's private framework APIs (experimental):
+PMetal's ANE pipeline uses Apple's private `AppleNeuralEngine.framework` APIs (experimental):
 
-- **Training** (`train --ane`): training kernels compiled once, with weights packed alongside activations in IOSurfaces. Attention and FFN kernels too large for ANE memory fall back to per-projection kernels
-- **Inference** (`infer --ane`, `serve --ane`): the whole model on the ANE, several layers per program over a KV cache held in IOSurfaces, with int8 and LUT4/LUT6 palettized weight formats plus automatic dynamic FP16 preflight scaling for residual/logit stability. Tokens are sampled from its logits as on the GPU: temperature, top-k, top-p, min-p, the seed, and the repetition, frequency and presence penalties
-- **Power-of-2 bucketing**: kernels are compiled for context lengths from 512 up to `--ane-max-seq-len`
-- **CPU RMSNorm**: f32 computation on the CPU in training to avoid fp16 ANE overflow
-- **IOSurface zero-copy**: shared memory surfaces for CPU-ANE transfer
+- **Training** (`train --ane`): compile-once kernels packing weights alongside activations in IOSurfaces; oversized layers fall back to per-projection kernels, with f32 CPU RMSNorm to prevent fp16 overflow.
+- **Inference** (`infer --ane`, `serve --ane`): multi-layer programs over an IOSurface KV cache with `int8` and `LUT4`/`LUT6` palettized weights (`--ane-weights`), dynamic FP16 preflight scaling, and power-of-2 bucketing (`512..=--ane-max-seq-len`). Tokens run through the standard GPU sampling controls.
+- **Pure-FP16 `SplitArgmaxHead` (`ane::lm_head`)**: chunked vocab projection + in-graph factored `G × B` (`B = 128`) argmax eliminates 128K–262K-vocab logit IOSurface transfers.
+- **ANE+GPU co-execution (`ane::coexec`)**: opt-in f16 output-sliced `AneGpuCoExecutor` runs disjoint slices concurrently with `MTLSharedEvent` sync, automatic poisoned-surface quarantine, and ANE fallback.
+- **IOSurface zero-copy**: shared memory surfaces for CPU-ANE transfer.
 
 ## See Also
 

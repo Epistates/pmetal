@@ -37,8 +37,12 @@ Every command is a job spec shared by the CLI, TUI, GUI, MCP server and Python b
 
 ## Training Infrastructure
 
-### Sequence Packing
-Packs multiple sequences into single rows so short samples do not waste compute on padding. On by default with block-diagonal attention masking, and for models with recurrent layers (Nemotron-H, Granite 4.0-H) the recurrent state is reset at sequence boundaries; `--no-sequence-packing` turns it off.
+### Sequence Packing & Varlen SDPA
+Packs multiple sequences into single rows so short samples do not waste compute on padding. On by default; `--no-sequence-packing` turns it off. The 14 architectures where `DynamicModel::supports_varlen_packed_sdpa()` is true (Llama, Mistral, Qwen2, Qwen3, Qwen3MoE, Gemma, Gemma4, Phi, Phi4, Cohere, non-Mamba Granite, Nanbeige, OLMoE, Bert) automatically dispatch mask-free packed SDPA via `cu_seqlens` instead of an $O(L^2)$ block-diagonal mask; recurrent layers (Nemotron-H, Granite 4.0-H) reset state at sequence boundaries.
+
+### Compiled Step Optimization
+- **Level 1 (`CompiledStepOps`, default)**: shapeless MLX compiled kernels fusing gradient accumulation, global-norm accumulation, clip scalars, scaling, and AdamW updates (with eager fallback).
+- **Level 2 (`CompiledStepCache`, opt-in via `TrainingLoopConfig::compile_step`)**: fixed-shape graph fusing the post-backward step (`norm_sq -> clip -> scale -> AdamW`), auto-invalidated on QAT/NEFTune/shape transitions.
 
 ### Gradient Checkpointing
 Trade compute for memory: each decoder layer is recomputed in the backward pass instead of stored, so the activations of a step no longer grow with depth. On by default; `--no-gradient-checkpointing` turns it off. Where a vocabulary is large (Qwen3's 152K) the logits of the loss become the largest activation that remains; `--cut-cross-entropy` never forms them.
@@ -77,7 +81,8 @@ group's rate together, keeping the ratios.
 ### Additional Features
 - **NEFTune** (`--neftune-alpha`), **label smoothing** (`--label-smoothing`) and **z-loss** (`--z-loss`)
 - **Cut cross-entropy** (`--cut-cross-entropy`) computes the loss without materializing the full logits
-- **Checkpoint Management**: Save/resume with best-loss rollback
+- **VLM selective LoRA** (`--tune-vision`, `--tune-projector`, `--tune-language`) and **QLoRA MoE routed-expert packing** (`visit_experts_mut`)
+- **Checkpoint Management**: Save/resume with best-loss rollback (and `continual_guard` crash-recoverable LoRA editing in `pmetal-trainer`)
 - **Tool/Function Calling**: Chat templates with native tool definitions
 - **Distributed Training**: mDNS auto-discovery, Ring All-Reduce
 

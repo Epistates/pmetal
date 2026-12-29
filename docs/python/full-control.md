@@ -4,10 +4,11 @@ Advanced Python SDK usage: job specs, callbacks, running any `pmetal` command, a
 
 ## The job specs
 
-Every `pmetal` subcommand has a spec class (`TrainSpec`, `GrpoSpec`, `PreferenceSpec`, `DistillSpec`,
-`RlkdSpec`, `EmbedTrainSpec`, `QuantizeSpec`, `MergeSpec`, `FuseSpec`, `ServeSpec`, `InferSpec`, and
-the rest). They wrap the job specs of `pmetal-core`, the one definition of each command's fields,
-defaults, bounds and checks that the command line, TUI, GUI, MCP server and Python share.
+31 `pmetal` subcommands expose typed spec classes (`TrainSpec`, `GrpoSpec`, `PreferenceSpec`,
+`DistillSpec`, `RlkdSpec`, `EmbedTrainSpec`, `QuantizeSpec`, `MergeSpec`, `FuseSpec`, `ServeSpec`,
+`InferSpec`, `ImageSpec`, `ComposeSpec`, `VideoSpec`, `UpscaleSpec`, `SpeakSpec`, `TranscribeSpec`,
+`PackExpertsSpec`, `TrainMtpSpec`, `TrainDraftSpec`, `TrainDiffusionSpec`, and the rest). They wrap
+`pmetal-core` job specs so defaults, bounds, and validation match the CLI, TUI, GUI, and MCP server.
 
 ```python
 import pmetal
@@ -128,8 +129,9 @@ then `PMETAL_BIN`, then the copy shipped in the package, then `PATH`.
 
 ## Unsloth / TRL Facade
 
-`FastLanguageModel`, `SFTConfig`, `SFTTrainer`, `GRPOConfig`, and `GRPOTrainer` wrap the same Rust
-specs and native engines with an Unsloth/TRL-compatible API:
+`FastLanguageModel`, `FastVisionModel`, `FastModel`, `SFTConfig`, `SFTTrainer`, `GRPOConfig`,
+`GRPOTrainer`, and `get_chat_template` wrap the same Rust specs and native engines with an
+Unsloth/TRL-compatible API:
 
 ```python
 from pmetal import FastLanguageModel, SFTConfig, SFTTrainer
@@ -192,11 +194,20 @@ cli = pmetal.find_cli()       # Path to the `pmetal` binary used by run() / star
 
 ```python
 path = pmetal.download_model("Qwen/Qwen3-0.6B", revision="main", verify="size", progress=print)
+single = pmetal.download_file("Qwen/Qwen3-0.6B", "config.json")
 pmetal.verify_model(path).is_complete
 pmetal.plan_download("Qwen/Qwen3-0.6B").total_bytes
 pmetal.search_models("qwen3 0.6b", limit=5)            # each result carries its fit on this Mac
 pmetal.estimate_fit(path, context_length=8192, kv_cache_bits=8)
+report = pmetal.upload_model("./output/fused", "me/my-model")  # returns UploadReport
 ```
+
+## Zero-copy buffers (`ExternalBuffer`) & Free-threaded Python
+
+`ExternalBuffer` exposes unified-memory tensor views via PEP 3118 (`memoryview(buf)`) and DLPack
+(`__dlpack__`, `__dlpack_device__`, backed by `ExternalBufferView`) for NumPy/PyTorch/JAX/MLX
+interop without host copies. `Job` supports `async with pmetal.start(spec) as job:` and
+`await job.wait_async()`. Free-threaded CPython 3.14t wheels declare `gil_used = false`.
 
 ## Tokenizer
 
@@ -210,10 +221,10 @@ text = tokenizer.decode(ids)
 
 Everything pmetal raises is a `pmetal.PMetalError`: `ConfigError` (a `ValueError`),
 `SerializationError` (a `ValueError`), `SpecValidationError`, `HubError`, `ModelLoadError`,
-`UnsupportedArchitectureError` (a `ModelLoadError`), `TokenizerError`, `TrainingError`,
-`RewardError` (a `TrainingError`), `QuantizationError`, `BackendError`,
-`OutOfMemoryError` (a `MemoryError`), `CancelledError`, and `JobError`
-(`JobFailedError`, `CliNotFoundError`). I/O failures are the matching `OSError` subclass.
+`UnsupportedArchitectureError` (a `ModelLoadError`), `UnsupportedOperationError` (a `NotImplementedError`),
+`TokenizerError`, `TrainingError`, `RewardError` (a `TrainingError`), `QuantizationError`, `BackendError`,
+`OutOfMemoryError` (a `MemoryError`), `IoError` (an `OSError`), `CancelledError`, and `JobError`
+(`JobFailedError`, `CliNotFoundError`).
 
 ## See Also
 

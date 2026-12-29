@@ -6,7 +6,10 @@ Model merging toolkit for Apple Silicon.
 
 This crate provides utilities for merging multiple fine-tuned models into a single model. It supports various merging strategies and is optimized for memory-efficient processing of large models.
 
-It computes on `pmetal-runtime` arrays and needs only `pmetal-hub` to resolve model ids. `pmetal-trainer` uses its checkpoint helpers for full-parameter fine-tuning (including ANE), and the `pmetal` CLI exposes it as `pmetal merge` and `pmetal fuse`.
+It computes on `pmetal-runtime` arrays and needs only `pmetal-hub` (plus proc-macro
+`pmetal-core-derive`) from the workspace. `pmetal-trainer` uses its checkpoint
+helpers for full-parameter fine-tuning (including ANE), and the `pmetal` CLI
+exposes it as `pmetal merge` and `pmetal fuse`.
 
 ## Merge Methods
 
@@ -40,8 +43,9 @@ It computes on `pmetal-runtime` arrays and needs only `pmetal-hub` to resolve mo
 - **Reproducible**: DARE and DELLA masks are keyed by `seed`, tensor name and model
 - **FP8 checkpoints**: E4M3 weights with block-wise `weight_scale_inv` are dequantized on load
 - **Vocabulary mismatches**: `vocab_mismatch: truncate | extend` reconciles embedding/head rows
-- **LoRA fusing**: PEFT and `pmetal train` adapters, rsLoRA, DoRA, `alpha_pattern`, and
-  MLX-quantized bases (dequantize, fold, requantize)
+- **MoE expert alignment (`moe_align` + `hungarian`)**: Hungarian-algorithm expert permutation matching (`align_experts`, `align_experts_sliced`) for both per-expert tensors and stacked 3D `gate_up_proj` / `switch_mlp` tensors (`permute_stacked_expert_tensor`, `permute_router_tensor`)
+- **RegMean stability**: f64 Cholesky solve with scale-invariant Tikhonov ridge regularization (`RegMeanMerge::with_ridge`, `with_alpha`, `with_fallback_to_mean`)
+- **LoRA fusing & f64 streaming merge (`lora_merge`)**: PEFT and `pmetal train` adapters, rsLoRA, DoRA, `alpha_pattern`, `fan_in_fan_out` (rejects `modules_to_save`), tiled `streaming_lora_merge` / `AccurateMergeConfig::with_low_memory(tile_size)`, and RMS-gated requantization (`QuantRefitConfig`, `quantize_refit_with_rms_gate`)
 
 ## Installation
 
@@ -124,10 +128,11 @@ fn linear() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### SLERP Merge
+### SLERP & TIES Configuration
 
-Method-specific knobs like SLERP's `t` and TIES's `density` live in `MergeParameters`, either
-globally or per model.
+Method-specific knobs (`t`, `density`, `epsilon`, `gamma`, `lambda`) live in `MergeParameters`,
+either globally or per model; task-vector methods (`Ties`, `Dare*`, `Della*`, `Breadcrumbs`,
+`Consensus`, `TaskArithmetic`, `ModelStock`) take a `base_model`.
 
 ```rust,no_run
 use std::path::PathBuf;
@@ -136,107 +141,48 @@ use pmetal_merge::{
     MergeConfig, MergeMethodConfig, MergeParameters, ModelConfig, ParameterSetting,
 };
 
-fn model(path: &str) -> ModelConfig {
+fn entry(path: &str) -> ModelConfig {
     ModelConfig { model: path.to_string(), parameters: MergeParameters::default() }
 }
 
-fn slerp() -> MergeConfig {
-    MergeConfig::builder()
+fn build_configs() -> (MergeConfig, MergeConfig) {
+    let slerp = MergeConfig::builder()
         .merge_method(MergeMethodConfig::Slerp)
-        .models(vec![model("model_a"), model("model_b")])
-        .parameters(
-            MergeParameters::builder()
-                .t(ParameterSetting::Scalar(0.5))
-                .build(),
-        )
-        .output_path(PathBuf::from("merged_model"))
-        .build()
-}
-```
+        .models(vec![entry("model_a"), entry("model_b")])
+        .parameters(MergeParameters::builder().t(ParameterSetting::Scalar(0.5)).build())
+        .output_path(PathBuf::from("merged_slerp"))
+        .build();
 
-### TIES Merge
-
-TIES and the other task-vector methods need a `base_model` to subtract.
-
-```rust,no_run
-use std::path::PathBuf;
-
-use pmetal_merge::{
-    MergeConfig, MergeMethodConfig, MergeParameters, ModelConfig, ParameterSetting,
-};
-
-fn model(path: &str) -> ModelConfig {
-    ModelConfig { model: path.to_string(), parameters: MergeParameters::default() }
-}
-
-fn ties() -> MergeConfig {
-    MergeConfig::builder()
+    let ties = MergeConfig::builder()
         .merge_method(MergeMethodConfig::Ties)
-        .models(vec![model("task_a"), model("task_b"), model("task_c")])
+        .models(vec![entry("task_a"), entry("task_b"), entry("task_c")])
         .base_model("base_model")
-        .parameters(
-            MergeParameters::builder()
-                // Keep the top 50% of each task vector by magnitude.
-                .density(ParameterSetting::Scalar(0.5))
-                .build(),
-        )
-        .output_path(PathBuf::from("merged_model"))
-        .build()
+        .parameters(MergeParameters::builder().density(ParameterSetting::Scalar(0.5)).build())
+        .output_path(PathBuf::from("merged_ties"))
+        .build();
+    (slerp, ties)
 }
 ```
 
-## Merge Methods Explained
+## Method Notes
 
-### Linear
-Weighted average: `merged = Σ wᵢ·mᵢ / Σ wᵢ` (`normalize: false` skips the division).
-
-### SLERP
-Spherical linear interpolation of two models: the direction follows the arc between them and the
-norm is interpolated linearly. `t` (0 = model A, 1 = model B) may be a number, a list of
-`value`/`filter` entries, or a list of anchors spread over the layers.
-
-### TIES
-1. Compute task vectors (fine-tuned − base)
-2. Trim each to its top `density` fraction by magnitude
-3. Elect, per parameter, the sign with the larger total mass
-4. Average only the entries that carry the elected sign, and add `lambda` times that to the base
-
-### DARE
-Drop And REscale: drop each task-vector entry with probability `1 − density`, multiply the
-survivors by `1/density`, then combine linearly or with TIES. Masks are drawn from `seed`.
-
-### DELLA
-Like DARE, but the keep probability of an entry rises linearly with its magnitude rank inside
-its row, from `density − epsilon` to `density + epsilon`, and each survivor is divided by its own
-keep probability.
-
-### Breadcrumbs
-Per layer, removes the smallest `1 − density` fraction of a task vector and the largest `gamma`
-fraction (outliers), without rescaling (`BreadcrumbsMerge::with_ties()` adds TIES sign
-election on top).
-
-### Consensus
-TALL masks mark where a task's own update dominates (`|τₜ| ≥ tall_lambda·|τ_MTL − τₜ|`); only
-coordinates claimed by at least `min_tasks` tasks are kept.
-
-### Task Arithmetic
-`merged = base + lambda·Σ wᵢ·(mᵢ − base)`
-
-### Model Stock
-`t = N·cosθ / (1 + (N−1)·cosθ)` with `cosθ` the mean pairwise cosine of the task vectors;
-`merged = base + t·(mean(mᵢ) − base)`.
-
-### Passthrough
-Layer passthrough composition — select layers from different models to build a "Frankenstein"
-model.
+- **Linear**: weighted average `Σ wᵢ·mᵢ / Σ wᵢ` (`normalize: false` skips division).
+- **SLERP / Multi-SLERP**: geodesic interpolation along the sphere (`t` scalar, filtered, or layer-anchored); Multi-SLERP computes a weighted Karcher mean for 3+ models.
+- **Task Arithmetic**: `base + λ·Σ wᵢ·(mᵢ − base)`.
+- **TIES / DARE / DELLA**: trim (magnitude, random `1 − density`, or magnitude-ranked drop+rescale), optional sign election by total mass, disjoint mean, scaled by `λ`.
+- **Breadcrumbs**: masks smallest `1 − density` and largest `γ` outliers without rescaling (`with_ties()` adds sign election).
+- **Consensus (TALL)**: keeps coordinates claimed by ≥ `min_tasks` tasks (`|τₜ| ≥ tall_lambda·|τ_MTL − τₜ|`).
+- **Model Stock**: `base + t·(mean(mᵢ) − base)` with `t = N·cosθ / (1 + (N−1)·cosθ)`.
+- **Fisher / RegMean**: diagonal-Fisher weighting or closed-form Gram-matrix merge (library/YAML-only).
+- **RAM / RAM+ / Nearswap / Passthrough**: unique-vs-shared RL update merging, nearest-to-base selection, and frankenmerge layer stacking (`slices`).
 
 ## Modules
 
 | Module | Description |
 |--------|-------------|
-| `methods` | All merge strategy implementations |
-| `lora_merge` | LoRA adapter folding |
-| `moe_align` | Expert permutation alignment for MoE merges |
+| `methods` | All merge strategy implementations (17 CLI/spec + Fisher & RegMean) |
+| `lora_merge` | LoRA adapter folding, `streaming_lora_merge`, `AccurateMergeConfig`, `QuantRefitConfig` |
+| `moe_align`, `hungarian` | Hungarian-algorithm expert permutation alignment for MoE merges (`hungarian`, `hungarian_max_weight`) |
 | `sanity` | NaN/inf checks on merged tensors |
 | *(re-exported)* | Configuration types (`MergeConfig`, `MergeBuilder`, `MergeMethodConfig`), sign election/disjoint merge, memory-mapped model loader and sharded writer (`SafetensorsLoader`), and sparsifiers (`sparsify_by_magnitude`, `dare_sparsify`, `della_sparsify`) |
 

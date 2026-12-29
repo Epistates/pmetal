@@ -89,28 +89,31 @@ The default set is `cli`, `trainer`, `lora`, `merge` and `ane`. Use `product` fo
 | `metal` | `pmetal-metal` | yes* | Custom Metal GPU kernels + ANE runtime |
 | `hub` | `pmetal-hub` | yes* | HuggingFace Hub integration |
 | `supervisor` | `pmetal-supervisor` | no | Supervised `pmetal` subprocess runner and macOS Seatbelt sandbox (*via `dashboard`, no MLX dependency) |
-| `runtime` | `pmetal-runtime` | yes* | Tensor runtime: arrays, ops, attention, RoPE, native engines |
+| `runtime` | `pmetal-runtime` | yes* | Tensor runtime: arrays, ops, attention, RoPE, MLX/NAX JIT & custom Metal kernels |
 | `cache` | `pmetal-cache` | yes* | KV caches, prefix reuse, speculative-decoding state |
-| `models` | `pmetal-models` | yes* | LLM architectures (Llama, Qwen, DeepSeek, ...) |
-| `lora` | `pmetal-lora` | yes | LoRA/QLoRA training |
-| `trainer` | `pmetal-trainer` | yes | Training loops (SFT with LoRA/QLoRA/DoRA, DPO, IPO, hinge, SimPO, ORPO, KTO, GRPO, DAPO, GSPO, RLKD, embedding, pretraining, MTP and DFlash drafters, DiffusionGemma) — enables `data` + `distill` |
+| `models` | `pmetal-models` + `pmetal-native-models` | yes* | 36 LLM/VLM/omni architectures, dispatcher, streaming ISQ, and compiled native engines |
+| `lora` | `pmetal-lora` | yes | LoRA/QLoRA/DoRA/rsLoRA/PiSSA/LoRA+ training |
+| `trainer` | `pmetal-trainer` | yes | Training loops (SFT, preference, GRPO/DAPO/GSPO, RLKD, embedding, pretrain, MTP/DFlash, DiffusionGemma, `continual_guard`) — enables `data` + `distill` |
 | `data` | `pmetal-data` | yes* | Dataset loading and preprocessing (*via `cli` and `trainer`) |
-| `distill` | `pmetal-distill` | yes* | Knowledge distillation incl. TAID (*via `trainer`) |
-| `merge` | `pmetal-merge` | yes | Model merging (18 strategies: Linear, SLERP, TIES, DARE, DELLA, ModelStock, etc.) |
-| `distributed` | `pmetal-distributed` | no | Distributed training (mDNS, Ring All-Reduce) and the `cluster` subcommand |
-| `ane` | `pmetal-metal` | yes | Apple Neural Engine direct programming |
+| `distill` | `pmetal-distill` | yes* | Knowledge distillation incl. TAID and chunked losses (*via `trainer`) |
+| `merge` | `pmetal-merge` | yes | Model merging (19 strategies: 17 CLI/spec + Fisher, RegMean) |
+| `distributed` | `pmetal-distributed` | no | mDNS/Ring All-Reduce, `tensor-parallel`, TB5 RDMA/JACCL, hybrid PP+TP `cluster infer` |
+| `ane` | `pmetal-metal` | yes | Apple Neural Engine direct programming (`pmetal-metal/ane` + `pmetal-core/ane`) |
 | `dashboard` | — | no | TUI control center |
-| `native-only` | `pmetal-runtime` | no | Bridge-only build, without `pmetal-cache` or `pmetal-models` |
-| `vocoder` | `pmetal-vocoder` | no | BigVGAN neural vocoder (`pmetal vocode`) |
-| `speech` | `pmetal-speech` | no | Qwen3-TTS & Qwen3-ASR synthesis, transcription, forced alignment, and fine-tuning |
+| `native-only` | `pmetal-runtime` + `pmetal-native-models` | no | Compiled native engines without `pmetal-cache` or `pmetal-models` |
+| `vocoder` | `pmetal-vocoder` | no | BigVGAN neural vocoder & Qwen3-TTS codec (`pmetal vocode`) |
+| `speech` | `pmetal-speech` | no | Qwen3-TTS/ASR/ForcedAligner, Kokoro-82M, Whisper, Cohere Transcribe 2.0, Fish Omni, Qwen3-Omni |
 | `image` | `pmetal-image` | no | FLUX.1 image generation/editing (`pmetal image`) and Kandinsky ImageSR 2.0 super-resolution (`pmetal upscale`) |
 | `music` | `pmetal-music` | no | ACE-Music-V1-Flash text-to-song composition (`pmetal compose`) |
 | `video` | `pmetal-video` | no | Wan2.1/Wan2.2 & LTX-Video video generation (`pmetal video`) |
 | `japanese-word-timings` | `pmetal-speech` | no | Embeds Japanese dictionary for Qwen3-ForcedAligner word timings |
 | `korean-word-timings` | `pmetal-speech` | no | Embeds Korean dictionary for Qwen3-ForcedAligner word timings |
 | `serve` | `pmetal-serve` | no | OpenAI-, Anthropic-, and Ollama-compatible inference server (`pmetal serve`) |
-| `mcp` | `pmetal-mcp` | no | MCP server over stdio (`pmetal mcp`) |
-| `full` | sub-crates | no | Every core/ML sub-crate (`core`, `gguf`, `metal`, `hub`, `distributed`, `runtime`, `cache`, `models`, `lora`, `data`, `trainer`, `distill`, `merge`, `vocoder`, `speech`, `image`, `music`, `video`, `ane`; excludes `cli`, `dashboard`, `supervisor`, `serve`, `mcp`, `native-only`, `japanese-word-timings`, `korean-word-timings`) |
+| `mcp` | `pmetal-mcp` | no | MCP server over stdio (`pmetal mcp`, 68 tools) |
+| `product` | `full` + UI/server | no | Complete release build (`full`, `dashboard`, `serve`, `mcp`) |
+| `experimental-plugins` | `cli` + `pmetal-runtime` | no | Native C-ABI plugin scaffolding (`pmetal plugin`) |
+| `no-embed-metallib` | — | no | Skip gzip-embedding `mlx.metallib` inside `pmetal` (used by shared-MLX Python wheels) |
+| `full` | sub-crates | no | Every core/ML sub-crate (`core`, `gguf`, `metal`, `hub`, `distributed`, `runtime`, `cache`, `models`, `lora`, `data`, `trainer`, `distill`, `merge`, `vocoder`, `speech`, `image`, `music`, `video`, `ane`; excludes `cli`, `dashboard`, `supervisor`, `serve`, `mcp`, `native-only`, `experimental-plugins`, `no-embed-metallib`, `japanese-word-timings`, `korean-word-timings`) |
 
 `serve` and `mcp` stay opt-in so library consumers don't inherit axum and turbomcp. The prebuilt
 release binary and the Homebrew formula both enable them; a build from source does with
@@ -152,6 +155,9 @@ cargo run -p pmetal --example finetune_manual -- \
 cargo run -p pmetal --example finetune_ane -- \
     --dim 768 --seq 256 --steps 5
 
+# GRPO with a custom reward callback
+cargo run -p pmetal --example grpo_custom_reward -- --help
+
 # Supervise a pmetal CLI subprocess without linking MLX in the caller
 cargo run -p pmetal --features supervisor --example sdk_supervisor
 ```
@@ -177,7 +183,8 @@ use pmetal::trainer; // pmetal-trainer
 ```
 
 The default build also includes `pmetal::inference_runner` (`InferenceRunner`,
-`InferenceRunnerConfig`), `pmetal::native_inference` and `pmetal::version`.
+`InferenceRunnerConfig`), `pmetal::native_inference` (backed by `pmetal-native-models`), and
+`pmetal::version`.
 
 Enable `full` for the following additional modules, or enable each by name.
 
@@ -185,6 +192,9 @@ Enable `full` for the following additional modules, or enable each by name.
 # #[cfg(feature = "full")]
 use pmetal::{distributed, image, music, speech, video, vocoder};
 ```
+
+With both `distributed` and `models` enabled, `pmetal::distributed_stage` provides the
+layer-sharded pipeline-parallel and hybrid JACCL-TP stage executor used by `pmetal cluster infer`.
 
 The `product` feature adds the dashboard, serving and MCP to `full`.
 

@@ -27,6 +27,7 @@ pmetal dataset <SUBCOMMAND> [OPTIONS]
 | [`sample`](#split-merge-and-sample) | A random sample |
 | [`template`](#template) | Format conversations with a chat template |
 | [`prepare`](#prepare) | The whole pipeline, from a dataset to `train.jsonl` and `val.jsonl` |
+| [`synth`](#synth) | Generate synthetic Q&A or reasoning datasets from documents |
 | [`formats`](#formats) | List the row layouts and chat templates |
 
 ## analyze
@@ -215,6 +216,32 @@ and the user's words are context, not something the model is taught to say. Plai
 ```bash
 pmetal dataset prepare tatsu-lab/alpaca --output-dir ./alpaca_prepared \
   --model Qwen/Qwen3-0.6B --max-seq-len 2048 --val-ratio 0.05
+```
+
+## synth
+
+Generate synthetic Q&A or `<think>` reasoning JSONL examples from source documents using a local or Hub generator model.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `-i`, `--input` | required | Source document path(s) (repeatable) |
+| `-o`, `--output` | required | Output JSONL dataset path |
+| `-m`, `--model` | required | Generator model ID or local path |
+| `--mode` | `qa` | Recipe mode: `qa` (factual Q&A) or `reasoning` (`<think>` CoT traces + answer) |
+| `--max-examples` | `0` | Maximum synthetic examples to generate (`0` = all chunks) |
+| `--chunk-chars` | `1800` | Chunk size in characters per source passage |
+| `--topic` | none | Optional topic hint to guide synthetic question generation |
+| `--max-tokens` | `256` | Maximum tokens to generate per synthetic example |
+| `--temperature` | `0.7` | Sampling temperature for synthetic generation |
+| `--seed` | none | Random seed for reproducible generation |
+
+```bash
+pmetal dataset synth \
+  -i notes.md \
+  -o synth.jsonl \
+  -m Qwen/Qwen3-0.6B \
+  --mode reasoning \
+  --max-examples 50
 ```
 
 ## formats

@@ -12,10 +12,9 @@ Apple Silicon image and video super-resolution and latent diffusion pipelines ba
   - Recursive multi-pass upscaling (`recursive_passes`) with 16-bit intermediate buffers so precision is preserved between passes.
   - RGBA alpha preservation, 8/16-bit depth, ICC profile + JPEG quality preservation, arbitrary aspect-preserving target sizes, and `ColorFix::{Adain, Wavelet}` tone matching.
   - Pure-Rust animated GIF upscaling (with delay & RGBA preservation) and streaming `ffmpeg` pipe video super-resolution with original audio passthrough (`upscale_gif_file`, `upscale_video_file`, `probe_video`).
-- **FLUX Latent Diffusion Primitives**:
-  - `FlowMatchEulerDiscreteScheduler` (static + dynamic exponential time shift)
-  - `FluxTransformer2D` (dual-stream + single-stream DiT blocks)
-  - `FluxPipeline` (2×2 latent packing/unpacking, T2I & img2img from precomputed embeddings)
+- **FLUX.1 Latent Diffusion (`FluxPipeline`, `pmetal image`)**:
+  - End-to-end prompt-to-image (`generate`, `generate_staged`, `generate_with_progress`) and `img2img` (`img2img`, `img2img_staged`, `img2img_file`) via bundled `ClipTextModel` + `T5EncoderModel` (`text_encoders`, plus `generate_from_embeddings` for precomputed embeddings)
+  - `FluxTransformer2D` (dual-stream + single-stream DiT blocks), `FlowMatchEulerDiscreteScheduler`, **TeaCache** step caching (`with_teacache`, `FluxStepCache`), tiled VAE (`with_vae_tiling`), staged text-encoder unloading (`unload_text_encoders`), progress callbacks (`FluxStepProgress`), and GGUF/FP8/LoRA support
 
 ## Installation
 
@@ -101,25 +100,30 @@ fn upscale_gif_with_lora() -> pmetal_image::Result<()> {
 }
 ```
 
-### FLUX latent diffusion primitives
+### FLUX.1 text-to-image
 
 ```rust,no_run
 use std::path::Path;
 use pmetal_image::{FluxGenerationOptions, FluxPipeline, QuantizationMode};
-use pmetal_runtime::compat::Array;
 
-fn generate_flux(prompt_embeds: &Array, pooled: &Array) -> pmetal_image::Result<()> {
-    let pipe = FluxPipeline::from_dir(
+fn generate_flux() -> pmetal_image::Result<()> {
+    let mut pipe = FluxPipeline::from_dir(
         Path::new("./FLUX.1-dev"),
         QuantizationMode::Q8,
         None,
         &[],
     )?;
-    let img = pipe.generate_from_embeddings(prompt_embeds, pooled, &FluxGenerationOptions::default())?;
-    img.save("flux.png")?;
+    let image = pipe.generate(
+        "A serene alpine lake at dawn, misty peaks reflected in glass water",
+        &FluxGenerationOptions::default(),
+    )?;
+    image.save("flux.png")?;
     Ok(())
 }
 ```
+
+Use `with_teacache`, `generate_staged` / `img2img_staged`, or `generate_from_embeddings` for step
+caching, lower peak RAM, or precomputed embeddings.
 
 ## Modules
 
@@ -131,11 +135,11 @@ fn generate_flux(prompt_embeds: &Array, pooled: &Array) -> pmetal_image::Result<
 | `scheduler` | `FlowMatchEulerDiscreteScheduler` and `calculate_dynamic_shift` |
 | `tiling` | Overlapping tile grids and rolling row-band blending |
 | `postprocess` | `BitDepth`, `ColorFix` (`Adain`, `Wavelet`), ICC and JPEG quality handling |
-| `video` | Pure-Rust GIF (`upscale_gif_file`) and `ffmpeg` video (`upscale_video_file`, `probe_video`) |
+| `video` | Pure-Rust GIF (`upscale_gif_file`) and sanitized `ffmpeg` video (`upscale_video_file`, `probe_video`, `sanitize_ffmpeg_path`, `validate_video_codec`) |
 | `lora` | `LoraSpec` and Diffusers/Kohya `DiffusionLora` loading |
 | `gguf`, `weights` | GGUF transformer reading and pre-quantized bundle saving/loading |
-| `kernels` | Custom Metal NHWC GroupNorm+SiLU and interleaved 3D RoPE kernels |
-| `flux_dit`, `flux_pipeline` | `FluxTransformer2D` and `FluxPipeline` |
+| `kernels`, `common`, `flow_schedule` | Custom Metal NHWC GroupNorm+SiLU / interleaved 3D RoPE, shared norms/noise/timestep helpers, pure-`std` flow schedule math |
+| `flux_dit`, `flux_pipeline`, `text_encoders` | `FluxTransformer2D`, `FluxPipeline`, `FluxStepCache` (TeaCache), `ClipTextModel`, `T5EncoderModel` |
 | `error` | `ImageError` and `Result` |
 
 ## Requirements

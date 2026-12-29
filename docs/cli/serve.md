@@ -24,13 +24,19 @@ The server listens as soon as it starts and loads its models behind it. `/health
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `-m`, `--model` | none | The language model: a model ID or local path; a `.gguf` file serves with its tokenizer read from the file (see [GGUF Checkpoints](/models/supported/#gguf-checkpoints)). May be left out when `--tts-model`, `--stt-model`, or `--image-model` is given |
+| `-m`, `--model` | none | The language model: a model ID or local path; a `.gguf` file serves with its tokenizer read from the file (see [GGUF Checkpoints](/models/supported/#gguf-checkpoints)). May be left out when a media model (`--tts-model`, `--stt-model`, `--image-model`, `--image-gen-model`, `--music-model`, `--video-model`), `--dynamic`, `--lan`, or `--peer` is given |
 | `--tts-model` | none | A Qwen3-TTS model to serve on `/v1/audio/speech` (see [Text to speech](#text-to-speech)), beside the language model or alone |
 | `--tts-voice` | none | A voice for a Qwen3-TTS Base model to clone at load, as `NAME=RECORDING.wav` (or FLAC, MP3, M4A and the other formats the transcription route reads); repeat for several. A transcript beside the recording (`RECORDING.txt`) is read with it |
+| `--allowed-controls` | none | Comma-separated allowlist of TTS control tags/directives permitted on `/v1/audio/speech` (empty allows all) |
 | `--stt-model` | none | A Qwen3-ASR model to serve on `/v1/audio/transcriptions` (see [Speech to text](#speech-to-text)), beside the other models or alone |
 | `--stt-aligner` | none | A Qwen3-ForcedAligner model, which times each word of a transcript (`timestamp_granularities[]=word`); needs `--stt-model` |
 | `--image-model` | none | A Kandinsky ImageSR 2.0 bundle directory or Hub repo ID to serve on `/v1/images/upscale` (see [Image super-resolution](#image-super-resolution)), beside the other models or alone |
 | `--image-quant` | `none` | Transformer quantization for `--image-model`: `none` (BF16), `q8`, `q4`, `mxfp4`, or `nvfp4` |
+| `--image-gen-model` | none | A FLUX.1 model (Hub repo ID or local path) to serve on `/v1/images/generations` and `/v1/images/edits` |
+| `--image-gen-quant` | `q4` | Weight quantization for `--image-gen-model`: `none` (BF16), `q8`, `q4`, `mxfp4`, or `nvfp4` |
+| `--music-model` | none | An ACE-Music-V1-Flash bundle (Hub repo ID or local path) to serve on `/v1/audio/music` |
+| `--music-precision` | `4bit` | Weight precision for `--music-model`: `4bit`, `8bit`, or `bf16` |
+| `--music-staged` | `false` | Unload ACE-Music stages sequentially instead of keeping LM, DiT, and Decoder resident |
 | `--video-model` | none | A Wan2.2 / Wan2.1 Diffusers bundle or Hub repo ID to serve on `/v1/videos/generations` (see [Video generation](#video-generation)) |
 | `--video-precision` | `q4` | On-load quantization for `--video-model`: `q4`, `q8`, `bf16`, `mxfp4`, or `nvfp4` |
 | `--video-staged` | `false` | Stage UMT5, transformer(s), and VAE sequentially between pipeline phases when serving `--video-model` |
@@ -45,7 +51,18 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | `--target-ram-gb` | device working set | Optional GiB budget for `--auto-layers` or adaptive MoE offload. This estimate guides placement without enforcing a process memory limit. |
 | `--resident-layers N` | disabled | Keep the first N dense decoder layers resident and [stream the remainder](../models/supported.md#ssd-decoder-layer-streaming) from safetensors. Zero streams every layer. |
 | `--experts-dir` | none | Use the same local directory as `--model` for [direct MoE streaming](../models/supported.md#ssd-expert-streaming). For packed experts, see [`pmetal pack-experts`](/cli/pack-experts/). |
+| `--expert-cache-mb` | auto | Host RAM cache budget in MiB for offloaded MoE experts (auto-planned if unset) |
+| `--pin-expert-cache` | `false` | Lock the host RAM expert cache arena with `mlock` to prevent swap eviction |
+| `--expert-cache-policy` | `lfu` | Eviction policy for the offloaded expert cache: `lfu` or `lru` |
+| `--expert-prefetch` | `auto` | Async background MoE expert SSD prefetch policy: `auto`, `on`, or `off` |
+| `--residency-bias` | none | Additive router logit bonus for RAM-cached experts during selection |
+| `--moe-top-k` | none | Override active MoE experts per token (e.g. `16` to expand Qwen4-35B-A3B from `k=8`) |
+| `--moe-norm-rescale` | `false` | Scale MoE routing weights by `sum(top-r)/sum(top-k_train)` |
+| `--loop-layers` | none | Loop middle decoder layers `START-END:PASSES[@THRESHOLD]` (e.g. `12-27:2` or `12-27:3@0.15`) or path to a loop adapter |
+| `--ple-model` | none | Checkpoint (Hub ID or local path) supplying higher-precision PLE / n-gram weights for Gemma 4 or Qwen4-Exp |
+| `--ple-offload` | `auto` | Stream or drop PLE / n-gram tables: `auto` (offload when > 2 GiB), `off`, `on`, or `disable` |
 | `--fp8` | `false` | Quantize weights to FP8 (E4M3) at load time, about 2x memory savings |
+| `--isq` | none | In-situ quantization mode applied at load time: `off`, `q4`, `q6`, `q8`, `mxfp4`, `nvfp4`, `dynamic-q4`, `dynamic-q8`, or `auto` |
 | `--kv-quant` | engine default | KV cache quantization bits: `8` (q8_0), `4` (q4_0) or `0` (fp16) |
 | `--kv-k-bits` | none | Asymmetric K cache quantization bits (`2`..`8`, overrides `--kv-quant` for keys) |
 | `--kv-v-bits` | none | Asymmetric V cache quantization bits (`2`..`8`, overrides `--kv-quant` for values) |
@@ -61,6 +78,7 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | `--draft-tokens` | drafter default | Draft tokens proposed per speculative step |
 | `--pld` | `false` | Enable zero-config Prompt Lookup Decoding (n-gram matching over prompt and generated tokens) |
 | `--draft-tree-budget` | none | Adaptive verification tree node budget for DFlash `--draft-model` |
+| `--adaptive-verify` | `false` | Dynamically adjust DFlash speculative draft width from acceptance rate |
 | `--continuous-batch` | `false` | Serve requests together (see [Continuous batching](#continuous-batching)) |
 | `--cb-max-slots` | `8` | Requests running at once |
 | `--cb-max-queue-depth` | `256` | Requests that may wait for a slot |
@@ -81,6 +99,13 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | `--prefill-bind` | none | Listen address for disaggregated prefill KV streaming (`--pd-role prefill`) |
 | `--prefill-peer` | none | Prefill worker address to pull KV chunks from (`--pd-role decode`) |
 | `--kv-codec` | `raw` | Wire codec for disaggregated KV transfer: `raw` or `symmetric_int8` |
+| `--max-models` | `2` | Maximum resident models kept in the dynamic multi-model LRU pool |
+| `--dynamic` | `false` | Run in dynamic daemon mode without preloading a startup model |
+| `--dist` | none | Distributed execution mode (`tensor` for multi-Mac tensor parallelism) |
+| `--peer` | none | Static LAN peer (`NAME=URL`, e.g. `studio=http://mac-studio.local:8080`) for `model@peer`; repeatable |
+| `--lan` | `false` | Enable automatic LAN peer discovery and `<model>@<peer>` aggregation |
+| `--web-search` | `false` | Enable live web retrieval when requests supply `web_search_options` |
+| `--check-request` | none | Validate a JSON request payload offline without loading weights, print a JSON report, and exit (`0` = valid, `2` = invalid) |
 
 `PMETAL_CLUSTER_NAME` overrides the default cluster discovery name (`pmetal-default`) when compiled with `distributed`.
 
@@ -121,19 +146,25 @@ pmetal serve --image-model kandinskylab/Kandinsky-ImageSR-2.0 --image-quant q8 -
 The server speaks the OpenAI, Anthropic, and native Ollama wire formats, plus live multi-LoRA adapter and cluster introspection routes:
 
 - `POST /v1/chat/completions`: chat completions (streaming and non-streaming, tool calling, token logprobs, images and videos)
-- `POST /v1/responses`: the OpenAI Responses API (text and image input, function tools, structured output, streaming events); server-side state such as `previous_response_id` is refused by name
+- `POST /v1/responses` and `GET /v1/responses`: the OpenAI Responses API over HTTP (text and image input, function tools, structured output, streaming events) and RFC 6455 WebSocket; server-side state such as `previous_response_id` is refused by name
 - `POST /v1/completions`: text completions; `echo` with `logprobs` scores the prompt too
 - `POST /v1/embeddings`: embeddings, 17 architectures via `forward_hidden`
+- `POST /v1/rerank` (and `/rerank`): document reranking
 - `POST /v1/messages`: Anthropic-compatible messages, with SSE streaming and image blocks
 - `POST /v1/messages/count_tokens`: the input tokens a messages request would use
 - `POST /v1/audio/speech`: text to speech in OpenAI's shape, the audio streamed as it is synthesized (see [Text to speech](#text-to-speech))
 - `POST /v1/audio/transcriptions`: speech to text in OpenAI's shape, with word timestamps (see [Speech to text](#speech-to-text))
+- `POST /v1/audio/music`: ACE-Music-V1-Flash text-to-song synthesis (with `--music-model`, `music` feature)
+- `POST /v1/images/generations` and `POST /v1/images/edits`: FLUX.1 image generation and editing (with `--image-gen-model`, `image` feature)
 - `POST /v1/images/upscale`: tiled Kandinsky ImageSR 2.0 super-resolution via multipart, JSON base64, raw binary, or SSE streaming (see [Image super-resolution](#image-super-resolution))
-- `POST /v1/videos/generations`: Wan2.2 / Wan2.1 video generation via JSON (`prompt`, optional `image_path` / `last_image_path`), returning MP4, MOV, MKV, WebM, or GIF bytes or `b64_json` output (see [Video generation](#video-generation))
-- `GET /v1/models` and `GET /v1/models/{id}`: list loaded base models and registered LoRA adapters, or describe one
-- `GET /v1/adapters`, `POST /v1/adapters`, `DELETE /v1/adapters/{name}`: inspect, hot-load, and unload LoRA adapters with bit-exact base weight restoration
-- `GET /api/version`, `/api/tags`, `/api/ps`, `POST /api/show`, `/api/chat`, `/api/generate` (and `/ollama/api/*` aliases): native Ollama API with NDJSON streaming
+- `POST /v1/videos/generations` (and `/v1/video/generations` alias): Wan2.2 / Wan2.1 video generation via JSON (`prompt`, optional `image_path` / `last_image_path`), returning MP4, MOV, MKV, WebM, or GIF bytes or `b64_json` output (see [Video generation](#video-generation))
+- `GET /v1/models`, `GET /v1/models/{*id}`, and `DELETE /v1/models/{*id}`: list loaded base models and registered LoRA adapters, describe one, or evict a dynamically loaded model
+- `GET /v1/adapters`, `POST /v1/adapters`, `DELETE /v1/adapters/{*name}`: inspect, hot-load, and unload LoRA adapters with bit-exact base weight restoration
+- `POST /v1/prompt_cache/flush`: clear cached prompt prefixes
+- `GET /api/version`, `/api/tags`, `/api/ps`, `POST /api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`, `/api/pull`, `DELETE /api/delete` (and `/ollama/api/*` aliases): native Ollama API with NDJSON streaming
+- `GET` / `POST /v1/cluster/peers`: inspect or register LAN federation peers
 - `GET /v1/cluster/rdma`, `POST /v1/cluster/previews`, `GET /v1/cluster/incompatible-peers`, `GET /v1/cluster/election`: Thunderbolt 5 RDMA, ranked placement planning, and cluster election status (when compiled with `distributed`)
+- `GET /admin` and `GET /admin/api/overview`: embedded zero-dependency admin control plane and JSON overview
 - `GET /v1/metrics`: serving metrics as JSON (throughput, memory, prefix cache, continuous batcher, active adapter)
 - `GET /metrics`: Prometheus / OpenMetrics metrics
 - `GET /health`: liveness check
@@ -142,11 +173,11 @@ Request bodies are capped at 64 MiB, room for base64-encoded images and video fr
 
 ## Images and Videos
 
-Four families read media in chat messages, on both chat endpoints, streaming or not:
+Five families read media in chat messages, on both chat endpoints, streaming or not. Vision checkpoints from other families are refused with a 400 until their processor and tower are wired into `pmetal-serve`:
 
 | Family | Reads | Checked against |
 |--------|-------|-----------------|
-| Qwen3.5, 3.6, 3.8, 4 (`qwen4_moe`) (checkpoints that ship a vision tower) | images and videos | [`pmetal infer --image`](/cli/infer/): the same prompt tokens and the same greedy reply, token for token |
+| Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3-VL-MoE, Qwen3.5 / 3.6 / 3.8, Qwen4 (`qwen4_exp`, `qwen4_moe`), and Qwen2.5-Omni / Qwen3-Omni-MoE / Fish-Omni vision checkpoints | images and videos | [`pmetal infer --image`](/cli/infer/): the same prompt tokens and the same greedy reply, token for token |
 | Gemma 4 (`gemma4`, `gemma4_unified` with `vision_config`) | images | Gemma 4 vision tower + multimodal embedder |
 | Llama 3.2 Vision (Mllama) | images | transformers' processor and `generate`: the same prompt tokens and the same greedy reply, token for token |
 | [Muse Glimmer 1.5](../models/supported.md#muse-glimmer-images-and-video) with a vision tower | images and video frames | Still image features checked against the 4-bit checkpoint unpacked to float32. Video features checked with a small Transformers fixture. |
@@ -257,13 +288,14 @@ long prompt delays the others by a chunk and no more.
 A model with a batched forward decodes all running requests in one forward,
 reading the weights once however many there are. Those are Llama, Mistral, Qwen 2
 and 3, Qwen3-MoE, Gemma 1 and 2, Phi and Phi-4, and Cohere (not Cohere 2 or
-Command R+), with a plain dense KV cache, and only when the model has no sliding
+Command R+), with `FusedBatchKVCache` — supporting fp16, quantized (`q8_0`, `q4_0`,
+asymmetric K/V), and TurboQuant caches — and only when the model has no sliding
 window and a plain RoPE: a scaled RoPE (Llama 3 bands, YaRN, LongRoPE, dynamic
 NTK) takes the one-forward-per-request path, and so does every Granite release
 (a Granite's residual multiplier has no place in the batched forward). Gemma 3 and
 4, gpt-oss, the hybrid models (Qwen 3.5 and later, Nemotron-H, Granite 4.0-H),
-DeepSeek, Llama 4, quantized, TurboQuant and sliding-window caches, and the other
-architectures decode one forward per request.
+DeepSeek, Llama 4, sliding-window caches, and the other architectures decode one
+forward per request.
 
 Batch composition can change floating-point results enough to change a
 greedy choice. The [Qwen3 replay](../audits/implementation.md#dense-decoder-streaming)
@@ -285,8 +317,10 @@ offers the scheduler a step after at most 16 consecutive jobs. This bounds the
 number of intervening jobs, though a single long job may still delay a step.
 Batch time to first token includes the model thread wait. Admission failures detected
 later on the model thread can terminate a stream after its headers were sent.
-Requests using the same active LoRA adapter may run together. Switching weights
-requires draining queued and running work. The pump reserves room for a terminal
+Requests carrying different active LoRA adapters (or the base model) run
+together in the same step through per-slot `ActiveLoraBatch` dispatch without
+draining active slots. Unregistering an adapter waits only for slots currently
+bound to that adapter. The pump reserves room for a terminal
 event and retires stalled streams after at most 512 unread token events, or 128
 when log probabilities are requested. The default channel also budgets 16 KiB
 for unread alternative token IDs and scores, with room for at least one token.
@@ -375,9 +409,9 @@ An MLX-quantized checkpoint (an `mlx-community` 4-bit model, say) keeps its
 projections, its embedding tables and its routed experts packed in memory: MLX's
 quantized matmul (and, for experts, its quantized gather) reads the packed words,
 so a decode step reads a quarter of the bytes a bf16 copy would and runs that much
-faster. This holds for Llama, Qwen 2, 3, 3-MoE and 3.5, Mistral, Cohere, Gemma 1 to
+faster. This holds for Llama, Qwen 2, 3, 3-MoE, 3.5 and Qwen4-Exp, Mistral, Cohere, Gemma 1 to
 4 (dense and mixture-of-experts), Phi-3 and 4, Llama 4, Granite, DeepSeek,
-Nemotron-H and gpt-oss. Mllama, Qwen4-Exp and the encoder and diffusion models
+Nemotron-H and gpt-oss. Mllama and the encoder and diffusion models
 unpack to bf16 as they load, and the log says so. `--fp8` quantizes dense weights,
 so it unpacks them first.
 
@@ -599,8 +633,6 @@ curl -s http://127.0.0.1:8080/v1/images/upscale \
   -H 'content-type: application/json' \
   -d "{\"image\": \"$B64\", \"upscale_factor\": 2, \"recursive\": 2, \"stream\": true}"
 ```
-
-- **Interactive image super-resolution** (`POST /v1/images/upscale`)
 
 ### Video generation
 

@@ -32,14 +32,11 @@ Where two figures are given for a Max, the lower one is the binned part. An M4 o
 
 ## M5 and NAX
 
-M5-generation GPUs (Apple10, generation 17) have neural accelerators in each GPU core, reached through Metal 4 tensor operations. PMetal's runtime uses MLX's NAX kernels for matrix multiplication, quantized matmul and attention on these chips, with the same gate as detection: generation 17 or later on macOS 26.2 or later. On earlier macOS releases an M5 runs the standard Metal path.
+M5-generation GPUs (Apple10, generation 17) include neural accelerators in each GPU core, accessed through **Metal 4.0** (macOS 26.2+, MSL 4.0) and **Metal 4.1** (macOS 27.0+, MSL 4.1). PMetal pairs MLX 0.33's NAX JIT kernels (unlocked on SDK >= 26.2 while staying macOS 14.0 compatible) with native Metal 4 / NAX shaders (`quant_matmul_nax_metal4`, `matmul_f16_metal4`, `quant_gemv_metal4`, `dw_gemm_metal4`), `Metal4CommandContext`, and `MTL4CounterHeap` in `pmetal-metal`. Runtime helpers `is_nax_available()` and `enable_m5_nax_tuning()` match `MetalContext::supports_metal4()` / `supports_mpp()` and `pmetal info`. For full architectural details, see `docs/hardware/apple-silicon.md`.
 
 ## Neural Engine
 
-The ANE path uses Apple's private `AppleNeuralEngine.framework` APIs, loaded at runtime, so it is experimental and depends on the macOS release. Kernels are compiled to MIL programs; Apple's compiler service caches them between runs.
-
-- **Training** (`pmetal train --ane`): training kernels compiled once, with weights packed beside activations in IOSurfaces, so a step does not recompile. RMSNorm runs in f32 on the CPU to avoid fp16 overflow on the ANE.
-- **Inference** (`pmetal infer --ane`, `pmetal serve --ane`): the whole model on the ANE, several layers per program, over a KV cache held in IOSurfaces, with int8 weights by default. Context lengths are bucketed to powers of two from 512 up to `--ane-max-seq-len` (default 4096), and a smaller context runs faster. DFlash drafting is supported (`--draft-model`).
+The ANE path loads Apple's private `AppleNeuralEngine.framework` APIs at runtime (experimental). Whole-model inference supports `int8` and `LUT4`/`LUT6` palettized weights (`--ane-weights`), power-of-2 context bucketing (`512..=--ane-max-seq-len`), pure-FP16 factored **`SplitArgmaxHead`** (eliminating 128K–262K-vocab IOSurface transfers), and opt-in f16 output-sliced ANE+GPU co-execution (`AneGpuCoExecutor`). Training compiles once per shape with f32 CPU RMSNorm to avoid fp16 overflow.
 
 ## Benchmarking your machine
 

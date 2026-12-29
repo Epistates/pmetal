@@ -1,6 +1,6 @@
 # pmetal fit
 
-Estimate whether a model fits on this Apple Silicon device using `pmetal-hub`'s fit engine, with optional quantization and context recommendations.
+Estimate whether a model fits on this Apple Silicon device using `pmetal-core::fit` (re-exported by `pmetal-hub`), with optional quantization and context recommendations.
 
 Reads `config.json` and measured tensor sizes for local directories and cached Hub models, or falls back to heuristic sizing from a Hub model ID without downloading weights.
 

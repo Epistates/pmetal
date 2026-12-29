@@ -430,3 +430,15 @@ All 24 workspace libraries have a separate default-feature build check. The GUI 
 - **Supervisor, MCP, Python, GUI and the facade** still need automatic crash reconciliation, retry deduplication, independent MCP client coverage, clean-host wheel qualification, Swift integration and end-to-end guided deployment. The GUI check covered the Rust build only.
 - **Speech, vocoder, image, video and music** still need independent, licensed domain fixtures and quality and memory gates. The text benchmarks do not qualify those crates.
 - **Competition** still requires controlled head-to-head training and serving against applicable Unsloth, Colibri, MLX-LM, llama.cpp and other baselines from the review. The M4 Max Qwen rerun leaves 4K and 16K first-token leadership unresolved.
+
+## Addendum — 28 December 2026 (`v0.11.0`)
+
+Historical measurements and `0.10.0` packaging records above remain unchanged. Changes landed since `4cd86040` (`main..HEAD`, 92 commits) resolved the following implementation gaps:
+
+- **Architectures (31 → 36, 20 MoE-offloadable)**: Added `DeepSeekV4` (`deepseek_v4`, `deepseek_v41`, `memt_deepseek_v4`), `KimiLinear` / K3 (`kimi_linear`, `kimi_k3`, `kimi_k31`), `Mistral4` (`mistral4`, `mistral_large4`), `Mistral3` / `Pixtral`, `MiniMax-M3-VL`, `Qwen3-Omni` (`pmetal-speech`), `Gemma 3` SigLIP vision, and `Llama 4` vision. Frontier/omni additions are aligned to reference clients and verified on synthetic miniature fixtures pending full local checkpoints; `step5_preview` remains explicitly refused.
+- **Serving & batching**: Implemented native Affine and TurboQuant `FusedBatchKVCache`, zero-mutation batched multi-LoRA (`ActiveLoraBatch` / `lora_bgmv_kernel`), automatic tensor-parallel plan wiring, and `IncrementalToolCallStream` across OpenAI, Anthropic, and Responses SSE.
+- **Metal 4.1, NAX & ANE**: Added MSL 4.1 NAX quantized matmul (`quant_matmul_nax_metal4`), dynamic `Metal4CommandContext`, live-verified `MTL4CounterHeap`, MLX 0.33 NAX JIT preamble unlock on SDK >= 26.2 (`patch_nax.cmake`), pure-FP16 ANE `SplitArgmaxHead`, and f16 output-sliced ANE+GPU co-execution.
+- **Workspace structure & FFI**: Extracted the 5 compiled native LLM engines into `pmetal-native-models` (25 workspace crates + standalone `pmetal-ffi` and `pmetal-gui`), severed `pmetal-models -> pmetal-hub` (moving `fit` and `torch` into `pmetal-core`), gated `pmetal-data/datasets`, removed `tokenizers-legacy` from all crates except `pmetal-data`, and wired `pmetal-ffi --features native` to real MLX inference/streaming/cancellation.
+- **Receipts & fuzzing**: Added detached HMAC-SHA256 / Ed25519 signing/verification to `perf_receipt.py` and `quality_receipt.py`, and expanded `fuzz/` to 10 harnesses with nightly CI campaigns.
+
+**Still open**: full-scale real-checkpoint parity for newly added frontier/omni models, physical M5/Apple10 NAX and UltraFusion hardware validation, clean-host SwiftPM integration tests, independent third-party receipt reproduction, and removing `tokenizers-legacy` from `pmetal-data` once upstream `tokenizers 1.x` exposes original-text byte offsets.

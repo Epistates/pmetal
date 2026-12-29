@@ -6,51 +6,51 @@ PMetal supports a wide range of model architectures. Models are loaded from Hugg
 
 ## Language Models
 
-Loaded from the Hugging Face Hub or a local directory; the architecture is detected from `config.json`. All of them work with the CLI (`pmetal infer`), TUI, GUI, server and SDK.
+Loaded from the Hugging Face Hub or a local directory; the architecture is detected from `config.json`. `ARCHITECTURE_REGISTRY` registers **36** architectures (**20** MoE-offloadable, **17** vision-capable, **34** LoRA-trainable). All work with the CLI (`pmetal infer`), TUI, GUI, server, and SDK.
 
 | Family | Architecture | Variants | `model_type` values |
 |--------|-------------|----------|-------------------|
 | Llama | `Llama` | 2, 3, 3.1, 3.2, 3.3 | `llama`, `llama3` |
-| Llama 4 | `Llama4` | Scout, Maverick | `llama4`, `llama4_text` |
+| Llama 4 | `Llama4` | Scout, Maverick (vision; optional SSD/NVMe expert offloading) | `llama4`, `llama4_text` |
 | Llama 3.2 Vision | `Mllama` | 11B, 90B (image input) | `mllama`, `mllama_text_model` |
 | Qwen 2 / 2.5 / VL / Omni | `Qwen2` | 2, 2.5, Qwen2-VL, Qwen2.5-VL, Qwen2.5-Omni / Qwen2-Audio thinker (3D M-RoPE; image, video, and audio-thinker routing) | `qwen2`, `qwen2_5`, `qwen2_vl`, `qwen2_5_vl`, `qwen2_5_omni`, `qwen2_audio` (and their `_text` forms) |
 | Qwen 3 / VL | `Qwen3` | dense, Qwen3-VL (3D M-RoPE + DeepStack; image and video input) | `qwen3`, `qwen3_vl` (and its `_text` form) |
-| Qwen 3 MoE / VL-MoE / Omni | `Qwen3MoE` | e.g. Qwen3-30B-A3B, Qwen3-VL-MoE, Qwen3-Omni-MoE thinker (3D M-RoPE + DeepStack; full audio/talker pipeline in `pmetal-speech`) | `qwen3_moe`, `qwen3moe`, `qwen3_vl_moe`, `qwen3_omni_moe` (and its `_text` form) |
-| Qwen 3.5 / 3.6 / 3.8 | `Qwen3Next` | hybrid Gated DeltaNet, dense and MoE; image, video, and causal audio (`fish_omni`, `fish_qwen3_omni`) input | `qwen3_next`, `qwen3next`, `qwen3_5`, `qwen3.5`, `qwen35`, `qwen3_5_text`, `qwen3_5_moe`, `qwen35moe`, `qwen3_5_moe_text`, `qwen3_6`, `qwen3.6`, `qwen3_6_text`, `qwen3_6_moe`, `qwen3_6_moe_text`, `fish_omni`, `fish_omni_text`, `fish_qwen3_omni` |
-| Qwen 4 / Qwen 3.8 Flash Next | `Qwen4Exp` | sparse attention + hybrid Gated DeltaNet + PLE n-gram tables; image and video input; packed MLX / NVFP4 / GGUF | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `qwen4exp`, `qwen4moe` |
-| DeepSeek / GLM-5 DSA / Kimi K2 / K2.5 / VL | `DeepSeek` | V2, V3, R1, V3.2, GLM-5 DSA, Kimi K2/K2.5/VL (MLA, `DeepseekSparseIndexer` / `index_topk`, group-routed MoE, lazy MoonViT vision) | `deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `deepseek2`, `glm_moe_dsa`, `kimi_k2`, `kimi_k25`, `kimi_vl` |
-| DeepSeek V4 / V4.1 Flash | `DeepSeekV4` | mHC residual expansion, Engram n-gram memory, sparse MLA / shared-KV MQA, `sqrtsoftplus` / `hash_moe` routing, optional SSD/NVMe expert offloading | `deepseek_v4`, `deepseek_v41`, `deepseek_v41_text`, `memt_deepseek_v4` |
-| Kimi Linear / K3 / K3.1 | `KimiLinear` | hybrid KDA + MLA + MoE, optional BlockAttnRes (`kimi_k3`/`kimi_k31`), lazy MoonViT vision, optional SSD/NVMe expert offloading | `kimi_linear`, `kimi_k3`, `kimi_k31` |
+| Qwen 3 MoE / VL-MoE / Omni | `Qwen3MoE` | e.g. Qwen3-30B-A3B, Qwen3-VL-MoE, Qwen3-Omni-MoE thinker (3D M-RoPE + DeepStack; full audio/talker pipeline in `pmetal-speech`; optional SSD/NVMe expert offloading) | `qwen3_moe`, `qwen3moe`, `qwen3_vl_moe`, `qwen3_omni_moe` (and its `_text` form) |
+| Qwen 3.5 / 3.6 / 3.8 | `Qwen3Next` | hybrid Gated DeltaNet, dense and MoE; image, video, and causal audio (`fish_omni`, `fish_qwen3_omni`) input; optional SSD/NVMe expert offloading | `qwen3_next`, `qwen3next`, `qwen3_5`, `qwen3.5`, `qwen35`, `qwen3_5_text`, `qwen3_5_moe`, `qwen35moe`, `qwen3_5_moe_text`, `qwen3_6`, `qwen3.6`, `qwen3_6_text`, `qwen3_6_moe`, `qwen3_6_moe_text`, `fish_omni`, `fish_omni_text`, `fish_qwen3_omni` |
+| Qwen 4 / Qwen 3.8 Flash Next | `Qwen4Exp` | sparse attention + hybrid Gated DeltaNet + PLE n-gram tables; image and video input; packed MLX / NVFP4 / GGUF; optional SSD/NVMe expert offloading | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `qwen4exp`, `qwen4moe` |
+| DeepSeek / GLM-5 DSA / Kimi K2 / K2.5 / VL | `DeepSeek` | V2, V3, R1, V3.2, GLM-5 DSA, Kimi K2/K2.5/VL (MLA, `DeepseekSparseIndexer` / `index_topk`, group-routed MoE, lazy MoonViT vision; optional SSD/NVMe expert offloading) | `deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `deepseek2`, `glm_moe_dsa`, `kimi_k2`, `kimi_k25`, `kimi_vl` |
+| DeepSeek V4 / V4.1 Flash | `DeepSeekV4` | mHC residual expansion, Engram n-gram memory, sparse MLA / shared-KV MQA, `sqrtsoftplus` / `hash_moe` routing; optional SSD/NVMe expert offloading | `deepseek_v4`, `deepseek_v41`, `deepseek_v41_text`, `memt_deepseek_v4` |
+| Kimi Linear / K3 / K3.1 | `KimiLinear` | hybrid KDA + MLA + MoE, optional BlockAttnRes (`kimi_k3`/`kimi_k31`), lazy MoonViT vision; optional SSD/NVMe expert offloading | `kimi_linear`, `kimi_k3`, `kimi_k31` |
 | Mistral / Mistral 3 / Ministral 3 / Pixtral | `Mistral` | 7B, Mistral 3, Ministral 3 (QK-norm / per-layer SWA), and Pixtral vision-language | `mistral`, `mistral3`, `ministral`, `ministral3`, `pixtral` |
-| Mistral 4 / Mistral Large 4 | `Mistral4` | MLA + DSA sparse indexer (or GQA fallback), cross-layer KV/index sharing, MoE, lazy Pixtral vision, optional SSD/NVMe expert offloading | `mistral4`, `mistral_large4` |
+| Mistral 4 / Mistral Large 4 | `Mistral4` | MLA + DSA sparse indexer (or GQA fallback), cross-layer KV/index sharing, MoE, lazy Pixtral vision; optional SSD/NVMe expert offloading | `mistral4`, `mistral_large4` |
 | Mixtral | `Mixtral` | 8x7B, 8x22B sparse MoE; optional SSD/NVMe expert offloading | `mixtral` |
 | OLMoE | `Olmoe` | AllenAI sparse MoE (`OLMoE-1B-7B`); optional SSD/NVMe expert offloading | `olmoe` |
 | GLM-4.5 / 4.6 / 4.7 MoE | `Glm4Moe` | sparse MoE with shared experts; optional SSD/NVMe expert offloading | `glm4_moe`, `glm4moe`, `glm4_moe_lite`, `glm4moelite` |
-| Gemma | `Gemma` | 1, 2, 3 | `gemma`, `gemma2`, `gemma3`, `gemma3_text` |
-| Gemma 4 | `Gemma4` | dense and MoE; image input on vision checkpoints | `gemma4`, `gemma4_text`, `gemma4_unified`, `gemma4_unified_text` |
+| Gemma | `Gemma` | 1, 2, 3 (lazy SigLIP vision on Gemma 3 checkpoints) | `gemma`, `gemma2`, `gemma3`, `gemma3_text` |
+| Gemma 4 | `Gemma4` | dense and MoE; image input on vision checkpoints; optional SSD/NVMe expert offloading | `gemma4`, `gemma4_text`, `gemma4_unified`, `gemma4_unified_text` |
 | DiffusionGemma | `DiffusionGemma` | dense, MoE | `diffusion_gemma`, `diffusion_gemma_text` |
 | Phi 3 | `Phi` | 3, 3.5 | `phi3` |
 | Phi 4 | `Phi4` | 4 | `phi4` |
 | Cohere | `Cohere` | Command R, R+, R7B, Command A | `cohere`, `cohere2`, `command_r`, `command-r` |
-| Granite | `Granite` | 3.x (including MoE), 4.0, 4.0-H | `granite`, `granitemoe`, `granitemoeshared`, `granitemoehybrid` |
-| Nemotron-H, Nemotron 3 | `NemotronH` | hybrid Mamba-2 and attention (Nemotron 3 Nano and Super, Nemotron-H 4B to 12B) | `nemotron_h`, `nemotronh`, `nemotron-h` |
-| GPT-OSS | `GptOss` | 20B, 120B | `gpt_oss`, `gptoss`, `gpt-oss` |
-| Inkling 2 | `Inkling2` | 2-Mini, 2-Mini-Base; image input | `inkling2`, `inkling2_text`, `inkling2_loop`, `inkling2_loop_text` |
+| Granite | `Granite` | 3.x (including MoE), 4.0, 4.0-H; optional SSD/NVMe expert offloading | `granite`, `granitemoe`, `granitemoeshared`, `granitemoehybrid` |
+| Nemotron-H, Nemotron 3 | `NemotronH` | hybrid Mamba-2 and attention (Nemotron 3 Nano and Super, Nemotron-H 4B to 12B); optional SSD/NVMe expert offloading | `nemotron_h`, `nemotronh`, `nemotron-h` |
+| GPT-OSS | `GptOss` | 20B, 120B; optional SSD/NVMe expert offloading | `gpt_oss`, `gptoss`, `gpt-oss` |
+| Inkling 2 | `Inkling2` | 2-Mini, 2-Mini-Base; image input; optional SSD/NVMe expert offloading | `inkling2`, `inkling2_text`, `inkling2_loop`, `inkling2_loop_text` |
 | Muse Glimmer | `MuseGlimmer` | 1.5 30B text, images and video frames with gated local and global attention. Requires the checkpoint template for chat. `--no-thinking` hides reasoning but still uses generation tokens. | `muse_glimmer`, `muse_glimmer_text` |
 | Nanbeige | `Nanbeige` | looped decoder (`Nanbeige4.3-3B`) | `nanbeige` |
 | LFM3 | `Lfm3` | hybrid short-conv + sliding/full attention (`LFM3-1.7B`) | `lfm3` |
-| MiniCPM5 MoE | `MiniCpm5MoE` | gated-attention sparse MoE (`MiniCPM5-15B-A2.5B`, MLX & HF) | `minicpm5_moe` |
+| MiniCPM5 MoE | `MiniCpm5MoE` | gated-attention sparse MoE (`MiniCPM5-15B-A2.5B`, MLX & HF); optional SSD/NVMe expert offloading | `minicpm5_moe` |
 | LFM2 / LFM2.5 | `Lfm2` | Dense short convolution and grouped-query attention. Verified packed 4-bit inference on LFM2.5-1.2B-Instruct. | `lfm2` |
 | LFM2 MoE | `Lfm2Moe` | hybrid short-conv + GQA attention + sparse MoE (`LFM2.5-24B-A2B`); optional SSD/NVMe expert offloading | `lfm2_moe`, `lfm2moe`, `lfm2_5_moe` |
 | Flint | `Flint` | sparse MoE + GQA (`Flint 40B-A2.5B`); optional SSD/NVMe expert offloading | `flint`, `flint_moe` |
-| MiniMax M3 | `MiniMaxM3` | hybrid lightning/GQA or M3.1 Flash sparse text attention with MoE | `minimax_m3`, `minimax_m3_text`, `minimax_m3_flash`, `minimax_m3_vl` |
-| Step 5 | `Step5` | GQA + sparse MoE + optional sliding window (compatible text layouts only); optional SSD/NVMe expert offloading | `step5`, `step5_text`, `step5_preview` |
+| MiniMax M3 | `MiniMaxM3` | hybrid lightning/GQA or M3.1 Flash sparse text attention with MoE; lazy MiniMax-M3-VL vision; optional SSD/NVMe expert offloading | `minimax_m3`, `minimax_m3_text`, `minimax_m3_flash`, `minimax_m3_vl` |
+| Step 5 | `Step5` | GQA + sparse MoE + optional sliding window (compatible text layouts only; `step5_preview` is refused); optional SSD/NVMe expert offloading | `step5`, `step5_text` |
 
 MiniMax M3.1 Flash supports causal text with a standard full-history cache, plus lazy MiniMax-M3-VL vision attachment when `vision_config` and vision tensors are present. The loader accepts dense and MLX-converted weights and the release’s mixed MXFP8/NVFP4 format. Mixed weights stay packed. To stream NVFP4 routed experts directly, pass the same local model directory to `--model` and `--experts-dir` for inference or serving. External masks remain unsupported. Verification covers miniature checkpoints and one full-width released expert. Full-scale inference remains unverified.
 
 > **Reference-client alignment note:** Architectures added for DeepSeek V4/V4.1 (`deepseek_v4`, `deepseek_v41`, `memt_deepseek_v4`), Kimi (`kimi_k2`, `kimi_k25`, `kimi_vl`, `kimi_linear`, `kimi_k3`, `kimi_k31`), Mistral 4 (`mistral4`, `mistral_large4`), MiniMax-M3-VL (`minimax_m3_vl`), and Qwen3-Omni (`qwen3_omni_moe`, `qwen2_5_omni`, `qwen2_audio`, `fish_qwen3_omni`) are implemented against published reference-client specifications and verified on miniature synthetic fixtures; checkpoints not locally downloaded have not yet been parity-checked against full released weights. Please report any checkpoint-specific key or config deltas via GitHub issues.
 
-The released Step-5-Preview wrapper and its extracted text tower need per-layer rotary bases and head-wise attention gates. See the [configuration and generation checks](../audits/implementation.md#model-coverage).
+The released Step-5-Preview wrapper and its extracted text tower need per-layer rotary bases and head-wise attention gates. See the [configuration and generation checks](/audits/implementation/#model-coverage).
 
 The Clef decision models (`pmetal decide`, `POST /v1/systemone`) run natively on Qwen3 and Qwen3.5 backbones (and Qwen4-MoE via `DynamicModel::forward_hidden_media`), and fall back to `DynamicModel::forward_hidden` for other architectures.
 
@@ -103,7 +103,7 @@ The released processor samples uniformly at a target of two frames per second, u
 
 With `--auto-layers`, the CLI inspects image dimensions and estimates memory for the vision weights, temporary arrays for the largest encoder batch and the projected rows for all media. It streams the vision blocks from the original shards if the resident encoder would exceed the budget. It releases the encoder before loading the decoder and accounts for the retained media features and prompt embeddings. Text-only CLI prompts skip the vision reservation.
 
-The server [checks source frames](../cli/serve.md) before sampling and decodes only the selected frames. When resizing reduces the pixel count, it downsizes each decoded frame on the CPU before queueing it for the model. The CLI keeps paths until the corresponding batch is needed. Both paths look up text embeddings only for the non-media positions of mixed prompts.
+The server [checks source frames](/cli/serve/) before sampling and decodes only the selected frames. When resizing reduces the pixel count, it downsizes each decoded frame on the CPU before queueing it for the model. The CLI keeps paths until the corresponding batch is needed. Both paths look up text embeddings only for the non-media positions of mixed prompts.
 
 The server can receive images and video after the decoder is loaded. Automatic placement reserves space for the encoder and a serial media request up to the configured context, with at most 4,096 merged tokens per encoder batch. The planner chooses the split that keeps the most decoder layers resident. When two splits keep the same number, it prefers resident vision blocks to avoid extra reads. The server loads the encoder lazily on the first media request. A streamed encoder keeps its patch embedder, adapter and output projection resident and reads each vision block once per encoder batch using two page-aligned buffers. The estimate includes promoted BF16 matrices. Actual memory also depends on allocator behavior, image decoding and attention kernels.
 
@@ -136,9 +136,9 @@ PMetal reads routed experts from `model.safetensors` or the shards named in `mod
 
 - Dense expert weights can use F16, BF16 or F32 in supported split, stacked or fused layouts.
 - Split or stacked MLX projections can use affine 2/4/8-bit, MXFP4, MXFP8 or NVFP4 with compatible groups and sidecars. The general reader requires a uniform expert encoding. MiniMax M3.1 Flash has a dedicated mixed MXFP8/NVFP4 reader.
-- Packed fused projections, missing sidecars and unsupported layouts fail at attachment. For checkpoints supported by [pack-experts](../cli/pack-experts.md), you can also supply a separate packed directory.
+- Packed fused projections, missing sidecars and unsupported layouts fail at attachment. For checkpoints supported by [pack-experts](/cli/pack-experts/), you can also supply a separate packed directory.
 
-See the [checkpoint and fixture checks](../audits/implementation.md#direct-ssd-expert-streaming) for the extent of verification.
+See the [checkpoint and fixture checks](/audits/implementation/#direct-ssd-expert-streaming) for the extent of verification.
 
 ### Not supported yet
 
@@ -158,6 +158,7 @@ A `model_type` maps to exactly one architecture above or to none, so a family th
 | Granite variants | `granite_swa`, `granitemoe_swa`, `granite_switch`, `granite_speech`, `granite4_vision`, `granite_vision`, `granite_docling`, `granite_docling_text` | sliding-window, speech and vision variants |
 | Nemotron-H Omni and Puzzle, Nemotron | `nemotron_h_omni`, `nemotron_h_puzzle`, `nemotron` | different architectures |
 | LFM2 VL, LFM3 multimodal, Ling / Ring (Bailing), Molmo 3, Amazon Ergo | `lfm2_vl`, `lfm3_vl`, `lfm3_omni`, `lfm3_audio`, `bailing_moe*`, `bailing_hybrid`, `molmo3`, `ergo` | not implemented (`lfm2_moe` and `lfm3` text checkpoints are supported) |
+| Step-5-Preview | `step5_preview` | requires head-wise attention gates, per-layer RoPE bases/fractions, sparse attention, router bias, and clipped SwiGLU |
 
 The same is true of the rest of the Hub's trending families (MiMo, Hunyuan, OLMo, SmolLM3, EXAONE, Apertus, Falcon, ERNIE 4.5, Mamba/Jamba and others): a `model_type` outside the tables above is refused, not guessed.
 
@@ -194,7 +195,7 @@ to export DFlash draft checkpoints for the dedicated `pmetal dflash` runtime.
 
 ## LoRA / QLoRA Training Support
 
-Training coverage varies by architecture. Dense LFM2 and LFM2.5 currently support inference only. QLoRA (`--quantization nf4|fp4|mxfp4|int8` on the CLI and in `pmetal-lora` / `pmetal-trainer`) packs the same model LoRA trains and attaches the adapters to it, with sequence packing, gradient checkpointing and the fused optimizer. The LM head, MoE routers and routed experts stay as loaded; LoRA adapts the routed experts of Qwen3-MoE, Qwen3Next (Qwen 3.5 / 3.6 MoE), DeepSeek and Nemotron-H, one adapter per expert. Adapters are written as a PEFT directory (`adapter_model.safetensors` and `adapter_config.json`).
+Training coverage varies by architecture: `Lfm2` and `MuseGlimmer` are inference-only (`supports_lora: false`). QLoRA (`--quantization nf4|fp4|mxfp4|int8` on the CLI and in `pmetal-lora` / `pmetal-trainer`) packs dense projections and stacked routed MoE expert projections (`visit_experts_mut`) into MLX affine gather-quantized weights (4-bit for `nf4`/`fp4`/`mxfp4`, 8-bit for `int8`), leaving only `lm_head`, MoE routers, and already-packed/FP8 weights as loaded. LoRA adapts routed experts of `visit_experts_mut` MoE families at rank `r / top_k` and writes PEFT directories (`adapter_model.safetensors` and `adapter_config.json`).
 
 | Model kind | Command |
 |------------|---------|
@@ -204,7 +205,7 @@ Training coverage varies by architecture. Dense LFM2 and LFM2.5 currently suppor
 
 ## GGUF Checkpoints
 
-A `.gguf` file (or a directory whose weights are GGUF) loads for `pmetal infer`, `pmetal eval` and `pmetal serve` with its configuration and tokenizer read from the file. The architectures that load from GGUF are the dense decoders Llama, Qwen 2, Qwen 3, Mistral, Gemma 1 to 4 and Phi 3 / Phi 4, as well as MoE/MLA/GDN models (`Qwen3-MoE`, `Mixtral`, `OLMoE`, `GLM-4 MoE`, `DeepSeek`, `Qwen3Next`/`Qwen 3.5`, and `Qwen4Exp`); load any other family from its safetensors weights. That includes the files `pmetal quantize` writes. Quantized tensors are dequantized on load (see [Quantization](/models/quantization/)).
+A `.gguf` file (or a directory whose weights are GGUF) loads for `pmetal infer`, `pmetal eval` and `pmetal serve` with its configuration and tokenizer read from the file. Under default inference (`keep_quantized`), compatible GGUF tensors repack into MLX quantized projections (`gguf_to_mlx_quant_params`); `--isq` applies streaming in-situ quantization during load. The architectures that load from GGUF are the dense decoders Llama, Qwen 2, Qwen 3, Mistral, Gemma 1 to 4 and Phi 3 / Phi 4, as well as MoE/MLA/GDN models (`Qwen3-MoE`, `Mixtral`, `OLMoE`, `GLM-4 MoE`, `DeepSeek`, `Qwen3Next`/`Qwen 3.5`, and `Qwen4Exp`); load any other family from its safetensors weights. That includes the files `pmetal quantize` writes (see [Quantization](/models/quantization/)).
 
 For Gemma the file's conventions are undone on load: the norm weights of Gemma 1 to 3, which a GGUF stores with the 1 that their norm adds already applied, the tensor names of the four-norm block (Gemma 2 to 4), the sliding window, the local and global rope bases and the soft caps. A Gemma 4 file also states which layers slide, the key/value heads of each layer, the two head widths and the share of a full-attention head that rotates (the `rope_freqs` tensor); a full-attention layer with no `attn_v` takes its values from its keys. The dense Gemma 4 text models load; the E2B and E4B models (per-layer input embeddings), the mixture-of-experts models and a head of the file's own are refused by name.
 

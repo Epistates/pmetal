@@ -36,3 +36,7 @@ pub mod native_common {
     pub use crate::generate;
     pub use pmetal_runtime::native_common::kv_cache;
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

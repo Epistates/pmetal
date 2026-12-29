@@ -1,6 +1,6 @@
 # pmetal speak
 
-Speak a line with a Qwen3-TTS model and write it as a WAV file.
+Speak a line with a Qwen3-TTS or Kokoro-82M model and write it as a WAV file. Add `--epichord` to run supported models through the local Epichord runtime.
 
 The voice depends on the kind of model:
 
@@ -18,7 +18,7 @@ pmetal speak --model <MODEL> --text <TEXT> --output <OUT.wav> \
   [--reference <RECORDING> [--reference-text <TEXT>]] \
   [--language <LANGUAGE>] [--seed <N>] \
   [--temperature <T>] [--top-k <K>] [--top-p <P>] [--repetition-penalty <R>] \
-  [--max-frames <N>] [--text-input prompt|interleaved]
+  [--max-frames <N>] [--text-input prompt|interleaved] [--speed <MULT>] [--epichord]
 ```
 
 ## Options
@@ -40,6 +40,8 @@ pmetal speak --model <MODEL> --text <TEXT> --output <OUT.wav> \
 | `--repetition-penalty` | the model's (`1.05`) | |
 | `--max-frames` | `8192` | Maximum 12.5 Hz speech frames to synthesize |
 | `--text-input` | none | How text tokens are fed to the talker: `prompt` or `interleaved` |
+| `--speed` | `1.0` | Speech speed multiplier for Kokoro-82M (`0.25..=4.0`) |
+| `--epichord` | `false` | Route synthesis through local Epichord inference when available |
 
 ## Examples
 

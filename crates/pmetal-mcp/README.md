@@ -68,17 +68,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 ## Safety & Environment
 
-Every path a client gives is made absolute and checked against an allow-list
-(the working directory, the temporary directory, the model cache,
-`PMETAL_MCP_ROOTS`, the roots the client lists), including symlinks that lead
-out. Jobs run in their own process group and the server stops every one it
-started when it exits; output is bounded and tokens in it are redacted;
-`start_serve` binds to loopback unless `PMETAL_MCP_ALLOW_REMOTE_BIND=1`;
-`grpo` external `reward_cmd`/`env_cmd` execution is blocked unless `PMETAL_MCP_ALLOW_REWARD_CMD=1`.
+Every path a client supplies is resolved and checked against an allow-list
+(working directory, temp directory, model cache, `PMETAL_MCP_ROOTS`, and client
+`roots/list`), blocking symlinks outside allowed roots and sensitive credential
+dotfiles (`.ssh`, `.aws`, `.gnupg`, `.kube`, `.docker`, `.netrc`). Jobs run in
+isolated process groups terminated on exit, with bounded, redacted output.
+`start_serve` auto-mints an ephemeral `PMETAL_API_KEY` (passed via env, never
+argv) when unset and reuses it for `chat`/`decide`.
 
-Additional server limits and timeouts: `PMETAL_MCP_MAX_JOBS` (concurrent background jobs),
-`PMETAL_MCP_MAX_BLOCKING` (concurrent blocking tool calls), `PMETAL_MCP_TIMEOUT_SECS`
-(per-call blocking timeout), and `PMETAL_MCP_CHAT_TIMEOUT_SECS` (`chat` timeout).
+| Variable | Effect |
+|----------|--------|
+| `PMETAL_MCP_ROOTS` | Extra allowed directory roots |
+| `PMETAL_MCP_READ_ONLY=1` | Refuse all mutating / non-read-only tools |
+| `PMETAL_MCP_ALLOW_REMOTE_BIND=1` | Permit non-loopback `host`, `prefill_bind`/`prefill_peer`/`peer`, `lan`, and `web_search` |
+| `PMETAL_MCP_ALLOW_REWARD_CMD=1` | Permit `grpo` external `reward_cmd` / `env_cmd` execution |
+| `PMETAL_MCP_ALLOW_EXTERNAL_MCP=1` | Enable `mcp_external_tools` / `mcp_external_call` bridge (`~/.pmetal/mcp.json`) |
+| `PMETAL_MCP_MAX_JOBS`, `PMETAL_MCP_MAX_BLOCKING` | Concurrency caps for background jobs and blocking calls |
+| `PMETAL_MCP_TIMEOUT_SECS`, `PMETAL_MCP_CHAT_TIMEOUT_SECS` | Per-call blocking timeout and `chat` timeout |
+
+Config-file arguments (`train` `config_path`, `merge_models` `config`, `compose` `score`)
+validate embedded paths against `PathPolicy` (`merge_models` refuses YAML `config` over MCP).
 
 MCP resources and prompts exposed alongside the 68 tools:
 - **Resources**: `pmetal://device`, `pmetal://jobs`, `pmetal://jobs/{job_id}`, `pmetal://jobs/{job_id}/logs`
@@ -102,9 +111,9 @@ runs:
 
 | Source | Module | Tools |
 |--------|--------|-------|
-| A job spec in `pmetal-core` | `spec_tools` | training, inference, quantize, merge, serve, ... |
-| A table row for a CLI command with no spec | `cli_tools` | `dataset_*`, `ollama_*`, `bench_gen`, `bench_corpus` |
-| Code in this crate | `native` | the Hub, the cache, jobs, `chat`, `decide` |
+| A job spec in `pmetal-core` | `spec_tools` | 32 tools: training, inference, quantize, merge, serve, `bench_gen`, `bench_corpus`, ... |
+| A table row for a CLI command with no spec | `cli_tools` | 13 tools: `dataset_*` (11), `ollama_create`, `ollama_modelfile` |
+| Code in this crate | `native` | 23 tools: Hub, cache, jobs, `chat`, `decide`, `sandbox_run`, `mcp_external_*` |
 
 `spec_tools` builds a tool's input schema from the spec's `FieldDescriptor`s and
 its defaults from `Spec::default()`, deserializes the call into the spec, runs

@@ -17,6 +17,7 @@ pmetal cluster preview [OPTIONS]
 pmetal cluster plan --model <MODEL> --peers <SPEC,...> [OPTIONS]
 pmetal cluster up [OPTIONS]
 pmetal cluster status [OPTIONS]
+pmetal cluster infer --model <MODEL> --prompt <PROMPT> [OPTIONS]
 pmetal cluster bench [OPTIONS]
 pmetal cluster pipeline-bench [OPTIONS]
 ```
@@ -131,9 +132,30 @@ Run an all-reduce micro-benchmark across the ring and report the throughput per 
 | `--iters` | `10` | Number of iterations |
 | `--json` | `false` | Print JSON |
 
+## pmetal cluster infer
+
+Run real layer-sharded pipeline-parallel or hybrid JACCL tensor-parallel inference across discovered cluster peers via `DynamicModelStageExecutor`.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `-m`, `--model` | required | Local checkpoint directory or Hugging Face model ID |
+| `--prompt` | required | Input prompt |
+| `--max-tokens` | `64` | Maximum tokens to generate |
+| `--temperature` | `0.0` | Sampling temperature (`0.0` is greedy) |
+| `--top-p` | `1.0` | Nucleus sampling threshold |
+| `--seed` | random | Optional RNG seed |
+| `--tp-size` | `1` | Tensor-parallel degree per stage (`> 1` enables hybrid JACCL-TP × PP) |
+| `--wire-dtype` | `f16` | Inter-stage activation wire dtype (`f16`, `bf16`, `f32`, etc.) |
+| `--discovery-port` | `52415` | Discovery port |
+| `--activation-port` | `52417` | Inter-stage activation TCP port |
+| `--result-port` | `52418` | Result-loopback TCP port (last rank to first rank) |
+| `--timeout` | `60` | Discovery timeout in seconds |
+| `--min-peers` | `1` | Minimum peers to wait for (excluding this machine) |
+| `--json` | `false` | Print generated text and metrics as JSON |
+
 ## pmetal cluster pipeline-bench
 
-Drive the pipeline-parallel harness end to end across the discovered peers, with a stub forward function. It verifies that activation transport and result loopback work across machines; it does not run a model.
+Drive the pipeline-parallel harness end to end across the discovered peers with a stub forward function to verify transport and loopback without loading weights (use [`pmetal cluster infer`](#pmetal-cluster-infer) for real model inference).
 
 | Option | Default | Description |
 |--------|---------|-------------|

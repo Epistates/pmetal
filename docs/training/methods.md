@@ -13,28 +13,31 @@ Low-Rank Adaptation: trains small adapter matrices instead of full weights. Para
 - **alpha** (`--lora-alpha`): Scaling factor (default: 32; the adapter output is scaled by alpha / rank)
 
 ### QLoRA
-LoRA over a packed base: the projections are stored in NF4, NVFP4, 8-bit integers (and MXFP4 via `pmetal-lora::QLoraScheme::Mxfp4` / `pmetal-trainer`) and unpacked
-inside the forward pass, and the adapters train in full precision. It is the same model LoRA trains,
-with the same architectures; the LM head, MoE routers and routed experts stay as loaded.
+LoRA over a packed base: dense linear projections and stacked routed MoE expert projections
+(`visit_experts_mut`) are packed into NF4, NVFP4, MXFP4, or 8-bit MLX affine gather-quantized
+weights; adapters train in full precision, leaving only `lm_head`, MoE routers, and already-packed
+FP8 weights as loaded.
+```bash
+pmetal train --model Qwen/Qwen3-0.6B --dataset train.jsonl --quantization nf4 --double-quant
+```
 
 ### QAT (Quantization-Aware Training)
 `--qat <scheme>` simulates quantization during the forward pass using a Straight-Through Estimator (STE) so LoRA, QLoRA, or `--full` weights adapt to the target export format (`int4`, `int4-sym`, `int8`, `nf4`, `nf4-dq`, `nvfp4`, `mxfp4`), with `--qat-delay <0..=0.95>` delaying activation until after initial warmup.
 ```bash
 pmetal train --model Qwen/Qwen3-0.6B --dataset train.jsonl --qat mxfp4 --qat-delay 0.8
 ```
-```bash
-pmetal train --model Qwen/Qwen3-0.6B --dataset train.jsonl --quantization nf4 --double-quant
-```
 
 | `--quantization` | Storage | Bits/weight | Qwen3-0.6B loss (bf16: 2.604) |
 |---|---|---|---|
 | `nf4` | NF4 codes, absmax per `--quant-block-size` (64) | 4.25, 4.13 with `--double-quant` | 2.648 |
 | `fp4` | NVFP4: E2M1, E4M3 scale per 16, FP32 scale per tensor | 4.5 | 2.660 |
+| `mxfp4` | OCP MXFP4: E2M1, E8M0 scale per 32 | 4.25 | — |
 | `int8` | 8-bit affine per `--quant-block-size` | 8.5 | 2.601 |
 
 NF4 is the QLoRA paper's data type (Dettmers et al., 2023): its levels sit at a normal distribution's
-quantiles, which is how pretrained weights are distributed. `fp4` and `int8` run MLX's fused quantized
-matmul; NF4 unpacks to the compute dtype first, since MLX has no NF4 kernel.
+quantiles, which is how pretrained weights are distributed. `fp4`, `mxfp4`, and `int8` run MLX's
+fused quantized matmul; NF4 unpacks to the compute dtype first, since MLX has no NF4 kernel.
+See [Training Overview](/training/overview/) for packed varlen SDPA and Level 1/2 compiled step ops.
 
 ### DoRA
 Weight-Decomposed LoRA: decomposes weight updates into magnitude and direction for better training stability.

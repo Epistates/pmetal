@@ -4,7 +4,7 @@ HuggingFace Hub integration for PMetal: download, verify, search, size for this 
 
 ## Overview
 
-`pmetal-models`, `pmetal-trainer`, `pmetal-merge`, `pmetal-vocoder`, `pmetal-mcp`, the `pmetal` CLI and the Python bindings resolve model references through it, so a repository id works wherever a path does. It depends on `pmetal-core` and `pmetal-gguf`, and needs no GPU or runtime.
+`pmetal-merge`, `pmetal-vocoder`, `pmetal-music`, `pmetal-serve`, `pmetal-mcp`, `pmetal-trainer` (optional `hub` feature), the `pmetal` CLI, and the Python bindings resolve model references through it, so a repository id works wherever a path does. It depends on `pmetal-core` (with `torch` enabled) and `pmetal-gguf`, and needs no GPU or runtime (`pmetal-models` does not depend on `pmetal-hub`).
 
 - **Downloads from one commit.** A revision is resolved to a commit, that commit's file list is read
   once, and exactly the files the model needs are fetched concurrently into the standard Hub cache
@@ -34,35 +34,24 @@ pmetal-hub = "0.11"
 
 ## Usage
 
-### Download a Model
+### Download a Model (With Optional Auth)
 
-The plain functions take a repository id, an optional revision and an optional token. With no
-revision, a complete cached copy is returned without contacting the Hub.
-
-```rust,no_run
-use pmetal_hub::download_model;
-
-async fn fetch() -> Result<(), Box<dyn std::error::Error>> {
-    let model_path = download_model("meta-llama/Llama-3.2-1B", None, None).await?;
-    println!("Model at: {}", model_path.display());
-    Ok(())
-}
-```
-
-### With Authentication
-
-Pass a token to reach private or gated repos; without one, `HF_TOKEN`, `HF_TOKEN_PATH` and the token
-stored by `hf auth login` are tried in that order. `SecretString` keeps it out of `Debug` output, and
-error messages are scrubbed of anything that looks like a token.
+Without a revision, a complete cached copy is returned without contacting the Hub. Pass a
+`SecretString` token for private or gated repos; otherwise `HF_TOKEN`, `HF_TOKEN_PATH`, and the
+token stored by `hf auth login` are tried in order (`SecretString` keeps tokens out of `Debug`
+output, and errors are scrubbed).
 
 ```rust,no_run
 use pmetal_core::SecretString;
 use pmetal_hub::download_model;
 
-async fn fetch_gated() -> Result<(), Box<dyn std::error::Error>> {
-    let token = SecretString::new(std::env::var("HF_TOKEN")?);
-    let model_path = download_model("meta-llama/Llama-3.2-1B", None, Some(&token)).await?;
+async fn fetch() -> Result<(), Box<dyn std::error::Error>> {
+    let model_path = download_model("meta-llama/Llama-3.2-1B", None, None).await?;
     println!("Model at: {}", model_path.display());
+
+    let token = SecretString::new(std::env::var("HF_TOKEN")?);
+    let gated = download_model("meta-llama/Llama-3.2-1B", None, Some(&token)).await?;
+    println!("Gated model at: {}", gated.display());
     Ok(())
 }
 ```
@@ -270,21 +259,22 @@ fn manage() -> Result<(), Box<dyn std::error::Error>> {
 
 | Module | Description |
 |--------|-------------|
-| `fit` | Memory and decode-speed estimates for a device |
+| `fit` | Memory and decode-speed estimates (re-exported from `pmetal_core::fit`) |
 | `local` | Discovering and inspecting locally cached and on-disk models |
 | `resolve` | `resolve_model_path`, `is_hf_id` and the `org/repo:QUANT` selector: a repository id or a local path to a directory on disk |
 | `search` | Model search, metadata, model cards, GGUF variants |
 | `select` | Which files a model needs (weight formats, GGUF quantizations, shards) |
 | `tensors` | Safetensors header summaries (`summarize_safetensors`, `SafetensorsSummary`) |
-| `torch` | Memory-mapped, restricted reading of PyTorch checkpoints; conversion to safetensors |
+| `torch` | Restricted memory-mapped PyTorch reader (re-exported from `pmetal_core::torch`) plus `convert_pytorch_dir` / `write_safetensors` |
+| `transaction` | Atomic multi-artifact staging, SHA-256 verification, commit, and backup-restoring rollback (`ArtifactTransaction`, `ArtifactEntry`, `sha256_file`) |
 | `web_search` | Private web search and SSRF-guarded page reader |
-| *(re-exported)* | Model downloads (`download_model`, `download_file`, `DownloadPlan`), dataset downloads (`download_dataset`), directory verification (`verify_model_dir`, `ModelDirReport`), local cache management (`list_cached_models`, `clear_cache`), auth (`resolve_token`), client/progress (`HubOptions`, `ProgressCallback`, `TransferProgress`), index helpers (`safetensors_index`), and publishing (`upload_model`, which creates the repo when needed) |
+| *(re-exported)* | Model downloads (`download_model`, `download_file`, `DownloadPlan`), dataset downloads (`download_dataset`), directory verification (`verify_model_dir`, `ModelDirReport`), local cache management (`list_cached_models`, `clear_cache`, `CacheLocation`, `locate_in_cache` from `pmetal_core::paths`), auth (`resolve_token`), client/progress (`HubOptions`, `ProgressCallback`, `TransferProgress`), index helpers (`safetensors_index`), and publishing (`upload_model`) |
 
 ## Feature flags
 
 | Feature | Default | Description |
 |---------|---------|-------------|
-| `testing` | no | Builders for PyTorch checkpoints, for this crate's own tests. Not part of the supported API |
+| `testing` | no | Forwards `pmetal-core/torch-testing` synthetic PyTorch checkpoint builders for tests. Not part of the supported API |
 
 ## Requirements
 

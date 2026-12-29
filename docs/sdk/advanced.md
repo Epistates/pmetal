@@ -7,34 +7,36 @@ need. Each sub-crate is also publishable on its own if you want a narrower depen
 
 ## Architecture
 
-PMetal is a Rust workspace of 24 crates, plus the desktop app (`pmetal-gui`, its own workspace):
+PMetal is a Rust workspace of **25 crates**, plus standalone workspaces `pmetal-gui` (desktop app) and `pmetal-ffi` (C99 ABI & SwiftPM `PMetalKit`):
 
 | Crate | Purpose |
 |-------|---------|
-| `pmetal` | CLI binary, TUI, inference runner, and the umbrella library |
-| `pmetal-core` | Foundation: configs, traits, types, error handling, the job specs |
-| `pmetal-core-derive` | Derive macro for the job specs |
-| `pmetal-runtime` | Tensor runtime: arrays, autodiff, native engines, optimizers, custom Metal kernels |
-| `pmetal-metal` | Metal 3/4 context, MPP kernels, ANE runtime and kernels |
-| `pmetal-cache` | KV caches, TurboQuant compression, prefix reuse, speculative-decoding state |
-| `pmetal-models` | LLM & VLM architectures, dispatcher, speculative decoders, SSD layer streaming |
-| `pmetal-lora` | LoRA/QLoRA/DoRA/rsLoRA/PiSSA/LoRA+ as a property of `Linear` (`AdaptedModel`, `DynamicLoraModel`) |
-| `pmetal-trainer` | Training loops (SFT, preference, GRPO, RLKD, MTP, DFlash, diffusion, streamed LoRA) |
-| `pmetal-data` | Dataset loading, chat templates, tokenization, image/video processing |
-| `pmetal-hub` | Hugging Face Hub integration + model fit estimation |
-| `pmetal-distill` | Knowledge distillation (losses, offline caches, TAID) |
-| `pmetal-merge` | Model merging (18 strategies) and LoRA fusing |
-| `pmetal-gguf` | GGUF reader, writer, imatrix, and KL-calibrated quantization |
-| `pmetal-distributed` | Distributed training, TB5 RDMA/JACCL, leader election, shard planning, disaggregated KV |
-| `pmetal-vocoder` | BigVGAN neural vocoder & Qwen3-TTS 12 Hz causal speech codec |
-| `pmetal-speech` | Qwen3-TTS, Qwen3-ASR, Qwen3-ForcedAligner, and speech fine-tuning |
-| `pmetal-image` | Kandinsky ImageSR 2.0, GIF/video super-resolution, and FLUX.1 diffusion primitives |
-| `pmetal-music` | ACE-Music pipeline and request validation |
-| `pmetal-video` | Wan video generation and scheduling |
-| `pmetal-serve` | OpenAI-, Anthropic-, Ollama-, and Audio-compatible server with hot-swap multi-LoRA |
-| `pmetal-supervisor` | Runs `pmetal` commands as supervised child processes (TUI, MCP server, GUI, Python) |
-| `pmetal-mcp` | MCP server for Claude Desktop and other MCP clients (via `turbomcp`) |
-| `pmetal-py` | Python bindings (maturin/PyO3) |
+| `pmetal` | CLI binary, TUI, inference runner, `distributed_stage`, and umbrella library |
+| `pmetal-core` | Foundation: configs, traits, `fit`, `capabilities`, restricted `torch` reader, job specs |
+| `pmetal-core-derive` | Derive macros for `JobSpec` and `ConfigBuilder` |
+| `pmetal-runtime` | Tensor runtime: arrays, autodiff, MLX/NAX JIT, optimizers, custom Metal kernels |
+| `pmetal-native-models` | 5 compiled fast-path native LLM engines over `InlineArray` |
+| `pmetal-metal` | Metal 3/4/4.1 context, NAX quant matmul, `Metal4CommandContext`/`MTL4CounterHeap`, ANE `SplitArgmaxHead` & f16 co-execution |
+| `pmetal-cache` | KV caches (incl. quantized/TurboQuant `FusedBatchKVCache`), paged prefix cache, spec state |
+| `pmetal-models` | 36 architectures (20 MoE-offloadable), streaming ISQ, PP/TP, speculators; no `pmetal-hub` dep |
+| `pmetal-lora` | LoRA/QLoRA (incl. MoE experts)/DoRA/rsLoRA/PiSSA/LoRA+ (`AdaptedModel`, `DynamicLoraModel`) |
+| `pmetal-trainer` | Training loops (varlen SDPA, Level 1/2 compiled steps, GRPO, RLKD, `continual_guard`, streamed LoRA) |
+| `pmetal-data` | Dataset loading (optional `datasets` feature), chat templates, tokenizers, vision/video preprocessing |
+| `pmetal-hub` | Hugging Face Hub client and atomic artifact transactions (`fit`/`torch` re-exported from `pmetal-core`) |
+| `pmetal-distill` | Knowledge distillation (losses, chunked KL/JSD/TAID, sharded mmap offline caches) |
+| `pmetal-merge` | Model merging (19 strategies), Hungarian MoE alignment, f64 LoRA fusing |
+| `pmetal-gguf` | GGUF reader, writer, NEON dequant, imatrix, and 33 quantization methods (incl. IQ1–IQ3) |
+| `pmetal-distributed` | Distributed training, TB5 RDMA/JACCL, `tensor_parallel::plan`, hybrid PP+TP, disaggregated KV |
+| `pmetal-vocoder` | BigVGAN neural vocoder, fused Metal ISTFT, & Qwen3-TTS 12 Hz codec |
+| `pmetal-speech` | Qwen3-TTS/ASR/Omni, Kokoro-82M, Whisper, Cohere Transcribe 2.0, Fish Omni, and fine-tuning |
+| `pmetal-image` | FLUX.1 T2I/img2img, Kandinsky ImageSR 2.0, and GIF/video super-resolution |
+| `pmetal-music` | ACE-Music-V1-Flash text-to-song pipeline |
+| `pmetal-video` | Wan2.1/Wan2.2 & LTX-Video generation and scheduling |
+| `pmetal-serve` | OpenAI-, Anthropic-, Ollama-, and Media-compatible HTTP/WS server, batched multi-LoRA, `/admin` |
+| `pmetal-supervisor` | Supervised `pmetal` child processes, orphan recovery, and Seatbelt sandbox |
+| `pmetal-mcp` | MCP server for Claude Desktop and other MCP clients (68 tools) |
+| `pmetal-py` | Python bindings (maturin/PyO3 `abi3` + 3.14t) |
+| `pmetal-ffi` *(standalone)* | Versioned C99 ABI & SwiftPM bridge (`PMetalKit`) |
 
 ## Model Loading
 

@@ -81,8 +81,8 @@ curl http://localhost:8080/v1/systemone \
 
 :::note
 A record's `images` are base64 strings, data URIs or, in `pmetal decide` only, file paths; its
-`videos` are lists of frames, or `{"frames": [...], "fps": N}`. Video files are not decoded. The
-backbone must be unquantized: the head reads option vectors from its LM head.
+`videos` are lists of frames, or `{"frames": [...], "fps": N}`. Video files are not decoded.
+Quantized Clef backbones are supported via on-demand row dequantization for the option vectors.
 :::
 
 ## See Also

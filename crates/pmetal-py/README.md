@@ -4,8 +4,7 @@ Fine-tuning and inference for Apple Silicon, from Python. The extension module
 wraps the same code `pmetal` the command line runs; a job you can do there, you
 can do here with the same fields, defaults and checks.
 
-- macOS 14 or later, Apple Silicon (arm64) only. Python 3.11 or later.
-- One abi3 wheel covers CPython 3.11 and later.
+- macOS 14 or later, Apple Silicon (arm64) only. CPython 3.11–3.15 (`abi3` wheel for standard GIL builds) plus a dedicated free-threaded CPython 3.14t wheel (`cp314-cp314t-macosx_14_0_arm64`, `PYTHON_GIL=0`).
 - Fully typed (`py.typed`, stubs checked with mypy and pyright in strict mode).
 - Long calls (training, generation, downloads) release the GIL, stop cleanly on
   Ctrl-C, and report failures as typed exceptions.
@@ -35,21 +34,21 @@ from pmetal import FastLanguageModel, FastVisionModel, SFTConfig, SFTTrainer
 
 `FastLanguageModel`, `FastVisionModel`, `FastModel`, `SFTTrainer`, and `GRPOTrainer` accept local paths, `list[dict]`, or Hugging Face `Dataset` objects directly.
 
-`just build-wheel` builds the wheel the way a release ships it (MLX linked
-statically, the command line and the metallib inside the package) into
-`target/wheels/`. See Building a wheel below for why the `wheel` profile and
-not `--release`.
+`just build-wheel` builds a wheel into `target/wheels/` bundling `pmetal`,
+`mlx.metallib`, and one shared relocatable `libmlx.dylib` (see
+[Building a wheel](#building-a-wheel) for release CI vs local builds and why
+the `wheel` profile is used instead of `--release`).
 
 ## The job specs
 
-Every `pmetal` subcommand has a spec class: `TrainSpec`, `GrpoSpec`,
+31 `pmetal` subcommands expose typed spec classes: `TrainSpec`, `GrpoSpec`,
 `PreferenceSpec`, `DistillSpec`, `RlkdSpec`, `EmbedTrainSpec`, `PretrainSpec`,
 `QuantizeSpec`, `ImatrixSpec`, `MergeSpec`, `FuseSpec`, `ServeSpec`, `InferSpec`, `EvalSpec`,
 `DflashSpec`, `TrainMtpSpec`, `TrainDraftSpec`, `TrainDiffusionSpec`, `DecideSpec`,
-`TokenizeSpec`, `VocodeSpec`, `SpeakSpec`, `TranscribeSpec`, `UpscaleSpec`, `TrainTtsSpec`, `TrainAsrSpec`, `PackExpertsSpec` and `BenchSpec`. They wrap the
-job specs of `pmetal-core`, which define every field, default, bound and check
-for the command line, the TUI, the GUI, the MCP server and Python alike: there
-is no second list of options here to drift.
+`TokenizeSpec`, `VocodeSpec`, `SpeakSpec`, `TranscribeSpec`, `UpscaleSpec`, `ImageSpec`,
+`ComposeSpec`, `VideoSpec`, `TrainTtsSpec`, `TrainAsrSpec`, `PackExpertsSpec`, and `BenchSpec`.
+They wrap the job specs of `pmetal-core`, which define every field, default, bound and check
+for the CLI, TUI, GUI, MCP server, and Python alike.
 
 ```python
 import pmetal
@@ -96,7 +95,7 @@ result = SFTTrainer(
 model.save_pretrained_gguf("./out/model.gguf", quantization_method="q4_k_m")
 ```
 
-Callbacks are any object with some of these methods:
+Callbacks (`ProgressCallback`, `MetricsJsonCallback`, `LoggingCallback`, or any object implementing these methods):
 
 | Method | Called |
 |---|---|
@@ -185,14 +184,23 @@ not cut at a log line's limit). You can also invoke the bundled CLI via
 # System capabilities (Apple Silicon chip, Metal 4 / NAX / ANE, unified memory)
 info = pmetal.system_info()
 
-model = pmetal.Model.load("Qwen/Qwen3-0.6B")  # lives on its own thread; share it freely
+model = pmetal.Model.load(
+    "Qwen/Qwen3-0.6B",
+    kv_quant=None,
+    isq=None,
+    lora=None,
+    prefix_cache=True,
+)  # lives on its own thread; supports `with` and `.close()`
 model.generate("The capital of France is", max_tokens=16, temperature=0.0)
-for piece in model.stream("Once upon a time", max_tokens=64):  # TextStream iterator
+for piece in model.stream("Once upon a time", max_tokens=64):  # sync or `async for` via `astream`
     print(piece, end="", flush=True)
+
+# `model.architecture` returns a `ModelArchitecture` enum (36 architectures incl. DeepSeekV4, KimiLinear, Mistral4)
+# `ExternalBuffer` exposes zero-copy unified-memory views via PEP 3118 (`memoryview`) and DLPack (`__dlpack__`).
 
 pmetal.infer("Qwen/Qwen3-0.6B", "What is 2+2?", chat=True, no_thinking=True)  # InferSpec fields
 res = pmetal.infer_with_metrics("Qwen/Qwen3-0.6B", "What is 2+2?", chat=True)  # InferResult
-gen = pmetal.DFlashGenerator("Qwen/Qwen3-4B", "z-lab/Qwen3-4B-DFlash-b16")
+gen = pmetal.DFlashGenerator("Qwen/Qwen3-4B", "z-lab/Qwen3-4B-DFlash-b16")  # also supports `with` / `.close()`
 tokens, metrics = gen.generate(prompt_ids, max_new_tokens=128, temperature=0.7, seed=1)
 ```
 
@@ -207,10 +215,11 @@ layers to keep in memory. Choose one of these options per call. For models
 with offloaded experts, `expert_prefetch="off"` disables prefetch for that
 request only.
 
-To quantize a resident model at load time, pass `isq="q4"` to
-`pmetal.infer` or `pmetal.infer_with_metrics`. This selects the dynamic GPU
-engine. In-situ quantization is incompatible with layer streaming, FP8
-and LoRA.
+To quantize a resident model at load time, pass `isq="q4"` to `pmetal.infer`,
+`pmetal.infer_with_metrics`, `Model.load`, or `FastLanguageModel.from_pretrained`.
+This selects the dynamic GPU engine; ISQ is incompatible with layer streaming,
+FP8, and LoRA. `Model.load` also accepts `kv_quant`, `kv_k_bits`, `kv_v_bits`,
+`kv_group_size`, `lora`, and `prefix_cache`.
 
 ## Chat templates
 
@@ -244,10 +253,10 @@ pmetal.estimate_fit(path, context_length=8192, kv_cache_bits=8)
 
 Everything pmetal raises is a `pmetal.PMetalError`: `ConfigError` (a
 `ValueError`), `SerializationError` (a `ValueError`), `SpecValidationError`, `HubError`, `ModelLoadError`,
-`UnsupportedArchitectureError` (a `ModelLoadError`), `TokenizerError`, `TrainingError`, `RewardError` (a `TrainingError`), `QuantizationError`, `BackendError`,
-`OutOfMemoryError` (a `MemoryError`), `CancelledError`, and `JobError`
-(`JobFailedError`, `CliNotFoundError`). I/O failures are the matching `OSError`
-subclass. A Rust panic is `pyo3_runtime.PanicException`, not a crash.
+`UnsupportedArchitectureError` (a `ModelLoadError`), `UnsupportedOperationError` (a `NotImplementedError`),
+`TokenizerError`, `TrainingError`, `RewardError` (a `TrainingError`), `QuantizationError`, `BackendError`,
+`OutOfMemoryError` (a `MemoryError`), `IoError` (an `OSError`), `CancelledError`, and `JobError`
+(`JobFailedError`, `CliNotFoundError`). A Rust panic is `pyo3_runtime.PanicException`, not a crash.
 
 ## Threads
 
@@ -276,20 +285,19 @@ tests that check a panic is an exception; it is never in a published wheel.
 ### Building a wheel
 
 ```bash
-just build-wheel       # what CI runs; the wheel lands in target/wheels
+just build-wheel              # abi3 wheel (CPython 3.11–3.15) into target/wheels/
+just build-wheel python3.14t  # free-threaded CPython 3.14t wheel (GIL off)
 ```
 
-or, by hand, `PMETAL_MLX_STATIC=1 MACOSX_DEPLOYMENT_TARGET=14.0 maturin build`.
+Do not pass `--release` to maturin: it overrides the `wheel` profile in `pyproject.toml`
+(`release` optimizations with `panic = "unwind"`) with the workspace's abort-on-panic
+`release` profile (`import pmetal` warns, and `pmetal.UNWINDS_ON_PANIC` reports which you have).
 
-Do not pass `--release` to maturin, here or to `maturin develop`: it overrides
-the `wheel` profile in `pyproject.toml` with the workspace's `release` one, which
-aborts the interpreter on a Rust panic instead of raising `PanicException`
-(`import pmetal` warns, and `pmetal.UNWINDS_ON_PANIC` says which you have). The
-`wheel` profile is release optimization with `panic = "unwind"`. MLX is linked
-statically (`PMETAL_MLX_STATIC=1`) so the wheel runs where it was not built, the
-deployment target gives the wheel its `macosx_14_0` tag, and the `mlx.metallib`
-built with that MLX sits beside the CLI in `py_src/pmetal/_bin/`. Both the
-extension and the bundled CLI use that copy.
+- **Local builds (`just build-wheel`)**: sets `PMETAL_MLX_RELOCATABLE=1` and `no-embed-metallib`,
+  bundling **one shared relocatable `py_src/pmetal/_bin/libmlx.dylib`** (`@rpath/libmlx.dylib`)
+  shared by the extension module and bundled `pmetal` CLI alongside `mlx.metallib`.
+- **Release CI builds**: set `PMETAL_WHEEL_CLI_DIR` to the extracted signed release CLI tarball,
+  reusing its `libmlx.dylib` when present or linking statically (`PMETAL_MLX_STATIC=1`) when absent.
 
 ## License
 

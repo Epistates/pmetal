@@ -1,15 +1,19 @@
 # Speech Models
 
-PMetal speaks text with Qwen3-TTS and transcribes speech with Qwen3-ASR and Cohere Transcribe 2.0, natively on the GPU. All run from the command line ([`pmetal speak`](/cli/speak/), [`pmetal transcribe`](/cli/transcribe/)), from `pmetal serve` on OpenAI's `/v1/audio/speech` and `/v1/audio/transcriptions` routes (see [Text to speech](/cli/serve/#text-to-speech) and [Speech to text](/cli/serve/#speech-to-text)), from the terminal UI, the desktop app, the MCP server and Python, and from the Rust SDK (`pmetal-speech`).
+PMetal runs **Qwen3-TTS**, **Kokoro-82M**, **Qwen3-ASR** (with **Qwen3-ForcedAligner**), **OpenAI Whisper**, **Cohere Transcribe 2.0**, **Fish Audio Realtime1-Mini-Thinker**, and **Qwen3-Omni** natively on Apple Silicon via [`pmetal speak`](/cli/speak/), [`pmetal transcribe`](/cli/transcribe/), [`pmetal serve`](/cli/serve/#text-to-speech) (`/v1/audio/speech`, `/v1/audio/transcriptions`), the TUI, desktop app, MCP server, Python, and `pmetal-speech`.
 
 | Model | Releases | What it does |
 |-------|----------|--------------|
 | Qwen3-TTS CustomVoice | `Qwen3-TTS-12Hz-1.7B-CustomVoice`, `-0.6B-CustomVoice` | speaks in its named speakers; the 1.7B model also takes a delivery instruction |
 | Qwen3-TTS VoiceDesign | `Qwen3-TTS-12Hz-1.7B-VoiceDesign` | speaks in a voice described in plain words |
 | Qwen3-TTS Base | `Qwen3-TTS-12Hz-1.7B-Base`, `-0.6B-Base` | clones a voice from a few seconds of a recording |
+| Kokoro-82M | `hexgrad/Kokoro-82M` (`KokoroTts`) | native StyleTTS2 + iSTFTNet TTS with named voice packs (also available via `--epichord`) |
 | Qwen3-ASR | `Qwen3-ASR-1.7B`, `Qwen3-ASR-0.6B` | transcribes 30 languages and tells which is spoken |
 | Qwen3-ForcedAligner | `Qwen3-ForcedAligner-0.6B` | times each word of a transcript |
-| Cohere Transcribe 2.0 | `CohereLabs/cohere-transcribe-2.0`, `cohere-transcribe-2.0-nano` (`cohere_asr_v2`) | FastConformer + Transformer decoder; transcribes 14 languages with verbatim/clean mode and built-in word alignment heads |
+| OpenAI Whisper | `WhisperAsr` | native safetensors + `tokenizer.json` (`tokenizers 1.0`), 30 s windowing, DTW word timestamps |
+| Cohere Transcribe 2.0 | `CohereLabs/cohere-transcribe-2.0`, `cohere-transcribe-2.0-nano` (`cohere_asr_v2`) | FastConformer + Transformer decoder; 14 languages, verbatim/clean mode, built-in alignment heads |
+| Fish Audio Realtime1-Mini-Thinker | `fish_omni`, `fish_qwen3_omni` (`FishOmniThinker`) | causal audio encoder + Qwen3.5 hybrid GDN/MoE thinker + tool calls |
+| Qwen3-Omni / Qwen2.5-Omni | `qwen3_omni_moe`, `qwen2_5_omni`, `qwen2_audio` (`Qwen3OmniPipeline`) | `LogMel` + `AudioEncoder` + `Qwen3_5VisionModel` DeepStack + 3D audio M-RoPE Thinker + dense/MoE `OmniTalker` + `Code2WavBackend` *(synthetic-fixture aligned pending local weights)* |
 
 The releases load from the Hub or a local directory, in their own precision or as MLX-quantized checkpoints, which run packed (`mlx-community/Qwen3-ASR-1.7B-8bit`).
 

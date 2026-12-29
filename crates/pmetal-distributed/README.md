@@ -13,9 +13,9 @@ and a local UltraFusion planner that wires same-process stage links over
 in-memory channels instead of TCP.
 
 `pmetal-trainer` uses it to synchronise data-parallel gradients (with
-compression) and the `pmetal` CLI for the `cluster` subcommands, including the
-pipeline benchmark. It depends on
-`pmetal-runtime` only for the `mlx-collectives` feature family.
+compression) and the `pmetal` CLI for `cluster` subcommands including
+`cluster infer`. It requires `pmetal-core` and depends on `pmetal-runtime`
+only for the `mlx-collectives` feature family.
 
 ## Security
 
@@ -63,8 +63,8 @@ member.
             └─────────┬─────────┘        └───────────────┘
                       ▼
             ┌───────────────────┐
-            │ transport         │  Noise handshake, AEAD frames,
-            │ (TCP, encrypted)  │  poison-on-failure
+            │ transport         │  Noise handshake, parallel AEAD,
+            │ (TCP, encrypted)  │  epoch recovery + quarantine
             └───────────────────┘
 ```
 
@@ -200,6 +200,13 @@ println!("RDMA ready={}, interfaces={:?}", caps.is_ready(), caps.rdma_interfaces
 
 Error feedback keeps `transmitted + owed = fed in` for every method.
 
+## Cluster Inference (PP, TP & Hybrid)
+
+- **Pipeline-parallel & hybrid JACCL-TP (`pipeline`)**: `HybridJacclPpOrchestrator` (`HybridJacclPpConfig::from_shard_plan`, `run_prompt`, `run_prompt_streaming`, `run_worker_loop`), `PipelineGenerationLoop::generate_first_shard_with`, `PipelineSamplingConfig`, `StreamMultiplexer`, and `DtypeTag::Uint32` token transport back `pmetal cluster infer`.
+- **Tensor-parallel shard plans (`tensor_parallel::plan::build_plan`)**: covers standard GQA/MHA + SwiGLU FFN, Qwen3Next GDN, DeepSeek V2/V3/V3.2, **DeepSeek-V4/V4.1** (mHC + MLA/shared-KV-MQA + MoE), **Kimi-Linear/K3** (`plan_kda` + MLA + MoE), **Mistral 4** (MLA/GQA + MoE), Llama 4, Qwen, and GPT-OSS MoE.
+- **GPU-resident collectives (`mlx-collectives`)**: `DistributedBackend::{all_reduce_array, reduce_scatter_array, all_gather_array}` run zero-copy on JACCL/Ring (with host fallback), paired with `HeartbeatMonitorHandle`.
+- **Transport hardening**: parallelized rayon AEAD frame sealing/opening, transient backoff recovery with epoch envelopes (`link_recovery`), and optional Ed25519 `PeerId` binding (`DistributedConfig::with_identity` / `with_peer_ids`).
+
 ## Feature flags
 
 None is on by default: the TCP ring, discovery, compression, pipeline inference
@@ -226,9 +233,11 @@ environment (`MLX_RANK`, `MLX_HOSTFILE`, ...); the TCP ring does not need it.
 | `discovery_port` | 52415 | mDNS discovery port |
 | `min_peers` | 1 | Minimum peers before ring formation |
 | `peer_timeout` | 60s | Discovery timeout |
-| `profile` | `None` | Optional `NodeProfile` advertised during discovery |
+| `profile` | `NodeProfile::default()` | `NodeProfile` advertised during discovery |
 | `secret` | `None` | Cluster secret override (`None` resolves `PMETAL_CLUSTER_SECRET` / `~/.pmetal/cluster_secret` unless `allow_plaintext` is set) |
 | `allow_plaintext` | `false` | Unauthenticated links, for tests only |
+| `identity` | `None` | Optional Ed25519 `NodeIdentity` verified during TCP ring handshake |
+| `peer_ids` | `None` | Optional expected `Vec<PeerId>` binding per rank |
 
 ### `DistributedConfig` (`config`)
 
@@ -241,6 +250,8 @@ environment (`MLX_RANK`, `MLX_HOSTFILE`, ...); the TCP ring does not need it.
 | `max_retries` | 50 | Connection attempts, across all of a peer's addresses |
 | `secret` | `None` | Cluster secret override (`None` resolves `PMETAL_CLUSTER_SECRET` / `~/.pmetal/cluster_secret` unless `allow_plaintext` is set) |
 | `allow_plaintext` | `false` | Unauthenticated links, for tests only |
+| `identity` | `None` | Optional Ed25519 `NodeIdentity` verified during TCP ring handshake |
+| `peer_ids` | `None` | Optional expected `Vec<PeerId>` binding per rank |
 
 ## Modules
 
@@ -249,7 +260,11 @@ environment (`MLX_RANK`, `MLX_HOSTFILE`, ...); the TCP ring does not need it.
 | `auto` | Auto-discovery backend with mDNS |
 | `ring` | Ring backend for manual configuration |
 | `collective` | The ring algorithms: all-reduce, reduce-scatter, all-gather, broadcast, barrier |
-| `transport` | Authenticated, encrypted TCP links |
+| `transport` | Authenticated, parallel-AEAD encrypted TCP links |
+| `link_recovery` | `LinkEpoch`, `EpochEnvelope`, `RecoveryPolicy`, `FlapQuarantine`, `PeerHealthTracker`, `PeerRevalidator` |
+| `mcdma` | Thunderbolt 5 N-link MCDMA bonding (`libmcdma.dylib`, 1–8 `rdma_en*` links, Noise `NNpsk0`, `StripedChunkScheduler`) |
+| `heterogeneous` | `plan_heterogeneous_pipeline`, `PeerMemorySpec`, `ModelMemorySpec` for unequal-RAM clusters |
+| `peer` | Opaque `PeerId` and `Multiaddr` wrappers decoupled from `libp2p` |
 | `secret` | The cluster secret |
 | `discovery` | libp2p peer discovery service |
 | `compression` | Gradient compression with error feedback |
@@ -260,11 +275,11 @@ environment (`MLX_RANK`, `MLX_HOSTFILE`, ...); the TCP ring does not need it.
 | `metrics` | Observability counters and gauges |
 | `fabric` | What kind of link joins two peers (Thunderbolt bridge, Ethernet, Wi-Fi) and its score |
 | `apportion` | Splitting indivisible items (layers, experts) over nodes in proportion to weights |
-| `pipeline`, `pipeline_harness`, `activation_transport`, `activation_codec` | Pipeline-parallel inference: stage runtime, the activations passed between stages, their codec |
+| `pipeline`, `pipeline_harness`, `activation_transport`, `activation_codec` | Pipeline-parallel & hybrid JACCL-TP inference (`HybridJacclPpOrchestrator`, `StreamMultiplexer`, `DtypeTag::Uint32`) |
 | `ultrafusion` | Planning a dual-die Mac as a local multi-stage pipeline over in-memory channels |
 | `expert_shard` | The one expert-to-rank mapping that expert and tensor parallelism share |
 | `cluster_runtime` | The short-lived discovery session behind the `pmetal cluster` subcommands |
-| `disaggregated` | Disaggregated prefill/decode KV-cache streaming (`DisaggregatedPrefillServer`, `DisaggregatedDecodeClient`, `KvWireCodec`) |
+| `disaggregated` | Disaggregated prefill/decode KV streaming (`DisaggregatedPrefillServer`, `DisaggregatedDecodeClient`, `KvWireCodec`, `quantize_symmetric_i8`, `SparseWarmupChunk`, `RecurrentStateChunk`) |
 | `election` | Leader election, membership events, and sleep/wake hold |
 | `rdma` | Local Thunderbolt RDMA capability probing, clique discovery, and JACCL mesh construction |
 | `shard_plan` | Cluster sharding planner and placement preview |

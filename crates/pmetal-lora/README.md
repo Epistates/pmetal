@@ -12,12 +12,12 @@ This crate provides Low-Rank Adaptation (LoRA) and Quantized LoRA (QLoRA) traini
 
 - **LoRA, rsLoRA and DoRA**: configurable rank, alpha and target modules; the default adapts every linear layer (attention and MLP)
 - **Initializations**: standard, PiSSA, OLoRA and LoftQ, each tested against its paper's definition
-- **Routed experts**: one adapter per expert on Qwen3-MoE, Qwen3Next (Qwen 3.5 / 3.6 MoE), DeepSeek and Nemotron-H
-- **QLoRA**: base weights packed to NF4, NVFP4, MXFP4 or 8-bit integers, adapters in full precision; a checkpoint already packed (NVIDIA ModelOpt NVFP4 or FP8) trains with no dense copy of its base
+- **Routed experts**: one adapter per expert (rank `r / top_k`) on MoE architectures exposing `visit_experts_mut` (Qwen3-MoE, Qwen3Next, DeepSeek, Nemotron-H, MiniCPM5-MoE, MiniMax-M3, Step-5, Kimi-Linear, Mistral 4, and `moe_common` families), persisting effective per-expert `alpha_pattern` into `adapter_config.json`
+- **QLoRA**: packs dense linear projections and stacked routed MoE expert projections (`visit_experts_mut`) into NF4, NVFP4, MXFP4, or 8-bit MLX affine gather-quantized weights; already-packed ModelOpt NVFP4/FP8 weights train with no dense copy
 - **QAT (Quantization-Aware Training)**: STE fake quantization during training (`QatConfig`, `attach_qat_to_model`, `detach_qat_from_model`, `set_model_qat_enabled`) with optional warmup delay
-- **Any architecture the dispatcher loads**, encoders included (the embedding trainer takes an adapted BERT-family model)
-- **PEFT layout**: adapters are written and read as `adapter_config.json` and `adapter_model.safetensors`, in both directions
-- **Packed sequences**: `forward_with_positions` takes explicit positions, so documents packed into one row stay apart
+- **Nearly every dispatched architecture** (encoders included; `Lfm2` and `MuseGlimmer` are inference-only with `supports_lora: false`)
+- **PEFT layout**: full round-trip `adapter_config.json` + `adapter_model.safetensors`, including `rank_pattern`, `alpha_pattern`, `modules_to_save`, `bias`, and `compute_dtype` via `AdapterOptions` / `AdapterHandle`
+- **Packed sequences & varlen SDPA**: `forward_with_positions` keeps packed documents separate, and `TrainableModel::supports_varlen_packed_sdpa` (delegated through `AdaptedModel` to `DynamicModel`) omits $O(T^2)$ dense block-diagonal masks via `with_packed_cu_seqlens`
 - **Merge and unmerge** of the adapter into the base weights
 
 ## Installation
@@ -143,24 +143,19 @@ fn infer(model_dir: &str, input_ids: &Array) -> Result<Array, Box<dyn std::error
 ```
 
 Adapters are saved and read in the layout `peft` uses: `PeftModel.from_pretrained(base, "output")`
-loads one trained here, and one `peft` wrote loads here (a plain, rsLoRA or DoRA LoRA with one
-rank and alpha; per-module ranks and `modules_to_save` are refused rather than loaded wrong).
-Adapters from earlier releases (`lora_weights.safetensors`) still load.
+loads one trained here, and `peft_spec_from_json`, `AdapterHandle::from_dir`, and
+`AdaptedModel::attach_with_options` / `attach_quantized_with_options` load PEFT adapters including
+`rank_pattern`, `alpha_pattern`, `modules_to_save`, `bias` (`none`/`all`/`lora_only`), and
+`compute_dtype` (only the legacy uniform helper `lora_config_from_peft` refuses per-module maps).
+Earlier `lora_weights.safetensors` files still load.
 
 ## Architecture Support
 
-`DynamicLoraModel` wraps an `AdaptedModel`: the same `DynamicModel` the inference path loads, with
-adapters attached to its projections. Every architecture `DynamicModel` loads can be LoRA-trained
-this way, so a fine-tune trains exactly the forward pass `pmetal infer` and `pmetal serve` run.
-
-QLoRA is the same model with its projections packed first (`quantize_base`), so it covers the same
-architectures. The LM head, MoE routers and routed experts stay as loaded. A checkpoint that is
-already packed (NVIDIA ModelOpt NVFP4 or FP8) keeps its projections packed on load, and an adapter
-on one is QLoRA with no dense copy of the base.
-
-The default adapts every linear layer (attention and MLP), and the routed experts of Qwen3-MoE,
-Qwen3Next (Qwen 3.5 / 3.6 MoE), DeepSeek and Nemotron-H with one adapter per expert at rank
-`r / top_k`. MoE routers and the LM head are left alone.
+`DynamicLoraModel` wraps an `AdaptedModel` around `DynamicModel`, so fine-tuning trains the same
+forward pass `pmetal infer` and `pmetal serve` run (`Lfm2` and `MuseGlimmer` are inference-only).
+`quantize_base` packs both dense projections and stacked routed MoE experts (`visit_experts_mut`)
+into MLX affine gather-quantized weights (4-bit for `nf4`/`fp4`/`mxfp4`, 8-bit for `int8`), leaving
+only `lm_head`, MoE routers, non-divisible widths, and already-packed FP8/ModelOpt weights as loaded.
 
 ## Configuration
 
@@ -169,19 +164,22 @@ Qwen3Next (Qwen 3.5 / 3.6 MoE), DeepSeek and Nemotron-H with one adapter per exp
 | `r` | LoRA rank | 16 |
 | `alpha` | Scaling factor | 32.0 |
 | `dropout` | Dropout rate | 0.0 |
-| `target_modules` | Projections to adapt, by name or full module name; empty (or `all-linear`) adapts every linear layer but the LM head | empty |
+| `target_modules` | Projections to adapt; empty (or `all-linear`) adapts every linear layer and supported routed experts except `lm_head` and MoE routers | empty |
 | `use_rslora` | Scale by `alpha / sqrt(r)` | false |
-| `use_dora` | Weight-decomposed LoRA (dense projections) | false |
+| `use_dora` | Weight-decomposed LoRA (dense projections; `dora_row_norms`, `dora_scale_factor`, `DORA_EPS`) | false |
 | `init_lora_weights` | `true` (A random, B zero), `pissa`, `olora`, `loftq` | `true` |
+| `bias` | `none`, `all`, or `lora_only` | `none` |
+| `loraplus_lr_ratio` | Optional LoRA+ learning-rate multiplier on matrix `B` | none |
+| `tune_vision`, `tune_projector`, `tune_language` | VLM component LoRA scope toggles | `true` |
 
 ## Modules
 
 | Module | Description |
 |--------|-------------|
-| `adapted` | `AdaptedModel`: LoRA adapters attached to a `DynamicModel` |
-| `peft` | The PEFT adapter layout: `adapter_config.json`, tensor names, `lora_config_from_peft` |
+| `adapted` | `AdaptedModel` (`attach_with_options`, `attach_quantized_with_options`, `into_inner`, `supports_varlen_packed_sdpa`) |
+| `peft` | PEFT layout: `adapter_config.json`, `peft_spec_from_json`, `lora_config_from_peft`, `parse_lora_tensor_name`, `resolve_peft_param_key` |
 | `qat` | Quantization-Aware Training (`QatConfig`, `QatReport`, `attach_qat_to_model`, `detach_qat_from_model`, `set_model_qat_enabled`) |
-| *(re-exported)* | `DynamicLoraModel`, `FullFineTune`, `TrainableModel`, `LoraError`, `QLoraConfig`, `QLoraScheme`, `PackedBase`, `NF4_CODEBOOK`, `quantize_base`, `QatConfig`, `QatReport`, `QuantScheme`, `Nf4QuantScheme`, `Nvfp4QuantScheme`, `Mxfp4QuantScheme`, `AffineQuantScheme`, `CodebookQuantScheme`, `Int4SymmetricScheme`, `QatState`, `builtin_quant_scheme` |
+| *(re-exported)* | `DynamicLoraModel`, `FullFineTune`, `TrainableModel`, `AdapterOptions`, `AdapterHandle`, `LoraSide`, `LoraError`, `QLoraConfig`, `QLoraScheme`, `PackedBase`, `NF4_CODEBOOK`, `quantize_base`, `QatConfig`, `QatReport`, `QuantScheme`, `Nf4QuantScheme`, `Nvfp4QuantScheme`, `Mxfp4QuantScheme`, `AffineQuantScheme`, `CodebookQuantScheme`, `Int4SymmetricScheme`, `QatState`, `builtin_quant_scheme` |
 
 ## Feature flags
 

@@ -53,11 +53,11 @@ You can also derive `LoraConfig` and `TrainingConfig` directly from a validated 
 
 When you need custom dataloading, custom loss schedules, or direct access to model parameters between epochs, compose `DynamicLoraModel` (`pmetal-lora`) and `TrainingLoop` (`pmetal-trainer`). See [Advanced SDK Usage](/sdk/advanced/) and [`crates/pmetal/examples/finetune_manual.rs`](https://github.com/Epistates/pmetal/blob/main/crates/pmetal/examples/finetune_manual.rs) for the complete walkthrough.
 
-Key adapter capabilities in `pmetal-lora`:
-- **Unified architecture coverage**: `DynamicLoraModel::from_pretrained` attaches adapters directly to `DynamicModel`'s `Linear` layers (including per-expert LoRA on Qwen3-MoE, Qwen3Next, DeepSeek, and Nemotron-H).
-- **QLoRA**: Pack base weights on-GPU (`NF4`, `FP4`, `Mxfp4`, `Int8`, or native `NVFP4`/`FP8` checkpoints kept packed).
-- **Initialization methods**: Standard Kaiming/zero, `PiSSA`, `OLoRA`, and `LoftQ` (`LoraInit`).
-- **PEFT interoperability**: `orchestrator::save_adapter` writes standard `adapter_model.safetensors` + `adapter_config.json`.
+Key adapter & loop capabilities in `pmetal-lora` / `pmetal-trainer`:
+- **Unified architecture coverage**: `DynamicLoraModel::from_pretrained` attaches adapters directly to `DynamicModel`'s `Linear` layers and routed experts on `visit_experts_mut` MoE families (`Lfm2` and `MuseGlimmer` are inference-only), with VLM selective toggles (`LoraConfig { tune_vision, tune_projector, tune_language }`).
+- **QLoRA & QAT**: Pack dense projections and stacked routed MoE experts on-GPU (`NF4`, `FP4`, `Mxfp4`, `Int8`; native `NVFP4`/`FP8` stay packed), plus STE fake quantization via `pmetal_lora::qat`.
+- **Varlen packed SDPA & compiled steps**: `TrainableModel::supports_varlen_packed_sdpa` (delegated through `AdaptedModel` -> `DynamicModel`) enables mask-free packed SDPA; `TrainingLoop` runs Level 1 `CompiledStepOps` by default and optional Level 2 fixed-shape fusion via `TrainingLoopConfig::compile_step`.
+- **Initialization & PEFT interop**: Standard, `PiSSA`, `OLoRA`, and `LoftQ` (`LoraInit`); `AdapterOptions` supports `rank_pattern`, `alpha_pattern`, `modules_to_save`, `bias`, and `compute_dtype`; `orchestrator::save_adapter` writes standard PEFT directories.
 
 ## 3. Reinforcement Learning (`GrpoConfig` / `run_grpo_job`)
 

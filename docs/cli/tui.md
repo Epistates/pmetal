@@ -1,6 +1,6 @@
 # pmetal tui
 
-Launch the terminal control center: 34 tabs covering all 28 job specs for monitoring, configuring and running jobs, and chatting with a model.
+Launch the terminal control center: 37 tabs covering 31 of the 39 job specs in `pmetal-core` for monitoring, configuring and running jobs, and chatting with a model.
 
 ## Usage
 
@@ -44,19 +44,22 @@ Listed in tab order, which is also the `Alt+N` order. The tab bar scrolls when t
 | **TrainTTS** | Fine-tune a Qwen3-TTS Base model on one speaker into a CustomVoice model |
 | **TrainASR** | Fine-tune a Qwen3-ASR model on recordings and transcripts |
 | **Monitor** | Live loss curves, learning-rate schedule, throughput and timing of a running or recorded training run (`pmetal dashboard` opens here) |
-| **Inference** | Chat with generation settings in a sidebar (sampling, KV cache, thinking, backend, ANE weights, MTP, repetition guard); settings left alone are not passed to the CLI |
+| **Inference** | Chat over a persistent warm `pmetal serve` backend with generation settings in a sidebar (sampling, KV cache, thinking, backend, ANE weights, MTP, repetition guard); settings left alone are not passed to the CLI |
 | **DFlash** | Block-diffusion speculative decoding |
 | **Decide** | Typed decisions from a Clef decision model |
 | **Serve** | OpenAI-, Anthropic-, Ollama-, and Audio-compatible server with multi-LoRA and cluster diagnostics; shows active routes once reachable and warns before binding a non-loopback address |
-| **Speak** | Text-to-speech synthesis with Qwen3-TTS |
-| **Transcribe** | Speech-to-text transcription and word alignment with Qwen3-ASR |
+| **Speak** | Text-to-speech synthesis with Qwen3-TTS or Kokoro-82M |
+| **Transcribe** | Speech-to-text transcription and word alignment with Qwen3-ASR, Cohere Transcribe 2.0, or Whisper |
+| **Image** | Image generation and editing with FLUX.1 |
 | **Upscale** | Image, GIF, and video super-resolution with Kandinsky ImageSR 2.0 |
+| **Compose** | Text-to-song music synthesis with ACE-Music-V1-Flash |
+| **Video** | Text-to-video and image-to-video generation with Wan2.2 / Wan2.1 / LTX-Video |
 | **Vocode** | Mel-to-waveform synthesis with BigVGAN |
 | **Fuse** | Fold a LoRA adapter into its base model's weights |
 | **Quantize** | GGUF and MLX quantization with optional KL calibration and imatrix |
 | **IMatrix** | Measure an importance matrix on calibration data |
 | **PackExp** | Pack MoE routed experts for SSD-offloaded inference |
-| **Merge** | Model merging across all 16 CLI strategies or a YAML `--config` recipe |
+| **Merge** | Model merging across all 17 CLI strategies or a YAML `--config` recipe |
 | **Bench** | Training and inference benchmarks, and the workload mode |
 | **Eval** | Perplexity and benchmark task (`gsm8k`, `mmlu`, `arc_challenge`, `hellaswag`, `ifeval-lite`, `custom`) evaluation |
 | **Modelfile** | Modelfile generation for Ollama |

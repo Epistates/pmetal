@@ -24,7 +24,7 @@ Shows:
 - **Device tier** (Base/Pro/Max/Ultra)
 - **GPU core count**
 - **ANE core count** and availability
-- **NAX support** (M5 and later)
+- **NAX and Metal 4 / 4.1 readiness** (M5 / Apple10 and later, including MLX 0.33 NAX JIT alignment)
 - **Memory bandwidth** (GB/s, with measured-vs-fallback source)
 - **Metal features** (dynamic caching, mesh shaders)
 - **UltraFusion topology** (Ultra chips)

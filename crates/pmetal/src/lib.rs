@@ -9,7 +9,7 @@
 //! [dependencies]
 //! pmetal = "0.11"
 //! pmetal = { version = "0.11", features = ["full"] }  # all library sub-crates
-//! # Slim library dependency without CLI, TUI, or libp2p:
+//! # Slim library dependency without the CLI binary:
 //! pmetal = { version = "0.11", default-features = false, features = ["hub", "data", "models"] }
 //! ```
 //!
@@ -20,35 +20,38 @@
 //! | `cli` | `pmetal` | yes | CLI binary and CLI-only dependencies |
 //! | `dashboard` | `pmetal-supervisor` | no | TUI control center (enables `cli` and `supervisor`) |
 //! | `supervisor` | `pmetal-supervisor` | no | Supervised `pmetal` subprocess runner and macOS Seatbelt sandbox |
-//! | `core` | `pmetal-core` | yes* | Foundation types, configs, traits, job specs |
-//! | `gguf` | `pmetal-gguf` | yes* | GGUF format reader, writer, quantization |
-//! | `metal` | `pmetal-metal` | yes* | Metal 3/4 GPU kernels & context |
-//! | `hub` | `pmetal-hub` | yes* | HuggingFace Hub integration + model fit estimation |
-//! | `runtime` | `pmetal-runtime` | yes* | Tensor runtime: arrays, ops, native engines |
-//! | `cache` | `pmetal-cache` | yes* | KV caches, prefix reuse, speculative-decoding state |
-//! | `models` | `pmetal-models` | yes* | LLM & VLM architectures, dispatcher, layer streaming |
+//! | `core` | `pmetal-core` | yes* | Foundation types, configs, traits, job specs, fit, restricted PyTorch reader |
+//! | `gguf` | `pmetal-gguf` | yes* | GGUF format reader, writer, 33 quantization methods (incl. IQ1–IQ3) |
+//! | `metal` | `pmetal-metal` | yes* | Metal 3/4/4.1 GPU kernels, NAX ops, and counter heaps |
+//! | `hub` | `pmetal-hub` | yes* | HuggingFace Hub client (re-exports `fit` and `torch` from `pmetal-core`) |
+//! | `runtime` | `pmetal-runtime` | yes* | Tensor runtime: arrays, ops, MLX/NAX JIT, custom Metal kernels |
+//! | `cache` | `pmetal-cache` | yes* | KV caches (incl. quantized/TurboQuant fused batch), prefix reuse, spec state |
+//! | `models` | `pmetal-models` + `pmetal-native-models` | yes* | 36 LLM/VLM/omni architectures, dispatcher, streaming ISQ, native engines |
 //! | `lora` | `pmetal-lora` | yes | LoRA/QLoRA/DoRA/rsLoRA/PiSSA/LoRA+ adaptation |
 //! | `trainer` | `pmetal-trainer` | yes | Training loops (enables `data` + `distill`) |
-//! | `ane` | `pmetal-metal` | yes | Apple Neural Engine integration |
+//! | `ane` | `pmetal-metal` | yes | Apple Neural Engine integration (`pmetal-metal/ane` + `pmetal-core/ane`) |
 //! | `data` | `pmetal-data` | yes* | Dataset loading, chat templates, tokenization |
-//! | `distill` | `pmetal-distill` | yes* | Knowledge distillation |
-//! | `merge` | `pmetal-merge` | yes | Model merging & LoRA fusing |
+//! | `distill` | `pmetal-distill` | yes* | Knowledge distillation (incl. TAID and chunked losses) |
+//! | `merge` | `pmetal-merge` | yes | Model merging (19 strategies) & LoRA fusing |
 //! | `vocoder` | `pmetal-vocoder` | no | BigVGAN neural vocoder & Qwen3-TTS codec |
-//! | `speech` | `pmetal-speech` | no | Qwen3-TTS, Qwen3-ASR, forced aligner, speech fine-tuning |
-//! | `image` | `pmetal-image` | no | Kandinsky ImageSR 2.0 super-resolution & 2D VAE |
-//! | `music` | `pmetal-music` | no | ACE-Music-V1-Flash text-to-song generation |
-//! | `video` | `pmetal-video` | no | Wan2.2 / Wan2.1 video generation (`pmetal video`) |
-//! | `distributed` | `pmetal-distributed` | no | Distributed training, TB5 RDMA/JACCL, cluster planning |
-//! | `native-only` | `pmetal-runtime` | no | Minimal bridge-native inference without `cache` or `models` |
-//! | `serve` | `pmetal-serve` | no | OpenAI, Anthropic, Ollama & Audio HTTP server |
-//! | `mcp` | `pmetal-mcp` | no | Model Context Protocol server (via `turbomcp`) |
+//! | `speech` | `pmetal-speech` | no | Qwen3-TTS/ASR/ForcedAligner, Kokoro-82M, Whisper, Cohere Transcribe 2.0, Fish/Qwen3-Omni |
+//! | `image` | `pmetal-image` | no | FLUX.1 T2I/img2img (`pmetal image`) & Kandinsky ImageSR 2.0 super-resolution (`pmetal upscale`) |
+//! | `music` | `pmetal-music` | no | ACE-Music-V1-Flash text-to-song generation (`pmetal compose`) |
+//! | `video` | `pmetal-video` | no | Wan2.2/Wan2.1 & LTX-Video generation (`pmetal video`) |
+//! | `distributed` | `pmetal-distributed` | no | Distributed training, `tensor-parallel`, TB5 RDMA/JACCL, hybrid PP+TP cluster inference |
+//! | `native-only` | `pmetal-runtime` + `pmetal-native-models` | no | Compiled native engines without `pmetal-cache` or `pmetal-models` |
+//! | `serve` | `pmetal-serve` | no | OpenAI, Anthropic, Ollama & Audio/Media HTTP server |
+//! | `mcp` | `pmetal-mcp` | no | Model Context Protocol server (`pmetal mcp`, 68 tools) |
+//! | `product` | `full` + UI/server | no | Complete release build (`full`, `dashboard`, `serve`, `mcp`) |
+//! | `experimental-plugins` | `cli` + `pmetal-runtime` | no | Native C-ABI plugin scaffolding (`pmetal plugin`) |
+//! | `no-embed-metallib` | — | no | Skip gzip-embedding `mlx.metallib` inside `pmetal` (shared-MLX wheels) |
 //! | `japanese-word-timings` | `pmetal-speech` | no | Embeds UniDic dictionary (~190 MB) for Japanese word timings |
 //! | `korean-word-timings` | `pmetal-speech` | no | Embeds mecab-ko-dic (~80 MB) for Korean word timings |
-//! | `full` | (all) | no | All core/ML library sub-crates (excludes `cli`, `dashboard`, `supervisor`, `serve`, `mcp`, `native-only`, `japanese-word-timings`, `korean-word-timings`) |
+//! | `full` | (all) | no | All core/ML library sub-crates (excludes `cli`, `dashboard`, `supervisor`, `serve`, `mcp`, `native-only`, `experimental-plugins`, `no-embed-metallib`, `japanese-word-timings`, `korean-word-timings`) |
 //!
-//! Entries marked `yes*` arrive transitively through the default feature set.
-//! Library consumers who do not want the CLI binary, TUI, or `libp2p` in their
-//! dependency tree should set `default-features = false` and opt in to the
+//! Entries marked `yes*` arrive transitively through the default feature set
+//! (`cli`, `trainer`, `lora`, `merge`, `ane`). Library consumers who do not
+//! want the CLI binary should set `default-features = false` and opt in to the
 //! specific modules they need (or depend on individual `pmetal-*` crates).
 //!
 //! ## Direct SDK Usage

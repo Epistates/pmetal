@@ -5,8 +5,8 @@ inference runtimes. Implements the GGUF specification (versions 1 to 3) and the 
 
 It is plain Rust with no GPU or runtime dependency. `pmetal-models` loads GGUF checkpoints through
 it, `pmetal-data` builds a tokenizer from the one a file carries, `pmetal-hub` verifies GGUF
-downloads and writes the `config.json` they lack, and the `pmetal` CLI writes quantized models
-with it.
+downloads and writes the `config.json` they lack, `pmetal-image` and `pmetal-trainer` read quantized
+weights through it, and the `pmetal` CLI writes quantized models with it.
 
 ## Features
 
@@ -16,9 +16,14 @@ with it.
   (`name-00001-of-00003.gguf`), and serves tensor bytes as slices of the mapping.
 - **Dequantization**: every tensor type a file can carry (F32/F16/BF16, the integer types,
   Q4_0 to Q8_1, Q2_K to Q8_K, IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_NL/XS, TQ1_0/TQ2_0, MXFP4,
-  NVFP4, Q1_0), bit-exact against the reference decoder and parallel over blocks.
-- **Quantization**: the legacy and K-quant formats, IQ4_NL/IQ4_XS, the ternary, 1-bit and 4-bit
-  float formats, with optional per-channel importance (an imatrix) steering the scale search.
+  NVFP4, Q1_0), bit-exact against the reference decoder, parallel over blocks, with AArch64 NEON
+  SIMD fast paths (`neon` on `aarch64`).
+- **Quantization**: the legacy, K-quant, **IQ1–IQ3** (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`,
+  `IQ2_S`, `IQ3_XXS`, `IQ3_S` via split-table grid search), IQ4_NL/IQ4_XS, ternary, 1-bit, and
+  4-bit float formats, all supporting optional per-channel importance (`imatrix`) weighting.
+- **Calibration & path resolution**: `dynamic::KlCalibrationConfig::with_iq_candidates()`,
+  `LogitKldMetrics` / `compute_logit_kld_metrics`, and `resolve_gguf_path` (single or split GGUF
+  sets, skipping `._*` and `mmproj*` sidecars).
 - **Writing**: `GgufBuilder` for small files, `GgufStreamWriter` / `GgufFileWriter` to stream a
   multi-gigabyte model tensor by tensor, atomically.
 - **Importance matrices**: `imatrix::IMatrix` reads and writes both formats (the GGUF imatrix
@@ -204,16 +209,15 @@ assert_eq!(arch.max_position_embeddings, Some(4096));
 
 ## Tensor types
 
-All types decode. "Encode" lists what `quantize::quantize_tensor` writes; the rest are read-only
-(a quantizer for the IQ1/IQ2/IQ3 grid formats needs the reference's grid-neighbour search).
+All standard types decode. `quantize::quantize_tensor` encodes every float, legacy, K-quant,
+IQ1–IQ4, ternary, 1-bit, and 4-bit float format listed below (with `imatrix` weighting).
 
 | Family | Types | Bits/weight | Encode |
 |--------|-------|-------------|--------|
 | Float / integer | F32, F16, BF16, F64, I8..I64 | 8 to 64 | F32, F16, BF16 |
 | Legacy | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1 | 4.5 to 9 | all |
 | K-quants | Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K | 2.6 to 9.1 | all |
-| IQ | IQ4_NL, IQ4_XS | 4.5, 4.25 | both |
-| IQ | IQ1_S, IQ1_M, IQ2_XXS/XS/S, IQ3_XXS/S | 1.6 to 3.4 | no |
+| IQ | IQ1_S, IQ1_M, IQ2_XXS/XS/S, IQ3_XXS/S, IQ4_NL, IQ4_XS | 1.6 to 4.5 | all |
 | Ternary / 1-bit | TQ1_0, TQ2_0, Q1_0 | 1.1 to 2.1 | all |
 | 4-bit float | MXFP4, NVFP4 | 4.25, 4.5 | both |
 
@@ -225,14 +229,14 @@ decoded.
 | Module | Description |
 |--------|-------------|
 | `reader` | GGUF header parsing and validation (`GgufContent`) |
-| `dequant` | Tensor dequantization |
-| `quantize` | Quantization, importance weighting, row-length fallbacks |
-| `dynamic` | Per-tensor type selection and bit-budget allocation |
+| `dequant`, `neon` | Tensor dequantization and AArch64 NEON SIMD block fast paths |
+| `quantize`, `iq_encode` | Quantization (incl. IQ1–IQ3 split-table grid encoders), importance weighting, row-length fallbacks |
+| `dynamic` | Per-tensor type selection, bit-budget allocation, and KL calibration (`KlCalibrationConfig::with_iq_candidates`) |
 | `imatrix` | Importance matrix: read and write, legacy `.dat` and GGUF |
 | `k_quants`, `iq_quants` | Block formats |
 | `tokenizer` | Tokenizer metadata extraction |
 | `config` | `GgufArchConfig`: architecture parameters, RoPE scaling and per-layer facts, as a typed value or a `config.json` |
-| *(re-exported)* | `GgufModel` (memory-mapped model, split sets), `first_shard_path`, `GgufContent`, `GgufReadError`, `GgufVersion`, `MAX_*` format limits, `types::*` (`GgmlType`, `MetadataValue`, `MetadataValueType`, `TensorInfo`, `TensorSizeError`, `FileType`, `keys`), and GGUF writers (`GgufBuilder`, `GgufFileWriter`, `GgufStreamWriter`) |
+| *(re-exported)* | `GgufModel`, `first_shard_path`, `resolve_gguf_path`, `GgufPathResolution`, `LogitKldMetrics`, `compute_logit_kld_metrics`, `GgufContent`, `GgufReadError`, `GgufVersion`, `MAX_*` format limits, `types::*` (`GgmlType`, `MetadataValue`, `MetadataValueType`, `TensorInfo`, `TensorSizeError`, `FileType`, `keys`), and GGUF writers (`GgufBuilder`, `GgufFileWriter`, `GgufStreamWriter`) |
 
 ## Feature flags
 

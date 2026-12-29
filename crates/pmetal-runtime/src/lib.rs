@@ -4,11 +4,11 @@
 //! stack-allocated handle with no per-op heap allocation, over MLX's lazy
 //! graph today, reached through `extern "C"` calls into this crate's C++.
 //! On it sit compiled graphs ([`CompiledFn`]), autodiff
-//! ([`value_and_grad`](inline_array::value_and_grad)), the native inference
-//! engines, the decode sampler, optimizers, the TurboQuant KV cache and
-//! pmetal's own Metal kernels. MLX is an implementation detail behind this
-//! API, kept where it is the best choice and replaced by our own kernels where
-//! they are faster or more correct.
+//! ([`value_and_grad`](inline_array::value_and_grad)), the decode sampler,
+//! optimizers, the TurboQuant KV cache and pmetal's own Metal kernels (the 5
+//! compiled native LLM engines live in `pmetal-native-models`). MLX is an
+//! implementation detail behind this API, kept where it is the best choice and
+//! replaced by our own kernels where they are faster or more correct.
 //!
 //! The [`compat`] module builds the model-facing API on top of it (`Array`,
 //! `Dtype`, `Module`, `ModuleParameters`, optimizers, layers, etc.), so model

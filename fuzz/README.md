@@ -9,13 +9,16 @@ This standalone Cargo workspace hosts `cargo-fuzz` (libFuzzer) harnesses for PMe
 | `gguf_reader` | `pmetal-gguf` | Untrusted GGUF header, metadata KV, and tensor info parsing (`GgufContent::read`) |
 | `gguf_dequant` | `pmetal-gguf` | Block dequantization across GGUF quantization types |
 | `gguf_quantize` | `pmetal-gguf` | Block quantization / round-trip handling on arbitrary float inputs |
-| `torch_pickle` | `pmetal-hub` | Restricted PyTorch `.pt`/`.bin` pickle unpickler and in-memory ZIP/ZIP64 container parser (`StoredZip::parse`) |
+| `torch_pickle` | `pmetal-core` | Restricted PyTorch `.pt`/`.bin` pickle unpickler and in-memory ZIP/ZIP64 container parser (`pmetal-core/src/torch/zip.rs`; re-exported via `pmetal-hub::torch`) |
 | `safetensors_header` | `safetensors` | Raw safetensors metadata header parsing |
 | `safetensors_index` | `pmetal-core` | Sharded `model.safetensors.index.json` parsing, traversal guard (`is_safe_relative_path`), dtype table, and round-trip serialization |
 | `jinja_chat` | `pmetal-data` | Jinja chat templates with `tools`, `enable_thinking`, `add_generation_prompt`, and fuel/output-byte DoS bounds (`MAX_RENDER_OUTPUT_BYTES`) |
 | `serve_stream` | `pmetal-serve` | JSON payload/SSE `data:` framing, `StopFilter` chunk-boundary matching, and `ToolFormat`/`ToolScanner` streaming state machine |
 | `distributed_wire` | `pmetal-distributed` | `EpochEnvelope` wire header decoding, `LinkEpoch` staleness checks, and `frame_bytes`/`unframe_bytes` round-trips |
-| `tokenizer_parse` | `pmetal-data` | `Tokenizer::from_bytes` + bounded encode/decode and GGUF-embedded SentencePiece/BPE reconstruction (`gguf_tokenizer::build_tokenizer`) |
+| `tokenizer_parse` | `pmetal-data`, `pmetal-gguf` | `Tokenizer::from_bytes` + bounded encode/decode and GGUF-embedded SentencePiece/BPE reconstruction (`GgufContent::read` -> `gguf_tokenizer::build_tokenizer`) |
+
+Linux-compatible harnesses (`torch_pickle`, `serve_stream`, `distributed_wire`) include pure-`std`
+source modules via `#[path = ...]` so they fuzz on `ubuntu-latest` without MLX, Metal, or `libp2p`.
 
 ## Prerequisites
 
@@ -26,25 +29,25 @@ cargo install --locked cargo-fuzz
 
 ## Running
 
-Run all targets via `just` (default 90 seconds per target, mirroring `.github/workflows/fuzz.yml`):
+Run all 10 targets via `just` (default 90 seconds per target):
 
 ```sh
 just fuzz
 just fuzz 120
 ```
 
-Or run an individual target directly from the repository root:
+Or run any single target from the table above:
 
 ```sh
-cargo +nightly fuzz run gguf_reader -- -max_total_time=120
-cargo +nightly fuzz run torch_pickle -- -max_total_time=90
-cargo +nightly fuzz run safetensors_index -- -max_total_time=90
-cargo +nightly fuzz run jinja_chat -- -max_total_time=90
-cargo +nightly fuzz run serve_stream -- -max_total_time=90
-cargo +nightly fuzz run distributed_wire -- -max_total_time=90
-cargo +nightly fuzz run tokenizer_parse -- -max_total_time=90
+cargo +nightly fuzz run <target> -- -max_total_time=90
 ```
 
 ## CI & Nightly Campaign
 
-`.github/workflows/fuzz.yml` runs on pushes, pull requests (15 s/target), manual `workflow_dispatch`, and a nightly scheduled 30-minute campaign (180 s x 10 targets) with cached `fuzz/corpus/` persistence.
+`.github/workflows/fuzz.yml` runs all 10 targets with cached `fuzz/corpus/` persistence (and 7-day
+`fuzz-crash-artifacts` upload on failure):
+
+- `pull_request`: 15 s/target
+- `push` to `main`: 30 s/target
+- `workflow_dispatch`: configurable `duration` (default 90 s/target)
+- Nightly `schedule` (`23 3 * * *` UTC): 180 s × 10 targets (30 min)
