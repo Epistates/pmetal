@@ -209,6 +209,11 @@ report = pmetal.upload_model("./output/fused", "me/my-model")  # returns UploadR
 interop without host copies. `Job` supports `async with pmetal.start(spec) as job:` and
 `await job.wait_async()`. Free-threaded CPython 3.14t wheels declare `gil_used = false`.
 
+PMetal wheels bundle a private `@rpath/libpmetal_mlx.dylib` so importing both upstream `mlx`
+(`libmlx.dylib`) and `pmetal` in one process never collides in `dyld`. Because the two runtimes
+still maintain separate MLX Metal buffer caches against macOS's wired memory limit, call
+`mx.clear_cache()` (or configure cache limits) when exchanging large tensors across both.
+
 ## Tokenizer
 
 ```python

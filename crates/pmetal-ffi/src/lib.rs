@@ -38,7 +38,7 @@ use pmetal_models::generation::{GenerationConfig, StopReason};
 use pmetal_models::model_thread::ModelThread;
 
 pub const PMETAL_ABI_VERSION_MAJOR: u32 = 0;
-pub const PMETAL_ABI_VERSION_MINOR: u32 = 1;
+pub const PMETAL_ABI_VERSION_MINOR: u32 = 2;
 pub const PMETAL_ABI_VERSION_PATCH: u32 = 0;
 pub const PMETAL_ABI_VERSION: u32 =
     (PMETAL_ABI_VERSION_MAJOR << 16) | (PMETAL_ABI_VERSION_MINOR << 8) | PMETAL_ABI_VERSION_PATCH;
@@ -353,6 +353,42 @@ pub extern "C" fn pmetal_generate_options_init(options: *mut PMetalGenerateOptio
     unsafe {
         options.write(default_generate_options());
     }
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_set_metallib_path(
+    metallib_path_utf8: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> PMetalStatus {
+    run_ffi(err_buf, err_cap, || {
+        let raw_path = read_c_str(metallib_path_utf8, "metallib_path_utf8")?;
+        if raw_path.trim().is_empty() {
+            return Err((
+                PMetalStatus::InvalidArg,
+                "metallib_path_utf8 must not be empty".into(),
+            ));
+        }
+        let path = Path::new(&raw_path);
+        if !path.is_file() {
+            return Err((
+                PMetalStatus::NotFound,
+                format!("metallib file does not exist: {}", path.display()),
+            ));
+        }
+        #[cfg(feature = "native")]
+        {
+            pmetal_runtime::inline_array::validate_metallib(path).map_err(|e| {
+                (
+                    PMetalStatus::InvalidArg,
+                    format!("invalid metallib {}: {e}", path.display()),
+                )
+            })?;
+            pmetal_runtime::inline_array::set_metallib_path(&raw_path);
+        }
+        Ok(())
+    })
 }
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -904,6 +940,36 @@ mod tests {
 
         pmetal_engine_free(eng);
         pmetal_engine_free(eng);
+    }
+
+    #[test]
+    fn set_metallib_path_validates_inputs() {
+        let mut err = [0 as c_char; 256];
+        assert_eq!(
+            pmetal_set_metallib_path(ptr::null(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::InvalidArg
+        );
+        let empty = CString::new("").unwrap();
+        assert_eq!(
+            pmetal_set_metallib_path(empty.as_ptr(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::InvalidArg
+        );
+        let missing = CString::new("/nonexistent/pmetal/mlx.metallib").unwrap();
+        assert_eq!(
+            pmetal_set_metallib_path(missing.as_ptr(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::NotFound
+        );
+        let header =
+            CString::new(concat!(env!("CARGO_MANIFEST_DIR"), "/include/pmetal.h")).unwrap();
+        let expected = if cfg!(feature = "native") {
+            PMetalStatus::InvalidArg
+        } else {
+            PMetalStatus::Ok
+        };
+        assert_eq!(
+            pmetal_set_metallib_path(header.as_ptr(), err.as_mut_ptr(), err.len()),
+            expected
+        );
     }
 
     #[cfg(feature = "native")]

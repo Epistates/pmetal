@@ -84,6 +84,7 @@ test-training-output/
 **/node_modules
 **/.svelte-kit
 crates/pmetal-gui/build/
+crates/pmetal-ffi/build/
 # CLI sidecar + metallib staged into the Tauri bundle at release time
 crates/pmetal-gui/src-tauri/binaries/
 .mcp.json

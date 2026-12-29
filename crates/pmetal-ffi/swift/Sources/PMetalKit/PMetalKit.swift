@@ -117,6 +117,31 @@ public final class PMetalEngine: @unchecked Sendable {
         pmetal_abi_version()
     }
 
+    /// Explicitly sets the path to MLX's matching `mlx.metallib` before creating an engine.
+    public static func setMetallibPath(_ path: String) throws {
+        var errBuf = [CChar](repeating: 0, count: 1024)
+        let status = path.withCString { cPath in
+            pmetal_set_metallib_path(cPath, &errBuf, errBuf.count)
+        }
+        guard status == PMETAL_OK else {
+            throw PMetalError(code: status, message: decodeCString(errBuf))
+        }
+    }
+
+    /// Locates `<resourceName>.metallib` inside `bundle` and configures MLX to load it.
+    public static func configureMetallib(
+        in bundle: Bundle = .main,
+        resourceName: String = "mlx"
+    ) throws {
+        guard let url = bundle.url(forResource: resourceName, withExtension: "metallib") else {
+            throw PMetalError(
+                code: PMETAL_ERR_NOT_FOUND,
+                message: "Missing \(resourceName).metallib in bundle \(bundle.bundlePath)"
+            )
+        }
+        try setMetallibPath(url.path)
+    }
+
     public init(modelPath: String) throws {
         var rawHandle: OpaquePointer?
         var errBuf = [CChar](repeating: 0, count: 1024)

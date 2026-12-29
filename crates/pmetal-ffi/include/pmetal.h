@@ -21,7 +21,7 @@ extern "C" {
 #endif
 
 #define PMETAL_ABI_VERSION_MAJOR 0u
-#define PMETAL_ABI_VERSION_MINOR 1u
+#define PMETAL_ABI_VERSION_MINOR 2u
 #define PMETAL_ABI_VERSION_PATCH 0u
 
 #define PMETAL_PACK_ABI_VERSION(major, minor, patch) \
@@ -112,6 +112,18 @@ size_t pmetal_last_error(char *buf, size_t cap);
 
 /* Initializes default generation options with struct_size populated. */
 void pmetal_generate_options_init(pmetal_generate_options_t *options);
+
+/*
+ * Configures the path to MLX's matching `mlx.metallib` before creating the
+ * first native engine (for example from a Swift/macOS app bundle resource).
+ * Returns PMETAL_ERR_INVALID_ARG for NULL, empty, invalid UTF-8, or corrupt
+ * metallib files, and PMETAL_ERR_NOT_FOUND when the path does not exist.
+ */
+pmetal_status_t pmetal_set_metallib_path(
+    const char *metallib_path_utf8,
+    char *err_buf,
+    size_t err_cap
+);
 
 /*
  * Loads a model directory into an opaque PMetalEngine handle.

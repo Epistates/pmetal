@@ -12,12 +12,17 @@ static int32_t on_token_noop(const char *token_utf8, size_t token_len, void *use
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    (void)argc;
     uint32_t abi = pmetal_abi_version();
     assert(abi == PMETAL_ABI_VERSION);
     assert(strcmp(pmetal_status_str(PMETAL_OK), "ok") == 0);
 
     char err[256];
+    assert(pmetal_set_metallib_path(NULL, err, sizeof(err)) == PMETAL_ERR_INVALID_ARG);
+    assert(pmetal_set_metallib_path("/nonexistent/pmetal/mlx.metallib", err, sizeof(err)) == PMETAL_ERR_NOT_FOUND);
+    assert(pmetal_set_metallib_path(argv[0], err, sizeof(err)) == PMETAL_OK);
+
     PMetalEngine *engine = NULL;
     pmetal_status_t st = pmetal_engine_create("/nonexistent/pmetal/model", &engine, err, sizeof(err));
     assert(st == PMETAL_ERR_NOT_FOUND);

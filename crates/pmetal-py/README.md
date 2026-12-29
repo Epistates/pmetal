@@ -35,7 +35,7 @@ from pmetal import FastLanguageModel, FastVisionModel, SFTConfig, SFTTrainer
 `FastLanguageModel`, `FastVisionModel`, `FastModel`, `SFTTrainer`, and `GRPOTrainer` accept local paths, `list[dict]`, or Hugging Face `Dataset` objects directly.
 
 `just build-wheel` builds a wheel into `target/wheels/` bundling `pmetal`,
-`mlx.metallib`, and one shared relocatable `libmlx.dylib` (see
+`mlx.metallib`, and one shared relocatable `libpmetal_mlx.dylib` (see
 [Building a wheel](#building-a-wheel) for release CI vs local builds and why
 the `wheel` profile is used instead of `--release`).
 
@@ -293,11 +293,18 @@ Do not pass `--release` to maturin: it overrides the `wheel` profile in `pyproje
 (`release` optimizations with `panic = "unwind"`) with the workspace's abort-on-panic
 `release` profile (`import pmetal` warns, and `pmetal.UNWINDS_ON_PANIC` reports which you have).
 
-- **Local builds (`just build-wheel`)**: sets `PMETAL_MLX_RELOCATABLE=1` and `no-embed-metallib`,
-  bundling **one shared relocatable `py_src/pmetal/_bin/libmlx.dylib`** (`@rpath/libmlx.dylib`)
-  shared by the extension module and bundled `pmetal` CLI alongside `mlx.metallib`.
-- **Release CI builds**: set `PMETAL_WHEEL_CLI_DIR` to the extracted signed release CLI tarball,
-  reusing its `libmlx.dylib` when present or linking statically (`PMETAL_MLX_STATIC=1`) when absent.
+- **Local and release CI builds (`just build-wheel`)**: sets `PMETAL_MLX_RELOCATABLE=1` and
+  `no-embed-metallib`, bundling **one shared relocatable `py_src/pmetal/_bin/libpmetal_mlx.dylib`**
+  (`@rpath/libpmetal_mlx.dylib`) shared by the extension module and bundled `pmetal` CLI alongside
+  `mlx.metallib`. Using a private dylib name avoids `dyld` collisions if upstream `mlx`
+  (`libmlx.dylib`) is imported in the same Python process.
+- **Code signing**: release CI signs every Mach-O inside each `.whl` inside-out and refreshes
+  PEP 427 `RECORD` digests via `scripts/sign_wheel.py` (never touching non-Mach-O `mlx.metallib`).
+- **Dual-MLX memory note**: importing both upstream `mlx` and `pmetal` in one process runs two
+  independent MLX Metal buffer caches against macOS's wired memory limit; clear/cap the unused
+  cache (`mx.clear_cache()`) when exchanging large tensors via `ExternalBuffer`.
+- **Static override**: setting `PMETAL_WHEEL_CLI_DIR` to an extracted static release CLI tarball
+  reuses that tarball's `pmetal` and `mlx.metallib` (and `libpmetal_mlx.dylib` if present).
 
 ## License
 

@@ -185,7 +185,7 @@ AOT `mlx.metallib` stays Metal 3.1 / macOS 14 compatible. Environment variables:
 
 - `PMETAL_MLX_PREFIX`: caches finished MLX builds (one slot per revision, CMake recipe, and feature set)
 - `PMETAL_MLX_STATIC=0`: link MLX as a shared library (faster incremental test linking)
-- `PMETAL_MLX_RELOCATABLE=1`: build a relocatable `@rpath/libmlx.dylib` (used by shared-MLX Python wheels)
+- `PMETAL_MLX_RELOCATABLE=1`: build a relocatable `@rpath/libpmetal_mlx.dylib` (used by shared-MLX Python wheels and desktop `.app` bundles to avoid colliding with upstream `libmlx.dylib`)
 - `PMETAL_MLX_LIB_DIR`: link a pre-built MLX directory instead
 - `PMETAL_METALLIB_PATH`: override which `mlx.metallib` loads first
 

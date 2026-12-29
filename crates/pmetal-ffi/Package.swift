@@ -1,5 +1,42 @@
 // swift-tools-version: 5.10
+import Foundation
 import PackageDescription
+
+let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+let xcframeworkPath = packageDir.appendingPathComponent("build/PMetal.xcframework").path
+let hasXCFramework = FileManager.default.fileExists(atPath: xcframeworkPath)
+
+var packageTargets: [Target] = [
+    .target(
+        name: "PMetalKit",
+        dependencies: [hasXCFramework ? "PMetalFFI" : "CPMetal"],
+        path: "swift/Sources/PMetalKit",
+        linkerSettings: [
+            .linkedFramework("Metal"),
+            .linkedFramework("Foundation"),
+            .linkedFramework("Accelerate"),
+            .linkedLibrary("c++"),
+        ]
+    ),
+]
+
+if hasXCFramework {
+    packageTargets.insert(
+        .binaryTarget(
+            name: "PMetalFFI",
+            path: "build/PMetal.xcframework"
+        ),
+        at: 0
+    )
+} else {
+    packageTargets.insert(
+        .systemLibrary(
+            name: "CPMetal",
+            path: "include"
+        ),
+        at: 0
+    )
+}
 
 let package = Package(
     name: "PMetalKit",
@@ -12,21 +49,5 @@ let package = Package(
             targets: ["PMetalKit"]
         ),
     ],
-    targets: [
-        .systemLibrary(
-            name: "CPMetal",
-            path: "include"
-        ),
-        .target(
-            name: "PMetalKit",
-            dependencies: ["CPMetal"],
-            path: "swift/Sources/PMetalKit",
-            linkerSettings: [
-                .linkedFramework("Metal"),
-                .linkedFramework("Foundation"),
-                .linkedFramework("Accelerate"),
-                .linkedLibrary("c++"),
-            ]
-        ),
-    ]
+    targets: packageTargets
 )

@@ -74,11 +74,15 @@ fn extract_embedded_metallib(_sha256: &str) -> Option<PathBuf> {
 fn ensure_metallib() {
     use pmetal_runtime::metallib;
 
-    let colocated: Vec<PathBuf> = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("mlx.metallib")))
-        .into_iter()
-        .collect();
+    let mut colocated: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        colocated.push(dir.join("mlx.metallib"));
+        if let Some(contents) = dir.parent() {
+            colocated.push(contents.join("Resources").join("mlx.metallib"));
+        }
+    }
     let sha256 = EMBEDDED_METALLIB_SHA256.or(metallib::BUILT_SHA256);
     let found = metallib::locate(sha256, &colocated, |path, e| {
         tracing::warn!(path = %path.display(), "skipping unusable mlx.metallib: {e}");

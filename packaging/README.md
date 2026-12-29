@@ -19,8 +19,8 @@ Release packaging assets for distributing the `pmetal` CLI on macOS (Apple Silic
   sh packaging/smoke.sh dist/pmetal-v0.11.0-aarch64-apple-darwin.tar.gz
   ```
 
-- `smoke-wheel.py` checks the installed extension, bundled CLI, library selection, versions and dynamic dependencies with an empty home. Run `<venv>/bin/python -I packaging/smoke-wheel.py` after installing the wheel in a fresh environment. Pass the extracted CLI directory as an argument to compare both packaged files byte for byte.
-- `sh packaging/smoke-app.sh PMetal.app cli-artifact` relocates the app to a temporary path containing spaces. It checks the arm64 sidecar UUID and Metal library against the extracted release, inspects all three executables for external dependencies and runs `--check-bundle` with an empty home and no window.
+- `smoke-wheel.py` checks the installed extension, bundled CLI, `libpmetal_mlx.dylib` rpath/install name, library selection, versions and dynamic dependencies with an empty home. Run `<venv>/bin/python -I packaging/smoke-wheel.py` after installing the wheel in a fresh environment. Pass an extracted CLI directory as an optional argument to compare packaged files byte for byte.
+- `sh packaging/smoke-app.sh PMetal.app [cli-artifact]` relocates the app to a temporary path containing spaces. For shared-MLX bundles it verifies `Contents/Frameworks/libpmetal_mlx.dylib` (`@rpath/libpmetal_mlx.dylib`) and `Frameworks` `LC_RPATH` on `pmetal-gui` and `pmetal` (and checks Epichord links only system libs), then runs `--check-bundle` with an empty home and no window. When `cli-artifact` is provided for a static bundle, it also verifies the arm64 sidecar UUID and `mlx.metallib` against the extracted release.
 
 ## Release Checklist
 

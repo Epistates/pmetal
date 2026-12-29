@@ -126,7 +126,7 @@ cd crates/pmetal-gui && bun install && bun tauri dev
 
 ### Python
 
-PyO3 bindings, one `abi3` wheel for CPython 3.11–3.15 (plus free-threaded 3.14t) on macOS 14+ Apple Silicon, linked against a shared relocatable `libmlx.dylib` with zero-copy `ExternalBuffer` support. Commands are exposed as 31 typed spec classes (`TrainSpec`, `GrpoSpec`, `MergeSpec`, ...) with the command line's fields, defaults and checks.
+PyO3 bindings, one `abi3` wheel for CPython 3.11–3.15 (plus free-threaded 3.14t) on macOS 14+ Apple Silicon, linked against a shared relocatable `libpmetal_mlx.dylib` with zero-copy `ExternalBuffer` support. Commands are exposed as 31 typed spec classes (`TrainSpec`, `GrpoSpec`, `MergeSpec`, ...) with the command line's fields, defaults and checks.
 
 ```python
 import pmetal
@@ -396,7 +396,7 @@ The repository pins its toolchain in `rust-toolchain.toml` (rustup installs it o
 
 **Desktop app:** download the DMG from the Releases page, or `cd crates/pmetal-gui && bun install && bun tauri build`.
 
-**Python:** one `abi3` wheel for CPython 3.11–3.15 (plus free-threaded 3.14t) on macOS 14+ Apple Silicon, bundling a shared relocatable `libmlx.dylib`, `mlx.metallib`, and the `pmetal` CLI:
+**Python:** one `abi3` wheel for CPython 3.11–3.15 (plus free-threaded 3.14t) on macOS 14+ Apple Silicon, bundling a private shared relocatable `libpmetal_mlx.dylib`, `mlx.metallib`, and the `pmetal` CLI:
 
 ```bash
 pip install pmetal  # or build locally via: cd crates/pmetal-py && pip install maturin && maturin develop --profile wheel

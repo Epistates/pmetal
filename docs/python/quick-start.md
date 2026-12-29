@@ -15,7 +15,7 @@ pip install maturin
 maturin develop --profile wheel
 ```
 
-`just build-wheel` builds the `abi3` wheel (CPython 3.11–3.15) sharing one relocatable `libmlx.dylib` between the extension and bundled CLI (`just build-wheel python3.14t` builds the free-threaded CPython 3.14t wheel with `PYTHON_GIL=0`). See [Full Control](/python/full-control/) for zero-copy `ExternalBuffer` (`memoryview` / DLPack) and async streaming.
+`just build-wheel` builds the `abi3` wheel (CPython 3.11–3.15) sharing one relocatable `libpmetal_mlx.dylib` between the extension and bundled CLI (`just build-wheel python3.14t` builds the free-threaded CPython 3.14t wheel with `PYTHON_GIL=0`). See [Full Control](/python/full-control/) for zero-copy `ExternalBuffer` (`memoryview` / DLPack), dual-MLX memory notes, and async streaming.
 
 ## Fine-Tuning
 

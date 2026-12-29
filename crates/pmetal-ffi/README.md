@@ -1,6 +1,6 @@
 # pmetal-ffi
 
-Standalone, versioned C99 ABI (`0.1.0`) and SwiftPM wrapper (`PMetalKit`) for PMetal.
+Standalone, versioned C99 ABI (`0.2.0`) and SwiftPM wrapper (`PMetalKit`) for PMetal.
 
 This crate is intentionally excluded from the root Cargo workspace (like
 `crates/pmetal-gui/src-tauri` and `fuzz/`) so the root lockfile, publish order,
@@ -33,6 +33,8 @@ cargo build --manifest-path crates/pmetal-ffi/Cargo.toml --release --features na
 clang -std=c99 -O2 -I crates/pmetal-ffi/include app.c \
     crates/pmetal-ffi/target/release/libpmetal_ffi.a \
     -framework Metal -framework Foundation -framework Accelerate -lc++ -o app
+# Build PMetal.xcframework + matching mlx.metallib for SwiftPM / Xcode
+just build-xcframework
 ```
 
 ## C99 Usage
@@ -54,22 +56,29 @@ int main(void) {
     pmetal_generate_options_init(&opts);
     opts.max_tokens = 128;
 
+    char err[256];
     int32_t cancel = 0;
     pmetal_cancel_flag_store(&cancel, 0);
 
-    if (pmetal_engine_create("/path/to/model", &engine) != PMETAL_OK ||
-        pmetal_session_create(engine, &session) != PMETAL_OK) {
-        char err[256];
-        pmetal_last_error(err, sizeof(err));
+    /* Optional: point MLX at a bundled mlx.metallib before loading a model */
+    if (pmetal_set_metallib_path("/path/to/mlx.metallib", err, sizeof(err)) != PMETAL_OK) {
+        fprintf(stderr, "metallib error: %s\n", err);
+        return 1;
+    }
+
+    if (pmetal_engine_create("/path/to/model", &engine, err, sizeof(err)) != PMETAL_OK ||
+        pmetal_session_create(engine, &session, err, sizeof(err)) != PMETAL_OK) {
         fprintf(stderr, "error: %s\n", err);
         pmetal_session_free(session);
         pmetal_engine_free(engine);
         return 1;
     }
 
-    pmetal_status_t st = pmetal_session_generate(session, "Hello", &opts, on_token, NULL, &cancel);
+    pmetal_status_t st = pmetal_session_generate(
+        session, "Hello", &opts, &cancel, on_token, NULL, err, sizeof(err)
+    );
     if (st != PMETAL_OK) {
-        fprintf(stderr, "status: %s\n", pmetal_status_str(st));
+        fprintf(stderr, "status: %s (%s)\n", pmetal_status_str(st), err);
     }
     pmetal_session_free(session);
     pmetal_engine_free(engine);
@@ -79,12 +88,16 @@ int main(void) {
 
 ## SwiftPM Usage (`PMetalKit`)
 
-Link `libpmetal_ffi` (e.g., `-Lcrates/pmetal-ffi/target/release -lpmetal_ffi`) and consume
-`PMetalKit` from `crates/pmetal-ffi/Package.swift`:
+Run `just build-xcframework` to produce `crates/pmetal-ffi/build/PMetal.xcframework`
+plus its matching `mlx.metallib` (auto-detected by `Package.swift`), or link
+`libpmetal_ffi` directly (`-Lcrates/pmetal-ffi/target/release -lpmetal_ffi`):
 
 ```swift
+import Foundation
 import PMetalKit
 
+// Configure mlx.metallib from your app bundle (or pass an explicit path via setMetallibPath)
+try PMetalEngine.configureMetallib(in: .main)
 let engine = try PMetalEngine(modelPath: "/path/to/model")
 let session = try engine.makeSession()
 defer {

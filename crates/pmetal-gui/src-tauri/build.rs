@@ -41,6 +41,22 @@ fn main() {
             .app_manifest(tauri_build::AppManifest::new().commands(commands)),
     )
     .expect("failed to run the Tauri build script");
+
+    emit_relocatable_mlx_rpath();
+}
+
+/// Add `Contents/Frameworks` to the GUI executable's `LC_RPATH` when built
+/// with a shared relocatable `libpmetal_mlx.dylib`.
+fn emit_relocatable_mlx_rpath() {
+    println!("cargo:rerun-if-env-changed=PMETAL_MLX_RELOCATABLE");
+    println!("cargo:rerun-if-env-changed=PMETAL_MLX_STATIC");
+    let explicit_static = std::env::var("PMETAL_MLX_STATIC")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let relocatable = std::env::var("PMETAL_MLX_RELOCATABLE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if relocatable && !explicit_static {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
+    }
 }
 
 /// The names of the functions under `#[tauri::command]`.

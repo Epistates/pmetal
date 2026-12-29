@@ -119,15 +119,23 @@ fn set_dylib_install_name(dylib: &std::path::Path) -> bool {
     set_dylib_install_name_to(dylib, &dylib.display().to_string())
 }
 
-/// Stage a relocatable copy of `src_dylib` inside `OUT_DIR/relocatable/` with
-/// `LC_ID_DYLIB` set to `@rpath/libmlx.dylib`, leaving the cached
-/// `PMETAL_MLX_PREFIX` copy completely untouched.
+#[cfg(target_os = "macos")]
+const RELOCATABLE_MLX_LIB_NAME: &str = "pmetal_mlx";
+
+#[cfg(target_os = "macos")]
+fn relocatable_mlx_dylib_name() -> &'static str {
+    "libpmetal_mlx.dylib"
+}
+
+/// Stage a relocatable copy of `src_dylib` inside `OUT_DIR/relocatable/` as
+/// `libpmetal_mlx.dylib` with `LC_ID_DYLIB` set to `@rpath/libpmetal_mlx.dylib`,
+/// leaving the cached `PMETAL_MLX_PREFIX` copy completely untouched.
 #[cfg(target_os = "macos")]
 fn stage_relocatable_dylib(src_dylib: &Path) -> PathBuf {
     let stage_dir =
         PathBuf::from(env::var("OUT_DIR").expect("Cargo sets OUT_DIR")).join("relocatable");
     std::fs::create_dir_all(&stage_dir).expect("Failed to create OUT_DIR/relocatable");
-    let dst = stage_dir.join(mlx_dylib_name());
+    let dst = stage_dir.join(relocatable_mlx_dylib_name());
     let needs_copy = match (std::fs::metadata(src_dylib), std::fs::metadata(&dst)) {
         (Ok(sm), Ok(dm)) => sm.len() != dm.len() || sm.modified().ok() > dm.modified().ok(),
         _ => true,
@@ -142,8 +150,8 @@ fn stage_relocatable_dylib(src_dylib: &Path) -> PathBuf {
         });
     }
     assert!(
-        set_dylib_install_name_to(&dst, "@rpath/libmlx.dylib"),
-        "failed to stamp @rpath/libmlx.dylib install name on staged {}",
+        set_dylib_install_name_to(&dst, "@rpath/libpmetal_mlx.dylib"),
+        "failed to stamp @rpath/libpmetal_mlx.dylib install name on staged {}",
         dst.display()
     );
     dst
@@ -833,10 +841,11 @@ fn build_and_link() {
                 .parent()
                 .expect("staged dylib has parent dir")
                 .to_path_buf();
-            // Search only the staged dir so the linker records `@rpath/libmlx.dylib`
-            // instead of an absolute path into the cached MLX prefix.
+            // Search only the staged dir so the linker records `@rpath/libpmetal_mlx.dylib`
+            // instead of an absolute path into the cached MLX prefix or colliding with
+            // upstream `mlx-metal`'s `libmlx.dylib`.
             println!("cargo:rustc-link-search=native={}", staged_dir.display());
-            println!("cargo:rustc-link-lib=dylib=mlx");
+            println!("cargo:rustc-link-lib=dylib={RELOCATABLE_MLX_LIB_NAME}");
             emit_bridge_metadata("mlx_dylib", staged_dylib.display().to_string());
             emit_bridge_metadata("mlx_relocatable", "1");
             println!(

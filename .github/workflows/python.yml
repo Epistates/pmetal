@@ -131,7 +131,7 @@ jobs:
           uv pip install --python .venv-build/bin/python "maturin>=1.16,<2.0"
           PATH="$PWD/.venv-build/bin:$PATH" just build-wheel
 
-      # Reuses staged _bin/pmetal, mlx.metallib, libmlx.dylib, and target/wheel artifacts
+      # Reuses staged _bin/pmetal, mlx.metallib, libpmetal_mlx.dylib, and target/wheel artifacts
       # from the abi3 build; required whenever python bindings change or workflow_dispatch runs.
       - name: Build free-threaded wheel (Python 3.14t, GIL off)
         if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.python_bindings == 'true' }}
@@ -147,7 +147,7 @@ jobs:
           whl_314t=("$GITHUB_WORKSPACE"/target/wheels/*-cp314-cp314t-macosx_14_0_arm64.whl)
           ls "${whl_314t[@]}"
           whl_314t_listing=$(unzip -l "${whl_314t[0]}")
-          grep -q 'pmetal/_bin/libmlx.dylib$' <<<"$whl_314t_listing"
+          grep -q 'pmetal/_bin/libpmetal_mlx.dylib$' <<<"$whl_314t_listing"
 
       - name: Test Python field mappings and native bindings
         run: |
@@ -168,7 +168,7 @@ jobs:
           ls target/wheels
           whl_listing=$(unzip -l target/wheels/*-abi3-*.whl)
           grep -q 'pmetal/_bin/mlx.metallib$' <<<"$whl_listing"
-          grep -q 'pmetal/_bin/libmlx.dylib$' <<<"$whl_listing"
+          grep -q 'pmetal/_bin/libpmetal_mlx.dylib$' <<<"$whl_listing"
           grep -q 'pmetal/_bin/pmetal$' <<<"$whl_listing"
           grep -q 'pmetal/py.typed$' <<<"$whl_listing"
           grep -q 'pmetal/pmetal.pyi$' <<<"$whl_listing"

@@ -25,9 +25,9 @@ fn emit_deployment_target() {
     println!("cargo:rustc-link-arg=-mmacosx-version-min={min_macos}");
 }
 
-/// When linking dynamically against a relocatable `libmlx.dylib`, search
+/// When linking dynamically against a relocatable `libpmetal_mlx.dylib`, search
 /// `pmetal/_bin` relative to the extension module so both `pmetal.pmetal` and
-/// `pmetal/_bin/pmetal` share one bundled `libmlx.dylib`.
+/// `pmetal/_bin/pmetal` share one bundled `libpmetal_mlx.dylib`.
 fn emit_relocatable_rpath() {
     let explicit_static =
         env::var("PMETAL_MLX_STATIC").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));

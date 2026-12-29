@@ -106,20 +106,43 @@ lint-gui: gui-frontend
 test-gui: gui-frontend
     cargo test --profile ci --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml
 
-# Stage the CLI sidecar + metallib the release bundle expects.
+# Stage the relocatable CLI sidecar, shared libpmetal_mlx.dylib, and metallib
+# the release bundle expects.
 #
 # `bun tauri dev` and a plain `bun tauri build` do NOT need this: externalBin
-# lives in tauri.bundle.conf.json, which is only merged for release bundles.
+# and frameworks live in tauri.bundle.conf.json, merged only for release bundles.
 # Run this before `just build-gui-bundle`.
-stage-gui-sidecar: build-cli
+stage-gui-sidecar:
     #!/usr/bin/env zsh
     set -euo pipefail
     SIDECAR_DIR=crates/pmetal-gui/src-tauri/binaries
     TRIPLE=$(rustc -vV | sed -n 's/^host: //p')
     mkdir -p "$SIDECAR_DIR"
-    cp target/release/pmetal "$SIDECAR_DIR/pmetal-$TRIPLE"
-    # The metallib the CLI itself loads, checked against the one it embeds.
-    INFO=$(env -u PMETAL_METALLIB_PATH target/release/pmetal info --json)
+    env -u PMETAL_MLX_STATIC PMETAL_MLX_RELOCATABLE=1 \
+        cargo build --locked --release --target "$TRIPLE" -p pmetal --features product,no-embed-metallib
+    DYLIB_CANDIDATES=(
+        target/"$TRIPLE"/release/build/pmetal-runtime/*/out/relocatable/libpmetal_mlx.dylib(N.)
+        target/"$TRIPLE"/release/build/pmetal-runtime-*/out/relocatable/libpmetal_mlx.dylib(N.)
+    )
+    if (( ${#DYLIB_CANDIDATES[@]} > 0 )); then
+        STAGED_DYLIB=$(ls -t "${DYLIB_CANDIDATES[@]}" | head -n 1)
+    else
+        STAGED_DYLIB=""
+    fi
+    if [[ -z "$STAGED_DYLIB" || ! -f "$STAGED_DYLIB" ]]; then
+        echo "FAIL: missing staged relocatable libpmetal_mlx.dylib for GUI bundle" >&2
+        exit 1
+    fi
+    cp "$STAGED_DYLIB" "$SIDECAR_DIR/libpmetal_mlx.dylib"
+    DYLIB_ID=$(otool -D "$SIDECAR_DIR/libpmetal_mlx.dylib" | sed -n '2p')
+    if [[ "$DYLIB_ID" != "@rpath/libpmetal_mlx.dylib" ]]; then
+        echo "FAIL: expected @rpath/libpmetal_mlx.dylib install name, got $DYLIB_ID" >&2
+        exit 1
+    fi
+    cp "target/$TRIPLE/release/pmetal" "$SIDECAR_DIR/pmetal-$TRIPLE"
+    chmod +x "$SIDECAR_DIR/pmetal-$TRIPLE"
+    # Run the staged sidecar beside libpmetal_mlx.dylib to discover and verify mlx.metallib.
+    INFO=$(env -u PMETAL_METALLIB_PATH "$SIDECAR_DIR/pmetal-$TRIPLE" info --json)
     METALLIB=$(jq -r '.mlx.metallib // empty' <<<"$INFO")
     EXPECTED=$(jq -r '.mlx.metallib_sha256 // empty' <<<"$INFO")
     if [[ -z "$METALLIB" || -z "$EXPECTED" || ! -f "$METALLIB" ]]; then
@@ -127,16 +150,16 @@ stage-gui-sidecar: build-cli
         exit 1
     fi
     if [[ $(shasum -a 256 "$METALLIB" | cut -d' ' -f1) != "$EXPECTED" ]]; then
-        echo "FAIL: $METALLIB is not the mlx.metallib the CLI embeds ($EXPECTED)"
+        echo "FAIL: $METALLIB does not match the CLI's mlx.metallib digest ($EXPECTED)"
         exit 1
     fi
     cp "$METALLIB" "$SIDECAR_DIR/mlx.metallib"
     scripts/epichord/stage.sh
-    echo "Staged sidecars for $TRIPLE"
+    echo "Staged relocatable sidecars for $TRIPLE"
 
 # Build the Python wheel the way CI ships it: by default, the extension module
-# and bundled `pmetal` CLI share a single relocatable `_bin/libmlx.dylib` and
-# `_bin/mlx.metallib` (no duplicate static MLX copy). When `PMETAL_WHEEL_CLI_DIR`
+# and bundled `pmetal` CLI share a single relocatable `_bin/libpmetal_mlx.dylib`
+# and `_bin/mlx.metallib` (no duplicate static MLX copy). When `PMETAL_WHEEL_CLI_DIR`
 # points at a standalone static release CLI tarball, that exact CLI and
 # metallib are bundled instead. Output: target/wheels.
 #
@@ -152,14 +175,14 @@ build-wheel interpreter="":
     if [[ -n "{{ interpreter }}" ]]; then MATURIN_ARGS+=(--interpreter "{{ interpreter }}"); fi
     PKG=crates/pmetal-py/py_src/pmetal
     mkdir -p "$PKG/_bin"
-    rm -f "$PKG/_bin/libmlx.dylib" "$PKG/_bin/pmetal" "$PKG/_bin/mlx.metallib"
+    rm -f "$PKG/_bin/libmlx.dylib" "$PKG/_bin/libpmetal_mlx.dylib" "$PKG/_bin/pmetal" "$PKG/_bin/mlx.metallib"
     # A release ships the exact CLI from its tarball, including its signature.
-    # Standalone Python builds produce a relocatable CLI sharing one libmlx.dylib.
+    # Standalone Python builds produce a relocatable CLI sharing one libpmetal_mlx.dylib.
     if [[ -n "${PMETAL_WHEEL_CLI_DIR:-}" ]]; then
         CLI="$PMETAL_WHEEL_CLI_DIR/pmetal"
         METALLIB="$PMETAL_WHEEL_CLI_DIR/mlx.metallib"
-        if [[ -f "$PMETAL_WHEEL_CLI_DIR/libmlx.dylib" ]]; then
-            cp "$PMETAL_WHEEL_CLI_DIR/libmlx.dylib" "$PKG/_bin/libmlx.dylib"
+        if [[ -f "$PMETAL_WHEEL_CLI_DIR/libpmetal_mlx.dylib" ]]; then
+            cp "$PMETAL_WHEEL_CLI_DIR/libpmetal_mlx.dylib" "$PKG/_bin/libpmetal_mlx.dylib"
             export PMETAL_MLX_RELOCATABLE=1
             unset PMETAL_MLX_STATIC
         else
@@ -173,8 +196,8 @@ build-wheel interpreter="":
         CLI="target/$TRIPLE/wheel/pmetal"
         METALLIB=""
         DYLIB_CANDIDATES=(
-            target/"$TRIPLE"/wheel/build/pmetal-runtime/*/out/relocatable/libmlx.dylib(N.)
-            target/"$TRIPLE"/wheel/build/pmetal-runtime-*/out/relocatable/libmlx.dylib(N.)
+            target/"$TRIPLE"/wheel/build/pmetal-runtime/*/out/relocatable/libpmetal_mlx.dylib(N.)
+            target/"$TRIPLE"/wheel/build/pmetal-runtime-*/out/relocatable/libpmetal_mlx.dylib(N.)
         )
         if (( ${#DYLIB_CANDIDATES[@]} > 0 )); then
             STAGED_DYLIB=$(ls -t "${DYLIB_CANDIDATES[@]}" | head -n 1)
@@ -182,13 +205,13 @@ build-wheel interpreter="":
             STAGED_DYLIB=""
         fi
         if [[ -z "$STAGED_DYLIB" || ! -f "$STAGED_DYLIB" ]]; then
-            echo "FAIL: missing staged relocatable libmlx.dylib for wheel" >&2
+            echo "FAIL: missing staged relocatable libpmetal_mlx.dylib for wheel" >&2
             exit 1
         fi
-        cp "$STAGED_DYLIB" "$PKG/_bin/libmlx.dylib"
-        DYLIB_ID=$(otool -D "$PKG/_bin/libmlx.dylib" | sed -n '2p')
-        if [[ "$DYLIB_ID" != "@rpath/libmlx.dylib" ]]; then
-            echo "FAIL: expected @rpath/libmlx.dylib install name, got $DYLIB_ID" >&2
+        cp "$STAGED_DYLIB" "$PKG/_bin/libpmetal_mlx.dylib"
+        DYLIB_ID=$(otool -D "$PKG/_bin/libpmetal_mlx.dylib" | sed -n '2p')
+        if [[ "$DYLIB_ID" != "@rpath/libpmetal_mlx.dylib" ]]; then
+            echo "FAIL: expected @rpath/libpmetal_mlx.dylib install name, got $DYLIB_ID" >&2
             exit 1
         fi
     fi
@@ -238,9 +261,13 @@ _python-stub mode:
 test-python:
     cd crates/pmetal-py && python -m ruff check . && python -m ruff format --check . && python -m pytest tests
 
-# Build the release GUI bundle the way release CI does (sidecar included)
+# Build the release GUI bundle the way release CI does (sidecar and shared dylib included)
 build-gui-bundle: stage-gui-sidecar
-    cd crates/pmetal-gui && PMETAL_MLX_STATIC=1 bun run tauri build -c src-tauri/tauri.bundle.conf.json -- --locked
+    cd crates/pmetal-gui && env -u PMETAL_MLX_STATIC PMETAL_MLX_RELOCATABLE=1 bun run tauri build -c src-tauri/tauri.bundle.conf.json -- --locked
+
+# Build the standalone PMetal.xcframework and matching mlx.metallib for SwiftPM/Xcode
+build-xcframework:
+    scripts/build-xcframework.sh
 
 # ─── Testing ────────────────────────────────────────────────────────
 

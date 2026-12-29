@@ -5,6 +5,9 @@
     "resources": {
       "binaries/mlx.metallib": "mlx.metallib",
       "binaries/epichord/": "epichord/"
+    },
+    "macOS": {
+      "frameworks": ["binaries/libpmetal_mlx.dylib"]
     }
   }
 }

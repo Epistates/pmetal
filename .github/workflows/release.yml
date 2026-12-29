@@ -193,7 +193,6 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           BINARY="target/aarch64-apple-darwin/release/pmetal"
-          METALLIB="target/aarch64-apple-darwin/release/mlx.metallib"
           CERT_IMPORTED=false
 
           identities=$(security find-identity -v -p codesigning)
@@ -203,21 +202,18 @@ jobs:
 
           if [ "$CERT_IMPORTED" = "true" ]; then
             echo "Signing with Developer ID..."
+            # Sign only the Mach-O executable (no --deep, no xattr signing on
+            # non-Mach-O mlx.metallib — tarball integrity is sealed by SHA256SUMS).
             codesign --force --verify --verbose \
-              --timestamp --options runtime \
-              --sign "$APPLE_DEVELOPER_ID" \
-              "$METALLIB"
-            codesign --deep --force --verify --verbose \
               --timestamp --options runtime \
               --sign "$APPLE_DEVELOPER_ID" \
               "$BINARY"
 
-            codesign -v "$BINARY"
-            codesign -v "$METALLIB"
+            codesign --verify --strict "$BINARY"
 
             echo "Notarizing with Apple..."
             mkdir -p notarize_staging
-            cp "$BINARY" "$METALLIB" notarize_staging/
+            cp "$BINARY" notarize_staging/
             ditto -c -k --sequesterRsrc notarize_staging pmetal-notarize.zip
             rm -rf notarize_staging
 
@@ -237,9 +233,8 @@ jobs:
             fi
             echo "No Developer ID certificate - using ad-hoc signing..."
             codesign --remove-signature "$BINARY" || true
-            codesign -s - "$BINARY"
-            codesign --remove-signature "$METALLIB" || true
-            codesign -s - "$METALLIB"
+            codesign --force -s - "$BINARY"
+            codesign --verify --strict "$BINARY"
             echo "CLI binary ad-hoc signed"
           fi
 
@@ -291,18 +286,15 @@ jobs:
           retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}
 
   # ============================================================
-  # GUI App (Tauri — macOS aarch64)
+  # GUI App (Tauri — macOS aarch64, shared relocatable libpmetal_mlx.dylib)
   # ============================================================
   build-gui:
     name: Build GUI (macOS aarch64)
     runs-on: macos-latest
     timeout-minutes: 180
-    # The GUI bundles the CLI as a sidecar rather than rebuilding it: most of the
-    # GUI's pages drive `pmetal` as a subprocess, and an app launched from Finder
-    # inherits launchd's PATH, which contains neither /opt/homebrew/bin nor
-    # ~/.cargo/bin. Reusing build-cli's artifact also guarantees the two halves of
-    # a release are the same binary.
-    needs: build-cli
+    # Builds the relocatable `no-embed-metallib` CLI sidecar alongside the GUI so
+    # both executables inside PMetal.app share one `Contents/Frameworks/libpmetal_mlx.dylib`
+    # and one `Contents/Resources/mlx.metallib` (runs in parallel with build-cli).
     env:
       # .cargo/config.toml shares one target dir across the repo's workspaces,
       # which only saves anything locally. This job builds the GUI alone, and
@@ -331,7 +323,7 @@ jobs:
         uses: ./.github/actions/mlx-cache
         with:
           mode: restore
-          static: 'true'
+          static: 'false'
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -341,34 +333,51 @@ jobs:
           cache-on-failure: 'true'
           save-cache: 'true'
 
-      - name: Download CLI artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: cli-aarch64-apple-darwin
-          path: cli-artifact
-
-      - name: Stage CLI sidecar and metallib
+      - name: Build and stage relocatable CLI sidecar, libpmetal_mlx.dylib, and metallib
+        env:
+          PMETAL_MLX_RELOCATABLE: '1'
+          PMETAL_MLX_STATIC: '0'
         run: |
           set -euo pipefail
+          shopt -s nullglob
           SIDECAR_DIR=crates/pmetal-gui/src-tauri/binaries
           mkdir -p "$SIDECAR_DIR"
-          (cd cli-artifact && shasum -a 256 -c ./*.tar.gz.sha256 && tar -xzf ./*.tar.gz)
-
-          # Tauri resolves externalBin "binaries/pmetal" to a file suffixed with
-          # the target triple, and strips the suffix when bundling.
-          CLI=cli-artifact/pmetal
-          if [ ! -f "$CLI" ]; then
-            echo "ERROR: CLI binary not found in the build-cli artifact"
-            ls -R cli-artifact
+          cargo build --locked --release --target aarch64-apple-darwin -p pmetal --features product,no-embed-metallib
+          candidates=(
+            "$CARGO_TARGET_DIR"/aarch64-apple-darwin/release/build/pmetal-runtime/*/out/relocatable/libpmetal_mlx.dylib
+            "$CARGO_TARGET_DIR"/aarch64-apple-darwin/release/build/pmetal-runtime-*/out/relocatable/libpmetal_mlx.dylib
+          )
+          if (( ${#candidates[@]} == 0 )); then
+            echo "::error::Missing staged relocatable libpmetal_mlx.dylib for GUI bundle"
             exit 1
           fi
-          cp "$CLI" "$SIDECAR_DIR/pmetal-aarch64-apple-darwin"
+          staged_dylib="${candidates[0]}"
+          for candidate in "${candidates[@]:1}"; do
+            if [[ "$candidate" -nt "$staged_dylib" ]]; then
+              staged_dylib="$candidate"
+            fi
+          done
+          cp "$staged_dylib" "$SIDECAR_DIR/libpmetal_mlx.dylib"
+          dylib_id=$(otool -D "$SIDECAR_DIR/libpmetal_mlx.dylib" | sed -n '2p')
+          if [[ "$dylib_id" != "@rpath/libpmetal_mlx.dylib" ]]; then
+            echo "::error::Expected @rpath/libpmetal_mlx.dylib install name, got $dylib_id"
+            exit 1
+          fi
+          cp "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/pmetal" "$SIDECAR_DIR/pmetal-aarch64-apple-darwin"
           chmod +x "$SIDECAR_DIR/pmetal-aarch64-apple-darwin"
-
-          # MLX loads no kernels without this. It ships as a Tauri resource and
-          # the GUI hands its path to MLX (set_metallib_path) on startup.
-          cp cli-artifact/mlx.metallib "$SIDECAR_DIR/mlx.metallib"
-
+          INFO=$(env -u PMETAL_METALLIB_PATH "$SIDECAR_DIR/pmetal-aarch64-apple-darwin" info --json)
+          MLX_METALLIB=$(jq -r '.mlx.metallib // empty' <<<"$INFO")
+          EXPECTED=$(jq -r '.mlx.metallib_sha256 // empty' <<<"$INFO")
+          if [[ -z "$MLX_METALLIB" || -z "$EXPECTED" || ! -f "$MLX_METALLIB" ]]; then
+            echo "::error::Sidecar CLI reports no mlx.metallib"
+            exit 1
+          fi
+          ACTUAL=$(shasum -a 256 "$MLX_METALLIB" | cut -d' ' -f1)
+          if [[ "$ACTUAL" != "$EXPECTED" ]]; then
+            echo "::error::$MLX_METALLIB ($ACTUAL) does not match expected digest ($EXPECTED)"
+            exit 1
+          fi
+          cp "$MLX_METALLIB" "$SIDECAR_DIR/mlx.metallib"
           ls -lh "$SIDECAR_DIR"
 
       - name: Install frontend dependencies
@@ -423,15 +432,13 @@ jobs:
             exit 1
           fi
           if [[ "$APPLE_CERT_IMPORTED" == true ]]; then
-            codesign --force --verify --timestamp --options runtime --sign "$APPLE_DEVELOPER_ID" "$metallib"
+            # Sign only the Mach-O executable; non-Mach-O mlx.metallib is sealed by .app CodeResources.
             codesign --force --verify --timestamp --options runtime --sign "$APPLE_DEVELOPER_ID" "$worker"
-            codesign -v --strict "$metallib"
-            codesign -v --strict "$worker"
+            codesign --verify --strict "$worker"
           else
-            codesign --remove-signature "$metallib" || true
-            codesign -s - "$metallib"
             codesign --remove-signature "$worker" || true
-            codesign -s - "$worker"
+            codesign --force -s - "$worker"
+            codesign --verify --strict "$worker"
           fi
 
       - name: Build Tauri app
@@ -439,13 +446,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
-          # Link MLX into the app binary. Without this the release build
-          # produces libmlx.dylib whose install name is an absolute path on the
-          # runner, and the shipped .app dies at launch with
-          # "Library not loaded: /Users/…/libmlx.dylib" (#21). Also has to
-          # happen before signing — install_name_tool fixups afterwards would
-          # invalidate the signature that tauri-action applies here.
-          PMETAL_MLX_STATIC: '1'
+          # Share one relocatable @rpath/libpmetal_mlx.dylib inside Contents/Frameworks/
+          # between pmetal-gui and the bundled pmetal sidecar (no duplicate static MLX).
+          PMETAL_MLX_RELOCATABLE: '1'
+          PMETAL_MLX_STATIC: '0'
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
@@ -455,8 +459,8 @@ jobs:
         with:
           projectPath: crates/pmetal-gui
           tauriScript: bun tauri
-          # tauri.bundle.conf.json carries externalBin/resources and is merged
-          # only here, so `bun tauri dev` still works without a staged sidecar.
+          # tauri.bundle.conf.json carries externalBin/resources/frameworks and is
+          # merged only here, so `bun tauri dev` still works without staged sidecars.
           # Build only the .app bundle here so we sign, notarize, and staple
           # the .app BEFORE creating, signing, notarizing, and stapling the .dmg.
           args: --target aarch64-apple-darwin --bundles app -c src-tauri/tauri.bundle.conf.json
@@ -466,13 +470,14 @@ jobs:
         uses: ./.github/actions/mlx-cache
         with:
           mode: save
-          static: 'true'
+          static: 'false'
           key: ${{ steps.mlx.outputs.key }}
 
-      # Post-build notarization: sign/verify/notarize/staple .app BEFORE creating the .dmg.
+      # Post-build notarization: verify/sign inside-out, notarize, and staple .app BEFORE creating the .dmg.
       - name: Notarize macOS app
         if: env.APPLE_CERT_IMPORTED == 'true'
         env:
+          APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -489,7 +494,30 @@ jobs:
           APP_PATH="$(cd "$(dirname "$APP_PATH")" && pwd)/$(basename "$APP_PATH")"
           echo "Found app: $APP_PATH"
 
-          # Fail hard if the .app is missing a valid Developer ID signature.
+          # Verify every inner Mach-O strictly; sign inside-out if Tauri left any unsigned.
+          inner_machos=(
+            "$APP_PATH/Contents/Frameworks/libpmetal_mlx.dylib"
+            "$APP_PATH/Contents/Resources/epichord/epichord"
+            "$APP_PATH/Contents/MacOS/pmetal"
+            "$APP_PATH/Contents/MacOS/pmetal-gui"
+          )
+          needs_resign=false
+          for m in "${inner_machos[@]}"; do
+            if ! codesign --verify --strict "$m" 2>/dev/null; then
+              needs_resign=true
+              break
+            fi
+          done
+          if [[ "$needs_resign" == "true" ]]; then
+            echo "Signing inner Mach-O artifacts inside-out with Developer ID..."
+            for m in "${inner_machos[@]}"; do
+              codesign --force --verify --timestamp --options runtime --sign "$APPLE_DEVELOPER_ID" "$m"
+            done
+            codesign --force --verify --timestamp --options runtime --sign "$APPLE_DEVELOPER_ID" "$APP_PATH"
+          fi
+          for m in "${inner_machos[@]}"; do
+            codesign --verify --strict "$m"
+          done
           codesign -vvv --deep --strict "$APP_PATH"
 
           APP_NAME=$(basename "$APP_PATH")
@@ -518,10 +546,18 @@ jobs:
             echo "::error::No .app bundle found for ad-hoc signing"
             exit 1
           fi
-          echo "Using ad-hoc signature..."
-          codesign --remove-signature "$APP_PATH" || true
-          codesign -s - --deep --force "$APP_PATH"
-          codesign -v --strict "$APP_PATH"
+          echo "Ad-hoc signing inside-out..."
+          for m in \
+            "$APP_PATH/Contents/Frameworks/libpmetal_mlx.dylib" \
+            "$APP_PATH/Contents/Resources/epichord/epichord" \
+            "$APP_PATH/Contents/MacOS/pmetal" \
+            "$APP_PATH/Contents/MacOS/pmetal-gui"; do
+            codesign --remove-signature "$m" || true
+            codesign --force -s - "$m"
+            codesign --verify --strict "$m"
+          done
+          codesign --force -s - "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
           echo "App ad-hoc signed (Gatekeeper warning expected)"
 
       - name: Determine version
@@ -544,7 +580,7 @@ jobs:
       - name: Check installed desktop resources
         run: |
           app=crates/pmetal-gui/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/PMetal.app
-          sh packaging/smoke-app.sh "$app" cli-artifact
+          sh packaging/smoke-app.sh "$app"
 
       - name: Build, sign, notarize, and package GUI DMG
         env:
@@ -610,15 +646,14 @@ jobs:
           retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 7 || 1 }}
 
   # ============================================================
-  # Python Wheel (macOS aarch64 — abi3 + optional 3.14t)
+  # Python Wheel (macOS aarch64 — abi3 + optional 3.14t, shared relocatable MLX)
   # ============================================================
   build-wheel:
     name: Build Python Wheel (macOS aarch64)
-    needs: build-cli
     runs-on: macos-latest
     timeout-minutes: 120
     env:
-      # Keep unwinding in the extension. The bundled CLI comes from build-cli.
+      # Keep unwinding in the extension and share one relocatable libpmetal_mlx.dylib.
       CARGO_PROFILE_WHEEL_LTO: "thin"
       CARGO_PROFILE_WHEEL_CODEGEN_UNITS: "16"
 
@@ -631,7 +666,7 @@ jobs:
         uses: ./.github/actions/mlx-cache
         with:
           mode: restore
-          static: 'true'
+          static: 'false'
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -650,16 +685,42 @@ jobs:
           enable-cache: true
           cache-dependency-glob: crates/pmetal-py/pyproject.toml
 
-      - name: Download release CLI
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Check Apple code signing certificate secret
+        id: apple-cert
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE_BASE64" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "APPLE_CERTIFICATE_BASE64 not configured - skipping import (will use ad-hoc signing)"
+          fi
+
+      - name: Import Apple Code Signing Certificate
+        if: steps.apple-cert.outputs.configured == 'true'
+        uses: Apple-Actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7.2.0
         with:
-          name: cli-aarch64-apple-darwin
-          path: cli-artifact
+          p12-file-base64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+
+      - name: Verify certificate import
+        run: |
+          identities=$(security find-identity -v -p codesigning)
+          if grep -q "Developer ID Application" <<<"$identities"; then
+            echo "APPLE_CERT_IMPORTED=true" >> "$GITHUB_ENV"
+            echo "Apple Developer ID certificate found"
+          else
+            echo "APPLE_CERT_IMPORTED=false" >> "$GITHUB_ENV"
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "::error::Production tags require a Developer ID Application certificate"
+              exit 1
+            fi
+            echo "No Developer ID certificate - will use ad-hoc signing"
+          fi
 
       - name: Build abi3 wheel
         run: |
-          (cd cli-artifact && shasum -a 256 -c ./*.tar.gz.sha256 && tar -xzf ./*.tar.gz)
-          export PMETAL_WHEEL_CLI_DIR="$PWD/cli-artifact"
           uv venv --python 3.11 .venv-build
           uv pip install --python .venv-build/bin/python "maturin>=1.16,<2.0"
           PATH="$PWD/.venv-build/bin:$PATH" just build-wheel
@@ -674,36 +735,62 @@ jobs:
           out="$RUNNER_TEMP/wheels-314t"
           (
             cd crates/pmetal-py
-            PMETAL_MLX_STATIC=1 MACOSX_DEPLOYMENT_TARGET=14.0 \
+            env -u PMETAL_MLX_STATIC PMETAL_MLX_RELOCATABLE=1 MACOSX_DEPLOYMENT_TARGET=14.0 \
               "$GITHUB_WORKSPACE/.venv-build/bin/maturin" build \
               --locked --target aarch64-apple-darwin --strip \
               --out "$out" --interpreter "$py"
           )
           uv pip install --python "$py" --no-deps "$out"/*-cp314-cp314t-*.whl
-          "$py" -I packaging/smoke-wheel.py cli-artifact
+          "$py" -I packaging/smoke-wheel.py
           mv "$out"/*-cp314-cp314t-*.whl target/wheels/
+
+      - name: Sign and verify wheels
+        env:
+          APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
+        run: |
+          set -euo pipefail
+          for whl in target/wheels/*.whl; do
+            if [[ "$APPLE_CERT_IMPORTED" == "true" ]]; then
+              python3 scripts/sign_wheel.py --wheel "$whl" --identity "$APPLE_DEVELOPER_ID"
+            else
+              python3 scripts/sign_wheel.py --wheel "$whl"
+            fi
+            python3 scripts/sign_wheel.py --wheel "$whl" --verify-only
+          done
 
       - name: Verify wheel contents
         run: |
           set -euo pipefail
           ls -lh target/wheels/*.whl
+          python3 -c 'import glob, os; [print(f"{os.path.basename(p)}: {os.path.getsize(p)/(1024*1024):.2f} MiB") for p in sorted(glob.glob("target/wheels/*.whl"))]'
           whl_listing=$(unzip -l target/wheels/*-abi3-*.whl)
           grep -q 'pmetal/_bin/mlx.metallib$' <<<"$whl_listing"
+          grep -q 'pmetal/_bin/libpmetal_mlx.dylib$' <<<"$whl_listing"
           grep -q 'pmetal/_bin/pmetal$' <<<"$whl_listing"
           grep -q 'pmetal/py.typed$' <<<"$whl_listing"
           grep -q 'pmetal/pmetal.pyi$' <<<"$whl_listing"
           uv venv --python 3.11 "$RUNNER_TEMP/wheel-verify"
           py="$RUNNER_TEMP/wheel-verify/bin/python"
           uv pip install --python "$py" --no-deps target/wheels/*-abi3-*.whl
-          "$py" -I packaging/smoke-wheel.py cli-artifact
+          "$py" -I packaging/smoke-wheel.py
           "$py" -I crates/pmetal-py/stub.py --check
+          for whl_314t in target/wheels/*-cp314-cp314t-*.whl; do
+            if [[ -f "$whl_314t" ]]; then
+              listing_314t=$(unzip -l "$whl_314t")
+              grep -q 'pmetal/_bin/libpmetal_mlx.dylib$' <<<"$listing_314t"
+              uv venv --python 3.14t "$RUNNER_TEMP/wheel-verify-314t"
+              py314="$RUNNER_TEMP/wheel-verify-314t/bin/python"
+              uv pip install --python "$py314" --no-deps "$whl_314t"
+              "$py314" -I packaging/smoke-wheel.py
+            fi
+          done
 
       - name: Save MLX
         if: steps.mlx.outputs.cache-hit != 'true'
         uses: ./.github/actions/mlx-cache
         with:
           mode: save
-          static: 'true'
+          static: 'false'
           key: ${{ steps.mlx.outputs.key }}
 
       - name: Upload wheel artifacts

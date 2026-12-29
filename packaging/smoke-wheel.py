@@ -37,11 +37,11 @@ def check(release: Path | None) -> None:
     package = Path(pmetal.__file__).resolve().parent
     cli = package / "_bin" / "pmetal"
     library = cli.with_name("mlx.metallib")
-    shared_mlx = cli.with_name("libmlx.dylib")
+    shared_mlx = cli.with_name("libpmetal_mlx.dylib")
     if (package / "mlx.metallib").exists():
         raise SystemExit("wheel ships a second Metal library")
-    if (package / "libmlx.dylib").exists():
-        raise SystemExit("wheel ships a second libmlx.dylib outside _bin")
+    if (package / "libmlx.dylib").exists() or (package / "libpmetal_mlx.dylib").exists():
+        raise SystemExit("wheel ships a second MLX dylib outside _bin")
     if not package.is_relative_to(Path(sys.prefix).resolve()):
         raise SystemExit(f"imported pmetal outside the test environment: {package}")
     if sysconfig.get_config_var("Py_GIL_DISABLED") and sys._is_gil_enabled():
@@ -56,9 +56,9 @@ def check(release: Path | None) -> None:
         for path in (cli, library):
             if not filecmp.cmp(path, release / path.name, shallow=False):
                 raise SystemExit(f"{path} differs from the CLI release")
-        if (release / "libmlx.dylib").is_file():
+        if (release / "libpmetal_mlx.dylib").is_file():
             if not filecmp.cmp(
-                shared_mlx, release / "libmlx.dylib", shallow=False
+                shared_mlx, release / "libpmetal_mlx.dylib", shallow=False
             ):
                 raise SystemExit(f"{shared_mlx} differs from the CLI release")
     binaries: list[tuple[Path, str]] = [
@@ -78,7 +78,7 @@ def check(release: Path | None) -> None:
             dep = line.strip().split(" (", 1)[0]
             if dep in own_ids or dep.startswith(("/usr/lib/", "/System/Library/")):
                 continue
-            if dep == "@rpath/libmlx.dylib":
+            if dep == "@rpath/libpmetal_mlx.dylib":
                 if not shared_mlx.is_file():
                     raise SystemExit(
                         f"{binary} requires {dep}, but {shared_mlx} is missing"
