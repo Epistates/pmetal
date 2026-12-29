@@ -9,7 +9,7 @@ import sys
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKSPACES = (Path("."), Path("crates/pmetal-gui/src-tauri"), Path("fuzz"))
+WORKSPACES = (Path("."), Path("crates/pmetal-ffi"), Path("crates/pmetal-gui/src-tauri"), Path("fuzz"))
 
 
 def declarations(manifest):
@@ -125,4 +125,4 @@ if __name__ == "__main__":
         print(f"FAIL: {error}", file=sys.stderr)
     if errors:
         sys.exit(1)
-    print(f"{count} direct dependency names agree across all three Cargo lockfiles")
+    print(f"{count} direct dependency names agree across all four Cargo lockfiles")

@@ -94,6 +94,7 @@ fn emit_runtime_rpath() {
     if env::var("PMETAL_MLX_RELOCATABLE").as_deref() == Ok("1")
         && env::var("PMETAL_MLX_STATIC").as_deref() != Ok("1")
     {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@loader_path");
         return;
     }
     match find_mlx_linkage() {

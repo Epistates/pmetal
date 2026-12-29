@@ -152,7 +152,7 @@ build-wheel interpreter="":
     if [[ -n "{{ interpreter }}" ]]; then MATURIN_ARGS+=(--interpreter "{{ interpreter }}"); fi
     PKG=crates/pmetal-py/py_src/pmetal
     mkdir -p "$PKG/_bin"
-    rm -f "$PKG/_bin/libmlx.dylib"
+    rm -f "$PKG/_bin/libmlx.dylib" "$PKG/_bin/pmetal" "$PKG/_bin/mlx.metallib"
     # A release ships the exact CLI from its tarball, including its signature.
     # Standalone Python builds produce a relocatable CLI sharing one libmlx.dylib.
     if [[ -n "${PMETAL_WHEEL_CLI_DIR:-}" ]]; then
@@ -169,11 +169,18 @@ build-wheel interpreter="":
     else
         export PMETAL_MLX_RELOCATABLE=1
         unset PMETAL_MLX_STATIC
-        RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,-rpath,@loader_path" \
-            cargo build --locked --profile wheel --target "$TRIPLE" -p pmetal --features product,no-embed-metallib
+        cargo build --locked --profile wheel --target "$TRIPLE" -p pmetal --features product,no-embed-metallib
         CLI="target/$TRIPLE/wheel/pmetal"
         METALLIB=""
-        STAGED_DYLIB=$(ls -t target/"$TRIPLE"/wheel/build/pmetal-runtime-*/out/relocatable/libmlx.dylib 2>/dev/null | head -n 1 || true)
+        DYLIB_CANDIDATES=(
+            target/"$TRIPLE"/wheel/build/pmetal-runtime/*/out/relocatable/libmlx.dylib(N.)
+            target/"$TRIPLE"/wheel/build/pmetal-runtime-*/out/relocatable/libmlx.dylib(N.)
+        )
+        if (( ${#DYLIB_CANDIDATES[@]} > 0 )); then
+            STAGED_DYLIB=$(ls -t "${DYLIB_CANDIDATES[@]}" | head -n 1)
+        else
+            STAGED_DYLIB=""
+        fi
         if [[ -z "$STAGED_DYLIB" || ! -f "$STAGED_DYLIB" ]]; then
             echo "FAIL: missing staged relocatable libmlx.dylib for wheel" >&2
             exit 1
@@ -185,18 +192,26 @@ build-wheel interpreter="":
             exit 1
         fi
     fi
+    [[ -x "$CLI" ]]
+    cp "$CLI" "$PKG/_bin/pmetal"
+    if [[ -n "$METALLIB" ]]; then
+        [[ -s "$METALLIB" ]]
+        cp "$METALLIB" "$PKG/_bin/mlx.metallib"
+    fi
     EXPECTED=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
-    ACTUAL=$("$CLI" --version | awk 'NR == 1 {print $2}')
+    ACTUAL=$("$PKG/_bin/pmetal" --version | awk 'NR == 1 {print $2}')
     if [[ -z "$EXPECTED" || "$ACTUAL" != "$EXPECTED" ]]; then
         echo "FAIL: wheel expects pmetal $EXPECTED, got $ACTUAL from $CLI" >&2
         exit 1
     fi
-    INFO=$(env -u PMETAL_METALLIB_PATH "$CLI" info --json)
-    if [[ -z "$METALLIB" ]]; then METALLIB=$(jq -er '.mlx.metallib' <<<"$INFO"); fi
+    INFO=$(env -u PMETAL_METALLIB_PATH "$PKG/_bin/pmetal" info --json)
+    if [[ -z "$METALLIB" ]]; then
+        METALLIB=$(jq -er '.mlx.metallib' <<<"$INFO")
+        [[ -s "$METALLIB" ]]
+        cp "$METALLIB" "$PKG/_bin/mlx.metallib"
+    fi
     SHA256=$(jq -er '.mlx.metallib_sha256' <<<"$INFO")
-    [[ -x "$CLI" && -s "$METALLIB" && -n "$SHA256" ]]
-    cp "$CLI" "$PKG/_bin/pmetal"
-    cp "$METALLIB" "$PKG/_bin/mlx.metallib"
+    [[ -n "$SHA256" ]]
     echo "$SHA256  $PKG/_bin/mlx.metallib" | shasum -a 256 -c -
     cd crates/pmetal-py && MACOSX_DEPLOYMENT_TARGET=14.0 maturin build "${MATURIN_ARGS[@]}"
 

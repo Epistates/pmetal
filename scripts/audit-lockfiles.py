@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check every pinned dependency for malware, advisories and its age.
 
-Reads the three Cargo lockfiles and the GUI's bun.lock and reports:
+Reads the four Cargo lockfiles and the GUI's bun.lock and reports:
 
   malware     any OSV record (MAL-*) for a pinned version, in any ecosystem
   npm         any other OSV advisory for a pinned npm version; the Rust
@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CARGO_LOCKS = ["Cargo.lock", "crates/pmetal-gui/src-tauri/Cargo.lock", "fuzz/Cargo.lock"]
+CARGO_LOCKS = ["Cargo.lock", "crates/pmetal-ffi/Cargo.lock", "crates/pmetal-gui/src-tauri/Cargo.lock", "fuzz/Cargo.lock"]
 BUN_LOCK = "crates/pmetal-gui/bun.lock"
 HEADERS = {"User-Agent": "pmetal-audit-lockfiles", "Content-Type": "application/json"}
 
