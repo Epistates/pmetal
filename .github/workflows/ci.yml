@@ -72,12 +72,14 @@ jobs:
       - name: Check formatting
         run: |
           cargo fmt --all -- --check
+          cargo fmt --manifest-path crates/pmetal-ffi/Cargo.toml -- --check
           cargo fmt --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml -- --check
           cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
       - name: Check lockfiles
         run: |
           cargo metadata --locked --format-version 1 > /dev/null
+          cargo metadata --locked --format-version 1 --manifest-path crates/pmetal-ffi/Cargo.toml > /dev/null
           cargo metadata --locked --format-version 1 --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml > /dev/null
           cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
 
@@ -132,7 +134,11 @@ jobs:
 
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
-      # The GUI is a separate workspace; same deny.toml, found by walking up.
+      # Standalone workspaces use the root deny.toml, found by walking up.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          manifest-path: crates/pmetal-ffi/Cargo.toml
+
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           manifest-path: crates/pmetal-gui/src-tauri/Cargo.toml
@@ -281,6 +287,13 @@ jobs:
           cargo clippy --locked -p pmetal --all-targets --no-default-features --features cli --profile ci -- -D warnings
           cargo clippy --locked -p pmetal --all-targets --no-default-features --features serve --profile ci -- -D warnings
           cargo clippy --locked -p pmetal-trainer --all-targets --profile ci -- -D warnings
+
+      - name: Check standalone C99/SwiftPM FFI crate
+        if: needs.changes.outputs.rust != 'false'
+        run: |
+          cargo clippy --locked --manifest-path crates/pmetal-ffi/Cargo.toml --profile ci --all-targets -- -D warnings
+          cargo test --locked --manifest-path crates/pmetal-ffi/Cargo.toml --profile ci -- --test-threads=1
+          cargo check --locked --manifest-path crates/pmetal-ffi/Cargo.toml --features native --profile ci
 
       - name: Check each library with its own default features
         if: needs.changes.outputs.rust != 'false'

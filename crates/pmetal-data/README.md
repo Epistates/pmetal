@@ -78,7 +78,7 @@ and CSV readers keep a columnar batch and convert each requested row on demand.
 
 ```toml
 [dependencies]
-pmetal-data = "0.10"
+pmetal-data = "0.11"
 ```
 
 ## Usage

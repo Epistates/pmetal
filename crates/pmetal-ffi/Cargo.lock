@@ -1853,7 +1853,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-cache"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "libc",
  "pmetal-runtime",
@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "chrono",
  "dirs",
@@ -1884,7 +1884,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-core-derive"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1893,7 +1893,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-data"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "base64 0.23.1",
  "image",
@@ -1914,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-ffi"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "pmetal-cache",
  "pmetal-data",
@@ -1924,7 +1924,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-gguf"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "byteorder",
  "half",
@@ -1939,7 +1939,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-metal"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "block2",
  "dirs",
@@ -1959,7 +1959,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-models"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "json5",
@@ -1981,7 +1981,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-native-models"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "half",
  "pmetal-runtime",
@@ -1994,7 +1994,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-runtime"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "cc",
  "cmake",

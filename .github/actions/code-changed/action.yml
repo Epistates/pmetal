@@ -168,11 +168,11 @@ runs:
                 fuzz=true
                 ;;
               # Crates that both GUI (transitively) and fuzz depend on.
-              crates/pmetal-data/* | crates/pmetal-gguf/* | crates/pmetal-hub/*)
+              crates/pmetal-core/* | crates/pmetal-data/* | crates/pmetal-gguf/* | crates/pmetal-hub/*)
                 rust=true; gui=true; gui_rust=true; python=true; python_lint=true; fuzz=true
                 ;;
               # Crates that GUI depends on (excluding pmetal-models/trainer/serve/etc.).
-              crates/pmetal/* | crates/pmetal-core/* | crates/pmetal-core-derive/* | crates/pmetal-metal/* | crates/pmetal-runtime/* | crates/pmetal-supervisor/*)
+              crates/pmetal/* | crates/pmetal-core-derive/* | crates/pmetal-metal/* | crates/pmetal-runtime/* | crates/pmetal-supervisor/*)
                 rust=true; gui=true; gui_rust=true; python=true; python_lint=true
                 ;;
               crates/*)

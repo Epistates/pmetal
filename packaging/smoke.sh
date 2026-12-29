@@ -2,7 +2,7 @@
 # Clean-environment smoke test for a release PMetal CLI tarball.
 #
 # Usage:
-#   sh packaging/smoke.sh path/to/pmetal-v0.10.0-aarch64-apple-darwin.tar.gz
+#   sh packaging/smoke.sh path/to/pmetal-v0.11.0-aarch64-apple-darwin.tar.gz
 
 set -eu
 

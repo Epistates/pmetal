@@ -4,30 +4,30 @@ How PMetal's 24 workspace crates fit together, how to pick a minimal dependency 
 
 ## Umbrella Crate vs. Sub-Crates
 
-You can consume PMetal either through the umbrella crate (`pmetal`) or by depending on individual `pmetal-*` crates directly. The Rust crates share the `0.10` release series. The Python extension ships separately on PyPI.
+You can consume PMetal either through the umbrella crate (`pmetal`) or by depending on individual `pmetal-*` crates directly. The Rust crates share the `0.11` release series. The Python extension ships separately on PyPI.
 
 **Important for library authors:** `pmetal`'s default features are tailored for `cargo install pmetal` and include the CLI, trainer, merge and ANE features. For library code, set `default-features = false` and opt in to the modules you actually use:
 
 ```toml
 [dependencies]
 # Inference-only SDK (no CLI, TUI, trainer, or libp2p)
-pmetal = { version = "0.10", default-features = false, features = ["hub", "data", "models"] }
+pmetal = { version = "0.11", default-features = false, features = ["hub", "data", "models"] }
 
 # Training + LoRA + distillation (no CLI, TUI, or libp2p)
-pmetal = { version = "0.10", default-features = false, features = ["hub", "trainer", "ane"] }
+pmetal = { version = "0.11", default-features = false, features = ["hub", "trainer", "ane"] }
 
 # Embedded HTTP server with multi-LoRA & Ollama API
-pmetal-serve = { version = "0.10", default-features = false }
+pmetal-serve = { version = "0.11", default-features = false }
 
 # Speech synthesis & transcription only
-pmetal-speech = "0.10"
+pmetal-speech = "0.11"
 
 # Image, GIF & video super-resolution + FLUX diffusion primitives
-pmetal-image = "0.10"
+pmetal-image = "0.11"
 
 # Job specs & supervised subprocess runner only (zero MLX/Metal dependency!)
-pmetal-core = "0.10"
-pmetal-supervisor = "0.10"
+pmetal-core = "0.11"
+pmetal-supervisor = "0.11"
 ```
 
 ### Recommended Feature Profiles

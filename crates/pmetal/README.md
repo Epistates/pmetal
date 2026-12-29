@@ -10,9 +10,9 @@ This is the umbrella crate that re-exports all PMetal sub-crates behind feature 
 
 ```toml
 [dependencies]
-pmetal = "0.10"                                      # default features
+pmetal = "0.11"                                      # default features
 # For distributed, media, dashboard, serving and MCP support, use this instead
-# pmetal = { version = "0.10", features = ["product"] }
+# pmetal = { version = "0.11", features = ["product"] }
 ```
 
 ## Quick Start

@@ -45,7 +45,7 @@ A pooling override cannot change the inputs expected by a learned projection.
 
 ```toml
 [dependencies]
-pmetal-serve = "0.10"
+pmetal-serve = "0.11"
 ```
 
 ## Endpoints

@@ -12,7 +12,7 @@ It sits near the top of the workspace: it trains the models `pmetal-lora` builds
 
 ```toml
 [dependencies]
-pmetal-trainer = "0.10"
+pmetal-trainer = "0.11"
 ```
 
 ## Training Methods

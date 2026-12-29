@@ -24,7 +24,7 @@ decode paths on it.
 
 ```toml
 [dependencies]
-pmetal-cache = "0.10"
+pmetal-cache = "0.11"
 ```
 
 ## Usage

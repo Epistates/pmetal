@@ -29,7 +29,7 @@ HuggingFace Hub integration for PMetal: download, verify, search, size for this 
 
 ```toml
 [dependencies]
-pmetal-hub = "0.10"
+pmetal-hub = "0.11"
 ```
 
 ## Usage

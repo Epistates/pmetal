@@ -26,12 +26,14 @@ preflight: fmt-check check-workspace-deps check-publish-order check-crates-io li
 # reach it. It needs its own invocation or it drifts unformatted.
 fmt:
     cargo fmt --all
+    cargo fmt --manifest-path crates/pmetal-ffi/Cargo.toml
     cargo fmt --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml
     cargo fmt --manifest-path fuzz/Cargo.toml
 
 # Check formatting without changing files (CI: check job)
 fmt-check:
     cargo fmt --all -- --check
+    cargo fmt --manifest-path crates/pmetal-ffi/Cargo.toml -- --check
     cargo fmt --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml -- --check
     cargo fmt --manifest-path fuzz/Cargo.toml -- --check
 
@@ -276,11 +278,12 @@ check-version:
 # Yanked crates are `just audit`'s job, not this one.
 check-lockfile:
     cargo metadata --locked --format-version 1 > /dev/null || (echo "FAIL: Cargo.lock is out of date -- run cargo update --workspace" && exit 1)
+    cargo metadata --locked --format-version 1 --manifest-path crates/pmetal-ffi/Cargo.toml > /dev/null || (echo "FAIL: crates/pmetal-ffi/Cargo.lock is out of date -- run cargo update --workspace --manifest-path crates/pmetal-ffi/Cargo.toml" && exit 1)
     cargo metadata --locked --format-version 1 --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml > /dev/null || (echo "FAIL: the GUI's Cargo.lock is out of date -- run cargo update --workspace --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml" && exit 1)
     cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null || (echo "FAIL: fuzz/Cargo.lock is out of date -- run cargo update --workspace --manifest-path fuzz/Cargo.toml" && exit 1)
-    @echo "Cargo.lock, the GUI's and fuzz's satisfy the manifests"
+    @echo "Cargo.lock, FFI, GUI, and fuzz satisfy the manifests"
 
-# Bump version across all crates (updates workspace, gui, changelog stub)
+# Bump version across all crates (updates workspace, gui, ffi, changelog stub)
 bump new_version:
     #!/usr/bin/env zsh
     set -euo pipefail
@@ -289,12 +292,15 @@ bump new_version:
     echo "Bumping $OLD -> $NEW"
     # Workspace Cargo.toml
     sed -i '' "s/version = \"$OLD\"/version = \"$NEW\"/g" Cargo.toml
+    # FFI
+    sed -i '' "s/version = \"$OLD\"/version = \"$NEW\"/" crates/pmetal-ffi/Cargo.toml
     # GUI
     sed -i '' "s/version = \"$OLD\"/version = \"$NEW\"/" crates/pmetal-gui/src-tauri/Cargo.toml
     sed -i '' "s/\"version\": \"$OLD\"/\"version\": \"$NEW\"/" crates/pmetal-gui/package.json
     sed -i '' "s/\"version\": \"$OLD\"/\"version\": \"$NEW\"/" crates/pmetal-gui/src-tauri/tauri.conf.json
-    # Update lockfiles across all three Cargo workspaces
+    # Update lockfiles across all four Cargo workspaces
     cargo update --workspace
+    cargo update --workspace --manifest-path crates/pmetal-ffi/Cargo.toml
     cargo update --workspace --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml
     cargo update --workspace --manifest-path fuzz/Cargo.toml
     echo "Bumped to $NEW -- update CHANGELOG.md before publishing"
@@ -351,12 +357,14 @@ deps:
 # The GUI and fuzz workspaces use the same policy.
 deny:
     cargo deny check
+    cargo deny --manifest-path crates/pmetal-ffi/Cargo.toml check
     cargo deny --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml check
     cargo deny --manifest-path fuzz/Cargo.toml check
 
 # Security advisories only, with deny.toml's reviewed ignores applied
 audit:
     cargo deny check advisories
+    cargo deny --manifest-path crates/pmetal-ffi/Cargo.toml check advisories
     cargo deny --manifest-path crates/pmetal-gui/src-tauri/Cargo.toml check advisories
     cargo deny --manifest-path fuzz/Cargo.toml check advisories
 
@@ -377,14 +385,18 @@ bench-metal:
 
 # ─── Fuzzing ────────────────────────────────────────────────────────
 
-# Run GGUF, pickle, safetensors, and chat-template fuzz targets (CI: fuzz job)
+# Run all 10 fuzz targets (CI: fuzz job)
 fuzz duration="90":
     cargo +nightly fuzz run gguf_reader -- -max_total_time={{ duration }}
     cargo +nightly fuzz run gguf_dequant -- -max_total_time={{ duration }}
     cargo +nightly fuzz run gguf_quantize -- -max_total_time={{ duration }}
     cargo +nightly fuzz run torch_pickle -- -max_total_time={{ duration }}
     cargo +nightly fuzz run safetensors_header -- -max_total_time={{ duration }}
+    cargo +nightly fuzz run safetensors_index -- -max_total_time={{ duration }}
     cargo +nightly fuzz run jinja_chat -- -max_total_time={{ duration }}
+    cargo +nightly fuzz run serve_stream -- -max_total_time={{ duration }}
+    cargo +nightly fuzz run distributed_wire -- -max_total_time={{ duration }}
+    cargo +nightly fuzz run tokenizer_parse -- -max_total_time={{ duration }}
 
 # ─── Kani Verification ──────────────────────────────────────────────
 

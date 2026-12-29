@@ -7,10 +7,10 @@
 //!
 //! ```toml
 //! [dependencies]
-//! pmetal = "0.10"
-//! pmetal = { version = "0.10", features = ["full"] }  # all library sub-crates
+//! pmetal = "0.11"
+//! pmetal = { version = "0.11", features = ["full"] }  # all library sub-crates
 //! # Slim library dependency without CLI, TUI, or libp2p:
-//! pmetal = { version = "0.10", default-features = false, features = ["hub", "data", "models"] }
+//! pmetal = { version = "0.11", default-features = false, features = ["hub", "data", "models"] }
 //! ```
 //!
 //! ## Feature Flags
