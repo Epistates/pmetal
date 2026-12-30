@@ -422,24 +422,33 @@ jobs:
       - name: Build and sign Epichord with MLX 0.33.0
         env:
           APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
+          # Pinned crates.io SHA-256 of epichord-cli 0.2.0 for scripts/epichord/stage.sh.
+          EPICHORD_CRATE_SHA256: c4f4b10b39ec550d34aa7ed4785aa95333786faaab9bbd042777a5f7df1d3f32
         run: |
           set -euo pipefail
           scripts/epichord/stage.sh
           worker=crates/pmetal-gui/src-tauri/binaries/epichord/epichord
           metallib=crates/pmetal-gui/src-tauri/binaries/epichord/mlx.metallib
-          if [[ ! -f "$worker" || ! -f "$metallib" ]]; then
-            echo "::error::Missing Epichord worker or mlx.metallib after staging"
+          mlx_dylib=crates/pmetal-gui/src-tauri/binaries/libpmetal_mlx.dylib
+          if [[ ! -f "$worker" || ! -f "$metallib" || ! -f "$mlx_dylib" ]]; then
+            echo "::error::Missing Epichord worker, mlx.metallib, or libpmetal_mlx.dylib after staging"
             exit 1
           fi
           if [[ "$APPLE_CERT_IMPORTED" == true ]]; then
-            # Sign only the Mach-O executable; non-Mach-O mlx.metallib is sealed by .app CodeResources.
-            codesign --force --verify --timestamp --options runtime --sign "$APPLE_DEVELOPER_ID" "$worker"
-            codesign --verify --strict "$worker"
+            # Sign only Mach-O binaries before Tauri bundling/notarization; non-Mach-O
+            # mlx.metallib files are sealed by .app CodeResources.
+            for bin in "$mlx_dylib" "$worker"; do
+              codesign --force --verify --timestamp --options runtime --sign "$APPLE_DEVELOPER_ID" "$bin"
+              codesign --verify --strict "$bin"
+            done
           else
-            codesign --remove-signature "$worker" || true
-            codesign --force -s - "$worker"
-            codesign --verify --strict "$worker"
+            for bin in "$mlx_dylib" "$worker"; do
+              codesign --remove-signature "$bin" || true
+              codesign --force -s - "$bin"
+              codesign --verify --strict "$bin"
+            done
           fi
+          (cd crates/pmetal-gui/src-tauri/binaries/epichord && shasum -a 256 epichord mlx.metallib > SHA256SUMS)
 
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
@@ -494,7 +503,8 @@ jobs:
           APP_PATH="$(cd "$(dirname "$APP_PATH")" && pwd)/$(basename "$APP_PATH")"
           echo "Found app: $APP_PATH"
 
-          # Verify every inner Mach-O strictly; sign inside-out if Tauri left any unsigned.
+          # Verify every inner Mach-O has a strict Developer ID signature (not ad-hoc);
+          # sign inside-out if Tauri left any unsigned or ad-hoc signed.
           inner_machos=(
             "$APP_PATH/Contents/Frameworks/libpmetal_mlx.dylib"
             "$APP_PATH/Contents/Resources/epichord/epichord"
@@ -503,7 +513,8 @@ jobs:
           )
           needs_resign=false
           for m in "${inner_machos[@]}"; do
-            if ! codesign --verify --strict "$m" 2>/dev/null; then
+            sig_info=$(codesign -dvv "$m" 2>&1 || true)
+            if ! codesign --verify --strict "$m" 2>/dev/null || ! grep -q "Authority=Developer ID Application" <<<"$sig_info"; then
               needs_resign=true
               break
             fi
@@ -517,6 +528,11 @@ jobs:
           fi
           for m in "${inner_machos[@]}"; do
             codesign --verify --strict "$m"
+            sig_info=$(codesign -dvv "$m" 2>&1)
+            if ! grep -q "Authority=Developer ID Application" <<<"$sig_info"; then
+              echo "::error::Expected Developer ID Application signature on $m"
+              exit 1
+            fi
           done
           codesign -vvv --deep --strict "$APP_PATH"
 
