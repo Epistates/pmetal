@@ -16,7 +16,7 @@ Loaded from the Hugging Face Hub or a local directory; the architecture is detec
 | Qwen 2 / 2.5 / VL / Omni | `Qwen2` | 2, 2.5, Qwen2-VL, Qwen2.5-VL, Qwen2.5-Omni / Qwen2-Audio thinker (3D M-RoPE; image, video, and audio-thinker routing) | `qwen2`, `qwen2_5`, `qwen2_vl`, `qwen2_5_vl`, `qwen2_5_omni`, `qwen2_audio` (and their `_text` forms) |
 | Qwen 3 / VL | `Qwen3` | dense, Qwen3-VL (3D M-RoPE + DeepStack; image and video input) | `qwen3`, `qwen3_vl` (and its `_text` form) |
 | Qwen 3 MoE / VL-MoE / Omni | `Qwen3MoE` | e.g. Qwen3-30B-A3B, Qwen3-VL-MoE, Qwen3-Omni-MoE thinker (3D M-RoPE + DeepStack; full audio/talker pipeline in `pmetal-speech`; optional SSD/NVMe expert offloading) | `qwen3_moe`, `qwen3moe`, `qwen3_vl_moe`, `qwen3_omni_moe` (and its `_text` form) |
-| Qwen 3.5 / 3.6 / 3.8 | `Qwen3Next` | hybrid Gated DeltaNet, dense and MoE; image, video, and causal audio (`fish_omni`, `fish_qwen3_omni`) input; optional SSD/NVMe expert offloading | `qwen3_next`, `qwen3next`, `qwen3_5`, `qwen3.5`, `qwen35`, `qwen3_5_text`, `qwen3_5_moe`, `qwen35moe`, `qwen3_5_moe_text`, `qwen3_6`, `qwen3.6`, `qwen3_6_text`, `qwen3_6_moe`, `qwen3_6_moe_text`, `fish_omni`, `fish_omni_text`, `fish_qwen3_omni` |
+| Qwen 3.5 / 3.6 / 3.8 / MiniCPM-o 5.5 | `Qwen3Next` | hybrid Gated DeltaNet, dense and MoE; image, video, and audio (`fish_omni`, `fish_qwen3_omni`, `minicpmo` NaViT 16× vision + Canvas 3-D M-RoPE + Whisper audio/S3 TTS in `pmetal-speech`) input; optional SSD/NVMe expert offloading | `qwen3_next`, `qwen3next`, `qwen3_5`, `qwen3.5`, `qwen35`, `qwen3_5_text`, `qwen3_5_moe`, `qwen35moe`, `qwen3_5_moe_text`, `qwen3_6`, `qwen3.6`, `qwen3_6_text`, `qwen3_6_moe`, `qwen3_6_moe_text`, `fish_omni`, `fish_omni_text`, `fish_qwen3_omni`, `minicpmo` |
 | Qwen 4 / Qwen 3.8 Flash Next | `Qwen4Exp` | sparse attention + hybrid Gated DeltaNet + PLE n-gram tables; image and video input; packed MLX / NVFP4 / GGUF; optional SSD/NVMe expert offloading | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text`, `qwen4exp`, `qwen4moe` |
 | DeepSeek / GLM-5 DSA / Kimi K2 / K2.5 / VL | `DeepSeek` | V2, V3, R1, V3.2, GLM-5 DSA, Kimi K2/K2.5/VL (MLA, `DeepseekSparseIndexer` / `index_topk`, group-routed MoE, lazy MoonViT vision; optional SSD/NVMe expert offloading) | `deepseek_v2`, `deepseek_v3`, `deepseek_v32`, `deepseek2`, `glm_moe_dsa`, `kimi_k2`, `kimi_k25`, `kimi_vl` |
 | DeepSeek V4 / V4.1 Flash | `DeepSeekV4` | mHC residual expansion, Engram n-gram memory, sparse MLA / shared-KV MQA, `sqrtsoftplus` / `hash_moe` routing; optional SSD/NVMe expert offloading | `deepseek_v4`, `deepseek_v41`, `deepseek_v41_text`, `memt_deepseek_v4` |
@@ -211,6 +211,6 @@ For Gemma the file's conventions are undone on load: the norm weights of Gemma 1
 
 ## See Also
 
-- [Speech Models](/models/speech/): Qwen3-TTS, Qwen3-ASR, Cohere Transcribe 2.0, and Fish Audio Realtime1-Mini-Thinker (`fish_omni`), and their parity with the reference
+- [Speech Models](/models/speech/): Qwen3-TTS, Qwen3-ASR, Cohere Transcribe 2.0, Fish Audio Realtime1-Mini-Thinker (`fish_omni`), and MiniCPM-o 5.5 (`minicpmo`), and their parity with the reference
 - [Model Merging](/models/merging/): Merge strategies
 - [Quantization](/models/quantization/): GGUF quantization

@@ -1,6 +1,6 @@
 # Speech Models
 
-PMetal runs **Qwen3-TTS**, **Kokoro-82M**, **Qwen3-ASR** (with **Qwen3-ForcedAligner**), **OpenAI Whisper**, **Cohere Transcribe 2.0**, **Fish Audio Realtime1-Mini-Thinker**, and **Qwen3-Omni** natively on Apple Silicon via [`pmetal speak`](/cli/speak/), [`pmetal transcribe`](/cli/transcribe/), [`pmetal serve`](/cli/serve/#text-to-speech) (`/v1/audio/speech`, `/v1/audio/transcriptions`), the TUI, desktop app, MCP server, Python, and `pmetal-speech`.
+PMetal runs **Qwen3-TTS**, **Kokoro-82M**, **Qwen3-ASR** (with **Qwen3-ForcedAligner**), **OpenAI Whisper**, **Cohere Transcribe 2.0**, **Fish Audio Realtime1-Mini-Thinker**, **Qwen3-Omni**, and **MiniCPM-o 5.5** natively on Apple Silicon via [`pmetal speak`](/cli/speak/), [`pmetal transcribe`](/cli/transcribe/), [`pmetal serve`](/cli/serve/#text-to-speech) (`/v1/audio/speech`, `/v1/audio/transcriptions`), the TUI, desktop app, MCP server, Python, and `pmetal-speech`.
 
 | Model | Releases | What it does |
 |-------|----------|--------------|
@@ -14,6 +14,7 @@ PMetal runs **Qwen3-TTS**, **Kokoro-82M**, **Qwen3-ASR** (with **Qwen3-ForcedAli
 | Cohere Transcribe 2.0 | `CohereLabs/cohere-transcribe-2.0`, `cohere-transcribe-2.0-nano` (`cohere_asr_v2`) | FastConformer + Transformer decoder; 14 languages, verbatim/clean mode, built-in alignment heads |
 | Fish Audio Realtime1-Mini-Thinker | `fish_omni`, `fish_qwen3_omni` (`FishOmniThinker`) | causal audio encoder + Qwen3.5 hybrid GDN/MoE thinker + tool calls |
 | Qwen3-Omni / Qwen2.5-Omni | `qwen3_omni_moe`, `qwen2_5_omni`, `qwen2_audio` (`Qwen3OmniPipeline`) | `LogMel` + `AudioEncoder` + `Qwen3_5VisionModel` DeepStack + 3D audio M-RoPE Thinker + dense/MoE `OmniTalker` + `Code2WavBackend` *(synthetic-fixture aligned pending local weights)* |
+| MiniCPM-o 5.5 | `openbmb/MiniCPM-o-5_5` (`minicpmo`, `MiniCpmOPipeline`) | Whisper-medium causal audio encoder + Qwen3.5 MoE backbone + 25 Hz S3 discrete speech token decoder (`MiniCpmOTtsDecoder`) |
 
 The releases load from the Hub or a local directory, in their own precision or as MLX-quantized checkpoints, which run packed (`mlx-community/Qwen3-ASR-1.7B-8bit`).
 
