@@ -11,6 +11,7 @@ use pmetal_data::image_processing::{
     expand_gemma4_image_placeholders, mllama_cross_attention_mask,
 };
 use pmetal_data::inference_config::collect_all_stop_tokens;
+use pmetal_data::minicpm_image::{MiniCpmImageConfig, MiniCpmProcessedImage};
 use pmetal_data::qwen_vl_processing::{ProcessedMedia, QwenVlProcessor, RgbImage};
 use pmetal_models::architectures::gemma4_vision::{
     Gemma4MultimodalConfig, Gemma4Vision, merge_gemma4_image_features,
@@ -18,6 +19,10 @@ use pmetal_models::architectures::gemma4_vision::{
 use pmetal_models::architectures::inkling2::{
     Inkling2ImageProcessor, Inkling2ProcessedImage, Inkling2VisionModel, expand_image_placeholders,
     merge_inkling2_image_features,
+};
+use pmetal_models::architectures::minicpmo_vision::{
+    MiniCpmOMultimodalConfig, MiniCpmOVisionModel, MiniCpmSpecialTokenIds,
+    compute_canvas_rope_index, merge_minicpmo_vision_features,
 };
 use pmetal_models::architectures::mllama::{CrossAttentionInputs, MllamaVisionInputs};
 use pmetal_models::architectures::qwen3_5_vision::{Qwen3_5MultimodalConfig, Qwen3_5Vision};
@@ -705,6 +710,8 @@ struct EngineState {
     glimmer_vision: Option<pmetal_models::architectures::glimmer_vision::GlimmerVision>,
     /// A Gemma 4 vision tower + multimodal embedder, loaded lazily by the first image request.
     gemma4_vision: Option<Gemma4Vision>,
+    /// A MiniCPM-o 5.5 vision tower + resampler, loaded lazily by the first image request.
+    minicpmo_vision: Option<MiniCpmOVisionModel>,
     /// The drafter that speeds single-request decoding up, once enabled (see
     /// [`InferenceEngine::enable_speculation`]).
     speculator: Option<Speculator>,
@@ -818,6 +825,10 @@ enum Vision {
         processor: Box<Gemma4ImageProcessor>,
         config: Box<Gemma4MultimodalConfig>,
     },
+    /// MiniCPM-o 5.5 multimodal checkpoint (`minicpmo` with `vision_config`).
+    MiniCpmO {
+        image_config: Box<MiniCpmImageConfig>,
+    },
     /// It can't; the reason goes into the 400.
     Unsupported(String),
 }
@@ -832,6 +843,24 @@ impl Vision {
             Err(_) => return Self::Unsupported("it has no config.json".into()),
         };
         let model_type = config["model_type"].as_str().unwrap_or("unknown");
+        if pmetal_models::architectures::minicpmo_vision::is_minicpmo_vision_model_type(model_type)
+        {
+            let init_vision = config
+                .get("init_vision")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            if !init_vision || !config.get("vision_config").is_some_and(|v| v.is_object()) {
+                return Self::Unsupported("it is a text-only model".into());
+            }
+            let vision = MiniCpmOMultimodalConfig::from_config_value(&config).and_then(|_cfg| {
+                let img_cfg = MiniCpmImageConfig::from_model_dir(model_path)
+                    .map_err(|e| pmetal_runtime::compat::Exception::custom(e.to_string()))?;
+                Ok(Self::MiniCpmO {
+                    image_config: Box::new(img_cfg),
+                })
+            });
+            return vision.unwrap_or_else(|e| Self::Unsupported(e.to_string()));
+        }
         if pmetal_models::architectures::qwen3_5_vision::is_qwen3_5_vision_model_type(model_type) {
             let vision = Qwen3_5MultimodalConfig::from_config_value(&config).and_then(|config| {
                 let processor = QwenVlProcessor::from_model_dir(model_path)
@@ -1024,6 +1053,11 @@ enum PromptMedia {
         processor: Box<Gemma4ImageProcessor>,
         images: Vec<RgbImage>,
         image_token_id: u32,
+    },
+    /// MiniCPM-o 5.5 preprocessed image slices and Canvas M-RoPE token IDs.
+    MiniCpmO {
+        images: Vec<MiniCpmProcessedImage>,
+        special_ids: MiniCpmSpecialTokenIds,
     },
 }
 

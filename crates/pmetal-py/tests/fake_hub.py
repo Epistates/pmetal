@@ -12,8 +12,21 @@ import hashlib
 import http.server
 import json
 import re
+import socket
 import threading
 from pathlib import Path
+
+
+class _LocalHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def server_bind(self) -> None:
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.socket.bind(self.server_address)
+        self.server_address = self.socket.getsockname()
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
 
 
 def files_of(directory: Path) -> list[Path]:
@@ -38,7 +51,7 @@ class FakeHub:
         self.corrupt: set[str] = set()
         #: What a model search answers with.
         self.search_results: list[dict[str, object]] = []
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
+        self._server = _LocalHTTPServer(("127.0.0.1", 0), self._handler())
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
     @property

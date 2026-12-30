@@ -25,7 +25,7 @@ for the complete `model_type` matrix and reference-client parity notes.
 | Family | `ModelArchitecture` | Notable variants / capabilities |
 |--------|---------------------|--------------------------------|
 | Llama | `Llama`, `Llama4`*, `Mllama` | Llama 2–3.3, Llama 4 Scout/Maverick (vision + MoE), Llama 3.2 Vision |
-| Qwen | `Qwen2`, `Qwen3`, `Qwen3MoE`*, `Qwen3Next`*, `Qwen4Exp`* | Qwen 2/2.5/3 VL & Omni thinkers, Qwen 3.5/3.6/3.8 GDN + `fish_omni`, Qwen4 PLE |
+| Qwen | `Qwen2`, `Qwen3`, `Qwen3MoE`*, `Qwen3Next`*, `Qwen4Exp`* | Qwen 2/2.5/3 VL & Omni thinkers, Qwen 3.5/3.6/3.8 GDN + `fish_omni` + `minicpmo` (MiniCPM-o 5.5), Qwen4 PLE |
 | DeepSeek / Kimi | `DeepSeek`*, `DeepSeekV4`*, `KimiLinear`* | V2/V3/R1/V3.2/GLM-5 DSA, Kimi K2/K2.5/VL, V4/V4.1 Flash (mHC, Engram), Kimi-Linear/K3 (KDA, BlockAttnRes, MoonViT) |
 | Mistral | `Mistral`, `Mistral4`*, `Mixtral`* | Mistral 7B, Mistral 3/Ministral 3/Pixtral, Mistral 4 (MLA+DSA, Pixtral), Mixtral 8x7B/8x22B |
 | Gemma | `Gemma`, `Gemma4`*, `DiffusionGemma` | Gemma 1–3 (lazy SigLIP vision), Gemma 4 dense/MoE (vision), DiffusionGemma |
@@ -41,7 +41,7 @@ for the complete `model_type` matrix and reference-client parity notes.
 - **Dynamic Model Loading & Streaming ISQ**: auto-detect from `config.json`; safetensors, PyTorch (`pmetal-core::torch`), GGUF, MLX-quantized, NVIDIA ModelOpt (NVFP4/FP8), and layer-by-layer streaming in-situ quantization (`isq`: `Q4`/`Q6`/`Q8`/`Mxfp4`/`Nvfp4`/`DynamicQ4`/`DynamicQ8`/`Auto`)
 - **Unified Generation, Speculation & Decision**: `generate`, `generate_cached`, pipelined streaming decode, `ThinkingBudget`, DFlash drafters, tree verification (`ddtree`), MTP heads, and quantized-backbone Clef decision models (`decision` with on-demand LM-head row dequantization)
 - **Memory, Offload & TP Planning**: `load_policy`, `memory_budget`, `offload_plan` (`AdaptiveOffloadPlan`), `expert_prefetch` (`AsyncExpertPrefetcher`, `MarkovExpertPredictor`), direct GGUF expert streaming (`gguf_expert_stream`), transactional TP (`apply_sharding_plan`, `shard_for_tensor_parallel`), and `supports_varlen_packed_sdpa`
-- **Vision & Omni Towers**: Llama 3.2 Vision, Gemma 3 (`siglip_vision`), Gemma 4, Llama 4 (`llama4_vision`), Pixtral (`pixtral_vision`, Mistral 3/4), MoonViT (`moonvit_vision`, Kimi K2.5/VL/K3), MiniMax-M3-VL, Muse Glimmer (`glimmer_vision`), Inkling 2, and Qwen2/2.5/3-VL & Omni unwrapping
+- **Vision & Omni Towers**: Llama 3.2 Vision, Gemma 3 (`siglip_vision`), Gemma 4, Llama 4 (`llama4_vision`), Pixtral (`pixtral_vision`, Mistral 3/4), MoonViT (`moonvit_vision`, Kimi K2.5/VL/K3), MiniMax-M3-VL, Muse Glimmer (`glimmer_vision`), Inkling 2, MiniCPM-o 5.5 (`minicpmo_vision`: NaViT 16× + Canvas 3-D M-RoPE), and Qwen2/2.5/3-VL & Omni unwrapping
 - **Execution Backends**: `ModelThread`, optional Metal 4/MPP dispatch (`metal4_dispatch`), recurrent `looped_depth` (`Qwen4Exp`), `exlr8` v2/v4 trellis quantization, DiffusionGemma sampling, and Ollama Modelfile helpers
 
 ## Installation

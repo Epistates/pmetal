@@ -1010,3 +1010,21 @@ fn direct_stream_mlx_modes_match_quantized_matmul() {
         assert!(err.contains("missing scales"), "{err}");
     }
 }
+
+#[test]
+fn detects_minicpmo_llm_fused_gate_up_layout() {
+    let names = [
+        "llm.model.embed_tokens.weight",
+        "llm.model.layers.0.mlp.experts.gate_up_proj",
+        "llm.model.layers.0.mlp.experts.down_proj",
+        "llm.model.layers.3.mlp.experts.gate_up_proj",
+        "llm.model.layers.3.mlp.experts.down_proj",
+        "vpm.embeddings.patch_embedding.weight",
+        "apm.conv1.weight",
+        "tts.emb_code.0.weight",
+    ];
+    let layout = ExpertTensorLayout::detect_from_names(names).unwrap();
+    assert_eq!(layout.layer_prefix(), "llm.model.layers");
+    assert_eq!(layout.describe(), "fused-gate-up");
+    assert_eq!(layout.detect_moe_layers(names), vec![0, 3]);
+}

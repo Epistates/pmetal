@@ -84,6 +84,7 @@ pub const GDN_KERNEL_DK_MULTIPLE: i64 = 32;
 /// to `a_log`.
 pub fn canonical_checkpoint_key(key: &str) -> String {
     let key = key.strip_prefix("thinker.").unwrap_or(key);
+    let key = key.strip_prefix("llm.").unwrap_or(key);
     let mut key = if let Some(rest) = key.strip_prefix("language_model.model.") {
         format!("model.{rest}")
     } else if let Some(rest) = key.strip_prefix("language_model.") {
@@ -117,6 +118,12 @@ pub fn is_unused_by_text_model(key: &str) -> bool {
         || key.starts_with("talker.")
         || key.starts_with("code2wav.")
         || key.starts_with("token2wav.")
+        || key.starts_with("vpm.")
+        || key.starts_with("vit_merger.")
+        || key.starts_with("resampler.")
+        || key.starts_with("apm.")
+        || key.starts_with("audio_projection_layer.")
+        || key.starts_with("tts.")
         || key.starts_with("mtp.")
         || key.starts_with("model.mtp.")
 }
@@ -217,11 +224,42 @@ impl Family {
             "qwen3_5" | "qwen3.5" | "qwen35" | "qwen3_5_text" | "qwen3_6" | "qwen3.6"
             | "qwen3_6_text" => Some(Self::Dense),
             "qwen3_5_moe" | "qwen35moe" | "qwen3_5_moe_text" | "qwen3_6_moe"
-            | "qwen3_6_moe_text" | "fish_omni" | "fish_omni_text" | "fish_qwen3_omni" => {
-                Some(Self::Moe)
-            }
+            | "qwen3_6_moe_text" | "fish_omni" | "fish_omni_text" | "fish_qwen3_omni"
+            | "minicpmo" => Some(Self::Moe),
             _ => None,
         }
+    }
+
+    fn of_config(model_type: &str, text: &Map<String, Value>) -> RuntimeResult<Self> {
+        let mt = model_type.to_ascii_lowercase();
+        let mt = mt.strip_suffix("_mtp").unwrap_or(&mt);
+        if mt == "minicpmo" {
+            return match text.get("text_model_type").and_then(Value::as_str) {
+                Some(tmt) if tmt.eq_ignore_ascii_case("qwen3_5_moe_text") => Ok(Self::Moe),
+                Some(tmt) if tmt.eq_ignore_ascii_case("qwen3_5_text") => Ok(Self::Dense),
+                Some(other) => Err(RuntimeError::Config(format!(
+                    "MiniCPM-o text_model_type {other:?} is not supported; expected \"qwen3_5_moe_text\" or \"qwen3_5_text\""
+                ))),
+                None => {
+                    let has_hybrid = text.contains_key("layer_types")
+                        || text.contains_key("linear_num_key_heads");
+                    if !has_hybrid {
+                        return Err(RuntimeError::Config(
+                            "MiniCPM-o checkpoint without a Qwen3.5 text backbone (e.g. legacy Qwen2-based MiniCPM-o 2.6) is not supported".to_string(),
+                        ));
+                    }
+                    let num_experts = text.get("num_experts").and_then(Value::as_i64).unwrap_or(0);
+                    Ok(if num_experts > 0 {
+                        Self::Moe
+                    } else {
+                        Self::Dense
+                    })
+                }
+            };
+        }
+        Self::of(model_type).ok_or_else(|| {
+            RuntimeError::Config(format!("{model_type:?} is not a Qwen3.5-family model_type"))
+        })
     }
 
     /// transformers' defaults for the keys pmetal reads, per config class.
@@ -337,9 +375,7 @@ pub fn normalize_text_config(config: &Value) -> RuntimeResult<Value> {
         .and_then(Value::as_str)
         .unwrap_or("qwen3_5_text")
         .to_string();
-    let family = Family::of(&model_type).ok_or_else(|| {
-        RuntimeError::Config(format!("{model_type:?} is not a Qwen3.5-family model_type"))
-    })?;
+    let family = Family::of_config(&model_type, &text)?;
 
     for (key, default) in family.defaults() {
         if text.get(key).is_none_or(Value::is_null) {
@@ -765,5 +801,68 @@ mod tests {
         assert_eq!(t["tie_word_embeddings"], false);
         assert!(is_qwen35_family("fish_omni"));
         assert!(is_qwen35_family("fish_omni_text"));
+    }
+
+    #[test]
+    fn minicpmo_normalizes_canonicalizes_and_rejects_legacy_backbone() {
+        let c = json!({
+            "model_type": "minicpmo",
+            "text_model_type": "qwen3_5_moe_text",
+            "mrope_mode": "canvas",
+            "tie_word_embeddings": false,
+            "hidden_size": 2048,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "vocab_size": 248168,
+            "rope_parameters": {
+                "mrope_interleaved": true,
+                "mrope_section": [11, 11, 10],
+                "partial_rotary_factor": 0.25,
+                "rope_theta": 10000000,
+                "rope_type": "default"
+            }
+        });
+        let t = normalize_text_config(&c).unwrap();
+        assert_eq!(t["vocab_size"], 248168);
+        assert_eq!(t["num_experts"], 256);
+        assert_eq!(t["tie_word_embeddings"], false);
+        assert!(is_qwen35_family("minicpmo"));
+
+        // `llm.` prefix strips cleanly alongside `A_log` -> `a_log`.
+        assert_eq!(
+            canonical_checkpoint_key("llm.model.layers.0.linear_attn.A_log"),
+            "model.layers.0.linear_attn.a_log"
+        );
+        assert_eq!(
+            canonical_checkpoint_key("llm.lm_head.weight"),
+            "lm_head.weight"
+        );
+        for non_text in [
+            "vpm.embeddings.patch_embedding.weight",
+            "vpm.vit_merger.linear_1.weight",
+            "vit_merger.linear_1.weight",
+            "resampler.mlp.0.linear_1.weight",
+            "apm.conv1.weight",
+            "audio_projection_layer.linear1.weight",
+            "tts.emb_code.0.weight",
+        ] {
+            assert!(is_unused_by_text_model(non_text), "{non_text}");
+        }
+        assert!(!is_unused_by_text_model("llm.model.embed_tokens.weight"));
+
+        // Legacy Qwen2-based MiniCPM-o (no text_model_type or hybrid keys) is refused.
+        let legacy = json!({
+            "model_type": "minicpmo",
+            "hidden_size": 3584,
+            "num_hidden_layers": 28,
+            "num_attention_heads": 28
+        });
+        assert!(normalize_text_config(&legacy).is_err());
     }
 }

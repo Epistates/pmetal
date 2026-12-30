@@ -440,6 +440,47 @@ impl InferenceEngine {
                     },
                 )
             }
+            Vision::MiniCpmO { image_config } => {
+                if sources
+                    .iter()
+                    .any(|s| matches!(s, crate::media::MediaSource::Video { .. }))
+                {
+                    return Err(ServeError::BadRequest(format!(
+                        "model '{}' reads video frames as images, not video parts",
+                        self.model_id
+                    )));
+                }
+                let img_cfg = image_config.clone();
+                let special_ids = MiniCpmSpecialTokenIds::from_tokenizer(&self.tokenizer, &img_cfg)
+                    .map_err(|e| ServeError::Internal(e.to_string()))?;
+                let (text, images) = tokio::task::spawn_blocking(move || {
+                    let mut images = Vec::new();
+                    for media in crate::media::decode_media(&sources)? {
+                        if let crate::media::DecodedMedia::Image(image) = media {
+                            images.push(
+                                pmetal_data::minicpm_image::preprocess_minicpm_image(
+                                    &image, &img_cfg, None,
+                                )
+                                .map_err(|e| ServeError::BadRequest(format!("image: {e}")))?,
+                            );
+                        }
+                    }
+                    let expanded = pmetal_data::minicpm_image::expand_minicpm_image_placeholders(
+                        &text, &images, &img_cfg,
+                    )
+                    .map_err(|e| ServeError::BadRequest(e.to_string()))?;
+                    Ok::<_, ServeError>((expanded, images))
+                })
+                .await
+                .map_err(|e| ServeError::Internal(e.to_string()))??;
+                (
+                    self.tokenize(&text)?,
+                    PromptMedia::MiniCpmO {
+                        images,
+                        special_ids,
+                    },
+                )
+            }
             Vision::Unsupported(_) => unreachable!("refused above"),
         };
         // Apply the same model and server limits as sampling_params.

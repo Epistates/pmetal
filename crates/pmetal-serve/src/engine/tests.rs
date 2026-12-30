@@ -84,7 +84,8 @@ fn vision_is_detected_from_the_checkpoint() {
             | Vision::Mllama { .. }
             | Vision::Glimmer(_)
             | Vision::Inkling2 { .. }
-            | Vision::Gemma4 { .. } => "reads images".into(),
+            | Vision::Gemma4 { .. }
+            | Vision::MiniCpmO { .. } => "reads images".into(),
         }
     };
     let mut glimmer: serde_json::Value = serde_json::from_str(include_str!(
@@ -116,6 +117,22 @@ fn vision_is_detected_from_the_checkpoint() {
     );
     assert_eq!(
         why(serde_json::json!({"model_type": "mllama", "vision_config": {}})),
+        "reads images"
+    );
+    assert_eq!(
+        why(serde_json::json!({
+            "model_type": "minicpmo",
+            "hidden_size": 2048,
+            "init_vision": true,
+            "vision_config": {
+                "hidden_size": 1152,
+                "intermediate_size": 4304,
+                "num_hidden_layers": 27,
+                "num_attention_heads": 16,
+                "image_size": 980,
+                "patch_size": 14
+            }
+        })),
         "reads images"
     );
     assert!(

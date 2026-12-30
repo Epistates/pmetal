@@ -1061,4 +1061,25 @@ mod tests {
         assert_eq!(tk.eos_token_id(), tk.inner().token_to_id("<|im_end|>"));
         assert_eq!(tk.pad_token_id(), tk.inner().token_to_id("<|endoftext|>"));
     }
+
+    #[test]
+    fn from_bytes_rejects_malformed_decoder_and_precompiled_without_panicking() {
+        // Exact CI fuzz crash bytes (tokenizers 0.23.2 decoders/mod.rs:90 expect("Helper")).
+        let crash_bytes: &[u8] = &[
+            123, 34, 100, 101, 99, 111, 100, 101, 114, 34, 58, 177, 13, 123, 255, 255, 255, 255,
+            255, 255, 255, 37, 242, 242, 131,
+        ];
+        assert!(super::Tokenizer::from_bytes(crash_bytes).is_err());
+
+        // Malformed Precompiled normalizer (tokenizers 0.23.2 normalizers/mod.rs:143 expect("Precompiled")).
+        let bad_precompiled =
+            br#"{"normalizer":{"type":"Precompiled","precompiled_charsmap":"not-valid-base64"}}"#;
+        assert!(super::Tokenizer::from_bytes(bad_precompiled).is_err());
+
+        let nested_bad_precompiled = br#"{"normalizer":{"type":"Sequence","normalizers":[{"type":"Precompiled","precompiled_charsmap":"!!!"}]}}"#;
+        assert!(super::Tokenizer::from_bytes(nested_bad_precompiled).is_err());
+
+        let missing_charsmap = br#"{"normalizer":{"type":"Precompiled"}}"#;
+        assert!(super::Tokenizer::from_bytes(missing_charsmap).is_err());
+    }
 }

@@ -5,7 +5,7 @@ All notable changes to PMetal will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.11.0] - 2026-12-28
+## [0.11.0] - 2026-12-29
 
 ### Migration
 
@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **DeepSeek-V4 / V4.1 Flash** (`deepseek_v4`, `deepseek_v41`, `deepseek_v41_text`, `memt_deepseek_v4`): mHC residual expansion, Engram n-gram memory, sparse MLA / shared-KV MQA, `sqrtsoftplus` / `hash_moe` routing, and SSD expert offloading.
   - **Kimi-Linear / K3 / K3.1** (`kimi_linear`, `kimi_k3`, `kimi_k31`) and **Kimi K2 / K2.5 / Kimi-VL** (`kimi_k2`, `kimi_k25`, `kimi_vl`): 4D chunkwise KDA prefill, hybrid KDA + MLA + MoE, optional BlockAttnRes, and lazy **MoonViT** vision tower.
   - **Mistral 3 / Ministral 3 / Pixtral** (`mistral3`, `ministral`, `ministral3`, `pixtral`) and **Mistral 4 / Mistral Large 4** (`mistral4`, `mistral_large4`): QK-norm / per-layer SWA, MLA + DSA sparse indexer with cross-layer KV/index sharing, MoE, and lazy Pixtral vision.
-  - **Vision & omni towers**: Gemma 3 lazy SigLIP vision (`siglip_vision`), Llama 4 vision (`Llama4ImageProcessor`), MiniMax-M3-VL (`minimax_m3_vl`) vision tower/patch merger/projector, and **Qwen3-Omni** (`qwen3_omni_moe`, `qwen2_5_omni`, `qwen2_audio`, `fish_qwen3_omni`) pipeline, MoE talker, and audio M-RoPE. *(Note: frontier/omni additions follow published reference-client specifications and are verified on synthetic miniature fixtures pending full local checkpoints.)*
+  - **Vision & omni towers**: Gemma 3 lazy SigLIP vision (`siglip_vision`), Llama 4 vision (`Llama4ImageProcessor`), MiniMax-M3-VL (`minimax_m3_vl`) vision tower/patch merger/projector, **Qwen3-Omni** (`qwen3_omni_moe`, `qwen2_5_omni`, `qwen2_audio`, `fish_qwen3_omni`) pipeline, MoE talker, and audio M-RoPE, and **MiniCPM-o 5.5** (`minicpmo`): Qwen3.5-MoE (`llm.*`) backbone with `pack-experts` support, `MiniCPMVImageProcessor`, NaViT 16× vision tower (`vpm.*`, `vpm.vit_merger.*`, `resampler.*`) + Canvas 3-D M-RoPE wired into `pmetal infer` / `pmetal serve` (video frames passed as images), Whisper-medium audio encoder (`apm.*`, `audio_projection_layer.*`), and 25 Hz S3 discrete speech token decoder (`tts.*`; waveform vocoding uses the checkpoint's external `assets/token2wav_causal_vocoder`). *(Note: frontier/omni additions follow published reference-client specifications and are verified on synthetic miniature fixtures pending full local checkpoints.)*
 - **Metal 4.1, Apple10 NAX & ANE (`pmetal-metal`, `pmetal-runtime`, `pmetal-models`)**:
   - MSL 4.1 NAX quantized matmul (`quant_matmul_nax_metal4.metal`), dynamic Metal 4 command encoder (`metal4_encoder.rs`), `MTL4CounterHeap` timeline backend, raw-buffer offsets, and `metal4_dispatch` hook.
   - MLX 0.33 NAX JIT preambles unlocked on macOS SDK >= 26.2 via `FetchContent` `PATCH_COMMAND` (`patch_nax.cmake`) while keeping macOS 14.0 deployment compatibility, with `is_nax_available()` and `enable_m5_nax_tuning()`.
@@ -48,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed C++/MLX error propagation across bridge ops, Metal 4 Q4/Q8 OOB reads and `dw_gemm` overlap, 6D LUT4/LUT6 ANE weight packing, transactional KV/SSD prefix integrity & TOCTOU races, FFI ABI leaks, and `cache_budget` recent-window alignment.
 - Security & DoS hardening across `pmetal-supervisor` (`rlimits`, `kill_group_only`, secret redaction), `pmetal-mcp`, `pmetal-serve`, `pmetal-gui`, `pmetal-hub` (pickle/ZIP/SSRF/traversal), `pmetal-models` (expert offload bounds), and `pmetal plugin new`.
 - Fixed ANE single-load lifecycle, DLPack/PEP 3118 buffer safety in `pmetal-py`, expert `alpha_pattern` LoRA save scaling, strict trainer checkpoint resume, offline distillation caches, GGUF/merge/MoE-alignment edge cases, `JobSpec` compile-time validation (`trybuild`), hub ref persistence, Gemma 3 lazy vision attach, and C++/rustdoc/stub drift.
+- Fixed CI regressions: pre-validated JSON and `Precompiled` normalizers in `TokenizerEngine::from_bytes` to prevent `tokenizers-0.23.2` panics during `tokenizer_parse` fuzzing, allowlisted Python 3.11 PEP 688 `ExternalBuffer.__buffer__`/`__release_buffer__` in `stubtest_allowlist.txt`, and resolved GUI `warm_serve` shutdown/FQDN hangs in `inference.rs` (`fake_serve_binary` + `chat.end` ordering) and `fake_hub.py`.
 
 ## [0.10.0] - 2026-12-27
 

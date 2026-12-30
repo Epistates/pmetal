@@ -29,6 +29,7 @@ pub mod llama;
 pub mod llama4;
 pub mod llama4_vision;
 pub mod minicpm5_moe;
+pub mod minicpmo_vision;
 pub mod minimax_m3;
 pub mod mistral;
 pub mod mistral4;

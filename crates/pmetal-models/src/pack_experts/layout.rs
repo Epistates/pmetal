@@ -297,6 +297,7 @@ impl ExpertTensorLayout {
             "model.language_model.layers",
             "language_model.model.layers",
             "model.llm.layers",
+            "llm.model.layers",
             "backbone.layers",
             "model.layers",
             "layers",

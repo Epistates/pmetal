@@ -675,6 +675,7 @@ impl Chat {
                     &*sink,
                 )
                 .await;
+            chat.end(&session_id);
             match outcome {
                 Ok(mut metrics) => {
                     chat.issue_tool_approvals(&mut metrics.tool_calls);
@@ -682,7 +683,6 @@ impl Chat {
                 }
                 Err(message) => sink.failed(&session_id, &message),
             }
-            chat.end(&session_id);
         });
         Ok(())
     }
@@ -1055,6 +1055,7 @@ impl Chat {
                 &*sink,
             )
             .await;
+            chat.end(&session_id);
             match outcome {
                 Ok(mut metrics) => {
                     chat.issue_tool_approvals(&mut metrics.tool_calls);
@@ -1062,7 +1063,6 @@ impl Chat {
                 }
                 Err(message) => sink.failed(&session_id, &message),
             }
-            chat.end(&session_id);
         });
         Ok(())
     }
@@ -1731,7 +1731,9 @@ mod tests {
         let path = dir.join("pmetal");
         let script = format!(
             r#"#!/usr/bin/env python3
-import http.server, json, os, sys, time
+import http.server, json, os, signal, socket, sys, time
+
+signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
 
 args = sys.argv[1:]
 port = 8080
@@ -1808,7 +1810,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b"data: [DONE]\n\n")
         self.wfile.flush()
 
-server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+class LocalHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    def server_bind(self):
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.socket.bind(self.server_address)
+        self.server_address = self.socket.getsockname()
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
+
+server = LocalHTTPServer(("127.0.0.1", port), Handler)
 server.serve_forever()
 "#,
             count_file = count_file.display().to_string()

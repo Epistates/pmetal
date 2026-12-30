@@ -241,6 +241,7 @@ impl InferenceEngine {
                         inkling_vision: None,
                         glimmer_vision:None,
                         gemma4_vision: None,
+                        minicpmo_vision: None,
                         speculator: None,
                         adapters: crate::adapters::AdapterRuntime::new(),
                     })

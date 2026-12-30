@@ -16,6 +16,31 @@ fn error(e: impl std::fmt::Display) -> PMetalError {
     PMetalError::Tokenizer(e.to_string())
 }
 
+/// Pre-validate any `Precompiled` normalizer entry before `tokenizers-legacy`
+/// deserializes it, avoiding the upstream `.expect("Precompiled")` panic in
+/// `tokenizers 0.23.2` (`src/normalizers/mod.rs:143`).
+fn validate_precompiled_normalizers(value: &serde_json::Value) -> Result<()> {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("type").and_then(serde_json::Value::as_str) == Some("Precompiled") {
+                let raw = serde_json::to_string(value).map_err(error)?;
+                let _: tokenizers_legacy::normalizers::Precompiled =
+                    serde_json::from_str(&raw).map_err(error)?;
+            }
+            for child in map.values() {
+                validate_precompiled_normalizers(child)?;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                validate_precompiled_normalizers(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(crate) fn legacy_batch(t: &Legacy, texts: Vec<&str>, add: bool) -> Result<Vec<Vec<u32>>> {
     t.encode_batch_fast(texts, add)
         .map(|es| es.into_iter().map(|e| e.get_ids().to_vec()).collect())
@@ -80,6 +105,19 @@ impl TokenizerEngine {
     }
 
     pub(super) fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        // Validate UTF-8, JSON syntax, trailing bytes, and nesting depth before
+        // calling `tokenizers-legacy`: tokenizers 0.23.2 panics with `.expect("Helper")`
+        // in `decoders/mod.rs:90` on malformed decoder JSON (not catchable under libFuzzer).
+        serde_json::from_slice::<serde::de::IgnoredAny>(bytes).map_err(error)?;
+        // Also pre-validate any `Precompiled` normalizer because tokenizers 0.23.2
+        // panics with `.expect("Precompiled")` in `normalizers/mod.rs:143`.
+        if bytes
+            .windows(b"Precompiled".len())
+            .any(|w| w == b"Precompiled")
+        {
+            let value: serde_json::Value = serde_json::from_slice(bytes).map_err(error)?;
+            validate_precompiled_normalizers(&value)?;
+        }
         // A single parse for existing files. Only try the new format when
         // the old reader refuses it. Never silently upgrade malformed v1.
         match Legacy::from_bytes(bytes) {

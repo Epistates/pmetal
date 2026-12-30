@@ -49,7 +49,11 @@ pub(super) fn has_omni_config(config_content: &str) -> bool {
                     .is_some_and(|mt| {
                         matches!(
                             mt.trim().to_ascii_lowercase().as_str(),
-                            "qwen3_omni_moe" | "qwen2_5_omni" | "qwen2_audio" | "fish_qwen3_omni"
+                            "qwen3_omni_moe"
+                                | "qwen2_5_omni"
+                                | "qwen2_audio"
+                                | "fish_qwen3_omni"
+                                | "minicpmo"
                         )
                     })
         })
@@ -264,6 +268,30 @@ impl ModelArchitecture {
                 Exemption::new(
                     "token2wav.*",
                     "Omni speech vocoder is loaded by pmetal-speech, not DynamicModel",
+                ),
+                Exemption::new(
+                    "vpm.*",
+                    "MiniCPM-o vision tower is loaded by MiniCpmOVision, not DynamicModel",
+                ),
+                Exemption::new(
+                    "vit_merger.*",
+                    "MiniCPM-o vision merger is loaded by MiniCpmOVision, not DynamicModel",
+                ),
+                Exemption::new(
+                    "resampler.*",
+                    "MiniCPM-o vision resampler is loaded by MiniCpmOVision, not DynamicModel",
+                ),
+                Exemption::new(
+                    "apm.*",
+                    "MiniCPM-o audio encoder is loaded by pmetal-speech, not DynamicModel",
+                ),
+                Exemption::new(
+                    "audio_projection_layer.*",
+                    "MiniCPM-o audio projector is loaded by pmetal-speech, not DynamicModel",
+                ),
+                Exemption::new(
+                    "tts.*",
+                    "MiniCPM-o TTS decoder is loaded by pmetal-speech, not DynamicModel",
                 ),
             ]),
             _ => policy,

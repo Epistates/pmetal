@@ -44,6 +44,12 @@ fn is_non_text_auxiliary_weight(key: &str) -> bool {
         || key.starts_with("model.audio_encoder.")
         || key.starts_with("model.audio.")
         || key.starts_with("model.multi_modal_projector.")
+        || key.starts_with("vpm.")
+        || key.starts_with("vit_merger.")
+        || key.starts_with("resampler.")
+        || key.starts_with("apm.")
+        || key.starts_with("audio_projection_layer.")
+        || key.starts_with("tts.")
 }
 
 fn is_qwen3_next_raw_routed_expert_weight(key: &str) -> bool {
@@ -99,7 +105,11 @@ pub fn load_qwen3_next_weights_with_options(
         } else {
             for layer in 0..config.num_hidden_layers.max(0) as usize {
                 for projection in ["gate_proj", "up_proj", "down_proj"] {
-                    for prefix in ["language_model.model.", "model.language_model."] {
+                    for prefix in [
+                        "language_model.model.",
+                        "model.language_model.",
+                        "llm.model.",
+                    ] {
                         paths.push(format!(
                             "{prefix}layers.{layer}.mlp.switch_mlp.{projection}"
                         ));

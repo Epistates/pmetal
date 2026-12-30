@@ -230,6 +230,70 @@ impl InferenceEngine {
                     image_token_id: *image_token_id,
                 })
             }
+            PromptMedia::MiniCpmO {
+                images,
+                special_ids,
+            } => {
+                if state.minicpmo_vision.is_none() {
+                    let started = Instant::now();
+                    state.minicpmo_vision = Some(MiniCpmOVisionModel::load(model_path)?);
+                    tracing::info!(
+                        elapsed_s = format!("{:.1}", started.elapsed().as_secs_f64()),
+                        "MiniCPM-o vision tower loaded"
+                    );
+                }
+                let EngineState {
+                    model,
+                    minicpmo_vision,
+                    ..
+                } = state;
+                let vision = minicpmo_vision.as_ref().expect("loaded above");
+                let image_bounds = special_ids.image_bounds(input_ids);
+                let target_sizes: Vec<[usize; 2]> = images
+                    .iter()
+                    .flat_map(|img| img.patches.iter().map(|p| p.target_size))
+                    .collect();
+                if image_bounds.len() != target_sizes.len() {
+                    return Err(ServeError::BadRequest(format!(
+                        "MiniCPM-o image span count ({}) does not match slice count ({})",
+                        image_bounds.len(),
+                        target_sizes.len()
+                    )));
+                }
+                let slice_features = vision.encode_images(images)?;
+                let positions = if vision.config.uses_mrope_canvas() {
+                    compute_canvas_rope_index(
+                        input_ids,
+                        &image_bounds,
+                        &target_sizes,
+                        *special_ids,
+                        0,
+                    )
+                } else {
+                    pmetal_models::architectures::minicpmo_vision::expand_1d_positions(
+                        input_ids.len(),
+                        0,
+                    )
+                };
+                let ids: Vec<i32> = input_ids.iter().map(|&id| id as i32).collect();
+                let ids_arr = Array::from_i32_slice_shaped(&ids, &[1, ids.len() as i32]);
+                let qwen = model.as_qwen3_next_mut().ok_or_else(|| {
+                    ServeError::Internal("a MiniCPM-o checkpoint loaded another model".into())
+                })?;
+                let text = pmetal_runtime::compat::Module::forward(
+                    &mut qwen.model.embed_tokens,
+                    &ids_arr,
+                )?;
+                let embeddings =
+                    merge_minicpmo_vision_features(&text, &slice_features, &image_bounds)?;
+                Ok(MediaForward::Qwen3_5 {
+                    embeddings,
+                    input_ids: ids_arr,
+                    positions: positions.array(),
+                    deepstack: None,
+                    next_position: positions.next_position,
+                })
+            }
         }
     }
 

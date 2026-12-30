@@ -20,7 +20,9 @@ pub mod tts;
 pub use error::{Result, SpeechError};
 pub use finetune::{FinetuneOptions, FinetuneReport};
 pub use omni::{
-    Code2WavBackend, OmniForwardInput, OmniPipelineOutput, OmniTalker, OmniTalkerConfig,
+    Code2WavBackend, MiniCpmOAudioConfig, MiniCpmOAudioEncoder, MiniCpmOForwardOutput,
+    MiniCpmOMultimodalInput, MiniCpmOPipeline, MiniCpmOTtsConfig, MiniCpmOTtsDecoder,
+    MiniCpmOTtsSampling, OmniForwardInput, OmniPipelineOutput, OmniTalker, OmniTalkerConfig,
     OmniTextConfig, OmniThinker, OmniThinkerConfig, OmniThinkerOutput, Qwen3OmniConfig,
     Qwen3OmniPipeline,
 };

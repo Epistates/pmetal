@@ -1244,6 +1244,7 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
             "fish_omni",
             "fish_omni_text",
             "fish_qwen3_omni",
+            "minicpmo",
         ],
         classes: &[
             "qwen3nextforcausallm",
@@ -1258,6 +1259,7 @@ pub const ARCHITECTURE_REGISTRY: &[ArchitectureSpec] = &[
             "qwen3_6moeforcausallm",
             "fishomnimodel",
             "fishqwen3omniforconditionalgeneration",
+            "minicpmo",
         ],
         keeps_quantized_packed: true,
         supports_moe_offload: true,
@@ -1972,6 +1974,7 @@ mod tests {
         assert!(declined_family(&json!({ "model_type": "qwen3_omni_moe" })).is_none());
         assert!(declined_family(&json!({ "model_type": "fish_omni" })).is_none());
         assert!(declined_family(&json!({ "model_type": "fish_qwen3_omni" })).is_none());
+        assert!(declined_family(&json!({ "model_type": "minicpmo" })).is_none());
         for refused in [
             "glm5_next",
             "gemma3n",
@@ -2024,6 +2027,7 @@ mod tests {
                 true,
                 true,
             ),
+            ("minicpmo", "MiniCPMO", "Qwen3Next", true, true),
             (
                 "kimi_k25",
                 "KimiK25ForConditionalGeneration",

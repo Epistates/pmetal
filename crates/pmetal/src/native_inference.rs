@@ -967,6 +967,104 @@ pub fn run_native_multimodal_inference_ext(
     })
 }
 
+/// [`run_native_inference_ext`] for a MiniCPM-o 5.5 prompt carrying images.
+///
+/// Loads only the vision shards (`vpm.*`, `vit_merger.*`, `resampler.*`),
+/// encodes the preprocessed slices, computes Canvas 3-D M-RoPE positions,
+/// drops the vision tower before loading text weights, then prefills the
+/// merged embeddings on the native Qwen3.5 engine.
+#[cfg(all(feature = "models", feature = "data"))]
+#[allow(clippy::too_many_arguments)]
+pub fn run_native_minicpmo_multimodal_inference_ext(
+    model_path: &Path,
+    input_ids: &[u32],
+    images: &[pmetal_data::minicpm_image::MiniCpmProcessedImage],
+    special_ids: pmetal_models::architectures::minicpmo_vision::MiniCpmSpecialTokenIds,
+    max_tokens: usize,
+    params: pmetal_runtime::decode::SamplingParams,
+    turboquant: Option<TurboQuantConfig>,
+    quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
+    mut on_token: impl FnMut(u32) -> bool,
+) -> Result<NativeGenerationOutput, String> {
+    use pmetal_models::architectures::minicpmo_vision::{
+        MiniCpmOMultimodalConfig, MiniCpmOVisionModel, compute_canvas_rope_index,
+    };
+    use pmetal_native_models::qwen3_native;
+
+    if detect_arch(model_path) != Some(NativeArch::Qwen3_5) {
+        return Err("MiniCPM-o images need a MiniCPM-o 5.5 checkpoint".into());
+    }
+    ensure_native_runtime_metal_available()?;
+    let started = Instant::now();
+    let image_bounds = special_ids.image_bounds(input_ids);
+    let target_sizes: Vec<[usize; 2]> = images
+        .iter()
+        .flat_map(|img| img.patches.iter().map(|p| p.target_size))
+        .collect();
+    if image_bounds.len() != target_sizes.len() {
+        return Err(format!(
+            "MiniCPM-o image span count ({}) does not match preprocessed slice count ({})",
+            image_bounds.len(),
+            target_sizes.len()
+        ));
+    }
+    let vision = MiniCpmOVisionModel::load(model_path).map_err(|e| e.to_string())?;
+    let vision_load_time = started.elapsed();
+    let slice_features = vision.encode_images(images).map_err(|e| e.to_string())?;
+    let mm_cfg = MiniCpmOMultimodalConfig::from_model_dir(model_path).map_err(|e| e.to_string())?;
+    drop(vision);
+    let positions = if mm_cfg.uses_mrope_canvas() {
+        compute_canvas_rope_index(input_ids, &image_bounds, &target_sizes, special_ids, 0)
+    } else {
+        pmetal_models::architectures::minicpmo_vision::expand_1d_positions(input_ids.len(), 0)
+    };
+    tracing::info!(
+        elapsed_s = format!("{:.1}", started.elapsed().as_secs_f64()),
+        "MiniCPM-o vision tower encoded {} image(s) ({} slices)",
+        images.len(),
+        slice_features.len()
+    );
+    let config = qwen3_native::load_config(model_path).map_err(|e| e.to_string())?;
+    let tables = config.mrope_tables(&positions.array());
+    let output = run_qwen3(
+        model_path,
+        input_ids,
+        max_tokens,
+        params,
+        turboquant,
+        quant_config,
+        &mut on_token,
+        move |weights, cache, ids, params| {
+            if ids.is_empty() {
+                return Err("prefill needs at least one token".to_string());
+            }
+            let mut sampler = pmetal_runtime::decode::DecodeSampler::new(params, ids);
+            let prompt = pmetal_runtime::decode::prompt_tokens_to_input(ids);
+            let text = qwen3_native::embed_tokens(weights, &prompt);
+            let embeddings =
+                pmetal_models::architectures::minicpmo_vision::merge_minicpmo_vision_features(
+                    &text,
+                    &slice_features,
+                    &image_bounds,
+                )
+                .map_err(|e| e.to_string())?;
+            let last_logits = qwen3_native::forward_embeddings_last(
+                weights,
+                &embeddings,
+                &tables,
+                positions.next_position,
+                cache,
+            );
+            let token = sampler.sample(&last_logits);
+            Ok((token.try_item_u32().map_err(|e| e.to_string())?, sampler))
+        },
+    )?;
+    Ok(NativeGenerationOutput {
+        load_time: output.load_time + vision_load_time,
+        ..output
+    })
+}
+
 // ============================================================================
 // Shared helper
 // ============================================================================

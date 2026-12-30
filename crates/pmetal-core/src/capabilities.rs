@@ -509,24 +509,41 @@ fn build_llm_profile(
                 "Qwen 3 VL MoE"
             }
             "Qwen3Next" => {
-                let has_vision_cfg = config.get("vision_config").is_some()
-                    || config
-                        .get("architectures")
-                        .and_then(Value::as_array)
-                        .is_some_and(|a| {
-                            a.iter()
-                                .filter_map(Value::as_str)
-                                .any(|n| n.contains("ConditionalGeneration"))
-                        });
+                let vision_enabled =
+                    config.get("init_vision").and_then(Value::as_bool) != Some(false);
+                let has_vision_cfg = vision_enabled
+                    && (config.get("vision_config").is_some()
+                        || config
+                            .get("architectures")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .any(|n| n.contains("ConditionalGeneration"))
+                            }));
                 if has_vision_cfg {
                     caps.vision = true;
                     caps.chat_vision = true;
                     caps.video_input = true;
                 }
-                if canon_type.contains("moe") {
+                if config.get("audio_config").is_some_and(Value::is_object)
+                    && config.get("init_audio").and_then(Value::as_bool) != Some(false)
+                {
+                    caps.audio_input = true;
+                }
+                if canon_type.contains("moe")
+                    || config
+                        .get("num_experts")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|n| n > 0)
+                {
                     caps.moe = true;
                 }
-                spec.profile_family
+                if canon_type == "minicpmo" {
+                    "MiniCPM-o 5.5"
+                } else {
+                    spec.profile_family
+                }
             }
             "Qwen4Exp" => {
                 if config.get("vision_config").is_some() {

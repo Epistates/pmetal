@@ -15,3 +15,8 @@ pmetal.pmetal._PMetalFileExistsError
 pmetal.pmetal._PMetalTimeoutError
 pmetal.pmetal._PMetalBrokenPipeError
 pmetal.pmetal._PMetalInterruptedError
+
+# PEP 688 (__buffer__ / __release_buffer__ slot wrappers on C buffer-protocol types)
+# was added in Python 3.12; Python 3.11 implements the C slots without exposing them.
+pmetal.pmetal.ExternalBuffer.__buffer__
+pmetal.pmetal.ExternalBuffer.__release_buffer__

@@ -36,6 +36,8 @@ pub mod image_processing;
 pub mod infer_stream;
 pub mod inference_config;
 pub mod jinja_chat;
+#[cfg(feature = "runtime")]
+pub mod minicpm_image;
 pub mod pack_plan;
 #[cfg(all(feature = "runtime", feature = "datasets"))]
 pub mod packing;

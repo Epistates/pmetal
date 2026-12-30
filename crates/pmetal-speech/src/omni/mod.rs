@@ -13,9 +13,15 @@
 //!   plus a [`Code2WavBackend::BigVganMelFallback`] hook for Qwen2.5-Omni.
 
 pub mod config;
+pub mod minicpmo;
 pub mod talker_moe;
 
 pub use config::{OmniTalkerConfig, OmniTextConfig, OmniThinkerConfig, Qwen3OmniConfig};
+pub use minicpmo::{
+    MiniCpmOAudioConfig, MiniCpmOAudioEncoder, MiniCpmOForwardOutput, MiniCpmOMultimodalInput,
+    MiniCpmOPipeline, MiniCpmOTtsConfig, MiniCpmOTtsDecoder, MiniCpmOTtsSampling,
+    reconstruct_weight_norm, subsequent_chunk_mask,
+};
 pub use talker_moe::{OmniTalker, OmniTalkerLayer};
 
 use crate::error::{Result, SpeechError};

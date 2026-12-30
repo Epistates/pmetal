@@ -503,6 +503,10 @@ pub struct InferenceGenState {
     inkling_image_token_id: u32,
     /// Preprocessed Gemma 4 images and the prompt's `image_token_id`.
     gemma4_batch: Option<(Gemma4ImageBatch, u32)>,
+    /// Preprocessed MiniCPM-o 5.5 images and their Canvas M-RoPE token IDs.
+    minicpm_images: Vec<pmetal_data::minicpm_image::MiniCpmProcessedImage>,
+    minicpm_special_ids:
+        Option<pmetal_models::architectures::minicpmo_vision::MiniCpmSpecialTokenIds>,
     /// Optional Prompt Lookup Decoding configuration (`--pld`).
     pld_config: Option<PldConfig>,
     /// Optional reasoning token budget enforcer (`--thinking-budget`).
@@ -515,6 +519,7 @@ enum RunnerMedia {
         pmetal_core::capabilities::GlimmerTokens,
     ),
     Qwen3_5(Qwen3_5MultimodalConfig),
+    MiniCpmO(Box<pmetal_data::minicpm_image::MiniCpmImageConfig>),
     Inkling2(Inkling2ImageProcessor),
     Gemma4(Box<Gemma4ImageProcessor>, Box<Gemma4MultimodalConfig>),
 }
@@ -758,6 +763,20 @@ impl InferenceRunner {
                 && !config.fp8
                 && config.experts_dir.is_none();
             if allow_media_base
+                && pmetal_models::architectures::minicpmo_vision::has_minicpmo_vision_tower(
+                    model_path,
+                )
+            {
+                if !videos.is_empty() {
+                    return Err(Exception::custom(
+                        "MiniCPM-o 5.5 takes video frames as images (--image); pass decoded frames instead of --video",
+                    ));
+                }
+                let img_cfg =
+                    pmetal_data::minicpm_image::MiniCpmImageConfig::from_model_dir(model_path)
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                Some(RunnerMedia::MiniCpmO(Box::new(img_cfg)))
+            } else if allow_media_base
                 && (native_bridge_info
                     .is_some_and(|info| info.arch == crate::native_inference::NativeArch::Qwen3_5)
                     || (detected_arch == Some(ModelArchitecture::Qwen4Exp)
@@ -824,34 +843,56 @@ impl InferenceRunner {
         // video's placeholder expands to text as well as tokens (each frame's
         // timestamp), so placeholders are expanded in the prompt text.
         let prompt_started = Instant::now();
-        let (image_media, video_media, inkling_images, gemma4_batch) = match &multimodal {
-            None | Some(RunnerMedia::Glimmer(..)) => (Vec::new(), Vec::new(), Vec::new(), None),
-            Some(RunnerMedia::Qwen3_5(cfg)) => {
-                let (imgs, vids) = preprocess_media(model_path, cfg, &images, &videos)?;
-                (imgs, vids, Vec::new(), None)
-            }
-            Some(RunnerMedia::Inkling2(proc)) => {
-                let mut processed = Vec::with_capacity(images.len());
-                for path in &images {
-                    let (w, h, channels, bytes) =
-                        pmetal_data::qwen_vl_processing::load_image_pixels(path)
-                            .map_err(|e| Exception::custom(e.to_string()))?;
-                    let item = proc
-                        .process_pixels(w, h, channels, &bytes)
-                        .map_err(Exception::custom)?;
-                    processed.push(item);
+        let (image_media, video_media, inkling_images, gemma4_batch, minicpm_images) =
+            match &multimodal {
+                None | Some(RunnerMedia::Glimmer(..)) => {
+                    (Vec::new(), Vec::new(), Vec::new(), None, Vec::new())
                 }
-                (Vec::new(), Vec::new(), processed, None)
-            }
-            Some(RunnerMedia::Gemma4(proc, mm_cfg)) => {
-                let batch = proc.preprocess_paths(&images)?;
-                (
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Some((batch, mm_cfg.image_token_id)),
-                )
-            }
+                Some(RunnerMedia::Qwen3_5(cfg)) => {
+                    let (imgs, vids) = preprocess_media(model_path, cfg, &images, &videos)?;
+                    (imgs, vids, Vec::new(), None, Vec::new())
+                }
+                Some(RunnerMedia::MiniCpmO(cfg)) => {
+                    let mut processed = Vec::with_capacity(images.len());
+                    for path in &images {
+                        let item =
+                            pmetal_data::minicpm_image::preprocess_minicpm_file(path, cfg, None)
+                                .map_err(|e| Exception::custom(e.to_string()))?;
+                        processed.push(item);
+                    }
+                    (Vec::new(), Vec::new(), Vec::new(), None, processed)
+                }
+                Some(RunnerMedia::Inkling2(proc)) => {
+                    let mut processed = Vec::with_capacity(images.len());
+                    for path in &images {
+                        let (w, h, channels, bytes) =
+                            pmetal_data::qwen_vl_processing::load_image_pixels(path)
+                                .map_err(|e| Exception::custom(e.to_string()))?;
+                        let item = proc
+                            .process_pixels(w, h, channels, &bytes)
+                            .map_err(Exception::custom)?;
+                        processed.push(item);
+                    }
+                    (Vec::new(), Vec::new(), processed, None, Vec::new())
+                }
+                Some(RunnerMedia::Gemma4(proc, mm_cfg)) => {
+                    let batch = proc.preprocess_paths(&images)?;
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Some((batch, mm_cfg.image_token_id)),
+                        Vec::new(),
+                    )
+                }
+            };
+        let minicpm_special_ids = match &multimodal {
+            Some(RunnerMedia::MiniCpmO(cfg)) => Some(
+                pmetal_models::architectures::minicpmo_vision::MiniCpmSpecialTokenIds::from_tokenizer(
+                    &tokenizer, cfg,
+                )?,
+            ),
+            _ => None,
         };
         let inkling_image_token_id = match &multimodal {
             Some(RunnerMedia::Inkling2(proc)) => proc.image_token_id,
@@ -867,6 +908,14 @@ impl InferenceRunner {
                         &image_media,
                         &video_media,
                         cfg.vision.spatial_merge_size,
+                    )
+                    .map_err(|e| Exception::custom(e.to_string()))
+                }
+                Some(RunnerMedia::MiniCpmO(cfg)) => {
+                    pmetal_data::minicpm_image::expand_minicpm_image_placeholders(
+                        &text,
+                        &minicpm_images,
+                        cfg,
                     )
                     .map_err(|e| Exception::custom(e.to_string()))
                 }
@@ -984,6 +1033,7 @@ impl InferenceRunner {
                 Some(RunnerMedia::Glimmer(..)) => {
                     "<|patch|>".repeat(images.len()) + &"<|video|>".repeat(videos.len())
                 }
+                Some(RunnerMedia::MiniCpmO(..)) => "(<image>./</image>)".repeat(images.len()),
                 Some(RunnerMedia::Inkling2(proc)) => {
                     format!("<|content_image|>{}<|end_message|>", proc.image_token)
                         .repeat(images.len())
@@ -1538,6 +1588,8 @@ impl InferenceRunner {
                 inkling_image_token_id,
                 glimmer_features,
                 gemma4_batch,
+                minicpm_images,
+                minicpm_special_ids,
                 pld_config,
                 thinking_budget,
             },
@@ -1817,6 +1869,7 @@ impl InferenceGenState {
             let output = if let LoadedModel::Native(ref native_weights) = self.model
                 && self.images.is_empty()
                 && self.videos.is_empty()
+                && self.minicpm_images.is_empty()
             {
                 crate::native_inference::run_loaded_native_inference(
                     native_weights,
@@ -1827,7 +1880,10 @@ impl InferenceGenState {
                     self.native_quant_config,
                     on_native_token,
                 )
-            } else if self.images.is_empty() && self.videos.is_empty() {
+            } else if self.images.is_empty()
+                && self.videos.is_empty()
+                && self.minicpm_images.is_empty()
+            {
                 let mut ple_options =
                     pmetal_native_models::gemma4_native::Gemma4NativeLoadOptions::default();
                 ple_options.ple_model_dir = self.ple_model_path.clone();
@@ -1840,6 +1896,21 @@ impl InferenceGenState {
                     self.native_turboquant,
                     self.native_quant_config,
                     ple_options,
+                    on_native_token,
+                )
+            } else if !self.minicpm_images.is_empty() {
+                let special_ids = self.minicpm_special_ids.ok_or_else(|| {
+                    Exception::custom("MiniCPM-o special token IDs were not initialized")
+                })?;
+                crate::native_inference::run_native_minicpmo_multimodal_inference_ext(
+                    &self.model_path,
+                    &self.input_ids,
+                    &self.minicpm_images,
+                    special_ids,
+                    self.gen_config.max_new_tokens,
+                    sampling_params,
+                    self.native_turboquant,
+                    self.native_quant_config,
                     on_native_token,
                 )
             } else {
@@ -1885,6 +1956,89 @@ impl InferenceGenState {
             generated.decode_metrics = output.decode_metrics;
             generated.load_time = output.load_time;
             return Ok(generated);
+        }
+
+        if !self.minicpm_images.is_empty() {
+            let special_ids = self.minicpm_special_ids.ok_or_else(|| {
+                Exception::custom("MiniCPM-o special token IDs were not initialized")
+            })?;
+            let image_bounds = special_ids.image_bounds(&self.input_ids);
+            let target_sizes: Vec<[usize; 2]> = self
+                .minicpm_images
+                .iter()
+                .flat_map(|img| img.patches.iter().map(|p| p.target_size))
+                .collect();
+            let vision = pmetal_models::architectures::minicpmo_vision::MiniCpmOVisionModel::load(
+                &self.model_path,
+            )?;
+            let slice_features = vision.encode_images(&self.minicpm_images)?;
+            let mm_cfg = vision.config.clone();
+            drop(vision);
+            let positions = if mm_cfg.uses_mrope_canvas() {
+                pmetal_models::architectures::minicpmo_vision::compute_canvas_rope_index(
+                    &self.input_ids,
+                    &image_bounds,
+                    &target_sizes,
+                    special_ids,
+                    0,
+                )
+            } else {
+                pmetal_models::architectures::minicpmo_vision::expand_1d_positions(
+                    self.input_ids.len(),
+                    0,
+                )
+            };
+            let ids_i32: Vec<i32> = self.input_ids.iter().map(|&id| id as i32).collect();
+            let ids_arr = Array::from_i32_slice_shaped(&ids_i32, &[1, ids_i32.len() as i32]);
+            let pos_arr = positions.array();
+            let next_pos = positions.next_position;
+            let mut gen_config = self.gen_config.clone();
+            gen_config.prefill_step_size = self.input_ids.len().max(1);
+            let mut prefilled = false;
+            let mut decode_step = 0i32;
+            let mut mamba_ref = self.mamba_cache.as_mut();
+            let LoadedModel::Standard(DynamicModel::Qwen3Next(ref mut qwen3)) = self.model else {
+                return Err(Exception::custom(
+                    "MiniCPM-o multimodal inputs require a Qwen3Next model",
+                ));
+            };
+            let text_embeds =
+                pmetal_runtime::compat::Module::forward(&mut qwen3.model.embed_tokens, &ids_arr)?;
+            let merged =
+                pmetal_models::architectures::minicpmo_vision::merge_minicpmo_vision_features(
+                    &text_embeds,
+                    &slice_features,
+                    &image_bounds,
+                )?;
+            let output = generate_cached_async_streaming(
+                |input, cache| {
+                    if !prefilled {
+                        prefilled = true;
+                        let (_hidden, logits) = qwen3.forward_embeddings(
+                            &merged,
+                            &pos_arr,
+                            Some(cache),
+                            mamba_ref.as_deref_mut(),
+                        )?;
+                        Ok(logits)
+                    } else {
+                        let at = Array::from_i32_slice(&[next_pos + decode_step]);
+                        decode_step += 1;
+                        qwen3.forward_with_cache_at(
+                            input,
+                            &at,
+                            Some(cache),
+                            mamba_ref.as_deref_mut(),
+                        )
+                    }
+                },
+                &self.input_ids,
+                gen_config,
+                &mut self.cache,
+                on_token_guarded,
+            )?;
+            self.last_decode_metrics = output.decode_metrics;
+            return Ok(output);
         }
 
         if !self.images.is_empty() || !self.videos.is_empty() {
