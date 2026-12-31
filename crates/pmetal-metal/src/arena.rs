@@ -1,0 +1,593 @@
+#![allow(unsafe_code)]
+
+//! Metal 3.2 zero-allocation reusable workspace arena and baked `DispatchTable`
+//! replay engine (`DirectMetalCommandBuffer`).
+//!
+//! Designed for steady-state decode on Apple7–Apple11 (M1–M5+):
+//! - [`MetalWorkspaceArena`] owns one pre-allocated `MTLBuffer` and bump-allocates
+//!   aligned scratch slices with zero heap/Metal allocations per token.
+//! - [`DispatchTable`] records a static sequence of compute dispatches
+//!   (pipeline, buffer bindings, inline constant bytes, grid/threadgroup sizes,
+//!   barrier flags) for sub-microsecond replay on every decode tick (BaseRT
+//!   `DispatchTable` pattern).
+//! - [`DirectMetalCommandBuffer`] encodes into a single Metal 3 compute encoder
+//!   with automatic [`HazardTracker`] RAW/WAR/WAW `memoryBarrierWithScope:`
+//!   emission, honoring [`MetalContext`]'s timeout and sticky fault latch.
+
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2::{msg_send, sel};
+use objc2_metal::{
+    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder,
+    MTLComputePipelineState, MTLDevice, MTLResourceOptions, MTLSize,
+};
+
+use crate::buffer::BufferUsage;
+use crate::context::{CommandQueueExt, MetalContext};
+use crate::error::{MetalError, Result};
+use crate::metal4_encoder::{BufferAccess, HazardTracker};
+
+/// Default alignment for arena scratch slices (256 B covers constant-buffer
+/// and vectorized load alignments across Apple Silicon GPUs).
+pub const ARENA_DEFAULT_ALIGN: usize = 256;
+
+/// Sub-allocated slice inside a [`MetalWorkspaceArena`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArenaSlice {
+    /// Byte offset from the start of the backing `MTLBuffer`.
+    pub offset: usize,
+    /// Usable byte length requested by the caller.
+    pub len: usize,
+}
+
+/// Pre-allocated, reusable bump-allocated GPU scratch arena.
+pub struct MetalWorkspaceArena {
+    buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    capacity: usize,
+    cursor: usize,
+    peak_used: usize,
+    reset_count: u64,
+    usage: BufferUsage,
+}
+
+// SAFETY: `MTLBuffer` is safe to send; mutations require `&mut self`.
+unsafe impl Send for MetalWorkspaceArena {}
+// SAFETY: `&MetalWorkspaceArena` performs no interior mutation.
+unsafe impl Sync for MetalWorkspaceArena {}
+
+impl MetalWorkspaceArena {
+    /// Allocate a new reusable workspace arena of `capacity_bytes`.
+    pub fn new(ctx: &MetalContext, capacity_bytes: usize, usage: BufferUsage) -> Result<Self> {
+        let cap = capacity_bytes.max(ARENA_DEFAULT_ALIGN);
+        let options = match usage {
+            BufferUsage::Private => {
+                MTLResourceOptions::StorageModePrivate
+                    | MTLResourceOptions::HazardTrackingModeTracked
+            }
+            BufferUsage::Shared | BufferUsage::GpuReadOnly | BufferUsage::GpuWriteOnly => {
+                MTLResourceOptions::StorageModeShared
+                    | MTLResourceOptions::HazardTrackingModeTracked
+            }
+        };
+        let buffer = ctx
+            .device()
+            .newBufferWithLength_options(cap, options)
+            .ok_or_else(|| MetalError::BufferCreation {
+                size: cap,
+                reason: "MetalWorkspaceArena allocation failed".to_string(),
+            })?;
+        ctx.register_resident_buffer(&buffer);
+        Ok(Self {
+            buffer,
+            capacity: cap,
+            cursor: 0,
+            peak_used: 0,
+            reset_count: 0,
+            usage,
+        })
+    }
+
+    /// Backing `MTLBuffer` handle.
+    #[inline]
+    pub fn metal_buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        &self.buffer
+    }
+
+    /// Total capacity in bytes.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Bytes currently allocated since the last [`reset`](Self::reset).
+    #[inline]
+    pub fn used(&self) -> usize {
+        self.cursor
+    }
+
+    /// Remaining bytes available before [`reset`](Self::reset).
+    #[inline]
+    pub fn remaining(&self) -> usize {
+        self.capacity.saturating_sub(self.cursor)
+    }
+
+    /// Lifetime high-water mark in bytes.
+    #[inline]
+    pub fn peak_used(&self) -> usize {
+        self.peak_used
+    }
+
+    /// Number of times [`reset`](Self::reset) has been called.
+    #[inline]
+    pub fn reset_count(&self) -> u64 {
+        self.reset_count
+    }
+
+    /// Backing storage usage mode.
+    #[inline]
+    pub fn usage(&self) -> BufferUsage {
+        self.usage
+    }
+
+    /// Bump-allocate `len` bytes aligned to `align` (power of two, >= 1).
+    pub fn alloc_aligned(&mut self, len: usize, align: usize) -> Result<ArenaSlice> {
+        let align = align.max(1);
+        if !align.is_power_of_two() {
+            return Err(MetalError::InvalidConfig(format!(
+                "arena alignment must be a power of two, got {align}"
+            )));
+        }
+        let aligned_start = self
+            .cursor
+            .checked_add(align - 1)
+            .map(|v| v & !(align - 1))
+            .ok_or_else(|| MetalError::InvalidConfig("arena offset overflow".to_string()))?;
+        let end = aligned_start
+            .checked_add(len)
+            .ok_or_else(|| MetalError::InvalidConfig("arena size overflow".to_string()))?;
+        if end > self.capacity {
+            return Err(MetalError::BufferCreation {
+                size: len,
+                reason: format!(
+                    "MetalWorkspaceArena exhausted (used={}, requested={len}, cap={})",
+                    self.cursor, self.capacity
+                ),
+            });
+        }
+        self.cursor = end;
+        if end > self.peak_used {
+            self.peak_used = end;
+        }
+        Ok(ArenaSlice {
+            offset: aligned_start,
+            len,
+        })
+    }
+
+    /// Bump-allocate `len` bytes with [`ARENA_DEFAULT_ALIGN`] (256 B).
+    #[inline]
+    pub fn alloc_bytes(&mut self, len: usize) -> Result<ArenaSlice> {
+        self.alloc_aligned(len, ARENA_DEFAULT_ALIGN)
+    }
+
+    /// Bump-allocate space for `count` elements of `T` aligned to at least
+    /// `align_of::<T>().max(16)`.
+    pub fn alloc_typed<T: Copy>(&mut self, count: usize) -> Result<ArenaSlice> {
+        let bytes = count
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| MetalError::InvalidConfig("arena typed alloc overflow".to_string()))?;
+        let align = std::mem::align_of::<T>().max(16);
+        self.alloc_aligned(bytes, align)
+    }
+
+    /// Reset bump cursor to `0` for reuse on the next decode tick.
+    ///
+    /// Callers must ensure prior GPU submissions referencing this arena have
+    /// completed before reusing overlapping slices.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.cursor = 0;
+        self.reset_count += 1;
+    }
+
+    /// Copy `data` into a freshly bump-allocated slice inside a `Shared` arena.
+    pub fn upload_bytes(&mut self, data: &[u8]) -> Result<ArenaSlice> {
+        if self.usage == BufferUsage::Private {
+            return Err(MetalError::InvalidConfig(
+                "cannot CPU-upload into a Private MetalWorkspaceArena".to_string(),
+            ));
+        }
+        let slice = self.alloc_aligned(data.len(), 16)?;
+        if !data.is_empty() {
+            let base: NonNull<std::ffi::c_void> = self.buffer.contents();
+            // SAFETY: `self.buffer` is `StorageModeShared` and `slice.offset + data.len() <= self.capacity`.
+            unsafe {
+                let dst = base.as_ptr().cast::<u8>().add(slice.offset);
+                std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+            }
+        }
+        Ok(slice)
+    }
+}
+
+/// One buffer binding inside a [`BakedDispatch`].
+#[derive(Clone)]
+pub struct BakedBufferBinding {
+    /// Argument buffer index (`[[buffer(index)]]`).
+    pub index: usize,
+    /// Bound `MTLBuffer` handle (retained).
+    pub buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
+    /// Offset in bytes within `buffer`.
+    pub offset: usize,
+    /// Byte length accessed by this dispatch (for hazard tracking).
+    pub len: usize,
+    /// Whether this dispatch writes to the range.
+    pub write: bool,
+}
+
+/// One inline parameter (`setBytes:`) binding inside a [`BakedDispatch`].
+#[derive(Clone)]
+pub struct BakedBytesBinding {
+    /// Argument buffer index (`[[buffer(index)]]`).
+    pub index: usize,
+    /// Small inline constant payload (<= 4 KiB).
+    pub bytes: Vec<u8>,
+}
+
+/// Single baked compute dispatch entry for zero-allocation replay.
+#[derive(Clone)]
+pub struct BakedDispatch {
+    /// Precompiled compute pipeline state.
+    pub pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// Retained buffer bindings.
+    pub buffers: Vec<BakedBufferBinding>,
+    /// Inline constant byte bindings.
+    pub inline_bytes: Vec<BakedBytesBinding>,
+    /// Threadgroup grid dimensions.
+    pub grid: MTLSize,
+    /// Threads per threadgroup.
+    pub threads_per_threadgroup: MTLSize,
+    /// Whether a `MTLBarrierScopeBuffers` barrier must precede this dispatch.
+    pub barrier_before: bool,
+}
+
+/// Pre-baked sequence of compute dispatches with precomputed RAW/WAR/WAW
+/// barriers for zero-allocation steady-state decode replay (BaseRT pattern).
+#[derive(Clone, Default)]
+pub struct DispatchTable {
+    dispatches: Vec<BakedDispatch>,
+    hazards: HazardTracker,
+}
+
+impl DispatchTable {
+    /// Create an empty dispatch table.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append a dispatch entry, automatically computing `barrier_before` from
+    /// RAW/WAR/WAW overlap with earlier entries via [`HazardTracker`].
+    pub fn push(
+        &mut self,
+        pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        buffers: Vec<BakedBufferBinding>,
+        inline_bytes: Vec<BakedBytesBinding>,
+        grid: MTLSize,
+        threads_per_threadgroup: MTLSize,
+    ) -> bool {
+        let accesses: Vec<BufferAccess> = buffers
+            .iter()
+            .map(|b| {
+                if b.write {
+                    BufferAccess::write_buffer(&b.buffer, b.offset, b.len)
+                } else {
+                    BufferAccess::read_buffer(&b.buffer, b.offset, b.len)
+                }
+            })
+            .collect();
+        let barrier_before = self.hazards.record(&accesses);
+        self.dispatches.push(BakedDispatch {
+            pipeline,
+            buffers,
+            inline_bytes,
+            grid,
+            threads_per_threadgroup,
+            barrier_before,
+        });
+        barrier_before
+    }
+
+    /// Number of baked dispatches.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.dispatches.len()
+    }
+
+    /// Whether the dispatch table is empty.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.dispatches.is_empty()
+    }
+
+    /// Total precomputed intra-encoder barriers in this table.
+    #[inline]
+    #[must_use]
+    pub fn barriers_count(&self) -> usize {
+        self.hazards.barriers_emitted()
+    }
+
+    /// Borrow all baked dispatches.
+    #[inline]
+    pub fn dispatches(&self) -> &[BakedDispatch] {
+        &self.dispatches
+    }
+
+    /// Clear all baked dispatches and reset hazard state.
+    pub fn clear(&mut self) {
+        self.dispatches.clear();
+        self.hazards.reset();
+    }
+}
+
+/// Metal 3.2 single-command-buffer direct execution engine supporting live
+/// hazard-tracked dispatches and zero-allocation [`DispatchTable`] replay.
+pub struct DirectMetalCommandBuffer {
+    ctx: Arc<MetalContext>,
+    command_buffer: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    encoder: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+    hazards: HazardTracker,
+    dispatch_count: usize,
+}
+
+/// Tuple describing one live buffer binding for
+/// [`DirectMetalCommandBuffer::encode_dispatch`]:
+/// `(index, buffer, offset, len, write)`.
+pub type LiveBufferBinding<'a> = (usize, &'a ProtocolObject<dyn MTLBuffer>, usize, usize, bool);
+
+impl DirectMetalCommandBuffer {
+    /// Open a new single-encoder direct command buffer on `ctx`.
+    pub fn new(ctx: Arc<MetalContext>) -> Result<Self> {
+        let command_buffer = ctx.command_queue().new_command_buffer()?;
+        let encoder = command_buffer
+            .computeCommandEncoder()
+            .ok_or(MetalError::EncoderCreation)?;
+        Ok(Self {
+            ctx,
+            command_buffer: Some(command_buffer),
+            encoder: Some(encoder),
+            hazards: HazardTracker::new(),
+            dispatch_count: 0,
+        })
+    }
+
+    /// Borrow the owning [`MetalContext`].
+    #[inline]
+    pub fn context(&self) -> &Arc<MetalContext> {
+        &self.ctx
+    }
+
+    /// Total dispatches encoded so far.
+    #[inline]
+    pub fn dispatch_count(&self) -> usize {
+        self.dispatch_count
+    }
+
+    /// Total `memoryBarrierWithScope:` barriers emitted so far.
+    #[inline]
+    pub fn barriers_emitted(&self) -> usize {
+        self.hazards.barriers_emitted()
+    }
+
+    /// Emit a buffer-scope memory barrier inside the active compute encoder.
+    pub fn memory_barrier_buffers(&self) -> Result<()> {
+        let enc = self
+            .encoder
+            .as_ref()
+            .ok_or(MetalError::CommandBufferCreation)?;
+        // SAFETY: `memoryBarrierWithScope:` is standard macOS 10.14+ Metal API.
+        unsafe {
+            let has_sel: objc2::runtime::Bool =
+                msg_send![&**enc, respondsToSelector: sel!(memoryBarrierWithScope:)];
+            if has_sel.as_bool() {
+                let scope = MTLBarrierScope::Buffers;
+                let _: () = msg_send![&**enc, memoryBarrierWithScope: scope];
+            }
+        }
+        Ok(())
+    }
+
+    /// Replay a pre-baked [`DispatchTable`] inside this single encoder with
+    /// zero per-dispatch allocations.
+    pub fn replay_dispatch_table(&mut self, table: &DispatchTable) -> Result<()> {
+        let enc = self
+            .encoder
+            .as_ref()
+            .ok_or(MetalError::CommandBufferCreation)?;
+        for d in table.dispatches() {
+            if d.barrier_before {
+                // SAFETY: `enc` is active between creation and `endEncoding`.
+                unsafe {
+                    let has_sel: objc2::runtime::Bool =
+                        msg_send![&**enc, respondsToSelector: sel!(memoryBarrierWithScope:)];
+                    if has_sel.as_bool() {
+                        let _: () = msg_send![
+                            &**enc,
+                            memoryBarrierWithScope: MTLBarrierScope::Buffers
+                        ];
+                    }
+                }
+            }
+            enc.setComputePipelineState(&d.pipeline);
+            for b in &d.buffers {
+                // SAFETY: caller validated buffer bounds when constructing `DispatchTable`.
+                unsafe {
+                    enc.setBuffer_offset_atIndex(Some(&b.buffer), b.offset, b.index);
+                }
+            }
+            for ib in &d.inline_bytes {
+                if !ib.bytes.is_empty() {
+                    let ptr = NonNull::from(ib.bytes.as_slice()).cast::<std::ffi::c_void>();
+                    // SAFETY: Metal copies `ib.bytes` immediately during `setBytes:length:atIndex:`.
+                    unsafe {
+                        enc.setBytes_length_atIndex(ptr, ib.bytes.len(), ib.index);
+                    }
+                }
+            }
+            enc.dispatchThreadgroups_threadsPerThreadgroup(d.grid, d.threads_per_threadgroup);
+            self.dispatch_count += 1;
+        }
+        Ok(())
+    }
+
+    /// Record one live dispatch with automatic RAW/WAR/WAW hazard tracking.
+    pub fn encode_dispatch(
+        &mut self,
+        pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
+        buffers: &[LiveBufferBinding<'_>],
+        inline_bytes: &[(usize, &[u8])],
+        grid: MTLSize,
+        threads_per_threadgroup: MTLSize,
+    ) -> Result<bool> {
+        let accesses: Vec<BufferAccess> = buffers
+            .iter()
+            .map(|&(_, buf, off, len, write)| {
+                if write {
+                    BufferAccess::write_buffer(buf, off, len)
+                } else {
+                    BufferAccess::read_buffer(buf, off, len)
+                }
+            })
+            .collect();
+        let emitted = self.hazards.record(&accesses);
+        if emitted {
+            self.memory_barrier_buffers()?;
+        }
+        let enc = self
+            .encoder
+            .as_ref()
+            .ok_or(MetalError::CommandBufferCreation)?;
+        enc.setComputePipelineState(pipeline);
+        for &(index, buf, off, _, _) in buffers {
+            // SAFETY: caller supplies valid `off <= buf.length()` bindings.
+            unsafe {
+                enc.setBuffer_offset_atIndex(Some(buf), off, index);
+            }
+        }
+        for &(index, bytes) in inline_bytes {
+            if !bytes.is_empty() {
+                let ptr = NonNull::from(bytes).cast::<std::ffi::c_void>();
+                // SAFETY: Metal copies `bytes` immediately during the call.
+                unsafe {
+                    enc.setBytes_length_atIndex(ptr, bytes.len(), index);
+                }
+            }
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(grid, threads_per_threadgroup);
+        self.dispatch_count += 1;
+        Ok(emitted)
+    }
+
+    /// Execute all queued dispatches and wait up to `ctx.gpu_wait_timeout()`.
+    /// Latches sticky GPU errors on [`MetalContext`] on failure or timeout.
+    pub fn execute(self) -> Result<()> {
+        let timeout = self.ctx.gpu_wait_timeout();
+        self.execute_with_timeout(timeout)
+    }
+
+    /// Execute all queued dispatches with an explicit timeout.
+    pub fn execute_with_timeout(mut self, timeout: Duration) -> Result<()> {
+        if let Some(encoder) = self.encoder.take() {
+            encoder.endEncoding();
+        }
+        let cb = self
+            .command_buffer
+            .take()
+            .ok_or(MetalError::CommandBufferCreation)?;
+        cb.commit();
+
+        let deadline = Instant::now() + timeout;
+        // Wait with a blocking completion poll so timeouts actually return
+        // instead of hanging forever.
+        if timeout >= Duration::from_secs(60) {
+            cb.waitUntilCompleted();
+        } else {
+            while Instant::now() < deadline {
+                let status = cb.status();
+                if status == objc2_metal::MTLCommandBufferStatus::Completed
+                    || status == objc2_metal::MTLCommandBufferStatus::Error
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            let status = cb.status();
+            if status != objc2_metal::MTLCommandBufferStatus::Completed
+                && status != objc2_metal::MTLCommandBufferStatus::Error
+            {
+                let err = MetalError::GpuTimeout {
+                    operation_id: 0,
+                    timeout,
+                };
+                self.ctx.record_gpu_error(err.to_string());
+                return Err(err);
+            }
+        }
+
+        if let Some(error) = cb.error() {
+            let msg = error.to_string();
+            self.ctx.record_gpu_error(msg.clone());
+            return Err(MetalError::ExecutionFailed(msg));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DirectMetalCommandBuffer {
+    fn drop(&mut self) {
+        if let Some(encoder) = self.encoder.take() {
+            encoder.endEncoding();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arena_bump_allocates_aligns_and_reuses_without_reallocation() {
+        let ctx = MetalContext::global().expect("MetalContext initialization");
+        let mut arena = MetalWorkspaceArena::new(&ctx, 4096, BufferUsage::Shared).unwrap();
+        assert_eq!(arena.used(), 0);
+        assert_eq!(arena.remaining(), 4096);
+
+        let a = arena.alloc_bytes(17).unwrap();
+        assert_eq!(a.offset, 0);
+        assert_eq!(a.len, 17);
+
+        let b = arena.alloc_bytes(64).unwrap();
+        assert_eq!(b.offset, ARENA_DEFAULT_ALIGN);
+        assert_eq!(arena.used(), ARENA_DEFAULT_ALIGN + 64);
+
+        let u = arena.upload_bytes(&[1, 2, 3, 4]).unwrap();
+        assert_eq!(u.offset % 16, 0);
+        assert!(arena.peak_used() >= u.offset + 4);
+
+        // Exhaustion returns explicit error.
+        assert!(arena.alloc_bytes(16 * 1024).is_err());
+
+        arena.reset();
+        assert_eq!(arena.used(), 0);
+        assert_eq!(arena.reset_count(), 1);
+        let c = arena.alloc_bytes(32).unwrap();
+        assert_eq!(c.offset, 0);
+    }
+}

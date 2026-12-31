@@ -43,10 +43,12 @@
 pub mod accelerate;
 #[cfg(feature = "ane")]
 pub mod ane;
+pub mod arena;
 pub mod buffer;
 pub(crate) mod chip;
 pub mod context;
 pub mod error;
+pub mod heaps;
 pub mod kernels;
 pub mod metal4_encoder;
 pub(crate) mod msl_layout;
@@ -54,17 +56,29 @@ pub mod neon_convert;
 pub mod pipeline;
 pub mod timeline;
 
+pub use arena::{
+    ARENA_DEFAULT_ALIGN, ArenaSlice, BakedBufferBinding, BakedBytesBinding, BakedDispatch,
+    DirectMetalCommandBuffer, DispatchTable, MetalWorkspaceArena,
+};
 pub use buffer::{AsMetalBuffer, BufferUsage, MetalBuffer};
 pub use context::{
-    LatencyGuard, MetalContext, PurgeableState, PurgeableStats, ResidencyPressure, ResidencyStats,
-    RestoreReport, SheddingReport,
+    DEFAULT_GPU_WAIT_TIMEOUT_MS, DEFAULT_RESIDENCY_BUDGET_FRACTION, LatencyGuard,
+    MAX_RESIDENCY_BUDGET_FRACTION, MIN_RESIDENCY_BUDGET_FRACTION, MetalContext, PurgeableState,
+    PurgeableStats, RESIDENCY_BUDGET_BYTES_ENV, RESIDENCY_FRACTION_ENV, ResidencyPressure,
+    ResidencyStats, RestoreReport, SheddingReport,
 };
 pub use error::{MetalError, Result};
-pub use metal4_encoder::{
-    MTL_STAGE_DISPATCH, MTL4_VISIBILITY_OPTION_DEVICE, Metal4CommandContext, Metal4ComputeEncoder,
-    Metal4TimestampGranularity,
+pub use heaps::{
+    DEFAULT_PAGES_PER_HEAP, HeapPageLease, MTL_HEAP_TYPE_PLACEMENT, MTL_SPARSE_PAGE_SIZE_256,
+    MTL_STORAGE_MODE_PRIVATE, PlacementSparseHeap, SPARSE_PAGE_BYTES_256K,
 };
-pub use pipeline::{FunctionConstant, PipelineCache};
+pub use metal4_encoder::{
+    BufferAccess, ByteRangeSet, HazardTracker, MTL_STAGE_BLIT, MTL_STAGE_DISPATCH,
+    MTL_STAGE_RESOURCE_STATE, MTL4_VISIBILITY_OPTION_DEVICE, Metal4CommandContext,
+    Metal4ComputeEncoder, Metal4TimestampGranularity, STAGING_ALIGN, STAGING_RING_BYTES,
+    STAGING_SLOT_BYTES,
+};
+pub use pipeline::{FunctionConstant, MathMode, PipelineCache};
 pub use timeline::{
     StageSummary, StageTimer, TIMELINE_ENV_VAR, TimelineProfiler, TimelineSpan, TimelineSummary,
     TimingSource,

@@ -18,11 +18,16 @@
 
 mod executor;
 mod plan;
+mod prefill_split;
 mod sync;
 
 pub use executor::{AneGpuCoExecutor, CoExecReport};
 pub use plan::{
     CoExecBackend, CoExecConfig, ColumnSlice, SplitPlan, SyncMode, SyncPreference, split_columns,
+};
+pub use prefill_split::{
+    AnePrefillConfig, AnePrefillSplitter, AnePrefillState, AnePrefillStats,
+    DEFAULT_MIN_PREFILL_TOKENS, NO_ANE_ENV, PrefillSplitDecision,
 };
 pub use sync::{CoExecFence, CoExecSurface};
 

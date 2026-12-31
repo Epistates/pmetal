@@ -20,7 +20,7 @@ use objc2_foundation::{
 use objc2_metal::{
     MTLAllocation, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
     MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
-    MTLGPUFamily, MTLLibrary, MTLPurgeableState, MTLResidencySet, MTLResidencySetDescriptor,
+    MTLGPUFamily, MTLPurgeableState, MTLResidencySet, MTLResidencySetDescriptor,
     MTLResourceOptions, MTLSize,
 };
 use pmetal_core::sync::{read_locked, write_locked};
@@ -44,14 +44,51 @@ static GLOBAL_CONTEXT: OnceLock<Result<Arc<MetalContext>>> = OnceLock::new();
 static DEVICE_AVAILABLE: OnceLock<bool> = OnceLock::new();
 
 /// Embedded Metal 3 library binary (compiled at build time).
+#[cfg(not(pmetal_runtime_msl_fallback))]
 const METAL_LIBRARY_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/pmetal_kernels.metallib"));
 
 /// Embedded Metal 4 / MPP library binary (compiled at build time on macOS 26.2+).
 /// Contains NAX-accelerated kernels for M5+ GPUs.
-#[cfg(has_metal4)]
+#[cfg(all(has_metal4, not(pmetal_runtime_msl_fallback)))]
 pub(crate) const METAL4_LIBRARY_BYTES: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/pmetal_kernels_metal4.metallib"));
+
+/// Default residency working-set budget fraction (80% of
+/// `recommendedMaxWorkingSetSize`, tunable up to [`MAX_RESIDENCY_BUDGET_FRACTION`]).
+pub const DEFAULT_RESIDENCY_BUDGET_FRACTION: f64 = 0.80;
+
+/// Minimum allowed residency working-set fraction when configured via env/API.
+pub const MIN_RESIDENCY_BUDGET_FRACTION: f64 = 0.10;
+
+/// Maximum allowed residency working-set fraction (85%, matching BaseRT's
+/// recommended pinned-weight ceiling).
+pub const MAX_RESIDENCY_BUDGET_FRACTION: f64 = 0.85;
+
+/// Default GPU command-buffer / shared-event wait timeout in milliseconds
+/// (300 seconds, matching BaseRT).
+pub const DEFAULT_GPU_WAIT_TIMEOUT_MS: u64 = 300_000;
+
+/// Environment variable overriding the residency budget fraction (`0.10..=0.85`).
+pub const RESIDENCY_FRACTION_ENV: &str = "PMETAL_RESIDENCY_FRACTION";
+
+/// Environment variable overriding the residency budget in exact bytes.
+pub const RESIDENCY_BUDGET_BYTES_ENV: &str = "PMETAL_RESIDENCY_BUDGET_BYTES";
+
+fn resolve_initial_residency_budget(recommended_working_set: u64) -> u64 {
+    if let Ok(raw) = std::env::var(RESIDENCY_BUDGET_BYTES_ENV)
+        && let Ok(bytes) = raw.trim().parse::<u64>()
+    {
+        return bytes;
+    }
+    let fraction = std::env::var(RESIDENCY_FRACTION_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(MIN_RESIDENCY_BUDGET_FRACTION, MAX_RESIDENCY_BUDGET_FRACTION))
+        .unwrap_or(DEFAULT_RESIDENCY_BUDGET_FRACTION);
+    ((recommended_working_set as f64) * fraction) as u64
+}
 
 /// RAII guard holding a macOS `NSProcessInfo` latency-critical activity
 /// (`NSActivityLatencyCritical | NSActivityUserInitiated`).
@@ -528,7 +565,7 @@ impl ResidencyGuard {
         unsafe {
             desc.setInitialCapacity(64);
         }
-        let budget_bytes = device.recommendedMaxWorkingSetSize() / 2;
+        let budget_bytes = resolve_initial_residency_budget(device.recommendedMaxWorkingSetSize());
         match device.newResidencySetWithDescriptor_error(&desc) {
             Ok(set) => {
                 objc2::rc::autoreleasepool(|_| {
@@ -1026,6 +1063,15 @@ pub struct MetalContext {
 
     /// Idle weight-buffer purgeability / reclamation telemetry.
     purgeable: PurgeableAccounting,
+
+    /// Sticky GPU fault latch (`None` until a GPU error or timeout occurs).
+    gpu_error: Mutex<Option<String>>,
+
+    /// Lock-free fast-path indicator for [`gpu_error`](Self::gpu_error).
+    gpu_error_flag: AtomicBool,
+
+    /// Configurable GPU wait timeout in milliseconds (default: 300 000 ms).
+    gpu_wait_timeout_ms: AtomicU64,
 }
 
 /// Apple GPU family classification.
@@ -1283,6 +1329,25 @@ fn memory_bandwidth_cache_path() -> Option<PathBuf> {
         path.join("pmetal")
             .join("context")
             .join("memory_bandwidth.json")
+    })
+}
+
+fn binary_archive_cache_path(arch: &str) -> Option<PathBuf> {
+    let hash = crate::pipeline::embedded_msl_hash();
+    let safe_arch: String = arch
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    dirs::cache_dir().map(|path| {
+        path.join("pmetal")
+            .join("metal_archive")
+            .join(format!("{safe_arch}_{hash:016x}.metalarchive"))
     })
 }
 
@@ -1568,37 +1633,55 @@ impl MetalContext {
         // Apple9+ features
         let is_apple9_plus = gpu_family >= AppleGPUFamily::Apple9;
 
-        // Create pipeline cache and load the Metal library
+        // Create pipeline cache, attach persistent MTLBinaryArchive when writable,
+        // and load compiled metallibs (or compile embedded MSL at runtime into
+        // dual Safe + Fast libraries under `cfg(pmetal_runtime_msl_fallback)`).
         let mut cache = PipelineCache::new();
-        cache.load_library(&device, METAL_LIBRARY_BYTES)?;
-        info!(
-            "Loaded Metal library ({} bytes, {} kernels available)",
-            METAL_LIBRARY_BYTES.len(),
-            cache
-                .library()
-                .map(|l| l.functionNames().len())
-                .unwrap_or(0)
-        );
+        if let Some(archive_path) = binary_archive_cache_path(&architecture) {
+            let _ = cache.attach_binary_archive(&device, archive_path);
+        }
 
-        // Load Metal 4 / MPP library whenever the device supports Metal 4
-        // (decoupled from M5+ NAX detection).
-        #[cfg(has_metal4)]
-        if supports_metal4 {
-            match cache.load_metal4_library(&device, METAL4_LIBRARY_BYTES) {
-                Ok(()) => {
-                    info!(
-                        "Loaded Metal 4 / MPP library ({} bytes, {} kernels)",
-                        METAL4_LIBRARY_BYTES.len(),
-                        cache
-                            .metal4_library()
-                            .map(|l| l.functionNames().len())
-                            .unwrap_or(0)
-                    );
-                }
-                Err(e) => {
-                    info!("Metal 4 library available but failed to load: {e}");
+        #[cfg(not(pmetal_runtime_msl_fallback))]
+        {
+            cache.load_library(&device, METAL_LIBRARY_BYTES)?;
+            info!(
+                "Loaded Metal library ({} bytes, {} kernels available)",
+                METAL_LIBRARY_BYTES.len(),
+                cache.function_count()
+            );
+
+            // Load Metal 4 / MPP library whenever the device supports Metal 4
+            // (decoupled from M5+ NAX detection).
+            #[cfg(has_metal4)]
+            if supports_metal4 {
+                match cache.load_metal4_library(&device, METAL4_LIBRARY_BYTES) {
+                    Ok(()) => {
+                        info!(
+                            "Loaded Metal 4 / MPP library ({} bytes, {} kernels)",
+                            METAL4_LIBRARY_BYTES.len(),
+                            cache.metal4_function_count()
+                        );
+                    }
+                    Err(e) => {
+                        info!("Metal 4 library available but failed to load: {e}");
+                    }
                 }
             }
+        }
+
+        #[cfg(pmetal_runtime_msl_fallback)]
+        {
+            let os_ver = NSProcessInfo::processInfo().operatingSystemVersion();
+            let (m3_count, m4_count) = cache.load_embedded_msl_dual(
+                &device,
+                supports_metal4,
+                os_ver.majorVersion,
+                os_ver.minorVersion,
+            )?;
+            info!(
+                "Runtime MSL fallback compiled {} Metal 3 shader(s) (dual Safe+Fast) and {} Metal 4 shader(s)",
+                m3_count, m4_count
+            );
         }
 
         let spec_gbps = chip::spec_bandwidth_gbps(architecture_gen, device_tier, gpu_core_count);
@@ -1676,6 +1759,9 @@ impl MetalContext {
             properties,
             residency,
             purgeable: PurgeableAccounting::default(),
+            gpu_error: Mutex::new(None),
+            gpu_error_flag: AtomicBool::new(false),
+            gpu_wait_timeout_ms: AtomicU64::new(DEFAULT_GPU_WAIT_TIMEOUT_MS),
         })
     }
 
@@ -1722,18 +1808,135 @@ impl MetalContext {
         self.residency.residency_set()
     }
 
-    /// Whether the Metal 4 / MPP kernels can run on this device: the build
-    /// compiled them, the device has neural accelerators the OS can drive, and
-    /// the Metal 4 library loaded.
+    /// Whether the Metal 4 / MPP kernels can run on this device: the device has
+    /// neural accelerators the OS can drive and a Metal 4 library (precompiled
+    /// or runtime-compiled) loaded.
     pub fn supports_mpp(&self) -> bool {
-        #[cfg(has_metal4)]
-        {
-            self.properties.has_nax && self.pipeline_cache().metal4_library().is_some()
+        self.properties.has_nax && self.pipeline_cache().has_metal4_library()
+    }
+
+    /// Hot-swap the primary Metal 3 `.metallib` from disk without reloading
+    /// any weight buffers (BaseRT `reload_metallib` pattern).
+    pub fn reload_metallib(&self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        let bytes = fs::read(path).map_err(|e| {
+            MetalError::LibraryLoad(format!("failed to read {}: {e}", path.display()))
+        })?;
+        self.pipeline_cache_mut()
+            .reload_metallib(&self.device, &bytes)
+    }
+
+    /// Hot-swap the Metal 4 / MPP `.metallib` from disk without reloading any
+    /// weight buffers.
+    pub fn reload_metal4_metallib(&self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        let bytes = fs::read(path).map_err(|e| {
+            MetalError::LibraryLoad(format!("failed to read {}: {e}", path.display()))
+        })?;
+        self.pipeline_cache_mut()
+            .reload_metal4_metallib(&self.device, &bytes)
+    }
+
+    /// Flush any newly compiled pipeline binaries into the attached
+    /// `MTLBinaryArchive` cache file on disk.
+    pub fn flush_binary_archive(&self) -> Result<bool> {
+        self.pipeline_cache_mut().flush_binary_archive()
+    }
+
+    /// Maximum recommended pinned-weight memory budget (`85%` of
+    /// `recommendedMaxWorkingSetSize`, BaseRT convention).
+    #[inline]
+    #[must_use]
+    pub fn device_memory_budget_bytes(&self) -> u64 {
+        ((self.properties.recommended_working_set_size as f64) * MAX_RESIDENCY_BUDGET_FRACTION)
+            as u64
+    }
+
+    /// Current residency working-set budget expressed as a fraction of
+    /// `recommendedMaxWorkingSetSize` (`0.0` = unbounded or inactive).
+    #[inline]
+    #[must_use]
+    pub fn residency_budget_fraction(&self) -> f64 {
+        let ws = self.properties.recommended_working_set_size;
+        if ws == 0 {
+            0.0
+        } else {
+            self.residency.budget_bytes() as f64 / ws as f64
         }
-        #[cfg(not(has_metal4))]
-        {
-            false
+    }
+
+    /// Set the residency working-set budget as a fraction of
+    /// `recommendedMaxWorkingSetSize` (`0.0` disables the cap; non-zero values
+    /// must be in `(0.0, 0.85]`). Returns bytes evicted if lowered.
+    pub fn set_residency_budget_fraction(&self, fraction: f64) -> Result<u64> {
+        if !fraction.is_finite() || fraction < 0.0 || fraction > MAX_RESIDENCY_BUDGET_FRACTION {
+            return Err(MetalError::InvalidConfig(format!(
+                "residency budget fraction {fraction} out of allowed range [0.0, {MAX_RESIDENCY_BUDGET_FRACTION}]"
+            )));
         }
+        let budget = if fraction == 0.0 {
+            0
+        } else {
+            ((self.properties.recommended_working_set_size as f64) * fraction) as u64
+        };
+        Ok(self.set_residency_budget_bytes(budget))
+    }
+
+    /// Latch a sticky GPU fault message if no fault is currently recorded.
+    pub fn record_gpu_error(&self, message: impl Into<String>) {
+        let mut slot = self.gpu_error.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            let msg = message.into();
+            warn!(error = %msg, "Latched sticky GPU fault");
+            *slot = Some(msg);
+            self.gpu_error_flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// Lock-free check for whether a sticky GPU fault is latched.
+    #[inline]
+    #[must_use]
+    pub fn has_gpu_error(&self) -> bool {
+        self.gpu_error_flag.load(Ordering::Acquire)
+    }
+
+    /// Return the latched sticky GPU fault message, if any.
+    #[must_use]
+    pub fn gpu_error(&self) -> Option<String> {
+        if !self.has_gpu_error() {
+            return None;
+        }
+        self.gpu_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Clear the sticky GPU fault latch after recovery.
+    pub fn clear_gpu_error(&self) {
+        let mut slot = self.gpu_error.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+        self.gpu_error_flag.store(false, Ordering::Release);
+    }
+
+    /// Configured GPU wait timeout in milliseconds.
+    #[inline]
+    #[must_use]
+    pub fn gpu_wait_timeout_ms(&self) -> u64 {
+        self.gpu_wait_timeout_ms.load(Ordering::Relaxed)
+    }
+
+    /// Configured GPU wait timeout as a [`Duration`].
+    #[inline]
+    #[must_use]
+    pub fn gpu_wait_timeout(&self) -> Duration {
+        Duration::from_millis(self.gpu_wait_timeout_ms())
+    }
+
+    /// Update the GPU wait timeout in milliseconds (clamped to `>= 1`).
+    #[inline]
+    pub fn set_gpu_wait_timeout_ms(&self, ms: u64) {
+        self.gpu_wait_timeout_ms.store(ms.max(1), Ordering::Relaxed);
     }
 
     /// Check if this device supports the Neural Engine.

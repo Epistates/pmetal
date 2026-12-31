@@ -24,12 +24,22 @@
 //!   cooperative `simd_sum` reduction.
 
 pub mod batched_command_buffer;
+pub mod direct_llm;
 pub mod dw_gemm;
+pub mod gguf_quant;
 pub mod metal4_ops;
 
 // Re-export main types
 pub use batched_command_buffer::BatchedCommandBuffer;
+pub use direct_llm::{
+    DirectLlmKernels, DirectQuantGemvParams, DirectQuantMode, FlashAttnParams, KvCacheDtype,
+    MoeIndirectParams, MoeRouteParams, NormFusedParams, RopeKvParams, SampleParams,
+    SwigluFusedParams,
+};
 pub use dw_gemm::{DwGemm, GPU_DW_MIN_DIM, ScratchPool};
+pub use gguf_quant::{
+    GgufMatmulParams, GgufQuantKernel, GgufQuantType, wrap_mmap_readonly_no_copy,
+};
 pub use metal4_ops::{
     MATMUL_METAL4_BM, MATMUL_METAL4_BN, MATMUL_METAL4_THREADS_PER_GROUP, Metal4Matmul,
     Metal4MatmulDtype, Metal4QuantBits, Metal4QuantDtype, Metal4QuantGemv, Metal4QuantMatmul,

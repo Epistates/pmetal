@@ -1,26 +1,24 @@
 //! Build script for compiling Metal shaders.
 //!
 //! This script compiles .metal shader files into .metallib libraries
-//! that can be embedded into the binary at compile time.
+//! that can be embedded into the binary at compile time, and always emits an
+//! `embedded_msl.rs` source table so environments without the offline Metal
+//! compiler cryptex fall back cleanly to runtime `newLibraryWithSource:`
+//! compilation (`cfg(pmetal_runtime_msl_fallback)`).
 //!
 //! Supports dual compilation:
 //! - Metal 3 (macOS 14.0+): All shaders in src/kernels/metal/
-//! - Metal 4 (macOS 26.2+ / macOS 27.0+): MPP/NAX shaders in src/kernels/metal4/
-//!   (`dw_gemm_metal4.metal`, `matmul_f16_metal4.metal`,
-//!   `quant_gemv_metal4.metal`, `quant_matmul_nax_metal4.metal`, and any
-//!   additional `.metal` shaders in that directory). Compiled with
-//!   `-std=metal4.1` / `air64-apple-macos27.0` when `metal_version >= 410` and
-//!   SDK >= 27.0 (emitting `cfg(has_metal4_1)` and `cfg(has_metal4)`), or
-//!   `-std=metal4.0` / `air64-apple-macos26.2` when `metal_version >= 400` and
-//!   SDK >= 26.2 (emitting `cfg(has_metal4)`); skipped cleanly with zero
-//!   warnings or errors on macOS 14–15 / Metal 3 toolchains.
+//! - Metal 4 (macOS 26.2+ / macOS 27.0+): MPP/NAX shaders in src/kernels/metal4/.
+//!   Compiled with `-std=metal4.1` / `air64-apple-macos27.0` when
+//!   `metal_version >= 410` and SDK >= 27.0 (emitting `cfg(has_metal4_1)` and
+//!   `cfg(has_metal4)`), or `-std=metal4.0` / `air64-apple-macos26.2` when
+//!   `metal_version >= 400` and SDK >= 26.2 (emitting `cfg(has_metal4)`).
 //!
-//! Each shader is compiled on its own thread, and a shader whose source, shared
-//! headers and compiler flags have not changed since the last build in this
-//! target directory is not compiled again: editing one kernel recompiles that
-//! kernel, not the library.
+//! Also honors `PMETAL_PREBUILT_METALLIB`, `PMETAL_PREBUILT_METAL4_METALLIB`,
+//! `PMETAL_PREBUILT_METAL4_1=1`, and `PMETAL_FORCE_RUNTIME_MSL=1`.
 
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -33,17 +31,27 @@ fn main() {
     let shaders_dir = manifest_dir.join("src").join("kernels").join("metal");
     let metal4_dir = manifest_dir.join("src").join("kernels").join("metal4");
 
-    // Declare has_metal4 and has_metal4_1 cfgs for check-cfg lint
+    // Declare custom cfgs for unexpected_cfgs check-cfg lint
     println!("cargo::rustc-check-cfg=cfg(has_metal4)");
     println!("cargo::rustc-check-cfg=cfg(has_metal4_1)");
+    println!("cargo::rustc-check-cfg=cfg(pmetal_runtime_msl_fallback)");
+
+    // Always emit embedded MSL sources so runtime compilation / fallback and
+    // dual-math-mode tests work on every target and build mode.
+    println!("cargo:rerun-if-changed=src/kernels");
+    if shaders_dir.exists() {
+        println!("cargo:rerun-if-changed=src/kernels/metal");
+    }
+    if metal4_dir.exists() {
+        println!("cargo:rerun-if-changed=src/kernels/metal4");
+    }
+    generate_embedded_msl(&shaders_dir, &metal4_dir, &out_dir);
 
     // docs.rs documents the crate on a Linux host with no Metal compiler. An
     // empty library keeps `include_bytes!` compiling; rustdoc never runs it.
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     if env::var_os("DOCS_RS").is_some() {
         fs::write(out_dir.join("pmetal_kernels.metallib"), b"").unwrap();
-        // Drop any stale compile flags so a subsequent non-DOCS_RS build in
-        // the same target directory never treats the 0-byte placeholder as current.
         let _ = fs::remove_file(out_dir.join("pmetal_kernels.flags"));
         return;
     }
@@ -54,13 +62,14 @@ fn main() {
         return;
     }
 
-    // Optional prebuilt metallib override (analogous to PMETAL_MLX_PREFIX in
-    // pmetal-runtime): allows reproducible builds or environments without the
-    // Metal compiler component to supply a pre-compiled `pmetal_kernels.metallib`
-    // (and optional `pmetal_kernels_metal4.metallib` via
-    // `PMETAL_PREBUILT_METAL4_METALLIB` or a sibling file).
     println!("cargo:rerun-if-env-changed=PMETAL_PREBUILT_METALLIB");
     println!("cargo:rerun-if-env-changed=PMETAL_PREBUILT_METAL4_METALLIB");
+    println!("cargo:rerun-if-env-changed=PMETAL_PREBUILT_METAL4_1");
+    println!("cargo:rerun-if-env-changed=PMETAL_FORCE_RUNTIME_MSL");
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    println!("cargo:rerun-if-env-changed=SDKROOT");
+
+    // Optional prebuilt metallib override.
     if let Ok(prebuilt) = env::var("PMETAL_PREBUILT_METALLIB") {
         let src = PathBuf::from(&prebuilt);
         println!("cargo:rerun-if-changed={}", src.display());
@@ -86,22 +95,38 @@ fn main() {
                 )
             });
             println!("cargo:rustc-cfg=has_metal4");
+            let prebuilt_4_1 = env::var("PMETAL_PREBUILT_METAL4_1")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                || detect_sdk_version() >= (27, 0);
+            if prebuilt_4_1 {
+                println!("cargo:rustc-cfg=has_metal4_1");
+            }
         }
         link_macos_frameworks();
         return;
     }
 
-    // Re-run if shaders change, or the toolchain they are built with moves
-    // The kernels' parent directory, not each kernel directory: Cargo treats a
-    // watched path that does not exist as changed on every build, and
-    // `metal4` does not exist until the Metal 4 kernels are added. Watching
-    // the parent re-runs this script when that directory appears, too.
-    println!("cargo:rerun-if-changed=src/kernels");
-    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
-    println!("cargo:rerun-if-env-changed=SDKROOT");
+    // Explicit override to exercise the runtime MSL fallback path even when
+    // `xcrun metal` is installed on the host.
+    let force_runtime_msl = env::var("PMETAL_FORCE_RUNTIME_MSL")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if force_runtime_msl {
+        emit_runtime_msl_fallback(&out_dir, "PMETAL_FORCE_RUNTIME_MSL=1");
+        link_macos_frameworks();
+        return;
+    }
 
-    // Verify Metal toolchain is available before attempting compilation
-    let toolchain = resolve_metal_toolchain();
+    // Resolve Metal toolchain; if absent or unreachable (e.g., sandboxed build
+    // without MetalToolchain cryptex access), fall back to runtime MSL
+    // compilation instead of panicking.
+    let Some(toolchain) = try_resolve_metal_toolchain() else {
+        emit_runtime_msl_fallback(
+            &out_dir,
+            "offline Metal compiler (xcrun metal / MetalToolchain cryptex) is unavailable",
+        );
+        link_macos_frameworks();
+        return;
+    };
 
     // Detect Metal compiler version and SDK version
     let metal_version = detect_metal_version(&toolchain);
@@ -110,7 +135,6 @@ fn main() {
 
     // Compile Metal 3 shaders (always)
     if shaders_dir.exists() {
-        println!("cargo:rerun-if-changed=src/kernels/metal");
         compile_metal_shaders(
             &toolchain,
             &shaders_dir,
@@ -128,9 +152,6 @@ fn main() {
     }
 
     // Compile Metal 4 / MPP shaders (MSL 4.1 on macOS 27.0+, MSL 4.0 on macOS 26.2+)
-    // Compiles all `src/kernels/metal4/*.metal` shaders into
-    // `pmetal_kernels_metal4.metallib`; skipped cleanly with zero warnings or
-    // errors on macOS 14–15 / non-Metal-4 toolchains (M1–M4).
     let metal4_target = if metal_version >= 410 && sdk_version >= (27, 0) {
         Some(("-std=metal4.1", "air64-apple-macos27.0", true))
     } else if metal_version >= 400 && sdk_version >= (26, 2) {
@@ -141,10 +162,9 @@ fn main() {
     if let Some((std_flag, target_triple, is_metal4_1)) = metal4_target
         && metal4_dir.exists()
     {
-        let mut metal4_files: Vec<PathBuf> = metal_sources(&metal4_dir).collect();
+        let mut metal4_files: Vec<PathBuf> = files_with_ext(&metal4_dir, "metal");
         metal4_files.sort();
         if !metal4_files.is_empty() {
-            println!("cargo:rerun-if-changed=src/kernels/metal4");
             compile_metal_shaders(
                 &toolchain,
                 &metal4_dir,
@@ -175,13 +195,88 @@ fn main() {
     link_macos_frameworks();
 }
 
+fn emit_runtime_msl_fallback(out_dir: &Path, reason: &str) {
+    println!("cargo:rustc-cfg=pmetal_runtime_msl_fallback");
+    println!(
+        "cargo:warning=Using runtime MSL fallback ({reason}); shaders will compile via newLibraryWithSource and cache in MTLBinaryArchive"
+    );
+    fs::write(out_dir.join("pmetal_kernels.metallib"), b"").unwrap();
+    let _ = fs::remove_file(out_dir.join("pmetal_kernels.flags"));
+}
+
+/// FNV-1a 64-bit hash used to fingerprint embedded MSL sources for
+/// `MTLBinaryArchive` cache invalidation.
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            (path.is_file() && path.extension()?.to_str()? == ext).then_some(path)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn emit_source_table(out: &mut String, const_name: &str, files: &[PathBuf], hash: &mut u64) {
+    let _ = writeln!(out, "#[allow(dead_code)]");
+    let _ = writeln!(out, "pub(crate) const {const_name}: &[(&str, &str)] = &[");
+    for path in files {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let name = path
+            .file_name()
+            .expect("shader file name")
+            .to_string_lossy()
+            .into_owned();
+        let bytes = fs::read(path)
+            .unwrap_or_else(|e| panic!("Failed to read shader source {}: {e}", path.display()));
+        *hash = fnv1a_update(*hash, name.as_bytes());
+        *hash = fnv1a_update(*hash, b"\0");
+        *hash = fnv1a_update(*hash, &bytes);
+        *hash = fnv1a_update(*hash, b"\0");
+        let abs = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let _ = writeln!(
+            out,
+            "    ({name:?}, include_str!({abs_str:?})),",
+            abs_str = abs.to_string_lossy()
+        );
+    }
+    let _ = writeln!(out, "];\n");
+}
+
+fn generate_embedded_msl(metal3_dir: &Path, metal4_dir: &Path, out_dir: &Path) {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut out = String::from("// Auto-generated by build.rs; do not edit.\n\n");
+
+    let m3_sources = files_with_ext(metal3_dir, "metal");
+    let m3_headers = files_with_ext(metal3_dir, "h");
+    let m4_sources = files_with_ext(metal4_dir, "metal");
+    let m4_headers = files_with_ext(metal4_dir, "h");
+
+    emit_source_table(&mut out, "EMBEDDED_METAL3_SOURCES", &m3_sources, &mut hash);
+    emit_source_table(&mut out, "EMBEDDED_METAL3_HEADERS", &m3_headers, &mut hash);
+    emit_source_table(&mut out, "EMBEDDED_METAL4_SOURCES", &m4_sources, &mut hash);
+    emit_source_table(&mut out, "EMBEDDED_METAL4_HEADERS", &m4_headers, &mut hash);
+
+    let _ = writeln!(out, "#[allow(dead_code)]");
+    let _ = writeln!(
+        out,
+        "pub(crate) const EMBEDDED_MSL_HASH: u64 = {hash:#018x};"
+    );
+
+    fs::write(out_dir.join("embedded_msl.rs"), out).expect("Failed to write embedded_msl.rs");
+}
+
 /// Resolved Metal compiler/linker invocation.
-///
-/// On Xcode 15–16 `xcrun -sdk macosx metal` resolves the compiler directly.
-/// On Xcode 26/27+ Apple ships the Metal compiler as a cryptex-mounted
-/// `MobileAsset` (`MetalToolchain`), which `xcrun` can fail to resolve in
-/// non-interactive or restricted environments even when installed; we fall back
-/// to `xcodebuild -showComponent MetalToolchain` and the cryptex mount path.
 #[derive(Debug, Clone)]
 enum MetalToolchain {
     Xcrun {
@@ -233,18 +328,13 @@ impl MetalToolchain {
 }
 
 fn link_macos_frameworks() {
-    // Link against Accelerate.framework for vDSP vector operations
     println!("cargo:rustc-link-lib=framework=Accelerate");
-
-    // Conditionally link IOSurface.framework when ANE feature is active
     if env::var("CARGO_FEATURE_ANE").is_ok() {
         println!("cargo:rustc-link-lib=framework=IOSurface");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
-        // AppleNeuralEngine.framework is loaded at runtime via dlopen, not linked here
     }
 }
 
-/// Run the resolved `metal` compiler with `args`, feeding `stdin` if given.
 fn run_metal(
     toolchain: &MetalToolchain,
     args: &[&str],
@@ -265,15 +355,6 @@ fn run_metal(
     child.wait_with_output().ok()
 }
 
-/// Detect the maximum Metal language version the toolchain supports.
-///
-/// `__METAL_VERSION__` is determined by the chosen `-std=` flag. Without one,
-/// the compiler falls back to its default (e.g. `metal3.1` on many SDKs even
-/// when `metal4.0` is available), so a bare `metal -E` returns 310 on SDK 26+.
-/// We probe `-std=metal4.1`, `-std=metal4.0`, and `-std=metal3.1` explicitly:
-/// the highest accepted standard preprocesses `__METAL_VERSION__` (`410`,
-/// `400`, or `310`). Returns 0 when nothing works (should be rare — means the
-/// toolchain is broken, not just old).
 fn detect_metal_version(toolchain: &MetalToolchain) -> u32 {
     for std_flag in ["metal4.1", "metal4.0", "metal3.1"] {
         let std_arg = format!("-std={std_flag}");
@@ -299,16 +380,12 @@ fn detect_metal_version(toolchain: &MetalToolchain) -> u32 {
     0
 }
 
-/// The compiler's own version banner. A shader compiled by another compiler is
-/// not the same shader, so a change in this invalidates every object.
 fn compiler_identity(toolchain: &MetalToolchain) -> String {
     run_metal(toolchain, &["--version"], None)
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default()
 }
 
-/// Detect macOS SDK version as `(major, minor)` (e.g. `26.2.1` -> `(26, 2)`,
-/// `26.12` -> `(26, 12)` without floating-point rounding bugs).
 fn detect_sdk_version() -> (u32, u32) {
     let output = Command::new("xcrun")
         .args(["-sdk", "macosx", "--show-sdk-version"])
@@ -364,7 +441,6 @@ fn direct_toolchain_from_root(root: &Path, sdk_path: Option<PathBuf>) -> Option<
 fn resolve_cryptex_metal_toolchain() -> Option<MetalToolchain> {
     let sdk_path = detect_sdk_path();
 
-    // 1. Ask xcodebuild for the mounted MetalToolchain identifier and search path.
     if let Ok(output) = Command::new("xcodebuild")
         .args(["-showComponent", "MetalToolchain"])
         .output()
@@ -387,8 +463,6 @@ fn resolve_cryptex_metal_toolchain() -> Option<MetalToolchain> {
             }
         }
 
-        // Prefer `TOOLCHAINS=<id> xcrun -sdk macosx metal` so xcrun supplies
-        // the exact SDK, framework search paths, and compiler environment.
         if let Some(id) = toolchain_id {
             let tc = MetalToolchain::Xcrun {
                 toolchain_id: Some(id),
@@ -405,8 +479,6 @@ fn resolve_cryptex_metal_toolchain() -> Option<MetalToolchain> {
         }
     }
 
-    // 2. Scan cryptexd mounts directly (newest version first) in case xcodebuild
-    //    IPC is unavailable in the build environment.
     let mnt_dir = Path::new("/private/var/run/com.apple.security.cryptexd/mnt");
     let mut mounts: Vec<PathBuf> = fs::read_dir(mnt_dir)
         .into_iter()
@@ -430,69 +502,21 @@ fn resolve_cryptex_metal_toolchain() -> Option<MetalToolchain> {
 }
 
 /// Resolve the Metal compiler toolchain via `xcrun` or the Xcode 26/27 cryptex
-/// `MetalToolchain` mount.
-///
-/// Provides actionable installation instructions on failure instead of
-/// a cryptic "Failed to run Metal compiler" panic.
-fn resolve_metal_toolchain() -> MetalToolchain {
-    // Prefer standard `xcrun -sdk macosx metal` when it actually executes.
+/// `MetalToolchain` mount. Returns `None` if unreachable so the build script
+/// can emit `cfg(pmetal_runtime_msl_fallback)` cleanly.
+fn try_resolve_metal_toolchain() -> Option<MetalToolchain> {
     let default_xcrun = MetalToolchain::Xcrun { toolchain_id: None };
     if run_metal(&default_xcrun, &["--version"], None).is_some_and(|o| o.status.success()) {
-        return default_xcrun;
+        return Some(default_xcrun);
     }
 
-    // Fall back to the mounted Xcode 26/27 MetalToolchain cryptex.
-    if let Some(tc) = resolve_cryptex_metal_toolchain() {
-        return tc;
-    }
-
-    // Check whether xcrun exists at all so the error message stays specific.
-    match Command::new("xcrun").args(["--find", "metal"]).output() {
-        Ok(_) => panic!(
-            "\n\
-             ╔══════════════════════════════════════════════════════════════════╗\n\
-             ║  Metal compiler not found                                       ║\n\
-             ╚══════════════════════════════════════════════════════════════════╝\n\n\
-             PMetal requires the Metal shader compiler to build.\n\n\
-             To install:\n\
-             1. Install Xcode from the App Store (or Command Line Tools):\n\
-                xcode-select --install\n\n\
-             2. Accept the Xcode license:\n\
-                sudo xcodebuild -license accept\n\n\
-             3. Download the Metal toolchain:\n\
-                xcodebuild -downloadComponent MetalToolchain\n\n\
-             4. Restart your terminal (or reboot) after installation.\n\n\
-             If you have Xcode installed but metal is not found, try:\n\
-                sudo xcode-select -s /Applications/Xcode.app/Contents/Developer\n"
-        ),
-        Err(e) => panic!(
-            "\n\
-             ╔══════════════════════════════════════════════════════════════════╗\n\
-             ║  xcrun not found — Xcode Command Line Tools required            ║\n\
-             ╚══════════════════════════════════════════════════════════════════╝\n\n\
-             PMetal requires Xcode Command Line Tools to compile Metal shaders.\n\n\
-             To install:\n\
-                xcode-select --install\n\n\
-             After installation, restart your terminal and try again.\n\n\
-             Error: {e}\n"
-        ),
-    }
-}
-
-/// The `.metal` files directly in `dir`.
-fn metal_sources(dir: &Path) -> impl Iterator<Item = PathBuf> {
-    fs::read_dir(dir).into_iter().flatten().filter_map(|entry| {
-        let path = entry.ok()?.path();
-        (path.extension()?.to_str()? == "metal").then_some(path)
-    })
+    resolve_cryptex_metal_toolchain()
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// The newest modification time among every file in `dirs` (shaders and the
-/// headers they share).
 fn newest_input(dirs: &[&Path]) -> Option<SystemTime> {
     dirs.iter()
         .flat_map(|dir| fs::read_dir(dir).into_iter().flatten())
@@ -500,8 +524,6 @@ fn newest_input(dirs: &[&Path]) -> Option<SystemTime> {
         .max()
 }
 
-/// Compile `shaders_dir`'s `.metal` files into `<lib_name>.metallib` in
-/// `out_dir`, and return that path.
 fn compile_metal_shaders(
     toolchain: &MetalToolchain,
     shaders_dir: &Path,
@@ -514,8 +536,7 @@ fn compile_metal_shaders(
     let cache_root = out_dir.join(".cache");
     fs::create_dir_all(&cache_root).expect("Failed to create shader compiler cache");
 
-    let mut metal_files: Vec<PathBuf> = metal_sources(shaders_dir).collect();
-    metal_files.sort();
+    let metal_files = files_with_ext(shaders_dir, "metal");
 
     for metal_file in &metal_files {
         println!("cargo:rerun-if-changed={}", metal_file.display());
@@ -525,15 +546,9 @@ fn compile_metal_shaders(
         println!("cargo:warning=No .metal files found in {:?}", shaders_dir);
     }
 
-    // Shaders include headers from their own directory and from `metal/`, so a
-    // change to any file in either invalidates every object (the headers are
-    // shared and the include graph is not tracked).
     let shared_dir = shaders_dir.parent().unwrap().join("metal");
     let newest_source = newest_input(&[shaders_dir, &shared_dir]);
 
-    // The flags, compiler and shader set a cached library was built with. A
-    // mismatch rebuilds everything (a deleted shader would otherwise live on
-    // in the old library).
     let names: Vec<String> = metal_files
         .iter()
         .map(|file| file.file_name().unwrap().to_string_lossy().into_owned())
@@ -563,8 +578,6 @@ fn compile_metal_shaders(
         })
         .collect();
 
-    // Compile the stale shaders concurrently, as many at a time as cargo's
-    // job count (the compiler is the whole cost of a clean build).
     let jobs = env::var("NUM_JOBS")
         .ok()
         .and_then(|n| n.parse::<usize>().ok())
@@ -600,7 +613,6 @@ fn compile_metal_shaders(
     let metallib_invalid = fs::metadata(&metallib_file).map_or(true, |m| m.len() == 0);
     let library_stale = !stale.is_empty() || metallib_invalid;
 
-    // Link all .air files into a single .metallib
     if library_stale {
         let mut cmd = toolchain.metallib_command();
         cmd.env("HOME", out_dir);
@@ -621,12 +633,9 @@ fn compile_metal_shaders(
                 lib_name, stderr
             );
         }
-        // Recorded only now that every object built: an interrupted build
-        // leaves no stamp, so the next one starts over.
         fs::write(&stamp_path, &flags).expect("Failed to record shader flags");
     }
 
-    // Set env var for embedding — uppercase lib name
     let env_name = format!(
         "{}_PATH",
         lib_name.to_uppercase().replace("pmetal_", "PMETAL_")
@@ -643,8 +652,6 @@ fn compile_metal_shaders(
     metallib_file
 }
 
-/// Compile one `.metal` file to `.air`, panicking with the compiler's output
-/// if it fails.
 #[allow(clippy::too_many_arguments)]
 fn compile_to_air(
     toolchain: &MetalToolchain,
@@ -661,23 +668,11 @@ fn compile_to_air(
     let output = cmd
         .env("HOME", out_dir)
         .env("XDG_CACHE_HOME", cache_root)
-        .args([
-            // Metal language standard
-            std_flag,
-            // Optimization flags
-            "-O3",
-            // Enable fast math for ML workloads
-            "-ffast-math",
-            // Target Apple Silicon
-            "-target",
-            target,
-        ])
-        // Include path for shared headers (both metal/ and metal4/)
+        .args([std_flag, "-O3", "-ffast-math", "-target", target])
         .arg("-I")
         .arg(shaders_dir)
         .arg("-I")
         .arg(shared_dir)
-        // Compile to AIR
         .arg("-c")
         .arg(metal_file)
         .arg("-o")

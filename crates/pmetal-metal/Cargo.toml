@@ -73,6 +73,10 @@ path = "tests/integration.rs"
 name = "command_buffer_rss"
 path = "tests/command_buffer_rss.rs"
 
+[[test]]
+name = "direct_kernels_contract"
+path = "tests/direct_kernels_contract.rs"
+
 [package.metadata.docs.rs]
 # Apple Silicon only: document the platform the crate runs on.
 targets = ["aarch64-apple-darwin"]

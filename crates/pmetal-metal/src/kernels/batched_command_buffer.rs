@@ -124,7 +124,9 @@ impl BatchedCommandBuffer {
             command_buffer.waitUntilCompleted();
 
             if let Some(error) = command_buffer.error() {
-                return Err(MetalError::ExecutionFailed(error.to_string()));
+                let msg = error.to_string();
+                self.ctx.record_gpu_error(msg.clone());
+                return Err(MetalError::ExecutionFailed(msg));
             }
         }
 
