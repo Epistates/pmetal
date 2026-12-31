@@ -1,6 +1,6 @@
 # PMetal Documentation
 
-Complete documentation index for PMetal (v0.11.0) on Apple Silicon.
+Complete documentation index for PMetal (v0.12.0) on Apple Silicon.
 
 ## Getting Started
 

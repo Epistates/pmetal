@@ -2578,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-core"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "dirs",
@@ -2596,7 +2596,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-core-derive"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2605,7 +2605,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-data"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "base64 0.23.1",
  "image",
@@ -2640,7 +2640,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-gguf"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "byteorder",
  "half",
@@ -2655,7 +2655,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-hub"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "dirs",
  "futures",

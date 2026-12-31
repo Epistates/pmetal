@@ -16,7 +16,7 @@ Native Apple Silicon video generation on MLX for **Wan2.1 / Wan2.2** (`TI2V-5B`,
 
 ```toml
 [dependencies]
-pmetal-video = "0.11"
+pmetal-video = "0.12"
 ```
 
 ## Example

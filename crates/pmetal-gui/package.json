@@ -1,6 +1,6 @@
 {
   "name": "pmetal-gui",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "PMetal - Apple Silicon ML Training Suite",
   "type": "module",
   "scripts": {

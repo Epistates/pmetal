@@ -455,6 +455,10 @@ class InferOptions(TypedDict, total=False):
     image: list[str]
     video: list[str]
     video_fps: float | None
+    audio: list[str]
+    ref_audio: str | None
+    output_audio: str | None
+    tts_steps: int | None
     json: bool
     top_logits: int | None
     mtp: bool
@@ -568,6 +572,14 @@ class InferSpec(_Spec):
     """Videos. Directories of extracted video frames, shown after the images, in order. Flag: ``--video``. Default: ``[]``."""
     video_fps: float | None
     """Video FPS. Frame rate the video frames were extracted at (24 when not given). Flag: ``--video-fps``. From 0.001 to 1000. Default: ``None``."""
+    audio: list[str]
+    """Audio Inputs. Audio files (WAV, FLAC, MP3, etc.) for MiniCPM-o 5.5, shown in order. Flag: ``--audio``. Default: ``[]``."""
+    ref_audio: str | None
+    """Reference Audio. Optional reference voice prompt WAV for --output-audio (defaults to model assets/ref_audio_en.wav). Flag: ``--ref-audio``. Default: ``None``."""
+    output_audio: str | None
+    """Output Audio. Write synthesized 24 kHz mono PCM16 WAV speech output for MiniCPM-o 5.5. Flag: ``--output-audio``. Default: ``None``."""
+    tts_steps: int | None
+    """TTS Steps. Flow-matching ODE steps for MiniCPM-o Token2Wav synthesis (default: 10). Flag: ``--tts-steps``. From 1 to 50. Default: ``None``."""
     json: bool
     """JSON Output. Print one JSON object (the text, token counts, timing, why it stopped) on stdout instead of streaming the text; the banner and statistics go to stderr. Flag: ``--json``. Default: ``False``."""
     top_logits: int | None
@@ -3781,6 +3793,10 @@ class InferCallOptions(TypedDict, total=False):
     chat_template_kwargs: str | None
     mode: Literal['auto', 'thinking-general', 'thinking-coding', 'instruct-general', 'instruct-reasoning']
     draft_model: str | None
+    audio: list[str]
+    ref_audio: str | None
+    output_audio: str | None
+    tts_steps: int | None
     mtp: bool
     mtp_model: str | None
     mtp_draft_tokens: int

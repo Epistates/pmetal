@@ -7,10 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-<!-- Target: v0.11.1 -->
+## [0.12.0] - 2026-12-31
+
+### Migration
+
+- **Removed deprecated `native-models` feature (`pmetal-runtime`)**: the no-op compatibility alias introduced in `0.11.0` has been removed; depend on `pmetal-native-models` directly or use `pmetal`'s `models` / `native-only` features.
+- **C99 ABI bumped `0.2.0` → `0.3.0` (`pmetal-ffi`)**: added `PMETAL_ERR_GPU = 10`, `pmetal_model_config_sizeof`, `pmetal_get_config_into`, `pmetal_gpu_error`, and `pmetal_clear_gpu_error`. Rebuild native/Swift/Node consumers against the new header and shared library.
+- **Packed GDN enabled by default (`pmetal-runtime`)**: `PMETAL_PACKED_GDN` now defaults to ON for Gated Delta Net models (opt out with `PMETAL_PACKED_GDN=0`).
+- **SLRU default MoE expert cache policy (`pmetal-models`, `pmetal`)**: `ExpertCachePolicy::Slru` is now the default eviction policy (`--expert-cache-policy slru|lfu|lru`).
 
 ### Added
 
+- **Direct-Metal zero-allocation engine & 23-format GGUF kernels (`pmetal-metal`, `pmetal-models`, `pmetal-data`, `pmetal`)**:
+  - First-class `--backend direct-metal` (plus `PMETAL_DIRECT_METAL=1` env alias with graceful fallback) powered by `DirectMetalDecoder`, `MetalWorkspaceArena`, and pre-baked `DispatchTable` decode replay (updating only `pos_offset` and `kv_len` inline constants in place for zero-allocation steady-state greedy decode).
+  - Zero-expansion `DirectWeight::{F16, Bf16}` GEMV (`M <= 8`) and 32×32×32 `simdgroup_float8x8` MMA GEMM (`M > 8`), zero-dequant `GgufMetalLinear` across all 23 GGML formats (`static_assert`-verified against `ggml-common.h`), `embed_lookup_f32`/`vec_add_f32`/`linear_f32`, and `DirectTransformerPipelines`.
+  - Runtime MSL dual-mode fallback (`MathMode::Safe` + `MathMode::Fast`), dynamic `MTLBinaryArchive`, `reload_metallib`, double-buffered hazard-tracked `metal4_encoder` with 2 MiB staging ring, `PlacementSparseHeap`, and `AnePrefillSplitter`.
+- **`PMKV0001` `.pmkv` SSD prefix cache (`pmetal-cache`, `pmetal-serve`, `pmetal`)**:
+  - Single-file `.pmkv` SSD cache with `aarch64` `__crc32cd` 3-way CRC32C, header-only boot scan, lazy payload verify/unlink, `KvConfigFingerprint`, `O_NOFOLLOW`/`fsync`+rename, 32 GiB LRU cap, zero-RAM mode, and optional RFC 8439 ChaCha20-Poly1305 4 MiB chunked AEAD.
+  - `PagedPrefixStore` `MANIFEST_VERSION = 2` supporting quantized KV and hybrid GDN/Mamba-2 boundary snapshots, plus `disk_hits`/`ssd_hits` telemetry and `pmetal_prefix_cache_disk_hits_total`.
+- **SLRU MoE expert offloading, `PMEX0001` codec, AWQ & expanded GGUF (`pmetal-models`, `pmetal-gguf`, `pmetal`)**:
+  - 2-segment intrusive SLRU + 16-sample TinyLFU (`65_536`-op decay, prefill-freq seeding, 4× MTP boost, active-layer pin), `SizeClassPool`, `host_statistics64` budget, `routed_with_shared` GPU–SSD overlap, `MultiArenaSlotView`, and `F_RDAHEAD=0` decode FDs.
+  - `PMEX0001` aligned expert archive and unified `PackFormat::{Affine, MxFp4, NvFp4, MxFp8, Int8Row, Int4Row}` public codec (`EncodedExpertMatrix`, `encode_expert_matrix`, `decode_expert_matrix`).
+  - Streaming mmap `awq` norm-folding with `--isq-imatrix` / `DynamicModelLoadOptions::with_isq_imatrix` routing past streaming ISQ into `apply_isq_with_awq`.
+  - 11 expanded GGUF architecture routes, `GgufPackedTensor`, and LFM3 hybrid `layer_types`, `shortconv_l_cache`, and `frequency_factors` RoPE support.
+- **Batched speculation, enterprise serving, voice, SDKs & TUI/CLI (`pmetal-serve`, `pmetal-speech`, `pmetal-ffi`, `pmetal-node`, `pmetal-py`, `pmetal`)**:
+  - Batched speculative verification (`--speculate`, `SlotForward::forward_verify_batch`, `rollback_slot`, `drive_batched_spec_verify_step`, `resolve_auto_speculator`).
+  - Enterprise compatibility routes (`/v1/tokenize`, `/v1/detokenize`, `/v1/apply-template`, `/v1/files`, `/v1/batches`, `/props`, `/slots`, `POST /v1/models/{load,unload}`, resumable `/v1/stream` and `/v1/streams/lookup`) plus extended `/v1/metrics` and `/admin/api/overview`.
+  - 32 ms / 512-sample / 16 kHz VAD, embedded English G2P, cancellable `KokoroTts::synthesize_stream`, and `ComposableVoiceBackend` with barge-in.
+  - Standalone `@pmetal/node` SDK (`crates/pmetal-node/`, `bun:ffi` + `koffi`, zero `node-gyp`) with workspace version checks and CI `bun test`; iOS/MacCatalyst `Package.swift` and `PMetalKit.swift`.
+  - `pmetal-py` `Model.{generate_json,chat_with_tools,decide}` and `pmetal.speak` (`gil_used = false`), `pmetal launch` CLI (emitting `export ANTHROPIC_API_KEY=""` for Claude Code), `--plain` abortable stderr HUD, and 24-bit TrueColor Braille `ServeTab` / `cli::serve_hud`.
 - **Native Rust/MLX MiniCPM-o 5.5 Token2Wav vocoder (`pmetal-vocoder::token2wav`)**: pure-Rust/MLX StepAudio2/CosyVoice2 pipeline loading `flow.pt`, `hift_original.pt`, `hift.pt`, `campplus.onnx`, and `speech_tokenizer_v2_25hz.onnx` with zero Python, libtorch, or ONNXRuntime runtime dependencies (`CausalMaskedDiffWithXvec`, 16L Causal `DiT`, `UpsampleConformerEncoderV2`, `StepAudio2HiFTGenerator`, `CausalHiFTGenerator`, `S3TokenizerV2`, `StepAudio2CampPlus`), SHA-256 disk-cached `VoicePromptCache` (`prepare_prompt_file_cached`), and streaming `Token2WavStreamSession` with `3×4218` silence prefix priming (`T2W_SILENCE_TOKEN`), mel-prefix flattening, and 30 ms raised-cosine seam notching (`apply_seam_notch`).
 - **Complete MiniCPM-o 5.5 Simplex & Full-Duplex Omni stack (`pmetal-speech`, `pmetal-models`, `pmetal`, `pmetal-serve`)**:
   - Streaming Whisper audio input parity (`StreamingMelProcessor`, `MiniCpmOAudioStreamCache`, `-10 dB` mel floor under 5 s, 30 s offline chunking), `MiniCpmOTtsSession` / owned `MiniCpmOTtsSessionState`, seeded `SplitMix64` sampling, and `qwen3_native::try_generate_with_hidden`.
@@ -22,6 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Bundled MLX upgraded to `0.34.0` (`pmetal-runtime`)**: updated `BUNDLED_MLX_GIT_TAG` and `cmake/CMakeLists.txt` to upstream `main` commit `dc57a4699930bb992b7add01b652207a27971dea` (awaiting upstream `v0.34.0` tag) with `QuantizedMode::Fp8 = 4`, JIT-only NAX preamble unlock keeping `air64_v26-apple-macosx14.0.0` `cholesky_update_l`/`u` and inlined SVD lambdas, resolved C++20 `CustomKernelFunction::operator()` call sites, and `PMETAL_MLX_SRC_DIR`.
+- **Packed GDN, tree-verify & grammar pruning (`pmetal-runtime`, `pmetal-native-models`)**: hoisted decay and balanced reduction tree in `gdn_packed.rs`, replaced host `Vec<i32>` + `take_axis` with `slice` + `contiguous` in `conv_with_history`, lifted BF16-only tree-verify restriction (uniform/mixed-bit/QJL affine KV + exact `TurboQuantCheckpoint`/`NativeTurboQuantCheckpoint` rollback), and added grammar-bitmask subtree pruning with fused `ConvAncestors`.
+- **Module hygiene & stale shim removal**: split all 10 oversized newly added files into cohesive `<= 800` LOC submodules (`check-file-size.sh --strict`: 0 flagged) and removed dead code and legacy MLX `0.33` build/cache shims.
 - **MiniCPM-o 5.5 4-bit MLX quantization & Apple Silicon optimizations (`pmetal-runtime`, `pmetal-native-models`, `pmetal`, `pmetal-speech`, `pmetal-vocoder`)**:
   - Preserved multimodal auxiliary towers (`vpm.*`, `vit_merger.*`, `resampler.*`, `apm.*`, `audio_projection_layer.*`, `tts.*`, `visual.*`, `vision_tower.*`, `audio_tower.*`) in original precision during quantization, added fused 3D expert quantization and `qwen3_native::load` split/override support (`MlxQuantization::has_override`), mirrored `assets/` and multimodal metadata files in `pmetal quantize`, and unblocked `--experts-dir` for MiniCPM-o multimodal inference.
   - Pre-transposed 20L TTS dense MLP weights to run `compiled_dense_mlp_weight_fixed` on decode with `GenerationStream`, `WiredLimit`, and GPU greedy `ops::argmax`.
@@ -29,6 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Metal 4 stage barrier masks (`pmetal-metal`)**: fixed SDK constants (`MTLStageResourceState = 1<<26`, `MTLStageDispatch = 1<<27`, `MTLStageBlit = 1<<28`).
+- **`direct-metal` validation, TTFT & `pmetal-ffi` GPU error latching**: fixed `direct-metal` TTFT accounting and explicit incompatible-flag errors (`--backend direct-metal` rejects non-greedy temperature, `--fp8`, etc.), and routed `pmetal-ffi` `ModelLoad`/`Internal` Metal and OOM errors to `PMETAL_ERR_GPU = 10` through `run_ffi`.
+- **GUI generated spec types (`pmetal-gui`)**: regenerated `src/lib/specs.generated.ts` to match `InferSpec` and `ServeSpec`.
 - **Metal GPU timeout on slow/external sharded loads (`pmetal-runtime`, `pmetal-native-models`)**: materialized raw CPU `Load` ops shard-by-shard in sorted order (`native_loader::load_shards_into_map`, `for_each_shard_filtered_cancellable`, `load_shards_filtered_into_map`) across `qwen3_native`, `gemma4_native`, and `native_checkpoint` to prevent `kIOGPUCommandBufferCallbackErrorTimeout` command-buffer watchdog failures.
 - **Post-eviction KV capacity and rollback bounds (`pmetal-cache`)**: updated `DenseLayer::update` and `DenseLayer::max_rollback` to track retained slots (`prefix_len + filled`) instead of monotonic `seen` on non-windowed layers so streaming appends and rollbacks remain valid after sliding-window KV surgery.
 

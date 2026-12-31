@@ -67,7 +67,7 @@ modules opt into `unsafe`.
 
 ```toml
 [dependencies]
-pmetal-runtime = "0.11"
+pmetal-runtime = "0.12"
 ```
 
 The first build compiles MLX (see [Building](#building)).

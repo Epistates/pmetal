@@ -1019,7 +1019,6 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
 
     // Extract refs for generation dispatch (split borrow)
     let input_ids = runner.state.input_ids().to_vec();
-    #[cfg(feature = "ane")]
     let gen_config = runner.state.gen_config().clone();
 
     // ── Generation dispatch ────────────────────────────────────────────────
