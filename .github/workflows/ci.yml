@@ -127,7 +127,7 @@ jobs:
           for script in scripts/*.sh scripts/epichord/*.sh packaging/*.sh; do
             bash -n "$script"
           done
-          python3 -m py_compile scripts/audit-lockfiles.py scripts/retrieval_eval.py scripts/sign_wheel.py
+          python3 -m py_compile scripts/audit-lockfiles.py scripts/retrieval_eval.py scripts/sign_wheel.py scripts/update_homebrew_tap.py
           python3 -m unittest discover -s scripts -p 'test_*.py'
           python3 scripts/perf_receipt.py --self-test
           python3 scripts/quality_receipt.py --self-test

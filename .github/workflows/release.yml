@@ -958,3 +958,85 @@ jobs:
 
       - name: Publish wheels to PyPI
         run: uv publish dist/*.whl
+
+  # ============================================================
+  # Open Homebrew tap bump PR (Epistates/homebrew-tap)
+  # ============================================================
+  update-homebrew:
+    name: Update Homebrew tap
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check Homebrew tap token secret
+        id: tap-token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -n "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::HOMEBREW_TAP_TOKEN is not configured — skipping automatic Epistates/homebrew-tap PR"
+          fi
+
+      - name: Checkout pmetal
+        if: steps.tap-token.outputs.configured == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout Epistates/homebrew-tap
+        if: steps.tap-token.outputs.configured == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Epistates/homebrew-tap
+          path: homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
+      - name: Update formula and cask from release SHA256SUMS
+        if: steps.tap-token.outputs.configured == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output SHA256SUMS
+          python3 scripts/update_homebrew_tap.py --version "${TAG#v}" --checksums SHA256SUMS --tap-dir homebrew-tap
+
+      - name: Push branch and open pull request
+        if: steps.tap-token.outputs.configured == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          branch="pmetal/v${version}"
+          cd homebrew-tap
+          if git diff --quiet Formula/pmetal.rb Casks/pmetal.rb; then
+            echo "Epistates/homebrew-tap is already at pmetal ${version}"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add Formula/pmetal.rb Casks/pmetal.rb
+          git commit -m "pmetal ${version}"
+          git fetch origin "$branch" 2>/dev/null || true
+          git push --force-with-lease origin "$branch"
+          existing_pr="$(gh pr list --repo Epistates/homebrew-tap --head "$branch" --state open --json url --jq '.[0].url // empty')"
+          if [[ -n "$existing_pr" ]]; then
+            echo "Updated existing PR: $existing_pr"
+          else
+            gh pr create \
+              --repo Epistates/homebrew-tap \
+              --base main \
+              --head "$branch" \
+              --title "pmetal ${version}" \
+              --body "Automated bump for PMetal \`${TAG}\` from https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}."
+          fi

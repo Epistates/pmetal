@@ -1,25 +1,54 @@
 # Homebrew formula template for `epistates/tap/pmetal`.
-# Render by substituting __VERSION__ and __SHA256__ during release publishing.
+# Render by substituting __VERSION__ (without leading `v`) and __SHA256__ during release publishing.
 class Pmetal < Formula
-  desc "High-performance LLM fine-tuning, inference, and serving for Apple Silicon"
+  desc "LLM fine-tuning, inference, and serving framework for Apple Silicon"
   homepage "https://github.com/epistates/pmetal"
   url "https://github.com/epistates/pmetal/releases/download/v__VERSION__/pmetal-v__VERSION__-aarch64-apple-darwin.tar.gz"
-  version "__VERSION__"
   sha256 "__SHA256__"
   license any_of: ["MIT", "Apache-2.0"]
 
-  depends_on :macos
+  livecheck do
+    url :homepage
+    strategy :github_latest
+  end
+
   depends_on arch: :arm64
+  depends_on macos: :sonoma
 
   def install
     libexec.install "pmetal", "mlx.metallib"
-    (bin/"pmetal").write_env_script(
-      libexec/"pmetal",
-      PMETAL_METALLIB_PATH: libexec/"mlx.metallib",
-    )
+    bin.write_exec_script libexec/"pmetal"
+  end
+
+  def caveats
+    <<~EOS
+      pmetal requires Apple Silicon (M1 or later) on macOS 14 (Sonoma) or later.
+      This install uses the signed, notarized release binary with serve and mcp enabled.
+
+      Quick start:
+        pmetal infer --model Qwen/Qwen3-0.6B --prompt "Hello"
+        pmetal train --model Qwen/Qwen3-0.6B --dataset data.jsonl
+        pmetal tui
+
+      OpenAI-compatible server and MCP server are both included:
+        pmetal serve --model Qwen/Qwen3-0.6B --port 8080
+        pmetal mcp
+
+      For the desktop GUI app:
+        brew install --cask epistates/tap/pmetal
+    EOS
   end
 
   test do
     assert_match version.to_s, shell_output("#{bin}/pmetal --version")
+
+    # MLX is linked statically into the release binary.
+    refute_match "libmlx", shell_output("otool -L #{libexec}/pmetal")
+
+    info = JSON.parse(shell_output("#{bin}/pmetal info --json"))
+    metallib = Pathname(info.dig("mlx", "metallib"))
+    assert_path_exists metallib
+    assert_equal((libexec/"mlx.metallib").realpath, metallib.realpath)
+    assert_equal info.dig("mlx", "metallib_sha256"), Digest::SHA256.file(metallib).hexdigest
   end
 end
