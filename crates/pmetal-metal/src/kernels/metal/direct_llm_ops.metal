@@ -1129,3 +1129,77 @@ kernel void gpu_topk_gumbel_f32(
     }
     tokens[row] = best_tok;
 }
+
+// ---------------------------------------------------------------------------
+// Direct-Metal single-command-buffer dense decoder helpers
+// ---------------------------------------------------------------------------
+
+struct EmbedLookupParams {
+    uint seq_len;
+    uint hidden_dim;
+    uint vocab_size;
+    uint reserved;
+};
+
+kernel void embed_lookup_f32(
+    device const uint*       token_ids [[buffer(0)]],
+    device const float*      table     [[buffer(1)]],
+    device float*            out       [[buffer(2)]],
+    constant EmbedLookupParams& p      [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint d = gid.x;
+    const uint t = gid.y;
+    if (t >= p.seq_len || d >= p.hidden_dim) return;
+    const uint tok = token_ids[t];
+    out[size_t(t) * p.hidden_dim + d] = (tok < p.vocab_size) ? table[size_t(tok) * p.hidden_dim + d] : 0.0f;
+}
+
+struct VecAddParams {
+    uint count;
+};
+
+kernel void vec_add_f32(
+    device const float*    a   [[buffer(0)]],
+    device const float*    b   [[buffer(1)]],
+    device float*          out [[buffer(2)]],
+    constant VecAddParams& p   [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.count) return;
+    out[gid] = a[gid] + b[gid];
+}
+
+struct LinearF32Params {
+    uint m;
+    uint n;
+    uint k;
+    uint has_bias;
+};
+
+// Computes Y[m, n] = X[m, k] @ W[n, k]^T (+ bias[n]) with simdgroup reduction.
+// 4 simdgroups (128 threads) per threadgroup; each simdgroup computes 1 output row.
+kernel void linear_f32(
+    device const float*      x    [[buffer(0)]],
+    device const float*      w    [[buffer(1)]],
+    device const float*      bias [[buffer(2)]],
+    device float*            y    [[buffer(3)]],
+    constant LinearF32Params& p   [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    ushort sg  [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    const uint row = tgid.x * 4u + uint(sg);
+    const uint tok = tgid.y;
+    if (tok >= p.m || row >= p.n) return;
+    device const float* xp = x + size_t(tok) * p.k;
+    device const float* wp = w + size_t(row) * p.k;
+    float acc = 0.0f;
+    for (uint j = uint(lane); j < p.k; j += 32u) {
+        acc = fma(xp[j], wp[j], acc);
+    }
+    const float sum = simd_sum(acc);
+    if (lane == 0u) {
+        y[size_t(tok) * p.n + row] = (p.has_bias != 0u) ? (sum + bias[row]) : sum;
+    }
+}

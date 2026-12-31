@@ -528,6 +528,17 @@ pub struct ServeSpec {
     pub pld: bool,
 
     #[job(
+        label = "Speculate",
+        group = "Speculative decoding",
+        argv = "--speculate",
+        kind = "enum",
+        enum_options = ["auto", "off", "mtp", "pld"],
+        help = "Speculative decoding strategy (auto, off, mtp, pld)"
+    )]
+    #[serde(default)]
+    pub speculate: Option<String>,
+
+    #[job(
         label = "Draft Tree Budget",
         group = "Speculative decoding",
         argv = "--draft-tree-budget",
@@ -968,6 +979,7 @@ impl Default for ServeSpec {
             mtp_model: None,
             draft_tokens: None,
             pld: false,
+            speculate: None,
             draft_tree_budget: None,
             continuous_batch: false,
             cb_max_slots: default_cb_slots(),
@@ -1095,6 +1107,7 @@ impl ServeSpec {
                 ("mtp", self.mtp),
                 ("mtp_model", self.mtp_model.is_some()),
                 ("pld", self.pld),
+                ("speculate", self.speculate.is_some()),
                 ("draft_tokens", self.draft_tokens.is_some()),
                 ("draft_tree_budget", self.draft_tree_budget.is_some()),
                 ("continuous_batch", self.continuous_batch),
@@ -1142,14 +1155,22 @@ impl ServeSpec {
                 }
             }
         }
-        let drafting = self.mtp || self.draft_model.is_some() || self.pld;
-        let active_drafters =
-            usize::from(self.mtp) + usize::from(self.draft_model.is_some()) + usize::from(self.pld);
+        let spec_active = self.speculate.as_deref().is_some_and(|s| s != "off");
+        let drafting = self.mtp || self.draft_model.is_some() || self.pld || spec_active;
+        let active_drafters = usize::from(self.mtp)
+            + usize::from(self.draft_model.is_some())
+            + usize::from(self.pld)
+            + usize::from(spec_active);
         if active_drafters > 1 {
             if self.draft_model.is_some() {
                 errs.push(FieldError::new(
                     "draft_model",
                     "use one drafter at a time: --mtp, --draft-model, or --pld",
+                ));
+            } else if spec_active {
+                errs.push(FieldError::new(
+                    "speculate",
+                    "use one drafter at a time: --mtp, --draft-model, --pld, or --speculate",
                 ));
             } else {
                 errs.push(FieldError::new(
@@ -1157,6 +1178,12 @@ impl ServeSpec {
                     "use either --mtp or --pld, not both",
                 ));
             }
+        }
+        if spec_active && self.ane {
+            errs.push(FieldError::new(
+                "speculate",
+                "--speculate runs on the GPU; the ANE engine drafts with a DFlash --draft-model",
+            ));
         }
         if self.mtp_model.is_some() && !self.mtp {
             errs.push(FieldError::new("mtp_model", "needs --mtp"));

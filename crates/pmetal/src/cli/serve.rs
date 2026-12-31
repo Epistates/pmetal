@@ -379,7 +379,7 @@ pub struct ServeArgs {
 
     /// Speculative decoding strategy (`auto`, `off`, `mtp`, `pld`).
     /// Defaults to `auto` pairing (bundled MTP head or zero-config PLD).
-    #[arg(long = "speculate")]
+    #[arg(long = "speculate", value_parser = ["auto", "off", "mtp", "pld"])]
     pub speculate: Option<String>,
 
     /// Disable the compact live 24-bit TrueColor Braille stderr HUD.
@@ -435,6 +435,7 @@ impl ServeArgs {
             mtp_model: self.mtp_model,
             draft_tokens: self.draft_tokens,
             pld: self.pld,
+            speculate: self.speculate,
             draft_tree_budget: self.draft_tree_budget,
             continuous_batch: self.continuous_batch,
             cb_max_slots: self.cb_max_slots,

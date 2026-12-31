@@ -1,0 +1,1155 @@
+//! Zero-allocation direct-Metal dense transformer fast path.
+//!
+//! Executes standard dense Llama / Qwen2 / Qwen3 / Mistral architectures
+//! directly through `pmetal-metal` with:
+//! - Pre-allocated [`MetalWorkspaceArena`] scratch buffers (zero per-token
+//!   heap or `MTLBuffer` allocations during steady-state decode).
+//! - Single-command-buffer decode via [`DirectMetalCommandBuffer`] with
+//!   automatic RAW/WAR/WAW hazard barriers.
+//! - Zero MLX lazy graph construction on the forward/decode hot path.
+//! - Dual weight backing: exact `F32` dense buffers AND zero-dequant
+//!   [`GgufMetalLinear`] raw GGML block buffers across all 23 formats.
+//! - Optional [`AnePrefillSplitter`] integration hook for large prefill FFN slices.
+//!
+//! All Objective-C / Metal / unsafe buffer plumbing stays encapsulated inside
+//! `pmetal-metal`; this module is 100% safe Rust.
+
+use std::sync::Arc;
+
+use pmetal_metal::ane::coexec::{AnePrefillConfig, AnePrefillSplitter};
+use pmetal_metal::arena::{DirectMetalCommandBuffer, MetalWorkspaceArena};
+use pmetal_metal::buffer::{BufferUsage, MetalBuffer};
+use pmetal_metal::context::MetalContext;
+use pmetal_metal::error::{MetalError, Result};
+use pmetal_metal::kernels::direct_llm::{
+    DirectTransformerPipelines, FlashAttnParams, KvCacheDtype, RopeKvParams,
+};
+
+use crate::architectures::llama::LlamaForCausalLM;
+use crate::gguf_metal_linear::{GGUF_GEMM_THRESHOLD_M, GgufMetalLinear};
+
+/// Configuration for [`DirectMetalDecoder`].
+#[derive(Debug, Clone)]
+pub struct DirectMetalConfig {
+    /// Vocabulary size.
+    pub vocab_size: usize,
+    /// Model hidden dimension (`D`).
+    pub hidden_size: usize,
+    /// Intermediate MLP dimension.
+    pub intermediate_size: usize,
+    /// Number of decoder layers.
+    pub num_hidden_layers: usize,
+    /// Number of query attention heads.
+    pub num_attention_heads: usize,
+    /// Number of key/value attention heads (GQA when `< num_attention_heads`).
+    pub num_key_value_heads: usize,
+    /// Dimension per head (`<= 256`).
+    pub head_dim: usize,
+    /// RMSNorm epsilon.
+    pub rms_norm_eps: f32,
+    /// RoPE theta base frequency.
+    pub rope_base: f32,
+    /// RoPE position scale (`1.0` default).
+    pub rope_scale: f32,
+    /// `true` for interleaved `(2i, 2i+1)` RoPE, `false` for NeoX split-half.
+    pub rope_traditional: bool,
+    /// Maximum sequence length pre-allocated in KV caches and arena.
+    pub max_seq_len: usize,
+    /// Maximum prefill batch chunk size accommodated by the pre-allocated arena.
+    pub max_prefill_tokens: usize,
+    /// Storage format for K/V cache buffers (`F32`, `F16`, `Q8_0`, or `Q4_0`).
+    pub kv_dtype: KvCacheDtype,
+    /// Optional sliding window attention size (`0` = full causal).
+    pub sliding_window: usize,
+    /// Optional attention logit softcap (`0.0` = disabled).
+    pub attn_softcap: f32,
+    /// Optional SwiGLU activation clamp (`0.0` = disabled).
+    pub swiglu_limit: f32,
+}
+
+impl DirectMetalConfig {
+    /// Validate invariants before allocating GPU buffers.
+    pub fn validate(&self) -> Result<()> {
+        if self.vocab_size == 0
+            || self.hidden_size == 0
+            || self.intermediate_size == 0
+            || self.num_hidden_layers == 0
+            || self.num_attention_heads == 0
+            || self.num_key_value_heads == 0
+            || self.head_dim == 0
+            || self.head_dim > 256
+            || self.max_seq_len == 0
+            || self.max_prefill_tokens == 0
+        {
+            return Err(MetalError::InvalidConfig(
+                "DirectMetalConfig has zero or out-of-range dimension".into(),
+            ));
+        }
+        if !self
+            .num_attention_heads
+            .is_multiple_of(self.num_key_value_heads)
+        {
+            return Err(MetalError::InvalidConfig(format!(
+                "num_attention_heads ({}) must divide by num_key_value_heads ({})",
+                self.num_attention_heads, self.num_key_value_heads
+            )));
+        }
+        self.kv_dtype.row_bytes(self.head_dim)?;
+        Ok(())
+    }
+}
+
+/// Weight backing for one dense projection in [`DirectMetalDecoder`].
+pub enum DirectWeight {
+    /// Unquantized `F32` row-major `[N, K]` matrix.
+    F32 {
+        buffer: MetalBuffer<f32>,
+        rows: usize,
+        cols: usize,
+    },
+    /// Zero-dequant raw GGML block matrix across any of the 23 Metal formats.
+    Gguf(GgufMetalLinear),
+}
+
+impl DirectWeight {
+    /// Upload an `F32` `[rows, cols]` projection matrix.
+    pub fn from_f32_slice(
+        ctx: &MetalContext,
+        data: &[f32],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self> {
+        if data.len() != rows * cols {
+            return Err(MetalError::BufferSizeMismatch {
+                expected: rows * cols,
+                actual: data.len(),
+            });
+        }
+        let buffer = MetalBuffer::from_slice(ctx, data, BufferUsage::GpuReadOnly)?;
+        Ok(Self::F32 { buffer, rows, cols })
+    }
+
+    /// Output dimension `N`.
+    #[inline]
+    pub fn rows(&self) -> usize {
+        match self {
+            Self::F32 { rows, .. } => *rows,
+            Self::Gguf(g) => g.rows(),
+        }
+    }
+
+    /// Input dimension `K`.
+    #[inline]
+    pub fn cols(&self) -> usize {
+        match self {
+            Self::F32 { cols, .. } => *cols,
+            Self::Gguf(g) => g.cols(),
+        }
+    }
+}
+
+/// Weights for one dense transformer decoder layer.
+pub struct DirectLayerWeights {
+    pub input_norm: MetalBuffer<f32>,
+    pub q_proj: DirectWeight,
+    pub k_proj: DirectWeight,
+    pub v_proj: DirectWeight,
+    pub o_proj: DirectWeight,
+    pub post_attn_norm: MetalBuffer<f32>,
+    pub gate_proj: DirectWeight,
+    pub up_proj: DirectWeight,
+    pub down_proj: DirectWeight,
+    pub q_norm: Option<MetalBuffer<f32>>,
+    pub k_norm: Option<MetalBuffer<f32>>,
+}
+
+struct ScratchOffsets {
+    hidden: usize,
+    hidden_bytes: usize,
+    normed: usize,
+    normed_bytes: usize,
+    q_raw: usize,
+    q_raw_bytes: usize,
+    q_rot: usize,
+    q_rot_bytes: usize,
+    k_raw: usize,
+    k_raw_bytes: usize,
+    v_raw: usize,
+    v_raw_bytes: usize,
+    attn_out: usize,
+    attn_out_bytes: usize,
+    proj_out: usize,
+    proj_out_bytes: usize,
+    residual: usize,
+    residual_bytes: usize,
+    gate: usize,
+    gate_bytes: usize,
+    up: usize,
+    up_bytes: usize,
+    swiglu_out: usize,
+    swiglu_out_bytes: usize,
+    partial_o: usize,
+    partial_o_bytes: usize,
+    partial_m: usize,
+    partial_m_bytes: usize,
+    partial_l: usize,
+    partial_l_bytes: usize,
+    logits: usize,
+    logits_bytes: usize,
+    dummy: usize,
+    dummy_bytes: usize,
+    token_in: usize,
+    token_out: usize,
+    total_bytes: usize,
+}
+
+impl ScratchOffsets {
+    fn compute(cfg: &DirectMetalConfig, n_splits: usize) -> Result<Self> {
+        let mut cursor = 0usize;
+        let mut alloc = |bytes: usize| -> Result<(usize, usize)> {
+            let aligned = cursor.next_multiple_of(256);
+            let sz = bytes.max(256);
+            cursor = aligned
+                .checked_add(sz)
+                .ok_or_else(|| MetalError::InvalidConfig("arena layout overflow".into()))?;
+            Ok((aligned, sz))
+        };
+        let t = cfg.max_prefill_tokens;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let (hidden, hidden_bytes) = alloc(t * cfg.hidden_size * 4)?;
+        let (normed, normed_bytes) = alloc(t * cfg.hidden_size * 4)?;
+        let (q_raw, q_raw_bytes) = alloc(t * q_dim * 4)?;
+        let (q_rot, q_rot_bytes) = alloc(t * q_dim * 4)?;
+        let (k_raw, k_raw_bytes) = alloc(t * kv_dim * 4)?;
+        let (v_raw, v_raw_bytes) = alloc(t * kv_dim * 4)?;
+        let (attn_out, attn_out_bytes) = alloc(t * q_dim * 4)?;
+        let (proj_out, proj_out_bytes) = alloc(t * cfg.hidden_size * 4)?;
+        let (residual, residual_bytes) = alloc(t * cfg.hidden_size * 4)?;
+        let (gate, gate_bytes) = alloc(t * cfg.intermediate_size * 4)?;
+        let (up, up_bytes) = alloc(t * cfg.intermediate_size * 4)?;
+        let (swiglu_out, swiglu_out_bytes) = alloc(t * cfg.intermediate_size * 4)?;
+        let ml = cfg.num_attention_heads * n_splits;
+        let (partial_o, partial_o_bytes) = alloc(ml * cfg.head_dim * 4)?;
+        let (partial_m, partial_m_bytes) = alloc(ml * 4)?;
+        let (partial_l, partial_l_bytes) = alloc(ml * 4)?;
+        let (logits, logits_bytes) = alloc(t * cfg.vocab_size * 4)?;
+        let (dummy, dummy_bytes) = alloc(cfg.num_attention_heads.max(16) * 4)?;
+        let (token_in, _) = alloc(t * 4)?;
+        let (token_out, _) = alloc(16)?;
+        Ok(Self {
+            hidden,
+            hidden_bytes,
+            normed,
+            normed_bytes,
+            q_raw,
+            q_raw_bytes,
+            q_rot,
+            q_rot_bytes,
+            k_raw,
+            k_raw_bytes,
+            v_raw,
+            v_raw_bytes,
+            attn_out,
+            attn_out_bytes,
+            proj_out,
+            proj_out_bytes,
+            residual,
+            residual_bytes,
+            gate,
+            gate_bytes,
+            up,
+            up_bytes,
+            swiglu_out,
+            swiglu_out_bytes,
+            partial_o,
+            partial_o_bytes,
+            partial_m,
+            partial_m_bytes,
+            partial_l,
+            partial_l_bytes,
+            logits,
+            logits_bytes,
+            dummy,
+            dummy_bytes,
+            token_in,
+            token_out,
+            total_bytes: cursor,
+        })
+    }
+}
+
+/// Zero-allocation single-command-buffer direct-Metal dense transformer engine.
+pub struct DirectMetalDecoder {
+    ctx: Arc<MetalContext>,
+    config: DirectMetalConfig,
+    embed_tokens: MetalBuffer<f32>,
+    layers: Vec<DirectLayerWeights>,
+    final_norm: MetalBuffer<f32>,
+    lm_head: DirectWeight,
+    k_caches: Vec<MetalBuffer<u8>>,
+    v_caches: Vec<MetalBuffer<u8>>,
+    arena: MetalWorkspaceArena,
+    scratch: ScratchOffsets,
+    pipelines: DirectTransformerPipelines,
+    ane_splitter: AnePrefillSplitter,
+    position: usize,
+    n_splits: usize,
+}
+
+impl DirectMetalDecoder {
+    /// Construct a new [`DirectMetalDecoder`], pre-allocating KV caches and a
+    /// single reusable [`MetalWorkspaceArena`] for zero-alloc decode.
+    pub fn new(
+        ctx: Arc<MetalContext>,
+        config: DirectMetalConfig,
+        embed_tokens: MetalBuffer<f32>,
+        layers: Vec<DirectLayerWeights>,
+        final_norm: MetalBuffer<f32>,
+        lm_head: DirectWeight,
+    ) -> Result<Self> {
+        config.validate()?;
+        if layers.len() != config.num_hidden_layers {
+            return Err(MetalError::InvalidConfig(format!(
+                "expected {} layers, got {}",
+                config.num_hidden_layers,
+                layers.len()
+            )));
+        }
+        let n_splits = 4usize;
+        let scratch = ScratchOffsets::compute(&config, n_splits)?;
+        let arena = MetalWorkspaceArena::new(&ctx, scratch.total_bytes, BufferUsage::Shared)?;
+        let kv_row = config.kv_dtype.row_bytes(config.head_dim)?;
+        let kv_bytes = config
+            .num_key_value_heads
+            .checked_mul(config.max_seq_len)
+            .and_then(|v| v.checked_mul(kv_row))
+            .ok_or_else(|| MetalError::InvalidConfig("KV cache size overflow".into()))?;
+        let mut k_caches = Vec::with_capacity(config.num_hidden_layers);
+        let mut v_caches = Vec::with_capacity(config.num_hidden_layers);
+        for _ in 0..config.num_hidden_layers {
+            k_caches.push(MetalBuffer::<u8>::zeros(
+                &ctx,
+                kv_bytes,
+                BufferUsage::Shared,
+            )?);
+            v_caches.push(MetalBuffer::<u8>::zeros(
+                &ctx,
+                kv_bytes,
+                BufferUsage::Shared,
+            )?);
+        }
+        let pipelines = DirectTransformerPipelines::compile(&ctx, config.kv_dtype)?;
+        let ane_splitter = AnePrefillSplitter::new(AnePrefillConfig::default());
+        Ok(Self {
+            ctx,
+            config,
+            embed_tokens,
+            layers,
+            final_norm,
+            lm_head,
+            k_caches,
+            v_caches,
+            arena,
+            scratch,
+            pipelines,
+            ane_splitter,
+            position: 0,
+            n_splits,
+        })
+    }
+
+    /// Extract weights from an MLX [`LlamaForCausalLM`] into a direct-Metal
+    /// decoder (for deterministic parity checks and fast F32/GGUF serving).
+    pub fn from_llama_for_causal_lm(
+        ctx: Arc<MetalContext>,
+        model: &LlamaForCausalLM,
+        max_seq_len: usize,
+        kv_dtype: KvCacheDtype,
+    ) -> Result<Self> {
+        use pmetal_runtime::compat::Dtype;
+        let to_f32_vec = |arr: &pmetal_runtime::compat::Array| -> Result<Vec<f32>> {
+            let mut f32_arr = arr.as_dtype(Dtype::Float32.as_i32());
+            f32_arr.eval();
+            let count = f32_arr.size();
+            f32_arr
+                .to_f32_vec(count)
+                .ok_or_else(|| MetalError::Internal("MLX array f32 readback returned None".into()))
+        };
+        let cfg = &model.model.config;
+        let dm_cfg = DirectMetalConfig {
+            vocab_size: cfg.vocab_size as usize,
+            hidden_size: cfg.hidden_size as usize,
+            intermediate_size: cfg.intermediate_size as usize,
+            num_hidden_layers: cfg.num_hidden_layers as usize,
+            num_attention_heads: cfg.num_attention_heads as usize,
+            num_key_value_heads: cfg.num_kv_heads() as usize,
+            head_dim: cfg.get_head_dim() as usize,
+            rms_norm_eps: cfg.rms_norm_eps,
+            rope_base: cfg.rope_theta,
+            rope_scale: 1.0,
+            rope_traditional: false,
+            max_seq_len,
+            max_prefill_tokens: max_seq_len.clamp(1, 64),
+            kv_dtype,
+            sliding_window: 0,
+            attn_softcap: 0.0,
+            swiglu_limit: 0.0,
+        };
+        dm_cfg.validate()?;
+
+        let embed_vec = to_f32_vec(&model.model.embed_tokens.weight.value)?;
+        let embed_tokens = MetalBuffer::from_slice(&ctx, &embed_vec, BufferUsage::GpuReadOnly)?;
+        let final_norm_vec = to_f32_vec(&model.model.norm.weight.value)?;
+        let final_norm = MetalBuffer::from_slice(&ctx, &final_norm_vec, BufferUsage::GpuReadOnly)?;
+
+        let lm_head = match &model.lm_head {
+            Some(head) => {
+                let w = to_f32_vec(&head.weight.value)?;
+                DirectWeight::from_f32_slice(&ctx, &w, dm_cfg.vocab_size, dm_cfg.hidden_size)?
+            }
+            None => DirectWeight::from_f32_slice(
+                &ctx,
+                &embed_vec,
+                dm_cfg.vocab_size,
+                dm_cfg.hidden_size,
+            )?,
+        };
+
+        let q_dim = dm_cfg.num_attention_heads * dm_cfg.head_dim;
+        let kv_dim = dm_cfg.num_key_value_heads * dm_cfg.head_dim;
+        let mut layers = Vec::with_capacity(dm_cfg.num_hidden_layers);
+        for layer in &model.model.layers {
+            layers.push(DirectLayerWeights {
+                input_norm: MetalBuffer::from_slice(
+                    &ctx,
+                    &to_f32_vec(&layer.input_layernorm.weight.value)?,
+                    BufferUsage::GpuReadOnly,
+                )?,
+                q_proj: DirectWeight::from_f32_slice(
+                    &ctx,
+                    &to_f32_vec(&layer.self_attn.q_proj.weight.value)?,
+                    q_dim,
+                    dm_cfg.hidden_size,
+                )?,
+                k_proj: DirectWeight::from_f32_slice(
+                    &ctx,
+                    &to_f32_vec(&layer.self_attn.k_proj.weight.value)?,
+                    kv_dim,
+                    dm_cfg.hidden_size,
+                )?,
+                v_proj: DirectWeight::from_f32_slice(
+                    &ctx,
+                    &to_f32_vec(&layer.self_attn.v_proj.weight.value)?,
+                    kv_dim,
+                    dm_cfg.hidden_size,
+                )?,
+                o_proj: DirectWeight::from_f32_slice(
+                    &ctx,
+                    &to_f32_vec(&layer.self_attn.o_proj.weight.value)?,
+                    dm_cfg.hidden_size,
+                    q_dim,
+                )?,
+                post_attn_norm: MetalBuffer::from_slice(
+                    &ctx,
+                    &to_f32_vec(&layer.post_attention_layernorm.weight.value)?,
+                    BufferUsage::GpuReadOnly,
+                )?,
+                gate_proj: DirectWeight::from_f32_slice(
+                    &ctx,
+                    &to_f32_vec(&layer.mlp.gate_proj.weight.value)?,
+                    dm_cfg.intermediate_size,
+                    dm_cfg.hidden_size,
+                )?,
+                up_proj: DirectWeight::from_f32_slice(
+                    &ctx,
+                    &to_f32_vec(&layer.mlp.up_proj.weight.value)?,
+                    dm_cfg.intermediate_size,
+                    dm_cfg.hidden_size,
+                )?,
+                down_proj: DirectWeight::from_f32_slice(
+                    &ctx,
+                    &to_f32_vec(&layer.mlp.down_proj.weight.value)?,
+                    dm_cfg.hidden_size,
+                    dm_cfg.intermediate_size,
+                )?,
+                q_norm: None,
+                k_norm: None,
+            });
+        }
+        Self::new(ctx, dm_cfg, embed_tokens, layers, final_norm, lm_head)
+    }
+
+    /// Borrow the decoder configuration.
+    #[inline]
+    pub fn config(&self) -> &DirectMetalConfig {
+        &self.config
+    }
+
+    /// Borrow the embedded [`AnePrefillSplitter`].
+    #[inline]
+    pub fn ane_splitter(&self) -> &AnePrefillSplitter {
+        &self.ane_splitter
+    }
+
+    /// Current cached sequence position.
+    #[inline]
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    /// Reset KV position to zero.
+    pub fn reset(&mut self) {
+        self.position = 0;
+    }
+
+    /// Reusable workspace arena lifetime stats: `(capacity, peak_used, reset_count)`.
+    pub fn arena_stats(&self) -> (usize, usize, u64) {
+        (
+            self.arena.capacity(),
+            self.arena.peak_used(),
+            self.arena.reset_count(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_linear(
+        &self,
+        cmd: &mut DirectMetalCommandBuffer,
+        weight: &DirectWeight,
+        x_off: usize,
+        x_bytes: usize,
+        y_off: usize,
+        y_bytes: usize,
+        m: usize,
+    ) -> Result<()> {
+        let n = weight.rows();
+        let k = weight.cols();
+        match weight {
+            DirectWeight::F32 { buffer, .. } => self.pipelines.encode_linear_f32(
+                cmd,
+                &self.arena,
+                buffer,
+                x_off,
+                x_bytes,
+                y_off,
+                y_bytes,
+                self.scratch.dummy,
+                self.scratch.dummy_bytes,
+                m,
+                n,
+                k,
+            ),
+            DirectWeight::Gguf(g) => self.pipelines.encode_gguf_linear_f32(
+                cmd,
+                &self.arena,
+                g.quant_type(),
+                g.weight_buffer(),
+                g.weight_byte_offset(),
+                x_off,
+                x_bytes,
+                y_off,
+                y_bytes,
+                m,
+                n,
+                k,
+                GGUF_GEMM_THRESHOLD_M,
+            ),
+        }
+    }
+
+    fn encode_forward_single_cb(&mut self, seq_len: usize, run_argmax: bool) -> Result<()> {
+        let cfg = &self.config;
+        let s = &self.scratch;
+        let pos_offset = self.position;
+        let kv_len = pos_offset + seq_len;
+        if kv_len > cfg.max_seq_len {
+            return Err(MetalError::InvalidConfig(format!(
+                "sequence length {kv_len} exceeds max_seq_len {}",
+                cfg.max_seq_len
+            )));
+        }
+        if seq_len == 0 || seq_len > cfg.max_prefill_tokens {
+            return Err(MetalError::InvalidConfig(format!(
+                "chunk length {seq_len} outside 1..={}",
+                cfg.max_prefill_tokens
+            )));
+        }
+        self.arena.reset();
+        let mut cmd = DirectMetalCommandBuffer::new(Arc::clone(&self.ctx))?;
+
+        // 1. GPU token embedding lookup
+        self.pipelines.encode_embed_lookup(
+            &mut cmd,
+            &self.arena,
+            s.token_in,
+            &self.embed_tokens,
+            s.hidden,
+            s.hidden_bytes,
+            seq_len,
+            cfg.hidden_size,
+            cfg.vocab_size,
+        )?;
+
+        let hidden_elems = seq_len * cfg.hidden_size;
+        let ffn_elems = seq_len * cfg.intermediate_size;
+        let scale = (cfg.head_dim as f32).sqrt().recip();
+
+        for l in 0..cfg.num_hidden_layers {
+            let lw = &self.layers[l];
+            let k_cache = &self.k_caches[l];
+            let v_cache = &self.v_caches[l];
+
+            // Input RMSNorm
+            self.pipelines.encode_rmsnorm_f32(
+                &mut cmd,
+                &self.arena,
+                s.hidden,
+                s.hidden_bytes,
+                &lw.input_norm,
+                s.normed,
+                s.normed_bytes,
+                s.dummy,
+                s.dummy_bytes,
+                seq_len,
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+            )?;
+
+            // Q, K, V projections
+            self.encode_linear(
+                &mut cmd,
+                &lw.q_proj,
+                s.normed,
+                s.normed_bytes,
+                s.q_raw,
+                s.q_raw_bytes,
+                seq_len,
+            )?;
+            self.encode_linear(
+                &mut cmd,
+                &lw.k_proj,
+                s.normed,
+                s.normed_bytes,
+                s.k_raw,
+                s.k_raw_bytes,
+                seq_len,
+            )?;
+            self.encode_linear(
+                &mut cmd,
+                &lw.v_proj,
+                s.normed,
+                s.normed_bytes,
+                s.v_raw,
+                s.v_raw_bytes,
+                seq_len,
+            )?;
+
+            // Fused QK-Norm (optional) + RoPE + KV cache write
+            let has_qk = u32::from(lw.q_norm.is_some() && lw.k_norm.is_some());
+            self.pipelines.encode_rope_kv(
+                &mut cmd,
+                &self.arena,
+                s.q_raw,
+                s.q_raw_bytes,
+                s.k_raw,
+                s.k_raw_bytes,
+                s.v_raw,
+                s.v_raw_bytes,
+                lw.q_norm.as_ref(),
+                lw.k_norm.as_ref(),
+                s.q_rot,
+                s.q_rot_bytes,
+                k_cache,
+                v_cache,
+                s.dummy,
+                RopeKvParams {
+                    seq_len: seq_len as u32,
+                    n_q_heads: cfg.num_attention_heads as u32,
+                    n_kv_heads: cfg.num_key_value_heads as u32,
+                    head_dim: cfg.head_dim as u32,
+                    pos_offset: pos_offset as u32,
+                    kv_capacity: cfg.max_seq_len as u32,
+                    rope_base: cfg.rope_base,
+                    rope_scale: cfg.rope_scale,
+                    eps: cfg.rms_norm_eps,
+                    traditional: u32::from(cfg.rope_traditional),
+                    has_qk_norm: has_qk,
+                    rotary_dim: cfg.head_dim as u32,
+                },
+            )?;
+
+            // Attention
+            let attn_p = FlashAttnParams {
+                q_len: seq_len as u32,
+                kv_len: kv_len as u32,
+                q_pos_offset: pos_offset as u32,
+                kv_capacity: cfg.max_seq_len as u32,
+                n_q_heads: cfg.num_attention_heads as u32,
+                n_kv_heads: cfg.num_key_value_heads as u32,
+                head_dim: cfg.head_dim as u32,
+                n_splits: self.n_splits as u32,
+                scale,
+                softcap: cfg.attn_softcap,
+                window_size: cfg.sliding_window as u32,
+                causal: 1,
+                kv_mode: cfg.kv_dtype as u32,
+                has_sinks: 0,
+            };
+            if seq_len == 1 {
+                self.pipelines.encode_flash_decode(
+                    &mut cmd,
+                    &self.arena,
+                    s.q_rot,
+                    s.q_rot_bytes,
+                    k_cache,
+                    v_cache,
+                    s.dummy,
+                    s.dummy_bytes,
+                    s.partial_o,
+                    s.partial_o_bytes,
+                    s.partial_m,
+                    s.partial_m_bytes,
+                    s.partial_l,
+                    s.partial_l_bytes,
+                    s.attn_out,
+                    s.attn_out_bytes,
+                    attn_p,
+                )?;
+            } else {
+                self.pipelines.encode_flash_prefill(
+                    &mut cmd,
+                    &self.arena,
+                    s.q_rot,
+                    s.q_rot_bytes,
+                    k_cache,
+                    v_cache,
+                    s.dummy,
+                    s.dummy_bytes,
+                    s.attn_out,
+                    s.attn_out_bytes,
+                    attn_p,
+                )?;
+            }
+
+            // O projection + residual add
+            self.encode_linear(
+                &mut cmd,
+                &lw.o_proj,
+                s.attn_out,
+                s.attn_out_bytes,
+                s.proj_out,
+                s.proj_out_bytes,
+                seq_len,
+            )?;
+            self.pipelines.encode_vec_add_f32(
+                &mut cmd,
+                &self.arena,
+                s.hidden,
+                s.hidden_bytes,
+                s.proj_out,
+                s.proj_out_bytes,
+                s.residual,
+                s.residual_bytes,
+                hidden_elems,
+            )?;
+
+            // Post-attention RMSNorm
+            self.pipelines.encode_rmsnorm_f32(
+                &mut cmd,
+                &self.arena,
+                s.residual,
+                s.residual_bytes,
+                &lw.post_attn_norm,
+                s.normed,
+                s.normed_bytes,
+                s.dummy,
+                s.dummy_bytes,
+                seq_len,
+                cfg.hidden_size,
+                cfg.rms_norm_eps,
+            )?;
+
+            // Track ANE prefill split eligibility
+            if seq_len > 1 {
+                let _ = self
+                    .ane_splitter
+                    .plan_ffn(seq_len, cfg.intermediate_size, false);
+            }
+
+            // MLP: gate, up, fused SwiGLU, down, residual add
+            self.encode_linear(
+                &mut cmd,
+                &lw.gate_proj,
+                s.normed,
+                s.normed_bytes,
+                s.gate,
+                s.gate_bytes,
+                seq_len,
+            )?;
+            self.encode_linear(
+                &mut cmd,
+                &lw.up_proj,
+                s.normed,
+                s.normed_bytes,
+                s.up,
+                s.up_bytes,
+                seq_len,
+            )?;
+            self.pipelines.encode_swiglu_f32(
+                &mut cmd,
+                &self.arena,
+                s.gate,
+                s.gate_bytes,
+                s.up,
+                s.up_bytes,
+                s.swiglu_out,
+                s.swiglu_out_bytes,
+                ffn_elems,
+                cfg.swiglu_limit,
+            )?;
+            self.encode_linear(
+                &mut cmd,
+                &lw.down_proj,
+                s.swiglu_out,
+                s.swiglu_out_bytes,
+                s.proj_out,
+                s.proj_out_bytes,
+                seq_len,
+            )?;
+            self.pipelines.encode_vec_add_f32(
+                &mut cmd,
+                &self.arena,
+                s.residual,
+                s.residual_bytes,
+                s.proj_out,
+                s.proj_out_bytes,
+                s.hidden,
+                s.hidden_bytes,
+                hidden_elems,
+            )?;
+        }
+
+        // Final RMSNorm + LM head + optional GPU argmax
+        self.pipelines.encode_rmsnorm_f32(
+            &mut cmd,
+            &self.arena,
+            s.hidden,
+            s.hidden_bytes,
+            &self.final_norm,
+            s.normed,
+            s.normed_bytes,
+            s.dummy,
+            s.dummy_bytes,
+            seq_len,
+            cfg.hidden_size,
+            cfg.rms_norm_eps,
+        )?;
+        self.encode_linear(
+            &mut cmd,
+            &self.lm_head,
+            s.normed,
+            s.normed_bytes,
+            s.logits,
+            s.logits_bytes,
+            seq_len,
+        )?;
+
+        if run_argmax {
+            let last_logit_off = s.logits + (seq_len - 1) * cfg.vocab_size * 4;
+            self.pipelines.encode_gpu_argmax_f32(
+                &mut cmd,
+                &self.arena,
+                last_logit_off,
+                s.token_out,
+                cfg.vocab_size,
+            )?;
+        }
+
+        cmd.execute()?;
+        self.position = kv_len;
+        Ok(())
+    }
+
+    /// Prefill `token_ids` (chunked if longer than `max_prefill_tokens`) and
+    /// return logits for the final prompt token `[vocab_size]`.
+    pub fn prefill(&mut self, token_ids: &[u32]) -> Result<Vec<f32>> {
+        if token_ids.is_empty() {
+            return Err(MetalError::InvalidConfig("empty prefill prompt".into()));
+        }
+        let chunk_max = self.config.max_prefill_tokens;
+        let mut last_len = 0usize;
+        for chunk in token_ids.chunks(chunk_max) {
+            self.arena.write_slice_at(self.scratch.token_in, chunk)?;
+            self.encode_forward_single_cb(chunk.len(), false)?;
+            last_len = chunk.len();
+        }
+        let off = self.scratch.logits + (last_len - 1) * self.config.vocab_size * 4;
+        self.arena.read_vec_at(off, self.config.vocab_size)
+    }
+
+    /// Decode a single token inside ONE command buffer and return full logits.
+    pub fn decode_token(&mut self, token_id: u32) -> Result<Vec<f32>> {
+        self.arena
+            .write_slice_at(self.scratch.token_in, &[token_id])?;
+        self.encode_forward_single_cb(1, true)?;
+        self.arena
+            .read_vec_at(self.scratch.logits, self.config.vocab_size)
+    }
+
+    /// Zero-heap-allocation steady-state greedy decode: runs embed -> all layers
+    /// -> final norm -> LM head -> argmax in ONE single Metal command buffer and
+    /// returns the next token ID directly from the shared arena.
+    pub fn decode_greedy_single_cb(&mut self, token_id: u32) -> Result<u32> {
+        self.arena
+            .write_slice_at(self.scratch.token_in, &[token_id])?;
+        self.encode_forward_single_cb(1, true)?;
+        self.arena.read_scalar_at(self.scratch.token_out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::architectures::llama::LlamaConfig;
+    use pmetal_runtime::compat::{Array, Dtype};
+
+    #[test]
+    fn direct_metal_decoder_matches_mlx_llama_logits_and_greedy_tokens() {
+        let ctx = MetalContext::global().expect("MetalContext");
+        let cfg = LlamaConfig {
+            vocab_size: 128,
+            hidden_size: 64,
+            intermediate_size: 128,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: Some(2),
+            head_dim: Some(16),
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            tie_word_embeddings: true,
+            ..Default::default()
+        };
+        let mut mlx_model = LlamaForCausalLM::new(cfg.clone()).expect("LlamaForCausalLM::new");
+        let mut direct = DirectMetalDecoder::from_llama_for_causal_lm(
+            Arc::clone(&ctx),
+            &mlx_model,
+            64,
+            KvCacheDtype::F32,
+        )
+        .expect("DirectMetalDecoder::from_llama_for_causal_lm");
+
+        // 1. Prefill parity across 6 prompt tokens
+        let prompt = [3u32, 17, 42, 7, 99, 12];
+        let prompt_i32: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        let mut mlx_cache = mlx_model.create_cache(64);
+        let inp = Array::from_slice(&prompt_i32, &[1, prompt.len() as i32]);
+        let mlx_logits = mlx_model
+            .forward_with_cache(&inp, None, Some(&mut mlx_cache))
+            .expect("mlx prefill");
+        mlx_logits.eval();
+        let mut mlx_f32 = mlx_logits.as_dtype(Dtype::Float32.as_i32());
+        mlx_f32.eval();
+        let v = cfg.vocab_size as usize;
+        let all_mlx = mlx_f32.to_f32_vec(prompt.len() * v).expect("mlx vec");
+        let mlx_last = &all_mlx[(prompt.len() - 1) * v..prompt.len() * v];
+
+        let dm_last = direct.prefill(&prompt).expect("direct prefill");
+        let max_err_prefill = dm_last
+            .iter()
+            .zip(mlx_last.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err_prefill < 5e-3,
+            "prefill max logit diff {max_err_prefill} exceeded 5e-3"
+        );
+        let argmax = |xs: &[f32]| -> u32 {
+            xs.iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &val)| {
+                    if val > bv { (i, val) } else { (bi, bv) }
+                })
+                .0 as u32
+        };
+        let mut next_tok = argmax(mlx_last);
+        assert_eq!(argmax(&dm_last), next_tok, "prefill greedy token mismatch");
+
+        // 2. Multi-step decode parity (4 greedy steps) using single-CB zero-alloc decode
+        for step in 0..4 {
+            let step_in = Array::from_slice(&[next_tok as i32], &[1, 1]);
+            let step_logits = mlx_model
+                .forward_with_cache(&step_in, None, Some(&mut mlx_cache))
+                .expect("mlx decode");
+            step_logits.eval();
+            let mut step_f32 = step_logits.as_dtype(Dtype::Float32.as_i32());
+            step_f32.eval();
+            let mlx_row = step_f32.to_f32_vec(v).expect("mlx step vec");
+            let mlx_tok = argmax(&mlx_row);
+
+            let dm_tok = direct
+                .decode_greedy_single_cb(next_tok)
+                .expect("direct greedy decode");
+            assert_eq!(dm_tok, mlx_tok, "step {step} greedy token mismatch");
+            next_tok = mlx_tok;
+        }
+        let (cap, peak, resets) = direct.arena_stats();
+        assert!(cap > 0 && peak <= cap);
+        assert_eq!(resets, 5);
+    }
+
+    #[test]
+    fn direct_metal_decoder_runs_gguf_q4k_weights_single_cb() {
+        use crate::weight_format::GgufPackedTensor;
+        use pmetal_gguf::GgmlType;
+        use pmetal_gguf::dequant::dequantize;
+        use pmetal_gguf::quantize::quantize_tensor;
+
+        let ctx = MetalContext::global().expect("MetalContext");
+        let cfg = DirectMetalConfig {
+            vocab_size: 256,
+            hidden_size: 256,
+            intermediate_size: 256,
+            num_hidden_layers: 1,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 64,
+            rms_norm_eps: 1e-5,
+            rope_base: 10_000.0,
+            rope_scale: 1.0,
+            rope_traditional: false,
+            max_seq_len: 32,
+            max_prefill_tokens: 16,
+            kv_dtype: KvCacheDtype::F32,
+            sliding_window: 0,
+            attn_softcap: 0.0,
+            swiglu_limit: 0.0,
+        };
+        let make_vec = |len: usize, seed: u64| -> Vec<f32> {
+            let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            (0..len)
+                .map(|i| {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((s >> 33) as f32) / (u32::MAX as f32);
+                    (u * 2.0 - 1.0) * 0.08 + ((i % 13) as f32 - 6.0) * 0.003
+                })
+                .collect()
+        };
+        let make_pair =
+            |name: &str, rows: usize, cols: usize, seed: u64| -> (DirectWeight, DirectWeight) {
+                let w = make_vec(rows * cols, seed);
+                let raw = quantize_tensor(&w, GgmlType::Q4K, cols, None).expect("quantize Q4K");
+                let w_deq = dequantize(&raw, GgmlType::Q4K, &[rows as i32, cols as i32])
+                    .expect("dequant Q4K");
+                let packed = GgufPackedTensor::from_owned(
+                    name.to_string(),
+                    GgmlType::Q4K,
+                    vec![rows as i32, cols as i32],
+                    raw,
+                );
+                let gguf_w = DirectWeight::Gguf(
+                    GgufMetalLinear::from_packed_tensor(Arc::clone(&ctx), &packed)
+                        .expect("GgufMetalLinear"),
+                );
+                let f32_w =
+                    DirectWeight::from_f32_slice(&ctx, &w_deq, rows, cols).expect("f32 weight");
+                (gguf_w, f32_w)
+            };
+        let ones = |n: usize| -> MetalBuffer<f32> {
+            MetalBuffer::from_slice(&ctx, &vec![1.0f32; n], BufferUsage::GpuReadOnly).expect("norm")
+        };
+
+        let embed_data = make_vec(cfg.vocab_size * cfg.hidden_size, 1);
+        let embed_g =
+            MetalBuffer::from_slice(&ctx, &embed_data, BufferUsage::GpuReadOnly).expect("embed_g");
+        let embed_f =
+            MetalBuffer::from_slice(&ctx, &embed_data, BufferUsage::GpuReadOnly).expect("embed_f");
+
+        let (qg, qf) = make_pair("q", 256, 256, 10);
+        let (kg, kf) = make_pair("k", 128, 256, 20);
+        let (vg, vf) = make_pair("v", 128, 256, 30);
+        let (og, of) = make_pair("o", 256, 256, 40);
+        let (gg, gf) = make_pair("gate", 256, 256, 50);
+        let (ug, uf) = make_pair("up", 256, 256, 60);
+        let (dg, df) = make_pair("down", 256, 256, 70);
+        let (hg, hf) = make_pair("lm_head", 256, 256, 80);
+
+        let mut dec_gguf = DirectMetalDecoder::new(
+            Arc::clone(&ctx),
+            cfg.clone(),
+            embed_g,
+            vec![DirectLayerWeights {
+                input_norm: ones(256),
+                q_proj: qg,
+                k_proj: kg,
+                v_proj: vg,
+                o_proj: og,
+                post_attn_norm: ones(256),
+                gate_proj: gg,
+                up_proj: ug,
+                down_proj: dg,
+                q_norm: None,
+                k_norm: None,
+            }],
+            ones(256),
+            hg,
+        )
+        .expect("dec_gguf");
+        let mut dec_f32 = DirectMetalDecoder::new(
+            Arc::clone(&ctx),
+            cfg.clone(),
+            embed_f,
+            vec![DirectLayerWeights {
+                input_norm: ones(256),
+                q_proj: qf,
+                k_proj: kf,
+                v_proj: vf,
+                o_proj: of,
+                post_attn_norm: ones(256),
+                gate_proj: gf,
+                up_proj: uf,
+                down_proj: df,
+                q_norm: None,
+                k_norm: None,
+            }],
+            ones(256),
+            hf,
+        )
+        .expect("dec_f32");
+
+        // M=10 exercises the tiled GEMM path on prefill
+        let prompt = [1u32, 5, 9, 13, 17, 21, 25, 29, 33, 37];
+        let lg = dec_gguf.prefill(&prompt).expect("gguf prefill");
+        let lf = dec_f32.prefill(&prompt).expect("f32 prefill");
+        let max_err = lg
+            .iter()
+            .zip(lf.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-2,
+            "GGUF Q4K vs F32 dequant prefill max_err={max_err} exceeded 1e-2"
+        );
+        let argmax = |xs: &[f32]| -> u32 {
+            xs.iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &val)| {
+                    if val > bv { (i, val) } else { (bi, bv) }
+                })
+                .0 as u32
+        };
+        let mut tok = argmax(&lf);
+        assert_eq!(argmax(&lg), tok, "prefill argmax mismatch");
+        for step in 0..3 {
+            let tg = dec_gguf.decode_greedy_single_cb(tok).expect("gguf decode");
+            let tf = dec_f32.decode_greedy_single_cb(tok).expect("f32 decode");
+            assert_eq!(tg, tf, "step {step} GGUF decode token mismatch");
+            tok = tf;
+        }
+        let (cap, peak, resets) = dec_gguf.arena_stats();
+        assert!(cap > 0 && peak <= cap);
+        assert_eq!(resets, 4);
+    }
+}

@@ -1598,6 +1598,7 @@ fn serve_spec_round_trips_every_field_but_the_keys() {
         mtp_model: Some("head".into()),
         draft_tokens: Some(5),
         pld: true,
+        speculate: Some("auto".into()),
         draft_tree_budget: Some(12),
         continuous_batch: true,
         cb_max_slots: 4,

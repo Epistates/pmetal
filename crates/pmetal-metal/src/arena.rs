@@ -212,6 +212,105 @@ impl MetalWorkspaceArena {
         }
         Ok(slice)
     }
+
+    /// Write `values` into a `Shared` arena at `offset` (bounds- and alignment-checked).
+    pub fn write_slice_at<T: Copy>(&self, offset: usize, values: &[T]) -> Result<()> {
+        if self.usage == BufferUsage::Private {
+            return Err(MetalError::InvalidConfig(
+                "cannot CPU-write into a Private MetalWorkspaceArena".to_string(),
+            ));
+        }
+        let align = std::mem::align_of::<T>().max(1);
+        if !offset.is_multiple_of(align) {
+            return Err(MetalError::InvalidConfig(format!(
+                "arena write offset {offset} not aligned to {align}"
+            )));
+        }
+        let bytes = std::mem::size_of_val(values);
+        let end = offset
+            .checked_add(bytes)
+            .ok_or_else(|| MetalError::InvalidConfig("arena write overflow".to_string()))?;
+        if end > self.capacity {
+            return Err(MetalError::BufferSizeMismatch {
+                expected: end,
+                actual: self.capacity,
+            });
+        }
+        if bytes > 0 {
+            let base = self.buffer.contents();
+            // SAFETY: `self.buffer` is `StorageModeShared`, offset is aligned to `T`,
+            // and `offset + bytes <= self.capacity`.
+            unsafe {
+                let dst = base.as_ptr().cast::<u8>().add(offset).cast::<T>();
+                std::ptr::copy_nonoverlapping(values.as_ptr(), dst, values.len());
+            }
+        }
+        Ok(())
+    }
+
+    /// Read a single `T` from a `Shared` arena at `offset` (bounds- and alignment-checked).
+    pub fn read_scalar_at<T: Copy>(&self, offset: usize) -> Result<T> {
+        if self.usage == BufferUsage::Private {
+            return Err(MetalError::InvalidConfig(
+                "cannot CPU-read from a Private MetalWorkspaceArena".to_string(),
+            ));
+        }
+        let align = std::mem::align_of::<T>().max(1);
+        if !offset.is_multiple_of(align) {
+            return Err(MetalError::InvalidConfig(format!(
+                "arena read offset {offset} not aligned to {align}"
+            )));
+        }
+        let end = offset
+            .checked_add(std::mem::size_of::<T>())
+            .ok_or_else(|| MetalError::InvalidConfig("arena read overflow".to_string()))?;
+        if end > self.capacity {
+            return Err(MetalError::BufferSizeMismatch {
+                expected: end,
+                actual: self.capacity,
+            });
+        }
+        let base = self.buffer.contents();
+        // SAFETY: `self.buffer` is `StorageModeShared`, aligned to `T`, and in bounds.
+        Ok(unsafe { std::ptr::read(base.as_ptr().cast::<u8>().add(offset).cast::<T>()) })
+    }
+
+    /// Read `count` elements of `T` from a `Shared` arena at `offset`.
+    pub fn read_vec_at<T: Copy + Default>(&self, offset: usize, count: usize) -> Result<Vec<T>> {
+        if self.usage == BufferUsage::Private {
+            return Err(MetalError::InvalidConfig(
+                "cannot CPU-read from a Private MetalWorkspaceArena".to_string(),
+            ));
+        }
+        let align = std::mem::align_of::<T>().max(1);
+        if !offset.is_multiple_of(align) {
+            return Err(MetalError::InvalidConfig(format!(
+                "arena read offset {offset} not aligned to {align}"
+            )));
+        }
+        let bytes = count
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| MetalError::InvalidConfig("arena read overflow".to_string()))?;
+        let end = offset
+            .checked_add(bytes)
+            .ok_or_else(|| MetalError::InvalidConfig("arena read overflow".to_string()))?;
+        if end > self.capacity {
+            return Err(MetalError::BufferSizeMismatch {
+                expected: end,
+                actual: self.capacity,
+            });
+        }
+        let mut out = vec![T::default(); count];
+        if bytes > 0 {
+            let base = self.buffer.contents();
+            // SAFETY: `self.buffer` is `StorageModeShared`, aligned to `T`, and in bounds.
+            unsafe {
+                let src = base.as_ptr().cast::<u8>().add(offset).cast::<T>();
+                std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), count);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// One buffer binding inside a [`BakedDispatch`].

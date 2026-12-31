@@ -672,13 +672,151 @@ fn check_request_file(
     Ok(check_request_json(&raw, &limits))
 }
 
+#[cfg(feature = "serve")]
+fn spawn_stderr_hud(host: String, port: u16, plain: bool) -> Option<tokio::task::JoinHandle<()>> {
+    if !crate::cli::serve_hud::should_enable_hud(plain) {
+        return None;
+    }
+    let connect_host = match host.as_str() {
+        "0.0.0.0" | "::" | "[::]" => "127.0.0.1".to_owned(),
+        other => other.to_owned(),
+    };
+    let addr = format!("{connect_host}:{port}");
+    Some(tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut history_tok_s: Vec<f64> = Vec::with_capacity(64);
+        let mut history_ttft: Vec<f64> = Vec::with_capacity(64);
+        let mut prev_tokens: Option<u64> = None;
+        let mut prev_instant = std::time::Instant::now();
+        let mut drew_frame = false;
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+            let Ok(mut stream) = tokio::net::TcpStream::connect(&addr).await else {
+                continue;
+            };
+            let req =
+                format!("GET /v1/metrics HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            if stream.write_all(req.as_bytes()).await.is_err() {
+                continue;
+            }
+            let mut raw = Vec::with_capacity(4096);
+            if stream.read_to_end(&mut raw).await.is_err() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&raw);
+            let Some((_, body)) = text.split_once("\r\n\r\n") else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+                continue;
+            };
+            let total_tokens = v
+                .get("total_completion_tokens")
+                .or_else(|| v.get("completion_tokens"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let now = std::time::Instant::now();
+            let dt = now.duration_since(prev_instant).as_secs_f64().max(1e-3);
+            let tok_s = match prev_tokens {
+                Some(prev) => total_tokens.saturating_sub(prev) as f64 / dt,
+                None => v
+                    .get("decode_tok_s")
+                    .or_else(|| v.get("tokens_per_second"))
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
+            };
+            prev_tokens = Some(total_tokens);
+            prev_instant = now;
+            if history_tok_s.len() >= 32 {
+                history_tok_s.remove(0);
+            }
+            history_tok_s.push(tok_s);
+            let ttft_p50 = v
+                .get("ttft_p50_ms")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0);
+            let ttft_p95 = v
+                .get("ttft_p95_ms")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0);
+            let ttft_p99 = v
+                .get("ttft_p99_ms")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0);
+            if history_ttft.len() >= 32 {
+                history_ttft.remove(0);
+            }
+            history_ttft.push(ttft_p50);
+            let gib = 1024.0 * 1024.0 * 1024.0;
+            let snap = crate::cli::serve_hud::ServeHudSnapshot {
+                tok_s,
+                tok_s_history: history_tok_s.clone(),
+                ttft_history_ms: history_ttft.clone(),
+                ttft_p50_ms: ttft_p50,
+                ttft_p95_ms: ttft_p95,
+                ttft_p99_ms: ttft_p99,
+                phys_footprint_gb: v
+                    .get("phys_footprint_bytes")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0)
+                    / gib,
+                working_set_gb: v
+                    .get("working_set_bytes")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0)
+                    / gib,
+                expert_hit_rate: v
+                    .get("expert_hit_rate")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
+                prefix_ram_hits: v
+                    .get("prefix_ram_hits")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                prefix_ssd_hits: v
+                    .get("prefix_ssd_hits")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                spec_accepted: v
+                    .get("speculative_accepted_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                spec_drafted: v
+                    .get("speculative_drafted_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                spec_replayed: v
+                    .get("speculative_replayed_tokens")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+                in_flight: v
+                    .get("in_flight_requests")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0),
+            };
+            let frame = crate::cli::serve_hud::format_hud_frame(&snap, true);
+            if drew_frame {
+                eprintln!("\x1b[2A\r\x1b[J{frame}");
+            } else {
+                eprintln!("{frame}");
+                drew_frame = true;
+            }
+        }
+    }))
+}
+
 /// Start the OpenAI-compatible inference server.
 ///
 /// The server listens at once and loads its models behind it: `/health`
 /// answers from the start, and `/v1/models` lists each model once it has
 /// loaded and warmed up.
 #[cfg(feature = "serve")]
-pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow::Result<()> {
+pub(crate) async fn run_serve_with_ui(
+    spec: ServeSpec,
+    api_keys: Vec<String>,
+    ui_plain: bool,
+) -> anyhow::Result<()> {
     use pmetal_serve::server::{ModelLoad, ModelLoads, run_server_loading};
 
     if let Some(ref req_path) = spec.check_request {
@@ -962,6 +1100,7 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         ref mtp_model,
         draft_tokens,
         pld,
+        ref speculate,
         draft_tree_budget,
         continuous_batch,
         cb_max_slots,
@@ -1101,16 +1240,29 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         Some(SpeculatorSpec::PromptLookup {
             max_draft_tokens: draft_tokens.unwrap_or(6),
         })
+    } else if let Some(ref draft) = draft_path.clone().filter(|_| !ane_enabled) {
+        Some(SpeculatorSpec::Draft {
+            path: draft.clone(),
+            tokens: draft_tokens,
+            tree_budget: draft_tree_budget,
+            adaptive_draft_width: adaptive_verify,
+        })
     } else {
-        draft_path
-            .clone()
-            .filter(|_| !ane_enabled)
-            .map(|path| SpeculatorSpec::Draft {
-                path,
-                tokens: draft_tokens,
-                tree_budget: draft_tree_budget,
-                adaptive_draft_width: adaptive_verify,
-            })
+        match speculate.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some("off") | Some("none") => None,
+            Some("pld") => Some(SpeculatorSpec::PromptLookup {
+                max_draft_tokens: draft_tokens.unwrap_or(6),
+            }),
+            Some("mtp") => Some(SpeculatorSpec::QwenMtp {
+                checkpoint: model_path.clone(),
+                draft_tokens: draft_tokens.unwrap_or(3),
+            }),
+            Some("auto") => Some(InferenceEngine::resolve_auto_speculator(&model_path)),
+            Some(other) => {
+                anyhow::bail!("--speculate '{other}' is invalid (expected auto, off, mtp, or pld)")
+            }
+        }
     };
     if ane_enabled && draft_tree_budget.is_some() {
         anyhow::bail!("--draft-tree-budget is not supported with --ane");
@@ -1418,7 +1570,12 @@ pub(crate) async fn run_serve(spec: ServeSpec, api_keys: Vec<String>) -> anyhow:
         id: model_id,
         load: Box::new(load_engine),
     });
-    run_server_loading(loads, access_config(&spec, api_keys)?).await
+    let hud_task = spawn_stderr_hud(spec.host.clone(), spec.port, ui_plain);
+    let result = run_server_loading(loads, access_config(&spec, api_keys)?).await;
+    if let Some(handle) = hud_task {
+        handle.abort();
+    }
+    result
 }
 
 /// Serve a decision model (a Clef release) on `/v1/systemone`.

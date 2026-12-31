@@ -2201,8 +2201,8 @@ mod tests {
         let b1 = stream.image(&spec).expect("thumb stream");
         let b2 = stream.text(1);
         let streamed = concat(&[b0, b1, b2]);
-        for d in 0..3 {
-            assert_eq!(streamed[d], row(&offline, d), "thumb axis {d}");
+        for (d, axis) in streamed.iter().enumerate() {
+            assert_eq!(axis, &row(&offline, d), "thumb axis {d}");
         }
         assert_eq!(stream.pos(), offline.next_position);
         assert_eq!(stream.text_pos() as usize, input.len());
@@ -2216,7 +2216,7 @@ mod tests {
         sliced.extend([102, 1, 1, 1, 1, 103]);
         sliced.push(6);
         let bounds = find_image_bounds(&sliced, 100, 101, 102, 103);
-        let offline2 = compute_canvas_rope_index(&sliced, &bounds, &vec![[8, 8]; 5], ids, 0);
+        let offline2 = compute_canvas_rope_index(&sliced, &bounds, &[[8, 8]; 5], ids, 0);
         stream.reset();
         assert_eq!(stream.state(), (0, 0));
         let s0 = stream.text(1);
@@ -2236,8 +2236,8 @@ mod tests {
         stream.load_state(saved.0, saved.1);
         let s2 = stream.text(1);
         let streamed2 = concat(&[s0, s1, s2]);
-        for d in 0..3 {
-            assert_eq!(streamed2[d], row(&offline2, d), "sliced axis {d}");
+        for (d, axis) in streamed2.iter().enumerate() {
+            assert_eq!(axis, &row(&offline2, d), "sliced axis {d}");
         }
         assert_eq!(stream.pos(), offline2.next_position);
         assert_eq!(stream.text_pos() as usize, sliced.len());

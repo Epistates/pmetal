@@ -1230,6 +1230,101 @@ impl Metal4QuantMatmul {
         Ok(())
     }
 
+    /// Encode a multiplane MXFP4 (`E2M1` + `UE8M0` scale plane) matmul over
+    /// untyped `&ProtocolObject<dyn MTLBuffer>` handles with byte offsets.
+    ///
+    /// # Safety
+    /// - `a` and `c` must contain valid `half` elements (`c` may be
+    ///   uninitialized only when `beta == 0.0`).
+    /// - `b_data` must hold packed E2M1 nibbles (`[N, b_stride_elems / 2]`) and
+    ///   `b_scales` must hold UE8M0 scale bytes aligned to 32-element blocks.
+    /// - Buffers must not alias destructively and must stay alive until the
+    ///   command buffer completes.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn queue_mxfp4_raw_buffers(
+        &self,
+        batch: &mut BatchedCommandBuffer,
+        a: &ProtocolObject<dyn MTLBuffer>,
+        a_byte_offset: usize,
+        b_data: &ProtocolObject<dyn MTLBuffer>,
+        b_data_byte_offset: usize,
+        b_scales: &ProtocolObject<dyn MTLBuffer>,
+        b_scales_byte_offset: usize,
+        c: &ProtocolObject<dyn MTLBuffer>,
+        c_byte_offset: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        b_stride_elems: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        if self.format != Metal4QuantMatmulFormat::MxFp4 {
+            return Err(MetalError::InvalidConfig(format!(
+                "Metal4QuantMatmul configured for {:?}, cannot call queue_mxfp4_raw_buffers",
+                self.format
+            )));
+        }
+        let a_avail = a.length().checked_sub(a_byte_offset).ok_or_else(|| {
+            MetalError::InvalidConfig("MXFP4 raw A byte offset exceeds buffer length".into())
+        })?;
+        let b_data_avail = b_data
+            .length()
+            .checked_sub(b_data_byte_offset)
+            .ok_or_else(|| {
+                MetalError::InvalidConfig(
+                    "MXFP4 raw B data byte offset exceeds buffer length".into(),
+                )
+            })?;
+        let b_scales_avail = b_scales
+            .length()
+            .checked_sub(b_scales_byte_offset)
+            .ok_or_else(|| {
+                MetalError::InvalidConfig(
+                    "MXFP4 raw B scales byte offset exceeds buffer length".into(),
+                )
+            })?;
+        let c_avail = c.length().checked_sub(c_byte_offset).ok_or_else(|| {
+            MetalError::InvalidConfig("MXFP4 raw C byte offset exceeds buffer length".into())
+        })?;
+        let Some(spec) = validate_quant_matmul_dispatch(
+            self.format,
+            self.dtype,
+            a_avail,
+            b_data_avail,
+            Some(b_scales_avail),
+            c_avail,
+            m,
+            n,
+            k,
+            b_stride_elems,
+            alpha,
+            beta,
+        )?
+        else {
+            return Ok(());
+        };
+        let encoder = batch.encoder_mut()?;
+        encoder.setComputePipelineState(&self.pipeline);
+        // SAFETY: buffer indices 0..=4 match `quant_matmul_mxfp4_f16_metal4`, and
+        // offsets/lengths were validated above.
+        unsafe {
+            encoder.setBuffer_offset_atIndex(Some(a), a_byte_offset, 0);
+            encoder.setBuffer_offset_atIndex(Some(b_data), b_data_byte_offset, 1);
+            encoder.setBuffer_offset_atIndex(Some(b_scales), b_scales_byte_offset, 2);
+            encoder.setBuffer_offset_atIndex(Some(c), c_byte_offset, 3);
+            let params_ptr = NonNull::from(&spec.params).cast();
+            encoder.setBytes_length_atIndex(
+                params_ptr,
+                mem::size_of::<QuantMatmulMetal4Params>(),
+                4,
+            );
+        }
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(spec.grid, spec.threadgroup);
+        batch.add_dispatch();
+        Ok(())
+    }
+
     /// Encode a multiplane MXFP4 (`E2M1` + `UE8M0` scale plane) matmul into `batch`.
     #[allow(clippy::too_many_arguments)]
     pub fn queue_mxfp4(

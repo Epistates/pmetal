@@ -49,8 +49,8 @@ pub use tts::{
 };
 pub use vad::{
     AdaptiveEnergyVad, NeuralVadScorer, SILERO_STATE_LEN, SileroVadBackend, SpeechEndCallback,
-    SpeechStartCallback, VAD_FRAME_MS, VAD_FRAME_SAMPLES, VAD_SAMPLE_RATE, VadConfig,
-    VadDecision, VadEvent, VadProcessor, VadScorer,
+    SpeechStartCallback, VAD_FRAME_MS, VAD_FRAME_SAMPLES, VAD_SAMPLE_RATE, VadConfig, VadDecision,
+    VadEvent, VadProcessor, VadScorer,
 };
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front

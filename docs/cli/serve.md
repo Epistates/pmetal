@@ -77,6 +77,8 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | `--mtp-model` | none | External MTP checkpoint directory (used with `--mtp`) |
 | `--draft-tokens` | drafter default | Draft tokens proposed per speculative step |
 | `--pld` | `false` | Enable zero-config Prompt Lookup Decoding (n-gram matching over prompt and generated tokens) |
+| `--speculate` | none | Speculative decoding strategy: `auto`, `off`, `mtp`, or `pld` |
+| `--plain` | `false` | Disable the compact live 24-bit TrueColor Braille stderr HUD |
 | `--draft-tree-budget` | none | Adaptive verification tree node budget for DFlash `--draft-model` |
 | `--adaptive-verify` | `false` | Dynamically adjust DFlash speculative draft width from acceptance rate |
 | `--continuous-batch` | `false` | Serve requests together (see [Continuous batching](#continuous-batching)) |

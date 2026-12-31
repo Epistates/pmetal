@@ -592,6 +592,88 @@ impl Metal4LinearAccelerator {
         self.quant_matmul_kernel(format, dtype).is_some()
     }
 
+    /// Encode a multiplane `MXFP4` (`E2M1` + `UE8M0` scale plane) prefill matmul
+    /// directly onto `session` via [`Metal4QuantMatmul::queue_mxfp4_raw_buffers`]
+    /// (completing all 7 Metal 4.1 NAX quantized formats without adding `half`
+    /// to `pmetal-models`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_quant_matmul_mxfp4(
+        &self,
+        session: &mut Metal4BatchSession,
+        x: &InlineArray,
+        w_data: &InlineArray,
+        w_scales: &InlineArray,
+        n: usize,
+        k: usize,
+        b_stride_elems: usize,
+    ) -> Option<usize> {
+        if !self.ctx.supports_mpp() || x.dtype() != Dtype::Float16 || x.ndim() < 2 {
+            return None;
+        }
+        let x_shape = x.shape();
+        if *x_shape.last()? as usize != k {
+            return None;
+        }
+        let m = x_shape[..x_shape.len() - 1]
+            .iter()
+            .try_fold(1usize, |acc, &d| {
+                (d >= 0).then(|| acc.checked_mul(d as usize))?
+            })?;
+        if !self.validate_quant_matmul_mxfp4(x, w_data, w_scales, m, n, k, b_stride_elems) {
+            return None;
+        }
+        // SAFETY: inputs are retained inside `session` until GPU completion.
+        #[allow(unsafe_code)]
+        let (a_buf, a_off) = unsafe { wrap_input_buffer(&self.ctx, x)? };
+        #[allow(unsafe_code)]
+        let (b_data_buf, b_data_off) = unsafe { wrap_input_buffer(&self.ctx, w_data)? };
+        #[allow(unsafe_code)]
+        let (b_scales_buf, b_scales_off) = unsafe { wrap_input_buffer(&self.ctx, w_scales)? };
+        let kernel =
+            self.quant_matmul_kernel(Metal4QuantMatmulFormat::MxFp4, Metal4MatmulDtype::F16)?;
+        let out_elems = m.checked_mul(n)?;
+        let out_bytes = out_elems.checked_mul(Metal4MatmulDtype::F16.elem_bytes())?;
+        let (out_handle, c_buf) = self.alloc_output_buffer(out_bytes)?;
+        let batch = session.reset_batch()?;
+        // SAFETY: buffer offsets/sizes are checked inside `queue_mxfp4_raw_buffers`,
+        // and all backing buffers/arrays stay alive inside `session` until finish.
+        #[allow(unsafe_code)]
+        unsafe {
+            kernel.queue_mxfp4_raw_buffers(
+                batch,
+                a_buf.metal_buffer(),
+                a_off,
+                b_data_buf.metal_buffer(),
+                b_data_off,
+                b_scales_buf.metal_buffer(),
+                b_scales_off,
+                c_buf.metal_buffer(),
+                0,
+                m,
+                n,
+                k,
+                b_stride_elems,
+                1.0,
+                0.0,
+            )
+        }
+        .ok()?;
+        let mut out_shape = x_shape[..x_shape.len() - 1].to_vec();
+        out_shape.push(n as i32);
+        let idx = session.pending_outputs.len();
+        session.retained_arrays.push(x.clone());
+        session.retained_arrays.push(w_data.clone());
+        session.retained_arrays.push(w_scales.clone());
+        session.retained_buffers.push(a_buf);
+        session.retained_buffers.push(b_data_buf);
+        session.retained_buffers.push(b_scales_buf);
+        session.retained_buffers.push(c_buf);
+        session
+            .pending_outputs
+            .push((out_handle, out_shape, Dtype::Float16));
+        Some(idx)
+    }
+
     /// Validate and prepare a multiplane `MXFP4` (`E2M1` + `UE8M0` scale plane)
     /// prefill matmul dispatch.
     ///

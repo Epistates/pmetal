@@ -710,6 +710,7 @@ class ServeOptions(TypedDict, total=False):
     mtp_model: str | None
     draft_tokens: int | None
     pld: bool
+    speculate: Literal['auto', 'off', 'mtp', 'pld'] | None
     draft_tree_budget: int | None
     continuous_batch: bool
     cb_max_slots: int
@@ -851,6 +852,8 @@ class ServeSpec(_Spec):
     """Draft Tokens. Tokens a draft round proposes (default: 3 for MTP, 6 for PLD, the assistant's own setting, the DFlash block size). Flag: ``--draft-tokens``. From 1 to 32. Default: ``None``."""
     pld: bool
     """Prompt Lookup. Enable zero-config Prompt Lookup Decoding (n-gram matching over prompt and generated tokens). Flag: ``--pld``. Default: ``False``."""
+    speculate: Literal['auto', 'off', 'mtp', 'pld'] | None
+    """Speculate. Speculative decoding strategy (auto, off, mtp, pld). Flag: ``--speculate``. One of: ``auto``, ``off``, ``mtp``, ``pld``. Default: ``None``."""
     draft_tree_budget: int | None
     """Draft Tree Budget. Adaptive verification tree node budget for DFlash --draft-model (e.g. 12). Flag: ``--draft-tree-budget``. From 1 to 64. Default: ``None``."""
     continuous_batch: bool

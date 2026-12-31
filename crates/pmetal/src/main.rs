@@ -300,10 +300,11 @@ async fn tokio_main(
         #[cfg(feature = "serve")]
         Commands::Serve(args) => {
             use pmetal_core::jobs::ServeSpec;
+            let ui_plain = args.plain;
             let (mut spec, api_keys) = args.into_spec();
             spec.normalize()
                 .map_err(|errors| commands::invalid_spec::<ServeSpec>(&errors))?;
-            commands::serve::run_serve(spec, api_keys).await?;
+            commands::serve::run_serve_with_ui(spec, api_keys, ui_plain).await?;
         }
 
         Commands::Decide(args) => {
@@ -805,6 +806,10 @@ async fn tokio_main(
 
         Commands::Fit(args) => {
             commands::fit::run_fit(args)?;
+        }
+
+        Commands::Launch(args) => {
+            cli::launch::run_launch(args)?;
         }
 
         Commands::Start(args) => {

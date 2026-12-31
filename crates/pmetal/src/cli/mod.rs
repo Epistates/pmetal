@@ -590,6 +590,9 @@ pub enum Commands {
     /// Estimate whether a model fits on this device and recommend quantization recipes
     Fit(crate::commands::fit::FitArgs),
 
+    /// Configure or launch a local coding-agent CLI against `pmetal serve`
+    Launch(crate::cli::launch::LaunchArgs),
+
     /// Preflight readiness check (`--check`) or interactive model launcher summary
     Start(crate::commands::run_check::StartArgs),
 
@@ -823,6 +826,7 @@ impl Commands {
             | Commands::Setup(_)
             | Commands::Doctor(_)
             | Commands::Fit(_)
+            | Commands::Launch(_)
             | Commands::Start(_)
             | Commands::Top(_)
             | Commands::Log(_)

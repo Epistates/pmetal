@@ -14,7 +14,7 @@
 //!                                          └──► wait misses ──► combine in exact k order
 //! ```
 //!
-//! Hot experts live in a bounded host-RAM cache ([`ExpertCache`]) using a
+//! Hot experts live in a bounded host-RAM cache (`ExpertCache`) using a
 //! 2-segment intrusive SLRU (probationary + protected) with 16-sample TinyLFU
 //! eviction, periodic `65_536`-op right-shift decay, prefill frequency seeding,
 //! 4× MTP frequency weighting, active-layer pinning, optional per-size-class
