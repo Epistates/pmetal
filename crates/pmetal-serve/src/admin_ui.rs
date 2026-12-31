@@ -130,15 +130,30 @@ pub struct AdminPrefixCache {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct AdminMoeStats {
+    pub expert_hits: u64,
+    pub expert_misses: u64,
+    pub expert_hit_rate: f64,
+    pub resident_count: u64,
+    pub resident_bytes: u64,
+    pub capacity_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AdminTelemetry {
     pub total_requests: u64,
+    pub in_flight_requests: u64,
     pub avg_first_token_latency_ms: f64,
+    pub ttft_p50_ms: f64,
+    pub ttft_p95_ms: f64,
+    pub ttft_p99_ms: f64,
     pub avg_total_latency_ms: f64,
     pub rolling_tokens_per_second: f64,
     pub total_prompt_tokens: u64,
     pub total_completion_tokens: u64,
     pub speculative_drafted_tokens: u64,
     pub speculative_accepted_tokens: u64,
+    pub speculative_replayed_tokens: u64,
     pub speculative_acceptance_rate: f64,
     pub continuous_batching_enabled: bool,
     pub active_slots: usize,
@@ -148,7 +163,9 @@ pub struct AdminTelemetry {
     pub configured_permits: usize,
     pub engine_queue_depth: usize,
     pub adaptive_speculation: bool,
+    pub moe: AdminMoeStats,
     pub prefix_cache: AdminPrefixCache,
+    pub recent_requests: Vec<crate::routes::RequestStreamEntry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -352,10 +369,19 @@ fn collect_telemetry(state: &AppState) -> AdminTelemetry {
     let (disk_entries, disk_bytes) = engine.map_or((0, 0), |e| e.prefix_cache_disk_stats());
     let (ram_blocks, ssd_promoted_blocks) =
         engine.map_or((0, 0), |e| e.paged_prefix_block_counters());
+    let (ttft_p50_ms, ttft_p95_ms, ttft_p99_ms) = m.ttft_percentiles_ms();
+    let replayed = m.sum_replayed_tokens.load(Ordering::Relaxed);
+    let moe_hits = m.moe_expert_hits.load(Ordering::Relaxed);
+    let moe_misses = m.moe_expert_misses.load(Ordering::Relaxed);
+    let moe_total = moe_hits + moe_misses;
 
     AdminTelemetry {
         total_requests: total,
+        in_flight_requests: m.in_flight_requests.load(Ordering::Relaxed),
         avg_first_token_latency_ms: avg(sum_first),
+        ttft_p50_ms,
+        ttft_p95_ms,
+        ttft_p99_ms,
         avg_total_latency_ms: avg(sum_total),
         rolling_tokens_per_second: if sum_total > 0 {
             sum_compl as f64 / (sum_total as f64 / 1_000_000.0)
@@ -366,6 +392,7 @@ fn collect_telemetry(state: &AppState) -> AdminTelemetry {
         total_completion_tokens: sum_compl,
         speculative_drafted_tokens: drafted,
         speculative_accepted_tokens: accepted,
+        speculative_replayed_tokens: replayed,
         speculative_acceptance_rate: if drafted > 0 {
             accepted as f64 / drafted as f64
         } else {
@@ -381,6 +408,18 @@ fn collect_telemetry(state: &AppState) -> AdminTelemetry {
         configured_permits: state.configured_permits,
         engine_queue_depth: engine.map_or(0, |e| e.queue_depth()),
         adaptive_speculation: engine.is_some_and(|e| e.adaptive_speculation_active()),
+        moe: AdminMoeStats {
+            expert_hits: moe_hits,
+            expert_misses: moe_misses,
+            expert_hit_rate: if moe_total > 0 {
+                moe_hits as f64 / moe_total as f64
+            } else {
+                0.0
+            },
+            resident_count: m.moe_resident_count.load(Ordering::Relaxed),
+            resident_bytes: m.moe_resident_bytes.load(Ordering::Relaxed),
+            capacity_bytes: m.moe_capacity_bytes.load(Ordering::Relaxed),
+        },
         prefix_cache: AdminPrefixCache {
             entries,
             bytes,
@@ -392,6 +431,7 @@ fn collect_telemetry(state: &AppState) -> AdminTelemetry {
             ram_blocks,
             ssd_promoted_blocks,
         },
+        recent_requests: m.recent_requests_snapshot(16),
     }
 }
 

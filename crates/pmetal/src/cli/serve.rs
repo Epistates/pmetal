@@ -376,6 +376,15 @@ pub struct ServeArgs {
     /// print the structured JSON validation report, and exit (0 = valid, 2 = invalid).
     #[arg(long = "check-request")]
     pub check_request: Option<String>,
+
+    /// Speculative decoding strategy (`auto`, `off`, `mtp`, `pld`).
+    /// Defaults to `auto` pairing (bundled MTP head or zero-config PLD).
+    #[arg(long = "speculate")]
+    pub speculate: Option<String>,
+
+    /// Disable the compact live 24-bit TrueColor Braille stderr HUD.
+    #[arg(long = "plain")]
+    pub plain: bool,
 }
 
 impl ServeArgs {

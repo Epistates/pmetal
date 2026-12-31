@@ -169,6 +169,95 @@ public final class PMetalEngine: @unchecked Sendable {
         return PMetalSession(handle: validSession)
     }
 
+    public static var modelConfigSize: Int {
+        pmetal_model_config_sizeof()
+    }
+
+    public static var lastGpuError: String {
+        var buf = [CChar](repeating: 0, count: 1024)
+        let len = pmetal_gpu_error(&buf, buf.count)
+        return len == 0 ? "" : decodeCString(buf)
+    }
+
+    public static func clearGpuError() {
+        pmetal_clear_gpu_error()
+    }
+
+    public func modelConfig() throws -> pmetal_model_config_t {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let engineHandle = handle else {
+            throw PMetalError(code: PMETAL_ERR_NULL_HANDLE, message: "engine is closed")
+        }
+        var cfg = pmetal_model_config_t()
+        var errBuf = [CChar](repeating: 0, count: 1024)
+        let status = pmetal_get_config_into(
+            engineHandle,
+            &cfg,
+            MemoryLayout<pmetal_model_config_t>.size,
+            &errBuf,
+            errBuf.count
+        )
+        guard status == PMETAL_OK else {
+            throw PMetalError(code: status, message: decodeCString(errBuf))
+        }
+        return cfg
+    }
+
+    public func setGrammar(jsonSchema: String?) throws {
+        try withSessionHandle { handle, errBuf in
+            guard let jsonSchema else {
+                return pmetal_session_set_grammar(handle, nil, &errBuf, errBuf.count)
+            }
+            return jsonSchema.withCString { pmetal_session_set_grammar(handle, $0, &errBuf, errBuf.count) }
+        }
+    }
+
+    public func setTools(json: String?) throws {
+        try withSessionHandle { handle, errBuf in
+            guard let json else {
+                return pmetal_session_set_tools(handle, nil, &errBuf, errBuf.count)
+            }
+            return json.withCString { pmetal_session_set_tools(handle, $0, &errBuf, errBuf.count) }
+        }
+    }
+
+    public func setLoRA(path: String?) throws {
+        try withSessionHandle { handle, errBuf in
+            guard let path else {
+                return pmetal_session_set_lora(handle, nil, &errBuf, errBuf.count)
+            }
+            return path.withCString { pmetal_session_set_lora(handle, $0, &errBuf, errBuf.count) }
+        }
+    }
+
+    public func setKVBits(keyBits: UInt8, valueBits: UInt8, groupSize: UInt32 = 64) throws {
+        try withSessionHandle { handle, errBuf in
+            pmetal_session_set_kv_bits(handle, keyBits, valueBits, groupSize, &errBuf, errBuf.count)
+        }
+    }
+
+    public func rollback(tokens: Int) throws -> Int {
+        var trimmed = 0
+        try withSessionHandle { handle, errBuf in
+            pmetal_session_rollback(handle, tokens, &trimmed, &errBuf, errBuf.count)
+        }
+        return trimmed
+    }
+
+    private func withSessionHandle(_ body: (OpaquePointer, inout [CChar]) -> pmetal_status_t) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let sessionHandle = handle else {
+            throw PMetalError(code: PMETAL_ERR_NULL_HANDLE, message: "session is closed")
+        }
+        var errBuf = [CChar](repeating: 0, count: 1024)
+        let status = body(sessionHandle, &errBuf)
+        guard status == PMETAL_OK else {
+            throw PMetalError(code: status, message: decodeCString(errBuf))
+        }
+    }
+
     public func close() {
         lock.lock()
         let old = handle
@@ -259,6 +348,60 @@ public final class PMetalSession: @unchecked Sendable {
                     )
                 }
             }
+        }
+    }
+
+    public func setGrammar(jsonSchema: String?) throws {
+        try withSessionHandle { handle, errBuf in
+            guard let jsonSchema else {
+                return pmetal_session_set_grammar(handle, nil, &errBuf, errBuf.count)
+            }
+            return jsonSchema.withCString { pmetal_session_set_grammar(handle, $0, &errBuf, errBuf.count) }
+        }
+    }
+
+    public func setTools(json: String?) throws {
+        try withSessionHandle { handle, errBuf in
+            guard let json else {
+                return pmetal_session_set_tools(handle, nil, &errBuf, errBuf.count)
+            }
+            return json.withCString { pmetal_session_set_tools(handle, $0, &errBuf, errBuf.count) }
+        }
+    }
+
+    public func setLoRA(path: String?) throws {
+        try withSessionHandle { handle, errBuf in
+            guard let path else {
+                return pmetal_session_set_lora(handle, nil, &errBuf, errBuf.count)
+            }
+            return path.withCString { pmetal_session_set_lora(handle, $0, &errBuf, errBuf.count) }
+        }
+    }
+
+    public func setKVBits(keyBits: UInt8, valueBits: UInt8, groupSize: UInt32 = 64) throws {
+        try withSessionHandle { handle, errBuf in
+            pmetal_session_set_kv_bits(handle, keyBits, valueBits, groupSize, &errBuf, errBuf.count)
+        }
+    }
+
+    public func rollback(tokens: Int) throws -> Int {
+        var trimmed = 0
+        try withSessionHandle { handle, errBuf in
+            pmetal_session_rollback(handle, tokens, &trimmed, &errBuf, errBuf.count)
+        }
+        return trimmed
+    }
+
+    private func withSessionHandle(_ body: (OpaquePointer, inout [CChar]) -> pmetal_status_t) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let sessionHandle = handle else {
+            throw PMetalError(code: PMETAL_ERR_NULL_HANDLE, message: "session is closed")
+        }
+        var errBuf = [CChar](repeating: 0, count: 1024)
+        let status = body(sessionHandle, &errBuf)
+        guard status == PMETAL_OK else {
+            throw PMetalError(code: status, message: decodeCString(errBuf))
         }
     }
 

@@ -16,6 +16,7 @@ pub mod omni;
 mod qwen3;
 pub mod stt;
 pub mod tts;
+pub mod vad;
 
 pub use error::{Result, SpeechError};
 pub use finetune::{FinetuneOptions, FinetuneReport};
@@ -43,7 +44,13 @@ pub use stt::{
 };
 pub use tts::{
     AudioChunking, ClonedVoice, KokoroConfig, KokoroTts, Qwen3Tts, SpeechRequest, SpeechSampling,
-    SynthesisOptions, SynthesisReport, TextInput, TtsModelKind, Voice, is_kokoro_dir,
+    SynthesisOptions, SynthesisReport, TextInput, TtsModelKind, Voice, english_to_ipa,
+    is_kokoro_dir, split_speech_chunks,
+};
+pub use vad::{
+    AdaptiveEnergyVad, NeuralVadScorer, SILERO_STATE_LEN, SileroVadBackend, SpeechEndCallback,
+    SpeechStartCallback, VAD_FRAME_MS, VAD_FRAME_SAMPLES, VAD_SAMPLE_RATE, VadConfig,
+    VadDecision, VadEvent, VadProcessor, VadScorer,
 };
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front

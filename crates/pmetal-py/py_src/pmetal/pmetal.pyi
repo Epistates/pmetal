@@ -29,6 +29,16 @@ def configure_metallib(package_dir: str | os.PathLike[str]) -> str | None:
 def system_info() -> dict[str, Any]:
     """Return Apple Silicon GPU, ANE, Metal 4 / NAX capabilities, and live MLX memory counters."""
 
+def speak(
+    text: str,
+    *,
+    model: str | None = None,
+    voice: str = "default",
+    speed: float = 1.0,
+    output_path: str | None = None,
+) -> str:
+    """Synthesize speech audio via `pmetal speak` and return the written WAV path."""
+
 # --------------------------------------------------------------------------
 # Errors
 # --------------------------------------------------------------------------
@@ -3598,6 +3608,32 @@ class Model:
         logit_bias: Mapping[int, float] | None = None,
     ) -> TextStream:
         """Async-iterable alias for ``stream``: yields text pieces via ``async for``."""
+    def generate_json(
+        self,
+        prompt: str,
+        schema: Mapping[str, Any] | str,
+        *,
+        max_tokens: int = 512,
+        temperature: float = 0.0,
+        seed: int | None = None,
+    ) -> Any:
+        """Generate structured JSON validated against ``schema``."""
+    def chat_with_tools(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        tools: Sequence[Mapping[str, Any]],
+        *,
+        max_tokens: int = 512,
+        temperature: float = 0.0,
+        seed: int | None = None,
+    ) -> dict[str, Any]:
+        """Generate a response with OpenAI-compatible tool definitions."""
+    def decide(
+        self,
+        prompt: str,
+        choices: Sequence[str],
+    ) -> dict[str, Any]:
+        """Score candidate choices against ``prompt`` via next-token logits."""
     @property
     def tokenizer(self) -> Tokenizer:
         """The model's tokenizer."""

@@ -159,6 +159,7 @@ pub mod hub;
 pub mod image;
 pub mod imatrix;
 pub mod infer;
+pub mod launch;
 #[cfg(feature = "merge")]
 pub mod merge;
 pub mod ollama;
@@ -172,6 +173,8 @@ pub mod quantize;
 pub mod rlkd;
 #[cfg(feature = "serve")]
 pub mod serve;
+#[cfg(feature = "serve")]
+pub mod serve_hud;
 #[cfg(feature = "speech")]
 pub mod speak;
 pub mod tokenize;

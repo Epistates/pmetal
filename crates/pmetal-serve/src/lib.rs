@@ -50,6 +50,7 @@ pub mod continuous_driver;
 pub mod continuous_pump;
 pub mod decision;
 pub mod engine;
+pub mod enterprise_routes;
 pub mod error;
 pub mod extract;
 pub(crate) mod generate;

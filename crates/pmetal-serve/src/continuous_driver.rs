@@ -115,6 +115,60 @@ pub trait SlotForward {
             "this forward has no fused batched decode path",
         ))
     }
+
+    /// Multi-row speculative verification across one or more batch lanes.
+    ///
+    /// Each entry in `proposals` carries `(batch_idx, tokens)` where `tokens`
+    /// is `[last_accepted_token, draft_0, ..., draft_{k-1}]`. Returns one
+    /// `[tokens.len(), vocab]` logits array per lane (in the same order).
+    ///
+    /// Default implementation runs `forward` per lane against its own slot
+    /// cache so models and unit-test stubs get multi-lane speculative
+    /// verification + independent per-lane rollback out of the box.
+    fn forward_verify_batch(
+        &mut self,
+        proposals: &[(usize, Vec<u32>)],
+        caches: &mut BatchKVCache,
+        recurrent: Option<&mut [MambaCache]>,
+    ) -> Result<Vec<Array>, Exception> {
+        let mut out = Vec::with_capacity(proposals.len());
+        match recurrent {
+            Some(states) => {
+                for (idx, tokens) in proposals {
+                    let cache = caches.get_mut(*idx).ok_or_else(|| {
+                        Exception::custom(format!("verify_batch: missing cache row {idx}"))
+                    })?;
+                    let mc = states.get_mut(*idx).ok_or_else(|| {
+                        Exception::custom(format!("verify_batch: missing recurrent row {idx}"))
+                    })?;
+                    let logits = self.forward(tokens, cache, Some(mc))?;
+                    let shape = logits.shape();
+                    let rows = if shape.len() == 3 {
+                        logits.squeeze_axes(&[0])
+                    } else {
+                        logits
+                    };
+                    out.push(rows);
+                }
+            }
+            None => {
+                for (idx, tokens) in proposals {
+                    let cache = caches.get_mut(*idx).ok_or_else(|| {
+                        Exception::custom(format!("verify_batch: missing cache row {idx}"))
+                    })?;
+                    let logits = self.forward(tokens, cache, None)?;
+                    let shape = logits.shape();
+                    let rows = if shape.len() == 3 {
+                        logits.squeeze_axes(&[0])
+                    } else {
+                        logits
+                    };
+                    out.push(rows);
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 impl<F> SlotForward for F
@@ -580,6 +634,21 @@ impl ContinuousEngineState {
         self.caches.replace(idx, cache)
     }
 
+    /// Roll back `trim_tokens` rejected speculative tokens on `slot`'s KV cache
+    /// without affecting sibling lanes. Returns the actual token count trimmed.
+    pub fn rollback_slot(&mut self, slot: SlotId, trim_tokens: usize) -> Result<usize, Exception> {
+        if trim_tokens == 0 {
+            return Ok(0);
+        }
+        let idx = self.map.get(slot).ok_or_else(|| {
+            Exception::custom(format!("rollback_slot: slot {slot:?} not admitted"))
+        })?;
+        let cache = self.caches.get_mut(idx).ok_or_else(|| {
+            Exception::custom(format!("rollback_slot: missing cache for slot {slot:?}"))
+        })?;
+        Ok(cache.rollback(trim_tokens))
+    }
+
     /// Sample `slot`'s next token from its `[1, vocab]` last-position
     /// logits with the slot's sampler, after its repetition / frequency /
     /// presence penalties, and take the token into those penalties. The
@@ -1025,6 +1094,127 @@ pub(crate) fn extract_last_logits(logits: &Array) -> Result<Array, Exception> {
         .squeeze_axes(&[seq_axis as i32]))
 }
 
+/// Multi-row speculative verification proposal for one batch lane.
+#[derive(Debug, Clone)]
+pub struct SlotDraftProposal {
+    /// Target slot being verified.
+    pub slot: SlotId,
+    /// Last accepted token (anchor at verification row 0).
+    pub anchor_token: u32,
+    /// Candidate draft tokens (`[draft_0, ..., draft_{k-1}]`).
+    pub draft_tokens: Vec<u32>,
+}
+
+/// Per-lane outcome of [`drive_batched_spec_verify_step`].
+#[derive(Debug, Clone)]
+pub struct SlotSpecVerifyOutcome {
+    /// Target slot verified.
+    pub slot: SlotId,
+    /// Accepted draft tokens followed by the verified target bonus/correction token.
+    pub emitted_tokens: Vec<u32>,
+    /// Number of draft tokens proposed for this lane.
+    pub drafted: usize,
+    /// Number of draft tokens accepted by the target model.
+    pub accepted: usize,
+    /// Number of rejected draft tail tokens rolled back on this lane.
+    pub replayed: usize,
+}
+
+/// Verify speculative draft blocks across multiple batch lanes simultaneously,
+/// rolling back only each lane's rejected KV tail independently.
+///
+/// For each lane `i`, feeds `[anchor_token, draft_0, ..., draft_{k-1}]` through
+/// [`SlotForward::forward_verify_batch`], checks row `j` against `draft_j` via
+/// greedy argmax verification, accepts the matching prefix plus the target's
+/// correction/bonus token at position `accepted`, and trims `(k - accepted)`
+/// orphaned KV entries on that lane alone.
+pub fn drive_batched_spec_verify_step<F: SlotForward>(
+    forward: &mut F,
+    state: &mut ContinuousEngineState,
+    proposals: &[SlotDraftProposal],
+) -> Result<Vec<SlotSpecVerifyOutcome>, Exception> {
+    if proposals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut batch_inputs: Vec<(usize, Vec<u32>)> = Vec::with_capacity(proposals.len());
+    let mut adapter_ids: Vec<u32> = Vec::with_capacity(proposals.len());
+    for prop in proposals {
+        let idx = state.batch_idx(prop.slot).ok_or_else(|| {
+            Exception::custom(format!("spec verify: slot {:?} not admitted", prop.slot))
+        })?;
+        let mut seq = Vec::with_capacity(1 + prop.draft_tokens.len());
+        seq.push(prop.anchor_token);
+        seq.extend_from_slice(&prop.draft_tokens);
+        batch_inputs.push((idx, seq));
+        adapter_ids.push(state.adapter_ids[idx]);
+    }
+    let batch = batch_for_adapter_ids(&adapter_ids);
+    let logits_per_lane = with_lora_batch(&batch, || {
+        forward.forward_verify_batch(
+            &batch_inputs,
+            &mut state.caches,
+            state.recurrent.as_deref_mut(),
+        )
+    })?;
+    if logits_per_lane.len() != proposals.len() {
+        return Err(Exception::custom(format!(
+            "spec verify: expected {} logit tensors, got {}",
+            proposals.len(),
+            logits_per_lane.len()
+        )));
+    }
+
+    let mut outcomes = Vec::with_capacity(proposals.len());
+    for (prop, lane_logits) in proposals.iter().zip(logits_per_lane) {
+        let preds = lane_logits.argmax(-1).as_dtype(Dtype::Uint32.as_i32());
+        preds
+            .try_eval()
+            .map_err(|e| Exception::custom(e.to_string()))?;
+        let target_ids = preds.as_slice::<u32>();
+        let k = prop.draft_tokens.len();
+        let expected_rows = k + 1;
+        if target_ids.len() < expected_rows {
+            return Err(Exception::custom(format!(
+                "spec verify: lane {:?} expected >= {expected_rows} rows, got {}",
+                prop.slot,
+                target_ids.len()
+            )));
+        }
+        let mut accepted = 0usize;
+        let mut emitted = Vec::with_capacity(k + 1);
+        for (j, &draft_tok) in prop.draft_tokens.iter().enumerate() {
+            let target_tok = target_ids[j];
+            if target_tok == draft_tok {
+                emitted.push(draft_tok);
+                accepted += 1;
+            } else {
+                // First mismatch emits target's correction token; reject remainder.
+                emitted.push(target_tok);
+                break;
+            }
+        }
+        if accepted == k {
+            // All drafts accepted: append bonus token predicted after draft_{k-1}.
+            emitted.push(target_ids[k]);
+        }
+        // Roll back rejected tail entries only on this lane.
+        let rejected = k - accepted;
+        let replayed = if rejected > 0 {
+            state.rollback_slot(prop.slot, rejected)?
+        } else {
+            0
+        };
+        outcomes.push(SlotSpecVerifyOutcome {
+            slot: prop.slot,
+            emitted_tokens: emitted,
+            drafted: k,
+            accepted,
+            replayed,
+        });
+    }
+    Ok(outcomes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1046,6 +1236,69 @@ mod tests {
         // Free middle row.
         assert_eq!(m.release(SlotId(2)), Some(1));
         assert_eq!(m.allocate(SlotId(4)), Some(1));
+    }
+
+    #[test]
+    fn batched_spec_verify_handles_per_lane_acceptance_and_rollback() {
+        let vocab = 16i32;
+        let mut state = ContinuousEngineState::new(2, make_config());
+        let s0 = SlotId(1);
+        let s1 = SlotId(2);
+        let cfg = GenerationConfig::greedy(32);
+        state.admit(s0, &cfg, &[1]).unwrap();
+        state.admit(s1, &cfg, &[2]).unwrap();
+
+        // Build deterministic stub where row j strongly prefers target token:
+        // lane 0 (idx 0): drafts [5, 6, 7] -> target predicts [5, 6, 7, 8] (all accept + bonus 8)
+        // lane 1 (idx 1): drafts [9, 10, 11] -> target predicts [9, 13, 14, 15] (accept 1, reject 2 -> rollback 2)
+        let mut stub = |tokens: &[u32], cache: &mut KVCache, _mc: Option<&mut MambaCache>| {
+            let seq = tokens.len();
+            // Advance cache seq_len by writing synthetic K/V.
+            let k = Array::zeros(&[1, 4, seq as i32, 64], Dtype::Float32.as_i32());
+            let v = Array::zeros(&[1, 4, seq as i32, 64], Dtype::Float32.as_i32());
+            let _ = cache.update_and_fetch(0, &k, &v);
+            let mut logits = vec![0.0f32; seq * vocab as usize];
+            let targets: &[u32] = if tokens[0] == 1 {
+                &[5, 6, 7, 8]
+            } else {
+                &[9, 13, 14, 15]
+            };
+            for r in 0..seq {
+                let pick = targets[r] as usize;
+                logits[r * vocab as usize + pick] = 10.0;
+            }
+            Ok(Array::from_f32_slice(&logits, &[1, seq as i32, vocab]))
+        };
+
+        let outcomes = drive_batched_spec_verify_step(
+            &mut stub,
+            &mut state,
+            &[
+                SlotDraftProposal {
+                    slot: s0,
+                    anchor_token: 1,
+                    draft_tokens: vec![5, 6, 7],
+                },
+                SlotDraftProposal {
+                    slot: s1,
+                    anchor_token: 2,
+                    draft_tokens: vec![9, 10, 11],
+                },
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(outcomes.len(), 2);
+        // Lane 0: 3/3 accepted + bonus token 8, 0 rolled back.
+        assert_eq!(outcomes[0].accepted, 3);
+        assert_eq!(outcomes[0].replayed, 0);
+        assert_eq!(outcomes[0].emitted_tokens, vec![5, 6, 7, 8]);
+        // Lane 1: 1/3 accepted + correction token 13, 2 rolled back independently.
+        assert_eq!(outcomes[1].accepted, 1);
+        assert_eq!(outcomes[1].replayed, 2);
+        assert_eq!(outcomes[1].emitted_tokens, vec![9, 13]);
+        assert_eq!(state.cache_for(s0).unwrap().seq_len(), 4);
+        assert_eq!(state.cache_for(s1).unwrap().seq_len(), 2);
     }
 
     #[test]

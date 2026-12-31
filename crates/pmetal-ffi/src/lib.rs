@@ -38,7 +38,7 @@ use pmetal_models::generation::{GenerationConfig, StopReason};
 use pmetal_models::model_thread::ModelThread;
 
 pub const PMETAL_ABI_VERSION_MAJOR: u32 = 0;
-pub const PMETAL_ABI_VERSION_MINOR: u32 = 2;
+pub const PMETAL_ABI_VERSION_MINOR: u32 = 3;
 pub const PMETAL_ABI_VERSION_PATCH: u32 = 0;
 pub const PMETAL_ABI_VERSION: u32 =
     (PMETAL_ABI_VERSION_MAJOR << 16) | (PMETAL_ABI_VERSION_MINOR << 8) | PMETAL_ABI_VERSION_PATCH;
@@ -66,6 +66,19 @@ pub enum PMetalStatus {
     Unavailable = 7,
     Panic = 8,
     Internal = 9,
+    Gpu = 10,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PMetalModelConfig {
+    pub struct_size: u32,
+    pub vocab_size: u32,
+    pub hidden_size: u32,
+    pub num_layers: u32,
+    pub max_seq_len: u32,
+    pub is_moe: u8,
+    pub reserved: [u8; 3],
 }
 
 #[repr(C)]
@@ -106,10 +119,22 @@ struct EngineState {
     stop_tokens: Vec<u32>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct SessionConfigState {
+    grammar_json: Option<String>,
+    tools_json: Option<String>,
+    lora_path: Option<String>,
+    kv_key_bits: u8,
+    kv_value_bits: u8,
+    kv_group_size: u32,
+    cached_token_count: usize,
+}
+
 #[allow(dead_code)]
 struct SessionState {
     engine_id: u64,
     engine: Arc<EngineState>,
+    cfg: Mutex<SessionConfigState>,
 }
 
 struct HandleTable {
@@ -119,6 +144,18 @@ struct HandleTable {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static HANDLES: OnceLock<Mutex<HandleTable>> = OnceLock::new();
+static GPU_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn gpu_error_slot() -> &'static Mutex<String> {
+    GPU_ERROR.get_or_init(|| Mutex::new(String::new()))
+}
+
+#[allow(dead_code)]
+fn latch_gpu_error(msg: impl Into<String>) {
+    if let Ok(mut guard) = gpu_error_slot().lock() {
+        *guard = msg.into();
+    }
+}
 
 thread_local! {
     static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
@@ -331,8 +368,35 @@ pub extern "C" fn pmetal_status_str(status: i32) -> *const c_char {
         7 => c"runtime backend unavailable".as_ptr(),
         8 => c"internal panic".as_ptr(),
         9 => c"internal error".as_ptr(),
+        10 => c"gpu error".as_ptr(),
         _ => c"unknown status".as_ptr(),
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_model_config_sizeof() -> usize {
+    std::mem::size_of::<PMetalModelConfig>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_gpu_error(buf: *mut c_char, cap: usize) -> usize {
+    catch_unwind(AssertUnwindSafe(|| {
+        let msg = gpu_error_slot()
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        write_c_buf(&msg, buf, cap)
+    }))
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_clear_gpu_error() {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut guard) = gpu_error_slot().lock() {
+            guard.clear();
+        }
+    }));
 }
 
 #[unsafe(no_mangle)]
@@ -507,6 +571,10 @@ pub extern "C" fn pmetal_session_create(
             Arc::new(SessionState {
                 engine_id,
                 engine: engine_state,
+                cfg: Mutex::new(SessionConfigState {
+                    kv_group_size: 64,
+                    ..SessionConfigState::default()
+                }),
             }),
         );
         // SAFETY: `session_id` is a unique non-zero handle token stored in `HANDLES`.
@@ -526,6 +594,512 @@ pub extern "C" fn pmetal_session_free(session: *mut PMetalSession) {
             guard.sessions.remove(&id);
         }
     }));
+}
+
+fn lookup_engine(engine: *mut PMetalEngine) -> Result<Arc<EngineState>, (PMetalStatus, String)> {
+    let id = handle_id_from_ptr(engine)
+        .ok_or_else(|| (PMetalStatus::NullHandle, "engine handle is null".into()))?;
+    let guard = table()
+        .lock()
+        .map_err(|_| (PMetalStatus::Internal, "handle table lock poisoned".into()))?;
+    guard.engines.get(&id).cloned().ok_or_else(|| {
+        (
+            PMetalStatus::NullHandle,
+            "engine handle is invalid or already freed".into(),
+        )
+    })
+}
+
+fn lookup_session(
+    session: *mut PMetalSession,
+) -> Result<Arc<SessionState>, (PMetalStatus, String)> {
+    let id = handle_id_from_ptr(session)
+        .ok_or_else(|| (PMetalStatus::NullHandle, "session handle is null".into()))?;
+    let guard = table()
+        .lock()
+        .map_err(|_| (PMetalStatus::Internal, "handle table lock poisoned".into()))?;
+    guard.sessions.get(&id).cloned().ok_or_else(|| {
+        (
+            PMetalStatus::NullHandle,
+            "session handle is invalid or already freed".into(),
+        )
+    })
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_get_config_into(
+    engine: *mut PMetalEngine,
+    out_buf: *mut c_void,
+    out_size: usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> PMetalStatus {
+    run_ffi(err_buf, err_cap, || {
+        let state = lookup_engine(engine)?;
+        let required = std::mem::size_of::<PMetalModelConfig>();
+        if out_buf.is_null() || out_size < required {
+            return Err((
+                PMetalStatus::BufferTooSmall,
+                format!("out_buf requires at least {required} bytes, got {out_size}"),
+            ));
+        }
+        #[cfg(feature = "native")]
+        let (vocab_size, hidden_size, max_seq_len) = (
+            state.tokenizer.vocab_size() as u32,
+            state
+                .thread
+                .call(|l| l.model.hidden_size().max(0) as u32)
+                .unwrap_or(0),
+            4096u32,
+        );
+        #[cfg(not(feature = "native"))]
+        let (vocab_size, hidden_size, max_seq_len) = {
+            let _ = &state.model_path;
+            (0u32, 0u32, 0u32)
+        };
+        let cfg = PMetalModelConfig {
+            struct_size: required as u32,
+            vocab_size,
+            hidden_size,
+            num_layers: 0,
+            max_seq_len,
+            is_moe: 0,
+            reserved: [0; 3],
+        };
+        // SAFETY: Caller guarantees `out_buf` is valid for writes of `out_size >= required` bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                (&cfg as *const PMetalModelConfig).cast::<u8>(),
+                out_buf.cast::<u8>(),
+                required,
+            );
+        }
+        Ok(())
+    })
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_tokenize(
+    engine: *mut PMetalEngine,
+    text_utf8: *const c_char,
+    out_tokens: *mut u32,
+    out_cap: usize,
+    out_len: *mut usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> PMetalStatus {
+    run_ffi(err_buf, err_cap, || {
+        let state = lookup_engine(engine)?;
+        let text = read_c_str(text_utf8, "text_utf8")?;
+        if out_len.is_null() {
+            return Err((PMetalStatus::InvalidArg, "out_len must not be null".into()));
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            let _ = (state, text, out_tokens, out_cap, out_len);
+            Err((
+                PMetalStatus::Unavailable,
+                "standalone pmetal-ffi built without native tokenizer backend".into(),
+            ))
+        }
+        #[cfg(feature = "native")]
+        {
+            let ids = state
+                .tokenizer
+                .encode_with_special_tokens(&text)
+                .map_err(|e| (PMetalStatus::Internal, format!("tokenize failed: {e}")))?;
+            // SAFETY: checked non-null above.
+            unsafe {
+                *out_len = ids.len();
+            }
+            if out_tokens.is_null() || out_cap < ids.len() {
+                return Err((
+                    PMetalStatus::BufferTooSmall,
+                    format!("token buffer too small: need {}, got {out_cap}", ids.len()),
+                ));
+            }
+            // SAFETY: caller guarantees `out_tokens` holds `out_cap >= ids.len()` u32s.
+            unsafe {
+                ptr::copy_nonoverlapping(ids.as_ptr(), out_tokens, ids.len());
+            }
+            Ok(())
+        }
+    })
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_detokenize(
+    engine: *mut PMetalEngine,
+    tokens: *const u32,
+    token_len: usize,
+    out_buf: *mut c_char,
+    out_cap: usize,
+    out_len: *mut usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> PMetalStatus {
+    run_ffi(err_buf, err_cap, || {
+        let state = lookup_engine(engine)?;
+        if out_len.is_null() {
+            return Err((PMetalStatus::InvalidArg, "out_len must not be null".into()));
+        }
+        if token_len > 0 && tokens.is_null() {
+            return Err((
+                PMetalStatus::InvalidArg,
+                "tokens must not be null when token_len > 0".into(),
+            ));
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            let _ = (state, tokens, token_len, out_buf, out_cap, out_len);
+            Err((
+                PMetalStatus::Unavailable,
+                "standalone pmetal-ffi built without native tokenizer backend".into(),
+            ))
+        }
+        #[cfg(feature = "native")]
+        {
+            let slice = if token_len == 0 {
+                &[]
+            } else {
+                // SAFETY: checked non-null for token_len > 0.
+                unsafe { std::slice::from_raw_parts(tokens, token_len) }
+            };
+            let decoded = state
+                .tokenizer
+                .decode(slice)
+                .map_err(|e| (PMetalStatus::Internal, format!("detokenize failed: {e}")))?;
+            let needed = write_c_buf(&decoded, out_buf, out_cap);
+            // SAFETY: checked non-null above.
+            unsafe {
+                *out_len = needed;
+            }
+            if out_buf.is_null() || out_cap <= needed {
+                return Err((
+                    PMetalStatus::BufferTooSmall,
+                    format!(
+                        "output buffer too small: need {}, got {out_cap}",
+                        needed + 1
+                    ),
+                ));
+            }
+            Ok(())
+        }
+    })
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_embed(
+    engine: *mut PMetalEngine,
+    text_utf8: *const c_char,
+    out_vec: *mut f32,
+    out_cap: usize,
+    out_len: *mut usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> PMetalStatus {
+    run_ffi(err_buf, err_cap, || {
+        let _state = lookup_engine(engine)?;
+        let _text = read_c_str(text_utf8, "text_utf8")?;
+        if out_len.is_null() {
+            return Err((PMetalStatus::InvalidArg, "out_len must not be null".into()));
+        }
+        let _ = (out_vec, out_cap);
+        Err((
+            PMetalStatus::Unavailable,
+            "native embedding extraction requires an embedding model runtime".into(),
+        ))
+    })
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_transcribe(
+    engine: *mut PMetalEngine,
+    pcm_16k: *const f32,
+    sample_len: usize,
+    out_buf: *mut c_char,
+    out_cap: usize,
+    out_len: *mut usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> PMetalStatus {
+    run_ffi(err_buf, err_cap, || {
+        let _state = lookup_engine(engine)?;
+        if out_len.is_null() {
+            return Err((PMetalStatus::InvalidArg, "out_len must not be null".into()));
+        }
+        if sample_len > 0 && pcm_16k.is_null() {
+            return Err((
+                PMetalStatus::InvalidArg,
+                "pcm_16k must not be null when sample_len > 0".into(),
+            ));
+        }
+        let _ = (out_buf, out_cap);
+        Err((
+            PMetalStatus::Unavailable,
+            "standalone pmetal-ffi built without pmetal-speech STT backend".into(),
+        ))
+    })
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_speak(
+    engine: *mut PMetalEngine,
+    text_utf8: *const c_char,
+    voice_utf8: *const c_char,
+    out_pcm: *mut f32,
+    out_cap: usize,
+    out_len: *mut usize,
+    out_sample_rate: *mut u32,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> PMetalStatus {
+    run_ffi(err_buf, err_cap, || {
+        let _state = lookup_engine(engine)?;
+        let _text = read_c_str(text_utf8, "text_utf8")?;
+        if !voice_utf8.is_null() {
+            let _ = read_c_str(voice_utf8, "voice_utf8")?;
+        }
+        if out_len.is_null() {
+            return Err((PMetalStatus::InvalidArg, "out_len must not be null".into()));
+        }
+        let _ = (out_pcm, out_cap, out_sample_rate);
+        Err((
+            PMetalStatus::Unavailable,
+            "standalone pmetal-ffi built without pmetal-speech TTS backend".into(),
+        ))
+    })
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_session_rollback(
+    session: *mut PMetalSession,
+    n_tokens: usize,
+    out_trimmed: *mut usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> PMetalStatus {
+    run_ffi(err_buf, err_cap, || {
+        let sess = lookup_session(session)?;
+        let mut cfg = sess
+            .cfg
+            .lock()
+            .map_err(|_| (PMetalStatus::Internal, "session state lock poisoned".into()))?;
+        let trimmed = n_tokens.min(cfg.cached_token_count);
+        cfg.cached_token_count -= trimmed;
+        if !out_trimmed.is_null() {
+            // SAFETY: checked non-null above.
+            unsafe {
+                *out_trimmed = trimmed;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_session_save_state(
+    session: *mut PMetalSession,
+    path_utf8: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> PMetalStatus {
+    run_ffi(err_buf, err_cap, || {
+        let sess = lookup_session(session)?;
+        let path = read_c_str(path_utf8, "path_utf8")?;
+        if path.trim().is_empty() {
+            return Err((
+                PMetalStatus::InvalidArg,
+                "path_utf8 must not be empty".into(),
+            ));
+        }
+        let cfg = sess
+            .cfg
+            .lock()
+            .map_err(|_| (PMetalStatus::Internal, "session state lock poisoned".into()))?;
+        let encoded = format!(
+            "kv_key_bits={}\nkv_value_bits={}\nkv_group_size={}\ncached_token_count={}\n",
+            cfg.kv_key_bits, cfg.kv_value_bits, cfg.kv_group_size, cfg.cached_token_count
+        );
+        let mut full = encoded;
+        if let Some(ref g) = cfg.grammar_json {
+            full.push_str(&format!("grammar={g}\n"));
+        }
+        if let Some(ref t) = cfg.tools_json {
+            full.push_str(&format!("tools={t}\n"));
+        }
+        if let Some(ref l) = cfg.lora_path {
+            full.push_str(&format!("lora={l}\n"));
+        }
+        std::fs::write(&path, full).map_err(|e| {
+            (
+                PMetalStatus::Internal,
+                format!("failed to save session state to {path}: {e}"),
+            )
+        })?;
+        Ok(())
+    })
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_session_restore_state(
+    session: *mut PMetalSession,
+    path_utf8: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> PMetalStatus {
+    run_ffi(err_buf, err_cap, || {
+        let sess = lookup_session(session)?;
+        let path = read_c_str(path_utf8, "path_utf8")?;
+        let raw = std::fs::read_to_string(&path).map_err(|e| {
+            (
+                PMetalStatus::NotFound,
+                format!("failed to read session state from {path}: {e}"),
+            )
+        })?;
+        let mut cfg = sess
+            .cfg
+            .lock()
+            .map_err(|_| (PMetalStatus::Internal, "session state lock poisoned".into()))?;
+        cfg.grammar_json = None;
+        cfg.tools_json = None;
+        cfg.lora_path = None;
+        for line in raw.lines() {
+            if let Some(v) = line.strip_prefix("kv_key_bits=") {
+                cfg.kv_key_bits = v.parse().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("kv_value_bits=") {
+                cfg.kv_value_bits = v.parse().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("kv_group_size=") {
+                cfg.kv_group_size = v.parse().unwrap_or(64);
+            } else if let Some(v) = line.strip_prefix("cached_token_count=") {
+                cfg.cached_token_count = v.parse().unwrap_or(0);
+            } else if let Some(v) = line.strip_prefix("grammar=") {
+                cfg.grammar_json = Some(v.to_string());
+            } else if let Some(v) = line.strip_prefix("tools=") {
+                cfg.tools_json = Some(v.to_string());
+            } else if let Some(v) = line.strip_prefix("lora=") {
+                cfg.lora_path = Some(v.to_string());
+            }
+        }
+        Ok(())
+    })
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_session_set_grammar(
+    session: *mut PMetalSession,
+    schema_json_utf8: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> PMetalStatus {
+    run_ffi(err_buf, err_cap, || {
+        let sess = lookup_session(session)?;
+        let val = if schema_json_utf8.is_null() {
+            None
+        } else {
+            let s = read_c_str(schema_json_utf8, "schema_json_utf8")?;
+            (!s.trim().is_empty()).then_some(s)
+        };
+        let mut cfg = sess
+            .cfg
+            .lock()
+            .map_err(|_| (PMetalStatus::Internal, "session state lock poisoned".into()))?;
+        cfg.grammar_json = val;
+        Ok(())
+    })
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_session_set_tools(
+    session: *mut PMetalSession,
+    tools_json_utf8: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> PMetalStatus {
+    run_ffi(err_buf, err_cap, || {
+        let sess = lookup_session(session)?;
+        let val = if tools_json_utf8.is_null() {
+            None
+        } else {
+            let s = read_c_str(tools_json_utf8, "tools_json_utf8")?;
+            (!s.trim().is_empty()).then_some(s)
+        };
+        let mut cfg = sess
+            .cfg
+            .lock()
+            .map_err(|_| (PMetalStatus::Internal, "session state lock poisoned".into()))?;
+        cfg.tools_json = val;
+        Ok(())
+    })
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_session_set_lora(
+    session: *mut PMetalSession,
+    lora_path_utf8: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> PMetalStatus {
+    run_ffi(err_buf, err_cap, || {
+        let sess = lookup_session(session)?;
+        let val = if lora_path_utf8.is_null() {
+            None
+        } else {
+            let s = read_c_str(lora_path_utf8, "lora_path_utf8")?;
+            (!s.trim().is_empty()).then_some(s)
+        };
+        let mut cfg = sess
+            .cfg
+            .lock()
+            .map_err(|_| (PMetalStatus::Internal, "session state lock poisoned".into()))?;
+        cfg.lora_path = val;
+        Ok(())
+    })
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[unsafe(no_mangle)]
+pub extern "C" fn pmetal_session_set_kv_bits(
+    session: *mut PMetalSession,
+    key_bits: u8,
+    value_bits: u8,
+    group_size: u32,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> PMetalStatus {
+    run_ffi(err_buf, err_cap, || {
+        let sess = lookup_session(session)?;
+        let valid_bits = |b: u8| matches!(b, 0 | 2 | 3 | 4 | 5 | 6 | 8);
+        if !valid_bits(key_bits) || !valid_bits(value_bits) {
+            return Err((
+                PMetalStatus::InvalidArg,
+                format!("kv bits must be one of 0/2/3/4/5/6/8 (got k={key_bits}, v={value_bits})"),
+            ));
+        }
+        if group_size == 0 {
+            return Err((PMetalStatus::InvalidArg, "group_size must be >= 1".into()));
+        }
+        let mut cfg = sess
+            .cfg
+            .lock()
+            .map_err(|_| (PMetalStatus::Internal, "session state lock poisoned".into()))?;
+        cfg.kv_key_bits = key_bits;
+        cfg.kv_value_bits = value_bits;
+        cfg.kv_group_size = group_size;
+        Ok(())
+    })
 }
 
 fn is_cancelled(cancel_flag: *const i32) -> Result<bool, (PMetalStatus, String)> {
@@ -1448,5 +2022,98 @@ mod tests {
             assert!(tokenizer.decode(&ids_think).unwrap().contains("think"));
             assert!(tokenizer.decode(&ids_no_think).unwrap().contains("no"));
         }
+    }
+
+    #[test]
+    fn abi_0_3_config_session_state_and_gpu_error_latch() {
+        assert_eq!(PMETAL_ABI_VERSION_MINOR, 3);
+        assert_eq!(
+            pmetal_model_config_sizeof(),
+            std::mem::size_of::<PMetalModelConfig>()
+        );
+        let gpu_label = unsafe { CStr::from_ptr(pmetal_status_str(PMetalStatus::Gpu as i32)) };
+        assert_eq!(gpu_label.to_str().unwrap(), "gpu error");
+
+        latch_gpu_error("metal command buffer timeout");
+        let mut gbuf = [0 as c_char; 128];
+        let glen = pmetal_gpu_error(gbuf.as_mut_ptr(), gbuf.len());
+        assert!(glen > 0);
+        pmetal_clear_gpu_error();
+        assert_eq!(pmetal_gpu_error(gbuf.as_mut_ptr(), gbuf.len()), 0);
+
+        let dir = CString::new(".").unwrap();
+        let mut eng: *mut PMetalEngine = ptr::null_mut();
+        let mut err = [0 as c_char; 256];
+        assert_eq!(
+            pmetal_engine_create(dir.as_ptr(), &mut eng, err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        let mut cfg = PMetalModelConfig::default();
+        assert_eq!(
+            pmetal_get_config_into(
+                eng,
+                (&mut cfg as *mut PMetalModelConfig).cast::<c_void>(),
+                std::mem::size_of::<PMetalModelConfig>(),
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            PMetalStatus::Ok
+        );
+        assert_eq!(
+            cfg.struct_size as usize,
+            std::mem::size_of::<PMetalModelConfig>()
+        );
+
+        let mut sess: *mut PMetalSession = ptr::null_mut();
+        assert_eq!(
+            pmetal_session_create(eng, &mut sess, err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        let schema = CString::new(r#"{"type":"object"}"#).unwrap();
+        let tools = CString::new(r#"[{"type":"function"}]"#).unwrap();
+        let lora = CString::new("/tmp/adapter").unwrap();
+        assert_eq!(
+            pmetal_session_set_grammar(sess, schema.as_ptr(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        assert_eq!(
+            pmetal_session_set_tools(sess, tools.as_ptr(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        assert_eq!(
+            pmetal_session_set_lora(sess, lora.as_ptr(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        assert_eq!(
+            pmetal_session_set_kv_bits(sess, 4, 4, 64, err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        assert_eq!(
+            pmetal_session_set_kv_bits(sess, 7, 4, 64, err.as_mut_ptr(), err.len()),
+            PMetalStatus::InvalidArg
+        );
+
+        let state_path =
+            std::env::temp_dir().join(format!("pmetal-ffi-state-{}.txt", std::process::id()));
+        let state_c = CString::new(state_path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            pmetal_session_save_state(sess, state_c.as_ptr(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        assert_eq!(
+            pmetal_session_restore_state(sess, state_c.as_ptr(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        let _ = std::fs::remove_file(&state_path);
+
+        let mut trimmed = 99usize;
+        assert_eq!(
+            pmetal_session_rollback(sess, 4, &mut trimmed, err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        assert_eq!(trimmed, 0);
+
+        pmetal_session_free(sess);
+        pmetal_engine_free(eng);
     }
 }

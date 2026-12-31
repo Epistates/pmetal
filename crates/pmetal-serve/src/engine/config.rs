@@ -545,6 +545,33 @@ impl InferenceEngine {
         self.speculation.lock().ok().and_then(|info| info.clone())
     }
 
+    /// Resolve `--speculate auto` for a local model directory: prefers bundled
+    /// `mtp.*` weights for zero-download acceleration, falling back cleanly to
+    /// zero-config Prompt Lookup Decoding (`max_draft_tokens: 6`).
+    pub fn resolve_auto_speculator(model_dir: &Path) -> SpeculatorSpec {
+        let has_mtp = model_dir
+            .join("config.json")
+            .is_file()
+            .then(|| std::fs::read_to_string(model_dir.join("config.json")).ok())
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .is_some_and(|val| {
+                val.get("num_nextn_predict_layers")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|n| n > 0)
+                    || val.get("mtp").is_some()
+            });
+        if has_mtp {
+            return SpeculatorSpec::QwenMtp {
+                checkpoint: model_dir.to_path_buf(),
+                draft_tokens: 3,
+            };
+        }
+        SpeculatorSpec::PromptLookup {
+            max_draft_tokens: 6,
+        }
+    }
+
     /// Configure the maximum number of dynamically loaded LoRA adapters
     /// held simultaneously in unified memory.
     pub fn set_max_adapters(&self, max_loaded: usize) -> ServeResult<()> {
