@@ -23,6 +23,7 @@ use std::path::Path;
 use crate::expert_layout::{ExpertComponent, ExpertPackKind, ExpertPackLayout, PackedBits};
 use anyhow::{Context, Result, bail};
 
+pub mod archive;
 mod layout;
 pub(crate) use layout::ShardReader;
 mod pack;
@@ -30,9 +31,15 @@ mod quantize;
 pub(crate) mod stream;
 mod util;
 
+pub use archive::{
+    ArchiveEntry, ArchiveFixedHeader, ArchiveManifest, ExpertArchiveReader, ExpertArchiveWriter,
+    PMEX_ENTRY_ALIGNMENT, PMEX_FIXED_HEADER_LEN, PMEX_FLAG_PAGE_ALIGNED_64K, PMEX_FLAG_SHA256,
+    PMEX_MAGIC, PMEX_PAYLOAD_ALIGNMENT, PMEX_VERSION,
+};
 #[allow(unused_imports)]
 use layout::*;
 pub use pack::pack_experts;
+pub use quantize::PackFormat;
 #[allow(unused_imports)]
 use quantize::*;
 #[allow(unused_imports)]

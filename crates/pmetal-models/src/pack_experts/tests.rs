@@ -1028,3 +1028,323 @@ fn detects_minicpmo_llm_fused_gate_up_layout() {
     assert_eq!(layout.describe(), "fused-gate-up");
     assert_eq!(layout.detect_moe_layers(names), vec![0, 3]);
 }
+
+#[test]
+fn test_pack_format_enum_serde_and_display() {
+    let all = [
+        PackFormat::Affine {
+            bits: PackedBits::Two,
+        },
+        PackFormat::Affine {
+            bits: PackedBits::Four,
+        },
+        PackFormat::Affine {
+            bits: PackedBits::Eight,
+        },
+        PackFormat::MxFp4,
+        PackFormat::NvFp4,
+        PackFormat::MxFp8,
+        PackFormat::Int8Row,
+        PackFormat::Int4Row,
+    ];
+    for fmt in all {
+        let json = serde_json::to_string(&fmt).unwrap();
+        let back: PackFormat = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, fmt);
+        let parsed: PackFormat = fmt.to_string().parse().unwrap();
+        assert_eq!(parsed, fmt);
+    }
+    assert_eq!(PackFormat::MxFp4.default_group_size(), Some(32));
+    assert_eq!(PackFormat::NvFp4.default_group_size(), Some(16));
+    assert_eq!(PackFormat::MxFp8.default_group_size(), Some(32));
+    assert_eq!(PackFormat::Int8Row.default_group_size(), None);
+    assert_eq!(PackFormat::Int4Row.default_group_size(), None);
+    assert_eq!(PackFormat::Int8Row.bits_per_elem(), 8);
+    assert_eq!(PackFormat::Int4Row.bits_per_elem(), 4);
+}
+
+#[test]
+fn test_int8_row_and_int4_row_roundtrip() {
+    let (rows, cols) = (4usize, 32usize);
+    let weights: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i as f32 * 0.23).sin()) * 2.0)
+        .collect();
+    let (q8, s8) = encode_int8_row(&weights, rows, cols);
+    let d8 = decode_int8_row(&q8, &s8, rows, cols);
+    let max_err8 = weights
+        .iter()
+        .zip(&d8)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_err8 < 0.02, "int8_row max_err={max_err8}");
+
+    let (q4, s4) = encode_int4_row(&weights, rows, cols);
+    let d4 = decode_int4_row(&q4, &s4, rows, cols);
+    let max_err4 = weights
+        .iter()
+        .zip(&d4)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_err4 < 0.35, "int4_row max_err={max_err4}");
+}
+
+#[test]
+fn test_pack_experts_repacks_u8_mxfp4_nvfp4_and_mxfp8() {
+    use tempfile::TempDir;
+    let (hidden, inter, num_experts) = (64usize, 32usize, 2usize);
+
+    let write_cfg = |dir: &Path, quant_json: serde_json::Value| {
+        let cfg = serde_json::json!({
+            "num_hidden_layers": 1,
+            "hidden_size": hidden,
+            "num_experts": num_experts,
+            "moe_intermediate_size": inter,
+            "quantization": quant_json,
+        });
+        fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+    };
+
+    let make_signed_weights = |rows: usize, cols: usize, seed: f32| -> Vec<f32> {
+        (0..rows * cols)
+            .map(|i| ((i as f32 * 0.37 + seed).sin()) * 2.0)
+            .collect()
+    };
+
+    // 1. MXFP4 (E2M1, gs=32, UE8M0 .scales)
+    {
+        let src = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        write_cfg(
+            src.path(),
+            serde_json::json!({"mode": "mxfp4", "group_size": 32, "bits": 4}),
+        );
+        let mut tensors: HashMap<String, (Vec<usize>, safetensors::Dtype, Vec<u8>)> =
+            HashMap::new();
+        for e in 0..num_experts {
+            for (proj, r, c, seed) in [
+                ("gate_proj", inter, hidden, 0.3),
+                ("up_proj", inter, hidden, 1.1),
+                ("down_proj", hidden, inter, 2.2),
+            ] {
+                let w = make_signed_weights(r, c, seed + e as f32);
+                let (wb, sb) = encode_mxfp4(&w, r, c);
+                let base = format!("model.layers.0.mlp.experts.{e}.{proj}");
+                tensors.insert(
+                    format!("{base}.weight"),
+                    (vec![r, c / 2], safetensors::Dtype::U8, wb),
+                );
+                tensors.insert(
+                    format!("{base}.scales"),
+                    (vec![r, c / 32], safetensors::Dtype::U8, sb),
+                );
+            }
+        }
+        fs::write(
+            src.path().join("model.safetensors"),
+            build_safetensors_bytes(&tensors),
+        )
+        .unwrap();
+        pack_experts(src.path(), out.path(), Some(4)).expect("MXFP4 U8 repack should succeed");
+        let layout = ExpertPackLayout::load(out.path()).unwrap();
+        assert_eq!(layout.bits, PackedBits::Four);
+        assert_eq!(
+            fs::metadata(layout.layer_file_path(out.path(), 0))
+                .unwrap()
+                .len(),
+            (layout.expert_size * num_experts) as u64
+        );
+    }
+
+    // 2. NVFP4 (E2M1, gs=16, E4M3 .weight_scale + F32 .global_scale)
+    {
+        let src = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        write_cfg(
+            src.path(),
+            serde_json::json!({"mode": "nvfp4", "group_size": 16, "bits": 4}),
+        );
+        let mut tensors: HashMap<String, (Vec<usize>, safetensors::Dtype, Vec<u8>)> =
+            HashMap::new();
+        for e in 0..num_experts {
+            for (proj, r, c, seed) in [
+                ("gate_proj", inter, hidden, 0.5),
+                ("up_proj", inter, hidden, 1.5),
+                ("down_proj", hidden, inter, 2.5),
+            ] {
+                let w = make_signed_weights(r, c, seed + e as f32);
+                let (wb, sb, gs) = encode_nvfp4(&w, r, c);
+                let base = format!("model.layers.0.mlp.experts.{e}.{proj}");
+                tensors.insert(
+                    format!("{base}.weight"),
+                    (vec![r, c / 2], safetensors::Dtype::U8, wb),
+                );
+                tensors.insert(
+                    format!("{base}.weight_scale"),
+                    (vec![r, c / 16], safetensors::Dtype::U8, sb),
+                );
+                tensors.insert(
+                    format!("{base}.global_scale"),
+                    (vec![1], safetensors::Dtype::F32, gs.to_le_bytes().to_vec()),
+                );
+            }
+        }
+        fs::write(
+            src.path().join("model.safetensors"),
+            build_safetensors_bytes(&tensors),
+        )
+        .unwrap();
+        pack_experts(src.path(), out.path(), Some(4)).expect("NVFP4 U8 repack should succeed");
+        let layout = ExpertPackLayout::load(out.path()).unwrap();
+        assert_eq!(layout.bits, PackedBits::Four);
+    }
+
+    // 3. MXFP8 (E4M3, gs=32, UE8M0 .weight_scale_inv)
+    {
+        let src = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        write_cfg(
+            src.path(),
+            serde_json::json!({"quant_method": "mxfp8", "group_size": 32}),
+        );
+        let mut tensors: HashMap<String, (Vec<usize>, safetensors::Dtype, Vec<u8>)> =
+            HashMap::new();
+        for e in 0..num_experts {
+            for (proj, r, c, seed) in [
+                ("gate_proj", inter, hidden, 0.7),
+                ("up_proj", inter, hidden, 1.7),
+                ("down_proj", hidden, inter, 2.7),
+            ] {
+                let w = make_signed_weights(r, c, seed + e as f32);
+                let (wb, sb) = encode_mxfp8(&w, r, c);
+                let base = format!("model.layers.0.mlp.experts.{e}.{proj}");
+                tensors.insert(
+                    format!("{base}.weight"),
+                    (vec![r, c], safetensors::Dtype::U8, wb),
+                );
+                tensors.insert(
+                    format!("{base}.weight_scale_inv"),
+                    (vec![r, c / 32], safetensors::Dtype::U8, sb),
+                );
+            }
+        }
+        fs::write(
+            src.path().join("model.safetensors"),
+            build_safetensors_bytes(&tensors),
+        )
+        .unwrap();
+        pack_experts(src.path(), out.path(), Some(8)).expect("MXFP8 U8 repack should succeed");
+        let layout = ExpertPackLayout::load(out.path()).unwrap();
+        assert_eq!(layout.bits, PackedBits::Eight);
+    }
+
+    // 4. Unscaled U8 must fail with a clear diagnostic mentioning sibling scales.
+    {
+        let src = TempDir::new().unwrap();
+        let out = TempDir::new().unwrap();
+        write_cfg(src.path(), serde_json::json!({}));
+        let mut tensors: HashMap<String, (Vec<usize>, safetensors::Dtype, Vec<u8>)> =
+            HashMap::new();
+        for e in 0..num_experts {
+            for (proj, r, c) in [
+                ("gate_proj", inter, hidden),
+                ("up_proj", inter, hidden),
+                ("down_proj", hidden, inter),
+            ] {
+                let base = format!("model.layers.0.mlp.experts.{e}.{proj}");
+                tensors.insert(
+                    format!("{base}.weight"),
+                    (vec![r, c], safetensors::Dtype::U8, vec![1u8; r * c]),
+                );
+            }
+        }
+        fs::write(
+            src.path().join("model.safetensors"),
+            build_safetensors_bytes(&tensors),
+        )
+        .unwrap();
+        let err = pack_experts(src.path(), out.path(), Some(4))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Unscaled U8"),
+            "expected clear unscaled U8 error, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_pmex_archive_roundtrip_alignment_and_tamper_detection() {
+    use tempfile::TempDir;
+    let dir = TempDir::new().unwrap();
+    let archive_path = dir.path().join("experts.pmex");
+
+    let w0: Vec<u8> = (0..300usize).map(|i| (i & 0xff) as u8).collect();
+    let s0: Vec<u8> = (0..64usize).map(|i| ((i * 3) & 0xff) as u8).collect();
+    let b0: Vec<u8> = (0..32usize).map(|i| ((i * 5) & 0xff) as u8).collect();
+    let e1: Vec<u8> = (0..512usize).map(|i| ((i * 11) & 0xff) as u8).collect();
+
+    let mut writer = ExpertArchiveWriter::create(&archive_path, "test-moe").unwrap();
+    writer
+        .add_block(
+            "layer.0.expert.0",
+            0,
+            0,
+            PackFormat::Affine {
+                bits: PackedBits::Four,
+            },
+            &w0,
+            &s0,
+            &b0,
+        )
+        .unwrap();
+    writer
+        .add_entry("layer.1.expert.3", 1, 3, PackFormat::MxFp4, &e1)
+        .unwrap();
+    let header = writer.finish().unwrap();
+
+    assert_eq!(header.version, PMEX_VERSION);
+    assert_eq!(header.entry_alignment, PMEX_ENTRY_ALIGNMENT as u32);
+    assert_eq!(header.payload_alignment, PMEX_PAYLOAD_ALIGNMENT as u32);
+    assert_eq!(header.payload_offset % (PMEX_PAYLOAD_ALIGNMENT as u64), 0);
+
+    let reader = ExpertArchiveReader::open(&archive_path).unwrap();
+    reader.verify().unwrap();
+    assert_eq!(reader.manifest().entries.len(), 2);
+    for entry in &reader.manifest().entries {
+        assert_eq!(entry.offset % (PMEX_ENTRY_ALIGNMENT as u64), 0);
+        if entry.scales_size > 0 {
+            assert_eq!(entry.scales_offset % (PMEX_ENTRY_ALIGNMENT as u64), 0);
+        }
+        if entry.biases_size > 0 {
+            assert_eq!(entry.biases_offset % (PMEX_ENTRY_ALIGNMENT as u64), 0);
+        }
+    }
+
+    let got0 = reader.read_expert(0, 0).unwrap();
+    let entry0 = reader.entry("layer.0.expert.0").unwrap();
+    assert_eq!(&got0[..w0.len()], w0.as_slice());
+    let so = entry0.scales_offset as usize;
+    assert_eq!(&got0[so..so + s0.len()], s0.as_slice());
+    let bo = entry0.biases_offset as usize;
+    assert_eq!(&got0[bo..bo + b0.len()], b0.as_slice());
+
+    let got1 = reader.read_entry("layer.1.expert.3").unwrap();
+    assert_eq!(got1, e1);
+
+    // Tamper 1 byte in payload -> verify() and read_entry() must reject.
+    let mut raw = fs::read(&archive_path).unwrap();
+    let p_off = header.payload_offset as usize;
+    raw[p_off] ^= 0x01;
+    let bad_payload = dir.path().join("bad_payload.pmex");
+    fs::write(&bad_payload, &raw).unwrap();
+    let bad_reader = ExpertArchiveReader::open(&bad_payload).unwrap();
+    assert!(bad_reader.verify().is_err());
+    assert!(bad_reader.read_entry("layer.0.expert.0").is_err());
+
+    // Tamper 1 byte in manifest JSON -> open() must reject immediately.
+    raw[p_off] ^= 0x01;
+    raw[PMEX_FIXED_HEADER_LEN] ^= 0x01;
+    let bad_manifest = dir.path().join("bad_manifest.pmex");
+    fs::write(&bad_manifest, &raw).unwrap();
+    assert!(ExpertArchiveReader::open(&bad_manifest).is_err());
+}

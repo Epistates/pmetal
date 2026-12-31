@@ -49,8 +49,8 @@
 //!
 //! Entries are evicted least-recently-used first once either the entry
 //! count or the byte budget is exceeded. When [`enable_disk_tier`](PrefixCache::enable_disk_tier)
-//! is configured, evicted RAM entries spill to SSD as `.safetensors` + `.json`
-//! sidecars and promote back on subsequent cache hits (even across restarts).
+//! is configured, evicted RAM entries spill to SSD as single-file `.pmkv`
+//! containers and reload or promote back on subsequent cache hits (even across restarts).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -350,6 +350,17 @@ impl PrefixCache {
     /// Whether prefix caching has either RAM or SSD capacity enabled.
     pub fn is_enabled(&self) -> bool {
         self.max_entries > 0 || self.disk.is_some()
+    }
+
+    /// Whether zero-RAM SSD-only mode is active (`max_entries == 0` with a disk tier).
+    pub fn is_zero_ram_mode(&self) -> bool {
+        self.max_entries == 0 && self.disk.is_some()
+    }
+
+    /// Switch to zero-RAM SSD-only mode (`max_entries = 0`), spilling existing
+    /// RAM entries directly to the attached disk tier without promoting on hits.
+    pub fn set_zero_ram_mode(&mut self) {
+        self.set_limits(0, self.max_bytes);
     }
 
     /// Attach an SSD-backed spillover & persistence tier under `dir`.
@@ -1800,7 +1811,7 @@ mod tests {
 
         // Clean up only artifacts matching the cache's filename convention.
         let digest = "a".repeat(64);
-        let artifacts = ["tmp.safetensors", "partial", "safetensors", "json"]
+        let artifacts = ["tmp.pmkv", "tmp.safetensors", "tmp.json", "partial", "pmkv"]
             .map(|ext| dir.path().join(format!("{digest}.{ext}")));
         for path in &artifacts {
             std::fs::write(path, b"junk").unwrap();
@@ -1830,11 +1841,14 @@ mod tests {
         assert_eq!(hit.prefix_len, 31);
         assert_eq!(hit.preserved_marks.len(), 2);
 
-        // Corrupt the safetensors shard of an evicted entry -> lookup evicts it instead of failing.
+        // Corrupt the payload of an evicted `.pmkv` file -> lookup evicts it instead of failing.
         pc.insert(&(100..116).collect::<Vec<_>>(), &make(16)); // evicts prompt to SSD
         for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
-            if entry.path().extension().and_then(|s| s.to_str()) == Some("safetensors") {
-                std::fs::write(entry.path(), b"corrupt safetensors payload").unwrap();
+            if entry.path().extension().and_then(|s| s.to_str()) == Some("pmkv") {
+                let mut bytes = std::fs::read(entry.path()).unwrap();
+                let last = bytes.len() - 1;
+                bytes[last] ^= 0xff;
+                std::fs::write(entry.path(), bytes).unwrap();
             }
         }
         assert_eq!(pc.disk_len(), 1);
@@ -2023,20 +2037,29 @@ mod tests {
             assert_eq!(pc.disk_len(), 2);
         }
 
-        // Sidecars on disk must record monotonically increasing non-zero `last_used` values,
-        // and the richer `p1` shard + sidecar must both be present.
+        // `.pmkv` containers on disk must record monotonically increasing non-zero `last_used`
+        // values in their variable headers, and the richer `p1` container must be present.
         let mut last_used_values = Vec::new();
-        let mut max_shard_bytes = 0usize;
+        let mut max_file_bytes = 0usize;
         for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                let raw = std::fs::read_to_string(&path).unwrap();
-                let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-                let lu = v["last_used"].as_u64().unwrap();
-                assert!(lu > 0, "expected non-zero last_used in {}", path.display());
-                last_used_values.push(lu);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("safetensors") {
-                max_shard_bytes = max_shard_bytes.max(path.metadata().unwrap().len() as usize);
+            if path.extension().and_then(|e| e.to_str()) == Some("pmkv") {
+                let raw = std::fs::read(&path).unwrap();
+                max_file_bytes = max_file_bytes.max(raw.len());
+                let mut fixed = [0u8; crate::pmkv::FIXED_HEADER_LEN];
+                fixed.copy_from_slice(&raw[..crate::pmkv::FIXED_HEADER_LEN]);
+                let hdr = crate::pmkv::FixedHeader::decode(&fixed).unwrap();
+                let meta = crate::pmkv::decode_var_header(
+                    &raw[crate::pmkv::FIXED_HEADER_LEN..hdr.header_len as usize],
+                    hdr.var_crc32c,
+                )
+                .unwrap();
+                assert!(
+                    meta.last_used > 0,
+                    "expected non-zero last_used in {}",
+                    path.display()
+                );
+                last_used_values.push(meta.last_used);
             }
         }
         assert_eq!(last_used_values.len(), 2);
@@ -2045,7 +2068,7 @@ mod tests {
 
         // Reopen with budget for 1 entry -> cold LRU order evicts oldest (`p2`) and preserves newest (`p1`).
         let mut pc = PrefixCache::new(1, 0);
-        pc.enable_disk_tier(dir.path().to_path_buf(), max_shard_bytes)
+        pc.enable_disk_tier(dir.path().to_path_buf(), max_file_bytes)
             .unwrap();
         assert_eq!(pc.disk_len(), 1);
         let mut q1 = (10..24).collect::<Vec<u32>>();
@@ -2341,5 +2364,46 @@ mod tests {
                 hit_b.restored_cache.shared_prefix_id()
             );
         }
+    }
+
+    #[test]
+    fn zero_ram_mode_stores_and_serves_directly_from_ssd_without_ram_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config();
+        let make = |fill: f32, seq_len: usize| {
+            let mut c = KVCache::new(cfg.clone());
+            let k = Array::from_slice(&vec![fill; 4 * seq_len * 64], &[1, 4, seq_len as i32, 64]);
+            let v = Array::from_slice(
+                &vec![fill * 3.0; 4 * seq_len * 64],
+                &[1, 4, seq_len as i32, 64],
+            );
+            c.update_and_fetch(0, &k, &v).unwrap();
+            c.update_and_fetch(1, &k, &v).unwrap();
+            c
+        };
+
+        let mut pc = PrefixCache::new(0, 0);
+        pc.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
+        assert!(pc.is_enabled());
+        assert!(pc.is_zero_ram_mode());
+
+        let prompt: Vec<u32> = (1..=16).collect();
+        pc.insert(&prompt, &make(4.5, 16));
+        assert_eq!(pc.len(), 0);
+        assert_eq!(pc.bytes(), 0);
+        assert_eq!(pc.disk_len(), 1);
+
+        let mut query = prompt.clone();
+        query.push(999);
+        let hit = pc
+            .find_longest_prefix(&query, &cfg)
+            .unwrap()
+            .expect("zero-RAM SSD hit");
+        assert_eq!(hit.prefix_len, 16);
+        assert_eq!(pc.len(), 0, "lookup must not promote into RAM");
+        assert_eq!(pc.bytes(), 0);
+        let (k0, v0) = hit.restored_cache.get(0).unwrap();
+        assert_eq!(crate::test_utils::to_f32_vec_eval(&k0)[0], 4.5);
+        assert_eq!(crate::test_utils::to_f32_vec_eval(&v0)[0], 13.5);
     }
 }

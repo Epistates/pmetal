@@ -9,22 +9,25 @@
 //! matmuls and decode its gather kernel, with no kernel of our own.
 //!
 //! ```text
-//! route (GPU) ──► unique experts ──► pread into slab ──► gather_qmm over the slab ──► combine
-//!                                    (SSD, GPU idle)      (GPU, SSD idle)
+//! route (GPU) ──► hit/miss split ──┬──► submit missing preads (NVMe pool, async)
+//!                                  └──► shared_expert + resident hits (GPU, async_eval)
+//!                                          └──► wait misses ──► combine in exact k order
 //! ```
 //!
-//! The order is serial on purpose. SSD DMA and GPU compute share the memory
-//! controller on Apple Silicon: reading ahead while the GPU computes makes the
-//! GPU's work slower by about what the read saved, and a guess at the next
-//! layer's experts is wrong often enough to read what nobody uses. What is
-//! read twice is served by the OS page cache, which is also why no cache of
-//! the experts' own is kept (see [`crate::expert_io`]).
+//! Hot experts live in a bounded host-RAM cache ([`ExpertCache`]) using a
+//! 2-segment intrusive SLRU (probationary + protected) with 16-sample TinyLFU
+//! eviction, periodic `65_536`-op right-shift decay, prefill frequency seeding,
+//! 4× MTP frequency weighting, active-layer pinning, optional per-size-class
+//! slabs, and macOS `host_statistics64`-driven initial dynamic budget sizing.
+//! Random-access decode FDs disable read-ahead (`F_RDAHEAD=0`) while leaving
+//! `F_NOCACHE=0` so clean reclaimable UBC pages act as a free L2 victim cache
+//! (see [`crate::expert_io`]).
 //!
-//! The slab is memory MLX reads in place ([`Array::from_external`]): the bytes
-//! `pread` leaves in it are the bytes the kernel sees, with no copy between.
-//! It returns to its pool when the last array over it is gone, which is when
-//! the GPU has finished with it, so a layer's slab is never overwritten while
-//! the previous layer's work still reads it.
+//! Both slabs and page-aligned cache arena slots are wrapped directly without
+//! CPU copies via [`Array::from_external`] (`ArenaSlotView` / `MultiArenaSlotView`).
+//! Each backing `Arc` keeps its allocation live until every Metal array over it
+//! has finished executing, while deferred miss inserts wait in a bounded queue
+//! until exclusive arena ownership returns.
 
 use std::alloc::{Layout, dealloc};
 use std::collections::HashMap;
@@ -73,8 +76,142 @@ pub const SLAB_BYTES_ENV_VAR: &str = "PMETAL_EXPERT_SLAB_BYTES";
 /// Environment variable that sets the in-memory expert cache budget, in MiB.
 pub const EXPERT_CACHE_MB_ENV_VAR: &str = "PMETAL_EXPERT_CACHE_MB";
 
-/// Environment variable that selects the expert cache eviction policy (`lfu` or `lru`).
+/// Environment variable that selects the expert cache eviction policy (`slru`, `lfu`, or `lru`).
 pub const EXPERT_CACHE_POLICY_ENV_VAR: &str = "PMETAL_EXPERT_CACHE_POLICY";
+
+/// Decay interval (in cache access ops) for TinyLFU right-shift frequency aging.
+pub(crate) const LFU_DECAY_INTERVAL: u64 = 65_536;
+/// Number of probationary/protected tail candidates inspected by TinyLFU eviction.
+pub(crate) const LFU_SAMPLE_WINDOW: usize = 16;
+/// Bound on deferred inserts queued while zero-copy `Array::from_external` views are live.
+const PENDING_INSERT_CAP: usize = 64;
+/// Default reserve headroom for large unified-memory Macs (`>= 48 GiB`).
+const DEFAULT_HOST_RESERVE_BYTES: u64 = 20 << 30;
+/// Threshold where SLRU expands its probationary floor to `min(7.5 GiB, budget / 3)`.
+const SLRU_LARGE_BUDGET_BYTES: usize = 30 << 30;
+const SLRU_LARGE_PROB_FLOOR_BYTES: usize = 7_500_000_000;
+
+/// Compute the SLRU protected-segment target byte budget.
+///
+/// Uses a 75% protected / 25% probationary split below 30 GiB, and expands the
+/// probationary floor to `max(25%, min(7.5 GiB, budget / 3))` at `>= 30 GiB`
+/// (matching Inferrax's scan-resistant reserve).
+pub(crate) fn slru_protected_target_bytes(budget_bytes: usize) -> usize {
+    if budget_bytes >= SLRU_LARGE_BUDGET_BYTES {
+        let prob_floor = (budget_bytes / 4).max(SLRU_LARGE_PROB_FLOOR_BYTES.min(budget_bytes / 3));
+        budget_bytes.saturating_sub(prob_floor)
+    } else {
+        budget_bytes - budget_bytes / 4
+    }
+}
+
+/// Query live reclaimable memory bytes on macOS via Mach `host_statistics64(HOST_VM_INFO64)`.
+///
+/// Combines `free + inactive + purgeable` pages, capped by `total - (wire +
+/// (internal - purgeable) + compressor)` and `os_proc_available_memory()` (when
+/// non-zero), so sizing responds to real memory pressure from other apps.
+/// Falls back to half of reported physical RAM on non-macOS platforms.
+pub fn available_memory_bytes() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        #[allow(unsafe_code)]
+        unsafe extern "C" {
+            fn mach_host_self() -> u32;
+            fn host_page_size(host: u32, out_page_size: *mut usize) -> i32;
+            fn host_statistics64(
+                host: u32,
+                flavor: i32,
+                host_info_out: *mut u32,
+                host_info_out_cnt: *mut u32,
+            ) -> i32;
+            fn os_proc_available_memory() -> usize;
+        }
+        const HOST_VM_INFO64: i32 = 4;
+        const HOST_VM_INFO64_COUNT: u32 = 104;
+        // `vm_statistics64` u32 indices from Darwin `<mach/vm_statistics.h>`:
+        // free=0, inactive=2, wire=3, purgeable=22, compressor=32, internal=35.
+        let mut info = [0u32; HOST_VM_INFO64_COUNT as usize];
+        let mut count = HOST_VM_INFO64_COUNT;
+        let mut page_size: usize = 0;
+        // SAFETY: `info` and `page_size` are valid stack outputs sized for HOST_VM_INFO64.
+        #[allow(unsafe_code)]
+        let (kr_ps, kr_vm) = unsafe {
+            let host = mach_host_self();
+            (
+                host_page_size(host, &mut page_size),
+                host_statistics64(host, HOST_VM_INFO64, info.as_mut_ptr(), &mut count),
+            )
+        };
+        if kr_ps == 0 && kr_vm == 0 && page_size > 0 && count >= 36 {
+            let ps = page_size as u64;
+            let free = u64::from(info[0]);
+            let inactive = u64::from(info[2]);
+            let wire = u64::from(info[3]);
+            let purgeable = u64::from(info[22]);
+            let compressor = u64::from(info[32]);
+            let internal = u64::from(info[35]);
+            let reclaimable = free
+                .saturating_add(inactive)
+                .saturating_add(purgeable)
+                .saturating_mul(ps);
+            let total = pmetal_runtime::memory::get_system_memory().unwrap_or(0);
+            let non_reclaimable = wire
+                .saturating_add(internal.saturating_sub(purgeable))
+                .saturating_add(compressor)
+                .saturating_mul(ps);
+            let avail = if total > 0 {
+                reclaimable.min(total.saturating_sub(non_reclaimable))
+            } else {
+                reclaimable
+            };
+            // SAFETY: `os_proc_available_memory` takes no arguments and returns remaining budget.
+            #[allow(unsafe_code)]
+            let jetsam = unsafe { os_proc_available_memory() } as u64;
+            return if jetsam > 0 { avail.min(jetsam) } else { avail };
+        }
+        // SAFETY: `os_proc_available_memory` takes no arguments.
+        #[allow(unsafe_code)]
+        let avail = unsafe { os_proc_available_memory() } as u64;
+        if avail > 0 {
+            return avail;
+        }
+    }
+    pmetal_runtime::memory::get_system_memory()
+        .map(|total| total / 2)
+        .unwrap_or(0)
+}
+
+/// Pure budget calculation helper for [`recommended_expert_budget_bytes`].
+fn recommended_expert_budget_from_avail(
+    avail_bytes: u64,
+    total_ram_bytes: u64,
+    total_expert_bytes: u64,
+    reserve_bytes: u64,
+) -> u64 {
+    if total_expert_bytes == 0 || avail_bytes == 0 {
+        return 0;
+    }
+    let effective_reserve = if reserve_bytes > 0 {
+        reserve_bytes
+    } else if total_ram_bytes >= (48 << 30) {
+        DEFAULT_HOST_RESERVE_BYTES
+    } else {
+        total_ram_bytes / 3
+    };
+    let raw = avail_bytes
+        .saturating_sub(effective_reserve)
+        .min(total_expert_bytes);
+    raw & !((PAGE as u64) - 1)
+}
+
+/// Compute a 0-swap initial MoE expert cache budget from live `host_statistics64`
+/// reclaimable memory minus `reserve_bytes` (defaults to `>= 20 GiB` on `>= 48 GiB`
+/// machines and `total_ram / 3` on smaller systems when `reserve_bytes == 0`).
+pub fn recommended_expert_budget_bytes(total_expert_bytes: u64, reserve_bytes: u64) -> u64 {
+    let avail = available_memory_bytes();
+    let total = pmetal_runtime::memory::get_system_memory().unwrap_or(0);
+    recommended_expert_budget_from_avail(avail, total, total_expert_bytes, reserve_bytes)
+}
 
 /// Environment variable that enables `mlock` memory pinning for the expert cache (`1` / `true`).
 pub const EXPERT_CACHE_PIN_ENV_VAR: &str = "PMETAL_EXPERT_CACHE_PIN";
@@ -126,9 +263,12 @@ fn current_prefetch_override() -> Option<ExpertPrefetchMode> {
 pub enum ExpertCachePolicy {
     /// Least Recently Used eviction.
     Lru,
-    /// Bounded Least Frequently Used eviction with recency tie-breaking (default).
-    #[default]
+    /// Bounded Least Frequently Used eviction with recency tie-breaking.
     Lfu,
+    /// Two-segment intrusive SLRU (probationary/protected) with 16-sample TinyLFU
+    /// eviction, `65_536`-op right-shift decay, prefill seeding, and 4× MTP boost (default).
+    #[default]
+    Slru,
 }
 
 impl std::fmt::Display for ExpertCachePolicy {
@@ -136,6 +276,7 @@ impl std::fmt::Display for ExpertCachePolicy {
         f.write_str(match self {
             Self::Lru => "lru",
             Self::Lfu => "lfu",
+            Self::Slru => "slru",
         })
     }
 }
@@ -145,10 +286,11 @@ impl std::str::FromStr for ExpertCachePolicy {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "slru" => Ok(Self::Slru),
             "lfu" => Ok(Self::Lfu),
             "lru" => Ok(Self::Lru),
             other => Err(format!(
-                "unknown expert cache policy '{other}': expected 'lfu' or 'lru'"
+                "unknown expert cache policy '{other}': expected 'slru', 'lfu', or 'lru'"
             )),
         }
     }
@@ -161,7 +303,7 @@ pub struct ExpertOffloadOptions {
     pub slab_bytes: usize,
     /// In-memory expert cache capacity in bytes (`0` disables the RAM cache).
     pub cache_bytes: usize,
-    /// Eviction policy for the in-memory expert cache (`lfu` by default).
+    /// Eviction policy for the in-memory expert cache (`slru` by default).
     pub policy: ExpertCachePolicy,
     /// Pin the expert cache arena in physical RAM via `mlock` to prevent macOS swap eviction.
     pub pin_memory: bool,
@@ -400,9 +542,156 @@ struct CacheNode {
     prev: Option<usize>,
     next: Option<usize>,
     freq: u32,
+    /// SLRU segment (`0` = probationary, `1` = protected).
+    segment: u8,
+    /// Exact element payload size in bytes (used for SLRU byte accounting and size classes).
+    elem_bytes: usize,
+    /// Chunk and slot coordinates inside [`SizeClassPool`] when multi-class mode is enabled.
+    class_chunk: usize,
+    class_slot: usize,
 }
 
 const MAX_LFU_FREQ: u32 = 1024;
+
+/// A single contiguous arena chunk serving one fixed `elem_bytes` size class.
+struct BucketChunk {
+    arena: Arc<RawArena>,
+    capacity_slots: usize,
+    next_slot: usize,
+    free_slots: Vec<usize>,
+}
+
+/// Bucket of chunks holding records of a single `elem_bytes` size class.
+struct SizeClassBucket {
+    slot_stride: usize,
+    chunks: Vec<BucketChunk>,
+}
+
+/// Segregated size-class slab pool so mixed-bit backbone records and MXFP4 MTP
+/// records never fragment a single shared arena stride.
+struct SizeClassPool {
+    pin_memory: bool,
+    buckets: HashMap<usize, SizeClassBucket>,
+}
+
+impl SizeClassPool {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn new(pin_memory: bool) -> Self {
+        Self {
+            pin_memory,
+            buckets: HashMap::new(),
+        }
+    }
+
+    fn slot_stride_for(elem_bytes: usize) -> usize {
+        if elem_bytes >= PAGE / 2 {
+            elem_bytes.next_multiple_of(PAGE)
+        } else {
+            elem_bytes.max(1)
+        }
+    }
+
+    fn chunk_capacity_for(slot_stride: usize) -> usize {
+        if slot_stride >= PAGE {
+            ((64 << 20) / slot_stride).clamp(1, 64)
+        } else {
+            16
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn allocate(&mut self, elem_bytes: usize, src: &[u8]) -> Option<(usize, usize)> {
+        let slot_stride = Self::slot_stride_for(elem_bytes);
+        let bucket = self
+            .buckets
+            .entry(elem_bytes)
+            .or_insert_with(|| SizeClassBucket {
+                slot_stride,
+                chunks: Vec::new(),
+            });
+        for (chunk_idx, chunk) in bucket.chunks.iter_mut().enumerate() {
+            let Some(arena) = Arc::get_mut(&mut chunk.arena) else {
+                continue;
+            };
+            if let Some(slot_idx) = chunk.free_slots.pop() {
+                arena
+                    .slot_slice_mut(slot_idx, elem_bytes)
+                    .copy_from_slice(src);
+                return Some((chunk_idx, slot_idx));
+            }
+            if chunk.next_slot < chunk.capacity_slots {
+                let slot_idx = chunk.next_slot;
+                chunk.next_slot += 1;
+                arena
+                    .slot_slice_mut(slot_idx, elem_bytes)
+                    .copy_from_slice(src);
+                return Some((chunk_idx, slot_idx));
+            }
+        }
+        let capacity_slots = Self::chunk_capacity_for(bucket.slot_stride);
+        let alloc_bytes = capacity_slots.checked_mul(bucket.slot_stride)?;
+        let mut arena = RawArena::allocate(alloc_bytes, bucket.slot_stride, self.pin_memory)?;
+        arena.slot_slice_mut(0, elem_bytes).copy_from_slice(src);
+        let chunk_idx = bucket.chunks.len();
+        bucket.chunks.push(BucketChunk {
+            arena: Arc::new(arena),
+            capacity_slots,
+            next_slot: 1,
+            free_slots: Vec::new(),
+        });
+        Some((chunk_idx, 0))
+    }
+
+    fn free(&mut self, elem_bytes: usize, chunk_idx: usize, slot_idx: usize) {
+        if let Some(bucket) = self.buckets.get_mut(&elem_bytes)
+            && let Some(chunk) = bucket.chunks.get_mut(chunk_idx)
+        {
+            chunk.free_slots.push(slot_idx);
+        }
+    }
+
+    fn slot_slice(&self, elem_bytes: usize, chunk_idx: usize, slot_idx: usize) -> Option<&[u8]> {
+        let bucket = self.buckets.get(&elem_bytes)?;
+        let chunk = bucket.chunks.get(chunk_idx)?;
+        Some(chunk.arena.slot_slice(slot_idx, elem_bytes))
+    }
+
+    fn external_view(
+        &self,
+        elem_bytes: usize,
+        chunk_idx: usize,
+        slot_idx: usize,
+    ) -> Option<ArenaSlotView> {
+        let bucket = self.buckets.get(&elem_bytes)?;
+        let chunk = bucket.chunks.get(chunk_idx)?;
+        if !chunk.arena.slot_stride.is_multiple_of(PAGE) {
+            return None;
+        }
+        Some(ArenaSlotView {
+            arena: Arc::clone(&chunk.arena),
+            slot_idx,
+            expert_size: elem_bytes,
+        })
+    }
+
+    fn pinned_bytes(&self) -> u64 {
+        self.buckets
+            .values()
+            .flat_map(|b| b.chunks.iter())
+            .map(|c| c.arena.pinned_bytes as u64)
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn bucket_count(&self) -> usize {
+        self.buckets.len()
+    }
+
+    #[cfg(test)]
+    fn slot_stride(&self, elem_bytes: usize) -> Option<usize> {
+        self.buckets.get(&elem_bytes).map(|b| b.slot_stride)
+    }
+}
 
 /// Page-aligned contiguous arena for cached experts, optionally `mlock`-pinned.
 ///
@@ -556,12 +845,81 @@ struct ArenaSlotView {
     expert_size: usize,
 }
 
-/// Backing storage for expert views: either a freshly filled `Slab` or a
-/// zero-copy page-aligned slot inside the resident `ExpertCache` arena.
+/// Shared ownership token for one or more cached slots inside [`RawArena`],
+/// wrapping page-aligned slots directly via `Array::from_external` without
+/// copying through a CPU staging slab.
+struct MultiArenaSlotView {
+    arena: Arc<RawArena>,
+    slot_indices: Vec<usize>,
+    expert_size: usize,
+}
+
+impl MultiArenaSlotView {
+    fn external(&self, dtype: Dtype, itemsize: usize) -> Array {
+        debug_assert!(!self.slot_indices.is_empty());
+        let count = self.slot_indices.len();
+        let elems_per_slot = (self.expert_size / itemsize) as i32;
+        if count == 1 {
+            let offset = self.slot_indices[0] * self.arena.slot_stride;
+            // SAFETY: `offset` is page-aligned (`slot_stride % PAGE == 0`),
+            // `expert_size` bytes remain valid for the lifetime of `self.arena`,
+            // and `Array::from_external` retains an `Arc<RawArena>` clone.
+            #[allow(unsafe_code)]
+            return unsafe {
+                Array::from_external(
+                    self.arena.ptr.as_ptr().add(offset),
+                    &[elems_per_slot],
+                    dtype,
+                    Arc::clone(&self.arena),
+                )
+            };
+        }
+        let contiguous = self.arena.slot_stride == self.expert_size
+            && self.slot_indices.windows(2).all(|w| w[1] == w[0] + 1);
+        if contiguous {
+            let offset = self.slot_indices[0] * self.arena.slot_stride;
+            // SAFETY: all `count` slots are contiguous, page-aligned, and live
+            // for the lifetime of the cloned `Arc<RawArena>`.
+            #[allow(unsafe_code)]
+            return unsafe {
+                Array::from_external(
+                    self.arena.ptr.as_ptr().add(offset),
+                    &[(count as i32) * elems_per_slot],
+                    dtype,
+                    Arc::clone(&self.arena),
+                )
+            };
+        }
+        let views: Vec<Array> = self
+            .slot_indices
+            .iter()
+            .map(|&slot_idx| {
+                let offset = slot_idx * self.arena.slot_stride;
+                // SAFETY: `offset` is page-aligned (`slot_stride % PAGE == 0`) and
+                // `expert_size` bytes remain live via the cloned `Arc<RawArena>`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    Array::from_external(
+                        self.arena.ptr.as_ptr().add(offset),
+                        &[1, elems_per_slot],
+                        dtype,
+                        Arc::clone(&self.arena),
+                    )
+                }
+            })
+            .collect();
+        let refs: Vec<&Array> = views.iter().collect();
+        ops::concatenate_axis(&refs, 0).reshape(&[(count as i32) * elems_per_slot])
+    }
+}
+
+/// Backing storage for expert views: either a freshly filled `Slab` or one or
+/// more zero-copy page-aligned slots inside the resident `ExpertCache` arena.
 #[derive(Clone, Copy)]
 enum ExpertBacking<'a> {
     Slab(&'a Arc<Slab>),
     Arena(&'a ArenaSlotView),
+    MultiArena(&'a MultiArenaSlotView),
 }
 
 impl<'a> ExpertBacking<'a> {
@@ -573,6 +931,7 @@ impl<'a> ExpertBacking<'a> {
         match self {
             Self::Slab(slab) => external(slab, dtype, itemsize),
             Self::Arena(view) => view.external(dtype, itemsize),
+            Self::MultiArena(view) => view.external(dtype, itemsize),
         }
     }
 }
@@ -595,7 +954,9 @@ impl ArenaSlotView {
     }
 }
 
-/// Contiguous-arena O(1) cache of hot packed expert records supporting LRU and bounded LFU.
+/// Contiguous-arena O(1) cache of hot packed expert records supporting
+/// 2-segment SLRU + 16-sample TinyLFU (default), LRU, and bounded LFU, plus
+/// optional multi-class slab buckets for mixed-bit backbone / MXFP4 MTP experts.
 struct ExpertCache {
     expert_size: usize,
     capacity_slots: usize,
@@ -611,8 +972,47 @@ struct ExpertCache {
     // LFU frequency buckets: freq -> (head_mru, tail_lru)
     freq_lists: HashMap<u32, (usize, usize)>,
     min_freq: u32,
+    // 2-segment intrusive SLRU: [0] = probationary, [1] = protected.
+    slru_heads: [Option<usize>; 2],
+    slru_tails: [Option<usize>; 2],
+    slru_bytes: [usize; 2],
+    // TinyLFU history table with periodic right-shift decay every `LFU_DECAY_INTERVAL` ops.
+    freq_history: HashMap<(usize, usize), u16>,
+    freq_ops: u64,
+    // MTP layers receive a 4× frequency boost so draft experts stay resident.
+    mtp_layers: std::collections::HashSet<usize>,
+    // Active layer temporarily pinned during GPU-SSD overlap.
+    pinned_layer: Option<usize>,
+    // Deferred inserts queued while zero-copy Metal views hold `Arc<RawArena>`.
+    pending_inserts: Vec<((usize, usize), Vec<u8>)>,
+    // Optional segregated size-class slab pool for mixed-bit records.
+    size_classes: Option<SizeClassPool>,
+    multi_class_budget_bytes: usize,
+    used_bytes: usize,
+    class_bytes: HashMap<usize, usize>,
     // LES 2.0 hot decode-expert pins (capped at 25% of capacity).
     pinned: std::collections::HashSet<(usize, usize)>,
+}
+
+/// RAII guard releasing [`ExpertCache::set_pinned_layer`] on drop without
+/// holding the cache mutex across NVMe I/O or GPU dispatch.
+struct LayerPinGuard<'a> {
+    cache: &'a Mutex<ExpertCache>,
+}
+
+impl<'a> LayerPinGuard<'a> {
+    fn from_pinned(cache: &'a Mutex<ExpertCache>) -> Self {
+        Self { cache }
+    }
+}
+
+impl Drop for LayerPinGuard<'_> {
+    fn drop(&mut self) {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_pinned_layer(None);
+    }
 }
 
 impl std::fmt::Debug for ExpertCache {
@@ -623,7 +1023,10 @@ impl std::fmt::Debug for ExpertCache {
             .field("capacity_slots", &self.capacity_slots)
             .field("max_active_slots", &self.max_active_slots)
             .field("entries", &self.map.len())
-            .field("pinned_bytes", &self.arena.pinned_bytes)
+            .field("pending_inserts", &self.pending_inserts.len())
+            .field("pinned_layer", &self.pinned_layer)
+            .field("multi_class", &self.size_classes.is_some())
+            .field("pinned_bytes", &self.pinned_bytes())
             .finish()
     }
 }
@@ -665,8 +1068,150 @@ impl ExpertCache {
             tail: None,
             freq_lists: HashMap::new(),
             min_freq: 1,
+            slru_heads: [None, None],
+            slru_tails: [None, None],
+            slru_bytes: [0, 0],
+            freq_history: HashMap::new(),
+            freq_ops: 0,
+            mtp_layers: std::collections::HashSet::new(),
+            pinned_layer: None,
+            pending_inserts: Vec::new(),
+            size_classes: None,
+            multi_class_budget_bytes: cache_bytes,
+            used_bytes: 0,
+            class_bytes: HashMap::new(),
             pinned: std::collections::HashSet::new(),
         })
+    }
+
+    /// Create a multi-size-class cache backed by segregated [`SizeClassPool`]
+    /// buckets so mixed-bit backbone experts and MXFP4 MTP experts share a
+    /// global byte budget without cross-class stride fragmentation.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn new_multi_class(
+        cache_bytes: usize,
+        policy: ExpertCachePolicy,
+        pin_memory: bool,
+    ) -> Option<Self> {
+        if cache_bytes == 0 {
+            return None;
+        }
+        let dummy = RawArena::allocate(PAGE, PAGE, false)?;
+        Some(Self {
+            expert_size: 0,
+            capacity_slots: 0,
+            max_active_slots: usize::MAX,
+            policy,
+            arena: Arc::new(dummy),
+            nodes: Vec::new(),
+            free_slots: Vec::new(),
+            map: HashMap::new(),
+            head: None,
+            tail: None,
+            freq_lists: HashMap::new(),
+            min_freq: 1,
+            slru_heads: [None, None],
+            slru_tails: [None, None],
+            slru_bytes: [0, 0],
+            freq_history: HashMap::new(),
+            freq_ops: 0,
+            mtp_layers: std::collections::HashSet::new(),
+            pinned_layer: None,
+            pending_inserts: Vec::new(),
+            size_classes: Some(SizeClassPool::new(pin_memory)),
+            multi_class_budget_bytes: cache_bytes,
+            used_bytes: 0,
+            class_bytes: HashMap::new(),
+            pinned: std::collections::HashSet::new(),
+        })
+    }
+
+    fn set_mtp_layers(&mut self, layers: &[usize]) {
+        self.mtp_layers.clear();
+        self.mtp_layers.extend(layers.iter().copied());
+    }
+
+    fn layer_freq_weight(&self, layer: usize) -> u16 {
+        if self.mtp_layers.contains(&layer) {
+            4
+        } else {
+            1
+        }
+    }
+
+    fn set_pinned_layer(&mut self, layer: Option<usize>) {
+        self.pinned_layer = layer;
+    }
+
+    fn is_protected_from_eviction(&self, key: &(usize, usize)) -> bool {
+        self.pinned.contains(key) || self.pinned_layer == Some(key.0)
+    }
+
+    fn protected_target_bytes(&self) -> usize {
+        if self.size_classes.is_some() {
+            return slru_protected_target_bytes(self.multi_class_budget_bytes);
+        }
+        let active_budget = self.max_active_slots.saturating_mul(self.expert_size);
+        let raw = slru_protected_target_bytes(active_budget);
+        if self.max_active_slots >= 2 {
+            raw.clamp(self.expert_size, active_budget - self.expert_size)
+        } else {
+            0
+        }
+    }
+
+    fn decay_frequencies(&mut self) {
+        for v in self.freq_history.values_mut() {
+            *v >>= 1;
+        }
+        self.freq_history.retain(|_, v| *v > 0);
+        for node in &mut self.nodes {
+            node.freq >>= 1;
+        }
+    }
+
+    fn bump_freq_key(&mut self, key: (usize, usize), delta: u16) -> u32 {
+        self.freq_ops = self.freq_ops.wrapping_add(1);
+        if self.freq_ops.is_multiple_of(LFU_DECAY_INTERVAL) {
+            self.decay_frequencies();
+        }
+        let entry = self.freq_history.entry(key).or_insert(0);
+        *entry = entry.saturating_add(delta);
+        u32::from(*entry)
+    }
+
+    /// Seed TinyLFU frequency counts from prefill token routing so decode
+    /// knows Zipf hotness starting at token 0.
+    fn record_prefill_freq(&mut self, layer: usize, experts: &[usize]) {
+        if experts.is_empty() {
+            return;
+        }
+        let w = self.layer_freq_weight(layer);
+        for &expert in experts {
+            let key = (layer, expert);
+            let next = self.bump_freq_key(key, w);
+            if let Some(&idx) = self.map.get(&key) {
+                match self.policy {
+                    ExpertCachePolicy::Lfu => {
+                        let old_freq = self.nodes[idx].freq;
+                        let clamped = next.clamp(1, MAX_LFU_FREQ);
+                        if clamped != old_freq {
+                            self.detach_from_bucket(idx, old_freq);
+                            self.nodes[idx].freq = clamped;
+                            self.attach_head_to_bucket(idx, clamped);
+                            if old_freq == self.min_freq && !self.freq_lists.contains_key(&old_freq)
+                            {
+                                self.min_freq =
+                                    self.freq_lists.keys().copied().min().unwrap_or(clamped);
+                            }
+                        }
+                    }
+                    ExpertCachePolicy::Lru | ExpertCachePolicy::Slru => {
+                        self.nodes[idx].freq = next;
+                    }
+                }
+            }
+        }
     }
 
     fn set_pinned(&mut self, keys: &[(usize, usize)]) {
@@ -682,17 +1227,61 @@ impl ExpertCache {
         self.pinned.contains(key)
     }
 
+    #[cfg(test)]
+    fn pending_len(&self) -> usize {
+        self.pending_inserts.len()
+    }
+
+    fn flush_pending(&mut self) {
+        if self.size_classes.is_some()
+            || self.pending_inserts.is_empty()
+            || Arc::get_mut(&mut self.arena).is_none()
+        {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_inserts);
+        for ((layer, expert), data) in pending {
+            self.insert_direct(layer, expert, &data);
+        }
+    }
+
     fn contains(&self, layer: usize, expert: usize) -> bool {
         self.map.contains_key(&(layer, expert))
     }
 
-    fn evict_one(&mut self) -> Option<usize> {
+    fn pick_slru_candidate(&self, seg: usize, prefer_bytes: Option<usize>) -> Option<usize> {
+        let mut cur = self.slru_tails[seg];
+        let mut best: Option<(usize, u32)> = None;
+        let mut sampled = 0usize;
+        while let Some(idx) = cur {
+            let node = self.nodes[idx];
+            cur = node.prev;
+            if self.is_protected_from_eviction(&node.key) {
+                continue;
+            }
+            if let Some(want) = prefer_bytes
+                && node.elem_bytes != want
+            {
+                continue;
+            }
+            if best.is_none_or(|(_, bf)| node.freq < bf) {
+                best = Some((idx, node.freq));
+            }
+            sampled += 1;
+            if sampled >= LFU_SAMPLE_WINDOW || node.freq == 0 {
+                break;
+            }
+        }
+        best.map(|(idx, _)| idx)
+    }
+
+    fn evict_one_for_bytes(&mut self, prefer_bytes: Option<usize>) -> Option<usize> {
         let victim = match self.policy {
             ExpertCachePolicy::Lru => {
                 let mut cur = self.tail;
                 let mut picked = None;
                 while let Some(idx) = cur {
-                    if !self.pinned.contains(&self.nodes[idx].key) {
+                    if !self.is_protected_from_eviction(&self.nodes[idx].key) {
                         picked = Some(idx);
                         break;
                     }
@@ -710,7 +1299,7 @@ impl ExpertCache {
                     if let Some(&(_, tail)) = self.freq_lists.get(&freq) {
                         let mut cur = Some(tail);
                         while let Some(idx) = cur {
-                            if !self.pinned.contains(&self.nodes[idx].key) {
+                            if !self.is_protected_from_eviction(&self.nodes[idx].key) {
                                 picked = Some(idx);
                                 break 'outer;
                             }
@@ -731,10 +1320,42 @@ impl ExpertCache {
                 }
                 v
             }
+            ExpertCachePolicy::Slru => {
+                let picked = self
+                    .pick_slru_candidate(0, prefer_bytes)
+                    .or_else(|| self.pick_slru_candidate(1, prefer_bytes))
+                    .or_else(|| {
+                        if prefer_bytes.is_some() {
+                            self.pick_slru_candidate(0, None)
+                                .or_else(|| self.pick_slru_candidate(1, None))
+                        } else {
+                            None
+                        }
+                    })
+                    .or(self.slru_tails[0])
+                    .or(self.slru_tails[1])?;
+                let seg = usize::from(self.nodes[picked].segment);
+                self.detach_slru(picked, seg);
+                picked
+            }
         };
-        let old_key = self.nodes[victim].key;
-        self.map.remove(&old_key);
+        let old = self.nodes[victim];
+        self.map.remove(&old.key);
+        if let Some(pool) = self.size_classes.as_mut() {
+            pool.free(old.elem_bytes, old.class_chunk, old.class_slot);
+            self.used_bytes = self.used_bytes.saturating_sub(old.elem_bytes);
+            if let Some(cb) = self.class_bytes.get_mut(&old.elem_bytes) {
+                *cb = cb.saturating_sub(old.elem_bytes);
+                if *cb == 0 {
+                    self.class_bytes.remove(&old.elem_bytes);
+                }
+            }
+        }
         Some(victim)
+    }
+
+    fn evict_one(&mut self) -> Option<usize> {
+        self.evict_one_for_bytes(None)
     }
 
     fn relocate_node_links(&mut self, from: usize, to: usize, node: CacheNode) {
@@ -766,6 +1387,15 @@ impl ExpertCache {
                     }
                 }
             }
+            ExpertCachePolicy::Slru => {
+                let seg = usize::from(node.segment);
+                if self.slru_heads[seg] == Some(from) {
+                    self.slru_heads[seg] = Some(to);
+                }
+                if self.slru_tails[seg] == Some(from) {
+                    self.slru_tails[seg] = Some(to);
+                }
+            }
         }
         self.nodes[to] = node;
     }
@@ -774,6 +1404,9 @@ impl ExpertCache {
     /// `< self.max_active_slots` and truncate `self.nodes` when the arena is
     /// exclusively owned (no external zero-copy Metal view holds a clone).
     fn compact_below_limit(&mut self) -> bool {
+        if self.size_classes.is_some() {
+            return true;
+        }
         if Arc::get_mut(&mut self.arena).is_none() {
             return false;
         }
@@ -812,6 +1445,20 @@ impl ExpertCache {
     }
 
     fn set_budget_bytes(&mut self, budget_bytes: usize) {
+        self.flush_pending();
+        if self.size_classes.is_some() {
+            self.multi_class_budget_bytes = budget_bytes;
+            while self.used_bytes > self.multi_class_budget_bytes {
+                let Some(victim) = self.evict_one() else {
+                    break;
+                };
+                self.free_slots.push(victim);
+            }
+            if self.policy == ExpertCachePolicy::Slru {
+                self.demote_protected_if_over_target();
+            }
+            return;
+        }
         let new_limit = (budget_bytes / self.expert_size).clamp(1, self.capacity_slots);
         self.max_active_slots = new_limit;
         while self.map.len() > self.max_active_slots {
@@ -819,6 +1466,9 @@ impl ExpertCache {
                 break;
             };
             self.free_slots.push(victim);
+        }
+        if self.policy == ExpertCachePolicy::Slru {
+            self.demote_protected_if_over_target();
         }
         // Compact live slots above `max_active_slots` down into free slots
         // before advising the OS to reclaim tail pages, and never release tail
@@ -834,6 +1484,50 @@ impl ExpertCache {
 
     fn pinned_bytes(&self) -> u64 {
         self.arena.pinned_bytes as u64
+            + self
+                .size_classes
+                .as_ref()
+                .map_or(0, SizeClassPool::pinned_bytes)
+    }
+
+    fn detach_slru(&mut self, idx: usize, seg: usize) {
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        match prev {
+            Some(p) => self.nodes[p].next = next,
+            None => self.slru_heads[seg] = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].prev = prev,
+            None => self.slru_tails[seg] = prev,
+        }
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = None;
+        self.slru_bytes[seg] = self.slru_bytes[seg].saturating_sub(self.nodes[idx].elem_bytes);
+    }
+
+    fn attach_head_slru(&mut self, idx: usize, seg: usize) {
+        self.nodes[idx].segment = seg as u8;
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = self.slru_heads[seg];
+        if let Some(old_head) = self.slru_heads[seg] {
+            self.nodes[old_head].prev = Some(idx);
+        } else {
+            self.slru_tails[seg] = Some(idx);
+        }
+        self.slru_heads[seg] = Some(idx);
+        self.slru_bytes[seg] = self.slru_bytes[seg].saturating_add(self.nodes[idx].elem_bytes);
+    }
+
+    fn demote_protected_if_over_target(&mut self) {
+        let target = self.protected_target_bytes();
+        while self.slru_bytes[1] > target {
+            let Some(victim) = self.slru_tails[1] else {
+                break;
+            };
+            self.detach_slru(victim, 1);
+            self.attach_head_slru(victim, 0);
+        }
     }
 
     fn detach_lru(&mut self, idx: usize) {
@@ -921,51 +1615,150 @@ impl ExpertCache {
                 self.nodes[idx].freq = new_freq;
                 self.attach_head_to_bucket(idx, new_freq);
             }
+            ExpertCachePolicy::Slru => {
+                let key = self.nodes[idx].key;
+                let w = self.layer_freq_weight(key.0);
+                let next_freq = self.bump_freq_key(key, w);
+                self.nodes[idx].freq = next_freq;
+                let seg = usize::from(self.nodes[idx].segment);
+                if seg == 0 {
+                    // Promote from probationary to protected MRU.
+                    self.detach_slru(idx, 0);
+                    self.attach_head_slru(idx, 1);
+                    self.demote_protected_if_over_target();
+                } else if self.slru_heads[1] != Some(idx) {
+                    self.detach_slru(idx, 1);
+                    self.attach_head_slru(idx, 1);
+                }
+            }
         }
     }
 
     fn try_external_view(&mut self, layer: usize, expert: usize) -> Option<ArenaSlotView> {
-        if !self.arena.slot_stride.is_multiple_of(PAGE) {
+        self.flush_pending();
+        let &idx = self.map.get(&(layer, expert))?;
+        let view = if let Some(pool) = &self.size_classes {
+            let node = self.nodes[idx];
+            pool.external_view(node.elem_bytes, node.class_chunk, node.class_slot)?
+        } else {
+            if !self.arena.slot_stride.is_multiple_of(PAGE) {
+                return None;
+            }
+            ArenaSlotView {
+                arena: Arc::clone(&self.arena),
+                slot_idx: idx,
+                expert_size: self.expert_size,
+            }
+        };
+        self.touch(idx);
+        Some(view)
+    }
+
+    /// Wrap multiple resident single-class slots directly over `RawArena`
+    /// without CPU copying. Returns `None` if any requested expert is absent,
+    /// the cache is multi-class, or slots are not page-aligned.
+    fn try_external_views(
+        &mut self,
+        layer: usize,
+        experts: &[usize],
+    ) -> Option<MultiArenaSlotView> {
+        self.flush_pending();
+        if self.size_classes.is_some()
+            || experts.is_empty()
+            || !self.arena.slot_stride.is_multiple_of(PAGE)
+        {
             return None;
         }
-        let &idx = self.map.get(&(layer, expert))?;
-        self.touch(idx);
-        Some(ArenaSlotView {
+        let mut slot_indices = Vec::with_capacity(experts.len());
+        for &expert in experts {
+            let &idx = self.map.get(&(layer, expert))?;
+            slot_indices.push(idx);
+        }
+        for &idx in &slot_indices {
+            self.touch(idx);
+        }
+        Some(MultiArenaSlotView {
             arena: Arc::clone(&self.arena),
-            slot_idx: idx,
+            slot_indices,
             expert_size: self.expert_size,
         })
     }
 
     fn try_copy_into(&mut self, layer: usize, expert: usize, dst: &mut [u8]) -> bool {
+        self.flush_pending();
         let Some(&idx) = self.map.get(&(layer, expert)) else {
             return false;
         };
-        self.touch(idx);
-        dst.copy_from_slice(self.arena.slot_slice(idx, self.expert_size));
-        true
+        let node = self.nodes[idx];
+        let copied = if let Some(pool) = &self.size_classes {
+            if let Some(slice) = pool.slot_slice(node.elem_bytes, node.class_chunk, node.class_slot)
+                && dst.len() == slice.len()
+            {
+                dst.copy_from_slice(slice);
+                true
+            } else {
+                false
+            }
+        } else {
+            dst.copy_from_slice(self.arena.slot_slice(idx, self.expert_size));
+            true
+        };
+        if copied {
+            self.touch(idx);
+        }
+        copied
     }
 
     fn insert(&mut self, layer: usize, expert: usize, src: &[u8]) {
+        if self.size_classes.is_some() {
+            let _ = self.insert_sized(layer, expert, src);
+            return;
+        }
         debug_assert_eq!(src.len(), self.expert_size);
+        self.flush_pending();
         let key = (layer, expert);
         if let Some(&idx) = self.map.get(&key) {
             self.touch(idx);
             return;
         }
-        // Only overwrite arena slots once no live zero-copy Metal view holds a clone.
+        // Only overwrite arena slots once no live zero-copy Metal view holds a clone;
+        // queue into a bounded pending buffer so overlapped misses aren't lost.
+        if Arc::get_mut(&mut self.arena).is_none() {
+            let cap = self.max_active_slots.min(PENDING_INSERT_CAP);
+            if self.pending_inserts.len() < cap
+                && !self.pending_inserts.iter().any(|(k, _)| *k == key)
+            {
+                self.pending_inserts.push((key, src.to_vec()));
+            }
+            return;
+        }
+        self.insert_direct(layer, expert, src);
+    }
+
+    fn insert_direct(&mut self, layer: usize, expert: usize, src: &[u8]) {
+        let key = (layer, expert);
+        if let Some(&idx) = self.map.get(&key) {
+            self.touch(idx);
+            return;
+        }
         if Arc::get_mut(&mut self.arena).is_none() {
             return;
         }
         if self.nodes.len() > self.max_active_slots {
             self.compact_below_limit();
         }
+        let init_freq = match self.policy {
+            ExpertCachePolicy::Slru => self.bump_freq_key(key, self.layer_freq_weight(layer)),
+            ExpertCachePolicy::Lru | ExpertCachePolicy::Lfu => 1,
+        };
         let idx = if self.map.len() < self.max_active_slots {
             if let Some(idx) = self.free_slots.pop() {
                 self.nodes[idx].key = key;
                 self.nodes[idx].prev = None;
                 self.nodes[idx].next = None;
-                self.nodes[idx].freq = 1;
+                self.nodes[idx].freq = init_freq;
+                self.nodes[idx].segment = 0;
+                self.nodes[idx].elem_bytes = self.expert_size;
                 idx
             } else if self.nodes.len() < self.max_active_slots {
                 let idx = self.nodes.len();
@@ -973,7 +1766,11 @@ impl ExpertCache {
                     key,
                     prev: None,
                     next: None,
-                    freq: 1,
+                    freq: init_freq,
+                    segment: 0,
+                    elem_bytes: self.expert_size,
+                    class_chunk: 0,
+                    class_slot: 0,
                 });
                 idx
             } else {
@@ -981,7 +1778,9 @@ impl ExpertCache {
                     return;
                 };
                 self.nodes[idx].key = key;
-                self.nodes[idx].freq = 1;
+                self.nodes[idx].freq = init_freq;
+                self.nodes[idx].segment = 0;
+                self.nodes[idx].elem_bytes = self.expert_size;
                 idx
             }
         } else {
@@ -989,7 +1788,9 @@ impl ExpertCache {
                 return;
             };
             self.nodes[idx].key = key;
-            self.nodes[idx].freq = 1;
+            self.nodes[idx].freq = init_freq;
+            self.nodes[idx].segment = 0;
+            self.nodes[idx].elem_bytes = self.expert_size;
             idx
         };
         if let Some(arena) = Arc::get_mut(&mut self.arena) {
@@ -1003,8 +1804,84 @@ impl ExpertCache {
                 self.attach_head_to_bucket(idx, 1);
                 self.min_freq = 1;
             }
+            ExpertCachePolicy::Slru => self.attach_head_slru(idx, 0),
         }
         self.map.insert(key, idx);
+    }
+
+    /// Insert a variable-size expert payload into its matching [`SizeClassPool`]
+    /// bucket (for mixed-bit backbone + MXFP4 MTP caches).
+    fn insert_sized(&mut self, layer: usize, expert: usize, src: &[u8]) -> bool {
+        let elem_bytes = src.len();
+        if self.size_classes.is_none()
+            || elem_bytes == 0
+            || elem_bytes > self.multi_class_budget_bytes
+        {
+            return false;
+        }
+        let key = (layer, expert);
+        if let Some(&idx) = self.map.get(&key) {
+            self.touch(idx);
+            return true;
+        }
+        let soft_cap = (self.multi_class_budget_bytes / 2).max(elem_bytes);
+        while self.used_bytes.saturating_add(elem_bytes) > self.multi_class_budget_bytes {
+            let cur_class = self.class_bytes.get(&elem_bytes).copied().unwrap_or(0);
+            let prefer = (cur_class >= soft_cap).then_some(elem_bytes);
+            let Some(victim) = self.evict_one_for_bytes(prefer) else {
+                return false;
+            };
+            self.free_slots.push(victim);
+        }
+        let Some((class_chunk, class_slot)) = self
+            .size_classes
+            .as_mut()
+            .and_then(|pool| pool.allocate(elem_bytes, src))
+        else {
+            return false;
+        };
+        let init_freq = match self.policy {
+            ExpertCachePolicy::Slru => self.bump_freq_key(key, self.layer_freq_weight(layer)),
+            ExpertCachePolicy::Lru | ExpertCachePolicy::Lfu => 1,
+        };
+        let idx = if let Some(idx) = self.free_slots.pop() {
+            self.nodes[idx] = CacheNode {
+                key,
+                prev: None,
+                next: None,
+                freq: init_freq,
+                segment: 0,
+                elem_bytes,
+                class_chunk,
+                class_slot,
+            };
+            idx
+        } else {
+            let idx = self.nodes.len();
+            self.nodes.push(CacheNode {
+                key,
+                prev: None,
+                next: None,
+                freq: init_freq,
+                segment: 0,
+                elem_bytes,
+                class_chunk,
+                class_slot,
+            });
+            idx
+        };
+        self.used_bytes = self.used_bytes.saturating_add(elem_bytes);
+        *self.class_bytes.entry(elem_bytes).or_insert(0) += elem_bytes;
+        match self.policy {
+            ExpertCachePolicy::Lru => self.attach_head_lru(idx),
+            ExpertCachePolicy::Lfu => {
+                self.attach_head_to_bucket(idx, 1);
+                self.min_freq = 1;
+            }
+            ExpertCachePolicy::Slru => self.attach_head_slru(idx, 0),
+        }
+        self.map.insert(key, idx);
+        true
     }
 
     fn resident_mask_for_layer(&self, layer: usize, num_experts: usize) -> Vec<bool> {
@@ -1197,7 +2074,12 @@ impl OffloadedExperts {
         let effective_cache_bytes = if options.cache_bytes > 0 {
             options.cache_bytes
         } else if options.adaptive_cache && layout.expert_size > 0 {
-            let auto_cap = (hw.working_set_bytes / 16) as usize;
+            let mach_budget = recommended_expert_budget_bytes(total_expert_bytes as u64, 0);
+            let auto_cap = if mach_budget > 0 {
+                usize::try_from(mach_budget).unwrap_or(total_expert_bytes)
+            } else {
+                (hw.working_set_bytes / 16) as usize
+            };
             auto_cap.min(total_expert_bytes).max(layout.expert_size)
         } else {
             0
@@ -1504,6 +2386,26 @@ impl OffloadedExperts {
         }
     }
 
+    /// Mark MTP / draft layer indices so their experts receive a 4× TinyLFU frequency boost.
+    pub fn set_mtp_layers(&self, layers: &[usize]) {
+        if let Some(cache_lock) = &self.cache {
+            cache_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_mtp_layers(layers);
+        }
+    }
+
+    /// Pin (or unpin) a single active layer's cached experts during overlap.
+    pub fn set_pinned_layer(&self, layer: Option<usize>) {
+        if let Some(cache_lock) = &self.cache {
+            cache_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_pinned_layer(layer);
+        }
+    }
+
     /// Boolean residency mask for `layer` across `0..num_experts`, when the RAM
     /// cache is active. Used by residency-bias MoE routing.
     pub fn resident_expert_mask(&self, layer: usize, num_experts: usize) -> Option<Vec<bool>> {
@@ -1623,6 +2525,34 @@ impl OffloadedExperts {
     where
         F: Fn(&Array, &Array) -> Array,
     {
+        self.routed_with_shared(
+            layer_idx,
+            x_flat,
+            inds,
+            weights,
+            activate,
+            None::<fn(&Array) -> Array>,
+        )
+    }
+
+    /// Gated-MLP routed forward with optional GPU–SSD overlapped `shared_expert`
+    /// evaluation. When a window has both resident hits and cold misses, all
+    /// missing expert `pread`s are enqueued on `ExpertIoPool` before launching
+    /// `shared_fn` and resident hits via `async_eval`; final outputs are gathered
+    /// back in exact original `(token, k)` order for bit-exact parity.
+    pub(crate) fn routed_with_shared<F, S>(
+        &self,
+        layer_idx: usize,
+        x_flat: &Array,
+        inds: &Array,
+        weights: &Array,
+        activate: F,
+        shared_fn: Option<S>,
+    ) -> Result<(Array, OffloadTimings), Exception>
+    where
+        F: Fn(&Array, &Array) -> Array,
+        S: FnOnce(&Array) -> Array,
+    {
         if self.layout.kind != ExpertPackKind::Gated {
             return Err(Exception::custom(
                 "routed_with requires a gated 3-projection expert pack (kind = Gated)",
@@ -1632,6 +2562,10 @@ impl OffloadedExperts {
             let started = Instant::now();
             let (out, active, bytes) =
                 gguf.routed_with(layer_idx, x_flat, inds, weights, x_flat.dtype(), activate)?;
+            let out = match shared_fn {
+                Some(f) => ops::add(&out, &f(x_flat)),
+                None => out,
+            };
             let read_us = started.elapsed().as_micros() as u64;
             self.record_gguf_route(layer_idx, &active, bytes, read_us);
             return Ok((
@@ -1642,11 +2576,12 @@ impl OffloadedExperts {
                 },
             ));
         }
-        self.run_windows(
+        self.run_windows_with_shared(
             layer_idx,
             x_flat,
             inds,
             weights,
+            shared_fn,
             |backing, n, x_w, slots, w_w| {
                 let (gate, up, down) = self.views(backing, n);
                 switch_glu(x_w, &gate, &up, &down, slots, w_w, &activate)
@@ -1763,8 +2698,30 @@ impl OffloadedExperts {
         x_flat: &Array,
         inds: &Array,
         weights: &Array,
-        mut eval_window: impl FnMut(ExpertBacking<'_>, usize, &Array, &Array, &Array) -> Array,
+        eval_window: impl FnMut(ExpertBacking<'_>, usize, &Array, &Array, &Array) -> Array,
     ) -> Result<(Array, OffloadTimings), Exception> {
+        self.run_windows_with_shared(
+            layer_idx,
+            x_flat,
+            inds,
+            weights,
+            None::<fn(&Array) -> Array>,
+            eval_window,
+        )
+    }
+
+    fn run_windows_with_shared<S>(
+        &self,
+        layer_idx: usize,
+        x_flat: &Array,
+        inds: &Array,
+        weights: &Array,
+        mut shared_fn: Option<S>,
+        mut eval_window: impl FnMut(ExpertBacking<'_>, usize, &Array, &Array, &Array) -> Array,
+    ) -> Result<(Array, OffloadTimings), Exception>
+    where
+        S: FnOnce(&Array) -> Array,
+    {
         if matches!(self.source, ExpertSource::Gguf(_)) {
             return Err(Exception::custom(
                 "packed expert slab path invoked on a GGUF stream source",
@@ -1822,9 +2779,20 @@ impl OffloadedExperts {
                 .fetch_add(late.saturating_mul(read_bytes) as u64, Ordering::Relaxed);
         }
         let mut observed_experts: Vec<usize> = Vec::new();
+        let mut shared_out: Option<Array> = None;
         for (start, end) in token_windows(&chosen, top_k, max_slots) {
             let window = &chosen[start * top_k..end * top_k];
+            let win_tokens = end - start;
             let (experts, slot_of) = unique_in_order(window);
+            if tokens > 1
+                && let Some(cache_lock) = &self.cache
+            {
+                let window_usize: Vec<usize> = window.iter().map(|&e| e as usize).collect();
+                cache_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_prefill_freq(layer_idx, &window_usize);
+            }
             for &e in &experts {
                 let e_usize = e as usize;
                 if !observed_experts.contains(&e_usize) {
@@ -1832,139 +2800,487 @@ impl OffloadedExperts {
                 }
             }
 
-            let slab = Arc::new(self.slabs.acquire(experts.len() * expert_size)?);
             let read_start = Instant::now();
             let mut pf_hits = 0usize;
             let mut pf_misses = 0usize;
-            let (hits, misses_len) = if self.cache.is_some() || prefetched.is_some() {
-                // Zero-copy fast path: single-expert cache hits on packed affine/NVFP4
-                // sources can be wrapped directly over `RawArena` via `Array::from_external`,
-                // eliminating slab allocation and `copy_from_slice` amplification.
-                if experts.len() == 1
-                    && matches!(&self.source, ExpertSource::Packed(_))
-                    && let Some(cache_lock) = &self.cache
-                    && let Some(view) = cache_lock
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .try_external_view(layer_idx, experts[0] as usize)
-                {
-                    let read_us = read_start.elapsed().as_micros() as u64;
-                    timings.read_us += read_us;
-                    self.counters.read_us.fetch_add(read_us, Ordering::Relaxed);
-                    self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-                    let slots: Vec<u32> = window.iter().map(|e| slot_of[e]).collect();
-                    let slots = Array::from_slice(&slots, &[(end - start) as i32, top_k as i32]);
-                    let (x_w, w_w) = if end - start == tokens {
-                        (x_flat.clone(), weights.clone())
-                    } else {
-                        (
-                            slice_axis(x_flat, 0, start as i32, end as i32),
-                            slice_axis(weights, 0, start as i32, end as i32),
-                        )
-                    };
-                    let output = eval_window(ExpertBacking::Arena(&view), 1, &x_w, &slots, &w_w);
-                    if end < tokens {
-                        output.eval();
-                    }
-                    outputs.push(output);
-                    continue;
-                }
-                let mut misses: Vec<(usize, usize)> = Vec::new();
-                let mut hit_count = 0usize;
+            let (x_w, w_w) = if win_tokens == tokens {
+                (x_flat.clone(), weights.clone())
+            } else {
+                (
+                    slice_axis(x_flat, 0, start as i32, end as i32),
+                    slice_axis(weights, 0, start as i32, end as i32),
+                )
+            };
+
+            let (hits, misses_len, output) = if self.cache.is_some() || prefetched.is_some() {
+                // Classify unique window experts into cache hits, prefetch hits, and NVMe misses
+                // under a single brief lock, pinning `layer_idx` if a mixed overlap split runs.
+                let mut hit_experts: Vec<usize> = Vec::new();
+                let mut hit_is_pf: Vec<bool> = Vec::new();
+                let mut miss_experts: Vec<usize> = Vec::new();
+                let mut hit_slot_of: HashMap<u32, u32> = HashMap::new();
+                let mut miss_slot_of: HashMap<u32, u32> = HashMap::new();
+                let mut _pin_guard: Option<LayerPinGuard<'_>> = None;
                 {
                     let mut cache_guard = self
                         .cache
                         .as_ref()
                         .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
-                    for (slot, &expert) in experts.iter().enumerate() {
-                        // SAFETY: `slab` holds `experts.len() * expert_size` bytes and is unaliased.
-                        #[allow(unsafe_code)]
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                slab.ptr.as_ptr().add(slot * expert_size),
-                                expert_size,
-                            )
-                        };
-                        let expert_usize = expert as usize;
+                    if let Some(cache) = cache_guard.as_mut() {
+                        cache.flush_pending();
+                    }
+                    for &expert in &experts {
+                        let e_usize = expert as usize;
                         if cache_guard
-                            .as_mut()
-                            .is_some_and(|cache| cache.try_copy_into(layer_idx, expert_usize, dst))
-                        {
-                            hit_count += 1;
-                        } else if let Some(slice) = prefetched
                             .as_ref()
-                            .and_then(|pf| pf.expert_slice(expert_usize))
-                            .filter(|s| s.len() == expert_size)
+                            .is_some_and(|cache| cache.contains(layer_idx, e_usize))
                         {
-                            dst.copy_from_slice(slice);
-                            pf_hits += 1;
-                            if let Some(cache) = cache_guard.as_mut() {
-                                cache.insert(layer_idx, expert_usize, slice);
-                            }
+                            let hs = hit_experts.len() as u32;
+                            hit_experts.push(e_usize);
+                            hit_is_pf.push(false);
+                            hit_slot_of.insert(expert, hs);
+                        } else if prefetched
+                            .as_ref()
+                            .and_then(|pf| pf.expert_slice(e_usize))
+                            .is_some_and(|s| s.len() == expert_size)
+                        {
+                            let hs = hit_experts.len() as u32;
+                            hit_experts.push(e_usize);
+                            hit_is_pf.push(true);
+                            hit_slot_of.insert(expert, hs);
                         } else {
-                            if prefetched.is_some() {
-                                pf_misses += 1;
-                            }
-                            misses.push((slot, expert_usize));
+                            let ms = miss_experts.len() as u32;
+                            miss_experts.push(e_usize);
+                            miss_slot_of.insert(expert, ms);
+                        }
+                    }
+                    if !hit_experts.is_empty()
+                        && !miss_experts.is_empty()
+                        && let Some(cache) = cache_guard.as_mut()
+                    {
+                        cache.set_pinned_layer(Some(layer_idx));
+                        drop(cache_guard);
+                        if let Some(cache_lock) = &self.cache {
+                            _pin_guard = Some(LayerPinGuard::from_pinned(cache_lock));
                         }
                     }
                 }
-                if !misses.is_empty() {
-                    // SAFETY: `slab` holds `experts.len() * expert_size` bytes, every miss slot is
-                    // distinct and within bounds, and nothing else reads `slab` yet.
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        match &self.source {
-                            ExpertSource::Packed(ctx) => {
-                                ctx.read_experts_into_slots(layer_idx, &misses, slab.ptr.as_ptr())
+
+                let cache_hit_count = hit_is_pf.iter().filter(|&&is_pf| !is_pf).count();
+                pf_hits = hit_is_pf.len() - cache_hit_count;
+                if prefetched.is_some() {
+                    pf_misses = miss_experts.len();
+                }
+
+                if miss_experts.is_empty() && pf_hits == 0 {
+                    // 100% cache hit: zero-copy `ArenaSlotView` for single-expert
+                    // hits and `MultiArenaSlotView` for multi-expert hits!
+                    let slots: Vec<u32> = window.iter().map(|e| slot_of[e]).collect();
+                    let slots = Array::from_slice(&slots, &[win_tokens as i32, top_k as i32]);
+                    let out = if hit_experts.len() == 1
+                        && matches!(&self.source, ExpertSource::Packed(_))
+                        && let Some(cache_lock) = &self.cache
+                        && let Some(view) = cache_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .try_external_view(layer_idx, hit_experts[0])
+                    {
+                        eval_window(ExpertBacking::Arena(&view), 1, &x_w, &slots, &w_w)
+                    } else if matches!(&self.source, ExpertSource::Packed(_))
+                        && let Some(cache_lock) = &self.cache
+                        && let Some(view) = cache_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .try_external_views(layer_idx, &hit_experts)
+                    {
+                        eval_window(
+                            ExpertBacking::MultiArena(&view),
+                            hit_experts.len(),
+                            &x_w,
+                            &slots,
+                            &w_w,
+                        )
+                    } else {
+                        let slab = Arc::new(self.slabs.acquire(hit_experts.len() * expert_size)?);
+                        let mut cache_guard = self
+                            .cache
+                            .as_ref()
+                            .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
+                        for (slot, &e_usize) in hit_experts.iter().enumerate() {
+                            // SAFETY: `slab` holds `hit_experts.len() * expert_size` bytes and is unaliased.
+                            #[allow(unsafe_code)]
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    slab.ptr.as_ptr().add(slot * expert_size),
+                                    expert_size,
+                                )
+                            };
+                            if let Some(cache) = cache_guard.as_mut() {
+                                let _ = cache.try_copy_into(layer_idx, e_usize, dst);
                             }
-                            ExpertSource::Shards(src) => {
-                                src.read_slots(layer_idx, &misses, slab.ptr.as_ptr())
+                        }
+                        drop(cache_guard);
+                        eval_window(
+                            ExpertBacking::Slab(&slab),
+                            hit_experts.len(),
+                            &x_w,
+                            &slots,
+                            &w_w,
+                        )
+                    };
+                    if let Some(f) = shared_fn.take() {
+                        shared_out = Some(f(x_flat));
+                    }
+                    (cache_hit_count, 0, out)
+                } else if !hit_experts.is_empty() && !miss_experts.is_empty() {
+                    // Mixed hit/miss GPU–SSD overlap path:
+                    // 1. Enqueue ALL missing expert preads FIRST so NVMe DMA starts immediately.
+                    let miss_slab = Arc::new(self.slabs.acquire(miss_experts.len() * expert_size)?);
+                    let miss_pairs: Vec<(usize, usize)> =
+                        miss_experts.iter().copied().enumerate().collect();
+                    let io_handle = match &self.source {
+                        ExpertSource::Packed(ctx) => Some(
+                            // SAFETY: `miss_slab` stays live and untouched until `handle.finish()`.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                ctx.submit_experts_into_slots(
+                                    layer_idx,
+                                    &miss_pairs,
+                                    miss_slab.ptr.as_ptr(),
+                                )
                             }
-                            ExpertSource::Gguf(_) => unreachable!(),
+                            .map_err(|e| {
+                                Exception::custom(format!("expert pread layer {layer_idx}: {e}"))
+                            })?,
+                        ),
+                        ExpertSource::Shards(_) => None,
+                        ExpertSource::Gguf(_) => unreachable!(),
+                    };
+
+                    // 2. Prepare hit backing (zero-copy MultiArenaSlotView when all hits are
+                    //    page-aligned cache hits on Packed source, else copy into a separate slab).
+                    let zero_copy_hits = if pf_hits == 0
+                        && matches!(&self.source, ExpertSource::Packed(_))
+                        && let Some(cache_lock) = &self.cache
+                    {
+                        cache_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .try_external_views(layer_idx, &hit_experts)
+                    } else {
+                        None
+                    };
+                    let hit_slab = if zero_copy_hits.is_none() {
+                        let slab = Arc::new(self.slabs.acquire(hit_experts.len() * expert_size)?);
+                        let mut cache_guard = self
+                            .cache
+                            .as_ref()
+                            .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
+                        for (slot, (&e_usize, &is_pf)) in
+                            hit_experts.iter().zip(hit_is_pf.iter()).enumerate()
+                        {
+                            // SAFETY: `slab` holds `hit_experts.len() * expert_size` bytes and is unaliased.
+                            #[allow(unsafe_code)]
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    slab.ptr.as_ptr().add(slot * expert_size),
+                                    expert_size,
+                                )
+                            };
+                            if !is_pf
+                                && cache_guard
+                                    .as_mut()
+                                    .is_some_and(|c| c.try_copy_into(layer_idx, e_usize, dst))
+                            {
+                                continue;
+                            }
+                            if let Some(slice) = prefetched
+                                .as_ref()
+                                .and_then(|pf| pf.expert_slice(e_usize))
+                                .filter(|s| s.len() == expert_size)
+                            {
+                                dst.copy_from_slice(slice);
+                                if let Some(cache) = cache_guard.as_mut() {
+                                    cache.insert(layer_idx, e_usize, slice);
+                                }
+                            }
+                        }
+                        Some(slab)
+                    } else {
+                        None
+                    };
+
+                    // 3. Split `(token_local, k)` routing entries into hit and miss subsets,
+                    //    recording `order_idx` to restore exact original `k` order.
+                    let mut hit_tok_idx = Vec::new();
+                    let mut hit_flat_idx = Vec::new();
+                    let mut hit_slots_vec = Vec::new();
+                    let mut miss_tok_idx = Vec::new();
+                    let mut miss_flat_idx = Vec::new();
+                    let mut miss_slots_vec = Vec::new();
+                    let mut order_idx = vec![0i32; win_tokens * top_k];
+                    for t in 0..win_tokens {
+                        for k in 0..top_k {
+                            let flat = t * top_k + k;
+                            let expert = window[flat];
+                            if let Some(&hs) = hit_slot_of.get(&expert) {
+                                hit_tok_idx.push(t as i32);
+                                hit_flat_idx.push(flat as i32);
+                                hit_slots_vec.push(hs);
+                                order_idx[flat] = (hit_tok_idx.len() - 1) as i32;
+                            } else {
+                                let ms = miss_slot_of[&expert];
+                                miss_tok_idx.push(t as i32);
+                                miss_flat_idx.push(flat as i32);
+                                miss_slots_vec.push(ms);
+                                order_idx[flat] = (miss_tok_idx.len() - 1) as i32;
+                            }
                         }
                     }
-                    .map_err(|e| {
-                        Exception::custom(format!("expert pread layer {layer_idx}: {e}"))
-                    })?;
+                    let num_hits = hit_tok_idx.len();
+                    for (flat, &expert) in window.iter().enumerate() {
+                        if !hit_slot_of.contains_key(&expert) {
+                            order_idx[flat] += num_hits as i32;
+                        }
+                    }
 
+                    let w_flat = w_w.reshape(&[(win_tokens * top_k) as i32]);
+                    let x_hit = ops::take_axis(&x_w, &Array::from_i32_slice(&hit_tok_idx), 0);
+                    let w_hit = ops::take_axis(&w_flat, &Array::from_i32_slice(&hit_flat_idx), 0)
+                        .reshape(&[num_hits as i32, 1]);
+                    let slots_hit = Array::from_slice(&hit_slots_vec, &[num_hits as i32, 1]);
+
+                    // 4. Launch GPU `shared_expert` + resident hits concurrently with NVMe DMA.
+                    if let Some(f) = shared_fn.take() {
+                        shared_out = Some(f(x_flat));
+                    }
+                    let hit_rows = if let Some(ref view) = zero_copy_hits {
+                        eval_window(
+                            ExpertBacking::MultiArena(view),
+                            hit_experts.len(),
+                            &x_hit,
+                            &slots_hit,
+                            &w_hit,
+                        )
+                    } else if let Some(ref slab) = hit_slab {
+                        eval_window(
+                            ExpertBacking::Slab(slab),
+                            hit_experts.len(),
+                            &x_hit,
+                            &slots_hit,
+                            &w_hit,
+                        )
+                    } else {
+                        unreachable!()
+                    };
+                    if let Some(ref s_arr) = shared_out {
+                        ops::async_eval([&hit_rows, s_arr]);
+                    } else {
+                        hit_rows.async_eval();
+                    }
+
+                    // 5. Wait for background NVMe preads, insert misses into cache (or deferred
+                    //    pending buffer when zero-copy hit views still hold `Arc<RawArena>`).
+                    if let Some(handle) = io_handle {
+                        handle.finish().map_err(|e| {
+                            Exception::custom(format!("expert pread layer {layer_idx}: {e}"))
+                        })?;
+                    } else if let ExpertSource::Shards(src) = &self.source {
+                        // SAFETY: `miss_slab` holds distinct writable slots for `miss_pairs`.
+                        #[allow(unsafe_code)]
+                        unsafe { src.read_slots(layer_idx, &miss_pairs, miss_slab.ptr.as_ptr()) }
+                            .map_err(|e| {
+                            Exception::custom(format!("expert pread layer {layer_idx}: {e}"))
+                        })?;
+                    }
                     if let Some(cache_lock) = &self.cache {
                         let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let insert_cap = cache.max_active_slots.min(misses.len());
-                        for &(slot, expert_idx) in misses.iter().take(insert_cap) {
-                            // SAFETY: `read_experts_into_slots` just filled this slot.
+                        let insert_cap = cache.max_active_slots.min(miss_pairs.len());
+                        for &(slot, expert_idx) in miss_pairs.iter().take(insert_cap) {
+                            // SAFETY: `submit_experts_into_slots`/`read_slots` just filled `slot`.
                             #[allow(unsafe_code)]
                             let src = unsafe {
                                 std::slice::from_raw_parts(
-                                    slab.ptr.as_ptr().add(slot * expert_size),
+                                    miss_slab.ptr.as_ptr().add(slot * expert_size),
                                     expert_size,
                                 )
                             };
                             cache.insert(layer_idx, expert_idx, src);
                         }
                     }
-                }
-                (hit_count, misses.len())
-            } else {
-                let experts_usize: Vec<usize> = experts.iter().map(|&e| e as usize).collect();
-                // SAFETY: the slab holds `experts.len() * expert_size` bytes, and
-                // nothing else has it until the arrays below are built.
-                #[allow(unsafe_code)]
-                unsafe {
-                    match &self.source {
-                        ExpertSource::Packed(ctx) => {
-                            ctx.read_experts_into(layer_idx, &experts_usize, slab.ptr.as_ptr())
+                    drop(_pin_guard);
+
+                    // 6. Evaluate miss subset and gather back in exact original `(t, k)` order.
+                    let num_misses = miss_tok_idx.len();
+                    let x_miss = ops::take_axis(&x_w, &Array::from_i32_slice(&miss_tok_idx), 0);
+                    let w_miss = ops::take_axis(&w_flat, &Array::from_i32_slice(&miss_flat_idx), 0)
+                        .reshape(&[num_misses as i32, 1]);
+                    let slots_miss = Array::from_slice(&miss_slots_vec, &[num_misses as i32, 1]);
+                    let miss_rows = eval_window(
+                        ExpertBacking::Slab(&miss_slab),
+                        miss_experts.len(),
+                        &x_miss,
+                        &slots_miss,
+                        &w_miss,
+                    );
+                    let all_rows = ops::concatenate_axis(&[&hit_rows, &miss_rows], 0);
+                    let ordered = ops::take_axis(&all_rows, &Array::from_i32_slice(&order_idx), 0)
+                        .reshape(&[win_tokens as i32, top_k as i32, x_flat.dim(1)]);
+                    let combined = ordered.sum_axis(-2, false);
+                    (cache_hit_count, miss_experts.len(), combined)
+                } else {
+                    // Either all misses, or hits include prefetch entries with zero misses.
+                    let slab = Arc::new(self.slabs.acquire(experts.len() * expert_size)?);
+                    let mut misses: Vec<(usize, usize)> = Vec::new();
+                    let mut hit_count = 0usize;
+                    {
+                        let mut cache_guard = self
+                            .cache
+                            .as_ref()
+                            .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
+                        for (slot, &expert) in experts.iter().enumerate() {
+                            // SAFETY: `slab` holds `experts.len() * expert_size` bytes and is unaliased.
+                            #[allow(unsafe_code)]
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    slab.ptr.as_ptr().add(slot * expert_size),
+                                    expert_size,
+                                )
+                            };
+                            let expert_usize = expert as usize;
+                            if cache_guard.as_mut().is_some_and(|cache| {
+                                cache.try_copy_into(layer_idx, expert_usize, dst)
+                            }) {
+                                hit_count += 1;
+                            } else if let Some(slice) = prefetched
+                                .as_ref()
+                                .and_then(|pf| pf.expert_slice(expert_usize))
+                                .filter(|s| s.len() == expert_size)
+                            {
+                                dst.copy_from_slice(slice);
+                                if let Some(cache) = cache_guard.as_mut() {
+                                    cache.insert(layer_idx, expert_usize, slice);
+                                }
+                            } else {
+                                misses.push((slot, expert_usize));
+                            }
                         }
-                        ExpertSource::Shards(src) => src.read_slots(
-                            layer_idx,
-                            &experts_usize.into_iter().enumerate().collect::<Vec<_>>(),
-                            slab.ptr.as_ptr(),
-                        ),
-                        ExpertSource::Gguf(_) => unreachable!(),
                     }
+                    if !misses.is_empty() {
+                        if let ExpertSource::Packed(ctx) = &self.source {
+                            // SAFETY: `slab` holds distinct writable slots for `misses`.
+                            #[allow(unsafe_code)]
+                            let handle = unsafe {
+                                ctx.submit_experts_into_slots(layer_idx, &misses, slab.ptr.as_ptr())
+                            }
+                            .map_err(|e| {
+                                Exception::custom(format!("expert pread layer {layer_idx}: {e}"))
+                            })?;
+                            if let Some(f) = shared_fn.take() {
+                                let s_arr = f(x_flat);
+                                s_arr.async_eval();
+                                shared_out = Some(s_arr);
+                            }
+                            handle.finish().map_err(|e| {
+                                Exception::custom(format!("expert pread layer {layer_idx}: {e}"))
+                            })?;
+                        } else if let ExpertSource::Shards(src) = &self.source {
+                            if let Some(f) = shared_fn.take() {
+                                let s_arr = f(x_flat);
+                                s_arr.async_eval();
+                                shared_out = Some(s_arr);
+                            }
+                            // SAFETY: `slab` holds distinct writable slots for `misses`.
+                            #[allow(unsafe_code)]
+                            unsafe { src.read_slots(layer_idx, &misses, slab.ptr.as_ptr()) }
+                                .map_err(|e| {
+                                    Exception::custom(format!(
+                                        "expert pread layer {layer_idx}: {e}"
+                                    ))
+                                })?;
+                        }
+                        if let Some(cache_lock) = &self.cache {
+                            let mut cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let insert_cap = cache.max_active_slots.min(misses.len());
+                            for &(slot, expert_idx) in misses.iter().take(insert_cap) {
+                                // SAFETY: `submit_experts_into_slots`/`read_slots` just filled `slot`.
+                                #[allow(unsafe_code)]
+                                let src = unsafe {
+                                    std::slice::from_raw_parts(
+                                        slab.ptr.as_ptr().add(slot * expert_size),
+                                        expert_size,
+                                    )
+                                };
+                                cache.insert(layer_idx, expert_idx, src);
+                            }
+                        }
+                    } else if let Some(f) = shared_fn.take() {
+                        shared_out = Some(f(x_flat));
+                    }
+                    let slots: Vec<u32> = window.iter().map(|e| slot_of[e]).collect();
+                    let slots = Array::from_slice(&slots, &[win_tokens as i32, top_k as i32]);
+                    let out = eval_window(
+                        ExpertBacking::Slab(&slab),
+                        experts.len(),
+                        &x_w,
+                        &slots,
+                        &w_w,
+                    );
+                    (hit_count, misses.len(), out)
                 }
-                .map_err(|e| Exception::custom(format!("expert pread layer {layer_idx}: {e}")))?;
-                (0, experts.len())
+            } else {
+                let slab = Arc::new(self.slabs.acquire(experts.len() * expert_size)?);
+                let experts_usize: Vec<usize> = experts.iter().map(|&e| e as usize).collect();
+                match &self.source {
+                    ExpertSource::Packed(ctx) => {
+                        // SAFETY: `slab` holds `experts.len() * expert_size` writable bytes.
+                        #[allow(unsafe_code)]
+                        let handle = unsafe {
+                            ctx.submit_experts_into(layer_idx, &experts_usize, slab.ptr.as_ptr())
+                        }
+                        .map_err(|e| {
+                            Exception::custom(format!("expert pread layer {layer_idx}: {e}"))
+                        })?;
+                        if let Some(f) = shared_fn.take() {
+                            let s_arr = f(x_flat);
+                            s_arr.async_eval();
+                            shared_out = Some(s_arr);
+                        }
+                        handle.finish().map_err(|e| {
+                            Exception::custom(format!("expert pread layer {layer_idx}: {e}"))
+                        })?;
+                    }
+                    ExpertSource::Shards(src) => {
+                        if let Some(f) = shared_fn.take() {
+                            let s_arr = f(x_flat);
+                            s_arr.async_eval();
+                            shared_out = Some(s_arr);
+                        }
+                        // SAFETY: `slab` holds distinct writable slots for `experts_usize`.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            src.read_slots(
+                                layer_idx,
+                                &experts_usize.into_iter().enumerate().collect::<Vec<_>>(),
+                                slab.ptr.as_ptr(),
+                            )
+                        }
+                        .map_err(|e| {
+                            Exception::custom(format!("expert pread layer {layer_idx}: {e}"))
+                        })?;
+                    }
+                    ExpertSource::Gguf(_) => unreachable!(),
+                }
+                let slots: Vec<u32> = window.iter().map(|e| slot_of[e]).collect();
+                let slots = Array::from_slice(&slots, &[win_tokens as i32, top_k as i32]);
+                let out = eval_window(
+                    ExpertBacking::Slab(&slab),
+                    experts.len(),
+                    &x_w,
+                    &slots,
+                    &w_w,
+                );
+                (0, experts.len(), out)
             };
 
             let read_us = read_start.elapsed().as_micros() as u64;
@@ -2014,23 +3330,6 @@ impl OffloadedExperts {
                 }
             }
 
-            let slots: Vec<u32> = window.iter().map(|e| slot_of[e]).collect();
-            let slots = Array::from_slice(&slots, &[(end - start) as i32, top_k as i32]);
-            let (x_w, w_w) = if end - start == tokens {
-                (x_flat.clone(), weights.clone())
-            } else {
-                (
-                    slice_axis(x_flat, 0, start as i32, end as i32),
-                    slice_axis(weights, 0, start as i32, end as i32),
-                )
-            };
-            let output = eval_window(
-                ExpertBacking::Slab(&slab),
-                experts.len(),
-                &x_w,
-                &slots,
-                &w_w,
-            );
             // Lazy graphs would retain every slab until the full prompt is evaluated.
             if end < tokens {
                 output.eval();
@@ -2136,6 +3435,10 @@ impl OffloadedExperts {
         let routed = match outputs.len() {
             1 => outputs.remove(0),
             _ => ops::concatenate_axis(&outputs.iter().collect::<Vec<_>>(), 0),
+        };
+        let routed = match shared_out {
+            Some(s_arr) => ops::add(&routed, &s_arr),
+            None => routed,
         };
         Ok((routed, timings))
     }
@@ -2801,5 +4104,379 @@ mod tests {
             "pinned expert should survive LRU thrashing"
         );
         assert!(!cache.contains(0, 2), "unpinned expert should be evicted");
+    }
+
+    #[test]
+    fn slru_policy_default_parse_and_adaptive_reserve_math() {
+        assert_eq!(ExpertCachePolicy::default(), ExpertCachePolicy::Slru);
+        assert_eq!(
+            "slru".parse::<ExpertCachePolicy>().unwrap(),
+            ExpertCachePolicy::Slru
+        );
+        assert_eq!(
+            "lfu".parse::<ExpertCachePolicy>().unwrap(),
+            ExpertCachePolicy::Lfu
+        );
+        assert_eq!(
+            "lru".parse::<ExpertCachePolicy>().unwrap(),
+            ExpertCachePolicy::Lru
+        );
+        assert_eq!(ExpertCachePolicy::Slru.to_string(), "slru");
+
+        // < 30 GiB -> exact 75% protected / 25% probationary.
+        let b24 = 24usize << 30;
+        assert_eq!(slru_protected_target_bytes(b24), b24 - b24 / 4);
+        // >= 30 GiB -> probationary floor max(25%, min(7.5 GiB, budget / 3)).
+        let b30 = 30usize << 30;
+        assert_eq!(
+            slru_protected_target_bytes(b30),
+            b30.saturating_sub((b30 / 4).max(7_500_000_000usize.min(b30 / 3)))
+        );
+        let b64 = 64usize << 30;
+        assert_eq!(slru_protected_target_bytes(b64), b64 - b64 / 4);
+    }
+
+    #[test]
+    fn slru_promotion_demotion_and_tinylfu_16_sample_eviction() {
+        // 4 slots -> 75% protected = 3 slots, 25% probationary = 1 slot.
+        let mut cache =
+            ExpertCache::new(16, 16 * 4, ExpertCachePolicy::Slru, false).expect("4-slot SLRU");
+        for e in 0..4 {
+            cache.insert(0, e, &[e as u8; 16]);
+        }
+        // New inserts start in probationary segment (0).
+        for e in 0..4 {
+            let idx = cache.map[&(0, e)];
+            assert_eq!(cache.nodes[idx].segment, 0);
+        }
+        // Touching promotes to protected segment (1).
+        let mut buf = [0u8; 16];
+        for e in 0..4 {
+            assert!(cache.try_copy_into(0, e, &mut buf));
+        }
+        // Protected target is 3 slots, so promoting the 4th demotes the oldest (0) back to seg 0.
+        assert_eq!(cache.slru_bytes[1], 16 * 3);
+        assert_eq!(cache.slru_bytes[0], 16);
+        assert_eq!(cache.nodes[cache.map[&(0, 0)]].segment, 0);
+        assert_eq!(cache.nodes[cache.map[&(0, 3)]].segment, 1);
+
+        // Build a larger probationary list to verify 16-sample TinyLFU picks the lowest freq.
+        let mut tcache =
+            ExpertCache::new(16, 16 * 20, ExpertCachePolicy::Slru, false).expect("20-slot SLRU");
+        for e in 0..20 {
+            tcache.insert(0, e, &[e as u8; 16]);
+        }
+        // Boost every entry except expert 5 via prefill seeding so expert 5 is coldest in tail window.
+        for e in 0..20 {
+            if e != 5 {
+                tcache.record_prefill_freq(0, &[e, e, e]);
+            }
+        }
+        tcache.insert(0, 99, &[99u8; 16]);
+        assert!(
+            !tcache.contains(0, 5),
+            "TinyLFU 16-sample window should evict lowest-frequency entry 5"
+        );
+        assert!(
+            tcache.contains(0, 0),
+            "higher-frequency LRU tail entry 0 should survive"
+        );
+    }
+
+    #[test]
+    fn slru_decay_at_65536_ops_prefill_seed_mtp_boost_and_active_layer_pin() {
+        let mut cache =
+            ExpertCache::new(16, 16 * 4, ExpertCachePolicy::Slru, false).expect("4-slot SLRU");
+        cache.set_mtp_layers(&[9]);
+        cache.insert(0, 1, &[1u8; 16]);
+        cache.insert(9, 2, &[2u8; 16]);
+        let base_freq = cache.nodes[cache.map[&(0, 1)]].freq;
+        let mtp_freq = cache.nodes[cache.map[&(9, 2)]].freq;
+        assert_eq!(base_freq, 1);
+        assert_eq!(mtp_freq, 4, "MTP layer should receive 4x frequency weight");
+
+        // Prefill frequency seeding adds weighted counts even before residency.
+        cache.record_prefill_freq(0, &[7, 7, 7]);
+        assert_eq!(cache.freq_history.get(&(0, 7)).copied(), Some(3));
+        cache.insert(0, 7, &[7u8; 16]);
+        assert_eq!(cache.nodes[cache.map[&(0, 7)]].freq, 4);
+
+        // Active-layer pin prevents evicting layer 0 even when thrashing with layer 1.
+        cache.set_pinned_layer(Some(0));
+        for e in 10..20 {
+            cache.insert(1, e, &[e as u8; 16]);
+        }
+        assert!(cache.contains(0, 1));
+        assert!(cache.contains(0, 7));
+        cache.set_pinned_layer(None);
+
+        // Right-shift decay halves frequencies and triggers automatically at LFU_DECAY_INTERVAL.
+        cache.record_prefill_freq(3, &[0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(cache.freq_history.get(&(3, 0)).copied(), Some(8));
+        cache.freq_ops = LFU_DECAY_INTERVAL - 1;
+        let _ = cache.bump_freq_key((3, 0), 0);
+        assert_eq!(
+            cache.freq_history.get(&(3, 0)).copied(),
+            Some(4),
+            "65,536th op must right-shift decay frequency counts"
+        );
+        // Repeated decay drops cold entries to 0 and prunes them.
+        for _ in 0..4 {
+            cache.decay_frequencies();
+        }
+        assert!(!cache.freq_history.contains_key(&(3, 0)));
+    }
+
+    #[test]
+    fn size_class_pool_segregates_mixed_bit_and_mxfp4_buckets() {
+        let backbone_size = PAGE;
+        let mxfp4_size = PAGE * 2;
+        let mut cache = ExpertCache::new_multi_class(
+            backbone_size * 2 + mxfp4_size * 2,
+            ExpertCachePolicy::Slru,
+            false,
+        )
+        .expect("multi-class cache");
+        let b0 = vec![0x11u8; backbone_size];
+        let b1 = vec![0x22u8; backbone_size];
+        let m0 = vec![0x33u8; mxfp4_size];
+        let m1 = vec![0x44u8; mxfp4_size];
+
+        assert!(cache.insert_sized(0, 0, &b0));
+        assert!(cache.insert_sized(0, 1, &b1));
+        assert!(cache.insert_sized(9, 0, &m0));
+        assert!(cache.insert_sized(9, 1, &m1));
+
+        let pool = cache.size_classes.as_ref().unwrap();
+        assert_eq!(pool.bucket_count(), 2);
+        assert_eq!(pool.slot_stride(backbone_size), Some(backbone_size));
+        assert_eq!(pool.slot_stride(mxfp4_size), Some(mxfp4_size));
+
+        let mut dst_b = vec![0u8; backbone_size];
+        let mut dst_m = vec![0u8; mxfp4_size];
+        assert!(cache.try_copy_into(0, 1, &mut dst_b));
+        assert_eq!(dst_b, b1);
+        assert!(cache.try_copy_into(9, 0, &mut dst_m));
+        assert_eq!(dst_m, m0);
+
+        // Zero-copy external views also work from segregated size-class chunks.
+        let view = cache
+            .try_external_view(9, 1)
+            .expect("page-aligned mxfp4 view");
+        let arr = view.external(Dtype::Uint8, 1);
+        arr.eval();
+        assert_eq!(arr.to_raw_bytes().unwrap()[0], 0x44);
+
+        // Inserting another MXFP4 record must evict within budget.
+        assert!(cache.insert_sized(9, 2, &vec![0x55u8; mxfp4_size]));
+        assert!(cache.used_bytes <= cache.multi_class_budget_bytes);
+    }
+
+    #[test]
+    fn host_statistics64_budget_helper_and_deferred_pending_inserts() {
+        // Pure math checks for 0-swap budget sizing.
+        assert_eq!(
+            recommended_expert_budget_from_avail(0, 64 << 30, 50 << 30, 0),
+            0
+        );
+        assert_eq!(
+            recommended_expert_budget_from_avail(40 << 30, 64 << 30, 50 << 30, 0),
+            20 << 30
+        );
+        assert_eq!(
+            recommended_expert_budget_from_avail(40 << 30, 64 << 30, 10 << 30, 0),
+            10 << 30
+        );
+        assert_eq!(
+            recommended_expert_budget_from_avail(16 << 30, 24 << 30, 30 << 30, 0),
+            8 << 30
+        );
+        assert_eq!(
+            recommended_expert_budget_from_avail(40 << 30, 64 << 30, 50 << 30, 25 << 30),
+            15 << 30
+        );
+
+        // Live call must succeed without panicking and stay bounded.
+        let live = recommended_expert_budget_bytes(1 << 30, 0);
+        assert!(live <= (1 << 30));
+        assert_eq!(live % (PAGE as u64), 0);
+
+        // Deferred inserts queue while an external view holds `Arc<RawArena>`,
+        // then flush automatically once the view drops.
+        let mut cache =
+            ExpertCache::new(PAGE, PAGE * 2, ExpertCachePolicy::Slru, false).expect("2-slot SLRU");
+        cache.insert(0, 0, &vec![0x10u8; PAGE]);
+        let view = cache.try_external_view(0, 0).expect("view");
+        cache.insert(0, 1, &vec![0x20u8; PAGE]);
+        assert_eq!(cache.pending_len(), 1);
+        assert!(!cache.contains(0, 1));
+        drop(view);
+        let mut buf = vec![0u8; PAGE];
+        assert!(cache.try_copy_into(0, 1, &mut buf));
+        assert_eq!(cache.pending_len(), 0);
+        assert_eq!(buf[0], 0x20);
+    }
+
+    #[test]
+    fn multi_arena_slot_view_matches_contiguous_and_non_contiguous_slots() {
+        let mut cache =
+            ExpertCache::new(PAGE, PAGE * 4, ExpertCachePolicy::Slru, false).expect("4-slot SLRU");
+        for e in 0..4usize {
+            let payload: Vec<u8> = (0..PAGE).map(|i| ((e * 41 + i * 3) & 0xff) as u8).collect();
+            cache.insert(0, e, &payload);
+        }
+
+        // Contiguous fast path: [0, 1, 2].
+        let contig = cache
+            .try_external_views(0, &[0, 1, 2])
+            .expect("contig views");
+        let arr_c = contig.external(Dtype::Uint8, 1);
+        arr_c.eval();
+        assert_eq!(arr_c.shape(), &[(PAGE * 3) as i32]);
+        let bytes_c = arr_c.to_raw_bytes().unwrap();
+        assert_eq!(bytes_c[0], 0);
+        assert_eq!(bytes_c[PAGE], 41);
+        assert_eq!(bytes_c[PAGE * 2], 82);
+        drop(arr_c);
+        drop(contig);
+
+        // Non-contiguous path: [3, 0, 2].
+        let scattered = cache
+            .try_external_views(0, &[3, 0, 2])
+            .expect("scattered views");
+        let arr_s = scattered.external(Dtype::Uint8, 1);
+        arr_s.eval();
+        assert_eq!(arr_s.shape(), &[(PAGE * 3) as i32]);
+        let bytes_s = arr_s.to_raw_bytes().unwrap();
+        assert_eq!(bytes_s[0], 123);
+        assert_eq!(bytes_s[PAGE], 0);
+        assert_eq!(bytes_s[PAGE * 2], 82);
+    }
+
+    #[test]
+    fn hit_miss_split_overlap_matches_monolithic_and_runs_shared_expert_first() {
+        use std::sync::atomic::AtomicBool;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (hidden, inter, gs, num_experts) = (64usize, 64usize, 64usize, 4usize);
+        let layout = ExpertPackLayout::new(
+            "overlap-test".to_string(),
+            1,
+            num_experts,
+            hidden,
+            inter,
+            gs,
+            PackedBits::Four,
+            vec![0],
+        );
+        layout.save(dir.path()).unwrap();
+
+        let path = layout.layer_file_path(dir.path(), 0);
+        let mut file = std::fs::File::create(&path).unwrap();
+        let write_proj = |file: &mut std::fs::File, rows: usize, cols: usize, seed: f32| {
+            let vals: Vec<f32> = (0..rows * cols)
+                .map(|i| ((i as f32 * 0.17 + seed).sin()) * 0.05)
+                .collect();
+            let w = Array::from_f32_slice(&vals, &[rows as i32, cols as i32]);
+            let (q, s, b) = w.quantize_weights(gs as i32, 4);
+            let s_bf16 = s.as_dtype(Dtype::Bfloat16.as_i32());
+            let b_bf16 = b.as_dtype(Dtype::Bfloat16.as_i32());
+            q.eval();
+            s_bf16.eval();
+            b_bf16.eval();
+            for &word in q.as_slice::<u32>() {
+                std::io::Write::write_all(file, &word.to_le_bytes()).unwrap();
+            }
+            std::io::Write::write_all(file, &s_bf16.to_raw_bytes().unwrap()).unwrap();
+            std::io::Write::write_all(file, &b_bf16.to_raw_bytes().unwrap()).unwrap();
+        };
+        for e in 0..num_experts {
+            write_proj(&mut file, inter, hidden, e as f32 * 1.1);
+            write_proj(&mut file, inter, hidden, e as f32 * 2.3 + 0.5);
+            write_proj(&mut file, hidden, inter, e as f32 * 3.7 + 0.9);
+        }
+        drop(file);
+
+        let x_vals: Vec<f32> = (0..2 * hidden)
+            .map(|i| (i as f32 * 0.13).cos() * 0.25)
+            .collect();
+        let x = Array::from_f32_slice(&x_vals, &[2, hidden as i32]);
+        // Token 0 picks [miss=2, hit=0], token 1 picks [hit=1, miss=3] -> mixed order!
+        let inds = Array::from_slice(&[2u32, 0, 1, 3], &[2, 2]);
+        let weights = Array::from_f32_slice(&[0.3, 0.7, 0.6, 0.4], &[2, 2]);
+        let shared_bias = Array::from_f32_slice(&vec![0.125f32; 2 * hidden], &[2, hidden as i32]);
+
+        // Monolithic baseline (no cache).
+        let mono = OffloadedExperts::open_with_options(
+            dir.path(),
+            ExpertOffloadOptions {
+                cache_bytes: 0,
+                prefetch: ExpertPrefetchMode::Off,
+                adaptive_cache: false,
+                pin_memory: false,
+                ..ExpertOffloadOptions::default()
+            },
+        )
+        .unwrap();
+        let (mono_out, _) = mono
+            .routed_with(0, &x, &inds, &weights, |g, u| nn::silu(g).multiply(u))
+            .unwrap();
+        let mono_with_shared = ops::add(&mono_out, &shared_bias);
+        mono_with_shared.eval();
+
+        // Warm cache with experts 0 and 1, then run mixed hit/miss overlap for [2, 0, 1, 3].
+        let overlap = OffloadedExperts::open_with_options(
+            dir.path(),
+            ExpertOffloadOptions {
+                cache_bytes: layout.expert_size * 4,
+                policy: ExpertCachePolicy::Slru,
+                prefetch: ExpertPrefetchMode::Off,
+                adaptive_cache: false,
+                pin_memory: false,
+                ..ExpertOffloadOptions::default()
+            },
+        )
+        .unwrap();
+        let warm_inds = Array::from_slice(&[0u32, 1], &[1, 2]);
+        let warm_w = Array::from_f32_slice(&[0.5, 0.5], &[1, 2]);
+        let warm_x = Array::from_f32_slice(&x_vals[..hidden], &[1, hidden as i32]);
+        let (warm_out, _) = overlap.routed(0, &warm_x, &warm_inds, &warm_w).unwrap();
+        warm_out.eval();
+        overlap.reset_stats();
+
+        let shared_called = AtomicBool::new(false);
+        let (ov_out, _) = overlap
+            .routed_with_shared(
+                0,
+                &x,
+                &inds,
+                &weights,
+                |g, u| nn::silu(g).multiply(u),
+                Some(|_xf: &Array| {
+                    shared_called.store(true, Ordering::SeqCst);
+                    shared_bias.clone()
+                }),
+            )
+            .unwrap();
+        ov_out.eval();
+        assert!(
+            shared_called.load(Ordering::SeqCst),
+            "shared_expert closure must run"
+        );
+        let stats = overlap.stats();
+        assert_eq!(stats.cache_hits, 2, "experts 0 and 1 should be cache hits");
+        assert_eq!(
+            stats.cache_misses, 2,
+            "experts 2 and 3 should be NVMe misses"
+        );
+
+        let max_err = ov_out
+            .subtract(&mono_with_shared)
+            .abs()
+            .max(None)
+            .item_f32();
+        assert!(
+            max_err == 0.0 || max_err < 1e-6,
+            "hit/miss split overlap drifted from monolithic output: max_err={max_err}"
+        );
     }
 }

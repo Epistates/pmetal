@@ -158,3 +158,46 @@ fn rejects_overflow_block_misalignment_and_out_of_bounds_spans() {
         Err(GgufExpertStreamError::ExpertOutOfRange { .. })
     ));
 }
+
+#[test]
+fn streams_raw_packed_experts_without_dequantization() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("packed_moe.gguf");
+    let (n, h, m) = (2usize, 32usize, 16usize);
+    let gate_q8 =
+        quantize::quantize_tensor(&vals(n * m * h, 0.3), GgmlType::Q8_0, h, None).unwrap();
+    let up_q8 = quantize::quantize_tensor(&vals(n * m * h, 0.7), GgmlType::Q8_0, h, None).unwrap();
+    let down_q8 =
+        quantize::quantize_tensor(&vals(n * h * m, 1.1), GgmlType::Q8_0, h, None).unwrap();
+    // Make down shape [n, m, h] so h is divisible by Q8_0 block_size=32.
+    let mut b = GgufBuilder::with_model("qwen3moe", "tiny-packed-stream");
+    b.add_raw_tensor(
+        "blk.0.ffn_gate_exps.weight",
+        vec![n as u64, m as u64, h as u64],
+        GgmlType::Q8_0,
+        gate_q8.clone(),
+    );
+    b.add_raw_tensor(
+        "blk.0.ffn_up_exps.weight",
+        vec![n as u64, m as u64, h as u64],
+        GgmlType::Q8_0,
+        up_q8.clone(),
+    );
+    b.add_raw_tensor(
+        "blk.0.ffn_down_exps.weight",
+        vec![n as u64, m as u64, h as u64],
+        GgmlType::Q8_0,
+        down_q8.clone(),
+    );
+    b.write_file(&path).unwrap();
+
+    let src = GgufExpertStreamSource::open(&path).unwrap();
+    let packed = src.load_active_packed_experts(0, &[1]).unwrap();
+    assert_eq!(packed.len(), 1);
+    let stride = gate_q8.len() / n;
+    assert_eq!(packed[0][0].ggml_type, GgmlType::Q8_0);
+    assert_eq!(packed[0][0].raw_bytes, gate_q8[stride..]);
+    assert_eq!(packed[0][1].raw_bytes, up_q8[stride..]);
+    assert_eq!(packed[0][2].raw_bytes, down_q8[stride..]);
+    assert!(packed[0][0].is_native_gguf_quant());
+}

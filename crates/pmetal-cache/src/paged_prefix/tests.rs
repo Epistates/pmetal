@@ -249,3 +249,240 @@ fn ssd_startup_gcs_orphan_safetensors_and_load_rejects_wrong_dtype() {
         .unwrap();
     assert_eq!(res.matched_tokens, 0);
 }
+
+fn make_quantized_cache(cfg: &KVCacheConfig, seq_len: usize, bs: usize) -> KVCache {
+    let mut cache = KVCache::new(cfg.clone());
+    let (h, d) = (cfg.num_kv_heads, cfg.head_dim);
+    let mut k_ch = vec![0.0f32; h * seq_len * d];
+    let mut v_ch = vec![0.0f32; h * seq_len * d];
+    for head in 0..h {
+        for t in 0..seq_len {
+            let tag = ((t / bs) + 1) as f32;
+            let base = (head * seq_len + t) * d;
+            for c in 0..d {
+                k_ch[base + c] = tag + (c as f32) * 0.01;
+                v_ch[base + c] = tag * 2.0 + (c as f32) * 0.01;
+            }
+        }
+    }
+    let k = Array::from_f32_slice(&k_ch, &[1, h as i32, seq_len as i32, d as i32]);
+    let v = Array::from_f32_slice(&v_ch, &[1, h as i32, seq_len as i32, d as i32]);
+    cache.update_and_fetch(0, &k, &v).unwrap();
+    cache.update_and_fetch(1, &k, &v).unwrap();
+    cache
+}
+
+#[test]
+fn quantized_and_asymmetric_kv_roundtrip_ram_and_ssd_restart() {
+    for mode in [
+        CacheMode::Quantized {
+            bits: 4,
+            group_size: 32,
+        },
+        CacheMode::AsymmetricQuantized {
+            key_bits: 8,
+            value_bits: 4,
+            group_size: 32,
+        },
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let kv_cfg = KVCacheConfig::new(2, 512, 2, 32).with_mode(mode);
+        let prompt: Vec<u32> = (1..=128).collect();
+        let key = PagedPrefixKey {
+            namespace: "quant",
+            cache_salt: Some(b"tenant-q"),
+            media_digest: None,
+            tokens: &prompt,
+        };
+        let orig = make_quantized_cache(&kv_cfg, 128, 64);
+        let (orig_k0, orig_v0) = orig.get(0).unwrap();
+        let orig_k0_vec = crate::test_utils::to_f32_vec_eval(&orig_k0);
+        let orig_v0_vec = crate::test_utils::to_f32_vec_eval(&orig_v0);
+
+        {
+            let cfg = PagedPrefixConfig::new(kv_cfg.clone(), 4)
+                .with_block_size(64)
+                .with_ssd_dir(dir.path().to_path_buf());
+            let mut store = PagedPrefixStore::open(cfg).unwrap();
+            assert_eq!(store.insert_prefix_blocks(&key, &orig).unwrap(), 2);
+            store.flush();
+            assert_eq!(store.stats().ssd_blocks_indexed, 2);
+
+            let mut query = prompt.clone();
+            query.push(999);
+            let ram_hit = store
+                .lookup_prefix_blocks(&PagedPrefixKey {
+                    tokens: &query,
+                    ..key
+                })
+                .unwrap();
+            assert_eq!((ram_hit.matched_tokens, ram_hit.ram_blocks), (128, 2));
+            let restored = ram_hit.kv_cache.expect("ram quantized cache");
+            let (rk, rv) = restored.get(0).unwrap();
+            assert_eq!(crate::test_utils::to_f32_vec_eval(&rk), orig_k0_vec);
+            assert_eq!(crate::test_utils::to_f32_vec_eval(&rv), orig_v0_vec);
+        }
+
+        // Restart from SSD and promote back cleanly.
+        let cfg = PagedPrefixConfig::new(kv_cfg.clone(), 4)
+            .with_block_size(64)
+            .with_ssd_dir(dir.path().to_path_buf());
+        let mut reopened = PagedPrefixStore::open(cfg).unwrap();
+        let mut query = prompt.clone();
+        query.push(999);
+        let ssd_hit = reopened
+            .lookup_prefix_blocks(&PagedPrefixKey {
+                tokens: &query,
+                ..key
+            })
+            .unwrap();
+        assert_eq!(
+            (ssd_hit.matched_tokens, ssd_hit.ssd_promoted_blocks),
+            (128, 2)
+        );
+        let restored = ssd_hit.kv_cache.expect("ssd quantized cache");
+        let (rk, rv) = restored.get(0).unwrap();
+        assert_eq!(crate::test_utils::to_f32_vec_eval(&rk), orig_k0_vec);
+        assert_eq!(crate::test_utils::to_f32_vec_eval(&rv), orig_v0_vec);
+    }
+}
+
+#[test]
+fn hybrid_boundary_snapshots_roundtrip_budget_eviction_and_crc32c_tamper() {
+    let dir = tempfile::tempdir().unwrap();
+    let kv_cfg = test_cfg();
+    let make_state = |marker: f32| {
+        let mut m = MambaCache::new(2);
+        let conv = Array::from_f32_slice(&[marker; 8], &[1, 2, 4]);
+        let ssm = Array::from_f32_slice(&[marker * 10.0; 16], &[1, 2, 2, 4]);
+        let e = m.get_mut(0).unwrap();
+        e.conv_state = Some(conv);
+        e.ssm_state = Some(ssm);
+        m
+    };
+
+    let t300: Vec<u32> = (1..=300).collect();
+    let base_key = PagedPrefixKey {
+        namespace: "hybrid",
+        cache_salt: Some(b"s1"),
+        media_digest: None,
+        tokens: &t300,
+    };
+
+    {
+        let cfg = PagedPrefixConfig::new(kv_cfg.clone(), 4)
+            .with_block_size(256)
+            .with_ssd_dir(dir.path().to_path_buf());
+        let mut store = PagedPrefixStore::open(cfg).unwrap();
+
+        // Non-boundary token length (100) is skipped.
+        assert!(
+            !store
+                .insert_hybrid_boundary_snapshot(
+                    &PagedPrefixKey {
+                        tokens: &t300[..100],
+                        ..base_key
+                    },
+                    &make_state(1.0),
+                )
+                .unwrap()
+        );
+        // Configured interval 64 and block boundary 256 are accepted.
+        assert!(
+            store
+                .insert_hybrid_boundary_snapshot(
+                    &PagedPrefixKey {
+                        tokens: &t300[..64],
+                        ..base_key
+                    },
+                    &make_state(64.0),
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .insert_hybrid_boundary_snapshot(
+                    &PagedPrefixKey {
+                        tokens: &t300[..256],
+                        ..base_key
+                    },
+                    &make_state(256.0),
+                )
+                .unwrap()
+        );
+        store.flush();
+        assert_eq!(store.stats().hybrid_snapshots_ram, 2);
+        assert_eq!(store.stats().hybrid_snapshots_ssd, 2);
+
+        // Deepest boundary lookup for 300 tokens hits 256.
+        let (pos, state) = store
+            .lookup_hybrid_boundary_snapshot(&base_key, 2)
+            .unwrap()
+            .expect("hybrid boundary hit");
+        assert_eq!(pos, 256);
+        let ssm =
+            crate::test_utils::to_f32_vec_eval(state.get(0).unwrap().get_ssm_state().unwrap());
+        assert_eq!(ssm[0], 2560.0);
+
+        // Mismatched expected_mamba_layers misses cleanly.
+        assert!(
+            store
+                .lookup_hybrid_boundary_snapshot(&base_key, 4)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // Reopen across restart: RAM empty, SSD restores 256 and promotes.
+    {
+        let cfg = PagedPrefixConfig::new(kv_cfg.clone(), 4)
+            .with_block_size(256)
+            .with_ssd_dir(dir.path().to_path_buf())
+            .with_max_hybrid_snapshot_bytes(make_state(1.0).memory_usage());
+        let mut reopened = PagedPrefixStore::open(cfg).unwrap();
+        assert_eq!(reopened.stats().hybrid_snapshots_ram, 0);
+        assert_eq!(reopened.stats().hybrid_snapshots_ssd, 2);
+
+        let (pos, state) = reopened
+            .lookup_hybrid_boundary_snapshot(&base_key, 2)
+            .unwrap()
+            .expect("restarted hybrid hit");
+        assert_eq!(pos, 256);
+        assert_eq!(reopened.stats().hybrid_snapshots_ram, 1);
+        let conv =
+            crate::test_utils::to_f32_vec_eval(state.get(0).unwrap().conv_state.as_ref().unwrap());
+        assert_eq!(conv[0], 256.0);
+
+        // Tamper the 256 snapshot on SSD and reopen -> CRC32C fails and falls back to 64!
+        let mamba_dir = dir.path().join("mamba");
+        let h256 = encode_hex(
+            &compute_block_chain_hashes(
+                &PagedPrefixKey {
+                    tokens: &t300[..256],
+                    ..base_key
+                },
+                256,
+            )[0],
+        );
+        let p256 = mamba_dir.join(format!("{h256}.safetensors"));
+        let mut raw = std::fs::read(&p256).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xff;
+        std::fs::write(&p256, raw).unwrap();
+        drop(reopened);
+
+        let cfg2 = PagedPrefixConfig::new(kv_cfg, 4)
+            .with_block_size(256)
+            .with_ssd_dir(dir.path().to_path_buf());
+        let mut reopened2 = PagedPrefixStore::open(cfg2).unwrap();
+        let (pos2, state2) = reopened2
+            .lookup_hybrid_boundary_snapshot(&base_key, 2)
+            .unwrap()
+            .expect("fallback hybrid hit at 64");
+        assert_eq!(pos2, 64);
+        assert!(!p256.exists());
+        let conv2 =
+            crate::test_utils::to_f32_vec_eval(state2.get(0).unwrap().conv_state.as_ref().unwrap());
+        assert_eq!(conv2[0], 64.0);
+    }
+}

@@ -166,19 +166,168 @@ impl GemmaGguf {
     }
 }
 
+/// Classification of a GGUF tensor quantization type with respect to PMetal's
+/// native execution backends (preventing silent BF16 downcast of block-float,
+/// ternary, and 1-bit formats).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GgufQuantKind {
+    /// Unquantized floating-point tensor (`F32`, `F16`, `Bf16`, `F64`).
+    Float,
+    /// Integer k-quant / i-quant / legacy Q-type representable by MLX affine repacking.
+    AffineCompatible,
+    /// Block-floating `MXFP4` (`E2M1`, `group_size = 32`, `UE8M0` scale).
+    Mxfp4,
+    /// Two-level block-floating `NVFP4` (`E2M1`, `group_size = 16`, `E4M3` + global scale).
+    Nvfp4,
+    /// Ternary quantization (`Tq1_0`, `Tq2_0`) — MUST NOT be silently downcast to BF16.
+    Ternary,
+    /// 1-bit quantization (`Q1_0`) — MUST NOT be silently downcast to BF16.
+    OneBit,
+    /// Tile-repacked CPU formats (`Q4_0_4_4`, `Iq4Nl_4_4`, etc.).
+    TileRepacked,
+}
+
+impl GgufQuantKind {
+    /// Whether this format is eligible for lossless zero-dequant storage inside
+    /// [`GgufPackedTensor`] rather than silent BF16 downcast.
+    #[inline]
+    pub const fn preserve_raw_packed(self) -> bool {
+        matches!(
+            self,
+            Self::Mxfp4 | Self::Nvfp4 | Self::Ternary | Self::OneBit | Self::TileRepacked
+        )
+    }
+}
+
+/// Raw zero-dequant packed GGUF tensor buffer abstraction.
+///
+/// Retains the exact on-disk GGML block bytes and geometry so native Metal
+/// `gguf_quant` kernels can execute directly over packed weights without CPU
+/// F32 dequantization or silent BF16 downcast of `Mxfp4`/`Nvfp4`/`Tq*`/`Q1_0`.
+#[derive(Debug, Clone)]
+pub struct GgufPackedTensor {
+    /// Original GGUF or mapped HuggingFace tensor name.
+    pub name: String,
+    /// On-disk GGML tensor quantization type.
+    pub ggml_type: pmetal_gguf::GgmlType,
+    /// Logical tensor shape in row-major order.
+    pub shape: Vec<i32>,
+    /// Elements per GGML quantization block.
+    pub block_size: usize,
+    /// Bytes per GGML quantization block.
+    pub type_size: usize,
+    /// Byte stride of one row (`(cols / block_size) * type_size`).
+    pub row_bytes: usize,
+    /// Verbatim packed bytes copied/sliced from the GGUF source.
+    pub raw_bytes: Vec<u8>,
+}
+
+impl GgufPackedTensor {
+    /// Construct a [`GgufPackedTensor`] from verbatim GGML-encoded bytes.
+    pub fn from_owned(
+        name: impl Into<String>,
+        ggml_type: pmetal_gguf::GgmlType,
+        shape: Vec<i32>,
+        raw_bytes: Vec<u8>,
+    ) -> Self {
+        let block_size = ggml_type.block_size().max(1);
+        let type_size = ggml_type.type_size();
+        let cols = shape.last().copied().unwrap_or(0).max(0) as usize;
+        let row_bytes = (cols / block_size).saturating_mul(type_size);
+        Self {
+            name: name.into(),
+            ggml_type,
+            shape,
+            block_size,
+            type_size,
+            row_bytes,
+            raw_bytes,
+        }
+    }
+
+    /// Classification of this tensor's GGML format.
+    pub fn quant_kind(&self) -> GgufQuantKind {
+        WeightLoader::classify_gguf_quant(self.ggml_type)
+    }
+
+    /// Byte size of the raw packed representation.
+    pub fn byte_len(&self) -> usize {
+        self.raw_bytes.len()
+    }
+
+    /// Returns `true` when this tensor uses a non-float GGML packed encoding.
+    pub fn is_native_gguf_quant(&self) -> bool {
+        self.quant_kind() != GgufQuantKind::Float
+    }
+
+    /// Explicitly dequantize this packed buffer to `f32` (for CPU fallback or tests).
+    pub fn dequantize_f32(&self) -> Result<Vec<f32>, WeightFormatError> {
+        pmetal_gguf::dequant::dequantize(&self.raw_bytes, self.ggml_type, &self.shape)
+            .map_err(|e| WeightFormatError::Dequant(e.to_string()))
+    }
+}
+
+/// Output of [`WeightLoader::load_gguf_with_packed_tensors`].
+#[derive(Debug)]
+pub struct GgufLoadedWeights {
+    /// Dense and affine-compatible HuggingFace-named tensors ready for model assignment.
+    pub weights: HashMap<String, Array>,
+    /// Verbatim raw packed tensors preserved WITHOUT silent BF16 downcast
+    /// (`Mxfp4`, `Nvfp4`, `Tq1_0`, `Tq2_0`, `Q1_0`, and tile-repacked formats).
+    pub packed: HashMap<String, GgufPackedTensor>,
+    /// Original [`pmetal_gguf::GgmlType`] of each quantized 2D tensor loaded in `weights`.
+    pub quantized_dtypes: HashMap<String, pmetal_gguf::GgmlType>,
+}
+
 /// Unified weight loader supporting multiple formats.
 pub struct WeightLoader;
 
 impl WeightLoader {
+    /// Classify a [`pmetal_gguf::GgmlType`] so callers never silently downcast
+    /// `Mxfp4`, `Nvfp4`, `Tq1_0`, `Tq2_0`, or `Q1_0` to BF16.
+    pub fn classify_gguf_quant(dtype: pmetal_gguf::GgmlType) -> GgufQuantKind {
+        use pmetal_gguf::GgmlType;
+        match dtype {
+            GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16 | GgmlType::F64 => GgufQuantKind::Float,
+            GgmlType::Mxfp4 => GgufQuantKind::Mxfp4,
+            GgmlType::Nvfp4 => GgufQuantKind::Nvfp4,
+            GgmlType::Tq1_0 | GgmlType::Tq2_0 => GgufQuantKind::Ternary,
+            GgmlType::Q1_0 => GgufQuantKind::OneBit,
+            GgmlType::Q4_0_4_4
+            | GgmlType::Q4_0_4_8
+            | GgmlType::Q4_0_8_8
+            | GgmlType::Iq4Nl_4_4
+            | GgmlType::Iq4Nl_4_8
+            | GgmlType::Iq4Nl_8_8 => GgufQuantKind::TileRepacked,
+            _ => GgufQuantKind::AffineCompatible,
+        }
+    }
+
     /// Load weights from GGUF format.
     ///
-    /// Map a GGUF tensor quantization type to matching MLX affine quantization
-    /// parameters so native GGUF bit precision is preserved when repacking.
+    /// Map a GGUF tensor quantization type to matching MLX quantization
+    /// parameters (`Affine`, `Mxfp4`, or `Nvfp4`) so native GGUF bit precision
+    /// and block-float formats are preserved without silent BF16 downcast.
     pub fn gguf_to_mlx_quant_params(
         dtype: pmetal_gguf::GgmlType,
         in_dim: i32,
     ) -> Option<pmetal_runtime::native_weight::QuantParams> {
         use pmetal_gguf::GgmlType;
+        if dtype == GgmlType::Mxfp4 {
+            return (in_dim > 0 && in_dim % 32 == 0).then(|| {
+                pmetal_runtime::native_weight::QuantParams::defaults_for(
+                    pmetal_runtime::QuantizedMode::Mxfp4,
+                )
+            });
+        }
+        if dtype == GgmlType::Nvfp4 {
+            return (in_dim > 0 && in_dim % 16 == 0).then(|| {
+                pmetal_runtime::native_weight::QuantParams::defaults_for(
+                    pmetal_runtime::QuantizedMode::Nvfp4,
+                )
+            });
+        }
         let bits = match dtype {
             GgmlType::Q2K
             | GgmlType::Iq2Xxs
@@ -206,6 +355,104 @@ impl WeightLoader {
             group_size,
             bits,
             mode: pmetal_runtime::QuantizedMode::Affine,
+        })
+    }
+
+    /// Load a GGUF checkpoint preserving verbatim [`GgufPackedTensor`] buffers
+    /// for `Mxfp4`, `Nvfp4`, `Tq1_0`, `Tq2_0`, `Q1_0`, and tile-repacked tensors
+    /// instead of silently downcasting them to BF16.
+    pub fn load_gguf_with_packed_tensors(
+        path: impl AsRef<Path>,
+    ) -> Result<GgufLoadedWeights, WeightFormatError> {
+        let gguf_path = resolve_gguf_path(path.as_ref())?;
+        let model = pmetal_gguf::GgufModel::open(&gguf_path)
+            .map_err(|e| WeightFormatError::Gguf(e.to_string()))?;
+        let gemma = GemmaGguf::of(model.architecture());
+
+        let mut weights = HashMap::new();
+        let mut packed = HashMap::new();
+        let mut quantized_dtypes = HashMap::new();
+
+        let tensor_names: Vec<String> = model
+            .tensors_in_disk_order()
+            .into_iter()
+            .map(|info| info.name.clone())
+            .collect();
+
+        for tensor_name in tensor_names {
+            let tensor_info = model.tensor_info(&tensor_name).ok_or_else(|| {
+                WeightFormatError::Gguf(format!("Tensor not found: {}", tensor_name))
+            })?;
+            let shape = gguf_shape_to_i32(&tensor_info.dimensions, &tensor_name)?;
+            let data = model
+                .tensor_data(&tensor_name)
+                .map_err(|e| WeightFormatError::Gguf(e.to_string()))?;
+            let hf_name = match gemma {
+                Some(GemmaGguf::PrePostNorm | GemmaGguf::Gemma4) => {
+                    Self::gguf_to_hf_name_gemma(&tensor_name)
+                }
+                _ => Self::gguf_to_hf_name(&tensor_name),
+            };
+            let kind = Self::classify_gguf_quant(tensor_info.dtype);
+            if kind.preserve_raw_packed() {
+                let raw = GgufPackedTensor::from_owned(
+                    hf_name.clone(),
+                    tensor_info.dtype,
+                    shape.clone(),
+                    data.to_vec(),
+                );
+                if shape.len() == 2 {
+                    quantized_dtypes.insert(hf_name.clone(), tensor_info.dtype);
+                }
+                packed.insert(hf_name, raw);
+                continue;
+            }
+            if !pmetal_gguf::dequant::is_supported(tensor_info.dtype) {
+                tracing::warn!(
+                    "Skipping tensor {} with unsupported dtype {:?}",
+                    tensor_name,
+                    tensor_info.dtype
+                );
+                continue;
+            }
+            let mut floats = pmetal_gguf::dequant::dequantize(data, tensor_info.dtype, &shape)
+                .map_err(|e| WeightFormatError::Dequant(e.to_string()))?;
+            if gemma.is_some_and(GemmaGguf::norms_include_the_offset)
+                && hf_name.ends_with("norm.weight")
+            {
+                for value in &mut floats {
+                    *value -= 1.0;
+                }
+            }
+            let array = match tensor_info.dtype {
+                pmetal_gguf::GgmlType::F32 => Array::from_slice(&floats, &shape),
+                pmetal_gguf::GgmlType::F16 => {
+                    let arr = Array::from_slice(&floats, &shape).as_dtype(Dtype::Float16.as_i32());
+                    arr.eval();
+                    arr
+                }
+                pmetal_gguf::GgmlType::Bf16 => {
+                    let arr = Array::from_slice(&floats, &shape).as_dtype(Dtype::Bfloat16.as_i32());
+                    arr.eval();
+                    arr
+                }
+                _ if shape.len() == 2 || shape.len() == 3 => {
+                    let arr = Array::from_slice(&floats, &shape).as_dtype(Dtype::Bfloat16.as_i32());
+                    arr.eval();
+                    if shape.len() == 2 {
+                        quantized_dtypes.insert(hf_name.clone(), tensor_info.dtype);
+                    }
+                    arr
+                }
+                _ => Array::from_slice(&floats, &shape),
+            };
+            weights.insert(hf_name, array);
+        }
+
+        Ok(GgufLoadedWeights {
+            weights,
+            packed,
+            quantized_dtypes,
         })
     }
 
@@ -897,6 +1144,290 @@ impl GgufModelConfig {
             partial_rotary_factor,
             ..Default::default()
         }
+    }
+
+    /// Convert to LFM3 hybrid short-conv + attention config.
+    pub fn to_lfm3_config(&self) -> crate::architectures::lfm3::Lfm3Config {
+        crate::architectures::lfm3::Lfm3Config {
+            model_type: "lfm3".to_string(),
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            num_hidden_layers: self.num_hidden_layers,
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: self.num_kv_heads,
+            head_dim: self.head_dim,
+            max_position_embeddings: self.max_position_embeddings,
+            norm_eps: self.rms_norm_eps,
+            tie_word_embeddings: true,
+            conv_bias: false,
+            conv_l_cache: self.ssm_conv_kernel.unwrap_or(7),
+            layer_types: None,
+            sliding_window: self.sliding_window,
+            use_sandwich_norm: true,
+            rope_parameters: self.rope_scaling.clone(),
+            rope_theta: Some(self.rope_theta),
+        }
+    }
+
+    /// Convert to LFM2 / LFM2-MoE hybrid short-conv + attention config.
+    pub fn to_lfm2_moe_config(&self) -> crate::architectures::lfm2_moe::Lfm2MoeConfig {
+        crate::architectures::lfm2_moe::Lfm2MoeConfig {
+            model_type: self.architecture.clone(),
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            moe_intermediate_size: self.moe_intermediate_size.unwrap_or(self.intermediate_size),
+            num_hidden_layers: self.num_hidden_layers,
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: self.num_kv_heads,
+            head_dim: self.head_dim,
+            max_position_embeddings: self.max_position_embeddings,
+            norm_eps: self.rms_norm_eps,
+            rope_theta: self.rope_theta,
+            rope_scaling: self.rope_scaling.clone(),
+            rope_parameters: None,
+            conv_bias: false,
+            conv_l_cache: self.ssm_conv_kernel.unwrap_or(3),
+            layer_types: None,
+            full_attn_idxs: None,
+            sliding_window: self.sliding_window,
+            num_experts: self.num_experts.unwrap_or(0),
+            num_experts_per_tok: self.num_experts_per_tok.unwrap_or(0),
+            num_dense_layers: self.first_k_dense_replace.unwrap_or(0),
+            use_expert_bias: true,
+            norm_topk_prob: self.norm_topk_prob.unwrap_or(true),
+            routed_scaling_factor: self.routed_scaling_factor.unwrap_or(1.0),
+            use_qk_norm: true,
+            tie_word_embeddings: true,
+        }
+    }
+
+    /// Convert to Nemotron-H Mamba-2/Attention/MoE hybrid config.
+    pub fn to_nemotron_h_config(&self) -> crate::architectures::nemotron_h::NemotronHConfig {
+        let mamba_num_heads = self.ssm_time_step_rank.unwrap_or(64);
+        let mamba_head_dim = self
+            .ssm_inner_size
+            .map(|inner| (inner / mamba_num_heads.max(1)).max(1))
+            .unwrap_or(64);
+        crate::architectures::nemotron_h::NemotronHConfig {
+            model_type: "nemotron_h".to_string(),
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            num_hidden_layers: self.num_hidden_layers,
+            max_position_embeddings: self.max_position_embeddings,
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: self.num_kv_heads.unwrap_or(self.num_attention_heads),
+            attention_bias: false,
+            head_dim: self.head_dim,
+            legacy_head_dim: None,
+            mamba_num_heads,
+            mamba_head_dim,
+            ssm_state_size: self.ssm_state_size.unwrap_or(128),
+            conv_kernel: self.ssm_conv_kernel.unwrap_or(4),
+            n_groups: self.ssm_group_count.unwrap_or(8),
+            chunk_size: 128,
+            time_step_limit: (0.0, f32::INFINITY),
+            time_step_min: None,
+            time_step_max: None,
+            mlp_bias: false,
+            mlp_hidden_act: "relu2".to_string(),
+            layer_norm_epsilon: Some(self.rms_norm_eps),
+            norm_eps: Some(self.rms_norm_eps),
+            use_bias: false,
+            use_conv_bias: true,
+            tie_word_embeddings: false,
+            hybrid_override_pattern: None,
+            layers_block_type: None,
+            moe_intermediate_size: self.moe_intermediate_size,
+            moe_shared_expert_intermediate_size: self.shared_expert_intermediate_size,
+            moe_latent_size: None,
+            n_group: None,
+            n_routed_experts: self.num_experts,
+            n_shared_experts: self.n_shared_experts,
+            topk_group: None,
+            num_experts_per_tok: self.num_experts_per_tok,
+            norm_topk_prob: self.norm_topk_prob,
+            routed_scaling_factor: self.routed_scaling_factor,
+            rope_theta: self.rope_theta,
+        }
+    }
+
+    /// Convert to IBM Granite (dense / MoE / hybrid) config.
+    pub fn to_granite_config(&self) -> crate::architectures::granite::GraniteConfig {
+        let model_type = if self.ssm_state_size.is_some() {
+            "granitemoehybrid"
+        } else if self.num_experts.unwrap_or(0) > 0 {
+            if self.n_shared_experts.unwrap_or(0) > 0 {
+                "granitemoeshared"
+            } else {
+                "granitemoe"
+            }
+        } else {
+            "granite"
+        };
+        crate::architectures::granite::GraniteConfig {
+            model_type: model_type.to_string(),
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            num_hidden_layers: self.num_hidden_layers,
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: self.num_kv_heads.unwrap_or(self.num_attention_heads),
+            head_dim: self.head_dim,
+            max_position_embeddings: self.max_position_embeddings,
+            rope_theta: self.rope_theta,
+            rope_parameters: None,
+            rope_scaling: self.rope_scaling.clone(),
+            rms_norm_eps: self.rms_norm_eps,
+            tie_word_embeddings: false,
+            hidden_act: "silu".to_string(),
+            attention_bias: false,
+            mlp_bias: false,
+            attention_multiplier: None,
+            embedding_multiplier: 1.0,
+            residual_multiplier: 1.0,
+            logits_scaling: 1.0,
+            num_local_experts: self.num_experts,
+            num_experts_per_tok: self.num_experts_per_tok,
+            shared_intermediate_size: self.shared_expert_intermediate_size,
+            position_embedding_type: None,
+            layer_types: None,
+            mamba_n_heads: self.ssm_time_step_rank.unwrap_or(128),
+            mamba_n_groups: self.ssm_group_count.unwrap_or(1),
+            mamba_d_state: self.ssm_state_size.unwrap_or(256),
+            mamba_d_head: None,
+            mamba_d_conv: self.ssm_conv_kernel.unwrap_or(4),
+            mamba_expand: 2,
+            mamba_chunk_size: 256,
+            mamba_conv_bias: true,
+            mamba_proj_bias: false,
+            time_step_limit: None,
+        }
+    }
+
+    /// Convert to Cohere Command R / Command R+ / Cohere2 config.
+    pub fn to_cohere_config(&self) -> crate::architectures::cohere::CohereConfig {
+        let head_dim = self
+            .head_dim
+            .unwrap_or_else(|| self.hidden_size / self.num_attention_heads.max(1));
+        crate::architectures::cohere::CohereConfig {
+            model_type: if self.architecture == "cohere2" {
+                "cohere2".to_string()
+            } else {
+                "cohere".to_string()
+            },
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.intermediate_size,
+            num_hidden_layers: self.num_hidden_layers,
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: self.num_kv_heads.unwrap_or(self.num_attention_heads),
+            head_dim,
+            max_position_embeddings: self.max_position_embeddings,
+            rope_theta: self.rope_theta,
+            layer_norm_eps: self.rms_norm_eps,
+            logit_scale: 0.0625,
+            tie_word_embeddings: true,
+            use_qk_norm: false,
+            sliding_window: self.sliding_window,
+            layer_types: Vec::new(),
+            rope_scaling: self.rope_scaling.clone(),
+            rope_parameters: None,
+        }
+    }
+
+    /// Convert to Llama 4 text MoE config.
+    pub fn to_llama4_config(&self) -> crate::architectures::llama4::Llama4TextConfig {
+        let head_dim = self
+            .head_dim
+            .unwrap_or_else(|| self.hidden_size / self.num_attention_heads.max(1));
+        crate::architectures::llama4::Llama4TextConfig {
+            vocab_size: self.vocab_size,
+            hidden_size: self.hidden_size,
+            intermediate_size: self.moe_intermediate_size.unwrap_or(self.intermediate_size),
+            intermediate_size_mlp: self.intermediate_size,
+            num_hidden_layers: self.num_hidden_layers,
+            num_attention_heads: self.num_attention_heads,
+            num_key_value_heads: self.num_kv_heads.unwrap_or(self.num_attention_heads),
+            head_dim,
+            rms_norm_eps: self.rms_norm_eps,
+            rope_theta: self.rope_theta,
+            max_position_embeddings: self.max_position_embeddings,
+            tie_word_embeddings: false,
+            num_experts_per_tok: self.num_experts_per_tok.unwrap_or(1),
+            num_local_experts: self.num_experts.unwrap_or(16),
+            interleave_moe_layer_step: 1,
+            moe_layers: None,
+            no_rope_layer_interval: 4,
+            no_rope_layers: None,
+            attention_chunk_size: 8192,
+            use_qk_norm: true,
+            attn_temperature_tuning: true,
+            floor_scale: 8192,
+            attn_scale: 0.1,
+            router_aux_loss_coef: 0.001,
+            rope_scaling: self.rope_scaling.clone(),
+            rope_parameters: None,
+        }
+    }
+
+    /// Convert to Kimi-Linear hybrid KDA/MLA/MoE config.
+    pub fn to_kimi_linear_config(
+        &self,
+    ) -> Result<crate::architectures::kimi_linear::KimiLinearConfig, WeightFormatError> {
+        let val = serde_json::json!({
+            "model_type": "kimi_linear",
+            "vocab_size": self.vocab_size,
+            "hidden_size": self.hidden_size,
+            "intermediate_size": self.intermediate_size,
+            "moe_intermediate_size": self.moe_intermediate_size.unwrap_or(self.intermediate_size),
+            "num_hidden_layers": self.num_hidden_layers,
+            "num_attention_heads": self.num_attention_heads,
+            "num_key_value_heads": self.num_kv_heads,
+            "max_position_embeddings": self.max_position_embeddings,
+            "rms_norm_eps": self.rms_norm_eps,
+            "rope_theta": self.rope_theta,
+            "kv_lora_rank": self.kv_lora_rank.unwrap_or(512),
+            "q_lora_rank": self.q_lora_rank,
+            "qk_rope_head_dim": self.rope_dimension_count.unwrap_or(64),
+            "n_routed_experts": self.num_experts,
+            "n_shared_experts": self.n_shared_experts,
+            "num_experts_per_tok": self.num_experts_per_tok.unwrap_or(1),
+            "routed_scaling_factor": self.routed_scaling_factor.unwrap_or(1.0),
+            "norm_topk_prob": self.norm_topk_prob.unwrap_or(true),
+            "first_k_dense_replace": self.first_k_dense_replace.unwrap_or(0),
+            "full_attention_interval": self.full_attention_interval.unwrap_or(4).max(1) as usize,
+        });
+        serde_json::from_value(val).map_err(|e| WeightFormatError::Json(Box::new(e)))
+    }
+
+    /// Convert to MiniMax-M3 hybrid lightning/GQA MoE config.
+    pub fn to_minimax_m3_config(
+        &self,
+    ) -> Result<crate::architectures::minimax_m3::MiniMaxM3Config, WeightFormatError> {
+        let val = serde_json::json!({
+            "model_type": "minimax_m3",
+            "vocab_size": self.vocab_size,
+            "hidden_size": self.hidden_size,
+            "intermediate_size": self.intermediate_size,
+            "moe_intermediate_size": self.moe_intermediate_size,
+            "num_hidden_layers": self.num_hidden_layers,
+            "num_attention_heads": self.num_attention_heads,
+            "num_key_value_heads": self.num_kv_heads,
+            "head_dim": self.head_dim,
+            "max_position_embeddings": self.max_position_embeddings,
+            "rms_norm_eps": self.rms_norm_eps,
+            "rope_theta": self.rope_theta,
+            "num_local_experts": self.num_experts.unwrap_or(8),
+            "num_experts_per_tok": self.num_experts_per_tok.unwrap_or(2),
+            "n_shared_experts": self.n_shared_experts.unwrap_or(0),
+            "first_k_dense_replace": self.first_k_dense_replace.unwrap_or(0),
+            "norm_topk_prob": self.norm_topk_prob.unwrap_or(true),
+            "routed_scaling_factor": self.routed_scaling_factor.unwrap_or(1.0),
+        });
+        serde_json::from_value(val).map_err(|e| WeightFormatError::Json(Box::new(e)))
     }
 }
 
@@ -2327,6 +2858,99 @@ mod tests {
             WeightLoader::gguf_to_mlx_quant_params(GgmlType::Q4K, 32).map(|p| p.group_size),
             Some(32)
         );
+        assert_eq!(
+            WeightLoader::gguf_to_mlx_quant_params(GgmlType::Mxfp4, 64).map(|p| p.mode),
+            Some(pmetal_runtime::QuantizedMode::Mxfp4)
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_mlx_quant_params(GgmlType::Nvfp4, 32).map(|p| p.mode),
+            Some(pmetal_runtime::QuantizedMode::Nvfp4)
+        );
+        assert_eq!(
+            WeightLoader::classify_gguf_quant(GgmlType::Tq1_0),
+            GgufQuantKind::Ternary
+        );
+        assert_eq!(
+            WeightLoader::classify_gguf_quant(GgmlType::Q1_0),
+            GgufQuantKind::OneBit
+        );
         assert!(WeightLoader::gguf_to_mlx_quant_params(GgmlType::F16, 256).is_none());
+    }
+
+    #[test]
+    fn load_gguf_with_packed_tensors_preserves_mxfp4_and_tq1_without_bf16_downcast() {
+        use pmetal_gguf::{GgmlType, GgufBuilder};
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("packed_raw.gguf");
+        let mut b = GgufBuilder::with_model("llama", "raw-packed");
+        b.add_f32_tensor("output_norm.weight", vec![32], vec![1.0; 32]);
+        let mxfp4_bytes = vec![0x7au8; GgmlType::Mxfp4.type_size()];
+        b.add_raw_tensor(
+            "blk.0.attn_q.weight",
+            vec![1, 32],
+            GgmlType::Mxfp4,
+            mxfp4_bytes.clone(),
+        );
+        let tq2_bytes = vec![0x55u8; GgmlType::Tq2_0.type_size()];
+        b.add_raw_tensor(
+            "blk.0.attn_k.weight",
+            vec![1, 256],
+            GgmlType::Tq2_0,
+            tq2_bytes.clone(),
+        );
+        b.write_file(&p).unwrap();
+
+        let loaded = WeightLoader::load_gguf_with_packed_tensors(&p).unwrap();
+        assert!(loaded.weights.contains_key("model.norm.weight"));
+        assert!(
+            !loaded
+                .weights
+                .contains_key("model.layers.0.self_attn.q_proj.weight")
+        );
+        assert!(
+            !loaded
+                .weights
+                .contains_key("model.layers.0.self_attn.k_proj.weight")
+        );
+
+        let q_packed = &loaded.packed["model.layers.0.self_attn.q_proj.weight"];
+        assert_eq!(q_packed.ggml_type, GgmlType::Mxfp4);
+        assert_eq!(q_packed.quant_kind(), GgufQuantKind::Mxfp4);
+        assert_eq!(q_packed.raw_bytes, mxfp4_bytes);
+        assert!(q_packed.is_native_gguf_quant());
+
+        let k_packed = &loaded.packed["model.layers.0.self_attn.k_proj.weight"];
+        assert_eq!(k_packed.ggml_type, GgmlType::Tq2_0);
+        assert_eq!(k_packed.quant_kind(), GgufQuantKind::Ternary);
+        assert_eq!(k_packed.raw_bytes, tq2_bytes);
+    }
+
+    #[test]
+    fn gguf_config_converters_cover_expanded_architectures() {
+        let cfg = GgufModelConfig {
+            architecture: "lfm2moe".into(),
+            hidden_size: 128,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_kv_heads: Some(2),
+            intermediate_size: 256,
+            vocab_size: 512,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            max_position_embeddings: 2048,
+            num_experts: Some(4),
+            num_experts_per_tok: Some(2),
+            moe_intermediate_size: Some(64),
+            ..Default::default()
+        };
+        assert_eq!(cfg.to_lfm3_config().num_hidden_layers, 2);
+        assert_eq!(cfg.to_lfm2_moe_config().num_experts, 4);
+        assert_eq!(cfg.to_nemotron_h_config().n_routed_experts, Some(4));
+        assert_eq!(cfg.to_granite_config().model_type, "granitemoe");
+        assert_eq!(cfg.to_cohere_config().hidden_size, 128);
+        assert_eq!(cfg.to_llama4_config().num_local_experts, 4);
+        assert_eq!(cfg.to_kimi_linear_config().unwrap().hidden_size, 128);
+        assert_eq!(cfg.to_minimax_m3_config().unwrap().num_local_experts, 4);
     }
 }
