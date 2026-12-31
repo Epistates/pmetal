@@ -367,7 +367,7 @@ void mlx_inline_compiled_gdn_layer_fixed(
                 {32, DV, B * NV}, {32, 4, 1},
                 {{"InT", q.dtype()}, {"StT", ssm_state.dtype()},
                  {"Dk", DK}, {"Dv", DV}, {"Hk", NK}, {"Hv", NV}},
-                std::nullopt, false, {});
+                std::nullopt, false, mlx::core::StreamOrDevice{});
 
             auto out_n = fast::rms_norm(kout[0], norm_w_arr, EPS);
             auto z32 = astype(z, float32);
@@ -640,7 +640,7 @@ void mlx_inline_compiled_gdn_layer_qweight_fixed(
                 {32, DV, B * NV}, {32, 4, 1},
                 {{"InT", q.dtype()}, {"StT", ssm_state.dtype()},
                  {"Dk", DK}, {"Dv", DV}, {"Hk", NK}, {"Hv", NV}},
-                std::nullopt, false, {});
+                std::nullopt, false, mlx::core::StreamOrDevice{});
 
             auto out_n = fast::rms_norm(kout[0], norm_w_arr, EPS);
             auto z32 = astype(z, float32);

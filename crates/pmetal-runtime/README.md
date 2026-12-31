@@ -19,7 +19,7 @@ This is the bottom of the workspace. `pmetal-native-models`, `pmetal-cache`,
 `pmetal-music`, `pmetal-video`, `pmetal-serve`, `pmetal-ffi`, the `pmetal` CLI,
 the Python bindings, and optionally `pmetal-data` and `pmetal-distributed` all
 depend on it; it depends on no other workspace crate. It wraps pinned MLX
-`v0.33.0` statically by default (or as a relocatable dylib for wheels) and
+`0.34.0` statically by default (or as a relocatable dylib for wheels) and
 inherits the workspace's `unsafe_code = "deny"` lint: only the FFI boundary
 modules opt into `unsafe`.
 
@@ -41,7 +41,7 @@ modules opt into `unsafe`.
   masks, sinks and softcapping, Gated DeltaNet (`gated_delta_update`), 4D chunkwise
   Kimi Delta Attention (`kimi_delta_attention_update`), Mamba-2 SSD (`nn::ssd`),
   cut cross-entropy, rotary embeddings at explicit positions, and MoE combine
-- **MLX 0.33 NAX JIT & M5 tuning**: on macOS SDK >= 26.2, `cmake/patch_nax.cmake`
+- **MLX 0.34 NAX JIT & M5 tuning**: on macOS SDK >= 26.2, `cmake/patch_nax.cmake`
   unlocks MLX's NAX JIT preambles while keeping the macOS 14.0 deployment target;
   `inline_array::{is_nax_available, recommended_nax_env, enable_m5_nax_tuning}`
   exposes capability detection and runtime tuning
@@ -177,7 +177,7 @@ cargo run --release -p pmetal-native-models --example native_generate -- --help
 
 ## Building
 
-The build script pins Apple Metal-cpp 27.0.1 and compiles MLX `v0.33.0` from source
+The build script pins Apple Metal-cpp 27.0.1 and compiles MLX `0.34.0` from source
 (CMake, a C++ toolchain, and the Metal toolchain are required) and links it
 **statically** by default. On macOS SDK >= 26.2, `cmake/patch_nax.cmake` unlocks
 MLX's NAX JIT preambles while keeping `CMAKE_OSX_DEPLOYMENT_TARGET=14.0` so the

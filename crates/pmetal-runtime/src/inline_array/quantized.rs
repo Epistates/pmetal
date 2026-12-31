@@ -19,7 +19,8 @@ pub enum QuantizedMode {
     Mxfp8 = 1,
     Mxfp4 = 2,
     Nvfp4 = 3,
-    /// Blockwise FP8 (`group_size=128`, float scales); requires MLX >= 0.34.0.
+    /// Blockwise FP8 (`[128, 128]` tiles, float scales) for `quantized_matmul` /
+    /// `gather_qmm`; requires MLX >= 0.34.0.
     Fp8 = 4,
 }
 
@@ -394,11 +395,32 @@ mod tests {
             .collect();
         let w = InlineArray::from_f32_slice(&values, &[128, 128]);
         if supports_fp8_quantization() {
-            let (packed, scales) = w.quantize_weights_mode(128, 8, QuantizedMode::Fp8);
-            crate::check_unobserved_error().expect("fp8 quantize on MLX >= 0.34.0");
-            let deq = packed.dequantize_mode(&scales, None, 128, 8, QuantizedMode::Fp8);
-            crate::check_unobserved_error().expect("fp8 dequantize on MLX >= 0.34.0");
-            assert_eq!(deq.shape(), &[128, 128]);
+            assert!(mlx_version_numeric() >= 34_000);
+            let x_vals: Vec<f32> = (0..4 * 128)
+                .map(|i| ((i % 19) as f32 - 9.0) / 16.0)
+                .collect();
+            let x = InlineArray::from_f32_slice(&x_vals, &[4, 128]);
+            let w_fp8 = w.to_fp8();
+            let w_packed = w_fp8.view(dtype::U32);
+            let scales = InlineArray::from_f32_slice(&[0.5], &[1, 1]);
+            let mut got =
+                x.quantized_matmul_mode(&w_packed, &scales, None, true, 128, 8, QuantizedMode::Fp8);
+            crate::check_unobserved_error().expect("fp8 quantized_matmul on MLX >= 0.34.0");
+            assert_eq!(got.shape(), &[4, 128]);
+
+            let mut want = x.matmul(&w_fp8.from_fp8(dtype::F32).multiply(&scales).t());
+            crate::check_unobserved_error().expect("fp8 reference matmul");
+            let a = got.to_f32_vec(4 * 128).expect("read fp8 qmm output");
+            let b = want.to_f32_vec(4 * 128).expect("read fp8 ref output");
+            let worst = a
+                .iter()
+                .zip(b.iter())
+                .map(|(p, q)| (p - q).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                worst < 1e-2,
+                "fp8 quantized_matmul mismatch vs reference: max|diff| = {worst}"
+            );
         } else {
             let err = crate::expect_runtime_errors(|| {
                 let _ = w.quantize_weights_mode(128, 8, QuantizedMode::Fp8);

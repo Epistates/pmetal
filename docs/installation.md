@@ -143,7 +143,7 @@ To reproduce the release bundle locally, including the sidecar:
 just build-gui-bundle
 ```
 
-- **Build & NAX JIT**: On macOS SDK >= 26.2, `pmetal-runtime`'s build script automatically unlocks MLX 0.33 NAX JIT preambles while keeping deployment target at macOS 14.0 (`mlx.metallib` stays Metal 3.1 compatible).
+- **Build & NAX JIT**: On macOS SDK >= 26.2, `pmetal-runtime`'s build script automatically unlocks MLX 0.34 NAX JIT preambles while keeping deployment target at macOS 14.0 (`mlx.metallib` stays Metal 3.1 compatible).
 
 ## Desktop GUI
 

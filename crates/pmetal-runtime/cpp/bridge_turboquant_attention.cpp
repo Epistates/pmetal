@@ -1041,7 +1041,7 @@ int mlx_inline_turboquant_attention_partials_batched(
             {32, 1, 1},
             {{"DIM", (int)dim}, {"VDIM", (int)value_dim}, {"KBITS", (int)key_bits},
              {"VBITS", (int)value_bits}, {"GROUPS", (int)groups}, {"KV_HEADS", (int)kv_heads}},
-            std::nullopt, false, {});
+            std::nullopt, false, mlx::core::StreamOrDevice{});
         new (out_acc->buf) array(outputs[0]);
         new (out_m->buf) array(outputs[1]);
         new (out_l->buf) array(outputs[2]);
@@ -1124,7 +1124,7 @@ int mlx_inline_turboquant_attention_merge(
             {128 * (int)n_rows, 1, 1},
             {128, 1, 1},
             {{"VDIM", (int)value_dim}, {"Q_HEADS", (int)q_heads}},
-            std::nullopt, false, {});
+            std::nullopt, false, mlx::core::StreamOrDevice{});
         new (out->buf) array(outputs[0]);
         pmetal_runtime_clear_error_internal();
         return 0;
@@ -1232,7 +1232,7 @@ int mlx_inline_turboquant_mixed_attention_partials_batched(
              {"KBITS_OUT", (int)key_bits_out}, {"KBITS_REG", (int)key_bits_reg},
              {"VBITS_OUT", (int)value_bits_out}, {"VBITS_REG", (int)value_bits_reg},
              {"GROUPS", (int)groups}, {"KV_HEADS", (int)kv_heads}},
-            std::nullopt, false, {});
+            std::nullopt, false, mlx::core::StreamOrDevice{});
         new (out_acc->buf) array(outputs[0]);
         new (out_m->buf) array(outputs[1]);
         new (out_l->buf) array(outputs[2]);
@@ -1341,7 +1341,7 @@ int mlx_inline_turboquant_mixed_attention_merge(
             {128, 1, 1},
             {{"VDIM_OUT", (int)value_dim_out}, {"VDIM_REG", (int)value_dim_reg},
              {"Q_HEADS", (int)q_heads}},
-            std::nullopt, false, {});
+            std::nullopt, false, mlx::core::StreamOrDevice{});
         new (out->buf) array(outputs[0]);
         pmetal_runtime_clear_error_internal();
         return 0;

@@ -187,7 +187,7 @@ void invoke_kernel_impl(
         args, shapes, dtypes,
         std::make_tuple(grid[0], grid[1], grid[2]),
         std::make_tuple(threadgroup[0], threadgroup[1], threadgroup[2]),
-        template_args, std::nullopt, false, {});
+        template_args, std::nullopt, false, mx::StreamOrDevice{});
     if (static_cast<int>(results.size()) != n_out) {
         throw std::runtime_error("the Metal kernel returned an unexpected number of outputs");
     }

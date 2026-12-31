@@ -710,7 +710,7 @@ std::vector<array> forward(const array& x, const array& w, const array& targets,
        {"SOFTCAP", spec.softcap > 0.0f}},
       0.0f,
       false,
-      {});
+      mx::StreamOrDevice{});
   const array& part_m = outs[0];
   const array& part_s = outs[1];
   const array m = mx::max(part_m, 0);
@@ -846,7 +846,7 @@ std::vector<array> backward(const array& x, const array& w, const array& targets
         grad_targs,
         std::nullopt,
         false,
-        {});
+        mx::StreamOrDevice{});
     const array& dz = grad[0];
     const array& live = grad[1];
 
@@ -859,7 +859,7 @@ std::vector<array> backward(const array& x, const array& w, const array& targets
         {{"TO", out}, {"TW", w.dtype()}, {"PREV", dx.has_value()}},
         std::nullopt,
         false,
-        {});
+        mx::StreamOrDevice{});
     dx = gx[0];
 
     auto gw = grad_w_kernel()(
@@ -871,7 +871,7 @@ std::vector<array> backward(const array& x, const array& w, const array& targets
         {{"TO", out}, {"TX", x.dtype()}, {"TW", w.dtype()}},
         std::nullopt,
         false,
-        {});
+        mx::StreamOrDevice{});
     dw_chunk = gw[0];
     dw = mx::slice_update(dw, *dw_chunk, {c0 * kTile, 0}, {c0 * kTile + rows, K});
 
@@ -1046,7 +1046,7 @@ std::vector<array> row_stats(const array& z, const array& targets) {
       row_targs(z),
       0.0f,
       false,
-      {});
+      mx::StreamOrDevice{});
 }
 
 // The same statistics from MLX ops, for a device without Metal or a dtype the
@@ -1088,7 +1088,7 @@ array row_grad(const array& z, const array& targets, const array& lse, const arr
       row_targs(z),
       0.0f,
       false,
-      {})[0];
+      mx::StreamOrDevice{})[0];
 }
 
 } // namespace

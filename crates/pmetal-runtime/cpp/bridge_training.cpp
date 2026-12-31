@@ -1110,7 +1110,7 @@ int mlx_inline_codebook_linear_fused(
                     tmpl_args,
                     std::nullopt,
                     false,
-                    {});
+                    mx::StreamOrDevice{});
             } else {
                 const int grid_x = ((rows + 15) / 16) * 32;
                 const int grid_y = (m + 15) / 16;
@@ -1123,7 +1123,7 @@ int mlx_inline_codebook_linear_fused(
                     tmpl_args,
                     std::nullopt,
                     false,
-                    {});
+                    mx::StreamOrDevice{});
             }
             if (xin.ndim() == 2) {
                 return {std::move(res[0])};
@@ -1158,7 +1158,7 @@ int mlx_inline_codebook_linear_fused(
                 tmpl_args,
                 std::nullopt,
                 false,
-                {});
+                mx::StreamOrDevice{});
             array dx = (xin.ndim() == 2) ? std::move(res[0]) : mx::reshape(res[0], xin.shape());
             if (dx.dtype() != xin.dtype()) {
                 dx = mx::astype(dx, xin.dtype());

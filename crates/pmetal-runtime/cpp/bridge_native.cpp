@@ -187,7 +187,7 @@ void mlx_inline_gdn_metal_state_update(
                 {32, 4, 1},
                 {{"InT", input_dtype}, {"StT", state_dtype},
                  {"Dk", Dk}, {"Dv", Dv}, {"Hk", Hk}, {"Hv", Hv}},
-                std::nullopt, false, {});
+                std::nullopt, false, mlx::core::StreamOrDevice{});
             new (dst_state->buf) array(outputs[0]);
             pmetal_runtime_clear_error_internal();
             return;
@@ -267,7 +267,7 @@ void mlx_inline_gdn_metal_step(
                 {32, 4, 1},
                 {{"InT", input_dtype}, {"StT", state_dtype},
                  {"Dk", Dk}, {"Dv", Dv}, {"Hk", Hk}, {"Hv", Hv}},
-                std::nullopt, false, {});
+                std::nullopt, false, mlx::core::StreamOrDevice{});
             new (dst_y->buf) array(outputs[0]);
             new (dst_state->buf) array(outputs[1]);
             pmetal_runtime_clear_error_internal();

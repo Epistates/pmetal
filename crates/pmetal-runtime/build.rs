@@ -7,9 +7,9 @@ use std::{
 
 /// The MLX revision this crate builds against, tag or commit.
 ///
-/// Currently the commit of upstream's v0.33.0 release: see
-/// `cmake/CMakeLists.txt`.
-const BUNDLED_MLX_GIT_TAG: &str = "e3bfb83227c593f289824ee011d1e13e1f44ceb7";
+/// Currently pinned to upstream `main` commit `dc57a469` (MLX `0.34.0`,
+/// awaiting the `v0.34.0` release tag): see `cmake/CMakeLists.txt`.
+const BUNDLED_MLX_GIT_TAG: &str = "dc57a4699930bb992b7add01b652207a27971dea";
 
 // ── Deployment target ──────────────────────────────────────────────────────
 

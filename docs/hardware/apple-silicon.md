@@ -51,7 +51,7 @@ M5-generation GPUs (Apple10, arch gen 17) include neural accelerators in each GP
 
 - **MSL 4.0 vs 4.1**: `pmetal-metal/build.rs` auto-targets `-std=metal4.1` (`cfg(has_metal4_1)`, macOS 27.0+) or `-std=metal4.0` (`cfg(has_metal4)`, macOS 26.2+), compiling `dw_gemm_metal4`, `matmul_f16_metal4`, `quant_gemv_metal4`, and `quant_matmul_nax_metal4` (`U4`/`I4`/`U8`/`I8` on 4.0+; `U2`/`I2`/`MXFP4`/`FP8` on 4.1+).
 - **Runtime-reflected Metal 4 encoding & profiling**: `Metal4CommandContext` (`MTL4CommandQueue`, `MTL4CommandAllocator`, `MTL4ArgumentTable`) and `MTL4CounterHeap` in `pmetal-metal` resolve dynamically via ObjC reflection (no hard-linked macOS 26+ symbols), with automatic Metal 3 / host fallback. `pmetal_models::metal4_dispatch` provides the optional `ExternalLinearAccelerator` hook.
-- **MLX 0.33 NAX JIT unlock**: `crates/pmetal-runtime/cmake/patch_nax.cmake` enables MLX's NAX JIT preambles on SDK >= 26.2 while keeping `CMAKE_OSX_DEPLOYMENT_TARGET=14.0` (AOT `mlx.metallib` stays Metal 3.1 compatible). `pmetal_runtime::inline_array::{is_nax_available, enable_m5_nax_tuning}` exposes detection and tuning (`MLX_ENABLE_INT8_QMM=1`, `MLX_METAL_FAST_SYNCH=1`).
+- **MLX 0.34 NAX JIT unlock**: `crates/pmetal-runtime/cmake/patch_nax.cmake` enables MLX's NAX JIT preambles on SDK >= 26.2 while keeping `CMAKE_OSX_DEPLOYMENT_TARGET=14.0` (AOT `mlx.metallib` stays Metal 3.1 compatible). `pmetal_runtime::inline_array::{is_nax_available, enable_m5_nax_tuning}` exposes detection and tuning (`MLX_ENABLE_INT8_QMM=1`, `MLX_METAL_FAST_SYNCH=1`).
 - **Capability gates**: `MetalContext::supports_metal4()` and `supports_mpp()` agree with `pmetal info` and the runtime NAX gate.
 
 ## ANE (Apple Neural Engine)

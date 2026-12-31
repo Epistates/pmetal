@@ -23,8 +23,9 @@ FetchContent_Declare(
   URL https://codeload.github.com/apple/metal-cpp/tar.gz/8cdde68ae36a636c84cbb48ebcbc8f3b60251ea0
   URL_HASH SHA256=c2f3d57088cef7264feb68c9fc552ce46e269979360db9877b16e251af368a08)
 
-# MLX v0.33.0. Pin the immutable commit and keep it in sync with
-# BUNDLED_MLX_GIT_TAG in build.rs, which also keys the shared library cache.
+# MLX 0.34.0 (main commit dc57a469, awaiting the v0.34.0 release tag). Pin the
+# immutable commit and keep it in sync with BUNDLED_MLX_GIT_TAG in build.rs,
+# which also keys the shared library cache.
 # PATCH_COMMAND unlocks NAX JIT preambles on Metal 4 / SDK >= 26.2 builds
 # without raising CMAKE_OSX_DEPLOYMENT_TARGET (leaving device.cpp's runtime
 # `__builtin_available(macOS 26.2, ...)` guard intact). CMake skips
@@ -32,7 +33,7 @@ FetchContent_Declare(
 FetchContent_Declare(
   mlx
   GIT_REPOSITORY "https://github.com/ml-explore/mlx.git"
-  GIT_TAG e3bfb83227c593f289824ee011d1e13e1f44ceb7
+  GIT_TAG dc57a4699930bb992b7add01b652207a27971dea
   PATCH_COMMAND
     ${CMAKE_COMMAND}
     -DMLX_DIR=<SOURCE_DIR>
@@ -41,7 +42,7 @@ FetchContent_Declare(
     -P ${CMAKE_CURRENT_SOURCE_DIR}/patch_nax.cmake)
 FetchContent_MakeAvailable(mlx)
 
-# Metal-cpp 27 provides the same std::hash specialization as MLX 0.33.
+# Metal-cpp 27 provides the same std::hash specialization as MLX 0.34.
 # Compile a build-local copy without the duplicate. Leave external source
 # trees untouched, including offline builds with older Metal headers.
 if(MLX_BUILD_METAL)

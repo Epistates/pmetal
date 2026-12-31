@@ -32,7 +32,7 @@ Where two figures are given for a Max, the lower one is the binned part. An M4 o
 
 ## M5 and NAX
 
-M5-generation GPUs (Apple10, generation 17) include neural accelerators in each GPU core, accessed through **Metal 4.0** (macOS 26.2+, MSL 4.0) and **Metal 4.1** (macOS 27.0+, MSL 4.1). PMetal pairs MLX 0.33's NAX JIT kernels (unlocked on SDK >= 26.2 while staying macOS 14.0 compatible) with native Metal 4 / NAX shaders (`quant_matmul_nax_metal4`, `matmul_f16_metal4`, `quant_gemv_metal4`, `dw_gemm_metal4`), `Metal4CommandContext`, and `MTL4CounterHeap` in `pmetal-metal`. Runtime helpers `is_nax_available()` and `enable_m5_nax_tuning()` match `MetalContext::supports_metal4()` / `supports_mpp()` and `pmetal info`. For full architectural details, see `docs/hardware/apple-silicon.md`.
+M5-generation GPUs (Apple10, generation 17) include neural accelerators in each GPU core, accessed through **Metal 4.0** (macOS 26.2+, MSL 4.0) and **Metal 4.1** (macOS 27.0+, MSL 4.1). PMetal pairs MLX 0.34's NAX JIT kernels (unlocked on SDK >= 26.2 while staying macOS 14.0 compatible) with native Metal 4 / NAX shaders (`quant_matmul_nax_metal4`, `matmul_f16_metal4`, `quant_gemv_metal4`, `dw_gemm_metal4`), `Metal4CommandContext`, and `MTL4CounterHeap` in `pmetal-metal`. Runtime helpers `is_nax_available()` and `enable_m5_nax_tuning()` match `MetalContext::supports_metal4()` / `supports_mpp()` and `pmetal info`. For full architectural details, see `docs/hardware/apple-silicon.md`.
 
 ## Neural Engine
 

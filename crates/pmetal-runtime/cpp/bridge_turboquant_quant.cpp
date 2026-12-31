@@ -176,7 +176,7 @@ int mlx_inline_turboquant_quantize_pack(
             {32, (int)n_rows, 1},
             {32, 1, 1},
             {{"DIM", (int)dim}, {"BITS", (int)bits}},
-            std::nullopt, false, {});
+            std::nullopt, false, mlx::core::StreamOrDevice{});
         new (out_packed->buf) array(outputs[0]);
         new (out_scales->buf) array(outputs[1]);
         pmetal_runtime_clear_error_internal();
@@ -222,7 +222,7 @@ int mlx_inline_turboquant_dequantize(
             {(int)dim, (int)n_rows, 1},
             {(int)std::min(dim, 128u), 1, 1},
             {{"DIM", (int)dim}, {"BITS", (int)bits}},
-            std::nullopt, false, {});
+            std::nullopt, false, mlx::core::StreamOrDevice{});
         new (out->buf) array(outputs[0]);
         pmetal_runtime_clear_error_internal();
         return 0;
