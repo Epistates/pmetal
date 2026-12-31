@@ -3793,10 +3793,6 @@ class InferCallOptions(TypedDict, total=False):
     chat_template_kwargs: str | None
     mode: Literal['auto', 'thinking-general', 'thinking-coding', 'instruct-general', 'instruct-reasoning']
     draft_model: str | None
-    audio: list[str]
-    ref_audio: str | None
-    output_audio: str | None
-    tts_steps: int | None
     mtp: bool
     mtp_model: str | None
     mtp_draft_tokens: int

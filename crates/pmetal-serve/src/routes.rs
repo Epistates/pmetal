@@ -101,10 +101,10 @@ pub struct ServingMetrics {
 /// when eligible, else the single-request path. Saturation is reported
 /// through the stream by the model thread.
 ///
-/// Concurrent requests with speculative decoding enabled now flow directly
-/// into the continuous-batching pump (multi-lane verification + per-lane
-/// rollback in `continuous_driver::drive_batched_spec_verify_step`) instead
-/// of falling back to single-request serialization.
+/// Adaptive speculation: when both a drafter and continuous batching are
+/// enabled, a lone text request without logprobs takes the speculative path
+/// for minimal latency while concurrent bursts flow into the continuous-batching
+/// pump.
 ///
 /// A prompt with images or videos always takes the single-request path: the
 /// pump drives each slot by token ids alone, so it has no way to feed the
@@ -114,6 +114,10 @@ pub(crate) fn stream_tokens(
     prompt: &PreparedPrompt,
     params: SamplingParams,
 ) -> Result<tokio::sync::mpsc::Receiver<TokenEvent>, ServeError> {
+    let prefer_speculation = engine.adaptive_speculation_active()
+        && params.logprobs_top_n.is_none()
+        && engine.continuous_batching_depth() == (0, 0)
+        && engine.queue_depth() == 0;
     // A request that scores its prompt needs every prompt position's logits,
     // which a batch's prefill does not keep. Disaggregated prefill also runs
     // through the streaming path so remote KV transfers are never silently
@@ -127,6 +131,7 @@ pub(crate) fn stream_tokens(
     if !prompt.has_media()
         && params.prompt_logprobs_top_n.is_none()
         && engine.continuous_batching_enabled()
+        && !prefer_speculation
         && !use_disaggregated
     {
         return engine.generate_batched_prompt(prompt, params);
