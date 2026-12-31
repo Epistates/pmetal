@@ -198,7 +198,7 @@ pub struct InferenceRunnerConfig {
     pub target_ram_gb: Option<f64>,
     /// Pin the expert cache arena in physical RAM via `mlock`.
     pub pin_expert_cache: bool,
-    /// Eviction policy for the offloaded expert cache (`lfu` or `lru`).
+    /// Eviction policy for the offloaded expert cache (`slru`, `lfu`, or `lru`).
     pub expert_cache_policy: Option<pmetal_models::expert_offload::ExpertCachePolicy>,
     /// Enable n-gram Prompt Lookup Decoding speculative drafting (`--pld`).
     pub pld: bool,

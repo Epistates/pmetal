@@ -499,6 +499,17 @@ pub struct BenchmarkTrialMetrics {
     pub peak_memory_gb: f64,
 }
 
+impl BenchmarkTrialMetrics {
+    /// Construct a measured benchmark trial summary.
+    pub fn new(prompt_tps: f64, generation_tps: f64, peak_memory_gb: f64) -> Self {
+        Self {
+            prompt_tps,
+            generation_tps,
+            peak_memory_gb,
+        }
+    }
+}
+
 // ============================================================================
 // Top-level dispatch
 // ============================================================================

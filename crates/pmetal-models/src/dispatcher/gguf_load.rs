@@ -372,6 +372,11 @@ impl DynamicModel {
             ModelArchitecture::Lfm3 => {
                 let mut config = gguf_config.to_lfm3_config();
                 config.tie_word_embeddings = tied;
+                config.use_sandwich_norm = weights
+                    .keys()
+                    .any(|k| k.ends_with(".post_operator_norm.weight"));
+                let weights =
+                    crate::architectures::lfm3::prepare_lfm3_weights(weights, config.conv_l_cache);
                 let mut model = Lfm3ForCausalLM::new(config)?;
                 assign_weights(&mut model, weights, &policy)
                     .map_err(|e| Exception::custom(e.to_string()))?;

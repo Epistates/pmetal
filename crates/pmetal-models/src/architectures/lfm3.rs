@@ -217,8 +217,8 @@ impl Lfm3Config {
         Ok(())
     }
 
-    /// Extract `(rope_theta, partial_rotary_factor, linear_scale)` for `layer_type`.
-    pub fn rope_params_for(&self, layer_type: &str) -> Result<(f64, f64, f64), Exception> {
+    /// Extract the full RoPE specification for `layer_type`.
+    pub fn rope_spec_for(&self, layer_type: &str) -> Result<Lfm3RopeSpec, Exception> {
         let default_theta = if layer_type == "full_attention" {
             self.rope_theta.map(f64::from).unwrap_or(1_000_000.0)
         } else {
@@ -234,7 +234,12 @@ impl Lfm3Config {
             rp.get(layer_type)
                 .or_else(|| rp.get("rope_type").map(|_| rp))
         }) else {
-            return Ok((default_theta, default_partial, 1.0));
+            return Ok(Lfm3RopeSpec {
+                theta: default_theta,
+                partial_rotary_factor: default_partial,
+                linear_scale: 1.0,
+                frequency_factors: None,
+            });
         };
 
         let rope_type = entry
@@ -242,32 +247,91 @@ impl Lfm3Config {
             .or_else(|| entry.get("type"))
             .and_then(|v| v.as_str())
             .unwrap_or("default");
-        let linear_scale = match rope_type {
-            "default" => 1.0,
-            "linear" => entry
-                .get("factor")
-                .and_then(|v| v.as_f64())
-                .filter(|&f| f > 0.0)
-                .ok_or_else(|| {
-                    Exception::custom(format!(
-                        "LFM3: linear RoPE on {layer_type} requires positive factor"
-                    ))
-                })?,
+        let theta = entry
+            .get("rope_theta")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(default_theta);
+        let (partial_rotary_factor, linear_scale, frequency_factors) = match rope_type {
+            "default" => (
+                entry
+                    .get("partial_rotary_factor")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(default_partial),
+                1.0,
+                None,
+            ),
+            "linear" => {
+                let factor = entry
+                    .get("factor")
+                    .and_then(|v| v.as_f64())
+                    .filter(|&f| f > 0.0)
+                    .ok_or_else(|| {
+                        Exception::custom(format!(
+                            "LFM3: linear RoPE on {layer_type} requires positive factor"
+                        ))
+                    })?;
+                (
+                    entry
+                        .get("partial_rotary_factor")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(default_partial),
+                    factor,
+                    None,
+                )
+            }
+            "frequency_factors" => {
+                let raw = entry
+                    .get("factors")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| {
+                        Exception::custom(format!(
+                            "LFM3: frequency_factors RoPE on {layer_type} requires `factors` array"
+                        ))
+                    })?;
+                let half_dim = (self.get_head_dim() / 2).max(0) as usize;
+                if raw.len() != half_dim {
+                    return Err(Exception::custom(format!(
+                        "LFM3: frequency_factors on {layer_type} has {} entries; expected {half_dim}",
+                        raw.len()
+                    )));
+                }
+                let mut factors = Vec::with_capacity(raw.len());
+                for val in raw {
+                    let f = val.as_f64().filter(|f| f.is_finite() && *f > 0.0).ok_or_else(
+                        || {
+                            Exception::custom(format!(
+                                "LFM3: frequency_factors on {layer_type} must be positive finite numbers"
+                            ))
+                        },
+                    )?;
+                    factors.push(f);
+                }
+                let rotated = factors.iter().take_while(|f| **f < 1e20).count();
+                let partial = if half_dim > 0 {
+                    rotated as f64 / half_dim as f64
+                } else {
+                    1.0
+                };
+                (partial, 1.0, Some(factors))
+            }
             other => {
                 return Err(Exception::custom(format!(
                     "LFM3: unsupported rope_type {other:?} on {layer_type}"
                 )));
             }
         };
-        let theta = entry
-            .get("rope_theta")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(default_theta);
-        let partial = entry
-            .get("partial_rotary_factor")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(default_partial);
-        Ok((theta, partial, linear_scale))
+        Ok(Lfm3RopeSpec {
+            theta,
+            partial_rotary_factor,
+            linear_scale,
+            frequency_factors,
+        })
+    }
+
+    /// Extract `(rope_theta, partial_rotary_factor, linear_scale)` for `layer_type`.
+    pub fn rope_params_for(&self, layer_type: &str) -> Result<(f64, f64, f64), Exception> {
+        let spec = self.rope_spec_for(layer_type)?;
+        Ok((spec.theta, spec.partial_rotary_factor, spec.linear_scale))
     }
 
     /// Representative full-attention `rope_theta` for `ModelConfig::rope_theta`.
@@ -289,6 +353,15 @@ impl_model_config!(Lfm3Config {
 // ============================================================================
 // Zero-tail float32 RoPE
 // ============================================================================
+
+/// Resolved per-attention-type RoPE configuration for LFM3.
+#[derive(Debug, Clone)]
+pub struct Lfm3RopeSpec {
+    pub theta: f64,
+    pub partial_rotary_factor: f64,
+    pub linear_scale: f64,
+    pub frequency_factors: Option<Vec<f64>>,
+}
 
 /// LFM3 per-layer rotary embedding with zero-tail partial rotation in float32.
 ///
@@ -329,6 +402,47 @@ impl Lfm3RotaryEmbedding {
             linear_scale: linear_scale as f32,
             head_dim,
         }
+    }
+
+    /// Construct from a resolved [`Lfm3RopeSpec`], honoring explicit per-frequency
+    /// divisors (`rope_freqs.weight`, where values `>= 1e20` suppress rotation).
+    pub fn from_spec(head_dim: i32, spec: &Lfm3RopeSpec) -> Result<Self, Exception> {
+        let Some(ref factors) = spec.frequency_factors else {
+            return Ok(Self::new(
+                head_dim,
+                spec.theta,
+                spec.partial_rotary_factor,
+                spec.linear_scale,
+            ));
+        };
+        let half_dim = (head_dim / 2).max(0) as usize;
+        if factors.len() != half_dim {
+            return Err(Exception::custom(format!(
+                "LFM3: frequency_factors length {} does not match head_dim / 2 ({half_dim})",
+                factors.len()
+            )));
+        }
+        let mut freqs = vec![0.0f32; half_dim];
+        let mut periods = vec![f32::INFINITY; half_dim];
+        for (i, &factor) in factors.iter().enumerate() {
+            if !factor.is_finite() || factor <= 0.0 {
+                return Err(Exception::custom(format!(
+                    "LFM3: frequency factor at index {i} must be positive and finite, got {factor}"
+                )));
+            }
+            if factor < 1e20 {
+                let exp = (2 * i) as f64 / head_dim as f64;
+                let p = spec.theta.powf(exp) * factor;
+                freqs[i] = (1.0f64 / p) as f32;
+                periods[i] = p as f32;
+            }
+        }
+        Ok(Self {
+            inv_freq: Array::from_f32_slice(&freqs, &[half_dim as i32]),
+            periods: Array::from_f32_slice(&periods, &[half_dim as i32]),
+            linear_scale: spec.linear_scale as f32,
+            head_dim,
+        })
     }
 
     /// Apply zero-tail RoPE via fused `rope_with_periods`, preserving the
@@ -487,8 +601,8 @@ impl Lfm3Attention {
             .bias(false)
             .build()?;
 
-        let (theta, partial_rotary_factor, linear_scale) = config.rope_params_for(layer_type)?;
-        let rotary = Lfm3RotaryEmbedding::new(head_dim, theta, partial_rotary_factor, linear_scale);
+        let rope_spec = config.rope_spec_for(layer_type)?;
+        let rotary = Lfm3RotaryEmbedding::from_spec(head_dim, &rope_spec)?;
         let sliding_window = if layer_type == "sliding_attention" {
             config.sliding_window
         } else {
@@ -970,20 +1084,21 @@ pub fn load_lfm3_weights(
     })
 }
 
-fn prepare_lfm3_weights(
+pub(crate) fn prepare_lfm3_weights(
     weights: HashMap<String, Array>,
     conv_kernel: i32,
 ) -> HashMap<String, Array> {
     weights
         .into_iter()
         .map(|(k, v)| {
-            let v = if k.ends_with(".conv.conv.weight")
-                && v.ndim() == 3
-                && v.dim(1) == 1
-                && v.dim(2) == conv_kernel
-                && conv_kernel != 1
-            {
-                v.swap_axes(1, 2)
+            let v = if k.ends_with(".conv.conv.weight") {
+                if v.ndim() == 3 && v.dim(1) == 1 && v.dim(2) == conv_kernel && conv_kernel != 1 {
+                    v.swap_axes(1, 2)
+                } else if v.ndim() == 2 && v.dim(1) == conv_kernel {
+                    v.reshape(&[v.dim(0), conv_kernel, 1])
+                } else {
+                    v
+                }
             } else {
                 v
             };
@@ -1295,5 +1410,64 @@ mod tests {
                 .shape(),
             &[8, 7, 1]
         );
+    }
+
+    #[test]
+    fn frequency_factors_rope_matches_zero_tail_and_rejects_invalid_factors() {
+        let mut cfg = tiny_lfm3_config();
+        cfg.head_dim = Some(8);
+        cfg.rope_parameters = Some(serde_json::json!({
+            "full_attention": {
+                "rope_type": "frequency_factors",
+                "rope_theta": 10_000.0,
+                "factors": [1.0, 1.0, 1e30, 1e30]
+            }
+        }));
+        let spec = cfg.rope_spec_for("full_attention").unwrap();
+        let from_factors = Lfm3RotaryEmbedding::from_spec(8, &spec).unwrap();
+        let zero_tail = Lfm3RotaryEmbedding::new(8, 10_000.0, 0.5, 1.0);
+        from_factors.inv_freq.eval();
+        zero_tail.inv_freq.eval();
+        from_factors.periods.eval();
+        zero_tail.periods.eval();
+        assert_eq!(
+            from_factors.inv_freq.as_slice::<f32>(),
+            zero_tail.inv_freq.as_slice::<f32>()
+        );
+        assert_eq!(
+            from_factors.periods.as_slice::<f32>(),
+            zero_tail.periods.as_slice::<f32>()
+        );
+
+        let data: Vec<f32> = (0..16).map(|i| (i as f32 + 1.0) * 0.25).collect();
+        let q = Array::from_f32_slice(&data, &[1, 1, 2, 8]);
+        let (qf, _) = from_factors.apply_with_offset(&q, &q, 0).unwrap();
+        let (qz, _) = zero_tail.apply_with_offset(&q, &q, 0).unwrap();
+        qf.eval();
+        qz.eval();
+        let max_err = qf
+            .as_slice::<f32>()
+            .iter()
+            .zip(qz.as_slice::<f32>().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-6, "max_err={max_err}");
+
+        // Reject wrong length and non-positive factor
+        cfg.rope_parameters = Some(serde_json::json!({
+            "full_attention": {
+                "rope_type": "frequency_factors",
+                "factors": [1.0, 1.0]
+            }
+        }));
+        assert!(cfg.rope_spec_for("full_attention").is_err());
+
+        cfg.rope_parameters = Some(serde_json::json!({
+            "full_attention": {
+                "rope_type": "frequency_factors",
+                "factors": [1.0, 0.0, 1e30, 1e30]
+            }
+        }));
+        assert!(cfg.rope_spec_for("full_attention").is_err());
     }
 }

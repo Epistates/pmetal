@@ -219,6 +219,7 @@ pub struct PrefixCache {
     clock: u64,
     hits: u64,
     misses: u64,
+    disk_hits: u64,
 }
 
 impl std::fmt::Debug for Entry {
@@ -250,6 +251,7 @@ impl PrefixCache {
             clock: 0,
             hits: 0,
             misses: 0,
+            disk_hits: 0,
         }
     }
 
@@ -416,6 +418,11 @@ impl PrefixCache {
     /// in-flight spills reflected immediately.
     pub fn disk_len(&self) -> usize {
         self.disk.as_ref().map_or(0, PrefixDiskTier::len)
+    }
+
+    /// Cumulative prefix-cache hits served from the SSD (`.pmkv`) disk tier.
+    pub fn disk_hits(&self) -> u64 {
+        self.disk_hits
     }
 
     fn tick(&mut self) -> u64 {
@@ -770,6 +777,7 @@ impl PrefixCache {
                     // (never aliasing `next_id - 1` when RAM insertion was skipped).
                     restored.freeze_shared_prefix(shared_id);
                     self.hits = self.hits.saturating_add(1);
+                    self.disk_hits = self.disk_hits.saturating_add(1);
                     return Ok(PrefixLookupOutcome {
                         hit: Some(PrefixHit {
                             prefix_len: loaded.usable_len,
@@ -1668,6 +1676,7 @@ mod tests {
                 .unwrap()
                 .expect("disk tier hit");
             assert_eq!(hit.prefix_len, 8);
+            assert_eq!(pc.disk_hits(), 1);
             assert_eq!(hit.restored_cache.total_tokens(), 8);
             let s8 = crate::test_utils::to_f32_vec_eval(
                 hit.restored_state
@@ -1695,6 +1704,7 @@ mod tests {
                 .unwrap()
                 .expect("hit after cold restart");
             assert_eq!(hit.prefix_len, 16);
+            assert_eq!(pc.disk_hits(), 1);
         }
 
         // 3. Enforce small disk byte budget -> oldest disk entry is evicted from SSD.
@@ -1915,6 +1925,7 @@ mod tests {
                 .unwrap()
                 .expect("async disk tier hit");
             assert_eq!(hit.prefix_len, 8);
+            assert_eq!(pc.disk_hits(), 1);
             assert_eq!(hit.restored_cache.total_tokens(), 8);
             let s8 = crate::test_utils::to_f32_vec_eval(
                 hit.restored_state
@@ -1942,6 +1953,7 @@ mod tests {
                 .unwrap()
                 .expect("hit after async cold restart");
             assert_eq!(hit.prefix_len, 16);
+            assert_eq!(pc.disk_hits(), 1);
         }
     }
 

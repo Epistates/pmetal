@@ -494,7 +494,7 @@ class InferOptions(TypedDict, total=False):
     expert_cache_mb: int | None
     target_ram_gb: float | None
     pin_expert_cache: bool
-    expert_cache_policy: Literal['lfu', 'lru'] | None
+    expert_cache_policy: Literal['slru', 'lfu', 'lru'] | None
     expert_prefetch: Literal['auto', 'on', 'off']
     residency_bias: float | None
     pld: bool
@@ -645,8 +645,8 @@ class InferSpec(_Spec):
     """Target RAM Ceiling (GiB). Unified memory budget in GiB for automatic residency or MoE offload. Flag: ``--target-ram-gb``. From 0.001 to 2048. Default: ``None``."""
     pin_expert_cache: bool
     """Pin Expert Cache. Lock the host RAM expert cache arena with mlock to prevent swap eviction. Flag: ``--pin-expert-cache``. Default: ``False``."""
-    expert_cache_policy: Literal['lfu', 'lru'] | None
-    """Expert Cache Policy. Eviction policy for the offloaded expert cache (lfu or lru; default lfu). Flag: ``--expert-cache-policy``. One of: ``lfu``, ``lru``. Default: ``None``."""
+    expert_cache_policy: Literal['slru', 'lfu', 'lru'] | None
+    """Expert Cache Policy. Eviction policy for the offloaded expert cache (slru, lfu, or lru; default slru). Flag: ``--expert-cache-policy``. One of: ``slru``, ``lfu``, ``lru``. Default: ``None``."""
     expert_prefetch: Literal['auto', 'on', 'off']
     """Expert Prefetch. Async background MoE expert SSD prefetch policy (auto = enable on >=200 GB/s UMA and >=2.5 GB/s SSD). Flag: ``--expert-prefetch``. One of: ``auto``, ``on``, ``off``. Default: ``'auto'``."""
     residency_bias: float | None
@@ -735,7 +735,7 @@ class ServeOptions(TypedDict, total=False):
     expert_cache_mb: int | None
     target_ram_gb: float | None
     pin_expert_cache: bool
-    expert_cache_policy: Literal['lfu', 'lru'] | None
+    expert_cache_policy: Literal['slru', 'lfu', 'lru'] | None
     expert_prefetch: Literal['auto', 'on', 'off']
     residency_bias: float | None
     adaptive_verify: bool
@@ -902,8 +902,8 @@ class ServeSpec(_Spec):
     """Target RAM Ceiling (GiB). Unified memory budget in GiB for automatic residency or MoE offload. Flag: ``--target-ram-gb``. From 0.001 to 2048. Default: ``None``."""
     pin_expert_cache: bool
     """Pin Expert Cache. Lock the host RAM expert cache arena with mlock to prevent swap eviction. Flag: ``--pin-expert-cache``. Default: ``False``."""
-    expert_cache_policy: Literal['lfu', 'lru'] | None
-    """Expert Cache Policy. Eviction policy for the offloaded expert cache (lfu or lru; default lfu). Flag: ``--expert-cache-policy``. One of: ``lfu``, ``lru``. Default: ``None``."""
+    expert_cache_policy: Literal['slru', 'lfu', 'lru'] | None
+    """Expert Cache Policy. Eviction policy for the offloaded expert cache (slru, lfu, or lru; default slru). Flag: ``--expert-cache-policy``. One of: ``slru``, ``lfu``, ``lru``. Default: ``None``."""
     expert_prefetch: Literal['auto', 'on', 'off']
     """Expert Prefetch. Async background MoE expert SSD prefetch policy (auto = enable on >=200 GB/s UMA and >=2.5 GB/s SSD). Flag: ``--expert-prefetch``. One of: ``auto``, ``on``, ``off``. Default: ``'auto'``."""
     residency_bias: float | None
@@ -3806,7 +3806,7 @@ class InferCallOptions(TypedDict, total=False):
     expert_cache_mb: int | None
     target_ram_gb: float | None
     pin_expert_cache: bool
-    expert_cache_policy: Literal['lfu', 'lru'] | None
+    expert_cache_policy: Literal['slru', 'lfu', 'lru'] | None
     expert_prefetch: Literal['auto', 'on', 'off']
     residency_bias: float | None
     pld: bool

@@ -478,6 +478,14 @@ impl InferenceEngine {
         }
     }
 
+    /// Cumulative prefix-cache hits served from the SSD (`.pmkv`) disk tier.
+    pub fn prefix_cache_disk_hits(&self) -> u64 {
+        match self.prefix_cache.lock() {
+            Ok(pc) => pc.disk_hits(),
+            Err(_) => 0,
+        }
+    }
+
     /// Speed single-request decoding up with a drafter: a Qwen 3.5-family
     /// model's MTP head, a Gemma 4 assistant or a DFlash draft model (see
     /// [`SpeculatorSpec`]). The model thread loads it and checks it fits the

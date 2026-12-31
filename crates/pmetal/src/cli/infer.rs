@@ -331,8 +331,8 @@ pub struct InferArgs {
     #[arg(long = "pin-expert-cache")]
     pub pin_expert_cache: bool,
 
-    /// Eviction policy for the offloaded expert cache (lfu or lru; default lfu).
-    #[arg(long = "expert-cache-policy", value_parser = ["lfu", "lru"])]
+    /// Eviction policy for the offloaded expert cache (slru, lfu, or lru; default slru).
+    #[arg(long = "expert-cache-policy", value_parser = ["slru", "lfu", "lru"])]
     pub expert_cache_policy: Option<String>,
 
     /// Async background MoE expert SSD prefetch policy (auto, on, or off).

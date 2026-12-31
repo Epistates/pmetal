@@ -641,6 +641,83 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             max_tokens.unwrap_or(pmetal_data::inference_config::FALLBACK_MAX_TOKENS),
         )
     });
+    let direct_metal_enabled = std::env::var("PMETAL_DIRECT_METAL").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    let direct_metal_eligible = direct_metal_enabled
+        && !ane
+        && lora_path.is_none()
+        && draft_path.is_none()
+        && !mtp
+        && !pld
+        && images.is_empty()
+        && videos.is_empty()
+        && audios.is_empty()
+        && output_audio.is_none()
+        && experts_dir.is_none()
+        && spec.resident_layers.is_none()
+        && !spec.auto_layers
+        && !profile_layers
+        && !fp8
+        && !isq_mode.is_active()
+        && top_logits.is_none()
+        && (benchmark_workload.is_some() || runner_config.temperature == Some(0.0));
+    let mut direct_metal_decoder: Option<(
+        pmetal_models::direct_metal_engine::DirectMetalDecoder,
+        std::time::Duration,
+    )> = if direct_metal_eligible
+        && let Ok(pmetal_gguf::GgufPathResolution::Found(gguf_path)) =
+            pmetal_gguf::resolve_gguf_path(&model_path)
+    {
+        let dm_kv_dtype = if runner_config.no_kv_quant {
+            pmetal_metal::kernels::direct_llm::KvCacheDtype::F32
+        } else if runner_config.kv_quant == Some(8) {
+            pmetal_metal::kernels::direct_llm::KvCacheDtype::Q8_0
+        } else if runner_config.kv_quant == Some(4) {
+            pmetal_metal::kernels::direct_llm::KvCacheDtype::Q4_0
+        } else {
+            pmetal_metal::kernels::direct_llm::KvCacheDtype::F16
+        };
+        let dm_max_seq_len = match benchmark_workload {
+            Some((p, g)) => p.saturating_add(g).max(64),
+            None => max_tokens.unwrap_or(512).saturating_add(2048).max(4096),
+        };
+        let dm_load_start = std::time::Instant::now();
+        match pmetal_metal::context::MetalContext::global().and_then(|ctx| {
+            pmetal_models::direct_metal_engine::DirectMetalDecoder::from_gguf_path(
+                ctx,
+                &gguf_path,
+                dm_max_seq_len,
+                dm_kv_dtype,
+            )
+        }) {
+            Ok(decoder) => {
+                let elapsed = dm_load_start.elapsed();
+                tracing::info!(
+                    "PMETAL_DIRECT_METAL=1: loaded {} ({:?} KV, max_seq={}) in {:.2}s",
+                    gguf_path.display(),
+                    dm_kv_dtype,
+                    dm_max_seq_len,
+                    elapsed.as_secs_f64()
+                );
+                runner_config.skip_model_load = true;
+                Some((decoder, elapsed))
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "PMETAL_DIRECT_METAL=1 unavailable for {}: {err}; falling back to standard engine",
+                    gguf_path.display()
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // When ANE executes generation it loads its own weight bundle and KV cache;
     // skip GPU/native model loading inside InferenceRunner::prepare to avoid
     // doubling peak memory and load time.
@@ -674,12 +751,65 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         say!(
             "Timing with prompt_tokens={prompt_tokens}, generation_tokens={max_tokens}, batch_size=1."
         );
-        let trials = runner.benchmark(
-            prompt_tokens,
-            max_tokens,
-            benchmark_iters,
-            seed.unwrap_or(0),
-        )?;
+        let trials = if let Some((ref mut decoder, _)) = direct_metal_decoder {
+            let vocab = decoder.config().vocab_size.max(2) as u64;
+            let mut s = seed.unwrap_or(0).wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let prompt_ids: Vec<u32> = (0..prompt_tokens)
+                .map(|_| {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((s >> 33) % vocab) as u32
+                })
+                .collect();
+            let argmax = |xs: &[f32]| -> u32 {
+                xs.iter()
+                    .enumerate()
+                    .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &val)| {
+                        if val > bv { (i, val) } else { (bi, bv) }
+                    })
+                    .0 as u32
+            };
+            // Warmup pass (compile pipelines + touch arena pages)
+            decoder.reset();
+            let warm_logits = decoder.prefill(&prompt_ids)?;
+            let mut warm_tok = argmax(&warm_logits);
+            for _ in 0..max_tokens.min(4).saturating_sub(1) {
+                warm_tok = decoder.decode_greedy_single_cb(warm_tok)?;
+            }
+            let _ = warm_tok;
+
+            let mut out = Vec::with_capacity(benchmark_iters);
+            for _ in 0..benchmark_iters {
+                decoder.reset();
+                let t0 = std::time::Instant::now();
+                let logits = decoder.prefill(&prompt_ids)?;
+                let mut next = argmax(&logits);
+                let t1 = std::time::Instant::now();
+                let decode_steps = max_tokens.saturating_sub(1);
+                for _ in 0..decode_steps {
+                    next = decoder.decode_greedy_single_cb(next)?;
+                }
+                let _ = next;
+                let t2 = std::time::Instant::now();
+                let prompt_secs = (t1 - t0).as_secs_f64().max(1e-9);
+                let gen_secs = (t2 - t1).as_secs_f64().max(1e-9);
+                let (_phys, peak) = pmetal_runtime::memory::get_process_footprint();
+                out.push(pmetal::native_inference::BenchmarkTrialMetrics::new(
+                    prompt_tokens as f64 / prompt_secs,
+                    decode_steps as f64 / gen_secs,
+                    peak as f64 / (1024.0 * 1024.0 * 1024.0),
+                ));
+            }
+            out
+        } else {
+            runner.benchmark(
+                prompt_tokens,
+                max_tokens,
+                benchmark_iters,
+                seed.unwrap_or(0),
+            )?
+        };
 
         pmetal_runtime::check_unobserved_error()?;
         for (i, trial) in trials.iter().enumerate() {
@@ -946,6 +1076,60 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
 
             if let Some(output) = ane_output {
                 Ok::<GenerationOutput, anyhow::Error>(output)
+            } else if let Some((ref mut decoder, dm_load_time)) = direct_metal_decoder {
+                let tokenizer = &runner.tokenizer;
+                let show_thinking = use_chat && !hide_thinking && !no_thinking;
+                let mut formatter =
+                    pmetal_data::stream_format::StreamFormatter::new(tokenizer, show_thinking);
+                formatter.prime(&input_ids);
+                let need = input_ids.len().saturating_add(gen_config.max_new_tokens);
+                if need > decoder.config().max_seq_len {
+                    anyhow::bail!(
+                        "PMETAL_DIRECT_METAL=1 sequence length ({need}) exceeds allocated max_seq_len ({}); re-run without PMETAL_DIRECT_METAL=1",
+                        decoder.config().max_seq_len
+                    );
+                }
+                let argmax = |xs: &[f32]| -> u32 {
+                    xs.iter()
+                        .enumerate()
+                        .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &val)| {
+                            if val > bv { (i, val) } else { (bi, bv) }
+                        })
+                        .0 as u32
+                };
+                decoder.reset();
+                let mut token_ids = input_ids.clone();
+                let mut generated = 0usize;
+                let mut stop_reason = StopReason::Length;
+                if gen_config.max_new_tokens > 0 {
+                    let logits = decoder.prefill(&input_ids)?;
+                    let mut next = argmax(&logits);
+                    loop {
+                        let now = std::time::Instant::now();
+                        first_token_at.get_or_insert(now);
+                        if gen_config.stop_tokens.contains(&next) {
+                            stop_reason = StopReason::StopToken;
+                            break;
+                        }
+                        last_token_at = Some(now);
+                        token_ids.push(next);
+                        generated += 1;
+                        let delta = formatter.push_token(tokenizer, next);
+                        emit(&delta);
+                        if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
+                            stop_reason = StopReason::Interrupted;
+                            break;
+                        }
+                        if generated >= gen_config.max_new_tokens {
+                            stop_reason = StopReason::Length;
+                            break;
+                        }
+                        next = decoder.decode_greedy_single_cb(next)?;
+                    }
+                }
+                let mut out = GenerationOutput::new(token_ids, generated, stop_reason);
+                out.load_time = dm_load_time;
+                Ok(out)
             } else {
                 let tokenizer = &runner.tokenizer;
                 let show_thinking = use_chat && !hide_thinking && !no_thinking;

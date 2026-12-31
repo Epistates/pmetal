@@ -61,7 +61,7 @@ pmetal infer \
 | `--experts-dir` | none | Use the same local directory as `--model` for [direct MoE streaming](../models/supported.md#ssd-expert-streaming). For packed experts, see [`pmetal pack-experts`](/cli/pack-experts/). |
 | `--expert-cache-mb` | auto | Cap the SSD-offloaded MoE expert RAM cache in MiB (`0` disables caching) |
 | `--pin-expert-cache` | `false` | Pin cached MoE expert slabs with `mlock` |
-| `--expert-cache-policy` | `lfu` | Expert cache eviction policy (`lfu` or `lru`) |
+| `--expert-cache-policy` | `slru` | Expert cache eviction policy (`slru`, `lfu`, or `lru`) |
 | `--expert-prefetch` | `auto` | Speculative SSD expert prefetching (`auto`, `on`, or `off`) |
 | `--residency-bias` | `0.0` | Optional routing bias toward already-resident experts |
 | `--backend` | `auto` | Generation path: `auto` (the GPU, or the ANE with `--ane`), `standard` (the GPU, whatever `--ane` says) or `ane` (Apple Neural Engine) |

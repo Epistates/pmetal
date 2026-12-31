@@ -122,6 +122,7 @@ pub struct AdminPrefixCache {
     pub bytes: usize,
     pub disk_entries: usize,
     pub disk_bytes: usize,
+    pub disk_hits: u64,
     pub hits: u64,
     pub misses: u64,
     pub hit_rate: f64,
@@ -367,6 +368,7 @@ fn collect_telemetry(state: &AppState) -> AdminTelemetry {
     let (entries, bytes, hits, misses, hit_rate) =
         engine.map_or((0, 0, 0, 0, 0.0), |e| e.prefix_cache_stats());
     let (disk_entries, disk_bytes) = engine.map_or((0, 0), |e| e.prefix_cache_disk_stats());
+    let disk_hits = engine.map_or(0, |e| e.prefix_cache_disk_hits());
     let (ram_blocks, ssd_promoted_blocks) =
         engine.map_or((0, 0), |e| e.paged_prefix_block_counters());
     let (ttft_p50_ms, ttft_p95_ms, ttft_p99_ms) = m.ttft_percentiles_ms();
@@ -425,6 +427,7 @@ fn collect_telemetry(state: &AppState) -> AdminTelemetry {
             bytes,
             disk_entries,
             disk_bytes,
+            disk_hits,
             hits,
             misses,
             hit_rate,

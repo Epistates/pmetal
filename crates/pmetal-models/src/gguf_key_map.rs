@@ -185,6 +185,48 @@ pub fn gguf_to_hf_name_gemma(gguf_name: &str) -> String {
     gguf_name.to_string()
 }
 
+/// Map an LFM3 GGUF tensor name to HuggingFace / `Lfm3ForCausalLM` format.
+///
+/// LFM3 uses sandwich RMSNorm (`attn_norm` + `post_attention_norm`,
+/// `ffn_norm` + `post_ffw_norm`), gated attention (`attn_gate`), SwiGLU
+/// (`w1`, `w3`, `w2`), and gated depthwise short convolutions (`shortconv.*`).
+pub fn gguf_to_hf_name_lfm3(gguf_name: &str) -> String {
+    match gguf_name {
+        "token_embd.weight" => return "model.embed_tokens.weight".to_string(),
+        "output_norm.weight" => return "model.embedding_norm.weight".to_string(),
+        "output.weight" => return "lm_head.weight".to_string(),
+        _ => {}
+    }
+
+    if let Some(after_blk) = gguf_name.strip_prefix("blk.")
+        && let Some((block_num, rest)) = after_blk.split_once('.')
+    {
+        let hf_rest = match rest {
+            "attn_norm.weight" => "operator_norm.weight",
+            "post_attention_norm.weight" | "attn_post_norm.weight" => "post_operator_norm.weight",
+            "ffn_norm.weight" => "ffn_norm.weight",
+            "post_ffw_norm.weight" | "ffn_post_norm.weight" => "post_ffn_norm.weight",
+            "attn_q.weight" => "self_attn.q_proj.weight",
+            "attn_k.weight" => "self_attn.k_proj.weight",
+            "attn_v.weight" => "self_attn.v_proj.weight",
+            "attn_output.weight" => "self_attn.o_proj.weight",
+            "attn_q_norm.weight" => "self_attn.q_norm.weight",
+            "attn_k_norm.weight" => "self_attn.k_norm.weight",
+            "attn_gate.weight" => "self_attn.gate_proj.weight",
+            "ffn_gate.weight" => "feed_forward.w1.weight",
+            "ffn_up.weight" => "feed_forward.w3.weight",
+            "ffn_down.weight" => "feed_forward.w2.weight",
+            "shortconv.conv.weight" => "conv.conv.weight",
+            "shortconv.in_proj.weight" => "conv.in_proj.weight",
+            "shortconv.out_proj.weight" => "conv.out_proj.weight",
+            other => other,
+        };
+        return concat4("model.layers.", block_num, ".", hf_rest);
+    }
+
+    gguf_name.to_string()
+}
+
 fn hf_special_weight_to_gguf_stem(stem: &str) -> Option<&'static str> {
     match stem {
         "model.embed_tokens" => Some("token_embd"),

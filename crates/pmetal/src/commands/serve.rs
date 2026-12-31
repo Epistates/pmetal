@@ -673,6 +673,106 @@ fn check_request_file(
 }
 
 #[cfg(feature = "serve")]
+fn parse_hud_snapshot(
+    v: &serde_json::Value,
+    prev_tokens: &mut Option<u64>,
+    dt: f64,
+    history_tok_s: &mut Vec<f64>,
+    history_ttft: &mut Vec<f64>,
+) -> crate::cli::serve_hud::ServeHudSnapshot {
+    let total_tokens = v
+        .get("total_completion_tokens")
+        .or_else(|| v.get("completion_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let tok_s = match *prev_tokens {
+        Some(prev) => total_tokens.saturating_sub(prev) as f64 / dt.max(1e-3),
+        None => v
+            .get("rolling_tokens_per_second")
+            .or_else(|| v.get("decode_tok_s"))
+            .or_else(|| v.get("tokens_per_second"))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0),
+    };
+    *prev_tokens = Some(total_tokens);
+    if history_tok_s.len() >= 32 {
+        history_tok_s.remove(0);
+    }
+    history_tok_s.push(tok_s);
+    let ttft_p50 = v
+        .get("ttft_p50_ms")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0);
+    let ttft_p95 = v
+        .get("ttft_p95_ms")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0);
+    let ttft_p99 = v
+        .get("ttft_p99_ms")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0);
+    if history_ttft.len() >= 32 {
+        history_ttft.remove(0);
+    }
+    history_ttft.push(ttft_p50);
+    let mem = v.get("memory");
+    let moe = v.get("moe");
+    let pfx = v.get("prefix_cache");
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    crate::cli::serve_hud::ServeHudSnapshot {
+        tok_s,
+        tok_s_history: history_tok_s.clone(),
+        ttft_history_ms: history_ttft.clone(),
+        ttft_p50_ms: ttft_p50,
+        ttft_p95_ms: ttft_p95,
+        ttft_p99_ms: ttft_p99,
+        phys_footprint_gb: mem
+            .and_then(|m| m.get("phys_footprint_bytes"))
+            .or_else(|| v.get("phys_footprint_bytes"))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0)
+            / gib,
+        working_set_gb: mem
+            .and_then(|m| m.get("working_set_bytes"))
+            .or_else(|| v.get("working_set_bytes"))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0)
+            / gib,
+        expert_hit_rate: moe
+            .and_then(|m| m.get("expert_hit_rate"))
+            .or_else(|| v.get("expert_hit_rate"))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0),
+        prefix_ram_hits: pfx
+            .and_then(|p| p.get("ram_hits").or_else(|| p.get("hits")))
+            .or_else(|| v.get("prefix_ram_hits"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        prefix_ssd_hits: pfx
+            .and_then(|p| p.get("ssd_hits").or_else(|| p.get("disk_hits")))
+            .or_else(|| v.get("prefix_ssd_hits"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        spec_accepted: v
+            .get("speculative_accepted_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        spec_drafted: v
+            .get("speculative_drafted_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        spec_replayed: v
+            .get("speculative_replayed_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        in_flight: v
+            .get("in_flight_requests")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+    }
+}
+
+#[cfg(feature = "serve")]
 fn spawn_stderr_hud(host: String, port: u16, plain: bool) -> Option<tokio::task::JoinHandle<()>> {
     if !crate::cli::serve_hud::should_enable_hud(plain) {
         return None;
@@ -711,90 +811,16 @@ fn spawn_stderr_hud(host: String, port: u16, plain: bool) -> Option<tokio::task:
             let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
                 continue;
             };
-            let total_tokens = v
-                .get("total_completion_tokens")
-                .or_else(|| v.get("completion_tokens"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
             let now = std::time::Instant::now();
             let dt = now.duration_since(prev_instant).as_secs_f64().max(1e-3);
-            let tok_s = match prev_tokens {
-                Some(prev) => total_tokens.saturating_sub(prev) as f64 / dt,
-                None => v
-                    .get("decode_tok_s")
-                    .or_else(|| v.get("tokens_per_second"))
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(0.0),
-            };
-            prev_tokens = Some(total_tokens);
             prev_instant = now;
-            if history_tok_s.len() >= 32 {
-                history_tok_s.remove(0);
-            }
-            history_tok_s.push(tok_s);
-            let ttft_p50 = v
-                .get("ttft_p50_ms")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(0.0);
-            let ttft_p95 = v
-                .get("ttft_p95_ms")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(0.0);
-            let ttft_p99 = v
-                .get("ttft_p99_ms")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(0.0);
-            if history_ttft.len() >= 32 {
-                history_ttft.remove(0);
-            }
-            history_ttft.push(ttft_p50);
-            let gib = 1024.0 * 1024.0 * 1024.0;
-            let snap = crate::cli::serve_hud::ServeHudSnapshot {
-                tok_s,
-                tok_s_history: history_tok_s.clone(),
-                ttft_history_ms: history_ttft.clone(),
-                ttft_p50_ms: ttft_p50,
-                ttft_p95_ms: ttft_p95,
-                ttft_p99_ms: ttft_p99,
-                phys_footprint_gb: v
-                    .get("phys_footprint_bytes")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(0.0)
-                    / gib,
-                working_set_gb: v
-                    .get("working_set_bytes")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(0.0)
-                    / gib,
-                expert_hit_rate: v
-                    .get("expert_hit_rate")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(0.0),
-                prefix_ram_hits: v
-                    .get("prefix_ram_hits")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0),
-                prefix_ssd_hits: v
-                    .get("prefix_ssd_hits")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0),
-                spec_accepted: v
-                    .get("speculative_accepted_tokens")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0),
-                spec_drafted: v
-                    .get("speculative_drafted_tokens")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0),
-                spec_replayed: v
-                    .get("speculative_replayed_tokens")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0),
-                in_flight: v
-                    .get("in_flight_requests")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0),
-            };
+            let snap = parse_hud_snapshot(
+                &v,
+                &mut prev_tokens,
+                dt,
+                &mut history_tok_s,
+                &mut history_ttft,
+            );
             let frame = crate::cli::serve_hud::format_hud_frame(&snap, true);
             if drew_frame {
                 eprintln!("\x1b[2A\r\x1b[J{frame}");
@@ -1885,5 +1911,57 @@ mod tests {
         };
         let cfg = access_config(&spec, Vec::new()).unwrap();
         assert_eq!(cfg.allowed_controls, vec!["laugh", "whisper"]);
+    }
+
+    #[test]
+    fn parse_hud_snapshot_reads_nested_v1_metrics_schema() {
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        let payload = serde_json::json!({
+            "in_flight_requests": 3,
+            "total_completion_tokens": 120,
+            "rolling_tokens_per_second": 412.5,
+            "ttft_p50_ms": 11.0,
+            "ttft_p95_ms": 24.5,
+            "ttft_p99_ms": 38.0,
+            "speculative_accepted_tokens": 18,
+            "speculative_drafted_tokens": 24,
+            "speculative_replayed_tokens": 2,
+            "memory": {
+                "phys_footprint_bytes": 16.0 * gib,
+                "working_set_bytes": 96.0 * gib
+            },
+            "moe": {
+                "expert_hit_rate": 0.875
+            },
+            "prefix_cache": {
+                "ram_hits": 5,
+                "ssd_hits": 2,
+                "disk_hits": 1,
+                "hits": 7
+            }
+        });
+        let mut prev = None;
+        let mut hist_tps = Vec::new();
+        let mut hist_ttft = Vec::new();
+        let snap1 = parse_hud_snapshot(&payload, &mut prev, 1.0, &mut hist_tps, &mut hist_ttft);
+        assert!((snap1.tok_s - 412.5).abs() < 1e-6);
+        assert!((snap1.phys_footprint_gb - 16.0).abs() < 1e-6);
+        assert!((snap1.working_set_gb - 96.0).abs() < 1e-6);
+        assert!((snap1.expert_hit_rate - 0.875).abs() < 1e-6);
+        assert_eq!(snap1.prefix_ram_hits, 5);
+        assert_eq!(snap1.prefix_ssd_hits, 2);
+        assert_eq!(snap1.spec_accepted, 18);
+        assert_eq!(snap1.spec_drafted, 24);
+        assert_eq!(snap1.spec_replayed, 2);
+        assert_eq!(snap1.in_flight, 3);
+        assert_eq!(snap1.ttft_p50_ms, 11.0);
+        assert_eq!(snap1.ttft_p95_ms, 24.5);
+        assert_eq!(snap1.ttft_p99_ms, 38.0);
+
+        let mut payload2 = payload.clone();
+        payload2["total_completion_tokens"] = serde_json::json!(220);
+        let snap2 = parse_hud_snapshot(&payload2, &mut prev, 0.5, &mut hist_tps, &mut hist_ttft);
+        assert!((snap2.tok_s - 200.0).abs() < 1e-6);
+        assert_eq!(hist_tps.len(), 2);
     }
 }

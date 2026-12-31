@@ -165,6 +165,8 @@ pub struct GgufArchConfig {
     pub ssm_time_step_rank: Option<u32>,
     /// GDN / SSM inner value width (`ssm.inner_size`).
     pub ssm_inner_size: Option<u32>,
+    /// LFM3 short-convolution cache/kernel width (`shortconv.l_cache`).
+    pub shortconv_l_cache: Option<u32>,
     /// `general.file_type`.
     pub file_type: Option<u32>,
     /// RoPE scaling in the `rope_scaling` dict form a `config.json` states it.
@@ -326,6 +328,7 @@ impl GgufArchConfig {
             ssm_group_count: u32_of("ssm.group_count"),
             ssm_time_step_rank: u32_of("ssm.time_step_rank"),
             ssm_inner_size: u32_of("ssm.inner_size"),
+            shortconv_l_cache: u32_of("shortconv.l_cache"),
             file_type: content
                 .get_u64("general.file_type")
                 .and_then(|v| u32::try_from(v).ok()),

@@ -75,6 +75,7 @@ pub fn build_launch_plan(args: &LaunchArgs) -> (Vec<(String, String)>, String) {
             let mut env = vec![
                 ("ANTHROPIC_BASE_URL".to_string(), origin.clone()),
                 ("ANTHROPIC_AUTH_TOKEN".to_string(), args.api_key.clone()),
+                ("ANTHROPIC_API_KEY".to_string(), String::new()),
             ];
             if let Some(ref m) = args.model {
                 env.push(("ANTHROPIC_MODEL".to_string(), m.clone()));
@@ -82,6 +83,7 @@ pub fn build_launch_plan(args: &LaunchArgs) -> (Vec<(String, String)>, String) {
             let snippet = format!(
                 "export ANTHROPIC_BASE_URL=\"{origin}\"\n\
                  export ANTHROPIC_AUTH_TOKEN=\"{}\"\n\
+                 export ANTHROPIC_API_KEY=\"\"\n\
                  {}\n",
                 args.api_key,
                 args.model
@@ -198,6 +200,12 @@ mod tests {
             let (env, snippet) = build_launch_plan(&args);
             assert!(!env.is_empty());
             assert!(snippet.contains(expected), "{target:?}: {snippet}");
+            if target == LaunchTarget::Claude {
+                assert!(
+                    snippet.contains("export ANTHROPIC_API_KEY=\"\""),
+                    "claude launch must clear ANTHROPIC_API_KEY: {snippet}"
+                );
+            }
         }
     }
 }

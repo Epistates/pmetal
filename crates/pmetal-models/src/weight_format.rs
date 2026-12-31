@@ -113,14 +113,17 @@ fn find_gguf_file_in_dir(path: &Path) -> Result<PathBuf, WeightFormatError> {
     }
 }
 
-fn resolve_gguf_path(path: &Path) -> Result<PathBuf, WeightFormatError> {
+pub(crate) fn resolve_gguf_path(path: &Path) -> Result<PathBuf, WeightFormatError> {
     if path.is_file() {
         return Ok(path.to_path_buf());
     }
     find_gguf_file_in_dir(path)
 }
 
-fn gguf_shape_to_i32(dimensions: &[u64], tensor_name: &str) -> Result<Vec<i32>, WeightFormatError> {
+pub(crate) fn gguf_shape_to_i32(
+    dimensions: &[u64],
+    tensor_name: &str,
+) -> Result<Vec<i32>, WeightFormatError> {
     dimensions
         .iter()
         .map(|&dim| {
@@ -387,11 +390,15 @@ impl WeightLoader {
             let data = model
                 .tensor_data(&tensor_name)
                 .map_err(|e| WeightFormatError::Gguf(e.to_string()))?;
-            let hf_name = match gemma {
-                Some(GemmaGguf::PrePostNorm | GemmaGguf::Gemma4) => {
-                    Self::gguf_to_hf_name_gemma(&tensor_name)
+            let hf_name = if model.architecture() == Some("lfm3") {
+                Self::gguf_to_hf_name_lfm3(&tensor_name)
+            } else {
+                match gemma {
+                    Some(GemmaGguf::PrePostNorm | GemmaGguf::Gemma4) => {
+                        Self::gguf_to_hf_name_gemma(&tensor_name)
+                    }
+                    _ => Self::gguf_to_hf_name(&tensor_name),
                 }
-                _ => Self::gguf_to_hf_name(&tensor_name),
             };
             let kind = Self::classify_gguf_quant(tensor_info.dtype);
             if kind.preserve_raw_packed() {
@@ -516,11 +523,15 @@ impl WeightLoader {
                 .map_err(|e| WeightFormatError::Dequant(e.to_string()))?;
 
             // Map GGUF tensor name to HuggingFace format
-            let hf_name = match gemma {
-                Some(GemmaGguf::PrePostNorm | GemmaGguf::Gemma4) => {
-                    Self::gguf_to_hf_name_gemma(&tensor_name)
+            let hf_name = if model.architecture() == Some("lfm3") {
+                Self::gguf_to_hf_name_lfm3(&tensor_name)
+            } else {
+                match gemma {
+                    Some(GemmaGguf::PrePostNorm | GemmaGguf::Gemma4) => {
+                        Self::gguf_to_hf_name_gemma(&tensor_name)
+                    }
+                    _ => Self::gguf_to_hf_name(&tensor_name),
                 }
-                _ => Self::gguf_to_hf_name(&tensor_name),
             };
             if gemma.is_some_and(GemmaGguf::norms_include_the_offset)
                 && hf_name.ends_with("norm.weight")
@@ -599,6 +610,13 @@ impl WeightLoader {
     /// See [`crate::gguf_key_map::gguf_to_hf_name_gemma`].
     pub fn gguf_to_hf_name_gemma(gguf_name: &str) -> String {
         crate::gguf_key_map::gguf_to_hf_name_gemma(gguf_name)
+    }
+
+    /// Map an LFM3 GGUF tensor name to `Lfm3ForCausalLM` HuggingFace format.
+    ///
+    /// See [`crate::gguf_key_map::gguf_to_hf_name_lfm3`].
+    pub fn gguf_to_hf_name_lfm3(gguf_name: &str) -> String {
+        crate::gguf_key_map::gguf_to_hf_name_lfm3(gguf_name)
     }
 
     /// Map HuggingFace tensor names to GGUF naming.
@@ -697,6 +715,12 @@ pub struct GgufModelConfig {
     pub ssm_group_count: Option<i32>,
     pub ssm_time_step_rank: Option<i32>,
     pub ssm_inner_size: Option<i32>,
+    /// Per-layer KV head count (`attention.head_count_kv` array; e.g. LFM3/Gemma 4).
+    pub num_kv_heads_per_layer: Option<Vec<i32>>,
+    /// Per-layer sliding-window boolean pattern (`attention.sliding_window_pattern`).
+    pub sliding_window_pattern: Option<Vec<bool>>,
+    /// LFM3 short-conv kernel width (`shortconv.l_cache`).
+    pub shortconv_l_cache: Option<i32>,
 }
 
 impl GgufModelConfig {
@@ -790,6 +814,13 @@ impl GgufModelConfig {
             ssm_group_count: as_i32(arch.ssm_group_count),
             ssm_time_step_rank: as_i32(arch.ssm_time_step_rank),
             ssm_inner_size: as_i32(arch.ssm_inner_size),
+            num_kv_heads_per_layer: arch.num_key_value_heads_per_layer.map(|vals| {
+                vals.into_iter()
+                    .filter_map(|v| i32::try_from(v).ok())
+                    .collect()
+            }),
+            sliding_window_pattern: arch.sliding_window_pattern,
+            shortconv_l_cache: as_i32(arch.shortconv_l_cache),
             architecture: arch.architecture,
         })
     }
@@ -1148,6 +1179,71 @@ impl GgufModelConfig {
 
     /// Convert to LFM3 hybrid short-conv + attention config.
     pub fn to_lfm3_config(&self) -> crate::architectures::lfm3::Lfm3Config {
+        let num_layers = self.num_hidden_layers.max(0) as usize;
+        let layer_types = self
+            .num_kv_heads_per_layer
+            .as_ref()
+            .filter(|kvs| kvs.len() == num_layers)
+            .map(|kvs| {
+                kvs.iter()
+                    .enumerate()
+                    .map(|(i, &kv)| {
+                        if kv == 0 {
+                            "conv".to_string()
+                        } else if self
+                            .sliding_window_pattern
+                            .as_ref()
+                            .and_then(|p| p.get(i))
+                            .copied()
+                            .unwrap_or(false)
+                        {
+                            "sliding_attention".to_string()
+                        } else {
+                            "full_attention".to_string()
+                        }
+                    })
+                    .collect()
+            });
+        let num_key_value_heads = self.num_kv_heads.or_else(|| {
+            self.num_kv_heads_per_layer
+                .as_ref()
+                .and_then(|v| v.iter().copied().find(|&k| k > 0))
+        });
+        let full_entry = match &self.rope_scaling {
+            Some(rs)
+                if rs.get("rope_type").and_then(|v| v.as_str()) == Some("frequency_factors") =>
+            {
+                let mut obj = rs.clone();
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("rope_theta".to_string(), serde_json::json!(self.rope_theta));
+                }
+                obj
+            }
+            Some(rs) => {
+                let mut obj = rs.clone();
+                if let Some(map) = obj.as_object_mut() {
+                    map.entry("rope_theta")
+                        .or_insert_with(|| serde_json::json!(self.rope_theta));
+                    map.entry("partial_rotary_factor")
+                        .or_insert_with(|| serde_json::json!(0.5));
+                }
+                obj
+            }
+            None => serde_json::json!({
+                "rope_type": "default",
+                "rope_theta": self.rope_theta,
+                "partial_rotary_factor": 0.5,
+            }),
+        };
+        let swa_entry = serde_json::json!({
+            "rope_type": "default",
+            "rope_theta": self.rope_local_base_freq.unwrap_or(10_000.0),
+            "partial_rotary_factor": 1.0,
+        });
+        let rope_parameters = serde_json::json!({
+            "full_attention": full_entry,
+            "sliding_attention": swa_entry,
+        });
         crate::architectures::lfm3::Lfm3Config {
             model_type: "lfm3".to_string(),
             vocab_size: self.vocab_size,
@@ -1155,17 +1251,17 @@ impl GgufModelConfig {
             intermediate_size: self.intermediate_size,
             num_hidden_layers: self.num_hidden_layers,
             num_attention_heads: self.num_attention_heads,
-            num_key_value_heads: self.num_kv_heads,
+            num_key_value_heads,
             head_dim: self.head_dim,
             max_position_embeddings: self.max_position_embeddings,
             norm_eps: self.rms_norm_eps,
             tie_word_embeddings: true,
             conv_bias: false,
-            conv_l_cache: self.ssm_conv_kernel.unwrap_or(7),
-            layer_types: None,
+            conv_l_cache: self.shortconv_l_cache.or(self.ssm_conv_kernel).unwrap_or(7),
+            layer_types,
             sliding_window: self.sliding_window,
             use_sandwich_norm: true,
-            rope_parameters: self.rope_scaling.clone(),
+            rope_parameters: Some(rope_parameters),
             rope_theta: Some(self.rope_theta),
         }
     }
@@ -2952,5 +3048,86 @@ mod tests {
         assert_eq!(cfg.to_llama4_config().num_local_experts, 4);
         assert_eq!(cfg.to_kimi_linear_config().unwrap().hidden_size, 128);
         assert_eq!(cfg.to_minimax_m3_config().unwrap().num_local_experts, 4);
+    }
+
+    #[test]
+    fn lfm3_gguf_key_map_and_config_handle_hybrid_schedule_and_rope_freqs() {
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name_lfm3("output_norm.weight"),
+            "model.embedding_norm.weight"
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name_lfm3("blk.0.attn_norm.weight"),
+            "model.layers.0.operator_norm.weight"
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name_lfm3("blk.0.post_attention_norm.weight"),
+            "model.layers.0.post_operator_norm.weight"
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name_lfm3("blk.0.ffn_norm.weight"),
+            "model.layers.0.ffn_norm.weight"
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name_lfm3("blk.0.post_ffw_norm.weight"),
+            "model.layers.0.post_ffn_norm.weight"
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name_lfm3("blk.0.shortconv.conv.weight"),
+            "model.layers.0.conv.conv.weight"
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name_lfm3("blk.2.attn_gate.weight"),
+            "model.layers.2.self_attn.gate_proj.weight"
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name_lfm3("blk.2.ffn_gate.weight"),
+            "model.layers.2.feed_forward.w1.weight"
+        );
+        assert_eq!(
+            WeightLoader::gguf_to_hf_name_lfm3("rope_freqs.weight"),
+            "rope_freqs.weight"
+        );
+
+        let mut cfg = GgufModelConfig {
+            architecture: "lfm3".into(),
+            hidden_size: 64,
+            num_hidden_layers: 5,
+            num_attention_heads: 4,
+            num_kv_heads: None,
+            num_kv_heads_per_layer: Some(vec![0, 0, 2, 0, 2]),
+            sliding_window_pattern: Some(vec![false, false, false, false, true]),
+            sliding_window: Some(128),
+            shortconv_l_cache: Some(7),
+            head_dim: Some(16),
+            intermediate_size: 128,
+            vocab_size: 256,
+            rope_theta: 1_000_000.0,
+            rope_local_base_freq: Some(10_000.0),
+            ..Default::default()
+        };
+        let factors = [1.0f32, 1.0, 1.0, 1.0, 1e30, 1e30, 1e30, 1e30];
+        cfg.set_rope_frequency_factors(&factors).unwrap();
+        let lfm = cfg.to_lfm3_config();
+        assert_eq!(lfm.num_key_value_heads, Some(2));
+        assert_eq!(lfm.conv_l_cache, 7);
+        assert_eq!(
+            lfm.effective_layer_types(),
+            vec![
+                "conv",
+                "conv",
+                "full_attention",
+                "conv",
+                "sliding_attention"
+            ]
+        );
+        let full_spec = lfm.rope_spec_for("full_attention").unwrap();
+        assert_eq!(full_spec.theta, 1_000_000.0);
+        assert_eq!(full_spec.frequency_factors.as_ref().unwrap().len(), 8);
+        assert!((full_spec.partial_rotary_factor - 0.5).abs() < 1e-6);
+        let swa_spec = lfm.rope_spec_for("sliding_attention").unwrap();
+        assert_eq!(swa_spec.theta, 10_000.0);
+        assert!(swa_spec.frequency_factors.is_none());
+        assert_eq!(swa_spec.partial_rotary_factor, 1.0);
     }
 }

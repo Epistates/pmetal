@@ -53,7 +53,7 @@ The server listens as soon as it starts and loads its models behind it. `/health
 | `--experts-dir` | none | Use the same local directory as `--model` for [direct MoE streaming](../models/supported.md#ssd-expert-streaming). For packed experts, see [`pmetal pack-experts`](/cli/pack-experts/). |
 | `--expert-cache-mb` | auto | Host RAM cache budget in MiB for offloaded MoE experts (auto-planned if unset) |
 | `--pin-expert-cache` | `false` | Lock the host RAM expert cache arena with `mlock` to prevent swap eviction |
-| `--expert-cache-policy` | `lfu` | Eviction policy for the offloaded expert cache: `lfu` or `lru` |
+| `--expert-cache-policy` | `slru` | Eviction policy for the offloaded expert cache: `slru`, `lfu`, or `lru` |
 | `--expert-prefetch` | `auto` | Async background MoE expert SSD prefetch policy: `auto`, `on`, or `off` |
 | `--residency-bias` | none | Additive router logit bonus for RAM-cached experts during selection |
 | `--moe-top-k` | none | Override active MoE experts per token (e.g. `16` to expand Qwen4-35B-A3B from `k=8`) |

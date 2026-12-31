@@ -673,8 +673,8 @@ pub struct InferSpec {
         group = "Model",
         argv = "--expert-cache-policy",
         kind = "enum",
-        enum_options = ["lfu", "lru"],
-        help = "Eviction policy for the offloaded expert cache (lfu or lru; default lfu)"
+        enum_options = ["slru", "lfu", "lru"],
+        help = "Eviction policy for the offloaded expert cache (slru, lfu, or lru; default slru)"
     )]
     #[serde(default)]
     pub expert_cache_policy: Option<String>,

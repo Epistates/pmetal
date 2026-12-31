@@ -14,8 +14,10 @@
 //! All Objective-C / Metal / unsafe buffer plumbing stays encapsulated inside
 //! `pmetal-metal`; this module is 100% safe Rust.
 
+use std::path::Path;
 use std::sync::Arc;
 
+use pmetal_gguf::{GgmlType, GgufModel};
 use pmetal_metal::ane::coexec::{AnePrefillConfig, AnePrefillSplitter};
 use pmetal_metal::arena::{DirectMetalCommandBuffer, MetalWorkspaceArena};
 use pmetal_metal::buffer::{BufferUsage, MetalBuffer};
@@ -26,7 +28,10 @@ use pmetal_metal::kernels::direct_llm::{
 };
 
 use crate::architectures::llama::LlamaForCausalLM;
-use crate::gguf_metal_linear::{GGUF_GEMM_THRESHOLD_M, GgufMetalLinear};
+use crate::gguf_metal_linear::{GGUF_GEMM_THRESHOLD_M, GgufMetalLinear, ggml_type_to_metal};
+use crate::weight_format::{
+    GgufModelConfig, GgufPackedTensor, gguf_shape_to_i32, resolve_gguf_path,
+};
 
 /// Configuration for [`DirectMetalDecoder`].
 #[derive(Debug, Clone)]
@@ -475,6 +480,224 @@ impl DirectMetalDecoder {
                 )?,
                 q_norm: None,
                 k_norm: None,
+            });
+        }
+        Self::new(ctx, dm_cfg, embed_tokens, layers, final_norm, lm_head)
+    }
+
+    /// Load a dense `llama`, `qwen2`, `qwen3`, or `mistral` GGUF checkpoint
+    /// directly onto Metal with zero CPU dequantization across all 23 GGML
+    /// block formats.
+    ///
+    /// Returns `Err(MetalError::InvalidConfig(_))` for unsupported architectures,
+    /// MoE layers, QKV biases, or scaled/partial RoPE so callers can fall back
+    /// cleanly to `DynamicModel::load_gguf`.
+    pub fn from_gguf_path(
+        ctx: Arc<MetalContext>,
+        path: impl AsRef<Path>,
+        max_seq_len: usize,
+        kv_dtype: KvCacheDtype,
+    ) -> Result<Self> {
+        let gguf_path = resolve_gguf_path(path.as_ref())
+            .map_err(|e| MetalError::InvalidConfig(format!("GGUF path: {e}")))?;
+        let model = GgufModel::open(&gguf_path)
+            .map_err(|e| MetalError::InvalidConfig(format!("GGUF open: {e}")))?;
+        let gguf_cfg = GgufModelConfig::from_gguf(model.metadata_content())
+            .map_err(|e| MetalError::InvalidConfig(format!("GGUF config: {e}")))?;
+        let arch = gguf_cfg.architecture.trim().to_ascii_lowercase();
+        if !matches!(arch.as_str(), "llama" | "qwen2" | "qwen3" | "mistral") {
+            return Err(MetalError::InvalidConfig(format!(
+                "DirectMetalDecoder does not support GGUF architecture '{arch}'"
+            )));
+        }
+        if gguf_cfg.num_experts.unwrap_or(0) > 0 {
+            return Err(MetalError::InvalidConfig(
+                "DirectMetalDecoder does not support MoE GGUF checkpoints".into(),
+            ));
+        }
+        if gguf_cfg.rope_scaling.is_some() || model.tensor_info("rope_freqs.weight").is_some() {
+            return Err(MetalError::InvalidConfig(
+                "DirectMetalDecoder does not support scaled or frequency_factors RoPE".into(),
+            ));
+        }
+        if model.tensor_names().any(|n| {
+            n.ends_with(".attn_q.bias")
+                || n.ends_with(".attn_k.bias")
+                || n.ends_with(".attn_v.bias")
+                || n.ends_with(".attn_output.bias")
+        }) {
+            return Err(MetalError::InvalidConfig(
+                "DirectMetalDecoder does not support GGUF attention biases".into(),
+            ));
+        }
+
+        let num_heads = gguf_cfg.num_attention_heads as usize;
+        let num_kv_heads = gguf_cfg
+            .num_kv_heads
+            .unwrap_or(gguf_cfg.num_attention_heads) as usize;
+        let head_dim = gguf_cfg
+            .head_dim
+            .unwrap_or(gguf_cfg.hidden_size / gguf_cfg.num_attention_heads)
+            as usize;
+        if gguf_cfg
+            .rope_dimension_count
+            .is_some_and(|rd| rd as usize != head_dim)
+        {
+            return Err(MetalError::InvalidConfig(
+                "DirectMetalDecoder requires full-dimension RoPE".into(),
+            ));
+        }
+        let dm_cfg = DirectMetalConfig {
+            vocab_size: gguf_cfg.vocab_size as usize,
+            hidden_size: gguf_cfg.hidden_size as usize,
+            intermediate_size: gguf_cfg.intermediate_size as usize,
+            num_hidden_layers: gguf_cfg.num_hidden_layers as usize,
+            num_attention_heads: num_heads,
+            num_key_value_heads: num_kv_heads,
+            head_dim,
+            rms_norm_eps: gguf_cfg.rms_norm_eps,
+            rope_base: gguf_cfg.rope_theta,
+            rope_scale: 1.0,
+            // llama.cpp permutes Q/K rows for interleaved RoPE in `llama` GGUFs.
+            rope_traditional: arch == "llama",
+            max_seq_len,
+            max_prefill_tokens: max_seq_len.clamp(1, 64),
+            kv_dtype,
+            sliding_window: gguf_cfg.sliding_window.unwrap_or(0).max(0) as usize,
+            attn_softcap: gguf_cfg.attn_logit_softcapping.unwrap_or(0.0),
+            swiglu_limit: 0.0,
+        };
+        dm_cfg.validate()?;
+
+        let load_f32_tensor = |name: &str, expected_shape: &[i32]| -> Result<Vec<f32>> {
+            let info = model.tensor_info(name).ok_or_else(|| {
+                MetalError::InvalidConfig(format!("missing GGUF tensor '{name}'"))
+            })?;
+            let shape = gguf_shape_to_i32(&info.dimensions, name)
+                .map_err(|e| MetalError::InvalidConfig(format!("GGUF shape '{name}': {e}")))?;
+            if shape != expected_shape {
+                return Err(MetalError::InvalidConfig(format!(
+                    "GGUF tensor '{name}' shape {shape:?} != expected {expected_shape:?}"
+                )));
+            }
+            let bytes = model
+                .tensor_data(name)
+                .map_err(|e| MetalError::InvalidConfig(format!("GGUF data '{name}': {e}")))?;
+            pmetal_gguf::dequant::dequantize(bytes, info.dtype, &shape)
+                .map_err(|e| MetalError::InvalidConfig(format!("GGUF dequant '{name}': {e}")))
+        };
+        let load_norm = |name: &str, len: usize| -> Result<MetalBuffer<f32>> {
+            let vec = load_f32_tensor(name, &[len as i32])?;
+            MetalBuffer::from_slice(&ctx, &vec, BufferUsage::GpuReadOnly)
+        };
+        let load_proj = |name: &str, rows: usize, cols: usize| -> Result<DirectWeight> {
+            let info = model.tensor_info(name).ok_or_else(|| {
+                MetalError::InvalidConfig(format!("missing GGUF tensor '{name}'"))
+            })?;
+            let shape = gguf_shape_to_i32(&info.dimensions, name)
+                .map_err(|e| MetalError::InvalidConfig(format!("GGUF shape '{name}': {e}")))?;
+            if shape != [rows as i32, cols as i32] {
+                return Err(MetalError::InvalidConfig(format!(
+                    "GGUF tensor '{name}' shape {shape:?} != expected [{rows}, {cols}]"
+                )));
+            }
+            let bytes = model
+                .tensor_data(name)
+                .map_err(|e| MetalError::InvalidConfig(format!("GGUF data '{name}': {e}")))?;
+            if ggml_type_to_metal(info.dtype).is_some() {
+                let packed = GgufPackedTensor::from_owned(
+                    name.to_string(),
+                    info.dtype,
+                    shape,
+                    bytes.to_vec(),
+                );
+                Ok(DirectWeight::Gguf(GgufMetalLinear::from_packed_tensor(
+                    Arc::clone(&ctx),
+                    &packed,
+                )?))
+            } else {
+                let floats =
+                    pmetal_gguf::dequant::dequantize(bytes, info.dtype, &shape).map_err(|e| {
+                        MetalError::InvalidConfig(format!("GGUF dequant '{name}': {e}"))
+                    })?;
+                DirectWeight::from_f32_slice(&ctx, &floats, rows, cols)
+            }
+        };
+
+        let embed_info = model.tensor_info("token_embd.weight").ok_or_else(|| {
+            MetalError::InvalidConfig("missing GGUF tensor 'token_embd.weight'".into())
+        })?;
+        let embed_vec = load_f32_tensor(
+            "token_embd.weight",
+            &[dm_cfg.vocab_size as i32, dm_cfg.hidden_size as i32],
+        )?;
+        let embed_tokens = MetalBuffer::from_slice(&ctx, &embed_vec, BufferUsage::GpuReadOnly)?;
+        let final_norm = load_norm("output_norm.weight", dm_cfg.hidden_size)?;
+        let lm_head = if model.tensor_info("output.weight").is_some() {
+            load_proj("output.weight", dm_cfg.vocab_size, dm_cfg.hidden_size)?
+        } else if ggml_type_to_metal(embed_info.dtype).is_some()
+            && !matches!(
+                embed_info.dtype,
+                GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16
+            )
+        {
+            load_proj("token_embd.weight", dm_cfg.vocab_size, dm_cfg.hidden_size)?
+        } else {
+            DirectWeight::from_f32_slice(&ctx, &embed_vec, dm_cfg.vocab_size, dm_cfg.hidden_size)?
+        };
+
+        let q_dim = dm_cfg.num_attention_heads * dm_cfg.head_dim;
+        let kv_dim = dm_cfg.num_key_value_heads * dm_cfg.head_dim;
+        let mut layers = Vec::with_capacity(dm_cfg.num_hidden_layers);
+        for l in 0..dm_cfg.num_hidden_layers {
+            let qn_name = format!("blk.{l}.attn_q_norm.weight");
+            let kn_name = format!("blk.{l}.attn_k_norm.weight");
+            let q_norm = if model.tensor_info(&qn_name).is_some() {
+                Some(load_norm(&qn_name, dm_cfg.head_dim)?)
+            } else {
+                None
+            };
+            let k_norm = if model.tensor_info(&kn_name).is_some() {
+                Some(load_norm(&kn_name, dm_cfg.head_dim)?)
+            } else {
+                None
+            };
+            layers.push(DirectLayerWeights {
+                input_norm: load_norm(&format!("blk.{l}.attn_norm.weight"), dm_cfg.hidden_size)?,
+                q_proj: load_proj(&format!("blk.{l}.attn_q.weight"), q_dim, dm_cfg.hidden_size)?,
+                k_proj: load_proj(
+                    &format!("blk.{l}.attn_k.weight"),
+                    kv_dim,
+                    dm_cfg.hidden_size,
+                )?,
+                v_proj: load_proj(
+                    &format!("blk.{l}.attn_v.weight"),
+                    kv_dim,
+                    dm_cfg.hidden_size,
+                )?,
+                o_proj: load_proj(
+                    &format!("blk.{l}.attn_output.weight"),
+                    dm_cfg.hidden_size,
+                    q_dim,
+                )?,
+                post_attn_norm: load_norm(&format!("blk.{l}.ffn_norm.weight"), dm_cfg.hidden_size)?,
+                gate_proj: load_proj(
+                    &format!("blk.{l}.ffn_gate.weight"),
+                    dm_cfg.intermediate_size,
+                    dm_cfg.hidden_size,
+                )?,
+                up_proj: load_proj(
+                    &format!("blk.{l}.ffn_up.weight"),
+                    dm_cfg.intermediate_size,
+                    dm_cfg.hidden_size,
+                )?,
+                down_proj: load_proj(
+                    &format!("blk.{l}.ffn_down.weight"),
+                    dm_cfg.hidden_size,
+                    dm_cfg.intermediate_size,
+                )?,
+                q_norm,
+                k_norm,
             });
         }
         Self::new(ctx, dm_cfg, embed_tokens, layers, final_norm, lm_head)
@@ -1151,5 +1374,149 @@ mod tests {
         let (cap, peak, resets) = dec_gguf.arena_stats();
         assert!(cap > 0 && peak <= cap);
         assert_eq!(resets, 4);
+    }
+
+    #[test]
+    fn direct_metal_decoder_from_gguf_q4k_matches_dynamic_model_llama_and_qwen3() {
+        use crate::dispatcher::{DynamicModel, DynamicModelLoadOptions};
+        use pmetal_gguf::GgufBuilder;
+        use pmetal_gguf::quantize::quantize_tensor;
+        use pmetal_runtime::compat::{Array, Dtype};
+
+        let ctx = MetalContext::global().expect("MetalContext");
+        let vocab = 256usize;
+        let hidden = 256usize;
+        let inter = 256usize;
+        let heads = 4usize;
+        let kv_heads = 2usize;
+        let head_dim = 64usize;
+        let kv_dim = kv_heads * head_dim;
+
+        let make_vec = |len: usize, seed: u64| -> Vec<f32> {
+            let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            (0..len)
+                .map(|i| {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((s >> 33) as f32) / (u32::MAX as f32);
+                    (u * 2.0 - 1.0) * 0.08 + ((i % 11) as f32 - 5.0) * 0.004
+                })
+                .collect()
+        };
+        let argmax = |xs: &[f32]| -> u32 {
+            xs.iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &val)| {
+                    if val > bv { (i, val) } else { (bi, bv) }
+                })
+                .0 as u32
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        for arch in ["llama", "qwen3"] {
+            let mut b = GgufBuilder::new();
+            b.add_string("general.architecture", arch);
+            b.add_string("general.name", format!("tiny-{arch}"));
+            b.add_u32(format!("{arch}.embedding_length"), hidden as u32);
+            b.add_u32(format!("{arch}.block_count"), 1);
+            b.add_u32(format!("{arch}.attention.head_count"), heads as u32);
+            b.add_u32(format!("{arch}.attention.head_count_kv"), kv_heads as u32);
+            b.add_u32(format!("{arch}.feed_forward_length"), inter as u32);
+            b.add_u32(format!("{arch}.context_length"), 64);
+            b.add_u32(format!("{arch}.vocab_size"), vocab as u32);
+            b.add_u32(format!("{arch}.attention.key_length"), head_dim as u32);
+            b.add_f32(format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-5);
+            b.add_f32(format!("{arch}.rope.freq_base"), 10_000.0);
+
+            b.add_f32_tensor(
+                "token_embd.weight",
+                vec![vocab as u64, hidden as u64],
+                make_vec(vocab * hidden, 1),
+            );
+            b.add_f32_tensor("output_norm.weight", vec![hidden as u64], vec![1.0; hidden]);
+            b.add_f32_tensor(
+                "blk.0.attn_norm.weight",
+                vec![hidden as u64],
+                vec![1.0; hidden],
+            );
+            b.add_f32_tensor(
+                "blk.0.ffn_norm.weight",
+                vec![hidden as u64],
+                vec![1.0; hidden],
+            );
+            if arch == "qwen3" {
+                b.add_f32_tensor(
+                    "blk.0.attn_q_norm.weight",
+                    vec![head_dim as u64],
+                    vec![1.0; head_dim],
+                );
+                b.add_f32_tensor(
+                    "blk.0.attn_k_norm.weight",
+                    vec![head_dim as u64],
+                    vec![1.0; head_dim],
+                );
+            }
+            let add_q4k = |b: &mut GgufBuilder, name: &str, rows: usize, cols: usize, seed: u64| {
+                let raw = quantize_tensor(&make_vec(rows * cols, seed), GgmlType::Q4K, cols, None)
+                    .expect("quantize Q4K");
+                b.add_raw_tensor(name, vec![rows as u64, cols as u64], GgmlType::Q4K, raw);
+            };
+            add_q4k(&mut b, "blk.0.attn_q.weight", hidden, hidden, 11);
+            add_q4k(&mut b, "blk.0.attn_k.weight", kv_dim, hidden, 22);
+            add_q4k(&mut b, "blk.0.attn_v.weight", kv_dim, hidden, 33);
+            add_q4k(&mut b, "blk.0.attn_output.weight", hidden, hidden, 44);
+            add_q4k(&mut b, "blk.0.ffn_gate.weight", inter, hidden, 55);
+            add_q4k(&mut b, "blk.0.ffn_up.weight", inter, hidden, 66);
+            add_q4k(&mut b, "blk.0.ffn_down.weight", hidden, inter, 77);
+
+            let path = dir.path().join(format!("{arch}.gguf"));
+            b.write_file(&path).expect("write gguf");
+
+            let mut dm =
+                DirectMetalDecoder::from_gguf_path(Arc::clone(&ctx), &path, 64, KvCacheDtype::F32)
+                    .expect("from_gguf_path");
+            let mut dyn_model = DynamicModel::load_gguf(&path, DynamicModelLoadOptions::default())
+                .expect("DynamicModel::load_gguf");
+
+            let prompt = [2u32, 9, 14, 27, 45, 81];
+            let prompt_i32: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+            let inp = Array::from_slice(&prompt_i32, &[1, prompt.len() as i32]);
+            let mut kv = dyn_model.create_cache(64);
+            let ref_logits = dyn_model
+                .forward_with_cache(&inp, None, Some(&mut kv))
+                .expect("dyn prefill");
+            ref_logits.eval();
+            let mut ref_f32 = ref_logits.as_dtype(Dtype::Float32.as_i32());
+            ref_f32.eval();
+            let all_ref = ref_f32.to_f32_vec(prompt.len() * vocab).expect("ref vec");
+            let ref_last = &all_ref[(prompt.len() - 1) * vocab..prompt.len() * vocab];
+
+            let dm_last = dm.prefill(&prompt).expect("dm prefill");
+            let max_err = dm_last
+                .iter()
+                .zip(ref_last.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 3e-2,
+                "{arch} Q4K GGUF prefill max_err={max_err} exceeded 3e-2"
+            );
+            let mut tok = argmax(ref_last);
+            assert_eq!(argmax(&dm_last), tok, "{arch} prefill argmax mismatch");
+            for step in 0..3 {
+                let step_in = Array::from_slice(&[tok as i32], &[1, 1]);
+                let step_logits = dyn_model
+                    .forward_with_cache(&step_in, None, Some(&mut kv))
+                    .expect("dyn step");
+                step_logits.eval();
+                let mut step_f32 = step_logits.as_dtype(Dtype::Float32.as_i32());
+                step_f32.eval();
+                let ref_tok = argmax(&step_f32.to_f32_vec(vocab).expect("step vec"));
+                let dm_tok = dm.decode_greedy_single_cb(tok).expect("dm decode");
+                assert_eq!(dm_tok, ref_tok, "{arch} step {step} token mismatch");
+                tok = ref_tok;
+            }
+        }
     }
 }

@@ -10,7 +10,7 @@ pmetal launch <TARGET> [OPTIONS] [-- EXTRA_ARGS...]
 
 Supported targets:
 
-- `claude` — Claude Code (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, optional `ANTHROPIC_MODEL`)
+- `claude` — Claude Code (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, clears `ANTHROPIC_API_KEY=""` so local requests never fall through to the cloud API, optional `ANTHROPIC_MODEL`)
 - `codex` — OpenAI Codex CLI (`OPENAI_BASE_URL`, `OPENAI_API_KEY`, optional `OPENAI_MODEL`)
 - `opencode` — OpenCode (`OPENAI_BASE_URL`, `OPENAI_API_KEY`, JSON provider config)
 - `hermes` — Hermes agent (`OPENAI_BASE_URL`, `OPENAI_API_KEY`, YAML provider snippet)

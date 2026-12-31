@@ -148,6 +148,7 @@ struct Snapshot {
     prefix_bytes: usize,
     prefix_disk_entries: usize,
     prefix_disk_bytes: usize,
+    prefix_disk_hits: u64,
     prefix_hits: u64,
     prefix_misses: u64,
     prefix_ram_blocks: Option<u64>,
@@ -168,6 +169,7 @@ impl Snapshot {
             engine.map_or((0, 0, 0, 0, 0.0), InferenceEngine::prefix_cache_stats);
         let (prefix_disk_entries, prefix_disk_bytes) =
             engine.map_or((0, 0), InferenceEngine::prefix_cache_disk_stats);
+        let prefix_disk_hits = engine.map_or(0, InferenceEngine::prefix_cache_disk_hits);
         let (prefix_ram_blocks, prefix_ssd_promoted_blocks) = match engine {
             Some(eng) => {
                 let (ram, ssd) = eng.paged_prefix_block_counters();
@@ -186,6 +188,7 @@ impl Snapshot {
             prefix_bytes,
             prefix_disk_entries,
             prefix_disk_bytes,
+            prefix_disk_hits,
             prefix_hits,
             prefix_misses,
             prefix_ram_blocks,
@@ -220,6 +223,7 @@ pub struct Telemetry {
     prefix_bytes: Gauge,
     prefix_disk_entries: Gauge,
     prefix_disk_bytes: Gauge,
+    prefix_disk_hits: Counter,
     prefix_hits: Counter,
     prefix_misses: Counter,
     prefix_ram_blocks: Counter,
@@ -254,6 +258,7 @@ impl Telemetry {
         let (prefix_entries, prefix_bytes, prefix_disk_entries, prefix_disk_bytes) =
             (gauge(), gauge(), gauge(), gauge());
         let (prefix_hits, prefix_misses) = (Counter::default(), Counter::default());
+        let prefix_disk_hits = Counter::default();
         let (prefix_ram_blocks, prefix_ssd_promoted_blocks) =
             (Counter::default(), Counter::default());
         let prefix_cache_why = Family::<CacheWhyLabels, Counter>::default();
@@ -361,6 +366,11 @@ impl Telemetry {
             prefix_disk_bytes.clone(),
         );
         registry.register(
+            "pmetal_prefix_cache_disk_hits",
+            "Prompts restored from the SSD (.pmkv) prefix cache tier",
+            prefix_disk_hits.clone(),
+        );
+        registry.register(
             "pmetal_prefix_cache_hits",
             "Prompts that found a cached prefix",
             prefix_hits.clone(),
@@ -451,6 +461,7 @@ impl Telemetry {
             prefix_bytes,
             prefix_disk_entries,
             prefix_disk_bytes,
+            prefix_disk_hits,
             prefix_hits,
             prefix_misses,
             prefix_ram_blocks,
@@ -575,6 +586,9 @@ impl Telemetry {
         self.prefix_misses
             .inner()
             .store(s.prefix_misses, Ordering::Relaxed);
+        self.prefix_disk_hits
+            .inner()
+            .store(s.prefix_disk_hits, Ordering::Relaxed);
         if let Some(ram) = s.prefix_ram_blocks {
             self.prefix_ram_blocks.inner().store(ram, Ordering::Relaxed);
         }
@@ -846,6 +860,14 @@ size_bytes 7
         );
         assert!(
             om_blocks.contains("pmetal_prefix_cache_ssd_promoted_blocks_total 3\n"),
+            "{om_blocks}"
+        );
+        assert!(
+            classic_blocks.contains("pmetal_prefix_cache_disk_hits_total 0\n"),
+            "{classic_blocks}"
+        );
+        assert!(
+            om_blocks.contains("pmetal_prefix_cache_disk_hits_total 0\n"),
             "{om_blocks}"
         );
     }

@@ -998,6 +998,7 @@ pub async fn serving_metrics(State(state): State<Arc<AppState>>) -> impl IntoRes
             engine.map_or((0, 0, 0, 0, 0.0), |e| e.prefix_cache_stats());
         let (prefix_disk_entries, prefix_disk_bytes) =
             engine.map_or((0, 0), |e| e.prefix_cache_disk_stats());
+        let prefix_disk_hits = engine.map_or(0, |e| e.prefix_cache_disk_hits());
         let (ram_blocks, ssd_promoted_blocks) =
             engine.map_or((0, 0), |e| e.paged_prefix_block_counters());
         let (phys_footprint_bytes, peak_footprint_bytes) =
@@ -1013,7 +1014,7 @@ pub async fn serving_metrics(State(state): State<Arc<AppState>>) -> impl IntoRes
             .metrics
             .prefix_ssd_hits
             .load(Ordering::Relaxed)
-            .max(ssd_promoted_blocks);
+            .max(ssd_promoted_blocks.saturating_add(prefix_disk_hits));
         let ram_bytes = state
             .metrics
             .prefix_ram_bytes
@@ -1040,6 +1041,7 @@ pub async fn serving_metrics(State(state): State<Arc<AppState>>) -> impl IntoRes
                 "bytes": prefix_bytes,
                 "disk_entries": prefix_disk_entries,
                 "disk_bytes": prefix_disk_bytes,
+                "disk_hits": prefix_disk_hits,
                 "hits": prefix_hits,
                 "misses": prefix_misses,
                 "hit_rate": prefix_hit_rate,
