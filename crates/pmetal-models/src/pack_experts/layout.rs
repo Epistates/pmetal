@@ -154,6 +154,40 @@ impl ShardReader {
         })
     }
 
+    /// Read a 0-D or single-element scalar tensor (`F32`, `BF16`, or `F16`) as `f32`.
+    pub(super) fn read_scalar_f32(&mut self, key: &str) -> Result<Option<f32>> {
+        let info = match self.tensors.get(key) {
+            Some(info) => info.clone(),
+            None => return Ok(None),
+        };
+        let elem_count: usize = info.shape.iter().copied().product::<usize>().max(1);
+        if elem_count != 1 {
+            bail!(
+                "Expected scalar (1-element) tensor for `{key}`, got shape {:?}",
+                info.shape
+            );
+        }
+        let start = self
+            .data_offset
+            .checked_add(info.data_offsets.0 as u64)
+            .ok_or_else(|| anyhow::anyhow!("Tensor `{key}` offset overflow"))?;
+        let len = info
+            .data_offsets
+            .1
+            .checked_sub(info.data_offsets.0)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Tensor `{key}` has inverted safetensors offsets {:?}",
+                    info.data_offsets
+                )
+            })?;
+        let mut raw = vec![0u8; len];
+        self.file.seek(std::io::SeekFrom::Start(start))?;
+        self.file.read_exact(&mut raw)?;
+        let vals = decode_scalar_slice_to_f32(info.dtype, &raw, key)?;
+        Ok(vals.first().copied())
+    }
+
     pub(super) fn read_matrix_data(
         &mut self,
         source: &TensorSource,

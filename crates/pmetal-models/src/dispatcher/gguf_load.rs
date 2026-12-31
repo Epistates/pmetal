@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::architectures::*;
 use crate::loader::{LoadPolicy, assign_weights};
-use crate::weight_format::{GgufModelConfig, WeightLoader};
+use crate::weight_format::{GgufModelConfig, GgufPackedTensor, WeightLoader};
 use pmetal_runtime::compat::{Array, Exception, ModuleParameters, VisitLinears};
 
 use super::load_helpers::{eval_module_parameters_batched, load_checked};
@@ -36,32 +36,69 @@ fn quantized_gguf_dtype(
     None
 }
 
+/// Normalize llama.cpp `general.architecture` strings into canonical PMetal
+/// `model_type` identifiers before calling [`ModelArchitecture::resolve`].
+pub fn resolve_gguf_architecture(
+    raw_arch: &str,
+) -> Result<ModelArchitecture, crate::UnsupportedModel> {
+    let lowered = raw_arch.trim().to_ascii_lowercase();
+    let normalized = match lowered.as_str() {
+        "qwen35" | "qwen3_5" | "qwen35moe" | "qwen3_5_moe" => "qwen3_next",
+        "lfm2moe" | "lfm2_moe" => "lfm2_moe",
+        "lfm2" => "lfm2",
+        "lfm3" => "lfm3",
+        "nemotron_h" | "nemotron_h_moe" | "nemotronh" => "nemotron_h",
+        "granite" | "granitemoe" | "granitehybrid" | "granitemoehybrid" => "granite",
+        "command-r" | "command_r" | "cohere" | "cohere2" => "cohere",
+        "llama4" => "llama4",
+        "kimi-linear" | "kimi_linear" | "kimi_k3" => "kimi_linear",
+        "minimax-m3" | "minimax_m3" => "minimax_m3",
+        "gemma2" => "gemma2",
+        "gemma3" => "gemma3",
+        other => other,
+    };
+    ModelArchitecture::resolve(normalized, &[])
+}
+
 impl DynamicModel {
     /// Load a model from a GGUF checkpoint (file path or directory).
     ///
-    /// Reads the model config from GGUF metadata, constructs the matching
-    /// architecture, then assigns the dequantized (F32), HuggingFace-named
-    /// weights produced by [`WeightLoader::load_gguf`].
-    ///
-    /// The dense decoders whose HuggingFace parameter trees map one to one onto
-    /// GGUF tensor names load: Llama, Qwen2, Qwen3, Mistral and Phi-3 / Phi-4.
-    /// Gemma, Gemma 2 and Gemma 3 load too ([`WeightLoader::gguf_to_hf_name_gemma`],
-    /// [`GgufModelConfig::to_gemma_config`]), and so does the dense Gemma 4
-    /// text model ([`gemma4_config_from_path`](crate::weight_format::gemma4_config_from_path)).
-    /// Every other architecture returns a typed error naming it: the
-    /// mixture-of-experts and hybrid architectures have no GGUF artifact to
-    /// verify their config and weight wiring against.
+    /// Routes dense, hybrid, and MoE families including `llama`, `qwen2`,
+    /// `qwen3`, `qwen3_5` / `qwen3_next`, `qwen3_moe`, `qwen4_exp`, `mistral`,
+    /// `phi` / `phi4`, `gemma` / `gemma2` / `gemma3` / `gemma4`, `mixtral`,
+    /// `olmoe`, `glm4_moe`, `deepseek`, `lfm3`, `lfm2` / `lfm2_moe`,
+    /// `nemotron_h`, `granite`, `cohere`, `llama4`, `kimi_linear`, and
+    /// `minimax_m3`.
     pub fn load_gguf(
         path: impl AsRef<Path>,
         options: DynamicModelLoadOptions,
     ) -> Result<Self, Exception> {
+        let (model, packed) = Self::load_gguf_with_packed(path, options)?;
+        if !packed.is_empty() {
+            tracing::warn!(
+                count = packed.len(),
+                "GGUF checkpoint contained raw packed tensors (Mxfp4/Nvfp4/Tq*/Q1_0) preserved \
+                 without BF16 downcast; call `DynamicModel::load_gguf_with_packed` to retain them \
+                 for native gguf_quant Metal kernels"
+            );
+        }
+        Ok(model)
+    }
+
+    /// Load a GGUF checkpoint while returning any verbatim [`GgufPackedTensor`]
+    /// buffers (`Mxfp4`, `Nvfp4`, `Tq1_0`, `Tq2_0`, `Q1_0`, tile-repacked)
+    /// without silently downcasting them to BF16.
+    pub fn load_gguf_with_packed(
+        path: impl AsRef<Path>,
+        options: DynamicModelLoadOptions,
+    ) -> Result<(Self, HashMap<String, GgufPackedTensor>), Exception> {
         let path = path.as_ref();
         if let Ok(pmetal_gguf::GgufPathResolution::Found(gguf_path)) =
             pmetal_gguf::resolve_gguf_path(path)
             && let Ok(content) = pmetal_gguf::GgufContent::from_file(&gguf_path)
             && let Some(arch_name) = content.architecture()
             && matches!(
-                ModelArchitecture::resolve(arch_name, &[]),
+                resolve_gguf_architecture(arch_name),
                 Ok(ModelArchitecture::Qwen4Exp)
             )
         {
@@ -106,20 +143,22 @@ impl DynamicModel {
                     "Applied in-situ quantization"
                 );
             }
-            return Ok(model);
+            return Ok((model, HashMap::new()));
         }
 
         let gguf_config = GgufModelConfig::from_path(path)
             .map_err(|e| Exception::custom(format!("GGUF config: {e}")))?;
-        let mut arch = ModelArchitecture::resolve(&gguf_config.architecture, &[])
+        let mut arch = resolve_gguf_architecture(&gguf_config.architecture)
             .map_err(|e| Exception::custom(format!("GGUF architecture: {e}")))?;
         // llama.cpp exports Mixtral under `general.architecture = "llama"` with `llama.expert_count > 0`.
         if arch == ModelArchitecture::Llama && gguf_config.num_experts.unwrap_or(0) > 0 {
             arch = ModelArchitecture::Mixtral;
         }
 
-        let (mut weights, quantized_tensors) = WeightLoader::load_gguf_with_quant_dtypes(path)
+        let loaded = WeightLoader::load_gguf_with_packed_tensors(path)
             .map_err(|e| Exception::custom(format!("GGUF: {e}")))?;
+        let (mut weights, packed_tensors, quantized_tensors) =
+            (loaded.weights, loaded.packed, loaded.quantized_dtypes);
 
         crate::weight_format::remap_gguf_moe_weights(arch, &mut weights);
 
@@ -330,6 +369,78 @@ impl DynamicModel {
                     .map_err(|e| Exception::custom(e.to_string()))?;
                 Self::Qwen3Next(model)
             }
+            ModelArchitecture::Lfm3 => {
+                let mut config = gguf_config.to_lfm3_config();
+                config.tie_word_embeddings = tied;
+                let mut model = Lfm3ForCausalLM::new(config)?;
+                assign_weights(&mut model, weights, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Self::Lfm3(model)
+            }
+            ModelArchitecture::Lfm2 | ModelArchitecture::Lfm2Moe => {
+                let mut config = gguf_config.to_lfm2_moe_config();
+                config.tie_word_embeddings = tied;
+                let mut model = Lfm2MoeForCausalLM::new(config)?;
+                assign_weights(&mut model, weights, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                if arch == ModelArchitecture::Lfm2 {
+                    Self::Lfm2(model)
+                } else {
+                    Self::Lfm2Moe(model)
+                }
+            }
+            ModelArchitecture::NemotronH => {
+                let mut config = gguf_config.to_nemotron_h_config();
+                config.tie_word_embeddings = tied;
+                let mut model = NemotronHForCausalLM::new(config)?;
+                assign_weights(&mut model, weights, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Self::NemotronH(model)
+            }
+            ModelArchitecture::Granite => {
+                let mut config = gguf_config.to_granite_config();
+                config.tie_word_embeddings = tied;
+                let mut model = GraniteForCausalLM::new(config)?;
+                assign_weights(&mut model, weights, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Self::Granite(model)
+            }
+            ModelArchitecture::Cohere => {
+                let mut config = gguf_config.to_cohere_config();
+                config.tie_word_embeddings = tied;
+                let mut model = CohereForCausalLM::new(config)?;
+                assign_weights(&mut model, weights, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Self::Cohere(model)
+            }
+            ModelArchitecture::Llama4 => {
+                let mut config = gguf_config.to_llama4_config();
+                config.tie_word_embeddings = tied;
+                let mut model = Llama4ForCausalLM::new(config)?;
+                assign_weights(&mut model, weights, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Self::Llama4(model)
+            }
+            ModelArchitecture::KimiLinear => {
+                let mut config = gguf_config
+                    .to_kimi_linear_config()
+                    .map_err(|e| Exception::custom(format!("GGUF: {e}")))?;
+                config.tie_word_embeddings = tied;
+                let mut model = KimiLinearForCausalLM::new_for_loading(config)?;
+                assign_weights(&mut model, weights, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Self::KimiLinear(model)
+            }
+            ModelArchitecture::MiniMaxM3 => {
+                let mut config = gguf_config
+                    .to_minimax_m3_config()
+                    .map_err(|e| Exception::custom(format!("GGUF: {e}")))?;
+                config.tie_word_embeddings = tied;
+                let mut model = MiniMaxM3ForCausalLM::new_for_loading(config)?;
+                assign_weights(&mut model, weights, &policy)
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                Self::MiniMaxM3(model)
+            }
             other => {
                 return Err(Exception::custom(format!(
                     "GGUF architecture {:?} ({other}) cannot be loaded from a GGUF file; \
@@ -347,6 +458,12 @@ impl DynamicModel {
                     || linear.quant.is_some()
                     || output_path.as_deref() == Some(proj_path)
                 {
+                    return;
+                }
+                let weight_key = format!("{proj_path}.weight");
+                // Leave raw packed tensors (Mxfp4/Nvfp4/Tq*/Q1_0) untouched so
+                // they are never silently downcast or re-quantized to BF16/affine.
+                if packed_tensors.contains_key(&weight_key) {
                     return;
                 }
                 let Some(gguf_dtype) = quantized_gguf_dtype(proj_path, &quantized_tensors) else {
@@ -457,6 +574,42 @@ impl DynamicModel {
         }
         let _ = gguf_isq_applied;
 
-        Ok(model)
+        Ok((model, packed_tensors))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_gguf_architecture_routes_all_expanded_families() {
+        let cases = [
+            ("qwen3_5", ModelArchitecture::Qwen3Next),
+            ("qwen35", ModelArchitecture::Qwen3Next),
+            ("qwen35moe", ModelArchitecture::Qwen3Next),
+            ("lfm3", ModelArchitecture::Lfm3),
+            ("lfm2", ModelArchitecture::Lfm2),
+            ("lfm2_moe", ModelArchitecture::Lfm2Moe),
+            ("lfm2moe", ModelArchitecture::Lfm2Moe),
+            ("gemma2", ModelArchitecture::Gemma),
+            ("gemma3", ModelArchitecture::Gemma),
+            ("nemotron_h", ModelArchitecture::NemotronH),
+            ("nemotron_h_moe", ModelArchitecture::NemotronH),
+            ("granite", ModelArchitecture::Granite),
+            ("granitehybrid", ModelArchitecture::Granite),
+            ("cohere", ModelArchitecture::Cohere),
+            ("command-r", ModelArchitecture::Cohere),
+            ("llama4", ModelArchitecture::Llama4),
+            ("kimi_linear", ModelArchitecture::KimiLinear),
+            ("minimax_m3", ModelArchitecture::MiniMaxM3),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(
+                resolve_gguf_architecture(raw).unwrap(),
+                expected,
+                "raw={raw}"
+            );
+        }
     }
 }

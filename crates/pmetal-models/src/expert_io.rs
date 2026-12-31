@@ -6,11 +6,13 @@
 //! - **`pread()` over `mmap()`**: cold reads are several times faster (the DMA
 //!   controller streams them), and no page of a file sits mapped into the
 //!   process to be faulted in under the GPU's feet.
-//! - **No cache of our own**: the OS page cache holds what was read recently
-//!   and does it better than any cache layered over it (a hit rate near 70% at
-//!   no cost to GPU memory). What is read twice is served from it.
+//! - **`F_RDAHEAD=0` with UBC L2 caching**: decode FDs disable sequential
+//!   read-ahead so random expert accesses do not waste NVMe bandwidth while
+//!   leaving `F_NOCACHE=0` so clean reclaimable UBC pages act as a free L2
+//!   victim cache behind the bounded SLRU cache in [`crate::expert_offload`].
 //! - **A persistent thread pool**: workers are spawned once and live until
-//!   `Drop`, so a layer pays no thread creation.
+//!   `Drop`, so a layer pays no thread creation, and demand reads strictly
+//!   preempt background prefetch reads.
 //!
 //! ```text
 //! ExpertOffloadContext
@@ -28,6 +30,25 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use crate::expert_layout::ExpertPackLayout;
+
+/// Disable sequential read-ahead on random-access decode file descriptors.
+///
+/// Intentionally leaves `F_NOCACHE=0` so clean, reclaimable unified buffer
+/// cache pages act as a free L2 victim cache behind the bounded SLRU expert
+/// cache without causing macOS swap growth.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub(crate) fn set_file_rdahead_off(file: &File) {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `file` owns a live open descriptor for the duration of this call;
+    // `F_RDAHEAD` takes a single integer flag (`0` = off) with no pointer args.
+    unsafe {
+        let _ = libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn set_file_rdahead_off(_file: &File) {}
 
 /// Hint the OS not to populate the unified buffer cache for streaming/probe reads.
 #[cfg(target_os = "macos")]
@@ -650,6 +671,9 @@ impl ExpertFileManager {
                         format!("Failed to open {}: {}", path.display(), e),
                     )
                 })?;
+                // Disable sequential read-ahead while keeping F_NOCACHE=0 so
+                // clean reclaimable UBC pages act as a free L2 victim cache.
+                set_file_rdahead_off(&file);
                 files.push(Some(Arc::new(file)));
             } else {
                 files.push(None);
@@ -768,20 +792,25 @@ impl ExpertOffloadContext {
         unsafe { self.io_pool.submit_scatter_reads(&requests) }
     }
 
-    /// Read specific `(slot, expert_idx)` pairs of `layer_idx` into `dst + slot * expert_size`.
+    /// Submit asynchronous reads for disjoint `(slot, expert_idx)` pairs of
+    /// `layer_idx` into `dst + slot * expert_size`, returning an [`IoBatchHandle`]
+    /// immediately so GPU compute on resident hits can overlap NVMe DMA.
     ///
     /// # Safety
-    /// Every `slot` must fall within the writable `dst` allocation and all
-    /// `slot` indices in `slot_and_expert` must be distinct.
+    /// Every `slot` must fall within the writable `dst` allocation, all `slot`
+    /// indices in `slot_and_expert` must be distinct, and `dst` must stay valid
+    /// and untouched by the caller until the returned [`IoBatchHandle`] finishes
+    /// or is dropped.
     #[allow(unsafe_code)]
-    pub unsafe fn read_experts_into_slots(
+    pub unsafe fn submit_experts_into_slots(
         &self,
         layer_idx: usize,
         slot_and_expert: &[(usize, usize)],
         dst: *mut u8,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<IoBatchHandle> {
         if slot_and_expert.is_empty() {
-            return Ok(());
+            // SAFETY: submitting an empty slice dereferences no pointers.
+            return unsafe { self.io_pool.submit_scatter_reads(&[]) };
         }
         let file = self.file_manager.file_for_layer(layer_idx).ok_or_else(|| {
             std::io::Error::new(
@@ -790,8 +819,15 @@ impl ExpertOffloadContext {
             )
         })?;
         let expert_size = self.file_manager.expert_size();
+        let mut seen_slots = std::collections::HashSet::with_capacity(slot_and_expert.len());
         let mut requests = Vec::with_capacity(slot_and_expert.len());
         for &(slot, expert_idx) in slot_and_expert {
+            if !seen_slots.insert(slot) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("duplicate destination slot {slot} in expert scatter batch"),
+                ));
+            }
             if expert_idx >= self.layout.num_experts {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -808,9 +844,42 @@ impl ExpertOffloadContext {
                 size: expert_size,
             });
         }
+        // SAFETY: slots are verified distinct and caller vouches for live writable `dst`.
+        unsafe { self.io_pool.submit_scatter_reads(&requests) }
+    }
+
+    /// Alias for [`submit_experts_into_slots`](Self::submit_experts_into_slots).
+    ///
+    /// # Safety
+    /// Same contract as [`submit_experts_into_slots`](Self::submit_experts_into_slots).
+    #[allow(unsafe_code)]
+    pub unsafe fn read_experts_into_slots_async(
+        &self,
+        layer_idx: usize,
+        slot_and_expert: &[(usize, usize)],
+        dst: *mut u8,
+    ) -> std::io::Result<IoBatchHandle> {
+        // SAFETY: forwarded directly from caller's contract.
+        unsafe { self.submit_experts_into_slots(layer_idx, slot_and_expert, dst) }
+    }
+
+    /// Read specific `(slot, expert_idx)` pairs of `layer_idx` into `dst + slot * expert_size`.
+    ///
+    /// # Safety
+    /// Every `slot` must fall within the writable `dst` allocation and all
+    /// `slot` indices in `slot_and_expert` must be distinct.
+    #[allow(unsafe_code)]
+    pub unsafe fn read_experts_into_slots(
+        &self,
+        layer_idx: usize,
+        slot_and_expert: &[(usize, usize)],
+        dst: *mut u8,
+    ) -> std::io::Result<()> {
+        if slot_and_expert.is_empty() {
+            return Ok(());
+        }
         // SAFETY: caller guarantees distinct slots within live writable `dst`.
-        let handle = unsafe { self.io_pool.submit_scatter_reads(&requests) }?;
-        handle.finish()
+        unsafe { self.submit_experts_into_slots(layer_idx, slot_and_expert, dst) }?.finish()
     }
 
     /// Read the records of `expert_indices` of `layer_idx` into the memory at
@@ -1035,5 +1104,86 @@ mod tests {
         }
         // By the time `_handle` finishes dropping, all worker writes have landed.
         assert_eq!(dst, vec![7u8; 512]);
+    }
+
+    fn packed_fixture(
+        num_experts: usize,
+        hidden: usize,
+        inter: usize,
+    ) -> (tempfile::TempDir, ExpertPackLayout) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let layout = ExpertPackLayout::new(
+            "io-test".to_string(),
+            2,
+            num_experts,
+            hidden,
+            inter,
+            8,
+            crate::expert_layout::PackedBits::Four,
+            vec![0],
+        );
+        layout.save(dir.path()).unwrap();
+        let path = layout.layer_file_path(dir.path(), 0);
+        let mut file = File::create(&path).unwrap();
+        for e in 0..num_experts {
+            let pattern: Vec<u8> = (0..layout.expert_size)
+                .map(|i| ((e * 53 + i * 7) & 0xff) as u8)
+                .collect();
+            file.write_all(&pattern).unwrap();
+        }
+        (dir, layout)
+    }
+
+    #[test]
+    fn open_layer_files_applies_rdahead_off_and_keeps_fd_readable() {
+        let (dir, layout) = packed_fixture(2, 16, 8);
+        let mgr = ExpertFileManager::open(dir.path(), layout.clone()).unwrap();
+        let file = mgr.file_for_layer(0).expect("layer 0 file handle");
+        // Verify random-access pread works cleanly after F_RDAHEAD=0.
+        let mut buf = vec![0u8; layout.expert_size];
+        let pool = ExpertIoPool::with_threads(1).unwrap();
+        pool.parallel_read_into_slices(
+            file,
+            &[mgr.expert_offset(1)],
+            &mut [buf.as_mut_slice()],
+            layout.expert_size,
+        )
+        .unwrap();
+        assert_eq!(buf[0], 53);
+        assert_eq!(buf[1], 60);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn submit_experts_into_slots_scatters_disjoint_pairs_async() {
+        let (dir, layout) = packed_fixture(4, 16, 8);
+        let ctx = ExpertOffloadContext::new(dir.path()).unwrap();
+        let esz = layout.expert_size;
+        let mut dst = vec![0u8; esz * 4];
+
+        // SAFETY: `dst` spans 4 disjoint slots and stays alive until `finish()` completes.
+        let handle =
+            unsafe { ctx.submit_experts_into_slots(0, &[(2, 3), (0, 1)], dst.as_mut_ptr()) }
+                .unwrap();
+        assert_eq!(handle.len(), 2);
+        handle.finish().unwrap();
+
+        let expected_e1: Vec<u8> = (0..esz).map(|i| ((53 + i * 7) & 0xff) as u8).collect();
+        let expected_e3: Vec<u8> = (0..esz).map(|i| ((3 * 53 + i * 7) & 0xff) as u8).collect();
+        assert_eq!(&dst[..esz], expected_e1.as_slice());
+        assert!(dst[esz..esz * 2].iter().all(|&b| b == 0));
+        assert_eq!(&dst[esz * 2..esz * 3], expected_e3.as_slice());
+        assert!(dst[esz * 3..].iter().all(|&b| b == 0));
+
+        // Alias wrapper works identically and validates empty/bounds/duplicate slots.
+        let empty = unsafe { ctx.read_experts_into_slots_async(0, &[], dst.as_mut_ptr()) }.unwrap();
+        assert!(empty.is_empty());
+        empty.finish().unwrap();
+
+        let oob = unsafe { ctx.submit_experts_into_slots(0, &[(0, 4)], dst.as_mut_ptr()) };
+        assert_eq!(oob.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+
+        let dup = unsafe { ctx.submit_experts_into_slots(0, &[(1, 0), (1, 2)], dst.as_mut_ptr()) };
+        assert_eq!(dup.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     }
 }

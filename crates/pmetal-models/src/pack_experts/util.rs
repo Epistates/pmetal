@@ -17,7 +17,7 @@ pub(super) fn dtype_nbytes(dtype: safetensors::Dtype) -> Result<usize> {
     match dtype {
         Dtype::F32 | Dtype::U32 => Ok(4),
         Dtype::BF16 | Dtype::F16 => Ok(2),
-        Dtype::U8 => Ok(1),
+        Dtype::U8 | Dtype::F8_E4M3 | Dtype::F8_E8M0 => Ok(1),
         other => bail!("Unsupported dtype {other:?} for expert packing"),
     }
 }

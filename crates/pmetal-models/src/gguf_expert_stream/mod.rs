@@ -309,6 +309,56 @@ impl GgufExpertStreamSource {
         Ok(pmetal_gguf::dequant::dequantize(&raw, span.dtype, &shape)?)
     }
 
+    /// Read raw packed GGUF bytes for one expert projection span without CPU
+    /// dequantization (ready for native zero-dequant `gguf_quant` Metal kernels).
+    pub fn read_expert_packed(
+        &self,
+        span: &GgufExpertTensorSpan,
+    ) -> Result<crate::weight_format::GgufPackedTensor, GgufExpertStreamError> {
+        let raw = self.read_span_bytes(span)?;
+        let shape: Vec<i32> = span
+            .dims
+            .iter()
+            .map(|&d| {
+                i32::try_from(d).map_err(|_| GgufExpertStreamError::Overflow(format!("dim {d}")))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(crate::weight_format::GgufPackedTensor::from_owned(
+            format!("expert@{:#x}", span.offset),
+            span.dtype,
+            shape,
+            raw,
+        ))
+    }
+
+    /// Stream raw packed `(gate, up, down)` buffers for `active_experts` with
+    /// zero CPU dequantization and zero BF16 downcast.
+    pub fn load_active_packed_experts(
+        &self,
+        layer: usize,
+        active_experts: &[usize],
+    ) -> Result<Vec<[crate::weight_format::GgufPackedTensor; 3]>, GgufExpertStreamError> {
+        if active_experts.is_empty() {
+            return Err(GgufExpertStreamError::InvalidLayout(
+                "active_experts empty".into(),
+            ));
+        }
+        let idx = self
+            .layers
+            .get(&layer)
+            .ok_or(GgufExpertStreamError::LayerNotFound(layer))?;
+        let mut out = Vec::with_capacity(active_experts.len());
+        for &e in active_experts {
+            let g = self.read_expert_packed(&idx.gate.expert_span(layer, e)?)?;
+            let u = self.read_expert_packed(&idx.up.expert_span(layer, e)?)?;
+            let d = self.read_expert_packed(&idx.down.expert_span(layer, e)?)?;
+            out.push([g, u, d]);
+        }
+        self.experts_read
+            .fetch_add(active_experts.len() as u64, Ordering::Relaxed);
+        Ok(out)
+    }
+
     /// Stream and dequantize ONLY `active_experts` for `layer` into stacked arrays.
     pub fn load_active_experts(
         &self,

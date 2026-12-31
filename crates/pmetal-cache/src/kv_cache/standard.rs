@@ -1301,8 +1301,8 @@ mod sliding_surgery_tests {
         }
 
         // Append 8 more tokens (total_tokens=20 > max_seq_len=16, retained=14 <= 16).
-        let k2 = Array::from_f32_slice(&vec![50.0; 16], &[1, 1, 8, 2]);
-        let v2 = Array::from_f32_slice(&vec![60.0; 16], &[1, 1, 8, 2]);
+        let k2 = Array::from_f32_slice(&[50.0; 16], &[1, 1, 8, 2]);
+        let v2 = Array::from_f32_slice(&[60.0; 16], &[1, 1, 8, 2]);
         let _ = cache
             .update_and_fetch(3, &k2, &v2)
             .expect("post-evict append");

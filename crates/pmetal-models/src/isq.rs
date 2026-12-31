@@ -270,6 +270,59 @@ pub fn apply_isq(
     apply_isq_with_imatrix(model, mode, working_set_bytes, None)
 }
 
+/// Variant of [`apply_isq`] that optionally applies streaming AWQ `FoldGroup`
+/// scaling ([`crate::awq::apply_awq_fold_groups_to_model`]) before quantizing,
+/// folding inverse scales `1 / s` into upstream RMSNorm gains / producer rows
+/// for zero-runtime-overhead Q2–Q4 perplexity improvements.
+pub fn apply_isq_with_awq(
+    model: &mut DynamicModel,
+    mode: IsqMode,
+    working_set_bytes: Option<u64>,
+    imatrix: Option<&pmetal_gguf::imatrix::IMatrix>,
+    awq_profile: Option<&crate::awq::AwqProfile>,
+    awq_config: Option<&crate::awq::AwqConfig>,
+) -> Result<(IsqReport, Option<crate::awq::AwqFoldReport>), Exception> {
+    let bytes_before = estimate_model_weight_bytes(model);
+    let resolved_mode = if mode == IsqMode::Auto {
+        let ws = working_set_bytes
+            .or_else(default_working_set_bytes)
+            .unwrap_or(0);
+        resolve_auto_isq(bytes_before, ws)
+    } else {
+        mode
+    };
+    let fold_report = if resolved_mode.is_active() {
+        let derived_profile = awq_profile
+            .is_none()
+            .then(|| imatrix.map(|im| crate::awq::AwqProfile::from_imatrix(im, 0)))
+            .flatten();
+        if let Some(profile) = awq_profile.or(derived_profile.as_ref()) {
+            let num_layers = detect_num_layers(model);
+            let cfg = awq_config.cloned().unwrap_or_default();
+            let bits = match resolved_mode {
+                IsqMode::Q6 => 6,
+                IsqMode::Q8 | IsqMode::DynamicQ8 => 8,
+                _ => 4,
+            };
+            let groups = crate::awq::default_decoder_fold_groups(num_layers, 1, 1);
+            Some(crate::awq::apply_awq_fold_groups_to_model(
+                model,
+                profile,
+                &cfg,
+                bits,
+                DEFAULT_ISQ_GROUP_SIZE as u32,
+                &groups,
+            )?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let report = apply_isq_with_imatrix(model, resolved_mode, working_set_bytes, imatrix)?;
+    Ok((report, fold_report))
+}
+
 /// Variant of [`apply_isq`] that optionally incorporates calibration importance
 /// statistics from [`crate::calibration::collect_imatrix`] to keep high-energy
 /// layers at higher precision (`8`-bit) when quantizing below `8` bits.
@@ -990,5 +1043,63 @@ mod tests {
             mean_abs_err < 0.25,
             "mean_abs_err too large: {mean_abs_err}"
         );
+    }
+
+    #[test]
+    fn apply_isq_with_awq_folds_norm_and_quantizes_model() {
+        let config = LlamaConfig {
+            model_type: "llama".to_string(),
+            vocab_size: 64,
+            hidden_size: 64,
+            intermediate_size: 128,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: Some(4),
+            head_dim: Some(16),
+            max_position_embeddings: 32,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            rope_scaling: None,
+            rope_parameters: None,
+            hidden_act: "silu".to_string(),
+            tie_word_embeddings: false,
+        };
+        let mut model = DynamicModel::Llama(LlamaForCausalLM::new(config).unwrap());
+        random::seed(19);
+        for (_, param) in model.flatten_params_mut() {
+            *param = random::uniform_range(-0.2, 0.2, param.shape(), Dtype::Float32)
+                .as_dtype(Dtype::Float16.as_i32());
+        }
+        let init = model.flatten_params();
+        transforms::eval(init.values()).unwrap();
+        drop(init);
+
+        let mut profile = crate::awq::AwqProfile::default();
+        let abs_h: Vec<f32> = (0..64)
+            .map(|j| if j % 8 == 0 { 16.0 } else { 0.5 })
+            .collect();
+        profile.per_tensor_absmax.insert(
+            "model.layers.0.self_attn.q_proj.weight".to_string(),
+            abs_h.clone(),
+        );
+        profile
+            .per_tensor_absmax
+            .insert("model.layers.0.mlp.gate_proj.weight".to_string(), abs_h);
+
+        let (report, fold_report) = apply_isq_with_awq(
+            &mut model,
+            IsqMode::Q4,
+            None,
+            None,
+            Some(&profile),
+            Some(&crate::awq::AwqConfig {
+                search_rows: 16,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(report.quantized_layers, 2 * 7);
+        let fr = fold_report.expect("AWQ fold report");
+        assert!(fr.folded_groups >= 1 || fr.skipped_groups > 0);
     }
 }

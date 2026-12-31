@@ -44,6 +44,7 @@
 #[cfg(feature = "ane")]
 mod ane_worker;
 pub mod architectures;
+pub mod awq;
 mod cache_budget;
 pub mod cache_policy;
 pub mod calibration;
@@ -124,7 +125,7 @@ pub use gguf_expert_stream::{
 };
 pub use isq::{
     DynamicQuantPolicy, IsqMode, IsqReport, LayerSensitivity, StreamingIsqQuantizer, apply_isq,
-    apply_isq_with_imatrix, estimate_model_weight_bytes, resolve_auto_isq,
+    apply_isq_with_awq, apply_isq_with_imatrix, estimate_model_weight_bytes, resolve_auto_isq,
 };
 pub use layer_stream::{
     LayerManifest, LayerResidencyPlan, LayerStreamStats, PrefetchedLayer, SafetensorsLayerStreamer,
@@ -147,7 +148,10 @@ pub use speculative::{
 };
 pub use thinking_budget::ThinkingBudget;
 pub use traits::{CausalLMModel, ModelConfig};
-pub use weight_format::{GgufModelConfig, WeightFormat, WeightFormatError, WeightLoader};
+pub use weight_format::{
+    GgufLoadedWeights, GgufModelConfig, GgufPackedTensor, GgufQuantKind, WeightFormat,
+    WeightFormatError, WeightLoader,
+};
 
 /// Compiles the code blocks in `README.md` as doctests, so the crate's front
 /// page cannot drift away from its API. `cfg(doctest)` keeps the item out of

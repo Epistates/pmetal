@@ -21,6 +21,8 @@
 pub mod kv_cache;
 pub mod paged_kv;
 pub mod paged_prefix;
+mod pmkv;
+mod pmkv_aead;
 pub mod prefix_cache;
 pub mod prefix_disk;
 mod radix_index;
