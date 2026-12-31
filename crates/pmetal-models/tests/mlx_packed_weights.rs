@@ -36,6 +36,7 @@ const PACKED: DynamicModelLoadOptions = DynamicModelLoadOptions {
     looped_depth: None,
     isq: pmetal_models::isq::IsqMode::Off,
     isq_working_set_bytes: None,
+    isq_imatrix: None,
 };
 const UNPACKED: DynamicModelLoadOptions = DynamicModelLoadOptions {
     prefer_expert_offload: false,
@@ -50,6 +51,7 @@ const UNPACKED: DynamicModelLoadOptions = DynamicModelLoadOptions {
     looped_depth: None,
     isq: pmetal_models::isq::IsqMode::Off,
     isq_working_set_bytes: None,
+    isq_imatrix: None,
 };
 
 /// `vocab_size` of a config, at the top level or under `text_config`.

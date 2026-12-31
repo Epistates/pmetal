@@ -44,6 +44,19 @@ pub struct DynamicModelLoadOptions {
     pub isq: crate::isq::IsqMode,
     /// Optional explicit working-set budget in bytes for `IsqMode::Auto`.
     pub isq_working_set_bytes: Option<u64>,
+    /// Optional GGUF/llama.cpp importance matrix file guiding AWQ norm-folding
+    /// and importance-weighted ISQ quantization. When set, dense weights are
+    /// loaded before running `apply_isq_with_awq` instead of streaming ISQ.
+    pub isq_imatrix: Option<std::path::PathBuf>,
+}
+
+impl DynamicModelLoadOptions {
+    /// Attach an importance matrix path for AWQ norm-folding and ISQ.
+    #[must_use]
+    pub fn with_isq_imatrix(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.isq_imatrix = Some(path.into());
+        self
+    }
 }
 
 pub(super) fn eval_module_parameters_batched(
@@ -116,7 +129,7 @@ where
 {
     let mut policy = arch.load_policy().keeping_quantized(options.keep_quantized);
     if !has_vision {
-        if options.isq.is_active() {
+        if options.isq.is_active() && options.isq_imatrix.is_none() {
             return crate::loader::load_generic_weights_streaming_isq(
                 model,
                 model_dir,

@@ -50,6 +50,7 @@ pmetal infer \
 | `--top-logits` | none | With `--json`, include the first generation step's top-`k` raw `(token_id, token, logit)` entries (1–1000, sorted descending, before penalties or temperature) as `first_step_logits` |
 | `--fp8` | `false` | FP8 weights (about 2x memory reduction) |
 | `--isq` | `off` | Streaming in-situ quantization during load (`off`, `q4`, `q6`, `q8`, `mxfp4`, `nvfp4`, `dynamic-q4`, `dynamic-q8`, `auto`) |
+| `--isq-imatrix` | none | GGUF/llama.cpp importance matrix file for AWQ norm-folding and importance-weighted ISQ quantization (requires `--isq`) |
 | `--ple-model` | none | Donor checkpoint providing higher-precision Per-Layer Embedding / n-gram tables |
 | `--ple-offload` | `auto` | PLE / n-gram table placement: `auto`, `on`, `off`, or `disable` |
 | `--moe-top-k` | model default | Override MoE active routed experts per token (`top_k`) |
@@ -64,7 +65,7 @@ pmetal infer \
 | `--expert-cache-policy` | `slru` | Expert cache eviction policy (`slru`, `lfu`, or `lru`) |
 | `--expert-prefetch` | `auto` | Speculative SSD expert prefetching (`auto`, `on`, or `off`) |
 | `--residency-bias` | `0.0` | Optional routing bias toward already-resident experts |
-| `--backend` | `auto` | Generation path: `auto` (the GPU, or the ANE with `--ane`), `standard` (the GPU, whatever `--ane` says) or `ane` (Apple Neural Engine) |
+| `--backend` | `auto` | Generation path: `auto` (the GPU, or the ANE with `--ane`), `standard` (the GPU, whatever `--ane` says), `ane` (Apple Neural Engine), or `direct-metal` (zero-allocation direct-Metal GGUF decoder with `DispatchTable` replay for greedy decode or `--benchmark`) |
 | `--ane` | `false` | Run on the Apple Neural Engine (experimental) |
 | `--ane-weights` | `int8` | ANE weight quantization format: `fp16`, `int8`, `lut6`, or `lut4` |
 | `--ane-max-seq-len` | `4096` | Largest context (prompt plus output) the ANE compiles a model for. Each request gets the smallest power of two from 512 that fits it, up to this; a smaller context runs faster |

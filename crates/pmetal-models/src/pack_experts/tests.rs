@@ -1348,3 +1348,111 @@ fn test_pmex_archive_roundtrip_alignment_and_tamper_detection() {
     fs::write(&bad_manifest, &raw).unwrap();
     assert!(ExpertArchiveReader::open(&bad_manifest).is_err());
 }
+
+#[test]
+fn pmex_round_trips_int8_row_and_int4_row_via_public_codec() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive_path = dir.path().join("int_rows.pmex");
+    let out_dim = 4usize;
+    let in_dim = 32usize;
+    let src: Vec<f32> = (0..(out_dim * in_dim))
+        .map(|i| ((i as f32) * 0.13).sin() * 2.5)
+        .collect();
+
+    let e8 = encode_expert_matrix(&src, out_dim, in_dim, PackFormat::Int8Row, None).unwrap();
+    let e4 = encode_expert_matrix(&src, out_dim, in_dim, PackFormat::Int4Row, None).unwrap();
+
+    let mut writer = ExpertArchiveWriter::create(&archive_path, "int-row-test").unwrap();
+    writer
+        .add_block(
+            "layer.0.expert.0.int8",
+            0,
+            0,
+            e8.format,
+            &e8.weights,
+            &e8.scales,
+            &e8.biases,
+        )
+        .unwrap();
+    writer
+        .add_block(
+            "layer.0.expert.1.int4",
+            0,
+            1,
+            e4.format,
+            &e4.weights,
+            &e4.scales,
+            &e4.biases,
+        )
+        .unwrap();
+    writer.finish().unwrap();
+
+    let reader = ExpertArchiveReader::open(&archive_path).unwrap();
+    reader.verify().unwrap();
+
+    let ent8 = reader.entry("layer.0.expert.0.int8").unwrap();
+    let raw8 = reader.read_entry("layer.0.expert.0.int8").unwrap();
+    let dec8 = decode_expert_matrix(
+        ent8.format,
+        out_dim,
+        in_dim,
+        &raw8[..e8.weights.len()],
+        &raw8[ent8.scales_offset as usize..ent8.scales_offset as usize + ent8.scales_size as usize],
+        &[],
+        None,
+        None,
+    )
+    .unwrap();
+    let max_err8 = src
+        .iter()
+        .zip(&dec8)
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(max_err8 < 0.03, "Int8Row max_err={max_err8}");
+
+    let ent4 = reader.entry("layer.0.expert.1.int4").unwrap();
+    let raw4 = reader.read_entry("layer.0.expert.1.int4").unwrap();
+    let dec4 = decode_expert_matrix(
+        ent4.format,
+        out_dim,
+        in_dim,
+        &raw4[..e4.weights.len()],
+        &raw4[ent4.scales_offset as usize..ent4.scales_offset as usize + ent4.scales_size as usize],
+        &[],
+        None,
+        None,
+    )
+    .unwrap();
+    let max_err4 = src
+        .iter()
+        .zip(&dec4)
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(max_err4 < 0.25, "Int4Row max_err={max_err4}");
+
+    // Also confirm affine round-trip stays intact through the unified codec.
+    let e_aff = encode_expert_matrix(
+        &src,
+        out_dim,
+        in_dim,
+        PackFormat::Affine {
+            bits: PackedBits::Four,
+        },
+        Some(16),
+    )
+    .unwrap();
+    let dec_aff = decode_expert_matrix(
+        e_aff.format,
+        out_dim,
+        in_dim,
+        &e_aff.weights,
+        &e_aff.scales,
+        &e_aff.biases,
+        None,
+        Some(16),
+    )
+    .unwrap();
+    let max_err_aff = src
+        .iter()
+        .zip(&dec_aff)
+        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(max_err_aff < 0.25, "Affine4 max_err={max_err_aff}");
+}

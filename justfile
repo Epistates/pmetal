@@ -269,6 +269,11 @@ build-gui-bundle: stage-gui-sidecar
 build-xcframework:
     scripts/build-xcframework.sh
 
+# Test the standalone @pmetal/node TypeScript SDK against libpmetal_ffi
+test-node:
+    cargo build --manifest-path crates/pmetal-ffi/Cargo.toml --profile ci
+    cd crates/pmetal-node && bun test
+
 # ─── Testing ────────────────────────────────────────────────────────
 
 # Show stale Cargo units without touching the shared MLX prefix.
@@ -336,6 +341,8 @@ bump new_version:
     sed -i '' "s/version = \"$OLD\"/version = \"$NEW\"/g" Cargo.toml
     # FFI
     sed -i '' "s/version = \"$OLD\"/version = \"$NEW\"/" crates/pmetal-ffi/Cargo.toml
+    # Node SDK
+    sed -i '' "s/\"version\": \"$OLD\"/\"version\": \"$NEW\"/" crates/pmetal-node/package.json
     # GUI
     sed -i '' "s/version = \"$OLD\"/version = \"$NEW\"/" crates/pmetal-gui/src-tauri/Cargo.toml
     sed -i '' "s/\"version\": \"$OLD\"/\"version\": \"$NEW\"/" crates/pmetal-gui/package.json

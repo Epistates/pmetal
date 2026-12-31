@@ -74,6 +74,12 @@ if [[ "$FFI_VER" != "$WS_VER" ]]; then
     ERRORS=$((ERRORS + 1))
 fi
 
+NODE_VER=$(jq -r '.version // empty' crates/pmetal-node/package.json)
+if [[ "$NODE_VER" != "$WS_VER" ]]; then
+    echo "FAIL: crates/pmetal-node/package.json version = \"$NODE_VER\" (expected \"$WS_VER\")"
+    ERRORS=$((ERRORS + 1))
+fi
+
 if ! grep -qF "[$WS_VER]" CHANGELOG.md; then
     echo "FAIL: CHANGELOG.md missing entry for [$WS_VER]"
     ERRORS=$((ERRORS + 1))

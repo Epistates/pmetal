@@ -16,7 +16,7 @@
 //! duplicating cache slots.
 
 use pmetal_cache::kv_cache::KVCache;
-use pmetal_native_models::deepseek_native::{ScoringFunc, TopkMethod};
+use pmetal_native_models::deepseek_native::ScoringFunc;
 use pmetal_runtime::compat::{Array, Dtype, Exception, nn, ops};
 use pmetal_runtime::impl_module_params;
 use pmetal_runtime::nn::{
@@ -1159,6 +1159,3 @@ fn select_mask_from_keys(
         ops::r#where(&keep, &zero, &neg_inf).reshape(&[b, 1, l, total]),
     ))
 }
-
-#[allow(dead_code)]
-fn _assert_topk_method_used(_: TopkMethod) {}

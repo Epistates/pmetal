@@ -130,8 +130,23 @@ impl DynamicModel {
                 model.set_looped_depth(loop_cfg)?;
             }
             if options.isq.is_active() {
-                let report =
-                    crate::isq::apply_isq(&mut model, options.isq, options.isq_working_set_bytes)?;
+                let report = if let Some(ref im_path) = options.isq_imatrix {
+                    let im = pmetal_gguf::imatrix::IMatrix::load(im_path).map_err(|e| {
+                        Exception::custom(format!("imatrix {}: {e}", im_path.display()))
+                    })?;
+                    let (report, fold_report) = crate::isq::apply_isq_with_awq(
+                        &mut model,
+                        options.isq,
+                        options.isq_working_set_bytes,
+                        Some(&im),
+                        None,
+                        None,
+                    )?;
+                    tracing::info!(?fold_report, "Applied AWQ norm-folding before GGUF ISQ");
+                    report
+                } else {
+                    crate::isq::apply_isq(&mut model, options.isq, options.isq_working_set_bytes)?
+                };
                 tracing::info!(
                     requested = %report.requested_mode,
                     resolved = %report.resolved_mode,
@@ -504,7 +519,7 @@ impl DynamicModel {
         // Stream ISQ per-tensor/expert immediately when requested so dense
         // GGUF intermediates are quantized and released before final eval.
         let mut gguf_isq_applied = false;
-        if options.isq.is_active() {
+        if options.isq.is_active() && options.isq_imatrix.is_none() {
             let output_path = model.output_projection_path();
             let est_bytes = crate::isq::estimate_model_weight_bytes(&mut model);
             let mut max_layer: Option<usize> = None;
@@ -570,6 +585,34 @@ impl DynamicModel {
         // (including arms that did not call `eval_module_parameters_batched`
         // inside the match above) to avoid leaving huge lazy load graphs live.
         eval_module_parameters_batched(&model)?;
+
+        if options.isq.is_active()
+            && !gguf_isq_applied
+            && let Some(ref im_path) = options.isq_imatrix
+        {
+            let im = pmetal_gguf::imatrix::IMatrix::load(im_path)
+                .map_err(|e| Exception::custom(format!("imatrix {}: {e}", im_path.display())))?;
+            let (report, fold_report) = crate::isq::apply_isq_with_awq(
+                &mut model,
+                options.isq,
+                options.isq_working_set_bytes,
+                Some(&im),
+                None,
+                None,
+            )?;
+            tracing::info!(
+                requested = %report.requested_mode,
+                resolved = %report.resolved_mode,
+                quantized_layers = report.quantized_layers,
+                protected_layers = report.protected_layers,
+                skipped_layers = report.skipped_layers,
+                bytes_before = report.bytes_before,
+                bytes_after = report.bytes_after,
+                ?fold_report,
+                "Applied AWQ-folded GGUF in-situ quantization"
+            );
+            eval_module_parameters_batched(&model)?;
+        }
 
         if options.moe_routing.is_active() {
             model.set_moe_routing_override(options.moe_routing)?;

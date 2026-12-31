@@ -58,6 +58,12 @@ fn config_u8_format_hint(config: &serde_json::Value, mc: &serde_json::Value) -> 
                 if lower.contains("mxfp8") || lower == "fp8" || lower == "e4m3" {
                     return Some(PackFormat::MxFp8);
                 }
+                if lower == "int8_row" || lower == "int8-row" {
+                    return Some(PackFormat::Int8Row);
+                }
+                if lower == "int4_row" || lower == "int4-row" {
+                    return Some(PackFormat::Int4Row);
+                }
             }
         }
     }

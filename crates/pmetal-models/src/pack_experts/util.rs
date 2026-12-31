@@ -215,6 +215,52 @@ pub(super) fn u16_slice_to_bytes(src: &[u16]) -> Vec<u8> {
     out
 }
 
+/// Convert f32 to IEEE 754 f16 bit pattern (round-to-nearest-even) without external crate deps.
+#[inline]
+pub(super) fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x7F_FFFF;
+
+    if exp == 255 {
+        // Inf or NaN.
+        return if mant == 0 {
+            sign | 0x7C00
+        } else {
+            sign | 0x7E00 | ((mant >> 13) as u16)
+        };
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign;
+        }
+        let m = mant | 0x80_0000;
+        let shift = (14 - half_exp) as u32;
+        let half_mant = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        let halfway = 1u32 << (shift - 1);
+        let rounded = if rem > halfway || (rem == halfway && (half_mant & 1) != 0) {
+            half_mant + 1
+        } else {
+            half_mant
+        };
+        return sign | (rounded as u16);
+    }
+    let half_mant = mant >> 13;
+    let rem = mant & 0x1FFF;
+    let rounded = if rem > 0x1000 || (rem == 0x1000 && (half_mant & 1) != 0) {
+        (half_exp as u16) << 10 | (half_mant as u16)
+    } else {
+        return sign | ((half_exp as u16) << 10) | (half_mant as u16);
+    };
+    sign | rounded.wrapping_add(1)
+}
+
 /// Convert IEEE 754 f16 bit pattern to f32 without external crate dependency.
 #[inline]
 pub(super) fn f16_to_f32(bits: u16) -> f32 {

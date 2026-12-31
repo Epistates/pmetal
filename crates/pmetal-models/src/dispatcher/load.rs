@@ -73,6 +73,7 @@ impl DynamicModel {
         let looped_depth = options.looped_depth.clone();
         let isq = options.isq;
         let isq_working_set_bytes = options.isq_working_set_bytes;
+        let isq_imatrix = options.isq_imatrix.clone();
         let mut streamed_isq_report: Option<crate::isq::IsqReport> = None;
         let mut model: Self = match arch {
             ModelArchitecture::Llama => simple_load!(
@@ -414,7 +415,7 @@ impl DynamicModel {
                     let policy = ModelArchitecture::Mistral
                         .load_policy()
                         .keeping_quantized(options.keep_quantized);
-                    if options.isq.is_active() {
+                    if options.isq.is_active() && options.isq_imatrix.is_none() {
                         let out_path = model.lm_head.as_ref().map(|_| "lm_head".to_string());
                         streamed_isq_report = crate::loader::load_generic_weights_streaming_isq(
                             &mut model,
@@ -1386,17 +1387,44 @@ impl DynamicModel {
             }
             Some(report)
         } else if isq.is_active() {
-            let report = crate::isq::apply_isq(&mut model, isq, isq_working_set_bytes)?;
-            tracing::info!(
-                requested = %report.requested_mode,
-                resolved = %report.resolved_mode,
-                quantized_layers = report.quantized_layers,
-                protected_layers = report.protected_layers,
-                skipped_layers = report.skipped_layers,
-                bytes_before = report.bytes_before,
-                bytes_after = report.bytes_after,
-                "Applied in-situ quantization"
-            );
+            let report = if let Some(ref im_path) = isq_imatrix {
+                let im = pmetal_gguf::imatrix::IMatrix::load(im_path).map_err(|e| {
+                    Exception::custom(format!("imatrix {}: {e}", im_path.display()))
+                })?;
+                let (report, fold_report) = crate::isq::apply_isq_with_awq(
+                    &mut model,
+                    isq,
+                    isq_working_set_bytes,
+                    Some(&im),
+                    None,
+                    None,
+                )?;
+                tracing::info!(
+                    requested = %report.requested_mode,
+                    resolved = %report.resolved_mode,
+                    quantized_layers = report.quantized_layers,
+                    protected_layers = report.protected_layers,
+                    skipped_layers = report.skipped_layers,
+                    bytes_before = report.bytes_before,
+                    bytes_after = report.bytes_after,
+                    ?fold_report,
+                    "Applied AWQ-folded in-situ quantization"
+                );
+                report
+            } else {
+                let report = crate::isq::apply_isq(&mut model, isq, isq_working_set_bytes)?;
+                tracing::info!(
+                    requested = %report.requested_mode,
+                    resolved = %report.resolved_mode,
+                    quantized_layers = report.quantized_layers,
+                    protected_layers = report.protected_layers,
+                    skipped_layers = report.skipped_layers,
+                    bytes_before = report.bytes_before,
+                    bytes_after = report.bytes_after,
+                    "Applied in-situ quantization"
+                );
+                report
+            };
             Some(report)
         } else {
             None
@@ -1666,5 +1694,126 @@ impl DynamicModel {
                 "load_layer_range is not implemented for {other}"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use pmetal_runtime::compat::{Dtype, ModuleParametersExt, random, transforms};
+    use safetensors::tensor::{TensorView, serialize_to_file};
+
+    #[test]
+    fn load_with_options_and_report_applies_awq_imatrix_fold_and_isq() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = LlamaConfig {
+            model_type: "llama".to_string(),
+            vocab_size: 64,
+            hidden_size: 64,
+            intermediate_size: 128,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: Some(4),
+            head_dim: Some(16),
+            max_position_embeddings: 32,
+            rms_norm_eps: 1e-5,
+            rope_theta: 10_000.0,
+            rope_scaling: None,
+            rope_parameters: None,
+            hidden_act: "silu".to_string(),
+            tie_word_embeddings: false,
+        };
+        let config_json = serde_json::to_string_pretty(&config).unwrap();
+        std::fs::write(dir.path().join("config.json"), config_json).unwrap();
+
+        let mut model = LlamaForCausalLM::new(config).unwrap();
+        random::seed(23);
+        for (name, param) in model.flatten_params_mut() {
+            if name.ends_with("norm.weight") {
+                *param = pmetal_runtime::compat::ops::ones(param.shape(), Dtype::Float32);
+            } else {
+                *param = random::uniform_range(-0.2, 0.2, param.shape(), Dtype::Float32);
+            }
+        }
+        let params = model.flatten_params();
+        transforms::eval(params.values()).unwrap();
+
+        let mut raw_bytes: BTreeMap<String, (Vec<usize>, Vec<u8>)> = BTreeMap::new();
+        for (name, arr) in &params {
+            let f32_arr = arr.as_dtype(Dtype::Float32.as_i32());
+            transforms::eval([&f32_arr]).unwrap();
+            let shape: Vec<usize> = f32_arr.shape().iter().map(|&d| d as usize).collect();
+            let bytes: Vec<u8> = f32_arr
+                .as_slice::<f32>()
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            raw_bytes.insert(name.to_string(), (shape, bytes));
+        }
+        let views: BTreeMap<&str, TensorView<'_>> = raw_bytes
+            .iter()
+            .map(|(k, (shape, bytes))| {
+                (
+                    k.as_str(),
+                    TensorView::new(safetensors::Dtype::F32, shape.clone(), bytes).unwrap(),
+                )
+            })
+            .collect();
+        serialize_to_file(views, None, &dir.path().join("model.safetensors")).unwrap();
+
+        let mut im = pmetal_gguf::imatrix::IMatrix::new();
+        let vals: Vec<f32> = (0..64)
+            .map(|j| if j % 8 == 0 { 256.0 } else { 0.25 })
+            .collect();
+        for key in [
+            "model.layers.0.self_attn.q_proj.weight",
+            "model.layers.0.self_attn.k_proj.weight",
+            "model.layers.0.self_attn.v_proj.weight",
+            "model.layers.0.mlp.gate_proj.weight",
+            "model.layers.0.mlp.up_proj.weight",
+        ] {
+            im.data.insert(key.to_string(), vals.clone());
+            im.ncalls.insert(key.to_string(), 1);
+        }
+        let im_path = dir.path().join("imatrix.dat");
+        im.save(&im_path).unwrap();
+
+        let opts = DynamicModelLoadOptions {
+            keep_quantized: false,
+            isq: crate::isq::IsqMode::Q4,
+            ..Default::default()
+        }
+        .with_isq_imatrix(&im_path);
+
+        let (loaded, report) =
+            DynamicModel::load_with_options_and_report(dir.path(), opts).unwrap();
+        let report = report.expect("ISQ report");
+        assert_eq!(report.quantized_layers, 14);
+        assert_eq!(report.resolved_mode, crate::isq::IsqMode::Q4);
+
+        let loaded_params = loaded.flatten_params();
+        let input_norm = loaded_params
+            .get("model.layers.0.input_layernorm.weight")
+            .expect("input_layernorm.weight");
+        let post_norm = loaded_params
+            .get("model.layers.0.post_attention_layernorm.weight")
+            .expect("post_attention_layernorm.weight");
+        transforms::eval([input_norm, post_norm]).unwrap();
+        let input_changed = input_norm
+            .as_dtype(Dtype::Float32.as_i32())
+            .as_slice::<f32>()
+            .iter()
+            .any(|&w| (w - 1.0).abs() > 1e-3);
+        let post_changed = post_norm
+            .as_dtype(Dtype::Float32.as_i32())
+            .as_slice::<f32>()
+            .iter()
+            .any(|&w| (w - 1.0).abs() > 1e-3);
+        assert!(
+            input_changed || post_changed,
+            "expected AWQ norm-folding to scale layer 0 RMSNorm weights away from 1.0"
+        );
     }
 }

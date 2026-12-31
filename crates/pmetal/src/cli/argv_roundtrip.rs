@@ -832,6 +832,7 @@ fn infer_spec_round_trips_every_field() {
         tools: Some("tools.json".into()),
         fp8: true,
         isq: Some("dynamic-q4".into()),
+        isq_imatrix: Some("imatrix.gguf".into()),
         auto_layers: false,
         resident_layers: Some(7),
         experts_dir: Some("experts".into()),

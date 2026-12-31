@@ -37,12 +37,6 @@ if(MLX_METAL_JIT)
   if(NOT EXISTS "${_metal_cmake}")
     message(WARNING "patch_nax.cmake: ${_metal_cmake} not found; skipping")
   else()
-    # MLX 0.33 guard (2-space indent inside `if(MLX_METAL_JIT)`).
-    set(_needle_033 "  if(MLX_METAL_VERSION GREATER_EQUAL 400
-     AND MACOS_SDK_VERSION VERSION_GREATER_EQUAL 26.2
-     AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_GREATER_EQUAL 26.2)")
-    set(_replacement_033 "  if(MACOS_SDK_VERSION VERSION_GREATER_EQUAL 26.2)")
-
     # MLX 0.34 JIT-only guard inside `if(MLX_METAL_JIT)` (leave top-level
     # `MLX_METAL_HAS_MPP` untouched so `cholesky_mpp` and `linalg.cpp` stay aligned).
     set(_needle_034 "  if(MLX_METAL_HAS_MPP)
@@ -55,20 +49,14 @@ if(MLX_METAL_JIT)
       steel/gemm/gemm_nax")
 
     file(READ "${_metal_cmake}" _content)
-    string(FIND "${_content}" "${_needle_033}" _found_033)
     string(FIND "${_content}" "${_needle_034}" _found_034)
-    if(NOT _found_033 EQUAL -1)
-      string(REPLACE "${_needle_033}" "${_replacement_033}" _patched "${_content}")
-      file(WRITE "${_metal_cmake}" "${_patched}")
-      message(STATUS "patch_nax.cmake: unlocked MLX 0.33 NAX JIT preambles in ${_metal_cmake}")
-    elseif(NOT _found_034 EQUAL -1)
+    if(NOT _found_034 EQUAL -1)
       string(REPLACE "${_needle_034}" "${_replacement_034}" _patched "${_content}")
       file(WRITE "${_metal_cmake}" "${_patched}")
       message(STATUS "patch_nax.cmake: unlocked MLX 0.34 NAX JIT preambles in ${_metal_cmake}")
     else()
       string(FIND "${_content}" "${_replacement_034}" _already_034)
-      string(FIND "${_content}" "${_replacement_033}" _already_033)
-      if(NOT _already_034 EQUAL -1 OR NOT _already_033 EQUAL -1)
+      if(NOT _already_034 EQUAL -1)
         message(STATUS "patch_nax.cmake: ${_metal_cmake} already patched")
       else()
         message(WARNING "patch_nax.cmake: expected NAX guard not found in ${_metal_cmake}; check MLX version bump")

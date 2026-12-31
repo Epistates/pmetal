@@ -63,10 +63,11 @@ static array optional_input(const mlx_inline_array* a) {
 
 extern "C" {
 
-// MLX 0.33 materializes scores for rectangular D=256 attention on pre-NAX
-// GPUs. Every row here sees at least one key, so the generic mask reduction
-// and second pass zeroing fully hidden rows are redundant. Preserve MLX's
-// query scaling, GQA grouping, finite mask floor and precise softmax.
+// MLX 0.34 still materializes scores for rectangular (qL < kL) D=256 causal
+// attention on pre-NAX GPUs. Every row here sees at least one key, so the
+// generic mask reduction and second pass zeroing fully hidden rows are
+// redundant. Preserve MLX's query scaling, GQA grouping, finite mask floor and
+// precise softmax.
 void mlx_inline_cached_causal(mlx_inline_array* dst, const mlx_inline_array* queries,
     const mlx_inline_array* keys, const mlx_inline_array* values, float scale) {
     BRIDGE_TRY_DST("cached_causal", dst, {

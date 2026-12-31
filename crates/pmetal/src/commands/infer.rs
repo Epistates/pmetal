@@ -436,10 +436,11 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     // ── Resolve --backend into the generation path ────────────────────────
     //
     // `auto` streams on the GPU, or runs on the ANE when `--ane` is set;
-    // `standard` and `ane` pin their path and override `--ane`.
+    // `standard`, `ane`, and `direct-metal` pin their path and override `--ane`.
+    let explicit_direct_metal = backend == InferenceBackend::DirectMetal;
     let ane = match backend {
         InferenceBackend::Auto => ane,
-        InferenceBackend::Standard => false,
+        InferenceBackend::Standard | InferenceBackend::DirectMetal => false,
         InferenceBackend::Ane => {
             #[cfg(not(feature = "ane"))]
             {
@@ -641,12 +642,41 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             max_tokens.unwrap_or(pmetal_data::inference_config::FALLBACK_MAX_TOKENS),
         )
     });
-    let direct_metal_enabled = std::env::var("PMETAL_DIRECT_METAL").is_ok_and(|v| {
+    let env_direct_metal = std::env::var("PMETAL_DIRECT_METAL").is_ok_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
         )
     });
+    let direct_metal_enabled = explicit_direct_metal || env_direct_metal;
+    if explicit_direct_metal {
+        if ane
+            || lora_path.is_some()
+            || draft_path.is_some()
+            || mtp
+            || pld
+            || !images.is_empty()
+            || !videos.is_empty()
+            || !audios.is_empty()
+            || output_audio.is_some()
+            || experts_dir.is_some()
+            || spec.resident_layers.is_some()
+            || spec.auto_layers
+            || profile_layers
+            || fp8
+            || isq_mode.is_active()
+            || top_logits.is_some()
+        {
+            anyhow::bail!(
+                "--backend direct-metal cannot be combined with ANE, LoRA, speculative drafting, multimodal I/O, layer/expert streaming, profiling, FP8, ISQ, or --top-logits"
+            );
+        }
+        if benchmark_workload.is_none() && runner_config.temperature != Some(0.0) {
+            anyhow::bail!(
+                "--backend direct-metal supports greedy decoding (--temperature 0) or --benchmark"
+            );
+        }
+    }
     let direct_metal_eligible = direct_metal_enabled
         && !ane
         && lora_path.is_none()
@@ -668,51 +698,70 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     let mut direct_metal_decoder: Option<(
         pmetal_models::direct_metal_engine::DirectMetalDecoder,
         std::time::Duration,
-    )> = if direct_metal_eligible
-        && let Ok(pmetal_gguf::GgufPathResolution::Found(gguf_path)) =
-            pmetal_gguf::resolve_gguf_path(&model_path)
-    {
-        let dm_kv_dtype = if runner_config.no_kv_quant {
-            pmetal_metal::kernels::direct_llm::KvCacheDtype::F32
-        } else if runner_config.kv_quant == Some(8) {
-            pmetal_metal::kernels::direct_llm::KvCacheDtype::Q8_0
-        } else if runner_config.kv_quant == Some(4) {
-            pmetal_metal::kernels::direct_llm::KvCacheDtype::Q4_0
-        } else {
-            pmetal_metal::kernels::direct_llm::KvCacheDtype::F16
-        };
-        let dm_max_seq_len = match benchmark_workload {
-            Some((p, g)) => p.saturating_add(g).max(64),
-            None => max_tokens.unwrap_or(512).saturating_add(2048).max(4096),
-        };
-        let dm_load_start = std::time::Instant::now();
-        match pmetal_metal::context::MetalContext::global().and_then(|ctx| {
-            pmetal_models::direct_metal_engine::DirectMetalDecoder::from_gguf_path(
-                ctx,
-                &gguf_path,
-                dm_max_seq_len,
-                dm_kv_dtype,
-            )
-        }) {
-            Ok(decoder) => {
-                let elapsed = dm_load_start.elapsed();
-                tracing::info!(
-                    "PMETAL_DIRECT_METAL=1: loaded {} ({:?} KV, max_seq={}) in {:.2}s",
-                    gguf_path.display(),
-                    dm_kv_dtype,
-                    dm_max_seq_len,
-                    elapsed.as_secs_f64()
-                );
-                runner_config.skip_model_load = true;
-                Some((decoder, elapsed))
+    )> = if direct_metal_eligible {
+        match pmetal_gguf::resolve_gguf_path(&model_path) {
+            Ok(pmetal_gguf::GgufPathResolution::Found(gguf_path)) => {
+                let dm_kv_dtype = if runner_config.no_kv_quant {
+                    pmetal_metal::kernels::direct_llm::KvCacheDtype::F32
+                } else if runner_config.kv_quant == Some(8) {
+                    pmetal_metal::kernels::direct_llm::KvCacheDtype::Q8_0
+                } else if runner_config.kv_quant == Some(4) {
+                    pmetal_metal::kernels::direct_llm::KvCacheDtype::Q4_0
+                } else {
+                    pmetal_metal::kernels::direct_llm::KvCacheDtype::F16
+                };
+                let dm_max_seq_len = match benchmark_workload {
+                    Some((p, g)) => p.saturating_add(g).max(64),
+                    None => max_tokens.unwrap_or(512).saturating_add(2048).max(4096),
+                };
+                let dm_load_start = std::time::Instant::now();
+                match pmetal_metal::context::MetalContext::global().and_then(|ctx| {
+                    pmetal_models::direct_metal_engine::DirectMetalDecoder::from_gguf_path(
+                        ctx,
+                        &gguf_path,
+                        dm_max_seq_len,
+                        dm_kv_dtype,
+                    )
+                }) {
+                    Ok(decoder) => {
+                        let elapsed = dm_load_start.elapsed();
+                        let label = if explicit_direct_metal {
+                            "--backend direct-metal"
+                        } else {
+                            "PMETAL_DIRECT_METAL=1"
+                        };
+                        tracing::info!(
+                            "{label}: loaded {} ({:?} KV, max_seq={}) in {:.2}s",
+                            gguf_path.display(),
+                            dm_kv_dtype,
+                            dm_max_seq_len,
+                            elapsed.as_secs_f64()
+                        );
+                        runner_config.skip_model_load = true;
+                        Some((decoder, elapsed))
+                    }
+                    Err(err) if explicit_direct_metal => {
+                        anyhow::bail!(
+                            "--backend direct-metal failed to load {}: {err}",
+                            gguf_path.display()
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "PMETAL_DIRECT_METAL=1 unavailable for {}: {err}; falling back to standard engine",
+                            gguf_path.display()
+                        );
+                        None
+                    }
+                }
             }
-            Err(err) => {
-                tracing::warn!(
-                    "PMETAL_DIRECT_METAL=1 unavailable for {}: {err}; falling back to standard engine",
-                    gguf_path.display()
+            Ok(_) | Err(_) if explicit_direct_metal => {
+                anyhow::bail!(
+                    "--backend direct-metal requires a GGUF checkpoint, but {} did not resolve to a GGUF file",
+                    model_path.display()
                 );
-                None
             }
+            Ok(_) | Err(_) => None,
         }
     } else {
         None
@@ -1085,7 +1134,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
                 let need = input_ids.len().saturating_add(gen_config.max_new_tokens);
                 if need > decoder.config().max_seq_len {
                     anyhow::bail!(
-                        "PMETAL_DIRECT_METAL=1 sequence length ({need}) exceeds allocated max_seq_len ({}); re-run without PMETAL_DIRECT_METAL=1",
+                        "direct-metal sequence length ({need}) exceeds allocated max_seq_len ({}); re-run with --backend standard",
                         decoder.config().max_seq_len
                     );
                 }

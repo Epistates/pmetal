@@ -292,8 +292,19 @@ jobs:
         if: needs.changes.outputs.rust != 'false'
         run: |
           cargo clippy --locked --manifest-path crates/pmetal-ffi/Cargo.toml --profile ci --all-targets -- -D warnings
+          cargo build --locked --manifest-path crates/pmetal-ffi/Cargo.toml --profile ci
           cargo test --locked --manifest-path crates/pmetal-ffi/Cargo.toml --profile ci -- --test-threads=1
           cargo check --locked --manifest-path crates/pmetal-ffi/Cargo.toml --features native --profile ci
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: needs.changes.outputs.rust != 'false'
+        with:
+          bun-version-file: crates/pmetal-gui/package.json
+
+      - name: Test standalone @pmetal/node SDK
+        if: needs.changes.outputs.rust != 'false'
+        working-directory: crates/pmetal-node
+        run: bun test
 
       - name: Check each library with its own default features
         if: needs.changes.outputs.rust != 'false'

@@ -93,6 +93,8 @@ pub struct InferenceRunnerConfig {
     pub fp8: bool,
     /// In-situ quantization requires the dynamic model before cache setup.
     pub isq: pmetal_models::isq::IsqMode,
+    /// Optional importance matrix path used for AWQ norm-folding + ISQ.
+    pub isq_imatrix: Option<PathBuf>,
     /// Per-request prefetch policy. None retains the loader's default.
     pub expert_prefetch: Option<pmetal_models::expert_prefetch::ExpertPrefetchMode>,
 
@@ -230,6 +232,7 @@ impl Default for InferenceRunnerConfig {
             ple_offload: pmetal_runtime::disk_embedding::PleOffloadMode::Auto,
             fp8: false,
             isq: Default::default(),
+            isq_imatrix: None,
             expert_prefetch: None,
             prompt: String::new(),
             chat_messages: None,
@@ -318,6 +321,10 @@ impl InferenceRunnerConfig {
             .unwrap_or("off")
             .parse::<pmetal_models::isq::IsqMode>()
             .map_err(|err| format!("isq: {err}"))?;
+        let isq_imatrix = spec.isq_imatrix.as_deref().map(PathBuf::from);
+        if isq_imatrix.is_some() && !isq.is_active() {
+            return Err("isq_imatrix requires --isq".into());
+        }
         let expert_prefetch = spec
             .expert_prefetch
             .parse()
@@ -346,6 +353,7 @@ impl InferenceRunnerConfig {
             ple_offload,
             fp8: spec.fp8,
             isq,
+            isq_imatrix,
             expert_prefetch: Some(expert_prefetch),
             prompt: spec.prompt.clone(),
             chat_messages: None,
@@ -1522,8 +1530,29 @@ impl InferenceRunner {
                     isq_report = Some(report);
                 }
             } else if config.isq.is_active() {
-                let report = pmetal_models::isq::apply_isq(&mut m, config.isq, None)?;
-                tracing::info!(?report, "Applied in-situ quantization");
+                let report = if let Some(ref im_path) = config.isq_imatrix {
+                    let im = pmetal_gguf::imatrix::IMatrix::load(im_path).map_err(|e| {
+                        Exception::custom(format!("imatrix {}: {e}", im_path.display()))
+                    })?;
+                    let (report, fold_report) = pmetal_models::isq::apply_isq_with_awq(
+                        &mut m,
+                        config.isq,
+                        None,
+                        Some(&im),
+                        None,
+                        None,
+                    )?;
+                    tracing::info!(
+                        ?report,
+                        ?fold_report,
+                        "Applied AWQ-folded in-situ quantization"
+                    );
+                    report
+                } else {
+                    let report = pmetal_models::isq::apply_isq(&mut m, config.isq, None)?;
+                    tracing::info!(?report, "Applied in-situ quantization");
+                    report
+                };
                 isq_report = Some(report);
             }
             if config.kv_quant_preset.is_some() || config.kv_qjl {
@@ -3032,6 +3061,10 @@ fn load_standard_model_for_inference(
         .with_moe_routing(config.moe_routing);
     let policy = match config.ple_model_path {
         Some(ref dir) => policy.with_ple_model_dir(dir.clone()),
+        None => policy,
+    };
+    let policy = match config.isq_imatrix {
+        Some(ref path) => policy.with_isq_imatrix(path.clone()),
         None => policy,
     };
     let policy = match looped_depth {

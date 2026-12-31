@@ -232,6 +232,8 @@ pub enum InferenceBackend {
     Standard,
     /// Apple Neural Engine, same as `--ane` (requires the `ane` feature).
     Ane,
+    /// Zero-allocation direct Metal GGUF decoder (dense llama/qwen2/qwen3/mistral).
+    DirectMetal,
 }
 
 impl InferenceBackend {
@@ -241,6 +243,7 @@ impl InferenceBackend {
             Self::Auto => "auto",
             Self::Standard => "standard",
             Self::Ane => "ane",
+            Self::DirectMetal => "direct-metal",
         }
     }
 
@@ -250,6 +253,7 @@ impl InferenceBackend {
             Self::Auto => "Auto",
             Self::Standard => "Standard",
             Self::Ane => "ANE",
+            Self::DirectMetal => "Direct Metal",
         }
     }
 
@@ -259,12 +263,14 @@ impl InferenceBackend {
             Self::Auto => "pick best for this device + model",
             Self::Standard => "streaming GPU path (token-by-token)",
             Self::Ane => "Apple Neural Engine (experimental)",
+            Self::DirectMetal => "zero-allocation direct Metal GGUF decoder",
         }
     }
 
     /// All variants in UI cycle order. Used by the TUI dropdown and the
     /// `--backend` clap value-parser.
-    pub const ALL: &'static [InferenceBackend] = &[Self::Auto, Self::Standard, Self::Ane];
+    pub const ALL: &'static [InferenceBackend] =
+        &[Self::Auto, Self::Standard, Self::Ane, Self::DirectMetal];
 }
 
 impl std::fmt::Display for InferenceBackend {
@@ -280,8 +286,9 @@ impl std::str::FromStr for InferenceBackend {
             "auto" => Ok(Self::Auto),
             "standard" | "default" => Ok(Self::Standard),
             "ane" => Ok(Self::Ane),
+            "direct-metal" => Ok(Self::DirectMetal),
             _ => Err(format!(
-                "unknown backend '{s}': expected auto, standard or ane"
+                "unknown backend '{s}': expected auto, standard, ane or direct-metal"
             )),
         }
     }

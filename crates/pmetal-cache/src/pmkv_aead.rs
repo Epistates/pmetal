@@ -6,7 +6,6 @@ use std::fs::File;
 use std::io::{self, Read};
 
 /// Key length in bytes (256-bit).
-#[allow(dead_code)]
 pub(crate) const KEY_LEN: usize = 32;
 /// Nonce length in bytes (96-bit).
 pub(crate) const NONCE_LEN: usize = 12;

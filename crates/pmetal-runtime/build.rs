@@ -291,10 +291,6 @@ fn mlx_fingerprint() -> String {
     )
 }
 
-fn fingerprint_without_recipe(fp: &str) -> &str {
-    fp.rsplit_once(";recipe=").map_or(fp, |(prefix, _)| prefix)
-}
-
 /// The prefix subdirectory for this build's fingerprint: its 64-bit FNV-1a
 /// hash in hex. Stable across runs and Rust versions, which `DefaultHasher`
 /// doesn't promise.
@@ -341,39 +337,6 @@ fn try_reuse_cached_mlx(prefix: &std::path::Path) -> Option<(PathBuf, PathBuf)> 
         return None;
     }
     validate_cached_mlx_dir(prefix)
-}
-
-/// Offline compatibility fallback: when `PMETAL_MLX_SRC_DIR` is unset and
-/// `CARGO_NET_OFFLINE` is set, reuse an existing slot in `prefix_root` whose
-/// tag, target, deployment floor, features, link kind, and OS match even if
-/// `cmake/patch_nax.cmake` gained support for newer MLX revisions.
-fn try_reuse_compatible_cached_mlx(
-    prefix_root: &std::path::Path,
-) -> Option<(PathBuf, PathBuf, PathBuf)> {
-    if mlx_source_override().is_some() || env::var_os("CARGO_NET_OFFLINE").is_none() {
-        return None;
-    }
-    let want_fp = mlx_fingerprint();
-    let want_base = fingerprint_without_recipe(&want_fp);
-    let mut entries: Vec<_> = std::fs::read_dir(prefix_root)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    entries.sort();
-    for slot in entries {
-        let Ok(marker) = std::fs::read_to_string(slot.join(".mlx-version")) else {
-            continue;
-        };
-        if fingerprint_without_recipe(marker.trim()) != want_base {
-            continue;
-        }
-        if let Some((lib, inc)) = validate_cached_mlx_dir(&slot) {
-            return Some((slot, lib, inc));
-        }
-    }
-    None
 }
 
 fn copy_dir_recursive_skip(
@@ -801,28 +764,16 @@ fn build_and_link() {
     // it, and binaries whose libmlx.dylib install name points into the prefix
     // started loading the other profile's library.
     let mlx_prefix_root = env::var("PMETAL_MLX_PREFIX").ok().map(PathBuf::from);
-    let mut mlx_prefix = mlx_prefix_root
+    let mlx_prefix = mlx_prefix_root
         .as_ref()
         .map(|root| root.join(mlx_prefix_slot()));
     let active_rev = mlx_revision_id();
 
-    // Resolve MLX artifacts: prefer a matching cache (or an offline-compatible
-    // pinned slot when only `patch_nax.cmake` changed), otherwise build and
-    // (if a prefix is configured) populate the cache for next time.
+    // Resolve MLX artifacts: prefer an exact fingerprint-matched cache,
+    // otherwise build and (if a prefix is configured) populate the cache for
+    // next time.
     let (mlx_lib_dir_built, mlx_include): (PathBuf, PathBuf) = 'mlx: {
-        let cached = mlx_prefix
-            .as_deref()
-            .and_then(try_reuse_cached_mlx)
-            .or_else(|| {
-                let (slot, lib, inc) =
-                    try_reuse_compatible_cached_mlx(mlx_prefix_root.as_deref()?)?;
-                println!(
-                    "cargo:warning=Reusing offline-compatible cached MLX slot {} (tag {active_rev})",
-                    slot.display()
-                );
-                mlx_prefix = Some(slot);
-                Some((lib, inc))
-            });
+        let cached = mlx_prefix.as_deref().and_then(try_reuse_cached_mlx);
         match cached {
             Some((lib, inc)) => {
                 println!(

@@ -133,7 +133,6 @@ pub(super) fn ue8m0_to_f32(byte: u8) -> f32 {
 }
 
 /// Encode `v` to the nearest representable FP4 E2M1 4-bit code.
-#[cfg(test)]
 #[inline]
 pub(super) fn f32_to_e2m1(v: f32) -> u8 {
     let sign = if v.is_sign_negative() { 0x8u8 } else { 0u8 };
@@ -151,7 +150,6 @@ pub(super) fn f32_to_e2m1(v: f32) -> u8 {
 }
 
 /// Encode `v` to the nearest finite FP8 E4M3FN byte.
-#[cfg(test)]
 #[inline]
 pub(super) fn f32_to_e4m3(v: f32) -> u8 {
     if v.is_nan() {
@@ -175,7 +173,6 @@ pub(super) fn f32_to_e4m3(v: f32) -> u8 {
 }
 
 /// Encode a positive scale `s` to the smallest UE8M0 power-of-two >= `s` (clamped).
-#[cfg(test)]
 #[inline]
 pub(super) fn f32_to_ue8m0(s: f32) -> u8 {
     if !s.is_finite() || s <= 0.0 {
@@ -186,7 +183,6 @@ pub(super) fn f32_to_ue8m0(s: f32) -> u8 {
 }
 
 /// Encode `[out_dim, in_dim]` f32 weights as OCP MXFP4 (E2M1, group_size=32, UE8M0).
-#[cfg(test)]
 pub(super) fn encode_mxfp4(weights: &[f32], out_dim: usize, in_dim: usize) -> (Vec<u8>, Vec<u8>) {
     let packed_cols = in_dim / 2;
     let scale_cols = in_dim.div_ceil(32);
@@ -217,7 +213,6 @@ pub(super) fn encode_mxfp4(weights: &[f32], out_dim: usize, in_dim: usize) -> (V
 }
 
 /// Encode `[out_dim, in_dim]` f32 weights as NVIDIA NVFP4 (E2M1, group_size=16, E4M3 + f32 global).
-#[cfg(test)]
 pub(super) fn encode_nvfp4(
     weights: &[f32],
     out_dim: usize,
@@ -264,7 +259,6 @@ pub(super) fn encode_nvfp4(
 }
 
 /// Encode `[out_dim, in_dim]` f32 weights as OCP MXFP8 (E4M3, group_size=32, UE8M0).
-#[cfg(test)]
 pub(super) fn encode_mxfp8(weights: &[f32], out_dim: usize, in_dim: usize) -> (Vec<u8>, Vec<u8>) {
     let scale_cols = in_dim.div_ceil(32);
     let mut w_out = vec![0u8; out_dim * in_dim];
@@ -288,7 +282,6 @@ pub(super) fn encode_mxfp8(weights: &[f32], out_dim: usize, in_dim: usize) -> (V
 }
 
 /// Encode `[out_dim, in_dim]` f32 weights as per-row symmetric INT8 + `f32` row scale.
-#[allow(dead_code)]
 pub(super) fn encode_int8_row(
     weights: &[f32],
     out_dim: usize,
@@ -310,7 +303,6 @@ pub(super) fn encode_int8_row(
 }
 
 /// Decode per-row symmetric INT8 + `f32` row scale back to `f32`.
-#[allow(dead_code)]
 pub(super) fn decode_int8_row(q: &[i8], scales: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; out_dim * in_dim];
     for r in 0..out_dim {
@@ -323,7 +315,6 @@ pub(super) fn decode_int8_row(q: &[i8], scales: &[f32], out_dim: usize, in_dim: 
 }
 
 /// Encode `[out_dim, in_dim]` f32 weights as per-row symmetric signed INT4 (2/byte) + `f32` row scale.
-#[allow(dead_code)]
 pub(super) fn encode_int4_row(
     weights: &[f32],
     out_dim: usize,
@@ -352,7 +343,6 @@ pub(super) fn encode_int4_row(
 }
 
 /// Decode per-row symmetric signed INT4 (two's-complement nibbles) + `f32` row scale to `f32`.
-#[allow(dead_code)]
 pub(super) fn decode_int4_row(q: &[u8], scales: &[f32], out_dim: usize, in_dim: usize) -> Vec<f32> {
     let packed_cols = in_dim.div_ceil(2);
     let mut out = vec![0.0f32; out_dim * in_dim];
@@ -514,6 +504,344 @@ pub(super) fn decode_mxfp8_u8_to_f32(
     Ok((out_dim, in_dim, out))
 }
 
+/// Encoded bytes for a single expert matrix across any [`PackFormat`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncodedExpertMatrix {
+    pub format: PackFormat,
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub weights: Vec<u8>,
+    pub scales: Vec<u8>,
+    pub biases: Vec<u8>,
+    pub global_scale: Option<f32>,
+}
+
+/// Encode `[out_dim, in_dim]` f32 weights into the wire layout of `format`.
+pub fn encode_expert_matrix(
+    weights: &[f32],
+    out_dim: usize,
+    in_dim: usize,
+    format: PackFormat,
+    group_size: Option<usize>,
+) -> Result<EncodedExpertMatrix> {
+    let expected = out_dim
+        .checked_mul(in_dim)
+        .ok_or_else(|| anyhow::anyhow!("expert matrix shape overflow: [{out_dim}, {in_dim}]"))?;
+    if weights.len() != expected {
+        bail!(
+            "expert matrix length mismatch: expected {expected} ({out_dim}x{in_dim}), got {}",
+            weights.len()
+        );
+    }
+    match format {
+        PackFormat::MxFp4 => {
+            if !in_dim.is_multiple_of(2) {
+                bail!("MxFp4 requires even in_dim, got {in_dim}");
+            }
+            let (w, s) = encode_mxfp4(weights, out_dim, in_dim);
+            Ok(EncodedExpertMatrix {
+                format,
+                out_dim,
+                in_dim,
+                weights: w,
+                scales: s,
+                biases: Vec::new(),
+                global_scale: None,
+            })
+        }
+        PackFormat::NvFp4 => {
+            if !in_dim.is_multiple_of(2) {
+                bail!("NvFp4 requires even in_dim, got {in_dim}");
+            }
+            let (w, s, gs) = encode_nvfp4(weights, out_dim, in_dim);
+            Ok(EncodedExpertMatrix {
+                format,
+                out_dim,
+                in_dim,
+                weights: w,
+                scales: s,
+                biases: Vec::new(),
+                global_scale: Some(gs),
+            })
+        }
+        PackFormat::MxFp8 => {
+            let (w, s) = encode_mxfp8(weights, out_dim, in_dim);
+            Ok(EncodedExpertMatrix {
+                format,
+                out_dim,
+                in_dim,
+                weights: w,
+                scales: s,
+                biases: Vec::new(),
+                global_scale: None,
+            })
+        }
+        PackFormat::Int8Row => {
+            let (q, scales) = encode_int8_row(weights, out_dim, in_dim);
+            Ok(EncodedExpertMatrix {
+                format,
+                out_dim,
+                in_dim,
+                weights: q.into_iter().map(|v| v as u8).collect(),
+                scales: scales.into_iter().flat_map(f32::to_le_bytes).collect(),
+                biases: Vec::new(),
+                global_scale: None,
+            })
+        }
+        PackFormat::Int4Row => {
+            let (q, scales) = encode_int4_row(weights, out_dim, in_dim);
+            Ok(EncodedExpertMatrix {
+                format,
+                out_dim,
+                in_dim,
+                weights: q,
+                scales: scales.into_iter().flat_map(f32::to_le_bytes).collect(),
+                biases: Vec::new(),
+                global_scale: None,
+            })
+        }
+        PackFormat::Affine {
+            bits: PackedBits::Float16,
+        } => {
+            let raw: Vec<u8> = weights
+                .iter()
+                .flat_map(|&v| f32_to_f16(v).to_le_bytes())
+                .collect();
+            Ok(EncodedExpertMatrix {
+                format,
+                out_dim,
+                in_dim,
+                weights: raw,
+                scales: Vec::new(),
+                biases: Vec::new(),
+                global_scale: None,
+            })
+        }
+        PackFormat::Affine {
+            bits: PackedBits::Float32,
+        } => {
+            let raw: Vec<u8> = weights.iter().flat_map(|&v| v.to_le_bytes()).collect();
+            Ok(EncodedExpertMatrix {
+                format,
+                out_dim,
+                in_dim,
+                weights: raw,
+                scales: Vec::new(),
+                biases: Vec::new(),
+                global_scale: None,
+            })
+        }
+        PackFormat::Affine { bits } => {
+            let gs = group_size.or(format.default_group_size()).unwrap_or(64);
+            let pf = bits.pack_factor();
+            let bit_width = bits.bit_width();
+            if gs == 0 || !in_dim.is_multiple_of(pf) {
+                bail!("Affine {bits:?} requires group_size > 0 and in_dim % {pf} == 0");
+            }
+            let max_q = ((1u32 << bit_width) - 1) as f32;
+            let n_groups = in_dim.div_ceil(gs);
+            let packed_cols = in_dim / pf;
+            let mut packed_w = vec![0u32; out_dim * packed_cols];
+            let mut scales_bf16 = vec![0u16; out_dim * n_groups];
+            let mut biases_bf16 = vec![0u16; out_dim * n_groups];
+            for r in 0..out_dim {
+                let row_base = r * in_dim;
+                for g in 0..n_groups {
+                    let c0 = g * gs;
+                    let c1 = (c0 + gs).min(in_dim);
+                    let slice = &weights[row_base + c0..row_base + c1];
+                    let mut w_min = f32::INFINITY;
+                    let mut w_max = f32::NEG_INFINITY;
+                    for &v in slice {
+                        w_min = w_min.min(v);
+                        w_max = w_max.max(v);
+                    }
+                    if w_min == w_max {
+                        w_max = w_min + 1e-6;
+                    }
+                    let sb = f32_to_bf16((w_max - w_min) / max_q);
+                    let bb = f32_to_bf16(w_min);
+                    scales_bf16[r * n_groups + g] = sb;
+                    biases_bf16[r * n_groups + g] = bb;
+                    let scale = f32::from_bits((sb as u32) << 16);
+                    let bias = f32::from_bits((bb as u32) << 16);
+                    let inv = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+                    let pcol0 = c0 / pf;
+                    let words = slice.len().div_ceil(pf);
+                    for u in 0..words {
+                        let mut word = 0u32;
+                        for lane in 0..pf {
+                            let c = c0 + u * pf + lane;
+                            if c >= c1 {
+                                break;
+                            }
+                            let q = ((weights[row_base + c] - bias) * inv)
+                                .round()
+                                .clamp(0.0, max_q) as u32;
+                            word |= q << (lane as u32 * bit_width);
+                        }
+                        packed_w[r * packed_cols + pcol0 + u] = word;
+                    }
+                }
+            }
+            Ok(EncodedExpertMatrix {
+                format,
+                out_dim,
+                in_dim,
+                weights: u32_slice_to_bytes(&packed_w),
+                scales: u16_slice_to_bytes(&scales_bf16),
+                biases: u16_slice_to_bytes(&biases_bf16),
+                global_scale: None,
+            })
+        }
+    }
+}
+
+/// Decode a packed expert matrix of any [`PackFormat`] back to row-major `f32`.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_expert_matrix(
+    format: PackFormat,
+    out_dim: usize,
+    in_dim: usize,
+    weights: &[u8],
+    scales: &[u8],
+    biases: &[u8],
+    global_scale: Option<f32>,
+    group_size: Option<usize>,
+) -> Result<Vec<f32>> {
+    match format {
+        PackFormat::MxFp4 => {
+            if !in_dim.is_multiple_of(2) {
+                bail!("MxFp4 requires even in_dim, got {in_dim}");
+            }
+            let w_view = MatrixDataView {
+                dtype: safetensors::Dtype::U8,
+                rows: out_dim,
+                cols: in_dim / 2,
+                data: weights.to_vec(),
+            };
+            let s_view = MatrixDataView {
+                dtype: safetensors::Dtype::U8,
+                rows: out_dim,
+                cols: in_dim.div_ceil(32),
+                data: scales.to_vec(),
+            };
+            Ok(decode_mxfp4_u8_to_f32(&w_view, &s_view, "pmex")?.2)
+        }
+        PackFormat::NvFp4 => {
+            if !in_dim.is_multiple_of(2) {
+                bail!("NvFp4 requires even in_dim, got {in_dim}");
+            }
+            let w_view = MatrixDataView {
+                dtype: safetensors::Dtype::U8,
+                rows: out_dim,
+                cols: in_dim / 2,
+                data: weights.to_vec(),
+            };
+            let s_view = MatrixDataView {
+                dtype: safetensors::Dtype::U8,
+                rows: out_dim,
+                cols: in_dim.div_ceil(16),
+                data: scales.to_vec(),
+            };
+            Ok(decode_nvfp4_u8_to_f32(&w_view, &s_view, global_scale, "pmex")?.2)
+        }
+        PackFormat::MxFp8 => {
+            let w_view = MatrixDataView {
+                dtype: safetensors::Dtype::U8,
+                rows: out_dim,
+                cols: in_dim,
+                data: weights.to_vec(),
+            };
+            let s_view = MatrixDataView {
+                dtype: safetensors::Dtype::U8,
+                rows: out_dim,
+                cols: in_dim.div_ceil(32),
+                data: scales.to_vec(),
+            };
+            Ok(decode_mxfp8_u8_to_f32(&w_view, &s_view, "pmex")?.2)
+        }
+        PackFormat::Int8Row => {
+            let expected_w = out_dim * in_dim;
+            let expected_s = out_dim * 4;
+            if weights.len() != expected_w {
+                bail!(
+                    "Int8Row weight size mismatch: expected {expected_w}, got {}",
+                    weights.len()
+                );
+            }
+            if scales.len() != expected_s {
+                bail!(
+                    "Int8Row scale size mismatch: expected {expected_s}, got {}",
+                    scales.len()
+                );
+            }
+            let q: Vec<i8> = weights.iter().map(|&b| b as i8).collect();
+            let s = decode_scalar_slice_to_f32(safetensors::Dtype::F32, scales, "pmex")?;
+            Ok(decode_int8_row(&q, &s, out_dim, in_dim))
+        }
+        PackFormat::Int4Row => {
+            let expected_w = out_dim * in_dim.div_ceil(2);
+            let expected_s = out_dim * 4;
+            if weights.len() != expected_w {
+                bail!(
+                    "Int4Row weight size mismatch: expected {expected_w}, got {}",
+                    weights.len()
+                );
+            }
+            if scales.len() != expected_s {
+                bail!(
+                    "Int4Row scale size mismatch: expected {expected_s}, got {}",
+                    scales.len()
+                );
+            }
+            let s = decode_scalar_slice_to_f32(safetensors::Dtype::F32, scales, "pmex")?;
+            Ok(decode_int4_row(weights, &s, out_dim, in_dim))
+        }
+        PackFormat::Affine {
+            bits: PackedBits::Float16,
+        } => decode_scalar_slice_to_f32(safetensors::Dtype::F16, weights, "pmex"),
+        PackFormat::Affine {
+            bits: PackedBits::Float32,
+        } => decode_scalar_slice_to_f32(safetensors::Dtype::F32, weights, "pmex"),
+        PackFormat::Affine { bits } => {
+            let gs = group_size.or(format.default_group_size()).unwrap_or(64);
+            let pf = bits.pack_factor();
+            if gs == 0 || !in_dim.is_multiple_of(pf) {
+                bail!("Affine {bits:?} requires group_size > 0 and in_dim % {pf} == 0");
+            }
+            let n_groups = in_dim.div_ceil(gs);
+            let w_view = MatrixDataView {
+                dtype: safetensors::Dtype::U32,
+                rows: out_dim,
+                cols: in_dim / pf,
+                data: weights.to_vec(),
+            };
+            let s_view = MatrixDataView {
+                dtype: safetensors::Dtype::BF16,
+                rows: out_dim,
+                cols: n_groups,
+                data: scales.to_vec(),
+            };
+            let b_view = (!biases.is_empty()).then(|| MatrixDataView {
+                dtype: safetensors::Dtype::BF16,
+                rows: out_dim,
+                cols: n_groups,
+                data: biases.to_vec(),
+            });
+            Ok(decode_affine_to_f32(
+                &w_view,
+                &s_view,
+                b_view.as_ref(),
+                "pmex",
+                bits.bit_width(),
+                gs,
+            )?
+            .2)
+        }
+    }
+}
+
 /// Infer the pre-quantized U8/FP8 format from weight/scale geometry and optional hint.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn infer_u8_pack_format(
@@ -526,7 +854,14 @@ pub(super) fn infer_u8_pack_format(
     has_global_scale: bool,
     hint: Option<PackFormat>,
 ) -> Result<PackFormat> {
-    if let Some(fmt @ (PackFormat::MxFp4 | PackFormat::NvFp4 | PackFormat::MxFp8)) = hint {
+    if let Some(
+        fmt @ (PackFormat::MxFp4
+        | PackFormat::NvFp4
+        | PackFormat::MxFp8
+        | PackFormat::Int8Row
+        | PackFormat::Int4Row),
+    ) = hint
+    {
         return Ok(fmt);
     }
     if weight_dtype == safetensors::Dtype::F8_E4M3 {
@@ -574,6 +909,48 @@ pub(super) fn decode_u8_expert_to_f32(
         PackFormat::MxFp4 => decode_mxfp4_u8_to_f32(weight, scales, key),
         PackFormat::NvFp4 => decode_nvfp4_u8_to_f32(weight, scales, global_scale, key),
         PackFormat::MxFp8 => decode_mxfp8_u8_to_f32(weight, scales, key),
+        PackFormat::Int8Row => {
+            if scales.dtype != safetensors::Dtype::F32
+                || scales.rows != weight.rows
+                || scales.cols != 1
+            {
+                bail!(
+                    "Int8Row scale mismatch for `{key}`: expected [{}, 1] F32, got [{}, {}] ({:?})",
+                    weight.rows,
+                    scales.rows,
+                    scales.cols,
+                    scales.dtype
+                );
+            }
+            let q: Vec<i8> = weight.data.iter().map(|&b| b as i8).collect();
+            let s = decode_scalar_slice_to_f32(scales.dtype, &scales.data, key)?;
+            Ok((
+                weight.rows,
+                weight.cols,
+                decode_int8_row(&q, &s, weight.rows, weight.cols),
+            ))
+        }
+        PackFormat::Int4Row => {
+            if scales.dtype != safetensors::Dtype::F32
+                || scales.rows != weight.rows
+                || scales.cols != 1
+            {
+                bail!(
+                    "Int4Row scale mismatch for `{key}`: expected [{}, 1] F32, got [{}, {}] ({:?})",
+                    weight.rows,
+                    scales.rows,
+                    scales.cols,
+                    scales.dtype
+                );
+            }
+            let in_dim = weight.cols * 2;
+            let s = decode_scalar_slice_to_f32(scales.dtype, &scales.data, key)?;
+            Ok((
+                weight.rows,
+                in_dim,
+                decode_int4_row(&weight.data, &s, weight.rows, in_dim),
+            ))
+        }
         other => bail!("Unsupported U8 expert format {other} for `{key}`"),
     }
 }

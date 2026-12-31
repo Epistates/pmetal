@@ -328,7 +328,8 @@ impl ExpertStream {
     }
 
     /// Bounds-checked safe wrapper around [`Self::read_slots`].
-    #[allow(dead_code, unsafe_code)]
+    #[cfg(test)]
+    #[allow(unsafe_code)]
     pub(crate) fn read_slots_checked(
         &self,
         layer: usize,

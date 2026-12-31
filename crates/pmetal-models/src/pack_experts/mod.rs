@@ -39,9 +39,9 @@ pub use archive::{
 #[allow(unused_imports)]
 use layout::*;
 pub use pack::pack_experts;
-pub use quantize::PackFormat;
 #[allow(unused_imports)]
 use quantize::*;
+pub use quantize::{EncodedExpertMatrix, PackFormat, decode_expert_matrix, encode_expert_matrix};
 #[allow(unused_imports)]
 use util::*;
 

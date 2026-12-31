@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -106,9 +106,7 @@ struct LoadedEngine {
     model: DynamicModel,
 }
 
-#[allow(dead_code)]
 struct EngineState {
-    model_path: PathBuf,
     #[cfg(feature = "native")]
     thread: ModelThread<LoadedEngine>,
     #[cfg(feature = "native")]
@@ -130,9 +128,8 @@ struct SessionConfigState {
     cached_token_count: usize,
 }
 
-#[allow(dead_code)]
 struct SessionState {
-    engine_id: u64,
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     engine: Arc<EngineState>,
     cfg: Mutex<SessionConfigState>,
 }
@@ -150,10 +147,24 @@ fn gpu_error_slot() -> &'static Mutex<String> {
     GPU_ERROR.get_or_init(|| Mutex::new(String::new()))
 }
 
-#[allow(dead_code)]
 fn latch_gpu_error(msg: impl Into<String>) {
     if let Ok(mut guard) = gpu_error_slot().lock() {
         *guard = msg.into();
+    }
+}
+
+fn classify_runtime_error(msg: &str, fallback: PMetalStatus) -> PMetalStatus {
+    let lower = msg.to_ascii_lowercase();
+    let is_gpu = lower.contains("metal")
+        || lower.contains("gpu")
+        || lower.contains("command buffer")
+        || lower.contains("metallib")
+        || lower.contains("out of memory");
+    if is_gpu {
+        latch_gpu_error(msg);
+        PMetalStatus::Gpu
+    } else {
+        fallback
     }
 }
 
@@ -254,6 +265,11 @@ where
             PMetalStatus::Ok
         }
         Ok(Err((status, msg))) => {
+            let status = if matches!(status, PMetalStatus::ModelLoad | PMetalStatus::Internal) {
+                classify_runtime_error(&msg, status)
+            } else {
+                status
+            };
             set_error(msg, err_buf, err_cap);
             status
         }
@@ -293,10 +309,12 @@ fn load_engine_state(path: &Path) -> Result<EngineState, (PMetalStatus, String)>
             .map_err(|e| format!("failed to load model from {}: {e}", load_path.display()))?;
         Ok::<LoadedEngine, String>(LoadedEngine { model })
     })
-    .map_err(|e| (PMetalStatus::ModelLoad, e.to_string()))?;
+    .map_err(|e| {
+        let msg = e.to_string();
+        (classify_runtime_error(&msg, PMetalStatus::ModelLoad), msg)
+    })?;
 
     Ok(EngineState {
-        model_path: path.to_path_buf(),
         thread,
         tokenizer: Arc::new(tokenizer),
         chat_template,
@@ -503,9 +521,7 @@ pub extern "C" fn pmetal_engine_create(
         #[cfg(feature = "native")]
         let state = Arc::new(load_engine_state(path)?);
         #[cfg(not(feature = "native"))]
-        let state = Arc::new(EngineState {
-            model_path: path.to_path_buf(),
-        });
+        let state = Arc::new(EngineState {});
 
         let id = alloc_id();
         let mut guard = table()
@@ -569,7 +585,6 @@ pub extern "C" fn pmetal_session_create(
         guard.sessions.insert(
             session_id,
             Arc::new(SessionState {
-                engine_id,
                 engine: engine_state,
                 cfg: Mutex::new(SessionConfigState {
                     kv_group_size: 64,
@@ -655,7 +670,7 @@ pub extern "C" fn pmetal_get_config_into(
         );
         #[cfg(not(feature = "native"))]
         let (vocab_size, hidden_size, max_seq_len) = {
-            let _ = &state.model_path;
+            let _ = &state;
             (0u32, 0u32, 0u32)
         };
         let cfg = PMetalModelConfig {
@@ -1352,7 +1367,10 @@ fn generate_native(
             Err((PMetalStatus::Cancelled, "generation cancelled".into()))
         }
         Ok(_) => Ok(()),
-        Err(msg) => Err((PMetalStatus::Internal, msg)),
+        Err(msg) => {
+            let status = classify_runtime_error(&msg, PMetalStatus::Internal);
+            Err((status, msg))
+        }
     }
 }
 
@@ -1360,6 +1378,8 @@ fn generate_native(
 mod tests {
     use super::*;
     use std::ffi::CString;
+    #[cfg(feature = "native")]
+    use std::path::PathBuf;
 
     unsafe extern "C" fn noop_cb(_tok: *const c_char, _len: usize, _ud: *mut c_void) -> i32 {
         0
@@ -2039,6 +2059,18 @@ mod tests {
         let glen = pmetal_gpu_error(gbuf.as_mut_ptr(), gbuf.len());
         assert!(glen > 0);
         pmetal_clear_gpu_error();
+        assert_eq!(pmetal_gpu_error(gbuf.as_mut_ptr(), gbuf.len()), 0);
+
+        assert_eq!(
+            classify_runtime_error("Metal GPU out of memory", PMetalStatus::ModelLoad),
+            PMetalStatus::Gpu
+        );
+        assert!(pmetal_gpu_error(gbuf.as_mut_ptr(), gbuf.len()) > 0);
+        pmetal_clear_gpu_error();
+        assert_eq!(
+            classify_runtime_error("missing config.json", PMetalStatus::ModelLoad),
+            PMetalStatus::ModelLoad
+        );
         assert_eq!(pmetal_gpu_error(gbuf.as_mut_ptr(), gbuf.len()), 0);
 
         let dir = CString::new(".").unwrap();

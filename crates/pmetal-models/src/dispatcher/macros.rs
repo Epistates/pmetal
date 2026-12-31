@@ -106,7 +106,7 @@ macro_rules! simple_load {
         let policy = ModelArchitecture::$variant
             .load_policy()
             .keeping_quantized($options.keep_quantized);
-        if $options.isq.is_active() {
+        if $options.isq.is_active() && $options.isq_imatrix.is_none() {
             let mut probe = Self::$variant(model);
             let output_path = probe.output_projection_path();
             let report = match &mut probe {

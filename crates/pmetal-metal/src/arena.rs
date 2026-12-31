@@ -429,6 +429,42 @@ impl DispatchTable {
         &self.dispatches
     }
 
+    /// Overwrite an existing inline-bytes (`setBytes:`) binding payload in place
+    /// with zero heap allocation.
+    ///
+    /// Fails if `dispatch_idx` is out of bounds, no binding matches
+    /// `binding_idx`, or `bytes.len()` differs from the recorded slice length.
+    pub fn update_inline_bytes(
+        &mut self,
+        dispatch_idx: usize,
+        binding_idx: usize,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let dispatch_len = self.dispatches.len();
+        let dispatch = self.dispatches.get_mut(dispatch_idx).ok_or_else(|| {
+            MetalError::InvalidConfig(format!(
+                "DispatchTable dispatch_idx {dispatch_idx} out of bounds (len {dispatch_len})"
+            ))
+        })?;
+        let slot = dispatch
+            .inline_bytes
+            .iter_mut()
+            .find(|b| b.index == binding_idx)
+            .ok_or_else(|| {
+                MetalError::InvalidConfig(format!(
+                    "DispatchTable dispatch {dispatch_idx} has no inline binding {binding_idx}"
+                ))
+            })?;
+        if slot.bytes.len() != bytes.len() {
+            return Err(MetalError::BufferSizeMismatch {
+                expected: slot.bytes.len(),
+                actual: bytes.len(),
+            });
+        }
+        slot.bytes.copy_from_slice(bytes);
+        Ok(())
+    }
+
     /// Clear all baked dispatches and reset hazard state.
     pub fn clear(&mut self) {
         self.dispatches.clear();
@@ -437,11 +473,13 @@ impl DispatchTable {
 }
 
 /// Metal 3.2 single-command-buffer direct execution engine supporting live
-/// hazard-tracked dispatches and zero-allocation [`DispatchTable`] replay.
+/// hazard-tracked dispatches, offline recording into a [`DispatchTable`], and
+/// zero-allocation [`DispatchTable`] replay.
 pub struct DirectMetalCommandBuffer {
     ctx: Arc<MetalContext>,
     command_buffer: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     encoder: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+    recording: Option<DispatchTable>,
     hazards: HazardTracker,
     dispatch_count: usize,
 }
@@ -462,8 +500,33 @@ impl DirectMetalCommandBuffer {
             ctx,
             command_buffer: Some(command_buffer),
             encoder: Some(encoder),
+            recording: None,
             hazards: HazardTracker::new(),
             dispatch_count: 0,
+        })
+    }
+
+    /// Open a recorder that captures subsequent `encode_dispatch` calls into a
+    /// reusable [`DispatchTable`] without creating a GPU command buffer.
+    #[inline]
+    #[must_use]
+    pub fn new_recorder(ctx: Arc<MetalContext>) -> Self {
+        Self {
+            ctx,
+            command_buffer: None,
+            encoder: None,
+            recording: Some(DispatchTable::new()),
+            hazards: HazardTracker::new(),
+            dispatch_count: 0,
+        }
+    }
+
+    /// Finish recording and return the populated [`DispatchTable`].
+    pub fn into_dispatch_table(mut self) -> Result<DispatchTable> {
+        self.recording.take().ok_or_else(|| {
+            MetalError::InvalidConfig(
+                "DirectMetalCommandBuffer is not in DispatchTable recording mode".into(),
+            )
         })
     }
 
@@ -555,6 +618,34 @@ impl DirectMetalCommandBuffer {
         grid: MTLSize,
         threads_per_threadgroup: MTLSize,
     ) -> Result<bool> {
+        if let Some(ref mut table) = self.recording {
+            let baked_buffers: Vec<BakedBufferBinding> = buffers
+                .iter()
+                .map(|&(index, buf, offset, len, write)| BakedBufferBinding {
+                    index,
+                    buffer: Retained::from(buf),
+                    offset,
+                    len,
+                    write,
+                })
+                .collect();
+            let baked_bytes: Vec<BakedBytesBinding> = inline_bytes
+                .iter()
+                .map(|&(index, bytes)| BakedBytesBinding {
+                    index,
+                    bytes: bytes.to_vec(),
+                })
+                .collect();
+            let emitted = table.push(
+                Retained::from(pipeline),
+                baked_buffers,
+                baked_bytes,
+                grid,
+                threads_per_threadgroup,
+            );
+            self.dispatch_count += 1;
+            return Ok(emitted);
+        }
         let accesses: Vec<BufferAccess> = buffers
             .iter()
             .map(|&(_, buf, off, len, write)| {

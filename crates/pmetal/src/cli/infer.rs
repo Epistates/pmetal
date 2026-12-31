@@ -144,10 +144,11 @@ pub struct InferArgs {
     #[arg(long = "mode", default_value_t = pmetal_data::inference_config::SamplingMode::Auto)]
     pub mode: pmetal_data::inference_config::SamplingMode,
 
-    /// Execution backend: auto | standard | ane.
+    /// Execution backend: auto | standard | ane | direct-metal.
     ///
     /// `auto` runs on the GPU, or on the ANE with --ane; `standard` pins the
-    /// GPU and `ane` the ANE.
+    /// GPU, `ane` pins the ANE, and `direct-metal` pins the zero-allocation
+    /// direct-Metal GGUF decoder (greedy decode or benchmark).
     #[arg(long = "backend", default_value_t = pmetal_data::inference_config::InferenceBackend::Auto)]
     pub backend: pmetal_data::inference_config::InferenceBackend,
 
@@ -196,6 +197,11 @@ pub struct InferArgs {
     /// nvfp4, dynamic-q4, dynamic-q8, auto).
     #[arg(long = "isq")]
     pub isq: Option<String>,
+
+    /// Path to a GGUF/llama.cpp importance matrix file used for AWQ norm-folding
+    /// and importance-weighted in-situ quantization (requires --isq).
+    #[arg(long = "isq-imatrix")]
+    pub isq_imatrix: Option<String>,
 
     /// Fit the model to the device working set or --target-ram-gb. Stream
     /// dense layers or routed MoE experts from safetensors when needed.
@@ -418,6 +424,7 @@ impl From<InferArgs> for InferSpec {
             tools: a.tools,
             fp8: a.fp8,
             isq: a.isq,
+            isq_imatrix: a.isq_imatrix,
             auto_layers: a.auto_layers,
             resident_layers: a.resident_layers,
             experts_dir: a.experts_dir,

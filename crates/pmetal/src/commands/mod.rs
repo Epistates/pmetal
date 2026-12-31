@@ -237,19 +237,3 @@ pub(crate) fn preflight_model_dir(
     }
     Ok(profile)
 }
-
-/// Shared `--ple-offload` mode parser used by both `infer` and `serve`.
-#[allow(dead_code)]
-pub(crate) fn parse_ple_offload(
-    mode: &str,
-) -> anyhow::Result<pmetal_runtime::disk_embedding::PleOffloadMode> {
-    match mode.trim().to_ascii_lowercase().as_str() {
-        "auto" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::Auto),
-        "on" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::On),
-        "off" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::Off),
-        "disable" => Ok(pmetal_runtime::disk_embedding::PleOffloadMode::Disable),
-        other => {
-            anyhow::bail!("invalid --ple-offload `{other}`: expected auto, on, off, or disable")
-        }
-    }
-}

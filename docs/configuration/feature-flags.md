@@ -94,7 +94,6 @@ pmetal-lora = "0.11"
 - **`pmetal-data`**: `default = ["runtime", "datasets"]`. Inference crates (`pmetal-models`, `pmetal-serve`, `pmetal-speech`, `pmetal-ffi`) use `default-features = false, features = ["runtime"]` to omit Arrow, Parquet, CSV, `flate2`, and `memmap2`.
 - **`pmetal-core`**: `torch` enables the restricted memory-mapped PyTorch pickle/ZIP reader (moved from `pmetal-hub`); `ane` enables `PMetalError::Ane`.
 - **`pmetal-models`**: no longer depends on `pmetal-hub`.
-- **`pmetal-runtime`**: `native-models` is a deprecated no-op; the 5 compiled native LLM engines live in `pmetal-native-models`.
 
 ## See Also
 

@@ -450,7 +450,7 @@ class InferOptions(TypedDict, total=False):
     chat_template_kwargs: str | None
     hide_thinking: bool
     mode: Literal['auto', 'thinking-general', 'thinking-coding', 'instruct-general', 'instruct-reasoning']
-    backend: Literal['auto', 'standard', 'ane']
+    backend: Literal['auto', 'standard', 'ane', 'direct-metal']
     draft_model: str | None
     image: list[str]
     video: list[str]
@@ -463,6 +463,7 @@ class InferOptions(TypedDict, total=False):
     tools: str | None
     fp8: bool
     isq: str | None
+    isq_imatrix: str | None
     auto_layers: bool
     resident_layers: int | None
     experts_dir: str | None
@@ -557,8 +558,8 @@ class InferSpec(_Spec):
     """Hide Thinking. Flag: ``--hide-thinking``. Default: ``False``."""
     mode: Literal['auto', 'thinking-general', 'thinking-coding', 'instruct-general', 'instruct-reasoning']
     """Sampling Mode. Flag: ``--mode``. One of: ``auto``, ``thinking-general``, ``thinking-coding``, ``instruct-general``, ``instruct-reasoning``. Default: ``'auto'``."""
-    backend: Literal['auto', 'standard', 'ane']
-    """Backend. Flag: ``--backend``. One of: ``auto``, ``standard``, ``ane``. Default: ``'auto'``."""
+    backend: Literal['auto', 'standard', 'ane', 'direct-metal']
+    """Backend. Flag: ``--backend``. One of: ``auto``, ``standard``, ``ane``, ``direct-metal``. Default: ``'auto'``."""
     draft_model: str | None
     """Draft Model. Flag: ``--draft-model``. Default: ``None``."""
     image: list[str]
@@ -583,6 +584,8 @@ class InferSpec(_Spec):
     """FP8 Weights. Flag: ``--fp8``. Default: ``False``."""
     isq: str | None
     """In-Situ Quantization. Apply in-situ quantization after loading: off | q4 | q6 | q8 | mxfp4 | nvfp4 | dynamic-q4 | dynamic-q8 | auto (aliases: dq4, dq8, 4bit, 6bit, 8bit, none). Flag: ``--isq``. Default: ``None``."""
+    isq_imatrix: str | None
+    """ISQ Calibration IMatrix. Path to a GGUF/llama.cpp importance matrix file for AWQ norm-folding and ISQ quantization. Flag: ``--isq-imatrix``. Default: ``None``."""
     auto_layers: bool
     """Automatic decoder residency. Fit the model to memory and stream dense layers or routed MoE experts as needed. Flag: ``--auto-layers``. Default: ``False``."""
     resident_layers: int | None
@@ -3783,6 +3786,7 @@ class InferCallOptions(TypedDict, total=False):
     mtp_draft_tokens: int
     fp8: bool
     isq: str | None
+    isq_imatrix: str | None
     auto_layers: bool
     resident_layers: int | None
     experts_dir: str | None

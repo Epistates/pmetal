@@ -104,24 +104,6 @@ pub(crate) fn open_verified_regular_nofollow(path: &Path) -> io::Result<(File, f
     Ok((file, meta))
 }
 
-#[allow(dead_code)]
-pub(crate) fn write_bytes_nofollow_nocache(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(path)?;
-    #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    #[cfg(target_os = "macos")]
-    set_f_nocache(&file);
-    file.write_all(bytes)?;
-    Ok(())
-}
-
 /// Write `bytes` to a fresh `0o600` temp file with `O_NOFOLLOW`, `fsync`, atomic
 /// rename to `final_path`, and parent directory `fsync`.
 pub(crate) fn write_bytes_atomic_private(

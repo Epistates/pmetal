@@ -40,6 +40,8 @@ pub struct ModelLoadPolicy {
     pub keep_quantized: bool,
     /// Optional in-situ quantization mode applied during/after loading.
     pub isq: IsqMode,
+    /// Optional importance matrix path guiding AWQ norm-folding and ISQ.
+    pub isq_imatrix: Option<PathBuf>,
     /// Target KV cache precision / compression mode.
     pub kv_cache_mode: CacheMode,
     /// Decoder / MoE placement strategy.
@@ -65,6 +67,7 @@ impl Default for ModelLoadPolicy {
         Self {
             keep_quantized: true,
             isq: IsqMode::Off,
+            isq_imatrix: None,
             kv_cache_mode: CacheMode::Standard,
             placement: ModelPlacement::Auto,
             memory_budget_bytes: None,
@@ -95,6 +98,13 @@ impl ModelLoadPolicy {
     #[must_use]
     pub fn with_isq(mut self, isq: IsqMode) -> Self {
         self.isq = isq;
+        self
+    }
+
+    /// Configure an importance matrix file for AWQ norm-folding and ISQ.
+    #[must_use]
+    pub fn with_isq_imatrix(mut self, path: PathBuf) -> Self {
+        self.isq_imatrix = Some(path);
         self
     }
 
@@ -172,6 +182,7 @@ impl ModelLoadPolicy {
             looped_depth: self.looped_depth.clone(),
             isq: self.isq,
             isq_working_set_bytes: self.memory_budget_bytes,
+            isq_imatrix: self.isq_imatrix.clone(),
         }
     }
 }

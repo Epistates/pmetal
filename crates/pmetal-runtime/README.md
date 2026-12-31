@@ -172,7 +172,6 @@ cargo run --release -p pmetal-native-models --example native_generate -- --help
 | `metal` | yes | The Metal backend and its compiled kernels |
 | `accelerate` | yes | Apple's Accelerate framework for the CPU paths |
 | `experimental-plugins` | no | Enables `pub mod plugin_abi` for experimental native C-ABI plugins |
-| `native-models` | no | Deprecated no-op kept for backwards compatibility; the 5 compiled native model engines moved to `pmetal-native-models` |
 | `strict-errors` | no | Tests only: an op whose C++ side throws panics at that op, naming it, instead of returning a placeholder; also seeds a thread's random key from its name. Every workspace crate enables it in `[dev-dependencies]` |
 
 ## Building

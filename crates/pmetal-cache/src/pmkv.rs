@@ -30,9 +30,7 @@ pub(crate) const MAX_PAYLOAD_LEN: u64 = 1 << 42;
 /// Sanity cap on number of tensor buffers in a single `.pmkv` file.
 pub(crate) const MAX_BUFFERS: usize = 1 << 16;
 
-/// Entry is ephemeral (eligible for aggressive cleanup).
-#[allow(dead_code)]
-pub(crate) const FLAG_EPHEMERAL: u32 = 1 << 0;
+// Flag bit 0 is reserved for future ephemeral entry marking.
 /// Payload is encrypted in 4 MiB ChaCha20-Poly1305 chunks.
 pub(crate) const FLAG_ENCRYPTED: u32 = 1 << 1;
 

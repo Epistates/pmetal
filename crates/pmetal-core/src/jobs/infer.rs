@@ -201,7 +201,7 @@ pub struct InferSpec {
         group = "Compute",
         argv = "--backend",
         kind = "enum",
-        enum_options = ["auto", "standard", "ane"],
+        enum_options = ["auto", "standard", "ane", "direct-metal"],
         default = "auto"
     )]
     #[serde(default = "default_backend")]
@@ -373,6 +373,16 @@ pub struct InferSpec {
     )]
     #[serde(default)]
     pub isq: Option<String>,
+
+    #[job(
+        label = "ISQ Calibration IMatrix",
+        group = "Quantization",
+        argv = "--isq-imatrix",
+        kind = "path",
+        help = "Path to a GGUF/llama.cpp importance matrix file for AWQ norm-folding and ISQ quantization"
+    )]
+    #[serde(default)]
+    pub isq_imatrix: Option<String>,
 
     #[job(
         label = "Automatic decoder residency",
@@ -789,6 +799,7 @@ impl Default for InferSpec {
             tools: None,
             fp8: false,
             isq: None,
+            isq_imatrix: None,
             auto_layers: false,
             resident_layers: None,
             experts_dir: None,
@@ -913,11 +924,18 @@ impl InferSpec {
         if self.moe_norm_rescale && self.moe_top_k.is_none() {
             errs.push(FieldError::new("moe_norm_rescale", "needs --moe-top-k"));
         }
-        if self.ane && self.backend == "standard" {
+        if self.ane && matches!(self.backend.as_str(), "standard" | "direct-metal") {
             errs.push(FieldError::new(
                 "ane",
-                "--ane cannot be combined with --backend standard",
+                format!("--ane cannot be combined with --backend {}", self.backend),
             ));
+        }
+        if self.isq_imatrix.is_some()
+            && self.isq.as_deref().is_none_or(|m| {
+                matches!(m.trim().to_ascii_lowercase().as_str(), "" | "off" | "none")
+            })
+        {
+            errs.push(FieldError::new("isq_imatrix", "needs --isq"));
         }
         if self.no_kv_quant
             && (self.kv_quant.is_some()
