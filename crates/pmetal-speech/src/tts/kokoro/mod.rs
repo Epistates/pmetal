@@ -1,10 +1,68 @@
 //! Kokoro-82M fast acoustic TTS (`hexgrad/Kokoro-82M` & `mlx-community/Kokoro-82M-bf16`).
 
 pub mod config;
+pub mod g2p;
 pub mod model;
 
 pub use config::KokoroConfig;
+pub use g2p::english_to_ipa;
 pub use model::KokoroModel;
+
+/// Default maximum chunk length (in chars) for low-latency Kokoro clause streaming.
+pub const DEFAULT_STREAM_CHUNK_CHARS: usize = 160;
+
+/// Split prose into ordered sentence/clause chunks bounded by `max_chunk_chars`
+/// for low-latency streaming synthesis.
+pub fn split_speech_chunks(text: &str, max_chunk_chars: usize) -> Vec<String> {
+    let limit = max_chunk_chars.max(16);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut sentences = Vec::new();
+    let mut buf = String::new();
+    for ch in trimmed.chars() {
+        buf.push(ch);
+        if matches!(ch, '.' | '!' | '?' | '\n') {
+            let s = buf.trim();
+            if !s.is_empty() {
+                sentences.push(s.to_string());
+            }
+            buf.clear();
+        }
+    }
+    let tail = buf.trim();
+    if !tail.is_empty() {
+        sentences.push(tail.to_string());
+    }
+
+    let mut chunks = Vec::new();
+    for sent in sentences {
+        if sent.chars().count() <= limit {
+            chunks.push(sent);
+            continue;
+        }
+        // Sub-split long sentences on clause boundaries.
+        let mut clause = String::new();
+        for ch in sent.chars() {
+            clause.push(ch);
+            let at_clause = matches!(ch, ',' | ';' | ':' | '—' | '–');
+            let len = clause.chars().count();
+            if (at_clause && len >= limit / 3) || (len >= limit && ch.is_whitespace()) {
+                let c = clause.trim();
+                if !c.is_empty() {
+                    chunks.push(c.to_string());
+                }
+                clause.clear();
+            }
+        }
+        let rem = clause.trim();
+        if !rem.is_empty() {
+            chunks.push(rem.to_string());
+        }
+    }
+    chunks
+}
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -133,12 +191,13 @@ impl KokoroTts {
         })
     }
 
-    /// Convert plain English prose to IPA phonemes with `espeak-ng`.
+    /// Convert plain English prose to IPA phonemes using `espeak-ng` when
+    /// available, falling back seamlessly to the embedded English G2P lexicon
+    /// and rule engine (`g2p::english_to_ipa`) when `espeak-ng` is absent.
     ///
     /// Returns `Ok(None)` if the loaded vocab looks synthetic/test-sized
     /// (`<= 100` tokens) or the input already contains IPA symbols / no ASCII
-    /// letters. Returns an explicit error when English phonemization is needed
-    /// but `espeak-ng` is unavailable or fails (avoiding silent ASCII corruption).
+    /// letters.
     fn phonemize_if_needed(&self, text: &str) -> Result<Option<String>> {
         if self.model.config.vocab.len() <= 100 {
             return Ok(None);
@@ -165,39 +224,29 @@ impl KokoroTts {
         if has_ipa || !text.chars().any(|c| c.is_ascii_alphabetic()) {
             return Ok(None);
         }
-        let Some(bin) = Self::espeak_bin() else {
-            return Err(SpeechError::Request(
-                "Kokoro English phonemization requires `espeak-ng`, which was not found on PATH \
-                 (install `espeak-ng` or pass IPA phonemes directly)"
-                    .into(),
-            ));
-        };
-        let out = std::process::Command::new(bin)
-            .args(["-q", "-v", "en-us", "--ipa", "--", text])
-            .output()
-            .map_err(|e| SpeechError::Request(format!("failed to invoke `{bin}`: {e}")))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(SpeechError::Request(format!(
-                "`{bin}` failed ({}): {}",
-                out.status,
-                stderr.trim()
-            )));
+        if let Some(bin) = Self::espeak_bin()
+            && let Ok(out) = std::process::Command::new(bin)
+                .args(["-q", "-v", "en-us", "--ipa", "--", text])
+                .output()
+            && out.status.success()
+            && let Ok(ipa) = String::from_utf8(out.stdout)
+        {
+            let normalized = ipa
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !normalized.is_empty() {
+                return Ok(Some(normalized));
+            }
         }
-        let ipa = String::from_utf8(out.stdout)
-            .map_err(|e| SpeechError::Request(format!("`{bin}` emitted invalid UTF-8: {e}")))?;
-        let normalized = ipa
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if normalized.is_empty() {
-            return Err(SpeechError::Request(format!(
-                "`{bin}` produced empty phoneme output for input"
-            )));
+        let embedded = english_to_ipa(text);
+        if embedded.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(embedded))
         }
-        Ok(Some(normalized))
     }
 
     /// Map text/IPA input into Kokoro token IDs using `config.vocab`.
@@ -227,7 +276,24 @@ impl KokoroTts {
 
     /// Synthesize mono PCM at [`Self::sample_rate`] Hz.
     pub fn synthesize(&self, text: &str, voice_name: &str, speed: f32) -> Result<Vec<f32>> {
-        let tokens = self.encode_phonemes(text)?;
+        let mut out = Vec::new();
+        self.synthesize_stream(text, voice_name, speed, |chunk| {
+            out.extend_from_slice(chunk);
+            true
+        })?;
+        Ok(out)
+    }
+
+    /// Synthesize mono PCM incrementally by sentence/clause chunk for minimal
+    /// time-to-first-audio. Stops immediately if `on_chunk` returns `false`
+    /// (enabling barge-in cancellation). Returns the total samples emitted.
+    pub fn synthesize_stream(
+        &self,
+        text: &str,
+        voice_name: &str,
+        speed: f32,
+        mut on_chunk: impl FnMut(&[f32]) -> bool,
+    ) -> Result<usize> {
         let style_w = self
             .model
             .config
@@ -251,9 +317,39 @@ impl KokoroTts {
             )));
         }
         let n_entries = pack.len() / style_w;
-        let idx = tokens.len().saturating_sub(2).min(n_entries - 1);
-        let slice = &pack[idx * style_w..(idx + 1) * style_w];
-        self.model.synthesize_ids(&tokens, slice, speed)
+        let chunks = split_speech_chunks(text, DEFAULT_STREAM_CHUNK_CHARS);
+        let pieces: Vec<&str> = if chunks.is_empty() {
+            vec![text]
+        } else {
+            chunks.iter().map(String::as_str).collect()
+        };
+        let mut total = 0usize;
+        for piece in pieces {
+            let tokens = self.encode_phonemes(piece)?;
+            let idx = tokens.len().saturating_sub(2).min(n_entries - 1);
+            let slice = &pack[idx * style_w..(idx + 1) * style_w];
+            let pcm = self.model.synthesize_ids(&tokens, slice, speed)?;
+            total += pcm.len();
+            if !pcm.is_empty() && !on_chunk(&pcm) {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Convenience helper returning all synthesized sentence/clause chunks.
+    pub fn synthesize_chunks(
+        &self,
+        text: &str,
+        voice_name: &str,
+        speed: f32,
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut chunks = Vec::new();
+        self.synthesize_stream(text, voice_name, speed, |chunk| {
+            chunks.push(chunk.to_vec());
+            true
+        })?;
+        Ok(chunks)
     }
 }
 
@@ -878,5 +974,28 @@ mod tests {
         assert!(is_kokoro_dir(&base));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn kokoro_split_chunks_and_synthesize_stream_supports_cancel() {
+        let chunks = split_speech_chunks(
+            "Hello there! This is sentence two. And a third sentence, with a long clause, that keeps going nicely.",
+            40,
+        );
+        assert!(chunks.len() >= 3, "expected >=3 chunks, got {chunks:?}");
+
+        let mut voices = HashMap::new();
+        voices.insert("af_heart".to_string(), vec![0.15f32; 32]);
+        let tts = tiny_kokoro_tts(voices);
+        let mut seen_chunks = 0usize;
+        let total = tts
+            .synthesize_stream("hi. hi! hi?", "af_heart", 1.0, |pcm| {
+                assert!(!pcm.is_empty());
+                seen_chunks += 1;
+                seen_chunks < 2 // cancel after 2nd chunk
+            })
+            .unwrap();
+        assert_eq!(seen_chunks, 2);
+        assert!(total > 0);
     }
 }

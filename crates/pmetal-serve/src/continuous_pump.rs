@@ -134,6 +134,14 @@ pub enum Tick {
     Idle,
 }
 
+/// Per-pump speculative verification counters accumulated across all slots.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpecPumpStats {
+    pub drafted_tokens: u64,
+    pub accepted_tokens: u64,
+    pub replayed_tokens: u64,
+}
+
 /// Cross-request continuous-batching pump.
 pub struct ContinuousPump {
     batcher: ContinuousBatcher,
@@ -157,6 +165,8 @@ pub struct ContinuousPump {
     paged_namespace: String,
     /// Optional in-flight decode batch pipelined via `ops::async_eval`.
     pending_decode: Option<PendingDecodeBatch>,
+    /// Aggregate speculative verification counters across concurrent lanes.
+    spec_stats: SpecPumpStats,
 }
 
 impl ContinuousPump {
@@ -193,7 +203,52 @@ impl ContinuousPump {
             paged_prefix: None,
             paged_namespace: String::new(),
             pending_decode: None,
+            spec_stats: SpecPumpStats::default(),
         }
+    }
+
+    /// Snapshot cumulative multi-lane speculative verification counters.
+    pub fn spec_stats(&self) -> SpecPumpStats {
+        self.spec_stats
+    }
+
+    /// Verify multi-lane speculative draft proposals across active decoding
+    /// slots, emitting accepted + bonus tokens per lane and rolling back only
+    /// each lane's rejected KV tail.
+    pub fn verify_spec_batch<F: SlotForward>(
+        &mut self,
+        forward: &mut F,
+        proposals: &[crate::continuous_driver::SlotDraftProposal],
+    ) -> Result<Vec<crate::continuous_driver::SlotSpecVerifyOutcome>, Exception> {
+        self.flush_pending_decode_with(forward);
+        let outcomes = crate::continuous_driver::drive_batched_spec_verify_step(
+            forward,
+            &mut self.state,
+            proposals,
+        )?;
+        for out in &outcomes {
+            self.spec_stats.drafted_tokens += out.drafted as u64;
+            self.spec_stats.accepted_tokens += out.accepted as u64;
+            self.spec_stats.replayed_tokens += out.replayed as u64;
+            let mut lane_sampled = Vec::new();
+            for &tok in &out.emitted_tokens {
+                if !self.records.contains_key(&out.slot) {
+                    break;
+                }
+                let stop_seq = self.emit_token(out.slot, tok, None)?;
+                lane_sampled.push((out.slot, tok, stop_seq));
+                if stop_seq {
+                    break;
+                }
+            }
+            if !lane_sampled.is_empty() {
+                for s in lane_sampled {
+                    self.batcher.advance_decode(vec![s]);
+                }
+            }
+        }
+        self.drain_retired();
+        Ok(outcomes)
     }
 
     /// Attach a shared block-paged RAM/SSD prefix store (`PagedPrefixStore`)

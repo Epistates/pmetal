@@ -749,6 +749,197 @@ impl PyModel {
         )
     }
 
+    /// Generate structured JSON conforming to `schema` (dict or JSON string).
+    ///
+    /// Applies a JSON-output system hint, generates deterministically (unless
+    /// `temperature` is supplied), extracts the JSON object/array, validates
+    /// top-level `type` and `required` keys against `schema`, and returns the
+    /// parsed Python value.
+    #[pyo3(signature = (prompt, schema, *, max_tokens=512, temperature=0.0, seed=None))]
+    fn generate_json(
+        &self,
+        py: Python<'_>,
+        prompt: &str,
+        schema: &Bound<'_, PyAny>,
+        max_tokens: usize,
+        temperature: f32,
+        seed: Option<u64>,
+    ) -> PyResult<Py<PyAny>> {
+        let json_mod = py.import("json")?;
+        let schema_str: String = if let Ok(s) = schema.extract::<String>() {
+            s
+        } else {
+            json_mod
+                .call_method1("dumps", (schema,))?
+                .extract::<String>()?
+        };
+        let schema_val: serde_json::Value = serde_json::from_str(&schema_str)
+            .map_err(|e| PyValueError::new_err(format!("invalid JSON schema: {e}")))?;
+        let wrapped = format!(
+            "Respond ONLY with valid JSON matching this JSON Schema:\n{schema_str}\n\n{prompt}"
+        );
+        let raw = self.generate(
+            py,
+            &wrapped,
+            None,
+            Some(max_tokens),
+            Some(temperature),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            seed,
+            None,
+            None,
+        )?;
+        let candidate = extract_json_slice(&raw);
+        let parsed: serde_json::Value = serde_json::from_str(candidate).map_err(|e| {
+            PyValueError::new_err(format!("model output was not valid JSON ({e}): {raw}"))
+        })?;
+        validate_basic_json_schema(&parsed, &schema_val)
+            .map_err(|e| PyValueError::new_err(format!("JSON schema validation failed: {e}")))?;
+        let canonical = serde_json::to_string(&parsed)
+            .map_err(|e| PyValueError::new_err(format!("JSON encode failed: {e}")))?;
+        Ok(json_mod.call_method1("loads", (canonical,))?.unbind())
+    }
+
+    /// Generate a response with OpenAI-compatible tool definitions.
+    ///
+    /// Returns a dict `{"content": str, "tool_calls": list[dict]}` where each
+    /// parsed `<tool_call>{...}</tool_call>` block is decoded into
+    /// `{"name": ..., "arguments": ...}`.
+    #[pyo3(signature = (messages, tools, *, max_tokens=512, temperature=0.0, seed=None))]
+    fn chat_with_tools(
+        &self,
+        py: Python<'_>,
+        messages: &Bound<'_, PyAny>,
+        tools: &Bound<'_, PyAny>,
+        max_tokens: usize,
+        temperature: f32,
+        seed: Option<u64>,
+    ) -> PyResult<Py<PyAny>> {
+        let json_mod = py.import("json")?;
+        let msgs_str: String = json_mod.call_method1("dumps", (messages,))?.extract()?;
+        let tools_str: String = json_mod.call_method1("dumps", (tools,))?.extract()?;
+        let prompt = format!(
+            "Available tools (JSON):\n{tools_str}\n\n\
+             When invoking a tool, emit <tool_call>{{\"name\": \"...\", \"arguments\": {{...}}}}</tool_call>.\n\
+             Conversation:\n{msgs_str}\n\nAssistant:"
+        );
+        let raw = self.generate(
+            py,
+            &prompt,
+            None,
+            Some(max_tokens),
+            Some(temperature),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            seed,
+            None,
+            None,
+        )?;
+        let (content, calls) = parse_tool_call_blocks(&raw);
+        let result = pyo3::types::PyDict::new(py);
+        result.set_item("content", content)?;
+        let py_calls = pyo3::types::PyList::empty(py);
+        for call in calls {
+            let encoded = serde_json::to_string(&call)
+                .map_err(|e| PyValueError::new_err(format!("tool call encode failed: {e}")))?;
+            py_calls.append(json_mod.call_method1("loads", (encoded,))?)?;
+        }
+        result.set_item("tool_calls", py_calls)?;
+        Ok(result.into_any().unbind())
+    }
+
+    /// Score candidate choices against `prompt` using next-token log-probabilities.
+    ///
+    /// Returns `{"choice": str, "scores": dict[str, float], "probabilities": dict[str, float]}`.
+    #[pyo3(signature = (prompt, choices))]
+    fn decide(&self, py: Python<'_>, prompt: &str, choices: Vec<String>) -> PyResult<Py<PyAny>> {
+        if choices.is_empty() {
+            return Err(PyValueError::new_err("choices must not be empty"));
+        }
+        let tokenizer = self.tokenizer.get().inner.clone();
+        let prompt_ids = py
+            .detach(|| tokenizer.encode(prompt))
+            .map_err(tokenizer_err)?;
+        if prompt_ids.is_empty() {
+            return Err(PyValueError::new_err("prompt has no tokens"));
+        }
+        let mut choice_first_tokens: Vec<(String, u32)> = Vec::with_capacity(choices.len());
+        for c in &choices {
+            let ids = py.detach(|| tokenizer.encode(c)).map_err(tokenizer_err)?;
+            let first = *ids
+                .first()
+                .ok_or_else(|| PyValueError::new_err(format!("choice `{c}` tokenized empty")))?;
+            choice_first_tokens.push((c.clone(), first));
+        }
+        let thread = self.thread_handle()?;
+        let raw_scores = py
+            .detach(|| {
+                thread.call(
+                    move |slot: &mut Option<ModelState>| -> Result<Vec<(String, f32)>, String> {
+                        let state = slot.as_mut().ok_or_else(|| "model is closed".to_string())?;
+                        let mut mamba = state.model.create_mamba_cache();
+                        let base_cfg = state.model.base_cache_config(prompt_ids.len() + 8);
+                        let mut cache = DynamicModel::cache_from_config(base_cfg, state.cache_mode);
+                        let input_i32: Vec<i32> = prompt_ids.iter().map(|&id| id as i32).collect();
+                        let input = pmetal_runtime::compat::Array::from_i32_slice_shaped(
+                            &input_i32,
+                            &[1, input_i32.len() as i32],
+                        );
+                        let logits = state
+                            .model
+                            .forward_last(&input, Some(&mut cache), mamba.as_mut())
+                            .map_err(|e| e.to_string())?;
+                        let last = last_token_logits(&logits);
+                        last.try_eval().map_err(|e| e.to_string())?;
+                        let row = last.as_slice::<f32>();
+                        Ok(choice_first_tokens
+                            .into_iter()
+                            .map(|(label, tok)| {
+                                let s = row.get(tok as usize).copied().unwrap_or(f32::NEG_INFINITY);
+                                (label, s)
+                            })
+                            .collect())
+                    },
+                )
+            })
+            .map_err(|_| thread_gone())?
+            .map_err(backend_err)?;
+
+        let max_s = raw_scores
+            .iter()
+            .map(|(_, s)| *s)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let exps: Vec<f32> = raw_scores.iter().map(|(_, s)| (s - max_s).exp()).collect();
+        let sum_exp: f32 = exps.iter().sum::<f32>().max(1e-12);
+        let scores_dict = pyo3::types::PyDict::new(py);
+        let probs_dict = pyo3::types::PyDict::new(py);
+        let mut best_label = raw_scores[0].0.clone();
+        let mut best_prob = -1.0f32;
+        for ((label, score), e) in raw_scores.iter().zip(exps.iter()) {
+            let prob = *e / sum_exp;
+            scores_dict.set_item(label, *score)?;
+            probs_dict.set_item(label, prob)?;
+            if prob > best_prob {
+                best_prob = prob;
+                best_label = label.clone();
+            }
+        }
+        let out = pyo3::types::PyDict::new(py);
+        out.set_item("choice", best_label)?;
+        out.set_item("scores", scores_dict)?;
+        out.set_item("probabilities", probs_dict)?;
+        Ok(out.into_any().unbind())
+    }
+
     /// The model's tokenizer.
     #[getter]
     fn tokenizer(&self, py: Python<'_>) -> Py<PyTokenizer> {
@@ -1187,6 +1378,79 @@ impl PyTextStream {
     }
 }
 
+fn extract_json_slice(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```json") {
+        if let Some(end) = rest.rfind("```") {
+            return rest[..end].trim();
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("```")
+        && let Some(end) = rest.rfind("```")
+    {
+        return rest[..end].trim();
+    }
+    if let (Some(start), Some(end)) = (trimmed.find(['{', '[']), trimmed.rfind(['}', ']']))
+        && start <= end
+    {
+        return &trimmed[start..=end];
+    }
+    trimmed
+}
+
+fn validate_basic_json_schema(
+    value: &serde_json::Value,
+    schema: &serde_json::Value,
+) -> Result<(), String> {
+    if let Some(expected_type) = schema.get("type").and_then(serde_json::Value::as_str) {
+        let ok = match expected_type {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "number" => value.is_number(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "boolean" => value.is_boolean(),
+            "null" => value.is_null(),
+            _ => true,
+        };
+        if !ok {
+            return Err(format!("expected JSON type `{expected_type}`, got {value}"));
+        }
+    }
+    if let (Some(obj), Some(req)) = (
+        value.as_object(),
+        schema.get("required").and_then(serde_json::Value::as_array),
+    ) {
+        for key in req.iter().filter_map(serde_json::Value::as_str) {
+            if !obj.contains_key(key) {
+                return Err(format!("missing required field `{key}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_tool_call_blocks(raw: &str) -> (String, Vec<serde_json::Value>) {
+    let mut calls = Vec::new();
+    let mut rest = raw;
+    let mut content = String::new();
+    while let Some(start) = rest.find("<tool_call>") {
+        content.push_str(&rest[..start]);
+        let after = &rest[start + "<tool_call>".len()..];
+        let Some(end) = after.find("</tool_call>") else {
+            content.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let body = after[..end].trim();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+            calls.push(val);
+        }
+        rest = &after[end + "</tool_call>".len()..];
+    }
+    content.push_str(rest);
+    (content.trim().to_string(), calls)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1251,5 +1515,23 @@ mod tests {
             Ok(String::new())
         });
         assert_eq!(piece.as_deref(), Some("ok\u{FFFD}"));
+    }
+
+    #[test]
+    fn structured_json_and_tool_call_helpers_parse_correctly() {
+        let raw = "```json\n{\"city\":\"SF\",\"temp\":18}\n```";
+        let sliced = extract_json_slice(raw);
+        let val: serde_json::Value = serde_json::from_str(sliced).unwrap();
+        let schema = serde_json::json!({"type": "object", "required": ["city", "temp"]});
+        assert!(validate_basic_json_schema(&val, &schema).is_ok());
+        let bad_schema = serde_json::json!({"type": "object", "required": ["missing"]});
+        assert!(validate_basic_json_schema(&val, &bad_schema).is_err());
+
+        let (text, calls) = parse_tool_call_blocks(
+            "Checking.\n<tool_call>{\"name\":\"weather\",\"arguments\":{\"city\":\"SF\"}}</tool_call>",
+        );
+        assert_eq!(text, "Checking.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["name"], "weather");
     }
 }

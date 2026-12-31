@@ -24,7 +24,7 @@ pub use crate::finetune::{FinetuneOptions, FinetuneReport};
 pub use config::{CodePredictorConfig, Dialect, Qwen3TtsConfig, TalkerConfig, TtsModelKind};
 pub use finetune::{SPEAKER_CODEC_ID, SpeakerData, SpeakerSample};
 pub use generate::SpeechSampling;
-pub use kokoro::{KokoroConfig, KokoroTts, is_kokoro_dir};
+pub use kokoro::{KokoroConfig, KokoroTts, english_to_ipa, is_kokoro_dir, split_speech_chunks};
 pub(crate) use model::{CodePredictor, TextProjection};
 pub use prompt::TextInput;
 pub use speaker::{SPEAKER_SAMPLE_RATE, SpeakerEncoderConfig};

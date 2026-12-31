@@ -237,20 +237,26 @@ impl Synthesizer for KokoroVoices {
         on_audio: &mut dyn FnMut(&[f32]) -> ControlFlow<()>,
     ) -> pmetal_speech::Result<SynthesisReport> {
         let started = std::time::Instant::now();
-        let samples = self
-            .tts
-            .synthesize(line.text, line.voice, speed.unwrap_or(1.0))?;
-        let count = samples.len();
+        let mut frames = 0usize;
         let mut stopped = false;
-        let first_audio = if !samples.is_empty() {
-            stopped = matches!(on_audio(&samples), ControlFlow::Break(()));
-            Some(started.elapsed())
-        } else {
-            None
-        };
+        let mut first_audio = None;
+        let samples =
+            self.tts
+                .synthesize_stream(line.text, line.voice, speed.unwrap_or(1.0), |chunk| {
+                    frames += 1;
+                    if first_audio.is_none() {
+                        first_audio = Some(started.elapsed());
+                    }
+                    if matches!(on_audio(chunk), ControlFlow::Break(())) {
+                        stopped = true;
+                        false
+                    } else {
+                        true
+                    }
+                })?;
         Ok(SynthesisReport {
-            frames: 1,
-            samples: count,
+            frames,
+            samples,
             first_audio,
             elapsed: started.elapsed(),
             stopped,
@@ -396,6 +402,44 @@ impl SpeechEngine {
     /// Output sample rate in Hz.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    /// Stream synthesized mono PCM chunks for the realtime voice orchestrator.
+    /// Dropping the receiver cancels synthesis at the next chunk boundary.
+    pub(crate) fn stream_pcm_chunks(
+        &self,
+        text: String,
+        voice: String,
+        language: String,
+    ) -> ServeResult<mpsc::Receiver<Result<Vec<f32>, String>>> {
+        let (tx, rx) = mpsc::channel(PIECES_IN_FLIGHT);
+        let job = SpeechJob {
+            text,
+            voice,
+            language,
+            instructions: None,
+            speed: None,
+            seed: 0,
+            sampling: SpeechSampling::default(),
+        };
+        let mut events = self.start(job)?;
+        tokio::spawn(async move {
+            while let Some(ev) = events.recv().await {
+                match ev {
+                    SpeechEvent::Audio(pcm) => {
+                        if tx.send(Ok(pcm)).await.is_err() {
+                            break;
+                        }
+                    }
+                    SpeechEvent::Done(_) => break,
+                    SpeechEvent::Failed(msg) => {
+                        let _ = tx.send(Err(msg)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(rx)
     }
 
     /// Queue `job`; its audio arrives on the returned channel. Dropping the

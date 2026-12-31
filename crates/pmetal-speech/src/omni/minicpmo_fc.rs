@@ -2537,7 +2537,7 @@ mod tests {
         // safe_deserialize_tool_call captures unknown tool errors
         let bad = safe_deserialize_tool_call(
             "<function name=\"missing\"></function>",
-            &[def.clone()],
+            std::slice::from_ref(&def),
             FcToolFormat::MiniCpm4Xml,
         );
         assert!(bad.error.is_some());

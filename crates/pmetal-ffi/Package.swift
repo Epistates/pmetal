@@ -42,6 +42,8 @@ let package = Package(
     name: "PMetalKit",
     platforms: [
         .macOS(.v14),
+        .iOS(.v17),
+        .macCatalyst(.v17),
     ],
     products: [
         .library(

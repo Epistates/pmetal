@@ -32,6 +32,27 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 // Serving metrics state
 // ────────────────────────────────────────────────────────────────────────────
 
+/// One entry in the bounded live/recent request stream exposed by `/v1/metrics`
+/// and `/admin/api/overview`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RequestStreamEntry {
+    pub id: String,
+    pub model: String,
+    pub status: String,
+    pub prompt_tokens: usize,
+    pub cached_tokens: usize,
+    pub completion_tokens: usize,
+    pub ttft_ms: f64,
+    pub total_ms: f64,
+    pub tokens_per_second: f64,
+    pub spec_drafted: usize,
+    pub spec_accepted: usize,
+    pub timestamp_ms: i64,
+}
+
+const MAX_TTFT_SAMPLES: usize = 512;
+const MAX_RECENT_REQUESTS: usize = 64;
+
 /// Atomic metrics counters accumulated across all requests.
 ///
 /// All values use fixed-point representation where applicable:
@@ -55,11 +76,35 @@ pub struct ServingMetrics {
     pub sum_drafted_tokens: AtomicU64,
     /// Drafted tokens the target model accepted.
     pub sum_accepted_tokens: AtomicU64,
+    /// Rejected drafted tokens rolled back / replayed across lanes.
+    pub sum_replayed_tokens: AtomicU64,
+    /// Live MoE expert cache counters.
+    pub moe_expert_hits: AtomicU64,
+    pub moe_expert_misses: AtomicU64,
+    pub moe_resident_count: AtomicU64,
+    pub moe_resident_bytes: AtomicU64,
+    pub moe_capacity_bytes: AtomicU64,
+    /// Prefix cache tier counters (RAM vs SSD).
+    pub prefix_ram_hits: AtomicU64,
+    pub prefix_ram_bytes: AtomicU64,
+    pub prefix_ssd_hits: AtomicU64,
+    pub prefix_ssd_bytes: AtomicU64,
+    /// Bounded sliding window of TTFT samples (microseconds) for p50/p95/p99.
+    pub ttft_samples_us: Mutex<std::collections::VecDeque<u64>>,
+    /// Bounded recent completed request stream for live TUI/admin HUDs.
+    pub recent_requests: Mutex<std::collections::VecDeque<RequestStreamEntry>>,
+    /// Currently in-flight requests tracked for live TUI/admin display.
+    pub in_flight_requests: AtomicU64,
 }
 
 /// Pick the right streaming receiver: the continuous-batching pump
 /// when eligible, else the single-request path. Saturation is reported
 /// through the stream by the model thread.
+///
+/// Concurrent requests with speculative decoding enabled now flow directly
+/// into the continuous-batching pump (multi-lane verification + per-lane
+/// rollback in `continuous_driver::drive_batched_spec_verify_step`) instead
+/// of falling back to single-request serialization.
 ///
 /// A prompt with images or videos always takes the single-request path: the
 /// pump drives each slot by token ids alone, so it has no way to feed the
@@ -69,13 +114,6 @@ pub(crate) fn stream_tokens(
     prompt: &PreparedPrompt,
     params: SamplingParams,
 ) -> Result<tokio::sync::mpsc::Receiver<TokenEvent>, ServeError> {
-    // Adaptive speculation: when both a drafter and continuous batching are
-    // enabled, a lone text request without logprobs takes the speculative path
-    // for minimal latency while concurrent bursts flow into the fused batcher.
-    let prefer_speculation = engine.adaptive_speculation_active()
-        && params.logprobs_top_n.is_none()
-        && engine.continuous_batching_depth() == (0, 0)
-        && engine.queue_depth() == 0;
     // A request that scores its prompt needs every prompt position's logits,
     // which a batch's prefill does not keep. Disaggregated prefill also runs
     // through the streaming path so remote KV transfers are never silently
@@ -89,7 +127,6 @@ pub(crate) fn stream_tokens(
     if !prompt.has_media()
         && params.prompt_logprobs_top_n.is_none()
         && engine.continuous_batching_enabled()
-        && !prefer_speculation
         && !use_disaggregated
     {
         return engine.generate_batched_prompt(prompt, params);
@@ -101,24 +138,127 @@ impl ServingMetrics {
     /// Record metrics from a completed request.
     pub fn record(&self, metrics: &RequestMetrics) {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
-        self.sum_first_token_us.fetch_add(
-            (metrics.first_token_latency_ms * 1000.0) as u64,
-            Ordering::Relaxed,
-        );
+        let ttft_us = (metrics.first_token_latency_ms * 1000.0).max(0.0) as u64;
+        self.sum_first_token_us
+            .fetch_add(ttft_us, Ordering::Relaxed);
         self.sum_total_latency_us.fetch_add(
-            (metrics.total_latency_ms * 1000.0) as u64,
+            (metrics.total_latency_ms * 1000.0).max(0.0) as u64,
             Ordering::Relaxed,
         );
         self.sum_completion_tokens
             .fetch_add(metrics.completion_tokens as u64, Ordering::Relaxed);
         self.sum_prompt_tokens
             .fetch_add(metrics.prompt_tokens as u64, Ordering::Relaxed);
-        if let Some(spec) = &metrics.speculative {
+        let (spec_drafted, spec_accepted) = if let Some(spec) = &metrics.speculative {
             self.sum_drafted_tokens
                 .fetch_add(spec.drafted_tokens as u64, Ordering::Relaxed);
             self.sum_accepted_tokens
                 .fetch_add(spec.accepted_tokens as u64, Ordering::Relaxed);
+            (spec.drafted_tokens, spec.accepted_tokens)
+        } else {
+            (0, 0)
+        };
+        {
+            let mut ring = self
+                .ttft_samples_us
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if ring.len() >= MAX_TTFT_SAMPLES {
+                ring.pop_front();
+            }
+            ring.push_back(ttft_us);
         }
+        {
+            let mut recent = self
+                .recent_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if recent.len() >= MAX_RECENT_REQUESTS {
+                recent.pop_front();
+            }
+            recent.push_back(RequestStreamEntry {
+                id: format!("req_{}", self.total_requests.load(Ordering::Relaxed)),
+                model: String::new(),
+                status: "completed".to_string(),
+                prompt_tokens: metrics.prompt_tokens,
+                cached_tokens: metrics.cached_prompt_tokens,
+                completion_tokens: metrics.completion_tokens,
+                ttft_ms: metrics.first_token_latency_ms,
+                total_ms: metrics.total_latency_ms,
+                tokens_per_second: metrics.tokens_per_second,
+                spec_drafted,
+                spec_accepted,
+                timestamp_ms: Utc::now().timestamp_millis(),
+            });
+        }
+    }
+
+    /// Record rejected/replayed speculative draft tokens.
+    pub fn record_spec_replayed(&self, replayed: u64) {
+        self.sum_replayed_tokens
+            .fetch_add(replayed, Ordering::Relaxed);
+    }
+
+    /// Update live MoE expert cache hit/miss and residency snapshots.
+    pub fn record_moe_stats(
+        &self,
+        hits: u64,
+        misses: u64,
+        resident_count: u64,
+        resident_bytes: u64,
+        capacity_bytes: u64,
+    ) {
+        self.moe_expert_hits.store(hits, Ordering::Relaxed);
+        self.moe_expert_misses.store(misses, Ordering::Relaxed);
+        self.moe_resident_count
+            .store(resident_count, Ordering::Relaxed);
+        self.moe_resident_bytes
+            .store(resident_bytes, Ordering::Relaxed);
+        self.moe_capacity_bytes
+            .store(capacity_bytes, Ordering::Relaxed);
+    }
+
+    /// Update prefix cache RAM+SSD tier hit/byte counters.
+    pub fn record_prefix_tiers(
+        &self,
+        ram_hits: u64,
+        ram_bytes: u64,
+        ssd_hits: u64,
+        ssd_bytes: u64,
+    ) {
+        self.prefix_ram_hits.store(ram_hits, Ordering::Relaxed);
+        self.prefix_ram_bytes.store(ram_bytes, Ordering::Relaxed);
+        self.prefix_ssd_hits.store(ssd_hits, Ordering::Relaxed);
+        self.prefix_ssd_bytes.store(ssd_bytes, Ordering::Relaxed);
+    }
+
+    /// Compute `(p50_ms, p95_ms, p99_ms)` over the recent TTFT sample ring.
+    pub fn ttft_percentiles_ms(&self) -> (f64, f64, f64) {
+        let mut samples: Vec<u64> = self
+            .ttft_samples_us
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect();
+        if samples.is_empty() {
+            return (0.0, 0.0, 0.0);
+        }
+        samples.sort_unstable();
+        let pct = |p: f64| -> f64 {
+            let idx = ((samples.len() - 1) as f64 * p).round() as usize;
+            samples[idx] as f64 / 1000.0
+        };
+        (pct(0.50), pct(0.95), pct(0.99))
+    }
+
+    /// Snapshot recent request stream entries newest-first.
+    pub fn recent_requests_snapshot(&self, limit: usize) -> Vec<RequestStreamEntry> {
+        let recent = self
+            .recent_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        recent.iter().rev().take(limit).cloned().collect()
     }
 
     /// Compute rolling averages and return as a JSON value.
@@ -148,22 +288,46 @@ impl ServingMetrics {
 
         let drafted = self.sum_drafted_tokens.load(Ordering::Relaxed);
         let accepted = self.sum_accepted_tokens.load(Ordering::Relaxed);
+        let replayed = self.sum_replayed_tokens.load(Ordering::Relaxed);
         let acceptance = if drafted > 0 {
             accepted as f64 / drafted as f64
+        } else {
+            0.0
+        };
+        let (ttft_p50_ms, ttft_p95_ms, ttft_p99_ms) = self.ttft_percentiles_ms();
+        let moe_hits = self.moe_expert_hits.load(Ordering::Relaxed);
+        let moe_misses = self.moe_expert_misses.load(Ordering::Relaxed);
+        let moe_total = moe_hits + moe_misses;
+        let moe_hit_rate = if moe_total > 0 {
+            moe_hits as f64 / moe_total as f64
         } else {
             0.0
         };
 
         json!({
             "total_requests": total,
+            "in_flight_requests": self.in_flight_requests.load(Ordering::Relaxed),
             "avg_first_token_latency_ms": avg_first_ms,
+            "ttft_p50_ms": ttft_p50_ms,
+            "ttft_p95_ms": ttft_p95_ms,
+            "ttft_p99_ms": ttft_p99_ms,
             "avg_total_latency_ms": avg_total_ms,
             "rolling_tokens_per_second": rolling_tps,
             "total_prompt_tokens": sum_prompt,
             "total_completion_tokens": sum_compl,
             "speculative_drafted_tokens": drafted,
             "speculative_accepted_tokens": accepted,
+            "speculative_replayed_tokens": replayed,
             "speculative_acceptance_rate": acceptance,
+            "moe": {
+                "expert_hits": moe_hits,
+                "expert_misses": moe_misses,
+                "expert_hit_rate": moe_hit_rate,
+                "resident_count": self.moe_resident_count.load(Ordering::Relaxed),
+                "resident_bytes": self.moe_resident_bytes.load(Ordering::Relaxed),
+                "capacity_bytes": self.moe_capacity_bytes.load(Ordering::Relaxed),
+            },
+            "recent_requests": self.recent_requests_snapshot(16),
         })
     }
 }
@@ -213,6 +377,8 @@ pub struct AppState {
     #[cfg(feature = "distributed")]
     pub cluster: crate::cluster::ClusterState,
     pub metrics: ServingMetrics,
+    /// Enterprise drop-in stores (`/v1/files`, `/v1/batches`, `/slots`, `/v1/stream`).
+    pub enterprise: crate::enterprise_routes::EnterpriseState,
     /// The Prometheus registry behind `GET /metrics`.
     pub telemetry: crate::telemetry::Telemetry,
     pub request_permits: Arc<Semaphore>,
@@ -832,6 +998,32 @@ pub async fn serving_metrics(State(state): State<Arc<AppState>>) -> impl IntoRes
             engine.map_or((0, 0, 0, 0, 0.0), |e| e.prefix_cache_stats());
         let (prefix_disk_entries, prefix_disk_bytes) =
             engine.map_or((0, 0), |e| e.prefix_cache_disk_stats());
+        let (ram_blocks, ssd_promoted_blocks) =
+            engine.map_or((0, 0), |e| e.paged_prefix_block_counters());
+        let (phys_footprint_bytes, peak_footprint_bytes) =
+            pmetal_runtime::memory::get_process_footprint();
+        let working_set_bytes = pmetal_runtime::inline_array::device_info()
+            .map_or(0, |d| d.max_recommended_working_set_size);
+        let ram_hits = state
+            .metrics
+            .prefix_ram_hits
+            .load(Ordering::Relaxed)
+            .max(ram_blocks);
+        let ssd_hits = state
+            .metrics
+            .prefix_ssd_hits
+            .load(Ordering::Relaxed)
+            .max(ssd_promoted_blocks);
+        let ram_bytes = state
+            .metrics
+            .prefix_ram_bytes
+            .load(Ordering::Relaxed)
+            .max(prefix_bytes as u64);
+        let ssd_bytes = state
+            .metrics
+            .prefix_ssd_bytes
+            .load(Ordering::Relaxed)
+            .max(prefix_disk_bytes as u64);
         obj.insert(
             "continuous_batching".to_string(),
             json!({
@@ -851,11 +1043,18 @@ pub async fn serving_metrics(State(state): State<Arc<AppState>>) -> impl IntoRes
                 "hits": prefix_hits,
                 "misses": prefix_misses,
                 "hit_rate": prefix_hit_rate,
+                "ram_hits": ram_hits,
+                "ram_bytes": ram_bytes,
+                "ssd_hits": ssd_hits,
+                "ssd_bytes": ssd_bytes,
             }),
         );
         obj.insert(
             "memory".to_string(),
             json!({
+                "phys_footprint_bytes": phys_footprint_bytes,
+                "peak_footprint_bytes": peak_footprint_bytes,
+                "working_set_bytes": working_set_bytes,
                 "active_bytes": pmetal_runtime::inline_array::get_active_memory(),
                 "peak_bytes": pmetal_runtime::inline_array::get_peak_memory(),
                 "cache_bytes": pmetal_runtime::inline_array::get_cache_memory(),

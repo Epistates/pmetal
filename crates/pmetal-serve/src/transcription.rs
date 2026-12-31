@@ -314,6 +314,24 @@ impl TranscriptionEngine {
         self.aligns
     }
 
+    /// Transcribe raw 16 kHz mono PCM samples for the realtime voice orchestrator.
+    pub(crate) async fn transcribe_pcm16k(
+        &self,
+        audio_16k: Vec<f32>,
+        language: Option<String>,
+    ) -> ServeResult<String> {
+        let job = TranscriptionJob {
+            audio: audio_16k,
+            sample_rate: 16_000,
+            options: TranscribeOptions {
+                language,
+                ..TranscribeOptions::default()
+            },
+            words: false,
+        };
+        Ok(self.run(job).await?.transcription.text)
+    }
+
     /// Run `job` on the model thread.
     async fn run(&self, job: TranscriptionJob) -> ServeResult<TranscriptionResult> {
         let (tx, rx) = oneshot::channel();

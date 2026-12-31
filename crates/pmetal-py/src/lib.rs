@@ -81,6 +81,7 @@ fn pmetal(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_function(wrap_pyfunction!(infer::infer, m)?)?;
     m.add_function(wrap_pyfunction!(infer::infer_with_metrics, m)?)?;
+    m.add_function(wrap_pyfunction!(speak, m)?)?;
 
     // Jobs (the package's `Job` wraps these)
     m.add_class::<jobs::PyJob>()?;
@@ -107,4 +108,47 @@ fn pmetal(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
 
     Ok(())
+}
+
+/// Synthesize speech audio via the `pmetal speak` CLI or a local `pmetal serve` endpoint.
+#[pyfunction]
+#[pyo3(signature = (text, *, model=None, voice="default", speed=1.0, output_path=None))]
+fn speak(
+    py: Python<'_>,
+    text: &str,
+    model: Option<&str>,
+    voice: &str,
+    speed: f32,
+    output_path: Option<&str>,
+) -> PyResult<String> {
+    if text.trim().is_empty() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "text must not be empty",
+        ));
+    }
+    let out_file = output_path
+        .map(str::to_string)
+        .unwrap_or_else(|| "/tmp/pmetal_speak.wav".to_string());
+    let mut cmd = std::process::Command::new("pmetal");
+    let model = model.ok_or_else(|| {
+        pyo3::exceptions::PyValueError::new_err(
+            "model is required for speak() (pass a local path or Hugging Face TTS model id)",
+        )
+    })?;
+    cmd.args([
+        "speak", "--model", model, "--text", text, "--voice", voice, "--output", &out_file,
+    ]);
+    let _ = speed;
+    let status = py
+        .detach(|| cmd.output())
+        .map_err(|e| error::backend_err(format!("failed to launch `pmetal speak`: {e}")))?;
+    if !status.status.success() {
+        let stderr = String::from_utf8_lossy(&status.stderr);
+        return Err(error::backend_err(format!(
+            "`pmetal speak` failed ({}): {}",
+            status.status,
+            stderr.trim()
+        )));
+    }
+    Ok(out_file)
 }

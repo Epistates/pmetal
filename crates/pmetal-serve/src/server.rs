@@ -373,6 +373,7 @@ pub(crate) fn build_router_for_with_state(
         #[cfg(feature = "distributed")]
         cluster: crate::cluster::ClusterState::new(config.disaggregated.clone()),
         metrics: ServingMetrics::default(),
+        enterprise: crate::enterprise_routes::EnterpriseState::default(),
         request_permits: Arc::new(tokio::sync::Semaphore::new(permits)),
         configured_permits: permits,
         request_timeout: config.request_timeout,
@@ -452,6 +453,89 @@ pub(crate) fn build_router_for_with_state(
         .route(
             "/v1/systemone",
             axum::routing::post(crate::decision::not_a_decision_model),
+        )
+        .route(
+            "/v1/tokenize",
+            axum::routing::post(crate::enterprise_routes::tokenize),
+        )
+        .route(
+            "/tokenize",
+            axum::routing::post(crate::enterprise_routes::tokenize),
+        )
+        .route(
+            "/v1/detokenize",
+            axum::routing::post(crate::enterprise_routes::detokenize),
+        )
+        .route(
+            "/detokenize",
+            axum::routing::post(crate::enterprise_routes::detokenize),
+        )
+        .route(
+            "/v1/apply-template",
+            axum::routing::post(crate::enterprise_routes::apply_template),
+        )
+        .route(
+            "/apply-template",
+            axum::routing::post(crate::enterprise_routes::apply_template),
+        )
+        .route(
+            "/v1/files",
+            axum::routing::get(crate::enterprise_routes::list_files)
+                .post(crate::enterprise_routes::create_file),
+        )
+        .route(
+            "/v1/files/{id}",
+            axum::routing::get(crate::enterprise_routes::get_file)
+                .delete(crate::enterprise_routes::delete_file),
+        )
+        .route(
+            "/v1/files/{id}/content",
+            axum::routing::get(crate::enterprise_routes::get_file_content),
+        )
+        .route(
+            "/v1/batches",
+            axum::routing::get(crate::enterprise_routes::list_batches)
+                .post(crate::enterprise_routes::create_batch),
+        )
+        .route(
+            "/v1/batches/{id}",
+            axum::routing::get(crate::enterprise_routes::get_batch),
+        )
+        .route(
+            "/v1/batches/{id}/cancel",
+            axum::routing::post(crate::enterprise_routes::cancel_batch),
+        )
+        .route(
+            "/props",
+            axum::routing::get(crate::enterprise_routes::props),
+        )
+        .route(
+            "/slots",
+            axum::routing::get(crate::enterprise_routes::list_slots),
+        )
+        .route(
+            "/slots/{id}",
+            axum::routing::post(crate::enterprise_routes::slot_action),
+        )
+        .route(
+            "/v1/models/load",
+            axum::routing::post(crate::enterprise_routes::load_model),
+        )
+        .route(
+            "/v1/models/unload",
+            axum::routing::post(crate::enterprise_routes::unload_model),
+        )
+        .route(
+            "/v1/stream",
+            axum::routing::post(crate::enterprise_routes::create_stream),
+        )
+        .route(
+            "/v1/stream/{id}",
+            axum::routing::get(crate::enterprise_routes::resume_stream),
+        )
+        .route(
+            "/v1/streams/lookup",
+            axum::routing::get(crate::enterprise_routes::lookup_streams),
         );
     #[cfg(feature = "speech")]
     let router = router
