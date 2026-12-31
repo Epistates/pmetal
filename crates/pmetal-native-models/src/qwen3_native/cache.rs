@@ -33,6 +33,9 @@ pub struct KvLayerCache {
     pub offset: i32,                 // number of valid tokens
     /// TurboQuant compressed cache (replaces keys/values when enabled)
     pub turboquant: Option<pmetal_runtime::turboquant::QuantizedKvCache>,
+    /// Pre-verify snapshot checkpoint for exact TurboQuant rollback across
+    /// ring evictions during speculative verification.
+    pub(crate) turboquant_checkpoint: Option<pmetal_runtime::turboquant::TurboQuantCheckpoint>,
     /// Zero-overhead affine-quantized cache — regular channels (lower bits)
     pub quantized_keys: Option<QuantizedTuple>,
     pub quantized_values: Option<QuantizedTuple>,
@@ -60,7 +63,46 @@ pub struct NativeCache {
     pub turboquant_state: Option<std::sync::Arc<pmetal_runtime::turboquant::TurboQuantState>>,
 }
 
+/// Multi-layer TurboQuant snapshot taken before speculative verification.
+#[derive(Debug, Clone)]
+pub struct NativeTurboQuantCheckpoint {
+    pub(crate) rope_offset: i32,
+    pub(crate) layers: Vec<Option<pmetal_runtime::turboquant::TurboQuantCheckpoint>>,
+}
+
 impl NativeCache {
+    /// Capture a lightweight snapshot checkpoint across all TurboQuant KV
+    /// layers so speculative verification can roll back cleanly even when
+    /// drafting pushes older ring entries into the cold store.
+    ///
+    /// Returns `None` when no layer uses TurboQuant.
+    pub fn checkpoint_turboquant(&self) -> Option<NativeTurboQuantCheckpoint> {
+        if !self.kv_caches.iter().any(|kv| kv.turboquant.is_some()) {
+            return None;
+        }
+        let layers = self
+            .kv_caches
+            .iter()
+            .map(|kv| kv.turboquant.as_ref().map(|tq| tq.checkpoint()))
+            .collect();
+        Some(NativeTurboQuantCheckpoint {
+            rope_offset: self.rope_offset,
+            layers,
+        })
+    }
+
+    /// Restore all TurboQuant KV layers and `rope_offset` from `checkpoint`.
+    pub fn restore_turboquant_checkpoint(&mut self, checkpoint: &NativeTurboQuantCheckpoint) {
+        self.rope_offset = checkpoint.rope_offset;
+        for (kv, cp) in self.kv_caches.iter_mut().zip(&checkpoint.layers) {
+            if let (Some(tq), Some(layer_cp)) = (kv.turboquant.as_mut(), cp.as_ref()) {
+                tq.restore_checkpoint(layer_cp);
+                kv.offset = tq.offset as i32;
+                kv.turboquant_checkpoint = None;
+            }
+        }
+    }
+
     /// Return a cheap branch of this cache for prefix reuse.
     ///
     /// `InlineArray` and TurboQuant cache clones are MLX reference bumps, not
@@ -164,6 +206,7 @@ impl NativeCache {
                     values: None,
                     offset: 0,
                     turboquant: tq_cache,
+                    turboquant_checkpoint: None,
                     quantized_keys: None,
                     quantized_values: None,
                     quantized_keys_hi: None,
@@ -410,6 +453,7 @@ mod tests {
                 values: Some(v),
                 offset: 10,
                 turboquant: None,
+                turboquant_checkpoint: None,
                 quantized_keys: None,
                 quantized_values: None,
                 quantized_keys_hi: None,

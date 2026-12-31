@@ -51,7 +51,7 @@ mod metal_kernel;
 pub use metal_kernel::{MetalKernel, TemplateArg};
 mod ops;
 mod quantized;
-pub use quantized::QuantizedMode;
+pub use quantized::{QuantizedMode, mlx_version_numeric, supports_fp8_quantization};
 mod reductions;
 mod shape_ops;
 

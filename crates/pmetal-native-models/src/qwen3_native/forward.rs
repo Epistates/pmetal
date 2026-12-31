@@ -11,41 +11,31 @@ use super::mrope::MropeTables;
 use super::speculative::{GdnReplay, GdnTreeReplay, commit_tree_gdn};
 use super::weights::NativeWeights;
 
-fn check_tree_verify_plain_kv(cache: &NativeCache, op: &str) -> RuntimeResult<()> {
-    if let Some(layer) = cache.kv_caches.iter().position(|kv| {
-        kv.turboquant.is_some()
-            || kv.quant_config.is_some()
-            || kv.quantized_keys.is_some()
-            || kv.quantized_values.is_some()
-            || kv.quantized_keys_hi.is_some()
-            || kv.quantized_values_hi.is_some()
-    }) {
-        return Err(RuntimeError::Config(format!(
-            "{op} requires the plain bf16 KV cache path; layer {layer} uses TurboQuant or affine-quantized KV"
-        )));
-    }
-    Ok(())
-}
-
-fn check_rollback_supported_kv(cache: &NativeCache, op: &str) -> RuntimeResult<()> {
-    // Plain bf16 and affine-quantized KV caches both track write cursor via
-    // `kv.offset` (subsequent writes clobber rolled-back slots cleanly).
-    // TurboQuant maintains packed cold blocks + dense ring that cannot be
-    // rewound by decrementing `offset` alone.
+fn check_tree_verify_supported_kv(cache: &NativeCache, op: &str) -> RuntimeResult<()> {
+    // Plain bf16 and affine-quantized KV caches (uniform, mixed-bit, and QJL)
+    // support custom tree-verify masks and post-verify compaction. Only
+    // TurboQuant cold-block attention lacks tree-mask dispatch today.
     if let Some(layer) = cache
         .kv_caches
         .iter()
         .position(|kv| kv.turboquant.is_some())
     {
         return Err(RuntimeError::Config(format!(
-            "{op} is not supported on TurboQuant KV caches (layer {layer}); use plain or affine-quantized KV"
+            "{op} supports plain bf16 and affine-quantized KV caches; layer {layer} uses TurboQuant KV"
         )));
     }
     Ok(())
 }
 
-fn assert_tree_verify_plain_kv(cache: &NativeCache, op: &str) {
-    if let Err(err) = check_tree_verify_plain_kv(cache, op) {
+fn check_rollback_supported_kv(_cache: &NativeCache, _op: &str) -> RuntimeResult<()> {
+    // Plain bf16 and affine-quantized KV caches rewind via `kv.offset`.
+    // TurboQuant KV caches rewind via snapshot checkpoint restore when a
+    // pre-verify snapshot exists, or `QuantizedKvCache::truncate` otherwise.
+    Ok(())
+}
+
+fn assert_tree_verify_supported_kv(cache: &NativeCache, op: &str) {
+    if let Err(err) = check_tree_verify_supported_kv(cache, op) {
         panic!("{err}");
     }
 }
@@ -137,6 +127,12 @@ pub fn forward_step_hidden_recording(
 ) -> (InlineArray, InlineArray) {
     if let Some(replays) = gdn_replays.as_deref_mut() {
         replays.clear();
+        // Snapshot TurboQuant ring cursor + cold token count before verify so
+        // `try_rollback_cache` can restore exact pre-verify state even if the
+        // drafted block triggers ring eviction into the cold store.
+        for kv in &mut cache.kv_caches {
+            kv.turboquant_checkpoint = kv.turboquant.as_ref().map(|tq| tq.checkpoint());
+        }
     }
     let hidden = embed_tokens(weights, token_ids);
     let hidden = decoder_trunk(weights, hidden, cache, None, gdn_replays);
@@ -348,6 +344,12 @@ pub fn forward_step_with_capture(
     captured.clear();
     if let Some(replays) = gdn_replays.as_deref_mut() {
         replays.clear();
+        // Snapshot TurboQuant ring cursor + cold token count before verify so
+        // `try_rollback_cache` can restore exact pre-verify state even if the
+        // drafted block triggers ring eviction into the cold store.
+        for kv in &mut cache.kv_caches {
+            kv.turboquant_checkpoint = kv.turboquant.as_ref().map(|tq| tq.checkpoint());
+        }
     }
     let b = token_ids.dim(0);
     let s = token_ids.dim(1);
@@ -417,12 +419,12 @@ pub fn forward_step_with_capture(
 /// linear variant, so the DFlash draft can condition its next round
 /// on the accepted path's hidden states.
 ///
-/// Only the plain-bf16 KV cache path is wired today. TurboQuant and
-/// affine-quantized KV modes are rejected because their append/compact/
-/// rollback semantics do not yet preserve the tree attention context.
+/// Supports plain bf16 and affine-quantized KV caches (uniform, mixed-bit,
+/// and QJL). TurboQuant KV layers are rejected here because packed cold-block
+/// attention does not yet dispatch custom tree masks.
 /// Fallible variant of [`forward_step_tree_verify`] that returns a
 /// [`RuntimeError::Config`] instead of panicking when the cache uses
-/// TurboQuant or affine-quantized KV layers.
+/// TurboQuant KV layers.
 #[allow(clippy::too_many_arguments)]
 pub fn try_forward_step_tree_verify(
     weights: &NativeWeights,
@@ -435,14 +437,55 @@ pub fn try_forward_step_tree_verify(
     captured: &mut Vec<InlineArray>,
     gdn_tree_replays: Option<&mut Vec<GdnTreeReplay>>,
 ) -> RuntimeResult<InlineArray> {
-    check_tree_verify_plain_kv(cache, "Qwen tree verify")?;
-    Ok(forward_step_tree_verify(
+    try_forward_step_tree_verify_pruned(
         weights,
         token_ids,
         cache,
         position_ids,
         attention_mask,
         parents,
+        None,
+        tap_layers,
+        captured,
+        gdn_tree_replays,
+    )
+}
+
+/// [`try_forward_step_tree_verify`] with optional grammar-bitmask subtree
+/// pruning (`alive[t] == false` skips GDN recurrence work for node `t`).
+/// Callers should also mask pruned columns/rows in `attention_mask` via
+/// [`super::apply_grammar_prune_to_tree_mask`].
+#[allow(clippy::too_many_arguments)]
+pub fn try_forward_step_tree_verify_pruned(
+    weights: &NativeWeights,
+    token_ids: &InlineArray,
+    cache: &mut NativeCache,
+    position_ids: &InlineArray,
+    attention_mask: &InlineArray,
+    parents: &[i32],
+    alive: Option<&[bool]>,
+    tap_layers: &[usize],
+    captured: &mut Vec<InlineArray>,
+    gdn_tree_replays: Option<&mut Vec<GdnTreeReplay>>,
+) -> RuntimeResult<InlineArray> {
+    check_tree_verify_supported_kv(cache, "Qwen tree verify")?;
+    let s = token_ids.dim(1) as usize;
+    if let Some(mask) = alive {
+        if mask.len() != s {
+            return Err(RuntimeError::Config(format!(
+                "Qwen tree verify: alive mask len {} does not match token count {s}",
+                mask.len()
+            )));
+        }
+    }
+    Ok(forward_step_tree_verify_inner(
+        weights,
+        token_ids,
+        cache,
+        position_ids,
+        attention_mask,
+        parents,
+        alive,
         tap_layers,
         captured,
         gdn_tree_replays,
@@ -459,9 +502,36 @@ pub fn forward_step_tree_verify(
     parents: &[i32],
     tap_layers: &[usize],
     captured: &mut Vec<InlineArray>,
+    gdn_tree_replays: Option<&mut Vec<GdnTreeReplay>>,
+) -> InlineArray {
+    forward_step_tree_verify_inner(
+        weights,
+        token_ids,
+        cache,
+        position_ids,
+        attention_mask,
+        parents,
+        None,
+        tap_layers,
+        captured,
+        gdn_tree_replays,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_step_tree_verify_inner(
+    weights: &NativeWeights,
+    token_ids: &InlineArray,
+    cache: &mut NativeCache,
+    position_ids: &InlineArray,
+    attention_mask: &InlineArray,
+    parents: &[i32],
+    alive: Option<&[bool]>,
+    tap_layers: &[usize],
+    captured: &mut Vec<InlineArray>,
     mut gdn_tree_replays: Option<&mut Vec<GdnTreeReplay>>,
 ) -> InlineArray {
-    assert_tree_verify_plain_kv(cache, "Qwen tree verify");
+    assert_tree_verify_supported_kv(cache, "Qwen tree verify");
     captured.clear();
     if let Some(replays) = gdn_tree_replays.as_deref_mut() {
         replays.clear();
@@ -482,6 +552,14 @@ pub fn forward_step_tree_verify(
         );
         InlineArray::from_i32_slice(parents)
     });
+    let alive_arr = if !cache.gdn_caches.is_empty() {
+        alive.map(|mask| {
+            let ints: Vec<i32> = mask.iter().map(|&a| i32::from(a)).collect();
+            InlineArray::from_i32_slice(&ints)
+        })
+    } else {
+        None
+    };
     let dtype = weights.model_dtype;
     // Compile_tree builds `position_ids` as [1, S] for consistency
     // with `token_ids`. Squeeze the batch axis to 1D — MLX's rope
@@ -514,6 +592,7 @@ pub fn forward_step_tree_verify(
                 parents_arr
                     .as_ref()
                     .expect("GDN layer present implies initialized parents_arr"),
+                alive_arr.as_ref(),
                 gdn_tree_replays.as_deref_mut(),
             );
             gdn_slot += 1;
@@ -614,13 +693,41 @@ pub fn compact_tree_cache(
     compact_tree_cache_kv(cache, past_length, tree_length, accepted_indices);
 }
 
+fn compact_buffer_axis2(
+    buf: &InlineArray,
+    idx_arr: &InlineArray,
+    past_length: i32,
+    keep_len: i32,
+) -> InlineArray {
+    let b = buf.dim(0);
+    let n_kv = buf.dim(1);
+    let last = buf.dim(3);
+    let kept = buf.take_axis(idx_arr, 2);
+    buf.slice_set(
+        &kept,
+        &[0, 0, past_length, 0],
+        &[b, n_kv, past_length + keep_len, last],
+    )
+}
+
+fn compact_quantized_tuple(
+    qt: &mut super::cache::QuantizedTuple,
+    idx_arr: &InlineArray,
+    past_length: i32,
+    keep_len: i32,
+) {
+    qt.packed = compact_buffer_axis2(&qt.packed, idx_arr, past_length, keep_len);
+    qt.scales = compact_buffer_axis2(&qt.scales, idx_arr, past_length, keep_len);
+    qt.biases = compact_buffer_axis2(&qt.biases, idx_arr, past_length, keep_len);
+}
+
 fn compact_tree_cache_kv(
     cache: &mut NativeCache,
     past_length: i32,
     tree_length: i32,
     accepted_indices: &[usize],
 ) {
-    assert_tree_verify_plain_kv(cache, "Qwen tree cache compaction");
+    assert_tree_verify_supported_kv(cache, "Qwen tree cache compaction");
     let keep_len = accepted_indices.len() as i32;
     let kept_indices: Vec<i32> = accepted_indices
         .iter()
@@ -629,55 +736,64 @@ fn compact_tree_cache_kv(
     let idx_arr = InlineArray::from_i32_slice(&kept_indices);
 
     for kv in cache.kv_caches.iter_mut() {
-        let Some(k_buf) = kv.keys.take() else {
-            continue;
-        };
-        let Some(v_buf) = kv.values.take() else {
-            continue;
-        };
-        let shape = k_buf.shape().to_vec();
-        let n_kv = shape[1];
-        let head_dim = shape[3];
-
-        // Gather the accepted rows from along the seq axis using
-        // `take_axis(axis=2)`. Result is [B, Hkv, keep_len, D].
-        let kept_k = k_buf.take_axis(&idx_arr, 2);
-        let kept_v = v_buf.take_axis(&idx_arr, 2);
-
-        // Write the gathered rows back starting at `past_length` via
-        // `slice_set`. This leaves any rows past `past_length +
-        // keep_len` in the buffer untouched — the rejected
-        // verify-block keys/values. They'll get overwritten by the
-        // next round's writes since `offset` is now lower.
-        let start = [0, 0, past_length, 0];
-        let stop = [1, n_kv, past_length + keep_len, head_dim];
-        let new_k = k_buf.slice_set(&kept_k, &start, &stop);
-        let new_v = v_buf.slice_set(&kept_v, &start, &stop);
-
-        kv.keys = Some(new_k);
-        kv.values = Some(new_v);
+        if let (Some(k_buf), Some(v_buf)) = (kv.keys.take(), kv.values.take()) {
+            kv.keys = Some(compact_buffer_axis2(
+                &k_buf,
+                &idx_arr,
+                past_length,
+                keep_len,
+            ));
+            kv.values = Some(compact_buffer_axis2(
+                &v_buf,
+                &idx_arr,
+                past_length,
+                keep_len,
+            ));
+        }
+        if let Some(qt) = kv.quantized_keys.as_mut() {
+            compact_quantized_tuple(qt, &idx_arr, past_length, keep_len);
+        }
+        if let Some(qt) = kv.quantized_values.as_mut() {
+            compact_quantized_tuple(qt, &idx_arr, past_length, keep_len);
+        }
+        if let Some(qt) = kv.quantized_keys_hi.as_mut() {
+            compact_quantized_tuple(qt, &idx_arr, past_length, keep_len);
+        }
+        if let Some(qt) = kv.quantized_values_hi.as_mut() {
+            compact_quantized_tuple(qt, &idx_arr, past_length, keep_len);
+        }
+        if let Some(signs) = kv.qjl_signs.take() {
+            kv.qjl_signs = Some(compact_buffer_axis2(
+                &signs,
+                &idx_arr,
+                past_length,
+                keep_len,
+            ));
+        }
+        if let Some(norms) = kv.qjl_residual_norms.take() {
+            kv.qjl_residual_norms = Some(compact_buffer_axis2(
+                &norms,
+                &idx_arr,
+                past_length,
+                keep_len,
+            ));
+        }
         kv.offset = past_length + keep_len;
     }
     cache.rope_offset = past_length + keep_len;
-    // `tree_length` is the total number of positions the verify forward
-    // wrote beyond `past_length`. `accepted_indices.len()` is how many
-    // we committed. The unused slots (tree_length - keep_len) stay
-    // allocated but are now beyond `offset` — effectively garbage
-    // that the next write will clobber.
     let _ = tree_length;
 }
 
-/// Rollback the target KV state by `n` positions. Mirrors
-/// `pmetal_cache::kv_cache::KVCache::rollback` but operates on the native
-/// cache — decrements `rope_offset` on the cache and on each KV layer,
-/// leaving the underlying buffer intact. Subsequent writes refill the
-/// rejected slots.
+/// Rollback the target KV state by `n` positions.
+///
+/// Plain bf16 and affine-quantized KV caches decrement `kv.offset` so later
+/// writes overwrite the rejected slots. TurboQuant KV caches roll back via
+/// the pre-verify snapshot checkpoint when recorded (preserving exact ring
+/// state even across ring evictions), or `QuantizedKvCache::truncate`
+/// otherwise.
 ///
 /// Caller is responsible for ensuring the cache is in a quiescent state
 /// (no pending ops referencing the rolled-back slots).
-/// Fallible variant of [`rollback_cache`] that supports both plain bf16 and
-/// affine-quantized KV caches, returning [`RuntimeError::Config`] on
-/// TurboQuant caches rather than panicking.
 pub fn try_rollback_cache(cache: &mut NativeCache, n: i32) -> RuntimeResult<()> {
     if n <= 0 {
         return Ok(());
@@ -685,7 +801,17 @@ pub fn try_rollback_cache(cache: &mut NativeCache, n: i32) -> RuntimeResult<()> 
     check_rollback_supported_kv(cache, "Qwen cache rollback")?;
     cache.rope_offset = cache.rope_offset.saturating_sub(n);
     for kv in cache.kv_caches.iter_mut() {
-        kv.offset = kv.offset.saturating_sub(n);
+        if let Some(tq) = kv.turboquant.as_mut() {
+            let drop_n = n as usize;
+            if let Some(cp) = kv.turboquant_checkpoint.take() {
+                tq.rollback_to_checkpoint(&cp, drop_n);
+            } else {
+                tq.truncate(drop_n);
+            }
+            kv.offset = tq.offset as i32;
+        } else {
+            kv.offset = kv.offset.saturating_sub(n);
+        }
     }
     Ok(())
 }

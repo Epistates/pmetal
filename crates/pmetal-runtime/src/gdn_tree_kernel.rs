@@ -25,27 +25,65 @@ const CONV1D_TREE_SILU_SOURCE: &str = r#"
     uint ch = thread_position_in_grid.x;
     uint node = thread_position_in_grid.y;
     uint n_nodes = uint(parents_shape[0]);
+
+    int node_rows[CK];
+    if constexpr (SIMD_ANCESTORS == 1) {
+        // Every lane in a full 32-lane simdgroup executes simd_shuffle
+        // unconditionally before the bounds check (caller ensures CD % 32 == 0
+        // and N <= 32), mirroring uzu's ConvAncestors register chain.
+        int lane = int(thread_index_in_simdgroup);
+        int lane_parent = (lane < int(n_nodes)) ? parents[lane] : -1;
+        int ancestors[CK - 1];
+        ancestors[0] = lane_parent;
+        for (int tap = 1; tap < CK - 1; ++tap) {
+            int row = ancestors[tap - 1];
+            int next_parent = simd_shuffle(lane_parent, ushort(max(row, 0)));
+            ancestors[tap] = (row >= 0) ? next_parent : (row - 1);
+        }
+        ushort tok = ushort(min(node, 31u));
+        node_rows[CK - 1] = int(node);
+        for (int tap = 0; tap < CK - 1; ++tap) {
+            node_rows[CK - 2 - tap] = simd_shuffle(ancestors[tap], tok);
+        }
+    }
+
     if (ch >= uint(CD) || node >= n_nodes) {
         return;
     }
 
     float acc = 0.0f;
-    int cur = int(node);
-    int past_root = 0;
-    for (int step = 0; step < CK; ++step) {
-        int tap = CK - 1 - step;
-        float x_val = 0.0f;
-        if (cur >= 0) {
-            x_val = static_cast<float>(qkv[uint(cur) * uint(CD) + ch]);
-            cur = parents[cur];
-        } else {
-            int state_idx = (CK - 1) - 1 - past_root;
-            if (state_idx >= 0) {
-                x_val = static_cast<float>(conv_state[uint(state_idx) * uint(CD) + ch]);
+    if constexpr (SIMD_ANCESTORS == 1) {
+        for (int tap = CK - 1; tap >= 0; --tap) {
+            int row = node_rows[tap];
+            float x_val = 0.0f;
+            if (row >= 0) {
+                x_val = static_cast<float>(qkv[uint(row) * uint(CD) + ch]);
+            } else {
+                int state_idx = (CK - 1) + row;
+                if (state_idx >= 0) {
+                    x_val = static_cast<float>(conv_state[uint(state_idx) * uint(CD) + ch]);
+                }
             }
-            past_root += 1;
+            acc += x_val * static_cast<float>(weight[ch * uint(CK) + uint(tap)]);
         }
-        acc += x_val * static_cast<float>(weight[ch * uint(CK) + uint(tap)]);
+    } else {
+        int cur = int(node);
+        int past_root = 0;
+        for (int step = 0; step < CK; ++step) {
+            int tap = CK - 1 - step;
+            float x_val = 0.0f;
+            if (cur >= 0) {
+                x_val = static_cast<float>(qkv[uint(cur) * uint(CD) + ch]);
+                cur = parents[cur];
+            } else {
+                int state_idx = (CK - 1) - 1 - past_root;
+                if (state_idx >= 0) {
+                    x_val = static_cast<float>(conv_state[uint(state_idx) * uint(CD) + ch]);
+                }
+                past_root += 1;
+            }
+            acc += x_val * static_cast<float>(weight[ch * uint(CK) + uint(tap)]);
+        }
     }
     float silu = (acc >= 0.0f)
         ? (acc / (1.0f + exp(-acc)))
@@ -70,6 +108,14 @@ const GDN_TREE_VERIFY_SOURCE: &str = r#"
         init_state[i] = static_cast<float>(state_in[state_base + uint(n_per_t * int(dk_idx) + i)]);
     }
     for (int t = 0; t < n_nodes; ++t) {
+        if constexpr (USE_ALIVE == 1) {
+            if (alive[t] == 0) {
+                if (thread_index_in_simdgroup == 0) {
+                    y[(t * Hv + int(hv_idx)) * Dv + int(dv_idx)] = static_cast<InT>(0.0f);
+                }
+                continue;
+            }
+        }
         int p = parents[t];
         float st[n_per_t];
         if (p < 0) {
@@ -127,7 +173,9 @@ fn gdn_tree_verify_kernel() -> &'static MetalKernel {
     KERNEL.get_or_init(|| {
         MetalKernel::new(
             "pmetal_gdn_tree_verify",
-            &["q", "k", "v", "g", "beta", "state_in", "parents", "params"],
+            &[
+                "q", "k", "v", "g", "beta", "state_in", "parents", "params", "alive",
+            ],
             &["y"],
             GDN_TREE_VERIFY_SOURCE,
             HEADER,
@@ -242,7 +290,15 @@ pub fn conv1d_tree_silu(
     {
         let conv_state_t = cast_if_needed(conv_state, dtype);
         let weight_t = cast_if_needed(weight, dtype);
-        let tg_x = cd.clamp(1, 256);
+        // Use register-only `ConvAncestors` SIMD-shuffle chain when every
+        // threadgroup consists solely of full 32-lane simdgroups (`cd % 32 == 0`)
+        // and the tree fits inside one SIMD width (`n <= 32`).
+        let use_simd_ancestors = i32::from(n <= 32 && ck > 1 && ck <= 8 && cd % 32 == 0);
+        let tg_x = if use_simd_ancestors == 1 {
+            (cd.min(256) / 32) * 32
+        } else {
+            cd.clamp(1, 256)
+        };
         let out_shape = [1, n, cd];
         let mut outputs = conv1d_tree_silu_kernel().call(
             &[&conv_state_t, qkv, &weight_t, parents],
@@ -253,6 +309,7 @@ pub fn conv1d_tree_silu(
                 ("T", TemplateArg::Dtype(dtype)),
                 ("CK", TemplateArg::Int(ck)),
                 ("CD", TemplateArg::Int(cd)),
+                ("SIMD_ANCESTORS", TemplateArg::Int(use_simd_ancestors)),
             ],
         )?;
         return Ok(outputs.pop().expect("conv1d_tree_silu returns one output"));
@@ -331,6 +388,24 @@ pub fn gdn_tree_verify(
     state_in: &InlineArray,
     parents: &InlineArray,
 ) -> RuntimeResult<InlineArray> {
+    gdn_tree_verify_with_alive(q, k, v, g, beta, state_in, parents, None)
+}
+
+/// [`gdn_tree_verify`] with an optional `[N]` int32 subtree-pruning `alive`
+/// mask (`0` = pruned by grammar bitmask; skips recurrence work and writes `0`
+/// for pruned nodes; callers must ensure every alive node's ancestors are also
+/// alive).
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_tree_verify_with_alive(
+    q: &InlineArray,
+    k: &InlineArray,
+    v: &InlineArray,
+    g: &InlineArray,
+    beta: &InlineArray,
+    state_in: &InlineArray,
+    parents: &InlineArray,
+    alive: Option<&InlineArray>,
+) -> RuntimeResult<InlineArray> {
     if q.ndim() != 4
         || k.ndim() != 4
         || v.ndim() != 4
@@ -371,7 +446,27 @@ pub fn gdn_tree_verify(
         )));
     }
     let parent_vals = parents.clone();
-    validate_tree_parents(parent_vals.as_slice::<i32>(), n as usize, "gdn_tree_verify")?;
+    let parent_slice = parent_vals.as_slice::<i32>();
+    validate_tree_parents(parent_slice, n as usize, "gdn_tree_verify")?;
+
+    if let Some(mask) = alive {
+        if mask.ndim() != 1 || mask.dim(0) != n || mask.dtype() != Dtype::Int32 {
+            return Err(RuntimeError::Config(format!(
+                "gdn_tree_verify alive mask must be [{n}] int32, got {:?} {:?}",
+                mask.shape(),
+                mask.dtype()
+            )));
+        }
+        let mask_vals = mask.clone();
+        let mask_slice = mask_vals.as_slice::<i32>();
+        for (t, (&a, &p)) in mask_slice.iter().zip(parent_slice.iter()).enumerate() {
+            if a != 0 && p >= 0 && mask_slice[p as usize] == 0 {
+                return Err(RuntimeError::Config(format!(
+                    "gdn_tree_verify alive[{t}] != 0 while ancestor parents[{t}]={p} is pruned"
+                )));
+            }
+        }
+    }
 
     let in_dtype = q.dtype();
     let st_dtype = state_in.dtype();
@@ -403,8 +498,18 @@ pub fn gdn_tree_verify(
         // via runtime `params`, cutting Metal shader JIT compilations from O(N) to O(log N).
         let n_cap = (n as usize).next_power_of_two().min(max_n as usize) as i32;
         let params = InlineArray::from_i32_slice_shaped(&[n], &[1]);
+        let dummy_alive;
+        let (alive_arg, use_alive) = match alive {
+            Some(mask) => (mask, 1),
+            None => {
+                dummy_alive = InlineArray::from_i32_slice_shaped(&[1], &[1]);
+                (&dummy_alive, 0)
+            }
+        };
         let mut outputs = gdn_tree_verify_kernel().call(
-            &[q, &k_t, &v_t, &g_f32, &beta_t, state_in, parents, &params],
+            &[
+                q, &k_t, &v_t, &g_f32, &beta_t, state_in, parents, &params, alive_arg,
+            ],
             &[(&out_shape[..], in_dtype)],
             [32, dv, hv],
             [32, 1, 1],
@@ -416,12 +521,15 @@ pub fn gdn_tree_verify(
                 ("Dk", TemplateArg::Int(dk)),
                 ("Dv", TemplateArg::Int(dv)),
                 ("N_CAP", TemplateArg::Int(n_cap)),
+                ("USE_ALIVE", TemplateArg::Int(use_alive)),
             ],
         )?;
         return Ok(outputs.pop().expect("gdn_tree_verify returns one output"));
     }
 
-    gdn_tree_verify_fallback(q, k, v, g, beta, state_in, parents, n, hk, hv, dk, dv)
+    gdn_tree_verify_fallback(
+        q, k, v, g, beta, state_in, parents, alive, n, hk, hv, dk, dv,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -433,6 +541,7 @@ fn gdn_tree_verify_fallback(
     beta: &InlineArray,
     state_in: &InlineArray,
     parents: &InlineArray,
+    alive: Option<&InlineArray>,
     n: i32,
     hk: i32,
     hv: i32,
@@ -441,14 +550,23 @@ fn gdn_tree_verify_fallback(
 ) -> RuntimeResult<InlineArray> {
     let parents_eval = parents.clone();
     let parent_slice = parents_eval.as_slice::<i32>();
-    let mut node_states: Vec<InlineArray> = Vec::with_capacity(n as usize);
+    let alive_eval = alive.cloned();
+    let alive_slice = alive_eval.as_ref().map(|a| a.as_slice::<i32>());
+    let mut node_states: Vec<Option<InlineArray>> = Vec::with_capacity(n as usize);
     let mut outputs: Vec<InlineArray> = Vec::with_capacity(n as usize);
 
     for (t, &p) in parent_slice.iter().enumerate().take(n as usize) {
+        if alive_slice.is_some_and(|m| m[t] == 0) {
+            node_states.push(None);
+            outputs.push(InlineArray::zeros(&[1, 1, hv, dv], q.dtype_raw()));
+            continue;
+        }
         let prev_state = if p < 0 {
             state_in
         } else {
-            &node_states[p as usize]
+            node_states[p as usize]
+                .as_ref()
+                .expect("validated alive ancestor state")
         };
         let ti = t as i32;
         let qt = q.slice(&[0, ti, 0, 0], &[1, ti + 1, hk, dk]);
@@ -457,7 +575,7 @@ fn gdn_tree_verify_fallback(
         let gt = g.slice(&[0, ti, 0], &[1, ti + 1, hv]);
         let bt = beta.slice(&[0, ti, 0], &[1, ti + 1, hv]);
         let (y_t, next_state) = InlineArray::gdn_metal_step(&qt, &kt, &vt, &gt, &bt, prev_state, 1);
-        node_states.push(next_state);
+        node_states.push(Some(next_state));
         outputs.push(y_t);
     }
 
@@ -626,5 +744,92 @@ mod tests {
                 "gdn_tree_verify should reject {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn conv1d_tree_silu_fallback_large_tree_and_unaligned_cd() {
+        // Exercises the non-SIMD_ANCESTORS path (`n > 32` and `cd % 32 != 0`).
+        for &(n, cd) in &[(36i32, 64i32), (8i32, 24i32)] {
+            let parents: Vec<i32> = (0..n).map(|i| if i == 0 { -1 } else { i / 2 }).collect();
+            let ck = 4i32;
+            random::seed(303 + n as u64 + cd as u64);
+            let conv_state = random::normal(&[1, ck - 1, cd], Dtype::Float32);
+            let qkv = random::normal(&[1, n, cd], Dtype::Float32);
+            let weight = random::normal(&[cd, ck, 1], Dtype::Float32);
+            let parents_arr = InlineArray::from_i32_slice(&parents);
+            let out = conv1d_tree_silu(&conv_state, &qkv, &weight, &parents_arr).unwrap();
+            out.eval();
+
+            for node in [0usize, 1, (n / 2) as usize, (n - 1) as usize] {
+                let path = collect_path(&parents, node);
+                let idx = InlineArray::from_i32_slice(
+                    &path.iter().map(|&i| i as i32).collect::<Vec<_>>(),
+                );
+                let conv_in = conv_state.concatenate_2(&qkv.take_axis(&idx, 1), 1);
+                let straight = conv_in.conv1d(&weight, 1, 0, 1, cd).fused_silu();
+                let last = straight.dim(1);
+                let want = straight.slice(&[0, last - 1, 0], &[1, last, cd]);
+                let got = out.slice(&[0, node as i32, 0], &[1, node as i32 + 1, cd]);
+                assert!(max_abs_diff(&got, &want) <= 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn gdn_tree_verify_with_alive_skips_pruned_and_matches_alive_nodes() {
+        let parents = [-1i32, 0, 0, 1, 2, 2, 3, 5];
+        let alive = [1i32, 1, 0, 1, 0, 0, 1, 0];
+        let n = parents.len() as i32;
+        random::seed(404);
+        let q = random::normal(&[1, n, 2, 64], Dtype::Float32);
+        let k = random::normal(&[1, n, 2, 64], Dtype::Float32);
+        let v = random::normal(&[1, n, 4, 32], Dtype::Float32);
+        let g = random::uniform_range(0.5f32, 0.99f32, &[1, n, 4], Dtype::Float32);
+        let beta = random::uniform_range(0.05f32, 0.9f32, &[1, n, 4], Dtype::Float32);
+        let state = random::normal(&[1, 4, 32, 64], Dtype::Float32);
+        let parents_arr = InlineArray::from_i32_slice(&parents);
+        let alive_arr = InlineArray::from_i32_slice(&alive);
+
+        let unpruned = gdn_tree_verify(&q, &k, &v, &g, &beta, &state, &parents_arr).unwrap();
+        let pruned = gdn_tree_verify_with_alive(
+            &q,
+            &k,
+            &v,
+            &g,
+            &beta,
+            &state,
+            &parents_arr,
+            Some(&alive_arr),
+        )
+        .unwrap();
+        unpruned.eval();
+        pruned.eval();
+
+        for (t, &is_alive) in alive.iter().enumerate() {
+            let got = pruned.slice(&[0, t as i32, 0, 0], &[1, t as i32 + 1, 4, 32]);
+            if is_alive != 0 {
+                let want = unpruned.slice(&[0, t as i32, 0, 0], &[1, t as i32 + 1, 4, 32]);
+                assert_eq!(max_abs_diff(&got, &want), 0.0, "alive node {t} drifted");
+            } else {
+                let zero = InlineArray::zeros(&[1, 1, 4, 32], Dtype::Float32);
+                assert_eq!(max_abs_diff(&got, &zero), 0.0, "pruned node {t} not zeroed");
+            }
+        }
+
+        // Alive child under pruned parent must be rejected.
+        let bad_alive = InlineArray::from_i32_slice(&[1, 1, 0, 1, 1, 0, 1, 0]);
+        assert!(
+            gdn_tree_verify_with_alive(
+                &q,
+                &k,
+                &v,
+                &g,
+                &beta,
+                &state,
+                &parents_arr,
+                Some(&bad_alive)
+            )
+            .is_err()
+        );
     }
 }

@@ -106,6 +106,11 @@ void mlx_inline_slice_set(mlx_inline_array* dst, const mlx_inline_array* a,
             mlx::core::Shape(stop, stop + ndim))));
 }
 
+void mlx_inline_contiguous(mlx_inline_array* dst, const mlx_inline_array* a) {
+    BRIDGE_TRY_DST("contiguous", dst,
+        new (dst->buf) array(mlx::core::contiguous(as_arr(a))));
+}
+
 void mlx_inline_repeat(mlx_inline_array* dst, const mlx_inline_array* a, int repeats, int axis) {
     BRIDGE_TRY_DST("repeat", dst,
         new (dst->buf) array(mlx::core::repeat(as_arr(a), repeats, axis)));

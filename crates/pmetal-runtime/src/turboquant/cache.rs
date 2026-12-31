@@ -128,6 +128,97 @@ impl QuantizedKvCache {
         self.dense = None;
     }
 
+    /// Snapshot the current dense ring cursor, cold token count, and backing
+    /// dense ring handles (zero-cost MLX refcount bump; copy-on-write only
+    /// if a subsequent verify pass overwrites them) so speculative rejection
+    /// can roll back cleanly even across ring eviction boundaries.
+    pub fn checkpoint(&self) -> TurboQuantCheckpoint {
+        let (sink_len, ring_start, ring_len, saved_dense_keys, saved_dense_values) =
+            match self.dense.as_ref() {
+                Some(d) => (
+                    d.sink_len,
+                    d.ring_start,
+                    d.ring_len,
+                    Some(d.keys.clone()),
+                    Some(d.values.clone()),
+                ),
+                None => (0, 0, 0, None, None),
+            };
+        let (cold_len, saved_frame) = match self.cold.as_ref() {
+            Some(c) => (c.len, c.frame.clone()),
+            None => (0, None),
+        };
+        TurboQuantCheckpoint {
+            offset: self.offset,
+            cold_len,
+            sink_len,
+            ring_start,
+            ring_len,
+            has_layout: self.layout.is_some(),
+            saved_dense_keys,
+            saved_dense_values,
+            saved_frame,
+        }
+    }
+
+    /// True when dropping the newest `n` tokens via [`Self::truncate`] leaves
+    /// every token up to `self.offset - n` exact without needing to restore
+    /// evicted ring slots from `checkpoint`.
+    pub fn can_truncate_exact(&self, checkpoint: &TurboQuantCheckpoint, n: usize) -> bool {
+        if self.offset < checkpoint.offset || n > self.offset - checkpoint.offset {
+            return false;
+        }
+        self.cold_len() == checkpoint.cold_len
+            && self.dense.as_ref().map_or(0, |d| d.ring_start) == checkpoint.ring_start
+            && self.dense.as_ref().map_or(0, |d| d.sink_len) >= checkpoint.sink_len
+    }
+
+    /// Restore this cache to the exact state captured by `checkpoint`.
+    pub fn restore_checkpoint(&mut self, checkpoint: &TurboQuantCheckpoint) {
+        if !checkpoint.has_layout {
+            self.reset();
+            return;
+        }
+        self.offset = checkpoint.offset;
+        if let Some(cold) = self.cold.as_mut() {
+            cold.len = checkpoint.cold_len;
+            cold.frame = checkpoint.saved_frame.clone();
+        }
+        if let Some(dense) = self.dense.as_mut() {
+            dense.sink_len = checkpoint.sink_len;
+            dense.ring_start = checkpoint.ring_start;
+            dense.ring_len = checkpoint.ring_len;
+            if let (Some(k), Some(v)) = (
+                checkpoint.saved_dense_keys.as_ref(),
+                checkpoint.saved_dense_values.as_ref(),
+            ) {
+                dense.keys = k.clone();
+                dense.values = v.clone();
+            }
+        }
+    }
+
+    /// Roll back `n` tokens using `checkpoint`: full restore when returning
+    /// to `checkpoint.offset`, exact O(1) cursor truncate when no ring
+    /// eviction occurred during verify, or clean full restore if eviction
+    /// invalidated the ring cursor.
+    ///
+    /// Returns the number of tokens removed.
+    pub fn rollback_to_checkpoint(&mut self, checkpoint: &TurboQuantCheckpoint, n: usize) -> usize {
+        if n == 0 {
+            return 0;
+        }
+        let appended = self.offset.saturating_sub(checkpoint.offset);
+        if n >= appended && self.offset >= checkpoint.offset {
+            self.restore_checkpoint(checkpoint);
+            return appended;
+        }
+        if self.can_truncate_exact(checkpoint, n) {
+            return self.truncate(n);
+        }
+        self.truncate(n)
+    }
+
     /// Take back the newest `n` tokens (all of them if fewer are cached) and
     /// return how many went: the speculative-decoding rollback.
     ///
@@ -705,6 +796,24 @@ impl QuantizedKvCache {
     }
 }
 
+/// Snapshot of a [`QuantizedKvCache`] taken before speculative verification.
+///
+/// Captures the dense ring cursor (`sink_len`, `ring_start`, `ring_len`),
+/// cold token count (`cold_len`), key-conditioning frame, and copy-on-write
+/// MLX references to the dense ring tensors.
+#[derive(Debug, Clone)]
+pub struct TurboQuantCheckpoint {
+    pub offset: usize,
+    pub cold_len: usize,
+    pub sink_len: usize,
+    pub ring_start: usize,
+    pub ring_len: usize,
+    has_layout: bool,
+    saved_dense_keys: Option<InlineArray>,
+    saved_dense_values: Option<InlineArray>,
+    saved_frame: Option<KeyFrame>,
+}
+
 /// Zero-copy snapshot of a populated uniform [`QuantizedKvCache`].
 #[derive(Debug, Clone)]
 pub struct UniformTurboSnapshot {
@@ -920,6 +1029,73 @@ mod tests {
                 .expect("attention after batched detach");
             out.eval();
         }
+        crate::check_unobserved_error().expect("no bridge op failed");
+    }
+
+    #[test]
+    fn checkpoint_rollback_restores_exact_state_across_ring_eviction() {
+        let cfg = TurboQuantConfig::uniform(4, 4)
+            .with_recent_window(Some(16))
+            .with_sink_tokens(4)
+            .with_center_keys(true);
+        let state = Arc::new(TurboQuantState::new(64, 64, cfg).expect("state"));
+        // `recent_window=16` has `eviction_chunk=16`, so `ring_capacity=32`
+        // (+ 4 sinks = 36 dense slots before first eviction).
+        let w = Workload::new(1, 2, 2, 64, 64, 99);
+
+        let mut cache = QuantizedKvCache::with_state(cfg, Arc::clone(&state));
+        let empty_cp = cache.checkpoint();
+        cache
+            .append(&w.kv_slice(false, 0, 12), &w.kv_slice(true, 0, 12))
+            .expect("initial append");
+        cache.restore_checkpoint(&empty_cp);
+        assert!(cache.is_empty());
+
+        // Fill sinks (4) + most of ring (30 of 32), leaving cold empty.
+        cache
+            .append(&w.kv_slice(false, 0, 34), &w.kv_slice(true, 0, 34))
+            .expect("prefill");
+        assert_eq!(cache.offset, 34);
+        assert_eq!(cache.cold_len(), 0);
+        let cp = cache.checkpoint();
+        let before_k = to_host(&cache.dequantize_keys().unwrap());
+        let before_out = to_host(
+            &cache
+                .compute_attention(&w.queries_array(), w.scale(), 0, None)
+                .unwrap(),
+        );
+
+        // Append 12 tokens: 30 + 12 = 42 > 32, forcing ring eviction into cold
+        // store and calibrating KeyFrame.
+        cache
+            .append(&w.kv_slice(false, 34, 46), &w.kv_slice(true, 34, 46))
+            .expect("verify append");
+        assert_eq!(cache.offset, 46);
+        assert!(cache.cold_len() > 0);
+        assert!(!cache.can_truncate_exact(&cp, 12));
+
+        // Full rejection restores exact pre-eviction ring, cold_len == 0, and keys!
+        let rolled = cache.rollback_to_checkpoint(&cp, 12);
+        assert_eq!(rolled, 12);
+        assert_eq!(cache.offset, 34);
+        assert_eq!(cache.cold_len(), 0);
+        let after_k = to_host(&cache.dequantize_keys().unwrap());
+        let after_out = to_host(
+            &cache
+                .compute_attention(&w.queries_array(), w.scale(), 0, None)
+                .unwrap(),
+        );
+        assert_eq!(before_k, after_k);
+        assert_eq!(before_out, after_out);
+
+        // Partial acceptance without eviction uses exact truncate cleanly.
+        let cp2 = cache.checkpoint();
+        cache
+            .append(&w.kv_slice(false, 34, 36), &w.kv_slice(true, 34, 36))
+            .expect("non-evicting append");
+        assert!(cache.can_truncate_exact(&cp2, 1));
+        assert_eq!(cache.rollback_to_checkpoint(&cp2, 1), 1);
+        assert_eq!(cache.offset, 35);
         crate::check_unobserved_error().expect("no bridge op failed");
     }
 }

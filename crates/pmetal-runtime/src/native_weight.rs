@@ -43,6 +43,7 @@ impl QuantParams {
             QuantizedMode::Mxfp4 => (32, 4),
             QuantizedMode::Nvfp4 => (16, 4),
             QuantizedMode::Mxfp8 => (32, 8),
+            QuantizedMode::Fp8 => (128, 8),
         };
         Self {
             group_size,
@@ -247,6 +248,7 @@ impl MlxQuantization {
             ("float", 4, Some(16)) => QuantizedMode::Nvfp4,
             ("float", 4, Some(32)) => QuantizedMode::Mxfp4,
             ("float", 8, Some(32)) => QuantizedMode::Mxfp8,
+            ("float", 8, Some(128)) => QuantizedMode::Fp8,
             // Per-tensor fp8, or an integer scheme this build cannot express.
             ("float", _, _) => return None,
             _ => QuantizedMode::Affine,
@@ -1275,6 +1277,7 @@ mod tests {
             (QuantizedMode::Mxfp4, 32, 4),
             (QuantizedMode::Nvfp4, 16, 4),
             (QuantizedMode::Mxfp8, 32, 8),
+            (QuantizedMode::Fp8, 128, 8),
         ] {
             let p = QuantParams::defaults_for(mode);
             assert_eq!((p.group_size, p.bits), (group_size, bits), "{mode:?}");

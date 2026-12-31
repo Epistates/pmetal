@@ -563,7 +563,7 @@ pub(super) fn attn_forward_with_tree_ctx(
                 .slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, scales_dim_lo]);
 
             // Mixed-bit SDPA: two quantized_matmul calls per score/value aggregation
-            pmetal_runtime::decode::quantized_sdpa_mixed(
+            pmetal_runtime::decode::quantized_sdpa_mixed_with_mask(
                 &queries,
                 (&cached_kp_lo, &cached_ks_lo, &cached_kb_lo),
                 (&cached_vp_lo, &cached_vs_lo, &cached_vb_lo),
@@ -577,6 +577,7 @@ pub(super) fn attn_forward_with_tree_ctx(
                 group_size,
                 bits_lo,
                 bits_hi,
+                tree_ctx.map(|ctx| ctx.attention_mask),
             )
         } else {
             // ---- UNIFORM-BIT PATH (unchanged) ----
@@ -762,7 +763,7 @@ pub(super) fn attn_forward_with_tree_ctx(
                     .slice(&[0, 0, 0, 0], &[b, n_kv_heads, next, 1]);
                 // Project queries through S^T: [B, Hq, L, D] @ [D, D] = [B, Hq, L, D]
                 let s_mat = qjl_matrix.expect("invariant: qjl_active implies qjl_matrix is Some");
-                pmetal_runtime::decode::quantized_sdpa_with_qjl(
+                pmetal_runtime::decode::quantized_sdpa_with_qjl_mask(
                     &queries,
                     (&cached_kp, &cached_ks, &cached_kb),
                     (&cached_vp, &cached_vs, &cached_vb),
@@ -775,10 +776,11 @@ pub(super) fn attn_forward_with_tree_ctx(
                     n_kv_heads,
                     group_size,
                     bits,
+                    tree_ctx.map(|ctx| ctx.attention_mask),
                 )
             } else {
                 // Quantized SDPA — zero overhead, dequant fused into Metal kernel
-                pmetal_runtime::decode::quantized_sdpa(
+                pmetal_runtime::decode::quantized_sdpa_kv_with_mask(
                     &queries,
                     (&cached_kp, &cached_ks, &cached_kb),
                     (&cached_vp, &cached_vs, &cached_vb),
@@ -788,6 +790,9 @@ pub(super) fn attn_forward_with_tree_ctx(
                     n_kv_heads,
                     group_size,
                     bits,
+                    bits,
+                    None,
+                    tree_ctx.map(|ctx| ctx.attention_mask),
                     None,
                 )
             }

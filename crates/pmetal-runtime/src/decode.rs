@@ -1242,46 +1242,8 @@ pub fn quantized_sdpa_kv_with_mask(
     };
 
     // Apply explicit mask when provided, else causal mask for prefill (`query_len > 1`).
-    let scores = if let Some(custom_mask) = mask {
-        let kl = scores.dim(-1);
-        let ql = scores.dim(-2);
-        let m = if n_repeats > 1 {
-            match custom_mask.ndim() {
-                2 => custom_mask.reshape(&[1, 1, 1, ql, kl]),
-                4 if custom_mask.dim(1) == 1 => {
-                    custom_mask.reshape(&[custom_mask.dim(0), 1, 1, ql, kl])
-                }
-                4 if custom_mask.dim(1) == n_q_heads => {
-                    custom_mask.reshape(&[custom_mask.dim(0), n_kv_heads, n_repeats, ql, kl])
-                }
-                _ => custom_mask.clone(),
-            }
-        } else {
-            custom_mask.clone()
-        };
-        if m.dtype() == crate::compat::Dtype::Bool {
-            let neg_inf = InlineArray::from_f32(f32::NEG_INFINITY).as_dtype(scores.dtype_raw());
-            m.where_cond(&scores, &neg_inf)
-        } else {
-            scores.add(&m.as_dtype(scores.dtype_raw()))
-        }
-    } else if query_len > 1 {
-        // Build causal mask: q_indices[:, None] >= k_indices[None]
-        let kl = scores.dim(-1); // total KV length
-        let ql = scores.dim(-2); // query length
-        let dtype_i32 = crate::compat::Dtype::Int32.as_i32();
-        let k_indices = InlineArray::arange(kl, dtype_i32);
-        // q_indices = arange(ql) + (kl - ql)
-        let offset = InlineArray::from_i32(kl - ql);
-        let q_indices = InlineArray::arange(ql, dtype_i32).add(&offset);
-        let q_col = q_indices.reshape(&[ql, 1]);
-        let k_row = k_indices.reshape(&[1, kl]);
-        let mask = q_col.greater_equal(&k_row);
-        let neg_inf = InlineArray::from_f32(f32::NEG_INFINITY).as_dtype(scores.dtype_raw());
-        mask.where_cond(&scores, &neg_inf)
-    } else {
-        scores
-    };
+    let scores =
+        apply_quantized_attention_mask(scores, mask, n_repeats, n_q_heads, n_kv_heads, query_len);
 
     // Softmax with precise=true. Attention sinks (`[n_q_heads]`) join each
     // row as one more logit and are dropped again, as MLX's fused SDPA
@@ -1329,6 +1291,54 @@ pub fn quantized_sdpa_kv_with_mask(
     }
 }
 
+fn apply_quantized_attention_mask(
+    scores: InlineArray,
+    mask: Option<&InlineArray>,
+    n_repeats: i32,
+    n_q_heads: i32,
+    n_kv_heads: i32,
+    query_len: i32,
+) -> InlineArray {
+    if let Some(custom_mask) = mask {
+        let kl = scores.dim(-1);
+        let ql = scores.dim(-2);
+        let m = if n_repeats > 1 {
+            match custom_mask.ndim() {
+                2 => custom_mask.reshape(&[1, 1, 1, ql, kl]),
+                4 if custom_mask.dim(1) == 1 => {
+                    custom_mask.reshape(&[custom_mask.dim(0), 1, 1, ql, kl])
+                }
+                4 if custom_mask.dim(1) == n_q_heads => {
+                    custom_mask.reshape(&[custom_mask.dim(0), n_kv_heads, n_repeats, ql, kl])
+                }
+                _ => custom_mask.clone(),
+            }
+        } else {
+            custom_mask.clone()
+        };
+        if m.dtype() == crate::compat::Dtype::Bool {
+            let neg_inf = InlineArray::from_f32(f32::NEG_INFINITY).as_dtype(scores.dtype_raw());
+            m.where_cond(&scores, &neg_inf)
+        } else {
+            scores.add(&m.as_dtype(scores.dtype_raw()))
+        }
+    } else if query_len > 1 {
+        let kl = scores.dim(-1);
+        let ql = scores.dim(-2);
+        let dtype_i32 = crate::compat::Dtype::Int32.as_i32();
+        let k_indices = InlineArray::arange(kl, dtype_i32);
+        let offset = InlineArray::from_i32(kl - ql);
+        let q_indices = InlineArray::arange(ql, dtype_i32).add(&offset);
+        let q_col = q_indices.reshape(&[ql, 1]);
+        let k_row = k_indices.reshape(&[1, kl]);
+        let causal = q_col.greater_equal(&k_row);
+        let neg_inf = InlineArray::from_f32(f32::NEG_INFINITY).as_dtype(scores.dtype_raw());
+        causal.where_cond(&scores, &neg_inf)
+    } else {
+        scores
+    }
+}
+
 /// Mixed-bit quantized SDPA for TurboQuant v2 presets (Q2.5 / Q3.5).
 ///
 /// Splits queries into outlier and regular channels, computes attention scores
@@ -1356,6 +1366,42 @@ pub fn quantized_sdpa_mixed(
     group_size: i32,
     bits_lo: i32,
     bits_hi: i32,
+) -> InlineArray {
+    quantized_sdpa_mixed_with_mask(
+        queries,
+        q_keys_lo,
+        q_values_lo,
+        q_keys_hi,
+        q_values_hi,
+        scale,
+        query_len,
+        n_q_heads,
+        n_kv_heads,
+        outlier_count,
+        group_size,
+        bits_lo,
+        bits_hi,
+        None,
+    )
+}
+
+/// [`quantized_sdpa_mixed`] with an optional explicit tree/custom attention mask.
+#[allow(clippy::too_many_arguments)]
+pub fn quantized_sdpa_mixed_with_mask(
+    queries: &InlineArray,
+    q_keys_lo: (&InlineArray, &InlineArray, &InlineArray),
+    q_values_lo: (&InlineArray, &InlineArray, &InlineArray),
+    q_keys_hi: (&InlineArray, &InlineArray, &InlineArray),
+    q_values_hi: (&InlineArray, &InlineArray, &InlineArray),
+    scale: f32,
+    query_len: i32,
+    n_q_heads: i32,
+    n_kv_heads: i32,
+    outlier_count: i32,
+    group_size: i32,
+    bits_lo: i32,
+    bits_hi: i32,
+    mask: Option<&InlineArray>,
 ) -> InlineArray {
     let b = queries.dim(0);
     let l = queries.dim(2);
@@ -1430,22 +1476,9 @@ pub fn quantized_sdpa_mixed(
     let scores_lo = q_lo.quantized_matmul(&kp_lo, &ks_lo, Some(&kb_lo), true, group_size, bits_lo);
     let scores = scores_hi.add(&scores_lo);
 
-    // Causal mask for prefill
-    let scores = if query_len > 1 {
-        let kl = scores.dim(-1);
-        let ql = scores.dim(-2);
-        let dtype_i32 = crate::compat::Dtype::Int32.as_i32();
-        let k_indices = InlineArray::arange(kl, dtype_i32);
-        let offset = InlineArray::from_i32(kl - ql);
-        let q_indices = InlineArray::arange(ql, dtype_i32).add(&offset);
-        let q_col = q_indices.reshape(&[ql, 1]);
-        let k_row = k_indices.reshape(&[1, kl]);
-        let mask = q_col.greater_equal(&k_row);
-        let neg_inf = InlineArray::from_f32(f32::NEG_INFINITY).as_dtype(scores.dtype_raw());
-        mask.where_cond(&scores, &neg_inf)
-    } else {
-        scores
-    };
+    // Explicit tree/custom mask when supplied, else causal mask for prefill.
+    let scores =
+        apply_quantized_attention_mask(scores, mask, n_repeats, n_q_heads, n_kv_heads, query_len);
 
     let weights = scores.softmax_precise(-1);
 
@@ -1502,6 +1535,40 @@ pub fn quantized_sdpa_with_qjl(
     n_kv_heads: i32,
     group_size: i32,
     bits: i32,
+) -> InlineArray {
+    quantized_sdpa_with_qjl_mask(
+        queries,
+        q_keys,
+        q_values,
+        qjl_signs,
+        qjl_residual_norms,
+        qjl_s,
+        scale,
+        query_len,
+        n_q_heads,
+        n_kv_heads,
+        group_size,
+        bits,
+        None,
+    )
+}
+
+/// [`quantized_sdpa_with_qjl`] with an optional explicit tree/custom attention mask.
+#[allow(clippy::too_many_arguments)]
+pub fn quantized_sdpa_with_qjl_mask(
+    queries: &InlineArray,
+    q_keys: (&InlineArray, &InlineArray, &InlineArray),
+    q_values: (&InlineArray, &InlineArray, &InlineArray),
+    qjl_signs: &InlineArray,          // [B, Hkv, KV_T, D] ±1.0 model_dtype
+    qjl_residual_norms: &InlineArray, // [B, Hkv, KV_T, 1] f32
+    qjl_s: &InlineArray,              // [D, D] model_dtype
+    scale: f32,
+    query_len: i32,
+    n_q_heads: i32,
+    n_kv_heads: i32,
+    group_size: i32,
+    bits: i32,
+    mask: Option<&InlineArray>,
 ) -> InlineArray {
     let b = queries.dim(0);
     let l = queries.dim(2);
@@ -1608,22 +1675,9 @@ pub fn quantized_sdpa_with_qjl(
 
     let scores = scores_affine.add(&correction);
 
-    // Apply causal mask for prefill
-    let scores = if query_len > 1 {
-        let kl = scores.dim(-1);
-        let ql = scores.dim(-2);
-        let dtype_i32 = crate::compat::Dtype::Int32.as_i32();
-        let k_indices = InlineArray::arange(kl, dtype_i32);
-        let offset = InlineArray::from_i32(kl - ql);
-        let q_indices = InlineArray::arange(ql, dtype_i32).add(&offset);
-        let q_col = q_indices.reshape(&[ql, 1]);
-        let k_row = k_indices.reshape(&[1, kl]);
-        let mask = q_col.greater_equal(&k_row);
-        let neg_inf = InlineArray::from_f32(f32::NEG_INFINITY).as_dtype(scores.dtype_raw());
-        mask.where_cond(&scores, &neg_inf)
-    } else {
-        scores
-    };
+    // Apply explicit tree/custom mask when supplied, else causal mask for prefill.
+    let scores =
+        apply_quantized_attention_mask(scores, mask, n_repeats, n_q_heads, n_kv_heads, query_len);
 
     let weights = scores.softmax_precise(-1);
 

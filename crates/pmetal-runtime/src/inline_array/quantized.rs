@@ -19,6 +19,20 @@ pub enum QuantizedMode {
     Mxfp8 = 1,
     Mxfp4 = 2,
     Nvfp4 = 3,
+    /// Blockwise FP8 (`group_size=128`, float scales); requires MLX >= 0.34.0.
+    Fp8 = 4,
+}
+
+/// Numeric version (`100000 * major + 1000 * minor + patch`) of the linked MLX library.
+pub fn mlx_version_numeric() -> i32 {
+    // SAFETY: pure constant getter returning the compiled `MLX_VERSION_NUMERIC`.
+    unsafe { pmetal_runtime_mlx_version_numeric() }
+}
+
+/// Whether the linked MLX library supports blockwise FP8 (`QuantizedMode::Fp8`,
+/// introduced in MLX v0.34.0).
+pub fn supports_fp8_quantization() -> bool {
+    mlx_version_numeric() >= 34_000
 }
 
 impl QuantizedMode {
@@ -36,6 +50,7 @@ impl QuantizedMode {
             "mxfp8" => Some(Self::Mxfp8),
             "mxfp4" => Some(Self::Mxfp4),
             "nvfp4" => Some(Self::Nvfp4),
+            "fp8" => Some(Self::Fp8),
             _ => None,
         }
     }
@@ -366,5 +381,34 @@ mod tests {
             worst <= 2f32.powi(-8),
             "dequantize(global = s × 2688) should equal dequantize() × s: worst relative error {worst}"
         );
+    }
+
+    #[test]
+    fn fp8_mode_parses_and_respects_linked_mlx_version() {
+        assert_eq!(
+            QuantizedMode::from_config_name("fp8"),
+            Some(QuantizedMode::Fp8)
+        );
+        let values: Vec<f32> = (0..128 * 128)
+            .map(|i| ((i % 31) as f32 - 15.0) / 16.0)
+            .collect();
+        let w = InlineArray::from_f32_slice(&values, &[128, 128]);
+        if supports_fp8_quantization() {
+            let (packed, scales) = w.quantize_weights_mode(128, 8, QuantizedMode::Fp8);
+            crate::check_unobserved_error().expect("fp8 quantize on MLX >= 0.34.0");
+            let deq = packed.dequantize_mode(&scales, None, 128, 8, QuantizedMode::Fp8);
+            crate::check_unobserved_error().expect("fp8 dequantize on MLX >= 0.34.0");
+            assert_eq!(deq.shape(), &[128, 128]);
+        } else {
+            let err = crate::expect_runtime_errors(|| {
+                let _ = w.quantize_weights_mode(128, 8, QuantizedMode::Fp8);
+                crate::check_unobserved_error()
+            })
+            .expect_err("MLX < 0.34.0 should reject QuantizedMode::Fp8");
+            assert!(
+                err.to_string().contains("0.34"),
+                "expected version message, got {err}"
+            );
+        }
     }
 }

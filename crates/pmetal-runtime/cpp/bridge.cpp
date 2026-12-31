@@ -838,6 +838,13 @@ void mlx_inline_conv1d(mlx_inline_array* dst, const mlx_inline_array* input,
 // Print size for Rust to use
 size_t mlx_inline_array_size(void) { return sizeof(array); }
 size_t mlx_inline_array_align(void) { return alignof(array); }
+extern "C" int pmetal_runtime_mlx_version_numeric(void) {
+#ifdef MLX_VERSION_NUMERIC
+    return MLX_VERSION_NUMERIC;
+#else
+    return 0;
+#endif
+}
 
 void mlx_inline_enable_compile(void) {
     BRIDGE_GUARD("enable_compile", {
