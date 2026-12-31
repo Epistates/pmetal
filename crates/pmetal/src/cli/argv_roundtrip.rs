@@ -479,6 +479,48 @@ fn infer_video_flags_parse() {
     }
 }
 
+#[test]
+fn infer_audio_flags_parse() {
+    let parse = |extra: &[&str]| {
+        let mut argv = vec![
+            "--model".to_string(),
+            "m".into(),
+            "--prompt".into(),
+            "p".into(),
+        ];
+        argv.extend(extra.iter().map(|s| s.to_string()));
+        try_parse("infer", argv)
+    };
+    match parse(&[
+        "--audio",
+        "a.wav",
+        "--audio",
+        "b.wav",
+        "--output-audio",
+        "out.wav",
+        "--ref-audio",
+        "ref.wav",
+        "--tts-steps",
+        "10",
+    ]) {
+        Ok(Commands::Infer(args)) => {
+            assert_eq!(args.audio, ["a.wav", "b.wav"]);
+            assert_eq!(args.output_audio.as_deref(), Some("out.wav"));
+            assert_eq!(args.ref_audio.as_deref(), Some("ref.wav"));
+            assert_eq!(args.tts_steps, Some(10));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        parse(&["--ref-audio", "ref.wav"]).is_err(),
+        "ref-audio without output-audio"
+    );
+    assert!(
+        parse(&["--tts-steps", "8"]).is_err(),
+        "tts-steps without output-audio"
+    );
+}
+
 /// `--backend` is the one way to pick a generation path: the spec, the
 /// help text and the parser offer the same variants, and the per-path
 /// flags it replaced are gone.
@@ -759,6 +801,10 @@ fn infer_spec_round_trips_every_field() {
         image: vec!["a.png".into(), "b.png".into()],
         video: vec!["frames".into()],
         video_fps: Some(2.5),
+        audio: vec!["clip.wav".into()],
+        ref_audio: Some("ref.wav".into()),
+        output_audio: Some("out.wav".into()),
+        tts_steps: Some(8),
         json: true,
         top_logits: Some(10),
         max_tokens: Some(64),

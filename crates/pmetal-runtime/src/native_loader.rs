@@ -346,7 +346,37 @@ pub fn discover_safetensors_shards(model_dir: &Path) -> RuntimeResult<Vec<PathBu
             paths.push(model_dir.join(name));
         }
     }
+    paths.sort();
     Ok(paths)
+}
+
+const SAFETENSORS_EVAL_MAX_BYTES: usize = 256 * 1024 * 1024;
+const SAFETENSORS_EVAL_MAX_ARRAYS: usize = 64;
+
+/// Materialize raw safetensors `Load` arrays in bounded batches on MLX's CPU
+/// stream so slow external storage never stalls a Metal GPU command buffer.
+pub fn eval_loaded_safetensors<'a>(
+    arrays: impl IntoIterator<Item = &'a InlineArray>,
+) -> RuntimeResult<()> {
+    let mut batch: Vec<&'a InlineArray> = Vec::with_capacity(SAFETENSORS_EVAL_MAX_ARRAYS);
+    let mut batch_bytes = 0usize;
+    for arr in arrays {
+        let arr_bytes = arr.nbytes();
+        if !batch.is_empty()
+            && (batch.len() >= SAFETENSORS_EVAL_MAX_ARRAYS
+                || batch_bytes.saturating_add(arr_bytes) > SAFETENSORS_EVAL_MAX_BYTES)
+        {
+            InlineArray::try_eval_many(batch.iter().copied())?;
+            batch.clear();
+            batch_bytes = 0;
+        }
+        batch.push(arr);
+        batch_bytes = batch_bytes.saturating_add(arr_bytes);
+    }
+    if !batch.is_empty() {
+        InlineArray::try_eval_many(batch.iter().copied())?;
+    }
+    Ok(())
 }
 
 /// Load every tensor from each shard in `shard_paths`, merging into one
@@ -355,7 +385,8 @@ pub fn discover_safetensors_shards(model_dir: &Path) -> RuntimeResult<Vec<PathBu
 /// `HashMap::insert` in shard-iteration order.
 ///
 /// Each shard is pre-faulted in host-fenced 16 MiB `madvise(MADV_WILLNEED)`
-/// chunks before safetensors deserialization.
+/// chunks before safetensors deserialization, then materialized in bounded CPU
+/// batches before advancing to the next shard.
 ///
 /// `model_dir` is only used in the "no weights loaded" error message.
 pub fn load_shards_into_map(
@@ -400,10 +431,153 @@ pub fn load_shards_into_map_cancellable(
         }
         let entries = bridge::load_safetensors_shard(path_str)
             .ok_or_else(|| RuntimeError::Weights(format!("failed to load shard: {path_str}")))?;
+        eval_loaded_safetensors(entries.iter().map(|(_, arr)| arr))?;
         for (key, arr) in entries {
             raw.insert(key, arr);
         }
     }
+    if raw.is_empty() {
+        return Err(RuntimeError::Weights(format!(
+            "no weights loaded from {}",
+            model_dir.display()
+        )));
+    }
+    Ok(raw)
+}
+
+/// Stream only the shards containing keys accepted by `keep`, reading shards in
+/// sorted order, pre-faulting each kept shard, and materializing raw CPU
+/// `Load` ops in bounded batches before invoking `on_shard`.
+///
+/// `keep` is called on every key in the checkpoint (either `model.safetensors`'s
+/// header or every entry of `model.safetensors.index.json`'s `weight_map`) so
+/// predicates that observe key presence (such as detecting bundled `mtp.*`
+/// tensors) see the full checkpoint.
+pub fn for_each_shard_filtered_cancellable(
+    model_dir: &Path,
+    cancel: Option<&AtomicBool>,
+    mut keep: impl FnMut(&str) -> bool,
+    mut on_shard: impl FnMut(Vec<(String, InlineArray)>) -> RuntimeResult<()>,
+) -> RuntimeResult<()> {
+    let prefault_config = PrefaultConfig::default();
+    let single_path = model_dir.join("model.safetensors");
+    let index_path = model_dir.join("model.safetensors.index.json");
+
+    if single_path.exists() {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(RuntimeError::Weights("shard loading cancelled".to_string()));
+        }
+        let path_str = single_path.to_str().ok_or_else(|| {
+            RuntimeError::Weights(format!("non-UTF-8 shard path: {:?}", single_path))
+        })?;
+        match prefault_shard(&single_path, cancel, &prefault_config) {
+            Ok(stats) if stats.cancelled => {
+                return Err(RuntimeError::Weights(format!(
+                    "shard loading cancelled during prefault: {path_str}"
+                )));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(
+                    path = path_str,
+                    error = %err,
+                    "skipping shard prefault before safetensors load"
+                );
+            }
+        }
+        let entries = bridge::try_load_safetensors_filtered(path_str, &mut keep)?;
+        eval_loaded_safetensors(entries.iter().map(|(_, arr)| arr))?;
+        if !entries.is_empty() {
+            on_shard(entries)?;
+        }
+        return Ok(());
+    }
+    if !index_path.exists() {
+        return Err(RuntimeError::Weights(format!(
+            "no model.safetensors or model.safetensors.index.json in {}",
+            model_dir.display()
+        )));
+    }
+
+    let content = std::fs::read_to_string(&index_path)
+        .map_err(|e| RuntimeError::Weights(format!("failed to read index JSON: {e}")))?;
+    let index: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|e| RuntimeError::Weights(format!("failed to parse index JSON: {e}")))?;
+    let weight_map = index
+        .get("weight_map")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| RuntimeError::Weights("index JSON missing weight_map".to_string()))?;
+
+    let mut wanted = std::collections::HashSet::new();
+    let mut seen_shards = std::collections::HashSet::new();
+    let mut shards: Vec<&str> = Vec::new();
+    for (key, shard_file) in weight_map {
+        let name = shard_file
+            .as_str()
+            .ok_or_else(|| RuntimeError::Weights("shard filename is not a string".to_string()))?;
+        if !is_safe_relative_path(name) {
+            return Err(RuntimeError::Weights(format!(
+                "shard filename contains path traversal: {name}"
+            )));
+        }
+        if keep(key) {
+            wanted.insert(key.as_str());
+            if seen_shards.insert(name) {
+                shards.push(name);
+            }
+        }
+    }
+    shards.sort_unstable();
+
+    for shard_name in shards {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(RuntimeError::Weights("shard loading cancelled".to_string()));
+        }
+        let shard_path = model_dir.join(shard_name);
+        let path_str = shard_path.to_str().ok_or_else(|| {
+            RuntimeError::Weights(format!("non-UTF-8 shard path: {:?}", shard_path))
+        })?;
+        match prefault_shard(&shard_path, cancel, &prefault_config) {
+            Ok(stats) if stats.cancelled => {
+                return Err(RuntimeError::Weights(format!(
+                    "shard loading cancelled during prefault: {path_str}"
+                )));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::debug!(
+                    path = path_str,
+                    error = %err,
+                    "skipping shard prefault before safetensors load"
+                );
+            }
+        }
+        let entries = bridge::try_load_safetensors_filtered(path_str, |k| {
+            wanted.contains(k)
+                && weight_map.get(k).and_then(serde_json::Value::as_str) == Some(shard_name)
+        })?;
+        eval_loaded_safetensors(entries.iter().map(|(_, arr)| arr))?;
+        if !entries.is_empty() {
+            on_shard(entries)?;
+        }
+    }
+    Ok(())
+}
+
+/// Load only the tensors accepted by `keep` into a single keyed map, skipping
+/// shards that contain no wanted tensors and materializing raw CPU `Load` ops
+/// shard-by-shard in sorted order.
+pub fn load_shards_filtered_into_map(
+    model_dir: &Path,
+    keep: impl FnMut(&str) -> bool,
+) -> RuntimeResult<HashMap<String, InlineArray>> {
+    let mut raw: HashMap<String, InlineArray> = HashMap::new();
+    for_each_shard_filtered_cancellable(model_dir, None, keep, |entries| {
+        for (key, arr) in entries {
+            raw.insert(key, arr);
+        }
+        Ok(())
+    })?;
     if raw.is_empty() {
         return Err(RuntimeError::Weights(format!(
             "no weights loaded from {}",
@@ -1093,5 +1267,95 @@ mod tests {
             err.to_string().contains("cancelled"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn discover_safetensors_shards_returns_sorted_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{
+                "z_tensor": "model-00002-of-00002.safetensors",
+                "a_tensor": "model-00001-of-00002.safetensors"
+            }}"#,
+        )
+        .unwrap();
+
+        let shards = discover_safetensors_shards(dir).unwrap();
+        let names: Vec<String> = shards
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "model-00001-of-00002.safetensors".to_string(),
+                "model-00002-of-00002.safetensors".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn load_shards_into_map_materializes_raw_load_arrays() {
+        use super::load_shards_into_map;
+        use crate::InlineArray;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let shard = tmp.path().join("model.safetensors");
+        let t = InlineArray::from_f32_slice(&[1.0, 2.0, 3.0, 4.0], &[2, 2]);
+        InlineArray::save_safetensors(shard.to_str().unwrap(), &[("model.norm.weight", &t)])
+            .unwrap();
+
+        let loaded = load_shards_into_map(&[shard], tmp.path()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let arr = &loaded["model.norm.weight"];
+        assert!(
+            arr.external_buffer_view().is_some(),
+            "expected raw Load array to be materialized immediately"
+        );
+        assert_eq!(arr.as_slice::<f32>(), &[1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn load_shards_filtered_skips_unused_shards_and_materializes_loads() {
+        use super::load_shards_filtered_into_map;
+        use crate::InlineArray;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let shard1 = dir.join("model-00001-of-00002.safetensors");
+        let shard2 = dir.join("model-00002-of-00002.safetensors");
+        let t = InlineArray::from_f32_slice(&[5.0, 6.0, 7.0], &[3]);
+        InlineArray::save_safetensors(shard1.to_str().unwrap(), &[("llm.model.norm.weight", &t)])
+            .unwrap();
+        // Unused shard contains invalid bytes; test fails if opened or parsed.
+        fs::write(&shard2, b"not safetensors").unwrap();
+        fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{
+                "llm.model.norm.weight": "model-00001-of-00002.safetensors",
+                "vpm.embeddings.weight": "model-00002-of-00002.safetensors"
+            }}"#,
+        )
+        .unwrap();
+
+        let mut saw_vpm = false;
+        let loaded = load_shards_filtered_into_map(dir, |key| {
+            if key.starts_with("vpm.") {
+                saw_vpm = true;
+                return false;
+            }
+            true
+        })
+        .unwrap();
+        assert!(saw_vpm, "keep predicate must visit every key in weight_map");
+        assert_eq!(loaded.len(), 1);
+        let arr = &loaded["llm.model.norm.weight"];
+        assert!(
+            arr.external_buffer_view().is_some(),
+            "expected filtered Load array to be materialized immediately"
+        );
+        assert_eq!(arr.as_slice::<f32>(), &[5.0, 6.0, 7.0]);
     }
 }

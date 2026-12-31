@@ -232,9 +232,10 @@ impl InferenceEngine {
             }
             PromptMedia::MiniCpmO {
                 images,
+                audios,
                 special_ids,
             } => {
-                if state.minicpmo_vision.is_none() {
+                if !images.is_empty() && state.minicpmo_vision.is_none() {
                     let started = Instant::now();
                     state.minicpmo_vision = Some(MiniCpmOVisionModel::load(model_path)?);
                     tracing::info!(
@@ -242,12 +243,24 @@ impl InferenceEngine {
                         "MiniCPM-o vision tower loaded"
                     );
                 }
-                let EngineState {
-                    model,
-                    minicpmo_vision,
-                    ..
-                } = state;
-                let vision = minicpmo_vision.as_ref().expect("loaded above");
+                #[cfg(feature = "speech")]
+                if !audios.is_empty() && state.minicpmo_audio.is_none() {
+                    let started = Instant::now();
+                    state.minicpmo_audio = Some(
+                        pmetal_speech::omni::minicpmo::MiniCpmOAudioEncoder::load(model_path)
+                            .map_err(|e| ServeError::Internal(e.to_string()))?,
+                    );
+                    tracing::info!(
+                        elapsed_s = format!("{:.1}", started.elapsed().as_secs_f64()),
+                        "MiniCPM-o audio encoder loaded"
+                    );
+                }
+                #[cfg(not(feature = "speech"))]
+                if !audios.is_empty() {
+                    return Err(ServeError::BadRequest(
+                        "audio inputs require building pmetal-serve with --features speech".into(),
+                    ));
+                }
                 let image_bounds = special_ids.image_bounds(input_ids);
                 let target_sizes: Vec<[usize; 2]> = images
                     .iter()
@@ -260,32 +273,77 @@ impl InferenceEngine {
                         target_sizes.len()
                     )));
                 }
-                let slice_features = vision.encode_images(images)?;
-                let positions = if vision.config.uses_mrope_canvas() {
-                    compute_canvas_rope_index(
-                        input_ids,
-                        &image_bounds,
-                        &target_sizes,
-                        *special_ids,
-                        0,
-                    )
+                let (slice_features, positions) = if !images.is_empty() {
+                    let vision = state.minicpmo_vision.as_ref().expect("loaded above");
+                    let feats = vision.encode_images(images)?;
+                    let pos = if vision.config.uses_mrope_canvas() {
+                        compute_canvas_rope_index(
+                            input_ids,
+                            &image_bounds,
+                            &target_sizes,
+                            *special_ids,
+                            0,
+                        )
+                    } else {
+                        pmetal_models::architectures::minicpmo_vision::expand_1d_positions(
+                            input_ids.len(),
+                            0,
+                        )
+                    };
+                    (feats, pos)
                 } else {
-                    pmetal_models::architectures::minicpmo_vision::expand_1d_positions(
-                        input_ids.len(),
-                        0,
+                    (
+                        Vec::new(),
+                        pmetal_models::architectures::minicpmo_vision::expand_1d_positions(
+                            input_ids.len(),
+                            0,
+                        ),
                     )
+                };
+                let audio_bounds = special_ids.audio_bounds(input_ids);
+                let audio_features: Vec<Array> = if !audios.is_empty() {
+                    #[cfg(feature = "speech")]
+                    {
+                        let audio_enc = state.minicpmo_audio.as_ref().expect("loaded above");
+                        let mut feats = Vec::with_capacity(audios.len());
+                        for clip in audios {
+                            let wav = Array::from_f32_slice(clip, &[clip.len() as i32]);
+                            let encoded = audio_enc
+                                .encode_waveform(&wav)
+                                .map_err(|e| ServeError::Internal(e.to_string()))?;
+                            feats.push(encoded.reshape(&[encoded.dim(1), encoded.dim(2)]));
+                        }
+                        feats
+                    }
+                    #[cfg(not(feature = "speech"))]
+                    {
+                        let _ = &audio_bounds;
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
                 };
                 let ids: Vec<i32> = input_ids.iter().map(|&id| id as i32).collect();
                 let ids_arr = Array::from_i32_slice_shaped(&ids, &[1, ids.len() as i32]);
-                let qwen = model.as_qwen3_next_mut().ok_or_else(|| {
+                let qwen = state.model.as_qwen3_next_mut().ok_or_else(|| {
                     ServeError::Internal("a MiniCPM-o checkpoint loaded another model".into())
                 })?;
                 let text = pmetal_runtime::compat::Module::forward(
                     &mut qwen.model.embed_tokens,
                     &ids_arr,
                 )?;
-                let embeddings =
-                    merge_minicpmo_vision_features(&text, &slice_features, &image_bounds)?;
+                let mut embeddings = if !slice_features.is_empty() {
+                    merge_minicpmo_vision_features(&text, &slice_features, &image_bounds)?
+                } else {
+                    text
+                };
+                if !audio_features.is_empty() {
+                    embeddings = pmetal_models::architectures::minicpmo_vision::merge_minicpmo_stream_audio_features(
+                        &embeddings,
+                        &audio_features,
+                        &audio_bounds,
+                    )?;
+                }
                 Ok(MediaForward::Qwen3_5 {
                     embeddings,
                     input_ids: ids_arr,

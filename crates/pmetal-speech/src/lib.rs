@@ -20,11 +20,18 @@ pub mod tts;
 pub use error::{Result, SpeechError};
 pub use finetune::{FinetuneOptions, FinetuneReport};
 pub use omni::{
-    Code2WavBackend, MiniCpmOAudioConfig, MiniCpmOAudioEncoder, MiniCpmOForwardOutput,
-    MiniCpmOMultimodalInput, MiniCpmOPipeline, MiniCpmOTtsConfig, MiniCpmOTtsDecoder,
-    MiniCpmOTtsSampling, OmniForwardInput, OmniPipelineOutput, OmniTalker, OmniTalkerConfig,
-    OmniTextConfig, OmniThinker, OmniThinkerConfig, OmniThinkerOutput, Qwen3OmniConfig,
-    Qwen3OmniPipeline,
+    Code2WavBackend, DuplexLlmBackend, DuplexState, DuplexTokenTable, DuplexUnitInput,
+    DuplexUnitOutput, FcActor, FcClosedSpan, FcConstrainedDecoder, FcDuplexConfig, FcDuplexSession,
+    FcFsmConfig, FcFunctionDef, FcInputEvent, FcPhase, FcProtocolFsm, FcSpecialTokenKey,
+    FcSpokenOutput, FcStepOptions, FcSymbol, FcTokenRegistry, FcToolCall, FcToolDef, FcToolFormat,
+    FcTrack, FcUnitOutput, FcWrapper, KvSlidingWindowConfig, LsDecisionKind, LsDecisionMode,
+    MiniCpmOAudioConfig, MiniCpmOAudioEncoder, MiniCpmOAudioStreamCache, MiniCpmODuplexConfig,
+    MiniCpmODuplexSession, MiniCpmOForwardOutput, MiniCpmOMultimodalInput, MiniCpmOPipeline,
+    MiniCpmOTtsConfig, MiniCpmOTtsDecoder, MiniCpmOTtsSampling, MiniCpmOTtsSession,
+    MiniCpmOTtsSessionState, OmniForwardInput, OmniPipelineOutput, OmniTalker, OmniTalkerConfig,
+    OmniTextConfig, OmniThinker, OmniThinkerConfig, OmniThinkerOutput, ParsedFcToolCall,
+    Qwen3OmniConfig, Qwen3OmniPipeline, SpokenStep, StreamingAudioEncodeOptions,
+    StreamingMelProcessor, TtsPadProtocol,
 };
 pub use stt::{
     AlignmentResult, AsrModelKind, CohereAsr, CohereTranscribeOptions, FishAudioEncoder,

@@ -7,7 +7,7 @@ use pmetal_runtime::InlineArray;
 /// The shared projection-weight type, re-exported so this module's existing
 /// paths keep their spelling. Its definition lives in `native_weight` because
 /// Gemma 4 uses the same one.
-pub use pmetal_runtime::native_weight::{EmbeddingWeight, LayerWeight, copy_fresh_arr};
+pub use pmetal_runtime::native_weight::{EmbeddingWeight, LayerWeight, try_copy_fresh_arr};
 
 // ============================================================================
 // Per-layer weights

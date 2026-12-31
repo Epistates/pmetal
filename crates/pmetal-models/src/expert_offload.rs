@@ -48,8 +48,10 @@ use crate::architectures::minimax_m3::{MiniMaxM3Config, stream::ExpertStream};
 use crate::expert_io::ExpertOffloadContext;
 use crate::expert_layout::{ExpertComponent, ExpertPackKind, ExpertPackLayout, PackedBits};
 use crate::expert_prefetch::{
-    AdaptiveCacheStats, AdaptiveExpertCacheController, AsyncExpertPrefetcher, ExpertCacheSetting,
-    ExpertPrefetchMode, MarkovExpertPredictor, PrefetchedExpertSlab, resolve_expert_prefetch,
+    AdaptiveCacheStats, AdaptiveExpertCacheController, AsyncExpertPrefetcher,
+    DEFAULT_LOOKAHEAD_DEPTH, ExpertCacheSetting, ExpertPrefetchMode, HotExpertPinner,
+    MarkovExpertPredictor, PrefetchedExpertSlab, RouterLookaheadTable, adaptive_lookahead_depth,
+    resolve_expert_prefetch,
 };
 use crate::gguf_expert_stream::{GgufExpertStreamSource, gguf_file_has_streamable_experts};
 use crate::offload_plan::HardwareProfile;
@@ -609,6 +611,8 @@ struct ExpertCache {
     // LFU frequency buckets: freq -> (head_mru, tail_lru)
     freq_lists: HashMap<u32, (usize, usize)>,
     min_freq: u32,
+    // LES 2.0 hot decode-expert pins (capped at 25% of capacity).
+    pinned: std::collections::HashSet<(usize, usize)>,
 }
 
 impl std::fmt::Debug for ExpertCache {
@@ -661,18 +665,63 @@ impl ExpertCache {
             tail: None,
             freq_lists: HashMap::new(),
             min_freq: 1,
+            pinned: std::collections::HashSet::new(),
         })
+    }
+
+    fn set_pinned(&mut self, keys: &[(usize, usize)]) {
+        let cap = self.capacity_slots / 4;
+        self.pinned.clear();
+        for &k in keys.iter().take(cap) {
+            self.pinned.insert(k);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_pinned(&self, key: &(usize, usize)) -> bool {
+        self.pinned.contains(key)
+    }
+
+    fn contains(&self, layer: usize, expert: usize) -> bool {
+        self.map.contains_key(&(layer, expert))
     }
 
     fn evict_one(&mut self) -> Option<usize> {
         let victim = match self.policy {
             ExpertCachePolicy::Lru => {
-                let v = self.tail?;
+                let mut cur = self.tail;
+                let mut picked = None;
+                while let Some(idx) = cur {
+                    if !self.pinned.contains(&self.nodes[idx].key) {
+                        picked = Some(idx);
+                        break;
+                    }
+                    cur = self.nodes[idx].prev;
+                }
+                let v = picked.or(self.tail)?;
                 self.detach_lru(v);
                 v
             }
             ExpertCachePolicy::Lfu => {
-                let v = self.freq_lists.get(&self.min_freq).map(|&(_, tail)| tail)?;
+                let mut picked = None;
+                let mut freqs: Vec<u32> = self.freq_lists.keys().copied().collect();
+                freqs.sort_unstable();
+                'outer: for freq in freqs {
+                    if let Some(&(_, tail)) = self.freq_lists.get(&freq) {
+                        let mut cur = Some(tail);
+                        while let Some(idx) = cur {
+                            if !self.pinned.contains(&self.nodes[idx].key) {
+                                picked = Some(idx);
+                                break 'outer;
+                            }
+                            cur = self.nodes[idx].prev;
+                        }
+                    }
+                }
+                let v = match picked {
+                    Some(idx) => idx,
+                    None => self.freq_lists.get(&self.min_freq).map(|&(_, tail)| tail)?,
+                };
                 let f = self.nodes[v].freq;
                 self.detach_from_bucket(v, f);
                 if self.freq_lists.is_empty() {
@@ -1018,6 +1067,9 @@ pub struct OffloadedExperts {
     adaptive_controller: Option<Mutex<AdaptiveExpertCacheController>>,
     predictor: Option<Mutex<MarkovExpertPredictor>>,
     prefetcher: Option<AsyncExpertPrefetcher>,
+    router_lookahead: Mutex<RouterLookaheadTable>,
+    hot_pinner: Mutex<HotExpertPinner>,
+    ssd_read_gbps: Option<f64>,
     layer_ordinals: HashMap<usize, usize>,
     next_moe_layer: HashMap<usize, usize>,
 }
@@ -1128,6 +1180,7 @@ impl OffloadedExperts {
         Option<Mutex<AdaptiveExpertCacheController>>,
         Option<Mutex<MarkovExpertPredictor>>,
         Option<AsyncExpertPrefetcher>,
+        Option<f64>,
     ) {
         let hw = HardwareProfile::detect(if matches!(options.prefetch, ExpertPrefetchMode::Auto) {
             Some(dir)
@@ -1179,7 +1232,13 @@ impl OffloadedExperts {
         let predictor = prefetcher
             .is_some()
             .then(|| Mutex::new(MarkovExpertPredictor::new()));
-        (cache, adaptive_controller, predictor, prefetcher)
+        (
+            cache,
+            adaptive_controller,
+            predictor,
+            prefetcher,
+            hw.ssd_read_gbps,
+        )
     }
 
     fn with_source(
@@ -1189,7 +1248,7 @@ impl OffloadedExperts {
         dir: &Path,
         options: ExpertOffloadOptions,
     ) -> Self {
-        let (cache, adaptive_controller, predictor, prefetcher) =
+        let (cache, adaptive_controller, predictor, prefetcher, ssd_read_gbps) =
             Self::init_runtime_components(&layout, dir, options);
         let (layer_ordinals, next_moe_layer) = build_layer_topology(&layout.moe_layer_indices);
         Self {
@@ -1203,6 +1262,9 @@ impl OffloadedExperts {
             adaptive_controller,
             predictor,
             prefetcher,
+            router_lookahead: Mutex::new(RouterLookaheadTable::new()),
+            hot_pinner: Mutex::new(HotExpertPinner::default()),
+            ssd_read_gbps,
             layer_ordinals,
             next_moe_layer,
         }
@@ -1263,7 +1325,7 @@ impl OffloadedExperts {
         );
         layout.expert_size = expert_size;
         let probe_dir = path.parent().unwrap_or(path);
-        let (cache, adaptive_controller, predictor, prefetcher) =
+        let (cache, adaptive_controller, predictor, prefetcher, ssd_read_gbps) =
             Self::init_runtime_components(&layout, probe_dir, options);
         let predictor = predictor.or_else(|| Some(Mutex::new(MarkovExpertPredictor::new())));
         let (layer_ordinals, next_moe_layer) = build_layer_topology(&moe_layer_indices);
@@ -1282,9 +1344,115 @@ impl OffloadedExperts {
             adaptive_controller,
             predictor,
             prefetcher,
+            router_lookahead: Mutex::new(RouterLookaheadTable::new()),
+            hot_pinner: Mutex::new(HotExpertPinner::default()),
+            ssd_read_gbps,
             layer_ordinals,
             next_moe_layer,
         })
+    }
+
+    /// Register a sparse MoE layer's router projection `[num_experts, hidden_size]`
+    /// for LES 2.0 CPU-side cross-layer lookahead prefetching.
+    pub fn register_router_weight(&self, layer_idx: usize, weight: &Array) {
+        if weight.ndim() != 2 {
+            return;
+        }
+        let num_experts = weight.dim(0) as usize;
+        let hidden_size = weight.dim(1) as usize;
+        let w_f32 = weight.as_dtype(Dtype::Float32.as_i32());
+        w_f32.eval();
+        let vals = w_f32.as_slice::<f32>().to_vec();
+        self.router_lookahead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .register_layer(layer_idx, num_experts, hidden_size, vals);
+    }
+
+    fn submit_layer_prefetch(
+        &self,
+        pf: &AsyncExpertPrefetcher,
+        target_layer: usize,
+        predicted: Vec<usize>,
+        expert_size: usize,
+        read_bytes: usize,
+    ) {
+        if predicted.is_empty() || pf.has_layer(target_layer) {
+            return;
+        }
+        let filtered: Vec<usize> = if let Some(cache_lock) = &self.cache {
+            let cache = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+            predicted
+                .into_iter()
+                .filter(|&e| !cache.contains(target_layer, e))
+                .collect()
+        } else {
+            predicted
+        };
+        if filtered.is_empty() {
+            return;
+        }
+        let num_experts = self.layout.num_experts;
+        let requested = filtered.len().saturating_mul(read_bytes);
+        let submitted = match &self.source {
+            ExpertSource::Packed(ctx) => ctx
+                .file_manager
+                .file_for_layer(target_layer)
+                .cloned()
+                .is_some_and(|file| {
+                    let io_pool = Arc::clone(&ctx.io_pool);
+                    pf.submit_prefetch(target_layer, filtered, move |l, ex, cancelled| {
+                        prefetch_packed_experts(
+                            &file,
+                            &io_pool,
+                            l,
+                            ex,
+                            expert_size,
+                            num_experts,
+                            cancelled,
+                        )
+                    })
+                }),
+            ExpertSource::Shards(src) => {
+                let src = src.clone();
+                pf.submit_prefetch(
+                    target_layer,
+                    filtered,
+                    move |layer_idx, experts, cancelled| {
+                        let mut bytes = vec![0; experts.len() * expert_size];
+                        for (slot, expert_idx) in experts.iter().copied().enumerate() {
+                            if cancelled.load(Ordering::Acquire) {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::Interrupted,
+                                    "prefetch cancelled",
+                                ));
+                            }
+                            // SAFETY: each enumerated slot has one full writable record until read_slots returns.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                src.read_slots(
+                                    layer_idx,
+                                    &[(slot, expert_idx)],
+                                    bytes.as_mut_ptr(),
+                                )?
+                            };
+                        }
+                        Ok(PrefetchedExpertSlab {
+                            layer_idx,
+                            experts: experts.to_vec(),
+                            expert_size,
+                            bytes,
+                        })
+                    },
+                )
+            }
+            ExpertSource::Gguf(_) => false,
+        };
+        if submitted {
+            self.counters
+                .prefetch_requested_bytes
+                .fetch_add(requested as u64, Ordering::Relaxed);
+        }
     }
 
     /// Attach a custom [`AdaptiveExpertCacheController`] for telemetry and dynamic sizing.
@@ -1641,6 +1809,9 @@ impl OffloadedExperts {
         }
         let mut timings = OffloadTimings::default();
         let mut outputs = Vec::new();
+        if let Some(pf) = &self.prefetcher {
+            pf.evict_passed_layers(layer_idx);
+        }
         let (prefetched, late) = self
             .prefetcher
             .as_ref()
@@ -1867,81 +2038,98 @@ impl OffloadedExperts {
             outputs.push(output);
         }
 
-        // Update Markov routing table and schedule background prefetch for the next MoE layer.
-        if let Some(pred_lock) = &self.predictor
+        // LES 2.0 hot decode-expert pinning + cross-layer router lookahead prefetch.
+        if tokens == 1 && !observed_experts.is_empty() {
+            let sync_pins = self
+                .hot_pinner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_decode_experts(layer_idx, &observed_experts);
+            let is_last_moe = !self.next_moe_layer.contains_key(&layer_idx);
+            if (sync_pins || is_last_moe)
+                && let Some(cache_lock) = &self.cache
+            {
+                let cap = {
+                    let c = cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    c.capacity_slots / 4
+                };
+                if cap > 0 {
+                    let pins = self
+                        .hot_pinner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .desired_pins(cap, 2.5);
+                    cache_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_pinned(&pins);
+                }
+            }
+        }
+
+        // Update Markov routing table and schedule background prefetch (LES 2.0
+        // router lookahead depth 4–8 on decode when routers are registered, else
+        // single-layer Markov fallback).
+        let markov_next = if let Some(pred_lock) = &self.predictor
             && let Some(&ordinal) = self.layer_ordinals.get(&layer_idx)
             && !observed_experts.is_empty()
         {
-            let predicted = {
-                let mut pred = pred_lock.lock().unwrap_or_else(|e| e.into_inner());
-                pred.record_route(ordinal, &observed_experts);
-                pred.predict_next_layer(ordinal, top_k.max(1))
-            };
-            if !predicted.is_empty()
-                && let Some(pf) = &self.prefetcher
-                && let Some(&next_layer) = self.next_moe_layer.get(&layer_idx)
+            let mut pred = pred_lock.lock().unwrap_or_else(|e| e.into_inner());
+            pred.record_route(ordinal, &observed_experts);
+            let next_list = pred.predict_next_layer(ordinal, top_k.max(1));
+            self.next_moe_layer
+                .get(&layer_idx)
+                .copied()
+                .map(|nl| (nl, next_list))
+        } else {
+            None
+        };
+
+        if let Some(pf) = &self.prefetcher {
+            let lookahead_jobs = if tokens == 1
+                && !self
+                    .router_lookahead
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty()
             {
-                let num_experts = self.layout.num_experts;
-                let requested = predicted.len().saturating_mul(read_bytes);
-                let submitted = match &self.source {
-                    ExpertSource::Packed(ctx) => ctx
-                        .file_manager
-                        .file_for_layer(next_layer)
-                        .cloned()
-                        .is_some_and(|file| {
-                            let io_pool = Arc::clone(&ctx.io_pool);
-                            pf.submit_prefetch(next_layer, predicted, move |l, ex, cancelled| {
-                                prefetch_packed_experts(
-                                    &file,
-                                    &io_pool,
-                                    l,
-                                    ex,
-                                    expert_size,
-                                    num_experts,
-                                    cancelled,
-                                )
-                            })
-                        }),
-                    ExpertSource::Shards(src) => {
-                        let src = src.clone();
-                        pf.submit_prefetch(
-                            next_layer,
-                            predicted,
-                            move |layer_idx, experts, cancelled| {
-                                let mut bytes = vec![0; experts.len() * expert_size];
-                                for (slot, expert_idx) in experts.iter().copied().enumerate() {
-                                    if cancelled.load(Ordering::Acquire) {
-                                        return Err(std::io::Error::new(
-                                            std::io::ErrorKind::Interrupted,
-                                            "prefetch cancelled",
-                                        ));
-                                    }
-                                    // SAFETY: each enumerated slot has one full writable record until read_slots returns.
-                                    #[allow(unsafe_code)]
-                                    unsafe {
-                                        src.read_slots(
-                                            layer_idx,
-                                            &[(slot, expert_idx)],
-                                            bytes.as_mut_ptr(),
-                                        )?
-                                    };
-                                }
-                                Ok(PrefetchedExpertSlab {
-                                    layer_idx,
-                                    experts: experts.to_vec(),
-                                    expert_size,
-                                    bytes,
-                                })
-                            },
-                        )
-                    }
-                    ExpertSource::Gguf(_) => false,
-                };
-                if submitted {
-                    self.counters
-                        .prefetch_requested_bytes
-                        .fetch_add(requested as u64, Ordering::Relaxed);
+                let x_f32 = x_flat.as_dtype(Dtype::Float32.as_i32());
+                x_f32.eval();
+                let h_slice = x_f32.as_slice::<f32>();
+                let late_b = self.counters.prefetch_late_bytes.load(Ordering::Relaxed);
+                let served_b = self.counters.prefetch_served_bytes.load(Ordering::Relaxed);
+                let depth = adaptive_lookahead_depth(
+                    DEFAULT_LOOKAHEAD_DEPTH,
+                    late_b,
+                    served_b,
+                    self.ssd_read_gbps,
+                );
+                let prior_slice = markov_next.as_ref().map(|(nl, ex)| [(*nl, ex.clone())]);
+                self.router_lookahead
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .predict_lookahead(
+                        layer_idx,
+                        h_slice,
+                        top_k.max(1),
+                        depth,
+                        prior_slice.as_ref().map(|a| a.as_slice()),
+                    )
+            } else {
+                Vec::new()
+            };
+            if !lookahead_jobs.is_empty() {
+                for (target_layer, predicted) in lookahead_jobs {
+                    self.submit_layer_prefetch(
+                        pf,
+                        target_layer,
+                        predicted,
+                        expert_size,
+                        read_bytes,
+                    );
                 }
+            } else if let Some((next_layer, predicted)) = markov_next {
+                self.submit_layer_prefetch(pf, next_layer, predicted, expert_size, read_bytes);
             }
         }
 
@@ -2589,5 +2777,29 @@ mod tests {
         assert_eq!(out.shape(), &[1, h as i32]);
         assert_eq!(timings.experts_read, 1);
         assert_eq!(offloaded.stats().experts, 1);
+    }
+
+    #[test]
+    fn expert_cache_pinning_survives_cold_thrashing_and_caps_at_25_pct() {
+        let mut cache =
+            ExpertCache::new(4, 4 * 4, ExpertCachePolicy::Lru, false).expect("4-slot cache");
+        // 4 slots -> cap is 4 / 4 = 1 pinned slot.
+        cache.insert(0, 1, &[1u8; 4]);
+        cache.insert(0, 2, &[2u8; 4]);
+        cache.insert(0, 3, &[3u8; 4]);
+        cache.insert(0, 4, &[4u8; 4]);
+        cache.set_pinned(&[(0, 1), (0, 2)]);
+        assert!(cache.is_pinned(&(0, 1)));
+        assert!(!cache.is_pinned(&(0, 2)));
+
+        // Thrash cache with cold experts; pinned (0, 1) must stay resident.
+        for e in 10..20 {
+            cache.insert(1, e, &[e as u8; 4]);
+        }
+        assert!(
+            cache.contains(0, 1),
+            "pinned expert should survive LRU thrashing"
+        );
+        assert!(!cache.contains(0, 2), "unpinned expert should be evicted");
     }
 }

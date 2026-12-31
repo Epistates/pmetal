@@ -243,8 +243,8 @@ pub fn filter_tts_controls(requested: &[String], allowed: &[String]) -> (Vec<Str
     (accepted, rejected)
 }
 
-/// One image or video as the request sent it: base64 payloads, not yet
-/// decoded.
+/// One image, video, or audio clip as the request sent it: base64 payloads,
+/// not yet decoded.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaSource {
     /// An image's base64 payload.
@@ -254,14 +254,18 @@ pub enum MediaSource {
         frames: Vec<String>,
         fps: Option<f64>,
     },
+    /// An encoded audio clip's base64 payload.
+    Audio(String),
 }
 
-/// One image or video, decoded.
+/// One image, video, or audio clip, decoded.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum DecodedMedia {
     Image(RgbImage),
     Video(VideoFrames),
+    /// Mono 16 kHz audio samples in `[-1.0, 1.0]`.
+    Audio(Vec<f32>),
 }
 
 /// A chat request split for a vision model: the messages as the chat template
@@ -328,6 +332,7 @@ pub fn split_messages(messages: &[ChatMessage]) -> ServeResult<ChatMedia> {
                         let part = match source {
                             MediaSource::Image(_) => ContentPart::Image,
                             MediaSource::Video { .. } => ContentPart::Video,
+                            MediaSource::Audio(_) => ContentPart::Audio,
                         };
                         media.push(source);
                         part
@@ -435,7 +440,31 @@ fn parse_part(part: &Value, at: &str) -> ServeResult<Parsed> {
             "video files are not decoded; send the video's frames as a \"video\" part \
              ({\"type\": \"video\", \"video\": [data:image/...;base64 URIs]})",
         )),
-        "input_audio" | "audio" => Err(bad(at, "audio content is not supported")),
+        "input_audio" => {
+            let data = part
+                .get("input_audio")
+                .and_then(|v| v.get("data"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    bad(
+                        at,
+                        "an input_audio part needs \"input_audio\": {\"data\": \"<base64>\"}",
+                    )
+                })?;
+            Ok(Parsed::Media(MediaSource::Audio(data.to_owned())))
+        }
+        "audio_url" | "audio" => {
+            let url = match part.get("audio_url").or_else(|| part.get("audio")) {
+                Some(Value::String(url)) => url.as_str(),
+                Some(Value::Object(obj)) => obj
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| bad(at, format!("{kind} needs a string \"url\"")))?,
+                _ => return Err(bad(at, format!("an {kind} part needs an \"audio_url\""))),
+            };
+            Ok(Parsed::Media(MediaSource::Audio(audio_payload(url, at)?)))
+        }
         other => Err(bad(at, format!("unsupported content part type {other:?}"))),
     }
 }
@@ -482,6 +511,51 @@ fn image_payload(url: &str, at: &str) -> ServeResult<String> {
     Ok(payload.to_owned())
 }
 
+/// The base64 payload of an audio URL, which must be a
+/// `data:audio/<format>;base64,<payload>` URI.
+fn audio_payload(url: &str, at: &str) -> ServeResult<String> {
+    let url = url.trim();
+    let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Err(bad(
+            at,
+            "remote audio URLs are not fetched; send the audio inline as a \
+             data:audio/...;base64,... URI or input_audio part",
+        ));
+    }
+    let Some(uri) = url.strip_prefix("data:") else {
+        return Err(bad(
+            at,
+            "audio must be a data:audio/...;base64,... URI; the server does not read file \
+             paths or other URL schemes",
+        ));
+    };
+    let (header, payload) = uri
+        .split_once(',')
+        .ok_or_else(|| bad(at, "malformed data URI: no ',' before the payload"))?;
+    let mut fields = header.split(';');
+    let mime = fields.next().unwrap_or_default();
+    if !mime.to_ascii_lowercase().starts_with("audio/") {
+        return Err(bad(
+            at,
+            format!("a data URI for audio must have an audio/* media type, got {mime:?}"),
+        ));
+    }
+    if !fields.any(|field| field.eq_ignore_ascii_case("base64")) {
+        return Err(bad(
+            at,
+            "the audio data URI must be base64-encoded (;base64,)",
+        ));
+    }
+    if payload.trim().is_empty() {
+        return Err(bad(at, "the audio data URI has no payload"));
+    }
+    Ok(payload.to_owned())
+}
+
+/// The largest encoded audio clip the server accepts (32 MiB decoded).
+pub const MAX_AUDIO_BYTES: usize = 32 * 1024 * 1024;
+
 /// The largest image the server decodes, in pixels (50 megapixels: 7000 by
 /// 7000). A PNG a few kilobytes long can declare far more, and decoding it
 /// would take gigabytes.
@@ -505,7 +579,7 @@ struct Encoded {
 /// Decode a payload's base64 and read the image's dimensions from its
 /// header, refusing one over [`MAX_IMAGE_PIXELS`] before any of it is
 /// decoded.
-fn read_header(payload: &str, what: &str) -> ServeResult<Encoded> {
+fn decode_base64_payload(payload: &str, what: &str) -> ServeResult<Vec<u8>> {
     let compact: String;
     let payload = if payload.chars().any(char::is_whitespace) {
         compact = payload.chars().filter(|c| !c.is_whitespace()).collect();
@@ -513,9 +587,13 @@ fn read_header(payload: &str, what: &str) -> ServeResult<Encoded> {
     } else {
         payload
     };
-    let bytes = base64::engine::general_purpose::STANDARD
+    base64::engine::general_purpose::STANDARD
         .decode(payload.as_bytes())
-        .map_err(|e| bad(what, format!("invalid base64: {e}")))?;
+        .map_err(|e| bad(what, format!("invalid base64: {e}")))
+}
+
+fn read_header(payload: &str, what: &str) -> ServeResult<Encoded> {
+    let bytes = decode_base64_payload(payload, what)?;
     let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
         .with_guessed_format()
         .map_err(|e| bad(what, format!("could not decode image: {e}")))?
@@ -543,6 +621,7 @@ fn read_header(payload: &str, what: &str) -> ServeResult<Encoded> {
 enum EncodedMedia {
     Image(usize, Encoded),
     Video(usize, Vec<Encoded>, Option<f64>),
+    Audio(usize, Vec<u8>),
 }
 
 fn checked_media(sources: &[MediaSource]) -> ServeResult<Vec<EncodedMedia>> {
@@ -551,16 +630,18 @@ fn checked_media(sources: &[MediaSource]) -> ServeResult<Vec<EncodedMedia>> {
         .map(|source| match source {
             MediaSource::Image(_) => 1,
             MediaSource::Video { frames, .. } => frames.len(),
+            MediaSource::Audio(_) => 1,
         })
         .sum();
     if items > MAX_MEDIA_ITEMS {
         return Err(ServeError::BadRequest(format!(
-            "the request holds {items} images and video frames; the most is {MAX_MEDIA_ITEMS}"
+            "the request holds {items} media items; the most is {MAX_MEDIA_ITEMS}"
         )));
     }
     // Headers first: the whole request's size is known before any decode.
     let mut images = 0;
     let mut videos = 0;
+    let mut audios = 0;
     let mut total_pixels = 0u64;
     let mut encoded = Vec::with_capacity(sources.len());
     for source in sources {
@@ -580,6 +661,21 @@ fn checked_media(sources: &[MediaSource]) -> ServeResult<Vec<EncodedMedia>> {
                     video.push(image);
                 }
                 encoded.push(EncodedMedia::Video(videos, video, *fps));
+            }
+            MediaSource::Audio(payload) => {
+                audios += 1;
+                let what = format!("audio {audios}");
+                let bytes = decode_base64_payload(payload, &what)?;
+                if bytes.len() > MAX_AUDIO_BYTES {
+                    return Err(bad(
+                        &what,
+                        format!(
+                            "audio payload is {} bytes; the maximum is {MAX_AUDIO_BYTES}",
+                            bytes.len()
+                        ),
+                    ));
+                }
+                encoded.push(EncodedMedia::Audio(audios, bytes));
             }
         }
         if total_pixels > MAX_REQUEST_PIXELS {
@@ -669,6 +765,23 @@ pub fn decode_media(sources: &[MediaSource]) -> ServeResult<Vec<DecodedMedia>> {
                     .collect::<ServeResult<Vec<_>>>()?;
                 Ok(DecodedMedia::Video(VideoFrames { frames, fps }))
             }
+            EncodedMedia::Audio(i, bytes) => {
+                let what = format!("audio {i}");
+                #[cfg(feature = "speech")]
+                {
+                    let samples = pmetal_speech::stt::audio::clip_from_bytes(&bytes, 600.0)
+                        .map_err(|e| bad(&what, format!("could not decode audio: {e}")))?;
+                    Ok(DecodedMedia::Audio(samples))
+                }
+                #[cfg(not(feature = "speech"))]
+                {
+                    let _ = bytes;
+                    Err(bad(
+                        &what,
+                        "audio decoding requires building pmetal-serve with --features speech",
+                    ))
+                }
+            }
         })
         .collect()
 }
@@ -727,6 +840,12 @@ pub(crate) fn plan_glimmer_media(
                 .expect("checked video sources")
                 .plan_video(raw, fps, |frame| (frame.width, frame.height))
                 .map_err(|e| bad(&format!("video {index}"), e))?,
+            EncodedMedia::Audio(index, _) => {
+                return Err(bad(
+                    &format!("audio {index}"),
+                    "audio inputs are not supported by this vision model",
+                ));
+            }
         };
         items.push(item);
     }
@@ -943,8 +1062,16 @@ mod tests {
                 "video.frames[0]: remote image URLs",
             ),
             (
-                json!({"type": "input_audio", "input_audio": {"data": "AAAA"}}),
-                "audio content is not supported",
+                json!({"type": "audio_url", "audio_url": {"url": "https://example.com/a.wav"}}),
+                "remote audio URLs",
+            ),
+            (
+                json!({"type": "audio_url", "audio_url": {"url": "/etc/passwd"}}),
+                "data:audio/",
+            ),
+            (
+                json!({"type": "input_audio", "input_audio": {}}),
+                "input_audio",
             ),
             (
                 json!({"type": "file", "file": {}}),
@@ -960,6 +1087,42 @@ mod tests {
                 "{part}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn parses_input_audio_and_audio_url_and_rejects_bad_base64() {
+        let messages = [message(json!({
+            "role": "user",
+            "content": [
+                {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
+                {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,BBBB"}},
+                {"type": "text", "text": "transcribe"}
+            ]
+        }))];
+        let chat = split_messages(&messages).expect("valid audio parts parse");
+        assert_eq!(
+            chat.messages[0].parts.as_deref(),
+            Some(
+                &[
+                    ContentPart::Audio,
+                    ContentPart::Audio,
+                    ContentPart::Text("transcribe".into()),
+                ][..]
+            )
+        );
+        assert_eq!(
+            chat.media,
+            vec![
+                MediaSource::Audio("AAAA".into()),
+                MediaSource::Audio("BBBB".into()),
+            ]
+        );
+
+        let err = match decode_media(&[MediaSource::Audio("!!!".into())]) {
+            Err(ServeError::BadRequest(message)) => message,
+            other => panic!("expected bad request, got {other:?}"),
+        };
+        assert!(err.contains("invalid base64"), "{err}");
     }
 
     /// A grayscale PNG of `width` by `height`: tiny to send, large to decode.

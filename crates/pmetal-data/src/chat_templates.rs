@@ -101,16 +101,19 @@ pub enum ContentPart {
     Image,
     /// A video.
     Video,
+    /// An audio clip.
+    Audio,
 }
 
 impl ContentPart {
     /// The item as a chat template reads it: `{"type": "text", "text": ...}`,
-    /// `{"type": "image"}` or `{"type": "video"}`.
+    /// `{"type": "image"}`, `{"type": "video"}`, or `{"type": "audio"}`.
     pub fn to_template_value(&self) -> serde_json::Value {
         match self {
             Self::Text(text) => serde_json::json!({"type": "text", "text": text}),
             Self::Image => serde_json::json!({"type": "image"}),
             Self::Video => serde_json::json!({"type": "video"}),
+            Self::Audio => serde_json::json!({"type": "audio"}),
         }
     }
 }

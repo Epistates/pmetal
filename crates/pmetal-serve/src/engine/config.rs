@@ -242,6 +242,14 @@ impl InferenceEngine {
                         glimmer_vision:None,
                         gemma4_vision: None,
                         minicpmo_vision: None,
+                        #[cfg(feature = "speech")]
+                        minicpmo_audio: None,
+                        #[cfg(feature = "speech")]
+                        minicpmo_tts: None,
+                        #[cfg(feature = "speech")]
+                        minicpmo_token2wav: None,
+                        #[cfg(feature = "speech")]
+                        realtime_sessions: Default::default(),
                         speculator: None,
                         adapters: crate::adapters::AdapterRuntime::new(),
                     })

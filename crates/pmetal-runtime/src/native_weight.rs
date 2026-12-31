@@ -294,6 +294,11 @@ impl MlxQuantization {
     /// weights, which is the same question [`LayerWeight::new`] answers from
     /// its `scales` argument. So the real switch is the tensor, and this only
     /// says how to read it.
+    /// Whether the checkpoint explicitly declares an override for `module_path`.
+    pub fn has_override(&self, module_path: &str) -> bool {
+        self.overrides.contains_key(module_path)
+    }
+
     pub fn params_for(&self, module_path: &str) -> Option<QuantParams> {
         match self.overrides.get(module_path) {
             Some(entry) => *entry,
@@ -623,6 +628,32 @@ impl LayerWeight {
         }
     }
 
+    /// Re-materialise every array into a fresh buffer, propagating evaluation errors.
+    pub fn try_copy_fresh(&self, zero: &InlineArray) -> RuntimeResult<Self> {
+        match self {
+            Self::Dense(w) => Ok(Self::Dense(try_copy_fresh_arr(w, zero)?)),
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                tensor_scale,
+                params,
+            } => Ok(Self::Quantized {
+                weight: try_copy_fresh_arr(weight, zero)?,
+                scales: try_copy_fresh_arr(scales, zero)?,
+                biases: biases
+                    .as_ref()
+                    .map(|b| try_copy_fresh_arr(b, zero))
+                    .transpose()?,
+                tensor_scale: tensor_scale
+                    .as_ref()
+                    .map(|s| try_copy_fresh_arr(s, zero))
+                    .transpose()?,
+                params: *params,
+            }),
+        }
+    }
+
     /// Re-materialise every array into a fresh buffer.
     pub fn copy_fresh(&self, zero: &InlineArray) -> Self {
         match self {
@@ -798,6 +829,28 @@ impl EmbeddingWeight {
         }
     }
 
+    /// Re-materialise every array into a fresh buffer, propagating evaluation errors.
+    pub fn try_copy_fresh(&self, zero: &InlineArray) -> RuntimeResult<Self> {
+        match self {
+            Self::Dense(w) => Ok(Self::Dense(try_copy_fresh_arr(w, zero)?)),
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                params,
+            } => Ok(Self::Quantized {
+                weight: try_copy_fresh_arr(weight, zero)?,
+                scales: try_copy_fresh_arr(scales, zero)?,
+                biases: biases
+                    .as_ref()
+                    .map(|b| try_copy_fresh_arr(b, zero))
+                    .transpose()?,
+                params: *params,
+            }),
+            Self::Disk(table) => Ok(Self::Disk(table.clone())),
+        }
+    }
+
     /// Re-materialise every array into a fresh buffer.
     pub fn copy_fresh(&self, zero: &InlineArray) -> Self {
         match self {
@@ -851,6 +904,26 @@ pub fn detect_model_dtype(lookup: impl Fn(&str) -> Option<i32>) -> i32 {
 fn is_float_dtype(dt: i32) -> bool {
     use crate::dtype;
     matches!(dt, dtype::F16 | dtype::F32 | dtype::BF16)
+}
+
+/// Force an array into a fresh Metal buffer (add zero, eval, detach),
+/// propagating any evaluation error.
+pub fn try_copy_fresh_arr(w: &InlineArray, _hint_zero: &InlineArray) -> RuntimeResult<InlineArray> {
+    // A packed weight is already `uint32` in a buffer of its own, and adding
+    // zero to it would be an integer op on the payload rather than a copy.
+    const UINT32: i32 = 3;
+    let dt = w.dtype_raw();
+    if dt == UINT32 {
+        let mut fresh = w.clone();
+        fresh.try_eval()?;
+        fresh.detach();
+        return Ok(fresh);
+    }
+    let own_zero = InlineArray::zeros(&[1], dt);
+    let mut fresh = w.add(&own_zero);
+    fresh.try_eval()?;
+    fresh.detach();
+    Ok(fresh)
 }
 
 /// Force an array into a fresh Metal buffer (add zero, eval, detach).
@@ -1206,5 +1279,43 @@ mod tests {
             let p = QuantParams::defaults_for(mode);
             assert_eq!((p.group_size, p.bits), (group_size, bits), "{mode:?}");
         }
+    }
+
+    #[test]
+    fn try_copy_fresh_arr_materializes_dense_transposed_slice_and_u32() {
+        let zero = InlineArray::scalar_with_dtype(0.0, dtype::BF16);
+
+        // Dense BF16 array.
+        let dense =
+            InlineArray::from_f32_slice(&[1.0, 2.0, 3.0, 4.0], &[2, 2]).as_dtype(dtype::BF16);
+        let fresh_dense = try_copy_fresh_arr(&dense, &zero).unwrap();
+        assert!(fresh_dense.external_buffer_view().is_some());
+        assert_eq!(fresh_dense.dtype_raw(), dtype::BF16);
+        assert_eq!(fresh_dense.shape(), &[2, 2]);
+        assert_eq!(
+            fresh_dense.as_dtype(dtype::F32).as_slice::<f32>(),
+            &[1.0, 2.0, 3.0, 4.0]
+        );
+
+        // Sliced + transposed 3D BF16 array (mirrors fused gate_up_proj split).
+        let fused =
+            InlineArray::from_f32_slice(&(0..16).map(|i| i as f32).collect::<Vec<_>>(), &[2, 4, 2])
+                .as_dtype(dtype::BF16);
+        let sliced = fused.index((.., 0..2, ..)).transpose_axes(&[0, 2, 1]);
+        let fresh_sliced = try_copy_fresh_arr(&sliced, &zero).unwrap();
+        assert!(fresh_sliced.external_buffer_view().is_some());
+        assert_eq!(fresh_sliced.dtype_raw(), dtype::BF16);
+        assert_eq!(fresh_sliced.shape(), &[2, 2, 2]);
+        assert_eq!(
+            fresh_sliced.as_dtype(dtype::F32).as_slice::<f32>(),
+            &[0.0, 2.0, 1.0, 3.0, 8.0, 10.0, 9.0, 11.0]
+        );
+
+        // Packed U32 array.
+        let packed = InlineArray::from_u32_slice(&[10, 20, 30, 40], &[4]);
+        let fresh_packed = try_copy_fresh_arr(&packed, &zero).unwrap();
+        assert!(fresh_packed.external_buffer_view().is_some());
+        assert_eq!(fresh_packed.dtype_raw(), dtype::U32);
+        assert_eq!(fresh_packed.as_slice::<u32>(), &[10, 20, 30, 40]);
     }
 }

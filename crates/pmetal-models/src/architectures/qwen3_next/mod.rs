@@ -1574,6 +1574,7 @@ pub(crate) fn attach_expert_offload_with_options(
         )?;
     }
     for (layer_idx, block) in blocks.iter_mut() {
+        experts.register_router_weight(*layer_idx, block.gate.weight.value.as_ref());
         block.layer_idx = *layer_idx;
         block.offloaded = Some(experts.clone());
         block.packed_experts = None;

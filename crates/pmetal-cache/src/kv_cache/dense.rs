@@ -397,10 +397,10 @@ impl DenseLayer {
                 )));
             }
         }
-        if window.is_none() && self.seen + s > max_seq_len {
+        if window.is_none() && self.prefix_len + self.filled + s > max_seq_len {
             return Err(Exception::custom(format!(
                 "KV cache exceeded max_seq_len: {} > {}",
-                self.seen + s,
+                self.prefix_len + self.filled + s,
                 max_seq_len
             )));
         }
@@ -624,8 +624,90 @@ impl DenseLayer {
             Some(w) if self.evicted > 0 => self
                 .seen
                 .saturating_sub(w.sinks + self.evicted + (w.recent - 1)),
-            _ => self.seen,
+            Some(_) => self.seen,
+            None => self.prefix_len + self.filled,
         }
+    }
+
+    /// Evict middle tokens from a non-windowed dense layer, retaining
+    /// `[0..sink_tokens]` and `[held - keep_recent..held]` contiguously while
+    /// leaving `seen` unchanged so absolute RoPE offsets stay monotonic.
+    pub(super) fn evict_middle(
+        &mut self,
+        sink_tokens: usize,
+        keep_recent: usize,
+        window: Option<Window>,
+    ) -> Result<usize, Exception> {
+        if window.is_some() {
+            return Err(Exception::custom(
+                "KV cache evict_middle is not supported on windowed layers",
+            ));
+        }
+        if self.has_shared_prefix()
+            && let Some((full_k, full_v)) = self.current(None)
+        {
+            self.prefix_keys = None;
+            self.prefix_values = None;
+            self.prefix_len = 0;
+            self.filled = full_k.dim(2) as usize;
+            self.keys = Some(full_k);
+            self.values = Some(full_v);
+        }
+        let held = self.filled;
+        let target_keep = sink_tokens.saturating_add(keep_recent);
+        if held <= target_keep {
+            return Ok(0);
+        }
+        let dropped = held - target_keep;
+        if target_keep == 0 {
+            self.keys = None;
+            self.values = None;
+            self.filled = 0;
+            self.evicted += dropped;
+            return Ok(dropped);
+        }
+
+        let compact = |buf: Array| -> Array {
+            let b = buf.dim(0);
+            let h = buf.dim(1);
+            let old_cap = buf.dim(2) as usize;
+            let d = buf.dim(3);
+            let dt = buf.dtype_raw();
+            let mut parts: Vec<Array> = Vec::with_capacity(3);
+            if sink_tokens > 0 {
+                parts.push(buf.slice(&[0, 0, 0, 0], &[b, h, sink_tokens as i32, d]));
+            }
+            if keep_recent > 0 {
+                let tail_start = (held - keep_recent) as i32;
+                parts.push(buf.slice(&[0, 0, tail_start, 0], &[b, h, held as i32, d]));
+            }
+            let new_cap = target_keep
+                .div_ceil(GROWTH_CHUNK)
+                .max(1)
+                .saturating_mul(GROWTH_CHUNK)
+                .min(old_cap.max(target_keep));
+            if new_cap > target_keep {
+                parts.push(Array::zeros(&[b, h, (new_cap - target_keep) as i32, d], dt));
+            }
+            let refs: Vec<&Array> = parts.iter().collect();
+            let out = if refs.len() == 1 {
+                parts.remove(0)
+            } else {
+                ops::concatenate_axis(&refs, 2)
+            };
+            out.eval();
+            out
+        };
+
+        if let Some(k) = self.keys.take() {
+            self.keys = Some(compact(k));
+        }
+        if let Some(v) = self.values.take() {
+            self.values = Some(compact(v));
+        }
+        self.filled = target_keep;
+        self.evicted += dropped;
+        Ok(dropped)
     }
 
     /// Drop the newest `n` tokens (at most [`Self::max_rollback`]); the

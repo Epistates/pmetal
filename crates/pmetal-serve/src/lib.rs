@@ -63,6 +63,7 @@ pub mod models;
 #[cfg(feature = "music")]
 pub mod music;
 pub mod ollama;
+pub mod realtime;
 pub mod recall;
 pub mod request;
 pub mod rerank;

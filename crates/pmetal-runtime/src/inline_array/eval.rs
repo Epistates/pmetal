@@ -65,6 +65,13 @@ impl InlineArray {
         crate::expect_runtime_errors(|| self.eval().into_result())
     }
 
+    /// Evaluate every array in one pass and return any bridge-side exception as a Rust error.
+    pub fn try_eval_many<'a>(
+        arrays: impl IntoIterator<Item = &'a InlineArray>,
+    ) -> RuntimeResult<()> {
+        crate::expect_runtime_errors(|| Self::eval_many(arrays).into_result())
+    }
+
     /// Asynchronously evaluate and return any bridge-side exception as a Rust error.
     pub fn try_async_eval(&self) -> RuntimeResult<()> {
         crate::expect_runtime_errors(|| self.async_eval().into_result())

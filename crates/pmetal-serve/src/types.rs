@@ -479,6 +479,20 @@ impl WireToolCall {
     }
 }
 
+/// An audio output returned on a non-streaming assistant message when
+/// `modalities` includes `"audio"` on a MiniCPM-o 5.5 checkpoint.
+#[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
+pub struct ChatAudioOutput {
+    pub id: String,
+    /// Base64-encoded 24 kHz mono PCM16 WAV bytes.
+    pub data: String,
+    /// Unix timestamp after which clients may discard the cached audio.
+    pub expires_at: i64,
+    /// Spoken transcript aligned with the synthesized audio.
+    pub transcript: String,
+}
+
 /// The assistant message of a chat completion.
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
@@ -492,6 +506,8 @@ pub struct ResponseMessage {
     pub tool_calls: Option<Vec<WireToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<ChatAudioOutput>,
 }
 
 /// Choice in a chat completion.
@@ -919,6 +935,7 @@ mod tests {
                 r#"{"a":1}"#.into(),
             )]),
             reasoning_content: None,
+            audio: None,
         };
         let json = serde_json::to_value(&message).unwrap();
         assert!(json["content"].is_null());

@@ -366,6 +366,10 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         lora: ref lora_path,
         image: ref images,
         video: ref videos,
+        audio: ref audios,
+        ref ref_audio,
+        ref output_audio,
+        tts_steps,
         json,
         top_logits,
         max_tokens,
@@ -460,10 +464,14 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     if ane && isq_mode.is_active() {
         anyhow::bail!("--isq requires GPU inference and cannot be combined with --ane");
     }
-    if !images.is_empty() || !videos.is_empty() {
-        // Images and videos go through the native engine's multimodal
-        // prefill; every other generation path would ignore them.
-        let media = if videos.is_empty() {
+    if !images.is_empty() || !videos.is_empty() || !audios.is_empty() || output_audio.is_some() {
+        // Images, videos, audio inputs, and MiniCPM-o TTS output go through the
+        // omni/multimodal path; every other generation path would ignore them.
+        let media = if output_audio.is_some() {
+            "--output-audio"
+        } else if !audios.is_empty() {
+            "--audio"
+        } else if videos.is_empty() {
             "--image"
         } else if images.is_empty() {
             "--video"
@@ -478,11 +486,19 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
             (draft_model.is_some(), "--draft-model"),
             (lora_path.is_some(), "--lora"),
             (fp8, "--fp8"),
-            (experts_dir.is_some(), "--experts-dir"),
             (ane, "--ane / --backend ane"),
         ];
         if let Some((_, flag)) = other.iter().find(|(set, _)| *set) {
             anyhow::bail!("{media} cannot be combined with {flag}");
+        }
+    }
+    #[cfg(not(feature = "speech"))]
+    {
+        let _ = (ref_audio, tts_steps);
+        if !audios.is_empty() || output_audio.is_some() {
+            anyhow::bail!(
+                "--audio and --output-audio require building pmetal with --features speech"
+            );
         }
     }
     // A benchmark times plain generation on the GPU, on whichever engine runs
@@ -559,6 +575,20 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     tracing::info!("Model ready at {:?}", model_path);
     let _model_profile =
         crate::commands::preflight_model_dir(&model_path, Some("any_chat"), model_id)?;
+    let is_minicpmo_model =
+        pmetal_models::architectures::minicpmo_vision::has_minicpmo_vision_tower(&model_path)
+            || pmetal_models::architectures::minicpmo_vision::has_minicpmo_audio_tower(&model_path);
+    if experts_dir.is_some()
+        && !is_minicpmo_model
+        && (!images.is_empty()
+            || !videos.is_empty()
+            || !audios.is_empty()
+            || output_audio.is_some())
+    {
+        anyhow::bail!(
+            "multimodal inputs with --experts-dir are currently supported for MiniCPM-o 5.5 checkpoints only"
+        );
+    }
     let mtp_assistant_path = match &draft_path {
         Some(path) if !dflash_draft => {
             tracing::info!("Gemma 4 MTP assistant ready at {:?}", path);
@@ -586,6 +616,24 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     runner_config.mtp_assistant_path = mtp_assistant_path.clone();
     runner_config.qwen_mtp_path = qwen_mtp_path.clone();
     runner_config.ple_model_path = ple_model_path;
+    if output_audio.is_some() {
+        if !pmetal_models::architectures::minicpmo_vision::has_minicpmo_tts(&model_path) {
+            anyhow::bail!(
+                "--output-audio requires a MiniCPM-o 5.5 checkpoint with bundled tts.* weights"
+            );
+        }
+        runner_config
+            .chat_template_kwargs
+            .set("use_tts_template", true);
+        if runner_config.chat_template_kwargs.enable_thinking() != Some(true) {
+            runner_config.no_thinking = true;
+            runner_config.chat_template_kwargs.set(
+                pmetal_data::chat_templates::ChatTemplateKwargs::ENABLE_THINKING,
+                false,
+            );
+        }
+        runner_config.capture_hidden_states = true;
+    }
 
     let benchmark_workload = benchmark_prompt_tokens.map(|prompt| {
         (
@@ -1082,6 +1130,97 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
         eprintln!("Interrupted.");
         return Err(crate::Interrupted.into());
+    }
+
+    #[cfg(feature = "speech")]
+    if let Some(output_audio_path) = output_audio.as_deref() {
+        let captured_hidden = runner.state.take_captured_hidden_states();
+        let spoken_tokens: Vec<u32> = if output.token_ids.len() > input_ids.len() {
+            output.token_ids[input_ids.len()..].to_vec()
+        } else {
+            Vec::new()
+        };
+        drop(runner);
+        pmetal_runtime::inline_array::clear_cache();
+
+        let hidden = captured_hidden.ok_or_else(|| {
+            anyhow::anyhow!(
+                "--output-audio produced no captured hidden states (check that generation emitted at least one token)"
+            )
+        })?;
+        if spoken_tokens.is_empty() {
+            anyhow::bail!("--output-audio: model emitted no spoken tokens to synthesize");
+        }
+        let vocoder_dir = model_path.join("assets/token2wav_causal_vocoder");
+        if !vocoder_dir.join("flow.pt").is_file() {
+            anyhow::bail!(
+                "--output-audio: Token2Wav vocoder assets not found at {}",
+                vocoder_dir.display()
+            );
+        }
+        let ref_path = ref_audio
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| model_path.join("assets/ref_audio_en.wav"));
+        if !ref_path.is_file() {
+            anyhow::bail!(
+                "--output-audio: reference audio '{}' not found; pass --ref-audio <WAV>",
+                ref_path.display()
+            );
+        }
+        let tts_started = std::time::Instant::now();
+        let tts = pmetal_speech::omni::minicpmo::MiniCpmOTtsDecoder::load(&model_path)
+            .map_err(|e| anyhow::anyhow!("failed to load MiniCPM-o TTS decoder: {e}"))?;
+        let sampling = pmetal_speech::omni::minicpmo::MiniCpmOTtsSampling {
+            seed,
+            ..Default::default()
+        };
+        let codes = tts
+            .generate_codes(&spoken_tokens, &hidden, &sampling)
+            .map_err(|e| anyhow::anyhow!("MiniCPM-o TTS code generation failed: {e}"))?;
+        drop(tts);
+        pmetal_runtime::inline_array::clear_cache();
+
+        let t2w = pmetal_vocoder::token2wav::Token2Wav::load(&vocoder_dir)
+            .map_err(|e| anyhow::anyhow!("failed to load Token2Wav vocoder: {e}"))?;
+        let prompt_cache_dir = dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("pmetal/voice_prompts");
+        let prompt_cache = t2w
+            .prepare_prompt_file_cached(&ref_path, &prompt_cache_dir)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to prepare --ref-audio '{}': {e}",
+                    ref_path.display()
+                )
+            })?;
+        let n_steps = tts_steps.unwrap_or(pmetal_vocoder::token2wav::DEFAULT_SIMPLEX_FLOW_STEPS);
+        let waveform = t2w
+            .synthesize(&codes, &prompt_cache, n_steps)
+            .map_err(|e| anyhow::anyhow!("Token2Wav synthesis failed: {e}"))?;
+        let pcm16: Vec<i16> = waveform
+            .iter()
+            .map(|&s| (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
+            .collect();
+        let wav_bytes = pmetal_vocoder::audio::write_wav_pcm16(
+            &pcm16,
+            pmetal_vocoder::token2wav::TOKEN2WAV_SAMPLE_RATE,
+        );
+        std::fs::write(output_audio_path, wav_bytes).with_context(|| {
+            format!("failed to write synthesized audio to '{output_audio_path}'")
+        })?;
+        let duration_s =
+            waveform.len() as f64 / f64::from(pmetal_vocoder::token2wav::TOKEN2WAV_SAMPLE_RATE);
+        let elapsed_s = tts_started.elapsed().as_secs_f64();
+        let rtf = if duration_s > 0.0 {
+            elapsed_s / duration_s
+        } else {
+            0.0
+        };
+        say!(
+            "Audio written to {output_audio_path} ({duration_s:.2}s, {} codes, {elapsed_s:.2}s, RTF={rtf:.2})",
+            codes.len()
+        );
     }
     Ok(())
 }

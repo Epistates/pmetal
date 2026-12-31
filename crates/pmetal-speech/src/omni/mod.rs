@@ -14,13 +14,30 @@
 
 pub mod config;
 pub mod minicpmo;
+pub mod minicpmo_duplex;
+pub mod minicpmo_fc;
 pub mod talker_moe;
 
 pub use config::{OmniTalkerConfig, OmniTextConfig, OmniThinkerConfig, Qwen3OmniConfig};
 pub use minicpmo::{
-    MiniCpmOAudioConfig, MiniCpmOAudioEncoder, MiniCpmOForwardOutput, MiniCpmOMultimodalInput,
-    MiniCpmOPipeline, MiniCpmOTtsConfig, MiniCpmOTtsDecoder, MiniCpmOTtsSampling,
-    reconstruct_weight_norm, subsequent_chunk_mask,
+    MiniCpmOAudioConfig, MiniCpmOAudioEncoder, MiniCpmOAudioStreamCache, MiniCpmOForwardOutput,
+    MiniCpmOMultimodalInput, MiniCpmOPipeline, MiniCpmOTtsConfig, MiniCpmOTtsDecoder,
+    MiniCpmOTtsSampling, MiniCpmOTtsSession, MiniCpmOTtsSessionState, StreamingAudioEncodeOptions,
+    StreamingMelProcessor, reconstruct_weight_norm, subsequent_chunk_mask,
+};
+pub use minicpmo_duplex::{
+    DUPLEX_CHUNK_MS, DUPLEX_CNN_REDUNDANCY_MS, DUPLEX_FIRST_CHUNK_MS, DUPLEX_INPUT_SAMPLE_RATE,
+    DuplexLlmBackend, DuplexState, DuplexTokenTable, DuplexUnitInput, DuplexUnitOutput,
+    KvSlidingWindowConfig, LsDecisionKind, LsDecisionMode, MiniCpmODuplexConfig,
+    MiniCpmODuplexSession,
+};
+pub use minicpmo_fc::{
+    FcActor, FcClosedSpan, FcConstrainedDecoder, FcDuplexConfig, FcDuplexSession, FcFsmConfig,
+    FcFunctionDef, FcInputEvent, FcPhase, FcProtocolFsm, FcSpecialTokenKey, FcSpokenOutput,
+    FcStepOptions, FcSymbol, FcTokenRegistry, FcToolCall, FcToolDef, FcToolFormat, FcTrack,
+    FcUnitOutput, FcWrapper, ParsedFcToolCall, SpokenStep, TtsPadProtocol, cast_by_schema,
+    deserialize_tool_call, render_tool_system_block, safe_deserialize_tool_call,
+    serialize_tool_call,
 };
 pub use talker_moe::{OmniTalker, OmniTalkerLayer};
 

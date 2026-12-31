@@ -43,29 +43,27 @@ impl Checkpoint {
         model_dir: &Path,
         normalize: impl Fn(&str) -> Option<String>,
     ) -> RuntimeResult<Self> {
-        let shards = pmetal_runtime::native_loader::discover_safetensors_shards(model_dir)?;
         let mut tensors = HashMap::new();
-        for shard in &shards {
-            let path = shard.to_str().ok_or_else(|| {
-                RuntimeError::Weights(format!("{tag}: non-UTF-8 shard path: {shard:?}"))
-            })?;
-            let entries =
-                pmetal_runtime::inline_array::load_safetensors_shard(path).ok_or_else(|| {
-                    RuntimeError::Weights(format!("{tag}: failed to load shard: {path}"))
-                })?;
-            for (key, array) in entries {
-                let Some(name) = normalize(&key) else {
-                    continue;
-                };
-                // Two layouts normalising onto one key would resolve silently
-                // in whatever order the shards happened to be read.
-                if tensors.insert(name.clone(), array).is_some() {
-                    return Err(RuntimeError::Weights(format!(
-                        "{tag}: two checkpoint keys both read as {name}"
-                    )));
+        pmetal_runtime::native_loader::for_each_shard_filtered_cancellable(
+            model_dir,
+            None,
+            |key| normalize(key).is_some(),
+            |entries| {
+                for (key, array) in entries {
+                    let Some(name) = normalize(&key) else {
+                        continue;
+                    };
+                    // Two layouts normalising onto one key would resolve silently
+                    // in whatever order the shards happened to be read.
+                    if tensors.insert(name.clone(), array).is_some() {
+                        return Err(RuntimeError::Weights(format!(
+                            "{tag}: two checkpoint keys both read as {name}"
+                        )));
+                    }
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
         if tensors.is_empty() {
             return Err(RuntimeError::Weights(format!(
                 "{tag}: no weights in {}",

@@ -5,6 +5,33 @@ All notable changes to PMetal will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+<!-- Target: v0.11.1 -->
+
+### Added
+
+- **Native Rust/MLX MiniCPM-o 5.5 Token2Wav vocoder (`pmetal-vocoder::token2wav`)**: pure-Rust/MLX StepAudio2/CosyVoice2 pipeline loading `flow.pt`, `hift_original.pt`, `hift.pt`, `campplus.onnx`, and `speech_tokenizer_v2_25hz.onnx` with zero Python, libtorch, or ONNXRuntime runtime dependencies (`CausalMaskedDiffWithXvec`, 16L Causal `DiT`, `UpsampleConformerEncoderV2`, `StepAudio2HiFTGenerator`, `CausalHiFTGenerator`, `S3TokenizerV2`, `StepAudio2CampPlus`), SHA-256 disk-cached `VoicePromptCache` (`prepare_prompt_file_cached`), and streaming `Token2WavStreamSession` with `3×4218` silence prefix priming (`T2W_SILENCE_TOKEN`), mel-prefix flattening, and 30 ms raised-cosine seam notching (`apply_seam_notch`).
+- **Complete MiniCPM-o 5.5 Simplex & Full-Duplex Omni stack (`pmetal-speech`, `pmetal-models`, `pmetal`, `pmetal-serve`)**:
+  - Streaming Whisper audio input parity (`StreamingMelProcessor`, `MiniCpmOAudioStreamCache`, `-10 dB` mel floor under 5 s, 30 s offline chunking), `MiniCpmOTtsSession` / owned `MiniCpmOTtsSessionState`, seeded `SplitMix64` sampling, and `qwen3_native::try_generate_with_hidden`.
+  - CLI multimodal/audio flags (`--audio`, `--video`, `--ref-audio`, `--output-audio`, `--tts-steps`) and `pmetal-serve` `input_audio` / `audio_url` input, video frame extraction, and non-streaming audio replies (`modalities: ["text", "audio"]`).
+  - Streaming 3-D Canvas M-RoPE (`CanvasImageSpec`, `CanvasStreamPositions`), 1-second TDM full-duplex engine (`MiniCpmODuplexSession`, `DuplexTokenTable`, binary `<|listen|>`/`<|speak|>` softmax gate with `0.3` default threshold, turn lock, and barge-in interruption), and dual-slot `FcDuplexSession` (all 47 `FcSpecialTokenKey` entries, pure-Rust MiniCPM4 XML and OpenAI JSON tool serialization with CDATA and schema-guided `cast_by_schema` supporting local `$ref`/`anyOf`/`oneOf`, `FcProtocolFsm`, and `FcConstrainedDecoder`).
+  - OpenAI Realtime-compatible WebSocket endpoint (`GET /v1/realtime`, `pmetal_serve::realtime`) built on pure-Rust RFC 6455 `crate::websocket` (zero `unsafe`, zero new WS dependencies) with Host/Origin CSWSH guards, `ws_permits` connection caps, PCM16 base64 codec and linear resampler, `session.update`, `input_audio_buffer.{append,commit,clear}`, `conversation.item.create` (including `input_image` and `function_call_output`), `response.{create,cancel}` barge-in, and a text-only fallback for non-MiniCPM-o models.
+- **Sliding-window KV surgery (`pmetal-cache`, `pmetal-native-models`)**: added `DenseLayer::evict_middle`, `KVCache::trim_sliding_window` / `KVCache::evict_range`, and `NativeCache::trim_sliding_window`, preserving leading system attention sinks and monotonic RoPE offsets while leaving hybrid GDN `MambaCache` intact.
+- **LES 2.0 MoE expert prefetching and hot-expert pinning (`pmetal-models`)**: expanded `AsyncExpertPrefetcher` to 8 slots (`MAX_PREFETCH_SLOTS = 8`), added cross-layer router-projection `RouterLookaheadTable` with adaptive lookahead depth (4–8) and Markov fallback, `evict_passed_layers`, and 25%-capped `HotExpertPinner` in `ExpertCache`.
+
+### Changed
+
+- **MiniCPM-o 5.5 4-bit MLX quantization & Apple Silicon optimizations (`pmetal-runtime`, `pmetal-native-models`, `pmetal`, `pmetal-speech`, `pmetal-vocoder`)**:
+  - Preserved multimodal auxiliary towers (`vpm.*`, `vit_merger.*`, `resampler.*`, `apm.*`, `audio_projection_layer.*`, `tts.*`, `visual.*`, `vision_tower.*`, `audio_tower.*`) in original precision during quantization, added fused 3D expert quantization and `qwen3_native::load` split/override support (`MlxQuantization::has_override`), mirrored `assets/` and multimodal metadata files in `pmetal quantize`, and unblocked `--experts-dir` for MiniCPM-o multimodal inference.
+  - Pre-transposed 20L TTS dense MLP weights to run `compiled_dense_mlp_weight_fixed` on decode with `GenerationStream`, `WiredLimit`, and GPU greedy `ops::argmax`.
+  - Defaulted Token2Wav flow encoder and 16L DiT to `Token2WavPrecision::BFloat16` (keeping ODE accumulation and HiFT in FP32) with fused `layer_norm`, fused `sdpa_with_mask`, batched 5-step ODE evals, and `DEFAULT_CAUSAL_FLOW_STEPS = 5` / `DEFAULT_SIMPLEX_FLOW_STEPS = 10`.
+
+### Fixed
+
+- **Metal GPU timeout on slow/external sharded loads (`pmetal-runtime`, `pmetal-native-models`)**: materialized raw CPU `Load` ops shard-by-shard in sorted order (`native_loader::load_shards_into_map`, `for_each_shard_filtered_cancellable`, `load_shards_filtered_into_map`) across `qwen3_native`, `gemma4_native`, and `native_checkpoint` to prevent `kIOGPUCommandBufferCallbackErrorTimeout` command-buffer watchdog failures.
+- **Post-eviction KV capacity and rollback bounds (`pmetal-cache`)**: updated `DenseLayer::update` and `DenseLayer::max_rollback` to track retained slots (`prefix_len + filled`) instead of monotonic `seen` on non-windowed layers so streaming appends and rollbacks remain valid after sliding-window KV surgery.
+
 ## [0.11.0] - 2026-12-29
 
 ### Migration

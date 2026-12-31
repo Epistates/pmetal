@@ -69,8 +69,22 @@ impl LogMel {
     /// The features of a mono 16 kHz waveform `[samples]`: `[n_mels, frames]`,
     /// float32.
     pub fn features(&self, waveform: &Array) -> Result<Array> {
+        self.features_with_floor(waveform, None)
+    }
+
+    /// Extract `[n_mels, frames]` float32 Whisper log-mel features using either
+    /// dynamic `max - 8 dB` flooring (`None`) or a fixed `log_floor_db` floor
+    /// (`Some(-10.0)` for MiniCPM-o streaming chunks under 5 seconds).
+    pub fn features_with_floor(
+        &self,
+        waveform: &Array,
+        log_floor_db: Option<f32>,
+    ) -> Result<Array> {
         let log = self.log_mel(waveform)?;
-        Ok(Self::normalize(&log, &log.max(None)))
+        Ok(match log_floor_db {
+            Some(floor_db) => Self::normalize_fixed_floor(&log, floor_db),
+            None => Self::normalize(&log, &log.max(None)),
+        })
     }
 
     /// The log10 mel power of a mono 16 kHz waveform `[samples]`, before
@@ -94,11 +108,20 @@ impl LogMel {
             .add(&Array::from_f32(4.0))
             .divide(&Array::from_f32(4.0))
     }
+
+    /// Log-mel normalization with a fixed lower floor (`MiniCPMAAudioProcessor`),
+    /// used in streaming mode before enough history is buffered for dynamic scaling.
+    pub fn normalize_fixed_floor(log: &Array, log_floor_db: f32) -> Array {
+        ops::maximum(log, &Array::from_f32(log_floor_db))
+            .add(&Array::from_f32(4.0))
+            .divide(&Array::from_f32(4.0))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::LogMel;
+    use pmetal_runtime::compat::Array;
 
     /// A frame is centred on its hop and reaches 200 samples either side, so
     /// it is final once the audio does.
@@ -111,5 +134,20 @@ mod tests {
         assert_eq!(LogMel::frames(16_000), 100);
         assert_eq!(LogMel::final_frames(16_000), 99);
         assert_eq!(LogMel::final_frames(16_040), 100);
+    }
+
+    #[test]
+    fn fixed_floor_normalization_differs_from_dynamic_floor() {
+        let log = Array::from_f32_slice(&[-12.0, -9.0, -4.0], &[3]);
+        let dyn_norm = LogMel::normalize(&log, &log.max(None));
+        let fix_norm = LogMel::normalize_fixed_floor(&log, -10.0);
+        dyn_norm.eval();
+        fix_norm.eval();
+        // Dynamic floor is -4 - 8 = -12 -> (-12+4)/4 = -2.0.
+        assert!((dyn_norm.as_slice::<f32>()[0] - (-2.0)).abs() < 1e-5);
+        // Fixed floor is -10 -> (-10+4)/4 = -1.5.
+        assert!((fix_norm.as_slice::<f32>()[0] - (-1.5)).abs() < 1e-5);
+        assert!((fix_norm.as_slice::<f32>()[1] - (-1.25)).abs() < 1e-5);
+        assert!((fix_norm.as_slice::<f32>()[2] - 0.0).abs() < 1e-5);
     }
 }

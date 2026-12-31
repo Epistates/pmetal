@@ -237,16 +237,59 @@ impl InferenceEngine {
                 "the ANE engine (--ane) reads text only",
             ));
         }
-        let chat = crate::media::split_messages(messages)?;
+        let mut chat = crate::media::split_messages(messages)?;
+        let sources = chat.media;
+        let has_audio = sources
+            .iter()
+            .any(|s| matches!(s, crate::media::MediaSource::Audio(_)));
+        if has_audio && !matches!(self.vision, Vision::MiniCpmO { .. }) {
+            return Err(ServeError::BadRequest(format!(
+                "model '{}' does not accept audio inputs",
+                self.model_id
+            )));
+        }
+        // For MiniCPM-o, expand each video content part to N image placeholders
+        // matching the ~1 fps (max 64) frame sampling used during preprocessing.
+        if matches!(self.vision, Vision::MiniCpmO { .. }) {
+            const MAX_MINICPMO_VIDEO_FRAMES: usize = 64;
+            let mut video_counts = sources.iter().filter_map(|s| match s {
+                crate::media::MediaSource::Video { frames, fps } => {
+                    let rate = fps.unwrap_or(24.0).max(1.0);
+                    let stride = rate.round().max(1.0) as usize;
+                    let mut n = frames.len().div_ceil(stride).min(MAX_MINICPMO_VIDEO_FRAMES);
+                    if n == 0 && !frames.is_empty() {
+                        n = 1;
+                    }
+                    Some(n)
+                }
+                _ => None,
+            });
+            for msg in &mut chat.messages {
+                if let Some(parts) = msg.parts.take() {
+                    let mut expanded = Vec::with_capacity(parts.len());
+                    for part in parts {
+                        if matches!(part, pmetal_data::chat_templates::ContentPart::Video) {
+                            let count = video_counts.next().unwrap_or(1);
+                            expanded.extend(std::iter::repeat_n(
+                                pmetal_data::chat_templates::ContentPart::Image,
+                                count,
+                            ));
+                        } else {
+                            expanded.push(part);
+                        }
+                    }
+                    msg.parts = Some(expanded);
+                }
+            }
+        }
         let text = self
             .chat_template
             .render_inference_jinja_with_kwargs(&chat.messages, tools, kwargs)
             .map_err(|e| {
                 ServeError::BadRequest(format!(
-                    "the model's chat template could not place the images and videos: {e}"
+                    "the model's chat template could not place the media: {e}"
                 ))
             })?;
-        let sources = chat.media;
         let media_digest = compute_media_sources_digest(&sources);
         let (input_ids, media) = match &self.vision {
             Vision::Qwen3_5 { processor, config } => {
@@ -267,6 +310,7 @@ impl InferenceEngine {
                                     .preprocess_video(&video)
                                     .map_err(|e| ServeError::BadRequest(format!("video: {e}")))?,
                             ),
+                            _ => {}
                         }
                     }
                     let text = pmetal_data::qwen_vl_processing::expand_placeholders(
@@ -303,7 +347,7 @@ impl InferenceEngine {
                         .into_iter()
                         .filter_map(|media| match media {
                             crate::media::DecodedMedia::Image(image) => Some(image),
-                            crate::media::DecodedMedia::Video(_) => None,
+                            _ => None,
                         })
                         .collect();
                     let num_tiles = images
@@ -411,7 +455,7 @@ impl InferenceEngine {
                         .into_iter()
                         .filter_map(|media| match media {
                             crate::media::DecodedMedia::Image(image) => Some(image),
-                            crate::media::DecodedMedia::Video(_) => None,
+                            _ => None,
                         })
                         .collect();
                     let counts = images
@@ -441,35 +485,96 @@ impl InferenceEngine {
                 )
             }
             Vision::MiniCpmO { image_config } => {
-                if sources
-                    .iter()
-                    .any(|s| matches!(s, crate::media::MediaSource::Video { .. }))
-                {
-                    return Err(ServeError::BadRequest(format!(
-                        "model '{}' reads video frames as images, not video parts",
-                        self.model_id
-                    )));
-                }
                 let img_cfg = image_config.clone();
                 let special_ids = MiniCpmSpecialTokenIds::from_tokenizer(&self.tokenizer, &img_cfg)
                     .map_err(|e| ServeError::Internal(e.to_string()))?;
-                let (text, images) = tokio::task::spawn_blocking(move || {
+                let (text, images, audios) = tokio::task::spawn_blocking(move || {
+                    const MAX_MINICPMO_VIDEO_FRAMES: usize = 64;
                     let mut images = Vec::new();
+                    let mut audios = Vec::new();
                     for media in crate::media::decode_media(&sources)? {
-                        if let crate::media::DecodedMedia::Image(image) = media {
-                            images.push(
-                                pmetal_data::minicpm_image::preprocess_minicpm_image(
-                                    &image, &img_cfg, None,
-                                )
-                                .map_err(|e| ServeError::BadRequest(format!("image: {e}")))?,
-                            );
+                        match media {
+                            crate::media::DecodedMedia::Image(image) => {
+                                images.push(
+                                    pmetal_data::minicpm_image::preprocess_minicpm_image(
+                                        &image, &img_cfg, None,
+                                    )
+                                    .map_err(|e| ServeError::BadRequest(format!("image: {e}")))?,
+                                );
+                            }
+                            crate::media::DecodedMedia::Video(video) => {
+                                let rate = video.fps.unwrap_or(24.0).max(1.0);
+                                let stride = rate.round().max(1.0) as usize;
+                                let mut count = 0usize;
+                                for (idx, frame) in video.frames.iter().enumerate() {
+                                    if idx % stride == 0 {
+                                        images.push(
+                                            pmetal_data::minicpm_image::preprocess_minicpm_image(
+                                                frame,
+                                                &img_cfg,
+                                                Some(1),
+                                            )
+                                            .map_err(
+                                                |e| {
+                                                    ServeError::BadRequest(format!(
+                                                        "video frame: {e}"
+                                                    ))
+                                                },
+                                            )?,
+                                        );
+                                        count += 1;
+                                        if count >= MAX_MINICPMO_VIDEO_FRAMES {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if count == 0
+                                    && let Some(first) = video.frames.first()
+                                {
+                                    images.push(
+                                        pmetal_data::minicpm_image::preprocess_minicpm_image(
+                                            first,
+                                            &img_cfg,
+                                            Some(1),
+                                        )
+                                        .map_err(|e| {
+                                            ServeError::BadRequest(format!("video frame: {e}"))
+                                        })?,
+                                    );
+                                }
+                            }
+                            crate::media::DecodedMedia::Audio(samples) => {
+                                audios.push(samples);
+                            }
                         }
                     }
-                    let expanded = pmetal_data::minicpm_image::expand_minicpm_image_placeholders(
-                        &text, &images, &img_cfg,
-                    )
-                    .map_err(|e| ServeError::BadRequest(e.to_string()))?;
-                    Ok::<_, ServeError>((expanded, images))
+                    let expanded = if !images.is_empty() {
+                        pmetal_data::minicpm_image::expand_minicpm_image_placeholders(
+                            &text, &images, &img_cfg,
+                        )
+                        .map_err(|e| ServeError::BadRequest(e.to_string()))?
+                    } else {
+                        text
+                    };
+                    let expanded = if !audios.is_empty() {
+                        let counts: Vec<usize> = audios
+                            .iter()
+                            .map(|clip| {
+                                pmetal_data::minicpm_image::minicpm_audio_token_count(
+                                    clip.len(),
+                                    16_000,
+                                    10,
+                                )
+                            })
+                            .collect();
+                        pmetal_data::minicpm_image::expand_minicpm_audio_placeholders(
+                            &expanded, &counts, true, 10,
+                        )
+                        .map_err(|e| ServeError::BadRequest(e.to_string()))?
+                    } else {
+                        expanded
+                    };
+                    Ok::<_, ServeError>((expanded, images, audios))
                 })
                 .await
                 .map_err(|e| ServeError::Internal(e.to_string()))??;
@@ -477,6 +582,7 @@ impl InferenceEngine {
                     self.tokenize(&text)?,
                     PromptMedia::MiniCpmO {
                         images,
+                        audios,
                         special_ids,
                     },
                 )
@@ -676,6 +782,10 @@ fn compute_media_sources_digest(sources: &[crate::media::MediaSource]) -> Option
                 for frame in frames {
                     hasher.update(crate::media::VisionImageCache::key_for(frame.as_bytes()));
                 }
+            }
+            crate::media::MediaSource::Audio(payload) => {
+                hasher.update([3u8]);
+                hasher.update(crate::media::VisionImageCache::key_for(payload.as_bytes()));
             }
         }
     }

@@ -712,11 +712,32 @@ struct EngineState {
     gemma4_vision: Option<Gemma4Vision>,
     /// A MiniCPM-o 5.5 vision tower + resampler, loaded lazily by the first image request.
     minicpmo_vision: Option<MiniCpmOVisionModel>,
+    /// A MiniCPM-o 5.5 audio encoder (`apm.*`, `audio_projection_layer.*`), loaded lazily.
+    #[cfg(feature = "speech")]
+    minicpmo_audio: Option<pmetal_speech::omni::minicpmo::MiniCpmOAudioEncoder>,
+    /// A MiniCPM-o 5.5 TTS decoder (`tts.*`), loaded lazily for audio output requests.
+    #[cfg(feature = "speech")]
+    minicpmo_tts: Option<pmetal_speech::omni::minicpmo::MiniCpmOTtsDecoder>,
+    /// Native Token2Wav vocoder + default reference voice prompt cache, loaded lazily.
+    #[cfg(feature = "speech")]
+    minicpmo_token2wav: Option<(
+        pmetal_vocoder::token2wav::Token2Wav,
+        pmetal_vocoder::token2wav::VoicePromptCache,
+    )>,
+    /// Active `/v1/realtime` MiniCPM-o 5.5 full-duplex sessions (kept strictly on the model thread).
+    #[cfg(feature = "speech")]
+    realtime_sessions: std::collections::HashMap<String, MiniCpmOActiveRealtime>,
     /// The drafter that speeds single-request decoding up, once enabled (see
     /// [`InferenceEngine::enable_speculation`]).
     speculator: Option<Speculator>,
     /// Hot-swappable LoRA weight deltas and bit-exact base weight snapshots.
     adapters: crate::adapters::AdapterRuntime,
+}
+
+#[cfg(feature = "speech")]
+enum MiniCpmOActiveRealtime {
+    Fc(Box<pmetal_speech::omni::minicpmo_fc::FcDuplexSession>),
+    Standard(Box<pmetal_speech::omni::minicpmo_duplex::MiniCpmODuplexSession>),
 }
 
 impl EngineState {
@@ -1054,9 +1075,11 @@ enum PromptMedia {
         images: Vec<RgbImage>,
         image_token_id: u32,
     },
-    /// MiniCPM-o 5.5 preprocessed image slices and Canvas M-RoPE token IDs.
+    /// MiniCPM-o 5.5 preprocessed image slices, decoded 16 kHz mono audio clips,
+    /// and Canvas M-RoPE token IDs.
     MiniCpmO {
         images: Vec<MiniCpmProcessedImage>,
+        audios: Vec<Vec<f32>>,
         special_ids: MiniCpmSpecialTokenIds,
     },
 }
@@ -1353,6 +1376,10 @@ struct GpuRequest {
 mod config;
 mod decode;
 mod generate;
+#[cfg(feature = "speech")]
+pub use generate::{
+    RealtimeSessionConfig, RealtimeToolCall, RealtimeUnitReply, RealtimeUnitRequest,
+};
 mod prompt;
 
 #[cfg(test)]

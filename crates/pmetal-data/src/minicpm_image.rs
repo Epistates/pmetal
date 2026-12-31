@@ -604,6 +604,105 @@ pub fn find_image_bounds(
     bounds
 }
 
+/// Compute the exact number of audio placeholder tokens emitted by
+/// `MiniCpmOAudioEncoder::encode_waveform` for a mono 16 kHz clip of
+/// `num_samples_16k` samples (with 30 s chunking matching `processing_minicpmo.py`).
+pub fn minicpm_audio_token_count(
+    num_samples_16k: usize,
+    hop_length: usize,
+    pool_step: usize,
+) -> usize {
+    if num_samples_16k == 0 || hop_length == 0 || pool_step == 0 {
+        return 0;
+    }
+    const MAX_CHUNK_SAMPLES: usize = 30 * 16_000;
+    let mut total = 0usize;
+    let mut start = 0usize;
+    while start < num_samples_16k {
+        let len = (num_samples_16k - start).min(MAX_CHUNK_SAMPLES);
+        let mel_frames = len / hop_length;
+        if mel_frames > 0 {
+            let conv2_frames = (mel_frames - 1) / 2 + 1;
+            total += conv2_frames / pool_step;
+        }
+        start += len;
+    }
+    total
+}
+
+/// Format an audio placeholder string matching `MiniCPMOProcessor.get_audio_placeholder`.
+///
+/// When `stream_input` is `true`, splits `total_tokens` into `chunk_tokens`-sized
+/// `<|audio_start|><unk>...<|audio_end|>` segments (10 tokens = 1 s at 10 Hz).
+pub fn format_minicpm_audio_placeholder(
+    total_tokens: usize,
+    stream_input: bool,
+    chunk_tokens: usize,
+    audio_start: &str,
+    audio_end: &str,
+    unk: &str,
+) -> String {
+    if total_tokens == 0 {
+        return String::new();
+    }
+    if !stream_input || chunk_tokens == 0 {
+        return format!("{audio_start}{}{audio_end}", unk.repeat(total_tokens));
+    }
+    let mut out = String::new();
+    let mut remaining = total_tokens;
+    while remaining > 0 {
+        let n = remaining.min(chunk_tokens);
+        out.push_str(audio_start);
+        for _ in 0..n {
+            out.push_str(unk);
+        }
+        out.push_str(audio_end);
+        remaining -= n;
+    }
+    out
+}
+
+/// Replace each `<audio>./</audio>` marker in a rendered prompt with the expanded
+/// MiniCPM-o audio placeholder sequence in order.
+pub fn expand_minicpm_audio_placeholders(
+    rendered_prompt: &str,
+    audio_token_counts: &[usize],
+    stream_input: bool,
+    chunk_tokens: usize,
+) -> Result<String, MediaError> {
+    const MARKER: &str = "<audio>./</audio>";
+    let mut out = String::with_capacity(rendered_prompt.len() + audio_token_counts.len() * 64);
+    let mut rest = rendered_prompt;
+    let mut idx = 0usize;
+    while let Some(pos) = rest.find(MARKER) {
+        if idx >= audio_token_counts.len() {
+            return Err(MediaError::Invalid(format!(
+                "prompt contains more audio markers than the {} provided audio clip(s)",
+                audio_token_counts.len()
+            )));
+        }
+        out.push_str(&rest[..pos]);
+        out.push_str(&format_minicpm_audio_placeholder(
+            audio_token_counts[idx],
+            stream_input,
+            chunk_tokens,
+            "<|audio_start|>",
+            "<|audio_end|>",
+            "<unk>",
+        ));
+        rest = &rest[pos + MARKER.len()..];
+        idx += 1;
+    }
+    if idx < audio_token_counts.len() {
+        return Err(MediaError::Invalid(format!(
+            "provided {} audio clip(s) but prompt only contained {idx} {MARKER} marker(s)",
+            audio_token_counts.len()
+        )));
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,5 +801,38 @@ mod tests {
         assert_eq!(get_sliced_grid(896, 896, 448, 9), Some([2, 2]));
         assert_eq!(get_sliced_grid(1344, 448, 448, 9), Some([3, 1]));
         assert_eq!(get_sliced_grid(448, 1344, 448, 9), Some([1, 3]));
+    }
+
+    #[test]
+    fn audio_token_counts_and_stream_placeholder_expansion() {
+        assert_eq!(minicpm_audio_token_count(16_000, 160, 5), 10);
+        assert_eq!(minicpm_audio_token_count(40_000, 160, 5), 25);
+        // 35 s = 30 s (300 tokens) + 5 s (50 tokens) = 350 tokens.
+        assert_eq!(minicpm_audio_token_count(35 * 16_000, 160, 5), 350);
+
+        let stream_25 = format_minicpm_audio_placeholder(
+            25,
+            true,
+            10,
+            "<|audio_start|>",
+            "<|audio_end|>",
+            "<unk>",
+        );
+        let expected_25 = format!(
+            "{}{}{}",
+            "<|audio_start|><unk><unk><unk><unk><unk><unk><unk><unk><unk><unk><|audio_end|>",
+            "<|audio_start|><unk><unk><unk><unk><unk><unk><unk><unk><unk><unk><|audio_end|>",
+            "<|audio_start|><unk><unk><unk><unk><unk><|audio_end|>",
+        );
+        assert_eq!(stream_25, expected_25);
+
+        let expanded =
+            expand_minicpm_audio_placeholders("Say <audio>./</audio> ok", &[10], true, 10)
+                .expect("expand");
+        assert!(expanded.contains(
+            "<|audio_start|><unk><unk><unk><unk><unk><unk><unk><unk><unk><unk><|audio_end|>"
+        ));
+        assert!(expand_minicpm_audio_placeholders("<audio>./</audio>", &[], true, 10).is_err());
+        assert!(expand_minicpm_audio_placeholders("plain", &[10], true, 10).is_err());
     }
 }

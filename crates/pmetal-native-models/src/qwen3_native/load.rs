@@ -5,7 +5,9 @@ use std::collections::HashMap;
 
 use crate::{InlineArray, QuantParams, QuantizedMode};
 
-use super::weights::{EmbeddingWeight, LayerWeight, LayerWeights, NativeWeights, copy_fresh_arr};
+use super::weights::{
+    EmbeddingWeight, LayerWeight, LayerWeights, NativeWeights, try_copy_fresh_arr,
+};
 use super::{Qwen3Config, validate_quantization_runtime_support};
 
 // ============================================================================
@@ -88,9 +90,19 @@ pub fn load_model(
     model_dir: &std::path::Path,
     config: &Qwen3Config,
 ) -> RuntimeResult<NativeWeights> {
-    // ── Step 1+2: Shard discovery and bulk-load ─────────────────────────────
-    let shard_paths = pmetal_runtime::native_loader::discover_safetensors_shards(model_dir)?;
-    let mut raw = pmetal_runtime::native_loader::load_shards_into_map(&shard_paths, model_dir)?;
+    // ── Step 1+2: Filtered shard discovery and sequential CPU-materialized load ──
+    let mut saw_mtp = false;
+    let mut raw = pmetal_runtime::native_loader::load_shards_filtered_into_map(model_dir, |key| {
+        let canonical = canonical_key(key);
+        if key.contains("mtp.") || canonical.contains("mtp.") {
+            saw_mtp = true;
+            return false;
+        }
+        if config.tie_word_embeddings && canonical == "lm_head.weight" {
+            return false;
+        }
+        !family::is_unused_by_text_model(&canonical)
+    })?;
 
     // How to read a module nothing overrides: MLX's block (which names the
     // mode, so mxfp4 and nvfp4 checkpoints are read as such), else the plain
@@ -113,7 +125,7 @@ pub fn load_model(
     // ── Step 3: Sanitization ────────────────────────────────────────────────
 
     // Detect whether norm shift is needed before any renaming.
-    let has_mtp = raw.keys().any(|k| k.contains("mtp."));
+    let has_mtp = saw_mtp || raw.keys().any(|k| k.contains("mtp."));
     let has_unsanitized_conv = raw
         .iter()
         .any(|(k, v)| k.contains("conv1d.weight") && v.ndim() == 3 && v.dim(2) != 1);
@@ -220,6 +232,7 @@ pub fn load_model(
     //   * `{prefix}.experts.{e}.{gate,up,down}_proj.*`: one module per expert
     //     (transformers 4, NVIDIA ModelOpt), each loaded like any projection
     //     and stacked when the layer is built.
+    let mut expert_quant_aliases: HashMap<String, String> = HashMap::new();
     if config.is_moe() {
         for li in 0..config.num_hidden_layers as usize {
             if config.is_dense_mlp_layer(li) {
@@ -254,6 +267,30 @@ pub fn load_model(
                 raw.insert(format!("{prefix}.switch_mlp.gate_proj.weight"), gate);
                 raw.insert(format!("{prefix}.switch_mlp.up_proj.weight"), up);
                 raw.insert(format!("{prefix}.switch_mlp.down_proj.weight"), down);
+
+                // Propagate sibling MLX quantization tensors (.scales / .biases)
+                // when the fused 3D expert tensors are affine-quantized.
+                for suffix in ["scales", "biases"] {
+                    let gu_side = format!("{packed_gate_up_key}.{suffix}");
+                    if let Some(side) = raw.remove(&gu_side) {
+                        let g_side = side.index((.., 0..hidden, ..));
+                        let u_side = side.index((.., hidden..(hidden * 2), ..));
+                        raw.insert(format!("{prefix}.switch_mlp.gate_proj.{suffix}"), g_side);
+                        raw.insert(format!("{prefix}.switch_mlp.up_proj.{suffix}"), u_side);
+                    }
+                    let d_side = format!("{packed_down_key}.{suffix}");
+                    if let Some(side) = raw.remove(&d_side) {
+                        raw.insert(format!("{prefix}.switch_mlp.down_proj.{suffix}"), side);
+                    }
+                }
+                expert_quant_aliases.insert(
+                    format!("{prefix}.switch_mlp.gate_proj"),
+                    packed_gate_up_key.clone(),
+                );
+                expert_quant_aliases
+                    .insert(format!("{prefix}.switch_mlp.up_proj"), packed_gate_up_key);
+                expert_quant_aliases
+                    .insert(format!("{prefix}.switch_mlp.down_proj"), packed_down_key);
             }
         }
     }
@@ -292,8 +329,26 @@ pub fn load_model(
             return Ok(None);
         }
         let has_biases = raw.contains_key(&format!("{base_key}.biases"));
-        let params =
-            quant_params_for(config, base_key, default_params).for_tensors(base_key, has_biases)?;
+        let params = if let Some(alias) = expert_quant_aliases.get(base_key) {
+            let direct = config.quantization().and_then(|qc| {
+                qc.per_tensor_overrides
+                    .get(&format!("{base_key}.weight"))
+                    .copied()
+            });
+            if direct.is_some()
+                || config
+                    .mlx_quantization
+                    .as_ref()
+                    .is_some_and(|q| q.has_override(base_key))
+            {
+                quant_params_for(config, base_key, default_params)
+            } else {
+                quant_params_for(config, alias, default_params)
+            }
+        } else {
+            quant_params_for(config, base_key, default_params)
+        }
+        .for_tensors(base_key, has_biases)?;
         validate_quantization_runtime_support(params.bits)?;
         Ok(Some(params))
     };
@@ -696,104 +751,107 @@ pub fn load_model(
     // memory and causing benchmark/process kills under pressure.
     drop(raw);
     let zero = InlineArray::scalar_with_dtype(0.0, model_dtype);
-    let cf_arr = |w: &InlineArray| -> InlineArray { copy_fresh_arr(w, &zero) };
-    let cf_lw = |w: &LayerWeight| -> LayerWeight { w.copy_fresh(&zero) };
+    let cf_arr = |w: &InlineArray| -> RuntimeResult<InlineArray> { try_copy_fresh_arr(w, &zero) };
+    let cf_lw = |w: &LayerWeight| -> RuntimeResult<LayerWeight> { w.try_copy_fresh(&zero) };
 
-    let embed_w = embed_w.copy_fresh(&zero);
-    let final_norm_w = cf_arr(&final_norm_w);
-    let lm_head_w = lm_head_w.map(|w| cf_lw(&w));
+    let embed_w = embed_w.try_copy_fresh(&zero)?;
+    let final_norm_w = cf_arr(&final_norm_w)?;
+    let lm_head_w = lm_head_w.map(|w| cf_lw(&w)).transpose()?;
 
     for lw in &mut layers {
-        lw.input_ln_w = cf_arr(&lw.input_ln_w);
-        lw.post_ln_w = cf_arr(&lw.post_ln_w);
+        lw.input_ln_w = cf_arr(&lw.input_ln_w)?;
+        lw.post_ln_w = cf_arr(&lw.post_ln_w)?;
         // Dense MLP (LayerWeight)
-        if let Some(ref w) = lw.mlp_gate_w {
-            lw.mlp_gate_w = Some(cf_lw(w));
+        if let Some(w) = lw.mlp_gate_w.take() {
+            lw.mlp_gate_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.mlp_up_w {
-            lw.mlp_up_w = Some(cf_lw(w));
+        if let Some(w) = lw.mlp_up_w.take() {
+            lw.mlp_up_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.mlp_down_w {
-            lw.mlp_down_w = Some(cf_lw(w));
+        if let Some(w) = lw.mlp_down_w.take() {
+            lw.mlp_down_w = Some(cf_lw(&w)?);
         }
         // MoE — the router, the stacked experts and the shared expert's gate
         // are all LayerWeights
-        if let Some(ref w) = lw.moe_router_w {
-            lw.moe_router_w = Some(cf_lw(w));
+        if let Some(w) = lw.moe_router_w.take() {
+            lw.moe_router_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.moe_gate_w {
-            lw.moe_gate_w = Some(cf_lw(w));
+        if let Some(w) = lw.moe_gate_w.take() {
+            lw.moe_gate_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.moe_up_w {
-            lw.moe_up_w = Some(cf_lw(w));
+        if let Some(w) = lw.moe_up_w.take() {
+            lw.moe_up_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.moe_down_w {
-            lw.moe_down_w = Some(cf_lw(w));
+        if let Some(w) = lw.moe_down_w.take() {
+            lw.moe_down_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.shared_gate_w {
-            lw.shared_gate_w = Some(cf_lw(w));
+        if let Some(w) = lw.shared_gate_w.take() {
+            lw.shared_gate_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.shared_up_w {
-            lw.shared_up_w = Some(cf_lw(w));
+        if let Some(w) = lw.shared_up_w.take() {
+            lw.shared_up_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.shared_down_w {
-            lw.shared_down_w = Some(cf_lw(w));
+        if let Some(w) = lw.shared_down_w.take() {
+            lw.shared_down_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.shared_expert_gate_w {
-            lw.shared_expert_gate_w = Some(cf_lw(w));
+        if let Some(w) = lw.shared_expert_gate_w.take() {
+            lw.shared_expert_gate_w = Some(cf_lw(&w)?);
         }
         // Attention projections (LayerWeight); norms are InlineArray
-        if let Some(ref w) = lw.attn_q_w {
-            lw.attn_q_w = Some(cf_lw(w));
+        if let Some(w) = lw.attn_q_w.take() {
+            lw.attn_q_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.attn_k_w {
-            lw.attn_k_w = Some(cf_lw(w));
+        if let Some(w) = lw.attn_k_w.take() {
+            lw.attn_k_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.attn_v_w {
-            lw.attn_v_w = Some(cf_lw(w));
+        if let Some(w) = lw.attn_v_w.take() {
+            lw.attn_v_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.attn_o_w {
-            lw.attn_o_w = Some(cf_lw(w));
+        if let Some(w) = lw.attn_o_w.take() {
+            lw.attn_o_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.attn_q_norm_w {
-            lw.attn_q_norm_w = Some(cf_arr(w));
+        if let Some(w) = lw.attn_q_norm_w.take() {
+            lw.attn_q_norm_w = Some(cf_arr(&w)?);
         }
-        if let Some(ref w) = lw.attn_k_norm_w {
-            lw.attn_k_norm_w = Some(cf_arr(w));
+        if let Some(w) = lw.attn_k_norm_w.take() {
+            lw.attn_k_norm_w = Some(cf_arr(&w)?);
         }
         // GDN projections (LayerWeight); small tensors are InlineArray
-        if let Some(ref w) = lw.gdn_qkv_w {
-            lw.gdn_qkv_w = Some(cf_lw(w));
+        if let Some(w) = lw.gdn_qkv_w.take() {
+            lw.gdn_qkv_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.gdn_z_w {
-            lw.gdn_z_w = Some(cf_lw(w));
+        if let Some(w) = lw.gdn_z_w.take() {
+            lw.gdn_z_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.gdn_b_w {
-            lw.gdn_b_w = Some(cf_lw(w));
+        if let Some(w) = lw.gdn_b_w.take() {
+            lw.gdn_b_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.gdn_a_w {
-            lw.gdn_a_w = Some(cf_lw(w));
+        if let Some(w) = lw.gdn_a_w.take() {
+            lw.gdn_a_w = Some(cf_lw(&w)?);
         }
-        if let Some(ref w) = lw.gdn_conv_w {
-            lw.gdn_conv_w = Some(cf_arr(w));
+        if let Some(w) = lw.gdn_conv_w.take() {
+            lw.gdn_conv_w = Some(cf_arr(&w)?);
         }
-        if let Some(ref w) = lw.gdn_q_nw {
-            lw.gdn_q_nw = Some(cf_arr(w));
+        if let Some(w) = lw.gdn_q_nw.take() {
+            lw.gdn_q_nw = Some(cf_arr(&w)?);
         }
-        if let Some(ref w) = lw.gdn_k_nw {
-            lw.gdn_k_nw = Some(cf_arr(w));
+        if let Some(w) = lw.gdn_k_nw.take() {
+            lw.gdn_k_nw = Some(cf_arr(&w)?);
         }
-        if let Some(ref w) = lw.gdn_a_log {
-            lw.gdn_a_log = Some(cf_arr(w));
+        if let Some(w) = lw.gdn_a_log.take() {
+            lw.gdn_a_log = Some(cf_arr(&w)?);
         }
-        if let Some(ref w) = lw.gdn_dt_bias {
-            lw.gdn_dt_bias = Some(cf_arr(w));
+        if let Some(w) = lw.gdn_dt_bias.take() {
+            lw.gdn_dt_bias = Some(cf_arr(&w)?);
         }
-        if let Some(ref w) = lw.gdn_norm_w {
-            lw.gdn_norm_w = Some(cf_arr(w));
+        if let Some(w) = lw.gdn_norm_w.take() {
+            lw.gdn_norm_w = Some(cf_arr(&w)?);
         }
-        if let Some(ref w) = lw.gdn_out_w {
-            lw.gdn_out_w = Some(cf_lw(w));
+        if let Some(w) = lw.gdn_out_w.take() {
+            lw.gdn_out_w = Some(cf_lw(&w)?);
+        }
+        if lw.is_moe_layer {
+            pmetal_runtime::inline_array::clear_cache();
         }
     }
 
@@ -1254,5 +1312,146 @@ mod tests {
                 "got {got}, expected {expected}"
             );
         }
+    }
+
+    #[test]
+    fn load_model_splits_quantized_fused_3d_llm_experts_and_runs_forward() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hidden = 64i32;
+        let moe_inter = 64i32;
+        let vocab = 64i32;
+        let heads = 4i32;
+        let kv_heads = 2i32;
+        let head_dim = 16i32;
+        let n_experts = 2i32;
+        let dtype = Dtype::Bfloat16.as_i32();
+
+        let make = |seed: usize, shape: &[i32]| -> InlineArray {
+            let n: usize = shape.iter().map(|&d| d as usize).product();
+            let vals: Vec<f32> = (0..n)
+                .map(|i| (((i * 31 + seed * 13) % 89) as f32 - 44.0) * 0.005)
+                .collect();
+            InlineArray::from_f32_slice(&vals, shape).as_dtype(dtype)
+        };
+        let ones = |len: i32| -> InlineArray {
+            InlineArray::from_f32_slice(&vec![1.0f32; len as usize], &[len]).as_dtype(dtype)
+        };
+
+        let (gu_w, gu_s, gu_b) =
+            make(10, &[n_experts, moe_inter * 2, hidden]).quantize_weights(64, 4);
+        let (dn_w, dn_s, dn_b) = make(11, &[n_experts, hidden, moe_inter]).quantize_weights(64, 4);
+        let entries: Vec<(&str, InlineArray)> = vec![
+            ("llm.model.embed_tokens.weight", make(1, &[vocab, hidden])),
+            ("llm.model.norm.weight", ones(hidden)),
+            ("llm.lm_head.weight", make(2, &[vocab, hidden])),
+            ("llm.model.layers.0.input_layernorm.weight", ones(hidden)),
+            (
+                "llm.model.layers.0.post_attention_layernorm.weight",
+                ones(hidden),
+            ),
+            (
+                "llm.model.layers.0.self_attn.q_proj.weight",
+                make(3, &[heads * head_dim * 2, hidden]),
+            ),
+            (
+                "llm.model.layers.0.self_attn.k_proj.weight",
+                make(4, &[kv_heads * head_dim, hidden]),
+            ),
+            (
+                "llm.model.layers.0.self_attn.v_proj.weight",
+                make(5, &[kv_heads * head_dim, hidden]),
+            ),
+            (
+                "llm.model.layers.0.self_attn.o_proj.weight",
+                make(6, &[hidden, heads * head_dim]),
+            ),
+            ("llm.model.layers.0.self_attn.q_norm.weight", ones(head_dim)),
+            ("llm.model.layers.0.self_attn.k_norm.weight", ones(head_dim)),
+            (
+                "llm.model.layers.0.mlp.gate.weight",
+                make(7, &[n_experts, hidden]),
+            ),
+            (
+                "llm.model.layers.0.mlp.shared_expert_gate.weight",
+                make(8, &[1, hidden]),
+            ),
+            (
+                "llm.model.layers.0.mlp.shared_expert.gate_proj.weight",
+                make(9, &[moe_inter, hidden]),
+            ),
+            (
+                "llm.model.layers.0.mlp.shared_expert.up_proj.weight",
+                make(12, &[moe_inter, hidden]),
+            ),
+            (
+                "llm.model.layers.0.mlp.shared_expert.down_proj.weight",
+                make(13, &[hidden, moe_inter]),
+            ),
+            ("llm.model.layers.0.mlp.experts.gate_up_proj", gu_w),
+            ("llm.model.layers.0.mlp.experts.gate_up_proj.scales", gu_s),
+            ("llm.model.layers.0.mlp.experts.gate_up_proj.biases", gu_b),
+            ("llm.model.layers.0.mlp.experts.down_proj", dn_w),
+            ("llm.model.layers.0.mlp.experts.down_proj.scales", dn_s),
+            ("llm.model.layers.0.mlp.experts.down_proj.biases", dn_b),
+        ];
+        for (_, arr) in &entries {
+            arr.eval();
+        }
+        let refs: Vec<(&str, &InlineArray)> = entries.iter().map(|(k, v)| (*k, v)).collect();
+        let shard_path = dir.path().join("model.safetensors");
+        InlineArray::save_safetensors(shard_path.to_str().unwrap(), &refs)
+            .expect("save synthetic safetensors");
+
+        let config_json = r#"{
+            "model_type": "qwen3_5_moe",
+            "quantization": {
+                "bits": 4,
+                "group_size": 64,
+                "llm.model.layers.0.mlp.experts.gate_up_proj": {"bits": 4, "group_size": 64},
+                "llm.model.layers.0.mlp.experts.down_proj": {"bits": 4, "group_size": 64}
+            },
+            "text_config": {
+                "model_type": "qwen3_5_moe_text",
+                "hidden_size": 64,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 16,
+                "moe_intermediate_size": 64,
+                "shared_expert_intermediate_size": 64,
+                "num_experts": 2,
+                "num_experts_per_tok": 1,
+                "full_attention_interval": 1,
+                "layer_types": ["full_attention"],
+                "tie_word_embeddings": false
+            }
+        }"#;
+        std::fs::write(dir.path().join("config.json"), config_json).expect("write config.json");
+
+        let cfg = crate::qwen3_native::load_config(dir.path()).expect("parse config");
+        let weights = load_model(dir.path(), &cfg).expect("load quantized fused 3D experts");
+        assert!(matches!(
+            weights.layers[0].moe_gate_w,
+            Some(LayerWeight::Quantized { .. })
+        ));
+        assert!(matches!(
+            weights.layers[0].moe_up_w,
+            Some(LayerWeight::Quantized { .. })
+        ));
+        assert!(matches!(
+            weights.layers[0].moe_down_w,
+            Some(LayerWeight::Quantized { .. })
+        ));
+
+        let mut cache = crate::qwen3_native::NativeCache::new_empty(&weights);
+        let input = InlineArray::from_i32_slice_shaped(&[1, 2, 3], &[1, 3]);
+        let logits = crate::qwen3_native::forward_step(&weights, &input, &mut cache)
+            .as_dtype(Dtype::Float32.as_i32());
+        logits.eval();
+        let mut logits = logits;
+        let vals = logits
+            .to_f32_vec((3 * vocab) as usize)
+            .expect("read logits");
+        assert!(vals.iter().all(|v| v.is_finite()), "non-finite logits");
     }
 }

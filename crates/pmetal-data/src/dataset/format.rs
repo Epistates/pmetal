@@ -682,6 +682,7 @@ fn content_part_with_media(item: &Value) -> Option<(ContentPart, Option<PathBuf>
             Some((ContentPart::Image, extract_image_path(item)))
         }
         Some("video" | "video_url" | "input_video") => Some((ContentPart::Video, None)),
+        Some("audio" | "audio_url" | "input_audio") => Some((ContentPart::Audio, None)),
         _ => item
             .get("text")
             .and_then(Value::as_str)

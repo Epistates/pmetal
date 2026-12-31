@@ -247,6 +247,95 @@ impl NativeCache {
         }
         bridge::eval_and_detach_many(&mut to_eval);
     }
+
+    /// Perform sliding-window KV surgery across all plain-dense attention KV
+    /// layers, preserving `[0..sink_tokens]` and `[offset - keep_recent..offset]`
+    /// while leaving `gdn_caches` and `rope_offset` untouched.
+    ///
+    /// Returns the number of tokens evicted from each compacted layer (`0` when
+    /// no layer exceeded `sink_tokens + keep_recent`).
+    pub fn trim_sliding_window(&mut self, sink_tokens: usize, keep_recent: usize) -> usize {
+        let target_keep = sink_tokens.saturating_add(keep_recent);
+        let mut max_dropped = 0usize;
+        let mut changed: Vec<usize> = Vec::new();
+        for (idx, kv) in self.kv_caches.iter_mut().enumerate() {
+            if kv.turboquant.is_some()
+                || kv.quant_config.is_some()
+                || kv.quantized_keys.is_some()
+                || kv.quantized_values.is_some()
+            {
+                continue;
+            }
+            let held = kv.offset.max(0) as usize;
+            if held <= target_keep {
+                continue;
+            }
+            let dropped = held - target_keep;
+            max_dropped = max_dropped.max(dropped);
+            if target_keep == 0 {
+                kv.keys = None;
+                kv.values = None;
+                kv.offset = 0;
+                continue;
+            }
+            let compact = |buf: InlineArray| -> InlineArray {
+                let b = buf.dim(0);
+                let h = buf.dim(1);
+                let old_cap = buf.dim(2) as usize;
+                let d = buf.dim(3);
+                let dt = buf.dtype_raw();
+                let mut parts: Vec<InlineArray> = Vec::with_capacity(3);
+                if sink_tokens > 0 {
+                    parts.push(buf.slice(&[0, 0, 0, 0], &[b, h, sink_tokens as i32, d]));
+                }
+                if keep_recent > 0 {
+                    let tail_start = (held - keep_recent) as i32;
+                    parts.push(buf.slice(&[0, 0, tail_start, 0], &[b, h, held as i32, d]));
+                }
+                let new_cap = target_keep
+                    .div_ceil(CHUNK_TOKENS as usize)
+                    .max(1)
+                    .saturating_mul(CHUNK_TOKENS as usize)
+                    .min(old_cap.max(target_keep));
+                if new_cap > target_keep {
+                    parts.push(InlineArray::zeros(
+                        &[b, h, (new_cap - target_keep) as i32, d],
+                        dt,
+                    ));
+                }
+                let refs: Vec<&InlineArray> = parts.iter().collect();
+                if refs.len() == 1 {
+                    parts.remove(0)
+                } else {
+                    pmetal_runtime::compat::ops::concatenate_axis(&refs, 2)
+                }
+            };
+            if let Some(k) = kv.keys.take() {
+                kv.keys = Some(compact(k));
+            }
+            if let Some(v) = kv.values.take() {
+                kv.values = Some(compact(v));
+            }
+            kv.offset = target_keep as i32;
+            changed.push(idx);
+        }
+        if !changed.is_empty() {
+            let mut to_eval: Vec<&mut InlineArray> = Vec::new();
+            for (idx, kv) in self.kv_caches.iter_mut().enumerate() {
+                if !changed.contains(&idx) {
+                    continue;
+                }
+                if let Some(ref mut k) = kv.keys {
+                    to_eval.push(k);
+                }
+                if let Some(ref mut v) = kv.values {
+                    to_eval.push(v);
+                }
+            }
+            bridge::eval_and_detach_many(&mut to_eval);
+        }
+        max_dropped
+    }
 }
 
 impl std::fmt::Debug for NativeCache {
@@ -297,5 +386,53 @@ mod tests {
         assert_eq!(s256.values().dim(), 256);
         assert_eq!(s_asym.keys().dim(), 128);
         assert_eq!(s_asym.values().dim(), 256);
+    }
+
+    #[test]
+    fn native_cache_trim_sliding_window_preserves_sink_tail_and_rope_offset() {
+        let mut vals = Vec::with_capacity(20);
+        for i in 0..10 {
+            vals.push(i as f32);
+            vals.push(i as f32 + 100.0);
+        }
+        let k = InlineArray::from_f32_slice(&vals, &[1, 1, 10, 2]);
+        let v = InlineArray::from_f32_slice(
+            &vals.iter().map(|x| -x).collect::<Vec<_>>(),
+            &[1, 1, 10, 2],
+        );
+        let mut cache = NativeCache {
+            gdn_caches: vec![GdnCache {
+                conv_state: None,
+                ssm_state: None,
+            }],
+            kv_caches: vec![KvLayerCache {
+                keys: Some(k),
+                values: Some(v),
+                offset: 10,
+                turboquant: None,
+                quantized_keys: None,
+                quantized_values: None,
+                quantized_keys_hi: None,
+                quantized_values_hi: None,
+                quant_config: None,
+                qjl_signs: None,
+                qjl_residual_norms: None,
+            }],
+            rope_offset: 10,
+            turboquant_state: None,
+        };
+
+        let dropped = cache.trim_sliding_window(2, 3);
+        assert_eq!(dropped, 5);
+        assert_eq!(cache.rope_offset, 10);
+        assert_eq!(cache.kv_caches[0].offset, 5);
+        let retained_k = cache.kv_caches[0].keys.as_ref().expect("keys");
+        retained_k.eval();
+        let got = retained_k.as_slice::<f32>();
+        let want = [0.0f32, 1.0, 7.0, 8.0, 9.0];
+        for (slot, &tok) in want.iter().enumerate() {
+            assert_eq!(got[slot * 2], tok);
+            assert_eq!(got[slot * 2 + 1], tok + 100.0);
+        }
     }
 }

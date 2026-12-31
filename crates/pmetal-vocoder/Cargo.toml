@@ -24,6 +24,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 safetensors = { workspace = true }
+sha2 = { workspace = true }
 half = { workspace = true }
 objc2-audio-toolbox = { workspace = true }
 objc2-core-audio-types = { workspace = true }

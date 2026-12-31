@@ -342,6 +342,8 @@ pub struct MiniCpmOTtsSampling {
     pub min_new_tokens: usize,
     /// Maximum generated speech tokens.
     pub max_new_tokens: usize,
+    /// Optional RNG seed for reproducible stochastic sampling.
+    pub seed: Option<u64>,
 }
 
 impl Default for MiniCpmOTtsSampling {
@@ -353,7 +355,39 @@ impl Default for MiniCpmOTtsSampling {
             repetition_penalty: 1.05,
             min_new_tokens: 0,
             max_new_tokens: 512,
+            seed: None,
         }
+    }
+}
+
+/// Lightweight stateful SplitMix64 PRNG for speech token sampling.
+#[derive(Debug, Clone)]
+pub(crate) struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    pub(crate) fn from_seed(seed: Option<u64>) -> Self {
+        let state = seed.unwrap_or_else(|| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0x517c_c1b7_2722_0a95, |d| d.as_nanos() as u64);
+            let ptr = &now as *const u64 as u64;
+            now ^ ptr.rotate_left(17)
+        });
+        Self { state }
+    }
+
+    pub(crate) fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    pub(crate) fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) / ((1u64 << 24) as f32)
     }
 }
 
@@ -555,6 +589,24 @@ impl WhisperAudioLayer {
     }
 
     fn forward(&self, x: &Array, mask: Option<&Array>) -> Array {
+        self.forward_inner(x, mask, None)
+    }
+
+    fn forward_cached(
+        &self,
+        x: &Array,
+        mask: Option<&Array>,
+        kv_slot: &mut Option<(Array, Array)>,
+    ) -> Array {
+        self.forward_inner(x, mask, Some(kv_slot))
+    }
+
+    fn forward_inner(
+        &self,
+        x: &Array,
+        mask: Option<&Array>,
+        kv_slot: Option<&mut Option<(Array, Array)>>,
+    ) -> Array {
         let b = x.dim(0);
         let s = x.dim(1);
         let h = self.self_attn_layer_norm.forward(x);
@@ -563,16 +615,23 @@ impl WhisperAudioLayer {
             .forward(&h)
             .reshape(&[b, s, self.num_heads, self.head_dim])
             .transpose_axes(&[0, 2, 1, 3]);
-        let k = self
+        let mut k = self
             .k_proj
             .forward(&h)
             .reshape(&[b, s, self.num_heads, self.head_dim])
             .transpose_axes(&[0, 2, 1, 3]);
-        let v = self
+        let mut v = self
             .v_proj
             .forward(&h)
             .reshape(&[b, s, self.num_heads, self.head_dim])
             .transpose_axes(&[0, 2, 1, 3]);
+        if let Some(slot) = kv_slot {
+            if let Some((pk, pv)) = slot.take() {
+                k = ops::concatenate_axis(&[&pk, &k], 2);
+                v = ops::concatenate_axis(&[&pv, &v], 2);
+            }
+            *slot = Some((k.clone(), v.clone()));
+        }
         let attn = q
             .sdpa_with_mask(&k, &v, self.scale, mask)
             .transpose_axes(&[0, 2, 1, 3])
@@ -581,6 +640,206 @@ impl WhisperAudioLayer {
         let f = self.final_layer_norm.forward(&x);
         let f = self.fc2.forward(&gelu_erf(&self.fc1.forward(&f)));
         x.add(&f)
+    }
+}
+
+/// Per-layer KV cache for streaming [`MiniCpmOAudioEncoder`] inference.
+#[derive(Debug, Clone)]
+pub struct MiniCpmOAudioStreamCache {
+    /// Cached `(k, v)` tensors `[B, H, T_past, D]` per Whisper encoder layer.
+    pub layers: Vec<Option<(Array, Array)>>,
+    /// Accumulated sequence length at the 50 Hz encoder frame rate.
+    pub seq_len: usize,
+}
+
+impl MiniCpmOAudioStreamCache {
+    /// Allocate an empty streaming cache for `num_layers` Whisper layers.
+    pub fn new(num_layers: usize) -> Self {
+        Self {
+            layers: vec![None; num_layers],
+            seq_len: 0,
+        }
+    }
+
+    /// Clear cached keys, values, and sequence offset.
+    pub fn reset(&mut self) {
+        for slot in &mut self.layers {
+            *slot = None;
+        }
+        self.seq_len = 0;
+    }
+}
+
+/// Options matching `MiniCPMWhisperEncoder.forward` streaming extra-context controls.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StreamingAudioEncodeOptions {
+    /// Whether input mel includes extra boundary frames for CNN continuity.
+    pub use_extra_context: bool,
+    /// Leading extra mel frames to strip (`ceil(prefix / 2)` after conv2).
+    pub prefix_extra_frames: usize,
+    /// Trailing extra mel frames to strip (`ceil(suffix / 2)` after conv2).
+    pub suffix_extra_frames: usize,
+    /// Optional minimum mel length padded before CNN conv1/conv2.
+    pub cnn_min_length: Option<usize>,
+}
+
+/// Exact-equivalence streaming mel extractor porting `StreamingMelProcessorExact`
+/// from `processing_minicpmo.py`.
+#[derive(Debug)]
+pub struct StreamingMelProcessor {
+    log_mel: LogMel,
+    sample_rate: usize,
+    n_fft: usize,
+    hop_length: usize,
+    /// Step size in mel frames (`chunk_ms / 10`).
+    pub chunk_frames: usize,
+    /// First chunk size in samples, hop-aligned.
+    pub first_chunk_samples: usize,
+    /// Steady-state chunk size in samples.
+    pub chunk_samples: usize,
+    /// Boundary redundancy in mel frames on each side.
+    pub cnn_redundancy_frames: usize,
+    /// Optional sliding window trigger threshold in seconds.
+    pub slide_trigger_seconds: Option<f32>,
+    /// Optional sliding window drop stride in seconds.
+    pub slide_stride_seconds: f32,
+    buffer: Vec<f32>,
+    last_emitted_t: usize,
+    base_t: usize,
+    is_first: bool,
+}
+
+impl StreamingMelProcessor {
+    /// Create a processor matching MiniCPM-o's defaults (`chunk_ms=1000`, `first_chunk_ms=1035`).
+    pub fn new(
+        num_mel_bins: usize,
+        chunk_ms: usize,
+        first_chunk_ms: Option<usize>,
+        cnn_redundancy_ms: usize,
+        slide_trigger_seconds: Option<f32>,
+        slide_stride_seconds: f32,
+    ) -> Result<Self> {
+        let log_mel = LogMel::new(num_mel_bins as i32)?;
+        let sample_rate = 16_000usize;
+        let hop_length = 160usize;
+        let chunk_samples = (chunk_ms * sample_rate) / 1000;
+        let raw_first = (first_chunk_ms.unwrap_or(chunk_ms) * sample_rate) / 1000;
+        let first_chunk_samples = ((raw_first / hop_length) * hop_length).max(hop_length);
+        Ok(Self {
+            log_mel,
+            sample_rate,
+            n_fft: 400,
+            hop_length,
+            chunk_frames: chunk_samples / hop_length,
+            first_chunk_samples,
+            chunk_samples,
+            cnn_redundancy_frames: ((cnn_redundancy_ms * sample_rate) / 1000) / hop_length,
+            slide_trigger_seconds,
+            slide_stride_seconds,
+            buffer: Vec::new(),
+            last_emitted_t: 0,
+            base_t: 0,
+            is_first: true,
+        })
+    }
+
+    /// Reset buffered audio and frame counters.
+    pub fn reset(&mut self) {
+        self.buffer.clear();
+        self.last_emitted_t = 0;
+        self.base_t = 0;
+        self.is_first = true;
+    }
+
+    /// Expected sample count for the next chunk.
+    pub fn next_chunk_size(&self) -> usize {
+        if self.is_first {
+            self.first_chunk_samples
+        } else {
+            self.chunk_samples
+        }
+    }
+
+    fn extract_full(&self) -> Result<Array> {
+        if self.buffer.len() < self.n_fft {
+            return Err(SpeechError::Config(format!(
+                "streaming audio buffer ({}) shorter than n_fft ({})",
+                self.buffer.len(),
+                self.n_fft
+            )));
+        }
+        // Reference policy: fixed -10 dB floor under 5 s; dynamic max - 8 dB at >= 5 s.
+        let floor = (self.buffer.len() < 5 * self.sample_rate).then_some(-10.0f32);
+        let wav = Array::from_f32_slice(&self.buffer, &[self.buffer.len() as i32]);
+        self.log_mel.features_with_floor(&wav, floor)
+    }
+
+    fn maybe_slide(&mut self) {
+        let Some(trigger_s) = self.slide_trigger_seconds else {
+            return;
+        };
+        let trigger_samples = (trigger_s * self.sample_rate as f32) as usize;
+        if self.buffer.len() < trigger_samples {
+            return;
+        }
+        let mut drop = (self.slide_stride_seconds * self.sample_rate as f32) as usize;
+        let min_keep = self.sample_rate.min(self.buffer.len().saturating_sub(drop));
+        let max_drop = self.buffer.len().saturating_sub(min_keep);
+        drop = (drop.min(max_drop) / self.hop_length) * self.hop_length;
+        if drop > 0 {
+            self.buffer.drain(..drop);
+            self.base_t += drop / self.hop_length;
+        }
+    }
+
+    /// Append a chunk of mono 16 kHz PCM samples and emit `[1, n_mels, emitted_frames]`
+    /// once enough stable context has accumulated (or on `is_last_chunk`).
+    pub fn process(&mut self, chunk: &[f32], is_last_chunk: bool) -> Result<Option<Array>> {
+        self.buffer.extend_from_slice(chunk);
+        self.maybe_slide();
+        self.is_first = false;
+        if self.buffer.len() < self.n_fft {
+            return Ok(None);
+        }
+        let mel_full = self.extract_full()?;
+        let t_full = mel_full.dim(1) as usize;
+        let stable_t = LogMel::final_frames(self.buffer.len()).min(t_full);
+        let stable_g = self.base_t + stable_t;
+        let core_start_g = self.last_emitted_t;
+        let core_end_g = core_start_g + self.chunk_frames;
+        let req_g = core_end_g + self.cnn_redundancy_frames;
+        if stable_g < req_g && !is_last_chunk {
+            return Ok(None);
+        }
+        let emit_start_g = core_start_g.saturating_sub(self.cnn_redundancy_frames);
+        let emit_end_g = core_end_g + self.cnn_redundancy_frames;
+        let emit_start = emit_start_g.saturating_sub(self.base_t).min(t_full);
+        let emit_end = emit_end_g
+            .saturating_sub(self.base_t)
+            .clamp(emit_start, t_full);
+        self.last_emitted_t = core_end_g;
+        if emit_end <= emit_start {
+            return Ok(None);
+        }
+        let slice = ops::slice_axis(&mel_full, 1, emit_start as i32, emit_end as i32);
+        Ok(Some(slice.reshape(&[1, slice.dim(0), slice.dim(1)])))
+    }
+
+    /// Flush all remaining unemitted mel frames at stream end.
+    pub fn flush(&mut self) -> Result<Option<Array>> {
+        if self.buffer.len() < self.n_fft {
+            return Ok(None);
+        }
+        let mel_full = self.extract_full()?;
+        let t_local = mel_full.dim(1) as usize;
+        let t_global = self.base_t + t_local;
+        if self.last_emitted_t >= t_global {
+            return Ok(None);
+        }
+        let start_l = self.last_emitted_t.saturating_sub(self.base_t).min(t_local);
+        self.last_emitted_t = t_global;
+        let slice = ops::slice_axis(&mel_full, 1, start_l as i32, t_local as i32);
+        Ok(Some(slice.reshape(&[1, slice.dim(0), slice.dim(1)])))
     }
 }
 
@@ -742,11 +1001,109 @@ impl MiniCpmOAudioEncoder {
         Ok(pooled)
     }
 
-    /// Encode a mono 16 kHz waveform `[samples]` into `[1, num_audio_tokens, llm_hidden_size]`.
+    /// Encode a mel chunk incrementally using a persistent [`MiniCpmOAudioStreamCache`].
+    pub fn encode_mel_streaming(
+        &self,
+        mel: &Array,
+        cache: &mut MiniCpmOAudioStreamCache,
+        opts: StreamingAudioEncodeOptions,
+    ) -> Result<Array> {
+        if mel.ndim() != 3 || mel.dim(0) != 1 {
+            return Err(SpeechError::Config(format!(
+                "streaming audio encoder expects [1, n_mels, frames], got {:?}",
+                mel.shape()
+            )));
+        }
+        let orig_len = mel.dim(2) as usize;
+        let mut x = cast_dtype(&mel.transpose_axes(&[0, 2, 1]), self.dtype);
+        let padded_for_cnn = if let Some(min_len) = opts.cnn_min_length
+            && orig_len < min_len
+        {
+            x = ops::pad(
+                &x,
+                &[(0, 0), (0, (min_len - orig_len) as i32), (0, 0)],
+                None,
+                None,
+            );
+            true
+        } else {
+            false
+        };
+        x = gelu_erf(&ops::conv1d(&x, &self.conv1_weight, 1, 1, 1, 1).add(&self.conv1_bias));
+        x = gelu_erf(&ops::conv1d(&x, &self.conv2_weight, 2, 1, 1, 1).add(&self.conv2_bias));
+        if padded_for_cnn {
+            let valid = orig_len.div_ceil(2) as i32;
+            x = ops::slice_axis(&x, 1, 0, valid);
+        }
+        if opts.use_extra_context {
+            let prefix_rm = opts.prefix_extra_frames.div_ceil(2) as i32;
+            let suffix_rm = opts.suffix_extra_frames.div_ceil(2) as i32;
+            let cur_len = x.dim(1);
+            let end = if suffix_rm > 0 && suffix_rm < cur_len - prefix_rm {
+                cur_len - suffix_rm
+            } else {
+                cur_len
+            };
+            if prefix_rm > 0 && prefix_rm < end {
+                x = ops::slice_axis(&x, 1, prefix_rm, end);
+            } else if end < cur_len {
+                x = ops::slice_axis(&x, 1, 0, end);
+            }
+        }
+
+        let cur_seq = x.dim(1) as usize;
+        let max_pos = self.embed_positions.dim(0) as usize;
+        if cache.seq_len + cur_seq >= max_pos {
+            cache.reset();
+        }
+        let past_len = cache.seq_len;
+        let pos = ops::slice_axis(
+            &self.embed_positions,
+            0,
+            past_len as i32,
+            (past_len + cur_seq) as i32,
+        );
+        x = x.add(&pos);
+
+        if cache.layers.len() != self.layers.len() {
+            cache.layers = vec![None; self.layers.len()];
+        }
+        for (layer, slot) in self.layers.iter().zip(cache.layers.iter_mut()) {
+            x = layer.forward_cached(&x, None, slot);
+        }
+        cache.seq_len += cur_seq;
+        x = self.layer_norm.forward(&x);
+        x = nn::relu(&self.proj_linear1.forward(&x));
+        x = self.proj_linear2.forward(&x);
+        let pooled = avg_pool_1d_time(&x, self.config.audio_pool_step);
+        pooled.eval();
+        Ok(pooled)
+    }
+
+    /// Encode a mono 16 kHz waveform `[samples]` into `[1, num_audio_tokens, llm_hidden_size]`,
+    /// splitting clips longer than 30 s into 30 s chunks to stay within Whisper's 1500 positions.
     pub fn encode_waveform(&self, waveform_16k: &Array) -> Result<Array> {
-        let mel = self.log_mel.features(waveform_16k)?;
-        let batched = mel.reshape(&[1, mel.dim(0), mel.dim(1)]);
-        self.encode_mel(&batched)
+        const MAX_CHUNK_SAMPLES: usize = 30 * 16_000;
+        let total = waveform_16k.dim(0) as usize;
+        if total <= MAX_CHUNK_SAMPLES {
+            let mel = self.log_mel.features(waveform_16k)?;
+            let batched = mel.reshape(&[1, mel.dim(0), mel.dim(1)]);
+            return self.encode_mel(&batched);
+        }
+        let mut chunks = Vec::new();
+        let mut start = 0usize;
+        while start < total {
+            let end = (start + MAX_CHUNK_SAMPLES).min(total);
+            let wav_chunk = ops::slice_axis(waveform_16k, 0, start as i32, end as i32);
+            let mel = self.log_mel.features(&wav_chunk)?;
+            let batched = mel.reshape(&[1, mel.dim(0), mel.dim(1)]);
+            chunks.push(self.encode_mel(&batched)?);
+            start = end;
+        }
+        let refs: Vec<&Array> = chunks.iter().collect();
+        let out = ops::concatenate_axis(&refs, 1);
+        out.eval();
+        Ok(out)
     }
 }
 
@@ -762,9 +1119,9 @@ struct TtsLlamaLayer {
     v_proj: nn::Linear,
     o_proj: nn::Linear,
     post_attention_layernorm: nn::RmsNorm,
-    gate_proj: nn::Linear,
-    up_proj: nn::Linear,
-    down_proj: nn::Linear,
+    gate_w: pmetal_runtime::native_weight::LayerWeight,
+    up_w: pmetal_runtime::native_weight::LayerWeight,
+    down_w: pmetal_runtime::native_weight::LayerWeight,
     num_heads: i32,
     num_kv_heads: i32,
     head_dim: i32,
@@ -774,6 +1131,7 @@ struct TtsLlamaLayer {
 
 impl TtsLlamaLayer {
     fn new(cfg: &MiniCpmOTtsConfig, dtype: Dtype) -> Result<Self> {
+        use pmetal_runtime::native_weight::LayerWeight;
         let h = cfg.hidden_size as i32;
         let inter = cfg.intermediate_size as i32;
         let head_dim = (cfg.hidden_size / cfg.num_attention_heads) as i32;
@@ -786,9 +1144,9 @@ impl TtsLlamaLayer {
             v_proj: nn::Linear::from_weight(z(kv_dim, h), None),
             o_proj: nn::Linear::from_weight(z(h, h), None),
             post_attention_layernorm: nn::RmsNormBuilder::new(h).eps(cfg.rms_norm_eps).build()?,
-            gate_proj: nn::Linear::from_weight(z(inter, h), None),
-            up_proj: nn::Linear::from_weight(z(inter, h), None),
-            down_proj: nn::Linear::from_weight(z(h, inter), None),
+            gate_w: LayerWeight::Dense(z(h, inter)),
+            up_w: LayerWeight::Dense(z(h, inter)),
+            down_w: LayerWeight::Dense(z(inter, h)),
             num_heads: cfg.num_attention_heads as i32,
             num_kv_heads: cfg.num_key_value_heads as i32,
             head_dim,
@@ -803,6 +1161,7 @@ impl TtsLlamaLayer {
         cfg: &MiniCpmOTtsConfig,
         dtype: Dtype,
     ) -> Result<Self> {
+        use pmetal_runtime::native_weight::LayerWeight;
         let head_dim = (cfg.hidden_size / cfg.num_attention_heads) as i32;
         let load_rms = |w: &mut HashMap<String, Array>, key: &str| -> Result<nn::RmsNorm> {
             let arr = take_tensor(w, key, dtype)?;
@@ -811,6 +1170,11 @@ impl TtsLlamaLayer {
                 .build()?;
             n.weight = Param::new(arr);
             Ok(n)
+        };
+        let load_dense_t = |w: &mut HashMap<String, Array>, key: &str| -> Result<LayerWeight> {
+            let arr = take_tensor(w, key, dtype)?.t();
+            arr.eval();
+            Ok(LayerWeight::Dense(arr))
         };
         Ok(Self {
             input_layernorm: load_rms(weights, &format!("{prefix}.input_layernorm.weight"))?,
@@ -822,9 +1186,9 @@ impl TtsLlamaLayer {
                 weights,
                 &format!("{prefix}.post_attention_layernorm.weight"),
             )?,
-            gate_proj: load_linear(weights, &format!("{prefix}.mlp.gate_proj"), false, dtype)?,
-            up_proj: load_linear(weights, &format!("{prefix}.mlp.up_proj"), false, dtype)?,
-            down_proj: load_linear(weights, &format!("{prefix}.mlp.down_proj"), false, dtype)?,
+            gate_w: load_dense_t(weights, &format!("{prefix}.mlp.gate_proj.weight"))?,
+            up_w: load_dense_t(weights, &format!("{prefix}.mlp.up_proj.weight"))?,
+            down_w: load_dense_t(weights, &format!("{prefix}.mlp.down_proj.weight"))?,
             num_heads: cfg.num_attention_heads as i32,
             num_kv_heads: cfg.num_key_value_heads as i32,
             head_dim,
@@ -867,8 +1231,13 @@ impl TtsLlamaLayer {
         .reshape(&[b, s, self.num_heads * self.head_dim]);
         let x = x.add(&self.o_proj.forward(&out));
         let f = self.post_attention_layernorm.forward(&x);
-        let gated = nn::silu(&self.gate_proj.forward(&f)).multiply(&self.up_proj.forward(&f));
-        Ok(x.add(&self.down_proj.forward(&gated)))
+        let mlp_out = if s == 1 && b == 1 {
+            Array::compiled_dense_mlp_weight_fixed(&f, &self.gate_w, &self.up_w, &self.down_w)
+        } else {
+            let gated = nn::silu(&self.gate_w.matmul_from(&f)).multiply(&self.up_w.matmul_from(&f));
+            self.down_w.matmul_from(&gated)
+        };
+        Ok(x.add(&mlp_out))
     }
 }
 
@@ -1066,17 +1435,32 @@ impl MiniCpmOTtsDecoder {
 
         let max_len = cond.dim(1) as usize + sampling.max_new_tokens + 1;
         let mut cache = self.new_cache(max_len);
+        let mut rng = SplitMix64::from_seed(sampling.seed);
         let eos = self.config.eos_audio_token_id();
         let mut codes = Vec::new();
         let mut cur_embed = cond;
+        let _stream = pmetal_runtime::inline_array::GenerationStream::enter();
+        let _wired = pmetal_runtime::inline_array::WiredLimit::max();
 
         for step in 0..sampling.max_new_tokens {
             let hidden = self.forward_hidden(&cur_embed, &mut cache)?;
             let last_h = ops::slice_axis(&hidden, 1, hidden.dim(1) - 1, hidden.dim(1));
-            let logits = cast_dtype(&self.head_code.forward(&last_h), Dtype::Float32)
+            let logits_raw = self
+                .head_code
+                .forward(&last_h)
                 .reshape(&[self.config.num_audio_tokens as i32]);
-            logits.eval();
-            let next_id = sample_audio_token(&logits, &codes, eos, step, sampling)?;
+            let next_id = if sampling.temperature <= 0.0
+                && (sampling.repetition_penalty == 1.0 || step == 0)
+                && step >= sampling.min_new_tokens
+            {
+                ops::argmax(&logits_raw, -1)
+                    .try_item_u32()
+                    .map_err(|e| SpeechError::Config(e.to_string()))?
+            } else {
+                let logits = cast_dtype(&logits_raw, Dtype::Float32);
+                logits.eval();
+                sample_audio_token(&logits, &codes, eos, step, sampling, &mut rng)?
+            };
             if next_id == eos {
                 break;
             }
@@ -1089,12 +1473,214 @@ impl MiniCpmOTtsDecoder {
     }
 }
 
+/// Owned mutable streaming state for [`MiniCpmOTtsDecoder::generate_chunk_with_state`].
+#[derive(Debug, Clone)]
+pub struct MiniCpmOTtsSessionState {
+    cache: KVCache,
+    history: Vec<u32>,
+    started_audio: bool,
+    rng: SplitMix64,
+    max_total_len: usize,
+}
+
+impl MiniCpmOTtsSessionState {
+    /// Whether the session has already emitted `<|audio_bos|>` in the current turn.
+    pub fn started_audio(&self) -> bool {
+        self.started_audio
+    }
+
+    /// Reset KV cache, audio token history, and turn-start marker for a new turn.
+    pub fn reset(&mut self, decoder: &MiniCpmOTtsDecoder) {
+        self.cache = decoder.new_cache(self.max_total_len);
+        self.history.clear();
+        self.started_audio = false;
+    }
+}
+
+impl MiniCpmOTtsDecoder {
+    /// Allocate an owned streaming TTS state for long-lived duplex sessions.
+    pub fn new_session_state(
+        &self,
+        max_total_len: usize,
+        seed: Option<u64>,
+    ) -> MiniCpmOTtsSessionState {
+        MiniCpmOTtsSessionState {
+            cache: self.new_cache(max_total_len),
+            history: Vec::new(),
+            started_audio: false,
+            rng: SplitMix64::from_seed(seed),
+            max_total_len,
+        }
+    }
+
+    /// Feed a chunk of aligned LLM text tokens + hidden states into an owned
+    /// [`MiniCpmOTtsSessionState`] and decode up to `sampling.max_new_tokens`
+    /// 25 Hz S3 speech tokens. Returns `(codes, hit_eos)`.
+    pub fn generate_chunk_with_state(
+        &self,
+        state: &mut MiniCpmOTtsSessionState,
+        llm_tokens: &[u32],
+        llm_hidden: &Array,
+        is_final: bool,
+        force_no_stop: bool,
+        sampling: &MiniCpmOTtsSampling,
+    ) -> Result<(Vec<u32>, bool)> {
+        let mut session = MiniCpmOTtsSession {
+            decoder: self,
+            cache: std::mem::replace(&mut state.cache, self.new_cache(0)),
+            history: std::mem::take(&mut state.history),
+            started_audio: state.started_audio,
+            rng: state.rng.clone(),
+        };
+        let res = session.generate_chunk(llm_tokens, llm_hidden, is_final, force_no_stop, sampling);
+        state.cache = session.cache;
+        state.history = session.history;
+        state.started_audio = session.started_audio;
+        state.rng = session.rng;
+        res
+    }
+}
+
+/// Stateful streaming session matching `MiniCPMTTS.generate_chunk`
+/// (`modeling_minicpmo.py:2338-2455`).
+pub struct MiniCpmOTtsSession<'a> {
+    decoder: &'a MiniCpmOTtsDecoder,
+    cache: KVCache,
+    history: Vec<u32>,
+    started_audio: bool,
+    rng: SplitMix64,
+}
+
+impl<'a> MiniCpmOTtsSession<'a> {
+    /// Start a new streaming TTS decoding session with cache capacity `max_total_len`.
+    pub fn new(decoder: &'a MiniCpmOTtsDecoder, max_total_len: usize, seed: Option<u64>) -> Self {
+        Self {
+            decoder,
+            cache: decoder.new_cache(max_total_len),
+            history: Vec::new(),
+            started_audio: false,
+            rng: SplitMix64::from_seed(seed),
+        }
+    }
+
+    /// Feed a chunk of aligned LLM text tokens + hidden states (`[seq, llm_dim]`
+    /// or `[1, seq, llm_dim]`) and decode up to `sampling.max_new_tokens` 25 Hz
+    /// S3 speech tokens. Returns `(codes, hit_eos)`.
+    pub fn generate_chunk(
+        &mut self,
+        llm_tokens: &[u32],
+        llm_hidden: &Array,
+        is_final: bool,
+        force_no_stop: bool,
+        sampling: &MiniCpmOTtsSampling,
+    ) -> Result<(Vec<u32>, bool)> {
+        let hidden_2d = if llm_hidden.ndim() == 3 {
+            llm_hidden.reshape(&[llm_hidden.dim(1), llm_hidden.dim(2)])
+        } else {
+            llm_hidden.clone()
+        };
+        let n = llm_tokens.len().min(hidden_2d.dim(0) as usize);
+        let mut cond_parts = Vec::new();
+        if n > 0 {
+            let tok_i32: Vec<i32> = llm_tokens[..n].iter().map(|&t| t as i32).collect();
+            let tok_arr = Array::from_i32_slice_shaped(&tok_i32, &[1, n as i32]);
+            let tok_emb = self.decoder.emb_text.forward(&tok_arr);
+            let h_slice = ops::slice_axis(&hidden_2d, 0, 0, n as i32).reshape(&[
+                1,
+                n as i32,
+                hidden_2d.dim(1),
+            ]);
+            let sem_emb = self
+                .decoder
+                .project_semantic(&cast_dtype(&h_slice, self.decoder.dtype));
+            cond_parts.push(tok_emb.add(&sem_emb));
+        }
+        if is_final {
+            let eos_t = Array::from_i32_slice_shaped(
+                &[self.decoder.config.text_eos_token_id as i32],
+                &[1, 1],
+            );
+            cond_parts.push(self.decoder.emb_text.forward(&eos_t));
+        }
+        if !self.started_audio {
+            let bos_a = Array::from_i32_slice_shaped(
+                &[self.decoder.config.audio_bos_token_id as i32],
+                &[1, 1],
+            );
+            cond_parts.push(self.decoder.emb_text.forward(&bos_a));
+            self.started_audio = true;
+        }
+        if cond_parts.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        let refs: Vec<&Array> = cond_parts.iter().collect();
+        let mut cur_embed = if refs.len() == 1 {
+            refs[0].clone()
+        } else {
+            ops::concatenate_axis(&refs, 1)
+        };
+
+        let eos = self.decoder.config.eos_audio_token_id();
+        let mut chunk_codes = Vec::new();
+        let mut hit_eos = false;
+        let _stream = pmetal_runtime::inline_array::GenerationStream::enter();
+        let _wired = pmetal_runtime::inline_array::WiredLimit::max();
+        for step in 0..sampling.max_new_tokens {
+            let hidden = self.decoder.forward_hidden(&cur_embed, &mut self.cache)?;
+            let last_h = ops::slice_axis(&hidden, 1, hidden.dim(1) - 1, hidden.dim(1));
+            let logits_raw = self.decoder.head_code.forward(&last_h).reshape(&[self
+                .decoder
+                .config
+                .num_audio_tokens
+                as i32]);
+            let next_id = if sampling.temperature <= 0.0
+                && !force_no_stop
+                && (sampling.repetition_penalty == 1.0 || step == 0)
+                && step >= sampling.min_new_tokens
+            {
+                ops::argmax(&logits_raw, -1)
+                    .try_item_u32()
+                    .map_err(|e| SpeechError::Config(e.to_string()))?
+            } else {
+                let logits = cast_dtype(&logits_raw, Dtype::Float32);
+                logits.eval();
+                let step_sampling = if force_no_stop {
+                    MiniCpmOTtsSampling {
+                        min_new_tokens: usize::MAX,
+                        ..sampling.clone()
+                    }
+                } else {
+                    sampling.clone()
+                };
+                sample_audio_token(
+                    &logits,
+                    &self.history,
+                    eos,
+                    step,
+                    &step_sampling,
+                    &mut self.rng,
+                )?
+            };
+            if next_id == eos {
+                hit_eos = true;
+                break;
+            }
+            chunk_codes.push(next_id);
+            self.history.push(next_id);
+            let next_arr = Array::from_i32_slice_shaped(&[next_id as i32], &[1, 1]);
+            cur_embed = self.decoder.emb_code.forward(&next_arr);
+        }
+        Ok((chunk_codes, hit_eos))
+    }
+}
+
 fn sample_audio_token(
     logits: &Array,
     history: &[u32],
     eos: u32,
     step: usize,
     sampling: &MiniCpmOTtsSampling,
+    rng: &mut SplitMix64,
 ) -> Result<u32> {
     let mut vals: Vec<f32> = logits.as_slice::<f32>().to_vec();
     if step < sampling.min_new_tokens && (eos as usize) < vals.len() {
@@ -1155,14 +1741,8 @@ fn sample_audio_token(
         indexed.truncate(keep.max(1));
         probs.truncate(keep.max(1));
     }
-    // Deterministic-friendly pseudo-random draw seeded from step + history length.
     let renorm: f32 = probs.iter().sum();
-    let seed = (step as u64)
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(history.iter().fold(1442695040888963407u64, |acc, &x| {
-            acc.wrapping_mul(1099511628211).wrapping_add(x as u64)
-        }));
-    let u = ((seed >> 40) as f32) / ((1u64 << 24) as f32) * renorm;
+    let u = rng.next_f32() * renorm;
     let mut acc = 0.0f32;
     for (&(idx, _), &p) in indexed.iter().zip(probs.iter()) {
         acc += p;
@@ -1209,6 +1789,8 @@ pub struct MiniCpmOPipeline {
     pub audio: Option<MiniCpmOAudioEncoder>,
     /// Optional loaded discrete S3 speech token decoder (`tts.*`).
     pub tts: Option<MiniCpmOTtsDecoder>,
+    /// Optional native Metal Token2Wav vocoder (`assets/token2wav_causal_vocoder`).
+    pub token2wav: Option<pmetal_vocoder::token2wav::Token2Wav>,
     /// Prompt tokenizer.
     pub tokenizer: Tokenizer,
 }
@@ -1252,11 +1834,16 @@ impl MiniCpmOPipeline {
         let tts = load_tts
             .then(|| MiniCpmOTtsDecoder::load(dir))
             .transpose()?;
+        let vocoder_dir = dir.join("assets/token2wav_causal_vocoder");
+        let token2wav = (load_tts && vocoder_dir.is_dir())
+            .then(|| pmetal_vocoder::token2wav::Token2Wav::load(&vocoder_dir))
+            .transpose()?;
         Ok(Self {
             llm,
             vision,
             audio,
             tts,
+            token2wav,
             tokenizer,
         })
     }
@@ -1352,6 +1939,23 @@ impl MiniCpmOPipeline {
             .ok_or_else(|| SpeechError::Config("MiniCPM-o TTS decoder is not loaded".into()))?;
         tts.generate_codes(llm_tokens, llm_hidden, sampling)
     }
+
+    /// Generate discrete speech tokens and synthesize a 24 kHz mono waveform via
+    /// the loaded native Token2Wav vocoder.
+    pub fn synthesize_speech(
+        &self,
+        llm_tokens: &[u32],
+        llm_hidden: &Array,
+        prompt: &pmetal_vocoder::token2wav::VoicePromptCache,
+        sampling: &MiniCpmOTtsSampling,
+        n_timesteps: usize,
+    ) -> Result<Vec<f32>> {
+        let t2w = self.token2wav.as_ref().ok_or_else(|| {
+            SpeechError::Config("MiniCPM-o Token2Wav vocoder is not loaded".into())
+        })?;
+        let codes = self.generate_tts_codes(llm_tokens, llm_hidden, sampling)?;
+        Ok(t2w.synthesize(&codes, prompt, n_timesteps)?)
+    }
 }
 
 #[cfg(test)]
@@ -1437,6 +2041,101 @@ mod tests {
             .expect("generate codes");
         assert!(codes.len() <= 5);
         assert!(codes.iter().all(|&c| c < 15));
+
+        // Seeded stochastic sampling is deterministic.
+        let seeded = MiniCpmOTtsSampling {
+            temperature: 0.9,
+            max_new_tokens: 4,
+            seed: Some(42),
+            ..MiniCpmOTtsSampling::default()
+        };
+        let s1 = dec
+            .generate_codes(&[1, 2, 3], &llm_hidden, &seeded)
+            .expect("seed run 1");
+        let s2 = dec
+            .generate_codes(&[1, 2, 3], &llm_hidden, &seeded)
+            .expect("seed run 2");
+        assert_eq!(s1, s2);
+
+        // Multi-chunk streaming TTS session retains KV state.
+        let mut session = MiniCpmOTtsSession::new(&dec, 64, Some(7));
+        let (c1, _) = session
+            .generate_chunk(
+                &[1, 2],
+                &ops::zeros(&[1, 2, 24], Dtype::Float32),
+                false,
+                true,
+                &MiniCpmOTtsSampling {
+                    temperature: 0.0,
+                    max_new_tokens: 3,
+                    ..MiniCpmOTtsSampling::default()
+                },
+            )
+            .expect("chunk 1");
+        assert_eq!(c1.len(), 3);
+        let (c2, _) = session
+            .generate_chunk(
+                &[3],
+                &ops::zeros(&[1, 1, 24], Dtype::Float32),
+                true,
+                false,
+                &MiniCpmOTtsSampling {
+                    temperature: 0.0,
+                    max_new_tokens: 3,
+                    ..MiniCpmOTtsSampling::default()
+                },
+            )
+            .expect("chunk 2");
+        assert!(c2.len() <= 3);
+    }
+
+    #[test]
+    fn audio_streaming_cache_and_long_waveform_chunking() {
+        let cfg = MiniCpmOAudioConfig {
+            num_mel_bins: 80,
+            d_model: 32,
+            encoder_layers: 2,
+            encoder_attention_heads: 4,
+            encoder_ffn_dim: 64,
+            max_source_positions: 200,
+            audio_pool_step: 5,
+            audio_chunk_length: 0.0,
+            llm_hidden_size: 48,
+        };
+        let enc = MiniCpmOAudioEncoder::new(cfg, Dtype::Float32).expect("build audio enc");
+        let mut cache = MiniCpmOAudioStreamCache::new(2);
+        let mel1 = ops::zeros(&[1, 80, 100], Dtype::Float32);
+        let mel2 = ops::zeros(&[1, 80, 100], Dtype::Float32);
+        let o1 = enc
+            .encode_mel_streaming(&mel1, &mut cache, StreamingAudioEncodeOptions::default())
+            .expect("stream chunk 1");
+        assert_eq!(o1.shape(), &[1, 10, 48]);
+        assert_eq!(cache.seq_len, 50);
+        let o2 = enc
+            .encode_mel_streaming(&mel2, &mut cache, StreamingAudioEncodeOptions::default())
+            .expect("stream chunk 2");
+        assert_eq!(o2.shape(), &[1, 10, 48]);
+        assert_eq!(cache.seq_len, 100);
+
+        // Streaming mel processor emits once enough frames arrive and flushes tail.
+        let mut proc =
+            StreamingMelProcessor::new(80, 1000, Some(1035), 20, None, 10.0).expect("mel proc");
+        let chunk = vec![0.0f32; 16_000];
+        let m1 = proc.process(&chunk, false).expect("p1");
+        assert!(m1.is_none(), "needs 1020ms stable for 20ms redundancy");
+        let m2 = proc
+            .process(&chunk, false)
+            .expect("p2")
+            .expect("emits chunk 1");
+        assert_eq!(m2.dim(1), 80);
+        assert!(m2.dim(2) >= 100);
+        let tail = proc.flush().expect("flush");
+        assert!(tail.is_some());
+
+        // >30 s waveform splits into chunks cleanly (31 s -> 310 tokens).
+        let long_wav = ops::zeros(&[31 * 16_000], Dtype::Float32);
+        let long_out = enc.encode_waveform(&long_wav).expect("long wav");
+        assert_eq!(long_out.shape(), &[1, 310, 48]);
     }
 
     #[test]
@@ -1549,6 +2248,37 @@ mod tests {
             "{rendered}"
         );
 
+        let mut tts_kwargs = serde_json::Map::new();
+        tts_kwargs.insert("use_tts_template".into(), serde_json::Value::Bool(true));
+        let rendered_audio_tts = pmetal_data::jinja_chat::render_chat_template(
+            &tmpl,
+            &[pmetal_data::jinja_chat::JinjaMessage {
+                role: "user".into(),
+                content: serde_json::json!([
+                    { "type": "audio" },
+                    { "type": "text", "text": "Respond aloud." }
+                ]),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            &pmetal_data::jinja_chat::JinjaRenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+                template_kwargs: tts_kwargs,
+                ..Default::default()
+            },
+        )
+        .expect("render real chat_template.jinja with audio and use_tts_template");
+        assert!(
+            rendered_audio_tts.contains("<audio>./</audio>"),
+            "{rendered_audio_tts}"
+        );
+        assert!(
+            rendered_audio_tts.ends_with("<|tts_bos|>"),
+            "{rendered_audio_tts}"
+        );
+
         // Real-weight smoke checks only when shards 15 & 16 are present.
         let s15 = dir.join("model-00015-of-00016.safetensors");
         let s16 = dir.join("model-00016-of-00016.safetensors");
@@ -1603,8 +2333,48 @@ mod tests {
                 .expect("generate real TTS codes");
             assert!(codes.len() <= 4);
             assert!(codes.iter().all(|&c| c < 6562));
+
+            let mut session = MiniCpmOTtsSession::new(&tts, 64, Some(42));
+            let (chunk_codes, _hit_eos) = session
+                .generate_chunk(
+                    &[10, 11, 12],
+                    &synth_hidden,
+                    true,
+                    false,
+                    &MiniCpmOTtsSampling {
+                        temperature: 0.0,
+                        max_new_tokens: 4,
+                        seed: Some(42),
+                        ..MiniCpmOTtsSampling::default()
+                    },
+                )
+                .expect("generate real TTS streaming chunk codes");
+            assert!(chunk_codes.len() <= 4);
+            assert!(chunk_codes.iter().all(|&c| c < 6562));
+
+            let vocoder_dir = dir.join("assets/token2wav_causal_vocoder");
+            let ref_wav = dir.join("assets/ref_audio_en.wav");
+            let mut synth_len = 0usize;
+            if vocoder_dir.join("flow.pt").is_file() && ref_wav.is_file() && !chunk_codes.is_empty()
+            {
+                let t2w = pmetal_vocoder::token2wav::Token2Wav::load(&vocoder_dir)
+                    .expect("load real Token2Wav");
+                let prompt = t2w
+                    .prepare_prompt_file(&ref_wav)
+                    .expect("prepare ref_audio_en.wav");
+                let wav = t2w
+                    .synthesize(&chunk_codes, &prompt, 4)
+                    .expect("synthesize real TTS chunk codes");
+                assert!(!wav.is_empty());
+                assert!(
+                    wav.iter().all(|v| v.is_finite()),
+                    "synthesized wav non-finite"
+                );
+                synth_len = wav.len();
+            }
+
             eprintln!(
-                "Real shard smoke tests PASSED: vision slices={}, audio shape={:?}, tts codes={codes:?}",
+                "Real shard smoke tests PASSED: vision slices={}, audio shape={:?}, tts codes={codes:?}, chunk_codes={chunk_codes:?}, synth_len={synth_len}",
                 feats.len(),
                 a_out.shape()
             );
@@ -1613,5 +2383,76 @@ mod tests {
                 "Shards 15/16 not yet downloaded; skipping real-weight vision/audio/TTS smoke tests."
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires PMETAL_MINICPMO_DIR pointing to a local MiniCPM-o 5.5 snapshot"]
+    fn bench_minicpmo_tts_and_vocoder_rtf() {
+        let dir = std::env::var("PMETAL_MINICPMO_DIR").expect("set PMETAL_MINICPMO_DIR");
+        let root = Path::new(&dir);
+        let tts = MiniCpmOTtsDecoder::load(root).expect("load real TTS decoder");
+        let vocab_prompt = [10u32, 11, 12, 13, 14, 15, 16, 17];
+        let hidden = ops::zeros(&[1, vocab_prompt.len() as i32, 2048], Dtype::Bfloat16);
+        let warmup_sampling = MiniCpmOTtsSampling {
+            temperature: 0.0,
+            max_new_tokens: 4,
+            min_new_tokens: 4,
+            ..MiniCpmOTtsSampling::default()
+        };
+        let _ = tts
+            .generate_codes(&vocab_prompt, &hidden, &warmup_sampling)
+            .expect("warmup tts");
+
+        let bench_sampling = MiniCpmOTtsSampling {
+            temperature: 0.0,
+            max_new_tokens: 100,
+            min_new_tokens: 100,
+            ..MiniCpmOTtsSampling::default()
+        };
+        let t_tts = std::time::Instant::now();
+        let codes = tts
+            .generate_codes(&vocab_prompt, &hidden, &bench_sampling)
+            .expect("bench tts");
+        let tts_ms = t_tts.elapsed().as_secs_f64() * 1000.0;
+        let audio_s = codes.len() as f64 / 25.0;
+        let tts_tps = codes.len() as f64 / (tts_ms / 1000.0);
+        eprintln!(
+            "TTS Llama 20L: {} codes ({audio_s:.2}s) in {tts_ms:.1} ms ({tts_tps:.1} tok/s vs 25.0 Hz realtime, RTF={:.3})",
+            codes.len(),
+            (tts_ms / 1000.0) / audio_s.max(1e-6)
+        );
+        drop(tts);
+
+        let vocoder_dir = root.join("assets/token2wav_causal_vocoder");
+        let t2w = pmetal_vocoder::token2wav::Token2Wav::load(&vocoder_dir).expect("load Token2Wav");
+        let cache_dir = std::env::temp_dir().join("pmetal_bench_voice_prompts");
+        let prompt = t2w
+            .prepare_prompt_file_cached(root.join("assets/ref_audio_en.wav"), &cache_dir)
+            .expect("prepare cached prompt");
+        let _ = t2w
+            .synthesize_causal(
+                &codes,
+                &prompt,
+                pmetal_vocoder::token2wav::DEFAULT_CAUSAL_FLOW_STEPS,
+            )
+            .expect("warmup t2w");
+
+        let t_voc = std::time::Instant::now();
+        let wav = t2w
+            .synthesize_causal(
+                &codes,
+                &prompt,
+                pmetal_vocoder::token2wav::DEFAULT_CAUSAL_FLOW_STEPS,
+            )
+            .expect("bench t2w");
+        let voc_ms = t_voc.elapsed().as_secs_f64() * 1000.0;
+        let wav_s = wav.len() as f64 / 24_000.0;
+        let total_s = (tts_ms + voc_ms) / 1000.0;
+        eprintln!(
+            "Token2Wav 5-step causal (bf16): {wav_s:.2}s audio in {voc_ms:.1} ms (vocoder RTF={:.3}, end-to-end RTF={:.3})",
+            (voc_ms / 1000.0) / wav_s.max(1e-6),
+            total_s / wav_s.max(1e-6)
+        );
+        assert!(wav.iter().all(|v| v.is_finite()));
     }
 }

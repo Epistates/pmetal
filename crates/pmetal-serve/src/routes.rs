@@ -1045,7 +1045,6 @@ pub(crate) fn new_call_id() -> String {
 /// OpenAI chat-completion fields that change what is generated and that this
 /// server does not implement.
 const CHAT_UNSUPPORTED: &[(&str, &str)] = &[
-    ("audio", "this server generates text only"),
     ("prediction", "predicted outputs are not implemented"),
     (
         "verbosity",
@@ -1381,13 +1380,45 @@ pub async fn chat_completions(
             "web search is disabled; pass --web-search to enable it",
         ));
     }
-    if let Some(modalities) = req.other.get("modalities") {
-        if modalities != &json!(["text"]) {
-            return Err(ServeError::unsupported(
-                "modalities",
-                "this server generates text only",
-            ));
+    let wants_audio_output = match req.other.get("modalities") {
+        None => false,
+        Some(modalities) if modalities == &json!(["text"]) => false,
+        Some(modalities) => {
+            if !engine.supports_minicpmo_audio_output() {
+                return Err(ServeError::unsupported(
+                    "modalities",
+                    "this server generates text only",
+                ));
+            }
+            let Some(items) = modalities.as_array() else {
+                return Err(ServeError::invalid(
+                    "modalities",
+                    "`modalities` must be an array of strings (e.g. [\"text\", \"audio\"])",
+                ));
+            };
+            let mut has_audio = false;
+            for item in items {
+                match item.as_str() {
+                    Some("text") => {}
+                    Some("audio") => has_audio = true,
+                    _ => {
+                        return Err(ServeError::unsupported(
+                            "modalities",
+                            "only \"text\" and \"audio\" modalities are supported",
+                        ));
+                    }
+                }
+            }
+            has_audio
         }
+    };
+    if req.other.get("audio").is_some_and(|v| !v.is_null())
+        && !engine.supports_minicpmo_audio_output()
+    {
+        return Err(ServeError::unsupported(
+            "audio",
+            "this server generates text only",
+        ));
     }
     if req
         .mm_processor_kwargs
@@ -1401,6 +1432,17 @@ pub async fn chat_completions(
     }
     let n = check_choices(req.n, state.max_choices)?;
     let (stream, include_usage) = parse_stream_options(req.stream, req.stream_options.as_ref())?;
+    if wants_audio_output && stream {
+        return Err(ServeError::BadRequest(
+            "streaming audio output on /v1/chat/completions is not yet supported; set stream=false"
+                .into(),
+        ));
+    }
+    if wants_audio_output && n != 1 {
+        return Err(ServeError::BadRequest(
+            "audio output on /v1/chat/completions requires n=1".into(),
+        ));
+    }
     let logprobs_top_n = match (req.logprobs.unwrap_or(false), req.top_logprobs) {
         (true, top) => Some(top.unwrap_or(0) as usize),
         (false, Some(_)) => {
@@ -1436,7 +1478,16 @@ pub async fn chat_completions(
             "generated default OS-entropy request seed for reproducibility"
         );
     }
-    let template_kwargs = req.template_kwargs();
+    let mut template_kwargs = req.template_kwargs();
+    if wants_audio_output {
+        template_kwargs.set("use_tts_template", true);
+        if template_kwargs.enable_thinking() != Some(true) {
+            template_kwargs.set(
+                pmetal_data::chat_templates::ChatTemplateKwargs::ENABLE_THINKING,
+                false,
+            );
+        }
+    }
     let stops = resolve_stop_sequences(req.stop.as_deref(), Some(MAX_STOP_SEQUENCES), &engine)?;
     let generate::Prepared { mut prompt, params } = generate::prepare(
         &engine,
@@ -1470,6 +1521,51 @@ pub async fn chat_completions(
     let model_id = resolved.model_id;
     // Use request-time timestamp per OpenAI spec — not model creation time.
     let created = Utc::now().timestamp();
+
+    #[cfg(feature = "speech")]
+    if wants_audio_output {
+        let (spoken_tokens, finish_reason, metrics, wav_b64) = engine
+            .generate_minicpmo_audio_reply(&prompt, &params)
+            .await?;
+        let transcript = engine.decode(&spoken_tokens).unwrap_or_default();
+        let usage = Usage {
+            prompt_tokens,
+            completion_tokens: metrics.completion_tokens,
+            total_tokens: prompt_tokens + metrics.completion_tokens,
+            ..Usage::default()
+        };
+        let audio_out = ChatAudioOutput {
+            id: format!("audio-{}", uuid::Uuid::new_v4()),
+            data: wav_b64,
+            expires_at: created + 3600,
+            transcript: transcript.clone(),
+        };
+        let choice = ChatChoice {
+            index: 0,
+            message: ResponseMessage {
+                role: "assistant",
+                content: Some(transcript),
+                refusal: None,
+                tool_calls: None,
+                reasoning_content: None,
+                audio: Some(audio_out),
+            },
+            finish_reason: Some(finish_reason),
+            logprobs: None,
+        };
+        let response = Json(ChatCompletionResponse {
+            id: request_id,
+            object: "chat.completion".to_string(),
+            created,
+            model: model_id,
+            choices: vec![choice],
+            usage,
+            system_fingerprint: None,
+        })
+        .into_response();
+        drop(permit);
+        return Ok(response);
+    }
 
     let choices = generate::start_choices(
         &state,
@@ -1741,6 +1837,7 @@ fn chat_choice(
             refusal: None,
             tool_calls: has_calls.then_some(tool_calls),
             reasoning_content: (!reply.reasoning.is_empty()).then_some(reply.reasoning),
+            audio: None,
         },
         finish_reason: Some(finish_reason),
         logprobs: wants_logprobs.then(|| wire_logprobs(engine, reply.logprobs)),

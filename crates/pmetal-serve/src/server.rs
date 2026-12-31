@@ -446,6 +446,10 @@ pub(crate) fn build_router_for_with_state(
             axum::routing::post(crate::responses::responses).get(crate::responses::responses_ws),
         )
         .route(
+            "/v1/realtime",
+            axum::routing::get(crate::realtime::realtime_ws),
+        )
+        .route(
             "/v1/systemone",
             axum::routing::post(crate::decision::not_a_decision_model),
         );

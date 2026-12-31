@@ -1016,25 +1016,56 @@ pub(crate) async fn run_quantization_mlx(
     println!("Effective BPW: {:.3}", final_bpw);
     println!("Total tensors: {}", assignments.len());
 
-    // 5. Copy tokenizer files from source to output.
-    let tokenizer_files = [
+    // 5. Copy tokenizer and multimodal sidecar files from source to output.
+    let metadata_files = [
         "tokenizer.json",
         "tokenizer_config.json",
         "special_tokens_map.json",
         "merges.txt",
         "vocab.json",
         "tokenizer.model",
+        "chat_template.jinja",
+        "preprocessor_config.json",
+        "generation_config.json",
+        "added_tokens.json",
     ];
-    for fname in &tokenizer_files {
+    for fname in &metadata_files {
         let src = resolved_model_path.join(fname);
         if src.exists() {
             let dst = output_dir.join(fname);
             std::fs::copy(&src, &dst).ok();
         }
     }
+    let assets_src = resolved_model_path.join("assets");
+    if assets_src.is_dir() {
+        link_or_copy_dir_recursive(&assets_src, &output_dir.join("assets"))?;
+    }
 
     println!("\nMLX quantization complete!");
     println!("Output: {}", output_dir.display());
+    Ok(())
+}
+
+/// Recursively mirror `src` into `dst`, preferring hard-links for large assets
+/// (such as Token2Wav `.pt` / `.onnx` weights) and falling back to copy on
+/// cross-device errors.
+fn link_or_copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            link_or_copy_dir_recursive(&src_path, &dst_path)?;
+        } else if src_path.is_file() {
+            if dst_path.exists() {
+                std::fs::remove_file(&dst_path)?;
+            }
+            if std::fs::hard_link(&src_path, &dst_path).is_err() {
+                std::fs::copy(&src_path, &dst_path)?;
+            }
+        }
+    }
     Ok(())
 }
 

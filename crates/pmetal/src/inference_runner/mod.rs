@@ -127,6 +127,11 @@ pub struct InferenceRunnerConfig {
     /// Videos to show a Qwen3.5-family vision model, in order, after the
     /// images and before the prompt text.
     pub videos: Vec<VideoInput>,
+    /// Audio files (WAV, FLAC, MP3, etc.) to show a MiniCPM-o 5.5 model, in order.
+    pub audios: Vec<PathBuf>,
+    /// Capture the final normalized decoder hidden states aligned 1-to-1 with
+    /// spoken tokens (used by MiniCPM-o 5.5 TTS + Token2Wav synthesis).
+    pub capture_hidden_states: bool,
 
     // ── Sampling ─────────────────────────────────────────────────────────
     pub temperature: Option<f32>,
@@ -235,6 +240,8 @@ impl Default for InferenceRunnerConfig {
             tools: None,
             images: Vec::new(),
             videos: Vec::new(),
+            audios: Vec::new(),
+            capture_hidden_states: false,
             temperature: None,
             top_k: None,
             top_p: None,
@@ -356,6 +363,8 @@ impl InferenceRunnerConfig {
                     fps: spec.video_fps,
                 })
                 .collect(),
+            audios: spec.audio.iter().map(PathBuf::from).collect(),
+            capture_hidden_states: false,
             temperature: spec.temperature,
             top_k: spec.top_k,
             top_p: spec.top_p,
@@ -505,8 +514,14 @@ pub struct InferenceGenState {
     gemma4_batch: Option<(Gemma4ImageBatch, u32)>,
     /// Preprocessed MiniCPM-o 5.5 images and their Canvas M-RoPE token IDs.
     minicpm_images: Vec<pmetal_data::minicpm_image::MiniCpmProcessedImage>,
+    /// Decoded 16 kHz mono audio clips for MiniCPM-o 5.5.
+    minicpm_audios: Vec<Vec<f32>>,
     minicpm_special_ids:
         Option<pmetal_models::architectures::minicpmo_vision::MiniCpmSpecialTokenIds>,
+    /// Whether to record per-step normalized hidden states aligned with spoken tokens.
+    capture_hidden_states: bool,
+    /// Captured hidden states `[N, hidden_size]` from the last generation run.
+    captured_hidden_states: Option<Array>,
     /// Optional Prompt Lookup Decoding configuration (`--pld`).
     pld_config: Option<PldConfig>,
     /// Optional reasoning token budget enforcer (`--thinking-budget`).
@@ -542,6 +557,12 @@ impl InferenceGenState {
     /// True when using the native bridge path (model loads inside generate).
     pub fn is_native_only(&self) -> bool {
         matches!(self.model, LoadedModel::Native(_) | LoadedModel::NativeOnly)
+    }
+
+    /// Take the hidden states `[N, hidden_size]` captured during the last
+    /// generation run (when `capture_hidden_states` was enabled).
+    pub fn take_captured_hidden_states(&mut self) -> Option<Array> {
+        self.captured_hidden_states.take()
     }
 
     /// One benchmark run on the shared model, from empty caches, timed as the
@@ -632,7 +653,9 @@ impl InferenceRunner {
         let started = Instant::now();
         let images = std::mem::take(&mut config.images);
         let videos = std::mem::take(&mut config.videos);
-        let has_media = !images.is_empty() || !videos.is_empty();
+        let audios = std::mem::take(&mut config.audios);
+        let capture_hidden_states = config.capture_hidden_states;
+        let has_media = !images.is_empty() || !videos.is_empty() || !audios.is_empty();
         let model_path = &config.model_path;
         if config.qwen_mtp && config.mtp_assistant_path.is_some() {
             return Err(Exception::custom(
@@ -755,28 +778,34 @@ impl InferenceRunner {
                 .map_err(Exception::custom)?
         };
         let native_bridge_candidate = native_bridge_info.is_some();
-        let multimodal = if !has_media {
+        let is_minicpmo =
+            pmetal_models::architectures::minicpmo_vision::has_minicpmo_vision_tower(model_path)
+                || pmetal_models::architectures::minicpmo_vision::has_minicpmo_audio_tower(
+                    model_path,
+                );
+        let multimodal = if !has_media && !capture_hidden_states {
             None
         } else {
-            let allow_media_base = !mtp_requested
-                && config.lora_path.is_none()
-                && !config.fp8
-                && config.experts_dir.is_none();
-            if allow_media_base
-                && pmetal_models::architectures::minicpmo_vision::has_minicpmo_vision_tower(
+            let allow_media_base = !mtp_requested && config.lora_path.is_none() && !config.fp8;
+            let allow_non_minicpmo_media = allow_media_base && config.experts_dir.is_none();
+            if allow_media_base && is_minicpmo {
+                let img_cfg = match pmetal_data::minicpm_image::MiniCpmImageConfig::from_model_dir(
                     model_path,
-                )
-            {
-                if !videos.is_empty() {
-                    return Err(Exception::custom(
-                        "MiniCPM-o 5.5 takes video frames as images (--image); pass decoded frames instead of --video",
-                    ));
-                }
-                let img_cfg =
-                    pmetal_data::minicpm_image::MiniCpmImageConfig::from_model_dir(model_path)
-                        .map_err(|e| Exception::custom(e.to_string()))?;
+                ) {
+                    Ok(cfg) => cfg,
+                    Err(e) if !images.is_empty() || !videos.is_empty() => {
+                        return Err(Exception::custom(e.to_string()));
+                    }
+                    Err(_) => pmetal_data::minicpm_image::MiniCpmImageConfig::default(),
+                };
                 Some(RunnerMedia::MiniCpmO(Box::new(img_cfg)))
-            } else if allow_media_base
+            } else if !has_media {
+                None
+            } else if !audios.is_empty() {
+                return Err(Exception::custom(
+                    "audio inputs (--audio) are currently supported for MiniCPM-o 5.5 checkpoints only",
+                ));
+            } else if allow_non_minicpmo_media
                 && (native_bridge_info
                     .is_some_and(|info| info.arch == crate::native_inference::NativeArch::Qwen3_5)
                     || (detected_arch == Some(ModelArchitecture::Qwen4Exp)
@@ -787,7 +816,9 @@ impl InferenceRunner {
                 Some(RunnerMedia::Qwen3_5(
                     Qwen3_5MultimodalConfig::from_model_dir(model_path)?,
                 ))
-            } else if allow_media_base && detected_arch == Some(ModelArchitecture::MuseGlimmer) {
+            } else if allow_non_minicpmo_media
+                && detected_arch == Some(ModelArchitecture::MuseGlimmer)
+            {
                 use pmetal_data::glimmer_image::{
                     GlimmerFrame, GlimmerMedia, GlimmerVideoProcessor,
                 };
@@ -812,7 +843,8 @@ impl InferenceRunner {
                     }
                 }
                 Some(RunnerMedia::Glimmer(items, tokens))
-            } else if allow_media_base && detected_arch == Some(ModelArchitecture::Inkling2) {
+            } else if allow_non_minicpmo_media && detected_arch == Some(ModelArchitecture::Inkling2)
+            {
                 if !videos.is_empty() {
                     return Err(Exception::custom(
                         "Inkling 2 supports images (--image), not videos",
@@ -821,7 +853,7 @@ impl InferenceRunner {
                 let proc = Inkling2ImageProcessor::from_model_dir(model_path)
                     .map_err(Exception::custom)?;
                 Some(RunnerMedia::Inkling2(proc))
-            } else if allow_media_base
+            } else if allow_non_minicpmo_media
                 && detected_arch == Some(ModelArchitecture::Gemma4)
                 && let Ok(mm_cfg) = Gemma4MultimodalConfig::from_model_dir(model_path)
             {
@@ -843,49 +875,138 @@ impl InferenceRunner {
         // video's placeholder expands to text as well as tokens (each frame's
         // timestamp), so placeholders are expanded in the prompt text.
         let prompt_started = Instant::now();
-        let (image_media, video_media, inkling_images, gemma4_batch, minicpm_images) =
-            match &multimodal {
-                None | Some(RunnerMedia::Glimmer(..)) => {
-                    (Vec::new(), Vec::new(), Vec::new(), None, Vec::new())
+        let (
+            image_media,
+            video_media,
+            inkling_images,
+            gemma4_batch,
+            minicpm_images,
+            minicpm_audios,
+        ) = match &multimodal {
+            None | Some(RunnerMedia::Glimmer(..)) => (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                Vec::new(),
+            ),
+            Some(RunnerMedia::Qwen3_5(cfg)) => {
+                let (imgs, vids) = preprocess_media(model_path, cfg, &images, &videos)?;
+                (imgs, vids, Vec::new(), None, Vec::new(), Vec::new())
+            }
+            Some(RunnerMedia::MiniCpmO(cfg)) => {
+                let mut processed = Vec::with_capacity(images.len());
+                for path in &images {
+                    let item = pmetal_data::minicpm_image::preprocess_minicpm_file(path, cfg, None)
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                    processed.push(item);
                 }
-                Some(RunnerMedia::Qwen3_5(cfg)) => {
-                    let (imgs, vids) = preprocess_media(model_path, cfg, &images, &videos)?;
-                    (imgs, vids, Vec::new(), None, Vec::new())
-                }
-                Some(RunnerMedia::MiniCpmO(cfg)) => {
-                    let mut processed = Vec::with_capacity(images.len());
-                    for path in &images {
-                        let item =
-                            pmetal_data::minicpm_image::preprocess_minicpm_file(path, cfg, None)
-                                .map_err(|e| Exception::custom(e.to_string()))?;
+                // Sample video frames at ~1 fps (capped at 64) with max_slice_nums=1,
+                // matching MiniCPM-o's reference video slicing in cap_simplex.py.
+                const MAX_MINICPMO_VIDEO_FRAMES: usize = 64;
+                for clip in &videos {
+                    let frame_paths =
+                        pmetal_data::qwen_vl_processing::video_frame_paths(&clip.frames_dir)
+                            .map_err(|e| Exception::custom(e.to_string()))?;
+                    let fps = clip.fps.unwrap_or(24.0).max(1.0);
+                    let stride = fps.round().max(1.0) as usize;
+                    let mut sampled = Vec::new();
+                    for (idx, frame_path) in frame_paths.iter().enumerate() {
+                        if idx % stride == 0 {
+                            sampled.push(frame_path);
+                            if sampled.len() >= MAX_MINICPMO_VIDEO_FRAMES {
+                                break;
+                            }
+                        }
+                    }
+                    if sampled.is_empty()
+                        && let Some(first) = frame_paths.first()
+                    {
+                        sampled.push(first);
+                    }
+                    for frame_path in sampled {
+                        let item = pmetal_data::minicpm_image::preprocess_minicpm_file(
+                            frame_path,
+                            cfg,
+                            Some(1),
+                        )
+                        .map_err(|e| Exception::custom(e.to_string()))?;
                         processed.push(item);
                     }
-                    (Vec::new(), Vec::new(), Vec::new(), None, processed)
                 }
-                Some(RunnerMedia::Inkling2(proc)) => {
-                    let mut processed = Vec::with_capacity(images.len());
-                    for path in &images {
-                        let (w, h, channels, bytes) =
-                            pmetal_data::qwen_vl_processing::load_image_pixels(path)
-                                .map_err(|e| Exception::custom(e.to_string()))?;
-                        let item = proc
-                            .process_pixels(w, h, channels, &bytes)
-                            .map_err(Exception::custom)?;
-                        processed.push(item);
+                let decoded_audios: Vec<Vec<f32>> = if !audios.is_empty() {
+                    #[cfg(feature = "speech")]
+                    {
+                        let mut clips = Vec::with_capacity(audios.len());
+                        for path in &audios {
+                            let bytes = std::fs::read(path).map_err(|e| {
+                                Exception::custom(format!(
+                                    "failed to read audio file '{}': {e}",
+                                    path.display()
+                                ))
+                            })?;
+                            let clip = pmetal_speech::stt::audio::clip_from_bytes(&bytes, 600.0)
+                                .map_err(|e| {
+                                    Exception::custom(format!(
+                                        "failed to decode audio file '{}': {e}",
+                                        path.display()
+                                    ))
+                                })?;
+                            clips.push(clip);
+                        }
+                        clips
                     }
-                    (Vec::new(), Vec::new(), processed, None, Vec::new())
+                    #[cfg(not(feature = "speech"))]
+                    {
+                        return Err(Exception::custom(
+                            "--audio requires building pmetal with --features speech",
+                        ));
+                    }
+                } else {
+                    Vec::new()
+                };
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    processed,
+                    decoded_audios,
+                )
+            }
+            Some(RunnerMedia::Inkling2(proc)) => {
+                let mut processed = Vec::with_capacity(images.len());
+                for path in &images {
+                    let (w, h, channels, bytes) =
+                        pmetal_data::qwen_vl_processing::load_image_pixels(path)
+                            .map_err(|e| Exception::custom(e.to_string()))?;
+                    let item = proc
+                        .process_pixels(w, h, channels, &bytes)
+                        .map_err(Exception::custom)?;
+                    processed.push(item);
                 }
-                Some(RunnerMedia::Gemma4(proc, mm_cfg)) => {
-                    let batch = proc.preprocess_paths(&images)?;
-                    (
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        Some((batch, mm_cfg.image_token_id)),
-                        Vec::new(),
-                    )
-                }
-            };
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    processed,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                )
+            }
+            Some(RunnerMedia::Gemma4(proc, mm_cfg)) => {
+                let batch = proc.preprocess_paths(&images)?;
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Some((batch, mm_cfg.image_token_id)),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            }
+        };
         let minicpm_special_ids = match &multimodal {
             Some(RunnerMedia::MiniCpmO(cfg)) => Some(
                 pmetal_models::architectures::minicpmo_vision::MiniCpmSpecialTokenIds::from_tokenizer(
@@ -912,12 +1033,34 @@ impl InferenceRunner {
                     .map_err(|e| Exception::custom(e.to_string()))
                 }
                 Some(RunnerMedia::MiniCpmO(cfg)) => {
-                    pmetal_data::minicpm_image::expand_minicpm_image_placeholders(
-                        &text,
-                        &minicpm_images,
-                        cfg,
-                    )
-                    .map_err(|e| Exception::custom(e.to_string()))
+                    let expanded = if !minicpm_images.is_empty() {
+                        pmetal_data::minicpm_image::expand_minicpm_image_placeholders(
+                            &text,
+                            &minicpm_images,
+                            cfg,
+                        )
+                        .map_err(|e| Exception::custom(e.to_string()))?
+                    } else {
+                        text
+                    };
+                    if !minicpm_audios.is_empty() {
+                        let counts: Vec<usize> = minicpm_audios
+                            .iter()
+                            .map(|clip| {
+                                pmetal_data::minicpm_image::minicpm_audio_token_count(
+                                    clip.len(),
+                                    16_000,
+                                    10,
+                                )
+                            })
+                            .collect();
+                        pmetal_data::minicpm_image::expand_minicpm_audio_placeholders(
+                            &expanded, &counts, true, 10,
+                        )
+                        .map_err(|e| Exception::custom(e.to_string()))
+                    } else {
+                        Ok(expanded)
+                    }
                 }
                 Some(RunnerMedia::Glimmer(items, _)) => {
                     pmetal_data::glimmer_image::GlimmerMedia::expand(&text, items)
@@ -999,7 +1142,23 @@ impl InferenceRunner {
                 // the model's own template, as the server renders a
                 // request's media parts: the hardcoded fallback formatter
                 // would drop them.
-                attach_media(&mut messages, &config.prompt, images.len(), videos.len());
+                if matches!(multimodal, Some(RunnerMedia::MiniCpmO(..))) {
+                    attach_media(
+                        &mut messages,
+                        &config.prompt,
+                        minicpm_images.len(),
+                        0,
+                        minicpm_audios.len(),
+                    );
+                } else {
+                    attach_media(
+                        &mut messages,
+                        &config.prompt,
+                        images.len(),
+                        videos.len(),
+                        audios.len(),
+                    );
+                }
                 detected.render_inference_jinja_with_kwargs(
                     &messages,
                     config.tools.as_deref(),
@@ -1033,7 +1192,11 @@ impl InferenceRunner {
                 Some(RunnerMedia::Glimmer(..)) => {
                     "<|patch|>".repeat(images.len()) + &"<|video|>".repeat(videos.len())
                 }
-                Some(RunnerMedia::MiniCpmO(..)) => "(<image>./</image>)".repeat(images.len()),
+                Some(RunnerMedia::MiniCpmO(..)) => format!(
+                    "{}{}",
+                    "(<image>./</image>)".repeat(minicpm_images.len()),
+                    "<audio>./</audio>".repeat(minicpm_audios.len()),
+                ),
                 Some(RunnerMedia::Inkling2(proc)) => {
                     format!("<|content_image|>{}<|end_message|>", proc.image_token)
                         .repeat(images.len())
@@ -1137,6 +1300,15 @@ impl InferenceRunner {
                 stop_tokens.push(tok);
             }
         }
+        if template_kwargs
+            .get("use_tts_template")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+            && let Some(tts_eos) = minicpm_special_ids.and_then(|ids| ids.tts_eos_id)
+            && !stop_tokens.contains(&tts_eos)
+        {
+            stop_tokens.push(tts_eos);
+        }
         tracing::info!(count = stop_tokens.len(), "Stop tokens collected");
 
         // 8. Build GenerationConfig
@@ -1234,7 +1406,11 @@ impl InferenceRunner {
                         _ => None,
                     }
                 };
-                let loaded_model = if !has_media && !mtp_requested && benchmark.is_none() {
+                let loaded_model = if !has_media
+                    && !capture_hidden_states
+                    && !mtp_requested
+                    && benchmark.is_none()
+                {
                     let mut ple_options =
                         pmetal_native_models::gemma4_native::Gemma4NativeLoadOptions::default();
                     ple_options.ple_model_dir = config.ple_model_path.clone();
@@ -1589,7 +1765,10 @@ impl InferenceRunner {
                 glimmer_features,
                 gemma4_batch,
                 minicpm_images,
+                minicpm_audios,
                 minicpm_special_ids,
+                capture_hidden_states,
+                captured_hidden_states: None,
                 pld_config,
                 thinking_budget,
             },
@@ -1866,10 +2045,14 @@ impl InferenceGenState {
                 stopped |= !go_on;
                 go_on
             };
+            let is_minicpmo_omni = !self.minicpm_images.is_empty()
+                || !self.minicpm_audios.is_empty()
+                || (self.capture_hidden_states && self.minicpm_special_ids.is_some());
+            let mut captured_hidden = None;
             let output = if let LoadedModel::Native(ref native_weights) = self.model
                 && self.images.is_empty()
                 && self.videos.is_empty()
-                && self.minicpm_images.is_empty()
+                && !is_minicpmo_omni
             {
                 crate::native_inference::run_loaded_native_inference(
                     native_weights,
@@ -1880,10 +2063,7 @@ impl InferenceGenState {
                     self.native_quant_config,
                     on_native_token,
                 )
-            } else if self.images.is_empty()
-                && self.videos.is_empty()
-                && self.minicpm_images.is_empty()
-            {
+            } else if self.images.is_empty() && self.videos.is_empty() && !is_minicpmo_omni {
                 let mut ple_options =
                     pmetal_native_models::gemma4_native::Gemma4NativeLoadOptions::default();
                 ple_options.ple_model_dir = self.ple_model_path.clone();
@@ -1898,21 +2078,27 @@ impl InferenceGenState {
                     ple_options,
                     on_native_token,
                 )
-            } else if !self.minicpm_images.is_empty() {
+            } else if is_minicpmo_omni {
                 let special_ids = self.minicpm_special_ids.ok_or_else(|| {
                     Exception::custom("MiniCPM-o special token IDs were not initialized")
                 })?;
-                crate::native_inference::run_native_minicpmo_multimodal_inference_ext(
-                    &self.model_path,
-                    &self.input_ids,
-                    &self.minicpm_images,
-                    special_ids,
-                    self.gen_config.max_new_tokens,
-                    sampling_params,
-                    self.native_turboquant,
-                    self.native_quant_config,
-                    on_native_token,
-                )
+                let (out, hidden) =
+                    crate::native_inference::run_native_minicpmo_omni_inference_ext(
+                        &self.model_path,
+                        &self.input_ids,
+                        &self.minicpm_images,
+                        &self.minicpm_audios,
+                        special_ids,
+                        self.capture_hidden_states,
+                        self.gen_config.max_new_tokens,
+                        sampling_params,
+                        self.native_turboquant,
+                        self.native_quant_config,
+                        on_native_token,
+                    )
+                    .map_err(Exception::custom)?;
+                captured_hidden = hidden;
+                Ok(out)
             } else {
                 crate::native_inference::run_native_multimodal_inference_ext(
                     &self.model_path,
@@ -1927,6 +2113,7 @@ impl InferenceGenState {
                 )
             }
             .map_err(Exception::custom)?;
+            self.captured_hidden_states = captured_hidden;
 
             self.last_decode_metrics = output.decode_metrics;
             // A stop token ends the reply without being part of it. The
@@ -1958,23 +2145,32 @@ impl InferenceGenState {
             return Ok(generated);
         }
 
-        if !self.minicpm_images.is_empty() {
+        if !self.minicpm_images.is_empty()
+            || !self.minicpm_audios.is_empty()
+            || (self.capture_hidden_states && self.minicpm_special_ids.is_some())
+        {
             let special_ids = self.minicpm_special_ids.ok_or_else(|| {
                 Exception::custom("MiniCPM-o special token IDs were not initialized")
             })?;
             let image_bounds = special_ids.image_bounds(&self.input_ids);
+            let (slice_features, uses_canvas) = if !self.minicpm_images.is_empty() {
+                let vision =
+                    pmetal_models::architectures::minicpmo_vision::MiniCpmOVisionModel::load(
+                        &self.model_path,
+                    )?;
+                let feats = vision.encode_images(&self.minicpm_images)?;
+                let canvas = vision.config.uses_mrope_canvas();
+                drop(vision);
+                (feats, canvas)
+            } else {
+                (Vec::new(), false)
+            };
             let target_sizes: Vec<[usize; 2]> = self
                 .minicpm_images
                 .iter()
                 .flat_map(|img| img.patches.iter().map(|p| p.target_size))
                 .collect();
-            let vision = pmetal_models::architectures::minicpmo_vision::MiniCpmOVisionModel::load(
-                &self.model_path,
-            )?;
-            let slice_features = vision.encode_images(&self.minicpm_images)?;
-            let mm_cfg = vision.config.clone();
-            drop(vision);
-            let positions = if mm_cfg.uses_mrope_canvas() {
+            let positions = if !self.minicpm_images.is_empty() && uses_canvas {
                 pmetal_models::architectures::minicpmo_vision::compute_canvas_rope_index(
                     &self.input_ids,
                     &image_bounds,
@@ -1988,14 +2184,40 @@ impl InferenceGenState {
                     0,
                 )
             };
+            let audio_bounds = special_ids.audio_bounds(&self.input_ids);
+            let audio_features: Vec<Array> = if !self.minicpm_audios.is_empty() {
+                #[cfg(feature = "speech")]
+                {
+                    let audio_enc =
+                        pmetal_speech::omni::minicpmo::MiniCpmOAudioEncoder::load(&self.model_path)
+                            .map_err(|e| Exception::custom(e.to_string()))?;
+                    let mut feats = Vec::with_capacity(self.minicpm_audios.len());
+                    for clip in &self.minicpm_audios {
+                        let wav = Array::from_f32_slice(clip, &[clip.len() as i32]);
+                        let encoded = audio_enc
+                            .encode_waveform(&wav)
+                            .map_err(|e| Exception::custom(e.to_string()))?;
+                        feats.push(encoded.reshape(&[encoded.dim(1), encoded.dim(2)]));
+                    }
+                    drop(audio_enc);
+                    feats
+                }
+                #[cfg(not(feature = "speech"))]
+                {
+                    let _ = &audio_bounds;
+                    return Err(Exception::custom(
+                        "MiniCPM-o audio input requires building pmetal with --features speech",
+                    ));
+                }
+            } else {
+                Vec::new()
+            };
             let ids_i32: Vec<i32> = self.input_ids.iter().map(|&id| id as i32).collect();
             let ids_arr = Array::from_i32_slice_shaped(&ids_i32, &[1, ids_i32.len() as i32]);
             let pos_arr = positions.array();
             let next_pos = positions.next_position;
             let mut gen_config = self.gen_config.clone();
             gen_config.prefill_step_size = self.input_ids.len().max(1);
-            let mut prefilled = false;
-            let mut decode_step = 0i32;
             let mut mamba_ref = self.mamba_cache.as_mut();
             let LoadedModel::Standard(DynamicModel::Qwen3Next(ref mut qwen3)) = self.model else {
                 return Err(Exception::custom(
@@ -2004,12 +2226,119 @@ impl InferenceGenState {
             };
             let text_embeds =
                 pmetal_runtime::compat::Module::forward(&mut qwen3.model.embed_tokens, &ids_arr)?;
-            let merged =
+            let mut merged = if !slice_features.is_empty() {
                 pmetal_models::architectures::minicpmo_vision::merge_minicpmo_vision_features(
                     &text_embeds,
                     &slice_features,
                     &image_bounds,
+                )?
+            } else {
+                text_embeds
+            };
+            if !audio_features.is_empty() {
+                merged = pmetal_models::architectures::minicpmo_vision::merge_minicpmo_stream_audio_features(
+                    &merged,
+                    &audio_features,
+                    &audio_bounds,
                 )?;
+            }
+            if self.capture_hidden_states {
+                let mut sampler = gen_config.sampler(&self.input_ids);
+                let stop_tokens = gen_config.stop_tokens.clone();
+                let mut all_tokens = self.input_ids.clone();
+                let mut hidden_rows: Vec<Array> = Vec::new();
+                let (_prefill_h, prefill_logits) = qwen3.forward_embeddings(
+                    &merged,
+                    &pos_arr,
+                    Some(&mut self.cache),
+                    mamba_ref.as_deref_mut(),
+                )?;
+                let last_logits = pmetal_runtime::compat::ops::slice_axis(
+                    &prefill_logits,
+                    1,
+                    prefill_logits.dim(1) - 1,
+                    prefill_logits.dim(1),
+                )
+                .squeeze_axes(&[1]);
+                let mut cur_tok = sampler.sample(&last_logits).try_item_u32()?;
+                let mut num_generated = 0usize;
+                let mut stop_reason = StopReason::Length;
+                let mut decode_step = 0i32;
+                let max_new = gen_config.max_new_tokens;
+                if max_new > 0 {
+                    if stop_tokens.contains(&cur_tok) {
+                        stop_reason = StopReason::StopToken;
+                    } else if !on_token_guarded(cur_tok) {
+                        stop_reason = StopReason::Interrupted;
+                    } else {
+                        all_tokens.push(cur_tok);
+                        num_generated += 1;
+                        let mut stopped = false;
+                        for _ in 1..max_new {
+                            let inp = Array::from_i32_slice_shaped(&[cur_tok as i32], &[1, 1]);
+                            let at = Array::from_i32_slice(&[next_pos + decode_step]);
+                            decode_step += 1;
+                            let h = qwen3.model.forward_with_cache_and_capture(
+                                &inp,
+                                None,
+                                Some(&mut self.cache),
+                                Some(&at),
+                                mamba_ref.as_deref_mut(),
+                                None,
+                            )?;
+                            let logits = qwen3.lm_head_forward(&h)?;
+                            let row = h.squeeze_axes(&[1]);
+                            let next_tok_arr = sampler.sample(&logits.squeeze_axes(&[1]));
+                            row.eval();
+                            let next_tok = next_tok_arr.try_item_u32()?;
+                            hidden_rows.push(row);
+                            if stop_tokens.contains(&next_tok) {
+                                stop_reason = StopReason::StopToken;
+                                stopped = true;
+                                break;
+                            }
+                            if !on_token_guarded(next_tok) {
+                                stop_reason = StopReason::Interrupted;
+                                stopped = true;
+                                break;
+                            }
+                            all_tokens.push(next_tok);
+                            num_generated += 1;
+                            cur_tok = next_tok;
+                        }
+                        if !stopped {
+                            let inp = Array::from_i32_slice_shaped(&[cur_tok as i32], &[1, 1]);
+                            let at = Array::from_i32_slice(&[next_pos + decode_step]);
+                            let h = qwen3.model.forward_with_cache_and_capture(
+                                &inp,
+                                None,
+                                Some(&mut self.cache),
+                                Some(&at),
+                                mamba_ref.as_deref_mut(),
+                                None,
+                            )?;
+                            let row = h.squeeze_axes(&[1]);
+                            row.eval();
+                            hidden_rows.push(row);
+                        }
+                    }
+                }
+                self.captured_hidden_states = if hidden_rows.is_empty() {
+                    None
+                } else {
+                    let refs: Vec<&Array> = hidden_rows.iter().collect();
+                    let stacked = pmetal_runtime::compat::ops::concatenate_axis(&refs, 0);
+                    stacked.eval();
+                    Some(stacked)
+                };
+                return Ok(GenerationOutput::new(
+                    all_tokens,
+                    num_generated,
+                    stop_reason,
+                ));
+            }
+            let mut prefilled = false;
+            let mut decode_step = 0i32;
             let output = generate_cached_async_streaming(
                 |input, cache| {
                     if !prefilled {
@@ -3064,11 +3393,18 @@ fn build_chat_messages(
 /// processor's chat template takes. The prompt's message is the last one
 /// [`build_chat_messages`] built; without a prompt the media are a user
 /// message of their own.
-fn attach_media(messages: &mut Vec<Message>, prompt: &str, images: usize, videos: usize) {
+fn attach_media(
+    messages: &mut Vec<Message>,
+    prompt: &str,
+    images: usize,
+    videos: usize,
+    audios: usize,
+) {
     use pmetal_data::chat_templates::ContentPart;
 
     let mut parts: Vec<ContentPart> = std::iter::repeat_n(ContentPart::Image, images)
         .chain(std::iter::repeat_n(ContentPart::Video, videos))
+        .chain(std::iter::repeat_n(ContentPart::Audio, audios))
         .collect();
     if prompt.is_empty() {
         messages.push(Message::with_parts("user", parts));

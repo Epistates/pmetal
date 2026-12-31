@@ -50,6 +50,7 @@ pub mod generator;
 #[cfg(feature = "train")]
 pub mod loss;
 pub mod nn;
+pub mod token2wav;
 #[cfg(feature = "train")]
 pub mod train;
 

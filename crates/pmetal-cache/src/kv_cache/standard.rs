@@ -519,6 +519,67 @@ impl KVCache {
         Ok(())
     }
 
+    /// Perform sliding-window KV surgery in place, preserving the leading
+    /// `sink_tokens` and the trailing `keep_recent` tokens across every
+    /// populated full-attention layer while leaving empty hybrid GDN slots and
+    /// monotonic RoPE offsets (`rope_offset_for`) untouched.
+    ///
+    /// Returns the number of tokens evicted from each populated layer (`0` when
+    /// the cache is already within `sink_tokens + keep_recent`).
+    pub fn trim_sliding_window(
+        &mut self,
+        sink_tokens: usize,
+        keep_recent: usize,
+    ) -> Result<usize, Exception> {
+        if self.quantized_layers.is_some() || self.turboquant_layers.is_some() || self.windowed {
+            return Err(Exception::custom(
+                "KVCache::trim_sliding_window requires non-windowed dense KV caches",
+            ));
+        }
+        let mut evicted: Option<usize> = None;
+        for (idx, layer) in self.layer_caches.iter_mut().enumerate() {
+            if layer.is_empty() {
+                continue;
+            }
+            let dropped =
+                layer.evict_middle(sink_tokens, keep_recent, self.config.layer_window(idx))?;
+            if let Some(prev) = evicted {
+                debug_assert_eq!(
+                    prev, dropped,
+                    "KV layer {idx} evicted {dropped} tokens, expected {prev}"
+                );
+            } else {
+                evicted = Some(dropped);
+            }
+        }
+        let dropped = evicted.unwrap_or(0);
+        if dropped > 0 {
+            self.shared_prefix_id = None;
+        }
+        Ok(dropped)
+    }
+
+    /// Evict tokens in the contiguous logical range `[start..end)` from every
+    /// populated dense attention layer, preserving `[0..start)` and
+    /// `[end..seq_len)` while keeping RoPE offsets monotonic.
+    pub fn evict_range(&mut self, start: usize, end: usize) -> Result<usize, Exception> {
+        if start > end {
+            return Err(Exception::custom(format!(
+                "KVCache::evict_range invalid range [{start}..{end})"
+            )));
+        }
+        if start == end {
+            return Ok(0);
+        }
+        let held = self.seq_len();
+        if end > held {
+            return Err(Exception::custom(format!(
+                "KVCache::evict_range end={end} exceeds cached seq_len={held}"
+            )));
+        }
+        self.trim_sliding_window(start, held - end)
+    }
+
     /// Update the cache with new keys and values for a layer.
     ///
     /// Keys/values are expected in **attention format** `[B, heads, seq, head_dim]`
@@ -1189,5 +1250,85 @@ impl BatchKVCache {
     /// Total memory usage across all caches.
     pub fn memory_usage(&self) -> usize {
         self.caches.iter().map(|c| c.memory_usage()).sum()
+    }
+}
+
+#[cfg(test)]
+mod sliding_surgery_tests {
+    use super::*;
+    use pmetal_runtime::compat::Dtype;
+
+    #[test]
+    fn trim_sliding_window_and_evict_range_preserve_sinks_tail_and_rope_offset() {
+        // Hybrid 4-layer cache: layers 0,1,2 stay empty (GDN); layer 3 holds attention KV.
+        let cfg = KVCacheConfig::new(4, 16, 1, 2).with_dtype(Dtype::Float32);
+        let mut cache = KVCache::new(cfg);
+
+        // Append 12 tokens with distinguishable values: token i -> [i, i + 100].
+        let mut k_vals = Vec::with_capacity(24);
+        let mut v_vals = Vec::with_capacity(24);
+        for i in 0..12 {
+            k_vals.push(i as f32);
+            k_vals.push(i as f32 + 100.0);
+            v_vals.push(-(i as f32));
+            v_vals.push(i as f32 + 200.0);
+        }
+        let k = Array::from_f32_slice(&k_vals, &[1, 1, 12, 2]);
+        let v = Array::from_f32_slice(&v_vals, &[1, 1, 12, 2]);
+        let _ = cache.update_and_fetch(3, &k, &v).expect("append 12");
+        assert_eq!(cache.seq_len(), 12);
+        assert_eq!(cache.rope_offset_for(3), 12);
+
+        // Keep 2 sink tokens (0,1) and 4 recent tokens (8,9,10,11) -> evict 6.
+        let evicted = cache.trim_sliding_window(2, 4).expect("trim");
+        assert_eq!(evicted, 6);
+        assert_eq!(cache.seq_len(), 6);
+        assert_eq!(cache.rope_offset_for(3), 12);
+        assert_eq!(cache.rope_offset_for(0), 0);
+
+        let (ck, cv) = cache.get(3).expect("retained layer 3");
+        ck.eval();
+        cv.eval();
+        assert_eq!(ck.shape(), &[1, 1, 6, 2]);
+        let got_k = ck.as_slice::<f32>();
+        let got_v = cv.as_slice::<f32>();
+        let expected_ids = [0.0f32, 1.0, 8.0, 9.0, 10.0, 11.0];
+        for (slot, &tok) in expected_ids.iter().enumerate() {
+            assert_eq!(got_k[slot * 2], tok);
+            assert_eq!(got_k[slot * 2 + 1], tok + 100.0);
+            assert_eq!(got_v[slot * 2], -tok);
+            assert_eq!(got_v[slot * 2 + 1], tok + 200.0);
+        }
+
+        // Append 8 more tokens (total_tokens=20 > max_seq_len=16, retained=14 <= 16).
+        let k2 = Array::from_f32_slice(&vec![50.0; 16], &[1, 1, 8, 2]);
+        let v2 = Array::from_f32_slice(&vec![60.0; 16], &[1, 1, 8, 2]);
+        let _ = cache
+            .update_and_fetch(3, &k2, &v2)
+            .expect("post-evict append");
+        assert_eq!(cache.seq_len(), 14);
+        assert_eq!(cache.rope_offset_for(3), 20);
+        assert_eq!(cache.total_tokens(), 20);
+
+        // evict_range drops [2..6) cleanly (4 tokens).
+        let evicted2 = cache.evict_range(2, 6).expect("evict_range");
+        assert_eq!(evicted2, 4);
+        assert_eq!(cache.seq_len(), 10);
+        assert_eq!(cache.rope_offset_for(3), 20);
+
+        // rollback works post-eviction without underflow.
+        assert_eq!(cache.rollback(3), 3);
+        assert_eq!(cache.seq_len(), 7);
+        assert_eq!(cache.rollback(100), 7);
+        assert_eq!(cache.seq_len(), 0);
+    }
+
+    #[test]
+    fn trim_sliding_window_rejects_windowed_cache() {
+        let cfg = KVCacheConfig::new(2, 16, 1, 2)
+            .with_dtype(Dtype::Float32)
+            .with_mode(CacheMode::SlidingWindow { window_size: 8 });
+        let mut cache = KVCache::new(cfg);
+        assert!(cache.trim_sliding_window(2, 4).is_err());
     }
 }

@@ -921,6 +921,7 @@ pub fn run_native_multimodal_inference_ext(
         .map_err(|e| e.to_string())?;
     let multimodal = vision.config.clone();
     drop(vision);
+    pmetal_runtime::inline_array::clear_cache();
     tracing::info!(
         elapsed_s = format!("{:.1}", started.elapsed().as_secs_f64()),
         "Vision tower encoded {} images and {} videos",
@@ -969,10 +970,8 @@ pub fn run_native_multimodal_inference_ext(
 
 /// [`run_native_inference_ext`] for a MiniCPM-o 5.5 prompt carrying images.
 ///
-/// Loads only the vision shards (`vpm.*`, `vit_merger.*`, `resampler.*`),
-/// encodes the preprocessed slices, computes Canvas 3-D M-RoPE positions,
-/// drops the vision tower before loading text weights, then prefills the
-/// merged embeddings on the native Qwen3.5 engine.
+/// Delegates to [`run_native_minicpmo_omni_inference_ext`] with no audio clips
+/// and without hidden-state capture.
 #[cfg(all(feature = "models", feature = "data"))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_native_minicpmo_multimodal_inference_ext(
@@ -984,55 +983,150 @@ pub fn run_native_minicpmo_multimodal_inference_ext(
     params: pmetal_runtime::decode::SamplingParams,
     turboquant: Option<TurboQuantConfig>,
     quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
-    mut on_token: impl FnMut(u32) -> bool,
+    on_token: impl FnMut(u32) -> bool,
 ) -> Result<NativeGenerationOutput, String> {
+    let (output, _) = run_native_minicpmo_omni_inference_ext(
+        model_path,
+        input_ids,
+        images,
+        &[],
+        special_ids,
+        false,
+        max_tokens,
+        params,
+        turboquant,
+        quant_config,
+        on_token,
+    )?;
+    Ok(output)
+}
+
+/// [`run_native_inference_ext`] for a MiniCPM-o 5.5 prompt carrying optional
+/// images, optional 16 kHz mono audio clips, and optional final hidden-state
+/// capture for native TTS + Token2Wav speech synthesis.
+///
+/// Vision (`vpm.*`, `vit_merger.*`, `resampler.*`) and audio (`apm.*`,
+/// `audio_projection_layer.*`) towers are each loaded only when needed and
+/// dropped before the native Qwen3.5 LLM weights load to keep peak unified
+/// memory low.
+#[cfg(all(feature = "models", feature = "data"))]
+#[allow(clippy::too_many_arguments)]
+pub fn run_native_minicpmo_omni_inference_ext(
+    model_path: &Path,
+    input_ids: &[u32],
+    images: &[pmetal_data::minicpm_image::MiniCpmProcessedImage],
+    audio_clips: &[Vec<f32>],
+    special_ids: pmetal_models::architectures::minicpmo_vision::MiniCpmSpecialTokenIds,
+    capture_hidden: bool,
+    max_tokens: usize,
+    params: pmetal_runtime::decode::SamplingParams,
+    turboquant: Option<TurboQuantConfig>,
+    quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
+    mut on_token: impl FnMut(u32) -> bool,
+) -> Result<(NativeGenerationOutput, Option<pmetal_runtime::InlineArray>), String> {
     use pmetal_models::architectures::minicpmo_vision::{
         MiniCpmOMultimodalConfig, MiniCpmOVisionModel, compute_canvas_rope_index,
+        expand_1d_positions, merge_minicpmo_stream_audio_features, merge_minicpmo_vision_features,
     };
     use pmetal_native_models::qwen3_native;
 
     if detect_arch(model_path) != Some(NativeArch::Qwen3_5) {
-        return Err("MiniCPM-o images need a MiniCPM-o 5.5 checkpoint".into());
+        return Err("MiniCPM-o multimodal inference needs a MiniCPM-o 5.5 checkpoint".into());
     }
     ensure_native_runtime_metal_available()?;
-    let started = Instant::now();
+
+    let mut encoder_load_time = Duration::ZERO;
     let image_bounds = special_ids.image_bounds(input_ids);
-    let target_sizes: Vec<[usize; 2]> = images
-        .iter()
-        .flat_map(|img| img.patches.iter().map(|p| p.target_size))
-        .collect();
-    if image_bounds.len() != target_sizes.len() {
-        return Err(format!(
-            "MiniCPM-o image span count ({}) does not match preprocessed slice count ({})",
-            image_bounds.len(),
-            target_sizes.len()
-        ));
-    }
-    let vision = MiniCpmOVisionModel::load(model_path).map_err(|e| e.to_string())?;
-    let vision_load_time = started.elapsed();
-    let slice_features = vision.encode_images(images).map_err(|e| e.to_string())?;
-    let mm_cfg = MiniCpmOMultimodalConfig::from_model_dir(model_path).map_err(|e| e.to_string())?;
-    drop(vision);
-    let positions = if mm_cfg.uses_mrope_canvas() {
-        compute_canvas_rope_index(input_ids, &image_bounds, &target_sizes, special_ids, 0)
+    let slice_features = if !images.is_empty() {
+        let target_sizes: Vec<[usize; 2]> = images
+            .iter()
+            .flat_map(|img| img.patches.iter().map(|p| p.target_size))
+            .collect();
+        if image_bounds.len() != target_sizes.len() {
+            return Err(format!(
+                "MiniCPM-o image span count ({}) does not match preprocessed slice count ({})",
+                image_bounds.len(),
+                target_sizes.len()
+            ));
+        }
+        let started = Instant::now();
+        let vision = MiniCpmOVisionModel::load(model_path).map_err(|e| e.to_string())?;
+        encoder_load_time += started.elapsed();
+        let feats = vision.encode_images(images).map_err(|e| e.to_string())?;
+        drop(vision);
+        pmetal_runtime::inline_array::clear_cache();
+        tracing::info!(
+            elapsed_s = format!("{:.1}", started.elapsed().as_secs_f64()),
+            "MiniCPM-o vision tower encoded {} image(s) ({} slices)",
+            images.len(),
+            feats.len()
+        );
+        feats
     } else {
-        pmetal_models::architectures::minicpmo_vision::expand_1d_positions(input_ids.len(), 0)
+        Vec::new()
     };
-    tracing::info!(
-        elapsed_s = format!("{:.1}", started.elapsed().as_secs_f64()),
-        "MiniCPM-o vision tower encoded {} image(s) ({} slices)",
-        images.len(),
-        slice_features.len()
-    );
+
+    let positions = if !images.is_empty() {
+        let target_sizes: Vec<[usize; 2]> = images
+            .iter()
+            .flat_map(|img| img.patches.iter().map(|p| p.target_size))
+            .collect();
+        let mm_cfg =
+            MiniCpmOMultimodalConfig::from_model_dir(model_path).map_err(|e| e.to_string())?;
+        if mm_cfg.uses_mrope_canvas() {
+            compute_canvas_rope_index(input_ids, &image_bounds, &target_sizes, special_ids, 0)
+        } else {
+            expand_1d_positions(input_ids.len(), 0)
+        }
+    } else {
+        expand_1d_positions(input_ids.len(), 0)
+    };
+
+    let audio_bounds = special_ids.audio_bounds(input_ids);
+    let audio_features: Vec<pmetal_runtime::InlineArray> = if !audio_clips.is_empty() {
+        #[cfg(feature = "speech")]
+        {
+            let started = Instant::now();
+            let audio_enc = pmetal_speech::omni::minicpmo::MiniCpmOAudioEncoder::load(model_path)
+                .map_err(|e| e.to_string())?;
+            encoder_load_time += started.elapsed();
+            let mut feats = Vec::with_capacity(audio_clips.len());
+            for clip in audio_clips {
+                let wav = pmetal_runtime::compat::Array::from_f32_slice(clip, &[clip.len() as i32]);
+                let encoded = audio_enc.encode_waveform(&wav).map_err(|e| e.to_string())?;
+                let feat_2d = encoded.reshape(&[encoded.dim(1), encoded.dim(2)]);
+                feats.push(feat_2d);
+            }
+            drop(audio_enc);
+            pmetal_runtime::inline_array::clear_cache();
+            tracing::info!(
+                elapsed_s = format!("{:.1}", started.elapsed().as_secs_f64()),
+                "MiniCPM-o audio tower encoded {} clip(s)",
+                audio_clips.len()
+            );
+            feats
+        }
+        #[cfg(not(feature = "speech"))]
+        {
+            let _ = &audio_bounds;
+            return Err(
+                "MiniCPM-o audio input requires building pmetal with --features speech".into(),
+            );
+        }
+    } else {
+        Vec::new()
+    };
+
     let config = qwen3_native::load_config(model_path).map_err(|e| e.to_string())?;
     let tables = config.mrope_tables(&positions.array());
-    let output = run_qwen3(
+    let (output, captured_hidden) = run_qwen3_ext(
         model_path,
         input_ids,
         max_tokens,
         params,
         turboquant,
         quant_config,
+        capture_hidden,
         &mut on_token,
         move |weights, cache, ids, params| {
             if ids.is_empty() {
@@ -1040,14 +1134,20 @@ pub fn run_native_minicpmo_multimodal_inference_ext(
             }
             let mut sampler = pmetal_runtime::decode::DecodeSampler::new(params, ids);
             let prompt = pmetal_runtime::decode::prompt_tokens_to_input(ids);
-            let text = qwen3_native::embed_tokens(weights, &prompt);
-            let embeddings =
-                pmetal_models::architectures::minicpmo_vision::merge_minicpmo_vision_features(
-                    &text,
-                    &slice_features,
-                    &image_bounds,
+            let mut embeddings = qwen3_native::embed_tokens(weights, &prompt);
+            if !slice_features.is_empty() {
+                embeddings =
+                    merge_minicpmo_vision_features(&embeddings, &slice_features, &image_bounds)
+                        .map_err(|e| e.to_string())?;
+            }
+            if !audio_features.is_empty() {
+                embeddings = merge_minicpmo_stream_audio_features(
+                    &embeddings,
+                    &audio_features,
+                    &audio_bounds,
                 )
                 .map_err(|e| e.to_string())?;
+            }
             let last_logits = qwen3_native::forward_embeddings_last(
                 weights,
                 &embeddings,
@@ -1059,10 +1159,13 @@ pub fn run_native_minicpmo_multimodal_inference_ext(
             Ok((token.try_item_u32().map_err(|e| e.to_string())?, sampler))
         },
     )?;
-    Ok(NativeGenerationOutput {
-        load_time: output.load_time + vision_load_time,
-        ..output
-    })
+    Ok((
+        NativeGenerationOutput {
+            load_time: output.load_time + encoder_load_time,
+            ..output
+        },
+        captured_hidden,
+    ))
 }
 
 // ============================================================================
@@ -1258,9 +1361,41 @@ fn run_qwen3(
         pmetal_runtime::decode::SamplingParams,
     ) -> Result<(u32, pmetal_runtime::decode::DecodeSampler), String>,
 ) -> Result<NativeGenerationOutput, String> {
+    let (output, _) = run_qwen3_ext(
+        model_path,
+        input_ids,
+        max_tokens,
+        params,
+        turboquant,
+        quant_config,
+        false,
+        on_token,
+        prefill_first_token,
+    )?;
+    Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_qwen3_ext(
+    model_path: &Path,
+    input_ids: &[u32],
+    max_tokens: usize,
+    params: pmetal_runtime::decode::SamplingParams,
+    turboquant: Option<TurboQuantConfig>,
+    quant_config: Option<pmetal_native_models::qwen3_native::QuantCacheConfig>,
+    capture_hidden: bool,
+    on_token: &mut dyn FnMut(u32) -> bool,
+    prefill_first_token: impl Fn(
+        &pmetal_native_models::qwen3_native::NativeWeights,
+        &mut pmetal_native_models::qwen3_native::NativeCache,
+        &[u32],
+        pmetal_runtime::decode::SamplingParams,
+    ) -> Result<(u32, pmetal_runtime::decode::DecodeSampler), String>,
+) -> Result<(NativeGenerationOutput, Option<pmetal_runtime::InlineArray>), String> {
     use pmetal_native_models::qwen3_native;
 
-    run_bridge_inference(
+    let captured = std::cell::RefCell::new(None);
+    let output = run_bridge_inference(
         model_path,
         input_ids,
         max_tokens,
@@ -1284,10 +1419,20 @@ fn run_qwen3(
         |weights, _| build_qwen3_cache_with_quant(weights, turboquant, quant_config),
         prefill_first_token,
         |weights, _config, cache, first_tok, remaining, sampler, on_token| {
-            qwen3_native::try_generate(weights, cache, first_tok, remaining, sampler, on_token)
-                .map_err(|e| e.to_string())
+            if capture_hidden {
+                let (toks, metrics, hidden) = qwen3_native::try_generate_with_hidden(
+                    weights, cache, first_tok, remaining, sampler, on_token,
+                )
+                .map_err(|e| e.to_string())?;
+                *captured.borrow_mut() = hidden;
+                Ok((toks, metrics))
+            } else {
+                qwen3_native::try_generate(weights, cache, first_tok, remaining, sampler, on_token)
+                    .map_err(|e| e.to_string())
+            }
         },
-    )
+    )?;
+    Ok((output, captured.into_inner()))
 }
 
 /// The Qwen weights for a cache quantized as `quant_config` asks: the

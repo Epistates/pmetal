@@ -333,7 +333,7 @@ fn media_are_items_of_the_prompt_message_for_the_template_to_place() {
     let template = pmetal_data::chat_templates::detect_chat_template(dir.path(), "qwen");
 
     let mut messages = build_chat_messages(None, Some("Be brief."), "Compare them.");
-    attach_media(&mut messages, "Compare them.", 2, 1);
+    attach_media(&mut messages, "Compare them.", 2, 1, 0);
     let mut kwargs = ChatTemplateKwargs::new();
     kwargs.set("add_vision_id", true);
     let text = template
@@ -356,7 +356,7 @@ fn media_are_items_of_the_prompt_message_for_the_template_to_place() {
 
     // Media without a prompt are a user message of their own.
     let mut messages = build_chat_messages(Some(&vec![Message::user("hi")]), None, "");
-    attach_media(&mut messages, "", 1, 0);
+    attach_media(&mut messages, "", 1, 0, 0);
     assert_eq!(messages.len(), 2);
     assert_eq!(
         messages[1].parts.as_deref(),

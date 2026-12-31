@@ -46,7 +46,7 @@ pub use forward::{
 };
 pub use generate::{
     benchmark_trial, generate, prefill_chunk, prefill_first_token, try_generate,
-    try_prefill_first_token,
+    try_generate_with_hidden, try_prefill_first_token,
 };
 pub use load::load_model;
 pub use speculative::{GdnReplay, GdnTreeReplay, commit_tree_gdn, rewind_verify};

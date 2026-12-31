@@ -116,6 +116,26 @@ pub fn is_ple_tensor(name: &str) -> bool {
         || lower.contains(".ple.norm_conv")
 }
 
+/// Returns `true` if `name` belongs to an auxiliary multimodal tower or audio
+/// codec/TTS submodule that must remain unquantized when quantizing an omni
+/// checkpoint (e.g. MiniCPM-o 5.5 `vpm.*`, `apm.*`, `tts.*`).
+pub fn is_multimodal_aux_tensor(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "vpm.",
+        "vit_merger.",
+        "resampler.",
+        "apm.",
+        "audio_projection_layer.",
+        "tts.",
+        "visual.",
+        "vision_tower.",
+        "audio_tower.",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
 /// Returns `true` if this tensor must be kept at high precision.
 ///
 /// Matched patterns:
@@ -128,11 +148,12 @@ pub fn is_ple_tensor(name: &str) -> bool {
 /// - `*a_log*`, `*A_log*`, `*dt_bias*`, `*conv1d*` — GDN / Mamba parameters
 pub fn is_critical_tensor(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
+    let base = lower.strip_prefix("llm.").unwrap_or(&lower);
 
-    // Exact high-value keys.
-    if lower == "model.norm.weight"
-        || lower == "model.embed_tokens.weight"
-        || lower == "lm_head.weight"
+    // Exact high-value keys (with or without leading `llm.`).
+    if base == "model.norm.weight"
+        || base == "model.embed_tokens.weight"
+        || base == "lm_head.weight"
     {
         return true;
     }
@@ -1008,9 +1029,16 @@ pub fn quantize_model_with_ple(
         };
         let quantizable = is_matrix && last_dim >= group_size && last_dim % group_size == 0;
 
-        let scores: Vec<(i32, f64)> = if !quantizable {
-            // Non-matrix or incompatible shape: passthrough.
+        let is_fused_3d_expert = weight.ndim() == 3
+            && (name.contains("experts.gate_up_proj") || name.contains("experts.down_proj"));
+
+        let scores: Vec<(i32, f64)> = if !quantizable || is_multimodal_aux_tensor(name) {
+            // Non-matrix, incompatible shape, or auxiliary multimodal tower: passthrough.
             Vec::new()
+        } else if is_fused_3d_expert {
+            // Fused 3D MoE experts ([E, out, in]): quantize uniformly near target_bpw.
+            let target_bits = target_bpw.round().clamp(3.0, 8.0) as i32;
+            vec![(target_bits, 0.0)]
         } else if is_ple && matches!(ple_mode, PleQuantMode::Bf16 | PleQuantMode::F16) {
             let target_dtype = match ple_mode {
                 PleQuantMode::Bf16 => crate::compat::Dtype::Bfloat16.as_i32(),
@@ -1822,5 +1850,101 @@ mod tests {
                 .bits,
             8
         );
+    }
+
+    #[test]
+    fn multimodal_aux_llm_critical_and_fused_3d_expert_quantization() {
+        assert!(is_multimodal_aux_tensor(
+            "vpm.embeddings.patch_embedding.weight"
+        ));
+        assert!(is_multimodal_aux_tensor("apm.encoder.layers.0.fc1.weight"));
+        assert!(is_multimodal_aux_tensor("tts.emb_code.weight"));
+        assert!(is_multimodal_aux_tensor(
+            "audio_projection_layer.linear1.weight"
+        ));
+        assert!(is_multimodal_aux_tensor("resampler.kv_proj.weight"));
+        assert!(!is_multimodal_aux_tensor(
+            "llm.model.layers.0.self_attn.q_proj.weight"
+        ));
+
+        assert!(is_critical_tensor("llm.model.norm.weight"));
+        assert!(is_critical_tensor("llm.model.embed_tokens.weight"));
+        assert!(is_critical_tensor("llm.lm_head.weight"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let src_cfg = dir.path().join("src_config.json");
+        std::fs::write(&src_cfg, r#"{"model_type":"minicpmo"}"#).unwrap();
+
+        let make_tensor = |seed: usize, shape: &[i32]| -> InlineArray {
+            let n: usize = shape.iter().map(|&d| d as usize).product();
+            let vals: Vec<f32> = (0..n)
+                .map(|i| (((i * 29 + seed * 17) % 97) as f32 - 48.0) / 48.0)
+                .collect();
+            InlineArray::from_f32_slice(&vals, shape)
+        };
+        let mut weights = HashMap::new();
+        weights.insert(
+            "llm.model.layers.0.mlp.experts.gate_up_proj".into(),
+            make_tensor(1, &[2, 128, 64]),
+        );
+        weights.insert(
+            "llm.model.layers.0.mlp.experts.down_proj".into(),
+            make_tensor(2, &[2, 64, 64]),
+        );
+        weights.insert(
+            "vpm.encoder.layers.0.mlp.fc1.weight".into(),
+            make_tensor(3, &[64, 64]),
+        );
+        weights.insert("llm.model.norm.weight".into(), make_tensor(4, &[64]));
+
+        let out_dir = dir.path().join("out_q4");
+        let assignments = quantize_model_with_ple(
+            &weights,
+            &src_cfg,
+            &out_dir,
+            4.0,
+            64,
+            &[4, 8],
+            &[],
+            None,
+            PleQuantMode::Auto,
+        )
+        .unwrap();
+
+        let gu = assignments
+            .iter()
+            .find(|a| a.name == "llm.model.layers.0.mlp.experts.gate_up_proj")
+            .unwrap();
+        let vpm = assignments
+            .iter()
+            .find(|a| a.name == "vpm.encoder.layers.0.mlp.fc1.weight")
+            .unwrap();
+        assert_eq!(gu.bits, 4);
+        assert_eq!(vpm.bits, BITS_PASSTHROUGH);
+
+        // Verify saved 3D fused tensor dequantizes closely to original.
+        let shard = crate::inline_array::load_safetensors_shard(
+            out_dir
+                .join("model-00001-of-00001.safetensors")
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap();
+        let map: HashMap<String, InlineArray> = shard.into_iter().collect();
+        let orig = &weights["llm.model.layers.0.mlp.experts.gate_up_proj"];
+        let packed = &map["llm.model.layers.0.mlp.experts.gate_up_proj"];
+        let scales = &map["llm.model.layers.0.mlp.experts.gate_up_proj.scales"];
+        let biases = &map["llm.model.layers.0.mlp.experts.gate_up_proj.biases"];
+        let deq = packed.dequantize(scales, biases, 64, 4);
+        deq.eval();
+        let o = orig.as_slice::<f32>();
+        let d = deq.as_slice::<f32>();
+        let mse: f64 = o
+            .iter()
+            .zip(d.iter())
+            .map(|(a, b)| f64::from(*a - *b).powi(2))
+            .sum::<f64>()
+            / o.len() as f64;
+        assert!(mse < 0.01, "3D fused 4-bit dequant MSE too high: {mse}");
     }
 }

@@ -473,6 +473,703 @@ impl InferenceEngine {
         self.paged_prefix_counters
             .record(ram_blocks, ssd_promoted_blocks);
     }
+
+    /// Whether this engine can synthesize non-streaming spoken WAV output on
+    /// chat completions (`modalities: ["text", "audio"]`).
+    pub fn supports_minicpmo_audio_output(&self) -> bool {
+        #[cfg(feature = "speech")]
+        {
+            matches!(self.vision, Vision::MiniCpmO { .. })
+                && pmetal_models::architectures::minicpmo_vision::has_minicpmo_tts(&self.model_path)
+                && self
+                    .model_path
+                    .join("assets/token2wav_causal_vocoder/flow.pt")
+                    .is_file()
+        }
+        #[cfg(not(feature = "speech"))]
+        {
+            false
+        }
+    }
+
+    /// Return MiniCPM-o's `<|tts_eos|>` stop token ID when present.
+    pub fn minicpmo_tts_eos_token_id(&self) -> Option<u32> {
+        let Vision::MiniCpmO { ref image_config } = self.vision else {
+            return None;
+        };
+        MiniCpmSpecialTokenIds::from_tokenizer(&self.tokenizer, image_config)
+            .ok()
+            .and_then(|ids| ids.tts_eos_id)
+    }
+
+    /// Run a non-streaming MiniCPM-o 5.5 generation on the model thread,
+    /// capturing final normalized decoder hidden states aligned 1-to-1 with
+    /// spoken tokens, then synthesize 24 kHz mono PCM16 WAV bytes encoded as
+    /// standard base64.
+    ///
+    /// Returns `(spoken_tokens, finish_reason, metrics, wav_base64)`.
+    #[cfg(feature = "speech")]
+    pub async fn generate_minicpmo_audio_reply(
+        &self,
+        prompt: &PreparedPrompt,
+        params: &SamplingParams,
+    ) -> ServeResult<(Vec<u32>, String, RequestMetrics, String)> {
+        use base64::Engine as _;
+
+        if !self.supports_minicpmo_audio_output() {
+            return Err(ServeError::unsupported(
+                "modalities",
+                "this server generates text only",
+            ));
+        }
+        Self::validate_params(params, self.max_seq_len)?;
+        let mut audio_params = params.clone();
+        if let Some(tts_eos) = self.minicpmo_tts_eos_token_id()
+            && !audio_params.extra_stop_token_ids.contains(&tts_eos)
+        {
+            audio_params.extra_stop_token_ids.push(tts_eos);
+        }
+        let ctx = self.gpu_request_context();
+        let request = self.gpu_request(prompt, audio_params);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.model
+            .submit(move |state| {
+                let res = (|| -> ServeResult<(Vec<u32>, String, RequestMetrics, String)> {
+                    if request.input_ids.is_empty() {
+                        return Err(ServeError::BadRequest("the prompt is empty".into()));
+                    }
+                    state.flush_pending_decode();
+                    let start = Instant::now();
+                    let media = match request.media.as_deref() {
+                        Some(m) => Some(Self::media_forward(
+                            state,
+                            &ctx.model_path,
+                            &request.input_ids,
+                            m,
+                        )?),
+                        None => None,
+                    };
+                    let (mut cache, mut mamba_cache) = Self::create_request_caches(
+                        &state.model,
+                        &ctx.model_path,
+                        ctx.max_seq_len,
+                        ctx.cache_request,
+                    );
+                    let max_tokens = request.gen_config.max_new_tokens;
+                    let stop_tokens = request.gen_config.stop_tokens.clone();
+                    let mut sampler = request.gen_config.sampler(&request.input_ids);
+                    let qwen = state.model.as_qwen3_next_mut().ok_or_else(|| {
+                        ServeError::Internal(
+                            "MiniCPM-o audio output requires a Qwen3Next model".into(),
+                        )
+                    })?;
+
+                    let (prefill_logits, next_pos) = match media.as_ref() {
+                        Some(MediaForward::Qwen3_5 {
+                            embeddings,
+                            positions,
+                            next_position,
+                            ..
+                        }) => {
+                            let (_h, logits) = qwen.forward_embeddings(
+                                embeddings,
+                                positions,
+                                Some(&mut cache),
+                                mamba_cache.as_mut(),
+                            )?;
+                            (logits, *next_position)
+                        }
+                        _ => {
+                            let ids_i32: Vec<i32> =
+                                request.input_ids.iter().map(|&id| id as i32).collect();
+                            let ids_arr =
+                                Array::from_i32_slice_shaped(&ids_i32, &[1, ids_i32.len() as i32]);
+                            let pos =
+                                pmetal_models::architectures::minicpmo_vision::expand_1d_positions(
+                                    request.input_ids.len(),
+                                    0,
+                                );
+                            let emb = pmetal_runtime::compat::Module::forward(
+                                &mut qwen.model.embed_tokens,
+                                &ids_arr,
+                            )?;
+                            let (_h, logits) = qwen.forward_embeddings(
+                                &emb,
+                                &pos.array(),
+                                Some(&mut cache),
+                                mamba_cache.as_mut(),
+                            )?;
+                            (logits, pos.next_position)
+                        }
+                    };
+                    let last_logits = pmetal_runtime::compat::ops::slice_axis(
+                        &prefill_logits,
+                        1,
+                        prefill_logits.dim(1) - 1,
+                        prefill_logits.dim(1),
+                    )
+                    .squeeze_axes(&[1]);
+
+                    let mut spoken_tokens = Vec::new();
+                    let mut hidden_rows: Vec<Array> = Vec::new();
+                    let mut finish_reason = "length".to_string();
+                    let mut first_token_ms: Option<f64> = None;
+
+                    if max_tokens > 0 {
+                        let mut cur_tok = sampler
+                            .sample(&last_logits)
+                            .try_item_u32()
+                            .map_err(|e| ServeError::Internal(e.to_string()))?;
+                        first_token_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+                        if stop_tokens.contains(&cur_tok) {
+                            finish_reason = "stop".to_string();
+                        } else {
+                            spoken_tokens.push(cur_tok);
+                            let mut stopped = false;
+                            let mut decode_step = 0i32;
+                            for _ in 1..max_tokens {
+                                let inp = Array::from_i32_slice_shaped(&[cur_tok as i32], &[1, 1]);
+                                let at = Array::from_i32_slice(&[next_pos + decode_step]);
+                                decode_step += 1;
+                                let h = qwen.model.forward_with_cache_and_capture(
+                                    &inp,
+                                    None,
+                                    Some(&mut cache),
+                                    Some(&at),
+                                    mamba_cache.as_mut(),
+                                    None,
+                                )?;
+                                let logits = qwen.lm_head_forward(&h)?;
+                                let row = h.squeeze_axes(&[1]);
+                                let next_tok_arr = sampler.sample(&logits.squeeze_axes(&[1]));
+                                row.eval();
+                                let next_tok = next_tok_arr
+                                    .try_item_u32()
+                                    .map_err(|e| ServeError::Internal(e.to_string()))?;
+                                hidden_rows.push(row);
+                                if stop_tokens.contains(&next_tok) {
+                                    finish_reason = "stop".to_string();
+                                    stopped = true;
+                                    break;
+                                }
+                                spoken_tokens.push(next_tok);
+                                cur_tok = next_tok;
+                            }
+                            if !stopped {
+                                let inp = Array::from_i32_slice_shaped(&[cur_tok as i32], &[1, 1]);
+                                let at = Array::from_i32_slice(&[next_pos + decode_step]);
+                                let h = qwen.model.forward_with_cache_and_capture(
+                                    &inp,
+                                    None,
+                                    Some(&mut cache),
+                                    Some(&at),
+                                    mamba_cache.as_mut(),
+                                    None,
+                                )?;
+                                let row = h.squeeze_axes(&[1]);
+                                row.eval();
+                                hidden_rows.push(row);
+                            }
+                        }
+                    }
+
+                    let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    let completion_tokens = spoken_tokens.len();
+                    let metrics = RequestMetrics {
+                        first_token_latency_ms: first_token_ms.unwrap_or(total_ms),
+                        total_latency_ms: total_ms,
+                        tokens_per_second: if total_ms > 0.0 {
+                            completion_tokens as f64 / (total_ms / 1000.0)
+                        } else {
+                            0.0
+                        },
+                        prompt_tokens: request.input_ids.len(),
+                        cached_prompt_tokens: 0,
+                        completion_tokens,
+                        speculative: None,
+                    };
+
+                    if spoken_tokens.is_empty() || hidden_rows.is_empty() {
+                        return Err(ServeError::Internal(
+                            "MiniCPM-o emitted no spoken tokens for audio synthesis".into(),
+                        ));
+                    }
+                    let refs: Vec<&Array> = hidden_rows.iter().collect();
+                    let hidden = pmetal_runtime::compat::ops::concatenate_axis(&refs, 0);
+                    hidden.eval();
+
+                    if state.minicpmo_tts.is_none() {
+                        let tts = pmetal_speech::omni::minicpmo::MiniCpmOTtsDecoder::load(
+                            &ctx.model_path,
+                        )
+                        .map_err(|e| ServeError::Internal(format!("TTS load failed: {e}")))?;
+                        state.minicpmo_tts = Some(tts);
+                    }
+                    if state.minicpmo_token2wav.is_none() {
+                        let vocoder_dir = ctx.model_path.join("assets/token2wav_causal_vocoder");
+                        let ref_path = ctx.model_path.join("assets/ref_audio_en.wav");
+                        if !ref_path.is_file() {
+                            return Err(ServeError::Internal(format!(
+                                "default MiniCPM-o reference audio '{}' not found",
+                                ref_path.display()
+                            )));
+                        }
+                        let t2w = pmetal_vocoder::token2wav::Token2Wav::load(&vocoder_dir)
+                            .map_err(|e| {
+                                ServeError::Internal(format!("Token2Wav load failed: {e}"))
+                            })?;
+                        let prompt_cache = t2w.prepare_prompt_file(&ref_path).map_err(|e| {
+                            ServeError::Internal(format!("reference audio failed: {e}"))
+                        })?;
+                        state.minicpmo_token2wav = Some((t2w, prompt_cache));
+                    }
+
+                    let tts = state.minicpmo_tts.as_ref().expect("loaded above");
+                    let sampling = pmetal_speech::omni::minicpmo::MiniCpmOTtsSampling {
+                        seed: request.gen_config.seed,
+                        ..Default::default()
+                    };
+                    let codes = tts
+                        .generate_codes(&spoken_tokens, &hidden, &sampling)
+                        .map_err(|e| ServeError::Internal(format!("TTS generation failed: {e}")))?;
+                    let (t2w, prompt_cache) =
+                        state.minicpmo_token2wav.as_ref().expect("loaded above");
+                    let waveform = t2w
+                        .synthesize(&codes, prompt_cache, 10)
+                        .map_err(|e| ServeError::Internal(format!("Token2Wav failed: {e}")))?;
+                    let pcm16: Vec<i16> = waveform
+                        .iter()
+                        .map(|&s| (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
+                        .collect();
+                    let wav_bytes = pmetal_vocoder::audio::write_wav_pcm16(
+                        &pcm16,
+                        pmetal_vocoder::token2wav::TOKEN2WAV_SAMPLE_RATE,
+                    );
+                    let wav_b64 = base64::engine::general_purpose::STANDARD.encode(wav_bytes);
+                    Ok((spoken_tokens, finish_reason, metrics, wav_b64))
+                })();
+                let _ = tx.send(res);
+            })
+            .map_err(|_| ServeError::Internal("model thread stopped".into()))?;
+        rx.await
+            .map_err(|_| ServeError::Internal("model thread dropped audio reply".into()))?
+    }
+
+    /// Whether this engine supports native MiniCPM-o 5.5 full-duplex `/v1/realtime` sessions.
+    pub fn supports_minicpmo_realtime(&self) -> bool {
+        #[cfg(feature = "speech")]
+        {
+            matches!(self.vision, Vision::MiniCpmO { .. })
+                && pmetal_models::architectures::minicpmo_vision::has_minicpmo_audio_tower(
+                    &self.model_path,
+                )
+        }
+        #[cfg(not(feature = "speech"))]
+        {
+            false
+        }
+    }
+
+    /// Open (or replace) a live MiniCPM-o 5.5 full-duplex session on the model thread.
+    #[cfg(feature = "speech")]
+    pub async fn realtime_open_session(
+        &self,
+        session_id: String,
+        cfg: RealtimeSessionConfig,
+    ) -> ServeResult<()> {
+        if !self.supports_minicpmo_realtime() {
+            return Err(ServeError::unsupported(
+                "realtime",
+                "this model does not support full-duplex audio/omni realtime sessions",
+            ));
+        }
+        let ctx = self.gpu_request_context();
+        let tokenizer = Arc::clone(&self.tokenizer);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.model
+            .submit(move |state| {
+                let res = (|| -> ServeResult<()> {
+                    state.flush_pending_decode();
+                    if state.minicpmo_audio.is_none() {
+                        let enc = pmetal_speech::omni::minicpmo::MiniCpmOAudioEncoder::load(
+                            &ctx.model_path,
+                        )
+                        .map_err(|e| ServeError::Internal(format!("audio encoder load: {e}")))?;
+                        state.minicpmo_audio = Some(enc);
+                    }
+                    if cfg.generate_audio
+                        && pmetal_models::architectures::minicpmo_vision::has_minicpmo_tts(
+                            &ctx.model_path,
+                        )
+                    {
+                        if state.minicpmo_tts.is_none() {
+                            let tts = pmetal_speech::omni::minicpmo::MiniCpmOTtsDecoder::load(
+                                &ctx.model_path,
+                            )
+                            .map_err(|e| ServeError::Internal(format!("TTS load: {e}")))?;
+                            state.minicpmo_tts = Some(tts);
+                        }
+                        if state.minicpmo_token2wav.is_none() {
+                            let vocoder_dir =
+                                ctx.model_path.join("assets/token2wav_causal_vocoder");
+                            let ref_name = match cfg.voice.as_deref() {
+                                Some("zh") => "assets/ref_audio_zh.wav",
+                                _ => "assets/ref_audio_en.wav",
+                            };
+                            let ref_path = ctx.model_path.join(ref_name);
+                            let fallback = ctx.model_path.join("assets/ref_audio_en.wav");
+                            let chosen = if ref_path.is_file() {
+                                ref_path
+                            } else {
+                                fallback
+                            };
+                            if vocoder_dir.join("flow.pt").is_file() && chosen.is_file() {
+                                let t2w = pmetal_vocoder::token2wav::Token2Wav::load(&vocoder_dir)
+                                    .map_err(|e| {
+                                        ServeError::Internal(format!("Token2Wav load: {e}"))
+                                    })?;
+                                let cache_dir = std::env::temp_dir().join("pmetal_voice_prompts");
+                                let prompt = t2w
+                                    .prepare_prompt_file_cached(&chosen, &cache_dir)
+                                    .map_err(|e| {
+                                        ServeError::Internal(format!("voice prompt load: {e}"))
+                                    })?;
+                                state.minicpmo_token2wav = Some((t2w, prompt));
+                            }
+                        }
+                    }
+
+                    let audio_layers = state
+                        .minicpmo_audio
+                        .as_ref()
+                        .map_or(0, |a| a.config.encoder_layers);
+                    let qwen = state.model.as_qwen3_next_mut().ok_or_else(|| {
+                        ServeError::Internal("MiniCPM-o realtime requires Qwen3Next".into())
+                    })?;
+                    let want_audio = cfg.generate_audio
+                        && state.minicpmo_tts.is_some()
+                        && state.minicpmo_token2wav.is_some();
+                    let t2w_ref = state.minicpmo_token2wav.as_ref().map(|(t, _)| t);
+
+                    let active = if let Ok(registry) =
+                        pmetal_speech::omni::minicpmo_fc::FcTokenRegistry::from_tokenizer(
+                            &tokenizer,
+                        ) {
+                        let fc_cfg = pmetal_speech::omni::minicpmo_fc::FcDuplexConfig {
+                            speak_threshold: cfg.speak_threshold,
+                            generate_audio: want_audio,
+                            temperature: cfg.temperature,
+                            max_spoken_tokens: cfg.max_tokens.unwrap_or(24),
+                            max_kv_capacity: ctx.max_seq_len.min(16_384),
+                            ..Default::default()
+                        };
+                        let mut session = pmetal_speech::omni::minicpmo_fc::FcDuplexSession::new(
+                            qwen,
+                            registry,
+                            fc_cfg,
+                            audio_layers,
+                            state.minicpmo_tts.as_ref(),
+                            t2w_ref,
+                        )
+                        .map_err(|e| ServeError::Internal(format!("FcDuplex init: {e}")))?;
+                        let fc_tools: Vec<pmetal_speech::omni::minicpmo_fc::FcToolDef> = cfg
+                            .tools
+                            .iter()
+                            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                            .collect();
+                        session
+                            .prepare(
+                                qwen,
+                                &tokenizer,
+                                state.minicpmo_audio.as_ref(),
+                                cfg.instructions.as_deref(),
+                                None,
+                                &fc_tools,
+                            )
+                            .map_err(|e| ServeError::Internal(format!("FcDuplex prepare: {e}")))?;
+                        MiniCpmOActiveRealtime::Fc(Box::new(session))
+                    } else {
+                        let tokens =
+                            pmetal_speech::omni::minicpmo_duplex::DuplexTokenTable::from_tokenizer(
+                                &tokenizer, false,
+                            )
+                            .map_err(|e| ServeError::Internal(format!("duplex tokens: {e}")))?;
+                        let dx_cfg = pmetal_speech::omni::minicpmo_duplex::MiniCpmODuplexConfig {
+                            speak_threshold: cfg.speak_threshold,
+                            slot_protocol: false,
+                            generate_audio: want_audio,
+                            temperature: cfg.temperature,
+                            max_new_speak_tokens_per_chunk: cfg.max_tokens.unwrap_or(20),
+                            max_kv_capacity: ctx.max_seq_len.min(16_384),
+                            ..Default::default()
+                        };
+                        let mut session =
+                            pmetal_speech::omni::minicpmo_duplex::MiniCpmODuplexSession::new(
+                                qwen,
+                                tokens,
+                                dx_cfg,
+                                audio_layers,
+                                state.minicpmo_tts.as_ref(),
+                                t2w_ref,
+                            )
+                            .map_err(|e| ServeError::Internal(format!("duplex init: {e}")))?;
+                        session
+                            .prepare(
+                                qwen,
+                                &tokenizer,
+                                state.minicpmo_audio.as_ref(),
+                                cfg.instructions.as_deref(),
+                                None,
+                            )
+                            .map_err(|e| ServeError::Internal(format!("duplex prepare: {e}")))?;
+                        MiniCpmOActiveRealtime::Standard(Box::new(session))
+                    };
+                    state.realtime_sessions.insert(session_id, active);
+                    Ok(())
+                })();
+                let _ = tx.send(res);
+            })
+            .map_err(|_| ServeError::Internal("model thread stopped".into()))?;
+        rx.await
+            .map_err(|_| ServeError::Internal("model thread dropped realtime open".into()))?
+    }
+
+    /// Execute one 1-second TDM unit on an active MiniCPM-o realtime session.
+    #[cfg(feature = "speech")]
+    pub async fn realtime_step_unit(
+        &self,
+        session_id: String,
+        unit: RealtimeUnitRequest,
+    ) -> ServeResult<RealtimeUnitReply> {
+        let ctx = self.gpu_request_context();
+        let tokenizer = Arc::clone(&self.tokenizer);
+        let img_cfg = match &self.vision {
+            Vision::MiniCpmO { image_config } => Some((**image_config).clone()),
+            _ => None,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.model
+            .submit(move |state| {
+                let res = (|| -> ServeResult<RealtimeUnitReply> {
+                    state.flush_pending_decode();
+                    let processed_frame = if let (Some(bytes), Some(cfg)) =
+                        (unit.image_bytes.as_deref(), img_cfg.as_ref())
+                    {
+                        if state.minicpmo_vision.is_none() {
+                            let vis = MiniCpmOVisionModel::load(&ctx.model_path).map_err(|e| {
+                                ServeError::Internal(format!("vision tower load: {e}"))
+                            })?;
+                            state.minicpmo_vision = Some(vis);
+                        }
+                        let dyn_img = image::load_from_memory(bytes)
+                            .map_err(|e| ServeError::BadRequest(format!("invalid image: {e}")))?;
+                        let rgb = dyn_img.to_rgb8();
+                        Some(
+                            pmetal_data::minicpm_image::preprocess_minicpm_image(
+                                &rgb,
+                                cfg,
+                                Some(1),
+                            )
+                            .map_err(|e| ServeError::BadRequest(format!("preprocess image: {e}")))?,
+                        )
+                    } else {
+                        None
+                    };
+
+                    let qwen = state.model.as_qwen3_next_mut().ok_or_else(|| {
+                        ServeError::Internal("MiniCPM-o realtime requires Qwen3Next".into())
+                    })?;
+                    let active = state
+                        .realtime_sessions
+                        .get_mut(&session_id)
+                        .ok_or_else(|| ServeError::BadRequest("unknown realtime session".into()))?;
+                    let (t2w_ref, prompt_ref) = match state.minicpmo_token2wav.as_ref() {
+                        Some((t, p)) => (Some(t), Some(p)),
+                        None => (None, None),
+                    };
+
+                    match active {
+                        MiniCpmOActiveRealtime::Fc(fc) => {
+                            let mut events: Vec<pmetal_speech::omni::minicpmo_fc::FcInputEvent> =
+                                unit.tool_responses
+                                    .into_iter()
+                                    .map(|(call_id, content)| {
+                                        pmetal_speech::omni::minicpmo_fc::FcInputEvent::ToolResponse {
+                                            call_id,
+                                            content,
+                                        }
+                                    })
+                                    .collect();
+                            if let Some(txt) = unit.text {
+                                events.push(
+                                    pmetal_speech::omni::minicpmo_fc::FcInputEvent::StandaloneEvent {
+                                        content: txt,
+                                    },
+                                );
+                            }
+                            let out = fc
+                                .step_unit(
+                                    qwen,
+                                    &tokenizer,
+                                    state.minicpmo_vision.as_ref(),
+                                    state.minicpmo_audio.as_ref(),
+                                    state.minicpmo_tts.as_ref(),
+                                    t2w_ref,
+                                    prompt_ref,
+                                    unit.audio_16k.as_deref(),
+                                    processed_frame.as_ref(),
+                                    &events,
+                                    unit.barge_in,
+                                )
+                                .map_err(|e| ServeError::Internal(format!("realtime step: {e}")))?;
+                            let tool_calls = out
+                                .closed_spans
+                                .into_iter()
+                                .filter_map(|span| match span {
+                                    pmetal_speech::omni::minicpmo_fc::FcClosedSpan::ToolCall(tc) => {
+                                        Some(RealtimeToolCall {
+                                            call_id: format!("call_{}", uuid::Uuid::new_v4().simple()),
+                                            name: tc.name.unwrap_or_default(),
+                                            arguments: tc
+                                                .arguments
+                                                .map_or(tc.wire, |v| v.to_string()),
+                                        })
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            Ok(RealtimeUnitReply {
+                                is_listen: out.is_listen,
+                                end_of_turn: out.end_of_turn,
+                                barge_in_triggered: out.barge_in_triggered,
+                                p_speak: out.p_speak,
+                                text: out.spoken_text,
+                                audio_24k: out.audio_24k,
+                                tool_calls,
+                            })
+                        }
+                        MiniCpmOActiveRealtime::Standard(std_dx) => {
+                            let frames = processed_frame.as_slice();
+                            let out = std_dx
+                                .step_unit(
+                                    qwen,
+                                    &tokenizer,
+                                    state.minicpmo_vision.as_ref(),
+                                    state.minicpmo_audio.as_ref(),
+                                    state.minicpmo_tts.as_ref(),
+                                    t2w_ref,
+                                    prompt_ref,
+                                    pmetal_speech::omni::minicpmo_duplex::DuplexUnitInput {
+                                        audio_16k: unit.audio_16k.as_deref(),
+                                        frames,
+                                        text: unit.text.as_deref(),
+                                        barge_in: unit.barge_in,
+                                    },
+                                )
+                                .map_err(|e| ServeError::Internal(format!("realtime step: {e}")))?;
+                            Ok(RealtimeUnitReply {
+                                is_listen: out.is_listen,
+                                end_of_turn: out.end_of_turn,
+                                barge_in_triggered: out.barge_in_triggered,
+                                p_speak: out.p_speak,
+                                text: out.text,
+                                audio_24k: out.audio_24k,
+                                tool_calls: Vec::new(),
+                            })
+                        }
+                    }
+                })();
+                let _ = tx.send(res);
+            })
+            .map_err(|_| ServeError::Internal("model thread stopped".into()))?;
+        rx.await
+            .map_err(|_| ServeError::Internal("model thread dropped realtime step".into()))?
+    }
+
+    /// Trigger barge-in on an active MiniCPM-o realtime session.
+    #[cfg(feature = "speech")]
+    pub async fn realtime_barge_in(&self, session_id: String) -> ServeResult<bool> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.model
+            .submit(move |state| {
+                let res = (|| -> ServeResult<bool> {
+                    let qwen = state.model.as_qwen3_next_mut().ok_or_else(|| {
+                        ServeError::Internal("MiniCPM-o realtime requires Qwen3Next".into())
+                    })?;
+                    let Some(active) = state.realtime_sessions.get_mut(&session_id) else {
+                        return Ok(false);
+                    };
+                    let interrupted = match active {
+                        MiniCpmOActiveRealtime::Fc(fc) => {
+                            fc.trigger_barge_in(qwen, state.minicpmo_tts.as_ref())
+                        }
+                        MiniCpmOActiveRealtime::Standard(std_dx) => {
+                            std_dx.trigger_barge_in(qwen, state.minicpmo_tts.as_ref())
+                        }
+                    }
+                    .map_err(|e| ServeError::Internal(format!("barge-in failed: {e}")))?;
+                    Ok(interrupted)
+                })();
+                let _ = tx.send(res);
+            })
+            .map_err(|_| ServeError::Internal("model thread stopped".into()))?;
+        rx.await
+            .map_err(|_| ServeError::Internal("model thread dropped barge-in".into()))?
+    }
+
+    /// Remove a realtime session from the model thread so its KV cache is freed immediately.
+    #[cfg(feature = "speech")]
+    pub fn realtime_close_session(&self, session_id: String) {
+        let _ = self.model.submit(move |state| {
+            state.realtime_sessions.remove(&session_id);
+        });
+    }
+}
+
+/// Configuration sent when opening a live MiniCPM-o realtime session.
+#[cfg(feature = "speech")]
+#[derive(Debug, Clone)]
+pub struct RealtimeSessionConfig {
+    pub instructions: Option<String>,
+    pub tools: Vec<serde_json::Value>,
+    pub voice: Option<String>,
+    pub speak_threshold: f32,
+    pub generate_audio: bool,
+    pub temperature: f32,
+    pub max_tokens: Option<usize>,
+}
+
+/// Single 1-second TDM unit payload submitted to a MiniCPM-o realtime session.
+#[cfg(feature = "speech")]
+#[derive(Debug, Default)]
+pub struct RealtimeUnitRequest {
+    pub audio_16k: Option<Vec<f32>>,
+    pub image_bytes: Option<Vec<u8>>,
+    pub text: Option<String>,
+    pub tool_responses: Vec<(String, String)>,
+    pub barge_in: bool,
+}
+
+/// Structured tool call emitted by a realtime session.
+#[cfg(feature = "speech")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealtimeToolCall {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// Plain `Send` result returned by [`InferenceEngine::realtime_step_unit`].
+#[cfg(feature = "speech")]
+#[derive(Debug, Clone, Default)]
+pub struct RealtimeUnitReply {
+    pub is_listen: bool,
+    pub end_of_turn: bool,
+    pub barge_in_triggered: bool,
+    pub p_speak: Option<f32>,
+    pub text: String,
+    pub audio_24k: Option<Vec<f32>>,
+    pub tool_calls: Vec<RealtimeToolCall>,
 }
 
 mod embed_prefill;

@@ -314,13 +314,224 @@ enum SlotState {
     },
 }
 
+/// Maximum concurrent prefetch slots in [`AsyncExpertPrefetcher`] (LES 2.0
+/// cross-layer lookahead depth 4–8).
+pub const MAX_PREFETCH_SLOTS: usize = 8;
+
+/// Default cross-layer router lookahead depth for LES 2.0.
+pub const DEFAULT_LOOKAHEAD_DEPTH: usize = 4;
+
+/// Choose an adaptive lookahead depth in `[4, 8]` based on late-read ratio and
+/// measured SSD bandwidth.
+pub fn adaptive_lookahead_depth(
+    base_depth: usize,
+    late_bytes: u64,
+    served_bytes: u64,
+    ssd_read_gbps: Option<f64>,
+) -> usize {
+    let mut depth = base_depth.clamp(DEFAULT_LOOKAHEAD_DEPTH, MAX_PREFETCH_SLOTS);
+    if ssd_read_gbps.is_some_and(|g| g.is_finite() && g < 4.0) {
+        depth = depth.max(6);
+    }
+    let total = late_bytes.saturating_add(served_bytes);
+    if total > 0 && (late_bytes as f64 / total as f64) > 0.25 {
+        depth = depth.saturating_add(2);
+    }
+    depth.clamp(DEFAULT_LOOKAHEAD_DEPTH, MAX_PREFETCH_SLOTS)
+}
+
+/// CPU-side cross-layer router lookahead predictor for LES 2.0.
+///
+/// Stores each sparse MoE layer's router projection `[num_experts, hidden_size]`
+/// in f32 so the prefetcher can score downstream layers `L+1..L+D` directly from
+/// the current layer's evaluated hidden state without touching the MLX graph.
+#[derive(Debug, Default)]
+pub struct RouterLookaheadTable {
+    layers: std::collections::BTreeMap<usize, RouterLayerWeights>,
+    order: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct RouterLayerWeights {
+    num_experts: usize,
+    hidden_size: usize,
+    weights_f32: Vec<f32>,
+}
+
+impl RouterLookaheadTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    /// Register `[num_experts, hidden_size]` row-major router weights for `layer_idx`.
+    pub fn register_layer(
+        &mut self,
+        layer_idx: usize,
+        num_experts: usize,
+        hidden_size: usize,
+        weights_f32: Vec<f32>,
+    ) {
+        if num_experts == 0
+            || hidden_size == 0
+            || weights_f32.len() != num_experts.saturating_mul(hidden_size)
+        {
+            return;
+        }
+        self.layers.insert(
+            layer_idx,
+            RouterLayerWeights {
+                num_experts,
+                hidden_size,
+                weights_f32,
+            },
+        );
+        if !self.order.contains(&layer_idx) {
+            self.order.push(layer_idx);
+            self.order.sort_unstable();
+        }
+    }
+
+    /// Predict top-`top_k` expert IDs for up to `depth` downstream MoE layers
+    /// strictly after `current_layer`.
+    pub fn predict_lookahead(
+        &self,
+        current_layer: usize,
+        hidden_f32: &[f32],
+        top_k: usize,
+        depth: usize,
+        markov_prior: Option<&[(usize, Vec<usize>)]>,
+    ) -> Vec<(usize, Vec<usize>)> {
+        if top_k == 0 || hidden_f32.is_empty() || self.order.is_empty() {
+            return Vec::new();
+        }
+        let max_depth = depth.clamp(1, MAX_PREFETCH_SLOTS);
+        let Some(pos) = self.order.iter().position(|&l| l == current_layer) else {
+            return Vec::new();
+        };
+        let mut results = Vec::new();
+        for &target_layer in self.order.iter().skip(pos + 1).take(max_depth) {
+            let Some(lw) = self.layers.get(&target_layer) else {
+                continue;
+            };
+            if hidden_f32.len() != lw.hidden_size {
+                continue;
+            }
+            let mut scores = Vec::with_capacity(lw.num_experts);
+            for e in 0..lw.num_experts {
+                let row = &lw.weights_f32[e * lw.hidden_size..(e + 1) * lw.hidden_size];
+                let mut acc = 0.0f32;
+                for (&x, &w) in hidden_f32.iter().zip(row.iter()) {
+                    acc += x * w;
+                }
+                scores.push(acc);
+            }
+            if let Some(priors) = markov_prior
+                && let Some((_, prior_experts)) = priors.iter().find(|(l, _)| *l == target_layer)
+                && !scores.is_empty()
+            {
+                let mean = scores.iter().sum::<f32>() / scores.len() as f32;
+                let var = scores.iter().map(|s| (s - mean) * (s - mean)).sum::<f32>()
+                    / scores.len() as f32;
+                let boost = 0.15 * var.sqrt().max(1e-6);
+                for &pe in prior_experts {
+                    if let Some(s) = scores.get_mut(pe) {
+                        *s += boost;
+                    }
+                }
+            }
+            let mut ranked: Vec<(usize, f32)> = scores.into_iter().enumerate().collect();
+            ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            let k = top_k.min(ranked.len());
+            let picked: Vec<usize> = ranked.into_iter().take(k).map(|(e, _)| e).collect();
+            results.push((target_layer, picked));
+        }
+        results
+    }
+}
+
+/// Cross-frame / cross-step decode-expert pinning tracker for LES 2.0.
+#[derive(Debug)]
+pub struct HotExpertPinner {
+    scores: std::collections::HashMap<(usize, usize), f32>,
+    max_entries: usize,
+    decode_steps_since_sync: usize,
+}
+
+impl Default for HotExpertPinner {
+    fn default() -> Self {
+        Self::new(4096)
+    }
+}
+
+impl HotExpertPinner {
+    const DECAY: f32 = 0.96;
+
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            scores: std::collections::HashMap::new(),
+            max_entries: max_entries.max(64),
+            decode_steps_since_sync: 0,
+        }
+    }
+
+    /// Decay existing activation scores for `layer_idx` and bump `experts` by `1.0`.
+    /// Returns `true` when the caller should sync desired pins into `ExpertCache`.
+    pub fn record_decode_experts(&mut self, layer_idx: usize, experts: &[usize]) -> bool {
+        for (&(l, _), score) in &mut self.scores {
+            if l == layer_idx {
+                *score *= Self::DECAY;
+            }
+        }
+        for &e in experts {
+            let entry = self.scores.entry((layer_idx, e)).or_insert(0.0);
+            *entry += 1.0;
+        }
+        if self.scores.len() > self.max_entries {
+            self.scores.retain(|_, s| *s >= 0.05);
+            if self.scores.len() > self.max_entries {
+                let mut entries: Vec<((usize, usize), f32)> = self.scores.drain().collect();
+                entries.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                entries.truncate(self.max_entries);
+                self.scores = entries.into_iter().collect();
+            }
+        }
+        self.decode_steps_since_sync = self.decode_steps_since_sync.saturating_add(1);
+        if self.decode_steps_since_sync >= 8 {
+            self.decode_steps_since_sync = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return up to `max_pins` hottest `(layer_idx, expert_idx)` pairs above `min_score`.
+    pub fn desired_pins(&self, max_pins: usize, min_score: f32) -> Vec<(usize, usize)> {
+        if max_pins == 0 {
+            return Vec::new();
+        }
+        let mut ranked: Vec<((usize, usize), f32)> = self
+            .scores
+            .iter()
+            .filter(|&(_, &score)| score >= min_score)
+            .map(|(&k, &s)| (k, s))
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        ranked.truncate(max_pins);
+        ranked.into_iter().map(|(k, _)| k).collect()
+    }
+}
+
 struct PrefetchSlots {
-    slots: [SlotState; 2],
+    slots: [SlotState; MAX_PREFETCH_SLOTS],
     next_generation: u64,
     next_slot: usize,
 }
 
-/// Bounded background MoE expert prefetcher with ping-pong slots and clean `Drop`.
+/// Bounded background MoE expert prefetcher with up to 8 lookahead slots and clean `Drop`.
 pub struct AsyncExpertPrefetcher {
     tx: Mutex<Option<mpsc::SyncSender<PrefetchJob>>>,
     state: Arc<(Mutex<PrefetchSlots>, Condvar)>,
@@ -338,9 +549,9 @@ impl fmt::Debug for AsyncExpertPrefetcher {
 impl AsyncExpertPrefetcher {
     /// Spawn the bounded background prefetch worker thread.
     pub fn new() -> std::io::Result<Self> {
-        let (tx, rx) = mpsc::sync_channel::<PrefetchJob>(2);
+        let (tx, rx) = mpsc::sync_channel::<PrefetchJob>(MAX_PREFETCH_SLOTS);
         let init = PrefetchSlots {
-            slots: [SlotState::Empty, SlotState::Empty],
+            slots: std::array::from_fn(|_| SlotState::Empty),
             next_generation: 1,
             next_slot: 0,
         };
@@ -398,7 +609,7 @@ impl AsyncExpertPrefetcher {
                 })
                 .or_else(|| g.slots.iter().position(|s| matches!(s, SlotState::Empty)))
                 .unwrap_or_else(|| {
-                    let s = g.next_slot % 2;
+                    let s = g.next_slot % MAX_PREFETCH_SLOTS;
                     g.next_slot = g.next_slot.wrapping_add(1);
                     s
                 });
@@ -503,6 +714,51 @@ impl AsyncExpertPrefetcher {
     }
     pub fn cancel_all(&self) {
         self.cancel_matching(None);
+    }
+
+    /// True when any slot holds a ready slab or non-cancelled in-flight job for `layer_idx`.
+    pub fn has_layer(&self, layer_idx: usize) -> bool {
+        let g = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        g.slots.iter().any(|slot| match slot {
+            SlotState::Ready { slab } => slab.layer_idx == layer_idx,
+            SlotState::InFlight {
+                layer_idx: l,
+                cancelled,
+                ..
+            } => *l == layer_idx && !cancelled.load(Ordering::Acquire),
+            SlotState::Empty => false,
+        })
+    }
+
+    /// Cancel and drop any prefetched slots strictly behind `current_layer`,
+    /// preserving wrap-around prefetches when moving from the end back to layer 0.
+    pub fn evict_passed_layers(&self, current_layer: usize) {
+        if current_layer == 0 {
+            return;
+        }
+        let mut g = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut changed = false;
+        for slot in &mut g.slots {
+            let stale = match slot {
+                SlotState::Ready { slab } => slab.layer_idx < current_layer,
+                SlotState::InFlight {
+                    layer_idx,
+                    cancelled,
+                    ..
+                } if *layer_idx < current_layer => {
+                    cancelled.store(true, Ordering::Release);
+                    true
+                }
+                _ => false,
+            };
+            if stale {
+                *slot = SlotState::Empty;
+                changed = true;
+            }
+        }
+        if changed {
+            self.state.1.notify_all();
+        }
     }
 
     fn cancel_matching(&self, target: Option<usize>) {
@@ -702,5 +958,59 @@ mod tests {
         drop(pf);
 
         assert_eq!(reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn les2_eight_slots_dedup_and_evict_passed_layers() {
+        let pf = AsyncExpertPrefetcher::new().unwrap();
+        for l in 1..=8 {
+            assert!(
+                pf.submit_prefetch(l, vec![l], |layer, ex, _| Ok(PrefetchedExpertSlab {
+                    layer_idx: layer,
+                    experts: ex.to_vec(),
+                    expert_size: 4,
+                    bytes: vec![layer as u8; 4],
+                }))
+            );
+        }
+        // Wait briefly for worker to finish all 8 jobs.
+        for l in 1..=8 {
+            let _ = pf.has_layer(l);
+        }
+        assert!(pf.has_layer(1));
+        assert!(pf.has_layer(8));
+        pf.evict_passed_layers(5);
+        for l in 1..5 {
+            assert!(!pf.has_layer(l), "layer {l} should be evicted");
+        }
+        for l in 5..=8 {
+            assert!(pf.has_layer(l), "layer {l} should remain");
+        }
+    }
+
+    #[test]
+    fn router_lookahead_and_adaptive_depth_and_hot_pinner() {
+        let mut table = RouterLookaheadTable::new();
+        // Layer 0 -> 1 -> 2, hidden_size = 2, num_experts = 4
+        table.register_layer(0, 4, 2, vec![1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0]);
+        table.register_layer(1, 4, 2, vec![0.1, 0.0, 0.0, 0.2, 2.0, 0.0, 0.0, 1.0]);
+        table.register_layer(2, 4, 2, vec![0.0, 3.0, 1.0, 0.0, -1.0, 0.0, 0.0, -2.0]);
+        let preds = table.predict_lookahead(0, &[1.0, 0.5], 2, 4, None);
+        assert_eq!(preds.len(), 2);
+        assert_eq!(preds[0], (1, vec![2, 3]));
+        assert_eq!(preds[1], (2, vec![0, 1]));
+
+        assert_eq!(adaptive_lookahead_depth(4, 0, 100, Some(6.0)), 4);
+        assert_eq!(adaptive_lookahead_depth(4, 0, 100, Some(2.5)), 6);
+        assert_eq!(adaptive_lookahead_depth(4, 50, 100, Some(2.5)), 8);
+
+        let mut pinner = HotExpertPinner::new(64);
+        for _ in 0..4 {
+            pinner.record_decode_experts(0, &[1, 3]);
+        }
+        pinner.record_decode_experts(0, &[2]);
+        let pins = pinner.desired_pins(2, 2.0);
+        assert_eq!(pins.len(), 2);
+        assert!(pins.contains(&(0, 1)) && pins.contains(&(0, 3)));
     }
 }

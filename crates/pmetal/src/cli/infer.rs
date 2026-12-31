@@ -53,6 +53,25 @@ pub struct InferArgs {
     #[arg(long = "video-fps", value_name = "FPS", requires = "video", value_parser = parse_fps)]
     pub video_fps: Option<f64>,
 
+    /// Audio file to show a MiniCPM-o 5.5 model (repeatable, in order).
+    /// Supports WAV, FLAC, MP3, and other formats supported by symphonia.
+    #[arg(long = "audio")]
+    pub audio: Vec<String>,
+
+    /// Optional reference voice prompt WAV for --output-audio (defaults to the
+    /// checkpoint's assets/ref_audio_en.wav when present).
+    #[arg(long = "ref-audio", value_name = "WAV", requires = "output_audio")]
+    pub ref_audio: Option<String>,
+
+    /// Synthesize spoken 24 kHz mono PCM16 WAV output to this path using
+    /// MiniCPM-o 5.5's native TTS decoder and Token2Wav vocoder.
+    #[arg(long = "output-audio", value_name = "WAV")]
+    pub output_audio: Option<String>,
+
+    /// Number of flow-matching ODE steps for --output-audio (default: 10).
+    #[arg(long = "tts-steps", value_name = "STEPS", requires = "output_audio")]
+    pub tts_steps: Option<usize>,
+
     /// Maximum tokens to generate. Default: the model's generation_config.json
     /// max_new_tokens (or max_length), else 32768 for a thinking model, else
     /// 256; never past the context window.
@@ -368,6 +387,10 @@ impl From<InferArgs> for InferSpec {
             image: a.image,
             video: a.video,
             video_fps: a.video_fps,
+            audio: a.audio,
+            ref_audio: a.ref_audio,
+            output_audio: a.output_audio,
+            tts_steps: a.tts_steps,
             json: a.json,
             top_logits: a.top_logits,
             max_tokens: a.max_tokens,

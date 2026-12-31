@@ -62,7 +62,11 @@ fn validate_kv_chunk_shapes(
 }
 
 impl InferenceEngine {
-    fn gpu_request(&self, prompt: &PreparedPrompt, params: SamplingParams) -> GpuRequest {
+    pub(super) fn gpu_request(
+        &self,
+        prompt: &PreparedPrompt,
+        params: SamplingParams,
+    ) -> GpuRequest {
         GpuRequest {
             input_ids: prompt.input_ids.clone(),
             gen_config: self.build_generation_config(&params),

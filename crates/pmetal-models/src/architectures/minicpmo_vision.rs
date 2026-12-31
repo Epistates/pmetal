@@ -311,7 +311,53 @@ pub fn has_minicpmo_vision_tower(dir: &Path) -> bool {
     is_type && init_vision && MiniCpmOMultimodalConfig::from_config_value(&value).is_ok()
 }
 
-/// Special token IDs required to locate image/slice boundaries and assign Canvas M-RoPE positions.
+/// Whether `dir` holds a MiniCPM-o checkpoint with an enabled audio tower.
+pub fn has_minicpmo_audio_tower(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(value) = json5::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let is_type = value
+        .get("model_type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(is_minicpmo_vision_model_type);
+    let init_audio = value
+        .get("init_audio")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    is_type
+        && init_audio
+        && value
+            .get("audio_config")
+            .is_some_and(serde_json::Value::is_object)
+}
+
+/// Whether `dir` holds a MiniCPM-o checkpoint with an enabled TTS module.
+pub fn has_minicpmo_tts(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join("config.json")) else {
+        return false;
+    };
+    let Ok(value) = json5::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let is_type = value
+        .get("model_type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(is_minicpmo_vision_model_type);
+    let init_tts = value
+        .get("init_tts")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    is_type
+        && init_tts
+        && value
+            .get("tts_config")
+            .is_some_and(serde_json::Value::is_object)
+}
+
+/// Special token IDs required to locate image/slice/audio/TTS boundaries and assign Canvas M-RoPE positions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MiniCpmSpecialTokenIds {
     /// `<image>` token ID.
@@ -324,6 +370,14 @@ pub struct MiniCpmSpecialTokenIds {
     pub slice_end_id: u32,
     /// Optional newline (`"\n"`) token ID separating slice rows.
     pub newline_id: Option<u32>,
+    /// Optional `<|audio_start|>` token ID.
+    pub audio_start_id: Option<u32>,
+    /// Optional `<|audio_end|>` token ID.
+    pub audio_end_id: Option<u32>,
+    /// Optional `<|tts_bos|>` token ID.
+    pub tts_bos_id: Option<u32>,
+    /// Optional `<|tts_eos|>` token ID.
+    pub tts_eos_id: Option<u32>,
 }
 
 impl MiniCpmSpecialTokenIds {
@@ -347,6 +401,10 @@ impl MiniCpmSpecialTokenIds {
             slice_start_id: lookup(&img_cfg.slice_start)?,
             slice_end_id: lookup(&img_cfg.slice_end)?,
             newline_id,
+            audio_start_id: tokenizer.inner().token_to_id("<|audio_start|>"),
+            audio_end_id: tokenizer.inner().token_to_id("<|audio_end|>"),
+            tts_bos_id: tokenizer.inner().token_to_id("<|tts_bos|>"),
+            tts_eos_id: tokenizer.inner().token_to_id("<|tts_eos|>"),
         })
     }
 
@@ -359,6 +417,31 @@ impl MiniCpmSpecialTokenIds {
             self.slice_start_id,
             self.slice_end_id,
         )
+    }
+
+    /// Locate all `[start, end)` audio feature spans inside `input_ids`
+    /// (`(pos(<|audio_start|>) + 1, pos(<|audio_end|>))`).
+    pub fn audio_bounds(&self, input_ids: &[u32]) -> Vec<(usize, usize)> {
+        let (Some(s_id), Some(e_id)) = (self.audio_start_id, self.audio_end_id) else {
+            return Vec::new();
+        };
+        let mut bounds = Vec::new();
+        let mut i = 0usize;
+        while i < input_ids.len() {
+            if input_ids[i] == s_id {
+                let start = i + 1;
+                if let Some(rel) = input_ids[start..].iter().position(|&t| t == e_id) {
+                    let end = start + rel;
+                    if end > start {
+                        bounds.push((start, end));
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        bounds
     }
 }
 
@@ -1182,6 +1265,43 @@ pub fn merge_minicpmo_vision_features(
     Ok(ops::concatenate_axis(&refs, 1))
 }
 
+/// Scatter encoded audio clip features into `text_embeddings` `[1, T, D]` across
+/// `stream_input = true` 1-second spans (`modeling_minicpmo.py:820-833`).
+///
+/// Concatenates all clips in `audio_features` along axis 0 into one flat
+/// `[total_audio_tokens, hidden]` matrix and slices sequentially across every
+/// `(start, end)` span in `audio_bounds`.
+pub fn merge_minicpmo_stream_audio_features(
+    text_embeddings: &Array,
+    audio_features: &[Array],
+    audio_bounds: &[(usize, usize)],
+) -> Result<Array, Exception> {
+    if audio_features.is_empty() && audio_bounds.is_empty() {
+        return Ok(text_embeddings.clone());
+    }
+    let refs: Vec<&Array> = audio_features.iter().collect();
+    let flat = if refs.len() == 1 {
+        refs[0].clone()
+    } else {
+        ops::concatenate_axis(&refs, 0)
+    };
+    let total_needed: usize = audio_bounds.iter().map(|&(s, e)| e.saturating_sub(s)).sum();
+    if flat.dim(0) as usize != total_needed {
+        return Err(Exception::custom(format!(
+            "MiniCPM-o audio feature count ({}) does not match audio placeholder spans ({total_needed})",
+            flat.dim(0)
+        )));
+    }
+    let mut slices = Vec::with_capacity(audio_bounds.len());
+    let mut cursor = 0i32;
+    for &(s, e) in audio_bounds {
+        let len = (e - s) as i32;
+        slices.push(ops::slice_axis(&flat, 0, cursor, cursor + len));
+        cursor += len;
+    }
+    merge_minicpmo_vision_features(text_embeddings, &slices, audio_bounds)
+}
+
 // ---------------------------------------------------------------------------
 // Canvas 3-D M-RoPE (`mrope_canvas.py`)
 // ---------------------------------------------------------------------------
@@ -1567,6 +1687,304 @@ pub fn compute_canvas_rope_index(
 }
 
 // ---------------------------------------------------------------------------
+// Incremental (streaming / duplex) canvas positions (`mrope_canvas.py`)
+// ---------------------------------------------------------------------------
+
+/// Structural description of one image group in the duplex feed stream:
+/// `<image> thumb*n_thumb </image> [<slice> tok*n_slice </slice>]*cols [row_sep]...`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanvasImageSpec {
+    /// Number of thumbnail visual tokens.
+    pub thumb_tokens: usize,
+    /// Thumbnail LLM grid `(height, width)`.
+    pub thumb_grid: (usize, usize),
+    /// Slice grid rows (`0` when no slices).
+    pub rows: usize,
+    /// Slice grid columns (`0` when no slices).
+    pub cols: usize,
+    /// Number of visual tokens per slice.
+    pub slice_tokens: usize,
+    /// Per-slice LLM grid `(height, width)`.
+    pub slice_grid: (usize, usize),
+    /// Number of `\n` tokens separating slice rows.
+    pub row_sep_len: usize,
+}
+
+impl CanvasImageSpec {
+    /// Total number of HD slices (`rows * cols`).
+    pub fn num_slices(&self) -> usize {
+        self.rows * self.cols
+    }
+
+    /// Total token length of the image group including structural markers.
+    pub fn num_tokens(&self) -> usize {
+        let mut n = 1 + self.thumb_tokens + 1;
+        let slices = self.num_slices();
+        if slices > 0 {
+            n += slices * (1 + self.slice_tokens + 1);
+            n += self.rows.saturating_sub(1) * self.row_sep_len;
+        }
+        n
+    }
+
+    /// Build a [`CanvasImageSpec`] from encoded per-slice features and ViT `target_sizes`.
+    pub fn from_slice_features(
+        slice_features: &[Array],
+        target_sizes: &[[usize; 2]],
+        rows: usize,
+        cols: usize,
+        emit_row_sep: bool,
+    ) -> Result<Self, Exception> {
+        if slice_features.is_empty() || target_sizes.is_empty() {
+            return Err(Exception::custom(
+                "CanvasImageSpec requires at least one thumbnail feature and target size",
+            ));
+        }
+        if slice_features.len() != target_sizes.len() {
+            return Err(Exception::custom(format!(
+                "CanvasImageSpec slice count mismatch: {} features vs {} target_sizes",
+                slice_features.len(),
+                target_sizes.len()
+            )));
+        }
+        let thumb_tokens = slice_features[0].dim(0) as usize;
+        let thumb_grid = compute_llm_grid(thumb_tokens, target_sizes[0][0], target_sizes[0][1]);
+        let extra = slice_features.len() - 1;
+        if extra > 0 && rows > 0 && cols > 0 {
+            if rows * cols != extra {
+                return Err(Exception::custom(format!(
+                    "CanvasImageSpec slice grid {rows}x{cols} does not match {extra} slices"
+                )));
+            }
+            let slice_tokens = slice_features[1].dim(0) as usize;
+            let slice_grid = compute_llm_grid(slice_tokens, target_sizes[1][0], target_sizes[1][1]);
+            Ok(Self {
+                thumb_tokens,
+                thumb_grid,
+                rows,
+                cols,
+                slice_tokens,
+                slice_grid,
+                row_sep_len: usize::from(emit_row_sep),
+            })
+        } else {
+            Ok(Self {
+                thumb_tokens,
+                thumb_grid,
+                rows: 0,
+                cols: 0,
+                slice_tokens: 0,
+                slice_grid: (0, 0),
+                row_sep_len: 0,
+            })
+        }
+    }
+}
+
+/// Forward-only 3-D Canvas M-RoPE position emitter for incremental duplex feeds.
+///
+/// Mirrors `mrope_canvas.CanvasStreamPositions`: text advances the shared T/H/W
+/// cursor by `length`, while an image group consumes only
+/// `max(canvas_H, canvas_W) + 1`.
+#[derive(Debug, Clone, Default)]
+pub struct CanvasStreamPositions {
+    pos: i32,
+    text_pos: i32,
+}
+
+impl CanvasStreamPositions {
+    /// Create a fresh position cursor starting at `(pos = 0, text_pos = 0)`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reset both cursors back to zero for a new session.
+    pub fn reset(&mut self) {
+        self.pos = 0;
+        self.text_pos = 0;
+    }
+
+    /// Current shared T/H/W canvas cursor.
+    pub fn pos(&self) -> i32 {
+        self.pos
+    }
+
+    /// Current linear token cursor (advances by 1 per token including image tokens).
+    pub fn text_pos(&self) -> i32 {
+        self.text_pos
+    }
+
+    /// Snapshot `(pos, text_pos)`.
+    pub fn state(&self) -> (i32, i32) {
+        (self.pos, self.text_pos)
+    }
+
+    /// Restore `(pos, text_pos)` from a previous [`Self::state`] snapshot.
+    pub fn load_state(&mut self, pos: i32, text_pos: i32) {
+        self.pos = pos;
+        self.text_pos = text_pos;
+    }
+
+    /// Emit sequential 1-D positions (`T = H = W`) for `length` text or audio tokens.
+    pub fn text(&mut self, length: usize) -> MropePositions {
+        if length == 0 {
+            return MropePositions {
+                positions: Vec::new(),
+                len: 0,
+                next_position: self.pos,
+            };
+        }
+        let mut positions = Vec::with_capacity(3 * length);
+        for _ in 0..3 {
+            for i in 0..length {
+                positions.push(self.pos + i as i32);
+            }
+        }
+        self.pos += length as i32;
+        self.text_pos += length as i32;
+        MropePositions {
+            positions,
+            len: length,
+            next_position: self.pos,
+        }
+    }
+
+    /// Emit `[3, spec.num_tokens()]` Canvas 3-D M-RoPE positions for one image group.
+    pub fn image(&mut self, spec: &CanvasImageSpec) -> Result<MropePositions, Exception> {
+        let total = spec.num_tokens();
+        let base = self.pos;
+        let halo_lo = (base - 1).max(0);
+        let (llm_th, llm_tw) = spec.thumb_grid;
+        let (rows, cols) = (spec.rows, spec.cols);
+        let (sh, sw) = spec.slice_grid;
+        let has_slices = spec.num_slices() > 0;
+
+        let (canvas_h, canvas_w) = if has_slices {
+            (rows * sh, cols * sw)
+        } else {
+            (llm_th.max(1), llm_tw.max(1))
+        };
+
+        let mut axes = [vec![base; total], vec![base; total], vec![base; total]];
+
+        let mut cur = 0usize;
+        // <image> halo
+        axes[1][cur] = halo_lo;
+        axes[2][cur] = halo_lo;
+        cur += 1;
+
+        // Thumbnail visual tokens
+        let n_thumb = spec.thumb_tokens;
+        if llm_th > 0 && llm_tw > 0 && llm_th * llm_tw == n_thumb {
+            let (h_c, w_c) = if has_slices && canvas_h > 0 && canvas_w > 0 {
+                (
+                    linspace_round_long(canvas_h - 1, llm_th),
+                    linspace_round_long(canvas_w - 1, llm_tw),
+                )
+            } else {
+                (
+                    (0..llm_th).map(|i| i as i32).collect(),
+                    (0..llm_tw).map(|i| i as i32).collect(),
+                )
+            };
+            for (r, &hc) in h_c.iter().enumerate() {
+                for (c, &wc) in w_c.iter().enumerate() {
+                    let p = cur + r * llm_tw + c;
+                    axes[1][p] = base + hc;
+                    axes[2][p] = base + wc;
+                }
+            }
+        } else {
+            for offset in 0..n_thumb {
+                let val = base + offset as i32;
+                axes[0][cur + offset] = val;
+                axes[1][cur + offset] = val;
+                axes[2][cur + offset] = val;
+            }
+        }
+        cur += n_thumb;
+
+        // </image> halo
+        axes[1][cur] = base + canvas_h as i32;
+        axes[2][cur] = base + canvas_w as i32;
+        cur += 1;
+
+        // Slice blocks + optional row separators
+        if has_slices {
+            let n_s = spec.slice_tokens;
+            for k in 0..spec.num_slices() {
+                let gr = k / cols;
+                let gc = k % cols;
+                let h_off = (gr * sh) as i32;
+                let w_off = (gc * sw) as i32;
+
+                // <slice>
+                axes[1][cur] = base + h_off;
+                axes[2][cur] = base + w_off;
+                cur += 1;
+
+                if sh > 0 && sw > 0 && sh * sw == n_s {
+                    for r in 0..sh {
+                        for c in 0..sw {
+                            let p = cur + r * sw + c;
+                            axes[1][p] = base + h_off + r as i32;
+                            axes[2][p] = base + w_off + c as i32;
+                        }
+                    }
+                } else {
+                    for offset in 0..n_s {
+                        let val = base + offset as i32;
+                        axes[0][cur + offset] = val;
+                        axes[1][cur + offset] = val;
+                        axes[2][cur + offset] = val;
+                    }
+                }
+                cur += n_s;
+
+                // </slice>
+                if sh > 0 && sw > 0 {
+                    axes[1][cur] = base + h_off + sh as i32 - 1;
+                    axes[2][cur] = base + w_off + sw as i32 - 1;
+                } else {
+                    axes[1][cur] = base + h_off;
+                    axes[2][cur] = base + w_off;
+                }
+                cur += 1;
+
+                let is_row_end = gc == cols - 1;
+                if is_row_end && gr + 1 < rows && spec.row_sep_len > 0 {
+                    let boundary_h = ((gr + 1) * sh) as i32 - 1;
+                    let right_edge_w = (cols * sw) as i32;
+                    for j in 0..spec.row_sep_len {
+                        axes[1][cur + j] = base + boundary_h;
+                        axes[2][cur + j] = base + right_edge_w;
+                    }
+                    cur += spec.row_sep_len;
+                }
+            }
+        }
+
+        if cur != total {
+            return Err(Exception::custom(format!(
+                "CanvasStreamPositions::image wrote {cur} of {total} tokens"
+            )));
+        }
+        self.pos = base + canvas_h.max(canvas_w) as i32 + 1;
+        self.text_pos += total as i32;
+
+        let mut positions = Vec::with_capacity(3 * total);
+        positions.extend_from_slice(&axes[0]);
+        positions.extend_from_slice(&axes[1]);
+        positions.extend_from_slice(&axes[2]);
+        Ok(MropePositions {
+            positions,
+            len: total,
+            next_position: self.pos,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -1635,6 +2053,10 @@ mod tests {
             slice_start_id: 102,
             slice_end_id: 103,
             newline_id: Some(10),
+            audio_start_id: Some(200),
+            audio_end_id: Some(201),
+            tts_bos_id: Some(300),
+            tts_eos_id: Some(301),
         };
         fn row(pos: &MropePositions, d: usize) -> &[i32] {
             &pos.positions[d * pos.len..(d + 1) * pos.len]
@@ -1703,5 +2125,133 @@ mod tests {
         assert_eq!(compute_llm_grid(256, 32, 32), (16, 16));
         assert_eq!(compute_llm_grid(32, 32, 16), (8, 4));
         assert_eq!(compute_llm_grid(0, 8, 8), (0, 0));
+    }
+
+    #[test]
+    fn audio_bounds_and_stream_audio_merge_scatter_across_chunks() {
+        let ids = MiniCpmSpecialTokenIds {
+            im_start_id: 100,
+            im_end_id: 101,
+            slice_start_id: 102,
+            slice_end_id: 103,
+            newline_id: Some(10),
+            audio_start_id: Some(200),
+            audio_end_id: Some(201),
+            tts_bos_id: Some(300),
+            tts_eos_id: Some(301),
+        };
+        // [text, <as>, u, u, <ae>, <as>, u, u, u, <ae>, text]
+        let input = vec![5, 200, 1, 1, 201, 200, 1, 1, 1, 201, 6];
+        let bounds = ids.audio_bounds(&input);
+        assert_eq!(bounds, vec![(2, 4), (6, 9)]);
+
+        let text = ops::zeros(&[1, 11, 4], Dtype::Float32);
+        let clip_vals: Vec<f32> = (0..20).map(|i| i as f32 + 1.0).collect();
+        let clip = Array::from_f32_slice(&clip_vals, &[5, 4]);
+        let merged = merge_minicpmo_stream_audio_features(&text, &[clip], &bounds).expect("merge");
+        merged.eval();
+        let got = merged.as_slice::<f32>();
+        assert_eq!(merged.shape(), &[1, 11, 4]);
+        // Position 2 gets row 0 ([1, 2, 3, 4]), position 6 gets row 2 ([9, 10, 11, 12]).
+        assert_eq!(&got[2 * 4..3 * 4], &[1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(&got[6 * 4..7 * 4], &[9.0, 10.0, 11.0, 12.0]);
+        assert_eq!(&got[0..4], &[0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn canvas_stream_positions_matches_offline_canvas_rope_index() {
+        let ids = MiniCpmSpecialTokenIds {
+            im_start_id: 100,
+            im_end_id: 101,
+            slice_start_id: 102,
+            slice_end_id: 103,
+            newline_id: Some(10),
+            audio_start_id: Some(200),
+            audio_end_id: Some(201),
+            tts_bos_id: Some(300),
+            tts_eos_id: Some(301),
+        };
+        let concat = |blocks: &[MropePositions]| -> [Vec<i32>; 3] {
+            let mut out = [Vec::new(), Vec::new(), Vec::new()];
+            for b in blocks {
+                for (d, row) in out.iter_mut().enumerate() {
+                    row.extend_from_slice(&b.positions[d * b.len..(d + 1) * b.len]);
+                }
+            }
+            out
+        };
+        let row = |pos: &MropePositions, d: usize| -> Vec<i32> {
+            pos.positions[d * pos.len..(d + 1) * pos.len].to_vec()
+        };
+
+        // (a) text + single 2x2 thumbnail + text
+        let input = vec![5, 100, 1, 1, 1, 1, 101, 6];
+        let offline = compute_canvas_rope_index(&input, &[(2, 6)], &[[8, 8]], ids, 0);
+        let mut stream = CanvasStreamPositions::new();
+        let b0 = stream.text(1);
+        let spec = CanvasImageSpec {
+            thumb_tokens: 4,
+            thumb_grid: (2, 2),
+            rows: 0,
+            cols: 0,
+            slice_tokens: 0,
+            slice_grid: (0, 0),
+            row_sep_len: 0,
+        };
+        let b1 = stream.image(&spec).expect("thumb stream");
+        let b2 = stream.text(1);
+        let streamed = concat(&[b0, b1, b2]);
+        for d in 0..3 {
+            assert_eq!(streamed[d], row(&offline, d), "thumb axis {d}");
+        }
+        assert_eq!(stream.pos(), offline.next_position);
+        assert_eq!(stream.text_pos() as usize, input.len());
+
+        // (b) text + thumbnail (2x2) + 2x2 slices (2x2 each) with \n row separator + text
+        let mut sliced = vec![5, 100, 1, 1, 1, 1, 101];
+        sliced.extend([102, 1, 1, 1, 1, 103]);
+        sliced.extend([102, 1, 1, 1, 1, 103]);
+        sliced.push(10);
+        sliced.extend([102, 1, 1, 1, 1, 103]);
+        sliced.extend([102, 1, 1, 1, 1, 103]);
+        sliced.push(6);
+        let bounds = find_image_bounds(&sliced, 100, 101, 102, 103);
+        let offline2 = compute_canvas_rope_index(&sliced, &bounds, &vec![[8, 8]; 5], ids, 0);
+        stream.reset();
+        assert_eq!(stream.state(), (0, 0));
+        let s0 = stream.text(1);
+        let sliced_spec = CanvasImageSpec {
+            thumb_tokens: 4,
+            thumb_grid: (2, 2),
+            rows: 2,
+            cols: 2,
+            slice_tokens: 4,
+            slice_grid: (2, 2),
+            row_sep_len: 1,
+        };
+        assert_eq!(sliced_spec.num_tokens(), 31);
+        let s1 = stream.image(&sliced_spec).expect("sliced stream");
+        let saved = stream.state();
+        let _discard = stream.text(9);
+        stream.load_state(saved.0, saved.1);
+        let s2 = stream.text(1);
+        let streamed2 = concat(&[s0, s1, s2]);
+        for d in 0..3 {
+            assert_eq!(streamed2[d], row(&offline2, d), "sliced axis {d}");
+        }
+        assert_eq!(stream.pos(), offline2.next_position);
+        assert_eq!(stream.text_pos() as usize, sliced.len());
+
+        // (c) from_slice_features helper
+        let dummy = [
+            ops::zeros(&[4, 8], Dtype::Float32),
+            ops::zeros(&[4, 8], Dtype::Float32),
+            ops::zeros(&[4, 8], Dtype::Float32),
+        ];
+        let built =
+            CanvasImageSpec::from_slice_features(&dummy, &[[8, 8], [8, 8], [8, 8]], 1, 2, true)
+                .expect("from_slice_features");
+        assert_eq!(built.num_slices(), 2);
+        assert_eq!(built.num_tokens(), 6 + 2 * 6);
     }
 }

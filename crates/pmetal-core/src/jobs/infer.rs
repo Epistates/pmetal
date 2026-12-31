@@ -252,6 +252,47 @@ pub struct InferSpec {
     pub video_fps: Option<f64>,
 
     #[job(
+        label = "Audio Inputs",
+        group = "Input",
+        argv = "--audio",
+        repeat,
+        help = "Audio files (WAV, FLAC, MP3, etc.) for MiniCPM-o 5.5, shown in order"
+    )]
+    #[serde(default)]
+    pub audio: Vec<String>,
+
+    #[job(
+        label = "Reference Audio",
+        group = "Output",
+        argv = "--ref-audio",
+        kind = "path",
+        help = "Optional reference voice prompt WAV for --output-audio (defaults to model assets/ref_audio_en.wav)"
+    )]
+    #[serde(default)]
+    pub ref_audio: Option<String>,
+
+    #[job(
+        label = "Output Audio",
+        group = "Output",
+        argv = "--output-audio",
+        kind = "path",
+        help = "Write synthesized 24 kHz mono PCM16 WAV speech output for MiniCPM-o 5.5"
+    )]
+    #[serde(default)]
+    pub output_audio: Option<String>,
+
+    #[job(
+        label = "TTS Steps",
+        group = "Output",
+        argv = "--tts-steps",
+        min = 1,
+        max = 50,
+        help = "Flow-matching ODE steps for MiniCPM-o Token2Wav synthesis (default: 10)"
+    )]
+    #[serde(default)]
+    pub tts_steps: Option<usize>,
+
+    #[job(
         label = "JSON Output",
         group = "Output",
         argv = "--json",
@@ -736,6 +777,10 @@ impl Default for InferSpec {
             image: Vec::new(),
             video: Vec::new(),
             video_fps: None,
+            audio: Vec::new(),
+            ref_audio: None,
+            output_audio: None,
+            tts_steps: None,
             json: false,
             top_logits: None,
             mtp: false,
@@ -822,6 +867,21 @@ impl InferSpec {
         }
         if self.video_fps.is_some() && self.video.is_empty() {
             errs.push(FieldError::new("video_fps", "needs at least one --video"));
+        }
+        let has_output_audio = self
+            .output_audio
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        if self.ref_audio.is_some() && !has_output_audio {
+            errs.push(FieldError::new("ref_audio", "needs --output-audio"));
+        }
+        if let Some(steps) = self.tts_steps {
+            if !has_output_audio {
+                errs.push(FieldError::new("tts_steps", "needs --output-audio"));
+            }
+            if steps == 0 {
+                errs.push(FieldError::new("tts_steps", "must be at least 1"));
+            }
         }
         if self.top_logits.is_some() && !self.json {
             errs.push(FieldError::new("top_logits", "needs --json"));

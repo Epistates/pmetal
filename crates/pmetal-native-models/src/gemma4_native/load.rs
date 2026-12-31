@@ -11,7 +11,6 @@ use pmetal_runtime::compat::Dtype;
 use pmetal_runtime::disk_embedding::{
     DEFAULT_PLE_OFFLOAD_LIMIT_BYTES, DiskEmbeddingTable, PleOffloadMode,
 };
-use pmetal_runtime::inline_array as bridge;
 use pmetal_runtime::native_weight::{
     EmbeddingWeight, LayerWeight, QuantParams, detect_model_dtype,
 };
@@ -215,76 +214,79 @@ pub fn load_model_with_options(
     };
     let drop_base_ple_embed = stream_ple_from_disk || options.ple_model_dir.is_some();
 
-    // Shards come from the index rather than a directory glob. A glob picks up
-    // whatever else ends in `.safetensors`, and on a non-APFS volume that
-    // includes the `._model-0000N-of-…` AppleDouble sidecars macOS writes
-    // beside every file, which fail with "Invalid json header length".
-    let mut shard_files = pmetal_runtime::native_loader::discover_safetensors_shards(model_dir)?;
-    shard_files.sort();
-
     // Collect every `(key, array)` pair across shards, normalised onto the
     // bare `model.*` text-tower layout so text-only, multimodal and unified
-    // checkpoints all load through the same key set.
+    // checkpoints all load through the same key set. Shards come from the index
+    // rather than a directory glob so AppleDouble sidecars (`._*.safetensors`)
+    // on external volumes are ignored, and raw CPU `Load` ops are materialized
+    // in bounded batches before advancing to the next shard.
     let mut raw: std::collections::HashMap<String, InlineArray> = std::collections::HashMap::new();
-    for shard in &shard_files {
-        let shard_str = shard.to_str().ok_or_else(|| {
-            RuntimeError::Config(format!("shard path is not valid UTF-8: {shard:?}"))
-        })?;
-        let Some(pairs) = bridge::load_safetensors_shard(shard_str) else {
-            return Err(RuntimeError::Config(format!(
-                "failed to load safetensors shard {shard_str}"
-            )));
-        };
-        for (key, arr) in pairs {
-            let Some(stripped) = normalize_checkpoint_key(&key) else {
-                continue;
+    pmetal_runtime::native_loader::for_each_shard_filtered_cancellable(
+        model_dir,
+        None,
+        |key| {
+            let Some(stripped) = normalize_checkpoint_key(key) else {
+                return false;
             };
-            if drop_base_ple_embed && stripped.starts_with("model.embed_tokens_per_layer.") {
-                continue;
+            !(drop_base_ple_embed && stripped.starts_with("model.embed_tokens_per_layer."))
+        },
+        |pairs| {
+            for (key, arr) in pairs {
+                let Some(stripped) = normalize_checkpoint_key(&key) else {
+                    continue;
+                };
+                if drop_base_ple_embed && stripped.starts_with("model.embed_tokens_per_layer.") {
+                    continue;
+                }
+                // Two layouts normalising onto one key would resolve silently in
+                // whatever order the shards happened to be read.
+                if raw.insert(stripped.clone(), arr).is_some() {
+                    return Err(RuntimeError::Config(format!(
+                        "Gemma 4 native: two checkpoint keys both normalise to {stripped}"
+                    )));
+                }
             }
-            // Two layouts normalising onto one key would resolve silently in
-            // whatever order the shards happened to be read.
-            if raw.insert(stripped.clone(), arr).is_some() {
-                return Err(RuntimeError::Config(format!(
-                    "Gemma 4 native: two checkpoint keys both normalise to {stripped}"
-                )));
-            }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     // Load donor PLE tensors when `--ple-model` is specified.
     let mut ple_raw: std::collections::HashMap<String, InlineArray> =
         std::collections::HashMap::new();
     let ple_quantization = if let Some(donor_dir) = options.ple_model_dir.as_deref() {
-        let mut donor_shards =
-            pmetal_runtime::native_loader::discover_safetensors_shards(donor_dir)?;
-        donor_shards.sort();
-        for shard in &donor_shards {
-            let shard_str = shard.to_str().ok_or_else(|| {
-                RuntimeError::Config(format!("shard path is not valid UTF-8: {shard:?}"))
-            })?;
-            let Some(pairs) = bridge::load_safetensors_shard(shard_str) else {
-                return Err(RuntimeError::Config(format!(
-                    "failed to load donor safetensors shard {shard_str}"
-                )));
-            };
-            for (key, arr) in pairs {
-                let Some(stripped) = normalize_checkpoint_key(&key) else {
-                    continue;
+        pmetal_runtime::native_loader::for_each_shard_filtered_cancellable(
+            donor_dir,
+            None,
+            |key| {
+                let Some(stripped) = normalize_checkpoint_key(key) else {
+                    return false;
                 };
                 if !is_gemma4_ple_key(&stripped) {
-                    continue;
+                    return false;
                 }
-                if stream_ple_from_disk && stripped.starts_with("model.embed_tokens_per_layer.") {
-                    continue;
+                !(stream_ple_from_disk && stripped.starts_with("model.embed_tokens_per_layer."))
+            },
+            |pairs| {
+                for (key, arr) in pairs {
+                    let Some(stripped) = normalize_checkpoint_key(&key) else {
+                        continue;
+                    };
+                    if !is_gemma4_ple_key(&stripped) {
+                        continue;
+                    }
+                    if stream_ple_from_disk && stripped.starts_with("model.embed_tokens_per_layer.")
+                    {
+                        continue;
+                    }
+                    if ple_raw.insert(stripped.clone(), arr).is_some() {
+                        return Err(RuntimeError::Config(format!(
+                            "Gemma 4 native: two donor PLE keys both normalise to {stripped}"
+                        )));
+                    }
                 }
-                if ple_raw.insert(stripped.clone(), arr).is_some() {
-                    return Err(RuntimeError::Config(format!(
-                        "Gemma 4 native: two donor PLE keys both normalise to {stripped}"
-                    )));
-                }
-            }
-        }
+                Ok(())
+            },
+        )?;
         pmetal_runtime::native_loader::load_mlx_quantization(donor_dir, normalize_checkpoint_key)?
     } else {
         None
