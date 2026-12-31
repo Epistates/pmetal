@@ -237,6 +237,30 @@ fn prepare_cmake_source() -> PathBuf {
 // MLX is built the same way for debug and release (see `run_cmake_build`),
 // so both profiles share one slot.
 
+fn mlx_source_override() -> Option<PathBuf> {
+    env::var_os("PMETAL_MLX_SRC_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn mlx_revision_id() -> String {
+    if let Some(src_dir) = mlx_source_override() {
+        if let Ok(out) = Command::new("git")
+            .args(["-C", &src_dir.display().to_string(), "rev-parse", "HEAD"])
+            .output()
+            && out.status.success()
+        {
+            let rev = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !rev.is_empty() {
+                return format!("local-{rev}");
+            }
+        }
+        let version_bytes = std::fs::read(src_dir.join("mlx/version.h")).unwrap_or_default();
+        return format!("local-{}", &sha256_hex(&version_bytes)[..16]);
+    }
+    BUNDLED_MLX_GIT_TAG.to_string()
+}
+
 fn mlx_fingerprint() -> String {
     let metal = cfg!(feature = "metal") as u8;
     let accelerate = cfg!(feature = "accelerate") as u8;
@@ -263,8 +287,12 @@ fn mlx_fingerprint() -> String {
     let recipe = sha256_hex(&recipe_bytes);
     format!(
         "{tag};target={target};macos_deployment={deployment};metal={metal};accelerate={accelerate};static={static_mlx};os={os};recipe={recipe}",
-        tag = BUNDLED_MLX_GIT_TAG
+        tag = mlx_revision_id()
     )
+}
+
+fn fingerprint_without_recipe(fp: &str) -> &str {
+    fp.rsplit_once(";recipe=").map_or(fp, |(prefix, _)| prefix)
 }
 
 /// The prefix subdirectory for this build's fingerprint: its 64-bit FNV-1a
@@ -287,11 +315,7 @@ fn mlx_dylib_name() -> &'static str {
     }
 }
 
-fn try_reuse_cached_mlx(prefix: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
-    let marker = std::fs::read_to_string(prefix.join(".mlx-version")).ok()?;
-    if marker.trim() != mlx_fingerprint() {
-        return None;
-    }
+fn validate_cached_mlx_dir(prefix: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
     let lib_dir = prefix.join("lib");
     let include_dir = prefix.join("include");
     // The slot must hold the kind this build links and not the other: a
@@ -311,15 +335,63 @@ fn try_reuse_cached_mlx(prefix: &std::path::Path) -> Option<(PathBuf, PathBuf)> 
     Some((lib_dir, include_dir))
 }
 
-fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+fn try_reuse_cached_mlx(prefix: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
+    let marker = std::fs::read_to_string(prefix.join(".mlx-version")).ok()?;
+    if marker.trim() != mlx_fingerprint() {
+        return None;
+    }
+    validate_cached_mlx_dir(prefix)
+}
+
+/// Offline compatibility fallback: when `PMETAL_MLX_SRC_DIR` is unset and
+/// `CARGO_NET_OFFLINE` is set, reuse an existing slot in `prefix_root` whose
+/// tag, target, deployment floor, features, link kind, and OS match even if
+/// `cmake/patch_nax.cmake` gained support for newer MLX revisions.
+fn try_reuse_compatible_cached_mlx(
+    prefix_root: &std::path::Path,
+) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    if mlx_source_override().is_some() || env::var_os("CARGO_NET_OFFLINE").is_none() {
+        return None;
+    }
+    let want_fp = mlx_fingerprint();
+    let want_base = fingerprint_without_recipe(&want_fp);
+    let mut entries: Vec<_> = std::fs::read_dir(prefix_root)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    entries.sort();
+    for slot in entries {
+        let Ok(marker) = std::fs::read_to_string(slot.join(".mlx-version")) else {
+            continue;
+        };
+        if fingerprint_without_recipe(marker.trim()) != want_base {
+            continue;
+        }
+        if let Some((lib, inc)) = validate_cached_mlx_dir(&slot) {
+            return Some((slot, lib, inc));
+        }
+    }
+    None
+}
+
+fn copy_dir_recursive_skip(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    skip_dir_name: Option<&str>,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        if skip_dir_name.is_some_and(|skip| entry.file_name() == skip) {
+            continue;
+        }
         let ty = entry.file_type()?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
         if ty.is_dir() {
-            copy_dir_recursive(&from, &to)?;
+            copy_dir_recursive_skip(&from, &to, skip_dir_name)?;
         } else if ty.is_file() {
             std::fs::copy(&from, &to)?;
         }
@@ -327,7 +399,15 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::
     Ok(())
 }
 
-fn populate_mlx_prefix(dst: &std::path::Path, prefix: &std::path::Path) -> std::io::Result<()> {
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    copy_dir_recursive_skip(src, dst, None)
+}
+
+fn populate_mlx_prefix(
+    dst: &std::path::Path,
+    prefix: &std::path::Path,
+    patched_src: Option<&Path>,
+) -> std::io::Result<()> {
     let lib_dir = prefix.join("lib");
     let include_dir = prefix.join("include");
     std::fs::create_dir_all(&lib_dir)?;
@@ -348,7 +428,9 @@ fn populate_mlx_prefix(dst: &std::path::Path, prefix: &std::path::Path) -> std::
         }
     }
 
-    let src_headers = dst.join("build/_deps/mlx-src/mlx");
+    let src_headers = patched_src
+        .map(|p| p.join("mlx"))
+        .unwrap_or_else(|| dst.join("build/_deps/mlx-src/mlx"));
     let dst_headers = include_dir.join("mlx");
     if dst_headers.exists() {
         std::fs::remove_dir_all(&dst_headers)?;
@@ -426,7 +508,27 @@ fn resolve_metal_toolchain_id() -> Option<String> {
         .find(works)
 }
 
-fn run_cmake_build(scratch: Option<&Path>) -> PathBuf {
+fn stage_and_patch_local_mlx(cmake_src: &Path, build_root: &Path, src_dir: &Path) -> PathBuf {
+    let staged_mlx = build_root.join("mlx-src-patched");
+    if staged_mlx.exists() {
+        let _ = std::fs::remove_dir_all(&staged_mlx);
+    }
+    copy_dir_recursive_skip(src_dir, &staged_mlx, Some(".git"))
+        .expect("Failed to copy PMETAL_MLX_SRC_DIR into scratch build tree");
+    let metal_on = if cfg!(feature = "metal") { "ON" } else { "OFF" };
+    let status = Command::new("cmake")
+        .arg(format!("-DMLX_DIR={}", staged_mlx.display()))
+        .arg(format!("-DMLX_BUILD_METAL={metal_on}"))
+        .arg(format!("-DMLX_METAL_JIT={metal_on}"))
+        .arg("-P")
+        .arg(cmake_src.join("patch_nax.cmake"))
+        .status()
+        .expect("Failed to run patch_nax.cmake on PMETAL_MLX_SRC_DIR");
+    assert!(status.success(), "patch_nax.cmake failed: {status}");
+    staged_mlx
+}
+
+fn run_cmake_build(scratch: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
     let cmake_src = prepare_cmake_source();
 
     let mut config = Config::new(&cmake_src);
@@ -453,6 +555,19 @@ fn run_cmake_build(scratch: Option<&Path>) -> PathBuf {
             config.define(&key, &val);
         }
     }
+
+    // When `PMETAL_MLX_SRC_DIR` is set (e.g., local MLX v0.34.0 checkout),
+    // stage a writable copy inside the build tree, apply `patch_nax.cmake`
+    // (CMake skips PATCH_COMMAND for external source dirs), and leave the
+    // caller's checkout untouched.
+    let patched_local_mlx = mlx_source_override().map(|src_dir| {
+        let base = scratch
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(env::var("OUT_DIR").expect("Cargo sets OUT_DIR")));
+        let staged = stage_and_patch_local_mlx(&cmake_src, &base, &src_dir);
+        config.define("FETCHCONTENT_SOURCE_DIR_MLX", &staged);
+        staged
+    });
 
     #[cfg(target_os = "macos")]
     {
@@ -521,7 +636,7 @@ fn run_cmake_build(scratch: Option<&Path>) -> PathBuf {
         if mlx_builds_shared() { "ON" } else { "OFF" },
     );
 
-    config.build()
+    (config.build(), patched_local_mlx)
 }
 
 /// Whether `PMETAL_MLX_RELOCATABLE=1` was requested without an explicit
@@ -685,17 +800,33 @@ fn build_and_link() {
     // release build overwrote each other's MLX, so switching profile rebuilt
     // it, and binaries whose libmlx.dylib install name points into the prefix
     // started loading the other profile's library.
-    let mlx_prefix = env::var("PMETAL_MLX_PREFIX")
-        .ok()
-        .map(|root| PathBuf::from(root).join(mlx_prefix_slot()));
+    let mlx_prefix_root = env::var("PMETAL_MLX_PREFIX").ok().map(PathBuf::from);
+    let mut mlx_prefix = mlx_prefix_root
+        .as_ref()
+        .map(|root| root.join(mlx_prefix_slot()));
+    let active_rev = mlx_revision_id();
 
-    // Resolve MLX artifacts: prefer a matching cache, otherwise build and
+    // Resolve MLX artifacts: prefer a matching cache (or an offline-compatible
+    // pinned slot when only `patch_nax.cmake` changed), otherwise build and
     // (if a prefix is configured) populate the cache for next time.
     let (mlx_lib_dir_built, mlx_include): (PathBuf, PathBuf) = 'mlx: {
-        match mlx_prefix.as_deref().and_then(try_reuse_cached_mlx) {
+        let cached = mlx_prefix
+            .as_deref()
+            .and_then(try_reuse_cached_mlx)
+            .or_else(|| {
+                let (slot, lib, inc) =
+                    try_reuse_compatible_cached_mlx(mlx_prefix_root.as_deref()?)?;
+                println!(
+                    "cargo:warning=Reusing offline-compatible cached MLX slot {} (tag {active_rev})",
+                    slot.display()
+                );
+                mlx_prefix = Some(slot);
+                Some((lib, inc))
+            });
+        match cached {
             Some((lib, inc)) => {
                 println!(
-                    "cargo:warning=Reusing cached MLX build from {} (tag {BUNDLED_MLX_GIT_TAG})",
+                    "cargo:warning=Reusing cached MLX build from {} (tag {active_rev})",
                     mlx_prefix.as_ref().unwrap().display()
                 );
                 // Re-stamp the install name against the current cache path
@@ -719,8 +850,9 @@ fn build_and_link() {
                 let scratch = mlx_prefix
                     .as_ref()
                     .filter(|_| {
-                        env::var_os("FETCHCONTENT_FULLY_DISCONNECTED").is_none()
-                            && env::var_os("FETCHCONTENT_SOURCE_DIR_MLX").is_none()
+                        mlx_source_override().is_some()
+                            || (env::var_os("FETCHCONTENT_FULLY_DISCONNECTED").is_none()
+                                && env::var_os("FETCHCONTENT_SOURCE_DIR_MLX").is_none())
                     })
                     .map(|_| {
                         tempfile::Builder::new()
@@ -728,7 +860,8 @@ fn build_and_link() {
                             .tempdir_in(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"))
                             .expect("create MLX build directory")
                     });
-                let dst = run_cmake_build(scratch.as_ref().map(tempfile::TempDir::path));
+                let (dst, patched_local_mlx) =
+                    run_cmake_build(scratch.as_ref().map(tempfile::TempDir::path));
                 // This tree may have built the other kind before (the env var
                 // changed, not the OUT_DIR). Both paths below go on the link
                 // search path, so drop the leftover or it decides the linkage.
@@ -754,10 +887,10 @@ fn build_and_link() {
                 }
 
                 if let Some(prefix) = &mlx_prefix {
-                    match populate_mlx_prefix(&dst, prefix) {
+                    match populate_mlx_prefix(&dst, prefix, patched_local_mlx.as_deref()) {
                         Ok(()) => {
                             println!(
-                                "cargo:warning=Populated MLX cache at {} (tag {BUNDLED_MLX_GIT_TAG})",
+                                "cargo:warning=Populated MLX cache at {} (tag {active_rev})",
                                 prefix.display()
                             );
                             // The cache copy has the build-tree install name
@@ -799,7 +932,9 @@ fn build_and_link() {
                 // Fall back to the env var so the bridge C++ is compiled against
                 // the same headers that libmlx.dylib was built from.
                 let mlx_src = dst.join("build/_deps/mlx-src");
-                let mlx_inc = if mlx_src.exists() {
+                let mlx_inc = if let Some(patched) = patched_local_mlx {
+                    patched
+                } else if mlx_src.exists() {
                     mlx_src
                 } else if let Ok(dir) = env::var("FETCHCONTENT_SOURCE_DIR_MLX") {
                     PathBuf::from(dir)
@@ -880,7 +1015,7 @@ fn build_and_link() {
         println!("cargo:rustc-env=PMETAL_RUNTIME_MLX_KIND=bundled-upstream");
         mlx_lib_dir_built.clone()
     };
-    println!("cargo:rustc-env=PMETAL_RUNTIME_MLX_GIT_TAG={BUNDLED_MLX_GIT_TAG}");
+    println!("cargo:rustc-env=PMETAL_RUNTIME_MLX_GIT_TAG={active_rev}");
     emit_bridge_metadata("mlx_lib_dir", mlx_lib_dir.display().to_string());
 
     emit_link_inputs_rerun(&mlx_lib_dir_built, mlx_prefix.as_deref());
@@ -978,6 +1113,7 @@ fn build_and_link() {
     println!("cargo:rerun-if-changed=cmake/patch_nax.cmake");
     println!("cargo:rerun-if-env-changed=TOOLCHAINS");
     println!("cargo:rerun-if-env-changed=PMETAL_MLX_PREFIX");
+    println!("cargo:rerun-if-env-changed=PMETAL_MLX_SRC_DIR");
     println!("cargo:rerun-if-env-changed=PMETAL_MLX_LIB_DIR");
     println!("cargo:rerun-if-env-changed=PMETAL_MLX_STATIC");
     println!("cargo:rerun-if-env-changed=PMETAL_MLX_RELOCATABLE");

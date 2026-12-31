@@ -4,6 +4,7 @@
 
 #include "bridge.h"
 #include "mlx/mlx.h"
+#include "mlx/version.h"
 
 #include <algorithm>
 #include <atomic>
@@ -552,6 +553,13 @@ static inline std::string quant_mode_from_int(int mode) {
             return "mxfp4";
         case 3:
             return "nvfp4";
+        case 4:
+#if defined(MLX_VERSION_NUMERIC) && MLX_VERSION_NUMERIC >= 34000
+            return "fp8";
+#else
+            throw std::invalid_argument(
+                "QuantizationMode::Fp8 requires MLX >= 0.34.0");
+#endif
         case 0:
         default:
             return "affine";

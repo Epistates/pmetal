@@ -886,6 +886,7 @@ bridge_extern! {
         bits: i32,
         mode: i32,
     );
+    pub(super) fn pmetal_runtime_mlx_version_numeric() -> i32;
 
     // ── Training ops: multi-axis ──
     pub(super) fn mlx_inline_sum_axes(
@@ -1078,6 +1079,7 @@ bridge_extern! {
     pub(super) fn mlx_inline_zeros_like(dst: *mut RawBuf, a: *const RawBuf);
     pub(super) fn mlx_inline_ones_like(dst: *mut RawBuf, a: *const RawBuf);
     pub(super) fn mlx_inline_tile(dst: *mut RawBuf, a: *const RawBuf, reps: *const i32, ndim: i32);
+    pub(super) fn mlx_inline_contiguous(dst: *mut RawBuf, a: *const RawBuf);
     pub(super) fn mlx_inline_linspace(dst: *mut RawBuf, start: f32, stop: f32, n: i32, dtype: i32);
     pub(super) fn mlx_inline_split_sections(
         dst_arr: *mut RawBuf,

@@ -34,7 +34,10 @@ mod env_flag;
 mod strict_seed;
 
 pub mod inline_array;
-pub use inline_array::{InlineArray, MetalKernel, QuantizedMode, TemplateArg};
+pub use inline_array::{
+    InlineArray, MetalKernel, QuantizedMode, TemplateArg, mlx_version_numeric,
+    supports_fp8_quantization,
+};
 
 pub mod metallib;
 

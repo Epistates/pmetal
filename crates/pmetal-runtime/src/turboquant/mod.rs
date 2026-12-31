@@ -72,7 +72,7 @@ pub use attention::{
     BatchedDecodeArgs, TurboQuantBatchRow, batched_decode_attention,
     batched_decode_attention_with_key_scale, first_visible,
 };
-pub use cache::{QuantizedKvCache, UniformTurboSnapshot};
+pub use cache::{QuantizedKvCache, TurboQuantCheckpoint, UniformTurboSnapshot};
 pub use config::{
     DEFAULT_RECENT_WINDOW, DEFAULT_SINK_TOKENS, TurboQuantConfig, TurboQuantTensorConfig,
 };

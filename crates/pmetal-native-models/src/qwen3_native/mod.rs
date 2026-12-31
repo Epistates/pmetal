@@ -36,20 +36,25 @@ mod speculative;
 mod weights;
 
 pub use cache::{
-    GdnCache, KvLayerCache, MixedBitConfig, NativeCache, QuantCacheConfig, QuantizedTuple,
+    GdnCache, KvLayerCache, MixedBitConfig, NativeCache, NativeTurboQuantCheckpoint,
+    QuantCacheConfig, QuantizedTuple,
 };
 pub use forward::{
     compact_tree_cache, compact_tree_cache_with_gdn, embed_tokens, forward_embeddings_hidden,
     forward_embeddings_last, forward_step, forward_step_hidden, forward_step_hidden_recording,
     forward_step_last, forward_step_tree_verify, forward_step_with_capture, lm_head,
-    prefill_last_logits, rollback_cache, try_forward_step_tree_verify, try_rollback_cache,
+    prefill_last_logits, rollback_cache, try_forward_step_tree_verify,
+    try_forward_step_tree_verify_pruned, try_rollback_cache,
 };
 pub use generate::{
     benchmark_trial, generate, prefill_chunk, prefill_first_token, try_generate,
     try_generate_with_hidden, try_prefill_first_token,
 };
 pub use load::load_model;
-pub use speculative::{GdnReplay, GdnTreeReplay, commit_tree_gdn, rewind_verify};
+pub use speculative::{
+    GdnReplay, GdnTreeReplay, TreePruneResult, apply_grammar_prune_to_tree_mask, commit_tree_gdn,
+    prune_tree_by_grammar, prune_tree_by_root_bitmask, rewind_verify, token_allowed_by_bitmask,
+};
 pub use weights::{
     EmbeddingWeight, LayerWeight, NativeWeights, apply_kv_preconditioning,
     apply_outlier_permutation, apply_qjl_matrix,
@@ -966,6 +971,7 @@ mod tests {
                 values: Some(InlineArray::ones(&[1, 2, capacity, 8], dt)),
                 offset,
                 turboquant: None,
+                turboquant_checkpoint: None,
                 quantized_keys: None,
                 quantized_values: None,
                 quantized_keys_hi: None,

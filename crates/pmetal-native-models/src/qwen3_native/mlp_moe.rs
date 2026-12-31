@@ -162,19 +162,19 @@ pub(super) fn moe_forward(lw: &LayerWeights, x: &InlineArray) -> InlineArray {
 // GDN layer forward
 // ============================================================================
 
-/// The last kernel_width - 1 inputs start at the number of new tokens.
-/// A slice pins the whole prompt per layer. For long chunks, gather just
-/// the history and attach it to the convolution graph. Without the dependency
-/// the lazy gather would itself retain the input until the next chunk.
-/// Speculative replay already retains that input for arbitrary rewinds.
+/// The last `kernel_width - 1` inputs start at the number of new tokens.
+/// Using `slice` + `contiguous` mirrors `mlx_lm/models/qwen3_5/layers.py`
+/// with zero host `Vec<i32>` allocation or gather kernel: MLX shares the
+/// storage when already compact and copies only when the tail would pin a
+/// buffer larger than `nbytes + 16 KiB`.
+/// Speculative replay already retains the full input for arbitrary rewinds.
 fn conv_with_history(input: InlineArray, tokens: i32, replay: bool) -> (InlineArray, InlineArray) {
     let end = input.dim(1);
+    let history = input.slice(&[0, tokens, 0], input.shape());
     if tokens >= 64 && end > tokens && !replay {
-        let rows = InlineArray::from_i32_slice(&(tokens..end).collect::<Vec<_>>());
-        let history = input.take_axis(&rows, 1);
+        let history = history.contiguous();
         (input.depends_on(&history), history)
     } else {
-        let history = input.slice(&[0, tokens, 0], input.shape());
         (input, history)
     }
 }
@@ -358,7 +358,11 @@ pub(super) fn gdn_forward_recording(
         .unwrap_or_else(|| InlineArray::zeros(&[b, nv, dv, dk], 10));
     let (out, new_state) = if fused_gdn {
         let standard = || InlineArray::gdn_metal_step(&q, &k, &v, &g, &beta, &ssm_state, s);
-        if s >= 64 && dk == 128 && dv == 128 && crate::env_flag::env_flag!("PMETAL_PACKED_GDN") {
+        if s >= 64
+            && dk == 128
+            && dv == 128
+            && crate::env_flag::env_flag_default_on!("PMETAL_PACKED_GDN")
+        {
             pmetal_runtime::gdn_packed::prefill(&q, &k, &v, &g, &beta, &ssm_state).unwrap_or_else(|error| {
                 tracing::warn!(%error, "packed GDN unavailable, using standard Metal recurrence");
                 standard()
@@ -410,6 +414,7 @@ pub(super) fn gdn_forward_tree(
     cache: &mut GdnCache,
     dtype: i32,
     parents_arr: &InlineArray,
+    alive_arr: Option<&InlineArray>,
     replays: Option<&mut Vec<GdnTreeReplay>>,
 ) -> InlineArray {
     let nv = lw.gdn_nv;
@@ -491,7 +496,7 @@ pub(super) fn gdn_forward_tree(
         .ssm_state
         .take()
         .unwrap_or_else(|| InlineArray::zeros(&[b, nv, dv, dk], 10));
-    let out = pmetal_runtime::gdn_tree_kernel::gdn_tree_verify(
+    let out = pmetal_runtime::gdn_tree_kernel::gdn_tree_verify_with_alive(
         &q,
         &k,
         &v,
@@ -499,6 +504,7 @@ pub(super) fn gdn_forward_tree(
         &beta,
         &ssm_state,
         parents_arr,
+        alive_arr,
     )
     .expect("gdn_tree_verify");
 
@@ -538,31 +544,70 @@ mod tests {
 
     #[test]
     fn conv_history_keeps_exact_tail_without_pinning_prompt() {
-        for (batch, tokens, width, replay) in [
-            (1, 1, 4, false),
-            (1, 63, 4, false),
-            (1, 64, 4, false),
-            (2, 129, 6, false),
-            (1, 65, 4, true),
+        for (batch, tokens, width, channels, replay) in [
+            (1, 1, 4, 2, false),
+            (1, 63, 4, 2, false),
+            (1, 64, 4, 2, false),
+            (1, 64, 4, 256, false), // > 16 KiB: MLX contiguous() copies to unpin prompt
+            (2, 129, 6, 2, false),
+            (1, 65, 4, 2, true),
         ] {
             let end = tokens + width - 1;
-            let data: Vec<_> = (0..batch * end * 2).map(|x| x as f32).collect();
-            let input = InlineArray::from_f32_slice(&data, &[batch, end, 2]);
+            let data: Vec<_> = (0..batch * end * channels)
+                .map(|x| (x % 97) as f32)
+                .collect();
+            let input = InlineArray::from_f32_slice(&data, &[batch, end, channels]);
             let (full, mut tail) = conv_with_history(input, tokens, replay);
             full.try_eval().unwrap();
-            assert_eq!(tail.shape(), &[batch, width - 1, 2]);
-            if batch == 1 && tokens >= 64 && !replay {
+            assert_eq!(tail.shape(), &[batch, width - 1, channels]);
+            if batch == 1
+                && tokens >= 64
+                && !replay
+                && data.len() * size_of::<f32>()
+                    > (width - 1) as usize * channels as usize * size_of::<f32>() + 16_384
+            {
                 let base = full.try_data_ptr().unwrap() as usize;
                 let ptr = tail.try_data_ptr().unwrap() as usize;
                 assert!(!(base..base + data.len() * size_of::<f32>()).contains(&ptr));
             }
             let expected: Vec<_> = data
-                .chunks_exact(end as usize * 2)
-                .flat_map(|chunk| chunk[tokens as usize * 2..].iter().copied())
+                .chunks_exact(end as usize * channels as usize)
+                .flat_map(|chunk| chunk[tokens as usize * channels as usize..].iter().copied())
                 .collect();
             assert_eq!(tail.to_f32_vec(expected.len()).unwrap(), expected);
             let mut full = full;
             assert_eq!(full.to_f32_vec(data.len()).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn folded_qk_rms_norm_matches_explicit_l2norm_scaling() {
+        let dk = 128i32;
+        let eps = 1e-6f32;
+        let data: Vec<f32> = (0..2 * dk).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let x = InlineArray::from_f32_slice(&data, &[1, 2, 1, dk]);
+        let inv_scale = (dk as f32).sqrt().recip();
+        let q_nw =
+            InlineArray::ones(&[dk], 10).multiply(&InlineArray::from_f32(inv_scale * inv_scale));
+        let k_nw = InlineArray::ones(&[dk], 10).multiply(&InlineArray::from_f32(inv_scale));
+        let qk_eps = gdn_qk_rms_norm_eps(dk);
+
+        let mut got_q = x.rms_norm(Some(&q_nw), qk_eps);
+        let mut got_k = x.rms_norm(Some(&k_nw), qk_eps);
+        let qv = got_q.to_f32_vec(data.len()).unwrap();
+        let kv = got_k.to_f32_vec(data.len()).unwrap();
+
+        for row in 0..2usize {
+            let slice = &data[row * dk as usize..(row + 1) * dk as usize];
+            let sum_sq: f32 = slice.iter().map(|v| v * v).sum();
+            let norm = (sum_sq + eps).sqrt();
+            for (c, &val) in slice.iter().enumerate() {
+                let want_k = val / norm;
+                let want_q = want_k * inv_scale;
+                let idx = row * dk as usize + c;
+                assert!((kv[idx] - want_k).abs() < 1e-6, "k[{idx}] drift");
+                assert!((qv[idx] - want_q).abs() < 1e-6, "q[{idx}] drift");
+            }
         }
     }
 }

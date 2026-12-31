@@ -325,6 +325,22 @@ impl InlineArray {
             }
         }
     }
+
+    /// Return a row-contiguous array (`mx.contiguous`), sharing storage when
+    /// already compact (buffer <= `nbytes + 16 KiB`) and copying otherwise so
+    /// small slices do not pin large prompt buffers.
+    #[inline]
+    pub fn contiguous(&self) -> Self {
+        let mut dst = MaybeUninit::<RawBuf>::uninit();
+        // SAFETY: `self.raw` is a live `mlx::core::array` and `dst` receives
+        // one initialized output array from `mlx_inline_contiguous`.
+        unsafe {
+            mlx_inline_contiguous(dst.as_mut_ptr(), &self.raw);
+            Self {
+                raw: dst.assume_init(),
+            }
+        }
+    }
     /// Split into `sections` equal pieces along `axis`, like
     /// `mx.split(a, sections, axis)`. The axis must divide evenly; otherwise
     /// MLX's error is on the error channel and the result is empty.

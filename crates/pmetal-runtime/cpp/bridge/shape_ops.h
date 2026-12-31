@@ -52,6 +52,7 @@ void mlx_inline_tril(mlx_inline_array* dst, const mlx_inline_array* a, int k);
 void mlx_inline_broadcast_to(mlx_inline_array* dst, const mlx_inline_array* a, const int* shape, int ndim);
 void mlx_inline_flatten(mlx_inline_array* dst, const mlx_inline_array* a, int start_axis, int end_axis);
 void mlx_inline_tile(mlx_inline_array* dst, const mlx_inline_array* a, const int* reps, int ndim);
+void mlx_inline_contiguous(mlx_inline_array* dst, const mlx_inline_array* a);
 void mlx_inline_split_sections(mlx_inline_array* dst_arr, const mlx_inline_array* a, int sections, int axis, int* out_count);
 
 #ifdef __cplusplus
