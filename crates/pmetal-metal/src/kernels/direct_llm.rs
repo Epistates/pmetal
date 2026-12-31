@@ -1084,6 +1084,10 @@ pub struct DirectTransformerPipelines {
     embed: objc2::rc::Retained<ProtocolObject<dyn objc2_metal::MTLComputePipelineState>>,
     norm: objc2::rc::Retained<ProtocolObject<dyn objc2_metal::MTLComputePipelineState>>,
     linear_f32: objc2::rc::Retained<ProtocolObject<dyn objc2_metal::MTLComputePipelineState>>,
+    linear_f16_mv: objc2::rc::Retained<ProtocolObject<dyn objc2_metal::MTLComputePipelineState>>,
+    linear_f16_mm: objc2::rc::Retained<ProtocolObject<dyn objc2_metal::MTLComputePipelineState>>,
+    linear_bf16_mv: objc2::rc::Retained<ProtocolObject<dyn objc2_metal::MTLComputePipelineState>>,
+    linear_bf16_mm: objc2::rc::Retained<ProtocolObject<dyn objc2_metal::MTLComputePipelineState>>,
     gguf_mv: objc2::rc::Retained<ProtocolObject<dyn objc2_metal::MTLComputePipelineState>>,
     gguf_mm: objc2::rc::Retained<ProtocolObject<dyn objc2_metal::MTLComputePipelineState>>,
     rope_kv: objc2::rc::Retained<ProtocolObject<dyn objc2_metal::MTLComputePipelineState>>,
@@ -1113,6 +1117,10 @@ impl DirectTransformerPipelines {
             embed: get(&mut cache, "embed_lookup_f32", MathMode::Safe)?,
             norm: get(&mut cache, "norm_fused_f32", MathMode::Safe)?,
             linear_f32: get(&mut cache, "linear_f32", MathMode::Safe)?,
+            linear_f16_mv: get(&mut cache, "linear_f16w_gemv", MathMode::Safe)?,
+            linear_f16_mm: get(&mut cache, "linear_f16w_gemm", MathMode::Fast)?,
+            linear_bf16_mv: get(&mut cache, "linear_bf16w_gemv", MathMode::Safe)?,
+            linear_bf16_mm: get(&mut cache, "linear_bf16w_gemm", MathMode::Fast)?,
             gguf_mv: get(&mut cache, "gguf_mul_mv_f32", MathMode::Safe)?,
             gguf_mm: get(&mut cache, "gguf_mul_mm_f32", MathMode::Fast)?,
             rope_kv: get(&mut cache, rope_name, MathMode::Safe)?,
@@ -1261,9 +1269,137 @@ impl DirectTransformerPipelines {
             &[(4, p.as_bytes())],
             MTLSize {
                 width: n.div_ceil(4),
-                height: m,
+                height: m.div_ceil(8),
                 depth: 1,
             },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Encode zero-expansion `F16` weight linear projection (`Y[m, n] = X @ W^T`)
+    /// using 8-token vectorized GEMV for `m <= 8` and 32x32 `simdgroup_float8x8`
+    /// MMA GEMM for `m > 8`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_linear_f16w(
+        &self,
+        cmd: &mut crate::arena::DirectMetalCommandBuffer,
+        arena: &crate::arena::MetalWorkspaceArena,
+        weight: &MetalBuffer<u16>,
+        x_off: usize,
+        x_bytes: usize,
+        y_off: usize,
+        y_bytes: usize,
+        dummy_off: usize,
+        dummy_bytes: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let ab = arena.metal_buffer();
+        let p = LinearF32Params {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            has_bias: 0,
+        };
+        let (pso, grid) = if m <= 8 {
+            (
+                &self.linear_f16_mv,
+                MTLSize {
+                    width: n.div_ceil(4),
+                    height: m.div_ceil(8),
+                    depth: 1,
+                },
+            )
+        } else {
+            (
+                &self.linear_f16_mm,
+                MTLSize {
+                    width: n.div_ceil(32),
+                    height: m.div_ceil(32),
+                    depth: 1,
+                },
+            )
+        };
+        cmd.encode_dispatch(
+            pso,
+            &[
+                (0, ab, x_off, x_bytes, false),
+                (1, weight.as_metal_buffer(), 0, n * k * 2, false),
+                (2, ab, dummy_off, dummy_bytes, false),
+                (3, ab, y_off, y_bytes, true),
+            ],
+            &[(4, p.as_bytes())],
+            grid,
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Encode zero-expansion `BF16` weight linear projection (`Y[m, n] = X @ W^T`)
+    /// using 8-token vectorized GEMV for `m <= 8` and 32x32 `simdgroup_float8x8`
+    /// MMA GEMM for `m > 8`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_linear_bf16w(
+        &self,
+        cmd: &mut crate::arena::DirectMetalCommandBuffer,
+        arena: &crate::arena::MetalWorkspaceArena,
+        weight: &MetalBuffer<u16>,
+        x_off: usize,
+        x_bytes: usize,
+        y_off: usize,
+        y_bytes: usize,
+        dummy_off: usize,
+        dummy_bytes: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        let ab = arena.metal_buffer();
+        let p = LinearF32Params {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            has_bias: 0,
+        };
+        let (pso, grid) = if m <= 8 {
+            (
+                &self.linear_bf16_mv,
+                MTLSize {
+                    width: n.div_ceil(4),
+                    height: m.div_ceil(8),
+                    depth: 1,
+                },
+            )
+        } else {
+            (
+                &self.linear_bf16_mm,
+                MTLSize {
+                    width: n.div_ceil(32),
+                    height: m.div_ceil(32),
+                    depth: 1,
+                },
+            )
+        };
+        cmd.encode_dispatch(
+            pso,
+            &[
+                (0, ab, x_off, x_bytes, false),
+                (1, weight.as_metal_buffer(), 0, n * k * 2, false),
+                (2, ab, dummy_off, dummy_bytes, false),
+                (3, ab, y_off, y_bytes, true),
+            ],
+            &[(4, p.as_bytes())],
+            grid,
             MTLSize {
                 width: 128,
                 height: 1,

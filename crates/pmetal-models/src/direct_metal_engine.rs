@@ -112,6 +112,18 @@ pub enum DirectWeight {
         rows: usize,
         cols: usize,
     },
+    /// Zero-expansion `F16` row-major `[N, K]` matrix stored as raw IEEE-754 bits.
+    F16 {
+        buffer: MetalBuffer<u16>,
+        rows: usize,
+        cols: usize,
+    },
+    /// Zero-expansion `BF16` row-major `[N, K]` matrix stored as raw bits.
+    Bf16 {
+        buffer: MetalBuffer<u16>,
+        rows: usize,
+        cols: usize,
+    },
     /// Zero-dequant raw GGML block matrix across any of the 23 Metal formats.
     Gguf(GgufMetalLinear),
 }
@@ -134,11 +146,61 @@ impl DirectWeight {
         Ok(Self::F32 { buffer, rows, cols })
     }
 
+    /// Upload a raw little-endian `F16` `[rows, cols]` projection matrix with
+    /// zero `F32` expansion.
+    pub fn from_f16_bytes(
+        ctx: &MetalContext,
+        bytes: &[u8],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self> {
+        let expected = rows * cols * 2;
+        if bytes.len() != expected {
+            return Err(MetalError::BufferSizeMismatch {
+                expected,
+                actual: bytes.len(),
+            });
+        }
+        let words: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let buffer = MetalBuffer::from_slice(ctx, &words, BufferUsage::GpuReadOnly)?;
+        Ok(Self::F16 { buffer, rows, cols })
+    }
+
+    /// Upload a raw little-endian `BF16` `[rows, cols]` projection matrix with
+    /// zero `F32` expansion.
+    pub fn from_bf16_bytes(
+        ctx: &MetalContext,
+        bytes: &[u8],
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self> {
+        let expected = rows * cols * 2;
+        if bytes.len() != expected {
+            return Err(MetalError::BufferSizeMismatch {
+                expected,
+                actual: bytes.len(),
+            });
+        }
+        let words: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let buffer = MetalBuffer::from_slice(ctx, &words, BufferUsage::GpuReadOnly)?;
+        Ok(Self::Bf16 { buffer, rows, cols })
+    }
+
     /// Output dimension `N`.
     #[inline]
     pub fn rows(&self) -> usize {
         match self {
-            Self::F32 { rows, .. } => *rows,
+            Self::F32 { rows, .. } | Self::F16 { rows, .. } | Self::Bf16 { rows, .. } => *rows,
             Self::Gguf(g) => g.rows(),
         }
     }
@@ -147,7 +209,7 @@ impl DirectWeight {
     #[inline]
     pub fn cols(&self) -> usize {
         match self {
-            Self::F32 { cols, .. } => *cols,
+            Self::F32 { cols, .. } | Self::F16 { cols, .. } | Self::Bf16 { cols, .. } => *cols,
             Self::Gguf(g) => g.cols(),
         }
     }
@@ -615,6 +677,10 @@ impl DirectMetalDecoder {
                     Arc::clone(&ctx),
                     &packed,
                 )?))
+            } else if info.dtype == GgmlType::F16 {
+                DirectWeight::from_f16_bytes(&ctx, bytes, rows, cols)
+            } else if info.dtype == GgmlType::Bf16 {
+                DirectWeight::from_bf16_bytes(&ctx, bytes, rows, cols)
             } else {
                 let floats =
                     pmetal_gguf::dequant::dequantize(bytes, info.dtype, &shape).map_err(|e| {
@@ -635,11 +701,8 @@ impl DirectMetalDecoder {
         let final_norm = load_norm("output_norm.weight", dm_cfg.hidden_size)?;
         let lm_head = if model.tensor_info("output.weight").is_some() {
             load_proj("output.weight", dm_cfg.vocab_size, dm_cfg.hidden_size)?
-        } else if ggml_type_to_metal(embed_info.dtype).is_some()
-            && !matches!(
-                embed_info.dtype,
-                GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16
-            )
+        } else if matches!(embed_info.dtype, GgmlType::F16 | GgmlType::Bf16)
+            || ggml_type_to_metal(embed_info.dtype).is_some()
         {
             load_proj("token_embd.weight", dm_cfg.vocab_size, dm_cfg.hidden_size)?
         } else {
@@ -750,6 +813,34 @@ impl DirectMetalDecoder {
         let k = weight.cols();
         match weight {
             DirectWeight::F32 { buffer, .. } => self.pipelines.encode_linear_f32(
+                cmd,
+                &self.arena,
+                buffer,
+                x_off,
+                x_bytes,
+                y_off,
+                y_bytes,
+                self.scratch.dummy,
+                self.scratch.dummy_bytes,
+                m,
+                n,
+                k,
+            ),
+            DirectWeight::F16 { buffer, .. } => self.pipelines.encode_linear_f16w(
+                cmd,
+                &self.arena,
+                buffer,
+                x_off,
+                x_bytes,
+                y_off,
+                y_bytes,
+                self.scratch.dummy,
+                self.scratch.dummy_bytes,
+                m,
+                n,
+                k,
+            ),
+            DirectWeight::Bf16 { buffer, .. } => self.pipelines.encode_linear_bf16w(
                 cmd,
                 &self.arena,
                 buffer,
@@ -1516,6 +1607,185 @@ mod tests {
                 let dm_tok = dm.decode_greedy_single_cb(tok).expect("dm decode");
                 assert_eq!(dm_tok, ref_tok, "{arch} step {step} token mismatch");
                 tok = ref_tok;
+            }
+        }
+    }
+
+    #[test]
+    fn direct_metal_decoder_f16_and_bf16_match_f32_across_gemv_and_gemm() {
+        let f32_to_bf16 = |v: f32| -> u16 { (v.to_bits() >> 16) as u16 };
+        let bf16_to_f32 = |b: u16| -> f32 { f32::from_bits(u32::from(b) << 16) };
+        let f32_to_f16 = |v: f32| -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+            let mant = bits & 0x7f_ffff;
+            if exp <= 0 {
+                sign
+            } else if exp >= 31 {
+                sign | 0x7c00
+            } else {
+                sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+            }
+        };
+        let f16_to_f32 = |h: u16| -> f32 {
+            let sign = u32::from(h & 0x8000) << 16;
+            let exp = u32::from((h >> 10) & 0x1f);
+            let mant = u32::from(h & 0x03ff);
+            if exp == 0 {
+                f32::from_bits(sign)
+            } else if exp == 31 {
+                f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
+            } else {
+                f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+            }
+        };
+
+        let ctx = MetalContext::global().expect("MetalContext");
+        let cfg = DirectMetalConfig {
+            vocab_size: 97,
+            hidden_size: 64,
+            intermediate_size: 96,
+            num_hidden_layers: 1,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 16,
+            rms_norm_eps: 1e-5,
+            rope_base: 10_000.0,
+            rope_scale: 1.0,
+            rope_traditional: false,
+            max_seq_len: 64,
+            max_prefill_tokens: 32,
+            kv_dtype: KvCacheDtype::F32,
+            sliding_window: 0,
+            attn_softcap: 0.0,
+            swiglu_limit: 0.0,
+        };
+        let make_vec = |len: usize, seed: u64| -> Vec<f32> {
+            let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            (0..len)
+                .map(|i| {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((s >> 33) as f32) / (u32::MAX as f32);
+                    (u * 2.0 - 1.0) * 0.12 + ((i % 7) as f32 - 3.0) * 0.008
+                })
+                .collect()
+        };
+        let ones = |n: usize| -> MetalBuffer<f32> {
+            MetalBuffer::from_slice(&ctx, &vec![1.0f32; n], BufferUsage::GpuReadOnly).expect("norm")
+        };
+        let argmax = |xs: &[f32]| -> u32 {
+            xs.iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &val)| {
+                    if val > bv { (i, val) } else { (bi, bv) }
+                })
+                .0 as u32
+        };
+
+        let embed_data = make_vec(cfg.vocab_size * cfg.hidden_size, 1);
+        for is_bf16 in [false, true] {
+            let make_pair = |rows: usize, cols: usize, seed: u64| -> (DirectWeight, DirectWeight) {
+                let raw = make_vec(rows * cols, seed);
+                if is_bf16 {
+                    let words: Vec<u16> = raw.iter().map(|&v| f32_to_bf16(v)).collect();
+                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let ref_f32: Vec<f32> = words.iter().map(|&w| bf16_to_f32(w)).collect();
+                    (
+                        DirectWeight::from_bf16_bytes(&ctx, &bytes, rows, cols).expect("bf16"),
+                        DirectWeight::from_f32_slice(&ctx, &ref_f32, rows, cols).expect("f32"),
+                    )
+                } else {
+                    let words: Vec<u16> = raw.iter().map(|&v| f32_to_f16(v)).collect();
+                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let ref_f32: Vec<f32> = words.iter().map(|&w| f16_to_f32(w)).collect();
+                    (
+                        DirectWeight::from_f16_bytes(&ctx, &bytes, rows, cols).expect("f16"),
+                        DirectWeight::from_f32_slice(&ctx, &ref_f32, rows, cols).expect("f32"),
+                    )
+                }
+            };
+            let (q16, q32) = make_pair(64, 64, 10);
+            let (k16, k32) = make_pair(32, 64, 20);
+            let (v16, v32) = make_pair(32, 64, 30);
+            let (o16, o32) = make_pair(64, 64, 40);
+            let (g16, g32) = make_pair(96, 64, 50);
+            let (u16w, u32w) = make_pair(96, 64, 60);
+            let (d16, d32) = make_pair(64, 96, 70);
+            let (h16, h32) = make_pair(97, 64, 80);
+
+            let mut dec16 = DirectMetalDecoder::new(
+                Arc::clone(&ctx),
+                cfg.clone(),
+                MetalBuffer::from_slice(&ctx, &embed_data, BufferUsage::GpuReadOnly).unwrap(),
+                vec![DirectLayerWeights {
+                    input_norm: ones(64),
+                    q_proj: q16,
+                    k_proj: k16,
+                    v_proj: v16,
+                    o_proj: o16,
+                    post_attn_norm: ones(64),
+                    gate_proj: g16,
+                    up_proj: u16w,
+                    down_proj: d16,
+                    q_norm: None,
+                    k_norm: None,
+                }],
+                ones(64),
+                h16,
+            )
+            .unwrap();
+            let mut dec32 = DirectMetalDecoder::new(
+                Arc::clone(&ctx),
+                cfg.clone(),
+                MetalBuffer::from_slice(&ctx, &embed_data, BufferUsage::GpuReadOnly).unwrap(),
+                vec![DirectLayerWeights {
+                    input_norm: ones(64),
+                    q_proj: q32,
+                    k_proj: k32,
+                    v_proj: v32,
+                    o_proj: o32,
+                    post_attn_norm: ones(64),
+                    gate_proj: g32,
+                    up_proj: u32w,
+                    down_proj: d32,
+                    q_norm: None,
+                    k_norm: None,
+                }],
+                ones(64),
+                h32,
+            )
+            .unwrap();
+
+            let label = if is_bf16 { "BF16" } else { "F16" };
+            // M=1 (GEMV), M=12 (tiled MMA GEMM), M=19 (non-multiple-of-32 GEMM edge)
+            for prompt_len in [1usize, 12, 19] {
+                dec16.reset();
+                dec32.reset();
+                let prompt: Vec<u32> = (0..prompt_len).map(|i| ((i * 7 + 3) % 97) as u32).collect();
+                let l16 = dec16.prefill(&prompt).unwrap();
+                let l32 = dec32.prefill(&prompt).unwrap();
+                let max_err = l16
+                    .iter()
+                    .zip(l32.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_err < 1e-4,
+                    "{label} M={prompt_len} max_err={max_err} exceeded 1e-4"
+                );
+                let mut tok = argmax(&l32);
+                assert_eq!(argmax(&l16), tok, "{label} M={prompt_len} prefill argmax");
+                if prompt_len == 19 {
+                    for step in 0..3 {
+                        let t16 = dec16.decode_greedy_single_cb(tok).unwrap();
+                        let t32 = dec32.decode_greedy_single_cb(tok).unwrap();
+                        assert_eq!(t16, t32, "{label} step {step} decode mismatch");
+                        tok = t32;
+                    }
+                }
             }
         }
     }

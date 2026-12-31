@@ -17,6 +17,7 @@
 
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#include <metal_simdgroup_matrix>
 
 using namespace metal;
 
@@ -1178,28 +1179,288 @@ struct LinearF32Params {
 };
 
 // Computes Y[m, n] = X[m, k] @ W[n, k]^T (+ bias[n]) with simdgroup reduction.
-// 4 simdgroups (128 threads) per threadgroup; each simdgroup computes 1 output row.
+// 4 simdgroups (128 threads) per threadgroup; each simdgroup computes 1 output row
+// across up to 8 tokens simultaneously, reading W once per 8 tokens.
 kernel void linear_f32(
-    device const float*      x    [[buffer(0)]],
-    device const float*      w    [[buffer(1)]],
-    device const float*      bias [[buffer(2)]],
-    device float*            y    [[buffer(3)]],
-    constant LinearF32Params& p   [[buffer(4)]],
+    device const float*       x    [[buffer(0)]],
+    device const float*       w    [[buffer(1)]],
+    device const float*       bias [[buffer(2)]],
+    device float*             y    [[buffer(3)]],
+    constant LinearF32Params& p    [[buffer(4)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     ushort sg  [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]]
 ) {
     const uint row = tgid.x * 4u + uint(sg);
-    const uint tok = tgid.y;
-    if (tok >= p.m || row >= p.n) return;
-    device const float* xp = x + size_t(tok) * p.k;
+    const uint m_base = tgid.y * 8u;
+    if (row >= p.n || m_base >= p.m) return;
+    const uint m_count = min(8u, p.m - m_base);
     device const float* wp = w + size_t(row) * p.k;
-    float acc = 0.0f;
-    for (uint j = uint(lane); j < p.k; j += 32u) {
-        acc = fma(xp[j], wp[j], acc);
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if ((p.k & 3u) == 0u) {
+        const uint k4 = p.k >> 2;
+        device const float4* wp4 = (device const float4*)wp;
+        for (uint j = uint(lane); j < k4; j += 32u) {
+            const float4 wv = wp4[j];
+            for (uint mi = 0u; mi < m_count; ++mi) {
+                device const float4* xp4 = (device const float4*)(x + size_t(m_base + mi) * p.k);
+                acc[mi] += dot(xp4[j], wv);
+            }
+        }
+    } else {
+        for (uint j = uint(lane); j < p.k; j += 32u) {
+            const float wv = wp[j];
+            for (uint mi = 0u; mi < m_count; ++mi) {
+                acc[mi] = fma(x[size_t(m_base + mi) * p.k + j], wv, acc[mi]);
+            }
+        }
     }
-    const float sum = simd_sum(acc);
-    if (lane == 0u) {
-        y[size_t(tok) * p.n + row] = (p.has_bias != 0u) ? (sum + bias[row]) : sum;
+    const float b = (p.has_bias != 0u) ? bias[row] : 0.0f;
+    for (uint mi = 0u; mi < m_count; ++mi) {
+        const float sum = simd_sum(acc[mi]);
+        if (lane == 0u) {
+            y[size_t(m_base + mi) * p.n + row] = sum + b;
+        }
+    }
+}
+
+inline float direct_bf16_to_f32(ushort bits) {
+    return as_type<float>(uint(bits) << 16u);
+}
+
+inline float4 direct_bf16x4_to_f32x4(ushort4 bits) {
+    return as_type<float4>(uint4(bits) << 16u);
+}
+
+// Vectorized F16-weight / F32-activation GEMV (M <= 8, 4 simdgroups x 8 tokens).
+kernel void linear_f16w_gemv(
+    device const float*       x    [[buffer(0)]],
+    device const half*        w    [[buffer(1)]],
+    device const float*       bias [[buffer(2)]],
+    device float*             y    [[buffer(3)]],
+    constant LinearF32Params& p    [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    ushort sg  [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    const uint row = tgid.x * 4u + uint(sg);
+    const uint m_base = tgid.y * 8u;
+    if (row >= p.n || m_base >= p.m) return;
+    const uint m_count = min(8u, p.m - m_base);
+    device const half* wp = w + size_t(row) * p.k;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if ((p.k & 3u) == 0u) {
+        const uint k4 = p.k >> 2;
+        device const half4* wp4 = (device const half4*)wp;
+        for (uint j = uint(lane); j < k4; j += 32u) {
+            const float4 wv = float4(wp4[j]);
+            for (uint mi = 0u; mi < m_count; ++mi) {
+                device const float4* xp4 = (device const float4*)(x + size_t(m_base + mi) * p.k);
+                acc[mi] += dot(xp4[j], wv);
+            }
+        }
+    } else {
+        for (uint j = uint(lane); j < p.k; j += 32u) {
+            const float wv = float(wp[j]);
+            for (uint mi = 0u; mi < m_count; ++mi) {
+                acc[mi] = fma(x[size_t(m_base + mi) * p.k + j], wv, acc[mi]);
+            }
+        }
+    }
+    const float b = (p.has_bias != 0u) ? bias[row] : 0.0f;
+    for (uint mi = 0u; mi < m_count; ++mi) {
+        const float sum = simd_sum(acc[mi]);
+        if (lane == 0u) {
+            y[size_t(m_base + mi) * p.n + row] = sum + b;
+        }
+    }
+}
+
+// Vectorized BF16-weight / F32-activation GEMV (M <= 8, 4 simdgroups x 8 tokens).
+kernel void linear_bf16w_gemv(
+    device const float*       x    [[buffer(0)]],
+    device const ushort*      w    [[buffer(1)]],
+    device const float*       bias [[buffer(2)]],
+    device float*             y    [[buffer(3)]],
+    constant LinearF32Params& p    [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    ushort sg  [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    const uint row = tgid.x * 4u + uint(sg);
+    const uint m_base = tgid.y * 8u;
+    if (row >= p.n || m_base >= p.m) return;
+    const uint m_count = min(8u, p.m - m_base);
+    device const ushort* wp = w + size_t(row) * p.k;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if ((p.k & 3u) == 0u) {
+        const uint k4 = p.k >> 2;
+        device const ushort4* wp4 = (device const ushort4*)wp;
+        for (uint j = uint(lane); j < k4; j += 32u) {
+            const float4 wv = direct_bf16x4_to_f32x4(wp4[j]);
+            for (uint mi = 0u; mi < m_count; ++mi) {
+                device const float4* xp4 = (device const float4*)(x + size_t(m_base + mi) * p.k);
+                acc[mi] += dot(xp4[j], wv);
+            }
+        }
+    } else {
+        for (uint j = uint(lane); j < p.k; j += 32u) {
+            const float wv = direct_bf16_to_f32(wp[j]);
+            for (uint mi = 0u; mi < m_count; ++mi) {
+                acc[mi] = fma(x[size_t(m_base + mi) * p.k + j], wv, acc[mi]);
+            }
+        }
+    }
+    const float b = (p.has_bias != 0u) ? bias[row] : 0.0f;
+    for (uint mi = 0u; mi < m_count; ++mi) {
+        const float sum = simd_sum(acc[mi]);
+        if (lane == 0u) {
+            y[size_t(m_base + mi) * p.n + row] = sum + b;
+        }
+    }
+}
+
+// Tiled 32x32x32 simdgroup_float8x8 hardware MMA GEMM for F16 weights (Y = X @ W^T).
+// 4 simdgroups (128 threads) arranged 2x2; each simdgroup computes a 16x16 tile.
+kernel void linear_f16w_gemm(
+    device const float*       x    [[buffer(0)]],
+    device const half*        w    [[buffer(1)]],
+    device const float*       bias [[buffer(2)]],
+    device float*             y    [[buffer(3)]],
+    constant LinearF32Params& p    [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    ushort sg  [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float As[32][36];
+    threadgroup float Bs[32][36];
+
+    const uint m_tile = tgid.y * 32u;
+    const uint n_tile = tgid.x * 32u;
+    const uint tid = uint(sg) * 32u + uint(lane);
+    const uint sg_m = (uint(sg) >> 1) * 16u;
+    const uint sg_n = (uint(sg) & 1u) * 16u;
+
+    simdgroup_float8x8 C00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k_tile = 0u; k_tile < p.k; k_tile += 32u) {
+        for (uint idx = tid; idx < 1024u; idx += 128u) {
+            const uint r = idx >> 5;
+            const uint c = idx & 31u;
+            As[r][c] = (m_tile + r < p.m && k_tile + c < p.k)
+                ? x[size_t(m_tile + r) * p.k + (k_tile + c)]
+                : 0.0f;
+            Bs[c][r] = (n_tile + r < p.n && k_tile + c < p.k)
+                ? float(w[size_t(n_tile + r) * p.k + (k_tile + c)])
+                : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_float8x8 A0, A1, B0, B1;
+            simdgroup_load(A0, &As[sg_m + 0u][kk], 36u);
+            simdgroup_load(A1, &As[sg_m + 8u][kk], 36u);
+            simdgroup_load(B0, &Bs[kk][sg_n + 0u], 36u);
+            simdgroup_load(B1, &Bs[kk][sg_n + 8u], 36u);
+            simdgroup_multiply_accumulate(C00, A0, B0, C00);
+            simdgroup_multiply_accumulate(C01, A0, B1, C01);
+            simdgroup_multiply_accumulate(C10, A1, B0, C10);
+            simdgroup_multiply_accumulate(C11, A1, B1, C11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Reuse As as bounds-safe output staging tile (zero extra threadgroup RAM).
+    simdgroup_store(C00, &As[sg_m + 0u][sg_n + 0u], 36u);
+    simdgroup_store(C01, &As[sg_m + 0u][sg_n + 8u], 36u);
+    simdgroup_store(C10, &As[sg_m + 8u][sg_n + 0u], 36u);
+    simdgroup_store(C11, &As[sg_m + 8u][sg_n + 8u], 36u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+        const uint r = idx >> 5;
+        const uint c = idx & 31u;
+        const uint gm = m_tile + r;
+        const uint gn = n_tile + c;
+        if (gm < p.m && gn < p.n) {
+            const float val = As[r][c];
+            y[size_t(gm) * p.n + gn] = (p.has_bias != 0u) ? (val + bias[gn]) : val;
+        }
+    }
+}
+
+// Tiled 32x32x32 simdgroup_float8x8 hardware MMA GEMM for BF16 weights (Y = X @ W^T).
+kernel void linear_bf16w_gemm(
+    device const float*       x    [[buffer(0)]],
+    device const ushort*      w    [[buffer(1)]],
+    device const float*       bias [[buffer(2)]],
+    device float*             y    [[buffer(3)]],
+    constant LinearF32Params& p    [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    ushort sg  [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float As[32][36];
+    threadgroup float Bs[32][36];
+
+    const uint m_tile = tgid.y * 32u;
+    const uint n_tile = tgid.x * 32u;
+    const uint tid = uint(sg) * 32u + uint(lane);
+    const uint sg_m = (uint(sg) >> 1) * 16u;
+    const uint sg_n = (uint(sg) & 1u) * 16u;
+
+    simdgroup_float8x8 C00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 C11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k_tile = 0u; k_tile < p.k; k_tile += 32u) {
+        for (uint idx = tid; idx < 1024u; idx += 128u) {
+            const uint r = idx >> 5;
+            const uint c = idx & 31u;
+            As[r][c] = (m_tile + r < p.m && k_tile + c < p.k)
+                ? x[size_t(m_tile + r) * p.k + (k_tile + c)]
+                : 0.0f;
+            Bs[c][r] = (n_tile + r < p.n && k_tile + c < p.k)
+                ? direct_bf16_to_f32(w[size_t(n_tile + r) * p.k + (k_tile + c)])
+                : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 32u; kk += 8u) {
+            simdgroup_float8x8 A0, A1, B0, B1;
+            simdgroup_load(A0, &As[sg_m + 0u][kk], 36u);
+            simdgroup_load(A1, &As[sg_m + 8u][kk], 36u);
+            simdgroup_load(B0, &Bs[kk][sg_n + 0u], 36u);
+            simdgroup_load(B1, &Bs[kk][sg_n + 8u], 36u);
+            simdgroup_multiply_accumulate(C00, A0, B0, C00);
+            simdgroup_multiply_accumulate(C01, A0, B1, C01);
+            simdgroup_multiply_accumulate(C10, A1, B0, C10);
+            simdgroup_multiply_accumulate(C11, A1, B1, C11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(C00, &As[sg_m + 0u][sg_n + 0u], 36u);
+    simdgroup_store(C01, &As[sg_m + 0u][sg_n + 8u], 36u);
+    simdgroup_store(C10, &As[sg_m + 8u][sg_n + 0u], 36u);
+    simdgroup_store(C11, &As[sg_m + 8u][sg_n + 8u], 36u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+        const uint r = idx >> 5;
+        const uint c = idx & 31u;
+        const uint gm = m_tile + r;
+        const uint gn = n_tile + c;
+        if (gm < p.m && gn < p.n) {
+            const float val = As[r][c];
+            y[size_t(gm) * p.n + gn] = (p.has_bias != 0u) ? (val + bias[gn]) : val;
+        }
     }
 }

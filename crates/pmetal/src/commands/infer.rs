@@ -1076,7 +1076,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
 
             if let Some(output) = ane_output {
                 Ok::<GenerationOutput, anyhow::Error>(output)
-            } else if let Some((ref mut decoder, dm_load_time)) = direct_metal_decoder {
+            } else if let Some((ref mut decoder, _dm_load_time)) = direct_metal_decoder {
                 let tokenizer = &runner.tokenizer;
                 let show_thinking = use_chat && !hide_thinking && !no_thinking;
                 let mut formatter =
@@ -1127,9 +1127,7 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
                         next = decoder.decode_greedy_single_cb(next)?;
                     }
                 }
-                let mut out = GenerationOutput::new(token_ids, generated, stop_reason);
-                out.load_time = dm_load_time;
-                Ok(out)
+                Ok(GenerationOutput::new(token_ids, generated, stop_reason))
             } else {
                 let tokenizer = &runner.tokenizer;
                 let show_thinking = use_chat && !hide_thinking && !no_thinking;
@@ -1168,8 +1166,11 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     } else {
         None
     };
+    let dm_extra_load = direct_metal_decoder
+        .as_ref()
+        .map_or(std::time::Duration::ZERO, |(_, t)| *t);
     let times = RunTimes::measure(
-        runner.load_time(),
+        runner.load_time() + dm_extra_load,
         output.load_time,
         start,
         first_token_at,
