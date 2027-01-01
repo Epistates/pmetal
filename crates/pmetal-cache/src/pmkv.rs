@@ -208,10 +208,16 @@ pub(crate) fn align_header_len(unaligned: usize) -> Option<usize> {
     (padded <= MAX_HEADER_LEN).then_some(padded)
 }
 
+/// Serialize `value` to canonical JSON bytes with recursively sorted object keys.
+pub(crate) fn encode_canonical_json_bytes<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
+    let val = serde_json::to_value(value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    Ok(crate::save_points::canonical_json_bytes(&val))
+}
+
 /// Serialize metadata into a 64-byte-aligned zero-padded variable header slice.
 pub(crate) fn encode_var_header(meta: &PmkvMeta) -> io::Result<(Vec<u8>, u32)> {
-    let json = serde_json::to_vec(meta)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let json = encode_canonical_json_bytes(meta)?;
     let total_header_len = FIXED_HEADER_LEN
         .checked_add(json.len())
         .and_then(align_header_len)
@@ -568,5 +574,32 @@ mod tests {
         let mut bad_magic = encoded;
         bad_magic[0] = b'X';
         assert!(FixedHeader::decode(&bad_magic).is_err());
+    }
+
+    #[test]
+    fn encode_var_header_sorts_json_keys_canonically() {
+        let cfg = crate::kv_cache::KVCacheConfig::new(2, 64, 2, 16);
+        let meta = PmkvMeta {
+            digest: "abc".into(),
+            kv_config: KvConfigFingerprint::from_config_with(&cfg, "ns", None),
+            tokens: vec![1, 2, 3],
+            total_tokens: 3,
+            token_count_layer: Some(0),
+            layer_metas: Vec::new(),
+            mamba_num_layers: 0,
+            mark_positions: Vec::new(),
+            mark_slots: Vec::new(),
+            tensor_entries: Vec::new(),
+            last_used: 7,
+        };
+        let (buf, crc) = encode_var_header(&meta).unwrap();
+        let trimmed = &buf[..buf.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)];
+        let text = std::str::from_utf8(trimmed).unwrap();
+        let d_pos = text.find("\"digest\"").unwrap();
+        let k_pos = text.find("\"kv_config\"").unwrap();
+        let l_pos = text.find("\"last_used\"").unwrap();
+        let t_pos = text.find("\"tokens\"").unwrap();
+        assert!(d_pos < k_pos && k_pos < l_pos && l_pos < t_pos, "{text}");
+        assert_eq!(decode_var_header(&buf, crc).unwrap().digest, "abc");
     }
 }

@@ -308,7 +308,10 @@ fn dequantize_validated(
         | GgmlType::Q4_0_8_8
         | GgmlType::Iq4Nl_4_4
         | GgmlType::Iq4Nl_4_8
-        | GgmlType::Iq4Nl_8_8 => return Err(DequantError::UnsupportedType(dtype)),
+        | GgmlType::Iq4Nl_8_8
+        | GgmlType::Pq2_0
+        | GgmlType::Ptq1_0
+        | GgmlType::Iq2Ah => return Err(DequantError::UnsupportedType(dtype)),
     }
     Ok(())
 }

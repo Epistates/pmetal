@@ -1,7 +1,7 @@
 //! Asynchronous ANE prefill splitter (`AnePrefillSplitter`).
 //!
 //! Coordinates hybrid ANE + Metal GPU prefill splitting for int8 dense FFN
-//! projections (BaseRT +32% prefill pattern):
+//! projections:
 //! - Background async ANE compilation via [`prepare_ane`](Self::prepare_ane) so
 //!   first-token latency is never stalled waiting on the ANE compiler.
 //! - Instant GPU-only fallback while compiling, if compilation fails, or when

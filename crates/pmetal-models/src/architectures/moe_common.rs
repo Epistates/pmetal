@@ -331,6 +331,25 @@ impl MoeRouterHelper {
                     weights.as_dtype(out_dtype)
                 },
             ))
+        } else if crate::cache_route::global_cache_route_enabled()
+            && let Some(mask) = resident_mask
+        {
+            let mut m = mask.as_dtype(f32_dtype);
+            let n = m.size();
+            let host_mask = m.to_f32_vec(n).unwrap_or_default();
+            let probs = nn::softmax(&logits, -1);
+            let cfg = crate::cache_route::CacheRouteConfig {
+                enabled: true,
+                ..crate::cache_route::CacheRouteConfig::default()
+            };
+            let (inds, weights, _) = crate::moe_routing::topk_normalize_cache_route(
+                &probs,
+                top_k,
+                norm_topk_prob,
+                |e| u8::from(host_mask.get(e).copied().unwrap_or(0.0) > 0.5),
+                &cfg,
+            )?;
+            Ok((inds, weights.as_dtype(out_dtype)))
         } else {
             Ok(pmetal_runtime::native_moe::route_top_k_residency(
                 &logits,

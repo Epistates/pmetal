@@ -256,8 +256,7 @@ pub fn prune_tree_by_root_bitmask(
 }
 
 /// Prune a topologically sorted speculative tree against a stateful grammar
-/// oracle (matching `uzu`'s grammar `next_bitmask` / `accept_token` /
-/// `rollback` lifecycle).
+/// oracle (`next_bitmask` / `accept_token` / `rollback` lifecycle).
 ///
 /// `allow_child(parent_state, token_id)` receives the grammar state id of
 /// `parents[t]` (`None` for root nodes) and returns `Some(child_state)` when

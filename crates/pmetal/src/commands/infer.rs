@@ -395,6 +395,8 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         moe_norm_rescale,
         ref loop_layers,
         expert_cache_mb,
+        cache_route,
+        ple_cache_mb,
         pld,
         pld_draft_tokens,
         adaptive_verify,
@@ -409,6 +411,12 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
     let ple_model = ple_model.as_deref();
     let loop_layers = loop_layers.as_deref();
     let _ = ple_offload;
+    if cache_route {
+        pmetal_models::cache_route::set_global_cache_route_enabled(true);
+    }
+    if let Some(mb) = ple_cache_mb {
+        pmetal_runtime::disk_embedding::set_default_ple_cache_mb(mb as usize);
+    }
     let profile_output = validated_profile_output.as_deref();
     // With --json, stdout is the one JSON object; everything a person reads
     // (the banner, the statistics) goes to stderr.
@@ -671,10 +679,12 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
                 "--backend direct-metal cannot be combined with ANE, LoRA, speculative drafting, multimodal I/O, layer/expert streaming, profiling, FP8, ISQ, or --top-logits"
             );
         }
-        if benchmark_workload.is_none() && runner_config.temperature != Some(0.0) {
-            anyhow::bail!(
-                "--backend direct-metal supports greedy decoding (--temperature 0) or --benchmark"
-            );
+        if benchmark_workload.is_none()
+            && runner_config
+                .temperature
+                .is_some_and(|t| !t.is_finite() || t < 0.0)
+        {
+            anyhow::bail!("--backend direct-metal requires a finite non-negative --temperature");
         }
     }
     let direct_metal_eligible = direct_metal_enabled
@@ -694,74 +704,87 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
         && !fp8
         && !isq_mode.is_active()
         && top_logits.is_none()
-        && (benchmark_workload.is_some() || runner_config.temperature == Some(0.0));
+        && (benchmark_workload.is_some()
+            || runner_config
+                .temperature
+                .is_none_or(|t| t.is_finite() && t >= 0.0));
     let mut direct_metal_decoder: Option<(
         pmetal_models::direct_metal_engine::DirectMetalDecoder,
         std::time::Duration,
     )> = if direct_metal_eligible {
-        match pmetal_gguf::resolve_gguf_path(&model_path) {
+        let dm_kv_dtype = if runner_config.no_kv_quant {
+            pmetal_metal::kernels::direct_llm::KvCacheDtype::F32
+        } else if runner_config.kv_quant == Some(8) {
+            pmetal_metal::kernels::direct_llm::KvCacheDtype::Q8_0
+        } else if runner_config.kv_quant == Some(4) {
+            pmetal_metal::kernels::direct_llm::KvCacheDtype::Q4_0
+        } else {
+            pmetal_metal::kernels::direct_llm::KvCacheDtype::F16
+        };
+        let dm_max_seq_len = match benchmark_workload {
+            Some((p, g)) => p.saturating_add(g).max(64),
+            None => max_tokens.unwrap_or(512).saturating_add(2048).max(4096),
+        };
+        let label = if explicit_direct_metal {
+            "--backend direct-metal"
+        } else {
+            "PMETAL_DIRECT_METAL=1"
+        };
+        let dm_load_start = std::time::Instant::now();
+        let load_res = match pmetal_gguf::resolve_gguf_path(&model_path) {
             Ok(pmetal_gguf::GgufPathResolution::Found(gguf_path)) => {
-                let dm_kv_dtype = if runner_config.no_kv_quant {
-                    pmetal_metal::kernels::direct_llm::KvCacheDtype::F32
-                } else if runner_config.kv_quant == Some(8) {
-                    pmetal_metal::kernels::direct_llm::KvCacheDtype::Q8_0
-                } else if runner_config.kv_quant == Some(4) {
-                    pmetal_metal::kernels::direct_llm::KvCacheDtype::Q4_0
-                } else {
-                    pmetal_metal::kernels::direct_llm::KvCacheDtype::F16
-                };
-                let dm_max_seq_len = match benchmark_workload {
-                    Some((p, g)) => p.saturating_add(g).max(64),
-                    None => max_tokens.unwrap_or(512).saturating_add(2048).max(4096),
-                };
-                let dm_load_start = std::time::Instant::now();
-                match pmetal_metal::context::MetalContext::global().and_then(|ctx| {
-                    pmetal_models::direct_metal_engine::DirectMetalDecoder::from_gguf_path(
+                pmetal_metal::context::MetalContext::global()
+                    .and_then(|ctx| {
+                        pmetal_models::direct_metal_engine::DirectMetalDecoder::from_gguf_path(
+                            ctx,
+                            &gguf_path,
+                            dm_max_seq_len,
+                            dm_kv_dtype,
+                        )
+                    })
+                    .map(|dec| (dec, gguf_path))
+            }
+            Ok(_) | Err(_) if model_path.is_dir() => pmetal_metal::context::MetalContext::global()
+                .and_then(|ctx| {
+                    pmetal_models::direct_metal_engine::DirectMetalDecoder::from_safetensors_dir(
                         ctx,
-                        &gguf_path,
+                        &model_path,
                         dm_max_seq_len,
                         dm_kv_dtype,
                     )
-                }) {
-                    Ok(decoder) => {
-                        let elapsed = dm_load_start.elapsed();
-                        let label = if explicit_direct_metal {
-                            "--backend direct-metal"
-                        } else {
-                            "PMETAL_DIRECT_METAL=1"
-                        };
-                        tracing::info!(
-                            "{label}: loaded {} ({:?} KV, max_seq={}) in {:.2}s",
-                            gguf_path.display(),
-                            dm_kv_dtype,
-                            dm_max_seq_len,
-                            elapsed.as_secs_f64()
-                        );
-                        runner_config.skip_model_load = true;
-                        Some((decoder, elapsed))
-                    }
-                    Err(err) if explicit_direct_metal => {
-                        anyhow::bail!(
-                            "--backend direct-metal failed to load {}: {err}",
-                            gguf_path.display()
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            "PMETAL_DIRECT_METAL=1 unavailable for {}: {err}; falling back to standard engine",
-                            gguf_path.display()
-                        );
-                        None
-                    }
-                }
+                })
+                .map(|dec| (dec, model_path.clone())),
+            Ok(_) | Err(_) => Err(pmetal_metal::error::MetalError::InvalidConfig(format!(
+                "{} is neither a GGUF file nor a SafeTensors directory",
+                model_path.display()
+            ))),
+        };
+        match load_res {
+            Ok((decoder, loaded_from)) => {
+                let elapsed = dm_load_start.elapsed();
+                tracing::info!(
+                    "{label}: loaded {} ({:?} KV, max_seq={}) in {:.2}s",
+                    loaded_from.display(),
+                    dm_kv_dtype,
+                    dm_max_seq_len,
+                    elapsed.as_secs_f64()
+                );
+                runner_config.skip_model_load = true;
+                Some((decoder, elapsed))
             }
-            Ok(_) | Err(_) if explicit_direct_metal => {
+            Err(err) if explicit_direct_metal => {
                 anyhow::bail!(
-                    "--backend direct-metal requires a GGUF checkpoint, but {} did not resolve to a GGUF file",
+                    "--backend direct-metal failed to load {}: {err}",
                     model_path.display()
                 );
             }
-            Ok(_) | Err(_) => None,
+            Err(err) => {
+                tracing::warn!(
+                    "PMETAL_DIRECT_METAL=1 unavailable for {}: {err}; falling back to standard engine",
+                    model_path.display()
+                );
+                None
+            }
         }
     } else {
         None
@@ -1137,6 +1160,13 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
                         decoder.config().max_seq_len
                     );
                 }
+                let sample_cfg = pmetal_models::direct_metal_engine::DirectSampleConfig {
+                    temperature: gen_config.temperature,
+                    top_k: gen_config.top_k,
+                    top_p: gen_config.top_p,
+                    min_p: gen_config.min_p,
+                    seed: gen_config.seed,
+                };
                 let argmax = |xs: &[f32]| -> u32 {
                     xs.iter()
                         .enumerate()
@@ -1151,7 +1181,11 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
                 let mut stop_reason = StopReason::Length;
                 if gen_config.max_new_tokens > 0 {
                     let logits = decoder.prefill(&input_ids)?;
-                    let mut next = argmax(&logits);
+                    let mut next = if sample_cfg.temperature <= 0.0 {
+                        argmax(&logits)
+                    } else {
+                        decoder.sample_logits_slice(&logits, &sample_cfg)?
+                    };
                     loop {
                         let now = std::time::Instant::now();
                         first_token_at.get_or_insert(now);
@@ -1172,7 +1206,11 @@ pub(crate) async fn run_inference(spec: InferSpec) -> anyhow::Result<()> {
                             stop_reason = StopReason::Length;
                             break;
                         }
-                        next = decoder.decode_greedy_single_cb(next)?;
+                        next = if sample_cfg.temperature <= 0.0 {
+                            decoder.decode_greedy_single_cb(next)?
+                        } else {
+                            decoder.decode_token_sampled(next, &sample_cfg)?
+                        };
                     }
                 }
                 Ok(GenerationOutput::new(token_ids, generated, stop_reason))

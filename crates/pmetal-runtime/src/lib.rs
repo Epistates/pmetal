@@ -81,6 +81,7 @@ pub use optimizer::{AdamW, ParamClass, ParamSet};
 pub mod disk_embedding;
 pub mod memory;
 pub mod nn;
+pub mod ple_cache;
 #[cfg(feature = "experimental-plugins")]
 pub mod plugin_abi;
 pub mod rope;

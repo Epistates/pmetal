@@ -30,7 +30,7 @@ const CONV1D_TREE_SILU_SOURCE: &str = r#"
     if constexpr (SIMD_ANCESTORS == 1) {
         // Every lane in a full 32-lane simdgroup executes simd_shuffle
         // unconditionally before the bounds check (caller ensures CD % 32 == 0
-        // and N <= 32), mirroring uzu's ConvAncestors register chain.
+        // and N <= 32), using a register-shuffled ancestor chain.
         int lane = int(thread_index_in_simdgroup);
         int lane_parent = (lane < int(n_nodes)) ? parents[lane] : -1;
         int ancestors[CK - 1];

@@ -452,6 +452,12 @@ fn build_router_configs(
         if let Some(policy) = &spec.expert_cache_policy {
             extra_args.extend(["--expert-cache-policy".to_owned(), policy.clone()]);
         }
+        if spec.cache_route {
+            extra_args.push("--cache-route".to_owned());
+        }
+        if let Some(mb) = spec.ple_cache_mb {
+            extra_args.extend(["--ple-cache-mb".to_owned(), mb.to_string()]);
+        }
         if let Some(gb) = spec.target_ram_gb {
             extra_args.extend(["--target-ram-gb".to_owned(), gb.to_string()]);
         }
@@ -526,6 +532,12 @@ fn build_router_configs(
         }
         if let Some(ref policy) = spec.expert_cache_policy {
             extra_args.extend(["--expert-cache-policy".to_owned(), policy.clone()]);
+        }
+        if spec.cache_route {
+            extra_args.push("--cache-route".to_owned());
+        }
+        if let Some(mb) = spec.ple_cache_mb {
+            extra_args.extend(["--ple-cache-mb".to_owned(), mb.to_string()]);
         }
     }
     if let Some(ref draft) = spec.draft_model {
@@ -976,6 +988,12 @@ pub(crate) async fn run_serve_with_ui(
     let dynamic_experts_dir = spec.experts_dir.clone();
     let dynamic_expert_cache_mb = spec.expert_cache_mb;
     let dynamic_pin_expert_cache = spec.pin_expert_cache;
+    if spec.cache_route {
+        pmetal_models::cache_route::set_global_cache_route_enabled(true);
+    }
+    if let Some(mb) = spec.ple_cache_mb {
+        pmetal_runtime::disk_embedding::set_default_ple_cache_mb(mb as usize);
+    }
     let dynamic_expert_cache_policy = spec
         .expert_cache_policy
         .as_deref()
@@ -1141,6 +1159,8 @@ pub(crate) async fn run_serve_with_ui(
         target_ram_gb,
         pin_expert_cache,
         ref expert_cache_policy,
+        cache_route,
+        ple_cache_mb,
         ref expert_prefetch,
         residency_bias,
         adaptive_verify,
@@ -1166,7 +1186,8 @@ pub(crate) async fn run_serve_with_ui(
             || fp8
             || moe_top_k.is_some()
             || moe_norm_rescale
-            || residency_bias.is_some())
+            || residency_bias.is_some()
+            || cache_route)
     {
         anyhow::bail!(
             "Automatic or explicit placement requires GPU text inference without adapters, draft models, MTP, FP8 conversion, MoE settings, PLE donors or looped layers"
@@ -1342,6 +1363,12 @@ pub(crate) async fn run_serve_with_ui(
     }
     if fp8 && parsed_isq.is_active() {
         anyhow::bail!("--isq and --fp8 cannot be used together");
+    }
+    if cache_route {
+        pmetal_models::cache_route::set_global_cache_route_enabled(true);
+    }
+    if let Some(mb) = ple_cache_mb {
+        pmetal_runtime::disk_embedding::set_default_ple_cache_mb(mb as usize);
     }
     let parsed_cache_policy = expert_cache_policy
         .as_deref()

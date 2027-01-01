@@ -20,6 +20,10 @@ pub struct DoctorArgs {
     /// Local serving port to check for conflicts.
     #[arg(long, default_value = "8080")]
     pub port: u16,
+
+    /// Run the cached Apple Silicon numerical & determinism self-check (forces fresh run).
+    #[arg(long = "self-check")]
+    pub self_check: bool,
 }
 
 /// Severity of an individual check.
@@ -109,7 +113,7 @@ impl DoctorReport {
 
 /// Run `pmetal doctor` and return `ExitWithCode` when status is non-zero.
 pub(crate) fn run_doctor(args: DoctorArgs) -> anyhow::Result<()> {
-    let report = collect_report(args.port);
+    let report = collect_report(args.port, args.self_check);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -146,7 +150,7 @@ pub(crate) fn format_report_text(report: &DoctorReport) -> String {
     out
 }
 
-fn collect_report(port: u16) -> DoctorReport {
+fn collect_report(port: u16, self_check: bool) -> DoctorReport {
     let mcp_path = dirs::home_dir().map(|h| h.join(".pmetal").join("mcp.json"));
     let mcp_check = match mcp_path {
         Some(p) => check_mcp_json_at(&p),
@@ -156,7 +160,7 @@ fn collect_report(port: u16) -> DoctorReport {
             "Set HOME to locate ~/.pmetal/mcp.json.",
         ),
     };
-    let checks = vec![
+    let mut checks = vec![
         check_platform(),
         check_metal_device(),
         check_metallib(),
@@ -167,7 +171,52 @@ fn collect_report(port: u16) -> DoctorReport {
         check_port_conflict(port),
         mcp_check,
     ];
+    if self_check {
+        checks.push(check_apple_silicon_self_check());
+    }
     DoctorReport::from_checks(checks)
+}
+
+#[cfg(feature = "trainer")]
+fn check_apple_silicon_self_check() -> DoctorCheck {
+    match pmetal_trainer::self_check::run_self_check(true) {
+        Ok(report) if report.passed => DoctorCheck::ok(
+            "self_check",
+            format!(
+                "{} check(s) passed (cached={}, {} ms)",
+                report.checks.len(),
+                report.cached,
+                report.elapsed_ms
+            ),
+        ),
+        Ok(report) => {
+            let failed: Vec<&str> = report
+                .checks
+                .iter()
+                .filter(|c| !c.passed)
+                .map(|c| c.name.as_str())
+                .collect();
+            DoctorCheck::fail(
+                "self_check",
+                format!("failed checks: {}", failed.join(", ")),
+                "Verify Metal/MLX runtime installation and re-run `pmetal doctor --self-check`.",
+            )
+        }
+        Err(err) => DoctorCheck::fail(
+            "self_check",
+            format!("self-check error: {err}"),
+            "Verify Metal/MLX runtime installation and re-run `pmetal doctor --self-check`.",
+        ),
+    }
+}
+
+#[cfg(not(feature = "trainer"))]
+fn check_apple_silicon_self_check() -> DoctorCheck {
+    DoctorCheck::warn(
+        "self_check",
+        "self-check requires the 'trainer' feature",
+        "Rebuild pmetal with `--features product` or `--features trainer`.",
+    )
 }
 
 fn check_platform() -> DoctorCheck {

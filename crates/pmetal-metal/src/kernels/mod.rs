@@ -32,13 +32,16 @@ pub mod metal4_ops;
 // Re-export main types
 pub use batched_command_buffer::BatchedCommandBuffer;
 pub use direct_llm::{
-    DirectLlmKernels, DirectQuantGemvParams, DirectQuantMode, FlashAttnParams, KvCacheDtype,
-    MoeIndirectParams, MoeRouteParams, NormFusedParams, RopeKvParams, SampleParams,
-    SwigluFusedParams,
+    DirectLlmKernels, DirectQuantGemvParams, DirectQuantMode, FlashAttnParams, GREEDY_TILE_WIDTH,
+    KvCacheDtype, MoeIndirectParams, MoeRouteParams, NONFINITE_LOGIT_KEY, NormFusedParams,
+    OrderedSamplePipelines, QuantDirectPipelines, QuantLinearParams, RopeKvParams, SAMPLE_MAX_K,
+    SAMPLE_PAD_TOKEN_ID, SAMPLE_TILE_WIDTH, SampleParams, SwigluFusedParams,
+    cpu_merge_sample_tiles, cpu_reduce_greedy_tiles, is_nonfinite_bits, logit_key_u32,
 };
 pub use dw_gemm::{DwGemm, GPU_DW_MIN_DIM, ScratchPool};
 pub use gguf_quant::{
-    GgufMatmulParams, GgufQuantKernel, GgufQuantType, wrap_mmap_readonly_no_copy,
+    GgufMatmulParams, GgufQuantKernel, GgufQuantType, TENSOR_ALIGN_BF16, TENSOR_ALIGN_F16,
+    TENSOR_ALIGN_F32, tensor_is_aligned, wrap_mmap_readonly_no_copy,
 };
 pub use metal4_ops::{
     MATMUL_METAL4_BM, MATMUL_METAL4_BN, MATMUL_METAL4_THREADS_PER_GROUP, Metal4Matmul,

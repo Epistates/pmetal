@@ -28,6 +28,7 @@ mod layout;
 pub(crate) use layout::ShardReader;
 mod pack;
 mod quantize;
+pub mod rans;
 pub(crate) mod stream;
 mod util;
 
@@ -42,6 +43,13 @@ pub use pack::pack_experts;
 #[allow(unused_imports)]
 use quantize::*;
 pub use quantize::{EncodedExpertMatrix, PackFormat, decode_expert_matrix, encode_expert_matrix};
+pub use rans::{
+    RANS_ALPHABET, RANS_FORMAT_NAME, RANS_L, RANS_M, RANS_METADATA_KEY, RANS_NSTREAMS,
+    RANS_SCALE_BITS, RANS_SCALE_BITS_MAX, RANS_SLACK, RANS_TABLE_ID, RANS_TABLE_KEY, RansError,
+    RansRecord, RansTable, RepackManifest, ShardManifestEntry, decode_record_batched,
+    decode_record_checked, decode_stream_checked, encode_nibbles, encode_packed, parse_record,
+    record_header_bytes,
+};
 #[allow(unused_imports)]
 use util::*;
 

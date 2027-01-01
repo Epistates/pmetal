@@ -95,6 +95,12 @@ pub enum GgmlType {
     Nvfp4 = 40,
     /// 1-bit quantization (type 0)
     Q1_0 = 41,
+    /// Packed 2-bit ternary quantization (type 0, group 128; `GGML_TYPE_PQ2_0`).
+    Pq2_0 = 142,
+    /// Packed ternary quantization (type 1, group 128; `GGML_TYPE_PTQ1_0`).
+    Ptq1_0 = 143,
+    /// Asymmetric-Hadamard 2-bit IQ quantization (`IQ2_AH`, provisional extension slot).
+    Iq2Ah = 144,
 }
 
 impl TryFrom<u32> for GgmlType {
@@ -143,6 +149,9 @@ impl TryFrom<u32> for GgmlType {
             39 => Self::Mxfp4,
             40 => Self::Nvfp4,
             41 => Self::Q1_0,
+            142 => Self::Pq2_0,
+            143 => Self::Ptq1_0,
+            144 => Self::Iq2Ah,
             _ => return Err(()),
         })
     }
@@ -186,11 +195,14 @@ impl GgmlType {
             Self::Q4_0_4_4 | Self::Q4_0_4_8 | Self::Q4_0_8_8 => 18,
             Self::Iq4Nl_4_4 | Self::Iq4Nl_4_8 | Self::Iq4Nl_8_8 => 18,
             // Ternary and MXFP4 formats from current ggml.
-            Self::Tq1_0 => 54, // 256 values: 48 qs + 4 qh + 2-byte scale
-            Self::Tq2_0 => 66, // 256 values: 64 qs + 2-byte scale
-            Self::Mxfp4 => 17, // 32 values: 1 E8M0 scale + 16 packed FP4 bytes
-            Self::Nvfp4 => 36, // 64 values: 4-byte scales + 32 packed FP4 bytes
-            Self::Q1_0 => 18,  // 128 values: f16 scale + 16 packed 1-bit bytes
+            Self::Tq1_0 => 54,  // 256 values: 48 qs + 4 qh + 2-byte scale
+            Self::Tq2_0 => 66,  // 256 values: 64 qs + 2-byte scale
+            Self::Mxfp4 => 17,  // 32 values: 1 E8M0 scale + 16 packed FP4 bytes
+            Self::Nvfp4 => 36,  // 64 values: 4-byte scales + 32 packed FP4 bytes
+            Self::Q1_0 => 18,   // 128 values: f16 scale + 16 packed 1-bit bytes
+            Self::Pq2_0 => 34,  // 128 values: f16 scale + 32 packed 2-bit bytes
+            Self::Ptq1_0 => 28, // 128 values: 24 qs + 2 qh + f16 scale
+            Self::Iq2Ah => 66,  // 256 values: provisional 2-bit IQ2_AH block size
         }
     }
 
@@ -212,6 +224,7 @@ impl GgmlType {
             Self::Mxfp4 => 32,
             Self::Nvfp4 => 64,
             Self::Q1_0 => 128,
+            Self::Pq2_0 | Self::Ptq1_0 => 128,
             Self::Q2K | Self::Q3K | Self::Q8K => 256,
             Self::Q4K | Self::Q5K | Self::Q6K => 256,
             Self::Tq1_0 | Self::Tq2_0 => 256,
@@ -222,9 +235,49 @@ impl GgmlType {
             | Self::Iq2Xxs
             | Self::Iq2Xs
             | Self::Iq2S
+            | Self::Iq2Ah
             | Self::Iq3Xxs
             | Self::Iq3S
             | Self::Iq4Xs => 256,
+        }
+    }
+
+    /// Parse a recognized GGML quantization type name (case-insensitive).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_uppercase().as_str() {
+            "F32" => Some(Self::F32),
+            "F16" => Some(Self::F16),
+            "BF16" => Some(Self::Bf16),
+            "Q4_0" => Some(Self::Q4_0),
+            "Q4_1" => Some(Self::Q4_1),
+            "Q5_0" => Some(Self::Q5_0),
+            "Q5_1" => Some(Self::Q5_1),
+            "Q8_0" => Some(Self::Q8_0),
+            "Q8_1" => Some(Self::Q8_1),
+            "Q2_K" | "Q2K" => Some(Self::Q2K),
+            "Q3_K" | "Q3K" => Some(Self::Q3K),
+            "Q4_K" | "Q4K" => Some(Self::Q4K),
+            "Q5_K" | "Q5K" => Some(Self::Q5K),
+            "Q6_K" | "Q6K" => Some(Self::Q6K),
+            "Q8_K" | "Q8K" => Some(Self::Q8K),
+            "IQ2_XXS" => Some(Self::Iq2Xxs),
+            "IQ2_XS" => Some(Self::Iq2Xs),
+            "IQ2_S" => Some(Self::Iq2S),
+            "IQ2_AH" => Some(Self::Iq2Ah),
+            "IQ3_XXS" => Some(Self::Iq3Xxs),
+            "IQ3_S" => Some(Self::Iq3S),
+            "IQ1_S" => Some(Self::Iq1S),
+            "IQ1_M" => Some(Self::Iq1M),
+            "IQ4_NL" => Some(Self::Iq4Nl),
+            "IQ4_XS" => Some(Self::Iq4Xs),
+            "TQ1_0" => Some(Self::Tq1_0),
+            "TQ2_0" => Some(Self::Tq2_0),
+            "MXFP4" => Some(Self::Mxfp4),
+            "NVFP4" => Some(Self::Nvfp4),
+            "Q1_0" => Some(Self::Q1_0),
+            "PQ2_0" => Some(Self::Pq2_0),
+            "PTQ1_0" => Some(Self::Ptq1_0),
+            _ => None,
         }
     }
 
@@ -688,6 +741,18 @@ mod tests {
         assert_eq!(GgmlType::Nvfp4.type_size(), 36);
         assert_eq!(GgmlType::Q1_0.block_size(), 128);
         assert_eq!(GgmlType::Q1_0.type_size(), 18);
+        assert_eq!(GgmlType::Pq2_0.block_size(), 128);
+        assert_eq!(GgmlType::Pq2_0.type_size(), 34);
+        assert_eq!(GgmlType::Ptq1_0.block_size(), 128);
+        assert_eq!(GgmlType::Ptq1_0.type_size(), 28);
+        assert_eq!(GgmlType::Iq2Ah.block_size(), 256);
+        assert_eq!(GgmlType::Iq2Ah.type_size(), 66);
+        assert_eq!(GgmlType::try_from(142), Ok(GgmlType::Pq2_0));
+        assert_eq!(GgmlType::try_from(143), Ok(GgmlType::Ptq1_0));
+        assert_eq!(GgmlType::try_from(144), Ok(GgmlType::Iq2Ah));
+        assert_eq!(GgmlType::from_name("pq2_0"), Some(GgmlType::Pq2_0));
+        assert_eq!(GgmlType::from_name("PTQ1_0"), Some(GgmlType::Ptq1_0));
+        assert_eq!(GgmlType::from_name("iq2_ah"), Some(GgmlType::Iq2Ah));
     }
 
     #[test]

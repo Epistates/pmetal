@@ -1,6 +1,6 @@
 //! Streaming Activation-aware Weight Quantization (AWQ) with `FoldGroup` folding.
 //!
-//! Adapted from BaseRT's `base-awq` design with zero new dependencies:
+//! Zero-dependency streaming design:
 //! - Streams weights one row at a time from `f32`, little-endian `f16`, or
 //!   little-endian `bf16` slices (safe directly over memory-mapped shards without
 //!   materializing whole-matrix `f32` copies).
@@ -280,7 +280,7 @@ pub enum FoldTile {
     Period { period: usize },
 }
 
-/// Declarative specification of one AWQ fold group (mirrors BaseRT's `FoldGroup`).
+/// Declarative specification of one AWQ fold group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoldGroup {
     /// Human-readable group identifier (e.g. `"layers.0.attn_in"`).

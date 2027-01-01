@@ -76,6 +76,18 @@ impl InferenceEngine {
             .unwrap_or(crate::tools::ToolFormat::Hermes)
     }
 
+    /// Whether this model's chat template supports mid-chat
+    /// `{"role": "system", "tools": [...]}` injection without mutating earlier
+    /// prompt tokens.
+    pub fn supports_dynamic_tools(&self) -> bool {
+        crate::dynamic_tools::template_supports_dynamic_tools(&self.chat_template)
+    }
+
+    /// Borrow the loaded model's chat template.
+    pub fn chat_template(&self) -> &pmetal_data::chat_templates::ChatTemplate {
+        &self.chat_template
+    }
+
     /// Format chat messages using the detected template.
     pub fn format_chat(&self, messages: &[ChatMessage]) -> String {
         self.format_chat_with_tools(messages, None)

@@ -1,4 +1,5 @@
 use super::*;
+use crate::kernels::gguf_quant::{TENSOR_ALIGN_F32, tensor_is_aligned};
 
 /// High-level dispatcher for direct-Metal fused transformer kernels.
 pub struct DirectLlmKernels {
@@ -460,6 +461,12 @@ impl DirectLlmKernels {
         }
         let dummy_f32 = MetalBuffer::<f32>::zeros(&self.ctx, 4, BufferUsage::Shared)?;
         let dummy_u8 = MetalBuffer::<u8>::zeros(&self.ctx, 4, BufferUsage::Shared)?;
+        // Verify row stride alignment before selecting any vectorized path.
+        let _x_aligned = tensor_is_aligned(
+            0,
+            (params.k as usize) * std::mem::size_of::<f32>(),
+            TENSOR_ALIGN_F32,
+        );
         let pso = self.pso("direct_quant_gemv_f32")?;
         let mut batch = BatchedCommandBuffer::new(Arc::clone(&self.ctx))?;
         let enc = batch.encoder_mut()?;

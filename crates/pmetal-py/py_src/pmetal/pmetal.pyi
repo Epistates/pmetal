@@ -238,6 +238,7 @@ class TrainOptions(TypedDict, total=False):
     no_adaptive_lr: bool
     ane: bool
     stream_layers: bool
+    no_memory_guard: bool
     tune_vision: bool
     tune_projector: bool
     tune_language: bool
@@ -388,6 +389,8 @@ class TrainSpec(_Spec):
     """Use ANE. Flag: ``--ane``. Default: ``False``."""
     stream_layers: bool
     """Layer-Streamed LoRA. Stream frozen transformer layers directly from safetensors shards to train models larger than GPU memory. Flag: ``--stream-layers``. Default: ``False``."""
+    no_memory_guard: bool
+    """Disable Memory Guard. Disable the background macOS swap-growth and memory-pressure watchdog during streamed training. Flag: ``--no-memory-guard``. Default: ``False``."""
     tune_vision: bool
     """Tune Vision Encoder. Attach LoRA adapters to VLM vision encoder projections. Flag: ``--tune-vision``. Default: ``True``."""
     tune_projector: bool
@@ -499,7 +502,9 @@ class InferOptions(TypedDict, total=False):
     expert_cache_mb: int | None
     target_ram_gb: float | None
     pin_expert_cache: bool
-    expert_cache_policy: Literal['slru', 'lfu', 'lru'] | None
+    expert_cache_policy: Literal['slru', 'lfu', 'lru', 'expected-reuse'] | None
+    cache_route: bool
+    ple_cache_mb: int | None
     expert_prefetch: Literal['auto', 'on', 'off']
     residency_bias: float | None
     pld: bool
@@ -660,8 +665,12 @@ class InferSpec(_Spec):
     """Target RAM Ceiling (GiB). Unified memory budget in GiB for automatic residency or MoE offload. Flag: ``--target-ram-gb``. From 0.001 to 2048. Default: ``None``."""
     pin_expert_cache: bool
     """Pin Expert Cache. Lock the host RAM expert cache arena with mlock to prevent swap eviction. Flag: ``--pin-expert-cache``. Default: ``False``."""
-    expert_cache_policy: Literal['slru', 'lfu', 'lru'] | None
-    """Expert Cache Policy. Eviction policy for the offloaded expert cache (slru, lfu, or lru; default slru). Flag: ``--expert-cache-policy``. One of: ``slru``, ``lfu``, ``lru``. Default: ``None``."""
+    expert_cache_policy: Literal['slru', 'lfu', 'lru', 'expected-reuse'] | None
+    """Expert Cache Policy. Eviction policy for the offloaded expert cache (slru, lfu, lru, or expected-reuse; default slru). Flag: ``--expert-cache-policy``. One of: ``slru``, ``lfu``, ``lru``, ``expected-reuse``. Default: ``None``."""
+    cache_route: bool
+    """Cache-Aware MoE Routing. Opt-in cache-aware MoE routing preferring resident experts past top-J (default off). Flag: ``--cache-route``. Default: ``False``."""
+    ple_cache_mb: int | None
+    """PLE Row Cache (MiB). Bounded direct-mapped MiB cache for disk-backed PLE/Engram embedding rows (0 disables). Flag: ``--ple-cache-mb``. Default: ``None``."""
     expert_prefetch: Literal['auto', 'on', 'off']
     """Expert Prefetch. Async background MoE expert SSD prefetch policy (auto = enable on >=200 GB/s UMA and >=2.5 GB/s SSD). Flag: ``--expert-prefetch``. One of: ``auto``, ``on``, ``off``. Default: ``'auto'``."""
     residency_bias: float | None
@@ -750,7 +759,9 @@ class ServeOptions(TypedDict, total=False):
     expert_cache_mb: int | None
     target_ram_gb: float | None
     pin_expert_cache: bool
-    expert_cache_policy: Literal['slru', 'lfu', 'lru'] | None
+    expert_cache_policy: Literal['slru', 'lfu', 'lru', 'expected-reuse'] | None
+    cache_route: bool
+    ple_cache_mb: int | None
     expert_prefetch: Literal['auto', 'on', 'off']
     residency_bias: float | None
     adaptive_verify: bool
@@ -917,8 +928,12 @@ class ServeSpec(_Spec):
     """Target RAM Ceiling (GiB). Unified memory budget in GiB for automatic residency or MoE offload. Flag: ``--target-ram-gb``. From 0.001 to 2048. Default: ``None``."""
     pin_expert_cache: bool
     """Pin Expert Cache. Lock the host RAM expert cache arena with mlock to prevent swap eviction. Flag: ``--pin-expert-cache``. Default: ``False``."""
-    expert_cache_policy: Literal['slru', 'lfu', 'lru'] | None
-    """Expert Cache Policy. Eviction policy for the offloaded expert cache (slru, lfu, or lru; default slru). Flag: ``--expert-cache-policy``. One of: ``slru``, ``lfu``, ``lru``. Default: ``None``."""
+    expert_cache_policy: Literal['slru', 'lfu', 'lru', 'expected-reuse'] | None
+    """Expert Cache Policy. Eviction policy for the offloaded expert cache (slru, lfu, lru, or expected-reuse; default slru). Flag: ``--expert-cache-policy``. One of: ``slru``, ``lfu``, ``lru``, ``expected-reuse``. Default: ``None``."""
+    cache_route: bool
+    """Cache-Aware MoE Routing. Opt-in cache-aware MoE routing preferring resident experts past top-J (default off). Flag: ``--cache-route``. Default: ``False``."""
+    ple_cache_mb: int | None
+    """PLE Row Cache (MiB). Bounded direct-mapped MiB cache for disk-backed PLE/Engram embedding rows (0 disables). Flag: ``--ple-cache-mb``. Default: ``None``."""
     expert_prefetch: Literal['auto', 'on', 'off']
     """Expert Prefetch. Async background MoE expert SSD prefetch policy (auto = enable on >=200 GB/s UMA and >=2.5 GB/s SSD). Flag: ``--expert-prefetch``. One of: ``auto``, ``on``, ``off``. Default: ``'auto'``."""
     residency_bias: float | None
@@ -3023,6 +3038,7 @@ class TrainCallOptions(TypedDict, total=False):
     no_adaptive_lr: bool
     ane: bool
     stream_layers: bool
+    no_memory_guard: bool
     tune_vision: bool
     tune_projector: bool
     tune_language: bool
@@ -3822,7 +3838,9 @@ class InferCallOptions(TypedDict, total=False):
     expert_cache_mb: int | None
     target_ram_gb: float | None
     pin_expert_cache: bool
-    expert_cache_policy: Literal['slru', 'lfu', 'lru'] | None
+    expert_cache_policy: Literal['slru', 'lfu', 'lru', 'expected-reuse'] | None
+    cache_route: bool
+    ple_cache_mb: int | None
     expert_prefetch: Literal['auto', 'on', 'off']
     residency_bias: float | None
     pld: bool

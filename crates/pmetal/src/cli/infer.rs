@@ -337,9 +337,17 @@ pub struct InferArgs {
     #[arg(long = "pin-expert-cache")]
     pub pin_expert_cache: bool,
 
-    /// Eviction policy for the offloaded expert cache (slru, lfu, or lru; default slru).
-    #[arg(long = "expert-cache-policy", value_parser = ["slru", "lfu", "lru"])]
+    /// Eviction policy for the offloaded expert cache (slru, lfu, lru, or expected-reuse; default slru).
+    #[arg(long = "expert-cache-policy", value_parser = ["slru", "lfu", "lru", "expected-reuse"])]
     pub expert_cache_policy: Option<String>,
+
+    /// Opt-in cache-aware MoE routing preferring resident experts past top-J (default off).
+    #[arg(long = "cache-route")]
+    pub cache_route: bool,
+
+    /// Bounded direct-mapped MiB cache for disk-backed PLE/Engram embedding rows (0 disables).
+    #[arg(long = "ple-cache-mb")]
+    pub ple_cache_mb: Option<u32>,
 
     /// Async background MoE expert SSD prefetch policy (auto, on, or off).
     #[arg(long = "expert-prefetch", default_value = "auto", value_parser = ["auto", "on", "off"])]
@@ -457,6 +465,8 @@ impl From<InferArgs> for InferSpec {
             target_ram_gb: a.target_ram_gb,
             pin_expert_cache: a.pin_expert_cache,
             expert_cache_policy: a.expert_cache_policy,
+            cache_route: a.cache_route,
+            ple_cache_mb: a.ple_cache_mb,
             expert_prefetch: a.expert_prefetch,
             residency_bias: a.residency_bias,
             pld: a.pld,

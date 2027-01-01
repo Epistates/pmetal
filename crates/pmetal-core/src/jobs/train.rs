@@ -588,6 +588,17 @@ pub struct TrainSpec {
     pub stream_layers: bool,
 
     #[job(
+        label = "Disable Memory Guard",
+        group = "Compute",
+        argv = "--no-memory-guard",
+        flag,
+        default_bool = false,
+        help = "Disable the background macOS swap-growth and memory-pressure watchdog during streamed training"
+    )]
+    #[serde(default)]
+    pub no_memory_guard: bool,
+
+    #[job(
         label = "Tune Vision Encoder",
         group = "LoRA",
         argv = "--tune-vision",
@@ -838,6 +849,7 @@ impl Default for TrainSpec {
             no_adaptive_lr: false,
             ane: false,
             stream_layers: false,
+            no_memory_guard: false,
             tune_vision: true,
             tune_projector: true,
             tune_language: true,

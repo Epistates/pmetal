@@ -85,6 +85,7 @@ pmetal train \
 | `--seed` | `42` | Random seed |
 | `--resume` | `false` | Resume from the latest committed checkpoint with matching inputs and settings |
 | `--stream-layers` | `false` | Read frozen safetensors layers during forward and backward passes for dense GPU LoRA |
+| `--no-memory-guard` | `false` | Disable the background macOS swap-growth and memory-pressure watchdog during streamed training |
 
 ### Optimizer and schedule
 

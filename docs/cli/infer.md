@@ -62,10 +62,12 @@ pmetal infer \
 | `--experts-dir` | none | Use the same local directory as `--model` for [direct MoE streaming](../models/supported.md#ssd-expert-streaming). For packed experts, see [`pmetal pack-experts`](/cli/pack-experts/). |
 | `--expert-cache-mb` | auto | Cap the SSD-offloaded MoE expert RAM cache in MiB (`0` disables caching) |
 | `--pin-expert-cache` | `false` | Pin cached MoE expert slabs with `mlock` |
-| `--expert-cache-policy` | `slru` | Expert cache eviction policy (`slru`, `lfu`, or `lru`) |
+| `--expert-cache-policy` | `slru` | Expert cache eviction policy (`slru`, `lfu`, `lru`, or `expected-reuse`) |
+| `--cache-route` | `false` | Opt-in cache-aware MoE routing preferring resident experts past top-J |
+| `--ple-cache-mb` | `0` | Bounded direct-mapped MiB cache for disk-backed PLE/Engram embedding rows (`0` disables) |
 | `--expert-prefetch` | `auto` | Speculative SSD expert prefetching (`auto`, `on`, or `off`) |
 | `--residency-bias` | `0.0` | Optional routing bias toward already-resident experts |
-| `--backend` | `auto` | Generation path: `auto` (the GPU, or the ANE with `--ane`), `standard` (the GPU, whatever `--ane` says), `ane` (Apple Neural Engine), or `direct-metal` (zero-allocation direct-Metal GGUF decoder with `DispatchTable` replay for greedy decode or `--benchmark`) |
+| `--backend` | `auto` | Generation path: `auto` (the GPU, or the ANE with `--ane`), `standard` (the GPU, whatever `--ane` says), `ane` (Apple Neural Engine), or `direct-metal` (zero-allocation direct-Metal GGUF or SafeTensors decoder with `DispatchTable` replay and GPU ordered-key sampling) |
 | `--ane` | `false` | Run on the Apple Neural Engine (experimental) |
 | `--ane-weights` | `int8` | ANE weight quantization format: `fp16`, `int8`, `lut6`, or `lut4` |
 | `--ane-max-seq-len` | `4096` | Largest context (prompt plus output) the ANE compiles a model for. Each request gets the smallest power of two from 512 that fits it, up to this; a smaller context runs faster |

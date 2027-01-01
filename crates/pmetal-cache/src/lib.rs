@@ -12,6 +12,7 @@
 //!   SHA-256 block chains
 //! - [`prefix_cache`]: reuse of a shared prompt prefix across requests
 //! - [`prefix_disk`]: SSD-backed spill and reload tier for `PrefixCache`
+//! - [`save_points`]: interior grid save-point planning and canonical JSON
 //! - [`sparse_kv_store`]: 16 KiB page-aligned SSD sparse KV offload store
 //! - [`speculative`]: the state a target model records for speculative
 //!   decoding
@@ -26,6 +27,7 @@ mod pmkv_aead;
 pub mod prefix_cache;
 pub mod prefix_disk;
 mod radix_index;
+pub mod save_points;
 pub mod sparse_kv_store;
 pub mod speculative;
 
@@ -37,6 +39,7 @@ pub use paged_kv::*;
 pub use paged_prefix::*;
 pub use prefix_cache::*;
 pub use prefix_disk::*;
+pub use save_points::*;
 pub use sparse_kv_store::*;
 pub use speculative::*;
 

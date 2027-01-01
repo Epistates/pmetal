@@ -247,6 +247,10 @@ pub struct TrainArgs {
     #[arg(long = "stream-layers")]
     pub stream_layers: bool,
 
+    /// Disable the background macOS swap-growth and memory-pressure watchdog during streamed training.
+    #[arg(long = "no-memory-guard")]
+    pub no_memory_guard: bool,
+
     /// For VLM checkpoints: attach LoRA adapters to the vision encoder.
     #[arg(long = "tune-vision", default_value_t = true, action = clap::ArgAction::Set)]
     pub tune_vision: bool,
@@ -354,6 +358,7 @@ impl From<TrainArgs> for TrainSpec {
             no_adaptive_lr: a.no_adaptive_lr,
             ane: a.ane,
             stream_layers: a.stream_layers,
+            no_memory_guard: a.no_memory_guard,
             tune_vision: a.tune_vision,
             tune_projector: a.tune_projector,
             tune_language: a.tune_language,

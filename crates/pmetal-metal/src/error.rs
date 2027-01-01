@@ -80,6 +80,26 @@ pub enum MetalError {
         timeout: Duration,
     },
 
+    /// Metal 4 command buffer signaled its event without starting GPU execution.
+    /// Safe to retry once on the Metal 3 fallback path.
+    SubmissionSkipped {
+        /// Double-buffered command slot index.
+        slot: usize,
+        /// Shared event signal value covering the submission.
+        value: u64,
+    },
+
+    /// Metal 4 command buffer began executing on the GPU without recording its
+    /// finish sentinel mark. Non-retryable; sticky GPU fault is latched.
+    PartialExecution {
+        /// Double-buffered command slot index.
+        slot: usize,
+        /// Shared event signal value covering the submission.
+        value: u64,
+        /// Diagnostic description of the incomplete mark state.
+        reason: String,
+    },
+
     /// Internal error (should not happen in normal operation).
     Internal(String),
 
@@ -194,6 +214,22 @@ impl fmt::Display for MetalError {
                     operation_id, timeout
                 )
             }
+            MetalError::SubmissionSkipped { slot, value } => {
+                write!(
+                    f,
+                    "Metal 4 submission skipped without starting (slot={slot}, event={value}); retryable on Metal 3"
+                )
+            }
+            MetalError::PartialExecution {
+                slot,
+                value,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "Metal 4 partial execution fault (slot={slot}, event={value}): {reason}"
+                )
+            }
             MetalError::Internal(msg) => {
                 write!(f, "Internal error: {}", msg)
             }
@@ -295,6 +331,18 @@ mod tests {
                     timeout: Duration::from_secs(5),
                 },
                 "operation 7",
+            ),
+            (
+                MetalError::SubmissionSkipped { slot: 1, value: 9 },
+                "slot=1, event=9",
+            ),
+            (
+                MetalError::PartialExecution {
+                    slot: 0,
+                    value: 4,
+                    reason: "missing finish mark".into(),
+                },
+                "missing finish mark",
             ),
         ];
 

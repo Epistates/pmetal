@@ -48,6 +48,7 @@ mod adaptive_lr_core;
 pub mod ane_reward;
 pub mod callbacks;
 pub mod checkpoint;
+pub mod chunked_loss;
 pub mod continual_guard;
 pub mod contrastive_loss;
 pub mod dflash_training;
@@ -58,21 +59,27 @@ pub mod eval;
 pub mod full_finetune;
 pub mod grpo;
 pub mod logprob_utils;
+pub mod memory_watchdog;
 pub mod mtp_training;
 pub mod optimizer;
 pub mod param_groups;
 pub mod planner;
 pub mod preference;
+pub mod preflight;
 pub mod pretrain;
 pub mod reward_model;
 pub mod rlkd;
 pub mod rollout;
 pub mod run_manifest;
+pub mod self_check;
 pub mod sft;
+pub mod slab_store;
 pub mod step_check;
 pub mod streamed_lora;
+pub mod streamed_prove;
 pub mod tensorboard;
 pub mod training_loop;
+pub mod volume_selector;
 
 #[cfg(feature = "distributed")]
 pub mod distributed_bridge;
@@ -96,6 +103,10 @@ pub use adaptive_lr::{AdaptiveLrConfig, AdaptiveLrController, LrControlCommand, 
 pub use ane_reward::{AsyncRewardModel, PendingRewards, PipelinedGrpoSession};
 pub use callbacks::*;
 pub use checkpoint::*;
+pub use chunked_loss::{
+    Bf16AdamWState, Bf16StochasticAdamWConfig, Bf16StochasticAdamWStep, IGNORE_INDEX,
+    bf16_stochastic_round_keyed, bf16_to_f32, chunked_logprobs_and_loss, keyed_draw_16, rtne_bf16,
+};
 pub use continual_guard::{
     AdapterDeltaSummary, AdapterSnapshot, AnchorMetrics, AnchorReport, AuditBundle, CommitReceipt,
     ContinualGuard, ContinualGuardConfig, ContinualGuardError, DEFAULT_OFF_SUBJECT_PROBES,
@@ -115,6 +126,12 @@ pub use embedding_trainer::{
     EmbeddingTrainerError,
 };
 pub use grpo::*;
+pub use memory_watchdog::{
+    BOOT_DATA_VOLUME, DEFAULT_BOOT_FREE_FLOOR_BYTES, DEFAULT_POLL_INTERVAL,
+    DEFAULT_SWAP_SPILL_REF_BYTES, MacOsMemoryProbe, MemoryWatchdog, MemoryWatchdogConfig,
+    PRESSURE_CRITICAL, PRESSURE_NORMAL, PRESSURE_WARNING, REFERENCE_MEMORY_BYTES,
+    SystemMemoryProbe, SystemMemorySample, WatchdogTrip, parse_sysctl_swap_used,
+};
 pub use mtp_training::*;
 pub use optimizer::{
     Adafactor, Lion, MomentumSgd, ParamGroupOptimizer, ParamGroupOptimizerBuilder, SecondMoment,
@@ -126,6 +143,11 @@ pub use preference::{
     KtoConfig, KtoSample, KtoTrainer, PreferenceError, PreferenceLoss, PreferencePair,
     PreferenceResult, PreferenceStepMetrics, PreferenceTrainer,
 };
+pub use preflight::{
+    CHARS_PER_TOKEN, DATASET_PREFLIGHT_SCHEMA, DatasetIssue, DatasetPreflightReport, DatasetShape,
+    MAX_PREFLIGHT_ROWS, PREFLIGHT_ERROR_SCHEMA, PreflightDiagnostic, PreflightError,
+    PreflightErrorCode, PreflightExitCode, follow_schedule, validate_dataset_preflight,
+};
 pub use rlkd::{RlkdConfig, RlkdStepStats, RlkdTrainer};
 pub use rollout::{
     EnvStep, MultiTurnConfig, MultiTurnTrajectory, RolloutConfig, RolloutEnvironment,
@@ -136,11 +158,24 @@ pub use run_manifest::{
     DatasetManifest, HardwareManifest, HyperparametersManifest, MANIFEST_SCHEMA_VERSION,
     ModelManifest, RUN_MANIFEST_FILENAME, ResultsManifest, RunManifest,
 };
+pub use self_check::{
+    BF16_REL_ERR_LIMIT, FP32_REL_ERR_LIMIT, SELF_CHECK_SCHEMA, SelfCheckCacheKey, SelfCheckItem,
+    SelfCheckReport, default_self_check_path, run_self_check, run_self_check_at,
+};
 pub use sft::*;
+pub use slab_store::{
+    SSS_ALIGNMENT, SSS_CHECKSUM_ALGO, SSS_FORMAT_VERSION, SSS_HEADER_BYTES, SSS_INDEX_SUFFIX,
+    SSS_MAGIC, SSS_VOLUME_KEEP_FREE_FRACTION, SlabEntry, SlabKey, SssError, SssIndex, SssReader,
+    SssWriter, StoreVolumeSelector, VolumeInfo, slab_crc32c,
+};
 pub use streamed_lora::{
     BoundaryCheckpointStore, SafetensorsDecoderSource, StreamedDecoderGeometry,
     StreamedDecoderLayer, StreamedLayerSource, StreamedLoraConfig, StreamedLoraMemoryEstimate,
     StreamedLoraTrainer, StreamedStepStats, streamed_lora_linear_vjp,
+};
+pub use streamed_prove::{
+    AdapterTensorComparison, PROVE_SCHEMA, ProveConfig, ProveHardwarePin, ProveReceipt,
+    ProveStepRecord, prove_streamed_equivalence,
 };
 pub use training_loop::*;
 

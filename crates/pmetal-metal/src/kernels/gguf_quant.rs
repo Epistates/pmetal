@@ -23,6 +23,28 @@ use crate::error::{MetalError, Result};
 use crate::kernels::batched_command_buffer::BatchedCommandBuffer;
 use crate::pipeline::MathMode;
 
+/// Required alignment (bytes) for vectorized `float4`/MMA `F32` tensor views.
+pub const TENSOR_ALIGN_F32: usize = 16;
+/// Required alignment (bytes) for vectorized `half4`/MMA `F16` tensor views.
+pub const TENSOR_ALIGN_F16: usize = 8;
+/// Required alignment (bytes) for vectorized `ushort4`/MMA `BF16` tensor views.
+pub const TENSOR_ALIGN_BF16: usize = 8;
+
+/// Check whether a tensor view's starting byte offset and row stride satisfy
+/// `elem_align`-byte alignment for vectorized Metal loads.
+#[inline]
+#[must_use]
+pub const fn tensor_is_aligned(
+    byte_offset: usize,
+    row_stride_bytes: usize,
+    elem_align: usize,
+) -> bool {
+    if elem_align <= 1 {
+        return true;
+    }
+    byte_offset.is_multiple_of(elem_align) && row_stride_bytes.is_multiple_of(elem_align)
+}
+
 /// All 23 GGML quantization formats supported by `gguf_quant.metal`.
 /// Discriminants match `switch (qt)` in `src/kernels/metal/gguf_quant.metal`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -419,6 +441,12 @@ impl GgufQuantKernel {
                 "gguf mul_mm invalid dimensions".into(),
             ));
         }
+        // Guard misaligned views before dispatching tiled GEMM.
+        if !tensor_is_aligned(w_byte_offset, row_bytes, TENSOR_ALIGN_F32)
+            || !tensor_is_aligned(0, k * std::mem::size_of::<f32>(), TENSOR_ALIGN_F32)
+        {
+            return self.mul_mv_f32(quant_type, x, w_raw, w_byte_offset, y, m, n, k);
+        }
         let params = GgufMatmulParams {
             m: m as u32,
             n: n as u32,
@@ -537,5 +565,23 @@ impl GgufQuantKernel {
         );
         batch.add_dispatch();
         batch.execute()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tensor_is_aligned_checks_offset_and_row_stride() {
+        assert!(tensor_is_aligned(0, 64, TENSOR_ALIGN_F32));
+        assert!(tensor_is_aligned(16, 128, TENSOR_ALIGN_F32));
+        assert!(!tensor_is_aligned(4, 128, TENSOR_ALIGN_F32));
+        assert!(!tensor_is_aligned(0, 12, TENSOR_ALIGN_F32));
+        assert!(tensor_is_aligned(8, 24, TENSOR_ALIGN_F16));
+        assert!(!tensor_is_aligned(2, 24, TENSOR_ALIGN_F16));
+        assert!(tensor_is_aligned(8, 16, TENSOR_ALIGN_BF16));
+        assert!(!tensor_is_aligned(0, 6, TENSOR_ALIGN_BF16));
+        assert!(tensor_is_aligned(3, 5, 1));
     }
 }

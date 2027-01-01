@@ -1,6 +1,6 @@
 //! Single-file 256B/64KiB-aligned verified expert archive (`.pmex`).
 //!
-//! Inspired by Inferrax's `.rax` format, every archive stores:
+//! Every archive stores:
 //! 1. A fixed 128-byte little-endian header starting with magic `b"PMEX0001"`,
 //!    manifest length, 64 KiB-aligned payload offset, payload length, alignment
 //!    constants (`256` / `65536`), and SHA-256 digests of both the manifest JSON
@@ -382,6 +382,33 @@ impl ExpertArchiveWriter {
         self.add_block(name, layer, expert, format, data, &[], &[])
     }
 
+    /// Append an `int4-rans256-g0` entropy-coded expert entry whose weights are a
+    /// validated chunk record, `scales` are raw per-row `f32` `.qs` sidecars, and
+    /// `table_json` is the shard-local `pmetal.int4-rans256-g0.table` JSON blob.
+    pub fn add_rans_entry(
+        &mut self,
+        name: impl Into<String>,
+        layer: usize,
+        expert: usize,
+        record: &[u8],
+        scales: &[u8],
+        table_json: &str,
+    ) -> Result<&ArchiveEntry> {
+        crate::pack_experts::parse_record(record)
+            .map_err(|e| anyhow::anyhow!("invalid int4-rans256-g0 record: {e}"))?;
+        let _ = crate::pack_experts::RansTable::from_metadata_json(table_json)
+            .map_err(|e| anyhow::anyhow!("invalid int4-rans256-g0 table metadata: {e}"))?;
+        self.add_block(
+            name,
+            layer,
+            expert,
+            PackFormat::Int4RowRans256,
+            record,
+            scales,
+            table_json.as_bytes(),
+        )
+    }
+
     /// Finalize the archive, writing header, 64 KiB-aligned manifest, and payload.
     pub fn finish(mut self) -> Result<ArchiveFixedHeader> {
         if let Some(mut writer) = self.payload_writer.take() {
@@ -595,6 +622,61 @@ impl ExpertArchiveReader {
         })?;
         let name = self.manifest.entries[idx].name.clone();
         self.read_entry(&name)
+    }
+
+    /// Read, verify, and decode an `int4-rans256-g0` expert entry back into its
+    /// packed `int4-row` weight bytes and raw per-row `f32` scale bytes.
+    pub fn read_rans_entry(&self, name: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+        let entry = self
+            .entry(name)
+            .ok_or_else(|| anyhow::anyhow!(".pmex entry `{name}` not found"))?;
+        ensure!(
+            entry.format == PackFormat::Int4RowRans256,
+            ".pmex entry `{name}` has format {}, expected int4-rans256-g0",
+            entry.format
+        );
+        let scales_offset = entry.scales_offset as usize;
+        let scales_size = entry.scales_size as usize;
+        let biases_offset = entry.biases_offset as usize;
+        let biases_size = entry.biases_size as usize;
+        let block = self.read_entry(name)?;
+        let record_end = if scales_size > 0 {
+            scales_offset
+        } else if biases_size > 0 {
+            biases_offset
+        } else {
+            block.len()
+        };
+        let record_raw = block
+            .get(..record_end)
+            .ok_or_else(|| anyhow::anyhow!(".pmex entry `{name}` truncated before record end"))?;
+        let record_trimmed = {
+            let head = crate::pack_experts::record_header_bytes(crate::pack_experts::RANS_NSTREAMS);
+            ensure!(
+                record_raw.len() >= head,
+                ".pmex entry `{name}` record truncated below header"
+            );
+            let last_off_pos = 16 + crate::pack_experts::RANS_NSTREAMS * 4;
+            let payload_len = read_u32_le(record_raw, last_off_pos)? as usize;
+            let exact_len = head + ((payload_len + 15) & !15);
+            record_raw
+                .get(..exact_len)
+                .ok_or_else(|| anyhow::anyhow!(".pmex entry `{name}` truncated inside payload"))?
+        };
+        let table_bytes = block
+            .get(biases_offset..biases_offset + biases_size)
+            .ok_or_else(|| anyhow::anyhow!(".pmex entry `{name}` missing rANS table metadata"))?;
+        let table_json = std::str::from_utf8(table_bytes)
+            .context(".pmex rANS table metadata is not valid UTF-8")?;
+        let table = crate::pack_experts::RansTable::from_metadata_json(table_json)
+            .map_err(|e| anyhow::anyhow!("invalid rANS table in `{name}`: {e}"))?;
+        let packed = crate::pack_experts::decode_record_checked(record_trimmed, &table)
+            .map_err(|e| anyhow::anyhow!("failed to decode rANS record `{name}`: {e}"))?;
+        let scales = block
+            .get(scales_offset..scales_offset + scales_size)
+            .ok_or_else(|| anyhow::anyhow!(".pmex entry `{name}` missing scales sub-block"))?
+            .to_vec();
+        Ok((packed, scales))
     }
 
     /// Verify the full payload SHA-256 digest and every manifest entry's digest.

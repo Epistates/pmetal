@@ -907,6 +907,86 @@ impl PrefixCache {
         self.insert_with_marks_internal(tokens, cache, marks, cache_salt, media_digest, true);
     }
 
+    /// Record an interior 4096-token grid save point (2048-token margin) inside
+    /// a system+tools block ending at `block_end_tokens`, alongside a full-prompt
+    /// save. Returns the saved interior token length if persisted.
+    pub fn record_interior_save_point(
+        &mut self,
+        tokens: &[u32],
+        cache: &KVCache,
+        block_end_tokens: usize,
+        marks: Vec<(usize, MambaCache)>,
+        cache_salt: u64,
+        media_digest: Option<[u8; 32]>,
+    ) -> Option<usize> {
+        self.record_interior_save_point_with(
+            tokens,
+            cache,
+            block_end_tokens,
+            crate::save_points::DEFAULT_SAVE_POINT_GRID,
+            crate::save_points::DEFAULT_SAVE_POINT_MIN_MARGIN,
+            marks,
+            cache_salt,
+            media_digest,
+        )
+    }
+
+    /// Record an interior grid save point using explicit `grid` and `min_margin`
+    /// parameters, alongside a full-prompt save. Persists directly to the SSD
+    /// tier when enabled so changing the tail of a tool list still hits the
+    /// interior checkpoint on restart or next request.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_interior_save_point_with(
+        &mut self,
+        tokens: &[u32],
+        cache: &KVCache,
+        block_end_tokens: usize,
+        grid: usize,
+        min_margin: usize,
+        marks: Vec<(usize, MambaCache)>,
+        cache_salt: u64,
+        media_digest: Option<[u8; 32]>,
+    ) -> Option<usize> {
+        let save_point =
+            crate::save_points::plan_system_tools_save_point(block_end_tokens, grid, min_margin)?;
+        if save_point == 0 || save_point >= tokens.len() || cache.total_tokens() != tokens.len() {
+            return None;
+        }
+        let cp_marks: Vec<(usize, MambaCache)> = if marks.is_empty() {
+            Vec::new()
+        } else {
+            let filtered: Vec<(usize, MambaCache)> = marks
+                .into_iter()
+                .filter(|(pos, _)| *pos > 0 && *pos <= save_point)
+                .collect();
+            if !filtered.iter().any(|(pos, _)| *pos == save_point) {
+                return None;
+            }
+            filtered
+        };
+        let mut trimmed = cache.fork();
+        let cut = tokens.len() - save_point;
+        if trimmed.rollback(cut) != cut {
+            return None;
+        }
+        let prefix_tokens = &tokens[..save_point];
+        let inserted_in_ram = self.insert_with_marks_internal(
+            prefix_tokens,
+            &trimmed,
+            cp_marks.clone(),
+            cache_salt,
+            media_digest,
+            true,
+        );
+        if inserted_in_ram.is_some()
+            && let Some(disk) = &mut self.disk
+        {
+            let disk_ns = Self::disk_namespace_for(&self.model_namespace, cache_salt, media_digest);
+            disk.store(prefix_tokens, &trimmed, &cp_marks, &disk_ns);
+        }
+        Some(save_point)
+    }
+
     fn insert_with_marks_internal(
         &mut self,
         tokens: &[u32],
@@ -2417,5 +2497,43 @@ mod tests {
         let (k0, v0) = hit.restored_cache.get(0).unwrap();
         assert_eq!(crate::test_utils::to_f32_vec_eval(&k0)[0], 4.5);
         assert_eq!(crate::test_utils::to_f32_vec_eval(&v0)[0], 13.5);
+    }
+
+    #[test]
+    fn interior_save_point_survives_tail_change_on_ssd_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config();
+        let p1: Vec<u32> = (10..26).collect();
+        let mut cache = KVCache::new(cfg.clone());
+        let k_vals: Vec<f32> = (0..(4 * 16 * 64)).map(|i| (i % 17) as f32 * 0.25).collect();
+        let v_vals: Vec<f32> = (0..(4 * 16 * 64)).map(|i| (i % 13) as f32 * 0.5).collect();
+        let k = Array::from_slice(&k_vals, &[1, 4, 16, 64]);
+        let v = Array::from_slice(&v_vals, &[1, 4, 16, 64]);
+        cache.update_and_fetch(0, &k, &v).unwrap();
+        cache.update_and_fetch(1, &k, &v).unwrap();
+
+        {
+            let mut pc = PrefixCache::new(4, 0);
+            pc.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
+            pc.insert(&p1, &cache);
+            let saved =
+                pc.record_interior_save_point_with(&p1, &cache, 14, 4, 2, Vec::new(), 0, None);
+            assert_eq!(saved, Some(12));
+        }
+
+        // Fresh process/cache opens only the SSD directory; modifying token 13
+        // misses the 16-token save but hits the 12-token interior save point.
+        let mut p2 = p1.clone();
+        p2[13] = 999;
+        let mut pc2 = PrefixCache::new(4, 0);
+        pc2.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
+        let hit = pc2
+            .find_longest_prefix(&p2, &cfg)
+            .unwrap()
+            .expect("interior SSD hit");
+        assert_eq!(hit.prefix_len, 12);
+        let (k0, v0) = hit.restored_cache.get(0).unwrap();
+        assert_eq!(k0.shape()[2], 12);
+        assert_eq!(v0.shape()[2], 12);
     }
 }

@@ -76,7 +76,8 @@ pub const SLAB_BYTES_ENV_VAR: &str = "PMETAL_EXPERT_SLAB_BYTES";
 /// Environment variable that sets the in-memory expert cache budget, in MiB.
 pub const EXPERT_CACHE_MB_ENV_VAR: &str = "PMETAL_EXPERT_CACHE_MB";
 
-/// Environment variable that selects the expert cache eviction policy (`slru`, `lfu`, or `lru`).
+/// Environment variable that selects the expert cache eviction policy
+/// (`slru`, `lfu`, `lru`, or `expected_reuse`).
 pub const EXPERT_CACHE_POLICY_ENV_VAR: &str = "PMETAL_EXPERT_CACHE_POLICY";
 
 /// Decay interval (in cache access ops) for TinyLFU right-shift frequency aging.
@@ -95,7 +96,7 @@ const SLRU_LARGE_PROB_FLOOR_BYTES: usize = 7_500_000_000;
 ///
 /// Uses a 75% protected / 25% probationary split below 30 GiB, and expands the
 /// probationary floor to `max(25%, min(7.5 GiB, budget / 3))` at `>= 30 GiB`
-/// (matching Inferrax's scan-resistant reserve).
+/// (preserving a scan-resistant probationary reserve).
 pub(crate) fn slru_protected_target_bytes(budget_bytes: usize) -> usize {
     if budget_bytes >= SLRU_LARGE_BUDGET_BYTES {
         let prob_floor = (budget_bytes / 4).max(SLRU_LARGE_PROB_FLOOR_BYTES.min(budget_bytes / 3));
@@ -269,6 +270,8 @@ pub enum ExpertCachePolicy {
     /// eviction, `65_536`-op right-shift decay, prefill seeding, and 4× MTP boost (default).
     #[default]
     Slru,
+    /// Exponentially decayed expected-reuse eviction halving every 16 decode steps.
+    ExpectedReuse,
 }
 
 impl std::fmt::Display for ExpertCachePolicy {
@@ -277,6 +280,7 @@ impl std::fmt::Display for ExpertCachePolicy {
             Self::Lru => "lru",
             Self::Lfu => "lfu",
             Self::Slru => "slru",
+            Self::ExpectedReuse => "expected_reuse",
         })
     }
 }
@@ -289,8 +293,9 @@ impl std::str::FromStr for ExpertCachePolicy {
             "slru" => Ok(Self::Slru),
             "lfu" => Ok(Self::Lfu),
             "lru" => Ok(Self::Lru),
+            "expected_reuse" | "expected-reuse" => Ok(Self::ExpectedReuse),
             other => Err(format!(
-                "unknown expert cache policy '{other}': expected 'slru', 'lfu', or 'lru'"
+                "unknown expert cache policy '{other}': expected 'slru', 'lfu', 'lru', or 'expected_reuse'"
             )),
         }
     }
@@ -992,6 +997,8 @@ struct ExpertCache {
     class_bytes: HashMap<usize, usize>,
     // LES 2.0 hot decode-expert pins (capped at 25% of capacity).
     pinned: std::collections::HashSet<(usize, usize)>,
+    // Expected-reuse score tracker (used when `policy == ExpectedReuse`).
+    expected_reuse: crate::expert_policy_expected::ExpectedReusePolicy,
 }
 
 /// RAII guard releasing [`ExpertCache::set_pinned_layer`] on drop without
@@ -1081,6 +1088,7 @@ impl ExpertCache {
             used_bytes: 0,
             class_bytes: HashMap::new(),
             pinned: std::collections::HashSet::new(),
+            expected_reuse: crate::expert_policy_expected::ExpectedReusePolicy::new(),
         })
     }
 
@@ -1123,6 +1131,7 @@ impl ExpertCache {
             used_bytes: 0,
             class_bytes: HashMap::new(),
             pinned: std::collections::HashSet::new(),
+            expected_reuse: crate::expert_policy_expected::ExpectedReusePolicy::new(),
         })
     }
 
@@ -1207,6 +1216,11 @@ impl ExpertCache {
                         }
                     }
                     ExpertCachePolicy::Lru | ExpertCachePolicy::Slru => {
+                        self.nodes[idx].freq = next;
+                    }
+                    ExpertCachePolicy::ExpectedReuse => {
+                        self.expected_reuse
+                            .record_access(layer, expert, f64::from(w));
                         self.nodes[idx].freq = next;
                     }
                 }
@@ -1338,6 +1352,29 @@ impl ExpertCache {
                 self.detach_slru(picked, seg);
                 picked
             }
+            ExpertCachePolicy::ExpectedReuse => {
+                let candidates: Vec<(usize, usize)> = self
+                    .map
+                    .keys()
+                    .copied()
+                    .filter(|k| {
+                        !self.is_protected_from_eviction(k)
+                            && prefer_bytes.is_none_or(|want| {
+                                self.map
+                                    .get(k)
+                                    .is_some_and(|&idx| self.nodes[idx].elem_bytes == want)
+                            })
+                    })
+                    .collect();
+                let picked_key = self
+                    .expected_reuse
+                    .pick_victim(candidates)
+                    .or_else(|| self.map.keys().copied().next())?;
+                let v = *self.map.get(&picked_key)?;
+                self.detach_lru(v);
+                self.expected_reuse.remove(picked_key.0, picked_key.1);
+                v
+            }
         };
         let old = self.nodes[victim];
         self.map.remove(&old.key);
@@ -1394,6 +1431,14 @@ impl ExpertCache {
                 }
                 if self.slru_tails[seg] == Some(from) {
                     self.slru_tails[seg] = Some(to);
+                }
+            }
+            ExpertCachePolicy::ExpectedReuse => {
+                if self.head == Some(from) {
+                    self.head = Some(to);
+                }
+                if self.tail == Some(from) {
+                    self.tail = Some(to);
                 }
             }
         }
@@ -1631,6 +1676,15 @@ impl ExpertCache {
                     self.attach_head_slru(idx, 1);
                 }
             }
+            ExpertCachePolicy::ExpectedReuse => {
+                let key = self.nodes[idx].key;
+                let w = f64::from(self.layer_freq_weight(key.0));
+                self.expected_reuse.record_access(key.0, key.1, w);
+                if self.head != Some(idx) {
+                    self.detach_lru(idx);
+                    self.attach_head_lru(idx);
+                }
+            }
         }
     }
 
@@ -1749,6 +1803,14 @@ impl ExpertCache {
         }
         let init_freq = match self.policy {
             ExpertCachePolicy::Slru => self.bump_freq_key(key, self.layer_freq_weight(layer)),
+            ExpertCachePolicy::ExpectedReuse => {
+                self.expected_reuse.record_access(
+                    layer,
+                    expert,
+                    f64::from(self.layer_freq_weight(layer)),
+                );
+                1
+            }
             ExpertCachePolicy::Lru | ExpertCachePolicy::Lfu => 1,
         };
         let idx = if self.map.len() < self.max_active_slots {
@@ -1799,7 +1861,7 @@ impl ExpertCache {
                 .copy_from_slice(src);
         }
         match self.policy {
-            ExpertCachePolicy::Lru => self.attach_head_lru(idx),
+            ExpertCachePolicy::Lru | ExpertCachePolicy::ExpectedReuse => self.attach_head_lru(idx),
             ExpertCachePolicy::Lfu => {
                 self.attach_head_to_bucket(idx, 1);
                 self.min_freq = 1;
@@ -1842,6 +1904,14 @@ impl ExpertCache {
         };
         let init_freq = match self.policy {
             ExpertCachePolicy::Slru => self.bump_freq_key(key, self.layer_freq_weight(layer)),
+            ExpertCachePolicy::ExpectedReuse => {
+                self.expected_reuse.record_access(
+                    layer,
+                    expert,
+                    f64::from(self.layer_freq_weight(layer)),
+                );
+                1
+            }
             ExpertCachePolicy::Lru | ExpertCachePolicy::Lfu => 1,
         };
         let idx = if let Some(idx) = self.free_slots.pop() {
@@ -1873,7 +1943,7 @@ impl ExpertCache {
         self.used_bytes = self.used_bytes.saturating_add(elem_bytes);
         *self.class_bytes.entry(elem_bytes).or_insert(0) += elem_bytes;
         match self.policy {
-            ExpertCachePolicy::Lru => self.attach_head_lru(idx),
+            ExpertCachePolicy::Lru | ExpertCachePolicy::ExpectedReuse => self.attach_head_lru(idx),
             ExpertCachePolicy::Lfu => {
                 self.attach_head_to_bucket(idx, 1);
                 self.min_freq = 1;
@@ -4121,7 +4191,19 @@ mod tests {
             "lru".parse::<ExpertCachePolicy>().unwrap(),
             ExpertCachePolicy::Lru
         );
+        assert_eq!(
+            "expected_reuse".parse::<ExpertCachePolicy>().unwrap(),
+            ExpertCachePolicy::ExpectedReuse
+        );
+        assert_eq!(
+            "expected-reuse".parse::<ExpertCachePolicy>().unwrap(),
+            ExpertCachePolicy::ExpectedReuse
+        );
         assert_eq!(ExpertCachePolicy::Slru.to_string(), "slru");
+        assert_eq!(
+            ExpertCachePolicy::ExpectedReuse.to_string(),
+            "expected_reuse"
+        );
 
         // < 30 GiB -> exact 75% protected / 25% probationary.
         let b24 = 24usize << 30;
@@ -4134,6 +4216,29 @@ mod tests {
         );
         let b64 = 64usize << 30;
         assert_eq!(slru_protected_target_bytes(b64), b64 - b64 / 4);
+    }
+
+    #[test]
+    fn expected_reuse_policy_evicts_coldest_after_halving() {
+        let mut cache =
+            ExpertCache::new(16, 16 * 2, ExpertCachePolicy::ExpectedReuse, false).unwrap();
+        cache.insert(0, 1, &[1u8; 16]);
+        cache.insert(0, 2, &[2u8; 16]);
+        let mut tmp = [0u8; 16];
+        for _ in 0..8 {
+            assert!(cache.try_copy_into(0, 1, &mut tmp));
+        }
+        for _ in 0..32 {
+            cache.expected_reuse.record_decode_step();
+        }
+        for _ in 0..4 {
+            assert!(cache.try_copy_into(0, 2, &mut tmp));
+        }
+        // Expert 1 decayed from 9.0 -> 2.25; expert 2 decayed from 1.0 -> 0.25 then +4 = 4.25.
+        cache.insert(0, 3, &[3u8; 16]);
+        assert!(!cache.contains(0, 1));
+        assert!(cache.contains(0, 2));
+        assert!(cache.contains(0, 3));
     }
 
     #[test]

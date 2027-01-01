@@ -31,9 +31,17 @@ use crate::pipeline::MathMode;
 
 mod kernels;
 mod pipelines;
+mod quant_pipelines;
+mod sample;
 
 pub use kernels::DirectLlmKernels;
 pub use pipelines::{DirectTransformerPipelines, EmbedLookupParams, LinearF32Params, VecAddParams};
+pub use quant_pipelines::{QuantDirectPipelines, QuantLinearParams};
+pub use sample::{
+    GREEDY_TILE_WIDTH, NONFINITE_LOGIT_KEY, OrderedSamplePipelines, SAMPLE_MAX_K,
+    SAMPLE_PAD_TOKEN_ID, SAMPLE_TILE_WIDTH, cpu_merge_sample_tiles, cpu_reduce_greedy_tiles,
+    is_nonfinite_bits, logit_key_u32,
+};
 
 /// KV cache storage format for fused RoPE+KV write and Flash Attention reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

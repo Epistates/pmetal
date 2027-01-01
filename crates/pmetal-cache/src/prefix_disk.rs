@@ -201,42 +201,6 @@ pub struct ModelContentFingerprint {
     pub runtime_flags: RuntimeFingerprintFlags,
 }
 
-fn write_canonical_json(value: &serde_json::Value, out: &mut Vec<u8>) {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
-            keys.sort_unstable();
-            out.push(b'{');
-            for (i, k) in keys.iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                if let Ok(encoded_key) = serde_json::to_vec(k) {
-                    out.extend_from_slice(&encoded_key);
-                }
-                out.push(b':');
-                write_canonical_json(&map[*k], out);
-            }
-            out.push(b'}');
-        }
-        serde_json::Value::Array(items) => {
-            out.push(b'[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                write_canonical_json(item, out);
-            }
-            out.push(b']');
-        }
-        other => {
-            if let Ok(encoded) = serde_json::to_vec(other) {
-                out.extend_from_slice(&encoded);
-            }
-        }
-    }
-}
-
 fn sample_offsets(len: u64) -> Vec<(u64, usize)> {
     if len == 0 {
         return Vec::new();
@@ -265,8 +229,7 @@ pub fn compute_model_content_fingerprint(
     let config_raw = fs::read(model_dir.join("config.json"))?;
     let config_val: serde_json::Value = serde_json::from_slice(&config_raw)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    let mut canonical_cfg = Vec::with_capacity(config_raw.len());
-    write_canonical_json(&config_val, &mut canonical_cfg);
+    let canonical_cfg = crate::save_points::canonical_json_bytes(&config_val);
     let config_json_sha256 = sha256_hex_bytes(&canonical_cfg);
 
     let mut shards: Vec<(String, PathBuf)> = Vec::new();
@@ -436,8 +399,13 @@ impl KvConfigFingerprint {
         }
     }
 
+    pub(crate) fn canonical_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let value = serde_json::to_value(self)?;
+        Ok(crate::save_points::canonical_json_bytes(&value))
+    }
+
     fn sha256(&self) -> Result<[u8; 32], serde_json::Error> {
-        let bytes = serde_json::to_vec(self)?;
+        let bytes = self.canonical_bytes()?;
         Ok(sha256_bytes(&bytes))
     }
 }
@@ -1280,7 +1248,7 @@ impl PrefixDiskTier {
         tokens: &[u32],
         kv_fp: &KvConfigFingerprint,
     ) -> Result<String, serde_json::Error> {
-        let cfg_bytes = serde_json::to_vec(kv_fp)?;
+        let cfg_bytes = kv_fp.canonical_bytes()?;
         let mut hasher = Sha256::new();
         hasher.update((tokens.len() as u64).to_le_bytes());
         for &tok in tokens {
@@ -2025,5 +1993,38 @@ mod tests {
                 .is_none()
         );
         assert!(!pmkv.exists());
+    }
+
+    #[test]
+    fn canonical_kv_fingerprint_ignores_config_key_order() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        fs::write(
+            dir_a.path().join("config.json"),
+            r#"{"z_field":1,"nested":{"b":2,"a":3},"a_field":"x"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir_b.path().join("config.json"),
+            r#"{"a_field":"x","nested":{"a":3,"b":2},"z_field":1}"#,
+        )
+        .unwrap();
+        let flags = RuntimeFingerprintFlags::default();
+        let content_a = compute_model_content_fingerprint(dir_a.path(), flags.clone()).unwrap();
+        let content_b = compute_model_content_fingerprint(dir_b.path(), flags).unwrap();
+        assert_eq!(content_a.config_json_sha256, content_b.config_json_sha256);
+
+        let cfg = KVCacheConfig::new(2, 128, 4, 64);
+        let fp_a = KvConfigFingerprint::from_config_detailed(&cfg, "ns", None, Some(content_a));
+        let fp_b = KvConfigFingerprint::from_config_detailed(&cfg, "ns", None, Some(content_b));
+        assert_eq!(
+            fp_a.canonical_bytes().unwrap(),
+            fp_b.canonical_bytes().unwrap()
+        );
+        assert_eq!(fp_a.sha256().unwrap(), fp_b.sha256().unwrap());
+        assert_eq!(
+            PrefixDiskTier::entry_digest(&[1, 2, 3], &fp_a).unwrap(),
+            PrefixDiskTier::entry_digest(&[1, 2, 3], &fp_b).unwrap()
+        );
     }
 }

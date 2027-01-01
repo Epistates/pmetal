@@ -472,6 +472,12 @@ pub(super) fn run_streamed_lora_path(
         .map_err(|e| anyhow::anyhow!("Failed to initialize streamed LoRA adapters: {e}"))?;
     let mut trainer = crate::streamed_lora::StreamedLoraTrainer::new(source, adapters)
         .map_err(|e| anyhow::anyhow!("Failed to construct StreamedLoraTrainer: {e}"))?;
+    if !config.dispatch.no_memory_guard {
+        let wd = std::sync::Arc::new(crate::memory_watchdog::MemoryWatchdog::start(
+            crate::memory_watchdog::MemoryWatchdogConfig::default(),
+        ));
+        trainer = trainer.with_watchdog(wd);
+    }
 
     let settings = &full_config.training;
     let checkpoint_every = training_loop_config.checkpoint_every;

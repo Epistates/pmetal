@@ -8,8 +8,7 @@
 //!   aligned scratch slices with zero heap/Metal allocations per token.
 //! - [`DispatchTable`] records a static sequence of compute dispatches
 //!   (pipeline, buffer bindings, inline constant bytes, grid/threadgroup sizes,
-//!   barrier flags) for sub-microsecond replay on every decode tick (BaseRT
-//!   `DispatchTable` pattern).
+//!   barrier flags) for sub-microsecond replay on every decode tick.
 //! - [`DirectMetalCommandBuffer`] encodes into a single Metal 3 compute encoder
 //!   with automatic [`HazardTracker`] RAW/WAR/WAW `memoryBarrierWithScope:`
 //!   emission, honoring [`MetalContext`]'s timeout and sticky fault latch.
@@ -355,7 +354,7 @@ pub struct BakedDispatch {
 }
 
 /// Pre-baked sequence of compute dispatches with precomputed RAW/WAR/WAW
-/// barriers for zero-allocation steady-state decode replay (BaseRT pattern).
+/// barriers for zero-allocation steady-state decode replay.
 #[derive(Clone, Default)]
 pub struct DispatchTable {
     dispatches: Vec<BakedDispatch>,

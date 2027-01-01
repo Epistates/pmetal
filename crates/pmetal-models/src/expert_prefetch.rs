@@ -287,6 +287,11 @@ impl PrefetchedExpertSlab {
     pub fn contains_all(&self, needed: &[usize]) -> bool {
         needed.iter().all(|e| self.experts.contains(e))
     }
+
+    /// Issue a safe `madvise(MADV_WILLNEED)` hint covering this slab's payload.
+    pub fn advise_willneed(&self) -> bool {
+        crate::expert_policy_expected::madvise_willneed_slice(&self.bytes)
+    }
 }
 
 type PrefetchLoader =
@@ -573,7 +578,10 @@ impl AsyncExpertPrefetcher {
                 if matches!(&g.slots[job.slot], SlotState::InFlight { generation, cancelled, .. }
                     if *generation == job.generation && !cancelled.load(Ordering::Acquire))
                 {
-                    g.slots[job.slot] = res.map_or(SlotState::Empty, |slab| SlotState::Ready { slab });
+                    g.slots[job.slot] = res.map_or(SlotState::Empty, |slab| {
+                        let _ = slab.advise_willneed();
+                        SlotState::Ready { slab }
+                    });
                 }
                 w_state.1.notify_all();
             }

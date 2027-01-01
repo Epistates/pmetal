@@ -16,10 +16,14 @@
 
 mod forward;
 mod gguf;
+mod safetensors;
+mod sampling;
 mod weights;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_ext;
 
 use std::sync::Arc;
 
@@ -28,9 +32,11 @@ use pmetal_metal::buffer::{BufferUsage, MetalBuffer};
 use pmetal_metal::context::MetalContext;
 use pmetal_metal::error::{MetalError, Result};
 use pmetal_metal::kernels::direct_llm::{
-    DirectTransformerPipelines, FlashAttnParams, KvCacheDtype, RopeKvParams,
+    DirectTransformerPipelines, FlashAttnParams, KvCacheDtype, OrderedSamplePipelines,
+    QuantDirectPipelines, RopeKvParams, SAMPLE_MAX_K, SAMPLE_TILE_WIDTH,
 };
 
+pub use sampling::DirectSampleConfig;
 pub use weights::{DirectLayerWeights, DirectWeight};
 
 /// Configuration for [`DirectMetalDecoder`].
@@ -139,6 +145,10 @@ pub(super) struct ScratchOffsets {
     pub(super) logits_bytes: usize,
     pub(super) dummy: usize,
     pub(super) dummy_bytes: usize,
+    pub(super) f16_act: usize,
+    pub(super) f16_act_bytes: usize,
+    pub(super) f16_out: usize,
+    pub(super) f16_out_bytes: usize,
     pub(super) token_in: usize,
     pub(super) token_out: usize,
     pub(super) total_bytes: usize,
@@ -176,6 +186,12 @@ impl ScratchOffsets {
         let (partial_l, partial_l_bytes) = alloc(ml * 4)?;
         let (logits, logits_bytes) = alloc(t * cfg.vocab_size * 4)?;
         let (dummy, dummy_bytes) = alloc(cfg.num_attention_heads.max(16) * 4)?;
+        let f16_max_dim = cfg
+            .hidden_size
+            .max(cfg.intermediate_size)
+            .max(cfg.num_attention_heads * cfg.head_dim);
+        let (f16_act, f16_act_bytes) = alloc(t * f16_max_dim * 2)?;
+        let (f16_out, f16_out_bytes) = alloc(t * f16_max_dim.max(cfg.vocab_size) * 2)?;
         let (token_in, _) = alloc(t * 4)?;
         let (token_out, _) = alloc(16)?;
         Ok(Self {
@@ -213,6 +229,10 @@ impl ScratchOffsets {
             logits_bytes,
             dummy,
             dummy_bytes,
+            f16_act,
+            f16_act_bytes,
+            f16_out,
+            f16_out_bytes,
             token_in,
             token_out,
             total_bytes: cursor,
@@ -232,15 +252,19 @@ pub(super) struct DecodePlan {
 pub struct DirectMetalDecoder {
     pub(super) ctx: Arc<MetalContext>,
     pub(super) config: DirectMetalConfig,
-    pub(super) embed_tokens: MetalBuffer<f32>,
+    pub(super) embed_tokens: Arc<DirectWeight>,
     pub(super) layers: Vec<DirectLayerWeights>,
     pub(super) final_norm: MetalBuffer<f32>,
-    pub(super) lm_head: DirectWeight,
+    pub(super) lm_head: Arc<DirectWeight>,
     pub(super) k_caches: Vec<MetalBuffer<u8>>,
     pub(super) v_caches: Vec<MetalBuffer<u8>>,
     pub(super) arena: MetalWorkspaceArena,
     pub(super) scratch: ScratchOffsets,
     pub(super) pipelines: DirectTransformerPipelines,
+    pub(super) quant_pipelines: QuantDirectPipelines,
+    pub(super) sample_pipelines: OrderedSamplePipelines,
+    pub(super) sample_tiles_buf: MetalBuffer<u32>,
+    pub(super) sample_step: u64,
     pub(super) decode_plan: Option<DecodePlan>,
     pub(super) decode_replays: u64,
     pub(super) position: usize,
@@ -248,8 +272,7 @@ pub struct DirectMetalDecoder {
 }
 
 impl DirectMetalDecoder {
-    /// Construct a new [`DirectMetalDecoder`], pre-allocating KV caches and a
-    /// single reusable [`MetalWorkspaceArena`] for zero-alloc decode.
+    /// Construct a new [`DirectMetalDecoder`] from an `F32` embedding buffer.
     pub fn new(
         ctx: Arc<MetalContext>,
         config: DirectMetalConfig,
@@ -257,6 +280,24 @@ impl DirectMetalDecoder {
         layers: Vec<DirectLayerWeights>,
         final_norm: MetalBuffer<f32>,
         lm_head: DirectWeight,
+    ) -> Result<Self> {
+        let embed_w = Arc::new(DirectWeight::F32 {
+            buffer: embed_tokens,
+            rows: config.vocab_size,
+            cols: config.hidden_size,
+        });
+        Self::new_with_embed_weight(ctx, config, embed_w, layers, final_norm, Arc::new(lm_head))
+    }
+
+    /// Construct a new [`DirectMetalDecoder`] supporting dense or quantized
+    /// `embed_tokens` and optionally shared/tied `lm_head`.
+    pub fn new_with_embed_weight(
+        ctx: Arc<MetalContext>,
+        config: DirectMetalConfig,
+        embed_tokens: Arc<DirectWeight>,
+        layers: Vec<DirectLayerWeights>,
+        final_norm: MetalBuffer<f32>,
+        lm_head: Arc<DirectWeight>,
     ) -> Result<Self> {
         config.validate()?;
         if layers.len() != config.num_hidden_layers {
@@ -290,6 +331,11 @@ impl DirectMetalDecoder {
             )?);
         }
         let pipelines = DirectTransformerPipelines::compile(&ctx, config.kv_dtype)?;
+        let quant_pipelines = QuantDirectPipelines::compile(&ctx)?;
+        let sample_pipelines = OrderedSamplePipelines::compile(&ctx)?;
+        let sample_tiles_len = config.vocab_size.div_ceil(SAMPLE_TILE_WIDTH) * SAMPLE_MAX_K * 2;
+        let sample_tiles_buf =
+            MetalBuffer::<u32>::zeros(&ctx, sample_tiles_len.max(16), BufferUsage::Shared)?;
         Ok(Self {
             ctx,
             config,
@@ -302,6 +348,10 @@ impl DirectMetalDecoder {
             arena,
             scratch,
             pipelines,
+            quant_pipelines,
+            sample_pipelines,
+            sample_tiles_buf,
+            sample_step: 0,
             decode_plan: None,
             decode_replays: 0,
             position: 0,
@@ -321,9 +371,10 @@ impl DirectMetalDecoder {
         self.position
     }
 
-    /// Reset KV position to zero (retaining the pre-baked [`DispatchTable`]).
+    /// Reset KV position and sampling step counter (retaining the pre-baked [`DispatchTable`]).
     pub fn reset(&mut self) {
         self.position = 0;
+        self.sample_step = 0;
     }
 
     /// Reusable workspace arena lifetime stats: `(capacity, peak_used, reset_count)`.

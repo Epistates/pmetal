@@ -37,7 +37,8 @@ use pmetal_runtime::compat::{Array, Exception, ModuleParametersExt, Param, nn, o
 use pmetal_runtime::impl_module_params;
 
 use super::dflash_draft::{
-    DFlashAttention, DFlashDraftConfig, DFlashMlp, LoadReport, make_context_cache,
+    DFlashAttention, DFlashDraftConfig, DFlashMlp, DFlashTargetFeatureSource, LoadReport,
+    make_context_cache,
 };
 
 // ----------------------------------------------------------------------------
@@ -374,6 +375,11 @@ impl DFlash2DraftModel {
 
     pub fn num_layers(&self) -> usize {
         self.layers.len()
+    }
+
+    /// Resolve which target hidden-state source this drafter consumes.
+    pub fn target_feature_source(&self) -> Result<DFlashTargetFeatureSource, Exception> {
+        self.config.target_feature_source()
     }
 
     /// The draft's hidden states over the block, normed, `[B, L, hidden]`.

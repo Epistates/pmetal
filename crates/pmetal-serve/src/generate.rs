@@ -57,6 +57,32 @@ pub(crate) async fn prepare(
     Ok(Prepared { prompt, params })
 }
 
+/// Variant of [`prepare`] that renders `prompt_tools` in the initial system
+/// block (preserving KV prefix cache) while validating/compiling constraints
+/// against the full `plan` (including dynamically injected mid-chat tools).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_with_prompt_tools(
+    engine: &InferenceEngine,
+    messages: &[ChatMessage],
+    prompt_tools: Option<&[pmetal_data::chat_templates::ToolDefinition]>,
+    plan: &ToolPlan,
+    kwargs: &ChatTemplateKwargs,
+    sampling: &SamplingRequest<'_>,
+    stops: &ResolvedStops,
+    response_format: Option<&ResponseFormat>,
+    adapter: Option<String>,
+) -> ServeResult<Prepared> {
+    let prompt = engine.prepare_chat(messages, prompt_tools, kwargs).await?;
+    let thinking = engine.thinks_with(kwargs);
+    let constraint =
+        chat_constraint(engine, response_format, plan, &prompt.input_ids, thinking).await?;
+    let mut params = sampling_params(engine, sampling, stops, thinking, prompt.input_ids.len())?;
+    params.constraint = constraint;
+    params.adapter = adapter;
+    engine.validate_sampling_params(&params)?;
+    Ok(Prepared { prompt, params })
+}
+
 /// Prepare a raw-token completion request (no chat template or grammar): settle
 /// sampling parameters, attach any LoRA `adapter`, validate, and wrap `ids`.
 pub(crate) fn prepare_raw(
@@ -105,6 +131,8 @@ pub(crate) fn start_choices(
             let grammar_constrained = choice_params.constraint.is_some();
             let rx = stream_tokens(engine, prompt, choice_params)?;
             let metrics = Arc::clone(state);
+            let mut in_flight =
+                crate::health_telemetry::InFlightGuard::start(Arc::clone(&state.health_telemetry));
             let mut assembler = Assembler::from_prompt_with_streaming(
                 engine.tokenizer_arc(),
                 &prompt.input_ids,
@@ -117,14 +145,24 @@ pub(crate) fn start_choices(
             if let Some(guard_cfg) = state.tool_loop_guard {
                 assembler = assembler.with_tool_loop_guard(guard_cfg);
             }
-            Ok(run_choice(rx, assembler, deadline).inspect(move |event| {
-                if let ChoiceEvent::Done(ChoiceDone {
-                    metrics: Some(m), ..
-                }) = event
-                {
-                    metrics.record_request(m);
-                }
-            }))
+            Ok(
+                run_choice(rx, assembler, deadline).inspect(move |event| match event {
+                    ChoiceEvent::Piece(
+                        Piece::Content { .. }
+                        | Piece::Reasoning(_)
+                        | Piece::ToolCall(_)
+                        | Piece::ToolCallArgDelta { .. },
+                    ) => {
+                        in_flight.record_token(1);
+                    }
+                    ChoiceEvent::Done(ChoiceDone {
+                        metrics: Some(m), ..
+                    }) => {
+                        metrics.record_request(m, &mut in_flight);
+                    }
+                    _ => {}
+                }),
+            )
         })
         .collect()
 }

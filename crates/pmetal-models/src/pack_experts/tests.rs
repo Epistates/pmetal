@@ -1046,6 +1046,7 @@ fn test_pack_format_enum_serde_and_display() {
         PackFormat::MxFp8,
         PackFormat::Int8Row,
         PackFormat::Int4Row,
+        PackFormat::Int4RowRans256,
     ];
     for fmt in all {
         let json = serde_json::to_string(&fmt).unwrap();
@@ -1059,8 +1060,69 @@ fn test_pack_format_enum_serde_and_display() {
     assert_eq!(PackFormat::MxFp8.default_group_size(), Some(32));
     assert_eq!(PackFormat::Int8Row.default_group_size(), None);
     assert_eq!(PackFormat::Int4Row.default_group_size(), None);
+    assert_eq!(PackFormat::Int4RowRans256.default_group_size(), None);
     assert_eq!(PackFormat::Int8Row.bits_per_elem(), 8);
     assert_eq!(PackFormat::Int4Row.bits_per_elem(), 4);
+    assert_eq!(PackFormat::Int4RowRans256.bits_per_elem(), 4);
+    assert_eq!(PackFormat::Int4RowRans256.name(), "int4-rans256-g0");
+}
+
+#[test]
+fn test_pack_format_int4_rans256_matrix_and_archive_roundtrip() {
+    let (out_dim, in_dim) = (8usize, 64usize);
+    let weights: Vec<f32> = (0..out_dim * in_dim)
+        .map(|i| ((i as f32 * 0.17).sin()) * 1.5)
+        .collect();
+    let e_int4 =
+        encode_expert_matrix(&weights, out_dim, in_dim, PackFormat::Int4Row, None).unwrap();
+    let e_rans =
+        encode_expert_matrix(&weights, out_dim, in_dim, PackFormat::Int4RowRans256, None).unwrap();
+    assert_eq!(e_rans.scales, e_int4.scales);
+    let d_int4 = decode_expert_matrix(
+        PackFormat::Int4Row,
+        out_dim,
+        in_dim,
+        &e_int4.weights,
+        &e_int4.scales,
+        &e_int4.biases,
+        None,
+        None,
+    )
+    .unwrap();
+    let d_rans = decode_expert_matrix(
+        PackFormat::Int4RowRans256,
+        out_dim,
+        in_dim,
+        &e_rans.weights,
+        &e_rans.scales,
+        &e_rans.biases,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(d_rans, d_int4);
+
+    // Verify `.pmex` archive round-trip via `add_rans_entry` / `read_rans_entry`.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rans.pmex");
+    let table_json = std::str::from_utf8(&e_rans.biases).unwrap();
+    let mut writer = ExpertArchiveWriter::create(&path, "tiny-rans").unwrap();
+    writer
+        .add_rans_entry(
+            "layer.0.expert.0.down",
+            0,
+            0,
+            &e_rans.weights,
+            &e_rans.scales,
+            table_json,
+        )
+        .unwrap();
+    writer.finish().unwrap();
+    let reader = ExpertArchiveReader::open(&path).unwrap();
+    reader.verify().unwrap();
+    let (packed, scales) = reader.read_rans_entry("layer.0.expert.0.down").unwrap();
+    assert_eq!(packed, e_int4.weights);
+    assert_eq!(scales, e_int4.scales);
 }
 
 #[test]

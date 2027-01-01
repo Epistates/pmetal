@@ -55,6 +55,39 @@ const DEFAULT_ROPE_THETA: f32 = 10_000.0;
 /// The architecture name a DFlash 2 checkpoint declares.
 pub const DFLASH2_ARCHITECTURE: &str = "DFlash2DraftModel";
 
+/// Which target hidden-state tensor a DFlash / DFlash 2 drafter taps.
+///
+/// Covers standard transformer layer outputs plus Qwen4 / Flash-Next
+/// hyper-connection capture conventions (`RadixArk/Qwen4-35B-A3B-Dflash2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DFlashTargetFeatureSource {
+    /// Post-layer output hidden state (default for standard transformers).
+    #[default]
+    LayerOutput,
+    /// Hyper-connection attention read before residual mixing.
+    GrRead,
+    /// Next layer's attention input mix after PLE + attention HC read (`Qwen4`).
+    NextLayerMix,
+    /// Sum across hyper-connection streams (`Qwen3.8-Flash-Next`).
+    StreamSum,
+}
+
+impl DFlashTargetFeatureSource {
+    /// Parse a `target_feature_source` / `target_hidden_reduction` config value.
+    pub fn parse(raw: &str) -> Result<Self, Exception> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "layer_output" | "layer-output" | "hidden_states" => Ok(Self::LayerOutput),
+            "gr_read" | "gr-read" | "attention_read" => Ok(Self::GrRead),
+            "next_layer_mix" | "next-layer-mix" => Ok(Self::NextLayerMix),
+            "stream_sum" | "stream-sum" => Ok(Self::StreamSum),
+            other => Err(Exception::custom(format!(
+                "DFlash draft: unknown target feature source {other:?}"
+            ))),
+        }
+    }
+}
+
 /// Extra DFlash-specific config section (stored under `dflash_config` in
 /// the upstream config.json).
 ///
@@ -91,6 +124,12 @@ pub struct DFlashExtras {
     /// `cap * tanh(logits / cap)` on the draft logits when positive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_logit_softcapping: Option<f32>,
+    /// Explicit target feature source (`layer_output`, `gr_read`, `next_layer_mix`, `stream_sum`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_feature_source: Option<String>,
+    /// Optional alias specifying target hidden-state reduction (`next_layer_mix`, `stream_sum`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_hidden_reduction: Option<String>,
 }
 
 /// Configuration for [`DFlashDraftModel`] and
@@ -167,6 +206,60 @@ impl DFlashDraftConfig {
     /// architecture, as the reference implementation tells them apart.
     pub fn is_dflash2(&self) -> bool {
         self.architectures.iter().any(|a| a == DFLASH2_ARCHITECTURE)
+    }
+
+    /// Detect the released `RadixArk/Qwen4-35B-A3B-Dflash2` causal tap layout.
+    pub fn is_radixark_qwen4_layout(&self) -> bool {
+        let model_qwen4 = self.model_type.to_ascii_lowercase().contains("qwen4");
+        let radixark_taps = self.is_dflash2()
+            && self.is_causal == Some(true)
+            && self.dflash_config.target_layer_ids == [19, 23, 27, 31, 35];
+        radixark_taps || (model_qwen4 && self.is_causal == Some(true))
+    }
+
+    /// Resolve the target feature capture source from `target_feature_source`
+    /// or `target_hidden_reduction`, auto-detecting `RadixArk/Qwen4-35B-A3B-Dflash2`
+    /// as [`DFlashTargetFeatureSource::NextLayerMix`].
+    pub fn target_feature_source(&self) -> Result<DFlashTargetFeatureSource, Exception> {
+        if let Some(raw) = self
+            .dflash_config
+            .target_feature_source
+            .as_deref()
+            .or(self.dflash_config.target_hidden_reduction.as_deref())
+        {
+            return DFlashTargetFeatureSource::parse(raw);
+        }
+        if self.is_radixark_qwen4_layout() {
+            return Ok(DFlashTargetFeatureSource::NextLayerMix);
+        }
+        Ok(DFlashTargetFeatureSource::LayerOutput)
+    }
+
+    /// Validate that `target_layer_ids` are in bounds for the resolved feature source
+    /// (`NextLayerMix` taps `id + 1`, so every tap ID must be strictly `< depth - 1`).
+    pub fn validate_target_feature_source(
+        &self,
+        target: &serde_json::Value,
+    ) -> Result<DFlashTargetFeatureSource, Exception> {
+        let source = self.target_feature_source()?;
+        let depth = target["text_config"]["num_hidden_layers"]
+            .as_u64()
+            .or_else(|| target["num_hidden_layers"].as_u64());
+        if source == DFlashTargetFeatureSource::NextLayerMix
+            && let Some(depth) = depth
+            && self
+                .dflash_config
+                .target_layer_ids
+                .iter()
+                .any(|&layer| layer < 0 || (layer as u64) + 1 >= depth)
+        {
+            return Err(Exception::custom(format!(
+                "DFlash draft next_layer_mix requires tap layers strictly below {}, got {:?}",
+                depth.saturating_sub(1),
+                self.dflash_config.target_layer_ids
+            )));
+        }
+        Ok(source)
     }
 
     /// Tokens per drafted block, the anchor included: `dflash_config`'s,
@@ -941,6 +1034,38 @@ mod tests {
         draft.dflash_config.mask_token_id = 1;
         draft.dflash_config.target_layer_ids[0] = -1;
         assert!(draft.validate().is_err());
+    }
+
+    #[test]
+    fn dflash2_target_feature_source_parsing_and_radixark_autodetect() {
+        let mut cfg = tiny_config();
+        assert_eq!(
+            cfg.target_feature_source().unwrap(),
+            DFlashTargetFeatureSource::LayerOutput
+        );
+        cfg.dflash_config.target_feature_source = Some("gr_read".into());
+        assert_eq!(
+            cfg.target_feature_source().unwrap(),
+            DFlashTargetFeatureSource::GrRead
+        );
+        cfg.dflash_config.target_feature_source = None;
+        cfg.dflash_config.target_hidden_reduction = Some("stream_sum".into());
+        assert_eq!(
+            cfg.target_feature_source().unwrap(),
+            DFlashTargetFeatureSource::StreamSum
+        );
+        cfg.dflash_config.target_hidden_reduction = Some("bogus".into());
+        assert!(cfg.target_feature_source().is_err());
+
+        // RadixArk/Qwen4-35B-A3B-Dflash2 auto-detection without explicit field.
+        cfg.dflash_config.target_hidden_reduction = None;
+        cfg.architectures = vec![DFLASH2_ARCHITECTURE.into()];
+        cfg.is_causal = Some(true);
+        cfg.dflash_config.target_layer_ids = vec![19, 23, 27, 31, 35];
+        assert_eq!(
+            cfg.target_feature_source().unwrap(),
+            DFlashTargetFeatureSource::NextLayerMix
+        );
     }
 
     #[test]

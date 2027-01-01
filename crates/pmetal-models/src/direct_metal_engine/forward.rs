@@ -3,8 +3,9 @@
 use std::sync::Arc;
 
 use pmetal_metal::arena::DirectMetalCommandBuffer;
+use pmetal_metal::buffer::AsMetalBuffer;
 use pmetal_metal::error::{MetalError, Result};
-use pmetal_metal::kernels::direct_llm::{FlashAttnParams, RopeKvParams};
+use pmetal_metal::kernels::direct_llm::{FlashAttnParams, QuantLinearParams, RopeKvParams};
 
 use super::{DecodePlan, DirectMetalDecoder, DirectWeight};
 use crate::gguf_metal_linear::GGUF_GEMM_THRESHOLD_M;
@@ -87,6 +88,226 @@ impl DirectMetalDecoder {
                 k,
                 GGUF_GEMM_THRESHOLD_M,
             ),
+            DirectWeight::AffineQuant {
+                weights,
+                scales,
+                biases,
+                bits,
+                group_size,
+                is_bf16_scales,
+                ..
+            } => self.quant_pipelines.encode_quant_linear_f32(
+                cmd,
+                &self.arena,
+                weights.as_metal_buffer(),
+                scales.as_metal_buffer(),
+                biases.as_metal_buffer(),
+                x_off,
+                x_bytes,
+                y_off,
+                y_bytes,
+                self.scratch.f16_act,
+                self.scratch.f16_act_bytes,
+                self.scratch.f16_out,
+                self.scratch.f16_out_bytes,
+                QuantLinearParams {
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    group_size: *group_size,
+                    bits: u32::from(*bits),
+                    mode: 0,
+                    is_bf16_scales: u32::from(*is_bf16_scales),
+                    scale_is_ue8m0: 0,
+                },
+            ),
+            DirectWeight::Mxfp4 {
+                weights,
+                scales_ue8m0,
+                ..
+            } => self.quant_pipelines.encode_quant_linear_f32(
+                cmd,
+                &self.arena,
+                weights.as_metal_buffer(),
+                scales_ue8m0.as_metal_buffer(),
+                scales_ue8m0.as_metal_buffer(),
+                x_off,
+                x_bytes,
+                y_off,
+                y_bytes,
+                self.scratch.f16_act,
+                self.scratch.f16_act_bytes,
+                self.scratch.f16_out,
+                self.scratch.f16_out_bytes,
+                QuantLinearParams {
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    group_size: 32,
+                    bits: 4,
+                    mode: 1,
+                    is_bf16_scales: 0,
+                    scale_is_ue8m0: 1,
+                },
+            ),
+            DirectWeight::Fp8E4m3 {
+                weights,
+                scales,
+                scale_is_ue8m0,
+                block_size,
+                ..
+            } => self.quant_pipelines.encode_quant_linear_f32(
+                cmd,
+                &self.arena,
+                weights.as_metal_buffer(),
+                scales.as_metal_buffer(),
+                scales.as_metal_buffer(),
+                x_off,
+                x_bytes,
+                y_off,
+                y_bytes,
+                self.scratch.f16_act,
+                self.scratch.f16_act_bytes,
+                self.scratch.f16_out,
+                self.scratch.f16_out_bytes,
+                QuantLinearParams {
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    group_size: (*block_size).max(1),
+                    bits: 8,
+                    mode: 2,
+                    is_bf16_scales: 0,
+                    scale_is_ue8m0: u32::from(*scale_is_ue8m0),
+                },
+            ),
+        }
+    }
+
+    fn encode_embed_lookup(
+        &self,
+        cmd: &mut DirectMetalCommandBuffer,
+        seq_len: usize,
+    ) -> Result<()> {
+        let cfg = &self.config;
+        let s = &self.scratch;
+        match self.embed_tokens.as_ref() {
+            DirectWeight::F32 { buffer, .. } => self.pipelines.encode_embed_lookup(
+                cmd,
+                &self.arena,
+                s.token_in,
+                buffer,
+                s.hidden,
+                s.hidden_bytes,
+                seq_len,
+                cfg.hidden_size,
+                cfg.vocab_size,
+            ),
+            DirectWeight::F16 { buffer, .. } => self.quant_pipelines.encode_embed_lookup_16(
+                cmd,
+                &self.arena,
+                s.token_in,
+                buffer.as_metal_buffer(),
+                false,
+                s.hidden,
+                s.hidden_bytes,
+                seq_len,
+                cfg.hidden_size,
+                cfg.vocab_size,
+            ),
+            DirectWeight::Bf16 { buffer, .. } => self.quant_pipelines.encode_embed_lookup_16(
+                cmd,
+                &self.arena,
+                s.token_in,
+                buffer.as_metal_buffer(),
+                true,
+                s.hidden,
+                s.hidden_bytes,
+                seq_len,
+                cfg.hidden_size,
+                cfg.vocab_size,
+            ),
+            DirectWeight::AffineQuant {
+                weights,
+                scales,
+                biases,
+                bits,
+                group_size,
+                is_bf16_scales,
+                ..
+            } => self.quant_pipelines.encode_embed_lookup_quant(
+                cmd,
+                &self.arena,
+                s.token_in,
+                weights.as_metal_buffer(),
+                scales.as_metal_buffer(),
+                biases.as_metal_buffer(),
+                s.hidden,
+                s.hidden_bytes,
+                QuantLinearParams {
+                    m: seq_len as u32,
+                    n: cfg.vocab_size as u32,
+                    k: cfg.hidden_size as u32,
+                    group_size: *group_size,
+                    bits: u32::from(*bits),
+                    mode: 0,
+                    is_bf16_scales: u32::from(*is_bf16_scales),
+                    scale_is_ue8m0: 0,
+                },
+            ),
+            DirectWeight::Mxfp4 {
+                weights,
+                scales_ue8m0,
+                ..
+            } => self.quant_pipelines.encode_embed_lookup_quant(
+                cmd,
+                &self.arena,
+                s.token_in,
+                weights.as_metal_buffer(),
+                scales_ue8m0.as_metal_buffer(),
+                scales_ue8m0.as_metal_buffer(),
+                s.hidden,
+                s.hidden_bytes,
+                QuantLinearParams {
+                    m: seq_len as u32,
+                    n: cfg.vocab_size as u32,
+                    k: cfg.hidden_size as u32,
+                    group_size: 32,
+                    bits: 4,
+                    mode: 1,
+                    is_bf16_scales: 0,
+                    scale_is_ue8m0: 1,
+                },
+            ),
+            DirectWeight::Fp8E4m3 {
+                weights,
+                scales,
+                scale_is_ue8m0,
+                block_size,
+                ..
+            } => self.quant_pipelines.encode_embed_lookup_quant(
+                cmd,
+                &self.arena,
+                s.token_in,
+                weights.as_metal_buffer(),
+                scales.as_metal_buffer(),
+                scales.as_metal_buffer(),
+                s.hidden,
+                s.hidden_bytes,
+                QuantLinearParams {
+                    m: seq_len as u32,
+                    n: cfg.vocab_size as u32,
+                    k: cfg.hidden_size as u32,
+                    group_size: (*block_size).max(1),
+                    bits: 8,
+                    mode: 2,
+                    is_bf16_scales: 0,
+                    scale_is_ue8m0: u32::from(*scale_is_ue8m0),
+                },
+            ),
+            DirectWeight::Gguf(_) => Err(MetalError::UnsupportedDtype(
+                "GGUF embed_tokens must be uploaded as F32/F16/BF16".into(),
+            )),
         }
     }
 
@@ -109,17 +330,7 @@ impl DirectMetalDecoder {
         let mut attn_reduce = Vec::with_capacity(rope.capacity());
 
         // 1. GPU token embedding lookup
-        self.pipelines.encode_embed_lookup(
-            cmd,
-            &self.arena,
-            s.token_in,
-            &self.embed_tokens,
-            s.hidden,
-            s.hidden_bytes,
-            seq_len,
-            cfg.hidden_size,
-            cfg.vocab_size,
-        )?;
+        self.encode_embed_lookup(cmd, seq_len)?;
 
         let hidden_elems = seq_len * cfg.hidden_size;
         let ffn_elems = seq_len * cfg.intermediate_size;
@@ -427,7 +638,7 @@ impl DirectMetalDecoder {
         Ok(())
     }
 
-    fn execute_decode_replayed(&mut self, run_argmax: bool) -> Result<()> {
+    pub(super) fn execute_decode_replayed(&mut self, run_argmax: bool) -> Result<()> {
         let pos_offset = self.position;
         let kv_len = pos_offset + 1;
         if kv_len > self.config.max_seq_len {

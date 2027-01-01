@@ -94,6 +94,8 @@ pub(crate) const MAPPED: &[&str] = &[
     "target_ram_gb",
     "pin_expert_cache",
     "expert_cache_policy",
+    "cache_route",
+    "ple_cache_mb",
     "pld",
     "pld_draft_tokens",
     "adaptive_verify",

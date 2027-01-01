@@ -76,23 +76,62 @@ fn report_text(model: &str, path: &std::path::Path, report: &ModelDirReport) -> 
 /// Run `pmetal verify`. An incomplete or damaged model is an error (exit
 /// status 1) after the report is printed.
 pub(crate) fn run_verify(args: VerifyArgs) -> anyhow::Result<()> {
-    let path = locate(&args.model)?;
+    if args.prove_streamed {
+        return run_prove_streamed(args);
+    }
+    let model = args.model.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("a model path or Hub ID is required unless --prove-streamed is set")
+    })?;
+    let path = locate(model)?;
     let report = verify_model_dir(&path);
     if args.json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&report_json(&args.model, &path, &report))?
+            serde_json::to_string_pretty(&report_json(model, &path, &report))?
         );
     } else {
-        print!("{}", report_text(&args.model, &path, &report));
+        print!("{}", report_text(model, &path, &report));
     }
     anyhow::ensure!(
         report.is_complete(),
         "{} is incomplete or damaged ({} problem(s))",
-        args.model,
+        model,
         report.problems.len()
     );
     Ok(())
+}
+
+#[cfg(feature = "trainer")]
+fn run_prove_streamed(args: VerifyArgs) -> anyhow::Result<()> {
+    let model_dir = args.model.as_deref().map(locate).transpose()?;
+    let cfg = pmetal_trainer::streamed_prove::ProveConfig {
+        model_dir,
+        ..pmetal_trainer::streamed_prove::ProveConfig::default()
+    };
+    let receipt = pmetal_trainer::streamed_prove::prove_streamed_equivalence(cfg)
+        .map_err(|e| anyhow::anyhow!("streamed equivalence proof failed: {e}"))?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&receipt)?);
+    } else {
+        println!(
+            "PMetal Prove ({}): verdict={} steps={} tensors={}",
+            receipt.schema,
+            receipt.verdict,
+            receipt.steps,
+            receipt.adapter_comparisons.len(),
+        );
+    }
+    anyhow::ensure!(
+        receipt.verdict == "pass",
+        "streamed-vs-resident equivalence proof failed (verdict={})",
+        receipt.verdict
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "trainer"))]
+fn run_prove_streamed(_args: VerifyArgs) -> anyhow::Result<()> {
+    anyhow::bail!("--prove-streamed requires the 'trainer' feature (build with --features product)")
 }
 
 #[cfg(test)]
@@ -108,7 +147,8 @@ mod tests {
 
     fn args(model: &std::path::Path, json: bool) -> VerifyArgs {
         VerifyArgs {
-            model: model.to_str().unwrap().into(),
+            model: Some(model.to_str().unwrap().into()),
+            prove_streamed: false,
             json,
         }
     }

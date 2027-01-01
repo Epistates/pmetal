@@ -128,7 +128,7 @@ static inline int32_t pmetal_cancel_flag_load(const volatile int32_t *flag) {
 size_t pmetal_last_error(char *buf, size_t cap);
 
 /*
- * Sticky GPU fault latch (analogous to baseRT_gpu_error / clear_gpu_error).
+ * Sticky GPU fault latch.
  * Copies the latched GPU error message into buf (null-terminated when cap > 0)
  * and returns its full UTF-8 length (0 when no GPU fault is latched).
  */

@@ -8,6 +8,7 @@ pub mod cohere;
 pub mod deepseek;
 pub mod deepseek_v4;
 pub mod dflash2_draft;
+pub mod dflash2_tree;
 pub mod dflash_draft;
 pub mod diffusion_gemma;
 pub mod encoder;
@@ -67,6 +68,10 @@ pub use deepseek_v4::{
 };
 pub use dflash_draft::*;
 pub use dflash2_draft::DFlash2DraftModel;
+pub use dflash2_tree::{
+    ConfidenceHead, DFlash2CompatReport, TreeCandidate, TreeRoundNode, TreeRoundsConfig,
+    TreeRoundsPlan, TreeRoundsPlanner, check_dflash2_target_compatibility,
+};
 pub use diffusion_gemma::*;
 pub use encoder::*;
 pub use flint::*;

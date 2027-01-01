@@ -382,6 +382,8 @@ pub struct AppState {
     #[cfg(feature = "distributed")]
     pub cluster: crate::cluster::ClusterState,
     pub metrics: ServingMetrics,
+    /// Live throughput telemetry backing `GET /health`.
+    pub health_telemetry: Arc<crate::health_telemetry::HealthTelemetry>,
     /// Enterprise drop-in stores (`/v1/files`, `/v1/batches`, `/slots`, `/v1/stream`).
     pub enterprise: crate::enterprise_routes::EnterpriseState,
     /// The Prometheus registry behind `GET /metrics`.
@@ -597,10 +599,15 @@ impl AppState {
         }
     }
 
-    /// Count a finished generation in the JSON and the Prometheus metrics.
-    pub(crate) fn record_request(&self, metrics: &RequestMetrics) {
+    /// Count a finished generation in JSON, Prometheus, and `/health` telemetry.
+    pub(crate) fn record_request(
+        &self,
+        metrics: &RequestMetrics,
+        in_flight: &mut crate::health_telemetry::InFlightGuard,
+    ) {
         self.metrics.record(metrics);
         self.telemetry.record_request(metrics);
+        in_flight.finish(metrics);
     }
 
     /// When a request that starts now must be done, and the limit in seconds.
@@ -672,9 +679,20 @@ pub(crate) fn attach_cache_why_header(
 // Route handlers
 // ────────────────────────────────────────────────────────────────────────────
 
-/// GET /health
+/// GET /health (stateless fallback used by decision router).
 pub async fn health() -> impl IntoResponse {
-    Json(json!({ "status": "ok" }))
+    Json(json!({
+        "status": "ok",
+        "throughput": crate::health_telemetry::HealthThroughputSnapshot::default(),
+    }))
+}
+
+/// GET /health with live throughput telemetry from [`AppState`].
+pub async fn health_with_state(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({
+        "status": "ok",
+        "throughput": state.health_telemetry.snapshot(),
+    }))
 }
 
 fn model_info(id: &str, created: i64) -> ModelInfo {
@@ -727,6 +745,7 @@ fn engine_capabilities(engine: &InferenceEngine) -> ModelCapabilities {
             max_images,
             supports_tools: generates,
             supports_structured_output: generates && engine.supports_constraints(),
+            supports_dynamic_tools: generates && engine.supports_dynamic_tools(),
         },
     }
 }
@@ -1660,6 +1679,8 @@ pub async fn chat_completions(
         (false, None) => None,
     };
     let mut messages = normalize_messages(&req.messages)?;
+    crate::dynamic_tools::validate_mid_chat_tools(&messages)
+        .map_err(|(param, msg)| ServeError::invalid(param, msg))?;
     if state.allow_web_search
         && let Some(ws) = req.other.get("web_search_options")
         && !ws.is_null()
@@ -1668,7 +1689,30 @@ pub async fn chat_completions(
             attach_web_search_context(&mut messages, &context);
         }
     }
-    let tool_plan = plan_tools(&req, &engine)?;
+    let mut tool_plan = plan_tools(&req, &engine)?;
+    let base_prompt_tools = tool_plan.prompt.clone();
+    let has_dynamic_tools = crate::dynamic_tools::has_mid_chat_tools(&messages);
+    let tool_guard = if has_dynamic_tools {
+        let base_tools = base_prompt_tools.as_deref().unwrap_or(&[]);
+        let (materialized, callable) = crate::dynamic_tools::apply_dynamic_tools(
+            engine.chat_template(),
+            engine.tool_format(),
+            &messages,
+            base_tools,
+            &tool_plan.choice,
+        );
+        messages = materialized;
+        if !callable.is_empty() && tool_plan.choice != ToolSelection::None {
+            tool_plan.parse = Some((engine.tool_format(), crate::tools::ToolSet::new(&callable)));
+            tool_plan.prompt = Some(callable.clone());
+        }
+        crate::dynamic_tools::DeclaredToolGuard::from_definitions(&callable)
+    } else {
+        crate::dynamic_tools::DeclaredToolGuard::from_definitions(
+            base_prompt_tools.as_deref().unwrap_or(&[]),
+        )
+    }
+    .with_counter(state.health_telemetry.demoted_tool_calls_counter());
     let permit = state.try_acquire_request_permit()?;
 
     // The chat template renders the messages (and the tools the request
@@ -1695,9 +1739,10 @@ pub async fn chat_completions(
         }
     }
     let stops = resolve_stop_sequences(req.stop.as_deref(), Some(MAX_STOP_SEQUENCES), &engine)?;
-    let generate::Prepared { mut prompt, params } = generate::prepare(
+    let generate::Prepared { mut prompt, params } = generate::prepare_with_prompt_tools(
         &engine,
         &messages,
+        base_prompt_tools.as_deref(),
         &tool_plan,
         &template_kwargs,
         &SamplingRequest {
@@ -1839,8 +1884,11 @@ pub async fn chat_completions(
         let mut opened_calls = vec![0usize; n];
         let mut active_slots: Vec<std::collections::HashMap<usize, (usize, bool)>> =
             (0..n).map(|_| std::collections::HashMap::new()).collect();
+        let mut demoted_streams: Vec<std::collections::HashMap<usize, (String, String)>> =
+            (0..n).map(|_| std::collections::HashMap::new()).collect();
         let convert = {
             let chunk = chunk.clone();
+            let tool_guard = tool_guard.clone();
             move |index: usize, event: ChoiceEvent, _totals: &mut StreamTotals| -> Vec<Event> {
                 let frame = |delta, logprobs, finish: Option<String>| {
                     chunk(
@@ -1850,6 +1898,15 @@ pub async fn chat_completions(
                         finish,
                         include_usage.then_some(Value::Null),
                     )
+                };
+                let event = match event {
+                    ChoiceEvent::Piece(piece) => {
+                        match tool_guard.filter_piece(piece, &mut demoted_streams[index]) {
+                            Some(filtered) => ChoiceEvent::Piece(filtered),
+                            None => return Vec::new(),
+                        }
+                    }
+                    other => other,
                 };
                 match event {
                     ChoiceEvent::Piece(Piece::Reasoning(text)) => vec![frame(
@@ -1924,7 +1981,17 @@ pub async fn chat_completions(
     let choices = replies
         .into_iter()
         .enumerate()
-        .map(|(index, reply)| chat_choice(&engine, index, reply, wants_logprobs))
+        .map(|(index, mut reply)| {
+            let (allowed_calls, demoted_text) = tool_guard.filter_calls(reply.tool_calls);
+            reply.tool_calls = allowed_calls;
+            for text in demoted_text {
+                if !reply.content.is_empty() {
+                    reply.content.push('\n');
+                }
+                reply.content.push_str(&text);
+            }
+            chat_choice(&engine, index, reply, wants_logprobs)
+        })
         .collect();
     let mut response = Json(ChatCompletionResponse {
         id: request_id,
@@ -2912,6 +2979,7 @@ mod tests {
                     max_images: 16,
                     supports_tools: true,
                     supports_structured_output: true,
+                    supports_dynamic_tools: true,
                 },
             }),
         );
@@ -2924,6 +2992,10 @@ mod tests {
         assert_eq!(json["capabilities"]["limits"]["supports_tools"], true);
         assert_eq!(
             json["capabilities"]["limits"]["supports_structured_output"],
+            true
+        );
+        assert_eq!(
+            json["capabilities"]["limits"]["supports_dynamic_tools"],
             true
         );
 
@@ -3065,5 +3137,88 @@ mod tests {
                 .as_deref(),
             Some("{}")
         );
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_exposes_live_throughput_and_last_ttft_ms() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let cfg = crate::server::ServeConfig::default();
+        let (router, state) = crate::server::build_router_for_with_state(
+            crate::models::ServedModels::default(),
+            &cfg,
+        );
+
+        // Initial idle payload keeps `"status": "ok"` and exposes zeroed throughput.
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let initial: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(initial["status"], "ok");
+        assert_eq!(initial["throughput"]["prompt_tokens_total"], 0);
+        assert_eq!(initial["throughput"]["output_tokens_total"], 0);
+        assert_eq!(initial["throughput"]["active_requests"], 0);
+        assert_eq!(initial["throughput"]["live_tok_s"], 0.0);
+        assert!(initial["throughput"]["last_ttft_ms"].is_null());
+
+        // Simulate one active request producing tokens, then completing.
+        let req_id = state.health_telemetry.begin_request();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        state.health_telemetry.record_token(req_id, 1);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        state.health_telemetry.record_token(req_id, 3);
+
+        let resp_live = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let live_bytes = axum::body::to_bytes(resp_live.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let live: Value = serde_json::from_slice(&live_bytes).unwrap();
+        assert_eq!(live["status"], "ok");
+        assert_eq!(live["throughput"]["active_requests"], 1);
+        assert_eq!(live["throughput"]["output_tokens_total"], 4);
+        assert!(live["throughput"]["live_tok_s"].as_f64().unwrap() > 0.0);
+        assert!(live["throughput"]["last_ttft_ms"].as_f64().unwrap() > 0.0);
+
+        state.health_telemetry.finish_request(req_id, 64, 4, None);
+        let resp_idle = router
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let idle_bytes = axum::body::to_bytes(resp_idle.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let idle: Value = serde_json::from_slice(&idle_bytes).unwrap();
+        assert_eq!(idle["throughput"]["active_requests"], 0);
+        assert_eq!(idle["throughput"]["prompt_tokens_total"], 64);
+        assert_eq!(idle["throughput"]["output_tokens_total"], 4);
+        assert_eq!(idle["throughput"]["live_tok_s"], 0.0);
+        assert!(idle["throughput"]["last_ttft_ms"].as_f64().unwrap() > 0.0);
     }
 }

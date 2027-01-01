@@ -164,8 +164,13 @@ pub struct SearchArgs {
 /// not.
 #[derive(Args, Debug, Clone)]
 pub struct VerifyArgs {
-    /// A model directory, or a Hub model ID with a copy in the Hub cache
-    pub model: String,
+    /// A model directory, or a Hub model ID with a copy in the Hub cache (optional with --prove-streamed)
+    #[arg(required_unless_present = "prove_streamed")]
+    pub model: Option<String>,
+
+    /// Prove bit-exact equivalence between resident and streamed LoRA training (`pmetal.prove.v1`)
+    #[arg(long = "prove-streamed")]
+    pub prove_streamed: bool,
 
     /// Output the report as JSON
     #[arg(long)]

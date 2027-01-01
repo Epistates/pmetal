@@ -25,6 +25,9 @@ use pmetal_runtime::compat::{Array, Exception, FlattenedModuleParam};
 use pmetal_runtime::inline_array::value_and_grad;
 use serde::{Deserialize, Serialize};
 use std::rc::Rc;
+use std::sync::Arc;
+
+pub use crate::preflight::follow_schedule;
 
 /// Configuration for memory budgeting and execution of layer-streamed LoRA.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,6 +265,7 @@ pub struct StreamedStepStats {
 pub struct StreamedLoraTrainer<S: StreamedLayerSource> {
     source: S,
     adapters: Vec<FlattenedModuleParam>,
+    watchdog: Option<Arc<crate::memory_watchdog::MemoryWatchdog>>,
 }
 
 /// Parameter names shared by accumulated gradients, optimizers and snapshots.
@@ -316,7 +320,38 @@ impl<S: StreamedLayerSource> StreamedLoraTrainer<S> {
                 adapters.len()
             )));
         }
-        Ok(Self { source, adapters })
+        Ok(Self {
+            source,
+            adapters,
+            watchdog: None,
+        })
+    }
+
+    /// Attach a [`crate::memory_watchdog::MemoryWatchdog`] so [`Self::step`]
+    /// halts cleanly at a step boundary when the watchdog trips.
+    pub fn with_watchdog(mut self, watchdog: Arc<crate::memory_watchdog::MemoryWatchdog>) -> Self {
+        self.watchdog = Some(watchdog);
+        self
+    }
+
+    /// Borrow the attached memory watchdog, if any.
+    pub fn watchdog(&self) -> Option<&crate::memory_watchdog::MemoryWatchdog> {
+        self.watchdog.as_deref()
+    }
+
+    fn check_watchdog(&self) -> Result<(), Exception> {
+        if let Some(wd) = &self.watchdog {
+            if wd.is_tripped() {
+                let reason = wd
+                    .trip()
+                    .map(|t| t.reason)
+                    .unwrap_or_else(|| "watchdog stop flag set".to_owned());
+                return Err(Exception::custom(format!(
+                    "memory watchdog tripped at step boundary: {reason}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Borrow the resident LoRA adapter parameter maps (one per layer).
@@ -353,6 +388,7 @@ impl<S: StreamedLayerSource> StreamedLoraTrainer<S> {
         L: FnMut(&Array) -> Array,
         O: FnMut(usize, &mut FlattenedModuleParam, FlattenedModuleParam) -> Result<(), Exception>,
     {
+        self.check_watchdog()?;
         let num_layers = self.source.num_layers();
         let mut store = BoundaryCheckpointStore::with_layers(num_layers);
 
@@ -454,6 +490,7 @@ impl<S: StreamedLayerSource> StreamedLoraTrainer<S> {
         }
 
         debug_assert_eq!(store.resident_count(), 0);
+        self.check_watchdog()?;
         Ok(StreamedStepStats {
             loss,
             layers_streamed: num_layers,
@@ -1353,5 +1390,73 @@ mod tests {
             err.to_string().contains("simulated vjp layer failure"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn streamed_step_stops_at_boundary_when_watchdog_trips() {
+        use crate::memory_watchdog::{
+            MemoryWatchdog, MemoryWatchdogConfig, PRESSURE_CRITICAL, SystemMemoryProbe,
+            SystemMemorySample,
+        };
+        struct CriticalProbe;
+        impl SystemMemoryProbe for CriticalProbe {
+            fn sample(&self) -> Option<SystemMemorySample> {
+                Some(SystemMemorySample {
+                    swap_used_bytes: 0,
+                    pressure_level: PRESSURE_CRITICAL,
+                    boot_free_bytes: 100 * (1u64 << 30),
+                })
+            }
+        }
+        struct SingleLayerSource {
+            loads: usize,
+        }
+        impl StreamedLayerSource for SingleLayerSource {
+            type FrozenLayer = ();
+            fn num_layers(&self) -> usize {
+                1
+            }
+            fn load_layer(&mut self, _layer_idx: usize) -> Result<(), Exception> {
+                self.loads += 1;
+                Ok(())
+            }
+            fn forward_layer(
+                _frozen: &(),
+                _adapters: &FlattenedModuleParam,
+                hidden: &Array,
+            ) -> Result<Array, Exception> {
+                Ok(hidden.clone())
+            }
+        }
+
+        let wd = Arc::new(MemoryWatchdog::start_with_probe(
+            MemoryWatchdogConfig {
+                enabled: true,
+                poll_interval: std::time::Duration::from_millis(10),
+                swap_spill_bytes: 100,
+                swap_stop_bytes: 500,
+                boot_free_floor_bytes: 1000,
+                stop_on_critical_pressure: true,
+            },
+            Arc::new(CriticalProbe),
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !wd.is_tripped() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(wd.is_tripped());
+
+        let x = Array::from_f32_slice(&[1.0], &[1, 1, 1]);
+        let mut trainer = StreamedLoraTrainer::new(
+            SingleLayerSource { loads: 0 },
+            vec![FlattenedModuleParam::new()],
+        )
+        .unwrap()
+        .with_watchdog(wd);
+        let err = trainer
+            .step(&x, |h| h.square().mean(None), |_i, _p, _g| Ok(()))
+            .expect_err("tripped watchdog must halt before loading layers");
+        assert!(err.to_string().contains("memory watchdog tripped"));
+        assert_eq!(trainer.source().loads, 0);
     }
 }

@@ -33,6 +33,34 @@ pub enum DirectWeight {
     },
     /// Zero-dequant raw GGML block matrix across any of the 23 Metal formats.
     Gguf(GgufMetalLinear),
+    /// MLX affine integer quantized matrix (`w = q * scale + bias`, LSB-packed `u32` words).
+    AffineQuant {
+        weights: MetalBuffer<u32>,
+        scales: MetalBuffer<u16>,
+        biases: MetalBuffer<u16>,
+        bits: u8,
+        group_size: u32,
+        rows: usize,
+        cols: usize,
+        is_bf16_scales: bool,
+    },
+    /// OCP MXFP4 matrix (packed E2M1 nibbles `[N, K/2]` + UE8M0 scales `[N, K/32]`).
+    Mxfp4 {
+        weights: MetalBuffer<u8>,
+        scales_ue8m0: MetalBuffer<u8>,
+        rows: usize,
+        cols: usize,
+    },
+    /// Block-scaled FP8 E4M3 matrix (`scales` holds UE8M0 bytes when `scale_is_ue8m0`
+    /// is true, or little-endian `f32` bytes otherwise).
+    Fp8E4m3 {
+        weights: MetalBuffer<u8>,
+        scales: MetalBuffer<u8>,
+        scale_is_ue8m0: bool,
+        block_size: u32,
+        rows: usize,
+        cols: usize,
+    },
 }
 
 impl DirectWeight {
@@ -103,11 +131,80 @@ impl DirectWeight {
         Ok(Self::Bf16 { buffer, rows, cols })
     }
 
+    /// Upload raw MLX affine quantized tensors (`u32` packed weights + `u16` F16/BF16 scales/biases).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_affine_quant_bytes(
+        ctx: &MetalContext,
+        weight_bytes: &[u8],
+        scale_bytes: &[u8],
+        bias_bytes: &[u8],
+        bits: u8,
+        group_size: u32,
+        rows: usize,
+        cols: usize,
+        is_bf16_scales: bool,
+    ) -> Result<Self> {
+        if !matches!(bits, 2 | 3 | 4 | 5 | 6 | 8) || group_size == 0 {
+            return Err(MetalError::InvalidConfig(format!(
+                "unsupported AffineQuant config: bits={bits}, group_size={group_size}"
+            )));
+        }
+        let words_per_row = (cols * usize::from(bits)).div_ceil(32);
+        let expected_w = rows * words_per_row * 4;
+        if weight_bytes.len() != expected_w {
+            return Err(MetalError::BufferSizeMismatch {
+                expected: expected_w,
+                actual: weight_bytes.len(),
+            });
+        }
+        let groups_per_row = cols.div_ceil(group_size as usize);
+        let expected_sb = rows * groups_per_row * 2;
+        if scale_bytes.len() != expected_sb || bias_bytes.len() != expected_sb {
+            return Err(MetalError::BufferSizeMismatch {
+                expected: expected_sb,
+                actual: scale_bytes.len().min(bias_bytes.len()),
+            });
+        }
+        let w_words: Vec<u32> = weight_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        let s_words: Vec<u16> = scale_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let b_words: Vec<u16> = bias_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        Ok(Self::AffineQuant {
+            weights: MetalBuffer::from_slice(ctx, &w_words, BufferUsage::GpuReadOnly)?,
+            scales: MetalBuffer::from_slice(ctx, &s_words, BufferUsage::GpuReadOnly)?,
+            biases: MetalBuffer::from_slice(ctx, &b_words, BufferUsage::GpuReadOnly)?,
+            bits,
+            group_size,
+            rows,
+            cols,
+            is_bf16_scales,
+        })
+    }
+
     /// Output dimension `N`.
     #[inline]
     pub fn rows(&self) -> usize {
         match self {
-            Self::F32 { rows, .. } | Self::F16 { rows, .. } | Self::Bf16 { rows, .. } => *rows,
+            Self::F32 { rows, .. }
+            | Self::F16 { rows, .. }
+            | Self::Bf16 { rows, .. }
+            | Self::AffineQuant { rows, .. }
+            | Self::Mxfp4 { rows, .. }
+            | Self::Fp8E4m3 { rows, .. } => *rows,
             Self::Gguf(g) => g.rows(),
         }
     }
@@ -116,7 +213,12 @@ impl DirectWeight {
     #[inline]
     pub fn cols(&self) -> usize {
         match self {
-            Self::F32 { cols, .. } | Self::F16 { cols, .. } | Self::Bf16 { cols, .. } => *cols,
+            Self::F32 { cols, .. }
+            | Self::F16 { cols, .. }
+            | Self::Bf16 { cols, .. }
+            | Self::AffineQuant { cols, .. }
+            | Self::Mxfp4 { cols, .. }
+            | Self::Fp8E4m3 { cols, .. } => *cols,
             Self::Gguf(g) => g.cols(),
         }
     }

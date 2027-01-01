@@ -1,7 +1,7 @@
 #![allow(unsafe_code)]
 
 //! Placement sparse heaps (`MTLHeapType::PLACEMENT` + `MTLSparsePageSize256`)
-//! for demand-paged KV caches, mirroring `uzu`'s `MetalHeaps`.
+//! for demand-paged KV caches.
 //!
 //! All macOS 13+ / 15+ heap and sparse-page selectors are resolved dynamically
 //! via `AnyClass::get` and `respondsToSelector:` so zero extra `objc2-metal`

@@ -20,6 +20,8 @@ pub enum PackFormat {
     Int8Row,
     /// Per-row symmetric INT4 (two signed nibbles packed per byte) with `f32` row scale.
     Int4Row,
+    /// Lossless 256-stream rANS entropy-coded `int4-row` (`int4-rans256-g0`) with raw `f32` row scale.
+    Int4RowRans256,
 }
 
 impl PackFormat {
@@ -46,6 +48,7 @@ impl PackFormat {
             Self::MxFp8 => "mxfp8",
             Self::Int8Row => "int8_row",
             Self::Int4Row => "int4_row",
+            Self::Int4RowRans256 => "int4-rans256-g0",
         }
     }
 
@@ -55,7 +58,7 @@ impl PackFormat {
             Self::Affine { .. } => Some(64),
             Self::MxFp4 | Self::MxFp8 => Some(32),
             Self::NvFp4 => Some(16),
-            Self::Int8Row | Self::Int4Row => None,
+            Self::Int8Row | Self::Int4Row | Self::Int4RowRans256 => None,
         }
     }
 
@@ -63,7 +66,7 @@ impl PackFormat {
     pub fn bits_per_elem(self) -> u32 {
         match self {
             Self::Affine { bits } => bits.bit_width(),
-            Self::MxFp4 | Self::NvFp4 | Self::Int4Row => 4,
+            Self::MxFp4 | Self::NvFp4 | Self::Int4Row | Self::Int4RowRans256 => 4,
             Self::MxFp8 | Self::Int8Row => 8,
         }
     }
@@ -94,6 +97,7 @@ impl std::str::FromStr for PackFormat {
             "mxfp8" => Ok(Self::MxFp8),
             "int8_row" | "int8-row" => Ok(Self::Int8Row),
             "int4_row" | "int4-row" => Ok(Self::Int4Row),
+            "int4-rans256-g0" | "int4_row_rans256" | "int4-row-rans256" => Ok(Self::Int4RowRans256),
             other => Err(format!("unknown pack format '{other}'")),
         }
     }
@@ -600,6 +604,40 @@ pub fn encode_expert_matrix(
                 global_scale: None,
             })
         }
+        PackFormat::Int4RowRans256 => {
+            let (q, scales) = encode_int4_row(weights, out_dim, in_dim);
+            let n_symbols = (out_dim as u64)
+                .checked_mul(in_dim as u64)
+                .ok_or_else(|| anyhow::anyhow!("int4-rans256-g0 symbol count overflow"))?;
+            let packed_bytes_per_row = in_dim.div_ceil(2);
+            // Flatten into contiguous low-nibble-first symbols (dropping row pad if odd in_dim).
+            let mut nibbles = Vec::with_capacity(out_dim * in_dim);
+            for r in 0..out_dim {
+                let row = &q[r * packed_bytes_per_row..(r + 1) * packed_bytes_per_row];
+                for c in 0..in_dim {
+                    let byte = row[c / 2];
+                    nibbles.push(if c % 2 == 0 { byte & 0x0F } else { byte >> 4 });
+                }
+            }
+            let mut hist = [0u64; crate::pack_experts::RANS_ALPHABET];
+            for &s in &nibbles {
+                hist[usize::from(s & 0x0F)] += 1;
+            }
+            let table = crate::pack_experts::RansTable::from_histogram(&hist)
+                .map_err(|e| anyhow::anyhow!("failed to build rANS table: {e}"))?;
+            let record = crate::pack_experts::encode_nibbles(&nibbles, &table)
+                .map_err(|e| anyhow::anyhow!("failed to rANS-encode matrix: {e}"))?;
+            debug_assert_eq!(n_symbols, nibbles.len() as u64);
+            Ok(EncodedExpertMatrix {
+                format,
+                out_dim,
+                in_dim,
+                weights: record,
+                scales: scales.into_iter().flat_map(f32::to_le_bytes).collect(),
+                biases: table.to_metadata_json().into_bytes(),
+                global_scale: None,
+            })
+        }
         PackFormat::Affine {
             bits: PackedBits::Float16,
         } => {
@@ -798,6 +836,37 @@ pub fn decode_expert_matrix(
             let s = decode_scalar_slice_to_f32(safetensors::Dtype::F32, scales, "pmex")?;
             Ok(decode_int4_row(weights, &s, out_dim, in_dim))
         }
+        PackFormat::Int4RowRans256 => {
+            let expected_s = out_dim * 4;
+            if scales.len() != expected_s {
+                bail!(
+                    "Int4RowRans256 scale size mismatch: expected {expected_s}, got {}",
+                    scales.len()
+                );
+            }
+            let table_json = std::str::from_utf8(biases)
+                .context("Int4RowRans256 requires UTF-8 JSON table metadata in biases")?;
+            let table = crate::pack_experts::RansTable::from_metadata_json(table_json)
+                .map_err(|e| anyhow::anyhow!("invalid Int4RowRans256 table: {e}"))?;
+            let packed_flat = crate::pack_experts::decode_record_checked(weights, &table)
+                .map_err(|e| anyhow::anyhow!("failed to decode Int4RowRans256 record: {e}"))?;
+            let s = decode_scalar_slice_to_f32(safetensors::Dtype::F32, scales, "pmex")?;
+            let mut out = vec![0.0f32; out_dim * in_dim];
+            for (r, &scale) in s.iter().enumerate().take(out_dim) {
+                for c in 0..in_dim {
+                    let idx = r * in_dim + c;
+                    let byte = packed_flat[idx / 2];
+                    let raw = if idx % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                    let q = if raw >= 8 {
+                        i32::from(raw) - 16
+                    } else {
+                        i32::from(raw)
+                    };
+                    out[idx] = q as f32 * scale;
+                }
+            }
+            Ok(out)
+        }
         PackFormat::Affine {
             bits: PackedBits::Float16,
         } => decode_scalar_slice_to_f32(safetensors::Dtype::F16, weights, "pmex"),
@@ -859,7 +928,8 @@ pub(super) fn infer_u8_pack_format(
         | PackFormat::NvFp4
         | PackFormat::MxFp8
         | PackFormat::Int8Row
-        | PackFormat::Int4Row),
+        | PackFormat::Int4Row
+        | PackFormat::Int4RowRans256),
     ) = hint
     {
         return Ok(fmt);
@@ -951,6 +1021,10 @@ pub(super) fn decode_u8_expert_to_f32(
                 decode_int4_row(&weight.data, &s, weight.rows, in_dim),
             ))
         }
+        PackFormat::Int4RowRans256 => bail!(
+            "int4-rans256-g0 tensor `{key}` requires shard metadata table (`{}`) and must take the rANS decode path ahead of byte-arithmetic inference",
+            crate::pack_experts::RANS_TABLE_KEY
+        ),
         other => bail!("Unsupported U8 expert format {other} for `{key}`"),
     }
 }

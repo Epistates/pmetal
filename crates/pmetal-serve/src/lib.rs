@@ -49,11 +49,13 @@ pub mod continuous_batch;
 pub mod continuous_driver;
 pub mod continuous_pump;
 pub mod decision;
+pub mod dynamic_tools;
 pub mod engine;
 pub mod enterprise_routes;
 pub mod error;
 pub mod extract;
 pub(crate) mod generate;
+pub mod health_telemetry;
 #[cfg(feature = "image")]
 pub mod image_gen;
 #[cfg(feature = "image")]
@@ -105,9 +107,14 @@ pub use continuous_driver::{
 };
 pub use continuous_pump::{ContinuousPump, Tick};
 pub use decision::DecisionEngine;
+pub use dynamic_tools::{DeclaredToolGuard, is_inside_tool_name_span};
 pub use engine::{
     InferenceEngine, PreparedPrompt, RequestMetrics, SpeculationInfo, SpeculativeUsage,
     SpeculatorSpec,
+};
+pub use health_telemetry::{
+    HealthTelemetry, HealthThroughputSnapshot, ResolvedSamplingDefaults, SamplingOverrides,
+    resolve_sampling_defaults,
 };
 #[cfg(feature = "image")]
 pub use image_gen::{FluxImageGenerator, ImageGenEngine, ImageGenModel};

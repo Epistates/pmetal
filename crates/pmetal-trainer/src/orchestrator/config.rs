@@ -95,6 +95,8 @@ pub struct DispatchConfig {
     pub ane: bool,
     /// Stream frozen decoder layers directly from safetensors shards (`--stream-layers`).
     pub stream_layers: bool,
+    /// Disable the background macOS memory-pressure / swap-growth watchdog (`--no-memory-guard`).
+    pub no_memory_guard: bool,
     /// Loss scaling factor for ANE training. Multiplies dlogits before backward
     /// to prevent fp32 gradient underflow at >350M params. Default: 1.0.
     pub loss_scale: f32,
@@ -116,6 +118,7 @@ impl Default for DispatchConfig {
             auto_fit: false,
             ane: false,
             stream_layers: false,
+            no_memory_guard: false,
             loss_scale: 1.0,
             no_adaptive_lr: false,
             #[cfg(feature = "distributed")]
@@ -270,6 +273,7 @@ impl TrainingJobConfig {
                 auto_fit: spec.auto_fit,
                 ane: spec.ane,
                 stream_layers: spec.stream_layers,
+                no_memory_guard: spec.no_memory_guard,
                 loss_scale: spec.loss_scale,
                 no_adaptive_lr: spec.no_adaptive_lr,
                 #[cfg(feature = "distributed")]

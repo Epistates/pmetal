@@ -61,12 +61,10 @@ pub const DEFAULT_RESIDENCY_BUDGET_FRACTION: f64 = 0.80;
 /// Minimum allowed residency working-set fraction when configured via env/API.
 pub const MIN_RESIDENCY_BUDGET_FRACTION: f64 = 0.10;
 
-/// Maximum allowed residency working-set fraction (85%, matching BaseRT's
-/// recommended pinned-weight ceiling).
+/// Maximum allowed residency working-set fraction (85% pinned-weight ceiling).
 pub const MAX_RESIDENCY_BUDGET_FRACTION: f64 = 0.85;
 
-/// Default GPU command-buffer / shared-event wait timeout in milliseconds
-/// (300 seconds, matching BaseRT).
+/// Default GPU command-buffer / shared-event wait timeout in milliseconds (300 seconds).
 pub const DEFAULT_GPU_WAIT_TIMEOUT_MS: u64 = 300_000;
 
 /// Environment variable overriding the residency budget fraction (`0.10..=0.85`).
@@ -1816,7 +1814,7 @@ impl MetalContext {
     }
 
     /// Hot-swap the primary Metal 3 `.metallib` from disk without reloading
-    /// any weight buffers (BaseRT `reload_metallib` pattern).
+    /// any weight buffers.
     pub fn reload_metallib(&self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         let bytes = fs::read(path).map_err(|e| {
@@ -1844,7 +1842,7 @@ impl MetalContext {
     }
 
     /// Maximum recommended pinned-weight memory budget (`85%` of
-    /// `recommendedMaxWorkingSetSize`, BaseRT convention).
+    /// `recommendedMaxWorkingSetSize`).
     #[inline]
     #[must_use]
     pub fn device_memory_budget_bytes(&self) -> u64 {

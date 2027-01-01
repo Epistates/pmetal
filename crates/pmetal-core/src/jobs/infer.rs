@@ -683,11 +683,32 @@ pub struct InferSpec {
         group = "Model",
         argv = "--expert-cache-policy",
         kind = "enum",
-        enum_options = ["slru", "lfu", "lru"],
-        help = "Eviction policy for the offloaded expert cache (slru, lfu, or lru; default slru)"
+        enum_options = ["slru", "lfu", "lru", "expected-reuse"],
+        help = "Eviction policy for the offloaded expert cache (slru, lfu, lru, or expected-reuse; default slru)"
     )]
     #[serde(default)]
     pub expert_cache_policy: Option<String>,
+
+    #[job(
+        label = "Cache-Aware MoE Routing",
+        group = "Model",
+        argv = "--cache-route",
+        flag,
+        default_bool = false,
+        help = "Opt-in cache-aware MoE routing preferring resident experts past top-J (default off)"
+    )]
+    #[serde(default)]
+    pub cache_route: bool,
+
+    #[job(
+        label = "PLE Row Cache (MiB)",
+        group = "Model",
+        argv = "--ple-cache-mb",
+        min = 0,
+        help = "Bounded direct-mapped MiB cache for disk-backed PLE/Engram embedding rows (0 disables)"
+    )]
+    #[serde(default)]
+    pub ple_cache_mb: Option<u32>,
 
     #[job(
         label = "Expert Prefetch",
@@ -832,6 +853,8 @@ impl Default for InferSpec {
             target_ram_gb: None,
             pin_expert_cache: false,
             expert_cache_policy: None,
+            cache_route: false,
+            ple_cache_mb: None,
             expert_prefetch: default_expert_prefetch(),
             residency_bias: None,
             pld: false,

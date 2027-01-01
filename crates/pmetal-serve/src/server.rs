@@ -373,6 +373,7 @@ pub(crate) fn build_router_for_with_state(
         #[cfg(feature = "distributed")]
         cluster: crate::cluster::ClusterState::new(config.disaggregated.clone()),
         metrics: ServingMetrics::default(),
+        health_telemetry: Arc::new(crate::health_telemetry::HealthTelemetry::new()),
         enterprise: crate::enterprise_routes::EnterpriseState::default(),
         request_permits: Arc::new(tokio::sync::Semaphore::new(permits)),
         configured_permits: permits,
@@ -403,7 +404,7 @@ pub(crate) fn build_router_for_with_state(
     }
 
     let router = Router::new()
-        .route("/health", axum::routing::get(routes::health))
+        .route("/health", axum::routing::get(routes::health_with_state))
         .route("/v1/models", axum::routing::get(routes::list_models))
         .route(
             "/v1/models/{*id}",

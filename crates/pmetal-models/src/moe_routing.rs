@@ -158,6 +158,76 @@ pub fn topk_normalize_residency(
     Ok((top_indices.as_type::<i32>(), weights))
 }
 
+/// [`topk_normalize`] integrated with opt-in cache-aware routing
+/// ([`crate::cache_route::CacheRouteConfig`]).
+///
+/// When `!cfg.enabled`, delegates directly to [`topk_normalize`] so output is
+/// bit-identical to plain top-`K`.
+pub fn topk_normalize_cache_route<F>(
+    scores: &Array,
+    top_k: i32,
+    norm_topk_prob: bool,
+    residency_tier_fn: F,
+    cfg: &crate::cache_route::CacheRouteConfig,
+) -> Result<(Array, Array, Vec<crate::cache_route::CacheRouteDecision>), Exception>
+where
+    F: Fn(usize) -> u8,
+{
+    if !cfg.enabled {
+        let (idx, w) = topk_normalize(scores, top_k, norm_topk_prob)?;
+        return Ok((idx, w, Vec::new()));
+    }
+    let experts = scores.dim(-1);
+    if top_k <= 0 || top_k > experts || scores.ndim() != 2 {
+        return Err(Exception::custom(format!(
+            "topk_normalize_cache_route: top_k must be within 1..={experts} for shape [N, experts], \
+             got top_k {top_k} for {:?}",
+            scores.shape()
+        )));
+    }
+    let rows = scores.dim(0) as usize;
+    let cols = experts as usize;
+    let k = top_k as usize;
+    let mut flat_scores = scores.as_dtype(pmetal_runtime::compat::Dtype::Float32.as_i32());
+    let host_scores = flat_scores.to_f32_vec(rows * cols).ok_or_else(|| {
+        Exception::custom("topk_normalize_cache_route: failed to materialize scores")
+    })?;
+    let mut all_indices = Vec::with_capacity(rows * k);
+    let mut all_weights = Vec::with_capacity(rows * k);
+    let mut decisions = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let row = &host_scores[r * cols..(r + 1) * cols];
+        let decision =
+            crate::cache_route::select_cache_aware_experts(row, k, &residency_tier_fn, cfg);
+        for &e in &decision.selected_experts {
+            all_indices.push(e as i32);
+        }
+        if norm_topk_prob {
+            all_weights.extend_from_slice(&decision.selected_weights);
+        } else {
+            let alpha = if cfg.route_alpha.is_finite() && cfg.route_alpha >= 0.0 {
+                cfg.route_alpha
+            } else {
+                1.0
+            };
+            let mut order: Vec<usize> = (0..cols).collect();
+            order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then_with(|| a.cmp(&b)));
+            let topk_ref = &order[..k];
+            for &e in &decision.selected_experts {
+                if topk_ref.contains(&e) {
+                    all_weights.push(row[e]);
+                } else {
+                    all_weights.push(row[e] * alpha);
+                }
+            }
+        }
+        decisions.push(decision);
+    }
+    let idx_arr = Array::from_slice(&all_indices, &[rows as i32, k as i32]);
+    let w_arr = Array::from_slice(&all_weights, &[rows as i32, k as i32]);
+    Ok((idx_arr, w_arr, decisions))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +428,47 @@ mod tests {
         // Weights must come from unbiased scores and normalize to 1.0.
         let w = weights.to_f32_vec(2).unwrap();
         let sum: f32 = w.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-5, "sum={sum}");
+    }
+
+    #[test]
+    fn topk_normalize_cache_route_matches_plain_when_disabled_and_swaps_when_enabled() {
+        let scores = Array::from_slice(&[0.35f32, 0.25, 0.15, 0.12, 0.08, 0.05], &[1, 6]);
+        let (plain_i, plain_w) = topk_normalize(&scores, 3, true).unwrap();
+        let (off_i, off_w, decs) =
+            topk_normalize_cache_route(&scores, 3, true, |_| 2, &Default::default()).unwrap();
+        assert!(decs.is_empty());
+        assert_eq!(
+            plain_i.as_type::<f32>().to_f32_vec(3).unwrap(),
+            off_i.as_type::<f32>().to_f32_vec(3).unwrap()
+        );
+        assert_eq!(
+            plain_w.clone().to_f32_vec(3).unwrap(),
+            off_w.clone().to_f32_vec(3).unwrap()
+        );
+
+        let cfg = crate::cache_route::CacheRouteConfig {
+            enabled: true,
+            route_j: 1,
+            route_m: 5,
+            route_p: 0.0,
+            route_alpha: 0.5,
+        };
+        let (on_i, mut on_w, decs) =
+            topk_normalize_cache_route(&scores, 3, true, |e| if e == 4 { 2 } else { 0 }, &cfg)
+                .unwrap();
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].route_swaps, 1);
+        assert_eq!(decs[0].vram_swaps, 1);
+        let picked: Vec<i32> = on_i
+            .as_type::<f32>()
+            .to_f32_vec(3)
+            .unwrap()
+            .into_iter()
+            .map(|v| v as i32)
+            .collect();
+        assert_eq!(picked, vec![0, 4, 1]);
+        let sum: f32 = on_w.to_f32_vec(3).unwrap().iter().sum();
         assert!((sum - 1.0).abs() < 1e-5, "sum={sum}");
     }
 }

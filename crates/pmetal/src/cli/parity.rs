@@ -35,6 +35,11 @@ const CLI_ONLY: &[(&str, &str, &str)] = &[
         "--plain",
         "terminal-only stderr HUD toggle; TUI, MCP and Python jobs have no CLI stderr HUD",
     ),
+    (
+        "verify",
+        "--prove-streamed",
+        "CLI-only equivalence prover emitting a pmetal.prove.v1 receipt without running a Hub verify job",
+    ),
 ];
 
 /// Flags the spec spells and the parser does not take. There should be none.

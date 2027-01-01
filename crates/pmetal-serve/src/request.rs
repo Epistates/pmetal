@@ -220,6 +220,7 @@ pub fn sampling_params(
     let room = engine.room_after(prompt_len)?;
     let defaults = engine.sampling_defaults(thinking);
     let temperature = req.temperature.unwrap_or(defaults.temperature);
+    let exact_greedy = req.temperature == Some(0.0);
     let max_tokens = match req.max_tokens {
         Some(requested) => requested.min(room),
         None => engine.default_max_tokens(thinking, prompt_len).min(room),
@@ -227,9 +228,21 @@ pub fn sampling_params(
     Ok(SamplingParams {
         max_tokens,
         temperature,
-        top_k: req.top_k.or(Some(defaults.top_k)),
-        top_p: req.top_p.or(Some(defaults.top_p)),
-        min_p: req.min_p.or(Some(defaults.min_p)),
+        top_k: if exact_greedy {
+            Some(0)
+        } else {
+            req.top_k.or(Some(defaults.top_k))
+        },
+        top_p: if exact_greedy {
+            Some(1.0)
+        } else {
+            req.top_p.or(Some(defaults.top_p))
+        },
+        min_p: if exact_greedy {
+            Some(0.0)
+        } else {
+            req.min_p.or(Some(defaults.min_p))
+        },
         repetition_penalty: req
             .repetition_penalty
             .or((temperature > 0.0).then_some(defaults.repetition_penalty)),
@@ -260,6 +273,10 @@ pub struct RequestLimits {
     pub max_images: usize,
     pub supports_tools: bool,
     pub supports_structured_output: bool,
+    /// Whether mid-chat `{"role": "system", "tools": [...]}` messages can be
+    /// injected in-place without invalidating earlier KV prefix tokens.
+    #[serde(default)]
+    pub supports_dynamic_tools: bool,
 }
 
 impl Default for RequestLimits {
@@ -270,6 +287,7 @@ impl Default for RequestLimits {
             max_images: crate::media::MAX_MEDIA_ITEMS,
             supports_tools: true,
             supports_structured_output: true,
+            supports_dynamic_tools: true,
         }
     }
 }
@@ -584,6 +602,7 @@ mod tests {
             max_images: 1,
             supports_tools: false,
             supports_structured_output: true,
+            supports_dynamic_tools: false,
         };
         let bad = serde_json::json!({
             "model": "test",

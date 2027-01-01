@@ -1178,6 +1178,27 @@ struct LinearF32Params {
     uint has_bias;
 };
 
+// Pre-M5 Apple Silicon SIMD8 packed weight unpack helpers.
+// IEEE half has unit spacing at 1024.0 (0x6400) and 1/16 spacing at 64.0 (0x5400),
+// so adjacent 4-bit nibbles and 8-bit bytes unpack branchlessly in F16 without
+// integer-to-float conversion instructions.
+inline half2 simd8_origin4(uint zp) {
+    return as_type<half2>(0x64006400u | ((zp * 0x1001u) & 0x000f000fu));
+}
+
+inline half2 simd8_unpack4(uint2 packet, uint i, half2 origin) {
+    const uint pair = packet[i >> 2u] >> (((i >> 1u) & 1u) * 8u);
+    if ((i & 1u) != 0u) {
+        return as_type<half2>((pair & 0x00f000f0u) | 0x54005400u) - (origin - half2(960.0h));
+    }
+    return as_type<half2>((pair & 0x000f000fu) | 0x64006400u) - origin;
+}
+
+inline half2 simd8_unpack8(uint2 packet, uint i) {
+    const uint pair = (packet[i >> 1u] >> ((i & 1u) * 8u)) & 0x00ff00ffu;
+    return as_type<half2>(pair | 0x64006400u) - half2(1152.0h);
+}
+
 // Computes Y[m, n] = X[m, k] @ W[n, k]^T (+ bias[n]) with simdgroup reduction.
 // 4 simdgroups (128 threads) per threadgroup; each simdgroup computes 1 output row
 // across up to 8 tokens simultaneously, reading W once per 8 tokens.
@@ -1198,7 +1219,10 @@ kernel void linear_f32(
     device const float* wp = w + size_t(row) * p.k;
 
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    if ((p.k & 3u) == 0u) {
+    const bool vec_aligned = (p.k & 3u) == 0u
+        && (reinterpret_cast<ulong>(wp) & 15ul) == 0ul
+        && (reinterpret_cast<ulong>(x + size_t(m_base) * p.k) & 15ul) == 0ul;
+    if (vec_aligned) {
         const uint k4 = p.k >> 2;
         device const float4* wp4 = (device const float4*)wp;
         for (uint j = uint(lane); j < k4; j += 32u) {
@@ -1251,7 +1275,10 @@ kernel void linear_f16w_gemv(
     device const half* wp = w + size_t(row) * p.k;
 
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    if ((p.k & 3u) == 0u) {
+    const bool vec_aligned = (p.k & 3u) == 0u
+        && (reinterpret_cast<ulong>(wp) & 7ul) == 0ul
+        && (reinterpret_cast<ulong>(x + size_t(m_base) * p.k) & 15ul) == 0ul;
+    if (vec_aligned) {
         const uint k4 = p.k >> 2;
         device const half4* wp4 = (device const half4*)wp;
         for (uint j = uint(lane); j < k4; j += 32u) {
@@ -1296,7 +1323,10 @@ kernel void linear_bf16w_gemv(
     device const ushort* wp = w + size_t(row) * p.k;
 
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    if ((p.k & 3u) == 0u) {
+    const bool vec_aligned = (p.k & 3u) == 0u
+        && (reinterpret_cast<ulong>(wp) & 7ul) == 0ul
+        && (reinterpret_cast<ulong>(x + size_t(m_base) * p.k) & 15ul) == 0ul;
+    if (vec_aligned) {
         const uint k4 = p.k >> 2;
         device const ushort4* wp4 = (device const ushort4*)wp;
         for (uint j = uint(lane); j < k4; j += 32u) {
@@ -1393,6 +1423,302 @@ kernel void linear_f16w_gemm(
             y[size_t(gm) * p.n + gn] = (p.has_bias != 0u) ? (val + bias[gn]) : val;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// DirectWeight::{AffineQuant, Mxfp4, Fp8E4m3} linear & embedding kernels
+// (Strict F32 accumulation; F16/BF16 scales/biases; UE8M0 & F32 FP8 scales)
+// ---------------------------------------------------------------------------
+
+struct QuantLinearParams {
+    uint m;
+    uint n;
+    uint k;
+    uint group_size;
+    uint bits;           // AffineQuant: 2, 3, 4, 5, 6, 8
+    uint mode;           // 0 = AffineQuant, 1 = Mxfp4, 2 = Fp8E4m3
+    uint is_bf16_scales; // AffineQuant: 0 = F16, 1 = BF16
+    uint scale_is_ue8m0; // Fp8E4m3: 1 = UE8M0 byte/block, 0 = LE float32/block
+};
+
+inline float decode_u16_scale(ushort bits, uint is_bf16) {
+    return (is_bf16 != 0u) ? direct_bf16_to_f32(bits) : float(as_type<half>(bits));
+}
+
+inline size_t quant_weight_row_bytes(uint k, uint bits, uint mode) {
+    if (mode == 0u) {
+        const uint words = (k * bits + 31u) / 32u;
+        return size_t(words) * 4u;
+    } else if (mode == 1u) {
+        return size_t((k + 1u) / 2u);
+    }
+    return size_t(k);
+}
+
+inline float dequant_direct_weight(
+    device const uint8_t* w_row,
+    device const uint8_t* scales_row,
+    device const uint8_t* biases_row,
+    uint col,
+    uint group_size,
+    uint bits,
+    uint mode,
+    uint is_bf16_scales,
+    uint scale_is_ue8m0
+) {
+    if (mode == 0u) {
+        const uint raw = unpack_lsb_bits(w_row, col, bits);
+        const uint g = col / group_size;
+        device const ushort* s16 = reinterpret_cast<device const ushort*>(scales_row);
+        device const ushort* b16 = reinterpret_cast<device const ushort*>(biases_row);
+        const float s = decode_u16_scale(s16[g], is_bf16_scales);
+        const float b = decode_u16_scale(b16[g], is_bf16_scales);
+        return fma(float(raw), s, b);
+    } else if (mode == 1u) {
+        const uint byte = w_row[col >> 1];
+        const uint nib = ((col & 1u) == 0u) ? (byte & 0xFu) : (byte >> 4);
+        return DIRECT_E2M1_LUT[nib] * direct_e8m0_to_f32(scales_row[col >> 5]);
+    }
+    const uint bs = max(1u, group_size);
+    const uint g = col / bs;
+    const float w = direct_fp8_e4m3_to_f32(w_row[col]);
+    const float s = (scale_is_ue8m0 != 0u)
+        ? direct_e8m0_to_f32(scales_row[g])
+        : reinterpret_cast<device const float*>(scales_row)[g];
+    return w * s;
+}
+
+inline size_t quant_scale_row_bytes(uint k, uint group_size, uint mode, uint scale_is_ue8m0) {
+    if (mode == 0u) {
+        return size_t((k + group_size - 1u) / group_size) * 2u;
+    } else if (mode == 1u) {
+        return size_t((k + 31u) / 32u);
+    }
+    const uint bs = max(1u, group_size);
+    const size_t ng = size_t((k + bs - 1u) / bs);
+    return (scale_is_ue8m0 != 0u) ? ng : (ng * 4u);
+}
+
+// Strict F32-accumulator quantized GEMV (M <= 8, F32 activations/output).
+kernel void quant_gemv_f32(
+    device const float*         x      [[buffer(0)]],
+    device const uint8_t*       w      [[buffer(1)]],
+    device const uint8_t*       scales [[buffer(2)]],
+    device const uint8_t*       biases [[buffer(3)]],
+    device float*               y      [[buffer(4)]],
+    constant QuantLinearParams& p      [[buffer(5)]],
+    uint2  tg_id [[threadgroup_position_in_grid]],
+    ushort sg    [[simdgroup_index_in_threadgroup]],
+    ushort lane  [[thread_index_in_simdgroup]]
+) {
+    const uint row = tg_id.x * 4u + uint(sg);
+    const uint m_base = tg_id.y * 8u;
+    if (row >= p.n || m_base >= p.m || p.k == 0u) return;
+
+    const uint gs = max(1u, p.group_size);
+    const uint m_count = min(8u, p.m - m_base);
+    const size_t w_stride = quant_weight_row_bytes(p.k, p.bits, p.mode);
+    const size_t s_stride = quant_scale_row_bytes(p.k, gs, p.mode, p.scale_is_ue8m0);
+    const size_t b_stride = (p.mode == 0u) ? s_stride : 0u;
+
+    device const uint8_t* w_row = w + size_t(row) * w_stride;
+    device const uint8_t* s_row = scales + size_t(row) * s_stride;
+    device const uint8_t* b_row = biases + size_t(row) * b_stride;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint col = uint(lane); col < p.k; col += 32u) {
+        const float wv = dequant_direct_weight(
+            w_row, s_row, b_row, col, gs, p.bits, p.mode, p.is_bf16_scales, p.scale_is_ue8m0
+        );
+        for (uint mi = 0u; mi < m_count; ++mi) {
+            acc[mi] = fma(x[size_t(m_base + mi) * p.k + col], wv, acc[mi]);
+        }
+    }
+    for (uint mi = 0u; mi < m_count; ++mi) {
+        const float sum = simd_sum(acc[mi]);
+        if (lane == 0u) {
+            y[size_t(m_base + mi) * p.n + row] = sum;
+        }
+    }
+}
+
+// Strict F32-accumulator quantized GEMV (M <= 8, F16 activations/output).
+kernel void quant_gemv_f16(
+    device const half*          x      [[buffer(0)]],
+    device const uint8_t*       w      [[buffer(1)]],
+    device const uint8_t*       scales [[buffer(2)]],
+    device const uint8_t*       biases [[buffer(3)]],
+    device half*                y      [[buffer(4)]],
+    constant QuantLinearParams& p      [[buffer(5)]],
+    uint2  tg_id [[threadgroup_position_in_grid]],
+    ushort sg    [[simdgroup_index_in_threadgroup]],
+    ushort lane  [[thread_index_in_simdgroup]]
+) {
+    const uint row = tg_id.x * 4u + uint(sg);
+    const uint m_base = tg_id.y * 8u;
+    if (row >= p.n || m_base >= p.m || p.k == 0u) return;
+
+    const uint gs = max(1u, p.group_size);
+    const uint m_count = min(8u, p.m - m_base);
+    const size_t w_stride = quant_weight_row_bytes(p.k, p.bits, p.mode);
+    const size_t s_stride = quant_scale_row_bytes(p.k, gs, p.mode, p.scale_is_ue8m0);
+    const size_t b_stride = (p.mode == 0u) ? s_stride : 0u;
+
+    device const uint8_t* w_row = w + size_t(row) * w_stride;
+    device const uint8_t* s_row = scales + size_t(row) * s_stride;
+    device const uint8_t* b_row = biases + size_t(row) * b_stride;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint col = uint(lane); col < p.k; col += 32u) {
+        const float wv = dequant_direct_weight(
+            w_row, s_row, b_row, col, gs, p.bits, p.mode, p.is_bf16_scales, p.scale_is_ue8m0
+        );
+        for (uint mi = 0u; mi < m_count; ++mi) {
+            acc[mi] = fma(float(x[size_t(m_base + mi) * p.k + col]), wv, acc[mi]);
+        }
+    }
+    for (uint mi = 0u; mi < m_count; ++mi) {
+        const float sum = simd_sum(acc[mi]);
+        if (lane == 0u) {
+            y[size_t(m_base + mi) * p.n + row] = half(sum);
+        }
+    }
+}
+
+// Tiled 16x16x32 strict F32-accumulator quantized GEMM (M > 8).
+kernel void quant_gemm_f32(
+    device const float*         x      [[buffer(0)]],
+    device const uint8_t*       w      [[buffer(1)]],
+    device const uint8_t*       scales [[buffer(2)]],
+    device const uint8_t*       biases [[buffer(3)]],
+    device float*               y      [[buffer(4)]],
+    constant QuantLinearParams& p      [[buffer(5)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint2 tid   [[thread_position_in_threadgroup]]
+) {
+    const uint m_idx = tg_id.y * 16u + tid.y;
+    const uint n_idx = tg_id.x * 16u + tid.x;
+    const uint gs = max(1u, p.group_size);
+    const size_t w_stride = quant_weight_row_bytes(p.k, p.bits, p.mode);
+    const size_t s_stride = quant_scale_row_bytes(p.k, gs, p.mode, p.scale_is_ue8m0);
+    const size_t b_stride = (p.mode == 0u) ? s_stride : 0u;
+
+    threadgroup float sX[16][32];
+    threadgroup float sW[16][32];
+
+    float acc = 0.0f;
+    for (uint k0 = 0u; k0 < p.k; k0 += 32u) {
+        const uint k_a = k0 + tid.x;
+        const uint k_b = k0 + tid.x + 16u;
+        sX[tid.y][tid.x]       = (m_idx < p.m && k_a < p.k) ? x[size_t(m_idx) * p.k + k_a] : 0.0f;
+        sX[tid.y][tid.x + 16u] = (m_idx < p.m && k_b < p.k) ? x[size_t(m_idx) * p.k + k_b] : 0.0f;
+
+        const uint w_row_idx = tg_id.x * 16u + tid.y;
+        float wa = 0.0f;
+        float wb = 0.0f;
+        if (w_row_idx < p.n) {
+            device const uint8_t* w_row = w + size_t(w_row_idx) * w_stride;
+            device const uint8_t* s_row = scales + size_t(w_row_idx) * s_stride;
+            device const uint8_t* b_row = biases + size_t(w_row_idx) * b_stride;
+            if (k_a < p.k) {
+                wa = dequant_direct_weight(
+                    w_row, s_row, b_row, k_a, gs, p.bits, p.mode, p.is_bf16_scales, p.scale_is_ue8m0
+                );
+            }
+            if (k_b < p.k) {
+                wb = dequant_direct_weight(
+                    w_row, s_row, b_row, k_b, gs, p.bits, p.mode, p.is_bf16_scales, p.scale_is_ue8m0
+                );
+            }
+        }
+        sW[tid.y][tid.x]       = wa;
+        sW[tid.y][tid.x + 16u] = wb;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 32u; ++kk) {
+            acc = fma(sX[tid.y][kk], sW[tid.x][kk], acc);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (m_idx < p.m && n_idx < p.n) {
+        y[size_t(m_idx) * p.n + n_idx] = acc;
+    }
+}
+
+kernel void embed_lookup_f16w(
+    device const uint*          token_ids [[buffer(0)]],
+    device const half*          table     [[buffer(1)]],
+    device float*               out       [[buffer(2)]],
+    constant EmbedLookupParams& p         [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint d = gid.x;
+    const uint t = gid.y;
+    if (t >= p.seq_len || d >= p.hidden_dim) return;
+    const uint tok = token_ids[t];
+    out[size_t(t) * p.hidden_dim + d] = (tok < p.vocab_size) ? float(table[size_t(tok) * p.hidden_dim + d]) : 0.0f;
+}
+
+kernel void embed_lookup_bf16w(
+    device const uint*          token_ids [[buffer(0)]],
+    device const ushort*        table     [[buffer(1)]],
+    device float*               out       [[buffer(2)]],
+    constant EmbedLookupParams& p         [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint d = gid.x;
+    const uint t = gid.y;
+    if (t >= p.seq_len || d >= p.hidden_dim) return;
+    const uint tok = token_ids[t];
+    out[size_t(t) * p.hidden_dim + d] = (tok < p.vocab_size) ? direct_bf16_to_f32(table[size_t(tok) * p.hidden_dim + d]) : 0.0f;
+}
+
+kernel void embed_lookup_quant_f32(
+    device const uint*          token_ids [[buffer(0)]],
+    device const uint8_t*       w         [[buffer(1)]],
+    device const uint8_t*       scales    [[buffer(2)]],
+    device const uint8_t*       biases    [[buffer(3)]],
+    device float*               out       [[buffer(4)]],
+    constant QuantLinearParams& p         [[buffer(5)]], // m=seq_len, n=vocab_size, k=hidden_dim
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint d = gid.x;
+    const uint t = gid.y;
+    if (t >= p.m || d >= p.k) return;
+    const uint tok = token_ids[t];
+    if (tok >= p.n) {
+        out[size_t(t) * p.k + d] = 0.0f;
+        return;
+    }
+    const uint gs = max(1u, p.group_size);
+    const size_t w_stride = quant_weight_row_bytes(p.k, p.bits, p.mode);
+    const size_t s_stride = quant_scale_row_bytes(p.k, gs, p.mode, p.scale_is_ue8m0);
+    const size_t b_stride = (p.mode == 0u) ? s_stride : 0u;
+    out[size_t(t) * p.k + d] = dequant_direct_weight(
+        w + size_t(tok) * w_stride,
+        scales + size_t(tok) * s_stride,
+        biases + size_t(tok) * b_stride,
+        d, gs, p.bits, p.mode, p.is_bf16_scales, p.scale_is_ue8m0
+    );
+}
+
+kernel void f32_to_f16_vec(
+    device const float*    src [[buffer(0)]],
+    device half*           dst [[buffer(1)]],
+    constant VecAddParams& p   [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < p.count) dst[gid] = half(src[gid]);
+}
+
+kernel void f16_to_f32_vec(
+    device const half*     src [[buffer(0)]],
+    device float*          dst [[buffer(1)]],
+    constant VecAddParams& p   [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid < p.count) dst[gid] = float(src[gid]);
 }
 
 // Tiled 32x32x32 simdgroup_float8x8 hardware MMA GEMM for BF16 weights (Y = X @ W^T).

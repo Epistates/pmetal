@@ -179,6 +179,7 @@ pub struct DiskEmbeddingTable {
     pub encoding: RowEncoding,
     pub out_dtype: Dtype,
     external_decoder: Option<ExternalRowDecoder>,
+    ple_cache: Option<Arc<crate::ple_cache::PleRowCache>>,
     row_starts: Vec<u64>,
     total_rows: u64,
     stats: StatsCounters,
@@ -197,6 +198,29 @@ impl std::fmt::Debug for DiskEmbeddingTable {
     }
 }
 
+/// Process-wide default MiB budget for [`crate::ple_cache::PleRowCache`]
+/// attached to newly constructed [`DiskEmbeddingTable`] instances.
+static DEFAULT_PLE_CACHE_MB: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Set the default MiB budget for bounded direct-mapped PLE/Engram row caches
+/// (`0` disables caching unless `PMETAL_PLE_CACHE_MB` is set).
+pub fn set_default_ple_cache_mb(mb: usize) {
+    DEFAULT_PLE_CACHE_MB.store(mb, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Active default PLE row cache budget in MiB (`0` = disabled).
+pub fn default_ple_cache_mb() -> usize {
+    let explicit = DEFAULT_PLE_CACHE_MB.load(std::sync::atomic::Ordering::Relaxed);
+    if explicit > 0 {
+        return explicit;
+    }
+    std::env::var("PMETAL_PLE_CACHE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
 impl DiskEmbeddingTable {
     /// Construct a new [`DiskEmbeddingTable`] over ordered row ranges.
     pub fn new(
@@ -211,16 +235,45 @@ impl DiskEmbeddingTable {
             row_starts.push(total);
             total = total.saturating_add(range.rows);
         }
+        let row_bytes = match encoding {
+            RowEncoding::External { row_bytes } => row_bytes,
+            other => dim.saturating_mul(other.bytes_per_value()),
+        };
+        let mb = default_ple_cache_mb();
+        let ple_cache = (mb > 0 && row_bytes > 0).then(|| {
+            Arc::new(crate::ple_cache::PleRowCache::new(
+                crate::ple_cache::PleRowCacheConfig::from_mb(mb, row_bytes)
+                    .with_max_rows(total as usize),
+            ))
+        });
         Self {
             ranges,
             dim,
             encoding,
             out_dtype,
             external_decoder: None,
+            ple_cache,
             row_starts,
             total_rows: total,
             stats: StatsCounters::default(),
         }
+    }
+
+    /// Attach a bounded direct-mapped [`crate::ple_cache::PleRowCache`] for
+    /// raw row caching on dense/external tables.
+    pub fn with_ple_cache(mut self, cache: Arc<crate::ple_cache::PleRowCache>) -> Self {
+        self.ple_cache = Some(cache);
+        self
+    }
+
+    /// Replace or clear the attached [`crate::ple_cache::PleRowCache`].
+    pub fn set_ple_cache(&mut self, cache: Option<Arc<crate::ple_cache::PleRowCache>>) {
+        self.ple_cache = cache;
+    }
+
+    /// Return the attached PLE row cache, if any.
+    pub fn ple_cache(&self) -> Option<&Arc<crate::ple_cache::PleRowCache>> {
+        self.ple_cache.as_ref()
     }
 
     /// Construct a [`DiskEmbeddingTable`] whose rows are decoded from raw
@@ -759,23 +812,45 @@ impl DiskEmbeddingTable {
                 )
             })?;
             let mut bytes = vec![0u8; unique_ids.len() * row_bytes];
-            self.read_slots(unique_ids, &mut bytes, row_bytes, |r| {
-                Ok((r.file.as_ref(), r.start))
-            })?;
+            let bytes_read = if let Some(cache) = self
+                .ple_cache
+                .as_ref()
+                .filter(|c| c.is_enabled() && c.row_bytes() == row_bytes)
+            {
+                cache.get_or_load_batch(unique_ids, &mut bytes, |misses, out| {
+                    self.read_slots(misses, out, row_bytes, |r| Ok((r.file.as_ref(), r.start)))
+                })?
+            } else {
+                self.read_slots(unique_ids, &mut bytes, row_bytes, |r| {
+                    Ok((r.file.as_ref(), r.start))
+                })?;
+                bytes.len() as u64
+            };
             let rows = decoder(&bytes, unique_ids.len())?;
             let out = if rows.dtype_raw() == self.out_dtype.as_i32() {
                 rows
             } else {
                 rows.as_dtype(self.out_dtype.as_i32())
             };
-            return Ok((out, bytes.len() as u64));
+            return Ok((out, bytes_read));
         }
 
         let width = self.dim * self.encoding.bytes_per_value();
         let mut bytes = vec![0u8; unique_ids.len() * width];
-        self.read_slots(unique_ids, &mut bytes, width, |r| {
-            Ok((r.file.as_ref(), r.start))
-        })?;
+        let bytes_read = if let Some(cache) = self
+            .ple_cache
+            .as_ref()
+            .filter(|c| c.is_enabled() && c.row_bytes() == width)
+        {
+            cache.get_or_load_batch(unique_ids, &mut bytes, |misses, out| {
+                self.read_slots(misses, out, width, |r| Ok((r.file.as_ref(), r.start)))
+            })?
+        } else {
+            self.read_slots(unique_ids, &mut bytes, width, |r| {
+                Ok((r.file.as_ref(), r.start))
+            })?;
+            bytes.len() as u64
+        };
         let shape = [unique_ids.len() as i32, self.dim as i32];
         let rows = match self.encoding {
             RowEncoding::Bf16 | RowEncoding::F16 => {
@@ -813,7 +888,7 @@ impl DiskEmbeddingTable {
         } else {
             rows.as_dtype(self.out_dtype.as_i32())
         };
-        Ok((out, bytes.len() as u64))
+        Ok((out, bytes_read))
     }
 }
 
@@ -1276,5 +1351,56 @@ mod tests {
         let want = full.take_axis(&InlineArray::from_i32_slice(&ids), 0);
         assert_eq!(got.dtype_raw(), Dtype::Bfloat16.as_i32());
         assert!(max_abs_diff(&got, &want) < 1e-4);
+    }
+
+    #[test]
+    fn disk_embedding_with_ple_cache_hits_on_repeat_gather() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = 8usize;
+        let dim = 4usize;
+        let vals: Vec<f32> = (0..rows * dim).map(|i| i as f32 * 0.5 - 2.0).collect();
+        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let path = dir.path().join("ple.bin");
+        std::fs::write(&path, &raw).unwrap();
+        let file = Arc::new(File::open(&path).unwrap());
+        let range = DiskRowRange {
+            file,
+            start: 0,
+            rows: rows as u64,
+            scales: None,
+            biases: None,
+        };
+        let row_bytes = dim * 4;
+        let cache = Arc::new(crate::ple_cache::PleRowCache::new(
+            crate::ple_cache::PleRowCacheConfig {
+                budget_bytes: 1024,
+                row_bytes,
+                max_rows: Some(rows),
+            },
+        ));
+        let table = DiskEmbeddingTable::new(vec![range], dim, RowEncoding::F32, Dtype::Float32)
+            .with_ple_cache(Arc::clone(&cache));
+
+        let first = table.gather(&[1, 3, 1, 5]).unwrap();
+        assert_eq!(cache.stats().queries, 3);
+        assert_eq!(cache.stats().hits, 0);
+        assert_eq!(cache.stats().payload_bytes_read, (3 * row_bytes) as u64);
+
+        let second = table.gather(&[1, 3, 5]).unwrap();
+        assert_eq!(cache.stats().queries, 6);
+        assert_eq!(cache.stats().hits, 3);
+        assert_eq!(cache.stats().payload_bytes_read, (3 * row_bytes) as u64);
+        assert!(
+            max_abs_diff(&first, &{
+                let full = InlineArray::from_f32_slice(&vals, &[rows as i32, dim as i32]);
+                full.take_axis(&InlineArray::from_i32_slice(&[1, 3, 1, 5]), 0)
+            }) < 1e-6
+        );
+        assert!(
+            max_abs_diff(&second, &{
+                let full = InlineArray::from_f32_slice(&vals, &[rows as i32, dim as i32]);
+                full.take_axis(&InlineArray::from_i32_slice(&[1, 3, 5]), 0)
+            }) < 1e-6
+        );
     }
 }

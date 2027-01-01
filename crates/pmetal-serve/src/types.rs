@@ -62,6 +62,11 @@ pub struct ChatMessage {
     /// Which call a `tool` message answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Mid-conversation tool declarations attached to a `system`/`developer`
+    /// message (`{"role": "system", "tools": [...]}`). Rendered in-place so
+    /// the initial system/tools block and KV prefix cache remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<ToolDefinition>>,
 }
 
 impl ChatMessage {
@@ -74,6 +79,7 @@ impl ChatMessage {
             parts: None,
             reasoning_content: None,
             tool_call_id: None,
+            tools: None,
         }
     }
 }
@@ -90,6 +96,8 @@ struct WireChatMessage {
     reasoning_content: Option<String>,
     #[serde(default)]
     tool_call_id: Option<String>,
+    #[serde(default)]
+    tools: Option<Vec<ToolDefinition>>,
 }
 
 /// A message's `content`: a string, `null` (an assistant turn that only
@@ -125,6 +133,7 @@ impl From<WireChatMessage> for ChatMessage {
             parts,
             reasoning_content: wire.reasoning_content,
             tool_call_id: wire.tool_call_id,
+            tools: wire.tools,
         }
     }
 }
