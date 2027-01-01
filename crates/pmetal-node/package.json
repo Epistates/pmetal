@@ -1,6 +1,6 @@
 {
   "name": "@pmetal/node",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Zero-gyp Node.js / Bun TypeScript SDK wrapping libpmetal_ffi.dylib via bun:ffi or koffi.",
   "type": "module",
   "main": "./src/index.ts",

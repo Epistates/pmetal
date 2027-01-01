@@ -5647,7 +5647,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -5704,7 +5704,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-cache"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "libc",
  "pmetal-runtime",
@@ -5718,7 +5718,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-core"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "chrono",
  "dirs",
@@ -5738,7 +5738,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-core-derive"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5747,7 +5747,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-data"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -5779,7 +5779,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-distill"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "bitcode",
  "memmap2",
@@ -5797,7 +5797,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-distributed"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5827,7 +5827,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-gguf"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "byteorder",
  "half",
@@ -5842,7 +5842,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-hub"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "base64 0.23.1",
  "dirs",
@@ -5866,7 +5866,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-image"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "image",
  "pmetal-gguf",
@@ -5883,7 +5883,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-lora"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "pmetal-cache",
  "pmetal-core",
@@ -5897,7 +5897,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-mcp"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "pmetal-core",
  "pmetal-hub",
@@ -5917,7 +5917,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-merge"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "criterion 0.8.2",
  "half",
@@ -5940,7 +5940,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-metal"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "block2",
  "criterion 0.8.2",
@@ -5963,7 +5963,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-models"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -5989,7 +5989,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-music"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "pmetal-cache",
  "pmetal-core",
@@ -6011,7 +6011,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-native-models"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "half",
  "pmetal-runtime",
@@ -6025,7 +6025,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-py"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "pmetal",
@@ -6046,7 +6046,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-runtime"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "cc",
  "cmake",
@@ -6066,7 +6066,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-serve"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -6109,7 +6109,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-speech"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "lindera",
  "pmetal-cache",
@@ -6128,7 +6128,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-supervisor"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anstream",
  "chrono",
@@ -6146,7 +6146,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-trainer"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6185,7 +6185,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-video"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "image",
  "pmetal-image",
@@ -6199,7 +6199,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-vocoder"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "half",
  "objc2-audio-toolbox",

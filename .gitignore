@@ -89,6 +89,7 @@ crates/pmetal-ffi/build/
 crates/pmetal-gui/src-tauri/binaries/
 .mcp.json
 .claude/
+.codex/
 .strategy/
 .aptllm/
 .worktrees/

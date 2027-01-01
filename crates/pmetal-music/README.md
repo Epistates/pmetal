@@ -13,7 +13,7 @@ End-to-end text-to-song music generation on Apple Silicon via MLX, supporting [`
 
 ```toml
 [dependencies]
-pmetal-music = "0.12"
+pmetal-music = "0.13"
 ```
 
 ## Example

@@ -29,7 +29,7 @@ for source compatibility with the pre-extraction layout.
 
 ```toml
 [dependencies]
-pmetal-native-models = "0.12"
+pmetal-native-models = "0.13"
 ```
 
 ## Examples

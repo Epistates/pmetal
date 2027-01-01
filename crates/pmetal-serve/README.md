@@ -12,7 +12,7 @@ It builds on `pmetal-models`, `pmetal-data` (without `datasets`), `pmetal-cache`
 
 ```toml
 [dependencies]
-pmetal-serve = "0.12"
+pmetal-serve = "0.13"
 ```
 
 ## Endpoints

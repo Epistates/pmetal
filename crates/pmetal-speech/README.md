@@ -17,10 +17,10 @@ Speech for [PMetal](https://github.com/epistates/pmetal) on Apple Silicon.
 
 ```toml
 [dependencies]
-pmetal-speech = "0.12"
+pmetal-speech = "0.13"
 
 # Optional word-timing dictionaries for Japanese (~190 MB) and Korean (~80 MB):
-# pmetal-speech = { version = "0.12", features = ["japanese-word-timings", "korean-word-timings"] }
+# pmetal-speech = { version = "0.13", features = ["japanese-word-timings", "korean-word-timings"] }
 ```
 
 The decoders are pmetal's own Qwen3 layers, checked against the reference

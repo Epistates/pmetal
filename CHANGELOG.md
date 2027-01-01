@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2027-01-01
+
+### Added
+
+- **Direct-Metal & Metal 4 hardening (`pmetal-metal`, `pmetal-models`, `pmetal`)**:
+  - `metal4_sentinel`: GPU `fillBuffer` start/finish marks and stage barriers classifying submissions as `Completed`, `SkippedNotStarted` (retryable `SubmissionSkipped`), or `PartialFault` (sticky `gpu_error`), with fault-injection hooks.
+  - `PMETAL_METAL_SPIN_US` passive-wait SoC power discipline in `metal4_encoder` (default `200 us`, cap `250 us`, `0` = immediate blocking wait) and split `hazard_tracker` + `metal4_compute_encoder` modules.
+  - RAII `PinnedPageRange` (`mlock`/`munlock` with graceful degradation on `RLIMIT_MEMLOCK`) in `memory_lock`.
+  - F32 accumulator audit and `tensor_is_aligned` guards across `gguf_quant` and `direct_llm` kernels, plus SIMD8 packed weight unpack helpers in `direct_llm_ops.metal`.
+  - Ordered-key GPU sampling (`direct_llm_sample.metal`, `kernels/direct_llm/sample.rs`, `DirectSampleConfig`, `decode_token_sampled`, `sample_logits_slice`) handling top-`k <= 64`, NaN/Inf, and `±0` tie-breaking.
+  - SafeTensors loading in `--backend direct-metal` (`DirectWeight::{AffineQuant, Mxfp4, Fp8E4m3}`, `direct_metal_engine/safetensors.rs`) supporting dense Llama/Qwen2/Qwen3/Mistral F32/F16/BF16/MLX-AffineQuant/MXFP4/FP8 including quantized `embed_tokens` and tied `lm_head`.
+- **MoE compression, routing, PLE cache, speculation & GGUF format stamps (`pmetal-models`, `pmetal-runtime`, `pmetal-gguf`, `pmetal`)**:
+  - `PackFormat::Int4RowRans256` (`pack_experts/rans*.rs`, `pmetal.int4-rans256-g0.table` JSON + strict base64 + IEEE CRC-32, scalar and 4/8-way unrolled decoders, strict framing/amplification/final-state validation, `RepackManifest` SHA-256 verification).
+  - `ExpectedReusePolicy` (`--expert-cache-policy expected-reuse`, halving every 16 decode steps; `Slru` remains default) plus `mincore_pages_resident` and `madvise(MADV_WILLNEED)` in `expert_prefetch`.
+  - Opt-in `--cache-route` (`CacheRouteConfig` default off, tier preference past top-`J`, `route_alpha`, swaps/agree/KL telemetry) and `FastExpertsConfig` preserving full top-`K` mass.
+  - Bounded direct-mapped `PleRowCache` (`pmetal-runtime/src/ple_cache.rs`, `--ple-cache-mb`, `PMETAL_PLE_CACHE_MB`, misses loaded outside mutex) wired into `DiskEmbeddingTable`.
+  - `AdaptiveSpecGate` (cost/value `E(k)/cost(k)` with `rho`, periodic probing/refresh, 10-bin confidence scheduling) and `AdaptiveDraftVocab` (halving/1024, 3/4 tail, atomic CRC-32 persistence).
+  - `dflash2_tree` multi-source feature routing (`DFlashTargetFeatureSource`), `ConfidenceHead`, `TreeRoundsPlanner`, and `check_dflash2_target_compatibility` supporting quantized KV and multimodal targets.
+  - `pmetal-gguf` `FormatStampRegistry` (`pmetal.fmt`, `pmetal.container.formats`, `GgmlType::{Pq2_0, Ptq1_0, Iq2Ah}`, 4096-entry cap, multi-shard conflict refusal, mandatory `int4-rans256-g0` stamp-gated dispatch, and `fp8-e4m3-b128` scale check).
+- **Out-of-core Apple Silicon training guards & prover (`pmetal-trainer`, `pmetal`)**:
+  - `MemoryWatchdog` (`sysctl` swap/VM pressure + `statvfs` disk headroom via injectable `SystemMemoryProbe`) wired into `StreamedLoraTrainer` and opt-out flag `--no-memory-guard`.
+  - `pmetal doctor --self-check` (`~/.pmetal/self_check.json` caching `bf16_fp32_matmul_accuracy`, `quantized_dequant_exactness`, and `tiny_streamed_determinism`).
+  - `pmetal verify --prove-streamed` emitting `pmetal.prove.v1` JSON receipts comparing resident vs streamed LoRA losses, gradient norms, and per-tensor SHA-256 digests.
+  - 4 KiB-aligned `PSSS` v1 slab store (`model.sss` + `model.sss.idx`, `crc32c`, crash-safe `.tmp` + `fsync` + rename) and `volume_selector` (`>= 10%` free headroom).
+  - Running-LSE vocab-chunked loss (`chunked_loss.rs`, softcap & `-100` ignore) with deterministic keyed BF16 stochastic rounding and split-BF16 `Bf16StochasticAdamWStep`, plus structured `pmetal.error.v1` preflight validation and exit codes `0..=6`.
+- **Enterprise serving & prefix caching (`pmetal-cache`, `pmetal-serve`)**:
+  - `plan_system_tools_save_point` (4096-token grid with `>= 2048` margin) and `canonical_json_bytes` wired into `KvConfigFingerprint`, `pmkv`, `prefix_cache`, and `prefix_disk`.
+  - Mid-chat dynamic tool definitions (`dynamic_tools.rs`, preserving earlier prompt tokens bit-identically), `supports_dynamic_tools` on `GET /v1/models`, and `DeclaredToolGuard` demoting undeclared tool calls to text with telemetry.
+  - `HealthThroughputSnapshot` on `GET /health` alongside `"status": "ok"`, and `resolve_sampling_defaults` inheriting `generation_config.json` defaults while `temperature: 0` forces greedy decode.
+- **Release automation (`.github/workflows/release.yml`, `scripts/update_homebrew_tap.py`)**:
+  - Added automated `update-homebrew` workflow job opening formula and cask bump PRs on `Epistates/homebrew-tap` from release `SHA256SUMS` when `HOMEBREW_TAP_TOKEN` is configured.
+
+### Changed
+
+- **Unified metadata & CLI surfaces**: standardized custom format metadata keys to `pmetal.fmt`, `pmetal.container.formats`, and `pmetal.int4-rans256-g0.table`; regenerated `crates/pmetal-gui/src/lib/specs.generated.ts`, updated `pmetal.pyi` and CLI docs (`infer`, `serve`, `train`), and allowlisted `verify --prove-streamed` as CLI-only.
+
 ## [0.12.0] - 2026-12-31
 
 ### Migration

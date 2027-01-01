@@ -43,7 +43,7 @@ reading. It depends on no other workspace crate except its derive macro crate,
 
 ```toml
 [dependencies]
-pmetal-core = "0.12"
+pmetal-core = "0.13"
 ```
 
 ## Usage

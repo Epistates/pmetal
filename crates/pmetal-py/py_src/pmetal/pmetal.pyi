@@ -670,7 +670,7 @@ class InferSpec(_Spec):
     cache_route: bool
     """Cache-Aware MoE Routing. Opt-in cache-aware MoE routing preferring resident experts past top-J (default off). Flag: ``--cache-route``. Default: ``False``."""
     ple_cache_mb: int | None
-    """PLE Row Cache (MiB). Bounded direct-mapped MiB cache for disk-backed PLE/Engram embedding rows (0 disables). Flag: ``--ple-cache-mb``. Default: ``None``."""
+    """PLE Row Cache (MiB). Bounded direct-mapped MiB cache for disk-backed PLE/Engram embedding rows (0 disables). Flag: ``--ple-cache-mb``. From 0 to 4.29497e+09. Default: ``None``."""
     expert_prefetch: Literal['auto', 'on', 'off']
     """Expert Prefetch. Async background MoE expert SSD prefetch policy (auto = enable on >=200 GB/s UMA and >=2.5 GB/s SSD). Flag: ``--expert-prefetch``. One of: ``auto``, ``on``, ``off``. Default: ``'auto'``."""
     residency_bias: float | None
@@ -933,7 +933,7 @@ class ServeSpec(_Spec):
     cache_route: bool
     """Cache-Aware MoE Routing. Opt-in cache-aware MoE routing preferring resident experts past top-J (default off). Flag: ``--cache-route``. Default: ``False``."""
     ple_cache_mb: int | None
-    """PLE Row Cache (MiB). Bounded direct-mapped MiB cache for disk-backed PLE/Engram embedding rows (0 disables). Flag: ``--ple-cache-mb``. Default: ``None``."""
+    """PLE Row Cache (MiB). Bounded direct-mapped MiB cache for disk-backed PLE/Engram embedding rows (0 disables). Flag: ``--ple-cache-mb``. From 0 to 4.29497e+09. Default: ``None``."""
     expert_prefetch: Literal['auto', 'on', 'off']
     """Expert Prefetch. Async background MoE expert SSD prefetch policy (auto = enable on >=200 GB/s UMA and >=2.5 GB/s SSD). Flag: ``--expert-prefetch``. One of: ``auto``, ``on``, ``off``. Default: ``'auto'``."""
     residency_bias: float | None
