@@ -1,0 +1,18 @@
+{
+  "title": "Tune CPU tokenization parallelism",
+  "objective": "Choose 1 to 16 Rayon threads for the same 4096 documents. Maximize median speedup over one thread on the same host with byte-exact token IDs and document lengths.",
+  "metric": "Median speedup",
+  "direction": "max",
+  "solution": "challenges/tokenize/threads.json",
+  "inputs": [
+    "scripts/check_tokenize.py",
+    "scripts/perf_receipt.py"
+  ],
+  "evaluate": [
+    "python3",
+    "-I",
+    "-B",
+    "scripts/check_tokenize.py"
+  ],
+  "timeoutMs": 120000
+}
