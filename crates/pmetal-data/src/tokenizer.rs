@@ -1081,5 +1081,26 @@ mod tests {
 
         let missing_charsmap = br#"{"normalizer":{"type":"Precompiled"}}"#;
         assert!(super::Tokenizer::from_bytes(missing_charsmap).is_err());
+
+        // Exact CI fuzz crash bytes from run 53185327885: invalid UTF-8 inside a
+        // decoder string skipped by `IgnoredAny` (tokenizers 0.23.2 decoders/mod.rs:90).
+        let invalid_utf8_decoder: &[u8] = &[
+            123, 34, 100, 101, 99, 111, 100, 101, 114, 34, 58, 32, 32, 34, 44, 44, 44, 44, 44, 44,
+            44, 44, 44, 44, 217, 44, 34, 44, 32, 10, 13, 13, 32, 34, 49, 223, 34, 10, 58, 10, 123,
+            125, 125,
+        ];
+        assert!(super::Tokenizer::from_bytes(invalid_utf8_decoder).is_err());
+
+        // Unpaired UTF-16 surrogate in decoder string.
+        let bad_surrogate = br#"{"decoder":"\uD800"}"#;
+        assert!(super::Tokenizer::from_bytes(bad_surrogate).is_err());
+
+        // JSON-escaped `Precompiled` normalizer bypasses raw substring scans.
+        let escaped_precompiled =
+            br#"{"normalizer":{"type":"Pre\u0063ompiled","precompiled_charsmap":"!!!"}}"#;
+        assert!(super::Tokenizer::from_bytes(escaped_precompiled).is_err());
+
+        // Non-object JSON root.
+        assert!(super::Tokenizer::from_bytes(b"[]").is_err());
     }
 }

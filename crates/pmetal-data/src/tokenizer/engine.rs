@@ -105,45 +105,38 @@ impl TokenizerEngine {
     }
 
     pub(super) fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        // Validate UTF-8, JSON syntax, trailing bytes, and nesting depth before
-        // calling `tokenizers-legacy`: tokenizers 0.23.2 panics with `.expect("Helper")`
-        // in `decoders/mod.rs:90` on malformed decoder JSON (not catchable under libFuzzer).
-        serde_json::from_slice::<serde::de::IgnoredAny>(bytes).map_err(error)?;
-        // Also pre-validate any `Precompiled` normalizer because tokenizers 0.23.2
-        // panics with `.expect("Precompiled")` in `normalizers/mod.rs:143`.
-        if bytes
-            .windows(b"Precompiled".len())
-            .any(|w| w == b"Precompiled")
-        {
-            let value: serde_json::Value = serde_json::from_slice(bytes).map_err(error)?;
-            validate_precompiled_normalizers(&value)?;
+        // Validate UTF-8, full JSON syntax, `\uXXXX` escapes, numeric bounds,
+        // trailing bytes, and nesting depth before calling `tokenizers-legacy`:
+        // tokenizers 0.23.2 panics with `.expect("Helper")` in `decoders/mod.rs:90`
+        // when `DecoderHelper::deserialize` fails, and `serde::de::IgnoredAny`
+        // skips UTF-8 / surrogate validation inside ignored string literals.
+        let raw = std::str::from_utf8(bytes).map_err(error)?;
+        let mut value: serde_json::Value = serde_json::from_str(raw).map_err(error)?;
+        if !value.is_object() {
+            return Err(error("tokenizer JSON root must be an object"));
+        }
+        // Also pre-validate any `Precompiled` normalizer (even if JSON-escaped)
+        // because tokenizers 0.23.2 panics with `.expect("Precompiled")` in
+        // `normalizers/mod.rs:143`.
+        if let Some(normalizer) = value.get("normalizer") {
+            validate_precompiled_normalizers(normalizer)?;
         }
         // A single parse for existing files. Only try the new format when
         // the old reader refuses it. Never silently upgrade malformed v1.
         match Legacy::from_bytes(bytes) {
             Ok(t) => Ok(from_snapshot(t)?.into()),
             Err(legacy_error) => {
-                #[derive(serde::Deserialize)]
-                struct Header {
-                    version: Option<String>,
-                }
-                if !matches!(serde_json::from_slice::<Header>(bytes), Ok(h) if h.version.as_deref() == Some("2.0"))
-                {
+                if value.get("version").and_then(serde_json::Value::as_str) != Some("2.0") {
                     return Err(error(legacy_error));
                 }
-                let raw = std::str::from_utf8(bytes).map_err(error)?;
                 // Strip any saved fixed padding/truncation on canonical 2.0
                 // files, matching `from_snapshot` for legacy tokenizers.
                 let mut stripped: Option<String> = None;
-                if raw.contains("\"padding\"") || raw.contains("\"truncation\"") {
-                    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(raw)
-                        && let Some(obj) = value.as_object_mut()
-                    {
-                        let removed_pad = obj.remove("padding").is_some();
-                        let removed_trunc = obj.remove("truncation").is_some();
-                        if removed_pad || removed_trunc {
-                            stripped = Some(serde_json::to_string(&value).map_err(error)?);
-                        }
+                if let Some(obj) = value.as_object_mut() {
+                    let removed_pad = obj.remove("padding").is_some();
+                    let removed_trunc = obj.remove("truncation").is_some();
+                    if removed_pad || removed_trunc {
+                        stripped = Some(serde_json::to_string(&value).map_err(error)?);
                     }
                 }
                 let json = stripped.as_deref().unwrap_or(raw);

@@ -43,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Unified metadata & CLI surfaces**: standardized custom format metadata keys to `pmetal.fmt`, `pmetal.container.formats`, and `pmetal.int4-rans256-g0.table`; regenerated `crates/pmetal-gui/src/lib/specs.generated.ts`, updated `pmetal.pyi` and CLI docs (`infer`, `serve`, `train`), and allowlisted `verify --prove-streamed` as CLI-only.
 
+### Fixed
+
+- **Tokenizer JSON UTF-8 & escape pre-validation (`pmetal-data`)**: validated full UTF-8, `serde_json::Value`, and JSON-escaped `Precompiled` normalizers in `TokenizerEngine::from_bytes` to prevent panics on malformed tokenizer bytes.
+
 ## [0.12.0] - 2026-12-31
 
 ### Migration
