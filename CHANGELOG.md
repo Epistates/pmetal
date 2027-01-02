@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **SwiftPM `PMetalKit` session handle separation (`pmetal-ffi`)**: fixed session-handle lifecycle routing in `PMetalKit.swift` and added Rust, C99 `-Werror`, and SwiftPM `PMetalKitTests` verification coverage.
+- **TUI layout, mouse interaction, and Monitor traces (`pmetal`)**: routed session split ratios through both standard and monitored training forms with divider hit targets; moved Models/Datasets scrollbars inside their tables with reserved column width and persistent thumb-to-selection sync across tables and form lists; protected unfinished inline field edits against click, drag, and wheel focus steal until applied or cancelled; unified Monitor Loss, Learning Rate, and Throughput plots onto a single shared step history with zoom/pin/hover inspection; and reserved dedicated rows and label padding in the 100-column Monitor stats and timing panels.
+- **GUI single-mount inference inspector & toggle hit targets (`pmetal-gui`)**: mounted `ChatParamsPanel` once without duplicate IDs, scoped drawer backdrops cleanly below the sidebar, and expanded toggle checkbox hit targets across WebKit viewports.
 
 ## [0.13.0] - 2027-01-01
 

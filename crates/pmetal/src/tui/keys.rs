@@ -103,7 +103,20 @@ const SERVE: &[Binding] = &[
 ];
 
 const DASHBOARD: &[Binding] = &[
+    bind(
+        "g",
+        "Switch between throughput and gradient diagnostics",
+        Some("plots"),
+    ),
     bind("p", "Pause / resume metric updates", Some("pause")),
+    bind(
+        "Left / Right",
+        "Inspect previous / next sample",
+        Some("inspect"),
+    ),
+    bind("+", "Zoom in", Some("in")),
+    bind("-", "Zoom out", Some("out")),
+    bind("End", "Follow latest sample at full scale", Some("follow")),
     bind("r", "Clear the charts", Some("reset")),
 ];
 
@@ -245,4 +258,30 @@ fn footer_key(keys: &'static str) -> &'static str {
         "Tab / Shift+Tab" => "Tab",
         other => other,
     }
+}
+
+/// Single-key controls exposed in the footer and context menu. Paired
+/// shortcuts have separate hit regions, so both directions work by mouse.
+pub fn pointer_key(label: &str) -> Option<crossterm::event::KeyEvent> {
+    use crossterm::event::{KeyCode as K, KeyEvent, KeyModifiers};
+    let code = match label {
+        "Enter" => K::Enter,
+        "Tab" => K::Tab,
+        "Shift+Tab" => K::BackTab,
+        "Esc" => K::Esc,
+        "End" => K::End,
+        "Left" => K::Left,
+        "Right" => K::Right,
+        "PgUp" => K::PageUp,
+        "PgDn" => K::PageDown,
+        key if key.starts_with("Ctrl+") && key.len() == 6 => {
+            return Some(KeyEvent::new(
+                K::Char(key.as_bytes()[5].to_ascii_lowercase() as char),
+                KeyModifiers::CONTROL,
+            ));
+        }
+        key if key.len() == 1 => K::Char(key.as_bytes()[0] as char),
+        _ => return None,
+    };
+    Some(KeyEvent::from(code))
 }

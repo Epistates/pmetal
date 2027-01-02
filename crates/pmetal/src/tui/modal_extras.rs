@@ -13,7 +13,13 @@ use crate::tui::palette::{PaletteItem, filter_palette_items};
 use crate::tui::tabs::Tab;
 use crate::tui::theme::{Theme, ThemeId, theme};
 
-pub fn publish_list_rows(list_area: Rect, offset: usize, total: usize) {
+pub fn publish_list_rows(
+    list_area: Rect,
+    buf: &mut Buffer,
+    selected: Option<usize>,
+    offset: usize,
+    total: usize,
+) {
     let vh = list_area.height as usize;
     for vis in 0..vh {
         let idx = offset + vis;
@@ -21,7 +27,30 @@ pub fn publish_list_rows(list_area: Rect, offset: usize, total: usize) {
             break;
         }
         let rect = Rect::new(list_area.x, list_area.y + vis as u16, list_area.width, 1);
+        if is_hovered(rect) && selected != Some(idx) {
+            buf.set_style(rect, theme().hover);
+        }
         publish(rect, HitTarget::ModalRow(idx));
+    }
+    if total > vh && !list_area.is_empty() {
+        use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+        let track = Rect::new(list_area.right() - 1, list_area.y, 1, list_area.height);
+        Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .render(
+                track,
+                buf,
+                &mut ScrollbarState::new(total).position(selected.unwrap_or(offset)),
+            );
+        publish(
+            track,
+            HitTarget::Scrollbar {
+                target: crate::tui::mouse::ScrollTarget::ModalList,
+                area: track,
+                max_scroll: total - 1,
+            },
+        );
     }
 }
 
@@ -34,7 +63,7 @@ pub fn render_command_palette(
 ) {
     let t = theme();
     let title = if search.is_empty() {
-        " Command Palette (Ctrl+P) ".to_string()
+        " Command Palette · Ctrl+P ".to_string()
     } else {
         format!(" Command Palette [{search}] ")
     };
@@ -42,6 +71,7 @@ pub fn render_command_palette(
         .title(title)
         .title_style(t.block_title_focused)
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(t.block_focused);
     let inner = block.inner(area);
     block.render(area, buf);
@@ -80,37 +110,32 @@ pub fn render_command_palette(
         list_state.select(Some(sel));
         let rows: Vec<ListItem<'_>> = filtered
             .iter()
-            .enumerate()
-            .map(|(i, item)| {
+            .map(|item| {
                 let tag_style = match item.kind_tag {
                     "PRE" => t.text_warning,
                     "ACT" => t.footer_key,
                     "MDL" => t.text_success,
                     _ => t.text_dim,
                 };
-                let rect = Rect::new(
-                    list_area.x,
-                    list_area.y + i.saturating_sub(list_state.offset()) as u16,
-                    list_area.width,
-                    1,
-                );
                 let line = Line::from(vec![
                     Span::styled(format!(" {} ", item.kind_tag), tag_style),
                     Span::styled(format!("{:<26} ", item.title), t.kv_value),
                     Span::styled(item.detail.clone(), t.text_dim),
                 ]);
-                let mut row = ListItem::new(line);
-                if i != sel && i >= list_state.offset() && is_hovered(rect) {
-                    row = row.style(t.hover);
-                }
-                row
+                ListItem::new(line)
             })
             .collect();
         let list = List::new(rows)
             .highlight_style(t.table_selected)
-            .highlight_symbol(">");
+            .highlight_symbol("▸");
         StatefulWidget::render(list, list_area, buf, list_state);
-        publish_list_rows(list_area, list_state.offset(), filtered.len());
+        publish_list_rows(
+            list_area,
+            buf,
+            list_state.selected(),
+            list_state.offset(),
+            filtered.len(),
+        );
     }
 
     Paragraph::new(Line::from(Span::styled(
@@ -131,6 +156,7 @@ pub fn render_theme_picker(
         .title(" Themes (live preview) ")
         .title_style(t.block_title_focused)
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(t.block_focused);
     let inner = block.inner(area);
     block.render(area, buf);
@@ -144,37 +170,32 @@ pub fn render_theme_picker(
 
     let items: Vec<ListItem<'_>> = ThemeId::ALL
         .iter()
-        .enumerate()
-        .map(|(i, &id)| {
+        .map(|&id| {
             let polarity = if id.is_light() { "light" } else { "dark " };
             let mark = if id == selected { "●" } else { " " };
             let preview_t = Theme::for_id(id, t.depth);
-            let mut item = ListItem::new(Line::from(vec![
+            ListItem::new(Line::from(vec![
                 Span::styled(format!(" {mark} "), t.footer_key),
                 Span::styled(format!("{:<18}", id.name()), t.kv_value),
                 Span::styled(format!(" {polarity} "), t.text_muted),
                 Span::styled("██", ratatui::style::Style::new().fg(preview_t.charts[0])),
                 Span::styled("██", ratatui::style::Style::new().fg(preview_t.charts[1])),
                 Span::styled("██", ratatui::style::Style::new().fg(preview_t.charts[3])),
-            ]));
-            let rect = Rect::new(
-                list_area.x,
-                list_area.y + i.saturating_sub(list_state.offset()) as u16,
-                list_area.width,
-                1,
-            );
-            if id != selected && i >= list_state.offset() && is_hovered(rect) {
-                item = item.style(t.hover);
-            }
-            item
+            ]))
         })
         .collect();
 
     let list = List::new(items)
         .highlight_style(t.table_selected)
-        .highlight_symbol(">");
+        .highlight_symbol("▸");
     StatefulWidget::render(list, list_area, buf, list_state);
-    publish_list_rows(list_area, list_state.offset(), ThemeId::ALL.len());
+    publish_list_rows(
+        list_area,
+        buf,
+        list_state.selected(),
+        list_state.offset(),
+        ThemeId::ALL.len(),
+    );
 
     Paragraph::new(vec![
         Line::from(vec![
@@ -211,6 +232,7 @@ pub fn render_recipe_picker(
         .title(format!(" {tab} Recipes "))
         .title_style(t.block_title_focused)
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(t.block_focused);
     let inner = block.inner(area);
     block.render(area, buf);
@@ -246,9 +268,15 @@ pub fn render_recipe_picker(
         .collect();
     let list = List::new(items)
         .highlight_style(t.table_selected)
-        .highlight_symbol(">");
+        .highlight_symbol("▸");
     StatefulWidget::render(list, list_area, buf, list_state);
-    publish_list_rows(list_area, list_state.offset(), recipes.len());
+    publish_list_rows(
+        list_area,
+        buf,
+        list_state.selected(),
+        list_state.offset(),
+        recipes.len(),
+    );
 
     let current = &recipes[sel];
     Paragraph::new(vec![

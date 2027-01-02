@@ -17,10 +17,11 @@ use ratatui::widgets::{
 use crate::tui::modal_extras::{
     publish_list_rows, render_command_palette, render_recipe_picker, render_theme_picker,
 };
-use crate::tui::mouse::{HitTarget, ModalBtn, publish};
+use crate::tui::mouse::{HitTarget, ModalBtn, PaneId, publish};
 use crate::tui::palette::{PaletteItem, PaletteTarget, filter_palette_items};
 use crate::tui::tabs::Tab;
 use crate::tui::theme::{ThemeId, theme};
+use crate::tui::widgets::report::Report;
 
 /// Actions that a modal can produce when dismissed.
 #[derive(Debug, Clone)]
@@ -52,6 +53,7 @@ pub enum Modal {
         title: String,
         lines: Vec<String>,
         selected: bool, // true = Yes, false = No
+        report: Report,
     },
     /// Text input dialog.
     TextInput {
@@ -77,9 +79,17 @@ pub enum Modal {
         searching: bool,
     },
     /// Error display.
-    Error { title: String, message: String },
+    Error {
+        title: String,
+        message: String,
+        report: Report,
+    },
     /// Informational report display.
-    Info { title: String, message: String },
+    Info {
+        title: String,
+        message: String,
+        report: Report,
+    },
     /// Progress indicator for ongoing operations.
     Progress {
         title: String,
@@ -144,6 +154,7 @@ impl Modal {
     /// A yes/no question whose Enter means yes.
     pub fn confirm(title: impl Into<String>, lines: Vec<String>) -> Self {
         Modal::Confirm {
+            report: Report::default(),
             title: title.into(),
             lines,
             selected: true,
@@ -153,6 +164,7 @@ impl Modal {
     /// A yes/no question whose Enter means no: for what stops work.
     pub fn confirm_no(title: impl Into<String>, lines: Vec<String>) -> Self {
         Modal::Confirm {
+            report: Report::default(),
             title: title.into(),
             lines,
             selected: false,
@@ -345,6 +357,7 @@ impl Modal {
 
     pub fn error(title: impl Into<String>, message: impl Into<String>) -> Self {
         Modal::Error {
+            report: Report::default(),
             title: title.into(),
             message: message.into(),
         }
@@ -352,6 +365,7 @@ impl Modal {
 
     pub fn info(title: impl Into<String>, message: impl Into<String>) -> Self {
         Modal::Info {
+            report: Report::default(),
             title: title.into(),
             message: message.into(),
         }
@@ -376,10 +390,33 @@ impl Modal {
         }
     }
 
+    pub fn report(&self) -> Option<&Report> {
+        match self {
+            Self::Confirm { report, .. }
+            | Self::Error { report, .. }
+            | Self::Info { report, .. } => Some(report),
+            _ => None,
+        }
+    }
     // --- Event Handling ---
 
     /// Handle a key event. Returns `Some(action)` if the modal should be dismissed.
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<ModalAction> {
+        if let Some(report) = self.report() {
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => report.scroll(-1),
+                KeyCode::Down | KeyCode::Char('j') => report.scroll(1),
+                KeyCode::PageDown => report.scroll(8),
+                KeyCode::PageUp => report.scroll(-8),
+                KeyCode::Home => report.reset(),
+                KeyCode::End => report.set(usize::MAX),
+                _ => return self.handle_dialog_key(key),
+            }
+            return None;
+        }
+        self.handle_dialog_key(key)
+    }
+    fn handle_dialog_key(&mut self, key: KeyEvent) -> Option<ModalAction> {
         match self {
             Modal::Confirm { selected, .. } => match key.code {
                 KeyCode::Left | KeyCode::Char('h') => {
@@ -842,7 +879,16 @@ impl Modal {
         let t = theme();
         buf.set_style(area, t.modal_backdrop);
         publish(area, HitTarget::ModalBackdrop);
-        let popup_area = centered_rect(area, self.width_pct(), self.height_pct());
+        let mut popup_area = centered_rect(area, self.width_pct(), self.height_pct());
+        let min_height = if matches!(self, Modal::Confirm { .. }) {
+            10
+        } else {
+            7
+        };
+        if popup_area.height < min_height {
+            popup_area.height = min_height.min(area.height);
+            popup_area.y = area.y + (area.height - popup_area.height) / 2;
+        }
 
         Clear.render(popup_area, buf);
         publish(
@@ -855,7 +901,8 @@ impl Modal {
                 title,
                 lines,
                 selected,
-            } => render_confirm(popup_area, buf, title, lines, *selected),
+                report,
+            } => render_confirm(popup_area, buf, title, lines, *selected, report),
             Modal::TextInput {
                 title,
                 prompt,
@@ -874,12 +921,16 @@ impl Modal {
                 search,
                 searching,
             } => render_dataset_picker(popup_area, buf, datasets, list_state, search, *searching),
-            Modal::Error { title, message } => {
-                render_message_modal(popup_area, buf, title, message, t.text_error)
-            }
-            Modal::Info { title, message } => {
-                render_message_modal(popup_area, buf, title, message, t.block_focused)
-            }
+            Modal::Error {
+                title,
+                message,
+                report,
+            } => render_message_modal(popup_area, buf, title, message, report, t.text_error),
+            Modal::Info {
+                title,
+                message,
+                report,
+            } => render_message_modal(popup_area, buf, title, message, report, t.block_focused),
             Modal::Progress {
                 title,
                 message,
@@ -906,14 +957,65 @@ impl Modal {
                 list_state,
             } => render_recipe_picker(popup_area, buf, *tab, recipes, list_state),
         }
+        if popup_area.width >= 8 && popup_area.height >= 3 {
+            let close = Rect::new(popup_area.right() - 5, popup_area.y, 3, 1);
+            Line::styled(
+                " × ",
+                if crate::tui::mouse::is_hovered(close) {
+                    t.hover
+                } else {
+                    t.chip
+                },
+            )
+            .render(close, buf);
+            publish(close, HitTarget::ModalButton(ModalBtn::Close));
+            use crate::tui::widgets::controls::strip;
+            let key = |label| {
+                HitTarget::ModalKey(crate::tui::keys::pointer_key(label).expect("dialog shortcut"))
+            };
+            let actions: &[(&str, HitTarget)] = match self {
+                Modal::TextInput { .. } => {
+                    &[("Enter Apply", key("Enter")), ("Esc Cancel", key("Esc"))]
+                }
+                Modal::ModelPicker {
+                    searching: false, ..
+                }
+                | Modal::DatasetPicker {
+                    searching: false, ..
+                } => &[
+                    ("Enter Select", key("Enter")),
+                    ("/ Filter", key("/")),
+                    ("Esc Cancel", key("Esc")),
+                ],
+                Modal::HfSearch { .. } => {
+                    &[("Enter Download", key("Enter")), ("Esc Cancel", key("Esc"))]
+                }
+                Modal::CommandPalette { .. }
+                | Modal::ThemePicker { .. }
+                | Modal::RecipePicker { .. }
+                | Modal::ModelPicker { .. }
+                | Modal::DatasetPicker { .. } => {
+                    &[("Enter Select", key("Enter")), ("Esc Back", key("Esc"))]
+                }
+                _ => &[],
+            };
+            if !actions.is_empty() {
+                let bottom = Rect::new(
+                    popup_area.x + 1,
+                    popup_area.bottom() - 2,
+                    popup_area.width - 2,
+                    1,
+                );
+                Clear.render(bottom, buf);
+                strip(bottom, buf, actions);
+            }
+        }
     }
 
     fn width_pct(&self) -> u16 {
         match self {
-            Modal::Confirm { .. }
-            | Modal::Error { .. }
-            | Modal::Info { .. }
-            | Modal::Progress { .. } => 50,
+            Modal::Confirm { .. } => 78,
+            Modal::Error { .. } | Modal::Info { .. } | Modal::Progress { .. } => 50,
             Modal::TextInput { .. } => 60,
             Modal::ModelPicker { .. }
             | Modal::DatasetPicker { .. }
@@ -927,7 +1029,8 @@ impl Modal {
 
     fn height_pct(&self) -> u16 {
         match self {
-            Modal::Confirm { .. } => 30,
+            Modal::Confirm { lines, .. } if lines.len() > 3 => 70,
+            Modal::Confirm { .. } => 40,
             Modal::TextInput { .. } => 20,
             Modal::Error { .. } | Modal::Info { .. } | Modal::Progress { .. } => 25,
             Modal::ModelPicker { .. }
@@ -943,11 +1046,19 @@ impl Modal {
 
 // --- Render helpers ---
 
-fn render_confirm(area: Rect, buf: &mut Buffer, title: &str, lines: &[String], selected: bool) {
+fn render_confirm(
+    area: Rect,
+    buf: &mut Buffer,
+    title: &str,
+    lines: &[String],
+    selected: bool,
+    report: &Report,
+) {
     let block = Block::default()
         .title(format!(" {title} "))
         .title_style(theme().block_title_focused)
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme().block_focused);
     let inner = block.inner(area);
     block.render(area, buf);
@@ -964,9 +1075,7 @@ fn render_confirm(area: Rect, buf: &mut Buffer, title: &str, lines: &[String], s
         .iter()
         .map(|l| Line::from(Span::styled(l.as_str(), theme().text)))
         .collect();
-    Paragraph::new(msg_lines)
-        .wrap(Wrap { trim: false })
-        .render(content_area, buf);
+    report.draw(msg_lines, content_area, buf, PaneId::ModalBody);
 
     // Buttons
     let yes_style = if selected {
@@ -1000,6 +1109,7 @@ fn render_text_input(
         .title(format!(" {title} "))
         .title_style(theme().block_title_focused)
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme().block_focused);
     let inner = block.inner(area);
     block.render(area, buf);
@@ -1015,25 +1125,11 @@ fn render_text_input(
 
     let input_block = Block::default()
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme().block_focused);
-    let shown;
-    let display = if value.is_empty() {
-        "▏"
-    } else {
-        // The end of a long entry is where typing is.
-        let mut with_cursor = value.to_string();
-        with_cursor.insert(cursor.min(value.len()), '▏');
-        let width = input_area.width.saturating_sub(2) as usize;
-        let chars: Vec<char> = with_cursor.chars().collect();
-        let skip = chars.len().saturating_sub(width);
-        shown = chars[skip..].iter().collect::<String>();
-        shown.as_str()
-    };
-    let style = theme().text_bright;
-    Paragraph::new(display)
-        .style(style)
-        .block(input_block)
-        .render(input_area, buf);
+    let entry = input_block.inner(input_area);
+    input_block.render(input_area, buf);
+    crate::tui::widgets::controls::editor(entry, buf, value, cursor);
 
     Line::from(Span::styled(
         "Enter to confirm, Esc to cancel",
@@ -1059,6 +1155,7 @@ fn render_model_picker(
         .title(title)
         .title_style(theme().block_title_focused)
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme().block_focused);
 
     let filtered = filtered_models(models, search);
@@ -1114,7 +1211,13 @@ fn render_model_picker(
         table_area.width,
         table_area.height.saturating_sub(1),
     );
-    publish_list_rows(body_area, table_state.offset(), filtered.len());
+    publish_list_rows(
+        body_area,
+        buf,
+        table_state.selected(),
+        table_state.offset(),
+        filtered.len(),
+    );
     Paragraph::new(Line::from(Span::styled(
         " /: filter  j/k: move  Enter: select  Esc: cancel",
         theme().text_muted,
@@ -1153,6 +1256,7 @@ fn render_dataset_picker(
         .title(title)
         .title_style(theme().block_title_focused)
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme().block_focused);
 
     let filtered = filtered_datasets(datasets, search);
@@ -1189,7 +1293,13 @@ fn render_dataset_picker(
     let list = List::new(items).highlight_style(theme().table_selected);
 
     StatefulWidget::render(list, list_area, buf, list_state);
-    publish_list_rows(list_area, list_state.offset(), filtered.len());
+    publish_list_rows(
+        list_area,
+        buf,
+        list_state.selected(),
+        list_state.offset(),
+        filtered.len(),
+    );
     Paragraph::new(Line::from(Span::styled(
         " /: filter  j/k: move  Enter: select  Esc: cancel",
         theme().text_muted,
@@ -1202,12 +1312,14 @@ fn render_message_modal(
     buf: &mut Buffer,
     title: &str,
     message: &str,
+    report: &Report,
     border_style: ratatui::style::Style,
 ) {
     let block = Block::default()
         .title(format!(" {title} "))
         .title_style(border_style)
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(border_style);
     let inner = block.inner(area);
     block.render(area, buf);
@@ -1219,10 +1331,15 @@ fn render_message_modal(
     ])
     .areas(inner);
 
-    Paragraph::new(message)
-        .style(theme().text)
-        .wrap(Wrap { trim: false })
-        .render(msg_area, buf);
+    report.draw(
+        message
+            .lines()
+            .map(|line| Line::styled(line, theme().text))
+            .collect(),
+        msg_area,
+        buf,
+        PaneId::ModalBody,
+    );
 
     Line::from(Span::styled(
         "Press Enter or Esc to close",
@@ -1237,6 +1354,7 @@ fn render_progress(area: Rect, buf: &mut Buffer, title: &str, message: &str, pro
         .title(format!(" {title} "))
         .title_style(theme().block_title_focused)
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme().block_focused);
     let inner = block.inner(area);
     block.render(area, buf);
@@ -1283,6 +1401,7 @@ fn render_hf_search(
         .title(" HuggingFace Hub Search ")
         .title_style(theme().block_title_focused)
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme().block_focused);
 
     if entries.is_empty() {
@@ -1354,7 +1473,13 @@ fn render_hf_search(
         table_area.width,
         table_area.height.saturating_sub(1),
     );
-    publish_list_rows(body_area, table_state.offset(), entries.len());
+    publish_list_rows(
+        body_area,
+        buf,
+        table_state.selected(),
+        table_state.offset(),
+        entries.len(),
+    );
 
     Line::from(vec![
         Span::styled("j/k", theme().footer_key),
@@ -1388,6 +1513,7 @@ fn render_help(area: Rect, buf: &mut Buffer, tab: Tab, scroll: &mut usize) {
         .title(format!(" Help — {tab} "))
         .title_style(theme().block_title_focused)
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(theme().block_focused);
     let inner = block.inner(area);
     block.render(area, buf);
@@ -1403,24 +1529,19 @@ fn render_help(area: Rect, buf: &mut Buffer, tab: Tab, scroll: &mut usize) {
             Span::styled(b.help, theme().text),
         ])
     };
+    let own = crate::tui::keys::tab_bindings(tab);
+    lines.push(section(format!(" {tab} actions")));
+    lines.extend(own.iter().map(row));
+    lines.push(Line::from(""));
     lines.push(section(" Global".to_string()));
     lines.extend(
         crate::tui::keys::GLOBAL
             .iter()
-            .filter(|b| !(tab == Tab::Inference && matches!(b.keys, "q" | "Ctrl+P")))
+            .filter(|b| {
+                !(tab == Tab::Inference && matches!(b.keys, "q" | "Ctrl+P" | "T" | "[ / ]"))
+            })
             .map(row),
     );
-    lines.push(Line::from(""));
-    lines.push(section(format!(" {tab} tab")));
-    let own = crate::tui::keys::tab_bindings(tab);
-    if own.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  (no tab-specific bindings)",
-            theme().text_muted,
-        )));
-    } else {
-        lines.extend(own.iter().map(row));
-    }
     if tab.is_form() {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -1442,10 +1563,36 @@ fn render_help(area: Rect, buf: &mut Buffer, tab: Tab, scroll: &mut usize) {
         .collect();
     Paragraph::new(visible).render(body_area, buf);
 
+    for (i, binding) in own.iter().enumerate() {
+        let Some(y) = (i + 1).checked_sub(*scroll) else {
+            continue;
+        };
+        if y >= body_area.height as usize {
+            continue;
+        }
+        let rect = Rect::new(body_area.x, body_area.y + y as u16, body_area.width, 1);
+        if let Some(key) = crate::tui::keys::pointer_key(binding.keys) {
+            if crate::tui::mouse::is_hovered(rect) {
+                buf.set_style(rect, theme().hover);
+            }
+            publish(rect, HitTarget::ModalKey(key));
+        } else if let Some((left, right)) = binding.keys.split_once(" / ") {
+            for (x, key) in [(2, left), (5 + left.len() as u16, right)] {
+                if let Some(event) = crate::tui::keys::pointer_key(key) {
+                    let hit = Rect::new(rect.x + x, rect.y, key.len() as u16, 1);
+                    if crate::tui::mouse::is_hovered(hit) {
+                        buf.set_style(hit, theme().hover);
+                    }
+                    publish(hit, HitTarget::ModalKey(event));
+                }
+            }
+        }
+    }
+    publish(footer_area, HitTarget::ModalButton(ModalBtn::Close));
     let hint = if max_scroll > 0 {
-        " ? or Esc to close   j/k to scroll"
+        " Click an action · j/k scroll · Esc close"
     } else {
-        " ? or Esc to close"
+        " Click an action · Esc close"
     };
     Paragraph::new(Line::from(Span::styled(hint, theme().text_muted))).render(footer_area, buf);
 }

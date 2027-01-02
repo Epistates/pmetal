@@ -33,6 +33,7 @@ pub enum PaneId {
     ChatInput,
     ClusterStatus,
     ClusterPreview,
+    PluginsConfig,
     PluginsList,
     PluginsDetail,
     ModalBody,
@@ -51,6 +52,9 @@ pub enum DividerId {
 /// Scrollbar drag targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScrollTarget {
+    ModalList,
+    Report(PaneId),
+    Log(PaneId),
     ModelsTable,
     DatasetsTable,
     JobsTable,
@@ -75,23 +79,13 @@ pub enum ModalBtn {
     Close,
 }
 
-/// Footer hint actions that can be clicked with the mouse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FooterAction {
-    Help,
-    Palette,
-    Theme,
-    Start,
-    Stop,
-    Rescan,
-    Filter,
-    Clear,
-    Quit,
-}
-
 /// Every clickable / hoverable / draggable target published by a frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitTarget {
+    Trace(Rect),
+    FollowLog(PaneId),
+    Key(crossterm::event::KeyEvent),
+    ModalKey(crossterm::event::KeyEvent),
     Category(TabCategory),
     Tab(Tab),
     PaletteButton,
@@ -115,15 +109,20 @@ pub enum HitTarget {
     ModalRow(usize),
     ModalButton(ModalBtn),
     ModalBackdrop,
-    FooterHint(FooterAction),
+    Help,
     ChatSetting(usize),
     ChatInput,
+    Caret(usize),
     ChatMessage(usize),
 }
 
 /// Active pointer drag operation.
 #[derive(Debug, Clone)]
 pub enum DragState {
+    Trace {
+        area: Rect,
+        range: std::ops::Range<usize>,
+    },
     Divider {
         id: DividerId,
         vertical: bool,
@@ -441,6 +440,13 @@ fn encode_base64(input: &[u8]) -> String {
         });
     }
     out
+}
+
+pub fn hover_column(rect: Rect) -> Option<u16> {
+    FRAME_HITS.with(|slot| {
+        let (x, y) = slot.borrow().as_ref()?.hovered?;
+        rect_contains(rect, x, y).then_some(x)
+    })
 }
 
 #[cfg(test)]

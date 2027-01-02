@@ -14,7 +14,7 @@ use pmetal_data::rows::RowReader;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Paragraph, Row, ScrollbarState, TableState, Widget, Wrap};
+use ratatui::widgets::{Cell, Paragraph, Row, ScrollbarState, TableState, Widget};
 
 use crate::tui::mouse::{DividerId, HitTarget, PaneId, ScrollTarget, TableTarget, publish};
 use crate::tui::tabs::custom_dirs::CustomDirs;
@@ -353,6 +353,7 @@ impl DatasetPeek {
 
 /// Datasets tab state.
 pub struct DatasetsTab {
+    pub detail: crate::tui::widgets::report::Report,
     pub datasets: Vec<DatasetEntry>,
     pub table_state: TableState,
     pub scrollbar_state: ScrollbarState,
@@ -370,6 +371,7 @@ pub struct DatasetsTab {
 impl DatasetsTab {
     pub fn new() -> Self {
         Self {
+            detail: Default::default(),
             datasets: Vec::new(),
             table_state: TableState::default(),
             scrollbar_state: ScrollbarState::default(),
@@ -413,6 +415,7 @@ impl DatasetsTab {
 
     /// A scan finished. The selection stays on the same file if it is still there.
     pub fn set_datasets(&mut self, datasets: Vec<DatasetEntry>) {
+        self.detail.reset();
         let selected = self.selected_dataset().map(|d| d.path.clone());
         self.datasets = datasets;
         self.loading = false;
@@ -433,6 +436,7 @@ impl DatasetsTab {
     }
 
     pub fn next_row(&mut self) {
+        self.detail.reset();
         table_next(
             &mut self.table_state,
             &mut self.scrollbar_state,
@@ -441,6 +445,7 @@ impl DatasetsTab {
     }
 
     pub fn prev_row(&mut self) {
+        self.detail.reset();
         table_prev(
             &mut self.table_state,
             &mut self.scrollbar_state,
@@ -455,6 +460,7 @@ impl DatasetsTab {
     }
 
     pub fn select_row(&mut self, row: usize) {
+        self.detail.reset();
         if row < self.datasets.len() {
             table_select(
                 &mut self.table_state,
@@ -466,10 +472,7 @@ impl DatasetsTab {
     }
 
     pub fn scroll_to_offset(&mut self, offset: usize) {
-        if !self.datasets.is_empty() {
-            let max = self.datasets.len().saturating_sub(1);
-            *self.table_state.offset_mut() = offset.min(max);
-        }
+        self.select_row(offset);
     }
 
     pub fn open_op(&mut self, op: DatasetOp) -> bool {
@@ -598,6 +601,27 @@ impl DatasetsTab {
     fn render_detail(&self, area: Rect, buf: &mut Buffer) {
         publish(area, HitTarget::Pane(PaneId::DatasetsDetail));
         let inner = render_panel(" Preview ", area, buf);
+        use crate::tui::widgets::controls::{key, strip};
+        let [actions, inner] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
+        if self.selected_dataset().is_some() {
+            strip(
+                actions,
+                buf,
+                &[
+                    ("Validate", key("V")),
+                    ("Profile", key("I")),
+                    ("Preview", key("p")),
+                    ("Split", key("s")),
+                ],
+            );
+        } else {
+            strip(
+                actions,
+                buf,
+                &[("Add directory", key("a")), ("Rescan", key("R"))],
+            );
+        }
 
         let Some(ds) = self.selected_dataset() else {
             Paragraph::new("Select a dataset to preview")
@@ -650,18 +674,7 @@ impl DatasetsTab {
                 lines.push(Line::from(Span::styled(line.to_string(), theme().text_dim)));
             }
         }
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled("Ops: ", theme().kv_key),
-            Span::styled(
-                "p preview  f filter  s split  t template  F formats  c convert",
-                theme().footer_key,
-            ),
-        ]));
-
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .render(inner, buf);
+        self.detail.draw(lines, inner, buf, PaneId::DatasetsDetail);
     }
 }
 

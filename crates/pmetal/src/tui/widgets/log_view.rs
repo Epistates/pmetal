@@ -101,6 +101,7 @@ impl LogView {
             .title(title)
             .title_style(t.block_title)
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(t.block);
         let inner = block.inner(area);
         block.render(area, buf);
@@ -119,6 +120,51 @@ impl LogView {
             })
             .collect();
         Paragraph::new(lines).render(inner, buf);
+        let (offset, max) = self.buf.scroll_state(inner.height as usize);
+        if max > 0 {
+            use ratatui::widgets::{
+                Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget,
+            };
+            let track = Rect::new(area.right() - 1, inner.y, 1, inner.height);
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .render(
+                    track,
+                    buf,
+                    &mut ScrollbarState::new(max + 1).position(offset),
+                );
+            publish(
+                track,
+                HitTarget::Scrollbar {
+                    target: crate::tui::mouse::ScrollTarget::Log(pane),
+                    area: track,
+                    max_scroll: max,
+                },
+            );
+            let button = Rect::new(
+                area.right() - 10.min(area.width),
+                area.y,
+                9.min(area.width),
+                1,
+            );
+            if area.width >= 24 {
+                Line::styled(
+                    if offset == max {
+                        " ● Tail  "
+                    } else {
+                        " ↓ Follow"
+                    },
+                    if crate::tui::mouse::is_hovered(button) {
+                        t.hover
+                    } else {
+                        t.chip
+                    },
+                )
+                .render(button, buf);
+                publish(button, HitTarget::FollowLog(pane));
+            }
+        }
     }
 
     /// The `height` rows to show, each line wrapped to `width` columns, with

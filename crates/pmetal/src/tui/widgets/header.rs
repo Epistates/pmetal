@@ -92,7 +92,7 @@ impl Widget for Header {
             // Right-aligned utility controls.
             let mut right_edge = row0.right();
 
-            let theme_label = " T Theme ";
+            let theme_label = if row0.width < 85 { " T " } else { " T Theme " };
             let theme_w = theme_label.chars().count() as u16;
             if right_edge.saturating_sub(theme_w) > row0.x + LOGO_WIDTH {
                 let rect = Rect::new(right_edge - theme_w, row0.y, theme_w, 1);
@@ -106,7 +106,11 @@ impl Widget for Header {
                 right_edge = rect.x.saturating_sub(1);
             }
 
-            let pal_label = " ^P Palette ";
+            let pal_label = if row0.width < 85 {
+                " ^P "
+            } else {
+                " ^P Palette "
+            };
             let pal_w = pal_label.chars().count() as u16;
             if right_edge.saturating_sub(pal_w) > row0.x + LOGO_WIDTH {
                 let rect = Rect::new(right_edge - pal_w, row0.y, pal_w, 1);
@@ -120,7 +124,7 @@ impl Widget for Header {
                 right_edge = rect.x.saturating_sub(1);
             }
 
-            if self.active_jobs > 0 {
+            if self.active_jobs > 0 && row0.width >= 97 {
                 let badge = format!(" ● {} running ", self.active_jobs);
                 let bw = badge.chars().count() as u16;
                 if right_edge.saturating_sub(bw) > row0.x + LOGO_WIDTH {
@@ -139,7 +143,11 @@ impl Widget for Header {
             // Category pills between logo and right-side buttons.
             let mut x = row0.x + LOGO_WIDTH;
             for &cat in TabCategory::ALL {
-                let label = format!(" {} ", cat.label());
+                let label = if row0.width < 70 {
+                    format!(" {:.3} ", cat.label())
+                } else {
+                    format!(" {} ", cat.label())
+                };
                 let w = label.chars().count() as u16;
                 if x + w > right_edge {
                     break;
@@ -170,7 +178,13 @@ impl Widget for Header {
         let slots = tab_slots(bar_w, &cat_tabs, self.active_tab);
         for &(tab, from, to) in &slots {
             let unavailable = !tab.is_available();
-            let icon = if unavailable { "×" } else { tab.icon() };
+            let icon = if unavailable {
+                "×"
+            } else if tab == self.active_tab {
+                "▸"
+            } else {
+                " "
+            };
             let label = format!(" {icon} {tab} ");
             let width = to - from;
             let rect = Rect::new(bar_x + from, row1.y, width, 1);
@@ -189,10 +203,15 @@ impl Widget for Header {
         }
         if let (Some(&(first, from, _)), Some(&(last, _, to))) = (slots.first(), slots.last()) {
             if cat_tabs.first() != Some(&first) && from > 0 {
+                publish(Rect::new(bar_x, row1.y, 1, 1), HitTarget::Tab(first.prev()));
                 Line::from(Span::styled("‹", t.footer_key))
                     .render(Rect::new(bar_x, row1.y, 1, 1), buf);
             }
             if cat_tabs.last() != Some(&last) && to < bar_w {
+                publish(
+                    Rect::new(bar_x + bar_w - 1, row1.y, 1, 1),
+                    HitTarget::Tab(last.next()),
+                );
                 Line::from(Span::styled("›", t.footer_key)).render(
                     Rect::new(bar_x + bar_w.saturating_sub(1), row1.y, 1, 1),
                     buf,

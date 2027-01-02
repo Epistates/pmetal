@@ -7,8 +7,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use super::{App, Pending};
 use crate::tui::modal::{Modal, ModalAction};
 use crate::tui::mouse::{
-    DragState, FooterAction, HitTarget, ModalBtn, PaneId, ScrollTarget, TableTarget,
-    copy_clipboard, scroll_offset_from_pointer,
+    DragState, HitTarget, ModalBtn, PaneId, ScrollTarget, TableTarget, copy_clipboard,
+    scroll_offset_from_pointer,
 };
 use crate::tui::palette::build_palette_items;
 use crate::tui::tabs::{DatasetOp, InferenceFocus, JobSelection, Tab};
@@ -38,6 +38,22 @@ impl App {
         }
     }
 
+    /// Whether a form field (on a form tab or Datasets operation form) has an
+    /// unfinished inline edit open.
+    pub(crate) fn has_active_field_edit(&self) -> bool {
+        match self.active_tab {
+            Tab::Datasets => self
+                .datasets
+                .op_form
+                .as_ref()
+                .is_some_and(|(_, form)| form.is_editing()),
+            tab => self
+                .forms
+                .get(tab)
+                .is_some_and(|form| form.panel().form.is_editing()),
+        }
+    }
+
     /// Move to another tab, cancelling any half-open edit cleanly.
     pub(crate) fn switch_tab(&mut self, tab: Tab) {
         if tab == self.active_tab {
@@ -46,6 +62,12 @@ impl App {
         if let Some(form) = self.forms.get_mut(self.active_tab) {
             form.panel_mut().form.cancel_edit();
         }
+        if self.active_tab == Tab::Datasets
+            && let Some((_, form)) = self.datasets.op_form.as_mut()
+        {
+            form.cancel_edit();
+        }
+        self.hits.end_drag();
         self.models.searching = false;
         self.active_tab = tab;
     }
@@ -198,6 +220,13 @@ impl App {
 
     pub(crate) fn interrupt(&mut self) {
         let tab = self.active_tab;
+        if tab == Tab::Datasets
+            && let Some((_, form)) = self.datasets.op_form.as_mut()
+            && form.is_editing()
+        {
+            form.cancel_edit();
+            return;
+        }
         if let Some(form) = self.forms.get_mut(tab) {
             if form.panel().form.is_editing() {
                 form.panel_mut().form.cancel_edit();
@@ -235,6 +264,12 @@ impl App {
 
     fn dashboard_key(&mut self, key: KeyEvent) {
         match key.code {
+            KeyCode::Left => self.dashboard.move_cursor(-1),
+            KeyCode::Right => self.dashboard.move_cursor(1),
+            KeyCode::End | KeyCode::Esc => self.dashboard.live(),
+            KeyCode::Char('+' | '=') => self.dashboard.zoom(false),
+            KeyCode::Char('-') => self.dashboard.zoom(true),
+            KeyCode::Char('g') => self.dashboard.diagnostics = !self.dashboard.diagnostics,
             KeyCode::Char('p') => self.dashboard.toggle_pause(),
             KeyCode::Char('r') => self.dashboard.reset(),
             _ => {}
@@ -840,6 +875,26 @@ impl App {
             return;
         }
         match mouse.kind {
+            MouseEventKind::Down(MouseButton::Right) => {
+                self.hits.end_drag();
+                if self.modal_stack.is_empty() {
+                    if self.captures_text() && self.active_tab != Tab::Inference {
+                        return;
+                    }
+                    self.modal_stack.push(Modal::help(self.active_tab));
+                } else {
+                    self.handle_key(KeyEvent::from(KeyCode::Esc));
+                }
+            }
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+                if self.modal_stack.is_empty() && mouse.row < 2 =>
+            {
+                self.handle_mouse_wheel(
+                    mouse.column,
+                    mouse.row,
+                    mouse.kind == MouseEventKind::ScrollRight,
+                );
+            }
             MouseEventKind::Moved => self.hits.set_hover(mouse.column, mouse.row),
             MouseEventKind::Up(MouseButton::Left) => self.hits.end_drag(),
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -855,10 +910,26 @@ impl App {
     }
 
     fn handle_mouse_drag(&mut self, col: u16, row: u16) {
+        if !self.modal_stack.is_empty()
+            && !matches!(
+                self.hits.active_drag,
+                Some(DragState::Scrollbar {
+                    target: ScrollTarget::Report(PaneId::ModalBody) | ScrollTarget::ModalList,
+                    ..
+                })
+            )
+        {
+            self.hits.end_drag();
+            return;
+        }
         let Some(drag) = self.hits.active_drag.clone() else {
             return;
         };
         match drag {
+            DragState::Trace { area, range } => {
+                let i = crate::tui::widgets::trace::sample_at(area, col, range.len());
+                self.dashboard.pin(range.start + i);
+            }
             DragState::Divider {
                 id,
                 vertical,
@@ -873,15 +944,55 @@ impl App {
                 ..
             } => {
                 let offset = scroll_offset_from_pointer(area, row, max_scroll);
-                self.apply_scrollbar_offset(target, offset);
+                self.apply_scrollbar_offset(target, offset, max_scroll);
             }
         }
     }
 
-    fn apply_scrollbar_offset(&mut self, target: ScrollTarget, offset: usize) {
+    fn report_for(&self, id: PaneId) -> Option<&crate::tui::widgets::report::Report> {
+        Some(match id {
+            PaneId::ModalBody => self.modal_stack.last()?.report()?,
+            PaneId::ModelsDetail => &self.models.detail,
+            PaneId::DatasetsDetail => &self.datasets.detail,
+            PaneId::ClusterStatus => &self.cluster.status,
+            PaneId::ClusterPreview => &self.cluster.report,
+            PaneId::PluginsList => &self.plugins.list,
+            PaneId::PluginsConfig => &self.plugins.configs,
+            PaneId::PluginsDetail => &self.plugins.report,
+            _ => return None,
+        })
+    }
+
+    fn log_offset(&mut self, pane: PaneId, back: usize) {
+        if pane == PaneId::JobsDetail {
+            self.jobs.follow_log();
+            self.jobs.scroll_log_up(back);
+        } else if let Some(form) = self.forms.get_mut(self.active_tab) {
+            let log = &mut form.panel_mut().log;
+            log.follow();
+            log.scroll_up(back);
+        }
+    }
+
+    fn apply_scrollbar_offset(&mut self, target: ScrollTarget, offset: usize, max: usize) {
         match target {
+            ScrollTarget::ModalList => {
+                if let Some(dialog) = self.modal_stack.last_mut() {
+                    dialog.handle_mouse_row(offset, false);
+                }
+            }
+            ScrollTarget::Log(pane) => self.log_offset(pane, max.saturating_sub(offset)),
+            ScrollTarget::Report(id) => {
+                if let Some(report) = self.report_for(id) {
+                    report.set(offset)
+                }
+            }
             ScrollTarget::ModelsTable => self.models.scroll_to_offset(offset),
-            ScrollTarget::DatasetsTable => self.datasets.scroll_to_offset(offset),
+            ScrollTarget::DatasetsTable => {
+                if self.datasets.op_form.is_none() {
+                    self.datasets.scroll_to_offset(offset)
+                }
+            }
             ScrollTarget::JobsTable => self.jobs.scroll_to_offset(offset),
             ScrollTarget::FormList => {
                 if self.active_tab == Tab::Datasets
@@ -899,7 +1010,26 @@ impl App {
 
     fn handle_mouse_click(&mut self, col: u16, row: u16) {
         self.hits.set_hover(col, row);
-        if self.hits.start_drag(col, row, self.content_area) {
+        let editing_field = self.modal_stack.is_empty() && self.has_active_field_edit();
+        let modal_scroll = matches!(
+            self.hits.target_at(col, row),
+            Some(HitTarget::Scrollbar {
+                target: ScrollTarget::Report(PaneId::ModalBody) | ScrollTarget::ModalList,
+                ..
+            })
+        );
+        let blocked_drag = editing_field
+            && matches!(
+                self.hits.target_at(col, row),
+                Some(HitTarget::Scrollbar {
+                    target: ScrollTarget::FormList | ScrollTarget::DatasetsTable,
+                    ..
+                })
+            );
+        if !blocked_drag
+            && (self.modal_stack.is_empty() || modal_scroll)
+            && self.hits.start_drag(col, row, self.content_area)
+        {
             if let Some(DragState::Scrollbar {
                 target,
                 area,
@@ -908,7 +1038,7 @@ impl App {
             }) = self.hits.active_drag.clone()
             {
                 let offset = scroll_offset_from_pointer(area, row, max_scroll);
-                self.apply_scrollbar_offset(target, offset);
+                self.apply_scrollbar_offset(target, offset, max_scroll);
             }
             return;
         }
@@ -918,6 +1048,20 @@ impl App {
 
         if !self.modal_stack.is_empty() {
             match target {
+                HitTarget::Caret(i) => {
+                    if let Some(Modal::TextInput { value, cursor, .. }) =
+                        self.modal_stack.last_mut()
+                        && value.is_char_boundary(i)
+                    {
+                        *cursor = i;
+                    }
+                }
+                HitTarget::ModalKey(key) => {
+                    if matches!(self.modal_stack.last(), Some(Modal::Help { .. })) {
+                        self.modal_stack.pop();
+                    }
+                    self.handle_key(key);
+                }
                 HitTarget::ModalBackdrop | HitTarget::ModalButton(ModalBtn::Close) => {
                     let is_progress =
                         matches!(self.modal_stack.last(), Some(Modal::Progress { .. }));
@@ -950,7 +1094,42 @@ impl App {
             return;
         }
 
+        if editing_field {
+            match target {
+                HitTarget::Caret(i) => match self.active_tab {
+                    Tab::Datasets => {
+                        if let Some((_, form)) = self.datasets.op_form.as_mut() {
+                            form.move_to(i);
+                        }
+                    }
+                    tab => {
+                        if let Some(form) = self.forms.get_mut(tab) {
+                            form.panel_mut().form.move_to(i);
+                        }
+                    }
+                },
+                HitTarget::Key(key) if matches!(key.code, KeyCode::Enter | KeyCode::Esc) => {
+                    self.handle_key(key);
+                }
+                _ => {}
+            }
+            return;
+        }
+
         match target {
+            HitTarget::FollowLog(pane) => self.log_offset(pane, 0),
+            HitTarget::Trace(area) => {
+                if is_double {
+                    self.dashboard.live();
+                } else {
+                    self.hits.active_drag = Some(DragState::Trace {
+                        area,
+                        range: self.dashboard.visible(),
+                    });
+                    self.handle_mouse_drag(col, row);
+                }
+            }
+            HitTarget::Key(key) => self.handle_key(key),
             HitTarget::Category(cat) => {
                 if self.active_tab.category() != cat
                     && let Some(&first) = cat.tabs().first()
@@ -962,8 +1141,11 @@ impl App {
             HitTarget::PaletteButton => self.open_command_palette(),
             HitTarget::ThemeButton => self.push_overlay(Modal::theme_picker(self.theme_id)),
             HitTarget::RunningBadge => self.switch_tab(Tab::Jobs),
-            HitTarget::FooterHint(act) => self.dispatch_footer_action(act),
+            HitTarget::Help => self.modal_stack.push(Modal::help(self.active_tab)),
             HitTarget::FormRow(idx) => {
+                if self.captures_text() {
+                    return;
+                }
                 if self.active_tab == Tab::Datasets
                     && let Some((_, form)) = self.datasets.op_form.as_mut()
                 {
@@ -984,7 +1166,14 @@ impl App {
                         self.chat_with_selected_model();
                     }
                 }
-                TableTarget::Datasets => self.datasets.select_row(row),
+                TableTarget::Datasets => {
+                    if self.datasets.op_form.is_none() {
+                        self.datasets.select_row(row);
+                        if is_double {
+                            self.datasets.open_op(DatasetOp::Preview);
+                        }
+                    }
+                }
                 TableTarget::Jobs => self.jobs.select_row(row),
             },
             HitTarget::ChatSetting(idx) => {
@@ -998,11 +1187,25 @@ impl App {
                     }
                 }
             }
+            HitTarget::Caret(i) => match self.active_tab {
+                Tab::Inference => self.inference.move_to(i),
+                Tab::Datasets => {
+                    if let Some((_, form)) = self.datasets.op_form.as_mut() {
+                        form.move_to(i)
+                    }
+                }
+                tab => {
+                    if let Some(form) = self.forms.get_mut(tab) {
+                        form.panel_mut().form.move_to(i)
+                    }
+                }
+            },
             HitTarget::ChatInput => {
                 self.inference.focus = InferenceFocus::Input;
                 self.inference.selected_message = None;
             }
             HitTarget::ChatMessage(idx) => {
+                self.inference.focus = InferenceFocus::Browse;
                 self.inference.selected_message = Some(idx);
                 if is_double && let Some(text) = self.inference.yank_selected() {
                     tokio::task::spawn_blocking(move || copy_clipboard(&text));
@@ -1012,55 +1215,10 @@ impl App {
             HitTarget::Pane(_)
             | HitTarget::Divider { .. }
             | HitTarget::Scrollbar { .. }
+            | HitTarget::ModalKey(_)
             | HitTarget::ModalRow(_)
             | HitTarget::ModalButton(_)
             | HitTarget::ModalBackdrop => {}
-        }
-    }
-
-    fn dispatch_footer_action(&mut self, action: FooterAction) {
-        match action {
-            FooterAction::Help => self.modal_stack.push(Modal::help(self.active_tab)),
-            FooterAction::Palette => self.open_command_palette(),
-            FooterAction::Theme => self.push_overlay(Modal::theme_picker(self.theme_id)),
-            FooterAction::Start => {
-                if self.active_tab == Tab::Datasets && self.datasets.op_form.is_some() {
-                    self.run_active_dataset_op();
-                } else if self.active_tab.is_form() {
-                    self.start_prompt(self.active_tab);
-                }
-            }
-            FooterAction::Stop => {
-                if self.active_tab == Tab::Jobs {
-                    if let Some(JobSelection::Live(id)) = self.jobs.selection() {
-                        let id = id.to_string();
-                        self.stop_job(&id);
-                    }
-                } else if self.active_tab.is_form() {
-                    self.stop_tab_job(self.active_tab);
-                }
-            }
-            FooterAction::Rescan => match self.active_tab {
-                Tab::Models => self.rescan_models(),
-                Tab::Datasets => self.rescan_datasets(),
-                Tab::Jobs => self.rescan_history(),
-                Tab::Plugins => self.plugins.refresh(),
-                _ => {}
-            },
-            FooterAction::Filter => {
-                if self.active_tab == Tab::Models {
-                    self.models.searching = true;
-                } else if let Some(form) = self.forms.get_mut(self.active_tab) {
-                    form.panel_mut().form.start_filter();
-                }
-            }
-            FooterAction::Clear => {
-                if self.active_tab == Tab::Inference {
-                    self.inference.clear_chat();
-                    self.notify("Chat cleared");
-                }
-            }
-            FooterAction::Quit => self.request_quit(),
         }
     }
 
@@ -1069,9 +1227,44 @@ impl App {
             modal.handle_mouse_scroll(down);
             return;
         }
-        match self.hits.pane_at(col, row) {
+        if self.has_active_field_edit() {
+            if matches!(self.hits.pane_at(col, row), Some(PaneId::FormLog))
+                && let Some(form) = self.forms.get_mut(self.active_tab)
+            {
+                if down {
+                    form.panel_mut().log.scroll_down(3);
+                } else {
+                    form.panel_mut().log.scroll_up(3);
+                }
+            }
+            return;
+        }
+        if row < 2 {
+            let tab = if row == 0 {
+                let cat = self.active_tab.category();
+                if down { cat.next() } else { cat.prev() }.tabs()[0]
+            } else if down {
+                self.active_tab.next()
+            } else {
+                self.active_tab.prev()
+            };
+            self.switch_tab(tab);
+            return;
+        }
+        if let Some(HitTarget::Trace(area)) = self.hits.target_at(col, row) {
+            self.dashboard.zoom_at(*area, col, down);
+            return;
+        }
+        let pane = self.hits.pane_at(col, row);
+        if let Some(report) = pane.and_then(|id| self.report_for(id)) {
+            report.scroll(if down { 3 } else { -3 });
+            return;
+        }
+        match pane {
+            Some(PaneId::FormList) if self.captures_text() => {}
             Some(PaneId::ModelsTable) if down => self.models.next_row(),
             Some(PaneId::ModelsTable) => self.models.prev_row(),
+            Some(PaneId::DatasetsTable) if self.datasets.op_form.is_some() => {}
             Some(PaneId::DatasetsTable) if down => self.datasets.next_row(),
             Some(PaneId::DatasetsTable) => self.datasets.prev_row(),
             Some(PaneId::JobsTable) if down => self.jobs.next_row(),
@@ -1108,18 +1301,18 @@ impl App {
             Some(PaneId::ChatSettings) => self.inference.prev_setting(),
             Some(PaneId::ChatMessages) if down => self.inference.scroll_down(),
             Some(PaneId::ChatMessages) => self.inference.scroll_up(),
-            Some(PaneId::ClusterPreview) if down => self.cluster.scroll_down(3),
-            Some(PaneId::ClusterPreview) => self.cluster.scroll_up(3),
-            Some(PaneId::PluginsDetail) if down => self.plugins.scroll_down(3),
-            Some(PaneId::PluginsDetail) => self.plugins.scroll_up(3),
             _ => self.scroll_active(down),
         }
     }
 
     fn scroll_active(&mut self, down: bool) {
+        if self.captures_text() && self.active_tab != Tab::Inference {
+            return;
+        }
         match self.active_tab {
             Tab::Models if down => self.models.next_row(),
             Tab::Models => self.models.prev_row(),
+            Tab::Datasets if self.datasets.op_form.is_some() => {}
             Tab::Datasets if down => self.datasets.next_row(),
             Tab::Datasets => self.datasets.prev_row(),
             Tab::Jobs if down => self.jobs.next_row(),

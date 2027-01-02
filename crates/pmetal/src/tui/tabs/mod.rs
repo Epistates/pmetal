@@ -65,6 +65,7 @@ pub(super) fn panel_block<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
         .title(title)
         .title_style(t.block_title)
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(t.block)
 }
 
@@ -78,6 +79,7 @@ pub(super) fn focusable_block<'a>(title: impl Into<Line<'a>>, focused: bool) -> 
             t.block_title
         })
         .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(if focused { t.block_focused } else { t.block })
 }
 
@@ -161,22 +163,36 @@ pub(super) fn render_table_interactive<'a>(
     let t = theme();
     let row_count = rows.len();
     let inner = block.inner(area);
+    block.render(area, buf);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let body_y = inner.y.saturating_add(1);
+    let body_h = inner.height.saturating_sub(1);
+    let needs_scrollbar = row_count > body_h as usize && inner.width > 1;
+    let table_rect = if needs_scrollbar {
+        Rect::new(inner.x, inner.y, inner.width - 1, inner.height)
+    } else {
+        inner
+    };
+
     let table = Table::new(rows, widths)
         .header(header)
-        .block(block)
         .row_highlight_style(t.table_selected)
         .highlight_spacing(HighlightSpacing::Always);
 
-    StatefulWidget::render(table, area, buf, table_state);
+    StatefulWidget::render(table, table_rect, buf, table_state);
 
-    Scrollbar::new(ScrollbarOrientation::VerticalRight)
-        .begin_symbol(None)
-        .end_symbol(None)
-        .render(area, buf, scrollbar_state);
+    let sb_rect = Rect::new(inner.right().saturating_sub(1), inner.y, 1, inner.height);
+    if needs_scrollbar {
+        Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .render(sb_rect, buf, scrollbar_state);
+    }
 
     if let Some((table_id, scroll_id)) = target {
-        let body_y = inner.y.saturating_add(1);
-        let body_h = inner.height.saturating_sub(1);
         let offset = table_state.offset();
         let selected = table_state.selected();
         for vis in 0..body_h {
@@ -184,7 +200,7 @@ pub(super) fn render_table_interactive<'a>(
             if row_idx >= row_count {
                 break;
             }
-            let row_rect = Rect::new(inner.x, body_y + vis, inner.width.saturating_sub(1), 1);
+            let row_rect = Rect::new(table_rect.x, body_y + vis, table_rect.width, 1);
             if selected != Some(row_idx) && is_hovered(row_rect) {
                 buf.set_style(row_rect, t.hover);
             }
@@ -196,8 +212,7 @@ pub(super) fn render_table_interactive<'a>(
                 },
             );
         }
-        if area.width > 1 && row_count > body_h as usize {
-            let sb_rect = Rect::new(area.right().saturating_sub(1), inner.y, 1, inner.height);
+        if needs_scrollbar {
             publish(
                 sb_rect,
                 HitTarget::Scrollbar {

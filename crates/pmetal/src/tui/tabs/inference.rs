@@ -879,6 +879,12 @@ impl InferenceTab {
 
     pub fn set_settings_scroll(&mut self, offset: usize) {
         self.settings_scroll = offset;
+        if self.settings_focused() {
+            let header = 3 + usize::from(self.model_profile.is_some());
+            self.settings_selected = offset
+                .saturating_sub(header)
+                .min(self.visible_settings().len().saturating_sub(1));
+        }
     }
 
     pub fn next_setting(&mut self) {
@@ -1664,29 +1670,26 @@ impl InferenceTab {
         publish(area, HitTarget::Pane(PaneId::ChatMessages));
 
         if self.messages.is_empty() {
-            let help = vec![
-                Line::from(""),
-                Line::from(Span::styled("  No messages yet.", theme().text_muted)),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "  1. Select a model with Ctrl+P",
-                    theme().text_dim,
-                )),
-                Line::from(Span::styled(
-                    "  2. Type a message and press Enter",
-                    theme().text_dim,
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "  Ctrl+S: settings  Ctrl+H: sidebar  Ctrl+B: browse/yank  Ctrl+L: clear",
-                    theme().text_muted,
-                )),
-                Line::from(Span::styled(
-                    "  Ctrl+E: edit system prompt",
-                    theme().text_muted,
-                )),
-            ];
-            Paragraph::new(help).render(inner, buf);
+            use crate::tui::widgets::controls::{key, strip};
+            let [intro, actions, body] = Layout::vertical([
+                Constraint::Length(2),
+                Constraint::Length(1),
+                Constraint::Fill(1),
+            ])
+            .areas(inner);
+            Line::styled("  Local inference", theme().block_title).render(intro, buf);
+            strip(
+                actions,
+                buf,
+                &[
+                    ("Select model", key("Ctrl+P")),
+                    ("System prompt", key("Ctrl+E")),
+                    ("Settings", key("Ctrl+S")),
+                ],
+            );
+            Paragraph::new("\n  Enter a prompt below to start a conversation.")
+                .style(theme().text_dim)
+                .render(body, buf);
             return;
         }
 
@@ -1771,26 +1774,29 @@ impl InferenceTab {
         };
         let block = focusable_block(title, focused);
 
-        let (text, style) = if self.input_buffer.is_empty() && !self.generating {
-            ("Type a message...".to_string(), theme().text_muted)
-        } else if focused {
-            // A cursor, so the person can see where typing goes.
-            let mut shown = self.input_buffer.clone();
-            shown.insert(self.cursor_position, '▏');
-            (shown, theme().text)
-        } else {
-            (self.input_buffer.clone(), theme().text)
-        };
-        // One line of input: show the end of it, where typing is.
-        let width = area.width.saturating_sub(2) as usize;
-        let chars: Vec<char> = text.chars().filter(|c| *c != '\n').collect();
-        let skip = chars.len().saturating_sub(width);
-        let shown: String = chars[skip..].iter().collect();
-        Paragraph::new(shown)
-            .style(style)
-            .block(block)
-            .render(area, buf);
+        let entry = block.inner(area);
+        block.render(area, buf);
         publish(area, HitTarget::ChatInput);
+        if self.input_buffer.is_empty() {
+            if !self.generating {
+                Line::styled("Type a message…", theme().text_muted).render(entry, buf);
+            }
+        } else if focused {
+            crate::tui::widgets::controls::editor(
+                entry,
+                buf,
+                &self.input_buffer,
+                self.cursor_position,
+            );
+        } else {
+            Line::styled(self.input_buffer.as_str(), theme().text).render(entry, buf);
+        }
+    }
+
+    pub fn move_to(&mut self, index: usize) {
+        if self.input_buffer.is_char_boundary(index) {
+            self.cursor_position = index;
+        }
     }
 
     fn render_settings(&mut self, area: Rect, buf: &mut Buffer) {
@@ -1903,6 +1909,28 @@ impl InferenceTab {
             .collect();
         Paragraph::new(visible_lines).render(inner, buf);
 
+        for (row, shortcut) in [
+            (0, "Ctrl+P"),
+            (1 + usize::from(self.model_profile.is_some()), "Ctrl+E"),
+            (total - 2, "Ctrl+S"),
+            (total - 1, "Ctrl+H"),
+        ] {
+            if let Some(y) = row
+                .checked_sub(self.settings_scroll)
+                .filter(|y| *y < height)
+            {
+                let rect = Rect::new(
+                    inner.x,
+                    inner.y + y as u16,
+                    inner.width.saturating_sub(1),
+                    1,
+                );
+                if is_hovered(rect) {
+                    buf.set_style(rect, theme().hover);
+                }
+                publish(rect, crate::tui::widgets::controls::key(shortcut));
+            }
+        }
         for (setting_idx, row_idx) in setting_rows {
             if row_idx >= self.settings_scroll && row_idx < self.settings_scroll + height {
                 let y = inner.y + (row_idx - self.settings_scroll) as u16;

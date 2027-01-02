@@ -389,30 +389,38 @@ impl FormField {
         field
     }
 
+    pub fn editor(&self) -> (&str, usize) {
+        (&self.edit_buffer, self.cursor)
+    }
+    pub fn move_to(&mut self, index: usize) {
+        if self.editing && self.edit_buffer.is_char_boundary(index) {
+            self.cursor = index;
+        }
+    }
+
     /// Render as a single line in a form list.
     pub fn render_line(&self, key_width: usize, selected: bool) -> Line<'_> {
-        let padded_key = format!("  {:>width$}: ", self.label, width = key_width);
+        let label = if self.label.chars().count() > key_width {
+            format!(
+                "{}…",
+                self.label
+                    .chars()
+                    .take(key_width.saturating_sub(1))
+                    .collect::<String>()
+            )
+        } else {
+            self.label.clone()
+        };
+        let padded_key = format!(" {label:<key_width$} ");
 
         let (value_text, value_style) = if self.editing {
-            let display = if self.edit_buffer.is_empty() {
-                "_".to_string()
-            } else {
-                // Show cursor position with a block cursor
-                let mut s = self.edit_buffer.clone();
-                if self.cursor < s.len() {
-                    s.insert(self.cursor, '|');
-                } else {
-                    s.push('|');
-                }
-                s
-            };
-            (display, theme().text_warning) // Amber for editing
+            (String::new(), theme().text_warning)
         } else if self.value.is_empty() && self.is_picker() {
-            ("(not selected)".to_string(), theme().text_muted)
+            ("Choose…".to_string(), theme().text_muted)
         } else if self.value.is_empty() && self.required {
             ("(required)".to_string(), theme().text_warning)
         } else if self.value.is_empty() {
-            ("(not set)".to_string(), theme().text_muted)
+            ("—".to_string(), theme().text_muted)
         } else {
             (self.value.clone(), theme().kv_value)
         };
@@ -420,27 +428,12 @@ impl FormField {
         // A hint for what Enter does, or the reason the edit was refused.
         let (hint, hint_style) = if let Some(error) = &self.error {
             (format!("  {error}"), theme().text_error)
-        } else if self.editing {
-            (
-                "  Enter: apply  Esc: cancel".to_string(),
-                theme().text_muted,
-            )
-        } else if selected {
-            let hint = match &self.kind {
-                FieldKind::ModelPicker | FieldKind::DatasetPicker => " [Enter: pick]",
-                FieldKind::Toggle | FieldKind::Enum { .. } => " [Enter: cycle]",
-                FieldKind::Text
-                | FieldKind::Number { .. }
-                | FieldKind::Integer { .. }
-                | FieldKind::Path => " [Enter: edit]",
-                FieldKind::ReadOnly => "",
-            };
-            (hint.to_string(), theme().text_muted)
         } else {
             (String::new(), theme().text_muted)
         };
 
         Line::from(vec![
+            Span::styled(if selected { " ▸" } else { "  " }, theme().footer_key),
             Span::styled(padded_key, theme().kv_key),
             Span::styled(value_text, value_style),
             Span::styled(hint, hint_style),
@@ -669,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn a_row_says_what_enter_does_and_why_an_edit_was_refused() {
+    fn a_row_marks_selection_and_explains_why_an_edit_was_refused() {
         let text = |line: Line<'_>| {
             line.spans
                 .iter()
@@ -677,12 +670,12 @@ mod tests {
                 .collect::<String>()
         };
         let mut batch = field_of::<TrainSpec>("batch_size", "4");
-        assert!(text(batch.render_line(12, true)).contains("[Enter: edit]"));
+        assert!(text(batch.render_line(12, true)).contains("▸ Batch Size"));
         assert!(!text(batch.render_line(12, false)).contains("Enter"));
         type_into(&mut batch, "0");
         batch.confirm_edit();
         assert!(text(batch.render_line(12, true)).contains("Batch Size must be between 1 and"));
         let model = field_of::<TrainSpec>("model", "");
-        assert!(text(model.render_line(12, false)).contains("(not selected)"));
+        assert!(text(model.render_line(12, false)).contains("Choose…"));
     }
 }

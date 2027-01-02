@@ -8,7 +8,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Gauge, Paragraph, Widget, Wrap};
+use ratatui::widgets::{Paragraph, Sparkline, Widget, Wrap};
 
 use crate::tui::tabs::render_panel;
 use crate::tui::theme::{gauge_color, theme};
@@ -180,11 +180,13 @@ pub fn read_memory_in_use(installed_bytes: u64) -> Option<u64> {
 pub struct DeviceTab {
     pub device: Option<DeviceInfo>,
     pub memory: MemorySnapshot,
+    usage: Vec<u64>,
 }
 
 impl DeviceTab {
     pub fn new() -> Self {
         Self {
+            usage: Vec::new(),
             device: DeviceInfo::query(),
             memory: MemorySnapshot::installed(),
         }
@@ -193,6 +195,7 @@ impl DeviceTab {
     /// A tab for a device that is not queried (tests).
     pub fn with(device: Option<DeviceInfo>, total_bytes: u64) -> Self {
         Self {
+            usage: Vec::new(),
             device,
             memory: MemorySnapshot {
                 total_bytes,
@@ -210,7 +213,11 @@ impl DeviceTab {
 
     /// The kernel reported how much memory is in use.
     pub fn set_used(&mut self, used_bytes: Option<u64>) {
-        if used_bytes.is_some() {
+        if let Some(bytes) = used_bytes {
+            if self.usage.len() == 120 {
+                self.usage.remove(0);
+            }
+            self.usage.push(bytes >> 20);
             self.memory.used_bytes = used_bytes;
         }
     }
@@ -224,6 +231,12 @@ impl Default for DeviceTab {
 
 impl Widget for &DeviceTab {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        let [actions, area] = Layout::vertical([
+            Constraint::Length(if area.height >= 18 { 2 } else { 1 }),
+            Constraint::Fill(1),
+        ])
+        .areas(area);
+        crate::tui::widgets::controls::workspace(actions, buf);
         let [top, bottom] =
             Layout::vertical([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(area);
 
@@ -243,7 +256,7 @@ impl Widget for &DeviceTab {
 
 impl DeviceTab {
     fn render_gpu_info(&self, area: Rect, buf: &mut Buffer) {
-        let inner = render_panel(" GPU ", area, buf);
+        let inner = render_panel(" Compute ", area, buf);
 
         let Some(dev) = &self.device else {
             Paragraph::new("No Metal device found")
@@ -294,7 +307,7 @@ impl DeviceTab {
     }
 
     fn render_features(&self, area: Rect, buf: &mut Buffer) {
-        let inner = render_panel(" Features ", area, buf);
+        let inner = render_panel(" Hardware support ", area, buf);
 
         let Some(dev) = &self.device else {
             return;
@@ -320,7 +333,11 @@ impl DeviceTab {
             Line::from(vec![
                 Span::styled(format!("{name:>18}: "), theme().kv_key),
                 Span::styled(
-                    if *enabled { "yes" } else { "no" },
+                    if *enabled {
+                        "● Available"
+                    } else {
+                        "○ Unavailable"
+                    },
                     if *enabled {
                         theme().text_success
                     } else {
@@ -342,7 +359,7 @@ impl DeviceTab {
     }
 
     fn render_memory(&self, area: Rect, buf: &mut Buffer) {
-        let inner = render_panel(" Memory ", area, buf);
+        let inner = render_panel(" Unified memory ", area, buf);
 
         let mem = &self.memory;
         let [gauge_area, stats_area] =
@@ -357,17 +374,29 @@ impl DeviceTab {
             ),
             None => format!("{:.1} GB installed", mem.total_gb()),
         };
-        Gauge::default()
-            .block(
-                Block::default()
-                    .title("In use")
-                    .title_style(theme().gauge_label),
-            )
-            .gauge_style(gauge_color(ratio))
-            .ratio(ratio)
-            .label(label)
-            .render(gauge_area, buf);
-
+        let [caption, bar, history] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+        ])
+        .areas(gauge_area);
+        Line::styled(format!("  {label}"), theme().gauge_label).render(caption, buf);
+        let width = bar.width.saturating_sub(4) as usize;
+        let used = (ratio * width as f64).round() as usize;
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled("▰".repeat(used), theme().text.fg(gauge_color(ratio))),
+            Span::styled("▱".repeat(width.saturating_sub(used)), theme().text_muted),
+        ])
+        .render(bar, buf);
+        if self.usage.len() > 1 {
+            let first = self.usage.len().saturating_sub(history.width as usize);
+            Sparkline::default()
+                .data(&self.usage[first..])
+                .max((mem.total_bytes >> 20).max(1))
+                .style(theme().text_dim)
+                .render(history, buf);
+        }
         let mut pairs =
             vec![KvPair::new("Installed", format!("{:.1}", mem.total_gb())).with_unit("GB")];
         if let Some(used) = mem.used_gb() {
@@ -409,23 +438,18 @@ impl DeviceTab {
         };
 
         let lines = vec![
+            Line::styled("  Tensor runtime", theme().kv_value),
+            Line::styled("  Attention · GEMM · RoPE · MLP · LoRA", theme().text_dim),
+            Line::from(""),
             Line::from(vec![
-                Span::styled("Attention, GEMM, RoPE, MLP, LoRA: ", theme().kv_key),
-                Span::styled("tensor runtime", theme().kv_value),
-            ]),
-            Line::from(vec![
-                Span::styled("Cluster Transport: ", theme().kv_key),
+                Span::styled("  Transport   ", theme().kv_key),
                 Span::styled(dev.rdma_summary.clone(), theme().kv_value),
             ]),
             Line::from(""),
-            Line::from(Span::styled(
-                "Cluster CLI: `pmetal cluster rdma` · `pmetal cluster preview`",
-                theme().text_dim,
-            )),
-            Line::from(Span::styled(
-                "Tuning is tier-based. See docs/hardware/kernel-tuning.md",
-                theme().text_muted,
-            )),
+            Line::styled(
+                format!("  Kernel tuning · {} tier", dev.device_tier),
+                theme().kv_value,
+            ),
         ];
 
         Paragraph::new(lines)

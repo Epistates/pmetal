@@ -39,15 +39,15 @@
     <div class="relative flex flex-wrap items-start justify-between gap-4">
       <div class="space-y-2 max-w-2xl">
         <p class="hero-eyebrow">
-          Apple Silicon Studio
+          <span>{deviceInfo?.gpu_name ?? (deviceStore.error ? 'Device unavailable' : 'Detecting Apple Silicon…')}</span>
           {#if deviceInfo?.gpu_cores} · {deviceInfo.gpu_cores} GPU cores{/if}
           {#if deviceInfo?.gpu_family} · {deviceInfo.gpu_family}{/if}
         </p>
         <h1 class="text-4xl leading-tight font-semibold hero-title">
-          {deviceInfo?.gpu_name ?? (deviceStore.error ? 'Device unavailable' : 'Detecting Apple Silicon…')}
+          Train your models on this Mac
         </h1>
         <p class="text-sm hero-sub">
-          Train, align, quantize, evaluate, and serve foundation models natively on unified memory.
+          Fine-tune on your data, compare results, and serve your models locally.
         </p>
       </div>
       <div class="flex items-center gap-2">

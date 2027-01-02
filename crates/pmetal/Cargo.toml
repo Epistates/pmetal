@@ -139,7 +139,7 @@ libc = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 
 # Dashboard dependencies (optional, behind "dashboard" feature)
-ratatui = { workspace = true, features = ["layout-cache"], optional = true }
+ratatui = { workspace = true, features = ["layout-cache", "unstable-rendered-line-info"], optional = true }
 crossterm = { workspace = true, features = ["event-stream"], optional = true }
 futures = { workspace = true, optional = true }
 tokio-util = { workspace = true, features = ["rt"], optional = true }

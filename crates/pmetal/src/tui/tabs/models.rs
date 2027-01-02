@@ -14,7 +14,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Paragraph, Row, ScrollbarState, TableState, Widget, Wrap};
+use ratatui::widgets::{Cell, Paragraph, Row, ScrollbarState, TableState, Widget};
 
 use crate::tui::mouse::{DividerId, HitTarget, PaneId, ScrollTarget, TableTarget, publish};
 use crate::tui::tabs::custom_dirs::CustomDirs;
@@ -205,6 +205,7 @@ fn entry_of(model: &pmetal_hub::local::LocalModel, plan: &ScanPlan) -> ModelEntr
 
 /// Models tab state.
 pub struct ModelsTab {
+    pub detail: crate::tui::widgets::report::Report,
     pub models: Vec<ModelEntry>,
     pub table_state: TableState,
     pub scrollbar_state: ScrollbarState,
@@ -229,6 +230,7 @@ impl ModelsTab {
     /// A tab whose fit estimates are made for `device`.
     pub fn with_device(device_spec: Option<pmetal_hub::DeviceSpec>) -> Self {
         Self {
+            detail: Default::default(),
             models: Vec::new(),
             table_state: TableState::default(),
             scrollbar_state: ScrollbarState::default(),
@@ -290,6 +292,7 @@ impl ModelsTab {
     /// A scan finished. The selection stays on the same model if it is still
     /// there.
     pub fn set_models(&mut self, models: Vec<ModelEntry>) {
+        self.detail.reset();
         let selected = self.selected_model().map(|m| m.id.clone());
         self.models = models;
         self.loading = false;
@@ -325,6 +328,7 @@ impl ModelsTab {
 
     /// The search text changed: keep the selection inside the shorter list.
     pub fn search_changed(&mut self) {
+        self.detail.reset();
         let count = self.filtered_models().len();
         table_select(
             &mut self.table_state,
@@ -335,11 +339,13 @@ impl ModelsTab {
     }
 
     pub fn next_row(&mut self) {
+        self.detail.reset();
         let count = self.filtered_models().len();
         table_next(&mut self.table_state, &mut self.scrollbar_state, count);
     }
 
     pub fn prev_row(&mut self) {
+        self.detail.reset();
         let count = self.filtered_models().len();
         table_prev(&mut self.table_state, &mut self.scrollbar_state, count);
     }
@@ -398,6 +404,7 @@ impl ModelsTab {
     }
 
     pub fn select_row(&mut self, row: usize) {
+        self.detail.reset();
         let count = self.filtered_models().len();
         if row < count {
             table_select(
@@ -410,11 +417,7 @@ impl ModelsTab {
     }
 
     pub fn scroll_to_offset(&mut self, offset: usize) {
-        let count = self.filtered_models().len();
-        if count > 0 {
-            let max = count.saturating_sub(1);
-            *self.table_state.offset_mut() = offset.min(max);
-        }
+        self.select_row(offset);
     }
 }
 
@@ -520,6 +523,34 @@ impl ModelsTab {
     fn render_detail(&self, area: Rect, buf: &mut Buffer) {
         publish(area, HitTarget::Pane(PaneId::ModelsDetail));
         let inner = render_panel(" Details ", area, buf);
+        use crate::tui::widgets::controls::{key, strip};
+        let [actions, inner] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
+        if self.searching {
+            strip(
+                actions,
+                buf,
+                &[("Apply", key("Enter")), ("Clear", key("Esc"))],
+            );
+        } else if self.selected_model().is_some() {
+            strip(
+                actions,
+                buf,
+                &[
+                    ("Train", key("t")),
+                    ("Chat", key("i")),
+                    ("Verify", key("v")),
+                    ("Fuse", key("f")),
+                    ("Distill", key("s")),
+                ],
+            );
+        } else {
+            strip(
+                actions,
+                buf,
+                &[("Add directory", key("a")), ("Rescan", key("R"))],
+            );
+        }
 
         let Some(model) = self.selected_model() else {
             Paragraph::new("Select a model to view details")
@@ -659,9 +690,7 @@ impl ModelsTab {
             )));
         }
 
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .render(inner, buf);
+        self.detail.draw(lines, inner, buf, PaneId::ModelsDetail);
     }
 }
 

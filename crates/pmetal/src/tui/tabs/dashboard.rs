@@ -6,15 +6,13 @@
 //! (`pmetal tui --metrics-file`). Either way they are the trainer's own
 //! [`StepMetrics`], read by the same parser the job supervisor uses.
 
+use crate::tui::widgets::trace::{Trace, plot_area, sample_at};
 use pmetal_core::StepMetrics;
 use pmetal_supervisor::JobId;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::symbols;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Axis, Block, Borders, Chart, Dataset, Gauge, GraphType, Paragraph, Sparkline, Widget, Wrap,
-};
+use ratatui::widgets::{Gauge, Paragraph, Widget, Wrap};
 
 use crate::tui::tabs::{kv_line, panel_block, render_panel};
 use crate::tui::theme::{chart, theme};
@@ -24,15 +22,11 @@ const MAX_STEPS: usize = 5_000;
 /// Points kept for the charts. Past this the series is thinned to every other
 /// point, so a run of any length stays in view as a coarser curve.
 const MAX_CHART_POINTS: usize = 4_000;
-/// Throughput readings kept for the sparkline.
-const SPARK_POINTS: usize = 120;
 
 /// What the training tabs need from the monitor to draw their charts.
 pub struct Telemetry<'a> {
     /// The newest steps of the run being followed, oldest first.
     pub steps: &'a [StepMetrics],
-    /// The loss curve of the run, thinned for drawing.
-    pub loss: &'a [(f64, f64)],
     /// The run the monitor is following (its charts belong to that tab).
     pub following: Option<&'a str>,
 }
@@ -43,7 +37,6 @@ impl Telemetry<'_> {
     pub fn none() -> Telemetry<'static> {
         Telemetry {
             steps: &[],
-            loss: &[],
             following: None,
         }
     }
@@ -57,12 +50,14 @@ impl Telemetry<'_> {
 /// Monitor tab state.
 pub struct DashboardTab {
     steps: Vec<StepMetrics>,
-    loss_data: Vec<(f64, f64)>,
-    lr_data: Vec<(f64, f64)>,
-    throughput: Vec<u64>,
+    history: Vec<StepMetrics>,
+    cursor: Option<usize>,
+    window: Option<usize>,
+    start: usize,
     /// Steps the run reported with a loss that is not a number.
     diverged: u64,
     pub paused: bool,
+    pub diagnostics: bool,
     /// What the followed job says it is doing, until its first step.
     pub phase: Option<String>,
     following: Option<JobId>,
@@ -80,11 +75,13 @@ impl DashboardTab {
     pub fn new() -> Self {
         Self {
             steps: Vec::new(),
-            loss_data: Vec::new(),
-            lr_data: Vec::new(),
-            throughput: Vec::new(),
+            history: Vec::new(),
+            cursor: None,
+            window: None,
+            start: 0,
             diverged: 0,
             paused: false,
+            diagnostics: false,
             phase: None,
             following: None,
             source: None,
@@ -94,6 +91,7 @@ impl DashboardTab {
     /// Follow a job: clear the charts and take its steps from now on.
     pub fn follow(&mut self, job: JobId, label: impl Into<String>) {
         self.reset();
+        self.paused = false;
         self.following = Some(job);
         self.source = Some(label.into());
         self.phase = Some("Starting…".to_string());
@@ -102,6 +100,7 @@ impl DashboardTab {
     /// Show the steps of a metrics file.
     pub fn follow_file(&mut self, label: impl Into<String>) {
         self.reset();
+        self.paused = false;
         self.following = None;
         self.source = Some(label.into());
     }
@@ -122,7 +121,6 @@ impl DashboardTab {
     pub fn telemetry(&self) -> Telemetry<'_> {
         Telemetry {
             steps: &self.steps,
-            loss: &self.loss_data,
             following: self.following.as_deref(),
         }
     }
@@ -144,22 +142,25 @@ impl DashboardTab {
             self.diverged += 1;
             return;
         }
-        let x = step.step as f64;
-        self.loss_data.push((x, step.loss));
-        if step.lr.is_finite() {
-            self.lr_data.push((x, step.lr));
-        }
-        self.throughput.push(step.tok_sec.max(0.0) as u64);
-        if self.throughput.len() > SPARK_POINTS * 2 {
-            self.throughput
-                .drain(..self.throughput.len() - SPARK_POINTS);
+        self.history.push(step.clone());
+        if self.history.len() > 2 * MAX_CHART_POINTS {
+            // Thin all metrics together, retaining both ends.
+            // Keep the pinned sample even if it falls between retained points.
+            let pinned = self.cursor;
+            let len = self.history.len();
+            let mut index: usize = 0;
+            self.history.retain(|_| {
+                let take = index.is_multiple_of(2) || pinned == Some(index) || index + 1 == len;
+                index += 1;
+                take
+            });
+            self.cursor = pinned.map(|i| i.div_ceil(2));
+            self.start /= 2;
         }
         self.steps.push(step);
         if self.steps.len() > MAX_STEPS * 2 {
             self.steps.drain(..self.steps.len() - MAX_STEPS);
         }
-        thin(&mut self.loss_data);
-        thin(&mut self.lr_data);
     }
 
     pub fn toggle_pause(&mut self) {
@@ -168,64 +169,117 @@ impl DashboardTab {
 
     pub fn reset(&mut self) {
         self.steps.clear();
-        self.loss_data.clear();
-        self.lr_data.clear();
-        self.throughput.clear();
+        self.history.clear();
+        self.live();
         self.diverged = 0;
         self.phase = None;
     }
 }
 
-/// Halve a series that has grown past [`MAX_CHART_POINTS`], keeping its ends.
-fn thin(series: &mut Vec<(f64, f64)>) {
-    if series.len() <= MAX_CHART_POINTS * 2 {
-        return;
+impl DashboardTab {
+    pub fn live(&mut self) {
+        self.window = None;
+        self.cursor = None;
     }
-    let last = series.last().copied();
-    let mut kept: Vec<(f64, f64)> = series.iter().step_by(2).copied().collect();
-    if let (Some(last), Some(kept_last)) = (last, kept.last().copied()) {
-        if last != kept_last {
-            kept.push(last);
+
+    pub fn visible(&self) -> std::ops::Range<usize> {
+        let n = self.history.len();
+        let len = self.window.unwrap_or(n).min(n);
+        let start = self.cursor.map_or(n - len, |i| {
+            self.start
+                .clamp(i.saturating_sub(len.saturating_sub(1)), i)
+                .min(n - len)
+        });
+        start..start + len
+    }
+    pub fn zoom_at(&mut self, area: Rect, col: u16, out: bool) {
+        let range = self.visible();
+        if self.cursor.is_none() {
+            self.pin(range.start + sample_at(area, col, range.len()));
+        }
+        self.zoom(out);
+        if out && self.window.is_none() {
+            self.live();
         }
     }
-    *series = kept;
-}
-
-impl DashboardTab {
-    pub fn render(&self, area: Rect, buf: &mut Buffer) {
-        let [top, bottom] =
-            Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(area);
-
-        let [chart_area, stats_area] =
-            Layout::horizontal([Constraint::Percentage(65), Constraint::Percentage(35)]).areas(top);
-
-        let [throughput_area, timing_area] =
-            Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
-                .areas(bottom);
-
-        self.render_loss_chart(chart_area, buf);
-        self.render_stats(stats_area, buf);
-        self.render_throughput(throughput_area, buf);
-        render_timing(self.steps.last(), &self.steps, timing_area, buf);
+    pub fn zoom(&mut self, out: bool) {
+        let n = self.history.len();
+        let len = self.visible().len();
+        if len == 0 {
+            return;
+        }
+        let next = if out { len * 2 } else { (len / 2).max(8) };
+        self.window = (next < n).then_some(next);
+        self.start = self
+            .cursor
+            .unwrap_or(n)
+            .saturating_sub(next / 2)
+            .min(n.saturating_sub(next));
+    }
+    pub fn move_cursor(&mut self, delta: isize) {
+        if let Some(last) = self.history.len().checked_sub(1) {
+            let i = self
+                .cursor
+                .unwrap_or(last)
+                .saturating_add_signed(delta)
+                .min(last);
+            self.start = self.visible().start;
+            self.cursor = Some(i);
+        }
+    }
+    pub fn pin(&mut self, i: usize) {
+        if i < self.history.len() {
+            self.start = self.visible().start;
+            self.cursor = Some(i);
+        }
     }
 
-    fn render_loss_chart(&self, area: Rect, buf: &mut Buffer) {
-        let title = match (&self.source, self.paused) {
-            (_, true) => " Loss Curve [PAUSED] ".to_string(),
-            (Some(source), false) => format!(" Loss Curve — {source} "),
-            (None, false) => " Loss Curve ".to_string(),
-        };
-        let block = Block::default()
-            .title(title)
-            .title_style(if self.paused {
-                theme().text_warning
+    pub fn render(&self, area: Rect, buf: &mut Buffer) {
+        let wide = area.width >= 85 && area.height >= 18;
+        let [plots, detail] = Layout::horizontal([
+            Constraint::Fill(1),
+            Constraint::Length(if wide {
+                (area.width / 5 * 2).min(58)
             } else {
-                theme().block_title
-            })
-            .borders(Borders::ALL)
-            .border_style(theme().block);
-
-        if self.loss_data.is_empty() {
+                26
+            }),
+        ])
+        .areas(area);
+        let [stats, timing] = Layout::vertical([
+            Constraint::Length(13.min(detail.height)),
+            Constraint::Fill(1),
+        ])
+        .areas(detail);
+        let [loss, lr, speed] = Layout::vertical([
+            Constraint::Fill(2),
+            Constraint::Fill(1),
+            Constraint::Fill(1),
+        ])
+        .areas(plots);
+        let range = self.visible();
+        let samples = &self.history[range.clone()];
+        let hover = [loss, lr, speed]
+            .into_iter()
+            .filter(|_| !samples.is_empty())
+            .map(plot_area)
+            .find_map(|plot| {
+                crate::tui::mouse::hover_column(plot).map(|col| sample_at(plot, col, samples.len()))
+            });
+        let cursor = self.cursor.map(|i| i - range.start).or(hover);
+        let selected = cursor.map(|i| i + range.start);
+        let steps = selected.map_or(self.steps.as_slice(), |i| &self.history[..=i]);
+        self.render_stats(stats, buf, steps, selected.is_some());
+        render_timing(steps.last(), steps, timing, buf);
+        let title = if self.paused {
+            "Loss Curve [PAUSED]".into()
+        } else if let Some(source) = &self.source {
+            format!("Loss Curve — {source}")
+        } else {
+            "Loss Curve".into()
+        };
+        let block = panel_block(format!(" {title} "));
+        let area = plots;
+        if self.history.is_empty() {
             let lines = if let Some(ref phase) = self.phase {
                 vec![
                     Line::from(""),
@@ -254,16 +308,12 @@ impl DashboardTab {
                     Line::from(Span::styled("  No run to show.", theme().text_muted)),
                     Line::from(""),
                     Line::from(Span::styled(
-                        "  Start a run from Training, Pretrain, EmbedTrain, Distill, GRPO, RLKD,",
+                        "  Start a training job or follow a metrics file.",
                         theme().text_dim,
                     )),
                     Line::from(Span::styled(
-                        "  Preference, TrainMTP, TrainDraft, Diffusion, TrainTTS or TrainASR,",
-                        theme().text_dim,
-                    )),
-                    Line::from(Span::styled(
-                        "  or open this view on a file: pmetal tui --metrics-file <path>.",
-                        theme().text_dim,
+                        "  pmetal tui --metrics-file <path>",
+                        theme().text_bright,
                     )),
                 ]
             };
@@ -271,59 +321,85 @@ impl DashboardTab {
                 .wrap(Wrap { trim: false })
                 .block(block)
                 .render(area, buf);
+            if self.source.is_none() && area.height > 10 && self.diverged == 0 {
+                use crate::tui::mouse::HitTarget::Tab as Open;
+                use crate::tui::tabs::Tab;
+                crate::tui::widgets::controls::strip(
+                    Rect::new(
+                        area.x + 1,
+                        area.bottom() - 3,
+                        area.width.saturating_sub(2),
+                        1,
+                    ),
+                    buf,
+                    &[
+                        ("Training", Open(Tab::Training)),
+                        ("Distill", Open(Tab::Distillation)),
+                        ("GRPO", Open(Tab::Grpo)),
+                    ],
+                );
+            }
             return;
         }
 
-        let (min_loss, max_loss) = self
-            .loss_data
-            .iter()
-            .fold((f64::MAX, f64::MIN), |(lo, hi), (_, y)| {
-                (lo.min(*y), hi.max(*y))
-            });
-        let max_step = self.loss_data.last().map_or(1.0, |(x, _)| *x).max(1.0);
-
-        let datasets = vec![
-            Dataset::default()
-                .name("loss")
-                .marker(symbols::Marker::Braille)
-                .graph_type(GraphType::Line)
-                .style(chart(0))
-                .data(&self.loss_data),
-        ];
-
-        // Avoid a zero-height Y axis when every loss is the same.
-        let y_range = (max_loss - min_loss).max(0.001);
-        let y_min = min_loss - y_range * 0.05;
-        let y_max = max_loss + y_range * 0.05;
-
-        Chart::new(datasets)
-            .block(block)
-            .x_axis(
-                Axis::default()
-                    .title("Step")
-                    .style(theme().chart_axis)
-                    .bounds([0.0, max_step]),
-            )
-            .y_axis(
-                Axis::default()
-                    .title("Loss")
-                    .style(theme().chart_axis)
-                    .bounds([y_min, y_max])
-                    .labels::<Vec<Line<'_>>>(vec![
-                        format!("{y_min:.3}").into(),
-                        format!("{:.3}", (y_min + y_max) / 2.0).into(),
-                        format!("{y_max:.3}").into(),
-                    ]),
-            )
-            .render(area, buf);
+        Trace {
+            title: &title,
+            color: chart(0),
+            samples,
+            value: |s| s.loss,
+            cursor,
+        }
+        .render(loss, buf);
+        let schedule = Trace {
+            title: "Learning rate",
+            color: chart(1),
+            samples,
+            value: |s| s.lr,
+            cursor,
+        };
+        let throughput = Trace {
+            title: "Throughput · tok/s",
+            color: chart(3),
+            samples,
+            value: |s| s.tok_sec,
+            cursor,
+        };
+        if self.diagnostics {
+            Trace {
+                title: "Gradient norm",
+                value: |s| s.grad_norm.unwrap_or(f64::NAN),
+                ..schedule
+            }
+            .render(lr, buf);
+            Trace {
+                title: "Step time · ms",
+                value: |s| {
+                    if s.total_ms > 0. {
+                        s.total_ms
+                    } else {
+                        f64::NAN
+                    }
+                },
+                ..throughput
+            }
+            .render(speed, buf);
+        } else {
+            schedule.render(lr, buf);
+            throughput.render(speed, buf);
+        }
     }
 
-    fn render_stats(&self, area: Rect, buf: &mut Buffer) {
-        let inner = render_panel(" Stats ", area, buf);
-
+    fn render_stats(&self, area: Rect, buf: &mut Buffer, steps: &[StepMetrics], inspecting: bool) {
+        let title = match (self.cursor, inspecting, self.window) {
+            (Some(_), _, _) => " Pinned · End to follow ",
+            (_, true, _) => " Inspect ",
+            (_, _, Some(_)) => " Latest · zoomed ",
+            _ => " Latest ",
+        };
+        let inner = render_panel(title, area, buf);
         let mut lines: Vec<Line<'_>> = Vec::new();
-        if let Some(last) = self.steps.last() {
-            let trend = loss_trend(&self.steps);
+        if let Some(last) = steps.last() {
+            let trend = loss_trend(steps);
             let epoch = if last.total_epochs > 0 {
                 format!("{}/{}", last.epoch + 1, last.total_epochs)
             } else {
@@ -334,46 +410,46 @@ impl DashboardTab {
             } else {
                 format!("{}", last.step)
             };
-            lines.push(kv_line("Epoch:", 10, epoch, theme().kv_value));
-            lines.push(kv_line("Step:", 10, step, theme().kv_value));
+            lines.push(kv_line("Epoch:", 12, epoch, theme().kv_value));
+            lines.push(kv_line("Step:", 12, step, theme().kv_value));
             lines.push(Line::from(vec![
-                Span::styled(format!("{:<10}", "Loss:"), theme().kv_key),
+                Span::styled(format!("{:<12}", "Loss:"), theme().kv_key),
                 Span::styled(format!("{:.4}", last.loss), theme().kv_value),
                 Span::styled(trend, theme().text_dim),
             ]));
             lines.push(kv_line(
                 "LR:",
-                10,
+                12,
                 format!("{:.2e}", last.lr),
                 theme().kv_value,
             ));
             lines.push(kv_line(
                 "Tok/sec:",
-                10,
+                12,
                 format!("{:.0}", last.tok_sec),
                 theme().kv_value,
             ));
             if let Some(norm) = last.grad_norm {
                 lines.push(kv_line(
                     "Grad norm:",
-                    10,
+                    12,
                     format!("{norm:.3}"),
                     theme().kv_value,
                 ));
             }
-            lines.push(Line::from(""));
-            let losses: Vec<f64> = self.steps.iter().map(|s| s.loss).collect();
-            let min = losses.iter().copied().fold(f64::INFINITY, f64::min);
-            let avg = losses.iter().sum::<f64>() / losses.len() as f64;
+            let (min, sum) = steps.iter().fold((f64::INFINITY, 0.), |(min, sum), s| {
+                (min.min(s.loss), sum + s.loss)
+            });
+            let avg = sum / steps.len() as f64;
             lines.push(kv_line(
                 "Min loss:",
-                10,
+                12,
                 format!("{min:.4}"),
                 theme().text_success,
             ));
             lines.push(kv_line(
                 "Avg loss:",
-                10,
+                12,
                 format!("{avg:.4}"),
                 theme().text_dim,
             ));
@@ -402,25 +478,29 @@ impl DashboardTab {
                 )));
             }
         }
-        Paragraph::new(lines).render(inner, buf);
-    }
-
-    fn render_throughput(&self, area: Rect, buf: &mut Buffer) {
-        let block = panel_block(" Throughput (tok/s) ");
-
-        if self.throughput.is_empty() {
-            Paragraph::new("\n  No data")
-                .style(theme().text_muted)
-                .block(block)
-                .render(area, buf);
-            return;
-        }
-        let start = self.throughput.len().saturating_sub(SPARK_POINTS);
-        Sparkline::default()
-            .block(block)
-            .data(&self.throughput[start..])
-            .style(chart(3))
-            .render(area, buf);
+        let [body, buttons] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(u16::from(inner.height >= 10)),
+        ])
+        .areas(inner);
+        Paragraph::new(lines).render(body, buf);
+        use crate::tui::widgets::controls::{key, strip};
+        strip(
+            buttons,
+            buf,
+            &[
+                (
+                    if self.diagnostics {
+                        "Throughput"
+                    } else {
+                        "Diagnostics"
+                    },
+                    key("g"),
+                ),
+                (if self.paused { "Resume" } else { "Pause" }, key("p")),
+                ("Follow", key("End")),
+            ],
+        );
     }
 }
 
@@ -477,6 +557,15 @@ pub fn render_timing(
     };
 
     let components = timing_components(last);
+    if components.is_empty() && last.total_ms > 0. && inner.height >= 4 {
+        let trend = Rect::new(inner.x, inner.y + 2, inner.width, inner.height - 2);
+        let start = steps.len().saturating_sub(trend.width as usize);
+        let ms: Vec<u64> = steps[start..].iter().map(|s| s.total_ms as u64).collect();
+        ratatui::widgets::Sparkline::default()
+            .data(&ms)
+            .style(chart(2))
+            .render(trend, buf);
+    }
     let measured: f64 = components.iter().map(|(_, ms)| ms).sum();
     // The trainer's own total when it gave one, else what was measured.
     let total = if last.total_ms > 0.0 {
@@ -496,15 +585,27 @@ pub fn render_timing(
         return;
     }
 
+    let recent = steps.len().saturating_sub(10);
+    let window = &steps[recent..];
+    let mean_avg = (window.len() >= 5)
+        .then(|| window.iter().map(|s| s.total_ms).sum::<f64>() / window.len() as f64)
+        .filter(|avg| avg.is_finite() && *avg > 0.0);
+    let footer_rows: u16 = if mean_avg.is_some() && inner.height >= 2 {
+        2
+    } else {
+        1
+    };
+
     // One row per component, two rows tall each when there is room.
-    let row_height = if inner.height as usize >= components.len() * 2 + 2 {
+    let row_height = if inner.height as usize >= components.len() * 2 + footer_rows as usize {
         2
     } else {
         1
     };
     let mut y = inner.y;
+    let limit_y = inner.bottom().saturating_sub(footer_rows);
     for (i, (name, ms)) in components.iter().enumerate() {
-        if y + row_height > inner.bottom().saturating_sub(1) {
+        if y + row_height > limit_y {
             break;
         }
         let ratio = if total > 0.0 {
@@ -528,19 +629,27 @@ pub fn render_timing(
         } else {
             String::new()
         };
-        let recent = steps.len().saturating_sub(10);
-        let window = &steps[recent..];
-        let average = (window.len() >= 5)
-            .then(|| window.iter().map(|s| s.total_ms).sum::<f64>() / window.len() as f64)
-            .filter(|avg| *avg > 0.0)
-            .map(|avg| format!("  avg {avg:.1}ms"))
-            .unwrap_or_default();
-        Line::from(vec![
-            Span::styled("   Step: ", theme().kv_key),
+        let mut summary = Line::from(vec![
+            Span::styled(" Step  ", theme().kv_key),
             Span::styled(format!("{total:.1}ms"), theme().kv_value),
-            Span::styled(format!("{per_minute}{average}"), theme().text_dim),
-        ])
-        .render(Rect::new(inner.x, y, inner.width, 1), buf);
+        ]);
+        if summary.width() + per_minute.len() <= inner.width as usize {
+            summary.push_span(Span::styled(per_minute, theme().text_dim));
+        }
+        summary.render(Rect::new(inner.x, y, inner.width, 1), buf);
+        if let Some(avg) = mean_avg
+            && y + 1 < inner.bottom()
+        {
+            let mut mean = Line::from(vec![
+                Span::styled(" Mean  ", theme().kv_key),
+                Span::styled(format!("{avg:.1}ms"), theme().kv_value),
+            ]);
+            let period = format!("  (last {} steps)", window.len());
+            if mean.width() + period.len() <= inner.width as usize {
+                mean.push_span(Span::styled(period, theme().text_dim));
+            }
+            mean.render(Rect::new(inner.x, y + 1, inner.width, 1), buf);
+        }
     }
 }
 
@@ -602,6 +711,14 @@ mod tests {
         assert!(screen.contains("Optimizer"));
         assert!(!screen.contains("ANE fwd"));
         assert!(screen.contains("300 steps/min"), "{screen}");
+        for n in 2..=10 {
+            let mut sample = step(n, 1.0);
+            sample.gpu_fwd_bwd_ms = 0.0;
+            sample.optimizer_ms = 0.0;
+            tab.push_step(sample);
+        }
+        let screen = draw(&tab, 100, 31);
+        assert!(screen.contains("200.0ms  (last 10 steps)"), "{screen}");
     }
 
     #[test]
@@ -638,11 +755,31 @@ mod tests {
             tab.push_step(step(n, 3.0 - (n as f64) * 1e-5));
         }
         assert!(tab.steps.len() <= MAX_STEPS * 2, "{}", tab.steps.len());
-        assert!(tab.loss_data.len() <= MAX_CHART_POINTS * 2);
-        assert!(tab.throughput.len() <= SPARK_POINTS * 2);
+        assert!(tab.history.len() <= MAX_CHART_POINTS * 2);
         // The curve still reaches the last step.
-        assert_eq!(tab.loss_data.last().unwrap().0, 39_999.0);
+        assert_eq!(tab.history.last().unwrap().step, 39_999);
         draw(&tab, 100, 30);
+    }
+
+    #[test]
+    fn compaction_preserves_a_pinned_sample_and_zoom_is_bounded() {
+        let mut tab = DashboardTab::new();
+        for n in 0..32 {
+            tab.push_step(step(n, n as f64));
+        }
+        tab.pin(7);
+        tab.zoom(false);
+        for n in 32..20500 {
+            tab.push_step(step(n, n as f64));
+        }
+        let cursor = tab.cursor.unwrap();
+        assert_eq!(tab.history[cursor].step, 7);
+        assert!(tab.visible().contains(&cursor));
+        assert_eq!(tab.visible().len(), 16);
+        tab.reset();
+        tab.zoom(true);
+        tab.push_step(step(1, 1.));
+        assert_eq!(tab.visible(), 0..1);
     }
 
     #[test]

@@ -183,9 +183,12 @@ impl FormTab for TrainerTab {
             render_standard(&mut self.panel, area, buf, 9, Vec::new(), "Log");
             return;
         }
-        let [config_area, right_area] =
-            Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
-                .areas(area);
+        let pct = self.panel.form.split_pct.clamp(25, 75);
+        let [config_area, right_area] = Layout::horizontal([
+            Constraint::Percentage(pct),
+            Constraint::Percentage(100 - pct),
+        ])
+        .areas(area);
 
         let notes = self.dataset_notes();
         let [form_area, notes_area] = if notes.is_empty() {
@@ -218,6 +221,18 @@ impl FormTab for TrainerTab {
         if log_height > 0 {
             self.panel.log.render(log_area, buf, "Log");
         }
+        crate::tui::mouse::publish(
+            Rect::new(
+                config_area.right().saturating_sub(1),
+                area.y,
+                2,
+                area.height,
+            ),
+            crate::tui::mouse::HitTarget::Divider {
+                id: crate::tui::mouse::DividerId::FormSplit,
+                vertical: true,
+            },
+        );
     }
 }
 

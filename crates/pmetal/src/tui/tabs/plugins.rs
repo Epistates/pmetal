@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget, Wrap};
+use ratatui::widgets::{Paragraph, Widget};
 
 use crate::tui::mouse::{HitTarget, PaneId, publish};
 use crate::tui::tabs::{kv_line, render_panel};
@@ -130,19 +130,23 @@ pub fn detect_mcp_configs() -> Vec<McpClientConfig> {
 
 /// Plugins & integrations tab state.
 pub struct PluginsTab {
+    pub list: crate::tui::widgets::report::Report,
+    pub configs: crate::tui::widgets::report::Report,
+    pub report: crate::tui::widgets::report::Report,
     pub plugins: Vec<NativePlugin>,
     pub mcp_configs: Vec<McpClientConfig>,
     pub doctor_report: Option<String>,
-    pub scroll: usize,
 }
 
 impl PluginsTab {
     pub fn new() -> Self {
         Self {
+            list: Default::default(),
+            configs: Default::default(),
+            report: Default::default(),
             plugins: native_plugins(),
             mcp_configs: detect_mcp_configs(),
             doctor_report: None,
-            scroll: 0,
         }
     }
 
@@ -153,15 +157,15 @@ impl PluginsTab {
 
     pub fn set_doctor_report(&mut self, report: String) {
         self.doctor_report = Some(report);
-        self.scroll = 0;
+        self.report.reset();
     }
 
     pub fn scroll_up(&mut self, n: usize) {
-        self.scroll = self.scroll.saturating_sub(n);
+        self.report.scroll(-(n as isize));
     }
 
     pub fn scroll_down(&mut self, n: usize) {
-        self.scroll = self.scroll.saturating_add(n);
+        self.report.scroll(n as isize);
     }
 }
 
@@ -194,18 +198,19 @@ impl Widget for &PluginsTab {
                 Span::styled(p.role, t.text_dim),
             ]));
         }
-        l_lines.push(Line::from(""));
-        l_lines.push(Line::from(vec![
-            Span::styled("  d ", t.footer_key),
-            Span::styled("Run doctor   ", t.text),
-            Span::styled("y ", t.footer_key),
-            Span::styled("Copy MCP JSON   ", t.text),
-            Span::styled("R ", t.footer_key),
-            Span::styled("Refresh", t.text),
-        ]));
-        Paragraph::new(l_lines)
-            .wrap(Wrap { trim: false })
-            .render(l_inner, buf);
+        use crate::tui::widgets::controls::{key, strip};
+        let [actions, body] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(l_inner);
+        strip(
+            actions,
+            buf,
+            &[
+                ("Run doctor", key("d")),
+                ("Copy MCP JSON", key("y")),
+                ("Refresh", key("R")),
+            ],
+        );
+        self.list.draw(l_lines, body, buf, PaneId::PluginsList);
 
         // Right: MCP configs + snippet on top, doctor output on bottom
         publish(right, HitTarget::Pane(PaneId::PluginsDetail));
@@ -232,16 +237,13 @@ impl Widget for &PluginsTab {
         for line in MCP_SNIPPET.lines() {
             m_lines.push(Line::from(Span::styled(format!("  {line}"), t.text_dim)));
         }
-        Paragraph::new(m_lines)
-            .wrap(Wrap { trim: false })
-            .render(m_inner, buf);
+        self.configs
+            .draw(m_lines, m_inner, buf, PaneId::PluginsConfig);
 
         let d_inner = render_panel(" Doctor Checks ", doctor_area, buf);
         if let Some(report) = &self.doctor_report {
             let lines: Vec<Line<'_>> = report
                 .lines()
-                .skip(self.scroll)
-                .take(d_inner.height as usize)
                 .map(|line| {
                     let style = if line.contains("[FAIL]") || line.contains("FAIL") {
                         t.text_error
@@ -255,7 +257,7 @@ impl Widget for &PluginsTab {
                     Line::from(Span::styled(line.to_string(), style))
                 })
                 .collect();
-            Paragraph::new(lines).render(d_inner, buf);
+            self.report.draw(lines, d_inner, buf, PaneId::PluginsDetail);
         } else {
             Paragraph::new("  Press d to run `pmetal doctor` checks.")
                 .style(t.text_muted)

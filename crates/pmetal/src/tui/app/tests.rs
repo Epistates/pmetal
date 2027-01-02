@@ -1057,7 +1057,7 @@ fn fingerprint(app: &App) -> String {
         app.datasets.loading,
         app.jobs.table_state.selected(),
         app.jobs.scanning,
-        app.dashboard.paused,
+        format_args!("{}/{}", app.dashboard.paused, app.dashboard.diagnostics),
         app.inference.focus,
         app.inference.selected_message,
         app.inference.messages.len(),
@@ -1065,7 +1065,7 @@ fn fingerprint(app: &App) -> String {
         app.inference.sidebar_visible,
         app.inference.spec,
         app.jobs.live.first().map(|j| j.log.is_following()),
-        app.dashboard.step_count(),
+        app.dashboard.visible().len(),
         app.inference.scroll_position(),
         app.datasets.op_form.is_some(),
         app.scan_seq,
@@ -1120,7 +1120,10 @@ fn armed(dir: &Path) -> (App, mpsc::Receiver<AppMsg>) {
     let mut step = pmetal_core::StepMetrics::default();
     step.step = 1;
     step.loss = 1.0;
-    app.dashboard.push_step(step);
+    for n in 1..=32 {
+        step.step = n;
+        app.dashboard.push_step(step.clone());
+    }
     app.inference.model_id = Some("org/a".into());
     app.inference.add_user_message("hi");
     (app, rx)
@@ -1218,7 +1221,9 @@ async fn every_key_the_tables_document_does_something() {
                 form.panel_mut().form.focus_field(&label);
             }
             // Following the log again needs a log that was scrolled back.
-            if binding.keys == "End" {
+            if binding.keys == "End" && tab == Tab::Dashboard {
+                app.dashboard.zoom(false);
+            } else if binding.keys == "End" {
                 app.handle_event(Event::Key(KeyEvent::new(
                     KeyCode::PageUp,
                     KeyModifiers::NONE,

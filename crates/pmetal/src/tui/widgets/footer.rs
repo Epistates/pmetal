@@ -5,26 +5,10 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 
-use crate::tui::keys::footer_items;
-use crate::tui::mouse::{FooterAction, HitTarget, is_hovered, publish};
+use crate::tui::keys::{footer_items, pointer_key};
+use crate::tui::mouse::{HitTarget, is_hovered, publish};
 use crate::tui::tabs::Tab;
 use crate::tui::theme::theme;
-
-/// Map a footer binding label to a mouse-clickable [`FooterAction`].
-fn action_for_hint(key: &str, label: &str) -> Option<FooterAction> {
-    match (key, label) {
-        ("?", _) | (_, "help") => Some(FooterAction::Help),
-        ("Ctrl+P", "palette") | ("Ctrl+P", "tabs") => Some(FooterAction::Palette),
-        ("T", _) | (_, "theme") => Some(FooterAction::Theme),
-        ("S", "start") => Some(FooterAction::Start),
-        ("x", "stop") => Some(FooterAction::Stop),
-        ("R", "rescan") => Some(FooterAction::Rescan),
-        ("/", "filter") => Some(FooterAction::Filter),
-        ("Ctrl+L", "clear") => Some(FooterAction::Clear),
-        ("q", "quit") | ("Ctrl+Q", "quit") => Some(FooterAction::Quit),
-        _ => None,
-    }
-}
 
 /// Footer widget showing the active tab's key hints and a clickable running badge.
 pub struct Footer {
@@ -58,17 +42,30 @@ impl Widget for Footer {
                     break;
                 }
                 let rect = Rect::new(x, area.y, seg_w, 1);
-                let action = action_for_hint(key, label);
-                let hovered = action.is_some() && is_hovered(rect);
-                let key_style = if hovered { t.hover } else { t.footer_key };
+
+                let hovered = is_hovered(rect);
+                let key_style = if hovered { t.hover } else { t.chip_active };
                 let desc_style = if hovered { t.hover } else { t.footer_desc };
                 Line::from(vec![
                     Span::styled(key, key_style),
                     Span::styled(format!(" {label}"), desc_style),
                 ])
                 .render(rect, buf);
-                if let Some(act) = action {
-                    publish(rect, HitTarget::FooterHint(act));
+                if key == "?" {
+                    publish(rect, HitTarget::Help);
+                } else if let Some(event) = pointer_key(key) {
+                    publish(rect, HitTarget::Key(event));
+                } else {
+                    let (a, b) = if key == "jk" {
+                        ("j", "k")
+                    } else {
+                        key.split_once(" / ").unwrap_or_default()
+                    };
+                    if let (Some(first), Some(second)) = (pointer_key(a), pointer_key(b)) {
+                        let w = a.len() as u16;
+                        publish(rect, HitTarget::Key(second));
+                        publish(Rect::new(x, area.y, w, 1), HitTarget::Key(first));
+                    }
                 }
                 x = x.saturating_add(seg_w + 2);
             }
@@ -77,7 +74,7 @@ impl Widget for Footer {
         if let Some(badge) = badge {
             let bw = badge_width as u16;
             let bx = area.right().saturating_sub(bw);
-            if bx >= area.x {
+            if bw <= area.width && bx >= area.x {
                 let rect = Rect::new(bx, area.y, bw, 1);
                 let style = if is_hovered(rect) {
                     t.hover
@@ -119,10 +116,7 @@ mod tests {
             assert!(wide.contains(hint), "{hint} in {wide:?}");
         }
         let help_x = wide.find("help").unwrap() as u16;
-        assert_eq!(
-            hits.target_at(help_x, 0),
-            Some(&HitTarget::FooterHint(FooterAction::Help))
-        );
+        assert_eq!(hits.target_at(help_x, 0), Some(&HitTarget::Help));
         let run_x = wide.find("running").unwrap() as u16;
         assert_eq!(hits.target_at(run_x, 0), Some(&HitTarget::RunningBadge));
     }

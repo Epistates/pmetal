@@ -55,6 +55,7 @@ impl std::fmt::Display for FormIssue {
 pub struct FormTabState {
     pub fields: Vec<FormField>,
     pub list_state: ListState,
+    pub split_pct: u16,
     field_idx: usize,
     initial: Vec<String>,
     /// Resolved profile of the active primary model, used by `visible_when`
@@ -96,12 +97,21 @@ impl FormTabState {
     }
 
     /// Create a form-tab state from a pre-built field list.
-    pub fn new(fields: Vec<FormField>) -> Self {
+    pub fn new(mut fields: Vec<FormField>) -> Self {
+        // Keep the spec's section order and the field order within each
+        // section. Repeated sections become one keyboard/mouse destination.
+        let mut order = std::collections::HashMap::new();
+        for f in &fields {
+            let next = order.len();
+            order.entry(f.section.clone()).or_insert(next);
+        }
+        fields.sort_by_key(|f| order[&f.section]);
         let initial = fields.iter().map(|f| f.value.clone()).collect();
         Self {
             fields,
             list_state: ListState::default().with_selected(Some(1)),
             field_idx: 0,
+            split_pct: 55,
             initial,
             model_profile: None,
             filter_query: String::new(),
@@ -290,6 +300,11 @@ impl FormTabState {
         self.fields.get(self.field_idx).is_some_and(|f| f.editing)
     }
 
+    pub fn move_to(&mut self, index: usize) {
+        if let Some(field) = self.fields.get_mut(self.field_idx) {
+            field.move_to(index);
+        }
+    }
     pub fn handle_edit_key(&mut self, key: KeyEvent) {
         if let Some(field) = self.fields.get_mut(self.field_idx) {
             field.handle_edit_key(key);
@@ -317,8 +332,10 @@ impl FormTabState {
     }
 
     pub fn cancel_edit(&mut self) {
-        if let Some(field) = self.fields.get_mut(self.field_idx) {
-            field.cancel_edit();
+        for field in &mut self.fields {
+            if field.editing {
+                field.cancel_edit();
+            }
         }
     }
 
@@ -415,6 +432,9 @@ impl FormTabState {
     }
 
     fn step_param(&mut self, step: i32) {
+        if self.is_editing() {
+            return;
+        }
         let count = self.fields.len();
         if count == 0 {
             return;
@@ -437,6 +457,9 @@ impl FormTabState {
 
     /// Select a field by index (for mouse clicks), if navigable.
     pub fn select_field_index(&mut self, idx: usize) -> bool {
+        if self.is_editing() {
+            return false;
+        }
         let mask = self.render_mask();
         if idx < self.fields.len() && self.is_navigable(&mask, idx) {
             self.field_idx = idx;
@@ -448,6 +471,9 @@ impl FormTabState {
     }
 
     pub fn focus_field(&mut self, label: &str) {
+        if self.is_editing() {
+            return;
+        }
         let mask = self.render_mask();
         if let Some(idx) = self
             .fields
@@ -461,6 +487,10 @@ impl FormTabState {
     }
 
     pub fn ensure_cursor_visible(&mut self) {
+        if self.is_editing() {
+            self.sync_list_selection();
+            return;
+        }
         let mask = self.render_mask();
         if !self.is_navigable(&mask, self.field_idx)
             && let Some(idx) = (0..self.fields.len()).find(|&i| self.is_navigable(&mask, i))
@@ -473,7 +503,20 @@ impl FormTabState {
     /// Jump scrollbar offset to `offset` (used during scrollbar drag).
     pub fn set_scroll_offset(&mut self, offset: usize) {
         let max = self.last_row_map.len().saturating_sub(1);
-        *self.list_state.offset_mut() = offset.min(max);
+        if self.is_editing() || self.filtering {
+            return;
+        }
+        let start = offset.min(max);
+        let mask = self.render_mask();
+        let field = (start..self.last_row_map.len())
+            .chain((0..start).rev())
+            .filter_map(|i| self.last_row_map[i])
+            .find(|&i| self.is_navigable(&mask, i));
+        if let Some(idx) = field {
+            self.field_idx = idx;
+            self.sync_list_selection();
+        }
+        *self.list_state.offset_mut() = start;
     }
 
     fn sync_list_selection(&mut self) {
@@ -510,6 +553,7 @@ impl FormTabState {
             .title(format!(" {title} "))
             .title_style(t.block_title)
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(t.block);
         let inner = block.inner(area);
         block.render(area, buf);
@@ -522,8 +566,9 @@ impl FormTabState {
         let show_filter = self.filtering || !self.filter_query.is_empty();
         let help = self
             .current()
-            .and_then(|f| f.help)
-            .filter(|_| inner.height >= 12);
+            .and_then(|f| f.error.as_deref().or(f.help))
+            .filter(|_| inner.height >= 12)
+            .map(str::to_owned);
 
         let mut constraints = Vec::with_capacity(4);
         if show_profile {
@@ -555,7 +600,7 @@ impl FormTabState {
             idx += 1;
         }
         let list_area = chunks[idx];
-        let help_area = help.map(|_| chunks[idx + 1]);
+        let help_area = help.as_ref().map(|_| chunks[idx + 1]);
 
         let mask = self.render_mask();
         let key_width = self
@@ -565,7 +610,8 @@ impl FormTabState {
             .filter(|(_, shown)| **shown)
             .map(|(f, _)| f.label.chars().count())
             .max()
-            .unwrap_or(10);
+            .unwrap_or(10)
+            .min((list_area.width as usize * 47 / 100).max(8));
 
         let mut current_section: Option<&str> = None;
         let mut items: Vec<ListItem<'_>> = Vec::new();
@@ -576,14 +622,22 @@ impl FormTabState {
             }
             if current_section != Some(&field.section) {
                 current_section = Some(&field.section);
-                items.push(ListItem::new(Line::from(Span::styled(
-                    format!("  --- {} ---", field.section),
-                    t.text_muted,
-                ))));
+                items.push(
+                    ListItem::new(Line::from(Span::styled(
+                        format!("  {}", field.section),
+                        t.block_title,
+                    )))
+                    .style(t.table_header),
+                );
                 row_map.push(None);
             }
             let selected = i == self.field_idx;
-            items.push(ListItem::new(field.render_line(key_width, selected)));
+            let mut line = field.render_line(key_width, selected);
+            if !selected && self.initial.get(i).is_some_and(|v| *v != field.value) {
+                line.spans[0].content = " •".into();
+                line.spans[0].style = t.text_success;
+            }
+            items.push(ListItem::new(line));
             row_map.push(Some(i));
         }
 
@@ -623,11 +677,45 @@ impl FormTabState {
                 buf.set_style(row_rect, t.hover);
             }
             publish(row_rect, HitTarget::FormRow(*field_idx));
+            if *field_idx == self.field_idx && self.is_editing() {
+                let reserve = if row_rect.width >= 26 { 8 } else { 0 };
+                let label_width =
+                    (key_width as u16 + 4).min(row_rect.width.saturating_sub(reserve + 5));
+                let r = Rect::new(
+                    row_rect.x + label_width,
+                    row_rect.y,
+                    row_rect.width.saturating_sub(label_width + reserve),
+                    1,
+                );
+                let (text, cursor) = self.fields[*field_idx].editor();
+                super::controls::editor(r, buf, text, cursor);
+            }
+            if *field_idx == self.field_idx && !self.filtering && row_rect.width >= 26 {
+                let field = &self.fields[*field_idx];
+                use super::controls::key as buttons;
+                let options: &[(&str, HitTarget)] = if field.editing {
+                    &[("✓", buttons("Enter")), ("×", buttons("Esc"))]
+                } else if field.is_cycleable() {
+                    &[("‹", buttons("Left")), ("›", buttons("Right"))]
+                } else if field.is_picker() || field.is_inline_editable() {
+                    &[(
+                        if field.is_picker() { "Pick" } else { "Edit" },
+                        buttons("Enter"),
+                    )]
+                } else {
+                    &[]
+                };
+                let controls = Rect::new(row_rect.right() - 8, row_rect.y, 8, 1);
+                if !options.is_empty() {
+                    Line::styled("        ", t.table_selected).render(controls, buf);
+                    crate::tui::widgets::controls::strip(controls, buf, options);
+                }
+            }
         }
 
         if needs_scrollbar {
             let max_scroll = total_rows.saturating_sub(vh);
-            let mut sb = ScrollbarState::new(max_scroll).position(offset.min(max_scroll));
+            let mut sb = ScrollbarState::new(max_scroll + 1).position(offset.min(max_scroll));
             Scrollbar::new(ScrollbarOrientation::VerticalRight)
                 .begin_symbol(None)
                 .end_symbol(None)

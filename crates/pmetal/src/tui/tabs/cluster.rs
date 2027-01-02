@@ -7,7 +7,6 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget, Wrap};
 
 use crate::tui::mouse::{HitTarget, PaneId, publish};
 use crate::tui::tabs::{kv_line, render_panel};
@@ -66,15 +65,18 @@ pub struct PlacementRow {
 
 /// Cluster tab state.
 pub struct ClusterTab {
+    pub status: crate::tui::widgets::report::Report,
+    pub report: crate::tui::widgets::report::Report,
     pub rdma: RdmaSnapshot,
     pub last_report: Option<String>,
     pub last_title: String,
-    pub scroll: usize,
 }
 
 impl ClusterTab {
     pub fn new() -> Self {
         Self {
+            status: Default::default(),
+            report: Default::default(),
             rdma: RdmaSnapshot {
                 ready: false,
                 interfaces: Vec::new(),
@@ -82,7 +84,6 @@ impl ClusterTab {
             },
             last_report: None,
             last_title: "Placement Preview".to_string(),
-            scroll: 0,
         }
     }
 
@@ -95,15 +96,15 @@ impl ClusterTab {
     pub fn set_report(&mut self, title: impl Into<String>, text: String) {
         self.last_title = title.into();
         self.last_report = Some(text);
-        self.scroll = 0;
+        self.report.reset();
     }
 
     pub fn scroll_up(&mut self, n: usize) {
-        self.scroll = self.scroll.saturating_sub(n);
+        self.report.scroll(-(n as isize));
     }
 
     pub fn scroll_down(&mut self, n: usize) {
-        self.scroll = self.scroll.saturating_add(n);
+        self.report.scroll(n as isize);
     }
 
     /// Compute a local shard placement preview from host memory / RDMA state.
@@ -183,7 +184,7 @@ impl ClusterTab {
             dirs::home_dir().is_some_and(|h| h.join(".pmetal").join("cluster_secret").exists());
         let token_exists =
             dirs::home_dir().is_some_and(|h| h.join(".pmetal").join("cluster_join_token").exists());
-        let mut lines = vec![
+        let lines = vec![
             kv_line("Fabric:", 12, status_word, status_style),
             kv_line("Detail:", 12, self.rdma.detail.clone(), t.text_dim),
             kv_line(
@@ -230,31 +231,21 @@ impl ClusterTab {
                 },
                 t.text_dim,
             ),
-            Line::from(""),
-            Line::from(Span::styled(" Actions", t.kv_key)),
-            Line::from(vec![
-                Span::styled("  r ", t.footer_key),
-                Span::styled("Probe local RDMA / TB5", t.text),
-            ]),
-            Line::from(vec![
-                Span::styled("  s ", t.footer_key),
-                Span::styled("Run `pmetal cluster status --no-discovery`", t.text),
-            ]),
-            Line::from(vec![
-                Span::styled("  p ", t.footer_key),
-                Span::styled("Run `pmetal cluster preview`", t.text),
-            ]),
-            Line::from(vec![
-                Span::styled("  u ", t.footer_key),
-                Span::styled("Open ClusterUp form (advertise node)", t.text),
-            ]),
         ];
-        if lines.len() > inner.height as usize {
-            lines.truncate(inner.height as usize);
-        }
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .render(inner, buf);
+        use crate::tui::widgets::controls::{key, strip};
+        let [actions, body] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
+        strip(
+            actions,
+            buf,
+            &[
+                ("Probe", key("r")),
+                ("Status", key("s")),
+                ("Preview", key("p")),
+                ("ClusterUp", key("u")),
+            ],
+        );
+        self.status.draw(lines, body, buf, PaneId::ClusterStatus);
 
         // Right: Shard placement preview or latest command report
         publish(right, HitTarget::Pane(PaneId::ClusterPreview));
@@ -263,11 +254,10 @@ impl ClusterTab {
         if let Some(report) = &self.last_report {
             let lines: Vec<Line<'_>> = report
                 .lines()
-                .skip(self.scroll)
-                .take(r_inner.height as usize)
                 .map(|l| Line::from(Span::styled(l.to_string(), t.text)))
                 .collect();
-            Paragraph::new(lines).render(r_inner, buf);
+            self.report
+                .draw(lines, r_inner, buf, PaneId::ClusterPreview);
         } else {
             let rows = self.placement_preview(memory_bytes, has_gpu);
             let mut lines = vec![
@@ -292,9 +282,8 @@ impl ClusterTab {
                     t.text_dim,
                 )));
             }
-            Paragraph::new(lines)
-                .wrap(Wrap { trim: false })
-                .render(r_inner, buf);
+            self.report
+                .draw(lines, r_inner, buf, PaneId::ClusterPreview);
         }
     }
 }

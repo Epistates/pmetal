@@ -559,6 +559,9 @@ impl App {
                     }
                     Tab::Plugins => (&self.plugins).render(content_area, buf),
                     form => {
+                        if let Some(tab) = self.forms.get_mut(form) {
+                            tab.panel_mut().form.split_pct = self.splits.form;
+                        }
                         if let Some(feat) = form.feature_requirement() {
                             let [banner, body] =
                                 Layout::vertical([Constraint::Length(1), Constraint::Fill(1)])
@@ -579,13 +582,52 @@ impl App {
                     }
                 }
 
-                Footer {
-                    tab: self.active_tab,
-                    active_jobs,
-                    notice: self.notice.as_ref().map(|(text, _)| text.clone()),
+                use crate::tui::tabs::InferenceFocus;
+                use crate::tui::widgets::controls::{key, strip};
+                let editing = self.captures_text() && self.active_tab != Tab::Inference;
+                let context: &[(&str, crate::tui::mouse::HitTarget)] = if editing {
+                    &[("Apply", key("Enter")), ("Cancel", key("Esc"))]
+                } else if self.active_tab == Tab::Datasets && self.datasets.op_form.is_some() {
+                    &[
+                        ("Run operation", key("S")),
+                        ("Edit", key("Enter")),
+                        ("Filter", key("/")),
+                        ("Back", key("Esc")),
+                    ]
+                } else if self.active_tab == Tab::Inference
+                    && self.inference.focus == InferenceFocus::Settings
+                {
+                    &[
+                        ("Input", key("Esc")),
+                        ("−", key("Left")),
+                        ("+", key("Right")),
+                        ("Edit", key("Enter")),
+                        ("Reset", key("d")),
+                        ("Model", key("Ctrl+P")),
+                        ("System", key("Ctrl+E")),
+                    ]
+                } else if self.active_tab == Tab::Inference
+                    && self.inference.focus == InferenceFocus::Browse
+                {
+                    &[
+                        ("Input", key("Esc")),
+                        ("Previous", key("k")),
+                        ("Next", key("j")),
+                        ("Copy", key("y")),
+                    ]
+                } else {
+                    &[]
+                };
+                if !context.is_empty() && self.notice.is_none() {
+                    strip(footer_area, buf, context);
+                } else {
+                    Footer {
+                        tab: self.active_tab,
+                        active_jobs,
+                        notice: self.notice.as_ref().map(|(text, _)| text.clone()),
+                    }
+                    .render(footer_area, buf);
                 }
-                .render(footer_area, buf);
-
                 if self.stopping {
                     let mut stopping = Modal::progress(
                         "Stopping",

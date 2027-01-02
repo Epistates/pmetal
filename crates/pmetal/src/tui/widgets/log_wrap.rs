@@ -56,6 +56,7 @@ pub struct LogBuffer {
     /// The width the log was last drawn at, to know how many rows a new line
     /// adds while the reader is scrolled back.
     width: usize,
+    wrapped_rows: usize,
 }
 
 impl LogBuffer {
@@ -76,6 +77,7 @@ impl LogBuffer {
             back: 0,
             dropped: 0,
             width: 80,
+            wrapped_rows: 0,
         }
     }
 
@@ -83,10 +85,12 @@ impl LogBuffer {
         let line_cap = MAX_LINE_BYTES.min(self.max_bytes.max(32));
         let text = truncate_line_utf8(text.into(), line_cap);
         let added_bytes = text.len();
+        let added_rows = wrapped_row_count(&text, self.width);
+        self.wrapped_rows += added_rows;
         if self.back > 0 {
             // Hold the reader's place: what they are looking at moves up by
             // the rows the new line adds.
-            self.back += wrapped_row_count(&text, self.width);
+            self.back += added_rows;
         }
         let target_cap = self.cap.min(CHUNK_CAP);
         let need_new_chunk = match self.chunks.back() {
@@ -115,6 +119,7 @@ impl LogBuffer {
                 && let Some(evicted) = front.get(self.head)
             {
                 self.bytes = self.bytes.saturating_sub(evicted.text.len());
+                self.wrapped_rows -= wrapped_row_count(&evicted.text, self.width);
             }
             self.head += 1;
             self.len -= 1;
@@ -133,6 +138,7 @@ impl LogBuffer {
         self.head = 0;
         self.len = 0;
         self.bytes = 0;
+        self.wrapped_rows = 0;
         self.back = 0;
         self.dropped = 0;
     }
@@ -202,7 +208,18 @@ impl LogBuffer {
     }
 
     pub fn set_width(&mut self, width: usize) {
-        self.width = width;
+        if self.width != width {
+            self.width = width;
+            self.wrapped_rows = self
+                .lines()
+                .map(|e| wrapped_row_count(&e.text, width))
+                .sum();
+        }
+    }
+
+    pub fn scroll_state(&self, height: usize) -> (usize, usize) {
+        let max = self.wrapped_rows.saturating_sub(height);
+        (max.saturating_sub(self.back), max)
     }
 
     /// The `height` rows to show, each line wrapped to `width` columns, with
@@ -464,6 +481,24 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod byte_bound_tests {
     use super::*;
+
+    #[test]
+    fn scrollbar_tracks_wrapped_rows_through_resize_and_eviction() {
+        let mut log = LogBuffer::new(2);
+        log.set_width(4);
+        log.push("12345678", false);
+        log.push("abcd", true);
+        assert_eq!(log.scroll_state(2), (1, 1));
+        log.scroll_up(1);
+        assert_eq!(log.scroll_state(2), (0, 1));
+        log.push("ok", false);
+        assert_eq!(log.scroll_state(2), (0, 0));
+        log.set_width(2);
+        log.follow();
+        assert_eq!(log.scroll_state(2), (1, 1));
+        log.clear();
+        assert_eq!(log.scroll_state(2), (0, 0));
+    }
 
     #[test]
     fn evicts_oldest_entries_when_byte_budget_exceeded() {

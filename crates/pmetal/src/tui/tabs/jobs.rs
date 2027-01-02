@@ -290,10 +290,7 @@ impl JobsTab {
     }
 
     pub fn scroll_to_offset(&mut self, offset: usize) {
-        let count = self.rows();
-        if count > 0 {
-            *self.table_state.offset_mut() = offset.min(count.saturating_sub(1));
-        }
+        self.select_row(offset);
     }
 }
 

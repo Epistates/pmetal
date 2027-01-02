@@ -17,7 +17,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Widget};
+use ratatui::widgets::{Paragraph, Widget};
 
 use crate::tui::jobs::LaunchPlan;
 use crate::tui::tabs::dashboard::Telemetry;
@@ -465,11 +465,7 @@ impl ServeTab {
         }
 
         Paragraph::new(left_lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Oscilloscope (Braille) "),
-            )
+            .block(crate::tui::tabs::panel_block(" Throughput & memory "))
             .render(cols[0], buf);
 
         // Right: 4 subsystem gauges + live request stream
@@ -555,11 +551,9 @@ impl ServeTab {
             }
         }
         Paragraph::new(right_lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Subsystems & Stream "),
-            )
+            .block(crate::tui::tabs::panel_block(
+                " Cache, decoding & requests ",
+            ))
             .render(cols[1], buf);
     }
 }
