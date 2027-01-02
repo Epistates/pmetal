@@ -127,14 +127,14 @@
         <input
           {id}
           type="checkbox"
-          class="sr-only peer"
+          class="peer absolute inset-0 z-10 m-0 h-full w-full cursor-pointer opacity-0"
           checked={value === 'true'}
           aria-describedby={describedBy}
           onchange={(e) => set(e.currentTarget.checked ? 'true' : 'false')}
         />
         <span
           aria-hidden="true"
-          class="h-5 w-9 rounded-full border border-[var(--paper-border-strong)] bg-[var(--paper-card-muted)] transition-colors peer-checked:bg-[var(--teal-solid)] peer-checked:border-transparent peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--teal-ring)]"
+          class="pointer-events-none h-5 w-9 rounded-full border border-[var(--paper-border-strong)] bg-[var(--paper-card-muted)] transition-colors peer-checked:bg-[var(--teal-solid)] peer-checked:border-transparent peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--teal-ring)]"
         ></span>
         <span
           aria-hidden="true"

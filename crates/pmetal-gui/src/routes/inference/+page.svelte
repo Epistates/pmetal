@@ -438,7 +438,7 @@
   }
 </script>
 
-<div class="flex h-full min-h-0 overflow-hidden">
+<div class="relative flex h-full min-h-0 overflow-hidden">
   <div class="flex flex-1 min-w-0 flex-col h-full min-h-0">
     <div class="flex-shrink-0 px-4 py-3 bg-[var(--paper-card)] border-b border-[var(--paper-border)]">
       <ChatHeaderBar
@@ -529,7 +529,15 @@
   </div>
 
   {#if showParams}
-    <div class="hidden lg:flex h-full shrink-0">
+    <button
+      type="button"
+      class="absolute inset-0 z-30 bg-black/40 lg:hidden"
+      aria-label="Close inspector backdrop"
+      onclick={() => (showParams = false)}
+    ></button>
+    <div
+      class="absolute inset-y-0 right-0 z-40 flex w-[min(340px,92vw)] h-full shadow-2xl lg:static lg:z-auto lg:w-auto lg:shadow-none lg:shrink-0"
+    >
       <ChatParamsPanel
         bind:params
         {resolvedDefaults}
@@ -539,20 +547,6 @@
         onAttachVideo={attachVideoDir}
         onClose={() => (showParams = false)}
       />
-    </div>
-    <div class="fixed inset-0 z-40 flex justify-end bg-black/40 lg:hidden">
-      <button type="button" class="flex-1" aria-label="Close inspector backdrop" onclick={() => (showParams = false)}></button>
-      <div class="w-[min(340px,92vw)] h-full shadow-2xl">
-        <ChatParamsPanel
-          bind:params
-          {resolvedDefaults}
-          profile={selectedProfile}
-          {visibility}
-          onAttachImage={attachImageFile}
-          onAttachVideo={attachVideoDir}
-          onClose={() => (showParams = false)}
-        />
-      </div>
     </div>
   {/if}
 </div>
