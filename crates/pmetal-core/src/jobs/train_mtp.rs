@@ -38,6 +38,7 @@ pub struct TrainMtpSpec {
         group = "Model",
         argv = "--init-mtp",
         kind = "path",
+        visible_when = "resume == ''",
         help = "An existing assistant or MTP checkpoint to continue from"
     )]
     #[serde(default)]

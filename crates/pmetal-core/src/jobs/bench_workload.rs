@@ -31,7 +31,8 @@ pub struct BenchWorkloadSpec {
         argv = "--model",
         kind = "model_picker",
         accepts = "causal_or_vlm",
-        default = "Qwen/Qwen3-0.6B"
+        default = "Qwen/Qwen3-0.6B",
+        visible_when = "preset == ''"
     )]
     #[serde(default = "default_model")]
     pub model: String,
@@ -41,7 +42,8 @@ pub struct BenchWorkloadSpec {
         group = "Workload",
         argv = "--dataset",
         kind = "dataset_picker",
-        default = "TeichAI/gemini-3-pro-preview-high-reasoning-250x"
+        default = "TeichAI/gemini-3-pro-preview-high-reasoning-250x",
+        visible_when = "preset == ''"
     )]
     #[serde(default = "default_dataset")]
     pub dataset: String,
@@ -50,7 +52,8 @@ pub struct BenchWorkloadSpec {
         label = "Experts Dir",
         group = "Workload",
         argv = "--experts-dir",
-        kind = "path"
+        kind = "path",
+        visible_when = "preset == moe-nemotronh || (preset == '' && model.moe)"
     )]
     #[serde(default)]
     pub experts_dir: Option<String>,
@@ -61,7 +64,8 @@ pub struct BenchWorkloadSpec {
         argv = "--inference-context",
         kind = "enum",
         enum_options = ["auto", "prompt", "text-prefix"],
-        default = "auto"
+        default = "auto",
+        visible_when = "preset == ''"
     )]
     #[serde(default = "default_inference_context")]
     pub inference_context: String,
@@ -73,7 +77,8 @@ pub struct BenchWorkloadSpec {
         argv = "--prompt-samples",
         min = 0,
         max = 1_048_576,
-        default_int = 8
+        default_int = 8,
+        visible_when = "preset == ''"
     )]
     #[serde(default = "default_prompt_samples")]
     pub prompt_samples: usize,
@@ -85,7 +90,8 @@ pub struct BenchWorkloadSpec {
         argv = "--max-prompt-tokens",
         min = 0,
         max = 1_048_576,
-        default_int = 0
+        default_int = 0,
+        visible_when = "preset == ''"
     )]
     #[serde(default)]
     pub max_prompt_tokens: usize,
@@ -97,7 +103,8 @@ pub struct BenchWorkloadSpec {
         argv = "--decode-steps",
         min = 0,
         max = 1_048_576,
-        default_int = 32
+        default_int = 32,
+        visible_when = "preset == ''"
     )]
     #[serde(default = "default_decode_steps")]
     pub decode_steps: usize,
@@ -109,7 +116,8 @@ pub struct BenchWorkloadSpec {
         argv = "--inference-warmup-passes",
         min = 0,
         max = 1_048_576,
-        default_int = 2
+        default_int = 2,
+        visible_when = "preset == ''"
     )]
     #[serde(default = "default_inference_warmup_passes")]
     pub inference_warmup_passes: usize,
@@ -121,7 +129,8 @@ pub struct BenchWorkloadSpec {
         argv = "--inference-session-repeats",
         min = 0,
         max = 1_048_576,
-        default_int = 1
+        default_int = 1,
+        visible_when = "preset == ''"
     )]
     #[serde(default = "default_one")]
     pub inference_session_repeats: usize,
@@ -133,7 +142,8 @@ pub struct BenchWorkloadSpec {
         argv = "--inference-repeats",
         min = 0,
         max = 1_048_576,
-        default_int = 1
+        default_int = 1,
+        visible_when = "preset == ''"
     )]
     #[serde(default = "default_one")]
     pub inference_repeats: usize,
@@ -145,7 +155,8 @@ pub struct BenchWorkloadSpec {
         argv = "--train-samples",
         min = 0,
         max = 1_048_576,
-        default_int = 8
+        default_int = 8,
+        visible_when = "preset == ''"
     )]
     #[serde(default = "default_train_samples")]
     pub train_samples: usize,
@@ -157,7 +168,8 @@ pub struct BenchWorkloadSpec {
         argv = "--train-steps",
         min = 0,
         max = 1_048_576,
-        default_int = 4
+        default_int = 4,
+        visible_when = "preset == ''"
     )]
     #[serde(default = "default_train_steps")]
     pub train_steps: usize,
@@ -169,7 +181,8 @@ pub struct BenchWorkloadSpec {
         argv = "--batch-size",
         min = 0,
         max = 1_048_576,
-        default_int = 1
+        default_int = 1,
+        visible_when = "preset == ''"
     )]
     #[serde(default = "default_one")]
     pub batch_size: usize,
@@ -181,7 +194,8 @@ pub struct BenchWorkloadSpec {
         argv = "--max-seq-len",
         min = 0,
         max = 1_048_576,
-        default_int = 0
+        default_int = 0,
+        visible_when = "preset == ''"
     )]
     #[serde(default)]
     pub max_seq_len: usize,

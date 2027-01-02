@@ -27,6 +27,7 @@ pub struct TrainDraftSpec {
         group = "Model",
         argv = "--draft",
         kind = "path",
+        visible_when = "resume == '' && draft_config == ''",
         help = "An existing DFlash draft to continue from; exclusive with the draft config"
     )]
     #[serde(default)]
@@ -37,6 +38,7 @@ pub struct TrainDraftSpec {
         group = "Model",
         argv = "--draft-config",
         kind = "path",
+        visible_when = "resume == '' && draft == ''",
         help = "DFlash config JSON used when no checkpoint is given"
     )]
     #[serde(default)]

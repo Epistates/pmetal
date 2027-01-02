@@ -51,7 +51,8 @@ pub struct TrainAsrSpec {
         help = "The share of each batch drawn from --replay-dataset",
         min = 0.0,
         max = 0.95,
-        default_float = 0.5
+        default_float = 0.5,
+        visible_when = "replay_dataset != ''"
     )]
     #[serde(default = "default_replay_share")]
     pub replay_share: f32,
@@ -158,7 +159,8 @@ pub struct TrainAsrSpec {
         group = "Training",
         argv = "--eval-every",
         help = "Steps between evaluations on --eval-dataset; 0 for once an epoch",
-        default_int = 0
+        default_int = 0,
+        visible_when = "eval_dataset != ''"
     )]
     #[serde(default)]
     pub eval_every: usize,
@@ -168,7 +170,8 @@ pub struct TrainAsrSpec {
         group = "Training",
         argv = "--patience",
         help = "Stop once this many evaluations in a row find no lower held-out loss, keeping the best weights; 0 runs every step",
-        default_int = 0
+        default_int = 0,
+        visible_when = "eval_dataset != ''"
     )]
     #[serde(default)]
     pub patience: usize,

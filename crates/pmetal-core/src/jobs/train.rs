@@ -212,6 +212,7 @@ pub struct TrainSpec {
         argv = "--wsd-stable-ratio",
         min = 0.0,
         max = 1.0,
+        visible_when = "lr_schedule == wsd",
         help = "Share of the steps the wsd schedule holds the peak rate for (default 0.7)"
     )]
     #[serde(default)]
@@ -223,6 +224,7 @@ pub struct TrainSpec {
         argv = "--wsd-decay-style",
         kind = "enum",
         enum_options = ["linear", "cosine", "one_minus_sqrt"],
+        visible_when = "lr_schedule == wsd",
         help = "Shape of the wsd schedule's final decay (default linear)"
     )]
     #[serde(default)]
@@ -234,6 +236,7 @@ pub struct TrainSpec {
         argv = "--cosine-num-restarts",
         min = 1,
         max = 1000,
+        visible_when = "lr_schedule == cosine_with_restarts",
         help = "Cycles of the cosine_with_restarts schedule (default 1)"
     )]
     #[serde(default)]
@@ -245,6 +248,7 @@ pub struct TrainSpec {
         argv = "--polynomial-power",
         min = 0.0,
         max = 100.0,
+        visible_when = "lr_schedule == polynomial",
         help = "Exponent of the polynomial schedule (default 1, linear)"
     )]
     #[serde(default)]
@@ -279,6 +283,7 @@ pub struct TrainSpec {
         argv = "--eval-steps",
         min = 1,
         max = 1000000,
+        visible_when = "eval_dataset != ''",
         help = "Evaluate every this many optimizer steps (needs an eval dataset; default 100)"
     )]
     #[serde(default)]
@@ -491,6 +496,7 @@ pub struct TrainSpec {
         min = 0.0,
         max = 0.95,
         default_float = 0.0,
+        visible_when = "qat != ''",
         help = "Fraction of steps to warm up before enabling QAT fake quantization (e.g. 0.8 for final 20% recovery)"
     )]
     #[serde(default)]
@@ -508,7 +514,8 @@ pub struct TrainSpec {
     #[job(
         label = "Column Separator",
         group = "Data",
-        argv = "--column-separator"
+        argv = "--column-separator",
+        visible_when = "text_columns != ''"
     )]
     #[serde(default)]
     pub column_separator: Option<String>,
@@ -593,6 +600,7 @@ pub struct TrainSpec {
         argv = "--no-memory-guard",
         flag,
         default_bool = false,
+        visible_when = "stream_layers == true",
         help = "Disable the background macOS swap-growth and memory-pressure watchdog during streamed training"
     )]
     #[serde(default)]
@@ -640,6 +648,7 @@ pub struct TrainSpec {
         argv = "--full",
         flag,
         default_bool = false,
+        visible_when = "model.full_finetune",
         help = "Train every weight instead of LoRA adapters, and save a whole model that `infer` and `serve` load. Needs several times the model's size in memory (weights, gradients and optimizer state): refused up front when it will not fit. Pass a learning rate of 1e-5 to 5e-5"
     )]
     #[serde(default)]

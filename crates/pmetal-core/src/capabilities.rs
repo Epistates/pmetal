@@ -94,6 +94,31 @@ pub enum ModelCategory {
     Unknown,
 }
 
+impl ModelCategory {
+    /// Canonical `snake_case` identifier matching serde serialization.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Llm => "llm",
+            Self::Vlm => "vlm",
+            Self::Embedding => "embedding",
+            Self::DiffusionLm => "diffusion_lm",
+            Self::Tts => "tts",
+            Self::Asr => "asr",
+            Self::ForcedAligner => "forced_aligner",
+            Self::Vocoder => "vocoder",
+            Self::Music => "music",
+            Self::ImageGen => "image_gen",
+            Self::ImageSr => "image_sr",
+            Self::Video => "video",
+            Self::Decision => "decision",
+            Self::Drafter => "drafter",
+            Self::Adapter => "adapter",
+            Self::Refused => "refused",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Text-to-speech sub-variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,6 +131,18 @@ pub enum TtsVariant {
     Qwen3VoiceDesign,
     /// Qwen3-TTS reference-cloning Base checkpoint.
     Qwen3Base,
+}
+
+impl TtsVariant {
+    /// Canonical `snake_case` identifier matching serde serialization.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Kokoro => "kokoro",
+            Self::Qwen3CustomVoice => "qwen3_custom_voice",
+            Self::Qwen3VoiceDesign => "qwen3_voice_design",
+            Self::Qwen3Base => "qwen3_base",
+        }
+    }
 }
 
 /// Speech-to-text sub-variant.
@@ -122,6 +159,18 @@ pub enum AsrVariant {
     Whisper,
 }
 
+impl AsrVariant {
+    /// Canonical `snake_case` identifier matching serde serialization.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Qwen3Asr => "qwen3_asr",
+            Self::CohereAsrV2 => "cohere_asr_v2",
+            Self::FishOmni => "fish_omni",
+            Self::Whisper => "whisper",
+        }
+    }
+}
+
 /// Image generation sub-variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -130,6 +179,16 @@ pub enum ImageGenVariant {
     FluxSchnell,
     /// FLUX.1-dev (embedded CFG guidance).
     FluxDev,
+}
+
+impl ImageGenVariant {
+    /// Canonical `snake_case` identifier matching serde serialization.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FluxSchnell => "flux_schnell",
+            Self::FluxDev => "flux_dev",
+        }
+    }
 }
 
 /// Video generation sub-variant.
@@ -148,6 +207,20 @@ pub enum VideoVariant {
     Wan21I2v,
     /// Lightricks LTX-Video.
     LtxVideo,
+}
+
+impl VideoVariant {
+    /// Canonical `snake_case` identifier matching serde serialization.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wan22Ti2v5b => "wan22_ti2v5b",
+            Self::Wan22T2vA14b => "wan22_t2v_a14b",
+            Self::Wan22I2vA14b => "wan22_i2v_a14b",
+            Self::Wan21T2v => "wan21_t2v",
+            Self::Wan21I2v => "wan21_i2v",
+            Self::LtxVideo => "ltx_video",
+        }
+    }
 }
 
 /// Fine-grained boolean flags and dynamic choices supported by a model.
@@ -187,6 +260,12 @@ pub struct ModelCapabilities {
     pub gguf_export: bool,
     /// Supports `reasoning_effort` control in chat template.
     pub reasoning_effort: bool,
+    /// Supports reasoning / `<think>`-mode generation (family default or advertised by checkpoint metadata/template).
+    pub thinking: bool,
+    /// Eligible for `--backend direct-metal` (`DirectMetalDecoder`: dense `llama`, `qwen2`, `qwen3`, or `mistral`).
+    pub direct_metal: bool,
+    /// Eligible for the compiled `pmetal-native-models` fast path (`Engine::Native`).
+    pub native_engine: bool,
     /// Bidirectional embedding encoder.
     pub embedding: bool,
     /// Decision / System-One model.
@@ -296,6 +375,126 @@ fn read_json_file(path: &Path) -> Option<Value> {
 
 fn s(items: &[&str]) -> Vec<String> {
     items.iter().map(|v| (*v).to_string()).collect()
+}
+
+fn json_advertises_thinking(value: &Value) -> bool {
+    let text_has_marker = |s: &str| s.contains("<think>") || s.contains("enable_thinking");
+    if value
+        .get("enable_thinking")
+        .is_some_and(Value::is_boolean)
+        || value
+            .get("reasoning_effort")
+            .is_some_and(|v| !v.is_null())
+    {
+        return true;
+    }
+    match value.get("chat_template") {
+        Some(Value::String(s)) if text_has_marker(s) => return true,
+        Some(Value::Array(items))
+            if items.iter().any(|item| {
+                item.get("template")
+                    .and_then(Value::as_str)
+                    .is_some_and(text_has_marker)
+            }) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    false
+}
+
+fn checkpoint_advertises_thinking(dir: &Path) -> bool {
+    for file in ["generation_config.json", "tokenizer_config.json"] {
+        if let Some(json) = read_json_file(&dir.join(file))
+            && json_advertises_thinking(&json)
+        {
+            return true;
+        }
+    }
+    if let Ok(template) = std::fs::read_to_string(dir.join("chat_template.jinja"))
+        && (template.contains("<think>") || template.contains("enable_thinking"))
+    {
+        return true;
+    }
+    false
+}
+
+fn family_supports_thinking(
+    spec_id: &str,
+    canon_type: &str,
+    config: &Value,
+    spec_reasoning_effort: bool,
+) -> bool {
+    if spec_reasoning_effort
+        || matches!(
+            spec_id,
+            "Qwen3" | "Qwen3MoE" | "Qwen3Next" | "Qwen4Exp" | "DeepSeekV4" | "Gemma4" | "KimiLinear" | "GptOss" | "MiniMaxM3" | "NemotronH"
+        )
+        || (spec_id == "DeepSeek" && canon_type != "deepseek_v2")
+        || canon_type.contains("qwq")
+        || json_advertises_thinking(config)
+    {
+        return true;
+    }
+    config
+        .get("_name_or_path")
+        .and_then(Value::as_str)
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.contains("qwq") || lower.contains("deepseek-r1") || lower.contains("deepseek_r1")
+        })
+}
+
+fn is_direct_metal_compatible(canon_type: &str, config: &Value, caps: &ModelCapabilities) -> bool {
+    if !matches!(canon_type, "llama" | "qwen2" | "qwen3" | "mistral") || caps.moe || caps.vision {
+        return false;
+    }
+    let text_cfg = config.get("text_config").unwrap_or(config);
+    let has_experts = ["num_experts", "num_local_experts"].iter().any(|key| {
+        config
+            .get(*key)
+            .or_else(|| text_cfg.get(*key))
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+    });
+    if has_experts {
+        return false;
+    }
+    if config
+        .get("rope_scaling")
+        .or_else(|| text_cfg.get("rope_scaling"))
+        .is_some_and(|v| !v.is_null())
+    {
+        return false;
+    }
+    if ["attention_bias", "qkv_bias"].iter().any(|key| {
+        config
+            .get(*key)
+            .or_else(|| text_cfg.get(*key))
+            .and_then(Value::as_bool)
+            == Some(true)
+    }) {
+        return false;
+    }
+    if config
+        .get("partial_rotary_factor")
+        .or_else(|| text_cfg.get("partial_rotary_factor"))
+        .and_then(Value::as_f64)
+        .is_some_and(|f| f < 1.0)
+    {
+        return false;
+    }
+    true
+}
+
+fn is_native_engine_spec(spec_id: &str, qwen_vl: bool, canon_type: &str, config: &Value) -> bool {
+    match spec_id {
+        "Qwen3" | "Qwen3MoE" => !qwen_vl && !canon_type.contains("_vl"),
+        "Qwen3Next" | "Llama4" | "GptOss" | "Gemma4" => true,
+        "DeepSeek" => canon_type == "deepseek_v3" && crate::model_type::index_topk(config).is_none(),
+        _ => false,
+    }
 }
 
 fn build_llm_profile(
@@ -467,6 +666,7 @@ fn build_llm_profile(
         caps.dflash = sc.dflash;
         caps.looped_depth = sc.looped_depth;
         caps.reasoning_effort = sc.reasoning_effort;
+        caps.thinking = family_supports_thinking(spec.id, canon_type, config, sc.reasoning_effort);
         if sc.moe {
             caps.moe = true;
         }
@@ -575,10 +775,13 @@ fn build_llm_profile(
             }
             _ => spec.profile_family,
         };
+        caps.native_engine = !is_gguf && is_native_engine_spec(spec.id, qwen_vl, canon_type, config);
         (family, true)
     } else {
+        caps.thinking = family_supports_thinking("", canon_type, config, false);
         ("", false)
     };
+    caps.direct_metal = is_direct_metal_compatible(canon_type, config, &caps);
 
     if !matched && !is_gguf {
         return None;
@@ -1192,7 +1395,13 @@ pub fn inspect_model_dir(
             };
         }
 
-        if let Some(profile) = build_llm_profile(&mt, &archs, cfg, weights, quantized) {
+        if let Some(mut profile) = build_llm_profile(&mt, &archs, cfg, weights, quantized) {
+            if matches!(profile.category, ModelCategory::Llm | ModelCategory::Vlm)
+                && !profile.capabilities.thinking
+                && checkpoint_advertises_thinking(dir)
+            {
+                profile.capabilities.thinking = true;
+            }
             return profile;
         }
     }
@@ -1209,6 +1418,21 @@ pub fn inspect_model_dir(
         if !canon.is_empty() && canon.contains("moe") {
             caps.moe = true;
         }
+        caps.direct_metal = matches!(canon.as_str(), "llama" | "qwen2" | "qwen3" | "mistral")
+            && !caps.moe;
+        caps.thinking = (!canon.is_empty()
+            && (canon.starts_with("qwen3")
+                || canon.starts_with("qwen4")
+                || canon.contains("qwq")
+                || (canon.starts_with("deepseek") && canon != "deepseek_v2")
+                || canon.starts_with("gemma4")
+                || canon.starts_with("kimi")
+                || canon.contains("gpt_oss")
+                || canon.contains("gptoss")
+                || canon.starts_with("minimax")
+                || canon.starts_with("nemotron_h")
+                || canon.starts_with("nemotronh")))
+            || checkpoint_advertises_thinking(dir);
         return ModelProfile {
             category: ModelCategory::Llm,
             family: fallback_arch.unwrap_or("GGUF Checkpoint").to_string(),
@@ -1677,19 +1901,137 @@ pub fn profile_matches_accepts(profile: &ModelProfile, accepts: Option<&str>) ->
     }
 }
 
+/// Collect and validate every atom key referenced by a `visible_when` expression.
+/// Returns `Err` on malformed syntax or unknown `model.*` keys.
+#[cfg(test)]
+pub(crate) fn parse_visible_when_keys(expr: &str) -> Result<Vec<String>, String> {
+    let raw = expr.trim();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dummy_values = std::collections::HashMap::new();
+    let mut parser = VisibleWhenParser {
+        input: raw,
+        pos: 0,
+        values: &dummy_values,
+        profile: None,
+    };
+    let mut keys = Vec::new();
+    fn walk<'a>(parser: &mut VisibleWhenParser<'a>, keys: &mut Vec<String>) -> Result<(), String> {
+        walk_and(parser, keys)?;
+        while parser.eat("||") {
+            walk_and(parser, keys)?;
+        }
+        Ok(())
+    }
+    fn walk_and<'a>(
+        parser: &mut VisibleWhenParser<'a>,
+        keys: &mut Vec<String>,
+    ) -> Result<(), String> {
+        walk_unary(parser, keys)?;
+        while parser.eat("&&") {
+            walk_unary(parser, keys)?;
+        }
+        Ok(())
+    }
+    fn walk_unary<'a>(
+        parser: &mut VisibleWhenParser<'a>,
+        keys: &mut Vec<String>,
+    ) -> Result<(), String> {
+        parser.skip_ws();
+        let rest = parser.rest();
+        if rest.starts_with('!') && !rest.starts_with("!=") {
+            parser.pos += 1;
+            return walk_unary(parser, keys);
+        }
+        parser.skip_ws();
+        if parser.eat("(") {
+            walk(parser, keys)?;
+            if !parser.eat(")") {
+                return Err(format!("unclosed '(' in `{}`", parser.input));
+            }
+            return Ok(());
+        }
+        let start = parser.pos;
+        let bytes = parser.input.as_bytes();
+        let mut quote: Option<u8> = None;
+        while parser.pos < bytes.len() {
+            let b = bytes[parser.pos];
+            if let Some(q) = quote {
+                if b == q && (parser.pos == 0 || bytes[parser.pos - 1] != b'\\') {
+                    quote = None;
+                }
+                parser.pos += 1;
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                quote = Some(b);
+                parser.pos += 1;
+                continue;
+            }
+            if b == b')' || parser.rest().starts_with("&&") || parser.rest().starts_with("||") {
+                break;
+            }
+            parser.pos += 1;
+        }
+        if quote.is_some() {
+            return Err(format!("unclosed quote in `{}`", parser.input));
+        }
+        let atom = parser.input[start..parser.pos].trim();
+        let (key, _op) =
+            parse_atom(atom).ok_or_else(|| format!("invalid atom `{atom}` in `{}`", parser.input))?;
+        if let Some(prop) = key.strip_prefix("model.")
+            && !is_known_model_prop(prop)
+        {
+            return Err(format!("unknown model capability `{key}` in `{}`", parser.input));
+        }
+        keys.push(key.to_string());
+        Ok(())
+    }
+    walk(&mut parser, &mut keys)?;
+    parser.skip_ws();
+    if parser.pos != parser.input.len() {
+        return Err(format!(
+            "unexpected trailing token `{}` in `{raw}`",
+            parser.rest()
+        ));
+    }
+    Ok(keys)
+}
+
 /// Evaluate a [`crate::FieldDescriptor::visible_when`] expression against current
 /// form values and an optional active [`ModelProfile`].
 ///
 /// Grammar:
 /// ```text
-/// expr    := or_expr EOF
-/// or_expr := and_expr ("||" and_expr)*
+/// expr     := or_expr EOF
+/// or_expr  := and_expr ("||" and_expr)*
 /// and_expr := unary ("&&" unary)*
-/// unary   := "!" unary | primary
-/// primary := "(" or_expr ")" | atom
+/// unary    := "!" unary | primary
+/// primary  := "(" or_expr ")" | atom
+/// atom     := key ws "in" ws csv_list
+///           | key ws ("==" | "!=") ws value
+///           | key
+/// key      := [A-Za-z0-9_.]+
+/// value    := single_quoted | double_quoted | bare_token
+/// csv_list := value ("," value)*
 /// ```
 ///
 /// Malformed expressions and unknown `model.*` capability keys fail closed (`false`).
+/// Known `model.*` keys remain permissive (`true`) when `profile` is `None` or
+/// `ModelCategory::Unknown`.
+///
+/// Supported `model.*` boolean keys:
+/// - Core flags on `ModelCapabilities` (`chat`, `serve`, `sft`, `full_finetune`,
+///   `ane`, `vision`, `chat_vision`, `video_input`, `audio_input`, `moe`, `ple`,
+///   `mtp`, `dflash`, `looped_depth`, `packed_seq`, `gguf_export`,
+///   `reasoning_effort`, `thinking`, `direct_metal`, `native_engine`, `embedding`,
+///   `decision`, `diffusion_lm`, plus TTS/ASR/image/video flags)
+/// - `model.quantized` (from `ModelProfile::quantized`, bare or `==`/`!= true|false`)
+///
+/// Supported `model.*` string (`snake_case`) keys (require `==`, `!=`, or `in`):
+/// - `model.category`, `model.tts_variant`, `model.asr_variant`,
+///   `model.image_variant`, `model.video_variant`
 pub fn evaluate_visible_when(
     expr: Option<&str>,
     values: &std::collections::HashMap<String, String>,
@@ -1823,47 +2165,215 @@ fn unquote_literal(s: &str) -> &str {
     }
 }
 
-fn model_capability_flag(caps: &ModelCapabilities, prop: &str) -> bool {
-    match prop {
-        "chat" => caps.chat,
-        "serve" => caps.serve,
-        "sft" => caps.sft,
-        "full_finetune" => caps.full_finetune,
-        "ane" => caps.ane,
-        "vision" => caps.vision,
-        "chat_vision" => caps.chat_vision,
-        "video_input" => caps.video_input,
-        "audio_input" => caps.audio_input,
-        "moe" => caps.moe,
-        "ple" => caps.ple,
-        "mtp" => caps.mtp,
-        "dflash" => caps.dflash,
-        "looped_depth" => caps.looped_depth,
-        "packed_seq" => caps.packed_seq,
-        "gguf_export" => caps.gguf_export,
-        "reasoning_effort" => caps.reasoning_effort,
-        "embedding" => caps.embedding,
-        "decision" => caps.decision,
-        "diffusion_lm" => caps.diffusion_lm,
-        "takes_instructions" => caps.takes_instructions,
-        "takes_voice" => caps.takes_voice,
-        "takes_reference" => caps.takes_reference,
-        "takes_speed" => caps.takes_speed,
-        "takes_tts_sampling" => caps.takes_tts_sampling,
-        "takes_tts_language" => caps.takes_tts_language,
-        "native_alignment" => caps.native_alignment,
-        "supports_prompt" => caps.supports_prompt,
-        "supports_aligner" => caps.supports_aligner,
-        "supports_dictation_mode" => caps.supports_dictation_mode,
-        "supports_asr_train" => caps.supports_asr_train,
-        "supports_img2img" => caps.supports_img2img,
-        "supports_guidance_embeds" => caps.supports_guidance_embeds,
-        "supports_image_cond" => caps.supports_image_cond,
-        "requires_image_cond" => caps.requires_image_cond,
-        "supports_last_image" => caps.supports_last_image,
-        "dual_guidance" => caps.dual_guidance,
+enum ModelAttr<'a> {
+    Bool(bool),
+    Str(Option<&'a str>),
+}
+
+fn is_known_model_prop(prop: &str) -> bool {
+    matches!(
+        prop,
+        "chat"
+            | "serve"
+            | "sft"
+            | "full_finetune"
+            | "ane"
+            | "vision"
+            | "chat_vision"
+            | "video_input"
+            | "audio_input"
+            | "moe"
+            | "ple"
+            | "mtp"
+            | "dflash"
+            | "looped_depth"
+            | "packed_seq"
+            | "gguf_export"
+            | "reasoning_effort"
+            | "thinking"
+            | "direct_metal"
+            | "native_engine"
+            | "quantized"
+            | "embedding"
+            | "decision"
+            | "diffusion_lm"
+            | "takes_instructions"
+            | "takes_voice"
+            | "takes_reference"
+            | "takes_speed"
+            | "takes_tts_sampling"
+            | "takes_tts_language"
+            | "native_alignment"
+            | "supports_prompt"
+            | "supports_aligner"
+            | "supports_dictation_mode"
+            | "supports_asr_train"
+            | "supports_img2img"
+            | "supports_guidance_embeds"
+            | "supports_image_cond"
+            | "requires_image_cond"
+            | "supports_last_image"
+            | "dual_guidance"
+            | "category"
+            | "tts_variant"
+            | "asr_variant"
+            | "image_variant"
+            | "video_variant"
+    )
+}
+
+fn model_capability_flag<'a>(profile: &'a ModelProfile, prop: &str) -> Option<ModelAttr<'a>> {
+    let caps = &profile.capabilities;
+    Some(match prop {
+        "chat" => ModelAttr::Bool(caps.chat),
+        "serve" => ModelAttr::Bool(caps.serve),
+        "sft" => ModelAttr::Bool(caps.sft),
+        "full_finetune" => ModelAttr::Bool(caps.full_finetune),
+        "ane" => ModelAttr::Bool(caps.ane),
+        "vision" => ModelAttr::Bool(caps.vision),
+        "chat_vision" => ModelAttr::Bool(caps.chat_vision),
+        "video_input" => ModelAttr::Bool(caps.video_input),
+        "audio_input" => ModelAttr::Bool(caps.audio_input),
+        "moe" => ModelAttr::Bool(caps.moe),
+        "ple" => ModelAttr::Bool(caps.ple),
+        "mtp" => ModelAttr::Bool(caps.mtp),
+        "dflash" => ModelAttr::Bool(caps.dflash),
+        "looped_depth" => ModelAttr::Bool(caps.looped_depth),
+        "packed_seq" => ModelAttr::Bool(caps.packed_seq),
+        "gguf_export" => ModelAttr::Bool(caps.gguf_export),
+        "reasoning_effort" => ModelAttr::Bool(caps.reasoning_effort),
+        "thinking" => ModelAttr::Bool(caps.thinking),
+        "direct_metal" => ModelAttr::Bool(caps.direct_metal),
+        "native_engine" => ModelAttr::Bool(caps.native_engine),
+        "quantized" => ModelAttr::Bool(profile.quantized),
+        "embedding" => ModelAttr::Bool(caps.embedding),
+        "decision" => ModelAttr::Bool(caps.decision),
+        "diffusion_lm" => ModelAttr::Bool(caps.diffusion_lm),
+        "takes_instructions" => ModelAttr::Bool(caps.takes_instructions),
+        "takes_voice" => ModelAttr::Bool(caps.takes_voice),
+        "takes_reference" => ModelAttr::Bool(caps.takes_reference),
+        "takes_speed" => ModelAttr::Bool(caps.takes_speed),
+        "takes_tts_sampling" => ModelAttr::Bool(caps.takes_tts_sampling),
+        "takes_tts_language" => ModelAttr::Bool(caps.takes_tts_language),
+        "native_alignment" => ModelAttr::Bool(caps.native_alignment),
+        "supports_prompt" => ModelAttr::Bool(caps.supports_prompt),
+        "supports_aligner" => ModelAttr::Bool(caps.supports_aligner),
+        "supports_dictation_mode" => ModelAttr::Bool(caps.supports_dictation_mode),
+        "supports_asr_train" => ModelAttr::Bool(caps.supports_asr_train),
+        "supports_img2img" => ModelAttr::Bool(caps.supports_img2img),
+        "supports_guidance_embeds" => ModelAttr::Bool(caps.supports_guidance_embeds),
+        "supports_image_cond" => ModelAttr::Bool(caps.supports_image_cond),
+        "requires_image_cond" => ModelAttr::Bool(caps.requires_image_cond),
+        "supports_last_image" => ModelAttr::Bool(caps.supports_last_image),
+        "dual_guidance" => ModelAttr::Bool(caps.dual_guidance),
+        "category" => ModelAttr::Str(Some(profile.category.as_str())),
+        "tts_variant" => ModelAttr::Str(caps.tts_variant.map(TtsVariant::as_str)),
+        "asr_variant" => ModelAttr::Str(caps.asr_variant.map(AsrVariant::as_str)),
+        "image_variant" => ModelAttr::Str(caps.image_variant.map(ImageGenVariant::as_str)),
+        "video_variant" => ModelAttr::Str(caps.video_variant.map(VideoVariant::as_str)),
         // Fail closed on unknown `model.*` capability keys.
-        _ => false,
+        _ => return None,
+    })
+}
+
+enum AtomOp<'a> {
+    Truthy,
+    Eq(&'a str),
+    Ne(&'a str),
+    In(Vec<&'a str>),
+}
+
+fn split_csv_respecting_quotes(rhs: &str) -> Vec<&str> {
+    let bytes = rhs.as_bytes();
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q && (i == 0 || bytes[i - 1] != b'\\') {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b',' {
+            let item = unquote_literal(&rhs[start..i]);
+            if !item.is_empty() {
+                items.push(item);
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let tail = unquote_literal(&rhs[start..]);
+    if !tail.is_empty() {
+        items.push(tail);
+    }
+    items
+}
+
+fn parse_atom(atom: &str) -> Option<(&str, AtomOp<'_>)> {
+    let atom = atom.trim();
+    let key_end = atom
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'.'))
+        .unwrap_or(atom.len());
+    if key_end == 0 {
+        return None;
+    }
+    let key = &atom[..key_end];
+    let rest = atom[key_end..].trim_start();
+    if rest.is_empty() {
+        return Some((key, AtomOp::Truthy));
+    }
+    if let Some(rhs) = rest.strip_prefix("==") {
+        let rhs = rhs.trim();
+        if rhs.is_empty() {
+            return None;
+        }
+        return Some((key, AtomOp::Eq(unquote_literal(rhs))));
+    }
+    if let Some(rhs) = rest.strip_prefix("!=") {
+        let rhs = rhs.trim();
+        if rhs.is_empty() {
+            return None;
+        }
+        return Some((key, AtomOp::Ne(unquote_literal(rhs))));
+    }
+    if let Some(after_in) = rest.strip_prefix("in")
+        && after_in.starts_with(char::is_whitespace)
+    {
+        let rhs = after_in.trim();
+        if rhs.is_empty() {
+            return None;
+        }
+        let items = split_csv_respecting_quotes(rhs);
+        if items.is_empty() {
+            return None;
+        }
+        return Some((key, AtomOp::In(items)));
+    }
+    None
+}
+
+fn eval_bool_attr(val: bool, op: AtomOp<'_>) -> bool {
+    match op {
+        AtomOp::Truthy => val,
+        AtomOp::Eq(rhs) => match rhs.to_ascii_lowercase().as_str() {
+            "true" => val,
+            "false" => !val,
+            _ => false,
+        },
+        AtomOp::Ne(rhs) => match rhs.to_ascii_lowercase().as_str() {
+            "true" => !val,
+            "false" => val,
+            _ => false,
+        },
+        AtomOp::In(items) => {
+            let cur = if val { "true" } else { "false" };
+            items.iter().any(|opt| opt.eq_ignore_ascii_case(cur))
+        }
     }
 }
 
@@ -1872,36 +2382,40 @@ fn eval_atom(
     values: &std::collections::HashMap<String, String>,
     profile: Option<&ModelProfile>,
 ) -> bool {
-    let atom = atom.trim();
-    if let Some((lhs, rhs)) = atom.split_once(" in ") {
-        let lhs = lhs.trim();
-        let current = values.get(lhs).map(|s| s.trim()).unwrap_or("");
-        return rhs
-            .split(',')
-            .map(unquote_literal)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .any(|opt| opt == current);
-    }
-    if let Some((lhs, rhs)) = atom.split_once("!=") {
-        let current = values.get(lhs.trim()).map(|s| s.trim()).unwrap_or("");
-        return current != unquote_literal(rhs);
-    }
-    if let Some((lhs, rhs)) = atom.split_once("==") {
-        let current = values.get(lhs.trim()).map(|s| s.trim()).unwrap_or("");
-        return current == unquote_literal(rhs);
-    }
-    if let Some(prop) = atom.strip_prefix("model.") {
+    let Some((key, op)) = parse_atom(atom) else {
+        return false;
+    };
+    if let Some(prop) = key.strip_prefix("model.") {
+        let prop = prop.trim();
+        if !is_known_model_prop(prop) {
+            return false;
+        }
         let Some(p) = profile.filter(|p| p.category != ModelCategory::Unknown) else {
             return true;
         };
-        return model_capability_flag(&p.capabilities, prop.trim());
+        let Some(attr) = model_capability_flag(p, prop) else {
+            return false;
+        };
+        return match attr {
+            ModelAttr::Bool(b) => eval_bool_attr(b, op),
+            ModelAttr::Str(cur) => match op {
+                AtomOp::Truthy => false,
+                AtomOp::Eq(rhs) => cur == Some(rhs),
+                AtomOp::Ne(rhs) => cur != Some(rhs),
+                AtomOp::In(items) => cur.is_some_and(|c| items.contains(&c)),
+            },
+        };
     }
-    let val = values
-        .get(atom)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    val == "true" || (!val.is_empty() && val != "false" && val != "0")
+    let current = values.get(key).map(|s| s.trim()).unwrap_or("");
+    match op {
+        AtomOp::Truthy => {
+            let l = current.to_ascii_lowercase();
+            l == "true" || (!l.is_empty() && l != "false" && l != "0")
+        }
+        AtomOp::Eq(rhs) => current == rhs,
+        AtomOp::Ne(rhs) => current != rhs,
+        AtomOp::In(items) => items.contains(&current),
+    }
 }
 
 #[cfg(test)]
@@ -2368,5 +2882,172 @@ mod tests {
             &vals,
             Some(&profile)
         ));
+    }
+
+    #[test]
+    fn enum_as_str_matches_serde_snake_case() {
+        for v in [
+            ModelCategory::Llm,
+            ModelCategory::Vlm,
+            ModelCategory::Embedding,
+            ModelCategory::DiffusionLm,
+            ModelCategory::Tts,
+            ModelCategory::Asr,
+            ModelCategory::ForcedAligner,
+            ModelCategory::Vocoder,
+            ModelCategory::Music,
+            ModelCategory::ImageGen,
+            ModelCategory::ImageSr,
+            ModelCategory::Video,
+            ModelCategory::Decision,
+            ModelCategory::Drafter,
+            ModelCategory::Adapter,
+            ModelCategory::Refused,
+            ModelCategory::Unknown,
+        ] {
+            assert_eq!(serde_json::to_value(v).unwrap(), serde_json::json!(v.as_str()));
+        }
+        for v in [
+            TtsVariant::Kokoro,
+            TtsVariant::Qwen3CustomVoice,
+            TtsVariant::Qwen3VoiceDesign,
+            TtsVariant::Qwen3Base,
+        ] {
+            assert_eq!(serde_json::to_value(v).unwrap(), serde_json::json!(v.as_str()));
+        }
+        for v in [
+            AsrVariant::Qwen3Asr,
+            AsrVariant::CohereAsrV2,
+            AsrVariant::FishOmni,
+            AsrVariant::Whisper,
+        ] {
+            assert_eq!(serde_json::to_value(v).unwrap(), serde_json::json!(v.as_str()));
+        }
+        for v in [ImageGenVariant::FluxSchnell, ImageGenVariant::FluxDev] {
+            assert_eq!(serde_json::to_value(v).unwrap(), serde_json::json!(v.as_str()));
+        }
+        for v in [
+            VideoVariant::Wan22Ti2v5b,
+            VideoVariant::Wan22T2vA14b,
+            VideoVariant::Wan22I2vA14b,
+            VideoVariant::Wan21T2v,
+            VideoVariant::Wan21I2v,
+            VideoVariant::LtxVideo,
+        ] {
+            assert_eq!(serde_json::to_value(v).unwrap(), serde_json::json!(v.as_str()));
+        }
+    }
+
+    #[test]
+    fn thinking_direct_metal_and_native_engine_flags_match_backends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inspect = |cfg: serde_json::Value, extra: Option<(&str, &str)>| {
+            let sub = tempfile::tempdir_in(tmp.path()).unwrap();
+            std::fs::write(sub.path().join("config.json"), cfg.to_string()).unwrap();
+            if let Some((file, content)) = extra {
+                std::fs::write(sub.path().join(file), content).unwrap();
+            }
+            inspect_model_dir(sub.path(), false, Some("SafeTensors"), false, None)
+        };
+
+        // Dense llama / qwen2 / mistral -> direct_metal, not native_engine.
+        for mt in ["llama", "qwen2", "mistral"] {
+            let p = inspect(serde_json::json!({ "model_type": mt }), None);
+            assert!(p.capabilities.direct_metal, "{mt}");
+            assert!(!p.capabilities.native_engine, "{mt}");
+            assert!(!p.capabilities.thinking, "{mt}");
+        }
+        // Dense qwen3 -> direct_metal AND native_engine AND thinking.
+        let q3 = inspect(serde_json::json!({ "model_type": "qwen3" }), None);
+        assert!(q3.capabilities.direct_metal);
+        assert!(q3.capabilities.native_engine);
+        assert!(q3.capabilities.thinking);
+
+        // direct_metal excludes MoE, VL, rope_scaling, attention_bias, partial_rotary_factor.
+        assert!(!inspect(serde_json::json!({ "model_type": "qwen3_moe" }), None).capabilities.direct_metal);
+        assert!(inspect(serde_json::json!({ "model_type": "qwen3_moe" }), None).capabilities.native_engine);
+        assert!(!inspect(serde_json::json!({ "model_type": "qwen3_vl" }), None).capabilities.direct_metal);
+        assert!(!inspect(serde_json::json!({ "model_type": "qwen3_vl" }), None).capabilities.native_engine);
+        assert!(!inspect(serde_json::json!({ "model_type": "llama", "rope_scaling": { "type": "linear" } }), None).capabilities.direct_metal);
+        assert!(!inspect(serde_json::json!({ "model_type": "qwen2", "attention_bias": true }), None).capabilities.direct_metal);
+        assert!(!inspect(serde_json::json!({ "model_type": "llama", "partial_rotary_factor": 0.5 }), None).capabilities.direct_metal);
+
+        // Native engine family coverage.
+        for mt in ["qwen3_5", "llama4", "deepseek_v3", "gpt_oss", "gemma4"] {
+            let p = inspect(serde_json::json!({ "model_type": mt }), None);
+            assert!(p.capabilities.native_engine, "{mt}");
+            assert!(p.capabilities.thinking || mt == "llama4", "{mt}");
+        }
+        assert!(!inspect(serde_json::json!({ "model_type": "deepseek_v3", "index_topk": 2048 }), None).capabilities.native_engine);
+        assert!(!inspect(serde_json::json!({ "model_type": "deepseek_v2" }), None).capabilities.native_engine);
+        assert!(!inspect(serde_json::json!({ "model_type": "deepseek_v2" }), None).capabilities.thinking);
+
+        // Thinking families + metadata/template detection.
+        for mt in ["qwen4_exp", "deepseek_v4", "kimi_linear", "minimax_m3", "nemotron_h"] {
+            assert!(inspect(serde_json::json!({ "model_type": mt }), None).capabilities.thinking, "{mt}");
+        }
+        assert!(inspect(
+            serde_json::json!({ "model_type": "qwen2", "_name_or_path": "Qwen/QwQ-32B" }),
+            None
+        ).capabilities.thinking);
+        assert!(inspect(
+            serde_json::json!({ "model_type": "llama" }),
+            Some(("tokenizer_config.json", r#"{"chat_template": "{% if enable_thinking %}<think>{% endif %}"}"#))
+        ).capabilities.thinking);
+        assert!(inspect(
+            serde_json::json!({ "model_type": "llama" }),
+            Some(("generation_config.json", r#"{"enable_thinking": true}"#))
+        ).capabilities.thinking);
+    }
+
+    #[test]
+    fn extended_visible_when_model_predicates_and_operators() {
+        let profile = ModelProfile {
+            category: ModelCategory::Tts,
+            quantized: true,
+            capabilities: ModelCapabilities {
+                thinking: true,
+                direct_metal: false,
+                native_engine: true,
+                full_finetune: false,
+                sft: true,
+                tts_variant: Some(TtsVariant::Qwen3Base),
+                ..ModelCapabilities::default()
+            },
+            ..ModelProfile::default()
+        };
+        let mut vals = std::collections::HashMap::new();
+        vals.insert("method".into(), "dare_ties".into());
+        vals.insert("label".into(), "a in b".into());
+        vals.insert("beta".into(), "0.0".into());
+
+        let eval = |e| evaluate_visible_when(Some(e), &vals, Some(&profile));
+        assert!(eval("model.thinking"));
+        assert!(!eval("model.direct_metal"));
+        assert!(eval("model.native_engine"));
+        assert!(eval("model.quantized"));
+        assert!(eval("model.quantized == true"));
+        assert!(!eval("model.quantized == false"));
+        assert!(eval("model.quantized != false"));
+        assert!(!eval("model.full_finetune"));
+        assert!(eval("model.sft"));
+        assert!(eval("model.category == tts"));
+        assert!(eval("model.category != llm"));
+        assert!(eval("model.tts_variant == qwen3_base"));
+        assert!(!eval("model.tts_variant == kokoro"));
+        assert!(!eval("model.asr_variant == whisper"));
+        assert!(!eval("model.image_variant == flux_dev"));
+        assert!(!eval("model.video_variant == wan22_ti2v5b"));
+        assert!(eval("method in ties,dare_ties,dare_linear"));
+        assert!(!eval("method in slerp,linear"));
+        assert!(eval("label == \"a in b\""));
+        assert!(!eval("beta != 0 && beta != 0.0"));
+        assert!(!eval("model.category"));
+        assert!(!eval("model.unknown_key == true"));
+        assert!(!eval("model.unknown_key != true"));
+        assert!(!eval("model.quantized == maybe"));
+        // Unknown key fails closed even when no model profile is loaded.
+        assert!(!evaluate_visible_when(Some("model.does_not_exist"), &vals, None));
+        assert!(evaluate_visible_when(Some("model.thinking"), &vals, None));
     }
 }

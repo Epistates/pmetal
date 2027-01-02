@@ -64,6 +64,7 @@ pub struct UpscaleSpec {
         group = "Input",
         argv = "--input",
         kind = "path",
+        widget = "image_file",
         help = "Input image (PNG, JPEG, WebP, TIFF), GIF, video (MP4/MOV/MKV/WebM/AVI), or directory of media files",
         required
     )]

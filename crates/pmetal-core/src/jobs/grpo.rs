@@ -202,7 +202,8 @@ pub struct GrpoSpec {
         group = "GRPO",
         argv = "--vlm",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "model.vision"
     )]
     #[serde(default)]
     pub vlm: bool,
@@ -211,7 +212,8 @@ pub struct GrpoSpec {
         label = "Max Image Size",
         group = "GRPO",
         argv = "--max-image-size",
-        default_int = 336
+        default_int = 336,
+        visible_when = "model.vision && vlm == true"
     )]
     #[serde(default = "default_max_image_size")]
     pub max_image_size: usize,
@@ -220,7 +222,8 @@ pub struct GrpoSpec {
         label = "Reward Model",
         group = "Reward",
         argv = "--reward-model",
-        kind = "model_picker"
+        kind = "model_picker",
+        accepts = "causal_or_vlm"
     )]
     #[serde(default)]
     pub reward_model: Option<String>,
@@ -229,7 +232,8 @@ pub struct GrpoSpec {
         label = "Reward Model Max Length",
         group = "Reward",
         argv = "--reward-model-max-length",
-        default_int = 2048
+        default_int = 2048,
+        visible_when = "reward_model != ''"
     )]
     #[serde(default = "default_reward_model_max_length")]
     pub reward_model_max_length: usize,
@@ -240,7 +244,8 @@ pub struct GrpoSpec {
         argv = "--reward-model-weight",
         min = 0.0,
         max = 100.0,
-        default_float = 1.0
+        default_float = 1.0,
+        visible_when = "reward_model != ''"
     )]
     #[serde(default = "default_reward_model_weight")]
     pub reward_model_weight: f64,
@@ -248,7 +253,8 @@ pub struct GrpoSpec {
     #[job(
         label = "Reward Model Template",
         group = "Reward",
-        argv = "--reward-model-template"
+        argv = "--reward-model-template",
+        visible_when = "reward_model != ''"
     )]
     #[serde(default)]
     pub reward_model_template: Option<String>,
@@ -268,6 +274,7 @@ pub struct GrpoSpec {
         group = "Reward",
         argv = "--reward-weight",
         repeat,
+        visible_when = "reward_cmd != ''",
         help = "The weight of each --reward-cmd, in order (a number; 1 for a command without one)"
     )]
     #[serde(default)]
@@ -280,6 +287,7 @@ pub struct GrpoSpec {
         min = 1,
         max = 86400,
         default_int = 120,
+        visible_when = "reward_cmd != ''",
         help = "Seconds a reward command has to answer one batch, its first included; past it the run fails"
     )]
     #[serde(default = "default_reward_timeout")]
@@ -300,7 +308,8 @@ pub struct GrpoSpec {
         argv = "--reward-regex-weight",
         min = -100.0,
         max = 100.0,
-        default_float = 1.0
+        default_float = 1.0,
+        visible_when = "reward_regex != ''"
     )]
     #[serde(default = "default_reward_model_weight")]
     pub reward_regex_weight: f64,
@@ -321,6 +330,7 @@ pub struct GrpoSpec {
         group = "Reward",
         argv = "--reward-json-schema",
         kind = "path",
+        visible_when = "reward_json == true || reward_json_schema != ''",
         help = "A JSON Schema file: reward a completion that is a JSON document valid against it (this includes --reward-json)"
     )]
     #[serde(default)]
@@ -332,7 +342,8 @@ pub struct GrpoSpec {
         argv = "--reward-json-weight",
         min = -100.0,
         max = 100.0,
-        default_float = 1.0
+        default_float = 1.0,
+        visible_when = "reward_json == true || reward_json_schema != ''"
     )]
     #[serde(default = "default_reward_model_weight")]
     pub reward_json_weight: f64,
@@ -358,7 +369,8 @@ pub struct GrpoSpec {
     #[job(
         label = "GRPO KV Bits",
         group = "Quantization",
-        argv = "--grpo-kv-bits"
+        argv = "--grpo-kv-bits",
+        visible_when = "grpo_kv_mode == ''"
     )]
     #[serde(default)]
     pub grpo_kv_bits: Option<u8>,
@@ -438,6 +450,7 @@ pub struct GrpoSpec {
         kind = "enum",
         enum_options = ["k2", "k3"],
         default = "k2",
+        visible_when = "beta != 0 && beta != 0.0",
         help = "Per-token KL penalty estimator (k2 = unbiased reverse-KL gradient, k3 = Schulman)"
     )]
     #[serde(default = "default_kl_estimator")]
@@ -449,6 +462,7 @@ pub struct GrpoSpec {
         argv = "--epsilon-low",
         min = 0.0,
         max = 1.0,
+        visible_when = "dapo == true || loss_type == dapo || num_iterations != 1",
         help = "Override lower PPO clip epsilon (default: preset value, 0.2 for GRPO/DAPO)"
     )]
     #[serde(default)]
@@ -460,6 +474,7 @@ pub struct GrpoSpec {
         argv = "--epsilon-high",
         min = 0.0,
         max = 1.0,
+        visible_when = "dapo == true || loss_type == dapo || num_iterations != 1",
         help = "Override upper PPO clip epsilon (default: preset value, 0.28 for DAPO)"
     )]
     #[serde(default)]
@@ -525,6 +540,7 @@ pub struct GrpoSpec {
         min = 1,
         max = 64,
         default_int = 4,
+        visible_when = "env_cmd != ''",
         help = "Maximum turns per trajectory when --env-cmd is set"
     )]
     #[serde(default = "default_env_max_turns")]

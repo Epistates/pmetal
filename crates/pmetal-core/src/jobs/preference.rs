@@ -218,7 +218,8 @@ pub struct PreferenceSpec {
         argv = "--lora-r",
         min = 1,
         max = 1024,
-        default_int = 16
+        default_int = 16,
+        visible_when = "full_finetune == false"
     )]
     #[serde(default = "default_lora_r")]
     pub lora_r: usize,
@@ -229,7 +230,8 @@ pub struct PreferenceSpec {
         argv = "--lora-alpha",
         min = 1.0,
         max = 4096.0,
-        default_float = 32.0
+        default_float = 32.0,
+        visible_when = "full_finetune == false"
     )]
     #[serde(default = "default_lora_alpha")]
     pub lora_alpha: f32,
@@ -240,6 +242,7 @@ pub struct PreferenceSpec {
         argv = "--full",
         flag,
         default_bool = false,
+        visible_when = "model.full_finetune",
         help = "Train every weight instead of a LoRA adapter, and save a whole model that `infer` and `serve` load (the reference is the model as it starts). Needs several times the model's size in memory: refused up front when it will not fit"
     )]
     #[serde(default)]
@@ -251,6 +254,7 @@ pub struct PreferenceSpec {
         argv = "--freeze-embeddings",
         flag,
         default_bool = false,
+        visible_when = "full_finetune == true",
         help = "With --full, keep the input token embedding as loaded"
     )]
     #[serde(default)]
@@ -262,6 +266,7 @@ pub struct PreferenceSpec {
         argv = "--no-memory-check",
         flag,
         default_bool = false,
+        visible_when = "full_finetune == true",
         help = "With --full, run without checking the memory estimate against the device's working set"
     )]
     #[serde(default)]
@@ -323,6 +328,7 @@ pub struct PreferenceSpec {
         argv = "--dora",
         flag,
         default_bool = false,
+        visible_when = "full_finetune == false",
         help = "Weight-decomposed low-rank adaptation"
     )]
     #[serde(default)]
@@ -334,6 +340,7 @@ pub struct PreferenceSpec {
         argv = "--rslora",
         flag,
         default_bool = false,
+        visible_when = "full_finetune == false",
         help = "Rank-stabilized LoRA scaling (alpha / sqrt(r))"
     )]
     #[serde(default)]
@@ -345,7 +352,8 @@ pub struct PreferenceSpec {
         argv = "--lora-dropout",
         min = 0.0,
         max = 0.5,
-        default_float = 0.0
+        default_float = 0.0,
+        visible_when = "full_finetune == false"
     )]
     #[serde(default)]
     pub lora_dropout: f32,

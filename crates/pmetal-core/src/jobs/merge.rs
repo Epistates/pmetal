@@ -30,6 +30,7 @@ pub struct MergeSpec {
         argv = "--model-a",
         kind = "model_picker",
         accepts = "causal_or_vlm",
+        visible_when = "config == ''",
         help = "First model (required unless --config is given)"
     )]
     #[serde(default)]
@@ -41,6 +42,7 @@ pub struct MergeSpec {
         argv = "--model-b",
         kind = "model_picker",
         accepts = "causal_or_vlm",
+        visible_when = "config == ''",
         help = "Second model (required unless --config is given)"
     )]
     #[serde(default)]
@@ -51,6 +53,7 @@ pub struct MergeSpec {
         group = "Output",
         argv = "--output",
         kind = "path",
+        visible_when = "config == ''",
         help = "Output directory for the merged model (required unless --config sets output_path)"
     )]
     #[serde(default)]
@@ -95,7 +98,8 @@ pub struct MergeSpec {
         argv = "--weight-a",
         min = 0.0,
         max = 10.0,
-        default_float = 0.5
+        default_float = 0.5,
+        visible_when = "config == '' && method != slerp && method != passthrough"
     )]
     #[serde(default = "default_weight")]
     pub weight_a: f32,
@@ -106,7 +110,8 @@ pub struct MergeSpec {
         argv = "--weight-b",
         min = 0.0,
         max = 10.0,
-        default_float = 0.5
+        default_float = 0.5,
+        visible_when = "config == '' && method != slerp && method != passthrough"
     )]
     #[serde(default = "default_weight")]
     pub weight_b: f32,
@@ -117,7 +122,8 @@ pub struct MergeSpec {
         argv = "--density",
         min = 0.0,
         max = 1.0,
-        default_float = 0.5
+        default_float = 0.5,
+        visible_when = "method in ties,dare_ties,dare_linear,della,della_linear,breadcrumbs,breadcrumbs_ties"
     )]
     #[serde(default = "default_density")]
     pub density: f32,
@@ -128,6 +134,7 @@ pub struct MergeSpec {
         argv = "--lambda",
         min = 0.0,
         max = 10.0,
+        visible_when = "method in ties,dare_ties,dare_linear,task_arithmetic,della,della_linear,breadcrumbs,breadcrumbs_ties,ram,ram_plus",
         help = "Global scaling factor for task vectors (TIES, DARE, Task Arithmetic)"
     )]
     #[serde(default)]
@@ -139,6 +146,7 @@ pub struct MergeSpec {
         argv = "--epsilon",
         min = 0.0,
         max = 1.0,
+        visible_when = "method in della,della_linear",
         help = "Adaptive density half-width for DELLA merging"
     )]
     #[serde(default)]
@@ -150,6 +158,7 @@ pub struct MergeSpec {
         argv = "--gamma",
         min = 0.0,
         max = 1.0,
+        visible_when = "method in breadcrumbs,breadcrumbs_ties",
         help = "Outlier removal fraction for Model Breadcrumbs"
     )]
     #[serde(default)]
@@ -161,6 +170,7 @@ pub struct MergeSpec {
         argv = "--tall-lambda",
         min = 0.0,
         max = 10.0,
+        visible_when = "method == consensus",
         help = "TALL-mask threshold for consensus merging (default 0.4)"
     )]
     #[serde(default)]
@@ -172,6 +182,7 @@ pub struct MergeSpec {
         argv = "--min-tasks",
         min = 1,
         max = 64,
+        visible_when = "method == consensus",
         help = "Minimum tasks claiming a coordinate for consensus merging (default 2)"
     )]
     #[serde(default)]
@@ -181,6 +192,7 @@ pub struct MergeSpec {
         label = "Seed",
         group = "Advanced",
         argv = "--seed",
+        visible_when = "method in dare_ties,dare_linear,della,della_linear",
         help = "Seed for stochastic DARE / DELLA sparsification masks"
     )]
     #[serde(default)]
@@ -192,6 +204,7 @@ pub struct MergeSpec {
         argv = "--align-moe-experts",
         flag,
         default_bool = false,
+        visible_when = "model.moe",
         help = "Align MoE expert permutations via Hungarian matching before merging"
     )]
     #[serde(default)]

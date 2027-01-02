@@ -266,6 +266,7 @@ pub struct ComposeSpec {
         group = "Diffusion",
         argv = "--full-context",
         flag,
+        visible_when = "no_music == false",
         help = "Synthesize the full song in one DiT pass instead of streaming 768-frame windows"
     )]
     #[serde(default)]
@@ -276,6 +277,7 @@ pub struct ComposeSpec {
         group = "Diffusion",
         argv = "--fixed-window",
         flag,
+        visible_when = "no_music == false",
         help = "Pad every streaming DiT window to 768 frames"
     )]
     #[serde(default)]

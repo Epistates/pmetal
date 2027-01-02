@@ -75,7 +75,7 @@ jobs:
             fuzz-corpus-${{ runner.os }}-
 
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
         with:
           tool: cargo-fuzz@0.13.2
 

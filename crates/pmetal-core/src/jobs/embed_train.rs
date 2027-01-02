@@ -68,7 +68,8 @@ pub struct EmbedTrainSpec {
         argv = "--temperature",
         min = 0.001,
         max = 10.0,
-        default_float = 0.05
+        default_float = 0.05,
+        visible_when = "loss in info_nce,mnrl,cosent"
     )]
     #[serde(default = "default_temperature")]
     pub temperature: f32,
@@ -180,7 +181,8 @@ pub struct EmbedTrainSpec {
         argv = "--lora-r",
         min = 1,
         max = 1024,
-        default_int = 16
+        default_int = 16,
+        visible_when = "lora == true"
     )]
     #[serde(default = "default_lora_r")]
     pub lora_r: usize,
@@ -191,7 +193,8 @@ pub struct EmbedTrainSpec {
         argv = "--lora-alpha",
         min = 1.0,
         max = 1024.0,
-        default_float = 32.0
+        default_float = 32.0,
+        visible_when = "lora == true"
     )]
     #[serde(default = "default_lora_alpha")]
     pub lora_alpha: f32,

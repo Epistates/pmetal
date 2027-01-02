@@ -50,7 +50,7 @@ uuid = { version = "1.30", features = ["v4", "serde"] }
 tracing = "0.1"
 
 # Utilities
-dirs = "6"
+dirs = "7"
 # Enable only the foundation crates the GUI uses directly; heavy training,
 # model, serving, speech and distributed crates run inside the supervised
 # `pmetal` CLI subprocess rather than being linked into the desktop binary.

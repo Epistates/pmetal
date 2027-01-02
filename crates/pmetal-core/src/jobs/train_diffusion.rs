@@ -104,7 +104,8 @@ pub struct TrainDiffusionSpec {
         argv = "--quant-block-size",
         min = 1,
         max = 4096,
-        default_int = 64
+        default_int = 64,
+        visible_when = "quantization in nf4,fp4,mxfp4,int8"
     )]
     #[serde(default = "default_quant_block_size")]
     pub quant_block_size: usize,
@@ -114,7 +115,8 @@ pub struct TrainDiffusionSpec {
         group = "LoRA",
         argv = "--double-quant",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "quantization in nf4,fp4,mxfp4,int8"
     )]
     #[serde(default)]
     pub double_quant: bool,

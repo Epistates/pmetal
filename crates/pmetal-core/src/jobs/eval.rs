@@ -46,6 +46,7 @@ pub struct EvalSpec {
         argv = "--fewshot",
         min = 0,
         max = 256,
+        visible_when = "task != ''",
         help = "Examples shown before each question. The task's usual number when not given: gsm8k 5, mmlu 5, arc_challenge 25, hellaswag 10, ifeval-lite and custom 0"
     )]
     #[serde(default)]
@@ -108,8 +109,9 @@ pub struct EvalSpec {
         argv = "--max-gen-tokens",
         min = 1,
         max = 32768,
-        help = "Most tokens a generation task may produce per item (ifeval-lite asks for more)",
-        default_int = 256
+        default_int = 256,
+        visible_when = "task != ''",
+        help = "Most tokens a generation task may produce per item (ifeval-lite asks for more)"
     )]
     #[serde(default = "default_max_gen_tokens")]
     pub max_gen_tokens: usize,
@@ -130,6 +132,7 @@ pub struct EvalSpec {
         argv = "--log-samples",
         flag,
         default_bool = false,
+        visible_when = "task != ''",
         help = "Keep every item's prompt, output and verdict, in a .samples.jsonl file next to --output"
     )]
     #[serde(default)]

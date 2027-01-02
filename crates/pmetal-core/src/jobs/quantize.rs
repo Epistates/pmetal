@@ -34,6 +34,7 @@ pub struct QuantizeSpec {
         group = "Method",
         argv = "--imatrix",
         kind = "path",
+        visible_when = "calibration_dataset == ''",
         help = "An importance matrix file (GGUF or legacy .dat), from `pmetal imatrix`"
     )]
     #[serde(default)]
@@ -44,6 +45,7 @@ pub struct QuantizeSpec {
         group = "Method",
         argv = "--calibration-dataset",
         kind = "dataset_picker",
+        visible_when = "imatrix == ''",
         help = "Measure the importance matrix on this data first (a text file, or a JSONL / Parquet dataset), instead of reading one with --imatrix"
     )]
     #[serde(default)]
@@ -56,7 +58,8 @@ pub struct QuantizeSpec {
         help = "Tokens per calibration chunk",
         min = 8,
         max = 131072,
-        default_int = 512
+        default_int = 512,
+        visible_when = "calibration_dataset != ''"
     )]
     #[serde(default = "default_calibration_ctx_size")]
     pub calibration_ctx_size: usize,
@@ -66,7 +69,8 @@ pub struct QuantizeSpec {
         group = "Method",
         argv = "--calibration-chunks",
         help = "Calibration chunks to run (0 = all the data makes)",
-        default_int = 0
+        default_int = 0,
+        visible_when = "calibration_dataset != ''"
     )]
     #[serde(default)]
     pub calibration_chunks: usize,
@@ -107,7 +111,8 @@ pub struct QuantizeSpec {
               "f16",
               "f32"
           ],
-          default = "dynamic")]
+          default = "dynamic",
+          visible_when = "format == gguf")]
     #[serde(default = "default_method")]
     pub method: String,
 
@@ -115,7 +120,8 @@ pub struct QuantizeSpec {
         label = "LoRA Adapter",
         group = "Source",
         argv = "--lora",
-        kind = "path"
+        kind = "path",
+        visible_when = "format == gguf"
     )]
     #[serde(default)]
     pub lora: Option<String>,
@@ -125,7 +131,8 @@ pub struct QuantizeSpec {
         group = "Method",
         argv = "--kl-calibrate",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "format == gguf"
     )]
     #[serde(default)]
     pub kl_calibrate: bool,
@@ -146,7 +153,8 @@ pub struct QuantizeSpec {
         group = "Method",
         argv = "--target-bpw",
         min = 1.0,
-        max = 16.0
+        max = 16.0,
+        visible_when = "format == mlx || kl_calibrate == true"
     )]
     #[serde(default)]
     pub target_bpw: Option<f32>,
@@ -157,7 +165,8 @@ pub struct QuantizeSpec {
         argv = "--kl-threshold",
         min = 0.0,
         max = 1.0,
-        default_float = 0.01
+        default_float = 0.01,
+        visible_when = "format == gguf && kl_calibrate == true"
     )]
     #[serde(default = "default_kl_threshold")]
     pub kl_threshold: f64,
@@ -169,6 +178,7 @@ pub struct QuantizeSpec {
         min = 0.0,
         max = 1.0,
         default_float = 0.2,
+        visible_when = "format == gguf",
         help = "Fraction of highest-importance tensors promoted to high precision in dynamic quantization"
     )]
     #[serde(default = "default_importance_percentile")]
@@ -180,6 +190,7 @@ pub struct QuantizeSpec {
         argv = "--attention-high-precision",
         flag,
         default_bool = false,
+        visible_when = "format == gguf",
         help = "Keep attention projections at high precision in dynamic quantization"
     )]
     #[serde(default)]
@@ -192,6 +203,7 @@ pub struct QuantizeSpec {
         min = 0,
         max = 64,
         default_int = 0,
+        visible_when = "format == gguf",
         help = "Number of first and last transformer layers kept at high precision in dynamic quantization"
     )]
     #[serde(default)]
@@ -202,7 +214,13 @@ pub struct QuantizeSpec {
     #[serde(default = "default_format")]
     pub format: String,
 
-    #[job(label = "MLX Bits", group = "Output", argv = "--bits", default_int = 4)]
+    #[job(
+        label = "MLX Bits",
+        group = "Output",
+        argv = "--bits",
+        default_int = 4,
+        visible_when = "format == mlx"
+    )]
     #[serde(default = "default_bits")]
     pub bits: i32,
 
@@ -210,7 +228,8 @@ pub struct QuantizeSpec {
         label = "MLX Group Size",
         group = "Output",
         argv = "--group-size",
-        default_int = 64
+        default_int = 64,
+        visible_when = "format == mlx"
     )]
     #[serde(default = "default_group_size")]
     pub group_size: i32,
@@ -221,6 +240,7 @@ pub struct QuantizeSpec {
         argv = "--ple-precision",
         kind = "enum",
         enum_options = ["auto", "bf16", "f16", "q8", "q6", "q5", "q4"],
+        visible_when = "model.ple",
         help = "Override precision for Per-Layer Embedding (PLE) / n-gram tensors (bf16, f16, q8, q6, q5, q4)"
     )]
     #[serde(default)]

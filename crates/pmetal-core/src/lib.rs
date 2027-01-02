@@ -37,6 +37,7 @@ pub mod logging;
 pub mod lr_math;
 pub mod model_type;
 pub mod paths;
+pub mod recipes;
 pub mod safetensors_index;
 pub mod scheduler;
 mod secrets;
@@ -64,6 +65,7 @@ pub use fields::{
     DefaultValue, FieldDescriptor, FieldError, FieldKind, FieldShape, JobFields, default_text,
     spec_from_text,
 };
+pub use recipes::{JobRecipe, all_recipes, recipes_for, recipes_for_profile};
 pub use scheduler::{LearningRateScheduler, total_training_steps, warmup_steps_for};
 pub use secrets::SecretString;
 pub use training_info::{TRAINING_INFO_FILE, TrainingInfo};

@@ -83,9 +83,9 @@ async-trait = "0.1"
 axum = "0.8"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-tower-http = "0.6"
+tower-http = "0.7"
 # Prometheus / OpenMetrics instrumentation (pmetal-serve `/metrics`)
-prometheus-client = "0.25"
+prometheus-client = "0.26"
 # Grammar-constrained decoding (pmetal-serve): JSON-schema and Lark grammars
 # compiled to token masks.
 llguidance = "1.11"
@@ -93,13 +93,13 @@ llguidance = "1.11"
 tower = { version = "0.5", features = ["util"] }
 
 # MCP server (pmetal-mcp)
-turbomcp = "4.0.0"
+turbomcp = "4.1.0"
 schemars = { version = "1.2", features = ["derive"] }
 
 # Peer discovery and networking (pmetal-distributed)
 libp2p = "0.57"
 petgraph = "0.8"
-if-addrs = "0.15"
+if-addrs = "0.16"
 sha3 = "0.12"
 # Noise handshake and AEAD framing of the ring's TCP links (pmetal-distributed)
 snow = "0.10"
@@ -114,7 +114,7 @@ serde_json = "1.0"
 serde-saphyr = "3.2"
 # Names the key a deserialization error came from.
 serde_path_to_error = "0.1"
-json5 = "1.3.8"
+json5 = "1.3.9"
 # TensorBoard event files
 prost = "0.14"
 crc = "3.4"
@@ -164,7 +164,7 @@ secrecy = "0.10"
 # the messages, tools and template kwargs into template values.
 minijinja = { version = "3", features = ["builtins", "fuel", "macros", "preserve_order", "loop_controls", "serde"] }
 minijinja-contrib = { version = "3", features = ["datetime", "pycompat"] }
-jiff = "1.1.1"
+jiff = "1.2.0"
 
 # Serialization (binary)
 bitcode = { version = "0.6", features = ["serde"] }
@@ -195,8 +195,8 @@ rayon = "1"
 rand = "0.10.5"
 byteorder = "1.5"
 indicatif = "0.18"
-dirs = "6"
-walkdir = "2"
+dirs = "7"
+walkdir = "3"
 memmap2 = "0.9.12"
 chrono = "0.4.46"
 # Every decoder `image` has, without its default `avif` feature: that one is an
@@ -216,10 +216,10 @@ uuid = "1.30"
 # Splits a user's command line into arguments without a shell (pmetal-trainer rewards)
 shlex = "2.0"
 # JSON Schema validation (pmetal-trainer's schema reward); no HTTP: a schema never fetches
-jsonschema = { version = "0.65", default-features = false }
+jsonschema = { version = "0.68", default-features = false }
 # Japanese and Korean word splitting for the forced aligner (pmetal-speech's
 # `japanese-word-timings` and `korean-word-timings`, which embed a dictionary)
-lindera = { version = "7.4", default-features = false }
+lindera = { version = "7.5", default-features = false }
 
 # Proc-macro authoring (pmetal-core-derive)
 proc-macro2 = "1.0"
@@ -227,7 +227,7 @@ quote = "1.0"
 syn = "3.0"
 
 # Native build helpers
-cc = "1.16"
+cc = "1.17"
 cmake = "0.1"
 
 # Python bindings

@@ -141,7 +141,8 @@ pub struct InferSpec {
         group = "Input",
         argv = "--no-thinking",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "model.thinking"
     )]
     #[serde(default)]
     pub no_thinking: bool,
@@ -161,7 +162,8 @@ pub struct InferSpec {
         group = "Input",
         argv = "--no-preserve-thinking",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "model.thinking"
     )]
     #[serde(default)]
     pub no_preserve_thinking: bool,
@@ -180,7 +182,8 @@ pub struct InferSpec {
         group = "Output",
         argv = "--hide-thinking",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "model.thinking"
     )]
     #[serde(default)]
     pub hide_thinking: bool,
@@ -256,6 +259,7 @@ pub struct InferSpec {
         group = "Input",
         argv = "--audio",
         repeat,
+        visible_when = "model.audio_input",
         help = "Audio files (WAV, FLAC, MP3, etc.) for MiniCPM-o 5.5, shown in order"
     )]
     #[serde(default)]
@@ -266,6 +270,7 @@ pub struct InferSpec {
         group = "Output",
         argv = "--ref-audio",
         kind = "path",
+        visible_when = "model.audio_input && output_audio != ''",
         help = "Optional reference voice prompt WAV for --output-audio (defaults to model assets/ref_audio_en.wav)"
     )]
     #[serde(default)]
@@ -276,6 +281,7 @@ pub struct InferSpec {
         group = "Output",
         argv = "--output-audio",
         kind = "path",
+        visible_when = "model.audio_input",
         help = "Write synthesized 24 kHz mono PCM16 WAV speech output for MiniCPM-o 5.5"
     )]
     #[serde(default)]
@@ -287,6 +293,7 @@ pub struct InferSpec {
         argv = "--tts-steps",
         min = 1,
         max = 50,
+        visible_when = "model.audio_input && output_audio != ''",
         help = "Flow-matching ODE steps for MiniCPM-o Token2Wav synthesis (default: 10)"
     )]
     #[serde(default)]
@@ -379,7 +386,8 @@ pub struct InferSpec {
         group = "Quantization",
         argv = "--isq-imatrix",
         kind = "path",
-        help = "Path to a GGUF/llama.cpp importance matrix file for AWQ norm-folding and ISQ quantization"
+        visible_when = "isq != '' && isq != off && isq != none",
+        help = "Path to a GGUF importance matrix file for AWQ norm-folding and ISQ quantization"
     )]
     #[serde(default)]
     pub isq_imatrix: Option<String>,
@@ -399,6 +407,7 @@ pub struct InferSpec {
         label = "Resident decoder layers",
         group = "Model",
         argv = "--resident-layers",
+        visible_when = "auto_layers == false",
         help = "Keep this many initial dense decoder layers in memory and stream the rest from safetensors"
     )]
     #[serde(default)]
@@ -511,15 +520,30 @@ pub struct InferSpec {
     #[serde(default)]
     pub profile_output: Option<String>,
 
-    #[job(label = "KV Quant Bits", group = "Quantization", argv = "--kv-quant")]
+    #[job(
+        label = "KV Quant Bits",
+        group = "Quantization",
+        argv = "--kv-quant",
+        visible_when = "no_kv_quant == false"
+    )]
     #[serde(default)]
     pub kv_quant: Option<u8>,
 
-    #[job(label = "KV K Bits", group = "Quantization", argv = "--kv-k-bits")]
+    #[job(
+        label = "KV K Bits",
+        group = "Quantization",
+        argv = "--kv-k-bits",
+        visible_when = "no_kv_quant == false"
+    )]
     #[serde(default)]
     pub kv_k_bits: Option<u8>,
 
-    #[job(label = "KV V Bits", group = "Quantization", argv = "--kv-v-bits")]
+    #[job(
+        label = "KV V Bits",
+        group = "Quantization",
+        argv = "--kv-v-bits",
+        visible_when = "no_kv_quant == false"
+    )]
     #[serde(default)]
     pub kv_v_bits: Option<u8>,
 
@@ -527,7 +551,8 @@ pub struct InferSpec {
         label = "KV Group Size",
         group = "Quantization",
         argv = "--kv-group-size",
-        default_int = 64
+        default_int = 64,
+        visible_when = "no_kv_quant == false"
     )]
     #[serde(default = "default_kv_group_size")]
     pub kv_group_size: usize,
@@ -537,16 +562,31 @@ pub struct InferSpec {
         group = "Quantization",
         argv = "--kv-turboquant",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "no_kv_quant == false"
     )]
     #[serde(default)]
     pub kv_turboquant: bool,
 
-    #[job(label = "TurboQuant Preset", group = "Quantization", argv = "--kv-turboquant-preset", kind = "enum", enum_options = ["q2_5", "q3_5"])]
+    #[job(
+        label = "TurboQuant Preset",
+        group = "Quantization",
+        argv = "--kv-turboquant-preset",
+        kind = "enum",
+        enum_options = ["q2_5", "q3_5"],
+        visible_when = "no_kv_quant == false && kv_turboquant == true"
+    )]
     #[serde(default)]
     pub kv_turboquant_preset: Option<String>,
 
-    #[job(label = "KV Quant Preset", group = "Quantization", argv = "--kv-quant-preset", kind = "enum", enum_options = ["q2_5", "q3_5"])]
+    #[job(
+        label = "KV Quant Preset",
+        group = "Quantization",
+        argv = "--kv-quant-preset",
+        kind = "enum",
+        enum_options = ["q2_5", "q3_5"],
+        visible_when = "no_kv_quant == false"
+    )]
     #[serde(default)]
     pub kv_quant_preset: Option<String>,
 
@@ -565,7 +605,8 @@ pub struct InferSpec {
         group = "Quantization",
         argv = "--kv-qjl",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "no_kv_quant == false"
     )]
     #[serde(default)]
     pub kv_qjl: bool,
@@ -587,6 +628,7 @@ pub struct InferSpec {
         kind = "enum",
         enum_options = ["fp16", "int8", "lut6", "lut4"],
         default = "int8",
+        visible_when = "ane == true || backend == ane",
         help = "Weight encoding for ANE execution (fp16, int8, lut6, lut4)"
     )]
     #[serde(default = "default_ane_weights")]
@@ -620,6 +662,7 @@ pub struct InferSpec {
         argv = "--moe-top-k",
         min = 1,
         max = 256,
+        visible_when = "model.moe",
         help = "Override active MoE experts per token (e.g. 16 to expand Qwen4-35B-A3B from k=8)"
     )]
     #[serde(default)]
@@ -631,6 +674,7 @@ pub struct InferSpec {
         argv = "--moe-norm-rescale",
         flag,
         default_bool = false,
+        visible_when = "model.moe && moe_top_k != ''",
         help = "Scale MoE routing weights by sum(top-r)/sum(top-k_train) (Watch Your Norms Eq. 4)"
     )]
     #[serde(default)]
@@ -640,6 +684,7 @@ pub struct InferSpec {
         label = "Looped Depth Layers",
         group = "Model",
         argv = "--loop-layers",
+        visible_when = "model.looped_depth",
         help = "Loop middle decoder layers START-END:PASSES[@THRESHOLD] (e.g. 12-27:2 or 12-27:3@0.15) or path to a loop adapter"
     )]
     #[serde(default)]
@@ -651,6 +696,7 @@ pub struct InferSpec {
         argv = "--expert-cache-mb",
         min = 0,
         max = 1_048_576,
+        visible_when = "model.moe",
         help = "Host RAM cache budget in MiB for offloaded MoE experts (auto-planned if unset)"
     )]
     #[serde(default)]
@@ -673,6 +719,7 @@ pub struct InferSpec {
         argv = "--pin-expert-cache",
         flag,
         default_bool = false,
+        visible_when = "model.moe",
         help = "Lock the host RAM expert cache arena with mlock to prevent swap eviction"
     )]
     #[serde(default)]
@@ -684,6 +731,7 @@ pub struct InferSpec {
         argv = "--expert-cache-policy",
         kind = "enum",
         enum_options = ["slru", "lfu", "lru", "expected-reuse"],
+        visible_when = "model.moe",
         help = "Eviction policy for the offloaded expert cache (slru, lfu, lru, or expected-reuse; default slru)"
     )]
     #[serde(default)]
@@ -695,6 +743,7 @@ pub struct InferSpec {
         argv = "--cache-route",
         flag,
         default_bool = false,
+        visible_when = "model.moe",
         help = "Opt-in cache-aware MoE routing preferring resident experts past top-J (default off)"
     )]
     #[serde(default)]
@@ -705,6 +754,7 @@ pub struct InferSpec {
         group = "Model",
         argv = "--ple-cache-mb",
         min = 0,
+        visible_when = "model.ple && ple_offload != off && ple_offload != disable",
         help = "Bounded direct-mapped MiB cache for disk-backed PLE/Engram embedding rows (0 disables)"
     )]
     #[serde(default)]
@@ -717,6 +767,7 @@ pub struct InferSpec {
         kind = "enum",
         enum_options = ["auto", "on", "off"],
         default = "auto",
+        visible_when = "model.moe",
         help = "Async background MoE expert SSD prefetch policy (auto = enable on >=200 GB/s UMA and >=2.5 GB/s SSD)"
     )]
     #[serde(default = "default_expert_prefetch")]
@@ -728,6 +779,7 @@ pub struct InferSpec {
         argv = "--residency-bias",
         min = 0.0,
         max = 10.0,
+        visible_when = "model.moe",
         help = "Additive router logit bonus for RAM-cached experts during selection (0 disables)"
     )]
     #[serde(default)]
@@ -751,6 +803,7 @@ pub struct InferSpec {
         min = 1,
         max = 64,
         default_int = 6,
+        visible_when = "pld == true",
         help = "Maximum speculative tokens per step for --pld"
     )]
     #[serde(default = "default_pld_draft_tokens")]
@@ -762,6 +815,7 @@ pub struct InferSpec {
         argv = "--adaptive-verify",
         flag,
         default_bool = false,
+        visible_when = "draft_model != '' || mtp == true || pld == true",
         help = "Dynamically adjust DFlash speculative draft width from acceptance rate"
     )]
     #[serde(default)]
@@ -773,6 +827,7 @@ pub struct InferSpec {
         argv = "--thinking-budget",
         min = 1,
         max = 1_048_576,
+        visible_when = "model.thinking",
         help = "Cap tokens spent inside <think>...</think> before steering toward </think>"
     )]
     #[serde(default)]

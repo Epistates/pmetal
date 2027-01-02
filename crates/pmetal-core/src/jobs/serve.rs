@@ -300,6 +300,7 @@ pub struct ServeSpec {
         label = "Resident decoder layers",
         group = "Model",
         argv = "--resident-layers",
+        visible_when = "auto_layers == false",
         help = "Keep this many initial dense decoder layers in memory and stream the rest from safetensors"
     )]
     #[serde(default)]
@@ -369,6 +370,7 @@ pub struct ServeSpec {
         min = 1,
         max = 256,
         default_int = 32,
+        visible_when = "adapter != '' || lora != ''",
         help = "Maximum hot-swap LoRA adapters kept loaded in the adapter registry"
     )]
     #[serde(default = "default_max_adapters")]
@@ -397,16 +399,27 @@ pub struct ServeSpec {
         label = "KV Cache Bits",
         group = "Quantization",
         argv = "--kv-quant",
+        visible_when = "no_kv_quant == false",
         help = "8 / 4 / 0 (fp16); omit for auto"
     )]
     #[serde(default)]
     pub kv_quant: Option<u8>,
 
-    #[job(label = "KV K Bits", group = "Quantization", argv = "--kv-k-bits")]
+    #[job(
+        label = "KV K Bits",
+        group = "Quantization",
+        argv = "--kv-k-bits",
+        visible_when = "no_kv_quant == false"
+    )]
     #[serde(default)]
     pub kv_k_bits: Option<u8>,
 
-    #[job(label = "KV V Bits", group = "Quantization", argv = "--kv-v-bits")]
+    #[job(
+        label = "KV V Bits",
+        group = "Quantization",
+        argv = "--kv-v-bits",
+        visible_when = "no_kv_quant == false"
+    )]
     #[serde(default)]
     pub kv_v_bits: Option<u8>,
 
@@ -424,7 +437,8 @@ pub struct ServeSpec {
         label = "KV Group Size",
         group = "Quantization",
         argv = "--kv-group-size",
-        default_int = 64
+        default_int = 64,
+        visible_when = "no_kv_quant == false"
     )]
     #[serde(default = "default_kv_group_size")]
     pub kv_group_size: usize,
@@ -434,7 +448,8 @@ pub struct ServeSpec {
         group = "Quantization",
         argv = "--kv-turboquant",
         flag,
-        default_bool = false
+        default_bool = false,
+        visible_when = "no_kv_quant == false"
     )]
     #[serde(default)]
     pub kv_turboquant: bool,
@@ -445,7 +460,7 @@ pub struct ServeSpec {
         argv = "--kv-turboquant-preset",
         kind = "enum",
         enum_options = ["q2_5", "q3_5"],
-        visible_when = "kv_turboquant == true"
+        visible_when = "no_kv_quant == false && kv_turboquant == true"
     )]
     #[serde(default)]
     pub kv_turboquant_preset: Option<String>,
@@ -511,6 +526,7 @@ pub struct ServeSpec {
         argv = "--draft-tokens",
         min = 1,
         max = 32,
+        visible_when = "draft_model != '' || mtp == true || pld == true || (speculate != '' && speculate != off)",
         help = "Tokens a draft round proposes (default: 3 for MTP, 6 for PLD, the assistant's own setting, the DFlash block size)"
     )]
     #[serde(default)]
@@ -544,6 +560,7 @@ pub struct ServeSpec {
         argv = "--draft-tree-budget",
         min = 1,
         max = 64,
+        visible_when = "draft_model != ''",
         help = "Adaptive verification tree node budget for DFlash --draft-model (e.g. 12)"
     )]
     #[serde(default)]
@@ -689,6 +706,7 @@ pub struct ServeSpec {
         argv = "--prefix-cache-disk-mb",
         min = 1,
         max = 10_485_760,
+        visible_when = "prefix_cache_disk != ''",
         help = "Maximum SSD disk budget in MiB for persisted prefix caches (default: 8192)"
     )]
     #[serde(default)]
@@ -710,6 +728,7 @@ pub struct ServeSpec {
         label = "Prefill Bind Addr",
         group = "Cluster",
         argv = "--prefill-bind",
+        visible_when = "pd_role == prefill",
         help = "Listen address for the disaggregated KV stream server (e.g. 0.0.0.0:9090; used with --pd-role prefill)"
     )]
     #[serde(default)]
@@ -719,6 +738,7 @@ pub struct ServeSpec {
         label = "Prefill Peer Addr",
         group = "Cluster",
         argv = "--prefill-peer",
+        visible_when = "pd_role == decode",
         help = "Prefill server address to pull KV caches from (e.g. 192.168.1.10:9090; used with --pd-role decode)"
     )]
     #[serde(default)]
@@ -731,6 +751,7 @@ pub struct ServeSpec {
         kind = "enum",
         enum_options = ["raw", "symmetric_int8"],
         default = "raw",
+        visible_when = "pd_role != standalone && pd_role != ''",
         help = "Wire codec for disaggregated KV transfers (raw or symmetric_int8)"
     )]
     #[serde(default = "default_kv_codec")]
@@ -742,6 +763,7 @@ pub struct ServeSpec {
         argv = "--moe-top-k",
         min = 1,
         max = 256,
+        visible_when = "model.moe",
         help = "Override active MoE experts per token (e.g. 16 to expand Qwen4-35B-A3B from k=8)"
     )]
     #[serde(default)]
@@ -753,6 +775,7 @@ pub struct ServeSpec {
         argv = "--moe-norm-rescale",
         flag,
         default_bool = false,
+        visible_when = "model.moe && moe_top_k != ''",
         help = "Scale MoE routing weights by sum(top-r)/sum(top-k_train) (Watch Your Norms Eq. 4)"
     )]
     #[serde(default)]
@@ -762,6 +785,7 @@ pub struct ServeSpec {
         label = "Looped Depth Layers",
         group = "Model",
         argv = "--loop-layers",
+        visible_when = "model.looped_depth",
         help = "Loop middle decoder layers START-END:PASSES[@THRESHOLD] (e.g. 12-27:2 or 12-27:3@0.15) or path to a loop adapter"
     )]
     #[serde(default)]
@@ -773,6 +797,7 @@ pub struct ServeSpec {
         argv = "--expert-cache-mb",
         min = 0,
         max = 1_048_576,
+        visible_when = "model.moe",
         help = "Host RAM cache budget in MiB for offloaded MoE experts (auto-planned if unset)"
     )]
     #[serde(default)]
@@ -795,6 +820,7 @@ pub struct ServeSpec {
         argv = "--pin-expert-cache",
         flag,
         default_bool = false,
+        visible_when = "model.moe",
         help = "Lock the host RAM expert cache arena with mlock to prevent swap eviction"
     )]
     #[serde(default)]
@@ -806,6 +832,7 @@ pub struct ServeSpec {
         argv = "--expert-cache-policy",
         kind = "enum",
         enum_options = ["slru", "lfu", "lru", "expected-reuse"],
+        visible_when = "model.moe",
         help = "Eviction policy for the offloaded expert cache (slru, lfu, lru, or expected-reuse; default slru)"
     )]
     #[serde(default)]
@@ -817,6 +844,7 @@ pub struct ServeSpec {
         argv = "--cache-route",
         flag,
         default_bool = false,
+        visible_when = "model.moe",
         help = "Opt-in cache-aware MoE routing preferring resident experts past top-J (default off)"
     )]
     #[serde(default)]
@@ -827,6 +855,7 @@ pub struct ServeSpec {
         group = "Model",
         argv = "--ple-cache-mb",
         min = 0,
+        visible_when = "model.ple && ple_offload != off && ple_offload != disable",
         help = "Bounded direct-mapped MiB cache for disk-backed PLE/Engram embedding rows (0 disables)"
     )]
     #[serde(default)]
@@ -839,6 +868,7 @@ pub struct ServeSpec {
         kind = "enum",
         enum_options = ["auto", "on", "off"],
         default = "auto",
+        visible_when = "model.moe",
         help = "Async background MoE expert SSD prefetch policy (auto = enable on >=200 GB/s UMA and >=2.5 GB/s SSD)"
     )]
     #[serde(default = "default_expert_prefetch")]
@@ -850,6 +880,7 @@ pub struct ServeSpec {
         argv = "--residency-bias",
         min = 0.0,
         max = 10.0,
+        visible_when = "model.moe",
         help = "Additive router logit bonus for RAM-cached experts during selection (0 disables)"
     )]
     #[serde(default)]
@@ -861,6 +892,7 @@ pub struct ServeSpec {
         argv = "--adaptive-verify",
         flag,
         default_bool = false,
+        visible_when = "draft_model != ''",
         help = "Dynamically adjust DFlash speculative draft width from acceptance rate"
     )]
     #[serde(default)]
@@ -874,6 +906,7 @@ pub struct ServeSpec {
         default_int = 2,
         min = 1,
         max = 16,
+        visible_when = "dynamic == true",
         help = "Maximum resident LLMs kept in the dynamic LRU pool before eviction"
     )]
     #[serde(default = "default_max_models")]

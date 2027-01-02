@@ -68,7 +68,8 @@ pub struct RlkdSpec {
         argv = "--final-alpha",
         min = 0.0,
         max = 1.0,
-        default_float = 0.05
+        default_float = 0.05,
+        visible_when = "anneal_alpha == true"
     )]
     #[serde(default = "default_final_alpha")]
     pub final_alpha: f32,

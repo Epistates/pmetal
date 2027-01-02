@@ -185,7 +185,8 @@ pub struct DistillSpec {
         argv = "--rationale-weight",
         min = 0.0,
         max = 100.0,
-        default_float = 1.0
+        default_float = 1.0,
+        visible_when = "rationale == true"
     )]
     #[serde(default = "default_rationale_weight")]
     pub rationale_weight: f32,
@@ -208,7 +209,8 @@ pub struct DistillSpec {
         argv = "--on-policy-max-tokens",
         min = 1,
         max = 32768,
-        default_int = 256
+        default_int = 256,
+        visible_when = "on_policy != 0 && on_policy != 0.0"
     )]
     #[serde(default = "default_on_policy_max_tokens")]
     pub on_policy_max_tokens: usize,
@@ -316,7 +318,8 @@ pub struct DistillSpec {
     #[job(
         label = "Column Separator",
         group = "Data",
-        argv = "--column-separator"
+        argv = "--column-separator",
+        visible_when = "text_columns != ''"
     )]
     #[serde(default)]
     pub column_separator: Option<String>,
@@ -357,6 +360,7 @@ pub struct DistillSpec {
         min = 0.01,
         max = 5.0,
         default_float = 1.0,
+        visible_when = "on_policy != 0 && on_policy != 0.0",
         help = "Sampling temperature when the student generates on-policy responses"
     )]
     #[serde(default = "default_on_policy_temperature")]
