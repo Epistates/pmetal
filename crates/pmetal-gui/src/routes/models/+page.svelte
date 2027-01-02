@@ -12,20 +12,31 @@
     verifyModelCheckpoint,
   } from '#lib/api.js';
   import type { CachedModel, HubSearchResult, ModelFitInfo, ModelInfo } from '#lib/api.js';
+  import {
+    MODEL_CATEGORY_FILTERS,
+    capabilityChips,
+    chipToneClass,
+    matchesCategoryFilter,
+    type ModelFilterCategory,
+  } from '#lib/capabilities-ui.js';
   import { formatBytes, formatEta, getStatusBadgeClass } from '#lib/utils.js';
   import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+  import SplitPane from '#lib/components/SplitPane.svelte';
+  import VerifyReportCard from '#lib/components/VerifyReportCard.svelte';
 
   let filter = $state('');
+  let categoryFilter = $state<ModelFilterCategory>('all');
   let openedPath = '';
   $effect(() => {
     const path = page.url.searchParams.get('path');
     if (!path || openedPath === path) return;
-    const match = modelsStore.models.find(m => m.path === path);
+    const match = modelsStore.models.find((m) => m.path === path);
     if (match) {
       openedPath = path;
       void select(match);
     }
   });
+
   let verifying = $state(false);
   let verifyReport = $state<Record<string, unknown> | null>(null);
   let verifyError = $state<string | null>(null);
@@ -42,16 +53,19 @@
       verifying = false;
     }
   }
+
   const models = $derived(
-    modelsStore.models.filter(
-      (m) =>
-        !filter.trim() ||
-        m.id.toLowerCase().includes(filter.trim().toLowerCase()) ||
-        [m.model_type, m.profile?.family, m.path].some(v => v?.toLowerCase().includes(filter.trim().toLowerCase())),
-    ),
+    modelsStore.models.filter((m) => {
+      if (!matchesCategoryFilter(m.profile?.category, m.is_adapter, categoryFilter)) return false;
+      const q = filter.trim().toLowerCase();
+      if (!q) return true;
+      return (
+        m.id.toLowerCase().includes(q) ||
+        [m.model_type, m.profile?.family, m.path].some((v) => v?.toLowerCase().includes(q))
+      );
+    }),
   );
 
-  // Details of the model selected.
   let selected = $state<CachedModel | null>(null);
   let info = $state<ModelInfo | null>(null);
   let fit = $state<ModelFitInfo | null>(null);
@@ -77,7 +91,6 @@
     }
   }
 
-  // Hub search.
   let query = $state('');
   let results = $state<HubSearchResult[]>([]);
   let trending = $state<HubSearchResult[]>([]);
@@ -89,7 +102,7 @@
     try {
       trending = await getTrendingModels(8);
     } catch {
-      // Being offline is not worth a banner; search says so when it is tried.
+      // Offline is quiet until user searches.
     }
   });
 
@@ -114,7 +127,6 @@
 
   const shownHub = $derived(searched ? results : trending);
 
-  // Download.
   let downloadId = $state('');
   let downloadError = $state<string | null>(null);
   const downloaded = $derived(new Set(modelsStore.models.map((m) => m.id)));
@@ -129,7 +141,6 @@
     }
   }
 
-  // Folders.
   let folderError = $state<string | null>(null);
   async function addFolder() {
     folderError = null;
@@ -141,7 +152,6 @@
     }
   }
 
-  // Delete.
   let toDelete = $state<CachedModel | null>(null);
   let deleting = $state(false);
   let deleteError = $state<string | null>(null);
@@ -160,7 +170,7 @@
     }
   }
 
-  const SOURCE = { hf_cache: 'Hugging Face', trained: 'Trained', custom: 'Added folder' } as const;
+  const SOURCE = { hf_cache: 'HF Cache', trained: 'Trained', custom: 'Custom Dir' } as const;
   const FIT = {
     fits: ['badge-success', 'Fits'],
     tight: ['badge-warning', 'Tight'],
@@ -171,42 +181,42 @@
 <div class="space-y-6">
   <div class="flex flex-wrap items-center justify-between gap-3">
     <div>
-      <h1 class="text-2xl font-bold text-surface-900 dark:text-surface-100">Models</h1>
-      <p class="text-surface-500 dark:text-surface-400 mt-1">
+      <h1 class="text-3xl font-semibold">Models</h1>
+      <p class="mt-1">
         {#if !modelsStore.loaded && modelsStore.loading}
           Scanning models on this Mac…
         {:else}
-          {modelsStore.models.length} on this Mac, from the Hugging Face cache, your training runs and folders you added.
+          {modelsStore.models.length} local model{modelsStore.models.length === 1 ? '' : 's'} across the Hugging Face cache, trained runs, and custom folders.
         {/if}
       </p>
     </div>
     <div class="flex gap-2">
-      <button class="btn-secondary" onclick={addFolder}>Add a folder…</button>
-      <button class="btn-secondary" onclick={() => modelsStore.refresh()} disabled={modelsStore.loading}>
+      <button type="button" class="btn-secondary" onclick={addFolder}>Add folder…</button>
+      <button type="button" class="btn-secondary" onclick={() => modelsStore.refresh()} disabled={modelsStore.loading}>
         {modelsStore.loading ? 'Scanning…' : 'Rescan'}
       </button>
     </div>
   </div>
 
   {#if folderError || modelsStore.error}
-    <p role="alert" class="text-sm text-red-600 dark:text-red-400">{folderError ?? modelsStore.error}</p>
+    <p role="alert" class="text-sm text-rose-700 dark:text-rose-400">{folderError ?? modelsStore.error}</p>
   {/if}
 
   {#if downloadsStore.items.length > 0}
-    <section class="card" aria-label="Downloads">
+    <section class="card overflow-hidden" aria-label="Downloads">
       <div class="card-header flex items-center justify-between">
         <h2 class="font-semibold">Downloads</h2>
-        <button class="btn-ghost btn-sm" onclick={() => downloadsStore.clearFinished()}>Clear finished</button>
+        <button type="button" class="btn-ghost btn-sm" onclick={() => downloadsStore.clearFinished()}>Clear finished</button>
       </div>
-      <ul class="divide-y divide-surface-200 dark:divide-surface-700">
+      <ul class="divide-y divide-[var(--paper-border)]">
         {#each downloadsStore.items as d (d.id)}
-          <li class="px-6 py-3">
+          <li class="px-5 py-3">
             <div class="flex items-center justify-between gap-3">
               <span class="min-w-0 truncate text-sm font-medium">{d.model_id}</span>
               <span class="flex items-center gap-2">
                 <span class={getStatusBadgeClass(d.state)}>{d.state}</span>
                 {#if d.state === 'queued' || d.state === 'downloading'}
-                  <button class="btn-ghost btn-sm" onclick={() => downloadsStore.cancel(d.id)}>Cancel</button>
+                  <button type="button" class="btn-ghost btn-sm" onclick={() => downloadsStore.cancel(d.id)}>Cancel</button>
                 {/if}
               </span>
             </div>
@@ -214,15 +224,15 @@
               <div class="progress-bar mt-2" role="progressbar" aria-label={`Downloading ${d.model_id}`} aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round((d.bytes_done / d.total_bytes) * 100)}>
                 <div class="progress-bar-fill" style={`width: ${(d.bytes_done / d.total_bytes) * 100}%`}></div>
               </div>
-              <p class="mt-1 text-xs text-surface-500">
+              <p class="mt-1 text-xs font-mono text-surface-500">
                 {formatBytes(d.bytes_done)} of {formatBytes(d.total_bytes)}
-                {#if d.bytes_per_sec}· {formatBytes(d.bytes_per_sec)}/s{/if}
-                {#if d.eta_seconds}· {formatEta(d.eta_seconds)} left{/if}
+                {#if d.bytes_per_sec} · {formatBytes(d.bytes_per_sec)}/s{/if}
+                {#if d.eta_seconds} · {formatEta(d.eta_seconds)} left{/if}
               </p>
             {:else if d.state === 'failed'}
-              <p role="alert" class="mt-1 text-xs text-red-600 dark:text-red-400">{d.error}</p>
+              <p role="alert" class="mt-1 text-xs text-rose-700 dark:text-rose-400">{d.error}</p>
             {:else if d.state === 'completed' && d.path}
-              <p class="mt-1 text-xs text-surface-500 break-all">Saved to {d.path}</p>
+              <p class="mt-1 text-xs font-mono text-surface-500 break-all">Saved to {d.path}</p>
             {/if}
           </li>
         {/each}
@@ -230,210 +240,218 @@
     </section>
   {/if}
 
-  <div class="grid grid-cols-1 gap-6 lg:grid-cols-5">
-    <section class="card lg:col-span-3 self-start" aria-label="Models on this Mac">
-      <div class="card-header">
-        <label for="model-filter" class="sr-only">Filter models</label>
-        <input id="model-filter" class="input" type="search" placeholder="Filter by name, family or path…" bind:value={filter} />
-      </div>
-      {#if (modelsStore.loading || !modelsStore.loaded) && modelsStore.models.length === 0}
-        <div class="flex items-center gap-2.5 p-6 text-surface-500" role="status">
-          <div class="w-4 h-4 border-2 border-accent-500 border-t-transparent rounded-full animate-spin"></div>
-          <span>Scanning local models…</span>
-        </div>
-      {:else if modelsStore.models.length === 0}
-        <div class="p-8 text-center text-surface-500">
-          <p class="font-medium text-surface-800 dark:text-surface-200">No models yet.</p>
-          <p class="mt-1 text-sm">Add a local folder or download a model from Hugging Face.</p>
-        </div>
-      {:else if models.length === 0}
-        <p class="p-6 text-sm text-surface-500">No model matches “{filter}”.</p>
-      {:else}
-        <ul class="divide-y divide-surface-200 dark:divide-surface-700">
-          {#each models as model (model.path)}
-            <li>
+  <SplitPane initialPercent={56} minPercent={36} maxPercent={72} persistKey="pmetal.split.models" label="Resize model list and details">
+    {#snippet primary()}
+      <section class="card overflow-hidden" aria-label="Models on this Mac">
+        <div class="card-header space-y-3">
+          <label for="model-filter" class="sr-only">Filter models</label>
+          <input id="model-filter" class="input" type="search" placeholder="Filter by name, family, or path…" bind:value={filter} />
+          <div class="flex flex-wrap gap-1.5" role="group" aria-label="Category filter">
+            {#each MODEL_CATEGORY_FILTERS as cat (cat.id)}
               <button
-                class={selected?.path === model.path
-                  ? 'flex w-full items-center justify-between gap-3 px-6 py-3 text-left bg-primary-50 dark:bg-primary-900/20 hover:bg-primary-100/70 dark:hover:bg-primary-900/30'
-                  : 'flex w-full items-center justify-between gap-3 px-6 py-3 text-left hover:bg-surface-50 dark:hover:bg-surface-700/40'}
-                aria-current={selected?.path === model.path ? 'true' : undefined}
-                onclick={() => { verifyReport = null; verifyError = null; select(model); }}
+                type="button"
+                aria-pressed={categoryFilter === cat.id}
+                class="rounded-full px-2.5 py-0.5 text-xs font-medium border transition-colors {categoryFilter === cat.id
+                  ? 'border-[var(--teal-ring)] bg-[var(--teal-soft)] text-[var(--teal-soft-ink)]'
+                  : 'border-[var(--paper-border)] text-surface-500 hover:text-[var(--ink-primary)]'}"
+                onclick={() => (categoryFilter = cat.id)}
               >
-                <span class="min-w-0">
-                  <span class="block truncate text-sm font-medium">{model.id}</span>
-                  <span class="block text-xs text-surface-500">
-                    {model.size_formatted} · {model.profile?.family ?? (model.is_adapter ? 'LoRA adapter' : model.model_type)}
-                    {#if model.base_model}· base {model.base_model.split('/').pop()}{/if}
-                  </span>
-                </span>
-                <span class="flex items-center gap-1.5 shrink-0">
-                  {#if model.profile?.category === 'refused'}
-                    <span class="badge-danger">Unsupported</span>
-                  {:else if model.profile?.category && model.profile.category !== 'unknown'}
-                    <span class="badge-neutral uppercase text-[10px]">{model.profile.category}</span>
-                  {/if}
-                  {#if model.is_adapter}<span class="badge-primary">Adapter</span>{/if}
-                  <span class="badge-neutral">{SOURCE[model.source]}</span>
-                </span>
+                {cat.label}
               </button>
-            </li>
-          {/each}
-        </ul>
-      {/if}
-    </section>
-
-    <div class="lg:col-span-2 space-y-6">
-      {#if selected}
-        <section class="card" aria-label="Model details">
-          <div class="card-header"><h2 class="font-semibold break-all">{selected.id}</h2></div>
-          <div class="card-body space-y-3 text-sm">
-            {#if detailError}<p role="alert" class="text-red-600 dark:text-red-400">{detailError}</p>{/if}
-            <dl class="grid grid-cols-2 gap-2">
-              <dt class="text-surface-500">Size</dt><dd>{selected.size_formatted}</dd>
-              {#if selected.is_adapter}<dt class="text-surface-500">Kind</dt><dd>LoRA Adapter</dd>{/if}
-              {#if selected.base_model}<dt class="text-surface-500">Base model</dt><dd class="break-all">{selected.base_model}</dd>{/if}
-              {#if info?.model_type}<dt class="text-surface-500">Architecture</dt><dd>{info.model_type}</dd>{/if}
-              {#if info?.num_layers}<dt class="text-surface-500">Layers</dt><dd>{info.num_layers}</dd>{/if}
-              {#if info?.hidden_size}<dt class="text-surface-500">Hidden size</dt><dd>{info.hidden_size}</dd>{/if}
-              {#if info?.context_length}<dt class="text-surface-500">Context</dt><dd>{info.context_length.toLocaleString()}</dd>{/if}
-            </dl>
-            <p class="break-all font-mono text-xs text-surface-500">{selected.path}</p>
-            {#if fit?.unsupported}
-              <p class="text-xs text-red-600 dark:text-red-400" role="alert">
-                pmetal cannot run this model: {fit.unsupported}
-              </p>
-            {/if}
-            {#if fit}
-              <div class="flex flex-wrap gap-2">
-                <span class={FIT[fit.training_fit][0]}>Training: {FIT[fit.training_fit][1]}</span>
-                <span class={FIT[fit.inference_fit][0]}>Inference: {FIT[fit.inference_fit][1]}</span>
-              </div>
-              <p class="text-xs text-surface-500">
-                Needs about {fit.inference_memory_gb.toFixed(1)} GB to run and {fit.training_memory_gb.toFixed(1)} GB to train
-                of {fit.available_memory_gb.toFixed(0)} GB the GPU can use{fit.estimated_tps ? `; roughly ${fit.estimated_tps.toFixed(0)} tokens/s` : ''}.
-              </p>
-            {/if}
-            <div class="flex flex-wrap gap-2 pt-2">
-              {#if selected.profile?.category === 'refused'}
-                <span class="text-xs text-red-600 dark:text-red-400">
-                  {selected.profile.unsupported_reason ?? 'Unsupported architecture family'}
-                </span>
-              {:else if selected.is_adapter}
-                {#if selected.base_model}
-                  <a
-                    class="btn-primary btn-sm"
-                    href={`/inference?model=${encodeURIComponent(selected.base_model)}&lora=${encodeURIComponent(selected.path)}`}
-                  >Chat with adapter</a>
-                {/if}
-                <a
-                  class="btn-secondary btn-sm"
-                  href={`/run/fuse?lora=${encodeURIComponent(selected.path)}${selected.base_model ? `&model=${encodeURIComponent(selected.base_model)}` : ''}`}
-                >Fuse</a>
-              {:else if selected.profile?.category === 'tts'}
-                <a class="btn-primary btn-sm" href={`/run/speak?model=${encodeURIComponent(selected.reference)}`}>Speak</a>
-                {#if selected.profile.capabilities.tts_variant === 'qwen3_base'}
-                  <a class="btn-secondary btn-sm" href={`/run/train_tts?model=${encodeURIComponent(selected.reference)}`}>Train voice</a>
-                {/if}
-                <a class="btn-secondary btn-sm" href={`/run/serve?tts_model=${encodeURIComponent(selected.reference)}`}>Serve TTS</a>
-              {:else if selected.profile?.category === 'asr'}
-                <a class="btn-primary btn-sm" href={`/run/transcribe?model=${encodeURIComponent(selected.reference)}`}>Transcribe</a>
-                {#if selected.profile.capabilities.supports_asr_train}
-                  <a class="btn-secondary btn-sm" href={`/run/train_asr?model=${encodeURIComponent(selected.reference)}`}>Train ASR</a>
-                {/if}
-                <a class="btn-secondary btn-sm" href={`/run/serve?stt_model=${encodeURIComponent(selected.reference)}`}>Serve ASR</a>
-              {:else if selected.profile?.category === 'forced_aligner'}
-                <a class="btn-primary btn-sm" href={`/run/transcribe?aligner=${encodeURIComponent(selected.reference)}`}>Use in Transcribe</a>
-              {:else if selected.profile?.category === 'image_gen'}
-                <a class="btn-primary btn-sm" href={`/run/image?model=${encodeURIComponent(selected.reference)}`}>Generate Image</a>
-                <a class="btn-secondary btn-sm" href={`/run/serve?image_gen_model=${encodeURIComponent(selected.reference)}`}>Serve Images</a>
-              {:else if selected.profile?.category === 'image_sr'}
-                <a class="btn-primary btn-sm" href={`/run/upscale?model=${encodeURIComponent(selected.reference)}`}>Upscale</a>
-                <a class="btn-secondary btn-sm" href={`/run/serve?image_model=${encodeURIComponent(selected.reference)}`}>Serve Upscale</a>
-              {:else if selected.profile?.category === 'video'}
-                <a class="btn-primary btn-sm" href={`/run/video?model=${encodeURIComponent(selected.reference)}`}>Generate Video</a>
-                <a class="btn-secondary btn-sm" href={`/run/serve?video_model=${encodeURIComponent(selected.reference)}`}>Serve Video</a>
-              {:else if selected.profile?.category === 'music'}
-                <a class="btn-primary btn-sm" href={`/run/compose?model=${encodeURIComponent(selected.reference)}`}>Compose Music</a>
-                <a class="btn-secondary btn-sm" href={`/run/serve?music_model=${encodeURIComponent(selected.reference)}`}>Serve Music</a>
-              {:else if selected.profile?.category === 'vocoder'}
-                <a class="btn-primary btn-sm" href={`/run/vocode?model=${encodeURIComponent(selected.reference)}`}>Vocode Mel</a>
-              {:else if selected.profile?.category === 'embedding'}
-                <a class="btn-primary btn-sm" href={`/run/embed_train?model=${encodeURIComponent(selected.reference)}`}>Train Embeddings</a>
-              {:else if selected.profile?.category === 'decision'}
-                <a class="btn-primary btn-sm" href={`/run/decide?model=${encodeURIComponent(selected.reference)}`}>Decide</a>
-                <a class="btn-secondary btn-sm" href={`/run/eval?model=${encodeURIComponent(selected.reference)}`}>Eval</a>
-              {:else}
-                <a class="btn-primary btn-sm" href={`/run/train?model=${encodeURIComponent(selected.reference)}`}>Fine-tune</a>
-                <a class="btn-secondary btn-sm" href={`/inference?model=${encodeURIComponent(selected.reference)}`}>Chat</a>
-                <a class="btn-secondary btn-sm" href={`/run/serve?model=${encodeURIComponent(selected.reference)}`}>Serve</a>
-                {#if !selected.profile || selected.profile.capabilities.gguf_export}
-                  <a class="btn-secondary btn-sm" href={`/run/quantize?model=${encodeURIComponent(selected.reference)}`}>Quantize</a>
-                {/if}
-                <a class="btn-secondary btn-sm" href={`/run/eval?model=${encodeURIComponent(selected.reference)}`}>Eval</a>
-              {/if}
-              <button type="button" class="btn-secondary btn-sm" disabled={verifying} onclick={() => selected && runVerify(selected.path)}>
-                {verifying ? 'Verifying…' : 'Verify'}
-              </button>
-              <button class="btn-danger btn-sm ml-auto" onclick={() => (toDelete = selected)}>Delete…</button>
-            </div>
-            {#if verifyError}
-              <p role="alert" class="text-xs text-red-600 dark:text-red-400">{verifyError}</p>
-            {/if}
-            {#if verifyReport}
-              <pre class="max-h-40 overflow-auto rounded bg-surface-50 dark:bg-surface-900/50 p-2 font-mono text-[11px] text-surface-700 dark:text-surface-300">{JSON.stringify(verifyReport, null, 2)}</pre>
-            {/if}
+            {/each}
           </div>
-        </section>
-      {/if}
-
-      <section class="card" aria-label="Hugging Face">
-        <div class="card-header"><h2 class="font-semibold">Hugging Face</h2></div>
-        <div class="card-body space-y-4">
-          <form class="flex gap-2" onsubmit={search}>
-            <label for="hub-query" class="sr-only">Search models</label>
-            <input id="hub-query" class="input" type="search" placeholder="Search models…" bind:value={query} />
-            <button class="btn-primary shrink-0" disabled={searching}>{searching ? 'Searching…' : 'Search'}</button>
-          </form>
-          {#if searchError}<p role="alert" class="text-sm text-red-600 dark:text-red-400">{searchError}</p>{/if}
-
-          <p class="section-title">{searched ? `Results for “${query}”` : 'Trending'}</p>
-          {#if shownHub.length === 0 && !searching}
-            <p class="text-sm text-surface-500">{searched ? 'Nothing found.' : 'Search to find a model.'}</p>
-          {/if}
-          <ul class="space-y-2">
-            {#each shownHub as result (result.id)}
-              <li class="flex items-center justify-between gap-2 rounded-lg bg-surface-50 p-3 dark:bg-surface-700/40">
-                <div class="min-w-0">
-                  <p class="truncate text-sm font-medium">{result.id}</p>
-                  <p class="text-xs text-surface-500">
-                    {result.downloads_formatted} downloads{result.params_b ? ` · ${result.params_b.toFixed(1)}B` : ''}{result.size_bytes ? ` · ${formatBytes(result.size_bytes)}` : ''}
-                  </p>
-                  <p class="mt-1 flex gap-1">
-                    {#if result.fit}<span class={FIT[result.fit][0]}>{FIT[result.fit][1]}</span>{/if}
-                    {#if result.is_gated}<span class="badge-warning">Gated</span>{/if}
-                  </p>
-                </div>
-                {#if downloaded.has(result.id)}
-                  <span class="badge-success shrink-0">Downloaded</span>
-                {:else}
-                  <button class="btn-secondary btn-sm shrink-0" onclick={() => download(result.id)}>Download</button>
-                {/if}
+        </div>
+        {#if (modelsStore.loading || !modelsStore.loaded) && modelsStore.models.length === 0}
+          <div class="flex items-center gap-2.5 p-6 text-surface-500" role="status">
+            <div class="w-4 h-4 border-2 border-teal-500 border-t-transparent rounded-full animate-spin"></div>
+            <span>Scanning local models…</span>
+          </div>
+        {:else if modelsStore.models.length === 0}
+          <div class="p-8 text-center text-surface-500">
+            <p class="font-medium text-[var(--ink-primary)]">No models yet.</p>
+            <p class="mt-1 text-sm">Add a local folder or download a model from Hugging Face.</p>
+          </div>
+        {:else if models.length === 0}
+          <p class="p-6 text-sm text-surface-500">No model matches the current filter.</p>
+        {:else}
+          <ul class="divide-y divide-[var(--paper-border)]">
+            {#each models as model (model.path)}
+              {const chips = $derived(capabilityChips(model.profile).slice(0, 4))}
+              <li>
+                <button
+                  type="button"
+                  class={selected?.path === model.path
+                    ? 'flex w-full items-start justify-between gap-3 px-5 py-3.5 text-left bg-[var(--teal-soft)]'
+                    : 'flex w-full items-start justify-between gap-3 px-5 py-3.5 text-left hover:bg-[var(--paper-card-muted)]/60'}
+                  aria-current={selected?.path === model.path ? 'true' : undefined}
+                  onclick={() => {
+                    verifyReport = null;
+                    verifyError = null;
+                    void select(model);
+                  }}
+                >
+                  <div class="min-w-0 space-y-1">
+                    <span class="block truncate text-sm font-semibold">{model.id}</span>
+                    <span class="block text-xs text-surface-500 font-mono">
+                      {model.size_formatted} · {model.profile?.family ?? (model.is_adapter ? 'LoRA adapter' : model.model_type)}
+                      {#if model.base_model} · base {model.base_model.split('/').pop()}{/if}
+                    </span>
+                    {#if chips.length > 0}
+                      <div class="flex flex-wrap gap-1 pt-0.5">
+                        {#each chips as chip (chip.label)}
+                          <span class="{chipToneClass(chip.tone)} text-[10px]" title={chip.title}>{chip.label}</span>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+                  <div class="flex flex-col items-end gap-1 shrink-0">
+                    <span class="badge-neutral text-[10px]">{SOURCE[model.source]}</span>
+                    {#if model.is_adapter}<span class="badge-primary text-[10px]">Adapter</span>{/if}
+                  </div>
+                </button>
               </li>
             {/each}
           </ul>
-
-          <form class="space-y-1" onsubmit={(e) => { e.preventDefault(); download(downloadId); }}>
-            <label for="download-id" class="label">Or download by name</label>
-            <div class="flex gap-2">
-              <input id="download-id" class="input" placeholder="owner/name" bind:value={downloadId} autocomplete="off" autocapitalize="off" spellcheck="false" />
-              <button class="btn-secondary shrink-0" disabled={!downloadId.trim()}>Download</button>
-            </div>
-          </form>
-          {#if downloadError}<p role="alert" class="text-sm text-red-600 dark:text-red-400">{downloadError}</p>{/if}
-        </div>
+        {/if}
       </section>
-    </div>
-  </div>
+    {/snippet}
+
+    {#snippet secondary()}
+      <div class="space-y-5">
+        {#if selected}
+          {const selectedChips = $derived(capabilityChips(selected.profile))}
+          <section class="card" aria-label="Model details">
+            <div class="card-header space-y-2">
+              <h2 class="font-semibold break-all">{selected.id}</h2>
+              {#if selectedChips.length > 0}
+                <div class="flex flex-wrap gap-1">
+                  {#each selectedChips as chip (chip.label)}
+                    <span class={chipToneClass(chip.tone)} title={chip.title}>{chip.label}</span>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+            <div class="card-body space-y-3 text-sm">
+              {#if detailError}<p role="alert" class="text-rose-700 dark:text-rose-400">{detailError}</p>{/if}
+              <dl class="grid grid-cols-2 gap-2 text-xs">
+                <dt class="text-surface-500">Size</dt><dd class="font-mono">{selected.size_formatted}</dd>
+                {#if selected.is_adapter}<dt class="text-surface-500">Kind</dt><dd>LoRA Adapter</dd>{/if}
+                {#if selected.base_model}<dt class="text-surface-500">Base model</dt><dd class="break-all font-mono">{selected.base_model}</dd>{/if}
+                {#if info?.model_type}<dt class="text-surface-500">Architecture</dt><dd class="font-mono">{info.model_type}</dd>{/if}
+                {#if info?.num_layers}<dt class="text-surface-500">Layers</dt><dd class="font-mono">{info.num_layers}</dd>{/if}
+                {#if info?.hidden_size}<dt class="text-surface-500">Hidden size</dt><dd class="font-mono">{info.hidden_size}</dd>{/if}
+                {#if info?.context_length}<dt class="text-surface-500">Context</dt><dd class="font-mono">{info.context_length.toLocaleString()}</dd>{/if}
+              </dl>
+              <p class="break-all font-mono text-[11px] text-surface-500">{selected.path}</p>
+              {#if fit?.unsupported}
+                <p class="text-xs text-rose-700 dark:text-rose-400" role="alert">PMetal cannot run this model: {fit.unsupported}</p>
+              {/if}
+              {#if fit}
+                <div class="flex flex-wrap gap-2">
+                  <span class={FIT[fit.training_fit][0]}>Training: {FIT[fit.training_fit][1]}</span>
+                  <span class={FIT[fit.inference_fit][0]}>Inference: {FIT[fit.inference_fit][1]}</span>
+                </div>
+                <p class="text-xs text-surface-500">
+                  ~{fit.inference_memory_gb.toFixed(1)} GB infer · ~{fit.training_memory_gb.toFixed(1)} GB train of
+                  {fit.available_memory_gb.toFixed(0)} GB avail{fit.estimated_tps ? ` · ~${fit.estimated_tps.toFixed(0)} tok/s` : ''}.
+                </p>
+              {/if}
+
+              <div class="flex flex-wrap gap-2 pt-2">
+                {#if selected.profile?.category === 'refused'}
+                  <span class="text-xs text-rose-700 dark:text-rose-400">
+                    {selected.profile.unsupported_reason ?? 'Unsupported architecture family'}
+                  </span>
+                {:else if selected.is_adapter}
+                  {#if selected.base_model}
+                    <a class="btn-primary btn-sm" href={`/inference?model=${encodeURIComponent(selected.base_model)}&lora=${encodeURIComponent(selected.path)}`}>Chat with adapter</a>
+                  {/if}
+                  <a class="btn-secondary btn-sm" href={`/run/fuse?lora=${encodeURIComponent(selected.path)}${selected.base_model ? `&model=${encodeURIComponent(selected.base_model)}` : ''}`}>Fuse</a>
+                {:else if selected.profile?.category === 'tts'}
+                  <a class="btn-primary btn-sm" href={`/run/speak?model=${encodeURIComponent(selected.reference)}`}>Speak</a>
+                  <a class="btn-secondary btn-sm" href={`/run/serve?tts_model=${encodeURIComponent(selected.reference)}`}>Serve TTS</a>
+                {:else if selected.profile?.category === 'asr'}
+                  <a class="btn-primary btn-sm" href={`/run/transcribe?model=${encodeURIComponent(selected.reference)}`}>Transcribe</a>
+                  <a class="btn-secondary btn-sm" href={`/run/serve?stt_model=${encodeURIComponent(selected.reference)}`}>Serve ASR</a>
+                {:else if selected.profile?.category === 'image_gen'}
+                  <a class="btn-primary btn-sm" href={`/run/image?model=${encodeURIComponent(selected.reference)}`}>Generate Image</a>
+                {:else if selected.profile?.category === 'video'}
+                  <a class="btn-primary btn-sm" href={`/run/video?model=${encodeURIComponent(selected.reference)}`}>Generate Video</a>
+                {:else if selected.profile?.category === 'embedding'}
+                  <a class="btn-primary btn-sm" href={`/run/embed_train?model=${encodeURIComponent(selected.reference)}`}>Train Embeddings</a>
+                {:else}
+                  <a class="btn-primary btn-sm" href={`/run/train?model=${encodeURIComponent(selected.reference)}`}>Fine-tune</a>
+                  <a class="btn-secondary btn-sm" href={`/inference?model=${encodeURIComponent(selected.reference)}`}>Chat</a>
+                  <a class="btn-secondary btn-sm" href={`/run/serve?model=${encodeURIComponent(selected.reference)}`}>Serve</a>
+                  {#if !selected.profile || selected.profile.capabilities.gguf_export}
+                    <a class="btn-secondary btn-sm" href={`/run/quantize?model=${encodeURIComponent(selected.reference)}`}>Quantize</a>
+                  {/if}
+                  <a class="btn-secondary btn-sm" href={`/run/eval?model=${encodeURIComponent(selected.reference)}`}>Eval</a>
+                {/if}
+                <button type="button" class="btn-secondary btn-sm" disabled={verifying} onclick={() => selected && runVerify(selected.path)}>
+                  {verifying ? 'Verifying…' : 'Verify'}
+                </button>
+                <button type="button" class="btn-danger btn-sm ml-auto" onclick={() => (toDelete = selected)}>Delete…</button>
+              </div>
+
+              {#if verifyError}
+                <p role="alert" class="text-xs text-rose-700 dark:text-rose-400">{verifyError}</p>
+              {/if}
+              {#if verifyReport}
+                <VerifyReportCard report={verifyReport} />
+              {/if}
+            </div>
+          </section>
+        {/if}
+
+        <section class="card" aria-label="Hugging Face">
+          <div class="card-header"><h2 class="font-semibold">Hugging Face</h2></div>
+          <div class="card-body space-y-4">
+            <form class="flex gap-2" onsubmit={search}>
+              <label for="hub-query" class="sr-only">Search models</label>
+              <input id="hub-query" class="input" type="search" placeholder="Search models…" bind:value={query} />
+              <button type="submit" class="btn-primary shrink-0" disabled={searching}>{searching ? 'Searching…' : 'Search'}</button>
+            </form>
+            {#if searchError}<p role="alert" class="text-sm text-rose-700 dark:text-rose-400">{searchError}</p>{/if}
+            <p class="section-title">{searched ? `Results for “${query}”` : 'Trending'}</p>
+            {#if shownHub.length === 0 && !searching}
+              <p class="text-sm text-surface-500">{searched ? 'Nothing found.' : 'Search to find a model.'}</p>
+            {/if}
+            <ul class="space-y-2">
+              {#each shownHub as result (result.id)}
+                <li class="flex items-center justify-between gap-2 rounded-lg border border-[var(--paper-border)] bg-[var(--paper-card-muted)]/50 p-3">
+                  <div class="min-w-0">
+                    <p class="truncate text-sm font-medium">{result.id}</p>
+                    <p class="text-xs font-mono text-surface-500">
+                      {result.downloads_formatted} downloads{result.params_b ? ` · ${result.params_b.toFixed(1)}B` : ''}{result.size_bytes ? ` · ${formatBytes(result.size_bytes)}` : ''}
+                    </p>
+                    <p class="mt-1 flex gap-1">
+                      {#if result.fit}<span class={FIT[result.fit][0]}>{FIT[result.fit][1]}</span>{/if}
+                      {#if result.is_gated}<span class="badge-warning">Gated</span>{/if}
+                    </p>
+                  </div>
+                  {#if downloaded.has(result.id)}
+                    <span class="badge-success shrink-0">Downloaded</span>
+                  {:else}
+                    <button type="button" class="btn-secondary btn-sm shrink-0" onclick={() => download(result.id)}>Download</button>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+
+            <form class="space-y-1" onsubmit={(e) => { e.preventDefault(); download(downloadId); }}>
+              <label for="download-id" class="label">Download by repository ID</label>
+              <div class="flex gap-2">
+                <input id="download-id" class="input font-mono text-xs" placeholder="owner/name" bind:value={downloadId} autocomplete="off" autocapitalize="off" spellcheck="false" />
+                <button type="submit" class="btn-secondary shrink-0" disabled={!downloadId.trim()}>Download</button>
+              </div>
+            </form>
+            {#if downloadError}<p role="alert" class="text-sm text-rose-700 dark:text-rose-400">{downloadError}</p>{/if}
+          </div>
+        </section>
+      </div>
+    {/snippet}
+  </SplitPane>
 </div>
 
 <ConfirmDialog
@@ -444,7 +462,10 @@
   busy={deleting}
   error={deleteError}
   onconfirm={confirmDelete}
-  oncancel={() => { toDelete = null; deleteError = null; }}
+  oncancel={() => {
+    toDelete = null;
+    deleteError = null;
+  }}
 >
   <p>
     This removes {toDelete?.size_formatted} from disk and cannot be undone.

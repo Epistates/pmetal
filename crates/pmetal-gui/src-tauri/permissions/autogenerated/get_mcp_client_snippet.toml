@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-mcp-client-snippet"
+description = "Enables the get_mcp_client_snippet command without any pre-configured scope."
+commands.allow = ["get_mcp_client_snippet"]
+
+[[permission]]
+identifier = "deny-get-mcp-client-snippet"
+description = "Denies the get_mcp_client_snippet command without any pre-configured scope."
+commands.deny = ["get_mcp_client_snippet"]

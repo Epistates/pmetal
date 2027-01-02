@@ -88,4 +88,23 @@ describe('api invoke wrappers', () => {
       },
     });
   });
+
+  test('new Wave 1 IPC wrappers pass expected command names and payloads', async () => {
+    await api.getServeMetrics({ port: 8080, apiKey: '  secret  ' });
+    await api.runDoctor();
+    await api.getClusterRdma();
+    await api.planClusterShards({ model: 'Qwen/Qwen3-32B', peers: ['n1', 'n2'], memoryGb: 64 });
+    await api.listJobRecipes('train');
+    await api.getMcpClientSnippet();
+    await api.runDatasetTool({ action: 'preview', path: '/d.jsonl', limit: 5 });
+    expect(invoked).toEqual([
+      { cmd: 'get_serve_metrics', args: { port: 8080, apiKey: 'secret' } },
+      { cmd: 'run_doctor', args: undefined },
+      { cmd: 'get_cluster_rdma', args: undefined },
+      { cmd: 'plan_cluster_shards', args: { model: 'Qwen/Qwen3-32B', peers: ['n1', 'n2'], memoryGb: 64 } },
+      { cmd: 'list_job_recipes', args: { kind: 'train' } },
+      { cmd: 'get_mcp_client_snippet', args: undefined },
+      { cmd: 'run_dataset_tool', args: { request: { action: 'preview', path: '/d.jsonl', limit: 5 } } },
+    ]);
+  });
 });

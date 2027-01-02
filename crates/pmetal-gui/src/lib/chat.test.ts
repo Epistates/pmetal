@@ -5,10 +5,13 @@ import {
   defaultChatParams,
   normalizeMaxTokensValue,
   parseToolArgs,
+  visibilityForProfile,
 } from './chat';
 
 const allVisible = {
   showReasoningEffort: true,
+  showThinkingControls: true,
+  showDirectMetal: true,
   showAneControls: true,
   showMtpControls: true,
   showMoeControls: true,
@@ -67,5 +70,62 @@ describe('chat helpers', () => {
     expect(spec.kv_turboquant_preset).toBe('q2_5');
     expect(spec.image).toBeUndefined();
     expect(spec.ple_model).toBeUndefined();
+  });
+
+  test('buildInferSpec gates direct-metal, thinking, ISQ, stop tokens, JSON mode, and MoE cache', () => {
+    const params = defaultChatParams();
+    params.backend = 'direct-metal';
+    params.isq = 'q4_0';
+    params.isqImatrix = '/tmp/im.gguf';
+    params.autoLayers = true;
+    params.residentLayers = 16;
+    params.stopTokens = '<|end|>, ###';
+    params.jsonMode = true;
+    params.pld = true;
+    params.pldDraftTokens = 6;
+    params.noThinking = true;
+    params.thinkingBudget = 256;
+    params.expertCacheMb = 4096;
+    params.expertCachePolicy = 'slru';
+    params.pinExpertCache = true;
+    params.expertPrefetch = 'on';
+
+    const gated = buildInferSpec({
+      model: 'org/m',
+      prompt: 'hi',
+      systemMessage: '',
+      params,
+      visibility: { ...allVisible, showDirectMetal: false, showThinkingControls: false, showMoeControls: false },
+    });
+    expect(gated.backend).toBeUndefined();
+    expect(gated.no_thinking).toBeUndefined();
+    expect(gated.thinking_budget).toBeUndefined();
+    expect(gated.expert_cache_mb).toBeUndefined();
+    expect(gated.isq).toBe('q4_0');
+    expect(gated.isq_imatrix).toBe('/tmp/im.gguf');
+    expect(gated.auto_layers).toBe(true);
+    expect(gated.resident_layers).toBe(16);
+    expect(gated.stop_token).toEqual(['<|end|>', '###']);
+    expect(gated.json).toBe(true);
+    expect(gated.pld_draft_tokens).toBe(6);
+
+    const open = buildInferSpec({
+      model: 'org/m',
+      prompt: 'hi',
+      systemMessage: '',
+      params,
+      visibility: allVisible,
+    });
+    expect(open.backend).toBe('direct-metal');
+    expect(open.no_thinking).toBe(true);
+    expect(open.thinking_budget).toBe(256);
+    expect(open.expert_cache_mb).toBe(4096);
+    expect(open.expert_cache_policy).toBe('slru');
+    expect(open.pin_expert_cache).toBe(true);
+    expect(open.expert_prefetch).toBe('on');
+
+    const vis = visibilityForProfile(null, { backend: 'auto', mtp: false });
+    expect(vis.showDirectMetal).toBe(true);
+    expect(vis.showThinkingControls).toBe(true);
   });
 });

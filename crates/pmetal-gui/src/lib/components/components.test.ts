@@ -17,6 +17,13 @@ import MemoryTelemetry from './MemoryTelemetry.svelte';
 import WorkflowWizard from './WorkflowWizard.svelte';
 import ChatHeaderBar from './chat/ChatHeaderBar.svelte';
 import ChatComposer from './chat/ChatComposer.svelte';
+import ModelCombobox from './ModelCombobox.svelte';
+import SplitPane from './SplitPane.svelte';
+import ToastHost from './ToastHost.svelte';
+import ServeMetricsPanel from './ServeMetricsPanel.svelte';
+import DoctorPanel from './DoctorPanel.svelte';
+import DatasetWorkbench from './DatasetWorkbench.svelte';
+import VerifyReportCard from './VerifyReportCard.svelte';
 import { formsStore } from '../stores.svelte';
 
 mock.module('$app/state', () => ({
@@ -112,17 +119,25 @@ describe('Field', () => {
     const on = render(Field, { props: { field: field('dora', { input: { type: 'toggle' } }), value: 'true' } }).body;
     const off = render(Field, { props: { field: field('dora', { input: { type: 'toggle' } }), value: 'false' } }).body;
     expect(on).toContain('type="checkbox"');
-    expect(on).toContain('checked');
-    expect(off).not.toContain('checked');
+    expect(on).toMatch(/<input[^>]*\bchecked(?:=""|(?=\s|\/?>))/);
+    expect(off).not.toMatch(/<input[^>]*\bchecked(?:=""|(?=\s|\/?>))/);
   });
 
-  test('a choice offers exactly the spec options', () => {
-    const { body } = render(Field, {
+  test('a choice renders segmented pills for <= 4 options and a select for > 4 options', () => {
+    const pills = render(Field, {
       props: { field: field('optimizer', { input: { type: 'choice', options: ['adamw', 'lion'] }, required: true }), value: 'adamw' },
-    });
-    expect(body).toContain('<option value="adamw"');
-    expect(body).toContain('<option value="lion"');
-    expect(body).not.toContain('sgd');
+    }).body;
+    expect(pills).toContain('role="radiogroup"');
+    expect(pills).toContain('aria-checked="true"');
+    expect(pills).toContain('adamw');
+    expect(pills).toContain('lion');
+    expect(pills).not.toContain('sgd');
+
+    const select = render(Field, {
+      props: { field: field('quant', { input: { type: 'choice', options: ['a', 'b', 'c', 'd', 'e'] }, required: true }), value: 'a' },
+    }).body;
+    expect(select).toContain('<select');
+    expect(select).toContain('<option value="a"');
   });
 });
 
@@ -133,8 +148,8 @@ describe('SpecForm', () => {
     for (const f of form.fields) expect(body).toContain(`id="field-${f.name}"`);
     for (const group of ['General', 'Training', 'LoRA']) expect(body).toContain(group);
     // The group with required fields starts open, the others folded.
-    expect(body).toMatch(/<details open[^>]*>\s*<summary[^>]*>\s*General/);
-    expect(body).not.toMatch(/<details open[^>]*>\s*<summary[^>]*>\s*Training/);
+    expect(body).toMatch(/<details open[^>]*>\s*<summary[^>]*>(?:(?!<\/summary>)[\s\S])*?General/);
+    expect(body).not.toMatch(/<details open[^>]*>\s*<summary[^>]*>(?:(?!<\/summary>)[\s\S])*?Training/);
   });
 
   test('hides what it is told to, and marks a group with a problem', () => {
@@ -142,7 +157,7 @@ describe('SpecForm', () => {
     const { body } = render(SpecForm, { props: { form, values, hidden: ['dora'], issues: { epochs: 'bad' } } });
     expect(body).not.toContain('id="field-dora"');
     expect(body).toContain('needs attention');
-    expect(body).toMatch(/<details open[^>]*>\s*<summary[^>]*>\s*Training/);
+    expect(body).toMatch(/<details open[^>]*>\s*<summary[^>]*>(?:(?!<\/summary>)[\s\S])*?Training/);
   });
 });
 
@@ -288,5 +303,67 @@ describe('Guided workflow, telemetry, and chat subcomponents', () => {
     }).body;
     expect(composer).toContain('inf-input');
     expect(composer).toContain('Send message');
+  });
+});
+
+describe('Wave 1 shared components', () => {
+  test('ModelCombobox, SplitPane, ToastHost, ServeMetricsPanel, DoctorPanel, DatasetWorkbench, VerifyReportCard render cleanly', () => {
+    const combo = render(ModelCombobox, { props: { value: 'Qwen/Qwen3-0.6B', models: [] } }).body;
+    expect(combo).toContain('role="combobox"');
+
+    const split = render(SplitPane, {
+      props: { primary: (() => {}) as never, secondary: (() => {}) as never },
+    }).body;
+    expect(split).toContain('role="separator"');
+
+    const toast = render(ToastHost).body;
+    expect(toast).toBeDefined();
+
+    const metrics = render(ServeMetricsPanel, {
+      props: {
+        data: {
+          port: 8080,
+          status: 200,
+          reachable: true,
+          error: null,
+          metrics: {
+            total_requests: 12,
+            in_flight_requests: 1,
+            rolling_tokens_per_second: 84.5,
+            ttft_p50_ms: 42,
+            ttft_p95_ms: 90,
+            ttft_p99_ms: 120,
+            speculative_drafted_tokens: 100,
+            speculative_accepted_tokens: 72,
+            speculative_acceptance_rate: 0.72,
+            continuous_batching: { enabled: true, active_slots: 2, max_slots: 8, queued_requests: 0 },
+            prefix_cache: { hit_rate: 0.5, ram_hits: 5, ram_bytes: 1024, ssd_hits: 1, ssd_bytes: 2048 },
+            memory: { phys_footprint_bytes: 2048, working_set_bytes: 8192 },
+            recent_requests: [
+              { id: 'req_1', status: 'completed', prompt_tokens: 100, cached_tokens: 50, completion_tokens: 40, ttft_ms: 40, total_ms: 500, tokens_per_second: 80, spec_drafted: 20, spec_accepted: 14 },
+            ],
+          },
+        },
+        loading: false,
+        error: null,
+      },
+    }).body;
+    expect(metrics).toContain('req_1');
+    expect(metrics).toContain('84.5');
+    expect(metrics).toContain('72.0%');
+
+    const doctor = render(DoctorPanel).body;
+    expect(doctor).toContain('Run doctor');
+
+    const workbench = render(DatasetWorkbench).body;
+    for (const label of ['Preview', 'Formats', 'Sample', 'Template', 'Analyze', 'Validate', 'Convert', 'Filter', 'Split']) {
+      expect(workbench).toContain(label);
+    }
+
+    const verify = render(VerifyReportCard, {
+      props: { report: { ok: true, num_shards: 2, shards: ['model-00001.safetensors'] } },
+    }).body;
+    expect(verify).toContain('Verified');
+    expect(verify).toContain('model-00001.safetensors');
   });
 });

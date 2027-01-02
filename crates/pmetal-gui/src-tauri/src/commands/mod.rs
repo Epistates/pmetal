@@ -30,6 +30,7 @@ mod downloads;
 mod jobs;
 mod models;
 mod ops;
+mod platform;
 mod system;
 
 #[allow(unused_imports)]
@@ -42,6 +43,8 @@ pub use jobs::*;
 pub use models::*;
 #[allow(unused_imports)]
 pub use ops::*;
+#[allow(unused_imports)]
+pub use platform::*;
 #[allow(unused_imports)]
 pub use system::*;
 

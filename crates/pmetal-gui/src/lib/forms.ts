@@ -117,93 +117,181 @@ export function modelMatchesAccepts(
   }
 }
 
-/**
- * Evaluate a `#[job(visible_when = "...")]` expression against current form
- * values and resolved model profiles.
- */
-export function evaluateVisibleWhen(
-  expr: string | null | undefined,
-  values: Record<string, string>,
-  profiles: Record<string, ModelProfile | null | undefined> = {},
-): boolean {
-  if (!expr || !expr.trim()) return true;
-  return evalOr(expr.trim(), values, profiles);
+const KNOWN_MODEL_BOOL_PROPS = new Set<string>([
+  'chat',
+  'serve',
+  'sft',
+  'full_finetune',
+  'ane',
+  'vision',
+  'chat_vision',
+  'video_input',
+  'audio_input',
+  'moe',
+  'ple',
+  'mtp',
+  'dflash',
+  'looped_depth',
+  'packed_seq',
+  'gguf_export',
+  'reasoning_effort',
+  'thinking',
+  'direct_metal',
+  'native_engine',
+  'quantized',
+  'embedding',
+  'decision',
+  'diffusion_lm',
+  'takes_instructions',
+  'takes_voice',
+  'takes_reference',
+  'takes_speed',
+  'takes_tts_sampling',
+  'takes_tts_language',
+  'native_alignment',
+  'supports_prompt',
+  'supports_aligner',
+  'supports_dictation_mode',
+  'supports_asr_train',
+  'supports_img2img',
+  'supports_guidance_embeds',
+  'supports_image_cond',
+  'requires_image_cond',
+  'supports_last_image',
+  'dual_guidance',
+]);
+
+const KNOWN_MODEL_STR_PROPS = new Set<string>([
+  'category',
+  'tts_variant',
+  'asr_variant',
+  'image_variant',
+  'video_variant',
+]);
+
+function isKnownModelProp(prop: string): boolean {
+  return KNOWN_MODEL_BOOL_PROPS.has(prop) || KNOWN_MODEL_STR_PROPS.has(prop);
 }
 
-function splitTopLevel(expr: string, op: string): string[] {
-  const parts: string[] = [];
-  let depth = 0;
-  let inQuote = false;
+type ModelAttr =
+  | { kind: 'bool'; value: boolean }
+  | { kind: 'str'; value: string | null };
+
+function readModelAttr(profile: ModelProfile, prop: string): ModelAttr | null {
+  if (prop === 'quantized') return { kind: 'bool', value: Boolean(profile.quantized) };
+  if (prop === 'category') return { kind: 'str', value: profile.category };
+  const caps = profile.capabilities;
+  if (!caps) return null;
+  if (prop === 'tts_variant') return { kind: 'str', value: caps.tts_variant ?? null };
+  if (prop === 'asr_variant') return { kind: 'str', value: caps.asr_variant ?? null };
+  if (prop === 'image_variant') return { kind: 'str', value: caps.image_variant ?? null };
+  if (prop === 'video_variant') return { kind: 'str', value: caps.video_variant ?? null };
+  if (KNOWN_MODEL_BOOL_PROPS.has(prop)) {
+    const raw = (caps as unknown as Record<string, unknown>)[prop];
+    return typeof raw === 'boolean' ? { kind: 'bool', value: raw } : { kind: 'bool', value: false };
+  }
+  return null;
+}
+
+type AtomOp =
+  | { kind: 'truthy' }
+  | { kind: 'eq'; rhs: string }
+  | { kind: 'ne'; rhs: string }
+  | { kind: 'in'; items: string[] };
+
+function unquoteLiteral(s: string): string {
+  const t = s.trim();
+  if (
+    t.length >= 2 &&
+    ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")))
+  ) {
+    return t.slice(1, -1);
+  }
+  return t;
+}
+
+function splitCsvRespectingQuotes(rhs: string): string[] {
+  const items: string[] = [];
   let start = 0;
-  for (let i = 0; i < expr.length; i++) {
-    const ch = expr[i];
-    if (ch === '"' && expr[i - 1] !== '\\') inQuote = !inQuote;
-    if (inQuote) continue;
-    if (ch === '(') depth++;
-    else if (ch === ')') depth = Math.max(0, depth - 1);
-    else if (depth === 0 && expr.startsWith(op, i)) {
-      parts.push(expr.slice(start, i).trim());
-      i += op.length - 1;
+  let quote: string | null = null;
+  for (let i = 0; i < rhs.length; i++) {
+    const ch = rhs[i];
+    if (quote !== null) {
+      if (ch === quote && (i === 0 || rhs[i - 1] !== '\\')) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ',') {
+      const item = unquoteLiteral(rhs.slice(start, i));
+      if (item.length > 0) items.push(item);
       start = i + 1;
     }
   }
-  parts.push(expr.slice(start).trim());
-  return parts.filter(Boolean);
+  const tail = unquoteLiteral(rhs.slice(start));
+  if (tail.length > 0) items.push(tail);
+  return items;
 }
 
-function stripOuterParens(expr: string): string {
-  const trimmed = expr.trim();
-  if (!trimmed.startsWith('(') || !trimmed.endsWith(')')) return trimmed;
-  let depth = 0;
-  let inQuote = false;
-  for (let i = 0; i < trimmed.length; i++) {
-    const ch = trimmed[i];
-    if (ch === '"' && trimmed[i - 1] !== '\\') inQuote = !inQuote;
-    if (inQuote) continue;
-    if (ch === '(') depth++;
-    else if (ch === ')') {
-      depth--;
-      if (depth === 0 && i < trimmed.length - 1) return trimmed;
+function parseAtom(raw: string): { key: string; op: AtomOp } | null {
+  const atom = raw.trim();
+  let keyEnd = atom.length;
+  for (let i = 0; i < atom.length; i++) {
+    const c = atom.charCodeAt(i);
+    const ok =
+      (c >= 48 && c <= 57) || // 0-9
+      (c >= 65 && c <= 90) || // A-Z
+      (c >= 97 && c <= 122) || // a-z
+      c === 95 || // _
+      c === 46; // .
+    if (!ok) {
+      keyEnd = i;
+      break;
     }
   }
-  return trimmed.slice(1, -1).trim();
+  if (keyEnd === 0) return null;
+  const key = atom.slice(0, keyEnd);
+  const rest = atom.slice(keyEnd).trimStart();
+  if (rest.length === 0) return { key, op: { kind: 'truthy' } };
+  if (rest.startsWith('==')) {
+    const rhs = rest.slice(2).trim();
+    if (rhs.length === 0) return null;
+    return { key, op: { kind: 'eq', rhs: unquoteLiteral(rhs) } };
+  }
+  if (rest.startsWith('!=')) {
+    const rhs = rest.slice(2).trim();
+    if (rhs.length === 0) return null;
+    return { key, op: { kind: 'ne', rhs: unquoteLiteral(rhs) } };
+  }
+  if (rest.startsWith('in') && rest.length > 2 && /\s/.test(rest[2])) {
+    const rhs = rest.slice(2).trim();
+    if (rhs.length === 0) return null;
+    const items = splitCsvRespectingQuotes(rhs);
+    if (items.length === 0) return null;
+    return { key, op: { kind: 'in', items } };
+  }
+  return null;
 }
 
-function evalOr(
-  expr: string,
-  values: Record<string, string>,
-  profiles: Record<string, ModelProfile | null | undefined>,
-): boolean {
-  const s = stripOuterParens(expr);
-  const branches = splitTopLevel(s, '||');
-  if (branches.length > 1) {
-    return branches.some((b) => evalAnd(b, values, profiles));
+function evalBoolAttr(val: boolean, op: AtomOp): boolean {
+  switch (op.kind) {
+    case 'truthy':
+      return val;
+    case 'eq': {
+      const l = op.rhs.toLowerCase();
+      if (l === 'true') return val;
+      if (l === 'false') return !val;
+      return false;
+    }
+    case 'ne': {
+      const l = op.rhs.toLowerCase();
+      if (l === 'true') return !val;
+      if (l === 'false') return val;
+      return false;
+    }
+    case 'in': {
+      const cur = val ? 'true' : 'false';
+      return op.items.some((opt) => opt.toLowerCase() === cur);
+    }
   }
-  return evalAnd(s, values, profiles);
-}
-
-function evalAnd(
-  expr: string,
-  values: Record<string, string>,
-  profiles: Record<string, ModelProfile | null | undefined>,
-): boolean {
-  const s = stripOuterParens(expr);
-  const parts = splitTopLevel(s, '&&');
-  if (parts.length > 1) {
-    return parts.every((p) => evalOr(p, values, profiles));
-  }
-  return evalAtom(s, values, profiles);
-}
-
-function unquote(v: string): string {
-  const s = v.trim();
-  if (
-    ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) &&
-    s.length >= 2
-  ) {
-    return s.slice(1, -1);
-  }
-  return s;
 }
 
 function evalAtom(
@@ -211,40 +299,163 @@ function evalAtom(
   values: Record<string, string>,
   profiles: Record<string, ModelProfile | null | undefined>,
 ): boolean {
-  const inMatch = /^([a-zA-Z0-9_]+)\s+in\s+(.+)$/.exec(atom);
-  if (inMatch) {
-    const [, lhs, rhs] = inMatch;
-    const current = (values[lhs] ?? '').trim();
-    const choices = rhs
-      .split(',')
-      .map((s) => unquote(s).trim())
-      .filter(Boolean);
-    return choices.includes(current);
-  }
-  if (atom.includes('!=')) {
-    const [lhs, rhs] = atom.split('!=', 2).map((s) => s.trim());
-    return (values[lhs] ?? '').trim() !== unquote(rhs);
-  }
-  if (atom.includes('==')) {
-    const [lhs, rhs] = atom.split('==', 2).map((s) => s.trim());
-    return (values[lhs] ?? '').trim() === unquote(rhs);
-  }
-  if (atom.startsWith('model.')) {
-    const prop = atom.slice('model.'.length) as keyof ModelProfile['capabilities'];
+  const parsed = parseAtom(atom);
+  if (!parsed) return false;
+  const { key, op } = parsed;
+  if (key.startsWith('model.')) {
+    const prop = key.slice('model.'.length).trim();
+    if (!isKnownModelProp(prop)) return false;
     const profile = profiles.model ?? profiles.target ?? profiles.student;
-    if (!profile || profile.category === 'unknown') {
-      // Unknown / not-yet-selected model stays permissive so uncached Hub IDs
-      // still expose parameters unless known to be inapplicable.
+    if (!profile || profile.category === 'unknown') return true;
+    const attr = readModelAttr(profile, prop);
+    if (!attr) return false;
+    if (attr.kind === 'bool') return evalBoolAttr(attr.value, op);
+    switch (op.kind) {
+      case 'truthy':
+        return false;
+      case 'eq':
+        return attr.value === op.rhs;
+      case 'ne':
+        return attr.value !== op.rhs;
+      case 'in':
+        return attr.value !== null && op.items.includes(attr.value);
+    }
+  }
+  const current = (values[key] ?? '').trim();
+  switch (op.kind) {
+    case 'truthy': {
+      const l = current.toLowerCase();
+      return l === 'true' || (l !== '' && l !== 'false' && l !== '0');
+    }
+    case 'eq':
+      return current === op.rhs;
+    case 'ne':
+      return current !== op.rhs;
+    case 'in':
+      return op.items.includes(current);
+  }
+}
+
+class VisibleWhenParser {
+  pos = 0;
+  constructor(
+    private readonly input: string,
+    private readonly values: Record<string, string>,
+    private readonly profiles: Record<string, ModelProfile | null | undefined>,
+  ) {}
+
+  private rest(): string {
+    return this.input.slice(this.pos);
+  }
+
+  private skipWs(): void {
+    while (this.pos < this.input.length && /\s/.test(this.input[this.pos])) {
+      this.pos++;
+    }
+  }
+
+  private eat(token: string): boolean {
+    this.skipWs();
+    if (this.input.startsWith(token, this.pos)) {
+      this.pos += token.length;
       return true;
     }
-    const raw = profile.capabilities?.[prop];
-    return typeof raw === 'boolean' ? raw : Boolean(raw);
+    return false;
   }
-  if (atom.startsWith('!')) {
-    return !evalAtom(atom.slice(1).trim(), values, profiles);
+
+  parseOr(): boolean | null {
+    let lhs = this.parseAnd();
+    if (lhs === null) return null;
+    while (this.eat('||')) {
+      const rhs = this.parseAnd();
+      if (rhs === null) return null;
+      lhs = lhs || rhs;
+    }
+    return lhs;
   }
-  const val = (values[atom] ?? '').trim().toLowerCase();
-  return val === 'true' || (val !== '' && val !== 'false' && val !== '0');
+
+  private parseAnd(): boolean | null {
+    let lhs = this.parseUnary();
+    if (lhs === null) return null;
+    while (this.eat('&&')) {
+      const rhs = this.parseUnary();
+      if (rhs === null) return null;
+      lhs = lhs && rhs;
+    }
+    return lhs;
+  }
+
+  private parseUnary(): boolean | null {
+    this.skipWs();
+    const rest = this.rest();
+    if (rest.startsWith('!') && !rest.startsWith('!=')) {
+      this.pos += 1;
+      const inner = this.parseUnary();
+      return inner === null ? null : !inner;
+    }
+    return this.parsePrimary();
+  }
+
+  private parsePrimary(): boolean | null {
+    this.skipWs();
+    if (this.eat('(')) {
+      const val = this.parseOr();
+      if (val === null || !this.eat(')')) return null;
+      return val;
+    }
+    const start = this.pos;
+    let quote: string | null = null;
+    while (this.pos < this.input.length) {
+      const ch = this.input[this.pos];
+      if (quote !== null) {
+        if (ch === quote && (this.pos === 0 || this.input[this.pos - 1] !== '\\')) {
+          quote = null;
+        }
+        this.pos++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        this.pos++;
+        continue;
+      }
+      if (
+        ch === ')' ||
+        this.input.startsWith('&&', this.pos) ||
+        this.input.startsWith('||', this.pos)
+      ) {
+        break;
+      }
+      this.pos++;
+    }
+    if (quote !== null) return null;
+    const atom = this.input.slice(start, this.pos).trim();
+    if (atom.length === 0) return null;
+    return evalAtom(atom, this.values, this.profiles);
+  }
+
+  atEnd(): boolean {
+    this.skipWs();
+    return this.pos === this.input.length;
+  }
+}
+
+/**
+ * Evaluate a `#[job(visible_when = "...")]` expression against current form
+ * values and resolved model profiles. Matches the Rust recursive-descent
+ * grammar 1:1 and fails closed (`false`) on parse errors or unknown `model.*` keys.
+ */
+export function evaluateVisibleWhen(
+  expr: string | null | undefined,
+  values: Record<string, string>,
+  profiles: Record<string, ModelProfile | null | undefined> = {},
+): boolean {
+  const raw = expr?.trim();
+  if (!raw) return true;
+  const parser = new VisibleWhenParser(raw, values, profiles);
+  const result = parser.parseOr();
+  if (result === null || !parser.atEnd()) return false;
+  return result;
 }
 
 /** Whether `field` matches what a person typed into the filter box. */

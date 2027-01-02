@@ -2,6 +2,7 @@ import type {
   ChatMetrics,
   ChatTurn,
   InferSpec,
+  ModelProfile,
   ParsedToolCall,
   ToolExecResult,
 } from './api.js';
@@ -44,7 +45,13 @@ export interface ChatParamsState {
   frequencyPenalty: number | null;
   presencePenalty: number | null;
   seed: number | null;
+  stopTokens: string;
+  jsonMode: boolean;
   fp8: boolean;
+  isq: string;
+  isqImatrix: string;
+  autoLayers: boolean;
+  residentLayers: number | null;
   noThinking: boolean;
   hideThinking: boolean;
   reasoningEffort: string;
@@ -59,6 +66,10 @@ export interface ChatParamsState {
   mtpModel: string;
   mtpDraftTokens: number | null;
   expertsDir: string;
+  expertCacheMb: number | null;
+  expertCachePolicy: '' | 'slru' | 'lfu' | 'lru' | 'expected-reuse';
+  pinExpertCache: boolean;
+  expertPrefetch: '' | 'auto' | 'on' | 'off';
   kvQuant: string;
   kvKBits: number | null;
   kvVBits: number | null;
@@ -70,11 +81,13 @@ export interface ChatParamsState {
   chatTemplateKwargs: string;
   pleModel: string;
   pleOffload: '' | 'auto' | 'on' | 'off' | 'disable';
+  pleCacheMb: number | null;
   moeTopK: number | null;
   moeNormRescale: boolean;
   loopLayers: string;
   adaptiveVerify: boolean;
   pld: boolean;
+  pldDraftTokens: number | null;
   thinkingBudget: number | null;
   topLogits: number | null;
   benchmark: boolean;
@@ -91,7 +104,13 @@ export function defaultChatParams(): ChatParamsState {
     frequencyPenalty: null,
     presencePenalty: null,
     seed: null,
+    stopTokens: '',
+    jsonMode: false,
     fp8: false,
+    isq: '',
+    isqImatrix: '',
+    autoLayers: false,
+    residentLayers: null,
     noThinking: false,
     hideThinking: false,
     reasoningEffort: '',
@@ -106,6 +125,10 @@ export function defaultChatParams(): ChatParamsState {
     mtpModel: '',
     mtpDraftTokens: null,
     expertsDir: '',
+    expertCacheMb: null,
+    expertCachePolicy: '',
+    pinExpertCache: false,
+    expertPrefetch: '',
     kvQuant: 'auto',
     kvKBits: null,
     kvVBits: null,
@@ -117,11 +140,13 @@ export function defaultChatParams(): ChatParamsState {
     chatTemplateKwargs: '',
     pleModel: '',
     pleOffload: '',
+    pleCacheMb: null,
     moeTopK: null,
     moeNormRescale: false,
     loopLayers: '',
     adaptiveVerify: false,
     pld: false,
+    pldDraftTokens: null,
     thinkingBudget: null,
     topLogits: null,
     benchmark: false,
@@ -180,6 +205,8 @@ export function buildHistoryTurns(messages: readonly ChatMessage[], beforeIdx?: 
 
 export interface ProfileVisibility {
   showReasoningEffort: boolean;
+  showThinkingControls: boolean;
+  showDirectMetal: boolean;
   showAneControls: boolean;
   showMtpControls: boolean;
   showMoeControls: boolean;
@@ -187,6 +214,26 @@ export interface ProfileVisibility {
   showLoopControls: boolean;
   showVisionInput: boolean;
   showVideoInput: boolean;
+}
+
+export function visibilityForProfile(
+  profile: ModelProfile | null | undefined,
+  params: Pick<ChatParamsState, 'backend' | 'mtp'>,
+): ProfileVisibility {
+  const unknown = !profile || profile.category === 'unknown';
+  const caps = profile?.capabilities;
+  return {
+    showReasoningEffort: unknown || Boolean(caps?.reasoning_effort),
+    showThinkingControls: unknown || Boolean(caps?.thinking),
+    showDirectMetal: unknown || Boolean(caps?.direct_metal) || params.backend === 'direct-metal',
+    showAneControls: unknown || Boolean(caps?.ane) || params.backend === 'ane',
+    showMtpControls: unknown || Boolean(caps?.mtp) || params.mtp,
+    showMoeControls: unknown || Boolean(caps?.moe),
+    showPleControls: unknown || Boolean(caps?.ple),
+    showLoopControls: unknown || Boolean(caps?.looped_depth),
+    showVisionInput: unknown || Boolean(caps?.chat_vision),
+    showVideoInput: unknown || Boolean(caps?.video_input),
+  };
 }
 
 export function buildInferSpec(opts: {
@@ -198,6 +245,18 @@ export function buildInferSpec(opts: {
   visibility: ProfileVisibility;
 }): InferSpec {
   const { model, lora, prompt, systemMessage, params: p, visibility: v } = opts;
+  const stops = p.stopTokens
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const backend =
+    p.backend === 'direct-metal' && !v.showDirectMetal
+      ? undefined
+      : p.backend === 'ane' && !v.showAneControls
+        ? undefined
+        : p.backend !== 'auto'
+          ? p.backend
+          : undefined;
   return {
     model,
     lora,
@@ -212,21 +271,35 @@ export function buildInferSpec(opts: {
     frequency_penalty: p.frequencyPenalty,
     presence_penalty: p.presencePenalty,
     seed: p.seed,
+    stop_token: stops.length > 0 ? stops : undefined,
+    json: p.jsonMode || undefined,
     fp8: p.fp8 || undefined,
-    no_thinking: p.noThinking || undefined,
-    hide_thinking: p.hideThinking || undefined,
-    reasoning_effort: p.reasoningEffort || undefined,
-    no_preserve_thinking: p.noPreserveThinking || undefined,
+    isq: p.isq.trim() || undefined,
+    isq_imatrix: p.isqImatrix.trim() || undefined,
+    auto_layers: p.autoLayers || undefined,
+    resident_layers: p.residentLayers ?? undefined,
+    no_thinking: v.showThinkingControls && p.noThinking ? true : undefined,
+    hide_thinking: v.showThinkingControls && p.hideThinking ? true : undefined,
+    reasoning_effort: v.showReasoningEffort && p.reasoningEffort ? p.reasoningEffort : undefined,
+    no_preserve_thinking: v.showThinkingControls && p.noPreserveThinking ? true : undefined,
+    thinking_budget: v.showThinkingControls ? (p.thinkingBudget ?? undefined) : undefined,
     detect_repetition: p.detectRepetition || undefined,
     mode: p.samplingMode !== 'auto' ? p.samplingMode : undefined,
-    backend: p.backend !== 'auto' ? p.backend : undefined,
-    ane_weights: p.aneWeights !== 'int8' ? p.aneWeights : undefined,
-    ane_max_seq_len: p.aneMaxSeqLen ?? undefined,
+    backend,
+    ane_weights: v.showAneControls && p.aneWeights !== 'int8' ? p.aneWeights : undefined,
+    ane_max_seq_len: v.showAneControls ? (p.aneMaxSeqLen ?? undefined) : undefined,
     draft_model: p.draftModel.trim() || undefined,
-    mtp: p.mtp || undefined,
-    mtp_model: p.mtpModel.trim() || undefined,
-    mtp_draft_tokens: p.mtpDraftTokens ?? undefined,
-    experts_dir: p.expertsDir || undefined,
+    mtp: v.showMtpControls && p.mtp ? true : undefined,
+    mtp_model: v.showMtpControls && p.mtpModel.trim() ? p.mtpModel.trim() : undefined,
+    mtp_draft_tokens: v.showMtpControls ? (p.mtpDraftTokens ?? undefined) : undefined,
+    experts_dir: v.showMoeControls && p.expertsDir.trim() ? p.expertsDir.trim() : undefined,
+    expert_cache_mb: v.showMoeControls ? (p.expertCacheMb ?? undefined) : undefined,
+    expert_cache_policy:
+      v.showMoeControls && p.expertCachePolicy ? p.expertCachePolicy : undefined,
+    pin_expert_cache: v.showMoeControls && p.pinExpertCache ? true : undefined,
+    expert_prefetch: v.showMoeControls && p.expertPrefetch ? p.expertPrefetch : undefined,
+    moe_top_k: v.showMoeControls && p.moeTopK != null ? p.moeTopK : undefined,
+    moe_norm_rescale: v.showMoeControls && p.moeNormRescale ? true : undefined,
     kv_quant:
       p.kvQuant === 'tq4'
         ? 4
@@ -234,7 +307,7 @@ export function buildInferSpec(opts: {
           ? 8
           : p.kvQuant === 'auto' || p.kvQuant === '0' || p.kvQuant.startsWith('tq')
             ? undefined
-            : parseInt(p.kvQuant),
+            : parseInt(p.kvQuant, 10),
     kv_k_bits: p.kvKBits ?? undefined,
     kv_v_bits: p.kvVBits ?? undefined,
     kv_group_size: p.kvGroupSize ?? undefined,
@@ -261,12 +334,11 @@ export function buildInferSpec(opts: {
     chat_template_kwargs: p.chatTemplateKwargs.trim() || undefined,
     ple_model: v.showPleControls && p.pleModel.trim() ? p.pleModel.trim() : undefined,
     ple_offload: v.showPleControls && p.pleOffload ? p.pleOffload : undefined,
-    moe_top_k: v.showMoeControls && p.moeTopK != null ? p.moeTopK : undefined,
-    moe_norm_rescale: v.showMoeControls && p.moeNormRescale ? true : undefined,
+    ple_cache_mb: v.showPleControls ? (p.pleCacheMb ?? undefined) : undefined,
     loop_layers: v.showLoopControls && p.loopLayers.trim() ? p.loopLayers.trim() : undefined,
     adaptive_verify: p.adaptiveVerify || undefined,
     pld: p.pld || undefined,
-    thinking_budget: p.thinkingBudget ?? undefined,
+    pld_draft_tokens: p.pld ? (p.pldDraftTokens ?? undefined) : undefined,
     top_logits: p.topLogits ?? undefined,
     benchmark: p.benchmark || undefined,
   };
