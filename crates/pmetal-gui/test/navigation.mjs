@@ -53,11 +53,17 @@ try {
           input: { type: 'text' }, list: false, optional: false, help: null,
         }, ...(['speak', 'transcribe'].includes(key) ? [
           { name: 'epichord', label: 'Use Epichord', group: 'Input', input: { type: 'toggle' }, default: 'false' },
-          { name: key === 'speak' ? 'instructions' : 'aligner', label: 'Native option', group: 'Input', input: { type: 'text' }, default: '' },
+          { name: key === 'speak' ? 'instructions' : 'aligner', label: 'Native option', group: 'Input', input: { type: 'text' }, default: '', visible_when: 'epichord != true' },
         ] : [])] }));
         if (cmd === 'list_cached_datasets') return [{ name: 'Train', path: '/train', size_formatted: '1 MB' }];
-        if (cmd === 'list_native_plugins') return { output: '' };
-        if (cmd === 'list_mcp_configs') return { servers: [] };
+        if (cmd === 'list_native_plugins') return { directory: null, output: '' };
+        if (cmd === 'list_mcp_configs') return { path: '~/.pmetal/mcp.json', exists: false, servers: [] };
+        if (cmd === 'get_mcp_client_snippet') return { binary_path: '/bin/pmetal', stdio_config: {}, clients: [] };
+        if (cmd === 'get_cluster_rdma') return { output: 'TCP fallback', data: { status: 'tcp' } };
+        if (cmd === 'get_cluster_status') return { status: 'single_node' };
+        if (cmd === 'run_doctor') return { ok: true, output: 'ok', checks: [] };
+        if (cmd === 'list_job_recipes') return [];
+        if (cmd === 'get_serve_metrics') return { port: 8080, status: 0, reachable: false, metrics: null, error: null };
         if (cmd === 'list_models') return ['Qwen4-35B-A3B', 'Gemma-4', 'Qwen3.5-0.8B'].map(id => ({
           id, path: '/' + id, reference: id, size: 4000000000, size_formatted: '4 GB', model_type: 'LLM',
         }));

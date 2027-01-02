@@ -1,26 +1,25 @@
 <script lang="ts">
-  import { onMount, onDestroy, tick } from 'svelte';
+  import { tick } from 'svelte';
   import { page } from '$app/state';
+  import { onMount, onDestroy } from 'svelte';
   import { configStore, modelProfilesStore, modelsStore } from '#lib/stores.svelte.js';
   import {
     allowAssetFile,
     assetUrl,
-    streamChat,
-    stopChat,
-    runSandboxedTool,
-    listTrainedAdapters,
+    errorMessage,
     getModelDefaults,
+    listTrainedAdapters,
     pickDirectory,
     pickFile,
-    errorMessage,
-  } from '#lib/api.js';
-  import type {
-    TrainedAdapter,
-    ModelDefaults,
-    ModelProfile,
-    ParsedToolCall,
-    ToolExecResult,
-    ChatTurn,
+    runSandboxedTool,
+    stopChat,
+    streamChat,
+    type ChatTurn,
+    type ModelDefaults,
+    type ModelProfile,
+    type ParsedToolCall,
+    type ToolExecResult,
+    type TrainedAdapter,
   } from '#lib/api.js';
   import {
     DEFAULT_MAX_TOKENS,
@@ -31,10 +30,11 @@
     defaultChatParams,
     normalizeMaxTokensValue,
     parseToolArgs,
+    visibilityForProfile,
     type ChatMessage,
-    type ProfileVisibility,
   } from '#lib/chat.js';
   import { isLocalPath, looksLikeHubId, modelMatchesAccepts } from '#lib/forms.js';
+  import { toastStore } from '#lib/toast.svelte.js';
   import ChatHeaderBar from '#lib/components/chat/ChatHeaderBar.svelte';
   import ChatParamsPanel from '#lib/components/chat/ChatParamsPanel.svelte';
   import ChatMessageList from '#lib/components/chat/ChatMessageList.svelte';
@@ -76,8 +76,7 @@
     const model = selectedModel ? (selectedModel.split('/').pop() ?? selectedModel) : '';
     if (!loraPath) return model;
     const adapter = trainedAdapters.find((a) => a.path === loraPath);
-    if (adapter) return adapter.name;
-    return `${model} + ${loraPath.split('/').pop() ?? 'LoRA'}`;
+    return adapter ? adapter.name : `${model} + ${loraPath.split('/').pop() ?? 'LoRA'}`;
   });
 
   const autoTuneBadge = $derived.by(() => {
@@ -93,42 +92,9 @@
 
   const models = $derived(modelsStore.models.filter((m) => modelMatchesAccepts(m, 'any_chat')));
   const nonChatCount = $derived(modelsStore.models.length - models.length);
-
-  const visibility = $derived<ProfileVisibility>({
-    showReasoningEffort:
-      !selectedProfile || selectedProfile.category === 'unknown' || selectedProfile.capabilities.reasoning_effort,
-    showAneControls:
-      !selectedProfile ||
-      selectedProfile.category === 'unknown' ||
-      selectedProfile.capabilities.ane ||
-      params.backend === 'ane',
-    showMtpControls:
-      !selectedProfile ||
-      selectedProfile.category === 'unknown' ||
-      selectedProfile.capabilities.mtp ||
-      params.mtp,
-    showMoeControls:
-      !selectedProfile || selectedProfile.category === 'unknown' || selectedProfile.capabilities.moe,
-    showPleControls:
-      !selectedProfile || selectedProfile.category === 'unknown' || selectedProfile.capabilities.ple,
-    showLoopControls:
-      !selectedProfile ||
-      selectedProfile.category === 'unknown' ||
-      selectedProfile.capabilities.looped_depth,
-    showVisionInput:
-      !selectedProfile ||
-      selectedProfile.category === 'unknown' ||
-      selectedProfile.capabilities.chat_vision,
-    showVideoInput:
-      !selectedProfile ||
-      selectedProfile.category === 'unknown' ||
-      selectedProfile.capabilities.video_input,
-  });
-
+  const visibility = $derived(visibilityForProfile(selectedProfile, params));
   const incompatibleChatModel = $derived(
-    !!selectedProfile &&
-      selectedProfile.category !== 'unknown' &&
-      !modelMatchesAccepts(selectedProfile, 'any_chat'),
+    !!selectedProfile && selectedProfile.category !== 'unknown' && !modelMatchesAccepts(selectedProfile, 'any_chat'),
   );
 
   $effect(() => {
@@ -156,13 +122,9 @@
       .then((d) => {
         if (selectedModel !== model || params.samplingMode !== mode || !params.noThinking !== thinking) return;
         resolvedDefaults = d;
-        if (modelChanged && d.max_new_tokens != null) {
-          params.maxTokens = normalizeMaxTokensValue(d.max_new_tokens);
-        }
+        if (modelChanged && d.max_new_tokens != null) params.maxTokens = normalizeMaxTokensValue(d.max_new_tokens);
       })
-      .catch((err) => {
-        console.warn('Failed to load model sampling defaults:', err);
-      });
+      .catch(() => {});
   });
 
   $effect(() => {
@@ -186,30 +148,13 @@
   });
 
   $effect(() => {
-    const raw = params.imagePaths.trim();
-    if (!raw) {
-      attachedImageUrls = [];
-      return;
-    }
-    const paths = raw
-      .split(',')
-      .map((s) => s.trim())
-      .filter((p) => p.startsWith('/'));
+    const paths = params.imagePaths.split(',').map((s) => s.trim()).filter((p) => p.startsWith('/'));
     if (paths.length === 0) {
       attachedImageUrls = [];
       return;
     }
     let cancelled = false;
-    void Promise.all(
-      paths.map((p) =>
-        allowAssetFile(p)
-          .then(() => assetUrl(p))
-          .catch((err) => {
-            console.warn(`Failed to allow image asset ${p}:`, err);
-            return null;
-          }),
-      ),
-    ).then((urls) => {
+    void Promise.all(paths.map((p) => allowAssetFile(p).then(() => assetUrl(p)).catch(() => null))).then((urls) => {
       if (!cancelled) attachedImageUrls = urls.filter((u): u is string => u !== null);
     });
     return () => {
@@ -220,24 +165,14 @@
   $effect(() => {
     const fallback = configStore.config?.default_model?.trim();
     if (!selectedModel && !page.url.searchParams.get('model') && fallback) {
-      const cachedFallback = modelsStore.byReference(fallback);
-      if (!cachedFallback || modelMatchesAccepts(cachedFallback, 'any_chat')) {
-        selectedModel = fallback;
-      }
+      const cached = modelsStore.byReference(fallback);
+      if (!cached || modelMatchesAccepts(cached, 'any_chat')) selectedModel = fallback;
     }
   });
 
   onMount(() => {
     const modelParam = page.url.searchParams.get('model');
-    if (modelParam) {
-      selectedModel = modelParam;
-    } else if (!selectedModel && configStore.config?.default_model?.trim()) {
-      const fallback = configStore.config.default_model.trim();
-      const cachedFallback = modelsStore.byReference(fallback);
-      if (!cachedFallback || modelMatchesAccepts(cachedFallback, 'any_chat')) {
-        selectedModel = fallback;
-      }
-    }
+    if (modelParam) selectedModel = modelParam;
     const loraParam = page.url.searchParams.get('lora');
     if (loraParam) {
       loraPath = loraParam;
@@ -248,9 +183,7 @@
         trainedAdapters = a;
         if (loraPath && a.some((item) => item.path === loraPath)) loraCustomPath = false;
       })
-      .catch((err) => {
-        console.warn('Failed to load trained adapters:', err);
-      });
+      .catch(() => {});
   });
 
   onDestroy(() => {
@@ -258,22 +191,19 @@
     if (compareSessionBase) void stopChat(compareSessionBase).catch(() => {});
   });
 
-  async function scrollToBottom() {
+  const scrollToBottom = async () => {
     await tick();
     if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
-  }
-
-  function activeToolsList(): string[] {
-    const tools: string[] = [];
-    if (enableWebSearch) tools.push('web_search');
-    if (enablePython) tools.push('python');
-    if (enableBash) tools.push('bash');
-    return tools;
-  }
-
-  function updateMsgAt(idx: number, update: (m: ChatMessage) => ChatMessage) {
-    messages = messages.map((m, i) => (i === idx ? update(m) : m));
-  }
+  };
+  const activeToolsList = () =>
+    [enableWebSearch && 'web_search', enablePython && 'python', enableBash && 'bash'].filter(
+      (t): t is string => Boolean(t),
+    );
+  const updateMsgAt = (idx: number, fn: (m: ChatMessage) => ChatMessage) => {
+    messages = messages.map((m, i) => (i === idx ? fn(m) : m));
+  };
+  const specFor = (prompt: string, loraOverride?: string) =>
+    buildInferSpec({ model: selectedModel, lora: loraOverride, prompt, systemMessage, params, visibility });
 
   function toggleThinking(idx: number) {
     const next = new Set(expandedThinking);
@@ -286,13 +216,11 @@
     const msg = messages[assistantIdx];
     if (!msg || isGenerating) return;
     const calls = msg.tool_calls ?? [];
-    if (calls.length === 0) return;
     const statusMap = msg.toolStatus ?? {};
-    if (calls.some((c) => statusMap[c.id] === 'pending' || statusMap[c.id] === 'running')) return;
     const turn = msg.agentTurn ?? 0;
-    if (turn >= MAX_AGENT_TURNS) return;
+    if (!calls.length || turn >= MAX_AGENT_TURNS) return;
+    if (calls.some((c) => statusMap[c.id] === 'pending' || statusMap[c.id] === 'running')) return;
     if (!calls.some((c) => statusMap[c.id] === 'done')) return;
-
     const history = buildHistoryTurns(messages);
     const nextIdx = messages.length;
     messages = [...messages, { role: 'assistant', content: '', isStreaming: true, agentTurn: turn + 1 }];
@@ -302,24 +230,14 @@
 
   async function executeToolCall(assistantIdx: number, call: ParsedToolCall, autoContinue = true) {
     if (!messages[assistantIdx]) return;
-    updateMsgAt(assistantIdx, (m) => ({
-      ...m,
-      toolStatus: { ...(m.toolStatus ?? {}), [call.id]: 'running' },
-    }));
+    updateMsgAt(assistantIdx, (m) => ({ ...m, toolStatus: { ...(m.toolStatus ?? {}), [call.id]: 'running' } }));
     let exec: ToolExecResult;
     try {
       exec = await runSandboxedTool(call.name, parseToolArgs(call.arguments), call.approval_token, true);
     } catch (e) {
       exec = {
-        tool: call.name,
-        ok: false,
-        content: `Tool execution error: ${errorMessage(e)}`,
-        stdout: '',
-        stderr: errorMessage(e),
-        exit_code: 1,
-        timed_out: false,
-        duration_ms: 0,
-        citations: [],
+        tool: call.name, ok: false, content: `Tool error: ${errorMessage(e)}`,
+        stdout: '', stderr: errorMessage(e), exit_code: 1, timed_out: false, duration_ms: 0, citations: [],
       };
     }
     updateMsgAt(assistantIdx, (m) => ({
@@ -327,57 +245,24 @@
       toolStatus: { ...(m.toolStatus ?? {}), [call.id]: 'done' },
       toolResults: { ...(m.toolResults ?? {}), [call.id]: exec },
     }));
-    messages = [
-      ...messages,
-      { role: 'tool', tool_call_id: call.id, tool_name: call.name, content: exec.content },
-    ];
+    messages = [...messages, { role: 'tool', tool_call_id: call.id, tool_name: call.name, content: exec.content }];
     await scrollToBottom();
     if (autoContinue) await continueAfterTools(assistantIdx);
   }
 
   async function skipToolCall(assistantIdx: number, call: ParsedToolCall) {
-    updateMsgAt(assistantIdx, (m) => ({
-      ...m,
-      toolStatus: { ...(m.toolStatus ?? {}), [call.id]: 'skipped' },
-    }));
-    messages = [
-      ...messages,
-      {
-        role: 'tool',
-        tool_call_id: call.id,
-        tool_name: call.name,
-        content: '[Tool execution skipped by user.]',
-      },
-    ];
+    updateMsgAt(assistantIdx, (m) => ({ ...m, toolStatus: { ...(m.toolStatus ?? {}), [call.id]: 'skipped' } }));
+    messages = [...messages, { role: 'tool', tool_call_id: call.id, tool_name: call.name, content: '[Tool execution skipped by user.]' }];
     await continueAfterTools(assistantIdx);
   }
 
-  function specFor(prompt: string, loraOverride: string | undefined) {
-    return buildInferSpec({
-      model: selectedModel,
-      lora: loraOverride,
-      prompt,
-      systemMessage,
-      params,
-      visibility,
-    });
-  }
-
-  async function runSingleReply(
-    history: ChatTurn[],
-    prompt: string,
-    assistantIdx: number,
-    agentTurn: number,
-  ) {
+  async function runSingleReply(history: ChatTurn[], prompt: string, assistantIdx: number, agentTurn: number) {
     isGenerating = true;
     inferenceStatus = 'loading';
     const mine = crypto.randomUUID();
     session = mine;
     compareSessionBase = null;
-    let content = '';
-    let thinking = '';
-    let finalized = false;
-
+    let content = '', thinking = '', finalized = false;
     try {
       await streamChat(specFor(prompt, loraPath || undefined), history, mine, activeToolsList(), (ev) => {
         if (ev.type === 'token' && ev.session_id === mine) {
@@ -387,205 +272,114 @@
           updateMsgAt(assistantIdx, (m) => ({ ...m, content, thinking: thinking || undefined }));
           void scrollToBottom();
         } else if (ev.type === 'done' && ev.metrics.session_id === mine) {
-          const metrics = ev.metrics;
           finalized = true;
-          const reply = metrics.truncated_thinking ? TRUNCATED_THINKING_REPLY : metrics.response_text;
-          const initialStatus: Record<string, 'pending' | 'running' | 'done' | 'skipped'> = {};
-          for (const call of metrics.tool_calls ?? []) initialStatus[call.id] = 'pending';
-          updateMsgAt(assistantIdx, (m) => ({
-            ...m,
-            content: reply,
-            thinking: metrics.thinking ?? undefined,
+          const m = ev.metrics;
+          const statusInit: Record<string, 'pending'> = {};
+          for (const c of m.tool_calls ?? []) statusInit[c.id] = 'pending';
+          updateMsgAt(assistantIdx, (prev) => ({
+            ...prev,
+            content: m.truncated_thinking ? TRUNCATED_THINKING_REPLY : m.response_text,
+            thinking: m.thinking ?? undefined,
             isStreaming: false,
-            metrics,
-            tool_calls: metrics.tool_calls?.length ? metrics.tool_calls : undefined,
-            toolStatus: metrics.tool_calls?.length ? initialStatus : undefined,
+            metrics: m,
+            tool_calls: m.tool_calls?.length ? m.tool_calls : undefined,
+            toolStatus: m.tool_calls?.length ? statusInit : undefined,
             agentTurn,
           }));
-          session = null;
-          isGenerating = false;
-          inferenceStatus = 'done';
+          session = null; isGenerating = false; inferenceStatus = 'done';
           void scrollToBottom();
-
-          if (
-            toolApprovalMode === 'auto' &&
-            metrics.tool_calls?.length &&
-            agentTurn < MAX_AGENT_TURNS &&
-            !metrics.stopped
-          ) {
+          if (toolApprovalMode === 'auto' && m.tool_calls?.length && agentTurn < MAX_AGENT_TURNS && !m.stopped) {
             void (async () => {
-              for (const call of metrics.tool_calls ?? []) {
-                await executeToolCall(assistantIdx, call, false);
-              }
+              for (const call of m.tool_calls ?? []) await executeToolCall(assistantIdx, call, false);
               await continueAfterTools(assistantIdx);
             })();
           }
         } else if (ev.type === 'error' && ev.session_id === mine) {
-          finalized = true;
-          error = ev.error;
-          messages = messages.filter((m, i) => !(i === assistantIdx && m.isStreaming));
-          session = null;
-          isGenerating = false;
-          inferenceStatus = 'idle';
+          finalized = true; error = ev.error;
+          messages = messages.filter((msg, i) => !(i === assistantIdx && msg.isStreaming));
+          session = null; isGenerating = false; inferenceStatus = 'idle';
         }
       });
       if (!finalized) {
-        updateMsgAt(assistantIdx, (m) => ({ ...m, isStreaming: false }));
+        updateMsgAt(assistantIdx, (prev) => ({ ...prev, isStreaming: false }));
         if (session === mine) session = null;
-        isGenerating = false;
-        inferenceStatus = 'done';
+        isGenerating = false; inferenceStatus = 'done';
       }
     } catch (e) {
       error = errorMessage(e);
       messages = messages.filter((_, i) => i !== assistantIdx);
-      session = null;
-      isGenerating = false;
-      inferenceStatus = 'idle';
+      session = null; isGenerating = false; inferenceStatus = 'idle';
     }
   }
 
   async function runCompareAbReply(history: ChatTurn[], prompt: string, assistantIdx: number) {
-    isGenerating = true;
-    inferenceStatus = 'loading';
-    const adapterId = crypto.randomUUID();
-    const baseId = crypto.randomUUID();
-    session = adapterId;
-    compareSessionBase = baseId;
-    let adapterContent = '';
-    let adapterThinking = '';
-    let baseContent = '';
-    let baseThinking = '';
-    let adapterFinished = false;
-    let baseFinished = false;
-
-    const maybeFinishBoth = () => {
-      if (adapterFinished && baseFinished) {
-        session = null;
-        compareSessionBase = null;
-        isGenerating = false;
-        inferenceStatus = 'done';
+    isGenerating = true; inferenceStatus = 'loading';
+    const adapterId = crypto.randomUUID(), baseId = crypto.randomUUID();
+    session = adapterId; compareSessionBase = baseId;
+    let aContent = '', aThink = '', bContent = '', bThink = '';
+    let aDone = false, bDone = false;
+    const maybeFinish = () => {
+      if (aDone && bDone) {
+        session = null; compareSessionBase = null; isGenerating = false; inferenceStatus = 'done';
       }
     };
-
-    try {
-      await Promise.all([
-        streamChat(specFor(prompt, undefined), history, baseId, null, (ev) => {
-          if (ev.type === 'token' && ev.session_id === baseId) {
-            inferenceStatus = 'generating';
-            baseThinking += ev.thinking;
-            baseContent += ev.text;
+    const pump = (id: string, isBase: boolean) =>
+      streamChat(specFor(prompt, isBase ? undefined : loraPath || undefined), history, id, null, (ev) => {
+        if (ev.type === 'token' && ev.session_id === id) {
+          inferenceStatus = 'generating';
+          if (isBase) {
+            bThink += ev.thinking; bContent += ev.text;
             updateMsgAt(assistantIdx, (m) => ({
-              ...m,
-              abBase: {
-                ...(m.abBase ?? { content: '', isStreaming: true }),
-                content: baseContent,
-                thinking: baseThinking || undefined,
-                isStreaming: true,
-              },
+              ...m, abBase: { ...(m.abBase ?? { content: '', isStreaming: true }), content: bContent, thinking: bThink || undefined, isStreaming: true },
             }));
-            void scrollToBottom();
-          } else if (ev.type === 'done' && ev.metrics.session_id === baseId) {
-            baseFinished = true;
-            updateMsgAt(assistantIdx, (m) => ({
-              ...m,
-              abBase: {
-                content: ev.metrics.truncated_thinking ? TRUNCATED_THINKING_REPLY : ev.metrics.response_text,
-                thinking: ev.metrics.thinking ?? undefined,
-                isStreaming: false,
-                metrics: ev.metrics,
-              },
-            }));
-            maybeFinishBoth();
-          } else if (ev.type === 'error' && ev.session_id === baseId) {
-            baseFinished = true;
-            updateMsgAt(assistantIdx, (m) => ({
-              ...m,
-              abBase: {
-                ...(m.abBase ?? { content: '', isStreaming: false }),
-                isStreaming: false,
-                error: ev.error,
-              },
-            }));
-            maybeFinishBoth();
+          } else {
+            aThink += ev.thinking; aContent += ev.text;
+            updateMsgAt(assistantIdx, (m) => ({ ...m, content: aContent, thinking: aThink || undefined }));
           }
-        }),
-        streamChat(specFor(prompt, loraPath || undefined), history, adapterId, null, (ev) => {
-          if (ev.type === 'token' && ev.session_id === adapterId) {
-            inferenceStatus = 'generating';
-            adapterThinking += ev.thinking;
-            adapterContent += ev.text;
-            updateMsgAt(assistantIdx, (m) => ({
-              ...m,
-              content: adapterContent,
-              thinking: adapterThinking || undefined,
-            }));
-            void scrollToBottom();
-          } else if (ev.type === 'done' && ev.metrics.session_id === adapterId) {
-            adapterFinished = true;
-            updateMsgAt(assistantIdx, (m) => ({
-              ...m,
-              content: ev.metrics.truncated_thinking ? TRUNCATED_THINKING_REPLY : ev.metrics.response_text,
-              thinking: ev.metrics.thinking ?? undefined,
-              isStreaming: false,
-              metrics: ev.metrics,
-            }));
-            maybeFinishBoth();
-          } else if (ev.type === 'error' && ev.session_id === adapterId) {
-            adapterFinished = true;
-            error = `Adapter error: ${ev.error}`;
+          void scrollToBottom();
+        } else if (ev.type === 'done' && ev.metrics.session_id === id) {
+          const text = ev.metrics.truncated_thinking ? TRUNCATED_THINKING_REPLY : ev.metrics.response_text;
+          if (isBase) {
+            bDone = true;
+            updateMsgAt(assistantIdx, (m) => ({ ...m, abBase: { content: text, thinking: ev.metrics.thinking ?? undefined, isStreaming: false, metrics: ev.metrics } }));
+          } else {
+            aDone = true;
+            updateMsgAt(assistantIdx, (m) => ({ ...m, content: text, thinking: ev.metrics.thinking ?? undefined, isStreaming: false, metrics: ev.metrics }));
+          }
+          maybeFinish();
+        } else if (ev.type === 'error' && ev.session_id === id) {
+          if (isBase) {
+            bDone = true;
+            updateMsgAt(assistantIdx, (m) => ({ ...m, abBase: { ...(m.abBase ?? { content: '', isStreaming: false }), isStreaming: false, error: ev.error } }));
+          } else {
+            aDone = true; error = `Adapter error: ${ev.error}`;
             updateMsgAt(assistantIdx, (m) => ({ ...m, isStreaming: false }));
-            maybeFinishBoth();
           }
-        }),
-      ]);
-      if (!adapterFinished || !baseFinished) {
-        adapterFinished = true;
-        baseFinished = true;
-        maybeFinishBoth();
-      }
+          maybeFinish();
+        }
+      });
+    try {
+      await Promise.all([pump(baseId, true), pump(adapterId, false)]);
+      if (!aDone || !bDone) { aDone = true; bDone = true; maybeFinish(); }
     } catch (e) {
-      error = errorMessage(e);
-      session = null;
-      compareSessionBase = null;
-      isGenerating = false;
-      inferenceStatus = 'idle';
-      updateMsgAt(assistantIdx, (m) => ({
-        ...m,
-        isStreaming: false,
-        abBase: m.abBase ? { ...m.abBase, isStreaming: false } : undefined,
-      }));
+      error = errorMessage(e); session = null; compareSessionBase = null; isGenerating = false; inferenceStatus = 'idle';
+      updateMsgAt(assistantIdx, (m) => ({ ...m, isStreaming: false, abBase: m.abBase ? { ...m.abBase, isStreaming: false } : undefined }));
     }
   }
 
   async function sendPromptText(prompt: string) {
     if (!prompt.trim() || isGenerating) return;
-    if (!selectedModel) {
-      error = 'Choose a model first.';
-      return;
-    }
+    if (!selectedModel) { error = 'Choose a model first.'; return; }
     if (incompatibleChatModel) {
-      error = selectedProfile?.unsupported_reason ?? `${selectedProfile?.family ?? selectedModel} is not a chat/inference model.`;
+      error = selectedProfile?.unsupported_reason ?? `${selectedProfile?.family ?? selectedModel} is not a chat model.`;
       return;
     }
-
     error = null;
     const history = buildHistoryTurns(messages);
     const isAb = compareAb && loraPath.trim().length > 0;
     const assistantIdx = messages.length + 1;
-
-    messages = [
-      ...messages,
-      { role: 'user', content: prompt },
-      {
-        role: 'assistant',
-        content: '',
-        isStreaming: true,
-        agentTurn: 0,
-        abBase: isAb ? { content: '', isStreaming: true } : undefined,
-      },
-    ];
+    messages = [...messages, { role: 'user', content: prompt }, { role: 'assistant', content: '', isStreaming: true, agentTurn: 0, abBase: isAb ? { content: '', isStreaming: true } : undefined }];
     await scrollToBottom();
-
     if (isAb) await runCompareAbReply(history, prompt, assistantIdx);
     else await runSingleReply(history, prompt, assistantIdx, 0);
   }
@@ -596,35 +390,25 @@
     userInput = '';
     await sendPromptText(prompt);
   }
-
   async function handleStop() {
-    if (session) await stopChat(session).catch(console.error);
-    if (compareSessionBase) await stopChat(compareSessionBase).catch(console.error);
+    if (session) await stopChat(session).catch(() => {});
+    if (compareSessionBase) await stopChat(compareSessionBase).catch(() => {});
   }
-
   async function clearChat() {
     if (isGenerating) {
       await handleStop();
-      session = null;
-      compareSessionBase = null;
-      isGenerating = false;
-      inferenceStatus = 'idle';
+      session = null; compareSessionBase = null; isGenerating = false; inferenceStatus = 'idle';
     }
-    messages = [];
-    error = null;
+    messages = []; error = null;
   }
-
   async function copyMessage(idx: number) {
     const msg = messages[idx];
     if (!msg) return;
-    const text = msg.thinking ? `<think>\n${msg.thinking}\n</think>\n${msg.content}` : msg.content;
-    await navigator.clipboard.writeText(text);
+    await navigator.clipboard.writeText(msg.thinking ? `<think>\n${msg.thinking}\n</think>\n${msg.content}` : msg.content);
     copiedIdx = idx;
-    setTimeout(() => {
-      if (copiedIdx === idx) copiedIdx = null;
-    }, 1500);
+    toastStore.success('Copied reply');
+    setTimeout(() => { if (copiedIdx === idx) copiedIdx = null; }, 1400);
   }
-
   async function regenerate(idx: number) {
     if (isGenerating || idx < 1 || messages[idx]?.role !== 'assistant') return;
     let userIdx = idx - 1;
@@ -634,126 +418,138 @@
     messages = messages.slice(0, userIdx);
     await sendPromptText(userMsg.content);
   }
-
   async function attachImageFile() {
     try {
       const picked = await pickFile('Attach image for vision model');
       if (!picked) return;
       const existing = params.imagePaths.split(',').map((s) => s.trim()).filter(Boolean);
       if (!existing.includes(picked)) params.imagePaths = [...existing, picked].join(', ');
-    } catch (e) {
-      error = errorMessage(e);
-    }
+    } catch (e) { error = errorMessage(e); }
   }
-
   async function attachVideoDir() {
     try {
       const picked = await pickDirectory('Select video frames directory');
       if (!picked) return;
       const existing = params.videoPaths.split(',').map((s) => s.trim()).filter(Boolean);
       if (!existing.includes(picked)) params.videoPaths = [...existing, picked].join(', ');
-    } catch (e) {
-      error = errorMessage(e);
-    }
-  }
-
-  function handleKeyDown(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-      e.preventDefault();
-      void handleSend();
-    }
+    } catch (e) { error = errorMessage(e); }
   }
 </script>
 
-<div class="flex flex-col h-full min-h-0">
-  <div class="flex-shrink-0 max-h-[45%] overflow-y-auto scrollbar-thin px-4 py-3 bg-white dark:bg-surface-800 border-b border-surface-200 dark:border-surface-700">
-    <ChatHeaderBar
-      {models}
-      {trainedAdapters}
-      bind:selectedModel
-      bind:loraPath
-      bind:loraCustomPath
-      bind:maxTokens={params.maxTokens}
-      bind:showParams
-      bind:showThinking
-      bind:compareAb
-      bind:enableWebSearch
-      bind:enablePython
-      bind:enableBash
-      bind:toolApprovalMode
-      {autoTuneBadge}
-      {resolvedDefaults}
-      onNormalizeMaxTokens={() => (params.maxTokens = normalizeMaxTokensValue(params.maxTokens))}
-      onClearChat={clearChat}
+<div class="flex h-full min-h-0 overflow-hidden">
+  <div class="flex flex-1 min-w-0 flex-col h-full min-h-0">
+    <div class="flex-shrink-0 px-4 py-3 bg-[var(--paper-card)] border-b border-[var(--paper-border)]">
+      <ChatHeaderBar
+        {models}
+        {trainedAdapters}
+        bind:selectedModel
+        bind:loraPath
+        bind:loraCustomPath
+        bind:maxTokens={params.maxTokens}
+        bind:showParams
+        bind:showThinking
+        bind:compareAb
+        bind:enableWebSearch
+        bind:enablePython
+        bind:enableBash
+        bind:toolApprovalMode
+        {autoTuneBadge}
+        {resolvedDefaults}
+        onNormalizeMaxTokens={() => (params.maxTokens = normalizeMaxTokensValue(params.maxTokens))}
+        onClearChat={clearChat}
+      />
+    </div>
+
+    <div class="flex-shrink-0 px-4 py-2 bg-[var(--paper-card-muted)]/60 border-b border-[var(--paper-border)]">
+      <div class="flex items-center gap-2">
+        <label for="inf-system" class="text-[11px] font-semibold text-surface-500 uppercase tracking-wider whitespace-nowrap">System</label>
+        <input
+          id="inf-system"
+          type="text"
+          class="flex-1 text-sm bg-transparent border-none outline-none text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
+          placeholder="System instruction…"
+          bind:value={systemMessage}
+        />
+      </div>
+    </div>
+
+    <ChatMessageList
+      {messages}
+      {selectedModel}
+      {configLabel}
+      hasCompatibleModels={models.length > 0}
+      {showThinking}
+      {expandedThinking}
+      {copiedIdx}
+      {isGenerating}
+      bind:messagesEl
+      onPickTopic={(topic) => {
+        userInput = topic + '\n' + userInput;
+        document.getElementById('inf-input')?.focus();
+      }}
+      onToggleThinking={toggleThinking}
+      onCopyMessage={copyMessage}
+      onRegenerate={regenerate}
+      onExecuteTool={(idx, call) => void executeToolCall(idx, call)}
+      onSkipTool={(idx, call) => void skipToolCall(idx, call)}
     />
 
-    {#if showParams}
+    {#if error}
+      <div class="flex-shrink-0 mx-4 mb-2 p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-sm" role="alert">
+        {error}
+      </div>
+    {/if}
+
+    <ChatComposer
+      bind:userInput
+      {selectedModel}
+      {selectedProfile}
+      {incompatibleChatModel}
+      compatibleCount={models.length}
+      {nonChatCount}
+      hasMessages={messages.length > 0}
+      {attachedImageUrls}
+      showVisionInput={visibility.showVisionInput}
+      {inferenceStatus}
+      {isGenerating}
+      onAttachImage={attachImageFile}
+      onClearImages={() => (params.imagePaths = '')}
+      onSend={handleSend}
+      onStop={handleStop}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+          e.preventDefault();
+          void handleSend();
+        }
+      }}
+    />
+  </div>
+
+  {#if showParams}
+    <div class="hidden lg:flex h-full shrink-0">
       <ChatParamsPanel
         bind:params
         {resolvedDefaults}
+        profile={selectedProfile}
         {visibility}
         onAttachImage={attachImageFile}
         onAttachVideo={attachVideoDir}
-      />
-    {/if}
-  </div>
-
-  <div class="flex-shrink-0 px-4 py-2 bg-surface-50 dark:bg-surface-900/50 border-b border-surface-200 dark:border-surface-700">
-    <div class="flex items-center gap-2">
-      <label for="inf-system" class="text-xs font-medium text-surface-500 uppercase tracking-wider whitespace-nowrap">System:</label>
-      <input
-        id="inf-system"
-        type="text"
-        class="flex-1 text-sm bg-transparent border-none outline-none text-surface-700 dark:text-surface-300 placeholder-surface-400"
-        placeholder="System message..."
-        bind:value={systemMessage}
+        onClose={() => (showParams = false)}
       />
     </div>
-  </div>
-
-  <ChatMessageList
-    {messages}
-    {selectedModel}
-    {configLabel}
-    hasCompatibleModels={models.length > 0}
-    {showThinking}
-    {expandedThinking}
-    {copiedIdx}
-    {isGenerating}
-    bind:messagesEl
-    onPickTopic={(topic) => {
-      userInput = topic + '\n' + userInput;
-      document.getElementById('inf-input')?.focus();
-    }}
-    onToggleThinking={toggleThinking}
-    onCopyMessage={copyMessage}
-    onRegenerate={regenerate}
-    onExecuteTool={(idx, call) => void executeToolCall(idx, call)}
-    onSkipTool={(idx, call) => void skipToolCall(idx, call)}
-  />
-
-  {#if error}
-    <div class="flex-shrink-0 mx-4 mb-2 p-3 rounded-lg bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-300 text-sm" role="alert">
-      {error}
+    <div class="fixed inset-0 z-40 flex justify-end bg-black/40 lg:hidden">
+      <button type="button" class="flex-1" aria-label="Close inspector backdrop" onclick={() => (showParams = false)}></button>
+      <div class="w-[min(340px,92vw)] h-full shadow-2xl">
+        <ChatParamsPanel
+          bind:params
+          {resolvedDefaults}
+          profile={selectedProfile}
+          {visibility}
+          onAttachImage={attachImageFile}
+          onAttachVideo={attachVideoDir}
+          onClose={() => (showParams = false)}
+        />
+      </div>
     </div>
   {/if}
-
-  <ChatComposer
-    bind:userInput
-    {selectedModel}
-    {selectedProfile}
-    {incompatibleChatModel}
-    compatibleCount={models.length}
-    {nonChatCount}
-    hasMessages={messages.length > 0}
-    {attachedImageUrls}
-    showVisionInput={visibility.showVisionInput}
-    {inferenceStatus}
-    {isGenerating}
-    onAttachImage={attachImageFile}
-    onClearImages={() => (params.imagePaths = '')}
-    onSend={handleSend}
-    onStop={handleStop}
-    onKeyDown={handleKeyDown}
-  />
 </div>

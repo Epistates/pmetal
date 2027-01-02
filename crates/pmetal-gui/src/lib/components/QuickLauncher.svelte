@@ -3,16 +3,24 @@
   import { goto } from '$app/navigation';
   import { SECTIONS } from '#lib/nav.js';
   import { modelsStore } from '#lib/stores.svelte.js';
+  import { recipesFor } from '#lib/recipes.js';
 
   interface LaunchEntry {
     id: string;
     label: string;
     detail: string;
-    path: string;
-    kind: 'action' | 'model';
+    kind: 'page' | 'model' | 'recipe' | 'action';
+    path?: string;
+    run?: () => void | Promise<void>;
   }
 
-  let { open = $bindable(false) }: { open: boolean } = $props();
+  let {
+    open = $bindable(false),
+    onToggleTheme,
+  }: {
+    open: boolean;
+    onToggleTheme?: () => void | Promise<void>;
+  } = $props();
 
   let query = $state('');
   let selectedIdx = $state(0);
@@ -20,82 +28,128 @@
   let dialog = $state<HTMLDialogElement>();
   let unlistenTray: (() => void) | null = null;
 
+  function fuzzyScore(needle: string, haystack: string): number {
+    if (!needle) return 1;
+    const h = haystack.toLowerCase();
+    const n = needle.toLowerCase();
+    const direct = h.indexOf(n);
+    if (direct === 0) return 100;
+    if (direct > 0) return 60 - Math.min(30, direct);
+    let qi = 0;
+    let score = 0;
+    let streak = 0;
+    for (let i = 0; i < h.length && qi < n.length; i++) {
+      if (h[i] === n[qi]) {
+        qi++;
+        streak++;
+        score += 2 + streak;
+      } else {
+        streak = 0;
+      }
+    }
+    return qi === n.length ? score : 0;
+  }
+
+  function modelLaunchMeta(m: (typeof modelsStore.models)[number]): { path: string; detail: string } {
+    const cat = m.profile?.category ?? 'unknown';
+    const enc = encodeURIComponent(m.reference);
+    const fam = m.profile?.family ?? 'Model';
+    if (cat === 'refused') return { path: '/models', detail: m.profile?.unsupported_reason ?? 'Unsupported architecture' };
+    if (cat === 'tts') return { path: `/run/speak?model=${enc}`, detail: `${fam} · Speak` };
+    if (cat === 'asr') return { path: `/run/transcribe?model=${enc}`, detail: `${fam} · Transcribe` };
+    if (cat === 'forced_aligner') return { path: `/run/transcribe?aligner=${enc}`, detail: `${fam} · Forced aligner` };
+    if (cat === 'image_gen') return { path: `/run/image?model=${enc}`, detail: `${fam} · Image generation` };
+    if (cat === 'image_sr') return { path: `/run/upscale?model=${enc}`, detail: `${fam} · Upscale` };
+    if (cat === 'video') return { path: `/run/video?model=${enc}`, detail: `${fam} · Video generation` };
+    if (cat === 'music') return { path: `/run/compose?model=${enc}`, detail: `${fam} · Compose` };
+    if (cat === 'vocoder') return { path: `/run/vocode?model=${enc}`, detail: `${fam} · Vocode` };
+    if (cat === 'embedding') return { path: `/run/embed_train?model=${enc}`, detail: `${fam} · Embeddings` };
+    if (cat === 'decision') return { path: `/run/decide?model=${enc}`, detail: `${fam} · Decisions` };
+    if (cat === 'adapter') {
+      return {
+        path: m.base_model
+          ? `/inference?model=${encodeURIComponent(m.base_model)}&lora=${enc}`
+          : `/run/fuse?lora=${enc}`,
+        detail: m.base_model ? `LoRA adapter (${m.base_model})` : 'LoRA adapter',
+      };
+    }
+    return { path: `/inference?model=${enc}`, detail: `${fam} · Chat & Inference` };
+  }
+
   const entries: LaunchEntry[] = $derived.by(() => {
+    const actions: LaunchEntry[] = [
+      {
+        id: 'act:theme',
+        label: 'Toggle theme',
+        detail: 'Switch between Warm Paper (Light) and Deep Obsidian (Dark)',
+        kind: 'action',
+        run: () => onToggleTheme?.(),
+      },
+      {
+        id: 'act:refresh-models',
+        label: 'Rescan local models',
+        detail: 'Refresh Hugging Face cache and custom folders',
+        kind: 'action',
+        run: () => modelsStore.refresh(),
+      },
+      {
+        id: 'act:doctor',
+        label: 'Run diagnostics (Doctor)',
+        detail: 'Open Settings diagnostics report',
+        kind: 'action',
+        path: '/settings#doctor',
+      },
+    ];
+
     const navEntries: LaunchEntry[] = SECTIONS.flatMap((section) =>
       section.items.map((item) => ({
         id: `nav:${item.path}`,
         label: item.label,
         detail: item.sublabel ?? section.title,
         path: item.path,
-        kind: 'action' as const,
+        kind: 'page' as const,
       })),
     );
+
+    const recipeEntries: LaunchEntry[] = (['train', 'grpo', 'preference'] as const).flatMap((kind) =>
+      recipesFor(kind).map((r) => ({
+        id: `recipe:${kind}:${r.id}`,
+        label: r.label,
+        detail: `${kind} preset · ${r.summary}`,
+        path: `/run/${kind}?recipe=${encodeURIComponent(r.id)}`,
+        kind: 'recipe' as const,
+      })),
+    );
+
     const modelEntries: LaunchEntry[] = modelsStore.models.map((m) => {
-      const cat = m.profile?.category ?? 'unknown';
-      const encoded = encodeURIComponent(m.reference);
-      let path = `/inference?model=${encoded}`;
-      let detail = `${m.profile?.family ?? 'Model'} · Chat & Inference`;
-      if (cat === 'refused') {
-        path = '/models';
-        detail = m.profile?.unsupported_reason ?? 'Unsupported architecture family';
-      } else if (cat === 'tts') {
-        path = `/run/speak?model=${encoded}`;
-        detail = `${m.profile?.family ?? 'TTS'} · Speak (Text to speech)`;
-      } else if (cat === 'asr') {
-        path = `/run/transcribe?model=${encoded}`;
-        detail = `${m.profile?.family ?? 'ASR'} · Transcribe (Speech to text)`;
-      } else if (cat === 'forced_aligner') {
-        path = `/run/transcribe?aligner=${encoded}`;
-        detail = `${m.profile?.family ?? 'Aligner'} · Forced word alignment`;
-      } else if (cat === 'image_gen') {
-        path = `/run/image?model=${encoded}`;
-        detail = `${m.profile?.family ?? 'FLUX'} · Image generation`;
-      } else if (cat === 'image_sr') {
-        path = `/run/upscale?model=${encoded}`;
-        detail = `${m.profile?.family ?? 'Super-Res'} · Image upscale`;
-      } else if (cat === 'video') {
-        path = `/run/video?model=${encoded}`;
-        detail = `${m.profile?.family ?? 'Video'} · Video generation`;
-      } else if (cat === 'music') {
-        path = `/run/compose?model=${encoded}`;
-        detail = `${m.profile?.family ?? 'Music'} · Music composition`;
-      } else if (cat === 'vocoder') {
-        path = `/run/vocode?model=${encoded}`;
-        detail = `${m.profile?.family ?? 'Vocoder'} · Mel-to-audio vocoding`;
-      } else if (cat === 'embedding') {
-        path = `/run/embed_train?model=${encoded}`;
-        detail = `${m.profile?.family ?? 'Encoder'} · Embedding training`;
-      } else if (cat === 'decision') {
-        path = `/run/decide?model=${encoded}`;
-        detail = `${m.profile?.family ?? 'Clef'} · Structured decisions`;
-      } else if (cat === 'adapter') {
-        path = m.base_model
-          ? `/inference?model=${encodeURIComponent(m.base_model)}&lora=${encoded}`
-          : `/run/fuse?lora=${encoded}`;
-        detail = m.base_model ? `LoRA adapter (${m.base_model})` : 'LoRA adapter';
-      }
+      const meta = modelLaunchMeta(m);
       return {
         id: `model:${m.path}`,
         label: m.id,
-        detail,
-        path,
+        detail: meta.detail,
+        path: meta.path,
         kind: 'model' as const,
       };
     });
-    return [...navEntries, ...modelEntries];
+
+    return [...navEntries, ...actions, ...recipeEntries, ...modelEntries];
   });
 
   const filtered = $derived.by(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return entries.slice(0, 14);
+    const q = query.trim();
+    if (!q) return entries.slice(0, 16);
     return entries
-      .filter(
-        (e) =>
-          e.label.toLowerCase().includes(q) ||
-          e.detail.toLowerCase().includes(q) ||
-          e.path.toLowerCase().includes(q),
-      )
-      .slice(0, 14);
+      .map((entry) => {
+        const s =
+          fuzzyScore(q, entry.label) * 3 +
+          fuzzyScore(q, entry.detail) +
+          fuzzyScore(q, entry.kind) * 0.5;
+        return { entry, score: s };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 18)
+      .map((x) => x.entry);
   });
 
   $effect(() => {
@@ -110,7 +164,9 @@
   });
 
   $effect(() => {
-    if (open) document.getElementById('launch-results')?.children[selectedIdx]?.scrollIntoView({ block: 'nearest' });
+    if (open) {
+      document.getElementById('launch-results')?.children[selectedIdx]?.scrollIntoView({ block: 'nearest' });
+    }
   });
 
   function close() {
@@ -119,7 +175,8 @@
 
   async function selectEntry(entry: LaunchEntry) {
     close();
-    await goto(entry.path);
+    if (entry.run) await entry.run();
+    if (entry.path) await goto(entry.path);
   }
 
   function onGlobalKeydown(ev: KeyboardEvent) {
@@ -137,8 +194,7 @@
       selectedIdx = filtered.length > 0 ? (selectedIdx + 1) % filtered.length : 0;
     } else if (ev.key === 'ArrowUp') {
       ev.preventDefault();
-      selectedIdx =
-        filtered.length > 0 ? (selectedIdx - 1 + filtered.length) % filtered.length : 0;
+      selectedIdx = filtered.length > 0 ? (selectedIdx - 1 + filtered.length) % filtered.length : 0;
     } else if (ev.key === 'Enter' && ev.target === inputEl && filtered[selectedIdx]) {
       ev.preventDefault();
       void selectEntry(filtered[selectedIdx]);
@@ -154,7 +210,7 @@
           open = true;
         });
       } catch {
-        // Running outside Tauri webview (browser dev preview)
+        // Running outside Tauri webview (browser preview)
       }
     })();
   });
@@ -163,62 +219,75 @@
     window.removeEventListener('keydown', onGlobalKeydown);
     unlistenTray?.();
   });
+
+  function kindBadge(kind: LaunchEntry['kind']): string {
+    if (kind === 'model') return 'badge-primary';
+    if (kind === 'recipe') return 'badge-accent';
+    if (kind === 'action') return 'badge-success';
+    return 'badge-neutral';
+  }
 </script>
 
 <dialog
   bind:this={dialog}
   aria-label="Quick Launcher"
-  class="mx-auto mt-24 w-full max-w-xl overflow-hidden rounded-xl bg-transparent p-0 shadow-2xl backdrop:bg-black/50"
+  class="mx-auto mt-20 w-full max-w-xl overflow-hidden rounded-2xl bg-transparent p-0 shadow-2xl backdrop:bg-black/50 backdrop:backdrop-blur-xs"
   oncancel={close}
   closedby="any"
 >
   {#if open}
-    <div class="w-full max-w-xl overflow-hidden rounded-xl border border-surface-200 bg-white shadow-2xl dark:border-surface-700 dark:bg-surface-800">
-      <div class="flex items-center border-b border-surface-200 px-4 py-3 dark:border-surface-700">
-        <svg class="mr-3 h-5 w-5 text-surface-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+    <div class="w-full overflow-hidden rounded-2xl border border-[var(--paper-border-strong)] bg-[var(--paper-card)] shadow-2xl">
+      <div class="flex items-center border-b border-[var(--paper-border)] px-4 py-3">
+        <svg class="mr-3 h-4 w-4 text-surface-500 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
           <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
         </svg>
         <input
           bind:this={inputEl}
           bind:value={query}
-          aria-label="Search pages and models"
-          oninput={() => selectedIdx = 0}
+          aria-label="Search pages, models, recipes, and actions"
+          oninput={() => (selectedIdx = 0)}
           type="text"
-          placeholder="Jump to a model, fine-tuning job, or page…"
-          class="w-full bg-transparent text-sm text-surface-900 placeholder-surface-400 focus:outline-none dark:text-surface-100"
+          placeholder="Jump to a model, recipe, page, or command…"
+          class="w-full bg-transparent text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
         />
-        <kbd class="ml-2 rounded bg-surface-100 px-1.5 py-0.5 text-xs text-surface-500 dark:bg-surface-700 dark:text-surface-300">ESC</kbd>
+        <kbd class="ml-2 rounded border border-[var(--paper-border)] bg-[var(--paper-card-muted)] px-1.5 py-0.5 font-mono text-[10px] text-surface-500">ESC</kbd>
       </div>
 
-      <div id="launch-results" class="max-h-80 overflow-y-auto p-2">
+      <div id="launch-results" class="max-h-96 overflow-y-auto scrollbar-thin p-2 space-y-0.5">
         {#if filtered.length === 0}
-          <div class="px-4 py-8 text-center text-sm text-surface-500 dark:text-surface-400">
-            No matching pages or local models
+          <div class="px-4 py-8 text-center text-sm text-surface-500">
+            No matching pages, local models, recipes, or commands
           </div>
         {:else}
           {#each filtered as entry, i (entry.id)}
             <button
               type="button"
-              class="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm transition-colors {i === selectedIdx ? 'bg-accent-50 text-accent-700 dark:bg-accent-950/50 dark:text-accent-300' : 'text-surface-700 hover:bg-surface-100 dark:text-surface-200 dark:hover:bg-surface-700/60'}"
+              class="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm transition-colors {i === selectedIdx
+                ? 'bg-[var(--teal-soft)] text-[var(--teal-soft-ink)]'
+                : 'text-[var(--ink-primary)] hover:bg-[var(--paper-card-muted)]'}"
               onclick={() => void selectEntry(entry)}
               onmouseenter={() => (selectedIdx = i)}
             >
-              <div class="min-w-0 pr-4">
+              <div class="min-w-0 pr-3">
                 <div class="truncate font-medium">{entry.label}</div>
-                <div class="truncate text-xs opacity-65">{entry.detail}</div>
+                <div class="truncate text-xs opacity-70">{entry.detail}</div>
               </div>
-              <span class="flex-shrink-0 rounded bg-surface-100 px-2 py-0.5 text-[11px] uppercase tracking-wider text-surface-500 dark:bg-surface-700 dark:text-surface-300">
+              <span class="{kindBadge(entry.kind)} uppercase text-[10px] shrink-0">
                 {entry.kind}
               </span>
             </button>
           {/each}
         {/if}
       </div>
-      {#if !modelsStore.loaded && modelsStore.loading}
-        <div class="border-t border-surface-200 px-4 py-2 text-xs text-surface-500 dark:border-surface-700 dark:text-surface-400" role="status">
-          Scanning local models…
-        </div>
-      {/if}
+
+      <div class="flex items-center justify-between border-t border-[var(--paper-border)] px-4 py-2 text-[11px] text-surface-500">
+        <span>↑↓ navigate · ↵ open · esc close</span>
+        {#if !modelsStore.loaded && modelsStore.loading}
+          <span role="status">Scanning local models…</span>
+        {:else}
+          <span>{modelsStore.models.length} local model{modelsStore.models.length === 1 ? '' : 's'}</span>
+        {/if}
+      </div>
     </div>
   {/if}
 </dialog>

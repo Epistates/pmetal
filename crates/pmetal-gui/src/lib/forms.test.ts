@@ -16,13 +16,14 @@ import {
 function profileOf(
   category: ModelProfile['category'],
   caps: Partial<ModelCapabilities> = {},
+  quantized = false,
 ): ModelProfile {
   return {
     category,
     family: 'TestFamily',
     architecture: null,
     weights: 'SafeTensors',
-    quantized: false,
+    quantized,
     supported_jobs: [],
     unsupported_reason: null,
     capabilities: {
@@ -43,6 +44,9 @@ function profileOf(
       packed_seq: false,
       gguf_export: false,
       reasoning_effort: false,
+      thinking: false,
+      direct_metal: false,
+      native_engine: false,
       embedding: false,
       decision: false,
       diffusion_lm: false,
@@ -228,5 +232,64 @@ describe('model capability filtering and visibility', () => {
     ).toBe(false);
     expect(evaluateVisibleWhen("input != ''", { input: '' }, {})).toBe(false);
     expect(evaluateVisibleWhen("input != ''", { input: '/tmp/in.png' }, {})).toBe(true);
+  });
+
+  test('evaluateVisibleWhen enforces Rust grammar precedence, parens, negation, and quotes', () => {
+    const vals = { a: 'false', b: 'true', c: 'false', mode: 'x,y', empty: '' };
+    // `!` > `&&` > `||`: true || (false && false) -> true
+    expect(evaluateVisibleWhen('b || a && c', vals, {})).toBe(true);
+    // `(true || false) && false` -> false
+    expect(evaluateVisibleWhen('(b || a) && c', vals, {})).toBe(false);
+    // `!` binds tighter than `&&`: (!a) && b -> true
+    expect(evaluateVisibleWhen('!a && b', vals, {})).toBe(true);
+    expect(evaluateVisibleWhen('!(a || c)', vals, {})).toBe(true);
+    expect(evaluateVisibleWhen('!!b', vals, {})).toBe(true);
+    // `!=` is NOT unary `!`
+    expect(evaluateVisibleWhen("empty != ''", vals, {})).toBe(false);
+    expect(evaluateVisibleWhen("mode != 'z'", vals, {})).toBe(true);
+    // Quote-aware CSV list in `in`
+    expect(evaluateVisibleWhen(`mode in "x,y",'other'`, vals, {})).toBe(true);
+    expect(evaluateVisibleWhen(`mode in 'x', 'y'`, vals, {})).toBe(false);
+    // Empty/null expr -> true
+    expect(evaluateVisibleWhen('', vals, {})).toBe(true);
+    expect(evaluateVisibleWhen('   ', vals, {})).toBe(true);
+    expect(evaluateVisibleWhen(null, vals, {})).toBe(true);
+    expect(evaluateVisibleWhen(undefined, vals, {})).toBe(true);
+    // Non-model bare truthiness
+    expect(evaluateVisibleWhen('zero', { zero: '0' }, {})).toBe(false);
+    expect(evaluateVisibleWhen('num', { num: '42' }, {})).toBe(true);
+    expect(evaluateVisibleWhen('upper', { upper: 'TRUE' }, {})).toBe(true);
+    expect(evaluateVisibleWhen('missing', {}, {})).toBe(false);
+  });
+
+  test('evaluateVisibleWhen fails closed on syntax errors and unknown model.* keys', () => {
+    const llm = profileOf('llm', { thinking: true, direct_metal: true, native_engine: true }, true);
+    // Unknown model.* fails closed even when profile is absent or unknown
+    expect(evaluateVisibleWhen('model.does_not_exist', {}, {})).toBe(false);
+    expect(evaluateVisibleWhen('model.does_not_exist', {}, { model: profileOf('unknown') })).toBe(false);
+    expect(evaluateVisibleWhen('model.does_not_exist', {}, { model: llm })).toBe(false);
+    // Known model.* keys are permissive when profile is absent or unknown
+    expect(evaluateVisibleWhen('model.thinking', {}, {})).toBe(true);
+    expect(evaluateVisibleWhen('model.direct_metal', {}, { model: profileOf('unknown') })).toBe(true);
+    // Syntax errors fail closed
+    for (const bad of ['(a', 'a &&', '|| b', "a == 'unclosed", 'a in', 'a ==', 'a b c', '()']) {
+      expect(evaluateVisibleWhen(bad, { a: 'true', b: 'true' }, { model: llm })).toBe(false);
+    }
+    // New capability flags + profile.quantized
+    expect(evaluateVisibleWhen('model.thinking && model.direct_metal && model.native_engine', {}, { model: llm })).toBe(true);
+    expect(evaluateVisibleWhen('model.quantized == true', {}, { model: llm })).toBe(true);
+    expect(evaluateVisibleWhen('model.quantized == false', {}, { model: llm })).toBe(false);
+    expect(evaluateVisibleWhen('model.quantized == maybe', {}, { model: llm })).toBe(false);
+    expect(evaluateVisibleWhen('model.quantized in true,yes', {}, { model: llm })).toBe(true);
+    expect(evaluateVisibleWhen('model.quantized != false', {}, { model: llm })).toBe(true);
+    expect(evaluateVisibleWhen('model.quantized != foo', {}, { model: llm })).toBe(false);
+    // Enum string keys: bare -> false; == / != / in compare snake_case
+    expect(evaluateVisibleWhen('model.category', {}, { model: llm })).toBe(false);
+    expect(evaluateVisibleWhen("model.category == 'llm'", {}, { model: llm })).toBe(true);
+    expect(evaluateVisibleWhen('model.category in llm,vlm', {}, { model: llm })).toBe(true);
+    expect(evaluateVisibleWhen("model.category != 'vlm'", {}, { model: llm })).toBe(true);
+    const tts = profileOf('tts', { tts_variant: 'qwen3_base' });
+    expect(evaluateVisibleWhen('model.tts_variant == qwen3_base', {}, { model: tts })).toBe(true);
+    expect(evaluateVisibleWhen('model.tts_variant', {}, { model: tts })).toBe(false);
   });
 });

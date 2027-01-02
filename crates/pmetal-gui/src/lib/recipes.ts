@@ -1,5 +1,5 @@
-import type { FormInfo, JobKey } from './api.js';
-import { defaultsOf } from './forms.js';
+import { isTauriRuntime, listJobRecipes, type FormInfo, type JobKey, type JobRecipe, type ModelProfile } from './api.js';
+import { defaultsOf, evaluateVisibleWhen } from './forms.js';
 import type { JobFields } from './specs.generated.js';
 
 export interface TrainingRecipe<K extends JobKey = JobKey> {
@@ -7,6 +7,8 @@ export interface TrainingRecipe<K extends JobKey = JobKey> {
   label: string;
   badge?: string;
   summary: string;
+  tags?: string[];
+  visible_when?: string | null;
   values: Partial<Record<JobFields[K], string>>;
 }
 
@@ -175,6 +177,43 @@ export function recipesFor<K extends JobKey>(kind: K): readonly TrainingRecipe<K
     default:
       return [];
   }
+}
+
+export function fromJobRecipe<K extends JobKey>(recipe: JobRecipe): TrainingRecipe<K> {
+  return {
+    id: recipe.id,
+    label: recipe.name,
+    badge: recipe.badge ?? undefined,
+    summary: recipe.description,
+    tags: recipe.tags,
+    visible_when: recipe.visible_when ?? null,
+    values: recipe.overrides as Partial<Record<JobFields[K], string>>,
+  };
+}
+
+export function filterRecipesByProfile<K extends JobKey>(
+  recipes: readonly TrainingRecipe<K>[],
+  profile: ModelProfile | null | undefined,
+): TrainingRecipe<K>[] {
+  const profiles = profile ? { model: profile } : {};
+  return recipes.filter((r) => evaluateVisibleWhen(r.visible_when, {}, profiles));
+}
+
+/** Load canonical recipes via backend IPC, falling back to static presets in browser preview. */
+export async function loadRecipesFor<K extends JobKey>(
+  kind: K,
+): Promise<TrainingRecipe<K>[]> {
+  if (isTauriRuntime()) {
+    try {
+      const remote = await listJobRecipes(kind);
+      if (Array.isArray(remote) && remote.length > 0) {
+        return remote.map((r) => fromJobRecipe<K>(r));
+      }
+    } catch {
+      // Fall back to static presets when backend command is unavailable.
+    }
+  }
+  return [...recipesFor(kind)];
 }
 
 const PRESERVED_FIELDS = ['model', 'dataset', 'eval_dataset', 'output_dir'] as const;

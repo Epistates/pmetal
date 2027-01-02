@@ -196,6 +196,9 @@ export interface ModelCapabilities {
   packed_seq: boolean;
   gguf_export: boolean;
   reasoning_effort: boolean;
+  thinking: boolean;
+  direct_metal: boolean;
+  native_engine: boolean;
   embedding: boolean;
   decision: boolean;
   diffusion_lm: boolean;
@@ -692,23 +695,107 @@ export const streamChat = (
 // =============================================================================
 
 export interface DatasetToolRequest {
-  action: 'analyze' | 'validate' | 'convert' | 'filter' | 'split';
+  action:
+    | 'analyze'
+    | 'validate'
+    | 'convert'
+    | 'filter'
+    | 'split'
+    | 'preview'
+    | 'formats'
+    | 'sample'
+    | 'template';
   path?: string | null;
   output?: string | null;
   model?: string | null;
   max_seq_len?: number | null;
   val_ratio?: number | null;
+  test_ratio?: number | null;
+  stratify?: string | null;
   columns?: string | null;
   pattern?: string | null;
+  template?: string | null;
   min_tokens?: number | null;
   max_tokens?: number | null;
+  count?: number | null;
+  limit?: number | null;
+  invert?: boolean | null;
+  complete_only?: boolean | null;
   dedup?: boolean | null;
   shuffle?: boolean | null;
   detailed?: boolean | null;
 }
 
+export interface ServeMetricsResponse {
+  port: number;
+  status: number;
+  reachable: boolean;
+  metrics: Record<string, unknown> | null;
+  error: string | null;
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  output: string;
+  checks: unknown | null;
+}
+
+export interface ClusterRdmaReport {
+  output: string;
+  data: unknown | null;
+}
+
+export interface JobRecipe {
+  id: string;
+  job_kind: string;
+  name: string;
+  description: string;
+  badge?: string | null;
+  tags: string[];
+  visible_when?: string | null;
+  overrides: Record<string, string>;
+}
+
+export interface McpClientConfig {
+  id: string;
+  label: string;
+  config_path: string;
+  snippet: string;
+}
+
+export interface McpClientSnippetResponse {
+  binary_path: string;
+  stdio_config: unknown;
+  clients: McpClientConfig[];
+}
+
+export const isTauriRuntime = (): boolean =>
+  typeof window !== 'undefined' &&
+  ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
+
 export const runDatasetTool = (request: DatasetToolRequest) =>
   invoke<string>('run_dataset_tool', { request });
+export const getServeMetrics = (args: { port: number; apiKey?: string | null }) =>
+  invoke<ServeMetricsResponse>('get_serve_metrics', {
+    port: args.port,
+    apiKey: args.apiKey?.trim() || null,
+  });
+export const runDoctor = () => invoke<DoctorReport>('run_doctor');
+export const getClusterRdma = () => invoke<ClusterRdmaReport>('get_cluster_rdma');
+export const planClusterShards = (args: {
+  model: string;
+  peers?: string[] | null;
+  memoryGb?: number | null;
+}) =>
+  invoke<unknown>('plan_cluster_shards', {
+    model: args.model,
+    peers: args.peers && args.peers.length > 0 ? args.peers : null,
+    memoryGb: args.memoryGb ?? null,
+  });
+export const listJobRecipes = (kind?: string | null) =>
+  invoke<JobRecipe[]>('list_job_recipes', { kind: kind ?? null });
+export const getMcpClientSnippet = () =>
+  invoke<McpClientSnippetResponse>('get_mcp_client_snippet');
 export const getClusterStatus = (discover = false) =>
   invoke<Record<string, unknown>>('get_cluster_status', { discover });
 export const previewClusterPlacement = (args: {
