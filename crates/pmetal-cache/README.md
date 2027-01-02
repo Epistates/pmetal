@@ -25,7 +25,7 @@ model records for speculative decoding.
 
 ```toml
 [dependencies]
-pmetal-cache = "0.13"
+pmetal-cache = "0.14"
 ```
 
 ## Usage

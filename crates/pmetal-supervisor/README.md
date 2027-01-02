@@ -41,7 +41,7 @@ job API and the desktop app run their jobs through it.
 
 ```toml
 [dependencies]
-pmetal-supervisor = "0.13"
+pmetal-supervisor = "0.14"
 ```
 
 ## Usage

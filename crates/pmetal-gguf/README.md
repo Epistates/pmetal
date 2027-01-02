@@ -38,7 +38,7 @@ weights through it, and the `pmetal` CLI writes quantized models with it.
 
 ```toml
 [dependencies]
-pmetal-gguf = "0.13"
+pmetal-gguf = "0.14"
 ```
 
 ## Usage

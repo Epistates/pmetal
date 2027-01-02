@@ -48,7 +48,7 @@ for the complete `model_type` matrix and reference-client parity notes.
 
 ```toml
 [dependencies]
-pmetal-models = "0.13"
+pmetal-models = "0.14"
 ```
 
 ## Usage

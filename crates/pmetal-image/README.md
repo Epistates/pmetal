@@ -20,7 +20,7 @@ Apple Silicon image and video super-resolution and latent diffusion pipelines ba
 
 ```toml
 [dependencies]
-pmetal-image = "0.13"
+pmetal-image = "0.14"
 ```
 
 ## Quickstart

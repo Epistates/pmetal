@@ -74,19 +74,19 @@ cargo build --release --no-default-features --features dashboard
 
 ```toml
 [dependencies]
-pmetal = "0.13"                                    # default features
-pmetal = { version = "0.13", features = ["full"] } # every sub-crate
+pmetal = "0.14"                                    # default features
+pmetal = { version = "0.14", features = ["full"] } # every sub-crate
 
 # Minimal library usage without CLI, TUI, or libp2p:
-pmetal = { version = "0.13", default-features = false, features = ["hub", "data", "models"] }
+pmetal = { version = "0.14", default-features = false, features = ["hub", "data", "models"] }
 
 # Native-only inference through pmetal-runtime without pmetal-cache or pmetal-models:
-pmetal = { version = "0.13", default-features = false, features = ["native-only"] }
+pmetal = { version = "0.14", default-features = false, features = ["native-only"] }
 
 # Or depend on the crates you need directly
-pmetal-models = "0.13"
-pmetal-trainer = "0.13"
-pmetal-lora = "0.13"
+pmetal-models = "0.14"
+pmetal-trainer = "0.14"
+pmetal-lora = "0.14"
 ```
 
 ## Sub-Crate Feature Profiles

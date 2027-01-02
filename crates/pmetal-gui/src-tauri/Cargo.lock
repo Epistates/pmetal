@@ -4275,7 +4275,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "flate2",
  "half",
@@ -4291,7 +4291,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "chrono",
  "dirs 7.0.0",
@@ -4309,7 +4309,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-core-derive"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4318,7 +4318,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-data"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "arrow-array",
  "arrow-cast",
@@ -4347,7 +4347,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-gguf"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "byteorder",
  "half",
@@ -4362,7 +4362,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-gui"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "apple-native-keyring-store",
  "chrono",
@@ -4385,7 +4385,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-hub"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "dirs 7.0.0",
  "futures",
@@ -4406,7 +4406,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-metal"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "block2",
  "dirs 7.0.0",
@@ -4424,7 +4424,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-runtime"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "cc",
  "cmake",
@@ -4441,7 +4441,7 @@ dependencies = [
 
 [[package]]
 name = "pmetal-supervisor"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anstream",
  "chrono",

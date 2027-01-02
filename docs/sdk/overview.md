@@ -11,23 +11,23 @@ You can consume PMetal either through the umbrella crate (`pmetal`) or by depend
 ```toml
 [dependencies]
 # Inference-only SDK (no CLI, TUI, trainer, or libp2p)
-pmetal = { version = "0.13", default-features = false, features = ["hub", "data", "models"] }
+pmetal = { version = "0.14", default-features = false, features = ["hub", "data", "models"] }
 
 # Training + LoRA + distillation (no CLI, TUI, or libp2p)
-pmetal = { version = "0.13", default-features = false, features = ["hub", "trainer", "ane"] }
+pmetal = { version = "0.14", default-features = false, features = ["hub", "trainer", "ane"] }
 
 # Embedded HTTP server with multi-LoRA & Ollama API
-pmetal-serve = { version = "0.13", default-features = false }
+pmetal-serve = { version = "0.14", default-features = false }
 
 # Speech synthesis & transcription only
-pmetal-speech = "0.13"
+pmetal-speech = "0.14"
 
 # Image, GIF & video super-resolution + FLUX diffusion primitives
-pmetal-image = "0.13"
+pmetal-image = "0.14"
 
 # Job specs & supervised subprocess runner only (zero MLX/Metal dependency!)
-pmetal-core = "0.13"
-pmetal-supervisor = "0.13"
+pmetal-core = "0.14"
+pmetal-supervisor = "0.14"
 ```
 
 ### Recommended Feature Profiles

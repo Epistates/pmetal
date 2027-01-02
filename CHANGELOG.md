@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2027-01-02
+
+### Added
+
+- **DirectMetal 2.0 & 2.1 native GPU engine (`pmetal-metal`, `pmetal-models`)**:
+  - Reduced single-token decode dispatch count to **5 dispatches/layer** (`144` dispatches/tok on 28-layer Qwen3-0.6B) via fused `rope_kv_flash_decode_d128` (QK-Norm + parallel RoPE + F32/F16 KV write + FlashDecode) and unretained-reference synchronous command-buffer replay.
+  - Added specialized `MathMode::Fast` V2 GEMV/GEMM kernels (`v2_q512`, `v2_k4`, `v2_multi3`, `v2_swiglu_simt`) with zero-shift 4-bit dot products, M1–M4 `simdgroup_half8x8` (`16×64`, `64×64`, fused SwiGLU) tiled GEMMs, and per-`AppleGPUFamily` (`Apple7`–`Apple11`) dispatch tuning (`DirectTuningTable`).
+  - Added GPU-indirect zero-CPU-sync MoE execution (`direct_metal_engine::moe`), TurboQuant 2/3/4-bit KV compression inside DirectMetal (`direct_metal_engine::turboquant`), expanded architecture loaders (`llama`, `qwen2` biases, `qwen3`, `qwen3_moe`, `mistral`, `mixtral`, `gemma2`, `gemma3`, `phi3`, `phi4`), and Gate 6 poisoned-arena dual-schedule 0-ULP parity tests.
+- **Metal 4.1 NAX kernels & toolchain verification (`pmetal-metal`, `scripts/verify_metal_tt.sh`)**:
+  - Added Metal 4.1 MPP NAX `W8A8`, `W4A8`, SmoothQuant `W4I8`, `FP8×FP8`, native `MXFP4×MXFP4`, Split-K (`tgid.z`), fused NAX SwiGLU, and per-row I4/I8 decode GEMV kernels with `metal4_dispatch` routing.
+  - Added per-shader `-MMD` depfile tracking and strict cryptex `InstalledDir` pinning in `build.rs`, OS/compiler-versioned `MTLBinaryArchive`, CLT-vs-Xcode `SDKROOT` checks in `pmetal doctor`, compile-time MSL↔Rust `*Params` struct ABI reflection (`msl_layout`), and offline Apple9/Apple10 (M5) `metal-tt` verification (`scripts/verify_metal_tt.sh`).
+- **Fast-boot `.pmx` repack cache, TurboQuant `PMKV0001`, & bounded MoE residency (`pmetal-cache`, `pmetal-models`)**:
+  - Added opt-in 16/64 KiB page-aligned zero-copy `.pmx` repack cache (`repack_cache`) supporting QKV/Gate+Up fusion, AWQ scale folding, `SSM_A_MATRIX` f32+CPU safety guards, UBC prefill-to-decode warmup, and `--mlx-passthrough`.
+  - Added TurboQuant 2/2.5/3/4-bit KV persistence in `PMKV0001` with CRC32C + AEAD integrity, Ghost-LFU-SLRU bounded MoE expert residency with Mach `phys_footprint` caps, `0 B` swap guards, request-scoped `mlock`, and passive zero-spin wait policies.
+- **Enterprise serving contracts, shared-prefix blit-clone, speculation & ANE co-execution (`pmetal-serve`, `pmetal-models`, `pmetal-metal`)**:
+  - Added formal `ExactnessCertificate` (`Approximate < DistributionExact < SeedPathInvariant`) and sticky `ProvenanceTaint` flags surfaced via HTTP headers (`X-PMetal-Exactness`, `X-PMetal-Taint`, `X-PMetal-Engine`, `X-PMetal-Min-Exactness`), JSON `pmetal_contract` metadata, and Prometheus `/metrics`.
+  - Added mid-tick partial token emission, schedule-exact `decode_replay` preemption resume, speculative `overshoot` clamping, GPU blit-clone shared-prefix cold-burst coalescing (including hybrid KV+GDN states), noise-free greedy draft trees, folded INT8 Markov fusion, SystemOne 4-route aliases (`/v1/systemone`, `/v1/decisions`, `/systemone`, `/decisions`, plus `/api/hello`), and DirectMetal serving backend selection.
+  - Replaced busy-spin loops in `ane::coexec::sync` with passive exponential backoff and added `AneParallelDraftScheduler` plus `PowerAwarePrefillController` tri-processor thermal-aware GPU+ANE+AMX prefill splitting.
+- **Token-balanced CPU scheduling & ARM64 NEON/SDOT acceleration (`pmetal-data`, `pmetal-gguf`, `pmetal-metal`)**:
+  - Added heavy-tail-proof `CpuGrid` parallel partitioning, SWAR SIMD JSONL/streaming tag scanning across all supported reasoning/tool families, ARM64 NEON/SDOT GGUF quantizers and dot products, and vectorized BF16↔F32/F16 conversion (`neon_convert`).
+- **Out-of-core media LoRA, certified Mac recipes, ReMoE & agent CLI (`pmetal-core`, `pmetal-trainer`, `pmetal`)**:
+  - Added `PSSS` out-of-core media LoRA training (`FLUX.1`, `Wan2.2`, `LTX-Video`, `ACE-Music`), closed-loop `ReMoE` router-locality fine-tuning, `auto_drafter`, 15 certified Apple Silicon recipes (`M1 8G`–`M5 Max 128G`), versioned agent JSON envelopes (`pmetal.error.v1`, `pmetal.needs_input.v1`, `pmetal.fit.v1`, `pmetal.launch.v1`), `pmetal launch` for 6 local coding agents, and upgraded tamper-evident ABBA benchmark receipts (`scripts/perf_receipt.py`, `scripts/bench_abba.py`).
+- **GUI & TUI Wave 1–2 overhaul (`pmetal-gui`, `pmetal`)**:
+  - Added Warm Paper & Deep Obsidian GUI design system, overlay titlebar, platform IPC commands, dataset tools, `visible_when` engine, and TUI hit-tested mouse support, 15 WCAG AA themes, 2-tier header, and command palette.
+
+### Fixed
+
+- **SwiftPM `PMetalKit` session handle separation (`pmetal-ffi`)**: fixed session-handle lifecycle routing in `PMetalKit.swift` and added Rust, C99 `-Werror`, and SwiftPM `PMetalKitTests` verification coverage.
+
 ## [0.13.0] - 2027-01-01
 
 ### Added

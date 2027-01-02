@@ -51,7 +51,7 @@ exposes it as `pmetal merge` and `pmetal fuse`.
 
 ```toml
 [dependencies]
-pmetal-merge = "0.13"
+pmetal-merge = "0.14"
 ```
 
 ## Usage
