@@ -483,15 +483,22 @@ impl Drop for AneParallelDraftScheduler {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+
     use super::*;
 
     struct SyntheticAneDrafter {
         step_delay: Duration,
         reset_count: Arc<AtomicU64>,
+        on_enter: Option<Arc<Barrier>>,
+        on_ready: Option<Arc<Barrier>>,
     }
 
     impl AneDraftRunner for SyntheticAneDrafter {
         fn draft(&mut self, req: &AneDraftRequest) -> Result<(Vec<u32>, Vec<f32>)> {
+            if let Some(ref b) = self.on_enter {
+                b.wait();
+            }
             if !self.step_delay.is_zero() {
                 std::thread::sleep(self.step_delay);
             }
@@ -499,6 +506,9 @@ mod tests {
                 .map(|i| req.anchor_token.wrapping_add(i as u32 + 1))
                 .collect();
             let confs = vec![0.88f32; tokens.len()];
+            if let Some(ref b) = self.on_ready {
+                b.wait();
+            }
             Ok((tokens, confs))
         }
 
@@ -510,37 +520,40 @@ mod tests {
     #[test]
     fn parallel_ane_drafter_overlaps_with_gpu_verification() {
         let resets = Arc::new(AtomicU64::new(0));
+        let on_enter = Arc::new(Barrier::new(2));
+        let on_ready = Arc::new(Barrier::new(2));
         let runner = SyntheticAneDrafter {
-            step_delay: Duration::from_millis(12),
+            step_delay: Duration::from_millis(15),
             reset_count: Arc::clone(&resets),
+            on_enter: Some(Arc::clone(&on_enter)),
+            on_ready: Some(Arc::clone(&on_ready)),
         };
         let sched = AneParallelDraftScheduler::spawn(
             runner,
             AneParallelDraftConfig {
                 max_draft_tokens: 4,
-                wait_timeout: Duration::from_millis(200),
+                wait_timeout: Duration::from_secs(2),
                 thermal_throttle: true,
             },
         )
         .unwrap();
         sched.set_thermal_override(Some(ThermalState::Nominal));
 
-        let t0 = Instant::now();
         let epoch = sched.schedule_draft(vec![10, 11], 11, 4, None).unwrap();
-        // Simulate Metal GPU target verification running concurrently for 15 ms.
-        std::thread::sleep(Duration::from_millis(15));
+        // Rendezvous proves the ANE worker started executing concurrently while
+        // the host/GPU thread is still running target verification (serial execution
+        // would deadlock here).
+        on_enter.wait();
+        // Rendezvous after the worker completes its draft delay so GPU verification
+        // overlaps the full ANE draft duration without relying on fragile VM sleep
+        // wall-clock bounds.
+        on_ready.wait();
         let outcome = sched.take_draft(epoch).unwrap().expect("draft ready");
-        let total = t0.elapsed();
 
         assert_eq!(outcome.tokens, vec![12, 13, 14, 15]);
         assert!(
             outcome.overlapped,
             "ANE draft should have overlapped GPU work"
-        );
-        // Serial would be >= 27 ms; overlapped completes in ~15-22 ms.
-        assert!(
-            total < Duration::from_millis(26),
-            "expected overlap, took {total:?}"
         );
         let st = sched.stats();
         assert_eq!(st.completed_rounds, 1);
@@ -554,12 +567,14 @@ mod tests {
         let runner = SyntheticAneDrafter {
             step_delay: Duration::from_millis(10),
             reset_count: Arc::clone(&resets),
+            on_enter: None,
+            on_ready: None,
         };
         let sched = AneParallelDraftScheduler::spawn(
             runner,
             AneParallelDraftConfig {
                 max_draft_tokens: 6,
-                wait_timeout: Duration::from_millis(100),
+                wait_timeout: Duration::from_secs(2),
                 thermal_throttle: true,
             },
         )

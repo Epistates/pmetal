@@ -955,32 +955,30 @@ mod tests {
         let grid_out = pool.install(|| CpuGrid::par_map_from_prefix(&costs, &prefix, compute));
         assert_eq!(count_out, grid_out, "outputs must be 100% bit-exact");
 
-        // Paired timing (best of 3 rounds to eliminate cold jitter).
-        let mut best_count = f64::MAX;
-        let mut best_grid = f64::MAX;
-        for _ in 0..3 {
-            let t0 = Instant::now();
-            let a = pool.install(|| {
-                costs
-                    .par_chunks(8)
-                    .flat_map_iter(|chunk| chunk.iter().map(compute))
-                    .collect::<Vec<_>>()
-            });
-            best_count = best_count.min(t0.elapsed().as_secs_f64());
-
-            let t1 = Instant::now();
-            let b = pool.install(|| CpuGrid::par_map_from_prefix(&costs, &prefix, compute));
-            best_grid = best_grid.min(t1.elapsed().as_secs_f64());
-            assert_eq!(a, b);
+        // Deterministic 8-worker LPT makespan verification (hardware-independent so
+        // 3-vCPU CI VMs never flake on oversubscribed wall-clock measurements; real
+        // wall-clock speedup is measured in `bench_cpu_grid_heavy_tail_and_uniform`).
+        let plan = CpuGrid::plan_from_prefix(&prefix, 8);
+        assert_eq!(plan.mode(), PartitionMode::WeightBalanced);
+        let naive_max_weight: u64 = costs
+            .chunks(8)
+            .map(|chunk| chunk.iter().copied().sum::<u64>())
+            .max()
+            .unwrap();
+        let mut worker_loads = [0u64; 8];
+        for slice in plan.slices() {
+            let min_worker = worker_loads
+                .iter_mut()
+                .min_by_key(|load| **load)
+                .expect("non-empty workers");
+            *min_worker += slice.weight;
         }
-
-        let speedup = best_count / best_grid;
+        let grid_max_weight = *worker_loads.iter().max().unwrap();
+        let makespan_speedup = naive_max_weight as f64 / grid_max_weight.max(1) as f64;
         assert!(
-            speedup >= 3.0,
-            "expected >= 3.0x heavy-tail speedup on 8 threads, got {speedup:.2}x \
-             (count={:.3}ms, cpu_grid={:.3}ms)",
-            best_count * 1e3,
-            best_grid * 1e3
+            makespan_speedup >= 3.0,
+            "expected >= 3.0x LPT makespan improvement on 8 workers, got {makespan_speedup:.2}x \
+             (naive_max={naive_max_weight}, grid_max={grid_max_weight})"
         );
     }
 
