@@ -187,14 +187,20 @@ model = pmetal.Model.load(
     prefix_cache=True,
 )  # lives on its own thread; supports `with` and `.close()`
 model.generate("The incident report identifies the root cause as", max_tokens=16, temperature=0.0)
-for piece in model.stream("Deployment summary: the canary passed all health checks.", max_tokens=64):  # sync or `async for` via `astream`
+for piece in model.stream(
+    "Deployment summary: the canary passed all health checks.", max_tokens=64
+):  # sync or `async for` via `astream`
     print(piece, end="", flush=True)
 
 # `model.architecture` returns a `ModelArchitecture` enum (36 architectures incl. DeepSeekV4, KimiLinear, Mistral4)
 # `ExternalBuffer` exposes zero-copy unified-memory views via PEP 3118 (`memoryview`) and DLPack (`__dlpack__`).
 
-pmetal.infer("Qwen/Qwen3-0.6B", "Extract the order ID from: Refund requested for order PO-417.", chat=True, no_thinking=True)  # InferSpec fields
-res = pmetal.infer_with_metrics("Qwen/Qwen3-0.6B", "Extract the order ID from: Refund requested for order PO-417.", chat=True)  # InferResult
+pmetal.infer(
+    "Qwen/Qwen3-0.6B", "Extract the order ID from: Refund requested for order PO-417.", chat=True, no_thinking=True
+)  # InferSpec fields
+res = pmetal.infer_with_metrics(
+    "Qwen/Qwen3-0.6B", "Extract the order ID from: Refund requested for order PO-417.", chat=True
+)  # InferResult
 gen = pmetal.DFlashGenerator("Qwen/Qwen3-4B", "z-lab/Qwen3-4B-DFlash-b16")  # also supports `with` / `.close()`
 tokens, metrics = gen.generate(prompt_ids, max_new_tokens=128, temperature=0.7, seed=1)
 ```
@@ -225,7 +231,9 @@ Configuring a template returns a new tokenizer that shares the vocabulary.
 import pmetal
 
 tokenizer = pmetal.get_chat_template(pmetal.Tokenizer.from_pretrained("./model"))
-prompt = tokenizer.apply_chat_template([{"role": "user", "content": "Summarize: Deployment paused after the error rate rose."}], add_generation_prompt=True)
+prompt = tokenizer.apply_chat_template(
+    [{"role": "user", "content": "Summarize: Deployment paused after the error rate rose."}], add_generation_prompt=True
+)
 ids = tokenizer.encode(prompt)
 ```
 
