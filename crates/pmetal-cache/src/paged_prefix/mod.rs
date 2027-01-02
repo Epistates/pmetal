@@ -771,9 +771,11 @@ impl PagedPrefixStore {
                                 },
                             ))));
                         }
-                        ExportedLayerMeta::Dense { .. } => {
+                        ExportedLayerMeta::Dense { .. }
+                        | ExportedLayerMeta::TurboUniform { .. }
+                        | ExportedLayerMeta::TurboMixed { .. } => {
                             return Err(Exception::custom(
-                                "paged prefix insert: dense metadata in quantized cache",
+                                "paged prefix insert: non-affine metadata in quantized cache",
                             ));
                         }
                     }

@@ -1520,6 +1520,73 @@ mod tests {
     }
 
     #[test]
+    fn turboquant_prefix_cache_spills_to_pmkv_ssd_and_survives_restart() {
+        use crate::kv_cache::{CacheMode, TurboQuantConfig};
+        use pmetal_runtime::compat::Dtype;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = KVCacheConfig::new(2, 256, 2, 32)
+            .with_dtype(Dtype::Float16)
+            .with_mode(CacheMode::TurboQuant {
+                config: TurboQuantConfig::uniform(3, 3)
+                    .with_sink_tokens(4)
+                    .with_recent_window(Some(16)),
+            });
+        let seq_len = 64usize;
+        let prompt: Vec<u32> = (1..=seq_len as u32).collect();
+        let mut cache = KVCache::new(cfg.clone());
+        let data: Vec<f32> = (0..2 * seq_len * 32)
+            .map(|i| ((i as f32 * 0.031).sin()) * 0.8)
+            .collect();
+        let k = Array::from_f32_slice(&data, &[1, 2, seq_len as i32, 32])
+            .as_dtype(Dtype::Float16.as_i32());
+        let v = Array::from_f32_slice(&data, &[1, 2, seq_len as i32, 32])
+            .as_dtype(Dtype::Float16.as_i32());
+        cache.update_and_fetch(0, &k, &v).unwrap();
+        cache.update_and_fetch(1, &k, &v).unwrap();
+        assert!(cache.turboquant_compression_active());
+        let (ref_k0, ref_v0) = cache.get(0).unwrap();
+        let ref_k0_vec = crate::test_utils::to_f32_vec_eval(&ref_k0);
+        let ref_v0_vec = crate::test_utils::to_f32_vec_eval(&ref_v0);
+
+        // Zero-RAM SSD-only PrefixCache (`max_entries == 0` with disk tier).
+        {
+            let mut pc = PrefixCache::new(0, 0);
+            pc.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
+            pc.insert(&prompt, &cache);
+            assert_eq!(pc.disk_len(), 1);
+            assert!(pc.disk_bytes() > 0);
+        }
+
+        // Fresh process restart restores compressed TurboQuant KV directly from SSD.
+        let mut pc2 = PrefixCache::new(0, 0);
+        pc2.enable_disk_tier(dir.path().to_path_buf(), 0).unwrap();
+        assert_eq!(pc2.disk_len(), 1);
+        let mut query = prompt.clone();
+        query.push(999);
+        let hit = pc2
+            .find_longest_prefix(&query, &cfg)
+            .unwrap()
+            .expect("SSD TurboQuant hit");
+        assert_eq!(hit.prefix_len, seq_len);
+        assert_eq!(pc2.disk_hits(), 1);
+        assert!(hit.restored_cache.turboquant_compression_active());
+        let (got_k0, got_v0) = hit.restored_cache.get(0).unwrap();
+        assert_eq!(crate::test_utils::to_f32_vec_eval(&got_k0), ref_k0_vec);
+        assert_eq!(crate::test_utils::to_f32_vec_eval(&got_v0), ref_v0_vec);
+
+        // Shorter shared prefix rolls back restored TurboQuant cleanly.
+        let mut short_query: Vec<u32> = (1..=20).collect();
+        short_query.push(7777);
+        let short_hit = pc2
+            .find_longest_prefix(&short_query, &cfg)
+            .unwrap()
+            .expect("short prefix hit");
+        assert_eq!(short_hit.prefix_len, 20);
+        assert_eq!(short_hit.restored_cache.total_tokens(), 20);
+    }
+
+    #[test]
     fn oversized_entry_does_not_wipe_existing_cache() {
         let big_cfg = KVCacheConfig::new(2, 1024, 4, 64);
         let make = |n: usize| {

@@ -200,6 +200,20 @@ impl Glimmer {
     }
 }
 
+/// Single-bit 64-entry bloom mask for marker token ids so common non-marker
+/// tokens bypass all ~18 marker comparisons in two register ops.
+#[inline(always)]
+const fn bloom_bit(token: u32) -> u64 {
+    1u64 << (token & 63)
+}
+
+#[inline]
+fn bloom_insert_opt(bloom: &mut u64, opt: Option<u32>) {
+    if let Some(id) = opt {
+        *bloom |= bloom_bit(id);
+    }
+}
+
 /// Sorts a chat model's tokens into reasoning, answer and markup.
 #[derive(Debug, Clone)]
 pub struct ReasoningSplitter {
@@ -224,6 +238,8 @@ pub struct ReasoningSplitter {
     inkling_tool_error: u64,
     inkling_end: u64,
     inkling_eos: u64,
+    /// 64-bit bloom mask over all marker token ids reachable in `Mode::Free`.
+    bloom: u64,
     header_name: u64,
     mode: Mode,
     header_len: u8,
@@ -236,6 +252,34 @@ impl ReasoningSplitter {
     /// A splitter over already-resolved marker ids. With `glimmer`, Glimmer
     /// framing decides every route and the other markers are ignored.
     pub(crate) fn from_markers(markers: ReasoningMarkerIds, glimmer: Option<Glimmer>) -> Self {
+        let mut bloom = 0u64;
+        for &id in &markers.think_open {
+            bloom |= bloom_bit(id);
+        }
+        for &id in &markers.think_close {
+            bloom |= bloom_bit(id);
+        }
+        for &id in &markers.turn_starts {
+            bloom |= bloom_bit(id);
+        }
+        for opt in [
+            markers.gemma_open,
+            markers.gemma_close,
+            markers.harmony_start,
+            markers.harmony_channel,
+            markers.harmony_end,
+            markers.inkling_model,
+            markers.inkling_thinking,
+            markers.inkling_text,
+            markers.inkling_tool_json,
+            markers.inkling_tool_text,
+            markers.inkling_tool_error,
+            markers.inkling_end,
+            markers.inkling_eos,
+        ] {
+            bloom_insert_opt(&mut bloom, opt);
+        }
+
         Self {
             glimmer,
             think_open: markers.think_open,
@@ -258,6 +302,7 @@ impl ReasoningSplitter {
             inkling_tool_error: pack(markers.inkling_tool_error),
             inkling_end: pack(markers.inkling_end),
             inkling_eos: pack(markers.inkling_eos),
+            bloom,
             header_name: NONE_TOKEN,
             mode: Mode::Free,
             header_len: 0,
@@ -299,6 +344,15 @@ impl ReasoningSplitter {
             let route = g.route(token);
             self.in_reasoning = g.body == Route::Reasoning;
             return route;
+        }
+        // Fast path: outside a channel header, tokens missing the 64-bit bloom
+        // mask cannot be any marker id and route immediately in two ops.
+        if self.mode == Mode::Free && (self.bloom & bloom_bit(token)) == 0 {
+            return if self.in_reasoning {
+                Route::Reasoning
+            } else {
+                Route::Answer
+            };
         }
         let t = u64::from(token);
         match self.mode {

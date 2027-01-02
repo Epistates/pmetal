@@ -48,6 +48,7 @@ pub mod cluster;
 pub mod continuous_batch;
 pub mod continuous_driver;
 pub mod continuous_pump;
+pub mod contracts;
 pub mod decision;
 pub mod dynamic_tools;
 pub mod engine;
@@ -98,14 +99,24 @@ pub use adapters::{
 pub use admission::AdmissionConfig;
 pub use auth_scope::{ApiKeyScope, ApiKeyStore, AuthenticatedKey};
 pub use continuous_batch::{
-    BatcherConfig, ContinuousBatcher, EnqueueError, FinishReason, PrefillChunk, SlotId, SlotParams,
-    SlotState, Step,
+    BatcherConfig, ContinuousBatcher, EnqueueError, FinishReason, PreemptedSlot, PrefillChunk,
+    SlotId, SlotParams, SlotState, Step,
 };
 pub use continuous_driver::{
-    ContinuousEngineState, SlotForward, SlotIdxMap, SlotStepOutput, drive_decode_step,
-    drive_prefill_step,
+    ContinuousEngineState, SlotDraftProposal, SlotForward, SlotIdxMap, SlotSpecVerifyOutcome,
+    SlotStepOutput, drive_batched_spec_verify_step, drive_batched_spec_verify_step_streaming,
+    drive_decode_replay_step, drive_decode_step, drive_prefill_step,
 };
-pub use continuous_pump::{ContinuousPump, Tick};
+pub use continuous_pump::{
+    ContinuousPump, DEFAULT_COALESCE_MIN_PREFIX, PreemptedSlotRecord, PrefixBurstStats,
+    SpecPumpStats, Tick,
+};
+pub use contracts::{
+    ExactnessCertificate, ExactnessClass, ExactnessFloorRequest, ProvenanceTaint,
+    SamplingModeClass, ServingContractMetadata, ServingEngineKind, X_PMETAL_ALLOW_APPROXIMATE,
+    X_PMETAL_CONTRACT, X_PMETAL_ENGINE, X_PMETAL_EXACTNESS, X_PMETAL_MIN_EXACTNESS, X_PMETAL_TAINT,
+    attach_contract_headers, should_include_contract_metadata,
+};
 pub use decision::DecisionEngine;
 pub use dynamic_tools::{DeclaredToolGuard, is_inside_tool_name_span};
 pub use engine::{

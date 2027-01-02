@@ -427,6 +427,9 @@ pub fn required_scope(method: &Method, path: &str) -> ApiKeyScope {
     }
 
     // Read-only discovery, telemetry, and token counting.
+    if (*method == Method::GET || *method == Method::HEAD) && path == "/api/hello" {
+        return ApiKeyScope::READ;
+    }
     if *method == Method::GET
         && (path == "/v1/models"
             || path.starts_with("/v1/models/")
@@ -461,6 +464,9 @@ pub fn required_scope(method: &Method, path: &str) -> ApiKeyScope {
         || path == "/v1/messages"
         || path == "/v1/responses"
         || path == "/v1/systemone"
+        || path == "/v1/decisions"
+        || path == "/systemone"
+        || path == "/decisions"
         || path.starts_with("/v1/audio/")
         || path.starts_with("/v1/images/")
         || path.starts_with("/v1/videos/")

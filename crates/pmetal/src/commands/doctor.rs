@@ -162,6 +162,7 @@ fn collect_report(port: u16, self_check: bool) -> DoctorReport {
     };
     let mut checks = vec![
         check_platform(),
+        check_sdkroot(),
         check_metal_device(),
         check_metallib(),
         check_memory(),
@@ -231,6 +232,112 @@ fn check_platform() -> DoctorCheck {
             "Run PMetal on an Apple Silicon Mac (macOS 14+).",
         )
     }
+}
+
+fn probe_xcode_macosx_sdk_path() -> Option<String> {
+    // Strip any inherited SDKROOT so `xcrun` reports the active Xcode SDK
+    // rather than echoing back a poisoned environment value.
+    let out = std::process::Command::new("xcrun")
+        .env_remove("SDKROOT")
+        .args(["--sdk", "macosx", "--show-sdk-path"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!path.is_empty()).then_some(path)
+}
+
+fn normalize_sdk_path(raw: &str) -> std::path::PathBuf {
+    let p = Path::new(raw);
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn is_clt_path(path: &str) -> bool {
+    path.contains("/Library/Developer/CommandLineTools")
+}
+
+/// Detect the macOS CLT-vs-Xcode `SDKROOT` trap: when `/usr/bin/python3` or a
+/// shell profile exports `SDKROOT` pointing at Command Line Tools while Xcode
+/// is installed (or diverges from `xcrun --sdk macosx --show-sdk-path`),
+/// Metal/Swift/Xcode builds suffer up to an 83x cold-compile slowdown or
+/// toolchain mismatch.
+pub(crate) fn check_sdkroot_with(
+    env: &dyn Fn(&str) -> Option<String>,
+    xcode_sdk_path: Option<&str>,
+) -> DoctorCheck {
+    let dev_dir = env("DEVELOPER_DIR")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let sdkroot = env("SDKROOT")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    if let Some(sdk) = sdkroot {
+        if let Some(expected) = xcode_sdk_path {
+            let norm_sdk = normalize_sdk_path(&sdk);
+            let norm_expected = normalize_sdk_path(expected);
+            if norm_sdk != norm_expected {
+                let clt_note = if is_clt_path(&sdk) {
+                    " (Command Line Tools SDK detected — causes up to 83x Swift/Xcode compile slowdown and Metal SDK drift!)"
+                } else {
+                    " (diverges from active Xcode SDK — risks Metal/Swift toolchain mismatch and 83x cold-compile slowdown!)"
+                };
+                return DoctorCheck::warn(
+                    "sdkroot",
+                    format!("SDKROOT={sdk} differs from xcrun macosx SDK ({expected}){clt_note}"),
+                    "Run `unset SDKROOT` (or invoke Python/build scripts via `xcrun --sdk macosx ...`) so builds use Xcode's SDK.",
+                );
+            }
+            return DoctorCheck::ok(
+                "sdkroot",
+                format!("SDKROOT matches active macosx SDK ({expected})"),
+            );
+        }
+
+        if is_clt_path(&sdk) {
+            return DoctorCheck::warn(
+                "sdkroot",
+                format!(
+                    "SDKROOT={sdk} points to Command Line Tools (xcrun SDK unavailable; risks 83x CLT slowdown trap)"
+                ),
+                "Run `unset SDKROOT` and verify `xcode-select -p` points to Xcode.app.",
+            );
+        }
+        return DoctorCheck::ok(
+            "sdkroot",
+            format!("SDKROOT={sdk} (xcrun probe unavailable)"),
+        );
+    }
+
+    if let Some(dev) = dev_dir
+        && is_clt_path(&dev)
+    {
+        return DoctorCheck::warn(
+            "sdkroot",
+            format!("DEVELOPER_DIR={dev} points to Command Line Tools instead of Xcode"),
+            "Unset DEVELOPER_DIR or point it to /Applications/Xcode.app/Contents/Developer for full Metal 4 toolchain support.",
+        );
+    }
+
+    match xcode_sdk_path {
+        Some(expected) if is_clt_path(expected) => DoctorCheck::warn(
+            "sdkroot",
+            format!("active xcrun macosx SDK points to Command Line Tools ({expected})"),
+            "Select Xcode via `sudo xcode-select -s /Applications/Xcode.app/Contents/Developer` for offline Metal compilation.",
+        ),
+        Some(expected) => DoctorCheck::ok(
+            "sdkroot",
+            format!("SDKROOT unset; active Xcode macosx SDK is {expected}"),
+        ),
+        None => DoctorCheck::ok("sdkroot", "SDKROOT unset"),
+    }
+}
+
+fn check_sdkroot() -> DoctorCheck {
+    let xcode_sdk = probe_xcode_macosx_sdk_path();
+    check_sdkroot_with(&|k| std::env::var(k).ok(), xcode_sdk.as_deref())
 }
 
 fn check_metal_device() -> DoctorCheck {
@@ -607,5 +714,42 @@ mod tests {
         assert!(text.contains("[WARN]"));
         assert!(text.contains("Fix: Set HF_TOKEN"));
         assert!(text.contains("exit 2"));
+    }
+
+    #[test]
+    fn sdkroot_check_detects_clt_vs_xcode_trap() {
+        let xcode_sdk = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.2.sdk";
+        let clt_sdk = "/Library/Developer/CommandLineTools/SDKs/MacOSX27.3.sdk";
+
+        // Unset SDKROOT with Xcode active -> OK.
+        let unset_env = |_: &str| None;
+        let ok = check_sdkroot_with(&unset_env, Some(xcode_sdk));
+        assert_eq!(ok.status, CheckStatus::Ok);
+        assert!(ok.message.contains("SDKROOT unset"));
+
+        // Matching SDKROOT -> OK.
+        let matching_env = |k: &str| (k == "SDKROOT").then(|| xcode_sdk.to_string());
+        let ok_match = check_sdkroot_with(&matching_env, Some(xcode_sdk));
+        assert_eq!(ok_match.status, CheckStatus::Ok);
+
+        // CLT SDKROOT diverging from Xcode SDK -> WARN mentioning 83x slowdown & unset fix.
+        let clt_env = |k: &str| (k == "SDKROOT").then(|| clt_sdk.to_string());
+        let warn = check_sdkroot_with(&clt_env, Some(xcode_sdk));
+        assert_eq!(warn.status, CheckStatus::Warn);
+        assert!(warn.message.contains("83x"), "got: {}", warn.message);
+        assert!(
+            warn.fix
+                .as_deref()
+                .is_some_and(|f| f.contains("unset SDKROOT")),
+            "fix: {:?}",
+            warn.fix
+        );
+
+        // DEVELOPER_DIR pointing to CLT -> WARN.
+        let dev_clt = |k: &str| {
+            (k == "DEVELOPER_DIR").then(|| "/Library/Developer/CommandLineTools".to_string())
+        };
+        let dev_warn = check_sdkroot_with(&dev_clt, Some(xcode_sdk));
+        assert_eq!(dev_warn.status, CheckStatus::Warn);
     }
 }

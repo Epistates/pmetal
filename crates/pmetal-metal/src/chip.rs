@@ -48,6 +48,123 @@ pub(crate) fn has_neural_accelerators(architecture: &str, os_at_least_26_2: bool
     os_at_least_26_2 && architecture_gen(architecture) >= needed
 }
 
+/// Whether the GPU architecture is Apple10 (M5 / `applegpu_g17*`) or newer
+/// (ignoring OS version, useful for offline tooling and capability reporting).
+#[allow(dead_code)]
+pub(crate) fn is_apple10_or_newer(architecture: &str) -> bool {
+    let needed = if architecture_variant(architecture) == Some('p') {
+        18
+    } else {
+        17
+    };
+    architecture_gen(architecture) >= needed
+}
+
+/// Choose a Split-K factor (`1..=max_splits`) for Metal 4.1 NAX GEMMs so small
+/// `M` or narrow `N` projections saturate all GPU cores (e.g. 40 M5 Max cores)
+/// while avoiding unnecessary reduction overhead when the 2D tile grid already
+/// fills the machine.
+///
+/// Ensures `k` splits evenly on `k_align` boundaries (e.g. 32 or 64 elements).
+#[allow(dead_code)]
+pub(crate) fn recommended_nax_split_k(
+    gpu_cores: u32,
+    m: usize,
+    n: usize,
+    k: usize,
+    tile_m: usize,
+    tile_n: usize,
+    k_align: usize,
+) -> usize {
+    if m == 0 || n == 0 || k == 0 || tile_m == 0 || tile_n == 0 || k_align == 0 {
+        return 1;
+    }
+    if !k.is_multiple_of(k_align) {
+        return 1;
+    }
+    let tiles_m = m.div_ceil(tile_m);
+    let tiles_n = n.div_ceil(tile_n);
+    let base_tgs = tiles_m.saturating_mul(tiles_n);
+    let target_tgs = (gpu_cores.max(10) as usize).saturating_mul(2);
+    if base_tgs >= target_tgs {
+        return 1;
+    }
+    // Minimum useful K chunk per split is max(256, k_align * 4) so NAX inner
+    // loops stay compute-bound rather than epilogue-bound.
+    let min_k_chunk = (k_align * 4).max(256);
+    if k < min_k_chunk * 2 {
+        return 1;
+    }
+    let desired = target_tgs.div_ceil(base_tgs.max(1)).min(8);
+    let mut best = 1usize;
+    for candidate in (2..=desired).rev() {
+        if k.is_multiple_of(candidate * k_align) && k / candidate >= min_k_chunk {
+            best = candidate;
+            break;
+        }
+    }
+    best
+}
+
+unsafe extern "C" {
+    fn sysctlbyname(
+        name: *const c_char,
+        oldp: *mut c_void,
+        oldlenp: *mut usize,
+        newp: *mut c_void,
+        newlen: usize,
+    ) -> i32;
+}
+
+/// Query a Darwin string sysctl (e.g. `kern.osversion` or `kern.osproductversion`)
+/// without spawning any subprocesses.
+fn sysctl_string(name: &CStr) -> Option<String> {
+    let mut len: usize = 0;
+    // SAFETY: Passing null `oldp` queries the required buffer size for `name`.
+    let rc = unsafe {
+        sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len == 0 || len > 256 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    // SAFETY: `buf` has capacity `len` bytes queried above.
+    let rc = unsafe {
+        sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len == 0 {
+        return None;
+    }
+    let end = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+    let s = std::str::from_utf8(&buf[..end]).ok()?.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+/// macOS kernel/OS build identifier (e.g. `"26C91"` or `"27B52"`), used to
+/// namespace persistent `MTLBinaryArchive` caches across macOS / Metal driver
+/// updates.
+pub(crate) fn os_build_version() -> Option<String> {
+    sysctl_string(c"kern.osversion")
+}
+
+/// macOS marketing product version (e.g. `"27.3.1"`), used alongside
+/// [`os_build_version`] in `MTLBinaryArchive` version stamps.
+pub(crate) fn os_product_version() -> Option<String> {
+    sysctl_string(c"kern.osproductversion")
+}
+
 /// The tier of a chip from its marketing name ("Apple M4 Max"). Metal exposes
 /// no tier, so the name is the only source.
 pub(crate) fn tier_from_name(name: &str) -> DeviceTier {
@@ -359,5 +476,35 @@ mod tests {
         }
         let cores = registry_gpu_core_count().expect("an AGXAccelerator with a core count");
         assert!((7..=80).contains(&cores), "{cores} GPU cores");
+    }
+
+    #[test]
+    fn apple10_and_nax_split_k_heuristics_saturate_cores() {
+        assert!(is_apple10_or_newer("applegpu_g17g"));
+        assert!(is_apple10_or_newer("applegpu_g17s"));
+        assert!(is_apple10_or_newer("applegpu_g17d"));
+        assert!(!is_apple10_or_newer("applegpu_g17p"));
+        assert!(is_apple10_or_newer("applegpu_g18p"));
+        assert!(!is_apple10_or_newer("applegpu_g16s"));
+
+        // Narrow projection on 40-core M5 Max (M=16, N=512 -> only 8 base TGs vs 80 target)
+        // chooses split_k > 1 evenly dividing K on 64-element boundaries.
+        let sk_narrow = recommended_nax_split_k(40, 16, 512, 4096, 16, 64, 64);
+        assert!(sk_narrow >= 4, "expected Split-K >= 4, got {sk_narrow}");
+        assert_eq!(4096 % (sk_narrow * 64), 0);
+
+        // Large prefill (M=512, N=4096 -> 512 base TGs >> 80 target) stays split_k = 1.
+        assert_eq!(recommended_nax_split_k(40, 512, 4096, 4096, 64, 64, 64), 1);
+
+        // Small K never splits below min_k_chunk.
+        assert_eq!(recommended_nax_split_k(40, 16, 256, 256, 16, 64, 32), 1);
+    }
+
+    #[test]
+    fn os_version_sysctls_report_non_empty_strings() {
+        let build = os_build_version().expect("kern.osversion on macOS");
+        assert!(!build.is_empty());
+        let prod = os_product_version().expect("kern.osproductversion on macOS");
+        assert!(prod.contains('.'), "expected dotted OS version, got {prod}");
     }
 }

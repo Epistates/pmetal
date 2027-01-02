@@ -1,7 +1,7 @@
 //  gguf_quant.metal
 //  Zero-dequant GGML block GPU kernels operating directly on mmap'd raw bytes
-//  (`newBufferWithBytesNoCopy`), verified bit-for-bit against
-//  `llama.cpp/ggml/src/ggml-metal/kernels/dequantize.h`.
+//  (`newBufferWithBytesNoCopy`), verified bit-for-bit against the GGML block
+//  dequantization specification.
 //
 //  Supported formats (quant_type IDs match `GgufQuantType` in gguf_quant.rs):
 //    0  = Q4_0     (qk=32,  18 B)     12 = IQ3_XXS  (qk=256,  98 B)
@@ -87,7 +87,7 @@ static inline uint gguf_block_bytes(uint qt) {
     }
 }
 
-// Exact element-level dequantization matching llama.cpp `dequantize.h`.
+// Exact element-level GGML block dequantization.
 static inline float gguf_dequant_in_block(uint qt, device const uint8_t* blk, uint idx) {
     switch (qt) {
         case 0u: { // Q4_0

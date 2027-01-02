@@ -58,13 +58,16 @@
 //!   penalties are off.
 
 use crate::continuous_batch::{
-    BatcherConfig, ContinuousBatcher, EnqueueError, FinishReason, PrefillChunk, SlotId, SlotParams,
-    SlotState,
+    BatcherConfig, ContinuousBatcher, EnqueueError, FinishReason, PreemptedSlot, PrefillChunk,
+    SlotId, SlotParams, SlotState,
 };
 use crate::continuous_driver::{
-    ContinuousEngineState, PendingDecodeBatch, SlotForward, drive_decode_step,
-    drive_decode_step_async, drive_fused_decode_step, drive_fused_decode_step_async,
-    drive_hybrid_step, drive_hybrid_step_async, drive_prefill_step,
+    ContinuousEngineState, PendingDecodeBatch, SlotForward, drive_decode_replay_step,
+    drive_decode_step, drive_decode_step_async, drive_fused_decode_step,
+    drive_fused_decode_step_async, drive_hybrid_step, drive_hybrid_step_async, drive_prefill_step,
+};
+use crate::contracts::{
+    ExactnessCertificate, ProvenanceTaint, SamplingModeClass, ServingEngineKind,
 };
 use crate::engine::{StopWindow, TokenEvent, TokenLogprobEntry};
 use crate::structured::Constraint;
@@ -73,10 +76,115 @@ use pmetal_cache::paged_prefix::{PagedPrefixKey, PagedPrefixStore};
 use pmetal_cache::prefix_cache::{CacheWhy, PrefixCache};
 use pmetal_models::generation::{GenerationConfig, token_logprobs};
 use pmetal_runtime::compat::{Array, Exception};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc;
+
+/// Default minimum uncached shared prefix length (in tokens) required to
+/// coalesce concurrent cold prefills onto a single leader and GPU blit-clone
+/// its warm KV/GDN state into followers.
+pub const DEFAULT_COALESCE_MIN_PREFIX: usize = 512;
+
+/// Maximum live warm burst checkpoints kept in RAM beside `PrefixCache`.
+const MAX_BURST_CHECKPOINTS: usize = 8;
+
+/// Longest common prefix length between two token slices.
+#[inline]
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+/// Cumulative counters for concurrent cold-prefill coalescing and GPU
+/// blit-clone shared-prefix bursts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefixBurstStats {
+    /// Requests deferred behind a concurrently prefilling leader sharing a prefix.
+    pub coalesced_requests: u64,
+    /// Warm KV/GDN state blit-clones performed across burst followers.
+    pub blit_clones: u64,
+    /// Total redundant prefill tokens eliminated via burst coalescing + blit-clone.
+    pub deduped_prefill_tokens: u64,
+    /// Followers currently parked waiting for a leader's shared-prefix checkpoint.
+    pub active_deferred: usize,
+    /// Leader failover handoffs executed after a leader cancelled or errored mid-prefill.
+    pub leader_handoffs: u64,
+}
+
+/// Materialized live KV/GDN checkpoint captured at a shared prefix boundary
+/// under a strict `(effective_salt, adapter_id, adapter_rev)` isolation key.
+struct BurstCheckpoint {
+    effective_salt: u64,
+    adapter_id: u32,
+    adapter_rev: Option<uuid::Uuid>,
+    tokens: Vec<u32>,
+    kv: KVCache,
+    mamba: Option<MambaCache>,
+}
+
+/// A follower request parked while a concurrently prefilling leader computes
+/// their shared prefix `prompt[..wait_lcp]`.
+struct DeferredCoalescedRequest {
+    slot: SlotId,
+    leader: SlotId,
+    wait_lcp: usize,
+    prompt: Vec<u32>,
+    params: SlotParams,
+    gen_config: GenerationConfig,
+    constraint: Option<Constraint>,
+    thinking_budget: Option<crate::structured::ThinkingBudget>,
+    tx: mpsc::Sender<TokenEvent>,
+    cache_salt: u64,
+    adapter_id: u32,
+    adapter_rev: Option<uuid::Uuid>,
+    effective_salt: u64,
+    waiting: Option<tokio::sync::OwnedSemaphorePermit>,
+    start: Instant,
+    cache_why: Option<Arc<std::sync::atomic::AtomicU8>>,
+    cached_tokens: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+/// Snapshot returned by [`ContinuousPump::preempt`] so a paused request can
+/// later resume schedule-exact via [`ContinuousPump::resume_preempted`].
+pub struct PreemptedSlotRecord {
+    pub preempted: PreemptedSlot,
+    full_prompt: Vec<u32>,
+    gen_config: GenerationConfig,
+    constraint: Option<Constraint>,
+    thinking_budget: Option<crate::structured::ThinkingBudget>,
+    tx: mpsc::Sender<TokenEvent>,
+    cache_salt: u64,
+    adapter_id: u32,
+    adapter_rev: Option<uuid::Uuid>,
+    start: Instant,
+    emitted: usize,
+    first_token_ms: Option<f64>,
+    taint: ProvenanceTaint,
+    partial_emits: usize,
+    overshoot_trimmed: usize,
+    decode_replayed: usize,
+}
+
+impl PreemptedSlotRecord {
+    /// Original slot ID.
+    #[inline]
+    pub fn slot_id(&self) -> SlotId {
+        self.preempted.id
+    }
+
+    /// Number of previously generated tokens that will replay 1-by-1 as
+    /// single-token decode steps on resume (`decode_replay`).
+    #[inline]
+    pub fn decode_replay_len(&self) -> usize {
+        self.preempted.decode_replay
+    }
+
+    /// Number of generated tokens to replay into a fresh grammar matcher if constrained.
+    #[inline]
+    pub fn grammar_replay_len(&self) -> usize {
+        self.preempted.grammar_replay
+    }
+}
 
 /// Per-slot request record that the pump tracks across ticks.
 struct SlotRecord {
@@ -101,6 +209,8 @@ struct SlotRecord {
     /// cache: the slot's penalties start from it at admit time, and the
     /// prefix cache saves the KV state under it after prefill.
     prompt: Vec<u32>,
+    /// How many prompt tokens have been prefilled/restored so far (`<= prompt.len()`).
+    computed_prompt: usize,
     /// Token ids that end the request without being part of the reply.
     stop_tokens: Vec<u32>,
     /// Raw text stop sequences to scan for after each emitted token.
@@ -122,6 +232,14 @@ struct SlotRecord {
     state_seed: Option<MambaCache>,
     /// Number of prompt tokens restored from `prefix_seed`.
     prefix_hit_len: usize,
+    /// Sticky provenance taint accumulated on this slot.
+    taint: ProvenanceTaint,
+    /// Count of tokens emitted mid-tick during speculative verification.
+    partial_emits: usize,
+    /// Count of speculative overshoot tokens trimmed on this slot.
+    overshoot_trimmed: usize,
+    /// Count of tokens replayed 1-by-1 after preemption resume.
+    decode_replayed: usize,
 }
 
 /// Outcome of a single [`ContinuousPump::tick`] call.
@@ -134,12 +252,16 @@ pub enum Tick {
     Idle,
 }
 
-/// Per-pump speculative verification counters accumulated across all slots.
+/// Per-pump speculative verification and preemption-replay counters accumulated
+/// across all slots.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SpecPumpStats {
     pub drafted_tokens: u64,
     pub accepted_tokens: u64,
     pub replayed_tokens: u64,
+    pub partial_emits: u64,
+    pub overshoot_trimmed: u64,
+    pub decode_replayed_tokens: u64,
 }
 
 /// Cross-request continuous-batching pump.
@@ -165,8 +287,16 @@ pub struct ContinuousPump {
     paged_namespace: String,
     /// Optional in-flight decode batch pipelined via `ops::async_eval`.
     pending_decode: Option<PendingDecodeBatch>,
-    /// Aggregate speculative verification counters across concurrent lanes.
+    /// Aggregate speculative verification & replay counters across concurrent lanes.
     spec_stats: SpecPumpStats,
+    /// Minimum shared uncached prefix length before coalescing cold prefills.
+    coalesce_min_prefix: usize,
+    /// Deferred burst followers waiting on a leader's shared-prefix checkpoint.
+    deferred_coalesced: VecDeque<DeferredCoalescedRequest>,
+    /// Bounded LRU of live warm KV/GDN checkpoints captured during bursts.
+    burst_checkpoints: VecDeque<BurstCheckpoint>,
+    /// Cumulative shared-prefix burst coalescing and GPU blit-clone counters.
+    burst_stats: PrefixBurstStats,
 }
 
 impl ContinuousPump {
@@ -204,47 +334,233 @@ impl ContinuousPump {
             paged_namespace: String::new(),
             pending_decode: None,
             spec_stats: SpecPumpStats::default(),
+            coalesce_min_prefix: DEFAULT_COALESCE_MIN_PREFIX,
+            deferred_coalesced: VecDeque::new(),
+            burst_checkpoints: VecDeque::new(),
+            burst_stats: PrefixBurstStats::default(),
         }
     }
 
-    /// Snapshot cumulative multi-lane speculative verification counters.
+    /// Configure the minimum uncached shared-prefix length (in tokens) required
+    /// to coalesce concurrent cold prefills onto a single leader + GPU blit-clone.
+    /// Setting `0` disables cold-burst coalescing.
+    pub fn set_coalesce_min_prefix(&mut self, min_tokens: usize) {
+        self.coalesce_min_prefix = min_tokens;
+    }
+
+    /// Snapshot cumulative shared-prefix burst coalescing and GPU blit-clone counters.
+    pub fn prefix_burst_stats(&self) -> PrefixBurstStats {
+        PrefixBurstStats {
+            active_deferred: self.deferred_coalesced.len(),
+            ..self.burst_stats
+        }
+    }
+
+    /// Whether `slot` is currently parked in the cold-burst coalescing queue
+    /// awaiting its leader's shared-prefix GPU blit-clone checkpoint.
+    pub fn is_deferred(&self, slot: SlotId) -> bool {
+        self.deferred_coalesced.iter().any(|d| d.slot == slot)
+    }
+
+    /// Snapshot cumulative multi-lane speculative verification & replay counters.
     pub fn spec_stats(&self) -> SpecPumpStats {
         self.spec_stats
     }
 
+    /// Preempt an active decoding/replaying slot so its KV row is released
+    /// immediately and it can later resume schedule-exact via
+    /// [`Self::resume_preempted`].
+    pub fn preempt(&mut self, slot: SlotId) -> Option<PreemptedSlotRecord> {
+        self.flush_pending_decode();
+        let preempted = self.batcher.preempt(slot)?;
+        self.state.retire(slot);
+        let rec = self.records.remove(&slot)?;
+        Some(PreemptedSlotRecord {
+            preempted,
+            full_prompt: rec.prompt,
+            gen_config: rec.gen_config,
+            constraint: rec.constraint,
+            thinking_budget: rec.thinking_budget,
+            tx: rec.tx,
+            cache_salt: rec.cache_salt,
+            adapter_id: rec.adapter_id,
+            adapter_rev: rec.adapter_rev,
+            start: rec.start,
+            emitted: rec.emitted,
+            first_token_ms: rec.first_token_ms,
+            taint: rec.taint,
+            partial_emits: rec.partial_emits,
+            overshoot_trimmed: rec.overshoot_trimmed,
+            decode_replayed: rec.decode_replayed,
+        })
+    }
+
+    /// Resume a previously preempted slot schedule-exact (`decode_replay`):
+    /// restores any cached prompt prefix (`<= full_prompt.len()`),
+    /// prefills only the uncached prompt suffix, and replays every previously
+    /// generated token one-by-one as a strict `[1, 1]` decode forward before
+    /// continuing generation so logits never drift!
+    pub fn resume_preempted(
+        &mut self,
+        record: PreemptedSlotRecord,
+    ) -> Result<SlotId, EnqueueError> {
+        let effective_salt =
+            crate::adapters::effective_cache_salt(record.cache_salt, record.adapter_rev);
+        let (prefix_seed, state_seed, prefix_hit_len) = self.lookup_warm_prefix_seed(
+            &record.full_prompt,
+            effective_salt,
+            record.adapter_id,
+            record.adapter_rev,
+            true,
+        );
+        let prompt_suffix = record.full_prompt[prefix_hit_len..].to_vec();
+        let stop_tokens = record.preempted.params.stop_tokens.clone();
+        let stop_sequences = record.preempted.params.stop_sequences.clone();
+        let logprobs_top_n = record.preempted.params.logprobs_top_n;
+        let slot = self.batcher.enqueue_resumed(
+            record.preempted.id,
+            prompt_suffix,
+            record.preempted.generated,
+            record.preempted.params,
+            prefix_hit_len,
+            record.preempted.grammar_replay,
+        )?;
+        self.records.insert(
+            slot,
+            SlotRecord {
+                waiting: None,
+                cache_salt: record.cache_salt,
+                adapter_id: record.adapter_id,
+                adapter_rev: record.adapter_rev,
+                tx: record.tx,
+                current_token: None,
+                start: record.start,
+                emitted: record.emitted,
+                gen_config: record.gen_config,
+                prompt: record.full_prompt,
+                computed_prompt: prefix_hit_len,
+                stop_tokens,
+                text_stops: StopWindow::new(stop_sequences),
+                logprobs_top_n,
+                constraint: record.constraint,
+                thinking_budget: record.thinking_budget,
+                first_token_ms: record.first_token_ms,
+                prefix_seed,
+                state_seed,
+                prefix_hit_len,
+                taint: record.taint,
+                partial_emits: record.partial_emits,
+                overshoot_trimmed: record.overshoot_trimmed,
+                decode_replayed: record.decode_replayed,
+            },
+        );
+        Ok(slot)
+    }
+
     /// Verify multi-lane speculative draft proposals across active decoding
-    /// slots, emitting accepted + bonus tokens per lane and rolling back only
-    /// each lane's rejected KV tail.
+    /// slots with **mid-tick partial token emission** and **speculative
+    /// overshoot** boundary clamping, rolling back only each lane's
+    /// rejected/overshot KV tail.
     pub fn verify_spec_batch<F: SlotForward>(
         &mut self,
         forward: &mut F,
         proposals: &[crate::continuous_driver::SlotDraftProposal],
     ) -> Result<Vec<crate::continuous_driver::SlotSpecVerifyOutcome>, Exception> {
+        self.verify_spec_batch_with_partial_emits(forward, proposals, |_, _| {})
+    }
+
+    /// Mid-tick partial-emission variant of [`Self::verify_spec_batch`]: invokes
+    /// `on_partial_emit(slot, token)` and sends `TokenEvent::Token` immediately
+    /// as each verified token is accepted during multi-lane verification, before
+    /// the full tick completes.
+    pub fn verify_spec_batch_with_partial_emits<F: SlotForward>(
+        &mut self,
+        forward: &mut F,
+        proposals: &[crate::continuous_driver::SlotDraftProposal],
+        mut on_partial_emit: impl FnMut(SlotId, u32),
+    ) -> Result<Vec<crate::continuous_driver::SlotSpecVerifyOutcome>, Exception> {
         self.flush_pending_decode_with(forward);
-        let outcomes = crate::continuous_driver::drive_batched_spec_verify_step(
+        // Enrich each proposal with its slot's remaining budget & stop tokens
+        // if the caller left them unset so speculative overshoot is always safe.
+        let enriched: Vec<crate::continuous_driver::SlotDraftProposal> = proposals
+            .iter()
+            .map(|p| {
+                let mut prop = p.clone();
+                if prop.remaining_budget.is_none()
+                    && let Some(rem) = self.batcher.remaining_tokens(prop.slot)
+                {
+                    prop.remaining_budget = Some(rem);
+                }
+                if prop.stop_tokens.is_empty()
+                    && let Some(rec) = self.records.get(&prop.slot)
+                {
+                    prop.stop_tokens = rec.stop_tokens.clone();
+                }
+                prop
+            })
+            .collect();
+
+        // Stream each verified token directly onto its slot channel MID-tick!
+        let mut stop_seq_matched: HashMap<SlotId, Vec<(u32, bool)>> = HashMap::new();
+        let records = &mut self.records;
+        let tokenizer = &self.tokenizer;
+        let outcomes = crate::continuous_driver::drive_batched_spec_verify_step_streaming(
             forward,
             &mut self.state,
-            proposals,
+            &enriched,
+            |slot, tok| {
+                let Some(rec) = records.get_mut(&slot) else {
+                    return false;
+                };
+                rec.current_token = Some(tok);
+                if rec.first_token_ms.is_none() {
+                    rec.first_token_ms = Some(rec.start.elapsed().as_secs_f64() * 1000.0);
+                }
+                rec.emitted = rec.emitted.saturating_add(1);
+                rec.partial_emits = rec.partial_emits.saturating_add(1);
+                let _ = rec.tx.try_send(TokenEvent::Token {
+                    id: tok,
+                    logprob: None,
+                });
+                on_partial_emit(slot, tok);
+                let stop_seq = tokenizer
+                    .as_ref()
+                    .is_some_and(|t| rec.text_stops.push(t, tok).is_some());
+                stop_seq_matched
+                    .entry(slot)
+                    .or_default()
+                    .push((tok, stop_seq));
+                !stop_seq
+            },
         )?;
+
         for out in &outcomes {
             self.spec_stats.drafted_tokens += out.drafted as u64;
             self.spec_stats.accepted_tokens += out.accepted as u64;
             self.spec_stats.replayed_tokens += out.replayed as u64;
-            let mut lane_sampled = Vec::new();
-            for &tok in &out.emitted_tokens {
-                if !self.records.contains_key(&out.slot) {
-                    break;
-                }
-                let stop_seq = self.emit_token(out.slot, tok, None)?;
-                lane_sampled.push((out.slot, tok, stop_seq));
-                if stop_seq {
-                    break;
+            self.spec_stats.partial_emits += out.partial_emits as u64;
+            self.spec_stats.overshoot_trimmed += out.overshoot_trimmed as u64;
+            if let Some(rec) = self.records.get_mut(&out.slot)
+                && out.overshoot_trimmed > 0
+            {
+                rec.overshoot_trimmed = rec.overshoot_trimmed.saturating_add(out.overshoot_trimmed);
+                rec.taint.insert(ProvenanceTaint::SPECULATIVE_OVERSHOOT);
+            }
+            if let Some(emitted_pairs) = stop_seq_matched.remove(&out.slot) {
+                for (tok, stop_seq) in emitted_pairs {
+                    self.batcher.advance_decode([(out.slot, tok, stop_seq)]);
+                    if stop_seq {
+                        break;
+                    }
                 }
             }
-            if !lane_sampled.is_empty() {
-                for s in lane_sampled {
-                    self.batcher.advance_decode(vec![s]);
-                }
+            if out.stopped_by_token
+                && let Some(stop_tok) = self
+                    .records
+                    .get(&out.slot)
+                    .and_then(|r| r.stop_tokens.first().copied())
+            {
+                self.batcher.advance_decode([(out.slot, stop_tok, false)]);
             }
         }
         self.drain_retired();
@@ -280,13 +596,19 @@ impl ContinuousPump {
     }
 
     /// Attach lock-free `cache_why` / `cached_tokens` observer slots to an
-    /// already-enqueued slot and immediately record the lookup outcome.
+    /// already-enqueued (or deferred coalesced) slot and immediately record
+    /// the lookup outcome when known.
     pub fn attach_cache_observers(
         &mut self,
         slot: SlotId,
         cache_why: Option<Arc<std::sync::atomic::AtomicU8>>,
         cached_tokens: Option<Arc<std::sync::atomic::AtomicUsize>>,
     ) {
+        if let Some(def) = self.deferred_coalesced.iter_mut().find(|d| d.slot == slot) {
+            def.cache_why = cache_why;
+            def.cached_tokens = cached_tokens;
+            return;
+        }
         if let Some(rec) = self.records.get(&slot) {
             if let Some(slot_why) = cache_why {
                 let why = if rec.prefix_hit_len > 0 {
@@ -347,9 +669,13 @@ impl ContinuousPump {
         Ok(())
     }
 
-    /// Whether any active or queued slot is bound to `adapter_id`.
+    /// Whether any active, queued, or deferred coalesced slot is bound to `adapter_id`.
     pub fn has_active_adapter(&self, adapter_id: u32) -> bool {
         self.records.values().any(|r| r.adapter_id == adapter_id)
+            || self
+                .deferred_coalesced
+                .iter()
+                .any(|d| d.adapter_id == adapter_id)
     }
 
     /// Whether the decoding requests share a fused KV cache.
@@ -395,16 +721,22 @@ impl ContinuousPump {
         permit: tokio::sync::OwnedSemaphorePermit,
         submitted: Instant,
     ) {
-        let rec = self.records.get_mut(&slot).expect("slot was just enqueued");
-        rec.waiting = Some(permit);
-        rec.start = submitted;
+        if let Some(rec) = self.records.get_mut(&slot) {
+            rec.waiting = Some(permit);
+            rec.start = submitted;
+        } else if let Some(def) = self.deferred_coalesced.iter_mut().find(|d| d.slot == slot) {
+            def.waiting = Some(permit);
+            def.start = submitted;
+        }
     }
 
     /// Attach a [`ThinkingBudget`](crate::structured::ThinkingBudget)
-    /// processor to an already-enqueued slot before its first admission tick.
+    /// processor to an already-enqueued (or deferred coalesced) slot before its first admission tick.
     pub fn set_thinking_budget(&mut self, slot: SlotId, budget: crate::structured::ThinkingBudget) {
         if let Some(rec) = self.records.get_mut(&slot) {
             rec.thinking_budget = Some(budget);
+        } else if let Some(def) = self.deferred_coalesced.iter_mut().find(|d| d.slot == slot) {
+            def.thinking_budget = Some(budget);
         }
     }
 
@@ -438,41 +770,37 @@ impl ContinuousPump {
         )
     }
 
-    /// Enqueue a request bound to a specific multi-LoRA slot (`adapter_id == 0`
-    /// for base model) and revision UUID so its prefix cache entries stay
-    /// isolated without invalidating other adapters or base slots.
-    #[allow(clippy::too_many_arguments)]
-    pub fn enqueue_in_namespace_with_adapter(
+    /// Look up the longest warm KV/GDN prefix seed matching `prompt` across
+    /// (1) `paged_prefix`, (2) `prefix_cache`, and (3) live `burst_checkpoints`
+    /// strictly isolated by `(effective_salt, adapter_id, adapter_rev)`.
+    ///
+    /// When `allow_exact_full_match` is `false` (normal new generation), requires
+    /// a strict prefix `< prompt.len()` so at least 1 token remains to prefill.
+    /// When `allow_exact_full_match` is `true` (preemption resume with
+    /// `decode_replay`), an exact full-prompt match `== prompt.len()` is valid.
+    fn lookup_warm_prefix_seed(
         &mut self,
-        prompt: Vec<u32>,
-        params: SlotParams,
-        gen_config: GenerationConfig,
-        constraint: Option<Constraint>,
-        tx: mpsc::Sender<TokenEvent>,
-        cache_salt: u64,
+        prompt: &[u32],
+        effective_salt: u64,
         adapter_id: u32,
         adapter_rev: Option<uuid::Uuid>,
-    ) -> Result<SlotId, EnqueueError> {
-        let needed = Self::events_capacity(&params);
-        if tx.max_capacity() < needed {
-            return Err(EnqueueError::ChannelTooSmall {
-                capacity: tx.max_capacity(),
-                needed,
-            });
-        }
+        allow_exact_full_match: bool,
+    ) -> (Option<KVCache>, Option<MambaCache>, usize) {
         let prompt_tokens = prompt.len();
-        let stop_tokens = params.stop_tokens.clone();
-        let stop_sequences = params.stop_sequences.clone();
-        let logprobs_top_n = params.logprobs_top_n;
-        let effective_salt = crate::adapters::effective_cache_salt(cache_salt, adapter_rev);
+        let max_prefix = if allow_exact_full_match {
+            prompt_tokens
+        } else {
+            prompt_tokens.saturating_sub(1)
+        };
         let effective_paged_ns =
             crate::adapters::paged_namespace_for(&self.paged_namespace, adapter_rev);
-
         let mut prefix_seed = None;
         let mut state_seed = None;
         let mut prefix_hit_len = 0usize;
         let hybrid = self.state.has_recurrent_state();
         let expected_mamba_layers = self.state.recurrent_num_layers();
+
+        // 1) Block-paged RAM/SSD prefix store (dense full-history caches).
         if !hybrid
             && self.cache_config.is_full_dense()
             && let Some(paged_arc) = self.paged_prefix.as_ref()
@@ -483,10 +811,10 @@ impl ContinuousPump {
                 namespace: &effective_paged_ns,
                 cache_salt: salt_bytes.as_ref().map(<[u8; 8]>::as_slice),
                 media_digest: None,
-                tokens: &prompt,
+                tokens: prompt,
             };
             match guard.lookup_prefix_blocks(&key) {
-                Ok(mut res) if res.matched_tokens > 0 => {
+                Ok(mut res) if res.matched_tokens > 0 && res.matched_tokens <= max_prefix => {
                     if let Some(restored) = res.kv_cache.take() {
                         prefix_hit_len = res.matched_tokens;
                         prefix_seed = Some(restored);
@@ -510,20 +838,20 @@ impl ContinuousPump {
                 }
             }
         }
+
+        // 2) Legacy RAM/SSD PrefixCache.
         if prefix_hit_len == 0
             && let Some(prefix_cache) = self.prefix_cache.as_ref()
         {
             match prefix_cache.lock() {
                 Ok(mut guard) => match guard.find_longest_prefix_with_salt(
-                    &prompt,
+                    prompt,
                     &self.cache_config,
                     expected_mamba_layers,
                     effective_salt,
                 ) {
-                    // An entry of the other kind (with recurrent state for a
-                    // model without, or the reverse) is not this model's.
                     Ok(Some(hit)) if hit.restored_state.is_some() != hybrid => {}
-                    Ok(Some(hit)) => {
+                    Ok(Some(hit)) if hit.prefix_len <= max_prefix => {
                         prefix_hit_len = hit.prefix_len;
                         prefix_seed = Some(hit.restored_cache);
                         state_seed = hit.restored_state;
@@ -534,7 +862,7 @@ impl ContinuousPump {
                             "continuous-batch prefix cache hit"
                         );
                     }
-                    Ok(None) => {}
+                    Ok(_) => {}
                     Err(e) => {
                         tracing::warn!(
                             target: "pmetal_serve::continuous_pump",
@@ -552,6 +880,443 @@ impl ContinuousPump {
             }
         }
 
+        // 3) Live warm shared-prefix burst checkpoints (GPU blit-clone fast path).
+        let mut best_burst_idx: Option<(usize, usize)> = None;
+        for (idx, cp) in self.burst_checkpoints.iter().enumerate() {
+            if cp.effective_salt != effective_salt
+                || cp.adapter_id != adapter_id
+                || cp.adapter_rev != adapter_rev
+                || cp.mamba.is_some() != hybrid
+            {
+                continue;
+            }
+            let cp_len = cp.tokens.len();
+            if cp_len == 0 || cp_len > max_prefix || cp_len <= prefix_hit_len {
+                continue;
+            }
+            if common_prefix_len(prompt, &cp.tokens) == cp_len
+                && best_burst_idx.is_none_or(|(_, bl)| cp_len > bl)
+            {
+                best_burst_idx = Some((idx, cp_len));
+            }
+        }
+        if let Some((idx, cp_len)) = best_burst_idx {
+            let cp = &self.burst_checkpoints[idx];
+            prefix_seed = Some(cp.kv.fork());
+            state_seed = cp.mamba.clone();
+            prefix_hit_len = cp_len;
+            self.burst_stats.blit_clones = self.burst_stats.blit_clones.saturating_add(1);
+            self.burst_stats.deduped_prefill_tokens = self
+                .burst_stats
+                .deduped_prefill_tokens
+                .saturating_add(cp_len as u64);
+        }
+
+        (prefix_seed, state_seed, prefix_hit_len)
+    }
+
+    /// Record a live warm GPU KV/GDN checkpoint into `self.burst_checkpoints`
+    /// (bounded LRU, strictly isolated by `(effective_salt, adapter_id, adapter_rev)`).
+    fn store_burst_checkpoint(
+        &mut self,
+        effective_salt: u64,
+        adapter_id: u32,
+        adapter_rev: Option<uuid::Uuid>,
+        tokens: Vec<u32>,
+        kv: KVCache,
+        mamba: Option<MambaCache>,
+    ) {
+        if tokens.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.burst_checkpoints.iter().position(|cp| {
+            cp.effective_salt == effective_salt
+                && cp.adapter_id == adapter_id
+                && cp.adapter_rev == adapter_rev
+                && cp.tokens == tokens
+        }) {
+            self.burst_checkpoints.remove(pos);
+        }
+        while self.burst_checkpoints.len() >= MAX_BURST_CHECKPOINTS {
+            self.burst_checkpoints.pop_front();
+        }
+        self.burst_checkpoints.push_back(BurstCheckpoint {
+            effective_salt,
+            adapter_id,
+            adapter_rev,
+            tokens,
+            kv,
+            mamba,
+        });
+    }
+
+    /// Check if an active prefilling/pending leader under the identical
+    /// `(effective_salt, adapter_id, adapter_rev)` isolation boundary is
+    /// computing a shared prefix `>= coalesce_min_prefix` longer than
+    /// `best_cached`. Returns `Some((leader_slot, share_len))`.
+    fn find_coalesce_leader(
+        &self,
+        prompt: &[u32],
+        best_cached: usize,
+        effective_salt: u64,
+        adapter_id: u32,
+        adapter_rev: Option<uuid::Uuid>,
+    ) -> Option<(SlotId, usize)> {
+        let min_gain = self.coalesce_min_prefix;
+        if min_gain == 0 || self.batcher.config().max_slots <= 1 || prompt.len() <= min_gain {
+            return None;
+        }
+        let mut best: Option<(SlotId, usize)> = None;
+        for (&leader_id, rec) in &self.records {
+            let leader_salt =
+                crate::adapters::effective_cache_salt(rec.cache_salt, rec.adapter_rev);
+            if leader_salt != effective_salt
+                || rec.adapter_id != adapter_id
+                || rec.adapter_rev != adapter_rev
+            {
+                continue;
+            }
+            if rec.computed_prompt >= rec.prompt.len() {
+                continue;
+            }
+            let lcp = common_prefix_len(prompt, &rec.prompt);
+            // Share strictly less than follower prompt length so >= 1 suffix token remains.
+            let share = lcp.min(prompt.len().saturating_sub(1));
+            if share > rec.computed_prompt
+                && share.saturating_sub(best_cached) >= min_gain
+                && best.is_none_or(|(_, bl)| share > bl)
+            {
+                best = Some((leader_id, share));
+            }
+        }
+        best
+    }
+
+    /// Wake every deferred burst follower waiting on `(leader, wait_lcp == computed)`
+    /// by atomically blit-cloning `leader`'s live KV (and GDN/Mamba!) state ONCE
+    /// and distributing forked handles to all matching followers.
+    fn wake_coalesced_followers(&mut self, leader: SlotId, computed: usize) {
+        let has_waiters = self
+            .deferred_coalesced
+            .iter()
+            .any(|d| d.leader == leader && d.wait_lcp == computed);
+        if !has_waiters {
+            return;
+        }
+        let Some((leader_tokens, leader_salt, leader_adapter, leader_rev)) =
+            self.records.get(&leader).map(|r| {
+                let eff = crate::adapters::effective_cache_salt(r.cache_salt, r.adapter_rev);
+                (
+                    r.prompt[..computed.min(r.prompt.len())].to_vec(),
+                    eff,
+                    r.adapter_id,
+                    r.adapter_rev,
+                )
+            })
+        else {
+            return;
+        };
+
+        // Atomic GPU blit-clone of leader's live KV + optional GDN/Mamba state.
+        let (cloned_kv, cloned_mamba) = match self.state.clone_slot_state(leader) {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!(
+                    target: "pmetal_serve::continuous_pump",
+                    ?leader,
+                    computed,
+                    error = %err,
+                    "live shared-prefix blit-clone failed; admitting followers cold"
+                );
+                self.promote_orphaned_followers(leader);
+                return;
+            }
+        };
+
+        // Retain warm checkpoint for any staggered followers arriving on subsequent ticks.
+        self.store_burst_checkpoint(
+            leader_salt,
+            leader_adapter,
+            leader_rev,
+            leader_tokens.clone(),
+            cloned_kv.fork(),
+            cloned_mamba.clone(),
+        );
+
+        let mut ready = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.deferred_coalesced.len());
+        while let Some(def) = self.deferred_coalesced.pop_front() {
+            if def.leader == leader && def.wait_lcp == computed {
+                ready.push(def);
+            } else {
+                remaining.push_back(def);
+            }
+        }
+        self.deferred_coalesced = remaining;
+
+        for def in ready {
+            if def.tx.is_closed() {
+                continue;
+            }
+            let suffix = def.prompt[computed..].to_vec();
+            let stop_tokens = def.params.stop_tokens.clone();
+            let stop_sequences = def.params.stop_sequences.clone();
+            let logprobs_top_n = def.params.logprobs_top_n;
+            match self
+                .batcher
+                .enqueue_with_id_after_prefix(def.slot, suffix, def.params, computed)
+            {
+                Ok(slot) => {
+                    self.burst_stats.blit_clones = self.burst_stats.blit_clones.saturating_add(1);
+                    self.burst_stats.deduped_prefill_tokens = self
+                        .burst_stats
+                        .deduped_prefill_tokens
+                        .saturating_add(computed as u64);
+                    if let Some(ref why_slot) = def.cache_why {
+                        why_slot.store(CacheWhy::Hit.to_u8(), std::sync::atomic::Ordering::Release);
+                    }
+                    if let Some(ref tok_slot) = def.cached_tokens {
+                        tok_slot.store(computed, std::sync::atomic::Ordering::Release);
+                    }
+                    self.records.insert(
+                        slot,
+                        SlotRecord {
+                            waiting: def.waiting,
+                            cache_salt: def.cache_salt,
+                            adapter_id: def.adapter_id,
+                            adapter_rev: def.adapter_rev,
+                            tx: def.tx,
+                            current_token: None,
+                            start: def.start,
+                            emitted: 0,
+                            gen_config: def.gen_config,
+                            prompt: def.prompt,
+                            computed_prompt: computed,
+                            stop_tokens,
+                            text_stops: StopWindow::new(stop_sequences),
+                            logprobs_top_n,
+                            constraint: def.constraint,
+                            thinking_budget: def.thinking_budget,
+                            first_token_ms: None,
+                            prefix_seed: Some(cloned_kv.fork()),
+                            state_seed: cloned_mamba.clone(),
+                            prefix_hit_len: computed,
+                            taint: ProvenanceTaint::NON_DETERMINISTIC_BATCH,
+                            partial_emits: 0,
+                            overshoot_trimmed: 0,
+                            decode_replayed: 0,
+                        },
+                    );
+                }
+                Err(err) => {
+                    let _ = def.tx.try_send(TokenEvent::Error(err.to_string()));
+                }
+            }
+        }
+    }
+
+    /// Failover handler when a leader cancels or fails before reaching a
+    /// follower's `wait_lcp`: elects the first live follower as the new leader
+    /// and re-coalesces compatible siblings behind it so no follower deadlocks.
+    fn promote_orphaned_followers(&mut self, lost_leader: SlotId) {
+        let mut orphans = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.deferred_coalesced.len());
+        while let Some(def) = self.deferred_coalesced.pop_front() {
+            if def.leader == lost_leader {
+                if !def.tx.is_closed() {
+                    orphans.push(def);
+                }
+            } else {
+                kept.push_back(def);
+            }
+        }
+        self.deferred_coalesced = kept;
+        if orphans.is_empty() {
+            return;
+        }
+
+        let mut iter = orphans.into_iter();
+        let Some(first) = iter.next() else {
+            return;
+        };
+        let new_leader_id = first.slot;
+        let new_leader_prompt = first.prompt.clone();
+        let new_leader_salt = first.effective_salt;
+        let new_leader_adapter = first.adapter_id;
+        let new_leader_rev = first.adapter_rev;
+        self.admit_deferred_cold(first);
+        self.burst_stats.leader_handoffs = self.burst_stats.leader_handoffs.saturating_add(1);
+
+        // Re-coalesce remaining orphans behind `new_leader_id` if eligible, else admit cold.
+        for mut sib in iter {
+            let lcp = common_prefix_len(&sib.prompt, &new_leader_prompt);
+            let share = lcp.min(sib.prompt.len().saturating_sub(1));
+            let same_scope = sib.effective_salt == new_leader_salt
+                && sib.adapter_id == new_leader_adapter
+                && sib.adapter_rev == new_leader_rev;
+            if same_scope
+                && self.coalesce_min_prefix > 0
+                && share >= self.coalesce_min_prefix
+                && share < new_leader_prompt.len()
+            {
+                let _ = self.batcher.add_coalesce_checkpoint(new_leader_id, share);
+                sib.leader = new_leader_id;
+                sib.wait_lcp = share;
+                self.deferred_coalesced.push_back(sib);
+            } else {
+                self.admit_deferred_cold(sib);
+            }
+        }
+    }
+
+    fn admit_deferred_cold(&mut self, def: DeferredCoalescedRequest) {
+        let (prefix_seed, state_seed, prefix_hit_len) = self.lookup_warm_prefix_seed(
+            &def.prompt,
+            def.effective_salt,
+            def.adapter_id,
+            def.adapter_rev,
+            false,
+        );
+        let suffix = def.prompt[prefix_hit_len..].to_vec();
+        let stop_tokens = def.params.stop_tokens.clone();
+        let stop_sequences = def.params.stop_sequences.clone();
+        let logprobs_top_n = def.params.logprobs_top_n;
+        match self.batcher.enqueue_with_id_after_prefix(
+            def.slot,
+            suffix,
+            def.params,
+            prefix_hit_len,
+        ) {
+            Ok(slot) => {
+                if let Some(ref why_slot) = def.cache_why {
+                    let why = if prefix_hit_len > 0 {
+                        CacheWhy::Hit
+                    } else {
+                        CacheWhy::NoPrefix
+                    };
+                    why_slot.store(why.to_u8(), std::sync::atomic::Ordering::Release);
+                }
+                if let Some(ref tok_slot) = def.cached_tokens {
+                    tok_slot.store(prefix_hit_len, std::sync::atomic::Ordering::Release);
+                }
+                self.records.insert(
+                    slot,
+                    SlotRecord {
+                        waiting: def.waiting,
+                        cache_salt: def.cache_salt,
+                        adapter_id: def.adapter_id,
+                        adapter_rev: def.adapter_rev,
+                        tx: def.tx,
+                        current_token: None,
+                        start: def.start,
+                        emitted: 0,
+                        gen_config: def.gen_config,
+                        prompt: def.prompt,
+                        computed_prompt: prefix_hit_len,
+                        stop_tokens,
+                        text_stops: StopWindow::new(stop_sequences),
+                        logprobs_top_n,
+                        constraint: def.constraint,
+                        thinking_budget: def.thinking_budget,
+                        first_token_ms: None,
+                        prefix_seed,
+                        state_seed,
+                        prefix_hit_len,
+                        taint: ProvenanceTaint::NON_DETERMINISTIC_BATCH,
+                        partial_emits: 0,
+                        overshoot_trimmed: 0,
+                        decode_replayed: 0,
+                    },
+                );
+            }
+            Err(err) => {
+                let _ = def.tx.try_send(TokenEvent::Error(err.to_string()));
+            }
+        }
+    }
+
+    /// Enqueue a request bound to a specific multi-LoRA slot (`adapter_id == 0`
+    /// for base model) and revision UUID so its prefix cache entries stay
+    /// isolated without invalidating other adapters or base slots.
+    ///
+    /// Automatically coalesces concurrent cold prefills sharing a common prefix
+    /// (`>= coalesce_min_prefix`) under the exact same `(cache_salt, adapter)`
+    /// isolation key and GPU-blit-clones warm KV/GDN state into followers once
+    /// the leader crosses the shared boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_in_namespace_with_adapter(
+        &mut self,
+        prompt: Vec<u32>,
+        params: SlotParams,
+        gen_config: GenerationConfig,
+        constraint: Option<Constraint>,
+        tx: mpsc::Sender<TokenEvent>,
+        cache_salt: u64,
+        adapter_id: u32,
+        adapter_rev: Option<uuid::Uuid>,
+    ) -> Result<SlotId, EnqueueError> {
+        let needed = Self::events_capacity(&params);
+        if tx.max_capacity() < needed {
+            return Err(EnqueueError::ChannelTooSmall {
+                capacity: tx.max_capacity(),
+                needed,
+            });
+        }
+        if prompt.is_empty() {
+            return Err(EnqueueError::EmptyPrompt);
+        }
+        if self.batcher.pending_depth() + self.deferred_coalesced.len()
+            >= self.batcher.config().max_queue_depth
+        {
+            return Err(EnqueueError::Saturated);
+        }
+
+        let stop_tokens = params.stop_tokens.clone();
+        let stop_sequences = params.stop_sequences.clone();
+        let logprobs_top_n = params.logprobs_top_n;
+        let effective_salt = crate::adapters::effective_cache_salt(cache_salt, adapter_rev);
+
+        let (prefix_seed, state_seed, prefix_hit_len) =
+            self.lookup_warm_prefix_seed(&prompt, effective_salt, adapter_id, adapter_rev, false);
+
+        // Concurrent cold-prefill coalescing: if a leader is already prefilling
+        // a shared prefix >= coalesce_min_prefix longer than anything cached,
+        // park this follower until the leader reaches `share` and blit-clones
+        // its live KV/GDN state into every waiting follower.
+        if let Some((leader_id, share)) = self.find_coalesce_leader(
+            &prompt,
+            prefix_hit_len,
+            effective_salt,
+            adapter_id,
+            adapter_rev,
+        ) {
+            // Pin `share` on the leader (if strictly inside leader's prompt).
+            let _ = self.batcher.add_coalesce_checkpoint(leader_id, share);
+            let slot = self.batcher.reserve_slot_id();
+            self.deferred_coalesced.push_back(DeferredCoalescedRequest {
+                slot,
+                leader: leader_id,
+                wait_lcp: share,
+                prompt,
+                params,
+                gen_config,
+                constraint,
+                thinking_budget: None,
+                tx,
+                cache_salt,
+                adapter_id,
+                adapter_rev,
+                effective_salt,
+                waiting: None,
+                start: Instant::now(),
+                cache_why: None,
+                cached_tokens: None,
+            });
+            self.burst_stats.coalesced_requests =
+                self.burst_stats.coalesced_requests.saturating_add(1);
+            return Ok(slot);
+        }
+
         // The scheduler consumes the original prompt or, on a prefix hit,
         // only its uncached suffix; the record keeps all of it, so the
         // repetition penalty covers the restored part too.
@@ -560,6 +1325,10 @@ impl ContinuousPump {
             params,
             prefix_hit_len,
         )?;
+        let mut taint = ProvenanceTaint::NON_DETERMINISTIC_BATCH;
+        if !self.cache_config.is_full_dense() {
+            taint.insert(ProvenanceTaint::QUANTIZED_DEMOTION);
+        }
         self.records.insert(
             slot,
             SlotRecord {
@@ -573,6 +1342,7 @@ impl ContinuousPump {
                 emitted: 0,
                 gen_config,
                 prompt,
+                computed_prompt: prefix_hit_len,
                 stop_tokens,
                 text_stops: StopWindow::new(stop_sequences),
                 logprobs_top_n,
@@ -582,21 +1352,30 @@ impl ContinuousPump {
                 prefix_seed,
                 state_seed,
                 prefix_hit_len,
+                taint,
+                partial_emits: 0,
+                overshoot_trimmed: 0,
+                decode_replayed: 0,
             },
         );
         Ok(slot)
     }
 
-    /// Cancel a request. A pending one leaves the queue; one that is
-    /// prefilling or decoding is retired at once, its batch row and KV cache
-    /// freed before this returns.
+    /// Cancel a request. A pending or deferred coalesced one leaves its queue;
+    /// one that is prefilling or decoding is retired at once, its batch row and
+    /// KV cache freed, and any coalesced followers waiting on it are promoted.
     pub fn cancel(&mut self, slot: SlotId) -> bool {
+        if let Some(pos) = self.deferred_coalesced.iter().position(|d| d.slot == slot) {
+            self.deferred_coalesced.remove(pos);
+            return true;
+        }
         let cancelled = self.batcher.cancel(slot);
         if cancelled {
             // Drop the record so no further event is sent to the receiver,
             // which the caller has abandoned.
             self.records.remove(&slot);
             self.drain_retired();
+            self.promote_orphaned_followers(slot);
         }
         cancelled
     }
@@ -607,6 +1386,7 @@ impl ContinuousPump {
     /// request still waiting in the queue or prefilling is not for a long
     /// time.
     fn reap_disconnected(&mut self) {
+        self.deferred_coalesced.retain(|d| !d.tx.is_closed());
         let hung_up: Vec<SlotId> = self
             .records
             .iter()
@@ -636,14 +1416,14 @@ impl ContinuousPump {
         }
     }
 
-    /// Number of currently-active slots (Prefilling + Decoding).
+    /// Number of currently-active slots (Prefilling, Replaying, or Decoding).
     pub fn active_slots(&self) -> usize {
         self.batcher.active_slots()
     }
 
-    /// Depth of the pending queue.
+    /// Depth of the pending queue (including deferred coalesced burst followers).
     pub fn pending_depth(&self) -> usize {
-        self.batcher.pending_depth()
+        self.batcher.pending_depth() + self.deferred_coalesced.len()
     }
 
     /// Cache-config used for all slots.
@@ -652,16 +1432,8 @@ impl ContinuousPump {
     }
 
     /// Execute one scheduler iteration against `forward`: one decode step
-    /// for every decoding slot, then one chunk of the prompt that is
-    /// prefilling.
-    ///
-    /// Returns `Tick::Idle` if the scheduler has nothing to do (caller
-    /// should park until the next enqueue), else `Tick::Ran`.
-    ///
-    /// A step that fails (the forward returns an error, or an MLX op inside
-    /// it threw) fails the requests it was for: each gets one
-    /// `TokenEvent::Error` and its slot is freed. Retrying would fail the
-    /// same way on every tick and leave those clients waiting for good.
+    /// for every decoding slot, one schedule-exact `decode_replay` step for any
+    /// resumed slot, then one chunk of the prompt that is prefilling.
     pub fn tick<F: SlotForward>(&mut self, forward: &mut F) -> Result<Tick, Exception> {
         self.flush_pending_decode_with(forward);
         self.reap_disconnected();
@@ -671,6 +1443,13 @@ impl ContinuousPump {
         if !step.decode.is_empty() {
             let slots = step.decode;
             self.run_decode_isolated(forward, &slots);
+        }
+        if !step.decode_replay.is_empty() {
+            let replays = step.decode_replay;
+            let replay_slots: Vec<SlotId> = replays.iter().map(|&(s, _)| s).collect();
+            self.guarded(&replay_slots, |pump| {
+                pump.run_decode_replay(forward, &replays)
+            });
         }
         if let Some(chunk) = step.prefill {
             if let Some(rec) = self.records.get_mut(&chunk.slot)
@@ -684,10 +1463,6 @@ impl ContinuousPump {
     }
 
     /// 1-step async GPU-CPU pipelined tick used by the engine model thread.
-    ///
-    /// Launches the current decode step with `ops::async_eval` so the GPU runs
-    /// decode while the CPU drains any prefill bookkeeping, checks disconnects,
-    /// and delivers the previous decode batch's tokens/stop-sequence checks.
     pub fn tick_pipelined<F: SlotForward>(&mut self, forward: &mut F) -> Result<Tick, Exception> {
         let prev = self.pending_decode.take();
         if let Some(pending) = prev {
@@ -699,9 +1474,6 @@ impl ContinuousPump {
         };
         if !step.decode.is_empty() {
             let slots = step.decode;
-            // Submit decode asynchronously onto the GPU stream. If a multi-slot
-            // batch fails to launch, isolate the offending slot without killing
-            // healthy siblings.
             match self.launch_decode_async(forward, &slots) {
                 Ok(Some(pending)) => {
                     self.pending_decode = Some(pending);
@@ -723,10 +1495,14 @@ impl ContinuousPump {
                 }
             }
         }
+        if !step.decode_replay.is_empty() {
+            let replays = step.decode_replay;
+            let replay_slots: Vec<SlotId> = replays.iter().map(|&(s, _)| s).collect();
+            self.guarded(&replay_slots, |pump| {
+                pump.run_decode_replay(forward, &replays)
+            });
+        }
         if let Some(chunk) = step.prefill {
-            // Prefill runs on a different slot's cache; flush any in-flight
-            // decode batch before returning if it is not yet completed so
-            // single-slot admission stays coherent.
             if let Some(rec) = self.records.get_mut(&chunk.slot)
                 && rec.waiting.take().is_some()
             {
@@ -735,6 +1511,58 @@ impl ContinuousPump {
             self.guarded(&[chunk.slot], |pump| pump.run_prefill(forward, chunk));
         }
         Ok(Tick::Ran)
+    }
+
+    /// Execute one schedule-exact 1-token `decode_replay` step for each resumed
+    /// slot in `replays`, advancing the slot into `Decoding` once its replay
+    /// queue finishes.
+    fn run_decode_replay<F: SlotForward>(
+        &mut self,
+        forward: &mut F,
+        replays: &[(SlotId, u32)],
+    ) -> Result<(), Exception> {
+        let mut to_forward = Vec::new();
+        let mut to_handoff = Vec::new();
+        for &(slot, tok) in replays {
+            self.admit_if_needed(slot)?;
+            // Tokens g_0..g_{k-2} must run 1-by-1 through the model to rebuild
+            // the exact KV/recurrent cache state that existed before preemption.
+            // The final generated token g_{k-1} (remaining == 1) was already
+            // emitted and waiting as `current_token` (NOT yet in KV); commit it
+            // to the sampler/grammar without a duplicate forward and hand it
+            // directly into `SlotState::Decoding`.
+            if self.batcher.decode_replay_remaining(slot) > 1 {
+                to_forward.push((slot, tok));
+            } else {
+                to_handoff.push((slot, tok));
+            }
+        }
+        let mut completed = if to_forward.is_empty() {
+            Vec::new()
+        } else {
+            drive_decode_replay_step(forward, &mut self.state, &to_forward)?
+        };
+        for (slot, tok) in to_handoff {
+            self.state.commit_replay_token(slot, tok)?;
+            completed.push((slot, tok));
+        }
+        for &(slot, tok) in &completed {
+            if let Some(rec) = self.records.get_mut(&slot) {
+                rec.current_token = Some(tok);
+                rec.decode_replayed = rec.decode_replayed.saturating_add(1);
+            }
+            self.spec_stats.decode_replayed_tokens =
+                self.spec_stats.decode_replayed_tokens.saturating_add(1);
+        }
+        self.batcher
+            .advance_decode_replay(completed.iter().copied());
+        for &(slot, _) in &completed {
+            if self.batcher.state(slot) == Some(SlotState::Decoding) {
+                self.state.promote(slot)?;
+            }
+        }
+        self.drain_retired();
+        Ok(())
     }
 
     /// Block until any in-flight pipelined decode batch completes and deliver
@@ -904,10 +1732,15 @@ impl ContinuousPump {
             self.batcher.cancel(slot);
         }
         self.drain_retired();
+        for &slot in slots {
+            self.promote_orphaned_followers(slot);
+        }
     }
 
-    /// One chunk of `chunk.slot`'s prompt. On the final chunk, samples the
-    /// request's first token.
+    /// One chunk of `chunk.slot`'s prompt. Wakes any coalesced shared-prefix
+    /// burst followers via live GPU KV/GDN blit-clone as soon as their pinned
+    /// checkpoint is crossed, and on the final chunk samples the first token
+    /// (unless the slot is resuming via `decode_replay`).
     fn run_prefill<F: SlotForward>(
         &mut self,
         forward: &mut F,
@@ -925,25 +1758,50 @@ impl ContinuousPump {
         let chunk_len = chunk.len();
         let maybe_last = drive_prefill_step(forward, &mut self.state, slot, &chunk, final_chunk)?;
         self.batcher.advance_prefill(slot, chunk_len, final_chunk);
+        let computed = if let Some(rec) = self.records.get_mut(&slot) {
+            rec.computed_prompt = rec.computed_prompt.saturating_add(chunk_len);
+            rec.computed_prompt
+        } else {
+            chunk_len
+        };
 
-        // If we just prefilled the final chunk, sample the first decode
-        // token immediately. This avoids a "dead" tick between
-        // prefill-complete and the first decode step.
-        // Non-final chunks keep the Metal buffer pool warm instead of
-        // calling `clear_cache()` per chunk (which thrashes allocations).
+        // Wake any deferred followers waiting on this exact shared-prefix boundary
+        // BEFORE `promote(slot)` moves and resets the slot's prefill KV cache.
+        self.wake_coalesced_followers(slot, computed);
+
+        // If we just prefilled the final chunk of a fresh request (not resuming
+        // via `SlotState::Replaying`), save prefix/burst checkpoint and sample
+        // the first decode token immediately.
         if let Some(last_logits) = maybe_last {
             self.save_prefix_if_possible(slot);
-            let top_n = self
-                .records
-                .get(&slot)
-                .ok_or_else(|| Exception::custom(format!("no record for {slot:?}")))?
-                .logprobs_top_n;
-            let token = self.state.sample(slot, &last_logits)?.item::<u32>();
-            let logprob = Self::compute_logprob_entry(&last_logits, token, top_n);
-            self.record_first_token(slot, token, logprob)?;
-            // A request that goes on decoding joins the others' batch.
+            if self.coalesce_min_prefix > 0
+                && computed >= self.coalesce_min_prefix
+                && let Some((eff_salt, adapter_id, adapter_rev, tokens)) =
+                    self.records.get(&slot).map(|r| {
+                        (
+                            crate::adapters::effective_cache_salt(r.cache_salt, r.adapter_rev),
+                            r.adapter_id,
+                            r.adapter_rev,
+                            r.prompt.clone(),
+                        )
+                    })
+                && let Ok((kv, mamba)) = self.state.clone_slot_state(slot)
+            {
+                self.store_burst_checkpoint(eff_salt, adapter_id, adapter_rev, tokens, kv, mamba);
+            }
             if self.batcher.state(slot) == Some(SlotState::Decoding) {
-                self.state.promote(slot)?;
+                let top_n = self
+                    .records
+                    .get(&slot)
+                    .ok_or_else(|| Exception::custom(format!("no record for {slot:?}")))?
+                    .logprobs_top_n;
+                let token = self.state.sample(slot, &last_logits)?.item::<u32>();
+                let logprob = Self::compute_logprob_entry(&last_logits, token, top_n);
+                self.record_first_token(slot, token, logprob)?;
+                // A request that goes on decoding joins the others' batch.
+                if self.batcher.state(slot) == Some(SlotState::Decoding) {
+                    self.state.promote(slot)?;
+                }
             }
         }
         self.drain_retired();
@@ -1204,6 +2062,20 @@ impl ContinuousPump {
                     let elapsed = rec.start.elapsed();
                     let total_ms = elapsed.as_secs_f64() * 1000.0;
                     let visible = rec.emitted;
+                    let sampling_mode = SamplingModeClass::classify(
+                        rec.gen_config.temperature,
+                        rec.gen_config.seed.is_some(),
+                        rec.constraint.is_some(),
+                    );
+                    let mut cert = ExactnessCertificate::certify(
+                        ServingEngineKind::MlxContinuous,
+                        sampling_mode,
+                        rec.taint,
+                        None,
+                    );
+                    cert.partial_emits = rec.partial_emits;
+                    cert.decode_replayed_tokens = rec.decode_replayed;
+                    cert.speculative_overshoot_tokens = rec.overshoot_trimmed;
                     let metrics = crate::engine::RequestMetrics {
                         first_token_latency_ms: rec.first_token_ms.unwrap_or(0.0),
                         total_latency_ms: total_ms,
@@ -1216,6 +2088,7 @@ impl ContinuousPump {
                         cached_prompt_tokens: rec.prefix_hit_len,
                         completion_tokens: visible,
                         speculative: None,
+                        exactness: cert,
                     };
                     let _ = rec.tx.try_send(TokenEvent::Done {
                         finish_reason: finish_reason.to_string(),
@@ -2411,5 +3284,597 @@ mod tests {
         let mut pump = ContinuousPump::new(BatcherConfig::default(), sliding, None);
         assert!(pump.enable_fused_decode().is_err());
         assert!(!pump.decodes_fused());
+    }
+
+    /// Stateful forward stub whose predicted next token depends on the exact
+    /// token history accumulated in `cache` (recording every forwarded token
+    /// count so we can prove prefill deduplication AND identical outputs!).
+    struct PrefixAwareStub {
+        vocab: i32,
+        total_prefill_tokens_forwarded: usize,
+        forward_lengths: Vec<usize>,
+    }
+
+    impl SlotForward for PrefixAwareStub {
+        fn forward(
+            &mut self,
+            tokens: &[u32],
+            cache: &mut KVCache,
+            _recurrent: Option<&mut MambaCache>,
+        ) -> Result<Array, Exception> {
+            let (h, d) = {
+                let c = cache.config();
+                (c.num_kv_heads as i32, c.head_dim as i32)
+            };
+            self.forward_lengths.push(tokens.len());
+            if tokens.len() > 1 || cache.seq_len() == 0 {
+                self.total_prefill_tokens_forwarded += tokens.len();
+            }
+            let s = tokens.len() as i32;
+            let k = Array::zeros_f32(&[1, h, s, d]);
+            let v = Array::zeros_f32(&[1, h, s, d]);
+            cache.update_and_fetch(0, &k, &v)?;
+            cache.update_and_fetch(1, &k, &v)?;
+
+            // Deterministic next token based on cache depth + last token.
+            let last_tok = *tokens.last().unwrap_or(&1);
+            let depth = cache.seq_len() as u32;
+            let next =
+                ((last_tok.wrapping_mul(7).wrapping_add(depth * 3)) % (self.vocab as u32 - 2)) + 1;
+            let mut data = vec![0.0f32; (s * self.vocab) as usize];
+            let last = ((s - 1) * self.vocab) as usize;
+            data[last + next as usize] = 12.0;
+            Ok(Array::from_f32_slice(&data, &[1, s, self.vocab]))
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_prefix_burst_coalesces_and_blit_clones_with_identical_outputs() {
+        let prefix_len = 64usize;
+        let shared_prefix: Vec<u32> = (1..=prefix_len as u32).collect();
+        let n_reqs = 8usize;
+        let prompts: Vec<Vec<u32>> = (0..n_reqs)
+            .map(|i| {
+                let mut p = shared_prefix.clone();
+                p.extend([100 + i as u32, 120 + i as u32, 140 + i as u32]);
+                p
+            })
+            .collect();
+
+        // 1) Baseline: cold run with coalescing disabled.
+        let mut baseline_pump = ContinuousPump::new(
+            BatcherConfig {
+                max_slots: n_reqs,
+                ..BatcherConfig::default()
+            },
+            KVCacheConfig::new(2, 256, 4, 64),
+            None,
+        );
+        baseline_pump.set_coalesce_min_prefix(0);
+        let mut baseline_stub = PrefixAwareStub {
+            vocab: 256,
+            total_prefill_tokens_forwarded: 0,
+            forward_lengths: Vec::new(),
+        };
+        let mut baseline_rxs = Vec::new();
+        for p in &prompts {
+            let (_s, rx) = baseline_pump
+                .enqueue(
+                    p.clone(),
+                    SlotParams {
+                        max_new_tokens: 4,
+                        stop_tokens: vec![],
+                        stop_sequences: vec![],
+                        prefill_step_size: 32,
+                        logprobs_top_n: None,
+                    },
+                    GenerationConfig::greedy(4),
+                    16,
+                )
+                .unwrap();
+            baseline_rxs.push(rx);
+        }
+        while baseline_pump.tick(&mut baseline_stub).unwrap() == Tick::Ran {}
+        let baseline_tokens: Vec<Vec<u32>> = baseline_rxs
+            .iter_mut()
+            .map(|rx| {
+                drain(rx)
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        TokenEvent::Token { id, .. } => Some(id),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+
+        // 2) Coalesced GPU blit-clone shared-prefix burst.
+        let mut burst_pump = ContinuousPump::new(
+            BatcherConfig {
+                max_slots: n_reqs,
+                ..BatcherConfig::default()
+            },
+            KVCacheConfig::new(2, 256, 4, 64),
+            None,
+        );
+        burst_pump.set_coalesce_min_prefix(32);
+        let mut burst_stub = PrefixAwareStub {
+            vocab: 256,
+            total_prefill_tokens_forwarded: 0,
+            forward_lengths: Vec::new(),
+        };
+        let mut burst_rxs = Vec::new();
+        for p in &prompts {
+            let (_s, rx) = burst_pump
+                .enqueue(
+                    p.clone(),
+                    SlotParams {
+                        max_new_tokens: 4,
+                        stop_tokens: vec![],
+                        stop_sequences: vec![],
+                        prefill_step_size: 32,
+                        logprobs_top_n: None,
+                    },
+                    GenerationConfig::greedy(4),
+                    16,
+                )
+                .unwrap();
+            burst_rxs.push(rx);
+        }
+        // Requests 1..8 should have coalesced behind leader 0!
+        assert_eq!(
+            burst_pump.prefix_burst_stats().coalesced_requests,
+            (n_reqs - 1) as u64
+        );
+
+        while burst_pump.tick(&mut burst_stub).unwrap() == Tick::Ran {}
+        let burst_tokens: Vec<Vec<u32>> = burst_rxs
+            .iter_mut()
+            .map(|rx| {
+                drain(rx)
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        TokenEvent::Token { id, .. } => Some(id),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+
+        // Bit-identical outputs across every single request in the burst!
+        assert_eq!(burst_tokens, baseline_tokens);
+        // Shared 64-token prefix was prefilled ONCE instead of 8 times!
+        let stats = burst_pump.prefix_burst_stats();
+        assert_eq!(stats.blit_clones, (n_reqs - 1) as u64);
+        assert_eq!(
+            stats.deduped_prefill_tokens,
+            ((n_reqs - 1) * prefix_len) as u64
+        );
+        // Baseline forwarded 8 * 67 = 536 prefill tokens; burst forwarded 67 + 7 * 3 = 88 tokens (>6× reduction!).
+        assert!(
+            burst_stub.total_prefill_tokens_forwarded * 5
+                < baseline_stub.total_prefill_tokens_forwarded,
+            "expected dramatic prefill deduplication: burst={} vs baseline={}",
+            burst_stub.total_prefill_tokens_forwarded,
+            baseline_stub.total_prefill_tokens_forwarded
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_prefix_burst_enforces_tenant_salt_and_adapter_isolation() {
+        let shared: Vec<u32> = (1..=48).collect();
+        let mut p1 = shared.clone();
+        p1.push(200);
+        let mut p2 = shared.clone();
+        p2.push(201);
+
+        let mut pump = ContinuousPump::new(
+            BatcherConfig {
+                max_slots: 4,
+                ..BatcherConfig::default()
+            },
+            KVCacheConfig::new(2, 128, 4, 64),
+            None,
+        );
+        pump.set_coalesce_min_prefix(16);
+        let (tx1, _rx1) = mpsc::channel(16);
+        let (tx2, _rx2) = mpsc::channel(16);
+        let (tx3, _rx3) = mpsc::channel(16);
+
+        let _s1 = pump
+            .enqueue_in_namespace_with_adapter(
+                p1,
+                params(2, vec![]),
+                GenerationConfig::greedy(2),
+                None,
+                tx1,
+                0xAAAA,
+                1,
+                None,
+            )
+            .unwrap();
+        // Different cache_salt -> MUST NOT coalesce!
+        let s2 = pump
+            .enqueue_in_namespace_with_adapter(
+                p2.clone(),
+                params(2, vec![]),
+                GenerationConfig::greedy(2),
+                None,
+                tx2,
+                0xBBBB,
+                1,
+                None,
+            )
+            .unwrap();
+        // Different adapter_id -> MUST NOT coalesce!
+        let s3 = pump
+            .enqueue_in_namespace_with_adapter(
+                p2,
+                params(2, vec![]),
+                GenerationConfig::greedy(2),
+                None,
+                tx3,
+                0xAAAA,
+                2,
+                None,
+            )
+            .unwrap();
+        assert!(!pump.is_deferred(s2));
+        assert!(!pump.is_deferred(s3));
+        assert_eq!(pump.prefix_burst_stats().coalesced_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn shared_prefix_burst_leader_cancel_promotes_follower_without_deadlock() {
+        let shared: Vec<u32> = (1..=40).collect();
+        let mut p1 = shared.clone();
+        p1.push(101);
+        let mut p2 = shared.clone();
+        p2.push(102);
+        let mut p3 = shared.clone();
+        p3.push(103);
+
+        let mut pump = ContinuousPump::new(
+            BatcherConfig {
+                max_slots: 4,
+                ..BatcherConfig::default()
+            },
+            KVCacheConfig::new(2, 128, 4, 64),
+            None,
+        );
+        pump.set_coalesce_min_prefix(16);
+        let (s1, _rx1) = pump
+            .enqueue(p1, params(2, vec![]), GenerationConfig::greedy(2), 16)
+            .unwrap();
+        let (s2, mut rx2) = pump
+            .enqueue(p2, params(2, vec![]), GenerationConfig::greedy(2), 16)
+            .unwrap();
+        let (s3, mut rx3) = pump
+            .enqueue(p3, params(2, vec![]), GenerationConfig::greedy(2), 16)
+            .unwrap();
+        assert!(pump.is_deferred(s2));
+        assert!(pump.is_deferred(s3));
+
+        // Cancel leader before it starts prefilling: s2 takes over as leader, s3 stays coalesced behind s2!
+        assert!(pump.cancel(s1));
+        assert_eq!(pump.prefix_burst_stats().leader_handoffs, 1);
+        assert!(!pump.is_deferred(s2));
+        assert!(pump.is_deferred(s3));
+
+        let mut stub = PrefixAwareStub {
+            vocab: 256,
+            total_prefill_tokens_forwarded: 0,
+            forward_lengths: Vec::new(),
+        };
+        while pump.tick(&mut stub).unwrap() == Tick::Ran {}
+        assert!(matches!(
+            drain(&mut rx2).last(),
+            Some(TokenEvent::Done { .. })
+        ));
+        assert!(matches!(
+            drain(&mut rx3).last(),
+            Some(TokenEvent::Done { .. })
+        ));
+        assert_eq!(pump.prefix_burst_stats().blit_clones, 1);
+    }
+
+    #[tokio::test]
+    async fn schedule_exact_preemption_resume_replays_one_token_per_step_identically() {
+        let prompt = vec![3u32, 5, 7, 9];
+        // 1) Uninterrupted reference generation of 6 tokens.
+        let mut ref_pump = ContinuousPump::new(BatcherConfig::default(), cache_cfg(), None);
+        let mut ref_stub = PrefixAwareStub {
+            vocab: 64,
+            total_prefill_tokens_forwarded: 0,
+            forward_lengths: Vec::new(),
+        };
+        let (_s, mut ref_rx) = ref_pump
+            .enqueue(
+                prompt.clone(),
+                params(6, vec![]),
+                GenerationConfig::greedy(6),
+                16,
+            )
+            .unwrap();
+        while ref_pump.tick(&mut ref_stub).unwrap() == Tick::Ran {}
+        let expected: Vec<u32> = drain(&mut ref_rx)
+            .into_iter()
+            .filter_map(|e| match e {
+                TokenEvent::Token { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(expected.len(), 6);
+
+        // 2) Preempt after 2 generated tokens, then resume via decode_replay!
+        let mut pump = ContinuousPump::new(BatcherConfig::default(), cache_cfg(), None);
+        let mut stub = PrefixAwareStub {
+            vocab: 64,
+            total_prefill_tokens_forwarded: 0,
+            forward_lengths: Vec::new(),
+        };
+        let (slot, mut rx) = pump
+            .enqueue(prompt, params(6, vec![]), GenerationConfig::greedy(6), 16)
+            .unwrap();
+        // Tick 1: prefill prompt + emit token 1.
+        pump.tick(&mut stub).unwrap();
+        // Tick 2: decode token 2.
+        pump.tick(&mut stub).unwrap();
+
+        let preempted = pump
+            .preempt(slot)
+            .expect("active decoding slot preempts cleanly");
+        assert_eq!(preempted.decode_replay_len(), 2);
+        assert_eq!(pump.active_slots(), 0);
+
+        stub.forward_lengths.clear();
+        let _resumed = pump.resume_preempted(preempted).unwrap();
+        while pump.tick(&mut stub).unwrap() == Tick::Ran {}
+
+        // First forward after resume prefills the 4-token prompt ONLY (never the 2 generated tokens!).
+        // Subsequent forwards are strict 1-token steps (2 decode_replay + 4 remaining decode).
+        assert_eq!(stub.forward_lengths[0], 4);
+        assert!(
+            stub.forward_lengths[1..].iter().all(|&len| len == 1),
+            "all decode_replay and continuation steps must be single-token forwards: {:?}",
+            stub.forward_lengths
+        );
+        assert_eq!(pump.spec_stats().decode_replayed_tokens, 2);
+
+        let events = drain(&mut rx);
+        let got: Vec<u32> = events
+            .iter()
+            .filter_map(|e| match e {
+                TokenEvent::Token { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, expected);
+        assert!(matches!(
+            events.last(),
+            Some(TokenEvent::Done { metrics, .. }) if metrics.exactness.decode_replayed_tokens == 2
+        ));
+    }
+
+    #[tokio::test]
+    async fn mid_tick_partial_emits_and_speculative_overshoot_boundary_rollback() {
+        let mut pump = ContinuousPump::new(BatcherConfig::default(), cache_cfg(), None);
+        let mut next = HashMap::new();
+        next.insert(1u32, 10u32);
+        let mut prefill_stub = Stub { vocab: 32, next };
+        // Request asks for max_new_tokens = 3, stop token = 99.
+        let (slot, mut rx) = pump
+            .enqueue(
+                vec![1],
+                params(3, vec![99]),
+                GenerationConfig::greedy(3).with_stop_tokens(vec![99]),
+                16,
+            )
+            .unwrap();
+        // Tick 1 prefills & emits 1st token (10); 2 tokens of headroom remain.
+        pump.tick(&mut prefill_stub).unwrap();
+
+        // Speculative block proposes 3 drafts [11, 12, 13] -> target agrees with all 3 + bonus 14,
+        // crossing remaining_budget = 2 (overshoot of 2 tokens must be clamped + rolled back!).
+        let mut verify_stub =
+            |tokens: &[u32], cache: &mut KVCache, _mc: Option<&mut MambaCache>| {
+                let s = tokens.len();
+                let k = Array::zeros_f32(&[1, 4, s as i32, 64]);
+                let v = Array::zeros_f32(&[1, 4, s as i32, 64]);
+                cache.update_and_fetch(0, &k, &v)?;
+                cache.update_and_fetch(1, &k, &v)?;
+                let targets = [11u32, 12, 13, 14];
+                let mut logits = vec![0.0f32; s * 32];
+                for r in 0..s {
+                    logits[r * 32 + targets[r] as usize] = 10.0;
+                }
+                Ok(Array::from_f32_slice(&logits, &[1, s as i32, 32]))
+            };
+
+        let mut partial_log = Vec::new();
+        let outcomes = pump
+            .verify_spec_batch_with_partial_emits(
+                &mut verify_stub,
+                &[
+                    crate::continuous_driver::SlotDraftProposal::new(slot, 10, vec![11, 12, 13])
+                        .with_budget_and_overshoot(2, Some(1), 2),
+                ],
+                |s, tok| partial_log.push((s, tok)),
+            )
+            .unwrap();
+
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].emitted_tokens, vec![11, 12]);
+        assert_eq!(outcomes[0].partial_emits, 2);
+        assert_eq!(outcomes[0].overshoot_trimmed, 2);
+        assert_eq!(partial_log, vec![(slot, 11), (slot, 12)]);
+        assert_eq!(pump.spec_stats().partial_emits, 2);
+        assert_eq!(pump.spec_stats().overshoot_trimmed, 2);
+
+        let events = drain(&mut rx);
+        let tokens: Vec<u32> = events
+            .iter()
+            .filter_map(|e| match e {
+                TokenEvent::Token { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tokens, vec![10, 11, 12]);
+        assert!(matches!(
+            events.last(),
+            Some(TokenEvent::Done { metrics, .. })
+                if metrics.exactness.partial_emits == 2
+                    && metrics.exactness.speculative_overshoot_tokens == 2
+                    && metrics.exactness.taint.contains(ProvenanceTaint::SPECULATIVE_OVERSHOOT)
+        ));
+    }
+
+    #[tokio::test]
+    async fn shared_prefix_burst_blit_clones_hybrid_kv_and_gdn_mamba_state_identically() {
+        // Hybrid transformer + GDN/Mamba recurrent stub: mixes KV cache offset and
+        // recurrent MambaCache conv/ssm state into next-token logits so any missing
+        // or stale Mamba/GDN blit-clone immediately diverges token outputs.
+        struct HybridBurstStub {
+            vocab: usize,
+            total_prefill_tokens: usize,
+        }
+
+        impl SlotForward for HybridBurstStub {
+            fn forward(
+                &mut self,
+                tokens: &[u32],
+                cache: &mut KVCache,
+                mamba: Option<&mut MambaCache>,
+            ) -> Result<Array, Exception> {
+                let s = tokens.len();
+                if s > 1 {
+                    self.total_prefill_tokens += s;
+                }
+                let k = Array::zeros_f32(&[1, 4, s as i32, 64]);
+                let v = Array::zeros_f32(&[1, 4, s as i32, 64]);
+                cache.update_and_fetch(0, &k, &v)?;
+                cache.update_and_fetch(1, &k, &v)?;
+                let mut gdn_acc = 0u32;
+                if let Some(mc) = mamba {
+                    let prev_sum = mc
+                        .get(0)
+                        .and_then(|e| e.ssm_state.as_ref())
+                        .map(|a| {
+                            a.eval();
+                            a.as_slice::<f32>().first().copied().unwrap_or(0.0)
+                        })
+                        .unwrap_or(0.0);
+                    let delta: f32 = tokens.iter().map(|&t| (t % 7) as f32).sum();
+                    let next_sum = prev_sum + delta;
+                    if let Some(entry) = mc.get_mut(0) {
+                        entry.ssm_state = Some(Array::from_f32_slice(&[next_sum], &[1]));
+                    }
+                    gdn_acc = next_sum as u32;
+                }
+                let offset = cache.rope_offset_for(0) as u32;
+                let mut logits = vec![0.0f32; s * self.vocab];
+                for (i, &tok) in tokens.iter().enumerate() {
+                    let target = ((tok + offset + gdn_acc) as usize) % self.vocab;
+                    logits[i * self.vocab + target] = 10.0;
+                }
+                Ok(Array::from_f32_slice(
+                    &logits,
+                    &[1, s as i32, self.vocab as i32],
+                ))
+            }
+        }
+
+        let shared_prefix: Vec<u32> = (1..=32).collect();
+        let prompts: Vec<Vec<u32>> = (0..4u32)
+            .map(|i| {
+                let mut p = shared_prefix.clone();
+                p.extend([90 + i, 100 + i]);
+                p
+            })
+            .collect();
+        let mamba_template = MambaCache::new(1);
+
+        // 1) Baseline: cold per-request prefills without coalescing.
+        let mut baseline_outputs = Vec::new();
+        for p in &prompts {
+            let mut pump = ContinuousPump::new(
+                BatcherConfig::default(),
+                KVCacheConfig::new(2, 128, 4, 64),
+                None,
+            )
+            .with_recurrent_state(&mamba_template);
+            pump.set_coalesce_min_prefix(0);
+            let mut stub = HybridBurstStub {
+                vocab: 256,
+                total_prefill_tokens: 0,
+            };
+            let (_s, mut rx) = pump
+                .enqueue(
+                    p.clone(),
+                    params(4, vec![]),
+                    GenerationConfig::greedy(4),
+                    16,
+                )
+                .unwrap();
+            while pump.tick(&mut stub).unwrap() == Tick::Ran {}
+            let toks: Vec<u32> = drain(&mut rx)
+                .into_iter()
+                .filter_map(|e| match e {
+                    TokenEvent::Token { id, .. } => Some(id),
+                    _ => None,
+                })
+                .collect();
+            baseline_outputs.push(toks);
+        }
+
+        // 2) Burst with live KV + Mamba/GDN blit-clone coalescing.
+        let mut burst_pump = ContinuousPump::new(
+            BatcherConfig {
+                max_slots: 8,
+                ..BatcherConfig::default()
+            },
+            KVCacheConfig::new(2, 128, 4, 64),
+            None,
+        )
+        .with_recurrent_state(&mamba_template);
+        burst_pump.set_coalesce_min_prefix(16);
+        let mut rxs = Vec::new();
+        for p in &prompts {
+            let (_s, rx) = burst_pump
+                .enqueue(
+                    p.clone(),
+                    params(4, vec![]),
+                    GenerationConfig::greedy(4),
+                    16,
+                )
+                .unwrap();
+            rxs.push(rx);
+        }
+        let mut stub = HybridBurstStub {
+            vocab: 256,
+            total_prefill_tokens: 0,
+        };
+        while burst_pump.tick(&mut stub).unwrap() == Tick::Ran {}
+
+        let stats = burst_pump.prefix_burst_stats();
+        assert_eq!(stats.coalesced_requests, 3);
+        assert_eq!(stats.blit_clones, 3);
+        assert_eq!(stats.deduped_prefill_tokens, 3 * 32);
+        // Leader prefilled 32+2=34, 3 followers each prefilled only their 2-token suffix -> 40 total vs 136 uncoalesced!
+        assert_eq!(stub.total_prefill_tokens, 34 + 3 * 2);
+
+        for (i, mut rx) in rxs.into_iter().enumerate() {
+            let toks: Vec<u32> = drain(&mut rx)
+                .into_iter()
+                .filter_map(|e| match e {
+                    TokenEvent::Token { id, .. } => Some(id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                toks, baseline_outputs[i],
+                "hybrid KV+GDN blit-cloned follower {i} must match cold baseline bit-identically"
+            );
+        }
     }
 }

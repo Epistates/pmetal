@@ -287,7 +287,7 @@ impl_causal_lm_model!(Lfm2MoeForCausalLM, Lfm2MoeConfig);
 // Weight Sanitization & Loader
 // ============================================================================
 
-/// Canonicalize a single LFM2-MoE module or parameter key from HF/TensorFold/MLX
+/// Canonicalize a single LFM2-MoE module or parameter key from HuggingFace/MLX
 /// conventions into PMetal's parameter tree (`feed_forward.*`, `operator_norm`,
 /// `ffn_norm`, `embedding_norm`).
 fn canonicalize_lfm2_moe_key(key: &str) -> String {

@@ -106,6 +106,7 @@ pub mod projection;
 pub mod qwen3_next_mtp_engine;
 /// Backwards-compatible module alias for [`qwen3_next_mtp_engine`].
 pub use qwen3_next_mtp_engine as qwen3_next_mtp;
+pub mod repack_cache;
 pub mod resolve;
 pub mod rl_generation;
 pub mod speculative;

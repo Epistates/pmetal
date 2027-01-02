@@ -863,17 +863,22 @@ impl KVCache {
         })
     }
 
-    /// Export active K/V tensors and per-layer metadata for disk tiering.
-    ///
-    /// Returns `None` for TurboQuant caches whose internal quantizer tables
-    /// are not serialized cleanly as flat safetensors.
+    /// Export active K/V tensors and per-layer metadata for disk tiering,
+    /// including dense, affine-quantized, and TurboQuant (2–4 bit uniform and
+    /// mixed-precision outlier-split) caches.
     pub fn export_tensors(&self) -> Option<ExportedKVCache> {
-        if self.turboquant_layers.is_some() {
-            return None;
-        }
         let mut tensors = Vec::new();
         let mut layers = Vec::with_capacity(self.config.num_layers);
-        if let Some(q_layers) = &self.quantized_layers {
+        if let Some(tq_layers) = &self.turboquant_layers {
+            for (idx, layer) in tq_layers.iter().enumerate() {
+                if let Some((pairs, meta)) = layer.export_active(idx) {
+                    tensors.extend(pairs);
+                    layers.push(meta);
+                } else {
+                    layers.push(ExportedLayerMeta::Empty);
+                }
+            }
+        } else if let Some(q_layers) = &self.quantized_layers {
             for (idx, layer) in q_layers.iter().enumerate() {
                 if let Some((pairs, offset, dtype_raw)) = layer.export_active() {
                     for (suffix, arr) in pairs {
@@ -924,10 +929,7 @@ impl KVCache {
                 }
             }
         } else if let Some(layers) = &self.turboquant_layers {
-            if let Some((k, v)) = layers[index].current() {
-                k.eval();
-                v.eval();
-            }
+            layers[index].eval_arrays();
         } else {
             self.layer_caches[index].eval_arrays();
         }
@@ -957,11 +959,6 @@ impl KVCache {
                 layer_metas.len()
             )));
         }
-        if matches!(config.mode, CacheMode::TurboQuant { .. }) {
-            return Err(Exception::custom(
-                "KV cache import does not support TurboQuant caches",
-            ));
-        }
         if let Some(layer_idx) = token_count_layer
             && layer_idx >= config.num_layers
         {
@@ -989,7 +986,55 @@ impl KVCache {
         cache.total_tokens = total_tokens;
         cache.token_count_layer = token_count_layer;
 
-        if let Some(q_layers) = cache.quantized_layers.as_mut() {
+        if let Some(tq_layers) = cache.turboquant_layers.as_mut() {
+            let CacheMode::TurboQuant { config: tq_cfg } = config.mode else {
+                unreachable!("turboquant_layers only built for TurboQuant mode");
+            };
+            let mut shared_map: HashMap<(usize, usize), TurboShared> = HashMap::new();
+            for (idx, meta) in layer_metas.iter().enumerate() {
+                let (heads, kd, vd) = config.layer_shape(idx);
+                match meta {
+                    ExportedLayerMeta::Empty => {}
+                    ExportedLayerMeta::TurboUniform { .. } => {
+                        let shared = shared_map
+                            .entry((kd, vd))
+                            .or_insert_with(|| TurboShared::new(kd, vd, tq_cfg));
+                        tq_layers[idx] = TurboLayer::from_exported_uniform(
+                            idx,
+                            tq_cfg,
+                            heads,
+                            kd,
+                            vd,
+                            config.max_seq_len,
+                            meta,
+                            tensors,
+                            shared.uniform_state(),
+                        )?;
+                    }
+                    ExportedLayerMeta::TurboMixed { .. } => {
+                        let shared = shared_map
+                            .entry((kd, vd))
+                            .or_insert_with(|| TurboShared::new(kd, vd, tq_cfg));
+                        tq_layers[idx] = TurboLayer::from_exported_mixed(
+                            idx,
+                            tq_cfg,
+                            heads,
+                            kd,
+                            vd,
+                            config.max_seq_len,
+                            meta,
+                            tensors,
+                            shared.mixed_state(),
+                        )?;
+                    }
+                    ExportedLayerMeta::Dense { .. } | ExportedLayerMeta::Affine { .. } => {
+                        return Err(Exception::custom(
+                            "KV cache import: non-TurboQuant layer metadata for TurboQuant cache",
+                        ));
+                    }
+                }
+            }
+        } else if let Some(q_layers) = cache.quantized_layers.as_mut() {
             let (key_bits, value_bits, group_size) = match config.mode {
                 CacheMode::Quantized { bits, group_size } => (bits, bits, group_size),
                 CacheMode::AsymmetricQuantized {
@@ -1082,9 +1127,11 @@ impl KVCache {
                             Some(v_tuple),
                         );
                     }
-                    ExportedLayerMeta::Dense { .. } => {
+                    ExportedLayerMeta::Dense { .. }
+                    | ExportedLayerMeta::TurboUniform { .. }
+                    | ExportedLayerMeta::TurboMixed { .. } => {
                         return Err(Exception::custom(
-                            "KV cache import: dense layer metadata for quantized cache",
+                            "KV cache import: non-affine layer metadata for quantized cache",
                         ));
                     }
                 }
@@ -1139,9 +1186,11 @@ impl KVCache {
                         cache.layer_caches[idx] =
                             DenseLayer::from_exported(k, v, filled, seen, evicted);
                     }
-                    ExportedLayerMeta::Affine { .. } => {
+                    ExportedLayerMeta::Affine { .. }
+                    | ExportedLayerMeta::TurboUniform { .. }
+                    | ExportedLayerMeta::TurboMixed { .. } => {
                         return Err(Exception::custom(
-                            "KV cache import: quantized layer metadata for dense cache",
+                            "KV cache import: non-dense layer metadata for dense cache",
                         ));
                     }
                 }
@@ -1172,6 +1221,90 @@ pub enum ExportedLayerMeta {
         offset: usize,
         /// Raw MLX dtype discriminant of the stored activations.
         dtype_raw: i32,
+    },
+    /// Uniform TurboQuant (2–4 bit rotated Lloyd-Max) layer.
+    TurboUniform {
+        /// Batch dimension (`1`).
+        batch: usize,
+        /// Number of KV heads.
+        heads: usize,
+        /// Key head dimension.
+        dim: usize,
+        /// Value head dimension.
+        value_dim: usize,
+        /// Raw MLX dtype discriminant of dense sink/ring activations.
+        dtype_raw: i32,
+        /// Total logical tokens stored in this layer.
+        offset: usize,
+        /// Active compressed tokens held in packed cold buffers.
+        cold_len: usize,
+        /// Dense attention-sink capacity.
+        sink_capacity: usize,
+        /// Active dense attention sinks.
+        sink_len: usize,
+        /// Dense recent-ring capacity.
+        ring_capacity: usize,
+        /// Active tokens in the recent ring (serialized unwrapped).
+        ring_len: usize,
+        /// Whether a key-conditioning center vector is stored.
+        has_frame_center: bool,
+        /// Whether a per-channel key-conditioning scale vector is stored.
+        has_frame_scale: bool,
+        /// Deterministic Haar-orthogonal rotation seed.
+        rotation_seed: u64,
+        /// Bits per quantized key coordinate.
+        key_bits: u8,
+        /// Bits per quantized value coordinate.
+        value_bits: u8,
+    },
+    /// Mixed-precision TurboQuant (outlier-split 2.5/3.5-bit) layer.
+    TurboMixed {
+        /// Batch dimension (`1`).
+        batch: usize,
+        /// Number of KV heads.
+        heads: usize,
+        /// Key head dimension.
+        dim: usize,
+        /// Value head dimension.
+        value_dim: usize,
+        /// Raw MLX dtype discriminant of dense sink/ring activations.
+        dtype_raw: i32,
+        /// Total logical tokens stored in this layer.
+        offset: usize,
+        /// Active compressed tokens in outlier cold buffers.
+        cold_len_out: usize,
+        /// Active compressed tokens in regular cold buffers.
+        cold_len_reg: usize,
+        /// Dense attention-sink capacity.
+        sink_capacity: usize,
+        /// Active dense attention sinks.
+        sink_len: usize,
+        /// Dense recent-ring capacity.
+        ring_capacity: usize,
+        /// Active tokens in the recent ring (serialized unwrapped).
+        ring_len: usize,
+        /// Whether outlier key-conditioning center is stored.
+        has_frame_center_out: bool,
+        /// Whether outlier per-channel key scale is stored.
+        has_frame_scale_out: bool,
+        /// Whether regular key-conditioning center is stored.
+        has_frame_center_reg: bool,
+        /// Whether regular per-channel key scale is stored.
+        has_frame_scale_reg: bool,
+        /// Deterministic Haar-orthogonal rotation seed.
+        rotation_seed: u64,
+        /// Regular key channel bits.
+        key_regular_bits: u8,
+        /// Outlier key channel bits.
+        key_outlier_bits: u8,
+        /// Number of outlier key channels.
+        key_outlier_count: usize,
+        /// Regular value channel bits.
+        value_regular_bits: u8,
+        /// Outlier value channel bits.
+        value_outlier_bits: u8,
+        /// Number of outlier value channels.
+        value_outlier_count: usize,
     },
 }
 

@@ -83,6 +83,21 @@ struct CacheWhyLabels {
     reason: &'static str,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct ExactnessLabels {
+    class: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct TaintLabels {
+    flag: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct EngineLabels {
+    engine: &'static str,
+}
+
 /// The wire format a scraper asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -153,6 +168,9 @@ struct Snapshot {
     prefix_misses: u64,
     prefix_ram_blocks: Option<u64>,
     prefix_ssd_promoted_blocks: Option<u64>,
+    prefix_burst_coalesced_requests: Option<u64>,
+    prefix_burst_blit_clones: Option<u64>,
+    prefix_burst_deduped_tokens: Option<u64>,
     memory_active: usize,
     memory_peak: usize,
     memory_cache: usize,
@@ -177,6 +195,21 @@ impl Snapshot {
             }
             None => (None, None),
         };
+        let (
+            prefix_burst_coalesced_requests,
+            prefix_burst_blit_clones,
+            prefix_burst_deduped_tokens,
+        ) = match engine {
+            Some(eng) => {
+                let stats = eng.prefix_burst_stats();
+                (
+                    Some(stats.coalesced_requests),
+                    Some(stats.blit_clones),
+                    Some(stats.deduped_prefill_tokens),
+                )
+            }
+            None => (None, None, None),
+        };
         Self {
             running: permits_in_use,
             queued: engine.map_or(0, InferenceEngine::queue_depth),
@@ -193,6 +226,9 @@ impl Snapshot {
             prefix_misses,
             prefix_ram_blocks,
             prefix_ssd_promoted_blocks,
+            prefix_burst_coalesced_requests,
+            prefix_burst_blit_clones,
+            prefix_burst_deduped_tokens,
             memory_active: pmetal_runtime::inline_array::get_active_memory(),
             memory_peak: pmetal_runtime::inline_array::get_peak_memory(),
             memory_cache: pmetal_runtime::inline_array::get_cache_memory(),
@@ -213,6 +249,15 @@ pub struct Telemetry {
     tokens_per_second: Histogram,
     spec_drafted: Counter,
     spec_accepted: Counter,
+    exactness_certificates: Family<ExactnessLabels, Counter>,
+    provenance_taint: Family<TaintLabels, Counter>,
+    serving_engine_requests: Family<EngineLabels, Counter>,
+    spec_partial_emits: Counter,
+    preemption_decode_replays: Counter,
+    spec_overshoot_trimmed: Counter,
+    prefix_burst_coalesced_requests: Counter,
+    prefix_burst_blit_clones: Counter,
+    prefix_burst_deduped_tokens: Counter,
     running: Gauge,
     queued: Gauge,
     capacity: Gauge,
@@ -252,6 +297,15 @@ impl Telemetry {
         let tokens_per_second = Histogram::new(exponential_buckets(1.0, 2.0, 12));
         let spec_drafted = Counter::default();
         let spec_accepted = Counter::default();
+        let exactness_certificates = Family::<ExactnessLabels, Counter>::default();
+        let provenance_taint = Family::<TaintLabels, Counter>::default();
+        let serving_engine_requests = Family::<EngineLabels, Counter>::default();
+        let spec_partial_emits = Counter::default();
+        let preemption_decode_replays = Counter::default();
+        let spec_overshoot_trimmed = Counter::default();
+        let prefix_burst_coalesced_requests = Counter::default();
+        let prefix_burst_blit_clones = Counter::default();
+        let prefix_burst_deduped_tokens = Counter::default();
         let gauge = Gauge::default;
         let (running, queued, capacity) = (gauge(), gauge(), gauge());
         let (batching_slots, batching_queued, batching_max_slots) = (gauge(), gauge(), gauge());
@@ -314,6 +368,51 @@ impl Telemetry {
             "pmetal_speculative_accepted_tokens",
             "Drafted tokens the target model accepted; divide by drafted for the acceptance rate",
             spec_accepted.clone(),
+        );
+        registry.register(
+            "pmetal_exactness_certificates",
+            "Completed requests partitioned by granted exactness certificate class",
+            exactness_certificates.clone(),
+        );
+        registry.register(
+            "pmetal_provenance_taint",
+            "Active sticky provenance taint flags recorded on completed serving requests",
+            provenance_taint.clone(),
+        );
+        registry.register(
+            "pmetal_serving_engine_requests",
+            "Completed serving requests partitioned by active execution engine backend",
+            serving_engine_requests.clone(),
+        );
+        registry.register(
+            "pmetal_speculative_partial_emits",
+            "Verified speculative tokens streamed immediately mid-tick prior to round completion",
+            spec_partial_emits.clone(),
+        );
+        registry.register(
+            "pmetal_preemption_decode_replays",
+            "Previously generated tokens replayed schedule-exact upon continuous-batching resume",
+            preemption_decode_replays.clone(),
+        );
+        registry.register(
+            "pmetal_speculative_overshoot_trimmed",
+            "Speculative overshoot tokens clamped and rolled back at stop or max-token boundaries",
+            spec_overshoot_trimmed.clone(),
+        );
+        registry.register(
+            "pmetal_prefix_burst_coalesced_requests",
+            "Concurrent cold-prefill requests coalesced behind a shared-prefix leader",
+            prefix_burst_coalesced_requests.clone(),
+        );
+        registry.register(
+            "pmetal_prefix_burst_blit_clones",
+            "GPU KV/GDN state blit-clones executed across shared-prefix burst followers",
+            prefix_burst_blit_clones.clone(),
+        );
+        registry.register(
+            "pmetal_prefix_burst_deduped_tokens",
+            "Prompt tokens deduplicated via concurrent shared-prefix prefill coalescing and blit-clone",
+            prefix_burst_deduped_tokens.clone(),
         );
         registry.register(
             "pmetal_requests_running",
@@ -451,6 +550,15 @@ impl Telemetry {
             tokens_per_second,
             spec_drafted,
             spec_accepted,
+            exactness_certificates,
+            provenance_taint,
+            serving_engine_requests,
+            spec_partial_emits,
+            preemption_decode_replays,
+            spec_overshoot_trimmed,
+            prefix_burst_coalesced_requests,
+            prefix_burst_blit_clones,
+            prefix_burst_deduped_tokens,
             running,
             queued,
             capacity,
@@ -495,6 +603,33 @@ impl Telemetry {
         if let Some(spec) = &metrics.speculative {
             self.spec_drafted.inc_by(spec.drafted_tokens as u64);
             self.spec_accepted.inc_by(spec.accepted_tokens as u64);
+        }
+        self.exactness_certificates
+            .get_or_create(&ExactnessLabels {
+                class: metrics.exactness.granted_class.as_str(),
+            })
+            .inc();
+        for flag in metrics.exactness.taint.names() {
+            self.provenance_taint
+                .get_or_create(&TaintLabels { flag })
+                .inc();
+        }
+        self.serving_engine_requests
+            .get_or_create(&EngineLabels {
+                engine: metrics.exactness.engine.as_str(),
+            })
+            .inc();
+        if metrics.exactness.partial_emits > 0 {
+            self.spec_partial_emits
+                .inc_by(metrics.exactness.partial_emits as u64);
+        }
+        if metrics.exactness.decode_replayed_tokens > 0 {
+            self.preemption_decode_replays
+                .inc_by(metrics.exactness.decode_replayed_tokens as u64);
+        }
+        if metrics.exactness.speculative_overshoot_tokens > 0 {
+            self.spec_overshoot_trimmed
+                .inc_by(metrics.exactness.speculative_overshoot_tokens as u64);
         }
     }
 
@@ -596,6 +731,21 @@ impl Telemetry {
             self.prefix_ssd_promoted_blocks
                 .inner()
                 .store(ssd, Ordering::Relaxed);
+        }
+        if let Some(coalesced) = s.prefix_burst_coalesced_requests {
+            self.prefix_burst_coalesced_requests
+                .inner()
+                .store(coalesced, Ordering::Relaxed);
+        }
+        if let Some(clones) = s.prefix_burst_blit_clones {
+            self.prefix_burst_blit_clones
+                .inner()
+                .store(clones, Ordering::Relaxed);
+        }
+        if let Some(deduped) = s.prefix_burst_deduped_tokens {
+            self.prefix_burst_deduped_tokens
+                .inner()
+                .store(deduped, Ordering::Relaxed);
         }
     }
 }
@@ -869,6 +1019,67 @@ size_bytes 7
         assert!(
             om_blocks.contains("pmetal_prefix_cache_disk_hits_total 0\n"),
             "{om_blocks}"
+        );
+    }
+
+    #[test]
+    fn exactness_taint_engine_and_contract_counters_encode_cleanly() {
+        use crate::contracts::{
+            ExactnessCertificate, ProvenanceTaint, SamplingModeClass, ServingEngineKind,
+        };
+
+        let telemetry = Telemetry::new("m");
+        let mut cert = ExactnessCertificate::certify(
+            ServingEngineKind::DirectMetal,
+            SamplingModeClass::Greedy,
+            ProvenanceTaint::SPECULATIVE_OVERSHOOT | ProvenanceTaint::QUANTIZED_DEMOTION,
+            Some("dflash".to_string()),
+        );
+        cert.partial_emits = 5;
+        cert.decode_replayed_tokens = 3;
+        cert.speculative_overshoot_tokens = 2;
+
+        let metrics = RequestMetrics {
+            prompt_tokens: 16,
+            cached_prompt_tokens: 8,
+            completion_tokens: 10,
+            first_token_latency_ms: 4.0,
+            total_latency_ms: 20.0,
+            tokens_per_second: 500.0,
+            speculative: None,
+            exactness: cert,
+        };
+        telemetry.record_request(&metrics);
+
+        let (_ct, classic) = telemetry.render(None, 0, 1, Format::Classic);
+        assert!(
+            classic
+                .contains("pmetal_exactness_certificates_total{class=\"distribution_exact\"} 1\n"),
+            "{classic}"
+        );
+        assert!(
+            classic.contains("pmetal_provenance_taint_total{flag=\"quantized_demotion\"} 1\n"),
+            "{classic}"
+        );
+        assert!(
+            classic.contains("pmetal_provenance_taint_total{flag=\"speculative_overshoot\"} 1\n"),
+            "{classic}"
+        );
+        assert!(
+            classic.contains("pmetal_serving_engine_requests_total{engine=\"direct-metal\"} 1\n"),
+            "{classic}"
+        );
+        assert!(
+            classic.contains("pmetal_speculative_partial_emits_total 5\n"),
+            "{classic}"
+        );
+        assert!(
+            classic.contains("pmetal_preemption_decode_replays_total 3\n"),
+            "{classic}"
+        );
+        assert!(
+            classic.contains("pmetal_speculative_overshoot_trimmed_total 2\n"),
+            "{classic}"
         );
     }
 }

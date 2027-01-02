@@ -336,6 +336,18 @@ impl InferenceEngine {
             }
         }
 
+        let is_quant_cache = !cache.config().is_full_dense();
+        let mut exact_taint = crate::contracts::ProvenanceTaint::NONE;
+        if is_quant_cache {
+            exact_taint.insert(crate::contracts::ProvenanceTaint::QUANTIZED_DEMOTION);
+        }
+        let exact_cert = crate::contracts::ExactnessCertificate::certify(
+            crate::contracts::ServingEngineKind::Mlx,
+            crate::contracts::SamplingModeClass::Greedy,
+            exact_taint,
+            None,
+        );
+
         let first_logits = crate::continuous_driver::extract_last_logits(&prefill_logits)?;
         // A reranker conditions on a fixed set of labels. Read only those
         // logits, before sampling, EOS handling or a top-k approximation.
@@ -347,6 +359,7 @@ impl InferenceEngine {
                 finish_reason: "stop",
                 first_token_time_ms: None,
                 completion_tokens: 0,
+                exactness: exact_cert,
             });
         }
         let mut decode_error: Option<ServeError> = None;
@@ -442,6 +455,7 @@ impl InferenceEngine {
             finish_reason,
             first_token_time_ms,
             completion_tokens,
+            exactness: exact_cert,
         })
     }
 }

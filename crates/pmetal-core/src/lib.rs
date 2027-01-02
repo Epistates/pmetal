@@ -22,7 +22,9 @@
 extern crate self as pmetal_core;
 
 pub mod adamw;
+pub mod agent_contract;
 pub mod capabilities;
+pub mod certified_recipes;
 mod config;
 mod config_file;
 pub mod constants;
@@ -51,7 +53,18 @@ mod types;
 pub mod util;
 mod validation;
 
+pub use agent_contract::{
+    AGENT_ERROR_SCHEMA, AGENT_FIT_SCHEMA, AGENT_LAUNCH_SCHEMA, AGENT_NEEDS_INPUT_SCHEMA,
+    AgentChoice, AgentErrorBody, AgentErrorCode, AgentErrorEnvelope, AgentExitCode,
+    AgentNeedsInputEnvelope, AgentQuestion, FitAdaptationHint, PreDownloadFitPlan,
+    RecommendedExecutionPath, evaluate_pre_download_fit,
+};
 pub use capabilities::*;
+pub use certified_recipes::{
+    AppleSiliconClass, CERTIFIED_RECIPES_SCHEMA, CertifiedMacRecipe, CertifiedMacSettings,
+    CertifiedRecipeMatch, MachineMatchStatus, certified_mac_recipes, find_certified_mac_recipe,
+    infer_unified_memory_gib, match_certified_mac_recipes, normalize_chip_family,
+};
 pub use config::*;
 pub use config_file::{FullTrainingConfig, LoadedConfig};
 pub use control::{LR_CONTROL_FILE, LrControlCommand, lr_control_path, write_lr_control};

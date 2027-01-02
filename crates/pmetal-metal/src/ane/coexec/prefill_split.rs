@@ -15,6 +15,10 @@ use std::thread::JoinHandle;
 use serde::{Deserialize, Serialize};
 
 use super::plan::{CoExecConfig, SplitPlan, split_columns};
+use super::power_controller::{
+    PowerAwarePrefillController, PowerControllerStats, ThermalState, TriProcessorSplitConfig,
+    TriProcessorSplitPlan,
+};
 
 /// Environment opt-out variable disabling ANE prefill splitting.
 pub const NO_ANE_ENV: &str = "PMETAL_NO_ANE";
@@ -74,6 +78,20 @@ pub enum PrefillSplitDecision {
     AneGpuSplit(SplitPlan),
 }
 
+/// Routing decision returned by [`AnePrefillSplitter::plan_ffn_tri_processor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriProcessorPrefillDecision {
+    /// Execute wholly on Metal GPU (decode step, opt-out, short prompt, or critical thermal state).
+    GpuOnlyFallback {
+        /// Reason why tri-processor splitting was bypassed.
+        reason: &'static str,
+        /// Observed thermal state at routing time.
+        thermal_state: ThermalState,
+    },
+    /// Execute prefill columns across Metal GPU + ANE + optional CPU AMX under passive waits.
+    TriProcessorSplit(TriProcessorSplitPlan),
+}
+
 /// Telemetry counters reported by [`AnePrefillSplitter::stats`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnePrefillStats {
@@ -83,16 +101,23 @@ pub struct AnePrefillStats {
     pub gpu_fallbacks: u64,
     /// Number of prefill calls routed to ANE + GPU split execution.
     pub ane_splits: u64,
+    /// Number of prefill calls routed to GPU + ANE + CPU AMX tri-processor execution.
+    pub tri_processor_splits: u64,
+    /// Most recently observed thermal state.
+    pub thermal_state: ThermalState,
 }
 
-/// Async-compiling ANE prefill splitter for int8 dense FFN slices.
+/// Async-compiling ANE prefill splitter for int8 dense FFN slices with
+/// power-aware thermal & GPU+ANE+CPU AMX envelope control.
 pub struct AnePrefillSplitter {
     config: AnePrefillConfig,
     disabled: AtomicBool,
     state: Arc<Mutex<AnePrefillState>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    power: PowerAwarePrefillController,
     gpu_fallbacks: AtomicU64,
     ane_splits: AtomicU64,
+    tri_processor_splits: AtomicU64,
 }
 
 impl std::fmt::Debug for AnePrefillSplitter {
@@ -113,13 +138,17 @@ impl AnePrefillSplitter {
         } else {
             AnePrefillState::Idle
         };
+        let power =
+            PowerAwarePrefillController::new(TriProcessorSplitConfig::from_coexec(config.coexec));
         Self {
             config,
             disabled: AtomicBool::new(config.disabled),
             state: Arc::new(Mutex::new(initial)),
             worker: Mutex::new(None),
+            power,
             gpu_fallbacks: AtomicU64::new(0),
             ane_splits: AtomicU64::new(0),
+            tri_processor_splits: AtomicU64::new(0),
         }
     }
 
@@ -221,8 +250,33 @@ impl AnePrefillSplitter {
         self.state()
     }
 
+    /// Borrow the underlying power-aware tri-processor prefill controller.
+    #[inline]
+    #[must_use]
+    pub fn power_controller(&self) -> &PowerAwarePrefillController {
+        &self.power
+    }
+
+    /// Override thermal state for deterministic tests or external governors.
+    pub fn set_thermal_override(&self, state: Option<ThermalState>) {
+        self.power.set_thermal_override(state);
+    }
+
+    /// Feed measured GPU/ANE/AMX pass timings into the adaptive latency balancer.
+    pub fn observe_prefill_pass(&self, gpu_ms: f64, ane_ms: f64, amx_ms: f64) {
+        self.power.observe_pass(gpu_ms, ane_ms, amx_ms);
+    }
+
+    /// Snapshot power-controller telemetry (thermal state + effective fractions).
+    #[must_use]
+    pub fn power_stats(&self) -> PowerControllerStats {
+        self.power.stats()
+    }
+
     /// Decide whether an FFN call should split across ANE + GPU or fall back
-    /// immediately to GPU-only execution. Decode always stays GPU-only.
+    /// immediately to GPU-only execution. Decode always stays GPU-only, and
+    /// `ThermalState::Critical` forces GPU-only passive fallback to avoid clock
+    /// thrashing.
     #[must_use]
     pub fn plan_ffn(
         &self,
@@ -248,9 +302,26 @@ impl AnePrefillSplitter {
                 reason: "below_min_prefill_tokens",
             };
         }
+        let thermal = self.power.thermal_state();
+        if thermal == ThermalState::Critical {
+            self.gpu_fallbacks.fetch_add(1, Ordering::Relaxed);
+            return PrefillSplitDecision::GpuOnlyFallback {
+                reason: "thermal_critical",
+            };
+        }
         match self.state() {
             AnePrefillState::Ready => {
-                let plan = split_columns(total_cols, &self.config.coexec);
+                let mut eff_cfg = self.config.coexec;
+                let (eff_ane, _) = self.power.effective_fractions(
+                    eff_cfg.ane_fraction,
+                    0.0,
+                    thermal,
+                    true,
+                    seq_len,
+                    false,
+                );
+                eff_cfg.ane_fraction = eff_ane;
+                let plan = split_columns(total_cols, &eff_cfg);
                 if plan.ane_cols == 0 {
                     self.gpu_fallbacks.fetch_add(1, Ordering::Relaxed);
                     PrefillSplitDecision::GpuOnlyFallback {
@@ -288,6 +359,62 @@ impl AnePrefillSplitter {
         }
     }
 
+    /// Power-aware GPU + ANE + CPU AMX tri-processor prefill planning.
+    ///
+    /// Respects live macOS thermal pressure and passive-wait SoC power
+    /// discipline: CPU AMX joins only on long `Nominal`/`Fair` prefills and is
+    /// shed immediately under `Serious`/`Critical` pressure; decode ALWAYS stays
+    /// GPU-only.
+    #[must_use]
+    pub fn plan_ffn_tri_processor(
+        &self,
+        seq_len: usize,
+        total_cols: usize,
+        is_decode: bool,
+    ) -> TriProcessorPrefillDecision {
+        let thermal = self.power.thermal_state();
+        if is_decode {
+            self.gpu_fallbacks.fetch_add(1, Ordering::Relaxed);
+            return TriProcessorPrefillDecision::GpuOnlyFallback {
+                reason: "decode_gpu_only",
+                thermal_state: thermal,
+            };
+        }
+        if thermal == ThermalState::Critical {
+            self.gpu_fallbacks.fetch_add(1, Ordering::Relaxed);
+            return TriProcessorPrefillDecision::GpuOnlyFallback {
+                reason: "thermal_critical",
+                thermal_state: thermal,
+            };
+        }
+        if seq_len < self.config.min_prefill_tokens {
+            self.gpu_fallbacks.fetch_add(1, Ordering::Relaxed);
+            return TriProcessorPrefillDecision::GpuOnlyFallback {
+                reason: "below_min_prefill_tokens",
+                thermal_state: thermal,
+            };
+        }
+        let ane_ready = !self.is_disabled() && matches!(self.state(), AnePrefillState::Ready);
+        let plan = self.power.plan_split(seq_len, total_cols, ane_ready, false);
+        if plan.ane_cols == 0 && plan.amx_cols == 0 {
+            self.gpu_fallbacks.fetch_add(1, Ordering::Relaxed);
+            TriProcessorPrefillDecision::GpuOnlyFallback {
+                reason: if !ane_ready {
+                    "ane_unavailable_and_amx_ineligible"
+                } else {
+                    "width_below_split_threshold"
+                },
+                thermal_state: plan.thermal_state,
+            }
+        } else {
+            self.tri_processor_splits.fetch_add(1, Ordering::Relaxed);
+            if plan.ane_cols > 0 {
+                self.ane_splits.fetch_add(1, Ordering::Relaxed);
+            }
+            TriProcessorPrefillDecision::TriProcessorSplit(plan)
+        }
+    }
+
     /// Snapshot current state and routing counters.
     #[must_use]
     pub fn stats(&self) -> AnePrefillStats {
@@ -295,6 +422,8 @@ impl AnePrefillSplitter {
             state: self.state(),
             gpu_fallbacks: self.gpu_fallbacks.load(Ordering::Relaxed),
             ane_splits: self.ane_splits.load(Ordering::Relaxed),
+            tri_processor_splits: self.tri_processor_splits.load(Ordering::Relaxed),
+            thermal_state: self.power.thermal_state(),
         }
     }
 }

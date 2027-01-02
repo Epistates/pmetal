@@ -1,4 +1,4 @@
-//! Cross-encoder, embedding and generative reranker engine with Cohere/Jina/vLLM/oMLX-compatible
+//! Cross-encoder, embedding and generative reranker engine with Cohere/Jina-compatible
 //! `POST /v1/rerank` and `POST /rerank` endpoints.
 //!
 //! Three scoring paths share the same validated request/response contract and
@@ -41,8 +41,8 @@ pub const HARD_MAX_TOKENS_PER_DOC: usize = 4_096;
 /// A single candidate document accepted by `/v1/rerank` and `/rerank`.
 ///
 /// Accepts either a plain JSON string (`"passage text"`) or an object carrying
-/// a `text` field (`{"text": "passage text"}`), matching Cohere, Jina, vLLM,
-/// and oMLX request shapes.
+/// a `text` field (`{"text": "passage text"}`), matching standard Cohere and
+/// Jina rerank request shapes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RerankDocument {
@@ -656,7 +656,7 @@ async fn score_with_generative(
     Ok((results, total_tokens))
 }
 
-/// `POST /v1/rerank` and `POST /rerank` — Cohere/Jina/vLLM/oMLX-compatible reranking.
+/// `POST /v1/rerank` and `POST /rerank` — Cohere/Jina-compatible reranking.
 ///
 /// Validates request bounds before acquiring a concurrency permit or resolving
 /// the target engine. Dispatches to the trained sequence classifier for

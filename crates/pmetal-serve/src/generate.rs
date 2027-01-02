@@ -215,6 +215,14 @@ impl Collected {
     pub fn reasoning_tokens(&self) -> usize {
         self.done.as_ref().map_or(0, |d| d.finish.reasoning_tokens)
     }
+
+    /// Formal exactness certificate recorded by the engine for this choice.
+    pub fn exactness(&self) -> Option<&crate::contracts::ExactnessCertificate> {
+        self.done
+            .as_ref()
+            .and_then(|d| d.metrics.as_ref())
+            .map(|m| &m.exactness)
+    }
 }
 
 impl From<Failure> for ServeError {

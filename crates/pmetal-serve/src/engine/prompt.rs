@@ -768,6 +768,7 @@ impl InferenceEngine {
             cached_prompt_tokens: 0,
             completion_tokens,
             speculative: None,
+            exactness: crate::contracts::ExactnessCertificate::default(),
         }
     }
 }

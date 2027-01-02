@@ -277,3 +277,110 @@ else:
         row = json.loads(next(logs.glob("*/summary.json")).read_text())["models"][0]
         self.assertEqual(row["status"], "review")
         self.assertEqual([r["exact"] for r in row["retrieval"]], [True, False, True])
+
+    def test_resume_skips_passed_models_and_rejects_binary_drift(self):
+        flag_file = self.root / "fail_second"
+        flag_file.write_text("1")
+        binary = self.root / "fake_resume"
+        binary.write_text(f"""#!/usr/bin/env python3
+import json, pathlib, sys
+if '--version' in sys.argv:
+    print('test-v1')
+elif 'info' in sys.argv:
+    print(json.dumps({{'metal_available': True}}))
+elif sys.argv[sys.argv.index('--model')+1].endswith('second.gguf') and pathlib.Path({str(flag_file)!r}).exists():
+    print('Error: transient failure', file=sys.stderr)
+    sys.exit(1)
+else:
+    print(json.dumps(dict(text='42', prompt_tokens=8, generated_tokens=2,
+        time_to_first_token_seconds=.1, model_load_seconds=1, stopped_by='eos',
+        first_step_logits=[dict(token_id=4, logit=1)])))
+""")
+        binary.chmod(0o700)
+        (self.root / "first.gguf").write_bytes(b"a")
+        (self.root / "second.gguf").write_bytes(b"bb")
+        logs = self.root / "logs"
+
+        first_run = subprocess.run(
+            [sys.executable, sweep.__file__, self.root, "--bin", binary, "--logs", logs, "--smoke-only"],
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(first_run.returncode, 1)
+        run_dir = next(logs.iterdir())
+        summary_path = run_dir / "summary.json"
+        first_summary = json.loads(summary_path.read_text())
+        self.assertEqual(first_summary["counts"]["pass"], 1)
+        self.assertEqual(first_summary["counts"]["failed"], 1)
+
+        # Fix second model and resume cleanly into the same run_dir.
+        flag_file.unlink()
+        resumed = subprocess.run(
+            [sys.executable, sweep.__file__, self.root, "--bin", binary, "--logs", logs, "--smoke-only", "--resume", run_dir],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertIn("resumed pass", resumed.stdout)
+        resumed_summary = json.loads(summary_path.read_text())
+        self.assertEqual(resumed_summary["counts"]["pass"], 2)
+
+        # Mutating the binary must invalidate --resume by binary_sha256 mismatch.
+        binary.write_text(binary.read_text() + "\n# changed\n")
+        drifted = subprocess.run(
+            [sys.executable, sweep.__file__, self.root, "--bin", binary, "--logs", logs, "--smoke-only", "--resume", run_dir],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(drifted.returncode, 0)
+        self.assertIn("fingerprint mismatch", drifted.stderr)
+
+    def test_require_quiet_gates_sweep_models(self):
+        (self.root / "test.gguf").write_bytes(b"x")
+        logs = self.root / "logs"
+        argv = [
+            "sweep",
+            str(self.root),
+            "--bin",
+            sys.executable,
+            "--logs",
+            str(logs),
+            "--smoke-only",
+            "--require-quiet",
+        ]
+        smoke_resp = {
+            "text": "42",
+            "prompt_tokens": 8,
+            "generated_tokens": 2,
+            "time_to_first_token_seconds": 0.1,
+            "model_load_seconds": 1,
+            "stopped_by": "eos",
+            "first_step_logits": [{"token_id": 4, "logit": 1}],
+        }
+        quiet_sample = {
+            "cpu_idle_percent": 95.0,
+            "gpu_percent": 2,
+            "pressure_level": 1,
+            "thermal_state": "nominal",
+            "low_power_mode": False,
+        }
+
+        def fake_invoke(job, name, command, env, timeout):
+            if name == "device":
+                return {"metal_available": True}
+            job.mkdir(exist_ok=True)
+            return smoke_resp
+
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(sweep, "invoke", fake_invoke),
+            patch.object(sweep._perf_receipt, "idle_sample", return_value=quiet_sample),
+            patch.object(sweep._perf_receipt.time, "sleep"),
+        ):
+            self.assertEqual(sweep.main(), 0)
+        report = json.loads(next(logs.glob("*/summary.json")).read_text())
+        self.assertTrue(report["require_quiet"])
+        self.assertEqual(report["models"][0]["status"], "pass")
+        self.assertIn("host_quiet", report["models"][0])

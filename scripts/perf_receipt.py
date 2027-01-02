@@ -23,7 +23,9 @@ import math
 import os
 import platform
 import re
+import resource
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -151,6 +153,21 @@ def verify_receipt_signature(data: bytes, signature: str, key_path: Path) -> boo
 
 
 RECEIPT_SCHEMA = "pmetal.perf_receipt.v3"
+PARTIAL_CHECKPOINT_SCHEMA = "pmetal.perf_partial.v1"
+_SWAP_USED_RE = re.compile(r"used\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*([BKMGTP]?)", re.IGNORECASE)
+_FOOTPRINT_RE = re.compile(r"^\s*(\d+)\s+peak memory footprint\s*$", re.MULTILINE)
+_THERM_LIMIT_RE = re.compile(r"CPU_Speed_Limit\s*=\s*(\d+)")
+_THERM_LEVEL_RE = re.compile(r"Thermal_Level\s*=\s*(\d+)")
+_LOW_POWER_RE = re.compile(r"lowpowermode\s+(\d+)", re.IGNORECASE)
+_UNIT_MULT = {
+    "": 1,
+    "B": 1,
+    "K": 1024,
+    "M": 1024**2,
+    "G": 1024**3,
+    "T": 1024**4,
+    "P": 1024**5,
+}
 _CANONICAL_ENCODER = json.JSONEncoder(allow_nan=False, sort_keys=True, separators=(",", ":"))
 _ENCODE_STR = json.JSONEncoder(allow_nan=False).encode
 
@@ -339,16 +356,140 @@ def host_state():
     return state
 
 
+def parse_swap_used_bytes(raw: str) -> int | None:
+    """Parse exact swap used bytes from ``sysctl -n vm.swapusage`` output."""
+    match = _SWAP_USED_RE.search(raw)
+    if not match:
+        return None
+    value = float(match.group(1))
+    unit = match.group(2).upper()
+    if not math.isfinite(value) or value < 0:
+        return None
+    return int(round(value * _UNIT_MULT.get(unit, 1)))
+
+
+def read_swap_used_bytes() -> int | None:
+    """Read current macOS swap usage in bytes, or None off macOS."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        raw = subprocess.check_output(
+            ["sysctl", "-n", "vm.swapusage"], text=True, timeout=3
+        )
+        return parse_swap_used_bytes(raw)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def parse_peak_footprint_bytes(stderr_text: str) -> int | None:
+    """Extract exact Mach ``task_vm_info.phys_footprint`` from ``/usr/bin/time -l`` stderr."""
+    match = _FOOTPRINT_RE.search(stderr_text)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def parse_thermal_state(therm_output: str) -> str:
+    """Classify ``pmset -g therm`` output into nominal/fair/serious/critical."""
+    lower = therm_output.lower()
+    if "no thermal warning" in lower:
+        return "nominal"
+    level_m = _THERM_LEVEL_RE.search(therm_output)
+    limit_m = _THERM_LIMIT_RE.search(therm_output)
+    level = int(level_m.group(1)) if level_m else 0
+    limit = int(limit_m.group(1)) if limit_m else 100
+    if level == 0 and limit >= 100:
+        return "nominal"
+    if limit >= 80 and level <= 1:
+        return "fair"
+    if limit >= 50:
+        return "serious"
+    return "critical"
+
+
+def parse_low_power_mode(pmset_output: str) -> bool:
+    """Return True when macOS Low Power Mode is active in ``pmset -g``."""
+    match = _LOW_POWER_RE.search(pmset_output)
+    return bool(match and int(match.group(1)) != 0)
+
+
+def sha256_file(path: Path) -> str | None:
+    """Return hex SHA-256 of an executable/file on disk, or None if unreadable."""
+    try:
+        if not path.is_file():
+            return None
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def detect_build_metadata(
+    cmd: str | None = None,
+    *,
+    build_profile: str | None = None,
+    opt_flags: str | None = None,
+) -> dict[str, Any]:
+    """Capture executable digest, inferred build profile, and optimization flags."""
+    meta: dict[str, Any] = {}
+    resolved: Path | None = None
+    if cmd:
+        try:
+            argv = shlex.split(cmd)
+        except ValueError:
+            argv = []
+        if argv:
+            candidate = Path(argv[0])
+            if candidate.is_file():
+                resolved = candidate.resolve()
+            else:
+                found = shutil.which(argv[0])
+                if found:
+                    resolved = Path(found).resolve()
+    if resolved is not None:
+        meta["binary_path"] = str(resolved)
+        digest = sha256_file(resolved)
+        if digest is not None:
+            meta["binary_sha256"] = digest
+        if build_profile is None:
+            parts = {p.lower() for p in resolved.parts}
+            if "release" in parts:
+                build_profile = "release"
+            elif "sweep" in parts:
+                build_profile = "sweep"
+            elif "ci" in parts:
+                build_profile = "ci"
+            elif "debug" in parts:
+                build_profile = "debug"
+            else:
+                build_profile = "external"
+    if build_profile is not None:
+        meta["profile"] = build_profile
+    flags = opt_flags if opt_flags is not None else os.environ.get("RUSTFLAGS", "").strip()
+    if flags:
+        meta["opt_flags"] = flags
+    return meta
+
+
 def idle_sample():
     """Between-process macOS load snapshot. Do not record names or command lines."""
     if sys.platform != "darwin":
         return {}
-    state = {"utc": datetime.now(timezone.utc).isoformat(), "load1": os.getloadavg()[0]}
+    state: dict[str, Any] = {
+        "utc": datetime.now(timezone.utc).isoformat(),
+        "load1": os.getloadavg()[0],
+    }
     try:
         readings = subprocess.check_output(["ps", "-A", "-o", "pcpu="], text=True, timeout=3)
         cpu = [float(x) for x in readings.split()]
-        state["cpu_core_percent"] = round(sum(cpu), 1)
-        state["busiest_process_percent"] = max(cpu)
+        total_cpu_pct = round(sum(cpu), 1)
+        state["cpu_core_percent"] = total_cpu_pct
+        state["busiest_process_percent"] = max(cpu) if cpu else 0.0
+        ncpu = max(1, os.cpu_count() or 1)
+        state["cpu_idle_percent"] = round(max(0.0, min(100.0, 100.0 - (total_cpu_pct / ncpu))), 2)
         gpu = subprocess.check_output(["ioreg", "-r", "-c", "IOAccelerator", "-d", "1"],
                                       text=True, errors="replace", timeout=3)
         utilization = re.findall(r'"Device Utilization %"=(\d+)', gpu)
@@ -356,6 +497,16 @@ def idle_sample():
             state["gpu_percent"] = max(map(int, utilization))
         state["pressure_level"] = int(subprocess.check_output(
             ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], timeout=3))
+        try:
+            therm = subprocess.check_output(["pmset", "-g", "therm"], text=True, timeout=3)
+            state["thermal_state"] = parse_thermal_state(therm)
+        except (OSError, subprocess.SubprocessError):
+            state["thermal_state"] = "unknown"
+        try:
+            pm = subprocess.check_output(["pmset", "-g"], text=True, timeout=3)
+            state["low_power_mode"] = parse_low_power_mode(pm)
+        except (OSError, subprocess.SubprocessError):
+            state["low_power_mode"] = False
     except (OSError, ValueError, subprocess.SubprocessError):
         state["incomplete"] = True
     return state
@@ -370,6 +521,24 @@ def host_ready(sample):
     return (type(cpu) in (int, float) and 0 <= cpu <= 250
             and type(gpu) in (int, float) and 0 <= gpu <= 30
             and type(pressure) is int and pressure == 1)
+
+
+def strict_quiet_ready(sample) -> bool:
+    """Strict ``--require-quiet`` gate: CPU idle >= 90%, GPU <= 10%, thermal nominal, LPM off."""
+    if not isinstance(sample, dict) or sample.get("incomplete"):
+        return False
+    idle = sample.get("cpu_idle_percent")
+    gpu = sample.get("gpu_percent")
+    pressure = sample.get("pressure_level")
+    thermal = sample.get("thermal_state")
+    lpm = sample.get("low_power_mode")
+    return (
+        type(idle) in (int, float) and idle >= 90.0
+        and type(gpu) in (int, float) and 0 <= gpu <= 10
+        and type(pressure) is int and pressure == 1
+        and thermal == "nominal"
+        and lpm is False
+    )
 
 
 def abba_schedule(pairs: int) -> list[str]:
@@ -440,15 +609,63 @@ def normalize_trace(data: dict[str, Any]) -> dict[str, Any]:
     return trace
 
 
+def _thread_cpu_ns() -> int:
+    if hasattr(time, "CLOCK_THREAD_CPUTIME_ID"):
+        return time.clock_gettime_ns(time.CLOCK_THREAD_CPUTIME_ID)
+    return time.process_time_ns()
+
+
 def run_timed_command(cmd: str) -> dict[str, Any]:
     argv = shlex.split(cmd)
     if not argv:
         raise ValueError("benchmark command must not be empty")
+    use_macos_time = sys.platform == "darwin" and os.access("/usr/bin/time", os.X_OK)
+    exec_argv = ["/usr/bin/time", "-l", *argv] if use_macos_time else argv
+
+    ru_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    thread_before = _thread_cpu_ns()
+    swap_before = read_swap_used_bytes()
     t0 = time.perf_counter_ns()
-    proc = subprocess.run(argv, shell=False, stdout=subprocess.PIPE, check=True,
-                          env=scrub_child_env())
+    proc = subprocess.run(
+        exec_argv,
+        shell=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE if use_macos_time else None,
+        check=True,
+        env=scrub_child_env(),
+    )
     elapsed = (time.perf_counter_ns() - t0) / 1e6
-    return {"elapsed_ms": elapsed, "trace": normalize_trace(json.loads(proc.stdout))}
+    thread_after = _thread_cpu_ns()
+    ru_after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    swap_after = read_swap_used_bytes()
+
+    process_cpu_ms = max(
+        0.0,
+        ((ru_after.ru_utime - ru_before.ru_utime) + (ru_after.ru_stime - ru_before.ru_stime))
+        * 1000.0,
+    )
+    thread_cpu_ms = max(0.0, (thread_after - thread_before) / 1e6)
+    swap_delta_bytes = (
+        max(0, swap_after - swap_before)
+        if swap_before is not None and swap_after is not None
+        else 0
+    )
+    phys_footprint_bytes = (
+        parse_peak_footprint_bytes(proc.stderr.decode("utf-8", errors="replace"))
+        if use_macos_time and proc.stderr is not None
+        else None
+    )
+
+    row: dict[str, Any] = {
+        "elapsed_ms": elapsed,
+        "process_cpu_ms": round(process_cpu_ms, 6),
+        "thread_cpu_ms": round(thread_cpu_ms, 6),
+        "swap_delta_bytes": swap_delta_bytes,
+        "trace": normalize_trace(json.loads(proc.stdout)),
+    }
+    if phys_footprint_bytes is not None:
+        row["phys_footprint_bytes"] = phys_footprint_bytes
+    return row
 
 
 def snapshot_identity(root):
@@ -496,25 +713,152 @@ def snapshot_identity(root):
     return compute_digest(hashes)
 
 
-def collect(a: str, b: str, pairs: int, snapshot: Path | None = None, *, sample_load=False) -> list[dict[str, Any]]:
+def partial_checkpoint_path(out_path: Path) -> Path:
+    """Return the round-checkpoint path ``<out>.partial.json`` for ``out_path``."""
+    return Path(f"{out_path}.partial.json")
+
+
+def build_resume_fingerprint(
+    cmd_a: str,
+    cmd_b: str,
+    pairs: int,
+    snapshot_sha: str | None,
+    require_quiet: bool,
+    hardware: dict[str, Any],
+    build_info: dict[str, Any],
+) -> dict[str, Any]:
+    """Build strict compatibility fingerprint validated before resuming partial rounds."""
+    return {
+        "system": hardware.get("system"),
+        "release": hardware.get("release"),
+        "machine": hardware.get("machine"),
+        "cpu_brand": hardware.get("cpu_brand"),
+        "python": hardware.get("python"),
+        "cmd_a": cmd_a,
+        "cmd_b": cmd_b,
+        "pairs": pairs,
+        "snapshot_sha256": snapshot_sha,
+        "require_quiet": require_quiet,
+        "build": build_info,
+    }
+
+
+def save_partial_checkpoint(
+    path: Path,
+    fingerprint: dict[str, Any],
+    trials: list[dict[str, Any]],
+) -> None:
+    """Atomically write completed warm-ups / ABBA rounds to ``<out>.partial.json``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    completed_rounds = max(0, (len(trials) - 2) // 4)
+    payload = {
+        "schema": PARTIAL_CHECKPOINT_SCHEMA,
+        "fingerprint": fingerprint,
+        "completed_rounds": completed_rounds,
+        "trials": trials,
+    }
+    tmp = Path(f"{path}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_partial_checkpoint(
+    path: Path,
+    expected_fingerprint: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Load and validate ``<out>.partial.json`` against ``expected_fingerprint``."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema") != PARTIAL_CHECKPOINT_SCHEMA:
+        raise ValueError(f"invalid partial checkpoint schema in {path}")
+    if data.get("fingerprint") != expected_fingerprint:
+        raise ValueError(
+            f"resume checkpoint {path} does not match current platform/toolchain/binary/command fingerprint"
+        )
+    trials = data.get("trials")
+    if not isinstance(trials, list):
+        raise ValueError(f"invalid trials list in partial checkpoint {path}")
+    if len(trials) not in (0, 2) and (len(trials) < 2 or (len(trials) - 2) % 4 != 0):
+        raise ValueError(f"partial checkpoint {path} has misaligned trial count {len(trials)}")
+    return trials
+
+
+def _wait_for_host_sample(
+    *,
+    require_quiet: bool,
+    quiet_timeout_s: float = 60.0,
+) -> dict[str, Any]:
+    samples = []
+    if require_quiet:
+        deadline = time.monotonic() + max(1.25, quiet_timeout_s)
+        while True:
+            time.sleep(1.25)
+            state = idle_sample()
+            samples.append(state)
+            if strict_quiet_ready(state):
+                break
+            if time.monotonic() >= deadline:
+                raise ValueError(
+                    f"host did not meet --require-quiet within {quiet_timeout_s:.1f}s: {state}"
+                )
+    else:
+        for _ in range(5):
+            time.sleep(1.25)
+            state = idle_sample()
+            samples.append(state)
+            if host_ready(state):
+                break
+    return {"host_samples": samples, "settle_seconds": 1.25 * len(samples)}
+
+
+def collect(
+    a: str,
+    b: str,
+    pairs: int,
+    snapshot: Path | None = None,
+    *,
+    sample_load: bool = False,
+    require_quiet: bool = False,
+    quiet_timeout_s: float = 60.0,
+    checkpoint_path: Path | None = None,
+    resume: bool = False,
+    hardware: dict[str, Any] | None = None,
+    build_info: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     schedule = abba_schedule(pairs)
+    full_slots = ["A", "B", *schedule]
     commands = {"A": a, "B": b}
     # Keep warm-up outputs for parity checking but exclude their timings.
     before = snapshot_identity(snapshot) if snapshot else None
-    trials = []
-    for slot in ["A", "B", *schedule]:
+    hw = hardware if hardware is not None else detect_hardware_info()
+    binfo = build_info if build_info is not None else {}
+    fingerprint = (
+        build_resume_fingerprint(a, b, pairs, before, require_quiet, hw, binfo)
+        if checkpoint_path is not None
+        else None
+    )
+
+    trials: list[dict[str, Any]] = []
+    if resume and checkpoint_path is not None and checkpoint_path.is_file():
+        assert fingerprint is not None
+        trials = load_partial_checkpoint(checkpoint_path, fingerprint)
+        if len(trials) > len(full_slots):
+            raise ValueError("partial checkpoint contains more trials than requested pairs")
+
+    for idx in range(len(trials), len(full_slots)):
+        slot = full_slots[idx]
         # Allow a fresh driver utilization sample after the previous process exits.
-        context = {}
-        if sample_load:
-            samples = []
-            for _ in range(5):
-                time.sleep(1.25)
-                state = idle_sample()
-                samples.append(state)
-                if host_ready(state):
-                    break
-            context = {"host_samples": samples, "settle_seconds": 1.25 * len(samples)}
+        context: dict[str, Any] = {}
+        if sample_load or require_quiet:
+            context = _wait_for_host_sample(
+                require_quiet=require_quiet,
+                quiet_timeout_s=quiet_timeout_s,
+            )
         trials.append({"slot": slot, **context, **run_timed_command(commands[slot])})
+        if checkpoint_path is not None and fingerprint is not None:
+            done = len(trials)
+            if done == 2 or (done > 2 and (done - 2) % 4 == 0):
+                save_partial_checkpoint(checkpoint_path, fingerprint, trials)
+
     if snapshot:
         for row in trials:
             if Path(row["trace"]["model"]).resolve() != snapshot.resolve():
@@ -616,6 +960,25 @@ def score_trials(name, trials, min_speedup, **kwargs):
                          hashes["B"], min_speedup, trials=trials, **kwargs)
 
 
+def _summarize_trial_resources(trials: list[dict[str, Any]], slot: str) -> dict[str, Any]:
+    """Summarize process/thread CPU time, Mach phys_footprint, and swap delta for one side."""
+    rows = [r for r in trials[2:] if r.get("slot") == slot]
+    out: dict[str, Any] = {}
+    p_cpu = [r["process_cpu_ms"] for r in rows if type(r.get("process_cpu_ms")) in (int, float)]
+    t_cpu = [r["thread_cpu_ms"] for r in rows if type(r.get("thread_cpu_ms")) in (int, float)]
+    phys = [r["phys_footprint_bytes"] for r in rows if type(r.get("phys_footprint_bytes")) is int]
+    swap = [r["swap_delta_bytes"] for r in rows if type(r.get("swap_delta_bytes")) is int]
+    if p_cpu:
+        out["median_process_cpu_ms"] = round(percentile(p_cpu, 0.5), 6)
+    if t_cpu:
+        out["median_thread_cpu_ms"] = round(percentile(t_cpu, 0.5), 6)
+    if phys:
+        out["peak_phys_footprint_bytes"] = max(phys)
+    if swap:
+        out["max_swap_delta_bytes"] = max(swap)
+    return out
+
+
 def build_receipt(
     name: str,
     baseline_ms: list[float],
@@ -627,6 +990,8 @@ def build_receipt(
     git_sha: str | None = None,
     hardware: dict[str, Any] | None = None,
     trials: list[dict[str, Any]] | None = None,
+    build_info: dict[str, Any] | None = None,
+    require_quiet: bool = False,
 ) -> dict[str, Any]:
     """Summarize measurements. Manual imports cannot qualify for publication."""
     if (
@@ -650,13 +1015,50 @@ def build_receipt(
 
     if hardware is None:
         hardware = detect_hardware_info()
-    if trials and (hardware.get("system") == "Darwin" or any("host_samples" in t for t in trials)):
+    if trials and (
+        require_quiet
+        or hardware.get("system") == "Darwin"
+        or any("host_samples" in t for t in trials)
+    ):
         # Preserve the entire schedule for diagnosis. Never cherry-pick quiet trials.
+        gate = strict_quiet_ready if require_quiet else host_ready
         for trial in trials:
             samples = trial.get("host_samples")
-            if not isinstance(samples, list) or not samples or not host_ready(samples[-1]):
+            if not isinstance(samples, list) or not samples or not gate(samples[-1]):
                 passed = False
                 break
+
+    baseline_obj: dict[str, Any] = {
+        "samples_ms": [round(x, 6) for x in baseline_ms],
+        "summary": base_stats,
+        "token_sha256": baseline_token_sha256,
+    }
+    candidate_obj: dict[str, Any] = {
+        "samples_ms": [round(x, 6) for x in candidate_ms],
+        "summary": cand_stats,
+        "token_sha256": candidate_token_sha256,
+    }
+    comparison_obj: dict[str, Any] = {
+        "speedup_ratio": round(speedup, 6),
+        "paired_wall": paired,
+        "min_speedup_required": min_speedup,
+        "token_sha256_parity": parity_ok,
+        "passed": passed,
+    }
+    if trials is not None:
+        res_a = _summarize_trial_resources(trials, "A")
+        res_b = _summarize_trial_resources(trials, "B")
+        if res_a:
+            baseline_obj["resources"] = res_a
+        if res_b:
+            candidate_obj["resources"] = res_b
+        if (
+            res_a.get("median_process_cpu_ms", 0) > 0
+            and res_b.get("median_process_cpu_ms", 0) > 0
+        ):
+            comparison_obj["process_cpu_speedup_ratio"] = round(
+                res_a["median_process_cpu_ms"] / res_b["median_process_cpu_ms"], 6
+            )
 
     body: dict[str, Any] = {
         "schema": RECEIPT_SCHEMA,
@@ -665,24 +1067,14 @@ def build_receipt(
         "git_sha": git_sha if git_sha is not None else detect_git_sha(),
         "hardware": hardware,
         "schedule": schedule,
-        "baseline": {
-            "samples_ms": [round(x, 6) for x in baseline_ms],
-            "summary": base_stats,
-            "token_sha256": baseline_token_sha256,
-        },
-        "candidate": {
-            "samples_ms": [round(x, 6) for x in candidate_ms],
-            "summary": cand_stats,
-            "token_sha256": candidate_token_sha256,
-        },
-        "comparison": {
-            "speedup_ratio": round(speedup, 6),
-            "paired_wall": paired,
-            "min_speedup_required": min_speedup,
-            "token_sha256_parity": parity_ok,
-            "passed": passed,
-        },
+        "baseline": baseline_obj,
+        "candidate": candidate_obj,
+        "comparison": comparison_obj,
     }
+    if build_info:
+        body["build"] = build_info
+    if require_quiet:
+        body["require_quiet"] = True
     body["source"] = "measured" if trials is not None else "imported"
     if trials is not None:
         body["trials"] = trials
@@ -726,9 +1118,15 @@ def qualifies(receipt):
                 or not receipt["trials"][0]["trace"].get("snapshot_sha256")
                 or receipt["comparison"]["min_speedup_required"] < 1.0):
             return False
-        rebuilt = score_trials(receipt["name"], receipt["trials"],
-                               receipt["comparison"]["min_speedup_required"],
-                               git_sha=receipt["git_sha"], hardware=receipt["hardware"])
+        rebuilt = score_trials(
+            receipt["name"],
+            receipt["trials"],
+            receipt["comparison"]["min_speedup_required"],
+            git_sha=receipt["git_sha"],
+            hardware=receipt["hardware"],
+            build_info=receipt.get("build"),
+            require_quiet=bool(receipt.get("require_quiet", False)),
+        )
         return rebuilt["comparison"]["passed"] and all(
             rebuilt[k] == receipt[k] for k in ("schedule", "baseline", "candidate", "comparison")
         )
@@ -815,6 +1213,37 @@ def run_self_test() -> int:
         assert verify_receipt_signature(payload_bytes, sig, key_file) is True
         assert verify_receipt_signature(payload_bytes + b" ", sig, key_file) is False
 
+        # Telemetry parsers: swap, Mach phys_footprint, thermal, low-power mode, quiet gate.
+        assert parse_swap_used_bytes("total = 7168.00M  used = 512.00M  free = 6656.00M") == 512 * 1024 * 1024
+        assert parse_peak_footprint_bytes("    12345678  peak memory footprint\n") == 12345678
+        assert parse_thermal_state("Note: No thermal warning level has been recorded") == "nominal"
+        assert parse_thermal_state("CPU_Speed_Limit = 70\nThermal_Level = 2") == "serious"
+        assert parse_low_power_mode(" lowpowermode 0\n") is False
+        assert parse_low_power_mode(" lowpowermode 1\n") is True
+        quiet_ok = {
+            "cpu_idle_percent": 94.5,
+            "gpu_percent": 4,
+            "pressure_level": 1,
+            "thermal_state": "nominal",
+            "low_power_mode": False,
+        }
+        assert strict_quiet_ready(quiet_ok) is True
+        assert strict_quiet_ready({**quiet_ok, "cpu_idle_percent": 89.9}) is False
+        assert strict_quiet_ready({**quiet_ok, "gpu_percent": 11}) is False
+        assert strict_quiet_ready({**quiet_ok, "thermal_state": "fair"}) is False
+        assert strict_quiet_ready({**quiet_ok, "low_power_mode": True}) is False
+
+        # Partial checkpoint save/load + fingerprint mismatch rejection.
+        ckpt = partial_checkpoint_path(Path(tmp) / "out.json")
+        fp = build_resume_fingerprint("a", "b", 2, None, True, {"system": "Darwin"}, {"profile": "release"})
+        save_partial_checkpoint(ckpt, fp, [{"slot": "A"}, {"slot": "B"}])
+        assert len(load_partial_checkpoint(ckpt, fp)) == 2
+        try:
+            load_partial_checkpoint(ckpt, {**fp, "cmd_b": "changed"})
+            raise AssertionError("expected resume mismatch error")
+        except ValueError:
+            pass
+
     print("perf_receipt.py self-test OK")
     return 0
 
@@ -841,6 +1270,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--baseline-sha", default="", help="Baseline token_sha256.")
     parser.add_argument("--candidate-sha", default="", help="Candidate token_sha256.")
     parser.add_argument("--min-speedup", type=float, default=1.0, help="Required speedup ratio.")
+    parser.add_argument("--require-quiet", action="store_true",
+                        help="Gate each trial on CPU idle >= 90%%, GPU <= 10%%, thermal nominal, Low Power Mode off.")
+    parser.add_argument("--quiet-timeout", type=float, default=60.0,
+                        help="Max seconds to wait per trial when --require-quiet is active.")
+    parser.add_argument("--resume", action="store_true",
+                        help="Resume interrupted ABBA rounds from <out>.partial.json after verifying platform/binary digest.")
+    parser.add_argument("--build-profile", default=None,
+                        help="Override stamped build profile (e.g. release, sweep, ci, debug).")
+    parser.add_argument("--opt-flags", default=None,
+                        help="Stamp compiler optimization flags into the sealed payload.")
     parser.add_argument("--out", type=Path, help="Write JSON receipt to this path.")
     args = parser.parse_args(argv)
 
@@ -870,13 +1309,58 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if ok else 1
     try:
         if args.cmd_a and args.cmd_b:
-            trials = collect(args.cmd_a, args.cmd_b, args.pairs, args.snapshot,
-                             sample_load=sys.platform == "darwin")
-            receipt = score_trials(args.name, trials, args.min_speedup)
+            hw = detect_hardware_info()
+            build_info = {
+                "baseline": detect_build_metadata(
+                    args.cmd_a, build_profile=args.build_profile, opt_flags=args.opt_flags
+                ),
+                "candidate": detect_build_metadata(
+                    args.cmd_b, build_profile=args.build_profile, opt_flags=args.opt_flags
+                ),
+            }
+            if args.resume and args.out is None:
+                parser.error("--resume requires --out to locate <out>.partial.json")
+            ckpt_path = partial_checkpoint_path(args.out) if args.out is not None else None
+            trials = collect(
+                args.cmd_a,
+                args.cmd_b,
+                args.pairs,
+                args.snapshot,
+                sample_load=sys.platform == "darwin" or args.require_quiet,
+                require_quiet=args.require_quiet,
+                quiet_timeout_s=args.quiet_timeout,
+                checkpoint_path=ckpt_path,
+                resume=args.resume,
+                hardware=hw,
+                build_info=build_info,
+            )
+            receipt = score_trials(
+                args.name,
+                trials,
+                args.min_speedup,
+                hardware=hw,
+                build_info=build_info,
+                require_quiet=args.require_quiet,
+            )
+            if ckpt_path is not None and ckpt_path.is_file():
+                ckpt_path.unlink()
         elif args.baseline_ms and args.candidate_ms:
-            receipt = build_receipt(args.name, parse_float_list(args.baseline_ms),
-                                    parse_float_list(args.candidate_ms), [],
-                                    args.baseline_sha, args.candidate_sha, args.min_speedup)
+            build_info = (
+                detect_build_metadata(build_profile=args.build_profile, opt_flags=args.opt_flags)
+                if (args.build_profile or args.opt_flags)
+                else None
+            )
+            receipt = build_receipt(
+                args.name,
+                parse_float_list(args.baseline_ms),
+                parse_float_list(args.candidate_ms),
+                [],
+                args.baseline_sha,
+                args.candidate_sha,
+                args.min_speedup,
+                build_info=build_info,
+                require_quiet=args.require_quiet,
+            )
         else:
             parser.error("provide two commands or two timing series")
         signature: str | None = None

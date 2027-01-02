@@ -214,6 +214,131 @@ impl QuantDirectPipelines {
         Ok(())
     }
 
+    /// Encode elementwise `f32 -> f16` conversion inside the single compute encoder.
+    pub fn encode_f32_to_f16(
+        &self,
+        cmd: &mut DirectMetalCommandBuffer,
+        arena: &MetalWorkspaceArena,
+        src_off: usize,
+        dst_off: usize,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let ab = arena.metal_buffer();
+        let c = count as u32;
+        cmd.encode_dispatch(
+            &self.f32_to_f16,
+            &[
+                (0, ab, src_off, count * 4, false),
+                (1, ab, dst_off, count * 2, true),
+            ],
+            &[(2, c.as_bytes())],
+            MTLSize {
+                width: count.div_ceil(256),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Encode elementwise `f16 -> f32` conversion inside the single compute encoder.
+    pub fn encode_f16_to_f32(
+        &self,
+        cmd: &mut DirectMetalCommandBuffer,
+        arena: &MetalWorkspaceArena,
+        src_off: usize,
+        dst_off: usize,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let ab = arena.metal_buffer();
+        let c = count as u32;
+        cmd.encode_dispatch(
+            &self.f16_to_f32,
+            &[
+                (0, ab, src_off, count * 2, false),
+                (1, ab, dst_off, count * 4, true),
+            ],
+            &[(2, c.as_bytes())],
+            MTLSize {
+                width: count.div_ceil(256),
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Encode zero-cast native-F16 MXFP4 Metal 4.1 MPP NAX prefill (`X` and `Y`
+    /// already in `F16` inside `arena`, zero `f32_to_f16`/`f16_to_f32` dispatches).
+    /// Returns `Ok(true)` if encoded on NAX, or `Ok(false)` when unavailable/unaligned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_encode_mxfp4_nax_native_f16(
+        &self,
+        cmd: &mut DirectMetalCommandBuffer,
+        arena: &MetalWorkspaceArena,
+        w: &ProtocolObject<dyn MTLBuffer>,
+        scales: &ProtocolObject<dyn MTLBuffer>,
+        x_f16_off: usize,
+        y_f16_off: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<bool> {
+        let mxfp4_nax_ok = m > 8 && k.is_multiple_of(32) && (k / 2).is_multiple_of(128);
+        if !mxfp4_nax_ok {
+            return Ok(false);
+        }
+        let Some(ref nax_pso) = self.mxfp4_nax else {
+            return Ok(false);
+        };
+        let ab = arena.metal_buffer();
+        let np = Mxfp4NaxParams {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            b_stride_elems: k as u32,
+            alpha: 1.0,
+            beta: 0.0,
+        };
+        cmd.encode_dispatch(
+            nax_pso,
+            &[
+                (0, ab, x_f16_off, m * k * 2, false),
+                (1, w, 0, w.length(), false),
+                (2, scales, 0, scales.length(), false),
+                (3, ab, y_f16_off, m * n * 2, true),
+            ],
+            &[(4, np.as_bytes())],
+            MTLSize {
+                width: n.div_ceil(64),
+                height: m.div_ceil(64),
+                depth: 1,
+            },
+            MTLSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            },
+        )?;
+        Ok(true)
+    }
+
     /// Encode quantized linear projection (`Y[m, n] = X[m, k] @ dequant(W[n, k])^T`).
     ///
     /// Routes `M <= 8` to `quant_gemv_f32`, `M > 8` MXFP4 on NAX+Metal 4.1

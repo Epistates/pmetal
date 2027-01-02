@@ -67,7 +67,10 @@ impl DirectTransformerPipelines {
             cache.get_or_create_pipeline_with_mode(ctx.device(), name, None, mode)
         };
         let rope_name = match kv_dtype {
-            KvCacheDtype::F32 => "rope_kv_f32",
+            KvCacheDtype::F32
+            | KvCacheDtype::TurboQuant2
+            | KvCacheDtype::TurboQuant3
+            | KvCacheDtype::TurboQuant4 => "rope_kv_f32",
             KvCacheDtype::F16 => "rope_kv_f16",
             KvCacheDtype::Q8_0 => "rope_kv_q8_0",
             KvCacheDtype::Q4_0 => "rope_kv_q4_0",
@@ -158,25 +161,67 @@ impl DirectTransformerPipelines {
         cols: usize,
         eps: f32,
     ) -> Result<()> {
+        self.encode_norm_fused_f32(
+            cmd,
+            arena,
+            x_off,
+            x_bytes,
+            None,
+            weight,
+            out_off,
+            out_bytes,
+            None,
+            dummy_off,
+            dummy_bytes,
+            rows,
+            cols,
+            eps,
+        )
+    }
+
+    /// Encode fused Residual Add + RMSNorm (`res_out = x + residual`, `out = rmsnorm(res_out)`)
+    /// in a single compute dispatch via `norm_fused_f32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_norm_fused_f32(
+        &self,
+        cmd: &mut crate::arena::DirectMetalCommandBuffer,
+        arena: &crate::arena::MetalWorkspaceArena,
+        x_off: usize,
+        x_bytes: usize,
+        residual: Option<(usize, usize)>,
+        weight: &MetalBuffer<f32>,
+        out_off: usize,
+        out_bytes: usize,
+        res_out: Option<(usize, usize)>,
+        dummy_off: usize,
+        dummy_bytes: usize,
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<()> {
         let ab = arena.metal_buffer();
+        let has_res = residual.is_some();
+        let write_res = has_res && res_out.is_some();
+        let (res_off, res_bytes) = residual.unwrap_or((dummy_off, dummy_bytes));
+        let (res_out_off, res_out_bytes) = res_out.unwrap_or((dummy_off, dummy_bytes));
         let p = NormFusedParams {
             rows: rows as u32,
             cols: cols as u32,
             eps,
-            has_residual: 0,
+            has_residual: u32::from(has_res),
             has_hadamard: 0,
-            write_residual: 0,
+            write_residual: u32::from(write_res),
         };
         let tg = cols.clamp(32, 256).div_ceil(32) * 32;
         cmd.encode_dispatch(
             &self.norm,
             &[
                 (0, ab, x_off, x_bytes, false),
-                (1, ab, dummy_off, dummy_bytes, false),
+                (1, ab, res_off, res_bytes, false),
                 (2, weight.as_metal_buffer(), 0, cols * 4, false),
                 (3, ab, dummy_off, dummy_bytes, false),
                 (4, ab, out_off, out_bytes, true),
-                (5, ab, dummy_off, dummy_bytes, false),
+                (5, ab, res_out_off, res_out_bytes, write_res),
             ],
             &[(6, p.as_bytes())],
             MTLSize {
@@ -489,7 +534,7 @@ impl DirectTransformerPipelines {
                 depth: 1,
             },
             MTLSize {
-                width: 1,
+                width: 32,
                 height: 1,
                 depth: 1,
             },
@@ -539,7 +584,7 @@ impl DirectTransformerPipelines {
                 depth: 1,
             },
             MTLSize {
-                width: 1,
+                width: 32,
                 height: 1,
                 depth: 1,
             },
@@ -560,7 +605,7 @@ impl DirectTransformerPipelines {
                 depth: 1,
             },
             MTLSize {
-                width: 1,
+                width: 32,
                 height: 1,
                 depth: 1,
             },
@@ -602,7 +647,7 @@ impl DirectTransformerPipelines {
                 depth: 1,
             },
             MTLSize {
-                width: 1,
+                width: 32,
                 height: 1,
                 depth: 1,
             },

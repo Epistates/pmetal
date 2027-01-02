@@ -35,6 +35,7 @@
 // loops as iterator chains over several parallel arrays would obscure that.
 #![allow(clippy::needless_range_loop)]
 
+use crate::cpu_grid::{CpuGrid, dtype_quant_work_factor};
 use crate::fp4::{best_index_mxfp4, e8m0_to_fp32_half, fp32_to_ue4m3, ue4m3_to_fp32};
 use crate::k_quants as kq;
 use crate::types::GgmlType;
@@ -48,8 +49,62 @@ pub(crate) use crate::k_quant_quantize::{
     GROUP_MAX_EPS, ScaleSearch, make_qkx2_quants, make_qx_quants, nearest_int,
 };
 
-/// Blocks a parallel work item handles at minimum.
+/// Blocks a parallel work item handles at minimum for fast legacy formats.
 const BLOCKS_PER_TASK: usize = 64;
+
+/// Tuned task granularity per quantization format so compute-heavy IQ1–IQ3
+/// blocks never cause stragglers while fast legacy formats amortize scheduling.
+#[inline]
+const fn blocks_per_task(dtype: GgmlType) -> usize {
+    match dtype {
+        GgmlType::Iq1S
+        | GgmlType::Iq1M
+        | GgmlType::Iq2Xxs
+        | GgmlType::Iq2Xs
+        | GgmlType::Iq2S
+        | GgmlType::Iq3Xxs
+        | GgmlType::Iq3S => 8,
+        GgmlType::Q2K
+        | GgmlType::Q3K
+        | GgmlType::Q4K
+        | GgmlType::Q5K
+        | GgmlType::Q6K
+        | GgmlType::Iq4Xs => 32,
+        _ => BLOCKS_PER_TASK,
+    }
+}
+
+/// One tensor quantization job for [`quantize_tensors_balanced`].
+#[derive(Debug, Clone, Copy)]
+pub struct TensorQuantJob<'a> {
+    /// Row-major `f32` tensor weights.
+    pub data: &'a [f32],
+    /// Target GGUF quantization format.
+    pub dtype: GgmlType,
+    /// Number of elements per row (must be a multiple of `dtype.block_size()`).
+    pub n_per_row: usize,
+    /// Optional per-input-channel importance weights.
+    pub importance: Option<&'a [f32]>,
+}
+
+/// Quantize a heterogeneous batch of tensors in parallel using heavy-tail-proof
+/// [`CpuGrid`] scheduling weighted by `elements * dtype_quant_work_factor(dtype)`.
+///
+/// Massive embedding, LM-head, and MoE expert matrices are dispatched first so
+/// they never tail-stall Rayon workers behind tiny RMSNorm vectors, while
+/// returning quantized byte buffers in exact input order `0..jobs.len()` with
+/// bit-exact parity to calling [`quantize_tensor`] on each job.
+pub fn quantize_tensors_balanced(jobs: &[TensorQuantJob<'_>]) -> Result<Vec<Vec<u8>>> {
+    CpuGrid::par_try_map_weighted(
+        jobs,
+        |job| {
+            (job.data.len() as u64)
+                .saturating_mul(dtype_quant_work_factor(job.dtype))
+                .max(1)
+        },
+        |job| quantize_tensor(job.data, job.dtype, job.n_per_row, job.importance),
+    )
+}
 
 /// Signature of a per-row quantizer: `x` holds whole blocks, `qw` the
 /// importance of the same columns, `sigma2` the row-wide mean square of the
@@ -182,30 +237,58 @@ pub fn quantize_tensor(
         }
         GgmlType::F16 => {
             let mut out = vec![0u8; data.len() * 2];
-            if data.len() >= PARALLEL_MIN_SCALAR {
-                out.par_chunks_exact_mut(2)
-                    .zip(data.par_iter())
-                    .with_min_len(PARALLEL_MIN_SCALAR / 4)
-                    .for_each(|(dst, &f)| dst.copy_from_slice(&f16::from_f32(f).to_le_bytes()));
-            } else {
-                for (dst, &f) in out.as_chunks_mut::<2>().0.iter_mut().zip(data) {
-                    *dst = f16::from_f32(f).to_le_bytes();
+            #[cfg(target_arch = "aarch64")]
+            {
+                if data.len() >= PARALLEL_MIN_SCALAR {
+                    const CHUNK_ELEMS: usize = 16_384;
+                    out.par_chunks_mut(CHUNK_ELEMS * 2)
+                        .zip(data.par_chunks(CHUNK_ELEMS))
+                        .for_each(|(dst, src)| crate::neon::f32_to_f16_le_bytes(src, dst));
+                } else {
+                    crate::neon::f32_to_f16_le_bytes(data, &mut out);
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                if data.len() >= PARALLEL_MIN_SCALAR {
+                    out.par_chunks_exact_mut(2)
+                        .zip(data.par_iter())
+                        .with_min_len(PARALLEL_MIN_SCALAR / 4)
+                        .for_each(|(dst, &f)| dst.copy_from_slice(&f16::from_f32(f).to_le_bytes()));
+                } else {
+                    for (dst, &f) in out.as_chunks_mut::<2>().0.iter_mut().zip(data) {
+                        *dst = f16::from_f32(f).to_le_bytes();
+                    }
                 }
             }
             return Ok(out);
         }
         GgmlType::Bf16 => {
             let mut out = vec![0u8; data.len() * 2];
-            if data.len() >= PARALLEL_MIN_SCALAR {
-                out.par_chunks_exact_mut(2)
-                    .zip(data.par_iter())
-                    .with_min_len(PARALLEL_MIN_SCALAR / 4)
-                    .for_each(|(dst, &f)| {
-                        dst.copy_from_slice(&half::bf16::from_f32(f).to_le_bytes());
-                    });
-            } else {
-                for (dst, &f) in out.as_chunks_mut::<2>().0.iter_mut().zip(data) {
-                    *dst = half::bf16::from_f32(f).to_le_bytes();
+            #[cfg(target_arch = "aarch64")]
+            {
+                if data.len() >= PARALLEL_MIN_SCALAR {
+                    const CHUNK_ELEMS: usize = 16_384;
+                    out.par_chunks_mut(CHUNK_ELEMS * 2)
+                        .zip(data.par_chunks(CHUNK_ELEMS))
+                        .for_each(|(dst, src)| crate::neon::f32_to_bf16_le_bytes(src, dst));
+                } else {
+                    crate::neon::f32_to_bf16_le_bytes(data, &mut out);
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                if data.len() >= PARALLEL_MIN_SCALAR {
+                    out.par_chunks_exact_mut(2)
+                        .zip(data.par_iter())
+                        .with_min_len(PARALLEL_MIN_SCALAR / 4)
+                        .for_each(|(dst, &f)| {
+                            dst.copy_from_slice(&half::bf16::from_f32(f).to_le_bytes());
+                        });
+                } else {
+                    for (dst, &f) in out.as_chunks_mut::<2>().0.iter_mut().zip(data) {
+                        *dst = half::bf16::from_f32(f).to_le_bytes();
+                    }
                 }
             }
             return Ok(out);
@@ -254,34 +337,46 @@ pub fn quantize_tensor(
 
     let blocks_per_row = n_per_row / block_size;
     let row_bytes = blocks_per_row * type_size;
-    let task_blocks = blocks_per_row.clamp(1, BLOCKS_PER_TASK);
+    let target_task_blocks = blocks_per_task(dtype);
     let mut out = vec![0u8; n_rows * row_bytes];
 
-    out.par_chunks_mut(row_bytes)
-        .zip(data.par_chunks(n_per_row))
-        .enumerate()
-        .for_each(|(row, (out_row, x_row))| {
-            let qw_row = importance.map(|w| {
+    if let Some(w) = importance {
+        let task_blocks = blocks_per_row.clamp(1, target_task_blocks);
+        out.par_chunks_mut(row_bytes)
+            .zip(data.par_chunks(n_per_row))
+            .enumerate()
+            .for_each(|(row, (out_row, x_row))| {
                 let slice = row / rows_per_slice;
-                &w[slice * n_per_row..(slice + 1) * n_per_row]
+                let qw_row = &w[slice * n_per_row..(slice + 1) * n_per_row];
+                let sigma2 = x_row.iter().map(|v| v * v).sum::<f32>() / n_per_row as f32;
+                // Avoid redundant nested Rayon scheduling when a row fits inside one task.
+                if blocks_per_row <= task_blocks {
+                    quantize_row(x_row, Some(qw_row), sigma2, out_row);
+                } else {
+                    out_row
+                        .par_chunks_mut(task_blocks * type_size)
+                        .zip(x_row.par_chunks(task_blocks * block_size))
+                        .enumerate()
+                        .for_each(|(task, (o, x))| {
+                            let start = task * task_blocks * block_size;
+                            quantize_row(x, Some(&qw_row[start..start + x.len()]), sigma2, o);
+                        });
+                }
             });
-            let sigma2 = if qw_row.is_some() {
-                x_row.iter().map(|v| v * v).sum::<f32>() / n_per_row as f32
-            } else {
-                0.0
-            };
-            out_row
-                .par_chunks_mut(task_blocks * type_size)
-                .zip(x_row.par_chunks(task_blocks * block_size))
-                .enumerate()
-                .for_each(|(task, (o, x))| {
-                    let qw = qw_row.map(|w| {
-                        let start = task * task_blocks * block_size;
-                        &w[start..start + x.len()]
-                    });
-                    quantize_row(x, qw, sigma2, o);
-                });
-        });
+    } else {
+        // Without importance weights, every block is completely independent:
+        // flatten across all rows to avoid per-row nested Rayon overhead.
+        let total_blocks = n_rows * blocks_per_row;
+        if total_blocks <= target_task_blocks {
+            quantize_row(data, None, 0.0, &mut out);
+        } else {
+            let chunk_elems = target_task_blocks * block_size;
+            let chunk_bytes = target_task_blocks * type_size;
+            out.par_chunks_mut(chunk_bytes)
+                .zip(data.par_chunks(chunk_elems))
+                .for_each(|(o, x)| quantize_row(x, None, 0.0, o));
+        }
+    }
     Ok(out)
 }
 
@@ -301,9 +396,21 @@ fn row_quantizer(dtype: GgmlType) -> Option<(usize, usize, RowFn)> {
         GgmlType::Nvfp4 => quantize_nvfp4,
         GgmlType::Q2K => kq::quantize_q2_k,
         GgmlType::Q3K => kq::quantize_q3_k,
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::Q4K => crate::neon::quantize_q4_k,
+        #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Q4K => kq::quantize_q4_k,
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::Q5K => crate::neon::quantize_q5_k,
+        #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Q5K => kq::quantize_q5_k,
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::Q6K => crate::neon::quantize_q6_k,
+        #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Q6K => kq::quantize_q6_k,
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::Q8K => quantize_q8_k_dispatch,
+        #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Q8K => kq::quantize_q8_k,
         GgmlType::Iq1S => crate::iq_encode::quantize_iq1_s,
         GgmlType::Iq1M => crate::iq_encode::quantize_iq1_m,
@@ -312,11 +419,22 @@ fn row_quantizer(dtype: GgmlType) -> Option<(usize, usize, RowFn)> {
         GgmlType::Iq2S => crate::iq_encode::quantize_iq2_s,
         GgmlType::Iq3Xxs => crate::iq_encode::quantize_iq3_xxs,
         GgmlType::Iq3S => crate::iq_encode::quantize_iq3_s,
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::Iq4Nl => crate::neon::quantize_iq4_nl,
+        #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Iq4Nl => crate::iq_quants::quantize_iq4_nl,
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::Iq4Xs => crate::neon::quantize_iq4_xs,
+        #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Iq4Xs => crate::iq_quants::quantize_iq4_xs,
         _ => return None,
     };
     Some((dtype.block_size(), dtype.type_size(), f))
+}
+
+#[cfg(target_arch = "aarch64")]
+fn quantize_q8_k_dispatch(x: &[f32], _qw: Option<&[f32]>, _sigma2: f32, out: &mut [u8]) {
+    crate::neon::quantize_q8_k(x, out);
 }
 
 // =============================================================================
@@ -374,6 +492,11 @@ fn weighted(qw: &[f32], x: &[f32], sigma2: f32, weight: &mut [f32]) {
 
 /// Q4_0: `d: f16`, 16 nibble bytes.
 fn quantize_q4_0(x: &[f32], qw: Option<&[f32]>, sigma2: f32, out: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    if qw.is_none() {
+        crate::neon::quantize_q4_0(x, out);
+        return;
+    }
     for (b, (xb, ob)) in x
         .as_chunks::<32>()
         .0
@@ -415,6 +538,11 @@ fn quantize_q4_0(x: &[f32], qw: Option<&[f32]>, sigma2: f32, out: &mut [u8]) {
 
 /// Q4_1: `d: f16`, `m: f16`, 16 nibble bytes.
 fn quantize_q4_1(x: &[f32], qw: Option<&[f32]>, sigma2: f32, out: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    if qw.is_none() {
+        crate::neon::quantize_q4_1(x, out);
+        return;
+    }
     for (b, (xb, ob)) in x
         .as_chunks::<32>()
         .0
@@ -466,6 +594,11 @@ fn pack_q5(q: &[u8; 32], qh_out: &mut [u8], qs_out: &mut [u8]) {
 
 /// Q5_0: `d: f16`, `qh: u32`, 16 nibble bytes.
 fn quantize_q5_0(x: &[f32], qw: Option<&[f32]>, sigma2: f32, out: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    if qw.is_none() {
+        crate::neon::quantize_q5_0(x, out);
+        return;
+    }
     for (b, (xb, ob)) in x
         .as_chunks::<32>()
         .0
@@ -506,6 +639,11 @@ fn quantize_q5_0(x: &[f32], qw: Option<&[f32]>, sigma2: f32, out: &mut [u8]) {
 
 /// Q5_1: `d: f16`, `m: f16`, `qh: u32`, 16 nibble bytes.
 fn quantize_q5_1(x: &[f32], qw: Option<&[f32]>, sigma2: f32, out: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    if qw.is_none() {
+        crate::neon::quantize_q5_1(x, out);
+        return;
+    }
     for (b, (xb, ob)) in x
         .as_chunks::<32>()
         .0
@@ -540,6 +678,11 @@ fn quantize_q5_1(x: &[f32], qw: Option<&[f32]>, sigma2: f32, out: &mut [u8]) {
 
 /// Q8_0: `d: f16`, 32 signed bytes.
 fn quantize_q8_0(x: &[f32], _qw: Option<&[f32]>, _sigma2: f32, out: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::neon::quantize_q8_0(x, out);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for (xb, ob) in x
         .as_chunks::<32>()
         .0
@@ -559,6 +702,11 @@ fn quantize_q8_0(x: &[f32], _qw: Option<&[f32]>, _sigma2: f32, out: &mut [u8]) {
 /// Q8_1: `d: f16`, `s: f16` (`d` times the sum of the quants), 32 signed
 /// bytes.
 fn quantize_q8_1(x: &[f32], _qw: Option<&[f32]>, _sigma2: f32, out: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::neon::quantize_q8_1(x, out);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for (xb, ob) in x
         .as_chunks::<32>()
         .0
@@ -1184,5 +1332,51 @@ mod tests {
             bf16_bytes[0..2],
             half::bf16::from_f32(large[0]).to_le_bytes()
         );
+    }
+
+    #[test]
+    fn multi_tensor_balanced_quantization_matches_serial_bit_for_bit() {
+        // Simulate a skewed LLM checkpoint: 56 tiny RMSNorm F16 vectors + 8 heavy
+        // Q4_K / IQ2_XXS / Q6_K matrices at the tail.
+        let tiny = reference_signal(256);
+        let big_q4k = heavy_tailed(16, 256);
+        let big_q6k = heavy_tailed(16, 256);
+        let big_iq2 = heavy_tailed(8, 256);
+
+        let mut jobs: Vec<TensorQuantJob<'_>> = Vec::with_capacity(64);
+        for _ in 0..56 {
+            jobs.push(TensorQuantJob {
+                data: &tiny,
+                dtype: GgmlType::F16,
+                n_per_row: 256,
+                importance: None,
+            });
+        }
+        for k in 0..8 {
+            let (data, dtype) = match k % 3 {
+                0 => (big_q4k.as_slice(), GgmlType::Q4K),
+                1 => (big_q6k.as_slice(), GgmlType::Q6K),
+                _ => (big_iq2.as_slice(), GgmlType::Iq2Xxs),
+            };
+            jobs.push(TensorQuantJob {
+                data,
+                dtype,
+                n_per_row: 256,
+                importance: None,
+            });
+        }
+
+        let serial: Vec<Vec<u8>> = jobs
+            .iter()
+            .map(|j| quantize_tensor(j.data, j.dtype, j.n_per_row, j.importance).unwrap())
+            .collect();
+        let balanced = quantize_tensors_balanced(&jobs).unwrap();
+        assert_eq!(balanced.len(), serial.len());
+        for (i, (a, b)) in balanced.iter().zip(&serial).enumerate() {
+            assert_eq!(
+                a, b,
+                "tensor {i} diverged between serial and CpuGrid balanced quantize"
+            );
+        }
     }
 }

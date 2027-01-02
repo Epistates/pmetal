@@ -78,6 +78,12 @@ pub struct ServingMetrics {
     pub sum_accepted_tokens: AtomicU64,
     /// Rejected drafted tokens rolled back / replayed across lanes.
     pub sum_replayed_tokens: AtomicU64,
+    /// Verified speculative tokens emitted mid-tick before round completion.
+    pub sum_partial_emits: AtomicU64,
+    /// Preempted tokens replayed schedule-exact upon continuous-batching resume.
+    pub sum_decode_replayed_tokens: AtomicU64,
+    /// Speculative overshoot tokens trimmed at stop/max-token boundaries.
+    pub sum_spec_overshoot_tokens: AtomicU64,
     /// Live MoE expert cache counters.
     pub moe_expert_hits: AtomicU64,
     pub moe_expert_misses: AtomicU64,
@@ -97,6 +103,29 @@ pub struct ServingMetrics {
     pub in_flight_requests: AtomicU64,
 }
 
+/// Whether `(prompt, params)` on `engine` routes into the continuous-batching
+/// pump rather than the single-request streaming path.
+pub(crate) fn will_use_continuous_batching(
+    engine: &InferenceEngine,
+    prompt: &PreparedPrompt,
+    params: &SamplingParams,
+) -> bool {
+    let prefer_speculation = engine.adaptive_speculation_active()
+        && params.logprobs_top_n.is_none()
+        && engine.continuous_batching_depth() == (0, 0)
+        && engine.queue_depth() == 0;
+    let use_disaggregated = engine.has_disaggregated_prefill()
+        && !prompt.has_media()
+        && params.prompt_logprobs_top_n.is_none()
+        && params.adapter.is_none()
+        && prompt.input_ids.len() > 1;
+    !prompt.has_media()
+        && params.prompt_logprobs_top_n.is_none()
+        && engine.continuous_batching_enabled()
+        && !prefer_speculation
+        && !use_disaggregated
+}
+
 /// Pick the right streaming receiver: the continuous-batching pump
 /// when eligible, else the single-request path. Saturation is reported
 /// through the stream by the model thread.
@@ -114,26 +143,7 @@ pub(crate) fn stream_tokens(
     prompt: &PreparedPrompt,
     params: SamplingParams,
 ) -> Result<tokio::sync::mpsc::Receiver<TokenEvent>, ServeError> {
-    let prefer_speculation = engine.adaptive_speculation_active()
-        && params.logprobs_top_n.is_none()
-        && engine.continuous_batching_depth() == (0, 0)
-        && engine.queue_depth() == 0;
-    // A request that scores its prompt needs every prompt position's logits,
-    // which a batch's prefill does not keep. Disaggregated prefill also runs
-    // through the streaming path so remote KV transfers are never silently
-    // bypassed when continuous batching is enabled. The model thread groups
-    // compatible adapter requests and serializes changes of weight set.
-    let use_disaggregated = engine.has_disaggregated_prefill()
-        && !prompt.has_media()
-        && params.prompt_logprobs_top_n.is_none()
-        && params.adapter.is_none()
-        && prompt.input_ids.len() > 1;
-    if !prompt.has_media()
-        && params.prompt_logprobs_top_n.is_none()
-        && engine.continuous_batching_enabled()
-        && !prefer_speculation
-        && !use_disaggregated
-    {
+    if will_use_continuous_batching(engine, prompt, &params) {
         return engine.generate_batched_prompt(prompt, params);
     }
     Ok(engine.generate_streaming_prompt(prompt, params))
@@ -163,6 +173,22 @@ impl ServingMetrics {
         } else {
             (0, 0)
         };
+        if metrics.exactness.partial_emits > 0 {
+            self.sum_partial_emits
+                .fetch_add(metrics.exactness.partial_emits as u64, Ordering::Relaxed);
+        }
+        if metrics.exactness.decode_replayed_tokens > 0 {
+            self.sum_decode_replayed_tokens.fetch_add(
+                metrics.exactness.decode_replayed_tokens as u64,
+                Ordering::Relaxed,
+            );
+        }
+        if metrics.exactness.speculative_overshoot_tokens > 0 {
+            self.sum_spec_overshoot_tokens.fetch_add(
+                metrics.exactness.speculative_overshoot_tokens as u64,
+                Ordering::Relaxed,
+            );
+        }
         {
             let mut ring = self
                 .ttft_samples_us
@@ -324,6 +350,9 @@ impl ServingMetrics {
             "speculative_accepted_tokens": accepted,
             "speculative_replayed_tokens": replayed,
             "speculative_acceptance_rate": acceptance,
+            "speculative_partial_emits": self.sum_partial_emits.load(Ordering::Relaxed),
+            "preemption_decode_replayed_tokens": self.sum_decode_replayed_tokens.load(Ordering::Relaxed),
+            "speculative_overshoot_tokens": self.sum_spec_overshoot_tokens.load(Ordering::Relaxed),
             "moe": {
                 "expert_hits": moe_hits,
                 "expert_misses": moe_misses,
@@ -1086,6 +1115,37 @@ pub async fn serving_metrics(State(state): State<Arc<AppState>>) -> impl IntoRes
                 "cache_bytes": pmetal_runtime::inline_array::get_cache_memory(),
             }),
         );
+        let burst = engine.map(|e| e.prefix_burst_stats()).unwrap_or_default();
+        let spec_pump = engine.map(|e| e.spec_pump_stats()).unwrap_or_default();
+        obj.insert(
+            "engine".to_string(),
+            json!({
+                "active": engine.map(|e| e.active_engine_kind().as_str()),
+                "direct_metal_active": engine.is_some_and(|e| e.direct_metal_active()),
+                "direct_metal_eligible": engine.is_some_and(|e| e.is_direct_metal_eligible()),
+                "direct_metal_source": engine.and_then(|e| e.direct_metal_source()),
+            }),
+        );
+        obj.insert(
+            "prefix_burst".to_string(),
+            json!({
+                "coalesced_requests": burst.coalesced_requests,
+                "blit_clones": burst.blit_clones,
+                "deduped_prefill_tokens": burst.deduped_prefill_tokens,
+                "active_deferred": burst.active_deferred,
+                "leader_handoffs": burst.leader_handoffs,
+            }),
+        );
+        obj.insert(
+            "contracts".to_string(),
+            json!({
+                "partial_emits": state.metrics.sum_partial_emits.load(Ordering::Relaxed).max(spec_pump.partial_emits),
+                "decode_replayed_tokens": state.metrics.sum_decode_replayed_tokens.load(Ordering::Relaxed).max(spec_pump.decode_replayed_tokens),
+                "overshoot_trimmed": state.metrics.sum_spec_overshoot_tokens.load(Ordering::Relaxed).max(spec_pump.overshoot_trimmed),
+                "spec_drafted_tokens": spec_pump.drafted_tokens,
+                "spec_accepted_tokens": spec_pump.accepted_tokens,
+            }),
+        );
         obj.insert(
             "adaptive_speculation".to_string(),
             json!(engine.is_some_and(|e| e.adaptive_speculation_active())),
@@ -1597,6 +1657,8 @@ pub async fn chat_completions(
     crate::auth_scope::MaybeAuth(auth): crate::auth_scope::MaybeAuth,
     ApiJson(req): ApiJson<ChatCompletionRequest>,
 ) -> Result<Response, ServeError> {
+    let exactness_floor = crate::contracts::ExactnessFloorRequest::from_headers(&headers)?;
+    let include_contract = crate::contracts::should_include_contract_metadata(&headers, &req.other);
     let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
     reject_unsupported(&req.other, CHAT_UNSUPPORTED)?;
     if req.other.contains_key("web_search_options") && !state.allow_web_search {
@@ -1769,6 +1831,10 @@ pub async fn chat_completions(
     let cache_why_slot = prompt.attach_cache_why();
     let prompt_tokens = prompt.input_ids.len();
 
+    let will_batch = will_use_continuous_batching(&engine, &prompt, &params);
+    let preview_cert = engine.certify_request_preview(&params, prompt.has_media(), will_batch);
+    preview_cert.verify_floor(exactness_floor)?;
+
     let model_id = resolved.model_id;
     // Use request-time timestamp per OpenAI spec — not model creation time.
     let created = Utc::now().timestamp();
@@ -1804,16 +1870,19 @@ pub async fn chat_completions(
             finish_reason: Some(finish_reason),
             logprobs: None,
         };
-        let response = Json(ChatCompletionResponse {
+        let audio_cert = metrics.exactness.clone();
+        let mut response = Json(ChatCompletionResponse {
             id: request_id,
             object: "chat.completion".to_string(),
             created,
             model: model_id,
             choices: vec![choice],
             usage,
-            system_fingerprint: None,
+            system_fingerprint: Some(audio_cert.system_fingerprint()),
+            pmetal_contract: include_contract.then(|| audio_cert.to_metadata()),
         })
         .into_response();
+        crate::contracts::attach_contract_headers(&mut response, &audio_cert);
         drop(permit);
         return Ok(response);
     }
@@ -1965,12 +2034,19 @@ pub async fn chat_completions(
             }
         };
         let body = merged_sse(permit, opening, choices, n, convert, closing);
-        return Ok(sse_response(body));
+        let mut response = sse_response(body);
+        crate::contracts::attach_contract_headers(&mut response, &preview_cert);
+        return Ok(response);
     }
 
     // ── Non-streaming path ───────────────────────────────────────────────────
     let replies = generate::collect_all(choices).await?;
     let cache_why = record_cache_why_slot(&state.telemetry, &cache_why_slot);
+    let actual_cert = replies
+        .first()
+        .and_then(Collected::exactness)
+        .cloned()
+        .unwrap_or(preview_cert);
     let usage = generate::usage_of(
         prompt_tokens,
         replies.first().map_or(0, Collected::cached_tokens),
@@ -2000,10 +2076,12 @@ pub async fn chat_completions(
         model: model_id,
         choices,
         usage,
-        system_fingerprint: None,
+        system_fingerprint: Some(actual_cert.system_fingerprint()),
+        pmetal_contract: include_contract.then(|| actual_cert.to_metadata()),
     })
     .into_response();
     attach_cache_why_header(&mut response, cache_why);
+    crate::contracts::attach_contract_headers(&mut response, &actual_cert);
     Ok(response)
 }
 
@@ -2157,6 +2235,8 @@ pub async fn completions(
     crate::auth_scope::MaybeAuth(auth): crate::auth_scope::MaybeAuth,
     ApiJson(req): ApiJson<CompletionRequest>,
 ) -> Result<Response, ServeError> {
+    let exactness_floor = crate::contracts::ExactnessFloorRequest::from_headers(&headers)?;
+    let include_contract = crate::contracts::should_include_contract_metadata(&headers, &req.other);
     let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
     reject_unsupported(&req.other, COMPLETION_UNSUPPORTED)?;
     if req.suffix.is_some() {
@@ -2238,6 +2318,7 @@ pub async fn completions(
     };
     let cache_salt = state.derive_cache_salt(&headers, auth.as_ref());
     let mut cache_why_slots = Vec::with_capacity(prompts.len());
+    let mut first_preview_cert = None;
     for (ids, text) in &prompts {
         let mut prepared = generate::prepare_raw(
             &engine,
@@ -2246,6 +2327,16 @@ pub async fn completions(
             &stops,
             resolved.adapter.clone(),
         )?;
+        let will_batch = will_use_continuous_batching(&engine, &prepared.prompt, &prepared.params);
+        let preview_cert = engine.certify_request_preview(
+            &prepared.params,
+            prepared.prompt.has_media(),
+            will_batch,
+        );
+        preview_cert.verify_floor(exactness_floor)?;
+        if first_preview_cert.is_none() {
+            first_preview_cert = Some(preview_cert);
+        }
         prepared.prompt.set_cache_salt(cache_salt);
         cache_why_slots.push(prepared.prompt.attach_cache_why());
         prompt_tokens += ids.len();
@@ -2367,9 +2458,11 @@ pub async fn completions(
                 })
             }
         };
-        return Ok(sse_response(merged_sse(
-            permit, opening, streams, n, convert, closing,
-        )));
+        let mut response = sse_response(merged_sse(permit, opening, streams, n, convert, closing));
+        if let Some(ref cert) = first_preview_cert {
+            crate::contracts::attach_contract_headers(&mut response, cert);
+        }
+        return Ok(response);
     }
 
     // ── Non-streaming completions ────────────────────────────────────────────
@@ -2381,6 +2474,12 @@ pub async fn completions(
             first_why = why;
         }
     }
+    let actual_cert = replies
+        .first()
+        .and_then(Collected::exactness)
+        .cloned()
+        .or(first_preview_cert)
+        .unwrap_or_default();
     let usage = generate::usage_of(
         prompt_tokens,
         replies
@@ -2420,10 +2519,12 @@ pub async fn completions(
         model: model_id,
         choices,
         usage,
-        system_fingerprint: None,
+        system_fingerprint: Some(actual_cert.system_fingerprint()),
+        pmetal_contract: include_contract.then(|| actual_cert.to_metadata()),
     })
     .into_response();
     attach_cache_why_header(&mut response, first_why);
+    crate::contracts::attach_contract_headers(&mut response, &actual_cert);
     Ok(response)
 }
 

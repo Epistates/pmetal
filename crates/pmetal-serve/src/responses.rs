@@ -1119,9 +1119,21 @@ pub async fn responses(
     crate::auth_scope::MaybeAuth(auth): crate::auth_scope::MaybeAuth,
     ApiJson(req): ApiJson<ResponsesRequest>,
 ) -> Result<Response, ServeError> {
+    let exactness_floor = crate::contracts::ExactnessFloorRequest::from_headers(&headers)?;
     let tenant_key_hash = crate::auth_scope::tenant_key_hash_from_headers(&headers, auth.as_ref());
     let cache_salt = state.derive_cache_salt(&headers, auth.as_ref());
     let run = prepare_responses_run(&state, req, tenant_key_hash, cache_salt).await?;
+    let will_batch = crate::routes::will_use_continuous_batching(
+        &run.engine,
+        &run.prepared.prompt,
+        &run.prepared.params,
+    );
+    let preview_cert = run.engine.certify_request_preview(
+        &run.prepared.params,
+        run.prepared.prompt.has_media(),
+        will_batch,
+    );
+    preview_cert.verify_floor(exactness_floor)?;
     let stream = run.stream;
     let prompt_tokens = run.prompt_tokens;
     let permit = run.permit;
@@ -1167,7 +1179,9 @@ pub async fn responses(
         };
         // The Responses stream has no `[DONE]`: `response.completed` ends it.
         let body = merged_sse(permit, opening, vec![choice], 1, convert, closing);
-        return Ok(sse_response(body));
+        let mut response = sse_response(body);
+        crate::contracts::attach_contract_headers(&mut response, &preview_cert);
+        return Ok(response);
     }
 
     let _ = builder.start();
@@ -1175,6 +1189,11 @@ pub async fn responses(
         let _ = builder.piece(piece);
     })
     .await?;
+    let actual_cert = done
+        .metrics
+        .as_ref()
+        .map(|m| m.exactness.clone())
+        .unwrap_or(preview_cert);
     let events = builder.finish(&done, prompt_tokens);
     let cache_why = crate::routes::record_cache_why_slot(&state.telemetry, &cache_why_slot);
     let response = events
@@ -1190,6 +1209,7 @@ pub async fn responses(
     );
     let mut http_response = Json(response).into_response();
     crate::routes::attach_cache_why_header(&mut http_response, cache_why);
+    crate::contracts::attach_contract_headers(&mut http_response, &actual_cert);
     Ok(http_response)
 }
 

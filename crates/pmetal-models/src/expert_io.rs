@@ -28,8 +28,57 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::expert_layout::ExpertPackLayout;
+
+/// SoC-friendly CPU wait policy for I/O completion handles.
+///
+/// Active CPU busy-spin on Apple Silicon unified SoCs steals power/thermal
+/// headroom from the Metal GPU and throttles GPU clocks by up to −39%.
+/// [`WaitPolicy::Passive`] (the default) blocks immediately on OS condvar /
+/// channel primitives with zero spin-loop overhead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WaitPolicy {
+    /// Immediate passive kernel wait (`Condvar` / `mpsc::Receiver::recv`) —
+    /// zero CPU spin, zero GPU clock throttling.
+    #[default]
+    Passive,
+    /// Optional strictly bounded adaptive check before parking passively.
+    /// Never performs an unbounded spin loop; caps both check iterations and
+    /// total pre-park backoff window (clamped to `<= 250 us`).
+    BoundedAdaptive {
+        /// Maximum non-blocking poll attempts before parking passively (`<= 8`).
+        max_polls: u32,
+        /// Maximum microsecond pause budget before parking passively (`<= 250`).
+        max_backoff_us: u64,
+    },
+}
+
+impl WaitPolicy {
+    /// Maximum allowed adaptive pre-park microsecond budget (protects GPU clocks).
+    pub const MAX_ADAPTIVE_BACKOFF_US: u64 = 250;
+    /// Maximum allowed pre-park poll attempts.
+    pub const MAX_ADAPTIVE_POLLS: u32 = 8;
+
+    /// Construct a clamped [`WaitPolicy::BoundedAdaptive`] policy.
+    pub const fn bounded_adaptive(max_polls: u32, max_backoff_us: u64) -> Self {
+        let polls = if max_polls > Self::MAX_ADAPTIVE_POLLS {
+            Self::MAX_ADAPTIVE_POLLS
+        } else {
+            max_polls
+        };
+        let us = if max_backoff_us > Self::MAX_ADAPTIVE_BACKOFF_US {
+            Self::MAX_ADAPTIVE_BACKOFF_US
+        } else {
+            max_backoff_us
+        };
+        Self::BoundedAdaptive {
+            max_polls: polls,
+            max_backoff_us: us,
+        }
+    }
+}
 
 /// Disable sequential read-ahead on random-access decode file descriptors.
 ///
@@ -259,11 +308,82 @@ impl IoBatchHandle {
         }
     }
 
-    /// Block until every read in the batch has finished and return the outcome.
+    /// Block passively until every read in the batch has finished and return the outcome.
+    ///
+    /// Uses OS channel/condvar parking (zero CPU spin) to preserve Apple Silicon
+    /// GPU clock headroom.
     pub fn finish(mut self) -> std::io::Result<()> {
         self.drain_remaining();
         self.finished = true;
         self.first_error.take().map_or(Ok(()), Err)
+    }
+
+    /// Alias for [`Self::finish`] emphasizing zero-spin passive completion wait.
+    pub fn wait_passive(self) -> std::io::Result<()> {
+        self.finish()
+    }
+
+    /// Wait passively up to `timeout` for all submitted reads to finish.
+    ///
+    /// Returns `Some(result)` if the batch completed before the deadline, or
+    /// `None` if reads are still in flight (leaving the handle valid to wait
+    /// on later without spinning).
+    pub fn wait_timeout(&mut self, timeout: Duration) -> Option<std::io::Result<()>> {
+        if self.finished {
+            return Some(self.first_error.take().map_or(Ok(()), Err));
+        }
+        let deadline = Instant::now() + timeout;
+        while self.received < self.submitted {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            match self.result_rx.recv_timeout(remaining) {
+                Ok((index, result)) => self.record_result(index, result),
+                Err(mpsc::RecvTimeoutError::Timeout) => return None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if self.first_error.is_none() {
+                        self.first_error = Some(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "IO pool result channel closed",
+                        ));
+                    }
+                    self.received = self.submitted;
+                    break;
+                }
+            }
+        }
+        if self.received >= self.submitted {
+            self.finished = true;
+            Some(self.first_error.take().map_or(Ok(()), Err))
+        } else {
+            None
+        }
+    }
+
+    /// Wait for batch completion according to [`WaitPolicy`].
+    ///
+    /// [`WaitPolicy::Passive`] parks immediately on `recv()`.
+    /// [`WaitPolicy::BoundedAdaptive`] uses passive `recv_timeout` micro-windows
+    /// (zero CPU spin-loop) capped at [`WaitPolicy::MAX_ADAPTIVE_BACKOFF_US`]
+    /// before parking indefinitely on `recv()`.
+    pub fn wait_with_policy(mut self, policy: WaitPolicy) -> std::io::Result<()> {
+        match policy {
+            WaitPolicy::Passive => self.finish(),
+            WaitPolicy::BoundedAdaptive {
+                max_polls,
+                max_backoff_us,
+            } => {
+                let polls = max_polls.min(WaitPolicy::MAX_ADAPTIVE_POLLS);
+                let budget_us = max_backoff_us.min(WaitPolicy::MAX_ADAPTIVE_BACKOFF_US);
+                if polls > 0 && budget_us > 0 {
+                    let slice_us = (budget_us / u64::from(polls)).max(1);
+                    for _ in 0..polls {
+                        if let Some(res) = self.wait_timeout(Duration::from_micros(slice_us)) {
+                            return res;
+                        }
+                    }
+                }
+                self.finish()
+            }
+        }
     }
 
     fn drain_remaining(&mut self) {
@@ -1185,5 +1305,56 @@ mod tests {
 
         let dup = unsafe { ctx.submit_experts_into_slots(0, &[(1, 0), (1, 2)], dst.as_mut_ptr()) };
         assert_eq!(dup.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn wait_policy_passive_and_bounded_adaptive_complete_without_spinning() {
+        assert_eq!(WaitPolicy::default(), WaitPolicy::Passive);
+        let clamped = WaitPolicy::bounded_adaptive(1000, 10_000);
+        assert_eq!(
+            clamped,
+            WaitPolicy::BoundedAdaptive {
+                max_polls: WaitPolicy::MAX_ADAPTIVE_POLLS,
+                max_backoff_us: WaitPolicy::MAX_ADAPTIVE_BACKOFF_US,
+            }
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let file_path = dir.path().join("io_passive.bin");
+        let payload: Vec<u8> = (0..4096).map(|i| (i & 0xff) as u8).collect();
+        std::fs::write(&file_path, &payload).unwrap();
+        let file = Arc::new(File::open(&file_path).unwrap());
+        let pool = ExpertIoPool::with_threads(2).unwrap();
+
+        let mut dst = vec![0u8; 4096];
+        #[allow(unsafe_code)]
+        let mut handle = unsafe {
+            pool.submit_scatter_reads(&[IoReadRequest {
+                file: Arc::clone(&file),
+                offset: 0,
+                dst_addr: dst.as_mut_ptr() as usize,
+                size: 4096,
+            }])
+        }
+        .unwrap();
+        let timed = handle.wait_timeout(Duration::from_secs(2));
+        assert!(matches!(timed, Some(Ok(()))));
+        assert_eq!(dst, payload);
+
+        let mut dst2 = vec![0u8; 4096];
+        #[allow(unsafe_code)]
+        let handle2 = unsafe {
+            pool.submit_scatter_reads(&[IoReadRequest {
+                file,
+                offset: 0,
+                dst_addr: dst2.as_mut_ptr() as usize,
+                size: 4096,
+            }])
+        }
+        .unwrap();
+        handle2
+            .wait_with_policy(WaitPolicy::bounded_adaptive(4, 100))
+            .unwrap();
+        assert_eq!(dst2, payload);
     }
 }

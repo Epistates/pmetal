@@ -33,6 +33,8 @@ mod kernels;
 mod pipelines;
 mod quant_pipelines;
 mod sample;
+pub mod tuning;
+pub mod v2_pipelines;
 
 pub use kernels::DirectLlmKernels;
 pub use pipelines::{DirectTransformerPipelines, EmbedLookupParams, LinearF32Params, VecAddParams};
@@ -41,6 +43,14 @@ pub use sample::{
     GREEDY_TILE_WIDTH, NONFINITE_LOGIT_KEY, OrderedSamplePipelines, SAMPLE_MAX_K,
     SAMPLE_PAD_TOKEN_ID, SAMPLE_TILE_WIDTH, cpu_merge_sample_tiles, cpu_reduce_greedy_tiles,
     is_nonfinite_bits, logit_key_u32,
+};
+pub use tuning::{
+    DirectTuningTable, DirectWeightKind, FaDecodePlan, FaVecCfg, GemvKernelPlan, LinearDispatchPlan,
+};
+pub use v2_pipelines::{
+    DirectActivationDtype, DirectCopyScaleParams, DirectMetalBuffer, DirectMoeQuantParams,
+    DirectMulti3Params, DirectV2LinearParams, DirectV2Pipelines, FC_QUANT_M_TILE, FC_QUANT_X_F16,
+    V2WeightFormat,
 };
 
 /// KV cache storage format for fused RoPE+KV write and Flash Attention reads.
@@ -55,9 +65,27 @@ pub enum KvCacheDtype {
     Q8_0 = 2,
     /// GGML Q4_0 quantized blocks (`18 B / 32 elems`).
     Q4_0 = 3,
+    /// TurboQuant 2-bit signed-FWHT rotated Lloyd-Max KV (`4 + ceil(2*d/32)*4 B`).
+    TurboQuant2 = 4,
+    /// TurboQuant 3-bit signed-FWHT rotated Lloyd-Max KV (`4 + ceil(3*d/32)*4 B`).
+    TurboQuant3 = 5,
+    /// TurboQuant 4-bit signed-FWHT rotated Lloyd-Max KV (`4 + ceil(4*d/32)*4 B`).
+    TurboQuant4 = 6,
 }
 
 impl KvCacheDtype {
+    /// Returns `Some(2 | 3 | 4)` when this dtype is a TurboQuant rotated KV format.
+    #[inline]
+    #[must_use]
+    pub const fn turboquant_bits(self) -> Option<u8> {
+        match self {
+            Self::TurboQuant2 => Some(2),
+            Self::TurboQuant3 => Some(3),
+            Self::TurboQuant4 => Some(4),
+            Self::F32 | Self::F16 | Self::Q8_0 | Self::Q4_0 => None,
+        }
+    }
+
     /// Row stride in bytes for a single KV head-token row of width `head_dim`.
     pub fn row_bytes(self, head_dim: usize) -> Result<usize> {
         match self {
@@ -78,6 +106,16 @@ impl KvCacheDtype {
                     )));
                 }
                 Ok((head_dim / 32) * 18)
+            }
+            Self::TurboQuant2 | Self::TurboQuant3 | Self::TurboQuant4 => {
+                let bits = usize::from(self.turboquant_bits().expect("turboquant bits"));
+                if !(16..=256).contains(&head_dim) || !head_dim.is_power_of_two() {
+                    return Err(MetalError::InvalidConfig(format!(
+                        "TurboQuant{bits} KV cache requires power-of-two head_dim in 16..=256, got {head_dim}"
+                    )));
+                }
+                let words = (head_dim * bits).div_ceil(32);
+                Ok(4 + words * 4)
             }
         }
     }

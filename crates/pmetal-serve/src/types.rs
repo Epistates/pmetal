@@ -458,6 +458,9 @@ pub struct ChatCompletionResponse {
     pub usage: Usage,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_fingerprint: Option<String>,
+    /// Formal exactness & provenance contract attestation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pmetal_contract: Option<crate::contracts::ServingContractMetadata>,
 }
 
 /// A tool call as a response carries it: `arguments` is the call's JSON as a
@@ -542,6 +545,9 @@ pub struct CompletionResponse {
     pub usage: Usage,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_fingerprint: Option<String>,
+    /// Formal exactness & provenance contract attestation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pmetal_contract: Option<crate::contracts::ServingContractMetadata>,
 }
 
 /// Choice in a text completion.

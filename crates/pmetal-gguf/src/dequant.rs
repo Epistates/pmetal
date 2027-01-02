@@ -31,9 +31,9 @@ use rayon::prelude::*;
 
 use crate::GgmlType;
 #[cfg(any(not(target_arch = "aarch64"), test))]
-use crate::fp4::e8m0_to_fp32_half;
-use crate::fp4::{KVALUES_MXFP4, ue4m3_to_fp32};
+use crate::fp4::{KVALUES_MXFP4, e8m0_to_fp32_half, ue4m3_to_fp32};
 use crate::iq_quants as iq;
+#[cfg(any(not(target_arch = "aarch64"), test))]
 use crate::k_quants as kq;
 
 /// Error type for dequantization.
@@ -240,7 +240,13 @@ fn dequantize_validated(
 
     match dtype {
         GgmlType::F32 => convert_elements::<4>(data, out, f32::from_le_bytes),
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::F16 => convert_16bit_bulk(data, out, crate::neon::f16_le_bytes_to_f32),
+        #[cfg(not(target_arch = "aarch64"))]
         GgmlType::F16 => convert_elements::<2>(data, out, |b| half::f16::from_le_bytes(b).to_f32()),
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::Bf16 => convert_16bit_bulk(data, out, crate::neon::bf16_le_bytes_to_f32),
+        #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Bf16 => {
             convert_elements::<2>(data, out, |b| half::bf16::from_le_bytes(b).to_f32())
         }
@@ -254,13 +260,25 @@ fn dequantize_validated(
         GgmlType::Q4_0 => decode_blocks(data, out, crate::neon::dequantize_block_q4_0),
         #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Q4_0 => decode_blocks(data, out, dequantize_block_q4_0),
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::Q4_1 => decode_blocks(data, out, crate::neon::dequantize_block_q4_1),
+        #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Q4_1 => decode_blocks(data, out, dequantize_block_q4_1),
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::Q5_0 => decode_blocks(data, out, crate::neon::dequantize_block_q5_0),
+        #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Q5_0 => decode_blocks(data, out, dequantize_block_q5_0),
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::Q5_1 => decode_blocks(data, out, crate::neon::dequantize_block_q5_1),
+        #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Q5_1 => decode_blocks(data, out, dequantize_block_q5_1),
         #[cfg(target_arch = "aarch64")]
         GgmlType::Q8_0 => decode_blocks(data, out, crate::neon::dequantize_block_q8_0),
         #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Q8_0 => decode_blocks(data, out, dequantize_block_q8_0),
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::Q8_1 => decode_blocks(data, out, crate::neon::dequantize_block_q8_1),
+        #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Q8_1 => decode_blocks(data, out, dequantize_block_q8_1),
         GgmlType::Q1_0 => decode_blocks(data, out, dequantize_block_q1_0),
         GgmlType::Tq1_0 => decode_blocks(data, out, dequantize_block_tq1_0),
@@ -269,9 +287,18 @@ fn dequantize_validated(
         GgmlType::Mxfp4 => decode_blocks(data, out, crate::neon::dequantize_block_mxfp4),
         #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Mxfp4 => decode_blocks(data, out, dequantize_block_mxfp4),
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::Nvfp4 => decode_blocks(data, out, crate::neon::dequantize_block_nvfp4),
+        #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Nvfp4 => decode_blocks(data, out, dequantize_block_nvfp4),
 
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::Q2K => decode_blocks(data, out, crate::neon::dequantize_block_q2_k),
+        #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Q2K => decode_blocks(data, out, kq::dequantize_block_q2_k),
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::Q3K => decode_blocks(data, out, crate::neon::dequantize_block_q3_k),
+        #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Q3K => decode_blocks(data, out, kq::dequantize_block_q3_k),
         #[cfg(target_arch = "aarch64")]
         GgmlType::Q4K => decode_blocks(data, out, crate::neon::dequantize_block_q4_k),
@@ -285,6 +312,9 @@ fn dequantize_validated(
         GgmlType::Q6K => decode_blocks(data, out, crate::neon::dequantize_block_q6_k),
         #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Q6K => decode_blocks(data, out, kq::dequantize_block_q6_k),
+        #[cfg(target_arch = "aarch64")]
+        GgmlType::Q8K => decode_blocks(data, out, crate::neon::dequantize_block_q8_k),
+        #[cfg(not(target_arch = "aarch64"))]
         GgmlType::Q8K => decode_blocks(data, out, kq::dequantize_block_q8_k),
 
         #[cfg(target_arch = "aarch64")]
@@ -314,6 +344,19 @@ fn dequantize_validated(
         | GgmlType::Iq2Ah => return Err(DequantError::UnsupportedType(dtype)),
     }
     Ok(())
+}
+
+/// Decode 16-bit elements (`F16` / `Bf16`) in parallel chunks via bulk NEON kernels.
+#[cfg(target_arch = "aarch64")]
+fn convert_16bit_bulk(data: &[u8], out: &mut [f32], convert: fn(&[u8], &mut [f32])) {
+    if out.len() < PARALLEL_MIN_ELEMENTS {
+        convert(data, out);
+    } else {
+        const CHUNK_ELEMS: usize = 16_384;
+        out.par_chunks_mut(CHUNK_ELEMS)
+            .zip(data.par_chunks(CHUNK_ELEMS * 2))
+            .for_each(|(dst, src)| convert(src, dst));
+    }
 }
 
 /// Decode a buffer of fixed-width scalar elements.
@@ -383,6 +426,7 @@ fn dequantize_block_q4_0(block: &[u8; 18], y: &mut [f32; 32]) {
 }
 
 /// Q4_1: `d: f16`, `m: f16`, 16 bytes of nibbles. `value = q * d + m`.
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn dequantize_block_q4_1(block: &[u8; 20], y: &mut [f32; 32]) {
     let d = read_f16(block, 0);
     let m = read_f16(block, 2);
@@ -395,6 +439,7 @@ fn dequantize_block_q4_1(block: &[u8; 20], y: &mut [f32; 32]) {
 
 /// Q5_0: `d: f16`, `qh: u32` (fifth bits), 16 bytes of nibbles.
 /// `value = (q - 16) * d`.
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn dequantize_block_q5_0(block: &[u8; 22], y: &mut [f32; 32]) {
     let d = read_f16(block, 0);
     let qh = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
@@ -409,6 +454,7 @@ fn dequantize_block_q5_0(block: &[u8; 22], y: &mut [f32; 32]) {
 
 /// Q5_1: `d: f16`, `m: f16`, `qh: u32`, 16 bytes of nibbles.
 /// `value = q * d + m`.
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn dequantize_block_q5_1(block: &[u8; 24], y: &mut [f32; 32]) {
     let d = read_f16(block, 0);
     let m = read_f16(block, 2);
@@ -433,6 +479,7 @@ fn dequantize_block_q8_0(block: &[u8; 34], y: &mut [f32; 32]) {
 
 /// Q8_1: `d: f16`, `s: f16` (sum helper for dot kernels, unused here),
 /// 32 signed bytes. `value = q * d`.
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn dequantize_block_q8_1(block: &[u8; 36], y: &mut [f32; 32]) {
     let d = read_f16(block, 0);
     for (o, &q) in y.iter_mut().zip(&block[4..]) {
@@ -455,6 +502,7 @@ fn dequantize_block_mxfp4(block: &[u8; 17], y: &mut [f32; 32]) {
 /// NVFP4: four UE4M3 scales (one per 16 elements) then 32 bytes of E2M1
 /// nibbles; within a sub-block the low nibbles are elements 0..8 and the high
 /// nibbles 8..16.
+#[cfg(any(not(target_arch = "aarch64"), test))]
 fn dequantize_block_nvfp4(block: &[u8; 36], y: &mut [f32; 64]) {
     for sub in 0..4 {
         let d = ue4m3_to_fp32(block[sub]);
@@ -755,6 +803,69 @@ mod tests {
             iq::dequantize_block_iq4_xs(&b136, &mut s256);
             crate::neon::dequantize_block_iq4_xs(&b136, &mut n256);
             assert_bits("iq4_xs", &n256, &s256);
+
+            let mut b20 = [0u8; 20];
+            b20.iter_mut().for_each(|v| *v = next_byte(&mut state));
+            fill_f16(&mut b20, 0, scale);
+            fill_f16(&mut b20, 2, -scale * 0.5);
+            dequantize_block_q4_1(&b20, &mut s32);
+            crate::neon::dequantize_block_q4_1(&b20, &mut n32);
+            assert_bits("q4_1", &n32, &s32);
+
+            let mut b22 = [0u8; 22];
+            b22.iter_mut().for_each(|v| *v = next_byte(&mut state));
+            fill_f16(&mut b22, 0, scale);
+            dequantize_block_q5_0(&b22, &mut s32);
+            crate::neon::dequantize_block_q5_0(&b22, &mut n32);
+            assert_bits("q5_0", &n32, &s32);
+
+            let mut b24 = [0u8; 24];
+            b24.iter_mut().for_each(|v| *v = next_byte(&mut state));
+            fill_f16(&mut b24, 0, scale);
+            fill_f16(&mut b24, 2, scale * 0.25);
+            dequantize_block_q5_1(&b24, &mut s32);
+            crate::neon::dequantize_block_q5_1(&b24, &mut n32);
+            assert_bits("q5_1", &n32, &s32);
+
+            let mut b36 = [0u8; 36];
+            b36.iter_mut().for_each(|v| *v = next_byte(&mut state));
+            fill_f16(&mut b36, 0, scale);
+            dequantize_block_q8_1(&b36, &mut s32);
+            crate::neon::dequantize_block_q8_1(&b36, &mut n32);
+            assert_bits("q8_1", &n32, &s32);
+
+            let mut b84 = [0u8; 84];
+            b84.iter_mut().for_each(|v| *v = next_byte(&mut state));
+            fill_f16(&mut b84, 80, scale);
+            fill_f16(&mut b84, 82, -scale * 0.25);
+            kq::dequantize_block_q2_k(&b84, &mut s256);
+            crate::neon::dequantize_block_q2_k(&b84, &mut n256);
+            assert_bits("q2_k", &n256, &s256);
+
+            let mut b110 = [0u8; 110];
+            b110.iter_mut().for_each(|v| *v = next_byte(&mut state));
+            fill_f16(&mut b110, 108, scale);
+            kq::dequantize_block_q3_k(&b110, &mut s256);
+            crate::neon::dequantize_block_q3_k(&b110, &mut n256);
+            assert_bits("q3_k", &n256, &s256);
+
+            let mut b292 = [0u8; 292];
+            b292.iter_mut().for_each(|v| *v = next_byte(&mut state));
+            b292[0..4].copy_from_slice(&scale.to_le_bytes());
+            kq::dequantize_block_q8_k(&b292, &mut s256);
+            crate::neon::dequantize_block_q8_k(&b292, &mut n256);
+            assert_bits("q8_k", &n256, &s256);
+
+            let mut b36_nv = [0u8; 36];
+            b36_nv.iter_mut().for_each(|v| *v = next_byte(&mut state));
+            b36_nv[0] = 0x38;
+            b36_nv[1] = 0x40;
+            b36_nv[2] = 0x20;
+            b36_nv[3] = 0x00;
+            let (mut s64, mut n64) = ([0.0f32; 64], [0.0f32; 64]);
+            dequantize_block_nvfp4(&b36_nv, &mut s64);
+            crate::neon::dequantize_block_nvfp4(&b36_nv, &mut n64);
+            assert_bits("nvfp4", &n64, &s64);
         }
 
         for e8m0 in [0u8, 1, 2, 120, 127, 130, 200, 255] {

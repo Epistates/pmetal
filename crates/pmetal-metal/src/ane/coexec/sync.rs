@@ -530,15 +530,33 @@ impl SharedEventHandle {
             };
             return ok.as_bool();
         }
-        // Fallback polling for macOS < 15 where `waitUntilSignaledValue:timeoutMS:` is absent.
-        let deadline = Instant::now() + timeout;
-        while self.signaled_value() < value {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::yield_now();
+        // Passive exponential-backoff wait for macOS < 15 where
+        // `waitUntilSignaledValue:timeoutMS:` is absent (never busy-spins).
+        passive_wait_until(Instant::now() + timeout, || self.signaled_value() >= value)
+    }
+}
+
+/// Passive bounded wait with exponential sleep backoff (`50 µs -> 1 ms`).
+///
+/// Never uses `std::thread::yield_now()` busy-spinning so the CPU never steals
+/// unified SoC power or throttles Metal GPU clocks.
+fn passive_wait_until(deadline: Instant, mut ready: impl FnMut() -> bool) -> bool {
+    if ready() {
+        return true;
+    }
+    let mut backoff = Duration::from_micros(50);
+    const MAX_BACKOFF: Duration = Duration::from_millis(1);
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return ready();
         }
-        true
+        let sleep_for = backoff.min(deadline.saturating_duration_since(now));
+        std::thread::sleep(sleep_for);
+        if ready() {
+            return true;
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
@@ -650,7 +668,8 @@ impl CoExecFence {
     }
 
     /// Wait until `ticket` is signaled, using `MTLSharedEvent` when encoded on
-    /// `cb`, or falling back safely to `cb.waitUntilCompleted()` / host condvar.
+    /// `cb`, or falling back safely to passive command-buffer / host condvar
+    /// waits (zero CPU spin).
     pub fn wait_for_handoff(
         &self,
         ticket: u64,
@@ -660,8 +679,8 @@ impl CoExecFence {
     ) -> Result<()> {
         if gpu_event_encoded && let Some(ref ev) = self.shared_event {
             if !ev.wait_until_signaled(ticket, timeout) {
-                // Bounded grace poll only — never call `cb.waitUntilCompleted()`
-                // indefinitely after the caller's timeout has already expired.
+                // Passive bounded grace wait only — never busy-spin and never
+                // call `cb.waitUntilCompleted()` indefinitely after timeout.
                 // Any surface sharing this handoff is poisoned/quarantined by
                 // `AneGpuCoExecutor` on `MetalError::GpuTimeout`.
                 if let Some(cb) = cb
@@ -670,14 +689,12 @@ impl CoExecFence {
                         MTLCommandBufferStatus::Committed | MTLCommandBufferStatus::Scheduled
                     )
                 {
-                    let grace_deadline = Instant::now() + Duration::from_millis(50);
-                    while matches!(
-                        cb.status(),
-                        MTLCommandBufferStatus::Committed | MTLCommandBufferStatus::Scheduled
-                    ) && Instant::now() < grace_deadline
-                    {
-                        std::thread::yield_now();
-                    }
+                    let _ = passive_wait_until(Instant::now() + Duration::from_millis(50), || {
+                        !matches!(
+                            cb.status(),
+                            MTLCommandBufferStatus::Committed | MTLCommandBufferStatus::Scheduled
+                        )
+                    });
                 }
                 return Err(MetalError::GpuTimeout {
                     operation_id: ticket,
@@ -685,19 +702,15 @@ impl CoExecFence {
                 });
             }
             if let Some(cb) = cb {
-                // Event already signaled completion; bounded poll then error check.
+                // Event already signaled completion; passive bounded check then error check.
                 let poll_deadline = Instant::now() + timeout.max(Duration::from_millis(50));
-                while !matches!(
-                    cb.status(),
-                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-                ) && Instant::now() < poll_deadline
-                {
-                    std::thread::yield_now();
-                }
-                if !matches!(
-                    cb.status(),
-                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-                ) {
+                let completed = passive_wait_until(poll_deadline, || {
+                    matches!(
+                        cb.status(),
+                        MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                    )
+                });
+                if !completed {
                     return Err(MetalError::GpuTimeout {
                         operation_id: ticket,
                         timeout,
@@ -712,18 +725,17 @@ impl CoExecFence {
         }
 
         if let Some(cb) = cb {
-            let poll_deadline = Instant::now() + timeout;
-            while !matches!(
-                cb.status(),
-                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-            ) {
-                if Instant::now() >= poll_deadline {
-                    return Err(MetalError::GpuTimeout {
-                        operation_id: ticket,
-                        timeout,
-                    });
-                }
-                std::thread::yield_now();
+            let completed = passive_wait_until(Instant::now() + timeout, || {
+                matches!(
+                    cb.status(),
+                    MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+                )
+            });
+            if !completed {
+                return Err(MetalError::GpuTimeout {
+                    operation_id: ticket,
+                    timeout,
+                });
             }
             if let Some(error) = cb.error() {
                 return Err(MetalError::ExecutionFailed(error.to_string()));

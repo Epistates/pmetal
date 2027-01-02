@@ -47,6 +47,7 @@
 #![warn(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 pub mod config;
+pub mod cpu_grid;
 pub mod dequant;
 pub mod dynamic;
 mod dynamic_plan;
@@ -62,7 +63,7 @@ mod k_quant_quantize;
 pub mod k_quants;
 mod model;
 #[cfg(target_arch = "aarch64")]
-mod neon;
+pub mod neon;
 pub mod quantize;
 pub mod reader;
 pub mod tokenizer;

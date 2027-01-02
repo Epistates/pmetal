@@ -46,6 +46,7 @@ pub mod orchestrator;
 pub mod adaptive_lr;
 mod adaptive_lr_core;
 pub mod ane_reward;
+pub mod auto_drafter;
 pub mod callbacks;
 pub mod checkpoint;
 pub mod chunked_loss;
@@ -59,6 +60,7 @@ pub mod eval;
 pub mod full_finetune;
 pub mod grpo;
 pub mod logprob_utils;
+pub mod media_lora;
 pub mod memory_watchdog;
 pub mod mtp_training;
 pub mod optimizer;
@@ -67,6 +69,7 @@ pub mod planner;
 pub mod preference;
 pub mod preflight;
 pub mod pretrain;
+pub mod remoe;
 pub mod reward_model;
 pub mod rlkd;
 pub mod rollout;
@@ -101,6 +104,10 @@ pub use pmetal_metal::ane::dynamic_trainer::{
 
 pub use adaptive_lr::{AdaptiveLrConfig, AdaptiveLrController, LrControlCommand, LrEvent};
 pub use ane_reward::{AsyncRewardModel, PendingRewards, PipelinedGrpoSession};
+pub use auto_drafter::{
+    AutoDrafterKind, AutoDrafterPlan, plan_auto_drafter, plan_auto_drafter_from_config_json,
+    select_dflash_target_layers,
+};
 pub use callbacks::*;
 pub use checkpoint::*;
 pub use chunked_loss::{
@@ -126,6 +133,12 @@ pub use embedding_trainer::{
     EmbeddingTrainerError,
 };
 pub use grpo::*;
+pub use media_lora::{
+    FrozenMediaBlock, MEDIA_ACTIVATION_MARGIN, MEDIA_HEADROOM_MIN_BYTES, MEDIA_HEADROOM_SHARE,
+    MediaArchitectureProfile, MediaBlockGeometry, MediaLoraFamily, MediaPlacementKind,
+    MediaPlacementPlan, MediaPlacementRequest, PsssMediaBlockSource, build_media_streamed_trainer,
+    media_flow_matching_step, media_headroom_bytes, plan_media_placement,
+};
 pub use memory_watchdog::{
     BOOT_DATA_VOLUME, DEFAULT_BOOT_FREE_FLOOR_BYTES, DEFAULT_POLL_INTERVAL,
     DEFAULT_SWAP_SPILL_REF_BYTES, MacOsMemoryProbe, MemoryWatchdog, MemoryWatchdogConfig,
@@ -147,6 +160,10 @@ pub use preflight::{
     CHARS_PER_TOKEN, DATASET_PREFLIGHT_SCHEMA, DatasetIssue, DatasetPreflightReport, DatasetShape,
     MAX_PREFLIGHT_ROWS, PREFLIGHT_ERROR_SCHEMA, PreflightDiagnostic, PreflightError,
     PreflightErrorCode, PreflightExitCode, follow_schedule, validate_dataset_preflight,
+};
+pub use remoe::{
+    ExpertResidencyMap, ReMoELocalityConfig, ReMoELocalityController, ReMoELocalityLossOutput,
+    ReMoEStepMetrics, measure_hot_hit_rate, remoe_adapt_router_step, remoe_router_locality_loss,
 };
 pub use rlkd::{RlkdConfig, RlkdStepStats, RlkdTrainer};
 pub use rollout::{

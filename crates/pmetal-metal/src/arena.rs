@@ -22,7 +22,7 @@ use objc2::runtime::ProtocolObject;
 use objc2::{msg_send, sel};
 use objc2_metal::{
     MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MTLDevice, MTLResourceOptions, MTLSize,
+    MTLComputePipelineState, MTLDevice, MTLDispatchType, MTLResourceOptions, MTLSize,
 };
 
 use crate::buffer::BufferUsage;
@@ -43,11 +43,17 @@ pub struct ArenaSlice {
     pub len: usize,
 }
 
+/// Rotating 32-bit sentinel patterns used by Gate 6 poisoned-arena verification:
+/// quiet NaN (`0x7FC01234`), `0xDEADBEEF`, alternating bit pattern `0xA5A5A5A5`,
+/// and signaling-NaN-like payload (`0x7FA01234`).
+pub const GATE6_POISON_PATTERNS: [u32; 4] = [0x7FC0_1234, 0xDEAD_BEEF, 0xA5A5_A5A5, 0x7FA0_1234];
+
 /// Pre-allocated, reusable bump-allocated GPU scratch arena.
 pub struct MetalWorkspaceArena {
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     capacity: usize,
     cursor: usize,
+    active_bytes: usize,
     peak_used: usize,
     reset_count: u64,
     usage: BufferUsage,
@@ -84,6 +90,7 @@ impl MetalWorkspaceArena {
             buffer,
             capacity: cap,
             cursor: 0,
+            active_bytes: 0,
             peak_used: 0,
             reset_count: 0,
             usage,
@@ -96,6 +103,13 @@ impl MetalWorkspaceArena {
         &self.buffer
     }
 
+    /// GPU virtual address at `offset` bytes inside this resident arena buffer
+    /// (used for `stop_addr` GPU early-exit checks with guaranteed residency).
+    #[inline]
+    pub fn gpu_address_at(&self, offset: usize) -> u64 {
+        self.buffer.gpuAddress().wrapping_add(offset as u64)
+    }
+
     /// Total capacity in bytes.
     #[inline]
     pub fn capacity(&self) -> usize {
@@ -106,6 +120,37 @@ impl MetalWorkspaceArena {
     #[inline]
     pub fn used(&self) -> usize {
         self.cursor
+    }
+
+    /// Live scratch bytes active for the current submission (for serving telemetry).
+    #[inline]
+    pub fn arena_active_bytes(&self) -> usize {
+        self.active_bytes.max(self.cursor)
+    }
+
+    /// Total retained backing GPU buffer capacity in bytes.
+    #[inline]
+    pub fn arena_retained_bytes(&self) -> usize {
+        self.capacity
+    }
+
+    /// Lifetime high-water mark of scratch bytes observed on this arena.
+    #[inline]
+    pub fn scratch_high_water_bytes(&self) -> usize {
+        self.peak_used
+    }
+
+    /// Record explicit live scratch usage for static-offset engines (such as
+    /// `DirectMetalDecoder`) so [`arena_active_bytes`](Self::arena_active_bytes)
+    /// and [`scratch_high_water_bytes`](Self::scratch_high_water_bytes) accurately
+    /// separate live tick memory from retained peak capacity.
+    #[inline]
+    pub fn record_active_bytes(&mut self, bytes: usize) {
+        let clamped = bytes.min(self.capacity);
+        self.active_bytes = clamped;
+        if clamped > self.peak_used {
+            self.peak_used = clamped;
+        }
     }
 
     /// Remaining bytes available before [`reset`](Self::reset).
@@ -158,6 +203,9 @@ impl MetalWorkspaceArena {
             });
         }
         self.cursor = end;
+        if end > self.active_bytes {
+            self.active_bytes = end;
+        }
         if end > self.peak_used {
             self.peak_used = end;
         }
@@ -190,7 +238,60 @@ impl MetalWorkspaceArena {
     #[inline]
     pub fn reset(&mut self) {
         self.cursor = 0;
+        self.active_bytes = 0;
         self.reset_count += 1;
+    }
+
+    /// Fill `[offset .. offset + len)` in a `Shared` arena with repeating 32-bit
+    /// sentinel `pattern` (used by Gate 6 poisoned-arena barrier verification).
+    pub fn poison_range(&self, offset: usize, len: usize, pattern: u32) -> Result<()> {
+        if self.usage == BufferUsage::Private {
+            return Err(MetalError::InvalidConfig(
+                "cannot CPU-poison a Private MetalWorkspaceArena".to_string(),
+            ));
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| MetalError::InvalidConfig("arena poison range overflow".to_string()))?;
+        if end > self.capacity {
+            return Err(MetalError::BufferSizeMismatch {
+                expected: end,
+                actual: self.capacity,
+            });
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let pat_bytes = pattern.to_le_bytes();
+        let base = self.buffer.contents();
+        // SAFETY: `self.buffer` is `StorageModeShared` and `offset + len <= self.capacity`.
+        unsafe {
+            let dst = base.as_ptr().cast::<u8>().add(offset);
+            let mut i = 0usize;
+            while i + 4 <= len {
+                std::ptr::copy_nonoverlapping(pat_bytes.as_ptr(), dst.add(i), 4);
+                i += 4;
+            }
+            while i < len {
+                *dst.add(i) = pat_bytes[i & 3];
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fill the entire arena capacity with repeating 32-bit sentinel `pattern`.
+    #[inline]
+    pub fn poison_all(&self, pattern: u32) -> Result<()> {
+        self.poison_range(0, self.capacity, pattern)
+    }
+
+    /// Fill all currently unused/reclaimed bytes `[arena_active_bytes() .. capacity)`
+    /// with repeating 32-bit sentinel `pattern`.
+    #[inline]
+    pub fn poison_unused(&self, pattern: u32) -> Result<()> {
+        let start = self.arena_active_bytes();
+        self.poison_range(start, self.capacity.saturating_sub(start), pattern)
     }
 
     /// Copy `data` into a freshly bump-allocated slice inside a `Shared` arena.
@@ -481,6 +582,10 @@ pub struct DirectMetalCommandBuffer {
     recording: Option<DispatchTable>,
     hazards: HazardTracker,
     dispatch_count: usize,
+    /// `true` when backed by `MTLDispatchTypeConcurrent` (requires explicit
+    /// `memoryBarrierWithScope:`); `false` for `MTLDispatchTypeSerial` (hardware
+    /// already guarantees tracked-buffer coherence without redundant L2 flushes).
+    concurrent: bool,
 }
 
 /// Tuple describing one live buffer binding for
@@ -489,7 +594,10 @@ pub struct DirectMetalCommandBuffer {
 pub type LiveBufferBinding<'a> = (usize, &'a ProtocolObject<dyn MTLBuffer>, usize, usize, bool);
 
 impl DirectMetalCommandBuffer {
-    /// Open a new single-encoder direct command buffer on `ctx`.
+    /// Open a new single-encoder serial direct command buffer on `ctx`.
+    ///
+    /// Metal's `MTLDispatchTypeSerial` encoder enforces tracked-buffer RAW/WAR/WAW
+    /// coherence in hardware without emitting redundant `memoryBarrierWithScope:` L2 flushes.
     pub fn new(ctx: Arc<MetalContext>) -> Result<Self> {
         let command_buffer = ctx.command_queue().new_command_buffer()?;
         let encoder = command_buffer
@@ -502,6 +610,46 @@ impl DirectMetalCommandBuffer {
             recording: None,
             hazards: HazardTracker::new(),
             dispatch_count: 0,
+            concurrent: false,
+        })
+    }
+
+    /// Open a new single-encoder serial direct command buffer backed by
+    /// `commandBufferWithUnretainedReferences` for synchronous [`DispatchTable`] replay.
+    ///
+    /// Eliminates Metal's retained-reference tracking across ~1,500 buffer bindings/token;
+    /// callers MUST hold strong references to the replayed `DispatchTable` and every
+    /// bound buffer until [`Self::execute`] returns.
+    pub fn new_for_sync_replay(ctx: Arc<MetalContext>) -> Result<Self> {
+        let command_buffer = ctx.command_queue().new_command_buffer_unretained()?;
+        let encoder = objc2::rc::autoreleasepool(|_| command_buffer.computeCommandEncoder())
+            .ok_or(MetalError::EncoderCreation)?;
+        Ok(Self {
+            ctx,
+            command_buffer: Some(command_buffer),
+            encoder: Some(encoder),
+            recording: None,
+            hazards: HazardTracker::new(),
+            dispatch_count: 0,
+            concurrent: false,
+        })
+    }
+
+    /// Open a new single-encoder concurrent direct command buffer (`MTLDispatchTypeConcurrent`)
+    /// relying strictly on [`HazardTracker`]-placed `memoryBarrierWithScope:` barriers.
+    pub fn new_concurrent(ctx: Arc<MetalContext>) -> Result<Self> {
+        let command_buffer = ctx.command_queue().new_command_buffer()?;
+        let encoder = command_buffer
+            .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            .ok_or(MetalError::EncoderCreation)?;
+        Ok(Self {
+            ctx,
+            command_buffer: Some(command_buffer),
+            encoder: Some(encoder),
+            recording: None,
+            hazards: HazardTracker::new(),
+            dispatch_count: 0,
+            concurrent: true,
         })
     }
 
@@ -517,6 +665,7 @@ impl DirectMetalCommandBuffer {
             recording: Some(DispatchTable::new()),
             hazards: HazardTracker::new(),
             dispatch_count: 0,
+            concurrent: false,
         }
     }
 
@@ -572,39 +721,44 @@ impl DirectMetalCommandBuffer {
             .encoder
             .as_ref()
             .ok_or(MetalError::CommandBufferCreation)?;
-        for d in table.dispatches() {
-            if d.barrier_before {
-                // SAFETY: `enc` is active between creation and `endEncoding`.
-                unsafe {
-                    let has_sel: objc2::runtime::Bool =
-                        msg_send![&**enc, respondsToSelector: sel!(memoryBarrierWithScope:)];
-                    if has_sel.as_bool() {
+        let concurrent = self.concurrent;
+        objc2::rc::autoreleasepool(|_| {
+            let mut last_pso: usize = 0;
+            for d in table.dispatches() {
+                if concurrent && d.barrier_before {
+                    // SAFETY: `enc` is active between creation and `endEncoding`; macOS 10.14+
+                    // always implements `memoryBarrierWithScope:`.
+                    unsafe {
                         let _: () = msg_send![
                             &**enc,
                             memoryBarrierWithScope: MTLBarrierScope::Buffers
                         ];
                     }
                 }
-            }
-            enc.setComputePipelineState(&d.pipeline);
-            for b in &d.buffers {
-                // SAFETY: caller validated buffer bounds when constructing `DispatchTable`.
-                unsafe {
-                    enc.setBuffer_offset_atIndex(Some(&b.buffer), b.offset, b.index);
+                let pso_ptr = std::ptr::from_ref(&*d.pipeline) as *const () as usize;
+                if pso_ptr != last_pso {
+                    enc.setComputePipelineState(&d.pipeline);
+                    last_pso = pso_ptr;
                 }
-            }
-            for ib in &d.inline_bytes {
-                if !ib.bytes.is_empty() {
-                    let ptr = NonNull::from(ib.bytes.as_slice()).cast::<std::ffi::c_void>();
-                    // SAFETY: Metal copies `ib.bytes` immediately during `setBytes:length:atIndex:`.
+                for b in &d.buffers {
+                    // SAFETY: caller validated buffer bounds when constructing `DispatchTable`.
                     unsafe {
-                        enc.setBytes_length_atIndex(ptr, ib.bytes.len(), ib.index);
+                        enc.setBuffer_offset_atIndex(Some(&b.buffer), b.offset, b.index);
                     }
                 }
+                for ib in &d.inline_bytes {
+                    if !ib.bytes.is_empty() {
+                        let ptr = NonNull::from(ib.bytes.as_slice()).cast::<std::ffi::c_void>();
+                        // SAFETY: Metal copies `ib.bytes` immediately during `setBytes:length:atIndex:`.
+                        unsafe {
+                            enc.setBytes_length_atIndex(ptr, ib.bytes.len(), ib.index);
+                        }
+                    }
+                }
+                enc.dispatchThreadgroups_threadsPerThreadgroup(d.grid, d.threads_per_threadgroup);
+                self.dispatch_count += 1;
             }
-            enc.dispatchThreadgroups_threadsPerThreadgroup(d.grid, d.threads_per_threadgroup);
-            self.dispatch_count += 1;
-        }
+        });
         Ok(())
     }
 
@@ -656,7 +810,7 @@ impl DirectMetalCommandBuffer {
             })
             .collect();
         let emitted = self.hazards.record(&accesses);
-        if emitted {
+        if emitted && self.concurrent {
             self.memory_barrier_buffers()?;
         }
         let enc = self
@@ -682,6 +836,34 @@ impl DirectMetalCommandBuffer {
         enc.dispatchThreadgroups_threadsPerThreadgroup(grid, threads_per_threadgroup);
         self.dispatch_count += 1;
         Ok(emitted)
+    }
+
+    /// Execute all queued dispatches, wait for completion, and return `(gpu_exec_ms, commit_wait_ms)`.
+    pub fn execute_timed(mut self) -> Result<(f64, f64)> {
+        if let Some(encoder) = self.encoder.take() {
+            encoder.endEncoding();
+        }
+        let cb = self
+            .command_buffer
+            .take()
+            .ok_or(MetalError::CommandBufferCreation)?;
+        let t0 = Instant::now();
+        cb.commit();
+        cb.waitUntilCompleted();
+        let wait_ms = t0.elapsed().as_secs_f64() * 1e3;
+        if let Some(error) = cb.error() {
+            let msg = error.to_string();
+            self.ctx.record_gpu_error(msg.clone());
+            return Err(MetalError::ExecutionFailed(msg));
+        }
+        let gpu_start = cb.GPUStartTime();
+        let gpu_end = cb.GPUEndTime();
+        let gpu_ms = if gpu_end > gpu_start {
+            (gpu_end - gpu_start) * 1e3
+        } else {
+            0.0
+        };
+        Ok((gpu_ms, wait_ms))
     }
 
     /// Execute all queued dispatches and wait up to `ctx.gpu_wait_timeout()`.
@@ -737,6 +919,53 @@ impl DirectMetalCommandBuffer {
         }
         Ok(())
     }
+
+    /// Gate 6 reference schedule: execute each dispatch in `table` inside its own
+    /// separate `MTLCommandBuffer` and `waitUntilCompleted()` before starting the
+    /// next dispatch.
+    ///
+    /// Eliminates all intra-encoder concurrency so any missing
+    /// `memoryBarrierWithScope:` or race in single-CB [`DispatchTable`] replay
+    /// manifests immediately under bit-exact comparison.
+    pub fn execute_dispatch_table_per_dispatch_sync(
+        ctx: Arc<MetalContext>,
+        table: &DispatchTable,
+    ) -> Result<()> {
+        for d in table.dispatches() {
+            let cb = ctx.command_queue().new_command_buffer()?;
+            {
+                let enc = cb
+                    .computeCommandEncoder()
+                    .ok_or(MetalError::EncoderCreation)?;
+                enc.setComputePipelineState(&d.pipeline);
+                for b in &d.buffers {
+                    // SAFETY: buffer bindings were validated when constructing `DispatchTable`.
+                    unsafe {
+                        enc.setBuffer_offset_atIndex(Some(&b.buffer), b.offset, b.index);
+                    }
+                }
+                for ib in &d.inline_bytes {
+                    if !ib.bytes.is_empty() {
+                        let ptr = NonNull::from(ib.bytes.as_slice()).cast::<std::ffi::c_void>();
+                        // SAFETY: Metal copies `ib.bytes` immediately during `setBytes:length:atIndex:`.
+                        unsafe {
+                            enc.setBytes_length_atIndex(ptr, ib.bytes.len(), ib.index);
+                        }
+                    }
+                }
+                enc.dispatchThreadgroups_threadsPerThreadgroup(d.grid, d.threads_per_threadgroup);
+                enc.endEncoding();
+            }
+            cb.commit();
+            cb.waitUntilCompleted();
+            if let Some(error) = cb.error() {
+                let msg = error.to_string();
+                ctx.record_gpu_error(msg.clone());
+                return Err(MetalError::ExecutionFailed(msg));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for DirectMetalCommandBuffer {
@@ -775,8 +1004,26 @@ mod tests {
 
         arena.reset();
         assert_eq!(arena.used(), 0);
+        assert_eq!(arena.arena_active_bytes(), 0);
+        assert_eq!(arena.arena_retained_bytes(), 4096);
+        assert!(arena.scratch_high_water_bytes() >= u.offset + 4);
         assert_eq!(arena.reset_count(), 1);
         let c = arena.alloc_bytes(32).unwrap();
         assert_eq!(c.offset, 0);
+
+        // Gate 6 poisoning fills unused slices without clobbering active region.
+        arena.write_slice_at(0, &[0x1122_3344u32; 8]).unwrap();
+        arena.poison_unused(GATE6_POISON_PATTERNS[0]).unwrap();
+        let active_vals: Vec<u32> = arena.read_vec_at(0, 8).unwrap();
+        assert_eq!(active_vals, vec![0x1122_3344u32; 8]);
+        let poisoned_tail: Vec<u32> = arena.read_vec_at(32, 8).unwrap();
+        assert_eq!(poisoned_tail, vec![GATE6_POISON_PATTERNS[0]; 8]);
+
+        // Static-offset active-bytes accounting tracks live vs retained peak.
+        arena.reset();
+        arena.record_active_bytes(1024);
+        assert_eq!(arena.arena_active_bytes(), 1024);
+        assert_eq!(arena.arena_retained_bytes(), 4096);
+        assert!(arena.scratch_high_water_bytes() >= 1024);
     }
 }

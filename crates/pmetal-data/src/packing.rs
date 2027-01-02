@@ -45,9 +45,9 @@
 
 use pmetal_core::{PMetalError, Result};
 use pmetal_runtime::compat::{Array, Exception, ops as mlx_ops};
-use rayon::prelude::*;
 
 use super::{IGNORE_INDEX, Sample};
+use crate::cpu_grid::CpuGrid;
 use crate::dataloader::{LoaderState, epoch_order};
 pub use crate::pack_plan::{
     OverlongPolicy, PackPlan, PackPlanAlgorithm, PackPlanError, PackedBin, cu_seqlens, plan_bins,
@@ -681,11 +681,17 @@ impl SequencePacker {
         width: usize,
     ) -> Result<(Vec<PackedBatch>, PackingStats)> {
         let plan = self.plan(samples, width)?;
-        let batches = plan
-            .rows
-            .par_iter()
-            .map(|row| self.create_packed_batch(samples, row))
-            .collect::<Result<Vec<_>>>()?;
+        let cap = self.config.sequence_cap();
+        let batches = CpuGrid::par_try_map_weighted(
+            &plan.rows,
+            |row| {
+                row.iter()
+                    .map(|&i| samples[i as usize].input_ids.len().min(cap) as u64)
+                    .sum::<u64>()
+                    .max(1)
+            },
+            |row| self.create_packed_batch(samples, row),
+        )?;
         let mut stats = PackingStats::from_batches(&batches, width);
         // Overflow rows occupy only their own length, not a model-sized row per short batch.
         stats.total_capacity = batches.iter().map(|b| width.max(b.real_tokens())).sum();

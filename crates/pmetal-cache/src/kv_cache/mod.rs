@@ -83,6 +83,17 @@ pub use pmetal_runtime::turboquant::{
 };
 pub use standard::*;
 
+/// Deterministic Haar-orthogonal rotation seed used by `PMKV0001` TurboQuant
+/// snapshots (matches `pmetal_runtime::turboquant`).
+pub(crate) const fn turbo_rotation_seed() -> u64 {
+    turbo::TURBOQUANT_ROTATION_SEED
+}
+
+/// Rotation family identifier stored in `PMKV0001` TurboQuant fingerprints.
+pub(crate) const fn turbo_rotation_kind() -> &'static str {
+    turbo::TURBOQUANT_ROTATION_KIND
+}
+
 use pmetal_runtime::compat::Dtype;
 
 /// Configuration for KV cache.

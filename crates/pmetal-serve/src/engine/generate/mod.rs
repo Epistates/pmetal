@@ -12,7 +12,7 @@ impl InferenceEngine {
         request: GpuRequest,
         label_logits: Option<(&[u32], &mut Vec<f32>)>,
         on_prompt_logprobs: impl FnOnce(Vec<TokenLogprobEntry>),
-        on_token: E,
+        mut on_token: E,
     ) -> ServeResult<(DecodeRun, Instant)>
     where
         E: FnMut(u32, Option<TokenLogprobEntry>) -> StepOutcome,
@@ -45,6 +45,54 @@ impl InferenceEngine {
             )?),
             None => None,
         };
+        // Fast path: DirectMetalDecoder (single-CB zero-allocation dense Metal engine)
+        // when eligible, with seamless fallback to MLX DynamicModel if unsupported or
+        // if an error occurs before any token is emitted.
+        let mut fallback_taint = crate::contracts::ProvenanceTaint::NONE;
+        if let Some(decoder) = state.direct_metal.as_mut()
+            && label_logits.is_none()
+            && request.media.is_none()
+            && request.adapter.is_none()
+            && state.speculator.is_none()
+            && request.constraint.is_none()
+            && request.thinking_budget.is_none()
+            && request.prompt_logprobs_top_n.is_none()
+            && request.gen_config.logit_bias.is_empty()
+            && (request.gen_config.repetition_penalty - 1.0).abs() < 1e-6
+            && request.gen_config.frequency_penalty == 0.0
+            && request.gen_config.presence_penalty == 0.0
+            && request
+                .input_ids
+                .len()
+                .saturating_add(request.gen_config.max_new_tokens)
+                <= decoder.config().max_seq_len
+        {
+            match Self::generate_on_direct_metal(
+                decoder,
+                ctx.tokenizer.as_ref(),
+                &request,
+                start,
+                &mut on_token,
+            ) {
+                Ok(run) => {
+                    Self::record_cache_why(
+                        request.cache_why.as_ref(),
+                        pmetal_cache::prefix_cache::CacheWhy::Disabled,
+                    );
+                    return Ok((run, start));
+                }
+                Err((err, emitted_any)) => {
+                    if emitted_any {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        error = %err,
+                        "DirectMetalDecoder failed before first token; seamlessly falling back to MLX DynamicModel"
+                    );
+                    fallback_taint.insert(crate::contracts::ProvenanceTaint::FALLBACK_PATH);
+                }
+            }
+        }
         // A request the drafter can serve runs on it: the target's own tokens,
         // sooner. What it cannot (the target's per-token log-probabilities,
         // the prompt's, an image) takes the plain path below: the reply is the
@@ -72,6 +120,11 @@ impl InferenceEngine {
         let max_tokens = request.gen_config.max_new_tokens;
         let stop_tokens = request.gen_config.stop_tokens.clone();
         let prefill_step_size = request.gen_config.prefill_step_size;
+        let req_sampling_mode = crate::contracts::SamplingModeClass::classify(
+            request.gen_config.temperature,
+            request.gen_config.seed.is_some(),
+            request.constraint.is_some(),
+        );
         let mut sampler = request.gen_config.sampler(&request.input_ids);
         if let Some(budget) = request.thinking_budget {
             sampler = sampler.with_processor(
@@ -119,14 +172,186 @@ impl InferenceEngine {
                 on_token,
             )
         };
-        let run = match lora_batch.as_ref() {
+        let mut run = match lora_batch.as_ref() {
             Some(batch) => pmetal_runtime::compat::multi_lora::with_lora_batch(batch, || {
                 run_decode().map_err(|e| pmetal_runtime::compat::Exception::custom(e.to_string()))
             })
             .map_err(|e| ServeError::Internal(e.to_string()))?,
             None => run_decode()?,
         };
+        let combined_taint = run.exactness.taint.merge(fallback_taint);
+        run.exactness = crate::contracts::ExactnessCertificate::certify(
+            crate::contracts::ServingEngineKind::Mlx,
+            req_sampling_mode,
+            combined_taint,
+            None,
+        );
         Ok((run, start))
+    }
+
+    /// Execute a single dense request directly through [`DirectMetalDecoder`]
+    /// (single-CB `DispatchTable` replay on Metal with zero MLX lazy graph
+    /// overhead). Returns `Err((err, emitted_any))` so callers can seamlessly
+    /// fall back to MLX if failure occurred before emitting any token.
+    fn generate_on_direct_metal<E>(
+        decoder: &mut pmetal_models::direct_metal_engine::DirectMetalDecoder,
+        tokenizer: &pmetal_data::Tokenizer,
+        request: &GpuRequest,
+        start: Instant,
+        on_token: &mut E,
+    ) -> Result<DecodeRun, (ServeError, bool)>
+    where
+        E: FnMut(u32, Option<TokenLogprobEntry>) -> StepOutcome,
+    {
+        use pmetal_models::direct_metal_engine::DirectSampleConfig;
+
+        decoder.reset();
+        let max_tokens = request.gen_config.max_new_tokens;
+        let stop_tokens = &request.gen_config.stop_tokens;
+        let mut stops = StopWindow::new(request.stop_sequences.clone());
+        let dm_sample = DirectSampleConfig {
+            temperature: if request.gen_config.do_sample {
+                request.gen_config.temperature
+            } else {
+                0.0
+            },
+            top_k: request.gen_config.top_k,
+            top_p: request.gen_config.top_p,
+            min_p: request.gen_config.min_p,
+            seed: request.gen_config.seed,
+        };
+        let greedy = dm_sample.temperature <= 0.0;
+        let wants_logprobs = request.logprobs_top_n;
+
+        let first_logits = decoder.prefill(&request.input_ids).map_err(|e| {
+            (
+                ServeError::Internal(format!("DirectMetal prefill: {e}")),
+                false,
+            )
+        })?;
+
+        let mut completion_tokens = 0usize;
+        let mut first_token_time_ms: Option<f64> = None;
+        let mut finish_reason: &'static str = "length";
+
+        if max_tokens > 0 {
+            let mut cur_tok = decoder
+                .sample_logits_slice(&first_logits, &dm_sample)
+                .map_err(|e| {
+                    (
+                        ServeError::Internal(format!("DirectMetal sample: {e}")),
+                        false,
+                    )
+                })?;
+            first_token_time_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
+
+            if stop_tokens.contains(&cur_tok) {
+                finish_reason = "stop";
+            } else {
+                let first_lp = wants_logprobs
+                    .map(|top_n| direct_logits_logprob(&first_logits, cur_tok, top_n));
+                completion_tokens += 1;
+                match on_token(cur_tok, first_lp) {
+                    StepOutcome::Cancel => finish_reason = "cancelled",
+                    StepOutcome::Continue => {
+                        if stops.push(tokenizer, cur_tok).is_some() {
+                            finish_reason = "stop";
+                        } else {
+                            for _ in 1..max_tokens {
+                                let (next_tok, lp_entry) = if let Some(top_n) = wants_logprobs {
+                                    let logits = decoder.decode_token(cur_tok).map_err(|e| {
+                                        (
+                                            ServeError::Internal(format!(
+                                                "DirectMetal decode: {e}"
+                                            )),
+                                            true,
+                                        )
+                                    })?;
+                                    let tok = decoder
+                                        .sample_logits_slice(&logits, &dm_sample)
+                                        .map_err(|e| {
+                                            (
+                                                ServeError::Internal(format!(
+                                                    "DirectMetal sample: {e}"
+                                                )),
+                                                true,
+                                            )
+                                        })?;
+                                    (tok, Some(direct_logits_logprob(&logits, tok, top_n)))
+                                } else if greedy {
+                                    let tok =
+                                        decoder.decode_greedy_single_cb(cur_tok).map_err(|e| {
+                                            (
+                                                ServeError::Internal(format!(
+                                                    "DirectMetal greedy decode: {e}"
+                                                )),
+                                                true,
+                                            )
+                                        })?;
+                                    (tok, None)
+                                } else {
+                                    let tok = decoder
+                                        .decode_token_sampled(cur_tok, &dm_sample)
+                                        .map_err(|e| {
+                                            (
+                                                ServeError::Internal(format!(
+                                                    "DirectMetal sampled decode: {e}"
+                                                )),
+                                                true,
+                                            )
+                                        })?;
+                                    (tok, None)
+                                };
+
+                                if stop_tokens.contains(&next_tok) {
+                                    finish_reason = "stop";
+                                    break;
+                                }
+                                completion_tokens += 1;
+                                match on_token(next_tok, lp_entry) {
+                                    StepOutcome::Cancel => {
+                                        finish_reason = "cancelled";
+                                        break;
+                                    }
+                                    StepOutcome::Continue => {}
+                                }
+                                if stops.push(tokenizer, next_tok).is_some() {
+                                    finish_reason = "stop";
+                                    break;
+                                }
+                                cur_tok = next_tok;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut taint = crate::contracts::ProvenanceTaint::NONE;
+        if format!("{:?}", decoder.config().kv_dtype) != "F32"
+            && format!("{:?}", decoder.config().kv_dtype) != "F16"
+        {
+            taint.insert(crate::contracts::ProvenanceTaint::QUANTIZED_DEMOTION);
+        }
+        let sampling_mode = crate::contracts::SamplingModeClass::classify(
+            dm_sample.temperature,
+            dm_sample.seed.is_some(),
+            false,
+        );
+        let exactness = crate::contracts::ExactnessCertificate::certify(
+            crate::contracts::ServingEngineKind::DirectMetal,
+            sampling_mode,
+            taint,
+            None,
+        );
+        Ok(DecodeRun {
+            speculative: None,
+            cached_prompt_tokens: 0,
+            finish_reason,
+            first_token_time_ms,
+            completion_tokens,
+            exactness,
+        })
     }
 
     /// Decode `request` with the engine's drafter: the same sampler, stop
@@ -240,6 +465,22 @@ impl InferenceEngine {
         if cancelled {
             finish_reason = "cancelled";
         }
+        let mut taint = crate::contracts::ProvenanceTaint::NONE;
+        if !matches!(selection.mode, pmetal_cache::kv_cache::CacheMode::Standard) {
+            taint.insert(crate::contracts::ProvenanceTaint::QUANTIZED_DEMOTION);
+        }
+        let sampling_mode = crate::contracts::SamplingModeClass::classify(
+            request.gen_config.temperature,
+            request.gen_config.seed.is_some(),
+            request.constraint.is_some(),
+        );
+        let mut cert = crate::contracts::ExactnessCertificate::certify(
+            crate::contracts::ServingEngineKind::MlxSpeculative,
+            sampling_mode,
+            taint,
+            Some(speculator.kind().to_string()),
+        );
+        cert.partial_emits = completion_tokens;
         Ok((
             DecodeRun {
                 speculative: Some(SpeculativeUsage {
@@ -250,6 +491,7 @@ impl InferenceEngine {
                 finish_reason,
                 first_token_time_ms,
                 completion_tokens,
+                exactness: cert,
             },
             start,
         ))
@@ -301,6 +543,7 @@ impl InferenceEngine {
         let metrics = RequestMetrics {
             cached_prompt_tokens: run.cached_prompt_tokens,
             speculative: run.speculative,
+            exactness: run.exactness,
             ..Self::build_metrics(
                 start,
                 prompt_tokens,
@@ -687,6 +930,16 @@ impl InferenceEngine {
                         cached_prompt_tokens: 0,
                         completion_tokens,
                         speculative: None,
+                        exactness: crate::contracts::ExactnessCertificate::certify(
+                            crate::contracts::ServingEngineKind::Mlx,
+                            crate::contracts::SamplingModeClass::classify(
+                                request.gen_config.temperature,
+                                request.gen_config.seed.is_some(),
+                                false,
+                            ),
+                            crate::contracts::ProvenanceTaint::NONE,
+                            None,
+                        ),
                     };
 
                     if spoken_tokens.is_empty() || hidden_rows.is_empty() {
@@ -1170,6 +1423,51 @@ pub struct RealtimeUnitReply {
     pub text: String,
     pub audio_24k: Option<Vec<f32>>,
     pub tool_calls: Vec<RealtimeToolCall>,
+}
+
+/// Compute OpenAI-format logprob + top-N alternatives directly from a raw
+/// FP32 vocabulary logits slice produced by `DirectMetalDecoder`.
+fn direct_logits_logprob(logits: &[f32], token: u32, top_n: usize) -> TokenLogprobEntry {
+    if logits.is_empty() {
+        return TokenLogprobEntry {
+            token,
+            logprob: 0.0,
+            top_logprobs: Vec::new(),
+        };
+    }
+    let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let sum_exp: f64 = logits.iter().map(|&v| f64::from(v - max_val).exp()).sum();
+    let lse = f64::from(max_val) + sum_exp.max(f64::MIN_POSITIVE).ln();
+    let chosen_logit = logits
+        .get(token as usize)
+        .copied()
+        .unwrap_or(f32::NEG_INFINITY);
+    let chosen_lp = (f64::from(chosen_logit) - lse) as f32;
+
+    let mut top = Vec::new();
+    if top_n > 0 {
+        let mut pairs: Vec<(u32, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter(|&(id, _)| id as u32 != token)
+            .map(|(id, &val)| (id as u32, val))
+            .collect();
+        let keep = top_n.min(pairs.len());
+        if keep > 0 {
+            pairs.select_nth_unstable_by(keep - 1, |a, b| b.1.total_cmp(&a.1));
+            pairs.truncate(keep);
+            pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            top = pairs
+                .into_iter()
+                .map(|(id, val)| (id, (f64::from(val) - lse) as f32))
+                .collect();
+        }
+    }
+    TokenLogprobEntry {
+        token,
+        logprob: chosen_lp,
+        top_logprobs: top,
+    }
 }
 
 mod embed_prefill;

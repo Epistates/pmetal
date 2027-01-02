@@ -123,6 +123,9 @@ pub struct RequestMetrics {
     pub completion_tokens: usize,
     /// What speculative decoding did for this request, when it ran.
     pub speculative: Option<SpeculativeUsage>,
+    /// Formal exactness certificate, sticky provenance taint,
+    /// active serving engine, and mid-tick/replay/overshoot counters.
+    pub exactness: crate::contracts::ExactnessCertificate,
 }
 
 /// How a speculative decode fared: tokens proposed by the draft model or MTP
@@ -199,6 +202,8 @@ struct DecodeRun {
     first_token_time_ms: Option<f64>,
     /// How many tokens were generated.
     completion_tokens: usize,
+    /// Formal exactness attestation produced by this execution path.
+    exactness: crate::contracts::ExactnessCertificate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,6 +433,12 @@ pub struct InferenceEngine {
     /// Lock-free mirror of continuous-batching `(active_slots, pending_depth, max_slots)`
     /// updated on enqueue, tick, enable, and disable so HTTP callers never block on `pump`.
     continuous_depth: Arc<ContinuousDepthCounters>,
+    /// Lock-free mirror of continuous-batching shared-prefix burst & replay stats.
+    continuous_burst_counters: Arc<ContinuousBurstCounters>,
+    /// Whether `DirectMetalDecoder` is loaded and ready on the model thread.
+    direct_metal_ready: Arc<AtomicBool>,
+    /// Backing format (`"gguf"` or `"safetensors"`) when `DirectMetalDecoder` is active.
+    direct_metal_source: Arc<Mutex<Option<&'static str>>>,
     /// Tracks admitted batched requests that have not yet been enqueued on the
     /// model thread, closing the `continuous_depth == (0, 0)` adapter-switch race.
     adapter_reservation: Arc<Mutex<AdapterReservation>>,
@@ -688,6 +699,64 @@ impl PagedPrefixCounters {
     }
 }
 
+/// Lock-free cumulative mirrors of shared-prefix burst coalescing, GPU
+/// blit-cloning, mid-tick partial emits, preemption `decode_replay`, and
+/// speculative `overshoot` counters from `ContinuousPump`.
+#[derive(Default)]
+struct ContinuousBurstCounters {
+    coalesced_requests: AtomicU64,
+    blit_clones: AtomicU64,
+    deduped_prefill_tokens: AtomicU64,
+    active_deferred: AtomicUsize,
+    leader_handoffs: AtomicU64,
+    partial_emits: AtomicU64,
+    overshoot_trimmed: AtomicU64,
+    decode_replayed_tokens: AtomicU64,
+}
+
+impl ContinuousBurstCounters {
+    fn sync_from(&self, pump: &ContinuousPump) {
+        let burst = pump.prefix_burst_stats();
+        let spec = pump.spec_stats();
+        self.coalesced_requests
+            .store(burst.coalesced_requests, Ordering::Relaxed);
+        self.blit_clones.store(burst.blit_clones, Ordering::Relaxed);
+        self.deduped_prefill_tokens
+            .store(burst.deduped_prefill_tokens, Ordering::Relaxed);
+        self.active_deferred
+            .store(burst.active_deferred, Ordering::Relaxed);
+        self.leader_handoffs
+            .store(burst.leader_handoffs, Ordering::Relaxed);
+        self.partial_emits
+            .store(spec.partial_emits, Ordering::Relaxed);
+        self.overshoot_trimmed
+            .store(spec.overshoot_trimmed, Ordering::Relaxed);
+        self.decode_replayed_tokens
+            .store(spec.decode_replayed_tokens, Ordering::Relaxed);
+    }
+
+    fn burst_snapshot(&self) -> crate::continuous_pump::PrefixBurstStats {
+        crate::continuous_pump::PrefixBurstStats {
+            coalesced_requests: self.coalesced_requests.load(Ordering::Relaxed),
+            blit_clones: self.blit_clones.load(Ordering::Relaxed),
+            deduped_prefill_tokens: self.deduped_prefill_tokens.load(Ordering::Relaxed),
+            active_deferred: self.active_deferred.load(Ordering::Relaxed),
+            leader_handoffs: self.leader_handoffs.load(Ordering::Relaxed),
+        }
+    }
+
+    fn spec_snapshot(&self) -> crate::continuous_pump::SpecPumpStats {
+        crate::continuous_pump::SpecPumpStats {
+            drafted_tokens: 0,
+            accepted_tokens: 0,
+            replayed_tokens: 0,
+            partial_emits: self.partial_emits.load(Ordering::Relaxed),
+            overshoot_trimmed: self.overshoot_trimmed.load(Ordering::Relaxed),
+            decode_replayed_tokens: self.decode_replayed_tokens.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// What lives on the model thread.
 struct EngineState {
     // MLX arrays stay on this thread, including per-adapter embedding heads.
@@ -697,11 +766,18 @@ struct EngineState {
         pmetal_models::pooling::PreparedSentenceTransformerPipeline,
     >,
     model: DynamicModel,
+    /// Optional zero-allocation direct-Metal fast-path decoder for eligible
+    /// dense GGUF / SafeTensors checkpoints (`llama`, `qwen2`, `qwen3`, `mistral`).
+    direct_metal: Option<pmetal_models::direct_metal_engine::DirectMetalDecoder>,
+    /// Source format (`"gguf"` or `"safetensors"`) backing `direct_metal`.
+    direct_metal_source: Option<&'static str>,
     /// The continuous-batching pump, while enabled. The thread runs one of its
     /// steps whenever no request is queued.
     continuous: Option<Arc<Mutex<ContinuousPump>>>,
     /// Lock-free depth mirror shared with [`InferenceEngine`].
     continuous_depth: Arc<ContinuousDepthCounters>,
+    /// Lock-free burst & replay counters shared with [`InferenceEngine`].
+    continuous_burst_counters: Arc<ContinuousBurstCounters>,
     /// A Qwen 3.5-family vision tower, loaded by the first request with
     /// media and kept.
     qwen_vision: Option<Qwen3_5Vision>,
@@ -1249,6 +1325,7 @@ fn continuous_step(state: &mut EngineState) -> Background {
     state
         .continuous_depth
         .update(pump.active_slots(), pump.pending_depth());
+    state.continuous_burst_counters.sync_from(&pump);
     match result {
         Ok(Tick::Ran) => Background::Busy,
         Ok(Tick::Idle) => Background::Idle,
@@ -1299,11 +1376,17 @@ where
     }
     match output {
         Ok(output) => {
-            let metrics = InferenceEngine::build_metrics(
+            let mut metrics = InferenceEngine::build_metrics(
                 start,
                 prompt_tokens,
                 completion_tokens,
                 first_token_time_ms,
+            );
+            metrics.exactness = crate::contracts::ExactnessCertificate::certify(
+                crate::contracts::ServingEngineKind::Ane,
+                crate::contracts::SamplingModeClass::Greedy,
+                crate::contracts::ProvenanceTaint::QUANTIZED_DEMOTION,
+                None,
             );
             let _ = send_bounded(
                 tx,

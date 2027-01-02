@@ -33,6 +33,8 @@ pub(crate) const MAX_BUFFERS: usize = 1 << 16;
 // Flag bit 0 is reserved for future ephemeral entry marking.
 /// Payload is encrypted in 4 MiB ChaCha20-Poly1305 chunks.
 pub(crate) const FLAG_ENCRYPTED: u32 = 1 << 1;
+/// Payload stores rotated Lloyd-Max TurboQuant (2–4 bit uniform or mixed) KV tensors.
+pub(crate) const FLAG_TURBOQUANT: u32 = 1 << 2;
 
 const OFF_MAGIC: usize = 0;
 const OFF_VERSION: usize = 8;
@@ -91,6 +93,10 @@ pub(crate) struct FixedHeader {
 impl FixedHeader {
     pub(crate) fn is_encrypted(&self) -> bool {
         self.flags & FLAG_ENCRYPTED != 0
+    }
+
+    pub(crate) fn is_turboquant(&self) -> bool {
+        self.flags & FLAG_TURBOQUANT != 0
     }
 
     pub(crate) fn encode(&self) -> [u8; FIXED_HEADER_LEN] {
@@ -536,7 +542,7 @@ mod tests {
     fn fixed_header_roundtrip_and_tamper_detection() {
         let hdr = FixedHeader {
             version: PMKV_VERSION,
-            flags: FLAG_ENCRYPTED,
+            flags: FLAG_ENCRYPTED | FLAG_TURBOQUANT,
             fingerprint: [0x42; 32],
             header_len: 256,
             payload_len: 4096,
@@ -566,6 +572,7 @@ mod tests {
         assert_eq!(decoded.var_crc32c, hdr.var_crc32c);
         assert_eq!(decoded.nonce_prefix, hdr.nonce_prefix);
         assert!(decoded.is_encrypted());
+        assert!(decoded.is_turboquant());
 
         let mut tampered = encoded;
         tampered[20] ^= 0x01;

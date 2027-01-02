@@ -268,6 +268,13 @@ pub enum SpeculatorSpec {
     },
     /// Zero-config Prompt Lookup Decoding (n-gram matching over prompt + output).
     PromptLookup { max_draft_tokens: usize },
+    /// Lightweight zero-weight folded INT8 Markov + suffix n-gram drafter
+    /// gated by [`AdaptiveSpecGate`](crate::speculative_gate::AdaptiveSpecGate).
+    DsparkMarkov {
+        max_draft_tokens: usize,
+        max_ngram: usize,
+        markov_boost: f32,
+    },
 }
 
 /// What a speculative generation did.
@@ -314,9 +321,16 @@ enum Drafter {
         block: Option<usize>,
         tree_budget: Option<usize>,
         adaptive_draft_width: bool,
+        markov_fusion: bool,
     },
     /// Zero-config host-side n-gram prompt lookup drafter.
     PromptLookup(PldConfig),
+    /// Zero-weight folded INT8 Markov + suffix n-gram drafter gated by AdaptiveSpecGate.
+    DsparkMarkov {
+        max_draft_tokens: usize,
+        max_ngram: usize,
+        markov_boost: f32,
+    },
 }
 
 /// A drafter loaded for one target model. See the module docs.
@@ -394,24 +408,20 @@ impl Speculator {
                         &TargetFingerprint::from_model(target, None),
                         &taps,
                     )?;
-                    if tree_budget.is_some_and(|b| b > 0) {
-                        if draft.is_dflash2() || draft.is_dspark() {
-                            return Err(Exception::custom(
-                                "--draft-tree-budget is not supported with DFlash-2 or Qwen3DSpark draft models",
-                            ));
-                        }
-                        if !target.supports_tree_verify() {
-                            return Err(Exception::custom(format!(
-                                "--draft-tree-budget is not supported for target architecture {:?}",
-                                target.architecture()
-                            )));
-                        }
+                    let markov_fusion = tree_budget.is_some_and(|b| b > 0)
+                        && (draft.is_dflash2() || draft.is_dspark());
+                    if tree_budget.is_some_and(|b| b > 0) && !target.supports_tree_verify() {
+                        return Err(Exception::custom(format!(
+                            "--draft-tree-budget is not supported for target architecture {:?}",
+                            target.architecture()
+                        )));
                     }
                     Drafter::DFlash {
                         draft: Some(Box::new(draft)),
                         block: *tokens,
                         tree_budget: *tree_budget,
                         adaptive_draft_width: *adaptive_draft_width,
+                        markov_fusion,
                     }
                 } else {
                     if tree_budget.is_some_and(|b| b > 0) {
@@ -452,6 +462,16 @@ impl Speculator {
                 max_draft_tokens: (*max_draft_tokens).max(1),
                 ..PldConfig::default()
             }),
+            SpeculatorSpec::DsparkMarkov {
+                max_draft_tokens,
+                max_ngram,
+                markov_boost,
+            } => Drafter::DsparkMarkov {
+                max_draft_tokens: (*max_draft_tokens)
+                    .clamp(1, crate::speculative_gate::SPEC_MAX_DRAFTS),
+                max_ngram: (*max_ngram).clamp(2, 8),
+                markov_boost: markov_boost.max(0.0),
+            },
         };
         Ok(Self {
             drafter,
@@ -530,9 +550,23 @@ impl Speculator {
                 block,
                 tree_budget: None,
                 adaptive_draft_width: false,
+                markov_fusion: false,
             },
             max_seq_len,
         })
+    }
+
+    /// Enable or disable folded INT8 Markov fusion on a DFlash / DFlash2 / DSpark speculator.
+    #[must_use]
+    pub fn with_markov_fusion(mut self, enabled: bool) -> Self {
+        if let Drafter::DFlash {
+            ref mut markov_fusion,
+            ..
+        } = self.drafter
+        {
+            *markov_fusion = enabled;
+        }
+        self
     }
 
     /// A zero-config Prompt Lookup Decoding speculator.
@@ -542,6 +576,25 @@ impl Speculator {
                 max_draft_tokens: max_draft_tokens.max(1),
                 ..PldConfig::default()
             }),
+            max_seq_len,
+        }
+    }
+
+    /// A zero-weight folded INT8 Markov + n-gram speculator gated by
+    /// [`crate::speculative_gate::AdaptiveSpecGate`].
+    pub fn from_dspark_markov(
+        max_draft_tokens: usize,
+        max_ngram: usize,
+        markov_boost: f32,
+        max_seq_len: usize,
+    ) -> Self {
+        Self {
+            drafter: Drafter::DsparkMarkov {
+                max_draft_tokens: max_draft_tokens
+                    .clamp(1, crate::speculative_gate::SPEC_MAX_DRAFTS),
+                max_ngram: max_ngram.clamp(2, 8),
+                markov_boost: markov_boost.max(0.0),
+            },
             max_seq_len,
         }
     }
@@ -631,13 +684,14 @@ impl Speculator {
         layout
     }
 
-    /// What drafts: `"qwen-mtp"`, `"gemma4-assistant"`, `"dflash"` or `"prompt-lookup"`.
+    /// What drafts: `"qwen-mtp"`, `"gemma4-assistant"`, `"dflash"`, `"prompt-lookup"` or `"dspark-markov"`.
     pub fn kind(&self) -> &'static str {
         match self.drafter {
             Drafter::QwenMtp { .. } => "qwen-mtp",
             Drafter::Gemma4 { .. } => "gemma4-assistant",
             Drafter::DFlash { .. } => "dflash",
             Drafter::PromptLookup(_) => "prompt-lookup",
+            Drafter::DsparkMarkov { .. } => "dspark-markov",
         }
     }
 
@@ -651,6 +705,9 @@ impl Speculator {
                 .or_else(|| draft.as_ref().map(|draft| draft.block_size()))
                 .unwrap_or(0),
             Drafter::PromptLookup(cfg) => cfg.max_draft_tokens,
+            Drafter::DsparkMarkov {
+                max_draft_tokens, ..
+            } => *max_draft_tokens,
         }
     }
 
@@ -768,6 +825,7 @@ impl Speculator {
                 block,
                 tree_budget,
                 adaptive_draft_width,
+                markov_fusion,
             } => {
                 let lent = draft
                     .take()
@@ -777,6 +835,7 @@ impl Speculator {
                     speculative_tokens: *block,
                     adaptive_draft_width: *adaptive_draft_width,
                     cache_mode,
+                    markov_fusion: *markov_fusion,
                     ..DFlashConfig::new(gen_config.clone())
                 };
                 let result = if let Some(budget) = (*tree_budget).filter(|&b| b > 0) {
@@ -792,6 +851,189 @@ impl Speculator {
                     stopped_by_token: out.stopped_by_token,
                     drafted_tokens: out.metrics.total_drafted,
                     accepted_tokens: out.metrics.total_accepted,
+                    cached_prompt_tokens: 0,
+                })
+            }
+            Drafter::DsparkMarkov {
+                max_draft_tokens,
+                max_ngram,
+                markov_boost,
+            } => {
+                use crate::speculative_gate::{
+                    AdaptiveSpecGate, OnlineMarkovNgramDrafter, SpecSource,
+                };
+                use pmetal_runtime::compat::{Array, Dtype};
+                use std::time::Instant;
+
+                if input_ids.is_empty() {
+                    return Err(Exception::custom("dspark-markov: empty prompt"));
+                }
+                let mut kv = target.create_decode_cache_with_mode(max_seq_len, cache_mode);
+                let mut mamba = target.create_mamba_cache();
+                let mut sampler = sampler;
+                let mut drafter = OnlineMarkovNgramDrafter::new(*max_ngram, 4096);
+                let mut gate = AdaptiveSpecGate::new(true);
+                drafter.observe_tokens(input_ids);
+
+                let mut tokens = input_ids.to_vec();
+                let mut num_generated = 0usize;
+                let mut drafted_total = 0usize;
+                let mut accepted_total = 0usize;
+                let mut stopped_by_token = false;
+
+                // Prefill prompt in chunks.
+                let last_logits = crate::generation::run_cached_prefill_chunks(
+                    input_ids,
+                    gen_config.prefill_step_size,
+                    |chunk| {
+                        target.forward_with_hybrid_cache_last(
+                            chunk,
+                            None,
+                            Some(&mut kv),
+                            mamba.as_mut(),
+                        )
+                    },
+                )?;
+                let first_row = last_logits.reshape(&[1, last_logits.dim(-1)]);
+                let first_tok_arr = sampler.sample(&first_row);
+                first_tok_arr
+                    .try_eval()
+                    .map_err(|e| Exception::custom(e.to_string()))?;
+                let first_tok = first_tok_arr.item_u32();
+
+                if gen_config.max_new_tokens > 0 {
+                    if gen_config.is_stop_token(first_tok) {
+                        stopped_by_token = true;
+                    } else {
+                        tokens.push(first_tok);
+                        drafter.observe_tokens(&[first_tok]);
+                        num_generated += 1;
+                        if !on_token(first_tok) {
+                            return Ok(SpeculativeRun {
+                                num_generated,
+                                stopped_by_token,
+                                drafted_tokens: 0,
+                                accepted_tokens: 0,
+                                cached_prompt_tokens: 0,
+                            });
+                        }
+                    }
+                }
+
+                let mut cancelled = false;
+                while !stopped_by_token && !cancelled && num_generated < gen_config.max_new_tokens {
+                    let remaining = gen_config.max_new_tokens - num_generated;
+                    let max_k = (*max_draft_tokens).min(remaining.saturating_sub(1));
+                    let (raw_draft, mut raw_confs) = if max_k > 0 {
+                        drafter.propose_chain(&tokens, max_k)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    if *markov_boost > 0.0 {
+                        for conf in &mut raw_confs {
+                            *conf = (*conf + *markov_boost).clamp(0.0, 1.0);
+                        }
+                    }
+                    let (k, _) = if raw_draft.is_empty() {
+                        (0, 1.0)
+                    } else {
+                        gate.pick_depth_with_confidence(
+                            SpecSource::Lookup,
+                            raw_draft.len(),
+                            &raw_confs,
+                        )
+                    };
+                    let draft_slice = &raw_draft[..k];
+                    let anchor = *tokens.last().unwrap_or(&0);
+                    let mut block_i32 = Vec::with_capacity(1 + k);
+                    block_i32.push(anchor as i32);
+                    for &t in draft_slice {
+                        block_i32.push(t as i32);
+                    }
+                    let mamba_before = mamba.clone();
+                    let step_start = Instant::now();
+                    let inp =
+                        Array::from_i32_slice_shaped(&block_i32, &[1, block_i32.len() as i32]);
+                    let logits = target.forward_with_hybrid_cache(
+                        &inp,
+                        None,
+                        Some(&mut kv),
+                        mamba.as_mut(),
+                    )?;
+                    let rows = logits.reshape(&[block_i32.len() as i32, logits.dim(-1)]);
+                    let mut fork = sampler.fork();
+                    let drawn_arr = fork.sample_block(&rows).as_dtype(Dtype::Uint32.as_i32());
+                    drawn_arr
+                        .try_eval()
+                        .map_err(|e| Exception::custom(e.to_string()))?;
+                    gate.record_forward(block_i32.len(), step_start.elapsed().as_secs_f64());
+                    let drawn = drawn_arr.as_slice::<u32>();
+
+                    let mut accepted = 0usize;
+                    while accepted < k && drawn[accepted] == draft_slice[accepted] {
+                        accepted += 1;
+                    }
+                    if k > 0 {
+                        gate.record_result_with_confidence(
+                            SpecSource::Lookup,
+                            k,
+                            accepted,
+                            &raw_confs[..k],
+                        );
+                        drafted_total += k;
+                        accepted_total += accepted;
+                    }
+
+                    let rejected = k - accepted;
+                    if rejected > 0 {
+                        let _ = kv.rollback(rejected);
+                        if let Some(prev_mc) = mamba_before {
+                            mamba = Some(prev_mc);
+                            let replay_ids: Vec<i32> = block_i32[..accepted + 1].to_vec();
+                            let _ = kv.rollback(accepted + 1);
+                            let replay_inp = Array::from_i32_slice_shaped(
+                                &replay_ids,
+                                &[1, replay_ids.len() as i32],
+                            );
+                            let _ = target.forward_with_hybrid_cache_last(
+                                &replay_inp,
+                                None,
+                                Some(&mut kv),
+                                mamba.as_mut(),
+                            )?;
+                        }
+                    }
+
+                    // Stream each verified token immediately (mid-tick partial emission).
+                    let verified = &drawn[..accepted + 1];
+                    let mut committed = Vec::with_capacity(verified.len());
+                    for &tok in verified {
+                        if gen_config.is_stop_token(tok) {
+                            stopped_by_token = true;
+                            break;
+                        }
+                        if num_generated >= gen_config.max_new_tokens {
+                            break;
+                        }
+                        tokens.push(tok);
+                        committed.push(tok);
+                        num_generated += 1;
+                        if !on_token(tok) {
+                            cancelled = true;
+                            break;
+                        }
+                    }
+                    if !committed.is_empty() {
+                        sampler.commit(&committed);
+                        drafter.observe_tokens(&committed);
+                    }
+                }
+
+                Ok(SpeculativeRun {
+                    num_generated,
+                    stopped_by_token,
+                    drafted_tokens: drafted_total,
+                    accepted_tokens: accepted_total,
                     cached_prompt_tokens: 0,
                 })
             }
@@ -863,6 +1105,91 @@ impl Speculator {
             cached_prompt_tokens: 0,
         }
     }
+}
+
+/// Fast-path eligibility check for [`crate::direct_metal_engine::DirectMetalDecoder`]
+/// on a local checkpoint path (dense `llama`, `qwen2`, `qwen3`, `mistral` GGUF or
+/// SafeTensors checkpoints).
+#[must_use]
+pub fn is_direct_metal_eligible_path(model_path: &Path) -> bool {
+    if matches!(
+        pmetal_gguf::resolve_gguf_path(model_path),
+        Ok(pmetal_gguf::GgufPathResolution::Found(_))
+    ) {
+        return true;
+    }
+    let cfg_path = model_path.join("config.json");
+    let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
+        return false;
+    };
+    let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let model_type = cfg
+        .get("model_type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(model_type.as_str(), "llama" | "qwen2" | "qwen3" | "mistral") {
+        return false;
+    }
+    let has_experts = cfg
+        .get("num_local_experts")
+        .or_else(|| cfg.get("num_experts"))
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|n| n > 0);
+    if has_experts {
+        return false;
+    }
+    model_path.join("model.safetensors").is_file()
+        || model_path.join("model.safetensors.index.json").is_file()
+}
+
+/// Attempt to load [`crate::direct_metal_engine::DirectMetalDecoder`] for a local
+/// GGUF or SafeTensors checkpoint using the shared global [`pmetal_metal::context::MetalContext`].
+///
+/// Returns `Ok((decoder, source_kind))` where `source_kind` is `"gguf"` or
+/// `"safetensors"`, or `Err(reason)` so callers (such as `pmetal-serve`) can
+/// seamlessly fall back to `DynamicModel`.
+pub fn try_load_direct_metal_decoder(
+    model_path: &Path,
+    max_seq_len: usize,
+    kv_bits: Option<u8>,
+) -> std::result::Result<(crate::direct_metal_engine::DirectMetalDecoder, &'static str), String> {
+    let kv_dtype = match kv_bits {
+        Some(32) => pmetal_metal::kernels::direct_llm::KvCacheDtype::F32,
+        Some(8) => pmetal_metal::kernels::direct_llm::KvCacheDtype::Q8_0,
+        Some(4) => pmetal_metal::kernels::direct_llm::KvCacheDtype::Q4_0,
+        _ => pmetal_metal::kernels::direct_llm::KvCacheDtype::F16,
+    };
+    let ctx = pmetal_metal::context::MetalContext::global()
+        .map_err(|e| format!("MetalContext unavailable: {e}"))?;
+    if let Ok(pmetal_gguf::GgufPathResolution::Found(gguf_path)) =
+        pmetal_gguf::resolve_gguf_path(model_path)
+    {
+        let dec = crate::direct_metal_engine::DirectMetalDecoder::from_gguf_path(
+            ctx,
+            &gguf_path,
+            max_seq_len,
+            kv_dtype,
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok((dec, "gguf"));
+    }
+    if model_path.is_dir() {
+        let dec = crate::direct_metal_engine::DirectMetalDecoder::from_safetensors_dir(
+            ctx,
+            model_path,
+            max_seq_len,
+            kv_dtype,
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok((dec, "safetensors"));
+    }
+    Err(format!(
+        "{} is neither a GGUF file nor a SafeTensors directory",
+        model_path.display()
+    ))
 }
 
 #[cfg(test)]

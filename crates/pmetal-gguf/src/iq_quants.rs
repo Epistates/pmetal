@@ -61,6 +61,7 @@ pub const QK_K: usize = 256;
 /// quantized to 6 bits against a shared `f16` scale, and the values
 /// re-assigned under the quantized scales. Returns the `f16` scale; `q4`
 /// receives the nibbles, `scales_h` / `scales_l` the packed 6-bit scales.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn quantize_iq4_block(
     sb: usize,
     bs: usize,
@@ -177,6 +178,7 @@ fn quantize_iq4_block(
 }
 
 /// Quantize to IQ4_NL.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(crate) fn quantize_iq4_nl(x: &[f32], qw: Option<&[f32]>, _sigma2: f32, out: &mut [u8]) {
     let blocks = x
         .as_chunks::<32>()
@@ -191,6 +193,7 @@ pub(crate) fn quantize_iq4_nl(x: &[f32], qw: Option<&[f32]>, _sigma2: f32, out: 
 }
 
 /// Quantize to IQ4_XS.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(crate) fn quantize_iq4_xs(x: &[f32], qw: Option<&[f32]>, _sigma2: f32, out: &mut [u8]) {
     let blocks = x
         .as_chunks::<QK_K>()

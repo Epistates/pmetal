@@ -89,8 +89,8 @@ use pmetal_models::generation::prefill_chunk_len;
 
 use crate::batch_plan::{BatchPlanner, PlanEnqueueError};
 pub use crate::batch_plan::{
-    BatcherConfig, DEVICE_MEMORY_SHARE, FinishReason, PrefillChunk, Slot, SlotId, SlotParams,
-    SlotState, Step, kv_block_budget,
+    BatcherConfig, DEVICE_MEMORY_SHARE, FinishReason, PreemptedSlot, PrefillChunk, Slot, SlotId,
+    SlotParams, SlotState, Step, kv_block_budget,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -182,6 +182,85 @@ impl ContinuousBatcher {
                 PlanEnqueueError::EmptyPrompt => EnqueueError::EmptyPrompt,
                 PlanEnqueueError::Saturated => EnqueueError::Saturated,
             })
+    }
+
+    /// Allocate a fresh [`SlotId`] before the request enters the active queue
+    /// (for shared-prefix burst coalescing).
+    pub fn reserve_slot_id(&self) -> SlotId {
+        self.planner.reserve_slot_id()
+    }
+
+    /// Enqueue a request under a previously reserved [`SlotId`] after
+    /// `cached_prefix` restored tokens.
+    pub fn enqueue_with_id_after_prefix(
+        &mut self,
+        id: SlotId,
+        prompt: Vec<u32>,
+        params: SlotParams,
+        cached_prefix: usize,
+    ) -> Result<SlotId, EnqueueError> {
+        self.planner
+            .enqueue_with_id_after_prefix(id, prompt, params, cached_prefix)
+            .map_err(|err| match err {
+                PlanEnqueueError::EmptyPrompt => EnqueueError::EmptyPrompt,
+                PlanEnqueueError::Saturated => EnqueueError::Saturated,
+            })
+    }
+
+    /// Enqueue a preempted slot for schedule-exact `decode_replay` continuation.
+    pub fn enqueue_resumed(
+        &mut self,
+        id: SlotId,
+        prompt_suffix: Vec<u32>,
+        generated: Vec<u32>,
+        params: SlotParams,
+        cached_prefix: usize,
+        grammar_replay: usize,
+    ) -> Result<SlotId, EnqueueError> {
+        self.planner
+            .enqueue_resumed(
+                id,
+                prompt_suffix,
+                generated,
+                params,
+                cached_prefix,
+                grammar_replay,
+            )
+            .map_err(|err| match err {
+                PlanEnqueueError::EmptyPrompt => EnqueueError::EmptyPrompt,
+                PlanEnqueueError::Saturated => EnqueueError::Saturated,
+            })
+    }
+
+    /// Pin an absolute prompt position as a shared-prefix coalescing checkpoint
+    /// on a leader slot so its prefill chunk stops cleanly at `abs_pos`.
+    pub fn add_coalesce_checkpoint(&mut self, slot: SlotId, abs_pos: usize) -> bool {
+        self.planner.add_coalesce_checkpoint(slot, abs_pos)
+    }
+
+    /// Preempt an active decoding/replaying slot, returning its schedule-exact
+    /// [`PreemptedSlot`] snapshot (`decode_replay = generated.len()`).
+    pub fn preempt(&mut self, slot: SlotId) -> Option<PreemptedSlot> {
+        self.planner.preempt(slot)
+    }
+
+    /// Number of queued `decode_replay` tokens remaining for `slot` (`0` if none).
+    #[must_use]
+    pub fn decode_replay_remaining(&self, slot: SlotId) -> usize {
+        self.planner.decode_replay_remaining(slot)
+    }
+
+    /// Advance 1-token schedule-exact `decode_replay` steps for resumed slots.
+    pub fn advance_decode_replay<I>(&mut self, replayed: I)
+    where
+        I: IntoIterator<Item = (SlotId, u32)>,
+    {
+        self.planner.advance_decode_replay(replayed);
+    }
+
+    /// Remaining output token headroom (`max_new_tokens - generated.len()`) for `slot`.
+    pub fn remaining_tokens(&self, slot: SlotId) -> Option<usize> {
+        self.planner.remaining_tokens(slot)
     }
 
     #[cfg(test)]

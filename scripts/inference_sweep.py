@@ -10,12 +10,16 @@ import os
 import platform
 import random
 import re
+import resource
 import statistics
 import subprocess
 import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import perf_receipt as _perf_receipt
 
 ROOT = Path(__file__).resolve().parents[1]
 SPLIT = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
@@ -105,6 +109,13 @@ def invoke(folder, name, command, env, timeout):
     out = folder / (name + ".json")
     err = folder / (name + ".stderr.log")
     metadata = {"argv": command}
+    ru_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    thread_before = (
+        time.clock_gettime_ns(time.CLOCK_THREAD_CPUTIME_ID)
+        if hasattr(time, "CLOCK_THREAD_CPUTIME_ID")
+        else time.process_time_ns()
+    )
+    swap_before = _perf_receipt.read_swap_used_bytes()
     started = time.monotonic()
     try:
         with out.open("wb") as stdout, err.open("wb") as stderr:
@@ -121,7 +132,25 @@ def invoke(folder, name, command, env, timeout):
         metadata["timeout_seconds"] = timeout
         raise ValueError(f"{name} timed out after {timeout}s") from exc
     finally:
+        ru_after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        thread_after = (
+            time.clock_gettime_ns(time.CLOCK_THREAD_CPUTIME_ID)
+            if hasattr(time, "CLOCK_THREAD_CPUTIME_ID")
+            else time.process_time_ns()
+        )
+        swap_after = _perf_receipt.read_swap_used_bytes()
         metadata["wall_seconds"] = time.monotonic() - started
+        metadata["process_cpu_ms"] = round(
+            max(
+                0.0,
+                ((ru_after.ru_utime - ru_before.ru_utime) + (ru_after.ru_stime - ru_before.ru_stime))
+                * 1000.0,
+            ),
+            6,
+        )
+        metadata["thread_cpu_ms"] = round(max(0.0, (thread_after - thread_before) / 1e6), 6)
+        if swap_before is not None and swap_after is not None:
+            metadata["swap_delta_bytes"] = max(0, swap_after - swap_before)
         save(folder / (name + ".command.json"), metadata)
     if result.returncode:
         detail = err.read_text(errors="replace").strip()
@@ -530,6 +559,22 @@ def main():
         type=Path,
         help="diagnostic only: directory with matching CPU-only libmlx.dylib",
     )
+    parser.add_argument(
+        "--require-quiet",
+        action="store_true",
+        help="wait until CPU idle >= 90%%, GPU <= 10%%, thermal nominal, Low Power Mode off before each model",
+    )
+    parser.add_argument(
+        "--quiet-timeout",
+        type=float,
+        default=60.0,
+        help="seconds to wait for a quiet host when --require-quiet is enabled",
+    )
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        help="resume an interrupted sweep directory (validates platform, binary digest, and workload)",
+    )
     args = parser.parse_args()
     if not args.root.is_dir() or args.max_gib < 0 or not math.isfinite(args.max_gib):
         parser.error("provide a model directory and nonnegative --max-gib")
@@ -617,9 +662,6 @@ def main():
         parser.error(
             f"missing or non-executable binary {binary}. Use --build or pass --bin"
         )
-    folder = args.logs.resolve() / datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
-    folder.mkdir(parents=True, mode=0o700)
-    print(f"Results in {folder}", flush=True)
     env = dict(os.environ, HF_HUB_OFFLINE="1", PMETAL_RUNTIME_LOG_ERRORS="1")
     if args.cpu_mlx:
         if not (args.cpu_mlx / "libmlx.dylib").is_file():
@@ -628,17 +670,57 @@ def main():
     if args.shared or args.cpu_mlx:
         env["PMETAL_DISABLE_NATIVE_BRIDGE"] = "1"
     mode = "cpu-diagnostic" if args.cpu_mlx else "metal"
+    build_meta = _perf_receipt.detect_build_metadata(binary)
+    workload_pin = {
+        "mode": mode,
+        "platform": platform.platform(),
+        "binary_sha256": build_meta.get("binary_sha256"),
+        "build_profile": build_meta.get("profile"),
+        "native_disabled": "PMETAL_DISABLE_NATIVE_BRIDGE" in env,
+        "contexts": list(args.contexts),
+        "tokens": args.tokens,
+        "trials": args.trials,
+        "smoke_only": args.smoke_only,
+        "require_quiet": args.require_quiet,
+    }
+
+    resumed_passed = {}
+    if args.resume:
+        resume_target = args.resume.resolve()
+        folder = resume_target.parent if resume_target.is_file() else resume_target
+        prev_summary_path = resume_target if resume_target.is_file() else folder / "summary.json"
+        if not prev_summary_path.is_file():
+            parser.error(f"--resume summary not found: {prev_summary_path}")
+        prev = json.loads(prev_summary_path.read_text(encoding="utf-8"))
+        prev_pin = prev.get("workload_pin")
+        if prev_pin != workload_pin:
+            parser.error(
+                "--resume fingerprint mismatch (platform, binary digest, or workload flags changed)"
+            )
+        for prev_row in prev.get("models", []):
+            if prev_row.get("status") == "pass":
+                resumed_passed[prev_row["model"]] = prev_row
+        print(f"Resuming sweep in {folder} ({len(resumed_passed)} passed model(s) reused)", flush=True)
+    else:
+        folder = args.logs.resolve() / datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+        folder.mkdir(parents=True, mode=0o700)
+        print(f"Results in {folder}", flush=True)
+
     summary = {
         "mode": mode,
         "binary": binary,
+        "build": build_meta,
+        "workload_pin": workload_pin,
         "platform": platform.platform(),
         "native_disabled": "PMETAL_DISABLE_NATIVE_BRIDGE" in env,
+        "require_quiet": args.require_quiet,
         "command": sys.argv,
         "models": rows,
     }
 
     def checkpoint():
         save(folder / "summary.json", summary)
+        save(folder / "summary.partial.json", summary)
 
     checkpoint()
     try:
@@ -655,10 +737,26 @@ def main():
         print(e, file=sys.stderr)
         return 2
     for i, row in enumerate(selected, 1):
+        if row["model"] in resumed_passed:
+            row.update(resumed_passed[row["model"]])
+            checkpoint()
+            print(f"[{i}/{len(selected)}] {row['model']} (resumed pass)", flush=True)
+            continue
         job = folder / f"{i:03d}"
         row.update(directory=job.name, status="running", benchmarks=[])
         checkpoint()
         print(f"[{i}/{len(selected)}] {row['model']}", flush=True)
+        if args.require_quiet:
+            try:
+                row["host_quiet"] = _perf_receipt._wait_for_host_sample(
+                    require_quiet=True,
+                    quiet_timeout_s=args.quiet_timeout,
+                )
+            except ValueError as exc:
+                row.update(status="failed", reason=str(exc))
+                print(f"  failed: {exc}", file=sys.stderr, flush=True)
+                checkpoint()
+                continue
         base = inference_command(binary, row["model"])
         check = [
             *base,
@@ -763,6 +861,9 @@ def main():
     }
     summary["counts"] = counts
     checkpoint()
+    partial_file = folder / "summary.partial.json"
+    if partial_file.is_file():
+        partial_file.unlink()
     print(mode, counts, folder / "summary.json")
     return int(any(counts[k] for k in ("review", "failed", "invalid")))
 

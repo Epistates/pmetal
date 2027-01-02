@@ -196,6 +196,11 @@ impl DirectLlmKernels {
             KvCacheDtype::F16 => "rope_kv_f16",
             KvCacheDtype::Q8_0 => "rope_kv_q8_0",
             KvCacheDtype::Q4_0 => "rope_kv_q4_0",
+            KvCacheDtype::TurboQuant2 | KvCacheDtype::TurboQuant3 | KvCacheDtype::TurboQuant4 => {
+                return Err(MetalError::InvalidConfig(
+                    "TurboQuant KV cache requires DirectV2Pipelines::encode_rope_kv_turboquant with tq_table".into(),
+                ));
+            }
         };
         let pso = self.pso(kernel_name)?;
         let mut batch = BatchedCommandBuffer::new(Arc::clone(&self.ctx))?;
@@ -222,7 +227,7 @@ impl DirectLlmKernels {
                 depth: 1,
             },
             MTLSize {
-                width: 1,
+                width: 32,
                 height: 1,
                 depth: 1,
             },
@@ -297,7 +302,7 @@ impl DirectLlmKernels {
                     depth: 1,
                 },
                 MTLSize {
-                    width: 1,
+                    width: 32,
                     height: 1,
                     depth: 1,
                 },
@@ -325,7 +330,7 @@ impl DirectLlmKernels {
                     depth: 1,
                 },
                 MTLSize {
-                    width: 1,
+                    width: 32,
                     height: 1,
                     depth: 1,
                 },
@@ -382,7 +387,7 @@ impl DirectLlmKernels {
                 depth: 1,
             },
             MTLSize {
-                width: 1,
+                width: 32,
                 height: 1,
                 depth: 1,
             },
@@ -560,7 +565,7 @@ impl DirectLlmKernels {
                     depth: 1,
                 },
                 MTLSize {
-                    width: 1,
+                    width: 32,
                     height: 1,
                     depth: 1,
                 },

@@ -204,60 +204,6 @@ public final class PMetalEngine: @unchecked Sendable {
         return cfg
     }
 
-    public func setGrammar(jsonSchema: String?) throws {
-        try withSessionHandle { handle, errBuf in
-            guard let jsonSchema else {
-                return pmetal_session_set_grammar(handle, nil, &errBuf, errBuf.count)
-            }
-            return jsonSchema.withCString { pmetal_session_set_grammar(handle, $0, &errBuf, errBuf.count) }
-        }
-    }
-
-    public func setTools(json: String?) throws {
-        try withSessionHandle { handle, errBuf in
-            guard let json else {
-                return pmetal_session_set_tools(handle, nil, &errBuf, errBuf.count)
-            }
-            return json.withCString { pmetal_session_set_tools(handle, $0, &errBuf, errBuf.count) }
-        }
-    }
-
-    public func setLoRA(path: String?) throws {
-        try withSessionHandle { handle, errBuf in
-            guard let path else {
-                return pmetal_session_set_lora(handle, nil, &errBuf, errBuf.count)
-            }
-            return path.withCString { pmetal_session_set_lora(handle, $0, &errBuf, errBuf.count) }
-        }
-    }
-
-    public func setKVBits(keyBits: UInt8, valueBits: UInt8, groupSize: UInt32 = 64) throws {
-        try withSessionHandle { handle, errBuf in
-            pmetal_session_set_kv_bits(handle, keyBits, valueBits, groupSize, &errBuf, errBuf.count)
-        }
-    }
-
-    public func rollback(tokens: Int) throws -> Int {
-        var trimmed = 0
-        try withSessionHandle { handle, errBuf in
-            pmetal_session_rollback(handle, tokens, &trimmed, &errBuf, errBuf.count)
-        }
-        return trimmed
-    }
-
-    private func withSessionHandle(_ body: (OpaquePointer, inout [CChar]) -> pmetal_status_t) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let sessionHandle = handle else {
-            throw PMetalError(code: PMETAL_ERR_NULL_HANDLE, message: "session is closed")
-        }
-        var errBuf = [CChar](repeating: 0, count: 1024)
-        let status = body(sessionHandle, &errBuf)
-        guard status == PMETAL_OK else {
-            throw PMetalError(code: status, message: decodeCString(errBuf))
-        }
-    }
-
     public func close() {
         lock.lock()
         let old = handle
@@ -351,6 +297,7 @@ public final class PMetalSession: @unchecked Sendable {
         }
     }
 
+    /// Sets or clears (when `nil` or empty) the JSON Schema / grammar constraint for this session.
     public func setGrammar(jsonSchema: String?) throws {
         try withSessionHandle { handle, errBuf in
             guard let jsonSchema else {
@@ -360,6 +307,7 @@ public final class PMetalSession: @unchecked Sendable {
         }
     }
 
+    /// Sets or clears (when `nil` or empty) the JSON tool definitions array for this session.
     public func setTools(json: String?) throws {
         try withSessionHandle { handle, errBuf in
             guard let json else {
@@ -369,6 +317,7 @@ public final class PMetalSession: @unchecked Sendable {
         }
     }
 
+    /// Sets or clears (when `nil` or empty) the LoRA adapter path bound to this session.
     public func setLoRA(path: String?) throws {
         try withSessionHandle { handle, errBuf in
             guard let path else {
@@ -378,18 +327,37 @@ public final class PMetalSession: @unchecked Sendable {
         }
     }
 
+    /// Configures KV cache quantization bits (`0` = FP16, or `2`/`3`/`4`/`5`/`6`/`8`) and group size.
     public func setKVBits(keyBits: UInt8, valueBits: UInt8, groupSize: UInt32 = 64) throws {
         try withSessionHandle { handle, errBuf in
             pmetal_session_set_kv_bits(handle, keyBits, valueBits, groupSize, &errBuf, errBuf.count)
         }
     }
 
+    /// Rolls back up to `tokens` from this session's active KV/token cache, returning how many were trimmed.
     public func rollback(tokens: Int) throws -> Int {
+        guard tokens >= 0 else {
+            throw PMetalError(code: PMETAL_ERR_INVALID_ARG, message: "tokens must be non-negative")
+        }
         var trimmed = 0
         try withSessionHandle { handle, errBuf in
             pmetal_session_rollback(handle, tokens, &trimmed, &errBuf, errBuf.count)
         }
         return trimmed
+    }
+
+    /// Persists this session's configuration state (grammar, tools, LoRA, KV bits, token count) to `path`.
+    public func saveState(to path: String) throws {
+        try withSessionHandle { handle, errBuf in
+            path.withCString { pmetal_session_save_state(handle, $0, &errBuf, errBuf.count) }
+        }
+    }
+
+    /// Restores session configuration state previously persisted with ``saveState(to:)``.
+    public func restoreState(from path: String) throws {
+        try withSessionHandle { handle, errBuf in
+            path.withCString { pmetal_session_restore_state(handle, $0, &errBuf, errBuf.count) }
+        }
     }
 
     private func withSessionHandle(_ body: (OpaquePointer, inout [CChar]) -> pmetal_status_t) throws {

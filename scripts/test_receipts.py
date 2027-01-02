@@ -245,6 +245,130 @@ class Receipts(unittest.TestCase):
                     "bad_meta", 0.01, 0.99, 1.0, 1.0, metadata={"x": bad}
                 )
 
+    def test_require_quiet_enforces_strict_thresholds_and_qualifies(self):
+        strict_ok = {
+            "cpu_idle_percent": 93.0,
+            "cpu_core_percent": 50.0,
+            "gpu_percent": 8,
+            "pressure_level": 1,
+            "thermal_state": "nominal",
+            "low_power_mode": False,
+        }
+        rows = [{**r, "host_samples": [strict_ok]} for r in self.rows + self.rows[2:] * 5]
+        receipt = perf.score_trials(
+            "strict_mac",
+            rows,
+            1.0,
+            git_sha="abc",
+            hardware={"system": "Darwin"},
+            require_quiet=True,
+        )
+        self.assertTrue(receipt["require_quiet"])
+        self.assertTrue(perf.qualifies(receipt))
+
+        # Violating any strict threshold must fail qualification even if host_ready() passes.
+        for bad_sample in (
+            {**strict_ok, "cpu_idle_percent": 85.0},
+            {**strict_ok, "gpu_percent": 15},
+            {**strict_ok, "thermal_state": "fair"},
+            {**strict_ok, "low_power_mode": True},
+        ):
+            rows[-1]["host_samples"] = [bad_sample]
+            failed = perf.score_trials(
+                "strict_mac",
+                rows,
+                1.0,
+                git_sha="abc",
+                hardware={"system": "Darwin"},
+                require_quiet=True,
+            )
+            self.assertFalse(failed["comparison"]["passed"])
+            self.assertFalse(perf.qualifies(failed))
+
+    def test_resume_checkpoint_recovers_after_interruption_and_rejects_drift(self):
+        full_rows = self.rows + self.rows[2:]  # warmups (2) + 2 ABBA rounds (8) = 10 slots
+        hw = {"system": "TestOS", "release": "1", "machine": "arm64", "cpu_brand": "M4", "python": "3.12"}
+        binfo = {"profile": "release", "binary_sha256": "a" * 64}
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = perf.partial_checkpoint_path(Path(tmp) / "r.json")
+            # Run 1: crash right after round 1 (6 completed trials saved to partial checkpoint).
+            calls = []
+
+            def flaky_run(cmd):
+                idx = len(calls)
+                calls.append(cmd)
+                if idx == 6:
+                    raise OSError("simulated interrupt")
+                return dict(full_rows[idx])
+
+            with patch.object(perf, "run_timed_command", side_effect=flaky_run):
+                with self.assertRaises(OSError):
+                    perf.collect("A", "B", 2, checkpoint_path=ckpt, hardware=hw, build_info=binfo)
+            self.assertTrue(ckpt.is_file())
+            saved = json.loads(ckpt.read_text(encoding="utf-8"))
+            self.assertEqual(saved["completed_rounds"], 1)
+            self.assertEqual(len(saved["trials"]), 6)
+
+            # Run 2: resume executes ONLY the remaining 4 slots (indices 6..10).
+            resumed_calls = []
+
+            def finish_run(cmd):
+                idx = 6 + len(resumed_calls)
+                resumed_calls.append(cmd)
+                return dict(full_rows[idx])
+
+            with patch.object(perf, "run_timed_command", side_effect=finish_run):
+                all_trials = perf.collect(
+                    "A", "B", 2, checkpoint_path=ckpt, resume=True, hardware=hw, build_info=binfo
+                )
+            self.assertEqual(len(resumed_calls), 4)
+            self.assertEqual(len(all_trials), 10)
+
+            # Run 3: binary digest drift must fail closed.
+            with self.assertRaisesRegex(ValueError, "fingerprint"):
+                perf.collect(
+                    "A",
+                    "B",
+                    2,
+                    checkpoint_path=ckpt,
+                    resume=True,
+                    hardware=hw,
+                    build_info={"profile": "debug", "binary_sha256": "f" * 64},
+                )
+
+    def test_resource_metrics_and_build_profile_sealed_in_digest(self):
+        rows = []
+        for row in self.rows + self.rows[2:] * 5:
+            is_a = row["slot"] == "A"
+            rows.append(
+                {
+                    **row,
+                    "process_cpu_ms": 40.0 if is_a else 8.0,
+                    "thread_cpu_ms": 2.0 if is_a else 1.0,
+                    "phys_footprint_bytes": 4 * (1 << 30) if is_a else 2 * (1 << 30),
+                    "swap_delta_bytes": 0,
+                }
+            )
+        build_info = {"baseline": {"profile": "release"}, "candidate": {"profile": "release", "opt_flags": "-C target-cpu=native"}}
+        receipt = perf.score_trials(
+            "resources",
+            rows,
+            1.0,
+            git_sha="abc",
+            hardware={},
+            build_info=build_info,
+        )
+        self.assertEqual(receipt["baseline"]["resources"]["median_process_cpu_ms"], 40.0)
+        self.assertEqual(receipt["candidate"]["resources"]["median_process_cpu_ms"], 8.0)
+        self.assertEqual(receipt["candidate"]["resources"]["max_swap_delta_bytes"], 0)
+        self.assertEqual(receipt["comparison"]["process_cpu_speedup_ratio"], 5.0)
+        self.assertEqual(receipt["build"], build_info)
+        self.assertTrue(perf.qualifies(receipt))
+
+        tampered = json.loads(json.dumps(receipt))
+        tampered["build"]["candidate"]["profile"] = "debug"
+        self.assertFalse(perf.verify_receipt(tampered))
+
 
 if __name__ == "__main__":
     unittest.main()

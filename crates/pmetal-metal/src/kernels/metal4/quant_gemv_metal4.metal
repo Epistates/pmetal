@@ -412,3 +412,165 @@ void quant_gemv_q8_bf16_metal4(
 ) {
     quant_gemv_q8_metal4_impl<bfloat>(X, W, scales, biases, Y, params, tg_id, sg, lane);
 }
+
+// ============================================================================
+// Per-Row Signed INT4 (`int4b_format`) and INT8 (`int8_t`) Decode GEMV (M=1..8)
+// Shares the exact packed weight layout of M5 NAX W4A8 and W8A8 prefill GEMMs
+// so small-M decode needs zero weight repacking.
+// ============================================================================
+
+struct QuantRowGemvMetal4Params {
+    uint M;
+    uint N;
+    uint K;
+    uint out_f16;
+};
+
+constant float kSignedI4Lut[16] = {
+    0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f,
+    -8.0f, -7.0f, -6.0f, -5.0f, -4.0f, -3.0f, -2.0f, -1.0f
+};
+
+inline void store_row_gemv_out(device uchar* Y, int64_t idx, float val, uint out_f16) {
+    if (out_f16 != 0u) {
+        reinterpret_cast<device half*>(Y)[idx] = half(clamp(val, -65504.0f, 65504.0f));
+    } else {
+        reinterpret_cast<device float*>(Y)[idx] = val;
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void quant_gemv_i4_row_metal4(
+    device const half*                 X      [[buffer(0)]],   // [M, K]
+    device const uchar*                W      [[buffer(1)]],   // [N, K / 2] signed int4 nibbles
+    device const float*                scales [[buffer(2)]],   // [N] per-row FP32 scale
+    device uchar*                      Y      [[buffer(3)]],   // [M, N] half or float
+    constant QuantRowGemvMetal4Params& params [[buffer(4)]],
+    uint2  tg_id [[threadgroup_position_in_grid]],
+    ushort sg    [[simdgroup_index_in_threadgroup]],
+    ushort lane  [[thread_index_in_simdgroup]]
+) {
+    const uint M = params.M;
+    const uint N = params.N;
+    const uint K = params.K;
+
+    const uint row = tg_id.x * QGEMV_SIMDGROUPS + uint(sg);
+    const uint m_base = tg_id.y * QGEMV_MAX_M_TILE;
+    if (row >= N || m_base >= M) {
+        return;
+    }
+    const uint m_count = min(QGEMV_MAX_M_TILE, M - m_base);
+    const uint row_bytes = K >> 1u;
+    const device uchar* w_row = W + int64_t(row) * int64_t(row_bytes);
+
+    float acc[QGEMV_MAX_M_TILE] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const bool fast_vec = ((K & 7u) == 0u) && ((reinterpret_cast<ulong>(w_row) & 3ul) == 0ul);
+    if (fast_vec) {
+        const uint words = row_bytes >> 2u; // 8 signed int4 weights per uint32
+        const device uint32_t* w32 = reinterpret_cast<const device uint32_t*>(w_row);
+        for (uint wi = uint(lane); wi < words; wi += QGEMV_SIMD_WIDTH) {
+            const uint32_t pk = w32[wi];
+            const float4 q_lo = float4(
+                kSignedI4Lut[(pk >>  0u) & 15u],
+                kSignedI4Lut[(pk >>  4u) & 15u],
+                kSignedI4Lut[(pk >>  8u) & 15u],
+                kSignedI4Lut[(pk >> 12u) & 15u]);
+            const float4 q_hi = float4(
+                kSignedI4Lut[(pk >> 16u) & 15u],
+                kSignedI4Lut[(pk >> 20u) & 15u],
+                kSignedI4Lut[(pk >> 24u) & 15u],
+                kSignedI4Lut[(pk >> 28u) & 15u]);
+            const uint col = wi << 3u;
+            for (uint mi = 0u; mi < m_count; ++mi) {
+                const device half* xp = X + int64_t(m_base + mi) * int64_t(K) + int64_t(col);
+                const float4 x_lo = float4(*reinterpret_cast<const device half4*>(xp));
+                const float4 x_hi = float4(*reinterpret_cast<const device half4*>(xp + 4));
+                acc[mi] += dot(x_lo, q_lo) + dot(x_hi, q_hi);
+            }
+        }
+    } else {
+        for (uint bi = uint(lane); bi < row_bytes; bi += QGEMV_SIMD_WIDTH) {
+            const uchar b = w_row[bi];
+            const float q0 = kSignedI4Lut[b & 15u];
+            const float q1 = kSignedI4Lut[b >> 4u];
+            const uint col = bi << 1u;
+            for (uint mi = 0u; mi < m_count; ++mi) {
+                const device half* xp = X + int64_t(m_base + mi) * int64_t(K) + int64_t(col);
+                acc[mi] = fma(float(xp[0]), q0, acc[mi]);
+                if (col + 1u < K) {
+                    acc[mi] = fma(float(xp[1]), q1, acc[mi]);
+                }
+            }
+        }
+    }
+
+    const float sw = scales[row];
+    for (uint mi = 0u; mi < m_count; ++mi) {
+        const float sum = simd_sum(acc[mi]) * sw;
+        if (lane == 0u) {
+            store_row_gemv_out(Y, int64_t(m_base + mi) * int64_t(N) + int64_t(row), sum, params.out_f16);
+        }
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void quant_gemv_i8_row_metal4(
+    device const half*                 X      [[buffer(0)]],   // [M, K]
+    device const int8_t*               W      [[buffer(1)]],   // [N, K] signed int8
+    device const float*                scales [[buffer(2)]],   // [N] per-row FP32 scale
+    device uchar*                      Y      [[buffer(3)]],   // [M, N] half or float
+    constant QuantRowGemvMetal4Params& params [[buffer(4)]],
+    uint2  tg_id [[threadgroup_position_in_grid]],
+    ushort sg    [[simdgroup_index_in_threadgroup]],
+    ushort lane  [[thread_index_in_simdgroup]]
+) {
+    const uint M = params.M;
+    const uint N = params.N;
+    const uint K = params.K;
+
+    const uint row = tg_id.x * QGEMV_SIMDGROUPS + uint(sg);
+    const uint m_base = tg_id.y * QGEMV_MAX_M_TILE;
+    if (row >= N || m_base >= M) {
+        return;
+    }
+    const uint m_count = min(QGEMV_MAX_M_TILE, M - m_base);
+    const device int8_t* w_row = W + int64_t(row) * int64_t(K);
+
+    float acc[QGEMV_MAX_M_TILE] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const bool fast_vec = ((K & 15u) == 0u) && ((reinterpret_cast<ulong>(w_row) & 15ul) == 0ul);
+    if (fast_vec) {
+        const uint vec16 = K >> 4u;
+        const device char4* w4 = reinterpret_cast<const device char4*>(w_row);
+        for (uint vi = uint(lane); vi < vec16; vi += QGEMV_SIMD_WIDTH) {
+            const uint base4 = vi << 2u;
+            const float4 q0 = float4(w4[base4 + 0u]);
+            const float4 q1 = float4(w4[base4 + 1u]);
+            const float4 q2 = float4(w4[base4 + 2u]);
+            const float4 q3 = float4(w4[base4 + 3u]);
+            const uint col = vi << 4u;
+            for (uint mi = 0u; mi < m_count; ++mi) {
+                const device half4* x4 = reinterpret_cast<const device half4*>(
+                    X + int64_t(m_base + mi) * int64_t(K) + int64_t(col));
+                acc[mi] += dot(float4(x4[0]), q0)
+                         + dot(float4(x4[1]), q1)
+                         + dot(float4(x4[2]), q2)
+                         + dot(float4(x4[3]), q3);
+            }
+        }
+    } else {
+        for (uint col = uint(lane); col < K; col += QGEMV_SIMD_WIDTH) {
+            const float w = float(w_row[col]);
+            for (uint mi = 0u; mi < m_count; ++mi) {
+                acc[mi] = fma(float(X[int64_t(m_base + mi) * int64_t(K) + int64_t(col)]), w, acc[mi]);
+            }
+        }
+    }
+
+    const float sw = scales[row];
+    for (uint mi = 0u; mi < m_count; ++mi) {
+        const float sum = simd_sum(acc[mi]) * sw;
+        if (lane == 0u) {
+            store_row_gemv_out(Y, int64_t(m_base + mi) * int64_t(N) + int64_t(row), sum, params.out_f16);
+        }
+    }
+}

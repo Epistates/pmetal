@@ -18,6 +18,11 @@ var packageTargets: [Target] = [
             .linkedLibrary("c++"),
         ]
     ),
+    .testTarget(
+        name: "PMetalKitTests",
+        dependencies: ["PMetalKit"],
+        path: "swift/Tests/PMetalKitTests"
+    ),
 ]
 
 if hasXCFramework {

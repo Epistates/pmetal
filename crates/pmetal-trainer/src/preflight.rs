@@ -138,6 +138,26 @@ impl PreflightDiagnostic {
     pub fn dataset(message: impl Into<String>, hint: impl Into<String>) -> Self {
         Self::new(PreflightErrorCode::Dataset, message, hint, BTreeMap::new())
     }
+
+    /// Convert this diagnostic into the canonical `pmetal-core` [`pmetal_core::AgentErrorEnvelope`].
+    pub fn to_agent_envelope(&self) -> pmetal_core::AgentErrorEnvelope {
+        let code = match self.code {
+            PreflightErrorCode::OomPredicted => pmetal_core::AgentErrorCode::OomPredicted,
+            PreflightErrorCode::HostOomPredicted => pmetal_core::AgentErrorCode::HostOomPredicted,
+            PreflightErrorCode::Disk => pmetal_core::AgentErrorCode::Disk,
+            PreflightErrorCode::Dataset => pmetal_core::AgentErrorCode::Dataset,
+            PreflightErrorCode::StepCheck => pmetal_core::AgentErrorCode::StepCheck,
+            PreflightErrorCode::StackUnsupported => pmetal_core::AgentErrorCode::StackUnsupported,
+            PreflightErrorCode::Config => pmetal_core::AgentErrorCode::Config,
+        };
+        pmetal_core::AgentErrorEnvelope::new(
+            code,
+            self.message.clone(),
+            (!self.hint.is_empty()).then(|| self.hint.clone()),
+            self.remediation.clone(),
+            None,
+        )
+    }
 }
 
 /// Errors returned by preflight checks and volume selection.

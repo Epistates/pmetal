@@ -113,6 +113,11 @@ pub fn default_phys_footprint_bytes() -> u64 {
     pmetal_runtime::memory::get_process_footprint().0
 }
 
+/// Safe memory-compressor ceiling percentage (Apple Silicon unified-memory knee:
+/// staying at `<= 85%` of system RAM keeps macOS memory compressor quiet and
+/// prevents compressor CPU load from stealing Metal GPU clock headroom).
+pub const SAFE_COMPRESSOR_CEILING_PCT: u64 = 85;
+
 /// Telemetry snapshot for [`AdaptiveExpertCacheController`].
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct AdaptiveCacheStats {
@@ -122,6 +127,12 @@ pub struct AdaptiveCacheStats {
     pub hit_rate: f64,
     pub bytes_streamed: u64,
     pub shrink_events: u64,
+    /// Shrinks triggered specifically by hard RAM cap or swap-growth enforcement.
+    #[serde(default)]
+    pub swap_guard_shrinks: u64,
+    /// Most recently observed process `phys_footprint` in bytes.
+    #[serde(default)]
+    pub last_phys_footprint_bytes: u64,
 }
 
 /// Dynamic memory-pressure controller for the host-RAM MoE expert cache.
@@ -130,6 +141,7 @@ pub struct AdaptiveExpertCacheController {
     working_set_bytes: u64,
     min_budget_bytes: u64,
     max_budget_bytes: u64,
+    hard_ram_cap_bytes: Option<u64>,
     footprint_probe: MemoryFootprintProbe,
     stats: AdaptiveCacheStats,
 }
@@ -180,6 +192,7 @@ impl AdaptiveExpertCacheController {
             working_set_bytes,
             min_budget_bytes: min_b,
             max_budget_bytes,
+            hard_ram_cap_bytes: None,
             footprint_probe,
             stats: AdaptiveCacheStats {
                 budget_bytes,
@@ -188,33 +201,81 @@ impl AdaptiveExpertCacheController {
         }
     }
 
+    /// Enforce an explicit hard Mach `phys_footprint` cap (e.g. `23.2 GiB` or
+    /// `85%` of unified RAM) so the expert cache shrinks aggressively before
+    /// macOS memory compression or swap begins.
+    pub fn with_hard_ram_cap(mut self, cap_bytes: Option<u64>) -> Self {
+        self.hard_ram_cap_bytes = cap_bytes.filter(|&c| c > 0);
+        self
+    }
+
+    /// Update the hard `phys_footprint` cap at runtime.
+    pub fn set_hard_ram_cap(&mut self, cap_bytes: Option<u64>) {
+        self.hard_ram_cap_bytes = cap_bytes.filter(|&c| c > 0);
+    }
+
+    /// Currently configured hard RAM cap in bytes, if any.
+    pub fn hard_ram_cap_bytes(&self) -> Option<u64> {
+        self.hard_ram_cap_bytes
+    }
+
     pub fn setting(&self) -> ExpertCacheSetting {
         self.setting
     }
 
-    /// Recompute hot-expert RAM budget from live footprint vs working set (20% headroom floor).
-    pub fn recommended_budget_bytes(&mut self) -> u64 {
+    /// Recompute hot-expert RAM budget from live `phys_footprint` vs working set
+    /// (20% headroom floor, or tighter `hard_ram_cap_bytes` when configured) and
+    /// an optional `swap_growth_detected` signal for `0 B` swap enforcement.
+    pub fn recommended_budget_bytes_with_swap_guard(&mut self, swap_growth_detected: bool) -> u64 {
+        let footprint = (self.footprint_probe)();
+        self.stats.last_phys_footprint_bytes = footprint;
+
         if let ExpertCacheSetting::FixedMb(mb) = self.setting {
-            self.stats.budget_bytes =
-                fixed_clamped(mb, self.min_budget_bytes, self.max_budget_bytes);
+            let mut fixed = fixed_clamped(mb, self.min_budget_bytes, self.max_budget_bytes);
+            if swap_growth_detected || self.hard_ram_cap_bytes.is_some_and(|cap| footprint > cap) {
+                let overshoot = self.hard_ram_cap_bytes.map_or(fixed / 4, |cap| {
+                    footprint.saturating_sub(cap).max(fixed / 4)
+                });
+                fixed = fixed
+                    .saturating_sub(overshoot)
+                    .clamp(self.min_budget_bytes, self.max_budget_bytes);
+                if fixed < self.stats.budget_bytes {
+                    self.stats.shrink_events = self.stats.shrink_events.saturating_add(1);
+                    self.stats.swap_guard_shrinks = self.stats.swap_guard_shrinks.saturating_add(1);
+                }
+            }
+            self.stats.budget_bytes = fixed;
             return self.stats.budget_bytes;
         }
         if self.working_set_bytes == 0 || self.max_budget_bytes == 0 {
             self.stats.budget_bytes = 0;
             return 0;
         }
-        let (safe_ceiling, low_pressure) = (
-            scaled_pct(self.working_set_bytes, 80),
-            scaled_pct(self.working_set_bytes, 65),
-        );
-        let (footprint, prev) = ((self.footprint_probe)(), self.stats.budget_bytes);
-        if footprint > safe_ceiling {
-            let drop_b = (footprint - safe_ceiling).max((prev / 8).max(1));
+        let default_ceiling = scaled_pct(self.working_set_bytes, 80);
+        let safe_ceiling = match self.hard_ram_cap_bytes {
+            Some(cap) => default_ceiling.min(cap),
+            None => default_ceiling,
+        };
+        let low_pressure = scaled_pct(safe_ceiling, 81);
+        let prev = self.stats.budget_bytes;
+        if swap_growth_detected || footprint > safe_ceiling {
+            let overshoot = footprint.saturating_sub(safe_ceiling);
+            let floor_drop = if swap_growth_detected {
+                (prev / 4).max(1)
+            } else {
+                (prev / 8).max(1)
+            };
+            let drop_b = overshoot.max(floor_drop);
             let next = prev
                 .saturating_sub(drop_b)
                 .clamp(self.min_budget_bytes, self.max_budget_bytes);
             if next < prev {
                 self.stats.shrink_events = self.stats.shrink_events.saturating_add(1);
+                if swap_growth_detected
+                    || self.hard_ram_cap_bytes.is_some_and(|cap| footprint > cap)
+                {
+                    self.stats.swap_guard_shrinks = self.stats.swap_guard_shrinks.saturating_add(1);
+                }
             }
             self.stats.budget_bytes = next;
         } else if footprint <= low_pressure {
@@ -229,6 +290,11 @@ impl AdaptiveExpertCacheController {
             }
         }
         self.stats.budget_bytes
+    }
+
+    /// Recompute hot-expert RAM budget from live footprint vs working set (20% headroom floor).
+    pub fn recommended_budget_bytes(&mut self) -> u64 {
+        self.recommended_budget_bytes_with_swap_guard(false)
     }
 
     pub fn record_access(&mut self, hit: bool, bytes_streamed: u64) {
@@ -563,6 +629,17 @@ impl AsyncExpertPrefetcher {
         let state = Arc::new((Mutex::new(init), Condvar::new()));
         let w_state = Arc::clone(&state);
         let worker = std::thread::Builder::new().name("expert-prefetch".into()).spawn(move || {
+            #[cfg(target_os = "macos")]
+            {
+                // SAFETY: Setting QOS_CLASS_UTILITY on this background prefetch thread
+                // has no memory safety preconditions and keeps speculative SSD reads
+                // from stealing SoC power/clock headroom from Metal GPU decode kernels
+                // (passive SoC discipline).
+                #[allow(unsafe_code)]
+                unsafe {
+                    libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+                }
+            }
             while let Ok(job) = rx.recv() {
                 let res = (!job.cancelled.load(Ordering::Acquire))
                     .then(|| {
@@ -1020,5 +1097,37 @@ mod tests {
         let pins = pinner.desired_pins(2, 2.0);
         assert_eq!(pins.len(), 2);
         assert!(pins.contains(&(0, 1)) && pins.contains(&(0, 3)));
+    }
+
+    #[test]
+    fn adaptive_controller_enforces_hard_ram_cap_and_zero_swap_guard() {
+        use std::sync::atomic::AtomicU64;
+        let footprint = Arc::new(AtomicU64::new(10 << 30));
+        let probe_fp = Arc::clone(&footprint);
+        let mut ctrl = AdaptiveExpertCacheController::with_footprint_probe(
+            ExpertCacheSetting::Auto,
+            64 << 30,
+            256 << 20,
+            24 << 30,
+            Box::new(move || probe_fp.load(Ordering::Relaxed)),
+        )
+        .with_hard_ram_cap(Some(23 << 30));
+
+        assert_eq!(ctrl.hard_ram_cap_bytes(), Some(23 << 30));
+        let initial = ctrl.snapshot().budget_bytes;
+        assert!(initial > (1 << 30));
+
+        // Exceeding hard RAM cap triggers swap_guard_shrinks immediately!
+        footprint.store(25 << 30, Ordering::Relaxed);
+        let shrunk = ctrl.recommended_budget_bytes_with_swap_guard(false);
+        assert!(shrunk < initial);
+        assert_eq!(ctrl.snapshot().swap_guard_shrinks, 1);
+        assert_eq!(ctrl.snapshot().last_phys_footprint_bytes, 25 << 30);
+
+        // Swap growth detected even below cap shrinks aggressively by >= 25%!
+        footprint.store(18 << 30, Ordering::Relaxed);
+        let shrunk2 = ctrl.recommended_budget_bytes_with_swap_guard(true);
+        assert!(shrunk2 < shrunk);
+        assert_eq!(ctrl.snapshot().swap_guard_shrinks, 2);
     }
 }

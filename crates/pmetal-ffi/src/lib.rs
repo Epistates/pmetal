@@ -2148,4 +2148,220 @@ mod tests {
         pmetal_session_free(sess);
         pmetal_engine_free(eng);
     }
+
+    #[test]
+    fn engine_and_session_handles_are_strictly_separated() {
+        let dir = CString::new(".").unwrap();
+        let mut eng: *mut PMetalEngine = ptr::null_mut();
+        let mut err = [0 as c_char; 256];
+        assert_eq!(
+            pmetal_engine_create(dir.as_ptr(), &mut eng, err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        let mut sess: *mut PMetalSession = ptr::null_mut();
+        assert_eq!(
+            pmetal_session_create(eng, &mut sess, err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+
+        // Passing an engine handle to any session entrypoint must fail cleanly with NullHandle.
+        let bogus_session: *mut PMetalSession = eng.cast::<PMetalSession>();
+        let schema = CString::new(r#"{"type":"object"}"#).unwrap();
+        let tools = CString::new(r#"[{"type":"function"}]"#).unwrap();
+        let lora = CString::new("/tmp/adapter").unwrap();
+        let state_path = CString::new("/tmp/pmetal-bogus-state.txt").unwrap();
+        let prompt = CString::new("hello").unwrap();
+        let mut opts = default_generate_options();
+        pmetal_generate_options_init(&mut opts);
+        let mut trimmed = 0usize;
+
+        assert_eq!(
+            pmetal_session_set_grammar(bogus_session, schema.as_ptr(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::NullHandle
+        );
+        assert_eq!(
+            pmetal_session_set_tools(bogus_session, tools.as_ptr(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::NullHandle
+        );
+        assert_eq!(
+            pmetal_session_set_lora(bogus_session, lora.as_ptr(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::NullHandle
+        );
+        assert_eq!(
+            pmetal_session_set_kv_bits(bogus_session, 4, 4, 64, err.as_mut_ptr(), err.len()),
+            PMetalStatus::NullHandle
+        );
+        assert_eq!(
+            pmetal_session_rollback(bogus_session, 2, &mut trimmed, err.as_mut_ptr(), err.len()),
+            PMetalStatus::NullHandle
+        );
+        assert_eq!(
+            pmetal_session_save_state(
+                bogus_session,
+                state_path.as_ptr(),
+                err.as_mut_ptr(),
+                err.len()
+            ),
+            PMetalStatus::NullHandle
+        );
+        assert_eq!(
+            pmetal_session_restore_state(
+                bogus_session,
+                state_path.as_ptr(),
+                err.as_mut_ptr(),
+                err.len()
+            ),
+            PMetalStatus::NullHandle
+        );
+        assert_eq!(
+            pmetal_session_generate(
+                bogus_session,
+                prompt.as_ptr(),
+                &opts,
+                ptr::null(),
+                Some(noop_cb),
+                ptr::null_mut(),
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            PMetalStatus::NullHandle
+        );
+
+        // Passing a session handle to any engine entrypoint must also fail with NullHandle.
+        let bogus_engine: *mut PMetalEngine = sess.cast::<PMetalEngine>();
+        let mut cfg = PMetalModelConfig::default();
+        assert_eq!(
+            pmetal_get_config_into(
+                bogus_engine,
+                (&mut cfg as *mut PMetalModelConfig).cast::<c_void>(),
+                std::mem::size_of::<PMetalModelConfig>(),
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            PMetalStatus::NullHandle
+        );
+        let mut sess2: *mut PMetalSession = ptr::null_mut();
+        assert_eq!(
+            pmetal_session_create(bogus_engine, &mut sess2, err.as_mut_ptr(), err.len()),
+            PMetalStatus::NullHandle
+        );
+        assert!(sess2.is_null());
+
+        // Freeing the session does not invalidate the engine or prevent creating a new session.
+        pmetal_session_free(sess);
+        assert_eq!(
+            pmetal_session_set_kv_bits(sess, 4, 4, 64, err.as_mut_ptr(), err.len()),
+            PMetalStatus::NullHandle
+        );
+        let mut fresh_sess: *mut PMetalSession = ptr::null_mut();
+        assert_eq!(
+            pmetal_session_create(eng, &mut fresh_sess, err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        assert_eq!(
+            pmetal_session_set_kv_bits(fresh_sess, 4, 4, 64, err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+
+        pmetal_session_free(fresh_sess);
+        pmetal_engine_free(eng);
+    }
+
+    #[test]
+    fn session_config_save_restore_and_clear_roundtrip() {
+        let dir = CString::new(".").unwrap();
+        let mut eng: *mut PMetalEngine = ptr::null_mut();
+        let mut err = [0 as c_char; 256];
+        assert_eq!(
+            pmetal_engine_create(dir.as_ptr(), &mut eng, err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        let mut sess_a: *mut PMetalSession = ptr::null_mut();
+        let mut sess_b: *mut PMetalSession = ptr::null_mut();
+        assert_eq!(
+            pmetal_session_create(eng, &mut sess_a, err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        assert_eq!(
+            pmetal_session_create(eng, &mut sess_b, err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+
+        let schema = CString::new(r#"{"type":"object","required":["answer"]}"#).unwrap();
+        let tools = CString::new(r#"[{"type":"function","name":"calc"}]"#).unwrap();
+        let lora = CString::new("/tmp/test-lora-adapter").unwrap();
+        assert_eq!(
+            pmetal_session_set_grammar(sess_a, schema.as_ptr(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        assert_eq!(
+            pmetal_session_set_tools(sess_a, tools.as_ptr(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        assert_eq!(
+            pmetal_session_set_lora(sess_a, lora.as_ptr(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        assert_eq!(
+            pmetal_session_set_kv_bits(sess_a, 3, 4, 32, err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        assert_eq!(
+            pmetal_session_set_kv_bits(sess_a, 4, 4, 0, err.as_mut_ptr(), err.len()),
+            PMetalStatus::InvalidArg
+        );
+
+        let state_path =
+            std::env::temp_dir().join(format!("pmetal-ffi-roundtrip-{}.txt", std::process::id()));
+        let state_c = CString::new(state_path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            pmetal_session_save_state(sess_a, state_c.as_ptr(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        assert_eq!(
+            pmetal_session_restore_state(sess_b, state_c.as_ptr(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+
+        // Verify restored state inside sess_b matches sess_a verbatim.
+        let restored = lookup_session(sess_b).expect("sess_b live");
+        let cfg = restored.cfg.lock().expect("lock");
+        assert_eq!(cfg.kv_key_bits, 3);
+        assert_eq!(cfg.kv_value_bits, 4);
+        assert_eq!(cfg.kv_group_size, 32);
+        assert_eq!(
+            cfg.grammar_json.as_deref(),
+            Some(r#"{"type":"object","required":["answer"]}"#)
+        );
+        assert_eq!(
+            cfg.tools_json.as_deref(),
+            Some(r#"[{"type":"function","name":"calc"}]"#)
+        );
+        assert_eq!(cfg.lora_path.as_deref(), Some("/tmp/test-lora-adapter"));
+        drop(cfg);
+
+        // Clearing with NULL removes optional session constraints.
+        assert_eq!(
+            pmetal_session_set_grammar(sess_b, ptr::null(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        assert_eq!(
+            pmetal_session_set_tools(sess_b, ptr::null(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        assert_eq!(
+            pmetal_session_set_lora(sess_b, ptr::null(), err.as_mut_ptr(), err.len()),
+            PMetalStatus::Ok
+        );
+        let cleared = restored.cfg.lock().expect("lock");
+        assert!(cleared.grammar_json.is_none());
+        assert!(cleared.tools_json.is_none());
+        assert!(cleared.lora_path.is_none());
+        drop(cleared);
+
+        let _ = std::fs::remove_file(&state_path);
+        pmetal_session_free(sess_a);
+        pmetal_session_free(sess_b);
+        pmetal_engine_free(eng);
+    }
 }

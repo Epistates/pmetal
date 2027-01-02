@@ -159,6 +159,17 @@ impl InferenceEngine {
         let load_started = Instant::now();
         let continuous_depth = Arc::new(ContinuousDepthCounters::default());
         let continuous_depth_thread = Arc::clone(&continuous_depth);
+        let continuous_burst_counters = Arc::new(ContinuousBurstCounters::default());
+        let continuous_burst_thread = Arc::clone(&continuous_burst_counters);
+        let direct_metal_ready = Arc::new(AtomicBool::new(false));
+        let direct_metal_source = Arc::new(Mutex::new(None));
+        let direct_metal_env = std::env::var("PMETAL_DIRECT_METAL").is_ok_and(|v| {
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("auto")
+        });
+        let dm_path_for_thread = model_path.to_path_buf();
+        let dm_ready_thread = Arc::clone(&direct_metal_ready);
+        let dm_source_thread = Arc::clone(&direct_metal_source);
+        let dm_max_seq = max_seq_len.clamp(64, 32_768);
         let model_info = Arc::new(std::sync::OnceLock::new());
         let info_thread = Arc::clone(&model_info);
 
@@ -231,12 +242,49 @@ impl InferenceEngine {
                     }
                     let embedding_head = pipeline.map(|p| p.prepare()).transpose()
                         .map_err(|e| anyhow::anyhow!("embedding head: {e}"))?;
+                    let (direct_metal, dm_source) = if direct_metal_env
+                        && preferred_backend == PreferredGenerationBackend::Gpu
+                        && pmetal_models::speculator::is_direct_metal_eligible_path(&dm_path_for_thread)
+                    {
+                        match pmetal_models::speculator::try_load_direct_metal_decoder(
+                            &dm_path_for_thread,
+                            dm_max_seq,
+                            Some(16),
+                        ) {
+                            Ok((decoder, src)) => {
+                                tracing::info!(
+                                    model = %dm_path_for_thread.display(),
+                                    source = src,
+                                    max_seq = dm_max_seq,
+                                    "Serving engine enabled DirectMetalDecoder fast path"
+                                );
+                                dm_ready_thread.store(true, Ordering::Release);
+                                if let Ok(mut g) = dm_source_thread.lock() {
+                                    *g = Some(src);
+                                }
+                                (Some(decoder), Some(src))
+                            }
+                            Err(reason) => {
+                                tracing::warn!(
+                                    model = %dm_path_for_thread.display(),
+                                    reason = %reason,
+                                    "DirectMetalDecoder unavailable for checkpoint; falling back to MLX DynamicModel"
+                                );
+                                (None, None)
+                            }
+                        }
+                    } else {
+                        (None, None)
+                    };
                     Ok(EngineState {
                         embedding_head,
                         adapter_heads: Default::default(),
                         model,
+                        direct_metal,
+                        direct_metal_source: dm_source,
                         continuous: None,
                         continuous_depth: continuous_depth_thread,
+                        continuous_burst_counters: continuous_burst_thread,
                         qwen_vision: None,
                         inkling_vision: None,
                         glimmer_vision:None,
@@ -328,6 +376,9 @@ impl InferenceEngine {
             paged_prefix_counters: Arc::new(PagedPrefixCounters::default()),
             continuous: Mutex::new(None),
             continuous_depth,
+            continuous_burst_counters,
+            direct_metal_ready,
+            direct_metal_source,
             adapter_reservation: Arc::new(Mutex::new(AdapterReservation::default())),
             speculation: Mutex::new(None),
             active_adapter: Arc::new(Mutex::new(None)),
@@ -343,6 +394,195 @@ impl InferenceEngine {
     pub fn with_ane_drafter(mut self, path: std::path::PathBuf) -> Self {
         self.ane_draft_path = Some(path);
         self
+    }
+
+    /// Whether the loaded model directory is eligible for `DirectMetalDecoder`
+    /// (dense `llama`, `qwen2`, `qwen3`, or `mistral` GGUF / SafeTensors).
+    #[must_use]
+    pub fn is_direct_metal_eligible(&self) -> bool {
+        self.backend == PreferredGenerationBackend::Gpu
+            && !self.encoder_only
+            && pmetal_models::speculator::is_direct_metal_eligible_path(&self.model_path)
+    }
+
+    /// Whether `DirectMetalDecoder` is currently active on the model thread.
+    #[must_use]
+    pub fn direct_metal_active(&self) -> bool {
+        self.direct_metal_ready.load(Ordering::Acquire)
+    }
+
+    /// Weight backing format (`"gguf"` or `"safetensors"`) when DirectMetal is active.
+    #[must_use]
+    pub fn direct_metal_source(&self) -> Option<&'static str> {
+        self.direct_metal_source.lock().ok().and_then(|g| *g)
+    }
+
+    /// Attempt to load and activate `DirectMetalDecoder` on the model thread
+    /// with seamless fallback to `DynamicModel` if the checkpoint is ineligible.
+    pub fn try_enable_direct_metal(&self) -> bool {
+        if self.direct_metal_active() {
+            return true;
+        }
+        if !self.is_direct_metal_eligible() {
+            return false;
+        }
+        let path = self.model_path.clone();
+        let max_seq = self.max_seq_len.clamp(64, 32_768);
+        let kv_bits = if let Some(bits) = self.cache_request.kv_quant {
+            Some(bits)
+        } else if let Some(k_bits) = self.cache_request.kv_k_bits {
+            Some(k_bits)
+        } else {
+            Some(16)
+        };
+        let ready = Arc::clone(&self.direct_metal_ready);
+        let source_slot = Arc::clone(&self.direct_metal_source);
+        self.model
+            .call(move |state| {
+                match pmetal_models::speculator::try_load_direct_metal_decoder(
+                    &path, max_seq, kv_bits,
+                ) {
+                    Ok((decoder, src)) => {
+                        state.direct_metal = Some(decoder);
+                        state.direct_metal_source = Some(src);
+                        ready.store(true, Ordering::Release);
+                        if let Ok(mut g) = source_slot.lock() {
+                            *g = Some(src);
+                        }
+                        tracing::info!(
+                            model = %path.display(),
+                            source = src,
+                            max_seq,
+                            "DirectMetalDecoder activated on serving engine"
+                        );
+                        true
+                    }
+                    Err(reason) => {
+                        tracing::warn!(
+                            model = %path.display(),
+                            reason = %reason,
+                            "DirectMetalDecoder load failed; retaining MLX DynamicModel"
+                        );
+                        false
+                    }
+                }
+            })
+            .unwrap_or(false)
+    }
+
+    /// Disable and free `DirectMetalDecoder` on the model thread (reverting to MLX).
+    pub fn disable_direct_metal(&self) {
+        self.direct_metal_ready.store(false, Ordering::Release);
+        if let Ok(mut g) = self.direct_metal_source.lock() {
+            *g = None;
+        }
+        let _ = self.model.submit(|state| {
+            state.direct_metal = None;
+            state.direct_metal_source = None;
+        });
+    }
+
+    /// Active primary serving engine kind for telemetry and `X-PMetal-Engine` headers.
+    #[must_use]
+    pub fn active_engine_kind(&self) -> crate::contracts::ServingEngineKind {
+        if self.backend == PreferredGenerationBackend::Ane {
+            crate::contracts::ServingEngineKind::Ane
+        } else if self.direct_metal_active() {
+            crate::contracts::ServingEngineKind::DirectMetal
+        } else if self.continuous_batching_enabled() {
+            crate::contracts::ServingEngineKind::MlxContinuous
+        } else if self.speculation().is_some() {
+            crate::contracts::ServingEngineKind::MlxSpeculative
+        } else {
+            crate::contracts::ServingEngineKind::Mlx
+        }
+    }
+
+    /// Snapshot cumulative shared-prefix burst coalescing and GPU blit-clone stats.
+    #[must_use]
+    pub fn prefix_burst_stats(&self) -> crate::continuous_pump::PrefixBurstStats {
+        self.continuous_burst_counters.burst_snapshot()
+    }
+
+    /// Snapshot cumulative continuous-batching partial-emit, overshoot, and replay stats.
+    #[must_use]
+    pub fn spec_pump_stats(&self) -> crate::continuous_pump::SpecPumpStats {
+        self.continuous_burst_counters.spec_snapshot()
+    }
+
+    /// Preview the formal [`crate::contracts::ExactnessCertificate`] that a request with `params`
+    /// will receive so HTTP handlers can enforce fail-closed
+    /// `X-PMetal-Min-Exactness` admission checks and stamp SSE response headers
+    /// before starting GPU work.
+    #[must_use]
+    pub fn certify_request_preview(
+        &self,
+        params: &SamplingParams,
+        has_media: bool,
+        will_batch: bool,
+    ) -> crate::contracts::ExactnessCertificate {
+        use crate::contracts::{
+            ExactnessCertificate, ProvenanceTaint, SamplingModeClass, ServingEngineKind,
+        };
+
+        let sampling_mode = SamplingModeClass::classify(
+            params.temperature,
+            params.seed.is_some(),
+            params.constraint.is_some(),
+        );
+        let spec_info = self.speculation();
+        let mut taint = ProvenanceTaint::NONE;
+        let is_quant_cache = self.cache_request.kv_quant.is_some()
+            || self.cache_request.kv_k_bits.is_some()
+            || self.cache_request.kv_v_bits.is_some()
+            || self.cache_request.kv_turboquant
+            || self.cache_request.kv_turboquant_preset.is_some()
+            || self.cache_request.fp8;
+        if is_quant_cache {
+            taint.insert(ProvenanceTaint::QUANTIZED_DEMOTION);
+        }
+
+        let dm_eligible = self.direct_metal_active()
+            && !will_batch
+            && !has_media
+            && params.adapter.is_none()
+            && spec_info.is_none()
+            && params.constraint.is_none()
+            && params.thinking_budget.is_none()
+            && params.prompt_logprobs_top_n.is_none()
+            && params.logit_bias.is_empty()
+            && params
+                .repetition_penalty
+                .is_none_or(|p| (p - 1.0).abs() < 1e-6)
+            && params.frequency_penalty.is_none_or(|p| p == 0.0)
+            && params.presence_penalty.is_none_or(|p| p == 0.0);
+
+        let (engine, strategy) = if self.backend == PreferredGenerationBackend::Ane {
+            taint.insert(ProvenanceTaint::QUANTIZED_DEMOTION);
+            (ServingEngineKind::Ane, None)
+        } else if will_batch {
+            taint.insert(ProvenanceTaint::NON_DETERMINISTIC_BATCH);
+            (ServingEngineKind::MlxContinuous, None)
+        } else if dm_eligible {
+            (ServingEngineKind::DirectMetal, None)
+        } else if let Some(info) = spec_info
+            && !has_media
+            && params.logprobs_top_n.is_none()
+            && params.prompt_logprobs_top_n.is_none()
+        {
+            (
+                ServingEngineKind::MlxSpeculative,
+                Some(info.kind.to_string()),
+            )
+        } else {
+            #[cfg(feature = "distributed")]
+            if self.has_disaggregated_prefill() && !has_media && params.adapter.is_none() {
+                taint.insert(ProvenanceTaint::SPLIT_PREFILL);
+            }
+            (ServingEngineKind::Mlx, None)
+        };
+
+        ExactnessCertificate::certify(engine, sampling_mode, taint, strategy)
     }
 
     /// Choose every request's KV cache as `request` asks, by the one policy

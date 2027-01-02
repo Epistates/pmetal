@@ -17,17 +17,28 @@
 //! Metal GPU to execute disjoint slices simultaneously without host copies.
 
 mod executor;
+mod parallel_drafter;
 mod plan;
+mod power_controller;
 mod prefill_split;
 mod sync;
 
 pub use executor::{AneGpuCoExecutor, CoExecReport};
+pub use parallel_drafter::{
+    AneDraftOutcome, AneDraftRequest, AneDraftRunner, AneParallelDraftConfig,
+    AneParallelDraftScheduler, AneParallelDraftStats,
+};
 pub use plan::{
     CoExecBackend, CoExecConfig, ColumnSlice, SplitPlan, SyncMode, SyncPreference, split_columns,
 };
+pub use power_controller::{
+    DEFAULT_MIN_AMX_PREFILL_TOKENS, DEFAULT_MIN_AMX_WIDTH, DEFAULT_THERMAL_POLL_INTERVAL,
+    PowerAwarePrefillController, PowerControllerStats, ThermalState, TriProcessorBackend,
+    TriProcessorSlice, TriProcessorSplitConfig, TriProcessorSplitPlan,
+};
 pub use prefill_split::{
     AnePrefillConfig, AnePrefillSplitter, AnePrefillState, AnePrefillStats,
-    DEFAULT_MIN_PREFILL_TOKENS, NO_ANE_ENV, PrefillSplitDecision,
+    DEFAULT_MIN_PREFILL_TOKENS, NO_ANE_ENV, PrefillSplitDecision, TriProcessorPrefillDecision,
 };
 pub use sync::{CoExecFence, CoExecSurface};
 

@@ -456,6 +456,22 @@ pub(crate) fn build_router_for_with_state(
             axum::routing::post(crate::decision::not_a_decision_model),
         )
         .route(
+            "/v1/decisions",
+            axum::routing::post(crate::decision::not_a_decision_model),
+        )
+        .route(
+            "/systemone",
+            axum::routing::post(crate::decision::not_a_decision_model),
+        )
+        .route(
+            "/decisions",
+            axum::routing::post(crate::decision::not_a_decision_model),
+        )
+        .route(
+            "/api/hello",
+            axum::routing::get(crate::decision::api_hello).head(crate::decision::api_hello),
+        )
+        .route(
             "/v1/tokenize",
             axum::routing::post(crate::enterprise_routes::tokenize),
         )

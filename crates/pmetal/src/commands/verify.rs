@@ -103,23 +103,89 @@ pub(crate) fn run_verify(args: VerifyArgs) -> anyhow::Result<()> {
 
 #[cfg(feature = "trainer")]
 fn run_prove_streamed(args: VerifyArgs) -> anyhow::Result<()> {
-    let model_dir = args.model.as_deref().map(locate).transpose()?;
+    let model_dir = match args.model.as_deref().map(locate).transpose() {
+        Ok(dir) => dir,
+        Err(e) => {
+            if args.json {
+                let env = pmetal_core::AgentErrorEnvelope::not_found(
+                    e.to_string(),
+                    Some("Pass a local model directory or omit the model argument for a synthetic equivalence proof.".to_owned()),
+                );
+                if let Ok(rendered) = env.to_json_pretty() {
+                    println!("{rendered}");
+                }
+            }
+            return Err(e);
+        }
+    };
     let cfg = pmetal_trainer::streamed_prove::ProveConfig {
         model_dir,
         ..pmetal_trainer::streamed_prove::ProveConfig::default()
     };
-    let receipt = pmetal_trainer::streamed_prove::prove_streamed_equivalence(cfg)
-        .map_err(|e| anyhow::anyhow!("streamed equivalence proof failed: {e}"))?;
+    let receipt = match pmetal_trainer::streamed_prove::prove_streamed_equivalence(cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("streamed equivalence proof failed: {e}");
+            if args.json {
+                let env = pmetal_core::AgentErrorEnvelope::new(
+                    pmetal_core::AgentErrorCode::StepCheck,
+                    &msg,
+                    Some("Inspect hardware/MLX self-check with `pmetal doctor`.".to_owned()),
+                    std::collections::BTreeMap::new(),
+                    None,
+                );
+                if let Ok(rendered) = env.to_json_pretty() {
+                    println!("{rendered}");
+                }
+            }
+            anyhow::bail!("{msg}");
+        }
+    };
+    let certified_streamed: Vec<pmetal_core::CertifiedRecipeMatch> =
+        pmetal_metal::context::MetalContext::global()
+            .ok()
+            .map(|ctx| {
+                let props = ctx.properties();
+                let mem_gib =
+                    pmetal_core::infer_unified_memory_gib(props.recommended_working_set_size);
+                pmetal_core::match_certified_mac_recipes(
+                    args.model.as_deref(),
+                    &props.name,
+                    mem_gib,
+                )
+                .into_iter()
+                .filter(|m| m.path == "streamed_ssd")
+                .collect()
+            })
+            .unwrap_or_default();
+
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&receipt)?);
+        let mut val = serde_json::to_value(&receipt)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "certified_streamed_recipes".to_owned(),
+                serde_json::to_value(&certified_streamed)?,
+            );
+        }
+        println!("{}", serde_json::to_string_pretty(&val)?);
     } else {
         println!(
-            "PMetal Prove ({}): verdict={} steps={} tensors={}",
+            "PMetal Prove ({}): verdict={} steps={} tensors={} bit_exact={}",
             receipt.schema,
             receipt.verdict,
             receipt.steps,
             receipt.adapter_comparisons.len(),
+            receipt.all_bit_exact,
         );
+        if !certified_streamed.is_empty() {
+            println!("Certified streamed recipes for this Mac:");
+            for r in &certified_streamed {
+                println!(
+                    "  {} [{:?}] peak~{:.1} GiB -> {}",
+                    r.id, r.status, r.expected_peak_gib, r.train_command
+                );
+            }
+        }
     }
     anyhow::ensure!(
         receipt.verdict == "pass",

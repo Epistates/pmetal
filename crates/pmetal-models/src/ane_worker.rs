@@ -18,6 +18,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use pmetal_metal::ane::coexec::{
+    AneDraftOutcome, AneDraftRequest, AneDraftRunner, AneParallelDraftConfig,
+    AneParallelDraftScheduler, AneParallelDraftStats, AnePrefillConfig, AnePrefillSplitter,
+    ThermalState, TriProcessorPrefillDecision,
+};
 use pmetal_metal::ane::extend::WeightFormat;
 use pmetal_metal::ane::lm::{
     AneLm, AneLmOptions, Drafter, GenerateOptions, GenerationStats, PromptLookup,
@@ -287,5 +292,262 @@ fn engine_for<'a>(
     } else {
         engines.touch(model_path);
     }
-    Ok(engines.map.get_mut(model_path).expect("inserted above"))
+    engines
+        .map
+        .get_mut(model_path)
+        .ok_or_else(|| MetalError::Internal("ANE engine missing after insert".into()))
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Tri-Processor Co-Execution: Concurrent ANE-Resident Speculative Drafter
+// & Power-Aware Prefill Split Controller
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Wraps an ANE-resident [`AneLm`] so it can execute speculative draft passes
+/// concurrently on the Apple Neural Engine while Metal GPU runs target
+/// verification (zero GPU SM/NAX contention).
+pub(crate) struct AneLmDraftRunner {
+    lm: AneLm,
+    /// Absolute KV position currently synced inside `lm`.
+    synced_pos: usize,
+}
+
+impl AneLmDraftRunner {
+    /// Load and compile an ANE-resident draft model (`fp16` / `int8` / `lut6` / `lut4`).
+    pub(crate) fn load(model_path: &Path, capacity: usize, weights: WeightFormat) -> Result<Self> {
+        let opts = AneLmOptions {
+            capacity,
+            weights,
+            ..AneLmOptions::default()
+        };
+        let lm = AneLm::load(model_path, &opts)?;
+        Ok(Self { lm, synced_pos: 0 })
+    }
+}
+
+impl AneDraftRunner for AneLmDraftRunner {
+    fn draft(&mut self, req: &AneDraftRequest) -> Result<(Vec<u32>, Vec<f32>)> {
+        if let Some(pos) = req.rewind_to_pos {
+            let clamped = pos.min(self.lm.position());
+            self.lm.truncate(clamped);
+            self.synced_pos = clamped;
+        }
+        // Ingest newly committed prefix / accepted tokens in chunks up to `lm.width()`.
+        let width = self.lm.width().max(1);
+        if !req.committed_tokens.is_empty() {
+            for chunk in req.committed_tokens.chunks(width) {
+                let _ = self.lm.step(chunk)?;
+                self.synced_pos = self.lm.position();
+            }
+        }
+        let mut drafted = Vec::with_capacity(req.draft_count);
+        let mut confidences = Vec::with_capacity(req.draft_count);
+        let mut cur = req.anchor_token;
+        for _ in 0..req.draft_count {
+            if self.lm.position() >= self.lm.capacity() {
+                break;
+            }
+            let logits = self.lm.step(&[cur])?;
+            let row = logits.row(0);
+            if row.is_empty() {
+                break;
+            }
+            // Exact greedy argmax + calibrated softmax top-1 confidence (zero Gumbel noise).
+            let mut best_id = 0u32;
+            let mut best_val = f32::NEG_INFINITY;
+            for (idx, &v) in row.iter().enumerate() {
+                if v > best_val {
+                    best_val = v;
+                    best_id = idx as u32;
+                }
+            }
+            let sum_exp: f32 = row.iter().map(|&v| (v - best_val).exp()).sum();
+            let conf = if sum_exp.is_finite() && sum_exp > 0.0 {
+                (1.0 / sum_exp).clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+            drafted.push(best_id);
+            confidences.push(conf);
+            cur = best_id;
+        }
+        Ok((drafted, confidences))
+    }
+
+    fn reset(&mut self) {
+        self.lm.truncate(0);
+        self.synced_pos = 0;
+    }
+}
+
+/// Process-wide handle for coordinating concurrent ANE-resident speculative
+/// drafting and power-aware GPU + ANE + CPU AMX prefill splits.
+pub(crate) struct TriProcessorCoordinator {
+    prefill_splitter: AnePrefillSplitter,
+    parallel_drafter: Option<AneParallelDraftScheduler>,
+}
+
+#[allow(dead_code)]
+impl TriProcessorCoordinator {
+    /// Create a coordinator with default thermal-aware prefill split settings
+    /// and no attached ANE parallel drafter yet.
+    pub(crate) fn new(prefill_cfg: AnePrefillConfig) -> Self {
+        Self {
+            prefill_splitter: AnePrefillSplitter::new(prefill_cfg),
+            parallel_drafter: None,
+        }
+    }
+
+    /// Attach a custom [`AneDraftRunner`] (e.g. [`AneLmDraftRunner`] or a test runner)
+    /// running on its own passive-wait thread concurrently with Metal GPU decode.
+    pub(crate) fn with_parallel_drafter<R: AneDraftRunner>(
+        mut self,
+        runner: R,
+        cfg: AneParallelDraftConfig,
+    ) -> Result<Self> {
+        let sched = AneParallelDraftScheduler::spawn(runner, cfg)?;
+        self.parallel_drafter = Some(sched);
+        Ok(self)
+    }
+
+    /// Load an ANE-resident LM checkpoint as the concurrent speculative drafter.
+    pub(crate) fn with_ane_draft_model(
+        self,
+        draft_model_path: &Path,
+        capacity: usize,
+        weights: WeightFormat,
+        cfg: AneParallelDraftConfig,
+    ) -> Result<Self> {
+        let runner = AneLmDraftRunner::load(draft_model_path, capacity, weights)?;
+        self.with_parallel_drafter(runner, cfg)
+    }
+
+    /// Plan a power-aware GPU + ANE + CPU AMX prefill split.
+    pub(crate) fn plan_prefill_ffn(
+        &self,
+        seq_len: usize,
+        total_cols: usize,
+        is_decode: bool,
+    ) -> TriProcessorPrefillDecision {
+        self.prefill_splitter
+            .plan_ffn_tri_processor(seq_len, total_cols, is_decode)
+    }
+
+    /// Schedule an asynchronous ANE draft round to overlap with GPU verification.
+    pub(crate) fn schedule_ane_draft(
+        &self,
+        committed_tokens: Vec<u32>,
+        anchor_token: u32,
+        draft_count: usize,
+        rewind_to_pos: Option<usize>,
+    ) -> Option<u64> {
+        self.parallel_drafter.as_ref()?.schedule_draft(
+            committed_tokens,
+            anchor_token,
+            draft_count,
+            rewind_to_pos,
+        )
+    }
+
+    /// Passively collect a previously scheduled ANE draft outcome (bounded timeout).
+    pub(crate) fn collect_ane_draft(&self, epoch: u64) -> Result<Option<AneDraftOutcome>> {
+        match self.parallel_drafter.as_ref() {
+            Some(sched) => sched.take_draft(epoch),
+            None => Ok(None),
+        }
+    }
+
+    /// Invalidate in-flight ANE lookahead after a target mismatch or cancellation.
+    pub(crate) fn invalidate_ane_draft(&self) {
+        if let Some(sched) = self.parallel_drafter.as_ref() {
+            let _ = sched.invalidate();
+        }
+    }
+
+    /// Reset ANE drafter KV state at sequence boundaries.
+    pub(crate) fn reset_ane_draft(&self) {
+        if let Some(sched) = self.parallel_drafter.as_ref() {
+            sched.reset();
+        }
+    }
+
+    /// Override thermal state across both the prefill splitter and parallel drafter.
+    pub(crate) fn set_thermal_override(&self, state: Option<ThermalState>) {
+        self.prefill_splitter.set_thermal_override(state);
+        if let Some(sched) = self.parallel_drafter.as_ref() {
+            sched.set_thermal_override(state);
+        }
+    }
+
+    /// Current parallel ANE drafter statistics, if active.
+    pub(crate) fn drafter_stats(&self) -> Option<AneParallelDraftStats> {
+        self.parallel_drafter
+            .as_ref()
+            .map(AneParallelDraftScheduler::stats)
+    }
+
+    /// Borrow the underlying [`AnePrefillSplitter`].
+    pub(crate) fn prefill_splitter(&self) -> &AnePrefillSplitter {
+        &self.prefill_splitter
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockAneRunner;
+
+    impl AneDraftRunner for MockAneRunner {
+        fn draft(&mut self, req: &AneDraftRequest) -> Result<(Vec<u32>, Vec<f32>)> {
+            let tokens: Vec<u32> = (1..=req.draft_count)
+                .map(|i| req.anchor_token + i as u32)
+                .collect();
+            let confs = vec![0.92; tokens.len()];
+            Ok((tokens, confs))
+        }
+    }
+
+    #[test]
+    fn tri_processor_coordinator_schedules_parallel_ane_draft_and_thermal_prefill() {
+        let coord = TriProcessorCoordinator::new(AnePrefillConfig {
+            disabled: false,
+            ..AnePrefillConfig::default()
+        })
+        .with_parallel_drafter(MockAneRunner, AneParallelDraftConfig::default())
+        .unwrap();
+
+        // Mark ANE prefill ready via background prepare.
+        assert!(coord.prefill_splitter().prepare_ane(|| Ok(())));
+        let _ = coord.prefill_splitter().wait_prepared();
+
+        // Nominal thermal state enables GPU + ANE + CPU AMX split on long prefill.
+        coord.set_thermal_override(Some(ThermalState::Nominal));
+        match coord.plan_prefill_ffn(512, 1024, false) {
+            TriProcessorPrefillDecision::TriProcessorSplit(plan) => {
+                assert!(plan.ane_cols > 0);
+                assert!(plan.gpu_cols > 0);
+                assert!(plan.amx_cols > 0);
+                assert!(plan.passive_wait_enforced);
+            }
+            other => panic!("expected TriProcessorSplit, got {other:?}"),
+        }
+
+        // Parallel ANE drafter runs asynchronously and returns proposals.
+        let epoch = coord.schedule_ane_draft(vec![1, 2], 2, 4, None).unwrap();
+        let outcome = coord.collect_ane_draft(epoch).unwrap().unwrap();
+        assert_eq!(outcome.tokens, vec![3, 4, 5, 6]);
+        assert_eq!(coord.drafter_stats().unwrap().completed_rounds, 1);
+
+        // Critical thermal state sheds both prefill offload and ANE drafting.
+        coord.set_thermal_override(Some(ThermalState::Critical));
+        assert!(matches!(
+            coord.plan_prefill_ffn(512, 1024, false),
+            TriProcessorPrefillDecision::GpuOnlyFallback {
+                reason: "thermal_critical",
+                ..
+            }
+        ));
+        assert!(coord.schedule_ane_draft(vec![3], 3, 4, None).is_none());
+    }
 }

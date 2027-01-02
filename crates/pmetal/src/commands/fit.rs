@@ -2,6 +2,10 @@
 
 use std::path::Path;
 
+use pmetal_core::{
+    AGENT_FIT_SCHEMA, AgentErrorEnvelope, CertifiedRecipeMatch, PreDownloadFitPlan,
+    evaluate_pre_download_fit, infer_unified_memory_gib, match_certified_mac_recipes,
+};
 use pmetal_hub::fit::{
     DeviceSpec, FitEstimate, FitLevel, ModelSpec, detect_quantization_from_id, estimate_fit,
     format_params, model_spec_from_dir,
@@ -18,6 +22,10 @@ pub struct FitArgs {
     #[arg(long)]
     pub recommend: bool,
 
+    /// Include certified Apple Silicon training recipes matching this model and Mac.
+    #[arg(long)]
+    pub recipes: bool,
+
     /// Target workload intent (`chat`, `coding`, `reasoning`, `train`).
     #[arg(long, value_enum)]
     pub intent: Option<FitIntent>,
@@ -30,7 +38,7 @@ pub struct FitArgs {
     #[arg(long)]
     pub kv_bits: Option<u8>,
 
-    /// Emit structured JSON receipt.
+    /// Emit structured JSON receipt (`pmetal.fit.v1` or `pmetal.error.v1` on error).
     #[arg(long)]
     pub json: bool,
 }
@@ -79,24 +87,66 @@ pub struct FitRecommendation {
     pub recommended_batch_size: usize,
 }
 
-/// Structured output receipt for `pmetal fit`.
+/// Structured output receipt for `pmetal fit` (`pmetal.fit.v1`).
 #[derive(Debug, Clone, Serialize)]
 pub struct FitReceipt {
+    pub schema: &'static str,
     pub model: String,
     pub source: &'static str,
     pub params_label: String,
     pub quantization: String,
+    pub device_name: String,
+    pub unified_memory_gib: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intent: Option<FitIntent>,
     pub estimate: FitEstimate,
+    pub adaptation_plan: PreDownloadFitPlan,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub certified_recipes: Vec<CertifiedRecipeMatch>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recommendations: Vec<FitRecommendation>,
 }
 
 /// Run `pmetal fit`.
 pub(crate) fn run_fit(args: FitArgs) -> anyhow::Result<()> {
-    let device = detect_device()?;
-    let (mut spec, source) = resolve_model_spec(&args.model)?;
+    let json_mode =
+        args.json || std::env::var("PMETAL_OUTPUT").is_ok_and(|v| v.eq_ignore_ascii_case("json"));
+    let (device, device_name, unified_mem_gib) = match detect_device() {
+        Ok(d) => d,
+        Err(e) => {
+            if json_mode {
+                let env = AgentErrorEnvelope::new(
+                    pmetal_core::AgentErrorCode::StackUnsupported,
+                    e.to_string(),
+                    Some("Run `pmetal doctor` to verify Metal device availability.".to_owned()),
+                    std::collections::BTreeMap::new(),
+                    None,
+                );
+                if let Ok(rendered) = env.to_json_pretty() {
+                    println!("{rendered}");
+                }
+            }
+            return Err(e);
+        }
+    };
+    let (mut spec, source) = match resolve_model_spec(&args.model) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            if json_mode {
+                let env = AgentErrorEnvelope::not_found(
+                    e.to_string(),
+                    Some(
+                        "Pass a local model directory, cached Hub ID, or a model name containing a parameter count like `Qwen/Qwen3-8B`."
+                            .to_owned(),
+                    ),
+                );
+                if let Ok(rendered) = env.to_json_pretty() {
+                    println!("{rendered}");
+                }
+            }
+            return Err(e);
+        }
+    };
     if let Some(ctx) = args
         .context
         .or_else(|| args.intent.map(FitIntent::default_context))
@@ -107,15 +157,19 @@ pub(crate) fn run_fit(args: FitArgs) -> anyhow::Result<()> {
         spec = spec.with_kv_cache_bits(Some(bits));
     }
 
-    let receipt = build_receipt(
+    let include_recipes = args.recipes || args.intent == Some(FitIntent::Train) || json_mode;
+    let receipt = build_receipt_for_host(
         &args.model,
         source,
         &spec,
         &device,
+        &device_name,
+        unified_mem_gib,
         args.intent,
         args.recommend,
+        include_recipes,
     );
-    if args.json {
+    if json_mode {
         println!("{}", serde_json::to_string_pretty(&receipt)?);
     } else {
         print!("{}", format_receipt_text(&receipt));
@@ -123,15 +177,17 @@ pub(crate) fn run_fit(args: FitArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn detect_device() -> anyhow::Result<DeviceSpec> {
+fn detect_device() -> anyhow::Result<(DeviceSpec, String, f64)> {
     let ctx = pmetal_metal::context::MetalContext::global()
         .map_err(|e| anyhow::anyhow!("Metal device unavailable for fit estimate: {e}"))?;
     let props = ctx.properties();
-    Ok(DeviceSpec::from_device(
+    let spec = DeviceSpec::from_device(
         props.recommended_working_set_size,
         props.memory_bandwidth_gbps,
         props.has_unified_memory,
-    ))
+    );
+    let unified_gib = infer_unified_memory_gib(props.recommended_working_set_size);
+    Ok((spec, props.name.clone(), unified_gib))
 }
 
 fn resolve_model_spec(model: &str) -> anyhow::Result<(ModelSpec, &'static str)> {
@@ -197,6 +253,7 @@ pub(crate) fn parse_params_b_from_name(name: &str) -> Option<f64> {
     None
 }
 
+#[cfg(test)]
 pub(crate) fn build_receipt(
     model: &str,
     source: &'static str,
@@ -205,19 +262,57 @@ pub(crate) fn build_receipt(
     intent: Option<FitIntent>,
     recommend: bool,
 ) -> FitReceipt {
+    let inferred_gib = infer_unified_memory_gib((device.memory_gb * 1e9) as u64);
+    build_receipt_for_host(
+        model,
+        source,
+        spec,
+        device,
+        "Apple Silicon",
+        inferred_gib,
+        intent,
+        recommend,
+        intent == Some(FitIntent::Train),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_receipt_for_host(
+    model: &str,
+    source: &'static str,
+    spec: &ModelSpec,
+    device: &DeviceSpec,
+    device_name: &str,
+    unified_memory_gib: f64,
+    intent: Option<FitIntent>,
+    recommend: bool,
+    include_recipes: bool,
+) -> FitReceipt {
     let estimate = estimate_fit(spec, device);
+    let for_training = intent == Some(FitIntent::Train);
+    let adaptation_plan = evaluate_pre_download_fit(model, spec, device, for_training);
+    let certified_recipes = if include_recipes {
+        match_certified_mac_recipes(Some(model), device_name, unified_memory_gib)
+    } else {
+        Vec::new()
+    };
     let recommendations = if recommend {
         build_recommendations(spec, device, intent)
     } else {
         Vec::new()
     };
     FitReceipt {
+        schema: AGENT_FIT_SCHEMA,
         model: model.to_string(),
         source,
         params_label: format_params(spec.params_b),
         quantization: spec.quantization.clone(),
+        device_name: device_name.to_string(),
+        unified_memory_gib,
         intent,
         estimate,
+        adaptation_plan,
+        certified_recipes,
         recommendations,
     }
 }
@@ -307,6 +402,29 @@ pub(crate) fn format_receipt_text(receipt: &FitReceipt) -> String {
     for note in &e.notes {
         out.push_str(&format!("  Note: {note}\n"));
     }
+    let plan = &receipt.adaptation_plan;
+    out.push_str(&format!(
+        "Auto-Adapt:     {:?} (est. {:.1} / {:.1} GB safe budget)\n",
+        plan.recommended_path, plan.estimated_peak_gb, plan.safe_budget_gb
+    ));
+    for hint in &plan.adaptations {
+        out.push_str(&format!(
+            "  Adapt {}: {} -> {} ({}) — {}\n",
+            hint.field, hint.from_value, hint.to_value, hint.flag, hint.reason
+        ));
+    }
+    if let Some(ref cmd) = plan.suggested_command {
+        out.push_str(&format!("  Command:      {cmd}\n"));
+    }
+    if !receipt.certified_recipes.is_empty() {
+        out.push_str("\nCertified Apple Silicon Recipes:\n");
+        for r in &receipt.certified_recipes {
+            out.push_str(&format!(
+                "  {:<34} [{:?}] path={:<12} peak~{:.1} GiB  disk>={} GB\n",
+                r.id, r.status, r.path, r.expected_peak_gib, r.min_disk_gb
+            ));
+        }
+    }
     if !receipt.recommendations.is_empty() {
         out.push_str("\nRecommendations:\n");
         for r in &receipt.recommendations {
@@ -379,12 +497,50 @@ mod tests {
             Some(FitIntent::Train),
             true,
         );
+        assert_eq!(receipt.schema, "pmetal.fit.v1");
         assert_eq!(receipt.estimate.context_length, 2_048);
         assert!(
             receipt
                 .recommendations
                 .iter()
                 .any(|r| r.quantization == "nf4")
+        );
+        assert!(!receipt.certified_recipes.is_empty());
+        let text = format_receipt_text(&receipt);
+        assert!(text.contains("Auto-Adapt:"));
+        assert!(text.contains("Certified Apple Silicon Recipes:"));
+    }
+
+    #[test]
+    fn fit_receipt_adapts_72b_to_streamed_ssd_on_16gb_mac() {
+        let m4_16g = DeviceSpec::from_device(12 * 1_000_000_000, 120.0, true);
+        let mut spec =
+            ModelSpec::new(72.0, "fp16").with_context(FitIntent::Train.default_context());
+        spec.num_layers = Some(80);
+        spec.hidden_size = Some(8192);
+        spec.vocab_size = Some(152_064);
+        let receipt = build_receipt_for_host(
+            "Qwen/Qwen2.5-72B-Instruct",
+            "heuristic_id",
+            &spec,
+            &m4_16g,
+            "Apple M4",
+            16.0,
+            Some(FitIntent::Train),
+            false,
+            true,
+        );
+        assert_eq!(receipt.schema, "pmetal.fit.v1");
+        assert_eq!(
+            receipt.adaptation_plan.recommended_path,
+            pmetal_core::RecommendedExecutionPath::StreamedSsd
+        );
+        assert!(
+            receipt
+                .certified_recipes
+                .iter()
+                .any(|r| r.id == "mac-m4-16g-qwen2.5-72b-ssd"
+                    && r.status == pmetal_core::MachineMatchStatus::Certified)
         );
     }
 }

@@ -917,7 +917,7 @@ pub fn write_shard(path: &std::path::Path, docs: &[&[u32]]) -> io::Result<()> {
     partial.push(".partial");
     let partial = PathBuf::from(partial);
     let write = || -> io::Result<()> {
-        let mut f = std::io::BufWriter::new(File::create(&partial)?);
+        let mut f = std::io::BufWriter::with_capacity(256 * 1024, File::create(&partial)?);
         for doc in docs {
             let len = u32::try_from(doc.len()).map_err(|_| {
                 io::Error::new(
@@ -943,6 +943,71 @@ pub fn write_shard(path: &std::path::Path, docs: &[&[u32]]) -> io::Result<()> {
             Err(e)
         }
     }
+}
+
+/// Byte-offset descriptor for a single non-empty document inside a binary shard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShardDocSpan {
+    /// Byte offset of the first `u32` token payload (immediately past the 4-byte header).
+    pub payload_offset: usize,
+    /// Number of `u32` tokens in this document.
+    pub token_count: usize,
+}
+
+/// Scan a raw binary pretraining shard buffer and return every non-empty
+/// document's payload byte offset and token count, validating record integrity.
+pub fn scan_shard_doc_spans(
+    data: &[u8],
+    path: impl Into<PathBuf>,
+) -> Result<Vec<ShardDocSpan>, StreamError> {
+    let path = path.into();
+    let mut spans = Vec::new();
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let header_at = offset;
+        let truncated = |claimed: usize, available: usize| StreamError::TruncatedRecord {
+            path: path.clone(),
+            offset: header_at,
+            claimed,
+            available,
+        };
+        let Some(header) = data.get(header_at..header_at + 4) else {
+            return Err(truncated(0, data.len() - header_at));
+        };
+        let doc_len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let payload_start = header_at + 4;
+        if doc_len == 0 {
+            offset = payload_start;
+            continue;
+        }
+        let available = data.len() - payload_start;
+        let needed = doc_len
+            .checked_mul(4)
+            .ok_or_else(|| truncated(doc_len, available))?;
+        if needed > available {
+            return Err(truncated(doc_len, available));
+        }
+        spans.push(ShardDocSpan {
+            payload_offset: payload_start,
+            token_count: doc_len,
+        });
+        offset = payload_start + needed;
+    }
+    Ok(spans)
+}
+
+/// Partition the documents of a binary shard across `workers` CPU threads
+/// using token-count-balanced [`crate::cpu_grid::CpuGrid`] scheduling so
+/// heavy-tail long documents never stall sibling workers.
+pub fn partition_shard_docs(
+    data: &[u8],
+    path: impl Into<PathBuf>,
+    workers: usize,
+) -> Result<(Vec<ShardDocSpan>, crate::cpu_grid::CpuGridPlan), StreamError> {
+    let spans = scan_shard_doc_spans(data, path)?;
+    let prefix = crate::cpu_grid::CpuGrid::build_prefix_weights(&spans, |s| s.token_count as u64);
+    let plan = crate::cpu_grid::CpuGrid::plan_from_prefix(&prefix, workers);
+    Ok((spans, plan))
 }
 
 #[cfg(test)]
@@ -1076,5 +1141,31 @@ mod prefetch_tests {
         assert_eq!(r0.epoch(), 0);
         let _ = r0.try_next_batch().unwrap().unwrap();
         assert_eq!(r0.epoch(), 1);
+    }
+
+    #[test]
+    fn partition_shard_docs_balances_heavy_tail_documents_by_token_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard = dir.path().join("skewed_shard.bin");
+        let short = vec![7u32; 16];
+        let long = vec![9u32; 4096];
+        let mut doc_refs: Vec<&[u32]> = Vec::new();
+        for _ in 0..56 {
+            doc_refs.push(&short);
+        }
+        for _ in 0..8 {
+            doc_refs.push(&long);
+        }
+        write_shard(&shard, &doc_refs).unwrap();
+        let raw = std::fs::read(&shard).unwrap();
+
+        let (spans, plan) = partition_shard_docs(&raw, &shard, 8).unwrap();
+        assert_eq!(spans.len(), 64);
+        assert_eq!(plan.mode(), crate::cpu_grid::PartitionMode::WeightBalanced);
+        assert!(plan.probe().is_skewed);
+        // All 8 long documents are prioritized at the front of the LPT schedule.
+        for s in &plan.slices()[..8] {
+            assert!(s.weight >= 4096, "expected long doc first, got {s:?}");
+        }
     }
 }

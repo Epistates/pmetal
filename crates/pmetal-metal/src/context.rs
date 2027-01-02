@@ -1250,11 +1250,32 @@ pub trait CommandQueueExt {
     ///
     /// [`MetalError::CommandBufferCreation`] if the queue declines.
     fn new_command_buffer(&self) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>>;
+
+    /// A new unretained-references command buffer on this queue for synchronous
+    /// `DispatchTable` replay where the caller strongly retains every bound buffer
+    /// until `waitUntilCompleted` returns.
+    ///
+    /// Eliminates Metal's per-binding `objc_retain`/`objc_release` and resource-table
+    /// overhead across 140+ dispatches per token.
+    ///
+    /// # Errors
+    ///
+    /// [`MetalError::CommandBufferCreation`] if the queue declines.
+    fn new_command_buffer_unretained(
+        &self,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>>;
 }
 
 impl CommandQueueExt for ProtocolObject<dyn MTLCommandQueue> {
     fn new_command_buffer(&self) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         objc2::rc::autoreleasepool(|_| self.commandBuffer())
+            .ok_or(MetalError::CommandBufferCreation)
+    }
+
+    fn new_command_buffer_unretained(
+        &self,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        objc2::rc::autoreleasepool(|_| self.commandBufferWithUnretainedReferences())
             .ok_or(MetalError::CommandBufferCreation)
     }
 }

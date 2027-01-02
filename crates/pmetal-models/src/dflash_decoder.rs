@@ -446,6 +446,12 @@ pub struct DFlashConfig {
     pub adaptive_draft_width: bool,
     /// KV cache mode for target attention caches (e.g., `Standard`, `Quantized`, `TurboQuant`).
     pub cache_mode: pmetal_cache::kv_cache::CacheMode,
+    /// Fuse lightweight online folded INT8 Markov / n-gram siblings & continuations
+    /// with DFlash / DFlash2 / DSpark drafting (enables multi-branch tree verify
+    /// on DFlash2/DSpark with strictly zero Gumbel noise on greedy targets).
+    pub markov_fusion: bool,
+    /// Logit boost applied to folded INT8 Markov transitions when `markov_fusion` is active.
+    pub markov_boost: f32,
     /// Set from another thread to end the generation after the step in
     /// flight: the output holds the tokens decided so far. How a caller
     /// stops a long run (Ctrl-C in the Python bindings).
@@ -461,6 +467,8 @@ impl DFlashConfig {
             adaptive_tree_budget: true,
             adaptive_draft_width: false,
             cache_mode: pmetal_cache::kv_cache::CacheMode::Standard,
+            markov_fusion: false,
+            markov_boost: 1.25,
             cancel: None,
         }
     }
@@ -471,6 +479,41 @@ impl DFlashConfig {
         self.adaptive_draft_width = enabled;
         self
     }
+
+    /// Enable or disable DSpark-style folded INT8 Markov / n-gram fusion.
+    #[must_use]
+    pub fn with_markov_fusion(mut self, enabled: bool) -> Self {
+        self.markov_fusion = enabled;
+        self
+    }
+
+    /// Set the folded INT8 Markov transition logit boost.
+    #[must_use]
+    pub fn with_markov_boost(mut self, boost: f32) -> Self {
+        self.markov_boost = boost.max(0.0);
+        self
+    }
+}
+
+/// Effective draft-tree Gumbel noise scale for `gen_config` (strictly `0.0` for
+/// noise-free greedy draft trees).
+#[inline]
+#[must_use]
+pub fn draft_tree_noise_scale(gen_config: &GenerationConfig) -> f32 {
+    crate::speculative_gate::draft_tree_noise_scale(gen_config.do_sample, gen_config.temperature)
+}
+
+/// Derive the [`crate::speculative_gate::DraftTreeNoisePolicy`] for `gen_config`.
+#[inline]
+#[must_use]
+pub fn draft_tree_noise_policy(
+    gen_config: &GenerationConfig,
+) -> crate::speculative_gate::DraftTreeNoisePolicy {
+    crate::speculative_gate::DraftTreeNoisePolicy::for_sampling(
+        gen_config.do_sample,
+        gen_config.temperature,
+        Some(crate::speculative_gate::DEFAULT_TREE_PRUNE_SIGMA),
+    )
 }
 
 impl Default for DFlashConfig {
@@ -581,15 +624,49 @@ impl Run {
                 .is_some_and(|flag| flag.load(Ordering::SeqCst));
     }
 
-    /// The verified path ends in a target bonus token. A stop token or
+    /// Mid-tick partial emission for a verified speculative block: streams
+    /// each accepted token to `on_token` immediately as it is validated rather
+    /// than buffering the entire speculative round first. A stop token or
     /// length limit can truncate even the matched proposals preceding it.
-    fn emit_verified(&mut self, path: &[u32], drafted: usize, config: &GenerationConfig) {
+    ///
+    /// Returns the number of tokens actually kept and delivered.
+    fn emit_verified_streaming(
+        &mut self,
+        path: &[u32],
+        drafted: usize,
+        config: &GenerationConfig,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> usize {
         let before = self.tokens.len();
-        self.emit(path, config);
+        for &token in path {
+            if config.is_stop_token(token) {
+                self.stopped_by_token = true;
+                self.finished = true;
+                break;
+            }
+            if self.tokens.len() >= self.total_max {
+                self.finished = true;
+                break;
+            }
+            self.tokens.push(token);
+            self.delivered = self.tokens.len();
+            if !on_token(token) {
+                self.finished = true;
+                break;
+            }
+        }
+        if !self.finished {
+            self.finished = self.tokens.len() >= self.total_max
+                || self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst));
+        }
         let kept = self.tokens.len() - before;
         self.metrics.acceptance_lengths.push(kept);
         self.metrics.total_drafted += drafted;
-        self.metrics.total_accepted += kept.min(path.len() - 1);
+        self.metrics.total_accepted += kept.min(path.len().saturating_sub(1));
+        kept
     }
 
     /// Hand the tokens decided since the last call to `on_token`, in order. A
@@ -962,12 +1039,13 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
                 accepted_inputs,
             )?;
 
-            // Commit: the accepted drafts equal the target's first `matched`
-            // draws, and the draw where they part comes after them.
+            // Commit & mid-tick stream accepted tokens immediately (only commit kept tokens).
             let emitted = &drawn[..accepted_inputs];
-            run.sampler.commit(emitted);
-            run.emit_verified(emitted, draft_len, &config.generation);
-            run.deliver(on_token);
+            let kept =
+                run.emit_verified_streaming(emitted, draft_len, &config.generation, on_token);
+            if kept > 0 {
+                run.sampler.commit(&emitted[..kept]);
+            }
 
             // The next draft step conditions on the tapped hidden states of
             // the accepted positions (accumulate unconsumed states if draft_len == 0).
@@ -1161,7 +1239,13 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
 
     /// Streaming variant of [`Self::generate_ddtree`] taking a caller-built
     /// [`DecodeSampler`] (e.g. with structured grammar processors) and calling
-    /// `on_token` for every emitted token as each tree round commits.
+    /// `on_token` for every emitted token immediately as each accepted token is
+    /// verified (mid-tick partial emission).
+    ///
+    /// Guarantees **zero Gumbel/sampling noise in greedy draft trees**: whenever
+    /// `!config.generation.do_sample || config.generation.temperature <= 0.0`,
+    /// `noise_scale == 0.0` and both tree candidate selection and tree verification
+    /// execute deterministically with pure argmax.
     pub fn generate_ddtree_with(
         &mut self,
         prompt: &[u32],
@@ -1170,11 +1254,14 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
         sampler: DecodeSampler,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<DFlashOutput, Exception> {
+        let noise_policy = draft_tree_noise_policy(&config.generation);
+        let is_greedy_target = noise_policy.is_noise_free();
+        let can_markov_fuse_tree =
+            config.markov_fusion && (self.draft.is_dflash2() || self.draft.is_dspark());
         if !self.target.supports_tree_verify()
             || tree_budget == 0
-            || self.draft.is_dflash2()
-            || self.draft.is_dspark()
-            || (!sampler.is_plain_argmax() && !self.stochastic_tree_verify)
+            || ((self.draft.is_dflash2() || self.draft.is_dspark()) && !can_markov_fuse_tree)
+            || (!is_greedy_target && !sampler.is_plain_argmax() && !self.stochastic_tree_verify)
         {
             return self.generate_with(prompt, config, sampler, on_token);
         }
@@ -1212,6 +1299,13 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
         let (mut run, _) = self.begin(prompt, active_config, max_tree_nodes, sampler)?;
         run.deliver(on_token);
         let mut past_length = prompt.len(); // cache length after prefill
+        let tree_seed = config.generation.seed.unwrap_or(0);
+        let mut markov_drafter = config
+            .markov_fusion
+            .then(crate::speculative_gate::OnlineMarkovNgramDrafter::default);
+        if let Some(ref mut md) = markov_drafter {
+            md.observe_tokens(&run.tokens);
+        }
 
         // ── Adaptive tree budget state ────────────────────────────────
         // The budget passed in is the BASE — it caps how big the tree
@@ -1234,30 +1328,99 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
 
         while !run.finished {
             let seed_token = *run.tokens.last().expect("the prompt is not empty");
+            let prev_before_seed =
+                (run.tokens.len() >= 2).then(|| run.tokens[run.tokens.len() - 2]);
 
             // ── Draft: build noise embedding and run draft forward ──
             let mut block = Vec::with_capacity(block_size);
             block.push(seed_token);
             block.resize(block_size, self.draft.mask_token_id() as u32);
             let noise_embedding = self.target.embed_tokens(&array_from_row(&block))?;
-            // [1, draft_horizon, vocab], the root position sliced away.
+
             let target = &mut self.target;
-            let draft_logits = self
-                .draft
-                .guess_logits(
+            let tree = if let Some(draft_logits) = self.draft.guess_logits(
+                &noise_embedding,
+                &run.target_hidden,
+                &mut run.draft_cache,
+                &mut |hidden| target.lm_head_project(hidden),
+                draft_horizon,
+            )? {
+                // [draft_horizon, vocab]
+                let draft_logits_2d =
+                    draft_logits.reshape(&[draft_horizon as i32, draft_logits.dim(2)]);
+                // Apply folded INT8 Markov fusion and/or stochastic Gumbel tree noise.
+                // On greedy targets (`noise_policy.is_noise_free()`), strictly ZERO noise
+                // is ever injected.
+                let scored_logits = if !noise_policy.is_noise_free() || markov_drafter.is_some() {
+                    let vocab = draft_logits_2d.dim(1) as usize;
+                    let f32_arr = draft_logits_2d.as_dtype(Dtype::Float32.as_i32());
+                    let _ = f32_arr.eval();
+                    pmetal_runtime::check_unobserved_error()
+                        .map_err(|e| Exception::custom(format!("DFlash draft logits: {e}")))?;
+                    let mut buf = f32_arr.as_slice::<f32>().to_vec();
+                    let mut p2 = prev_before_seed;
+                    let mut p1 = seed_token;
+                    for depth in 0..draft_horizon {
+                        let row = &mut buf[depth * vocab..(depth + 1) * vocab];
+                        if let Some(ref md) = markov_drafter {
+                            md.fuse_logits_row(
+                                p2,
+                                p1,
+                                row,
+                                config.markov_boost,
+                                &noise_policy,
+                                tree_seed,
+                                past_length as u64 + depth as u64,
+                            );
+                            // Advance greedy state estimate for deeper Markov conditioning.
+                            let mut best_tok = 0u32;
+                            let mut best_v = f32::NEG_INFINITY;
+                            for (tid, &val) in row.iter().enumerate() {
+                                if val > best_v {
+                                    best_v = val;
+                                    best_tok = tid as u32;
+                                }
+                            }
+                            p2 = Some(p1);
+                            p1 = best_tok;
+                        } else {
+                            noise_policy.apply_to_logits_row(
+                                row,
+                                tree_seed,
+                                past_length as u64 + depth as u64,
+                            );
+                        }
+                    }
+                    Array::from_f32_slice(&buf, &[draft_horizon as i32, vocab as i32])
+                } else {
+                    draft_logits_2d
+                };
+                crate::ddtree::build_tree(&scored_logits, effective_budget)
+            } else {
+                // DFlash-2 / DSpark linear proposal fused with folded INT8 Markov sibling branches.
+                let drafted_arr = self.draft.propose(
                     &noise_embedding,
+                    seed_token as i32,
                     &run.target_hidden,
                     &mut run.draft_cache,
                     &mut |hidden| target.lm_head_project(hidden),
                     draft_horizon,
-                )?
-                .ok_or_else(|| Exception::custom("DFlash 2 drafts don't tree-verify"))?;
-            // [draft_horizon, vocab]
-            let draft_logits_2d =
-                draft_logits.reshape(&[draft_horizon as i32, draft_logits.dim(2)]);
+                )?;
+                let linear_draft = read_tokens(&drafted_arr)?;
+                let md = markov_drafter.as_ref().ok_or_else(|| {
+                    Exception::custom("DFlash-2/DSpark tree verify requires markov_fusion")
+                })?;
+                md.build_fused_markov_tree(
+                    prev_before_seed,
+                    seed_token,
+                    &linear_draft,
+                    effective_budget,
+                    &noise_policy,
+                    tree_seed,
+                    past_length as u64,
+                )
+            };
 
-            // ── Tree build + compile ────────────────────────────────
-            let tree = crate::ddtree::build_tree(&draft_logits_2d, effective_budget);
             let compiled = crate::ddtree::compile_tree(
                 &tree,
                 seed_token as i32,
@@ -1277,7 +1440,11 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
                 Some(&mut run.kv_cache),
                 &mut run.capture,
             )?;
-            let verifier_tokens = if self.stochastic_tree_verify && !run.sampler.is_plain_argmax() {
+            // Greedy target ALWAYS verifies with pure noise-free argmax.
+            let verifier_tokens = if !is_greedy_target
+                && self.stochastic_tree_verify
+                && !run.sampler.is_plain_argmax()
+            {
                 let mut tree_sampler = run.sampler.fork();
                 let logits_2d = verify_logits.reshape(&[tree_length as i32, verify_logits.dim(-1)]);
                 let sampled = read_tokens(&tree_sampler.sample_block(&logits_2d))?;
@@ -1304,14 +1471,6 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
             );
 
             // ── Adaptive budget update ──────────────────────────────
-            // Update EMA, then pick the next round's budget. Three
-            // tiers: high-confidence (≥2 matched on average) shrinks
-            // hardest, mid (≥1.2) shrinks modestly, low restores the
-            // base. The tiers were tuned on Qwen3-4B where the sweep
-            // peak sits at ~12 nodes; reduce_factors here translate
-            // to budgets like {12, 8, 12} which all sit on the
-            // throughput plateau. Capped at min_budget so the floor
-            // is never below the smallest useful tree.
             if config.adaptive_tree_budget {
                 ema_matched = ema_matched * (1.0 - ema_alpha) + matched as f32 * ema_alpha;
                 effective_budget = if ema_matched >= 2.0 {
@@ -1323,7 +1482,7 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
                 };
             }
 
-            // ── Commit accepted path ────────────────────────────────
+            // ── Commit & mid-tick partial stream accepted path ──────
             // `accepted_indices[0]` is the root — the seed we already
             // have in `run.tokens`. For positions 1..accepted_count
             // we pull the tree's token id.
@@ -1332,25 +1491,42 @@ impl<T: DFlashTarget> DFlashDecoder<T> {
                 .map(|&idx| tree.node_token_ids[idx - 1] as u32)
                 .collect();
             emitted.push(bonus_token as u32);
-            run.sampler.commit(&emitted);
-            run.emit_verified(&emitted, tree_length.saturating_sub(1), &config.generation);
-            run.deliver(on_token);
+            let kept = run.emit_verified_streaming(
+                &emitted,
+                tree_length.saturating_sub(1),
+                &config.generation,
+                on_token,
+            );
+            if kept > 0 {
+                run.sampler.commit(&emitted[..kept]);
+                if let Some(ref mut md) = markov_drafter {
+                    md.observe_tokens(&emitted[..kept]);
+                }
+            }
 
-            // ── Compact the cache to keep only accepted positions ──
+            // ── Compact the cache strictly to kept accepted positions ─
+            // Roll back both rejected tree branches AND any accepted nodes past
+            // an early stop-token / max_new_tokens boundary.
+            let keep_tree_nodes = if run.finished {
+                kept.min(accepted_count)
+            } else {
+                accepted_count
+            };
+            let kept_indices = &accepted_indices[..keep_tree_nodes];
             self.target.compact_tree_cache(
                 Some(&mut run.kv_cache),
                 past_length,
                 tree_length,
-                &accepted_indices,
+                kept_indices,
             )?;
-            past_length += accepted_count;
+            past_length += keep_tree_nodes;
 
             // ── Next round's target_hidden = selected rows ─────────
-            // `verifier_hidden_all` is [1, tree_length, hidden*taps].
-            // Gather the accepted rows via take_axis on the seq dim.
-            let accepted_i32: Vec<i32> = accepted_indices.iter().map(|&i| i as i32).collect();
-            let idx_arr = Array::from_slice(&accepted_i32, &[accepted_count as i32]);
-            run.target_hidden = verifier_hidden_all.take_axis(&idx_arr, 1);
+            if !run.finished && keep_tree_nodes > 0 {
+                let accepted_i32: Vec<i32> = kept_indices.iter().map(|&i| i as i32).collect();
+                let idx_arr = Array::from_slice(&accepted_i32, &[keep_tree_nodes as i32]);
+                run.target_hidden = verifier_hidden_all.take_axis(&idx_arr, 1);
+            }
         }
         Ok(run.finish())
     }
@@ -2660,5 +2836,37 @@ mod tests {
             max_diff < 1e-4,
             "Lfm3 partial rejection desynced recurrent/KV state: max_diff={max_diff}"
         );
+    }
+
+    #[test]
+    #[serial]
+    fn greedy_ddtree_is_noise_free_across_seeds_and_with_markov_fusion() {
+        let qwen = tiny_target();
+        let draft = tiny_draft(4);
+        let prompt = [1u32, 2, 3, 4];
+        let mut target = DynamicModel::Qwen3(qwen);
+
+        let mut gen_a = GenerationConfig::greedy(10);
+        gen_a.seed = Some(11);
+        let mut gen_b = GenerationConfig::greedy(10);
+        gen_b.seed = Some(99999);
+        assert_eq!(draft_tree_noise_scale(&gen_a), 0.0);
+        assert_eq!(draft_tree_noise_scale(&gen_b), 0.0);
+
+        let mut decoder = DFlashDecoder::new(&mut target, draft).with_stochastic_tree_verify(true);
+        let plain = decoder
+            .generate_plain(&prompt, &config(gen_a.clone()))
+            .unwrap();
+        let tree_a = decoder
+            .generate_ddtree(&prompt, &config(gen_a).with_markov_fusion(true), 8)
+            .unwrap();
+        let tree_b = decoder
+            .generate_ddtree(&prompt, &config(gen_b).with_markov_fusion(true), 8)
+            .unwrap();
+
+        // Zero Gumbel noise on greedy targets -> bit-identical tokens regardless of seed!
+        assert_eq!(tree_a.tokens, plain.tokens);
+        assert_eq!(tree_b.tokens, plain.tokens);
+        assert!(tree_a.metrics.total_drafted > 0);
     }
 }

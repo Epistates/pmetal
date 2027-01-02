@@ -282,13 +282,53 @@ fn build_base3_half(c: &[[f32; 3]; 4], out: &mut [f32; 81]) {
 
 #[inline]
 fn scan_table8(table: &GridTable8, lo_cost: &[f32; 81], hi_cost: &[f32; 81]) -> usize {
-    let mut best_idx = 0usize;
-    let mut best_cost = f32::INFINITY;
-    for (idx, &[lo, hi]) in table.halves.iter().enumerate() {
+    // 4-accumulator unrolled argmin breaks the loop-carried dependency chain
+    // while preserving exact first-minimum tie-breaking (`cost < best` in index order).
+    let (mut b0, mut i0) = (f32::INFINITY, 0usize);
+    let (mut b1, mut i1) = (f32::INFINITY, 0usize);
+    let (mut b2, mut i2) = (f32::INFINITY, 0usize);
+    let (mut b3, mut i3) = (f32::INFINITY, 0usize);
+
+    let (chunks, tail) = table.halves.as_chunks::<4>();
+    for (c, quad) in chunks.iter().enumerate() {
+        let base = c * 4;
+        let c0 = lo_cost[usize::from(quad[0][0])] + hi_cost[usize::from(quad[0][1])];
+        let c1 = lo_cost[usize::from(quad[1][0])] + hi_cost[usize::from(quad[1][1])];
+        let c2 = lo_cost[usize::from(quad[2][0])] + hi_cost[usize::from(quad[2][1])];
+        let c3 = lo_cost[usize::from(quad[3][0])] + hi_cost[usize::from(quad[3][1])];
+        if c0 < b0 {
+            b0 = c0;
+            i0 = base;
+        }
+        if c1 < b1 {
+            b1 = c1;
+            i1 = base + 1;
+        }
+        if c2 < b2 {
+            b2 = c2;
+            i2 = base + 2;
+        }
+        if c3 < b3 {
+            b3 = c3;
+            i3 = base + 3;
+        }
+    }
+
+    let mut best_cost = b0;
+    let mut best_idx = i0;
+    for (c, idx) in [(b1, i1), (b2, i2), (b3, i3)] {
+        if c < best_cost || (c == best_cost && idx < best_idx) {
+            best_cost = c;
+            best_idx = idx;
+        }
+    }
+
+    let tail_base = chunks.len() * 4;
+    for (k, &[lo, hi]) in tail.iter().enumerate() {
         let cost = lo_cost[usize::from(lo)] + hi_cost[usize::from(hi)];
         if cost < best_cost {
             best_cost = cost;
-            best_idx = idx;
+            best_idx = tail_base + k;
         }
     }
     best_idx
@@ -307,13 +347,51 @@ fn build_base8_half(c: &[[f32; 8]; 2], out: &mut [f32; 64]) {
 
 #[inline]
 fn scan_table4(table: &GridTable4, lo_cost: &[f32; 64], hi_cost: &[f32; 64]) -> usize {
-    let mut best_idx = 0usize;
-    let mut best_cost = f32::INFINITY;
-    for (idx, &[lo, hi]) in table.halves.iter().enumerate() {
+    let (mut b0, mut i0) = (f32::INFINITY, 0usize);
+    let (mut b1, mut i1) = (f32::INFINITY, 0usize);
+    let (mut b2, mut i2) = (f32::INFINITY, 0usize);
+    let (mut b3, mut i3) = (f32::INFINITY, 0usize);
+
+    let (chunks, tail) = table.halves.as_chunks::<4>();
+    for (c, quad) in chunks.iter().enumerate() {
+        let base = c * 4;
+        let c0 = lo_cost[usize::from(quad[0][0])] + hi_cost[usize::from(quad[0][1])];
+        let c1 = lo_cost[usize::from(quad[1][0])] + hi_cost[usize::from(quad[1][1])];
+        let c2 = lo_cost[usize::from(quad[2][0])] + hi_cost[usize::from(quad[2][1])];
+        let c3 = lo_cost[usize::from(quad[3][0])] + hi_cost[usize::from(quad[3][1])];
+        if c0 < b0 {
+            b0 = c0;
+            i0 = base;
+        }
+        if c1 < b1 {
+            b1 = c1;
+            i1 = base + 1;
+        }
+        if c2 < b2 {
+            b2 = c2;
+            i2 = base + 2;
+        }
+        if c3 < b3 {
+            b3 = c3;
+            i3 = base + 3;
+        }
+    }
+
+    let mut best_cost = b0;
+    let mut best_idx = i0;
+    for (c, idx) in [(b1, i1), (b2, i2), (b3, i3)] {
+        if c < best_cost || (c == best_cost && idx < best_idx) {
+            best_cost = c;
+            best_idx = idx;
+        }
+    }
+
+    let tail_base = chunks.len() * 4;
+    for (k, &[lo, hi]) in tail.iter().enumerate() {
         let cost = lo_cost[usize::from(lo)] + hi_cost[usize::from(hi)];
         if cost < best_cost {
             best_cost = cost;
-            best_idx = idx;
+            best_idx = tail_base + k;
         }
     }
     best_idx

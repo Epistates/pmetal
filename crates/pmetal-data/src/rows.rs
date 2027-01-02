@@ -22,6 +22,8 @@ use std::io::{BufRead, BufReader, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::cpu_grid::CpuGrid;
+use crate::simd_scan;
 use arrow_array::Array as ArrowArray;
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
@@ -391,11 +393,81 @@ fn to_row(value: Value, location: impl std::fmt::Display) -> Result<Row> {
     }
 }
 
-/// JSON Lines, read a line at a time.
+/// Buffer size for reading JSONL files (256 KiB amortizes syscalls and lets
+/// the 64-byte SWAR newline scanner operate on contiguous cache-warm blocks).
+const JSONL_READ_BUF_BYTES: usize = 256 * 1024;
+
+/// Parse one raw JSONL line slice (with 1-based `line` number) into a [`Row`],
+/// returning `None` for blank/whitespace-only lines.
+fn parse_jsonl_line_bytes(raw: &[u8], path: &Path, line: usize) -> Option<Result<Row>> {
+    let text = match std::str::from_utf8(raw) {
+        Ok(s) => s,
+        Err(e) => {
+            return Some(Err(io_error(
+                path,
+                &format!("read line {line} of"),
+                std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+            )));
+        }
+    };
+    let mut trimmed = text.trim();
+    if line == 1 {
+        trimmed = trimmed.trim_start_matches('\u{feff}');
+    }
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(
+        serde_json::from_str::<Value>(trimmed)
+            .map_err(|e| invalid_data(format!("{}:{}: invalid JSON: {e}", path.display(), line)))
+            .and_then(|value| to_row(value, format_args!("{}:{}", path.display(), line))),
+    )
+}
+
+/// Frame and parse an in-memory JSONL buffer in parallel using the 64-byte
+/// SWAR newline scanner ([`simd_scan::jsonl_line_ranges`]) and heavy-tail-proof
+/// byte-balanced [`CpuGrid`] partitioning.
+///
+/// Output order and error messages match [`RowReader`] / `JsonlRows` exactly,
+/// while preventing huge 100 KB JSONL rows from tail-stalling Rayon workers
+/// behind short rows.
+pub fn parse_jsonl_bytes_parallel(bytes: &[u8], source_path: &Path) -> Vec<Result<Row>> {
+    let ranges = simd_scan::jsonl_line_ranges(bytes);
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let prefix = CpuGrid::build_prefix_weights(&ranges, |&(_, s, e)| (e - s) as u64 + 1);
+    CpuGrid::par_map_from_prefix(&ranges, &prefix, |&(line, start, end)| {
+        let slice = &bytes[start..end];
+        let text = match std::str::from_utf8(slice) {
+            Ok(s) => s,
+            Err(e) => {
+                return Err(io_error(
+                    source_path,
+                    &format!("read line {line} of"),
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, e),
+                ));
+            }
+        };
+        serde_json::from_str::<Value>(text)
+            .map_err(|e| {
+                invalid_data(format!(
+                    "{}:{}: invalid JSON: {e}",
+                    source_path.display(),
+                    line
+                ))
+            })
+            .and_then(|value| to_row(value, format_args!("{}:{}", source_path.display(), line)))
+    })
+}
+
+/// JSON Lines, read a line at a time via SWAR 64-byte newline framing directly
+/// over the buffered reader's internal slice (zero-copy when a line fits inside
+/// the 256 KiB buffer, spilling into `scratch` only across buffer refills).
 struct JsonlRows {
     path: PathBuf,
     reader: Box<dyn BufRead + Send>,
-    buf: String,
+    scratch: Vec<u8>,
     line: usize,
     done: bool,
 }
@@ -403,14 +475,17 @@ struct JsonlRows {
 impl JsonlRows {
     fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).map_err(|e| io_error(path, "open dataset file", e))?;
-        Ok(Self::from_reader(path, Box::new(BufReader::new(file))))
+        Ok(Self::from_reader(
+            path,
+            Box::new(BufReader::with_capacity(JSONL_READ_BUF_BYTES, file)),
+        ))
     }
 
     fn from_reader(path: &Path, reader: Box<dyn BufRead + Send>) -> Self {
         Self {
             path: path.to_path_buf(),
             reader,
-            buf: String::new(),
+            scratch: Vec::new(),
             line: 0,
             done: false,
         }
@@ -425,43 +500,60 @@ impl Iterator for JsonlRows {
             if self.done {
                 return None;
             }
-            self.buf.clear();
-            match self.reader.read_line(&mut self.buf) {
-                Ok(0) => return None,
-                Ok(_) => {}
-                Err(e) => {
-                    // A line that is not UTF-8 has been consumed; reading on
-                    // is safe. Any other failure may repeat, so the file ends.
+            self.scratch.clear();
+            let mut used_scratch = false;
+
+            loop {
+                let buf = match self.reader.fill_buf() {
+                    Ok(b) => b,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        self.line += 1;
+                        self.done = e.kind() != std::io::ErrorKind::InvalidData;
+                        return Some(Err(io_error(
+                            &self.path,
+                            &format!("read line {} of", self.line),
+                            e,
+                        )));
+                    }
+                };
+                if buf.is_empty() {
+                    if !used_scratch || self.scratch.is_empty() {
+                        return None;
+                    }
                     self.line += 1;
-                    self.done = e.kind() != std::io::ErrorKind::InvalidData;
-                    return Some(Err(io_error(
-                        &self.path,
-                        &format!("read line {} of", self.line),
-                        e,
-                    )));
+                    if let Some(res) = parse_jsonl_line_bytes(&self.scratch, &self.path, self.line)
+                    {
+                        return Some(res);
+                    }
+                    return None;
                 }
+
+                if let Some(nl) = simd_scan::find_byte(buf, b'\n') {
+                    if !used_scratch {
+                        self.line += 1;
+                        let parsed = parse_jsonl_line_bytes(&buf[..nl], &self.path, self.line);
+                        self.reader.consume(nl + 1);
+                        if let Some(res) = parsed {
+                            return Some(res);
+                        }
+                        break;
+                    }
+                    self.scratch.extend_from_slice(&buf[..nl]);
+                    self.reader.consume(nl + 1);
+                    self.line += 1;
+                    if let Some(res) = parse_jsonl_line_bytes(&self.scratch, &self.path, self.line)
+                    {
+                        return Some(res);
+                    }
+                    break;
+                }
+
+                used_scratch = true;
+                self.scratch.extend_from_slice(buf);
+                let len = buf.len();
+                self.reader.consume(len);
             }
-            self.line += 1;
-            let mut text = self.buf.trim();
-            if self.line == 1 {
-                text = text.trim_start_matches('\u{feff}');
-            }
-            if text.is_empty() {
-                continue;
-            }
-            return Some(
-                serde_json::from_str::<Value>(text)
-                    .map_err(|e| {
-                        invalid_data(format!(
-                            "{}:{}: invalid JSON: {e}",
-                            self.path.display(),
-                            self.line
-                        ))
-                    })
-                    .and_then(|value| {
-                        to_row(value, format_args!("{}:{}", self.path.display(), self.line))
-                    }),
-            );
         }
     }
 }
@@ -1419,5 +1511,33 @@ mod tests {
         assert!(!r1.contains_key("messages"));
         assert_eq!(r1["ok"], json!(false));
         assert_eq!(r1["tag"], json!("alpha"));
+    }
+
+    #[test]
+    fn parallel_jsonl_bytes_parser_matches_streaming_reader_on_skewed_input() {
+        let mut raw = String::from("\u{feff}");
+        for i in 0..80 {
+            let body_len = if i >= 72 { 8192 } else { 16 };
+            let text: String = std::iter::repeat_n('x', body_len).collect();
+            raw.push_str(&format!("{{\"id\": {i}, \"text\": \"{text}\"}}\r\n"));
+            if i % 10 == 0 {
+                raw.push_str("   \n");
+            }
+        }
+        raw.push_str("{broken_json\n");
+        raw.push_str("{\"id\": 999, \"text\": \"tail\"}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "skewed.jsonl", &raw);
+        let serial: Vec<Result<Row>> = RowReader::open(&path).unwrap().collect();
+        let parallel = parse_jsonl_bytes_parallel(raw.as_bytes(), &path);
+        assert_eq!(serial.len(), parallel.len());
+        for (a, b) in serial.iter().zip(parallel.iter()) {
+            match (a, b) {
+                (Ok(ra), Ok(rb)) => assert_eq!(ra, rb),
+                (Err(ea), Err(eb)) => assert_eq!(ea.to_string(), eb.to_string()),
+                _ => panic!("serial vs parallel result kind diverged"),
+            }
+        }
     }
 }

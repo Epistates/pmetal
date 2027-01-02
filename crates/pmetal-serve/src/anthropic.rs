@@ -653,6 +653,7 @@ pub async fn messages(
     crate::auth_scope::MaybeAuth(auth): crate::auth_scope::MaybeAuth,
     ApiJson(req): ApiJson<MessagesRequest>,
 ) -> Result<Response, ServeError> {
+    let exactness_floor = crate::contracts::ExactnessFloorRequest::from_headers(&headers)?;
     let (engine, resolved) = state.resolve_llm_or_load(&req.model).await?;
     // An empty list of connectors connects nothing.
     let mut requested = req.other.clone();
@@ -702,6 +703,10 @@ pub async fn messages(
     prompt.set_cache_salt(state.derive_cache_salt(&headers, auth.as_ref()));
     let cached_tokens_slot = prompt.attach_cached_tokens();
     let prompt_tokens = prompt.input_ids.len();
+
+    let will_batch = crate::routes::will_use_continuous_batching(&engine, &prompt, &params);
+    let preview_cert = engine.certify_request_preview(&params, prompt.has_media(), will_batch);
+    preview_cert.verify_floor(exactness_floor)?;
 
     let request_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
     let model_id = resolved.model_id;
@@ -772,14 +777,17 @@ pub async fn messages(
             out
         };
         let body = merged_sse(permit, Vec::new(), vec![choice], 1, convert, |_| Vec::new());
-        return Ok(Sse::new(body)
+        let mut response = Sse::new(body)
             .keep_alive(
                 KeepAlive::new().event(Event::default().event("ping").data(r#"{"type": "ping"}"#)),
             )
-            .into_response());
+            .into_response();
+        crate::contracts::attach_contract_headers(&mut response, &preview_cert);
+        return Ok(response);
     }
 
     let reply = generate::collect(choice).await?;
+    let actual_cert = reply.exactness().cloned().unwrap_or(preview_cert);
     let done = reply.done.clone().ok_or_else(|| {
         ServeError::Internal("generation stream ended without a terminal Done event".into())
     })?;
@@ -805,7 +813,7 @@ pub async fn messages(
                 input: call_input(call),
             }),
     );
-    Ok(Json(MessagesResponse {
+    let mut response = Json(MessagesResponse {
         id: request_id,
         message_type: "message",
         role: "assistant",
@@ -819,7 +827,9 @@ pub async fn messages(
         usage: AnthropicUsage::new(prompt_tokens, done.finish.completion_tokens)
             .with_cache_read(reply.cached_tokens()),
     })
-    .into_response())
+    .into_response();
+    crate::contracts::attach_contract_headers(&mut response, &actual_cert);
+    Ok(response)
 }
 
 // ────────────────────────────────────────────────────────────────────────────

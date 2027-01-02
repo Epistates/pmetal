@@ -22,6 +22,7 @@ mod bpe_files;
 #[cfg(feature = "datasets")]
 pub mod calibration;
 pub mod chat_templates;
+pub mod cpu_grid;
 #[cfg(all(feature = "runtime", feature = "datasets"))]
 pub mod dataloader;
 #[cfg(feature = "datasets")]
@@ -49,6 +50,7 @@ mod reasoning_state;
 #[cfg(feature = "datasets")]
 pub mod rows;
 mod shuffle;
+pub mod simd_scan;
 pub mod stream_format;
 #[cfg(feature = "datasets")]
 pub mod streaming;

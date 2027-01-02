@@ -21,11 +21,13 @@ use pmetal_runtime::compat::{Array, Dtype};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::kv_cache::{CacheMode, ExportedLayerMeta, KVCache, KVCacheConfig, MambaCache};
+use crate::kv_cache::{
+    CacheMode, ExportedLayerMeta, KVCache, KVCacheConfig, MambaCache, TurboQuantTensorConfig,
+};
 use crate::pmkv::{
-    FIXED_HEADER_LEN, FLAG_ENCRYPTED, FixedHeader, PMKV_VERSION, PmkvMeta, PmkvTensorEntry, crc32c,
-    decode_var_header, dtype_from_raw_strict, dtype_raw_byte_width, encode_var_header,
-    expected_plaintext_len, validate_tensor_entries,
+    FIXED_HEADER_LEN, FLAG_ENCRYPTED, FLAG_TURBOQUANT, FixedHeader, PMKV_VERSION, PmkvMeta,
+    PmkvTensorEntry, crc32c, decode_var_header, dtype_from_raw_strict, dtype_raw_byte_width,
+    encode_var_header, expected_plaintext_len, validate_tensor_entries,
 };
 use crate::pmkv_aead;
 
@@ -289,6 +291,38 @@ pub fn compute_model_content_fingerprint(
     })
 }
 
+/// Serializable mirror of [`TurboQuantTensorConfig`] for disk metadata
+/// compatibility checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum TurboTensorFingerprint {
+    Uniform {
+        bits: u8,
+    },
+    Mixed {
+        regular_bits: u8,
+        outlier_bits: u8,
+        outlier_count: usize,
+    },
+}
+
+impl From<TurboQuantTensorConfig> for TurboTensorFingerprint {
+    fn from(cfg: TurboQuantTensorConfig) -> Self {
+        match cfg {
+            TurboQuantTensorConfig::Uniform { bits } => Self::Uniform { bits },
+            TurboQuantTensorConfig::Mixed {
+                regular_bits,
+                outlier_bits,
+                outlier_count,
+            } => Self::Mixed {
+                regular_bits,
+                outlier_bits,
+                outlier_count,
+            },
+        }
+    }
+}
+
 /// Serializable mirror of [`CacheMode`] for disk metadata compatibility checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -313,7 +347,16 @@ pub(crate) enum ModeFingerprint {
         value_bits: u8,
         group_size: usize,
     },
-    TurboQuant,
+    TurboQuant {
+        keys: TurboTensorFingerprint,
+        values: TurboTensorFingerprint,
+        recent_window: Option<usize>,
+        sink_tokens: usize,
+        center_keys: bool,
+        scale_key_channels: bool,
+        rotation_seed: u64,
+        rotation_kind: String,
+    },
 }
 
 /// Serializable mirror of [`KVCacheConfig`].
@@ -381,7 +424,16 @@ impl KvConfigFingerprint {
                 value_bits,
                 group_size,
             },
-            CacheMode::TurboQuant { .. } => ModeFingerprint::TurboQuant,
+            CacheMode::TurboQuant { config } => ModeFingerprint::TurboQuant {
+                keys: config.keys.into(),
+                values: config.values.into(),
+                recent_window: config.recent_window,
+                sink_tokens: config.sink_tokens,
+                center_keys: config.center_keys,
+                scale_key_channels: config.scale_key_channels,
+                rotation_seed: crate::kv_cache::turbo_rotation_seed(),
+                rotation_kind: crate::kv_cache::turbo_rotation_kind().to_owned(),
+            },
         };
         Self {
             state_revision: KV_STATE_REVISION,
@@ -632,7 +684,8 @@ fn execute_write_job(job: WriteJob) -> WriteOutcome {
     };
     let header_len = FIXED_HEADER_LEN + var_buf.len();
 
-    let (flags, nonce_prefix, on_disk_payload_len) = if job.encryption_key.is_some() {
+    let is_turboquant = matches!(meta.kv_config.mode, ModeFingerprint::TurboQuant { .. });
+    let (mut flags, nonce_prefix, on_disk_payload_len) = if job.encryption_key.is_some() {
         let Ok(nonce) = pmkv_aead::random_nonce_prefix() else {
             tracing::warn!(
                 target: "pmetal_cache::prefix_disk",
@@ -648,6 +701,9 @@ fn execute_write_job(job: WriteJob) -> WriteOutcome {
     } else {
         (0u32, [0u8; 12], plaintext.len() as u64)
     };
+    if is_turboquant {
+        flags |= FLAG_TURBOQUANT;
+    }
 
     let Some(file_bytes_u64) = (header_len as u64).checked_add(on_disk_payload_len) else {
         return WriteOutcome::Skipped { digest: job.digest };
@@ -1265,8 +1321,9 @@ impl PrefixDiskTier {
         Ok(hex)
     }
 
-    /// Persist a RAM entry onto disk when evicted. Fails softly on unsupported cache
-    /// modes (e.g. TurboQuant) or if the entry alone exceeds `max_bytes`.
+    /// Persist a RAM entry onto disk when evicted (supporting dense, affine,
+    /// and TurboQuant 2–4 bit uniform/mixed KV states plus hybrid recurrent
+    /// Mamba/GDN marks). Fails softly if the entry alone exceeds `max_bytes`.
     pub(crate) fn store(
         &mut self,
         tokens: &[u32],
@@ -1634,6 +1691,8 @@ fn read_and_validate_pmkv_header(
         || meta.digest != expected_digest
         || meta.tensor_entries.len() != header.n_bufs as usize
         || meta.mamba_num_layers != header.mamba_num_layers as usize
+        || header.is_turboquant()
+            != matches!(meta.kv_config.mode, ModeFingerprint::TurboQuant { .. })
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -2025,6 +2084,320 @@ mod tests {
         assert_eq!(
             PrefixDiskTier::entry_digest(&[1, 2, 3], &fp_a).unwrap(),
             PrefixDiskTier::entry_digest(&[1, 2, 3], &fp_b).unwrap()
+        );
+    }
+
+    fn make_synthetic_kv(
+        num_heads: usize,
+        seq_len: usize,
+        head_dim: usize,
+        dtype: Dtype,
+        seed_offset: f32,
+    ) -> (Array, Array) {
+        let total = num_heads * seq_len * head_dim;
+        let mut k_vals = Vec::with_capacity(total);
+        let mut v_vals = Vec::with_capacity(total);
+        for i in 0..total {
+            let x = i as f32 * 0.017 + seed_offset;
+            // Deliberately add channel-dependent mean/spread so key-frame
+            // centering and scaling (and mixed outlier channels) are exercised.
+            let ch = i % head_dim;
+            let amp = if ch < 4 { 3.5 } else { 0.45 };
+            let bias = if ch % 3 == 0 { 1.25 } else { -0.4 };
+            k_vals.push(bias + amp * x.sin());
+            v_vals.push(0.5 * amp * (x * 1.31).cos());
+        }
+        let shape = [1, num_heads as i32, seq_len as i32, head_dim as i32];
+        let k = Array::from_f32_slice(&k_vals, &shape).as_dtype(dtype.as_i32());
+        let v = Array::from_f32_slice(&v_vals, &shape).as_dtype(dtype.as_i32());
+        k.eval();
+        v.eval();
+        (k, v)
+    }
+
+    #[test]
+    fn turboquant_2_3_4_bit_and_mixed_pmkv_roundtrip_fidelity_aead_and_compression() {
+        use crate::kv_cache::TurboQuantConfig;
+        use pmetal_runtime::nn::{AttentionMaskType, FusedAttentionConfig};
+
+        let num_layers = 2usize;
+        let num_heads = 4usize;
+        let head_dim = 64usize;
+        let seq_len = 512usize;
+        let tokens: Vec<u32> = (1..=seq_len as u32).collect();
+        let mut query_tokens = tokens.clone();
+        query_tokens.push(9999);
+
+        // Baseline FP16 PMKV0001 on-disk snapshot size.
+        let fp16_dir = tempfile::tempdir().unwrap();
+        let fp16_cfg =
+            KVCacheConfig::new(num_layers, 1024, num_heads, head_dim).with_dtype(Dtype::Float16);
+        let mut fp16_cache = KVCache::new(fp16_cfg);
+        let layer_inputs: Vec<(Array, Array)> = (0..num_layers)
+            .map(|l| {
+                make_synthetic_kv(num_heads, seq_len, head_dim, Dtype::Float16, l as f32 + 1.0)
+            })
+            .collect();
+        for (l, (k, v)) in layer_inputs.iter().enumerate() {
+            fp16_cache.update_and_fetch(l, k, v).unwrap();
+        }
+        let fp16_disk_bytes = {
+            let mut tier = PrefixDiskTier::open(fp16_dir.path().to_path_buf(), 0).unwrap();
+            tier.store(&tokens, &fp16_cache, &[], "bench-model");
+            assert_eq!(tier.len(), 1);
+            tier.bytes()
+        };
+
+        // Test TurboQuant 4-bit, 3-bit, 2-bit uniform AND 2.5-bit mixed (with outlier indices).
+        let cases: &[(&str, TurboQuantConfig, f64)] = &[
+            (
+                "tq4",
+                TurboQuantConfig::uniform(4, 4)
+                    .with_sink_tokens(4)
+                    .with_recent_window(Some(32)),
+                2.6,
+            ),
+            (
+                "tq3",
+                TurboQuantConfig::uniform(3, 3)
+                    .with_sink_tokens(4)
+                    .with_recent_window(Some(32)),
+                3.2,
+            ),
+            (
+                "tq2",
+                TurboQuantConfig::uniform(2, 2)
+                    .with_sink_tokens(4)
+                    .with_recent_window(Some(32)),
+                4.0,
+            ),
+            (
+                "tq2_5_mixed",
+                TurboQuantConfig::preset_q2_5(head_dim)
+                    .with_sink_tokens(4)
+                    .with_recent_window(Some(32)),
+                3.2,
+            ),
+        ];
+
+        let q_probe = Array::from_f32_slice(
+            &vec![0.125f32; num_heads * head_dim],
+            &[1, num_heads as i32, 1, head_dim as i32],
+        )
+        .as_dtype(Dtype::Float16.as_i32());
+        let (next_k, next_v) = make_synthetic_kv(num_heads, 1, head_dim, Dtype::Float16, 42.0);
+        let attn_cfg = FusedAttentionConfig {
+            num_heads: num_heads as i32,
+            num_kv_heads: num_heads as i32,
+            head_dim: head_dim as i32,
+            scale: 1.0 / (head_dim as f32).sqrt(),
+            mask_type: AttentionMaskType::Causal,
+            logit_softcapping: None,
+        };
+
+        for &(label, tq_cfg, min_ratio) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let key = [0xABu8; 32];
+            let cfg = KVCacheConfig::new(num_layers, 1024, num_heads, head_dim)
+                .with_dtype(Dtype::Float16)
+                .with_turboquant_config(tq_cfg);
+            let mut live = KVCache::new(cfg.clone());
+            for (l, (k, v)) in layer_inputs.iter().enumerate() {
+                live.update_and_fetch(l, k, v).unwrap();
+            }
+            assert!(
+                live.turboquant_compression_active(),
+                "{label}: cold compression must be active"
+            );
+
+            // Capture reference dequantized K/V and reference packed attention output
+            // on a cloned live cache before persisting.
+            let mut live_for_attn = live.fork();
+            let ref_attn = live_for_attn
+                .try_compressed_attention(0, &q_probe, &next_k, &next_v, &attn_cfg)
+                .unwrap()
+                .expect("live packed attention");
+            let ref_attn_vec = crate::test_utils::to_f32_vec_eval(&ref_attn);
+            let (ref_k0, ref_v0) = live.get(0).unwrap();
+            let ref_k0_vec = crate::test_utils::to_f32_vec_eval(&ref_k0);
+            let ref_v0_vec = crate::test_utils::to_f32_vec_eval(&ref_v0);
+
+            // Persist plain PMKV0001 and verify size ratio + FLAG_TURBOQUANT.
+            let tq_disk_bytes = {
+                let mut tier = PrefixDiskTier::open(dir.path().to_path_buf(), 0).unwrap();
+                tier.store(&tokens, &live, &[], "bench-model");
+                assert_eq!(tier.len(), 1);
+                tier.bytes()
+            };
+            let ratio = fp16_disk_bytes as f64 / tq_disk_bytes as f64;
+            println!(
+                "PMKV0001 TurboQuant {label}: fp16={fp16_disk_bytes}B, tq={tq_disk_bytes}B, compression={ratio:.2}x"
+            );
+            assert!(
+                ratio >= min_ratio,
+                "{label}: expected >= {min_ratio:.2}x smaller on-disk PMKV0001 vs FP16, got {ratio:.2}x (fp16={fp16_disk_bytes}B, tq={tq_disk_bytes}B)"
+            );
+
+            // Reopen fresh tier (simulated cold restart) and verify header flag + exact fidelity.
+            let pmkv = find_pmkv_file(dir.path());
+            let mut fixed = [0u8; FIXED_HEADER_LEN];
+            File::open(&pmkv).unwrap().read_exact(&mut fixed).unwrap();
+            let decoded_hdr = FixedHeader::decode(&fixed).unwrap();
+            assert!(
+                decoded_hdr.is_turboquant(),
+                "{label}: FLAG_TURBOQUANT must be set in FixedHeader"
+            );
+
+            let mut reopened = PrefixDiskTier::open(dir.path().to_path_buf(), 0).unwrap();
+            let cands = reopened.find_candidates(&query_tokens, &cfg, "bench-model", None);
+            assert_eq!(cands.len(), 1, "{label}: should match on cold restart");
+            let mut loaded = reopened
+                .load_candidate(cands[0].1, cands[0].0, &cfg, "bench-model", None)
+                .expect("TurboQuant PMKV0001 restore");
+            assert!(loaded.cache.turboquant_compression_active());
+            assert_eq!(loaded.cache.seq_len(), seq_len);
+
+            let (got_k0, got_v0) = loaded.cache.get(0).unwrap();
+            let got_k0_vec = crate::test_utils::to_f32_vec_eval(&got_k0);
+            let got_v0_vec = crate::test_utils::to_f32_vec_eval(&got_v0);
+            assert_eq!(
+                got_k0_vec, ref_k0_vec,
+                "{label}: restored dequantized keys must be bit-identical"
+            );
+            assert_eq!(
+                got_v0_vec, ref_v0_vec,
+                "{label}: restored dequantized values must be bit-identical"
+            );
+
+            // Packed Metal decode attention directly on the restored TurboQuant cache
+            // must match the live cache (exact parity, zero re-quantization!).
+            let got_attn = loaded
+                .cache
+                .try_compressed_attention(0, &q_probe, &next_k, &next_v, &attn_cfg)
+                .unwrap()
+                .expect("restored packed attention");
+            let got_attn_vec = crate::test_utils::to_f32_vec_eval(&got_attn);
+            assert_eq!(got_attn_vec.len(), ref_attn_vec.len());
+            for (i, (a, b)) in got_attn_vec.iter().zip(ref_attn_vec.iter()).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "{label}: restored packed attention mismatch at {i}: got={a}, ref={b}"
+                );
+            }
+            // Rollback on restored cache must cleanly drop appended token.
+            assert_eq!(loaded.cache.rollback(1), 1);
+            assert_eq!(loaded.cache.seq_len(), seq_len);
+
+            // Also verify encrypted AEAD + 3-way CRC32C round-trip on TurboQuant!
+            let enc_dir = tempfile::tempdir().unwrap();
+            {
+                let mut tier =
+                    PrefixDiskTier::open_encrypted(enc_dir.path().to_path_buf(), 0, key).unwrap();
+                tier.store(&tokens, &live, &[], "bench-model-enc");
+                assert_eq!(tier.len(), 1);
+            }
+            let mut enc_reopened =
+                PrefixDiskTier::open_encrypted(enc_dir.path().to_path_buf(), 0, key).unwrap();
+            let enc_cands =
+                enc_reopened.find_candidates(&query_tokens, &cfg, "bench-model-enc", None);
+            assert_eq!(enc_cands.len(), 1);
+            let enc_loaded = enc_reopened
+                .load_candidate(
+                    enc_cands[0].1,
+                    enc_cands[0].0,
+                    &cfg,
+                    "bench-model-enc",
+                    None,
+                )
+                .expect("encrypted TurboQuant PMKV restore");
+            let (ek0, _) = enc_loaded.cache.get(0).unwrap();
+            assert_eq!(
+                crate::test_utils::to_f32_vec_eval(&ek0),
+                ref_k0_vec,
+                "{label}: encrypted TurboQuant restore mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn hybrid_gdn_mamba_plus_turboquant_pmkv_roundtrip_parity() {
+        use crate::kv_cache::TurboQuantConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Hybrid 4-layer model: layers 0, 2 are GDN/SSM (empty in KV); layers 1, 3 use TurboQuant 3-bit KV.
+        let cfg = KVCacheConfig::new(4, 512, 2, 32)
+            .with_dtype(Dtype::Float16)
+            .with_turboquant_config(
+                TurboQuantConfig::uniform(3, 3)
+                    .with_sink_tokens(4)
+                    .with_recent_window(Some(16)),
+            );
+        let seq_len = 64usize;
+        let tokens: Vec<u32> = (100..100 + seq_len as u32).collect();
+        let mut cache = KVCache::new(cfg.clone());
+        let (k1, v1) = make_synthetic_kv(2, seq_len, 32, Dtype::Float16, 1.0);
+        let (k3, v3) = make_synthetic_kv(2, seq_len, 32, Dtype::Float16, 3.0);
+        cache.update_and_fetch(1, &k1, &v1).unwrap();
+        cache.update_and_fetch(3, &k3, &v3).unwrap();
+
+        // Populate recurrent GDN/SSM conv + state tensors at mark position 64.
+        let mut mamba = MambaCache::new(4);
+        let conv0 = Array::from_f32_slice(&[1.5f32; 3 * 16], &[1, 3, 16]);
+        let ssm0 = Array::from_f32_slice(&[0.25f32; 2 * 8 * 8], &[1, 2, 8, 8]);
+        let conv2 = Array::from_f32_slice(&[-2.25f32; 3 * 16], &[1, 3, 16]);
+        let ssm2 = Array::from_f32_slice(&[0.75f32; 2 * 8 * 8], &[1, 2, 8, 8]);
+        if let Some(e) = mamba.get_mut(0) {
+            e.conv_state = Some(conv0.clone());
+            e.ssm_state = Some(ssm0.clone());
+        }
+        if let Some(e) = mamba.get_mut(2) {
+            e.conv_state = Some(conv2.clone());
+            e.ssm_state = Some(ssm2.clone());
+        }
+
+        let (ref_k1, ref_v1) = cache.get(1).unwrap();
+        let ref_k1_vec = crate::test_utils::to_f32_vec_eval(&ref_k1);
+        let ref_v1_vec = crate::test_utils::to_f32_vec_eval(&ref_v1);
+        let (ref_k3, _) = cache.get(3).unwrap();
+        let ref_k3_vec = crate::test_utils::to_f32_vec_eval(&ref_k3);
+
+        {
+            let mut tier = PrefixDiskTier::open(dir.path().to_path_buf(), 0).unwrap();
+            tier.store(&tokens, &cache, &[(seq_len, mamba)], "hybrid-qwen35");
+            assert_eq!(tier.len(), 1);
+        }
+
+        let mut reopened = PrefixDiskTier::open(dir.path().to_path_buf(), 0).unwrap();
+        let mut query = tokens.clone();
+        query.push(999);
+        let cands = reopened.find_candidates(&query, &cfg, "hybrid-qwen35", Some(Some(4)));
+        assert_eq!(cands.len(), 1);
+        let loaded = reopened
+            .load_candidate(cands[0].1, cands[0].0, &cfg, "hybrid-qwen35", Some(Some(4)))
+            .expect("hybrid TurboQuant + Mamba restore");
+
+        assert!(loaded.cache.get(0).is_none());
+        assert!(loaded.cache.get(2).is_none());
+        let (got_k1, got_v1) = loaded.cache.get(1).unwrap();
+        let (got_k3, _) = loaded.cache.get(3).unwrap();
+        assert_eq!(crate::test_utils::to_f32_vec_eval(&got_k1), ref_k1_vec);
+        assert_eq!(crate::test_utils::to_f32_vec_eval(&got_v1), ref_v1_vec);
+        assert_eq!(crate::test_utils::to_f32_vec_eval(&got_k3), ref_k3_vec);
+
+        assert_eq!(loaded.recurrent_marks.len(), 1);
+        assert_eq!(loaded.recurrent_marks[0].0, seq_len);
+        let restored_mamba = &loaded.recurrent_marks[0].1;
+        assert_eq!(
+            crate::test_utils::to_f32_vec_eval(
+                restored_mamba.get(0).unwrap().conv_state.as_ref().unwrap()
+            ),
+            vec![1.5f32; 3 * 16]
+        );
+        assert_eq!(
+            crate::test_utils::to_f32_vec_eval(
+                restored_mamba.get(2).unwrap().ssm_state.as_ref().unwrap()
+            ),
+            vec![0.75f32; 2 * 8 * 8]
         );
     }
 }

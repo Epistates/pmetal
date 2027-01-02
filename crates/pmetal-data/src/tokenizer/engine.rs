@@ -365,6 +365,53 @@ impl TokenizerEngine {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
+        // Heavy-tail protection: when a batch has enough items and multiple
+        // Rayon workers are active, probe cumulative byte lengths with the
+        // 8-point CpuGrid skew check. Uniform batches take the zero-overhead
+        // fast path; skewed batches (e.g. a 128k-char document mixed with
+        // short prompts) are split into 4×workers byte-balanced slices and
+        // dispatched largest-first so no worker tail-stalls.
+        if texts.len() >= 16 && rayon::current_num_threads() > 1 {
+            let prefix =
+                crate::cpu_grid::CpuGrid::build_prefix_weights(&texts, |t| t.len() as u64 + 1);
+            if crate::cpu_grid::CpuGrid::probe_skew(&prefix).is_skewed {
+                return match &self.backend {
+                    Backend::Legacy(t) => {
+                        crate::cpu_grid::CpuGrid::par_try_map_from_prefix(&texts, &prefix, |text| {
+                            t.encode_fast(*text, add)
+                                .map(|e| e.get_ids().to_vec())
+                                .map_err(error)
+                        })
+                    }
+                    Backend::Canonical {
+                        tokenizer, prepend, ..
+                    } => crate::cpu_grid::CpuGrid::par_try_map_slices_from_prefix(
+                        &texts,
+                        &prefix,
+                        |slice| {
+                            let options = EncodeOptions::default()
+                                .with_add_special_tokens(add)
+                                .without_padding()
+                                .without_truncation();
+                            let encodings = tokenizer
+                                .encode(slice.to_vec(), &options)
+                                .wait()
+                                .map_err(error)?;
+                            Ok(encodings
+                                .into_iter()
+                                .map(|e| {
+                                    let mut ids = e.ids().to_vec();
+                                    if add && let Some(id) = prepend {
+                                        ids.insert(0, *id);
+                                    }
+                                    ids
+                                })
+                                .collect())
+                        },
+                    ),
+                };
+            }
+        }
         match &self.backend {
             Backend::Legacy(t) => legacy_batch(t, texts, add),
             Backend::Canonical {
@@ -691,6 +738,34 @@ mod tests {
             assert_eq!(row.ids, legacy.encode(text).unwrap(), "{text}");
             assert_eq!(current.decode_with_special_tokens(&row.ids).unwrap(), text);
             assert!(row.offsets.iter().all(|&(a, b)| text.get(a..b).is_some()));
+        }
+    }
+
+    #[test]
+    fn skewed_batch_tokenization_matches_single_doc_encoding_bit_for_bit() {
+        let legacy = byte_level_bpe(&["h i"], &["<s>"], Some("<s>"));
+        let canonical = Tokenizer::from_bytes(canonical_json(&legacy).as_bytes()).unwrap();
+
+        let short = "hi";
+        let long = "hi ".repeat(512);
+        let mut texts: Vec<&str> = vec![short; 56];
+        for _ in 0..8 {
+            texts.push(long.as_str());
+        }
+
+        for tok in [&legacy, &canonical] {
+            for add in [false, true] {
+                let batch = tok.encode_batch(&texts, add).unwrap();
+                assert_eq!(batch.len(), texts.len());
+                for (text, got) in texts.iter().zip(&batch) {
+                    let want = if add {
+                        tok.encode_with_special_tokens(text).unwrap()
+                    } else {
+                        tok.encode(text).unwrap()
+                    };
+                    assert_eq!(got, &want);
+                }
+            }
         }
     }
 }

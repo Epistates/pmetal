@@ -61,6 +61,33 @@ pub struct Slot {
     pub finish_reason: Option<FinishReason>,
     /// Reserved token blocks for this request while the slot is active.
     pub reserved_blocks: usize,
+    /// Sorted prompt offsets where deferred shared-prefix burst followers are
+    /// waiting to blit-clone this leader's live KV/GDN state.
+    pub coalesce_checkpoints: Vec<usize>,
+    /// Previously generated tokens awaiting schedule-exact 1-token decode replay
+    /// after preemption resume (`decode_replay`).
+    pub decode_replay_queue: VecDeque<u32>,
+    /// Number of previously generated tokens replayed so far on resume.
+    pub decode_replayed: usize,
+    /// Number of previously generated tokens to replay into a fresh grammar
+    /// matcher on preemption resume (`grammar_replay`).
+    pub grammar_replay: usize,
+}
+
+/// Snapshot captured when a decoding slot is preempted so it can later resume
+/// schedule-exact via `decode_replay` without re-prefilling generated tokens as
+/// a slice.
+#[derive(Debug, Clone)]
+pub struct PreemptedSlot {
+    pub id: SlotId,
+    pub prompt: Vec<u32>,
+    pub generated: Vec<u32>,
+    pub params: SlotParams,
+    pub cached_prefix: usize,
+    /// Number of previously generated tokens to replay 1-by-1 as single-token decode steps.
+    pub decode_replay: usize,
+    /// Number of generated tokens to replay into a fresh grammar matcher if constrained.
+    pub grammar_replay: usize,
 }
 
 /// State machine for a slot.
@@ -71,6 +98,10 @@ pub enum SlotState {
     Pending,
     /// Prompt is being processed (may span multiple steps).
     Prefilling,
+    /// Preempted slot replaying its previously generated tokens 1-by-1 as
+    /// single-token decode steps (`decode_replay`) so continuation logits stay
+    /// schedule-exact.
+    Replaying,
     /// Prompt done; per-step batched decode is producing completion tokens.
     Decoding,
     /// Terminated normally (stop token / EOS / length limit).
@@ -183,6 +214,9 @@ pub struct Step {
     /// Slots to decode one token each, as one batched step. Empty when no
     /// slot is decoding.
     pub decode: Vec<SlotId>,
+    /// Preempted slots replaying one previously generated token each as a
+    /// strict single-token decode step whose logits are discarded (`decode_replay`).
+    pub decode_replay: Vec<(SlotId, u32)>,
     /// One chunk of the prompt of the slot that is prefilling, to run after
     /// the decode.
     pub prefill: Option<PrefillChunk>,
@@ -205,6 +239,12 @@ struct PendingRequest {
     reserved_blocks: usize,
     /// How many later requests were admitted ahead of this one.
     overtaken: usize,
+    /// Previously generated tokens to replay 1-by-1 after prompt prefill.
+    decode_replay_tokens: Vec<u32>,
+    /// Grammar replay token count for preemption continuation.
+    grammar_replay: usize,
+    /// Already-registered shared-prefix coalescing checkpoints (prompt-relative).
+    coalesce_checkpoints: Vec<usize>,
 }
 
 /// Pure-`std` scheduler core backing `ContinuousBatcher`.
@@ -216,6 +256,7 @@ pub struct BatchPlanner {
     padded_row_step: Option<usize>,
     /// Maintained counts to size `Step::decode` and `drain_retired` exactly.
     decoding_count: usize,
+    replaying_count: usize,
     retired_count: usize,
     /// Maintained live counts and reserved-block sum for O(1) admission checks.
     live_count: usize,
@@ -238,11 +279,18 @@ impl BatchPlanner {
             pending: VecDeque::with_capacity(pending_cap),
             padded_row_step: None,
             decoding_count: 0,
+            replaying_count: 0,
             retired_count: 0,
             live_count: 0,
             active_blocks: 0,
             any_prefilling: false,
         }
+    }
+
+    /// Allocate a fresh unique [`SlotId`] for deferred/coalesced tracking before
+    /// the request enters the active batcher queue.
+    pub fn reserve_slot_id(&self) -> SlotId {
+        SlotId::next()
     }
 
     /// Count the block budget as one padded buffer instead of a sum.
@@ -255,9 +303,9 @@ impl BatchPlanner {
         &self.config
     }
 
-    /// Number of currently active slots (Prefilling or Decoding).
+    /// Number of currently active slots (Prefilling, Replaying, or Decoding).
     pub fn active_slots(&self) -> usize {
-        self.decoding_count + usize::from(self.any_prefilling)
+        self.decoding_count + self.replaying_count + usize::from(self.any_prefilling)
     }
 
     /// Depth of the pending queue.
@@ -282,13 +330,24 @@ impl BatchPlanner {
         params: SlotParams,
         cached_prefix: usize,
     ) -> Result<SlotId, PlanEnqueueError> {
+        self.enqueue_with_id_after_prefix(SlotId::next(), prompt, params, cached_prefix)
+    }
+
+    /// Enqueue a request under a caller-reserved [`SlotId`] after `cached_prefix`
+    /// restored tokens (used when waking coalesced shared-prefix burst followers).
+    pub fn enqueue_with_id_after_prefix(
+        &mut self,
+        id: SlotId,
+        prompt: Vec<u32>,
+        params: SlotParams,
+        cached_prefix: usize,
+    ) -> Result<SlotId, PlanEnqueueError> {
         if prompt.is_empty() {
             return Err(PlanEnqueueError::EmptyPrompt);
         }
         if self.pending.len() >= self.config.max_queue_depth {
             return Err(PlanEnqueueError::Saturated);
         }
-        let id = SlotId::next();
         let request_tokens = cached_prefix
             .saturating_add(prompt.len())
             .saturating_add(params.max_new_tokens);
@@ -301,8 +360,126 @@ impl BatchPlanner {
             enqueued_at: Instant::now(),
             reserved_blocks,
             overtaken: 0,
+            decode_replay_tokens: Vec::new(),
+            grammar_replay: 0,
+            coalesce_checkpoints: Vec::new(),
         });
         Ok(id)
+    }
+
+    /// Enqueue a preempted slot for schedule-exact resumption (`decode_replay`).
+    ///
+    /// `prompt_suffix` is the uncached suffix of the original prompt (may be empty
+    /// if the KV seed already covers the entire prompt). `generated` holds the
+    /// tokens generated before preemption; they are NEVER merged into a prefill
+    /// chunk and instead replay 1-by-1 via [`Step::decode_replay`].
+    pub fn enqueue_resumed(
+        &mut self,
+        id: SlotId,
+        prompt_suffix: Vec<u32>,
+        generated: Vec<u32>,
+        params: SlotParams,
+        cached_prefix: usize,
+        grammar_replay: usize,
+    ) -> Result<SlotId, PlanEnqueueError> {
+        if prompt_suffix.is_empty() && generated.is_empty() && cached_prefix == 0 {
+            return Err(PlanEnqueueError::EmptyPrompt);
+        }
+        if self.pending.len() >= self.config.max_queue_depth {
+            return Err(PlanEnqueueError::Saturated);
+        }
+        let request_tokens = cached_prefix
+            .saturating_add(prompt_suffix.len())
+            .saturating_add(params.max_new_tokens.max(generated.len()));
+        let reserved_blocks = self.config.reserved_blocks_for(request_tokens);
+        self.pending.push_back(PendingRequest {
+            id,
+            prompt: prompt_suffix,
+            params,
+            cached_prefix,
+            enqueued_at: Instant::now(),
+            reserved_blocks,
+            overtaken: 0,
+            decode_replay_tokens: generated,
+            grammar_replay,
+            coalesce_checkpoints: Vec::new(),
+        });
+        Ok(id)
+    }
+
+    /// Pin an absolute prompt token position `abs_pos` as a shared-prefix
+    /// coalescing checkpoint on `slot` (Pending or Prefilling) so its next
+    /// prefill chunk lands cleanly on `abs_pos` for follower GPU blit-cloning.
+    pub fn add_coalesce_checkpoint(&mut self, slot: SlotId, abs_pos: usize) -> bool {
+        if let Some(s) = self.slots.iter_mut().find(|s| s.id == slot) {
+            let prompt_end = s.cached_prefix.saturating_add(s.prompt.len());
+            let computed = s.cached_prefix.saturating_add(s.prefilled);
+            if abs_pos <= computed || abs_pos >= prompt_end {
+                return false;
+            }
+            let rel = abs_pos - s.cached_prefix;
+            if !s.coalesce_checkpoints.contains(&rel) {
+                s.coalesce_checkpoints.push(rel);
+                s.coalesce_checkpoints.sort_unstable();
+            }
+            return true;
+        }
+        if let Some(req) = self.pending.iter_mut().find(|r| r.id == slot) {
+            let prompt_end = req.cached_prefix.saturating_add(req.prompt.len());
+            if abs_pos <= req.cached_prefix || abs_pos >= prompt_end {
+                return false;
+            }
+            let rel = abs_pos - req.cached_prefix;
+            if !req.coalesce_checkpoints.contains(&rel) {
+                req.coalesce_checkpoints.push(rel);
+                req.coalesce_checkpoints.sort_unstable();
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Remaining output token budget (`max_new_tokens - generated.len()`) for `slot`.
+    pub fn remaining_tokens(&self, slot: SlotId) -> Option<usize> {
+        self.slots
+            .iter()
+            .find(|s| s.id == slot)
+            .map(|s| s.params.max_new_tokens.saturating_sub(s.generated.len()))
+    }
+
+    /// Preempt an active `Decoding` (or `Replaying`) slot, releasing its slot
+    /// and reserved blocks immediately and returning a [`PreemptedSlot`]
+    /// snapshot carrying `decode_replay = generated.len()` for schedule-exact
+    /// resumption.
+    pub fn preempt(&mut self, slot: SlotId) -> Option<PreemptedSlot> {
+        let pos = self.slots.iter().position(|s| {
+            s.id == slot && matches!(s.state, SlotState::Decoding | SlotState::Replaying)
+        })?;
+        let s = self.slots.swap_remove(pos);
+        match s.state {
+            SlotState::Decoding => self.decoding_count -= 1,
+            SlotState::Replaying => self.replaying_count -= 1,
+            _ => {}
+        }
+        self.live_count -= 1;
+        self.active_blocks -= s.reserved_blocks;
+        // Combine already-replayed + any still-queued tokens in order.
+        let mut generated = s.generated;
+        generated.extend(s.decode_replay_queue);
+        let decode_replay = generated.len();
+        Some(PreemptedSlot {
+            id: s.id,
+            prompt: s.prompt,
+            generated,
+            params: s.params,
+            cached_prefix: s.cached_prefix,
+            decode_replay,
+            grammar_replay: if s.grammar_replay > 0 {
+                decode_replay
+            } else {
+                0
+            },
+        })
     }
 
     /// Total reserved blocks across all live slots.
@@ -331,7 +508,10 @@ impl BatchPlanner {
         for s in &self.slots {
             if matches!(
                 s.state,
-                SlotState::Pending | SlotState::Prefilling | SlotState::Decoding
+                SlotState::Pending
+                    | SlotState::Prefilling
+                    | SlotState::Replaying
+                    | SlotState::Decoding
             ) {
                 rows += 1;
                 longest = longest.max(s.reserved_blocks);
@@ -380,9 +560,16 @@ impl BatchPlanner {
             }
             self.live_count += 1;
             self.active_blocks += req.reserved_blocks;
+            let replay_queue: VecDeque<u32> = req.decode_replay_tokens.into_iter().collect();
+            let initial_state = if req.prompt.is_empty() && !replay_queue.is_empty() {
+                self.replaying_count += 1;
+                SlotState::Replaying
+            } else {
+                SlotState::Pending
+            };
             self.slots.push(Slot {
                 id: req.id,
-                state: SlotState::Pending,
+                state: initial_state,
                 prompt: req.prompt,
                 generated: Vec::new(),
                 params: req.params,
@@ -391,6 +578,10 @@ impl BatchPlanner {
                 enqueued_at: req.enqueued_at,
                 finish_reason: None,
                 reserved_blocks: req.reserved_blocks,
+                coalesce_checkpoints: req.coalesce_checkpoints,
+                decode_replay_queue: replay_queue,
+                decode_replayed: 0,
+                grammar_replay: req.grammar_replay,
             });
         }
 
@@ -419,20 +610,35 @@ impl BatchPlanner {
         } else {
             Vec::with_capacity(self.decoding_count)
         };
+        let mut decode_replay = if self.replaying_count == 0 {
+            Vec::new()
+        } else {
+            Vec::with_capacity(self.replaying_count)
+        };
         let mut prefill = None;
         for slot in &self.slots {
             match slot.state {
                 SlotState::Decoding => decode.push(slot.id),
+                SlotState::Replaying => {
+                    if let Some(&next_tok) = slot.decode_replay_queue.front() {
+                        decode_replay.push((slot.id, next_tok));
+                    }
+                }
                 SlotState::Prefilling => {
                     let start = slot.prefilled;
                     let remaining = slot.prompt.len() - start;
                     let step = slot.params.prefill_step_size;
                     // A step size of 0 prefills the rest in one forward.
-                    let len = if step == 0 {
+                    let mut len = if step == 0 {
                         remaining
                     } else {
                         chunk_len_fn(step, slot.cached_prefix + start).min(remaining)
                     };
+                    // Stop cleanly on any pinned shared-prefix coalescing checkpoint
+                    // so followers can blit-clone live KV/GDN state at that exact offset.
+                    if let Some(&cp) = slot.coalesce_checkpoints.iter().find(|&&cp| cp > start) {
+                        len = len.min(cp - start);
+                    }
                     prefill = Some(PrefillChunk {
                         slot: slot.id,
                         chunk: slot.prompt[start..start + len].to_vec(),
@@ -442,7 +648,11 @@ impl BatchPlanner {
                 _ => {}
             }
         }
-        (!decode.is_empty() || prefill.is_some()).then_some(Step { decode, prefill })
+        (!decode.is_empty() || !decode_replay.is_empty() || prefill.is_some()).then_some(Step {
+            decode,
+            decode_replay,
+            prefill,
+        })
     }
 
     /// Update slot state after a prefill chunk has been processed.
@@ -450,10 +660,62 @@ impl BatchPlanner {
         if let Some(s) = self.slots.iter_mut().find(|s| s.id == slot) {
             debug_assert_eq!(s.state, SlotState::Prefilling);
             s.prefilled = s.prefilled.saturating_add(chunk_len).min(s.prompt.len());
+            s.coalesce_checkpoints.retain(|&cp| cp > s.prefilled);
             if final_chunk {
-                s.state = SlotState::Decoding;
                 self.any_prefilling = false;
-                self.decoding_count += 1;
+                if s.decode_replay_queue.is_empty() {
+                    s.state = SlotState::Decoding;
+                    self.decoding_count += 1;
+                } else {
+                    s.state = SlotState::Replaying;
+                    self.replaying_count += 1;
+                }
+            }
+        }
+    }
+
+    /// Number of queued `decode_replay` tokens remaining for `slot` (`0` if none).
+    #[must_use]
+    pub fn decode_replay_remaining(&self, slot: SlotId) -> usize {
+        self.slots
+            .iter()
+            .find(|s| s.id == slot)
+            .map_or(0, |s| s.decode_replay_queue.len())
+    }
+
+    /// Advance schedule-exact 1-token `decode_replay` steps for resumed slots.
+    ///
+    /// Once a slot's `decode_replay_queue` drains completely, it transitions to
+    /// `SlotState::Decoding` so normal token generation resumes seamlessly.
+    pub fn advance_decode_replay<I>(&mut self, replayed: I)
+    where
+        I: IntoIterator<Item = (SlotId, u32)>,
+    {
+        for (id, token) in replayed {
+            let Some(s) = self
+                .slots
+                .iter_mut()
+                .find(|s| s.id == id && s.state == SlotState::Replaying)
+            else {
+                continue;
+            };
+            if s.decode_replay_queue.front().copied() == Some(token) {
+                let _ = s.decode_replay_queue.pop_front();
+                s.generated.push(token);
+                s.decode_replayed = s.decode_replayed.saturating_add(1);
+                if s.decode_replay_queue.is_empty() {
+                    self.replaying_count -= 1;
+                    if s.generated.len() >= s.params.max_new_tokens {
+                        s.state = SlotState::Finished;
+                        s.finish_reason = Some(FinishReason::Length);
+                        self.live_count -= 1;
+                        self.active_blocks -= s.reserved_blocks;
+                        self.retired_count += 1;
+                    } else {
+                        s.state = SlotState::Decoding;
+                        self.decoding_count += 1;
+                    }
+                }
             }
         }
     }
@@ -514,6 +776,7 @@ impl BatchPlanner {
                 SlotState::Finished | SlotState::Cancelled => return false,
                 SlotState::Pending => {}
                 SlotState::Prefilling => self.any_prefilling = false,
+                SlotState::Replaying => self.replaying_count -= 1,
                 SlotState::Decoding => self.decoding_count -= 1,
             }
             self.live_count -= 1;

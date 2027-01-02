@@ -43,6 +43,22 @@ int main(int argc, char **argv) {
     assert(st == PMETAL_OK);
     assert(session != NULL);
 
+    /* Engine handle passed to session APIs must fail with PMETAL_ERR_NULL_HANDLE. */
+    assert(pmetal_session_set_grammar((PMetalSession *)engine, "{\"type\":\"object\"}", err, sizeof(err))
+           == PMETAL_ERR_NULL_HANDLE);
+    assert(pmetal_session_set_kv_bits((PMetalSession *)engine, 4, 4, 64, err, sizeof(err))
+           == PMETAL_ERR_NULL_HANDLE);
+
+    /* Session configuration APIs succeed on a valid session handle. */
+    assert(pmetal_session_set_grammar(session, "{\"type\":\"object\"}", err, sizeof(err)) == PMETAL_OK);
+    assert(pmetal_session_set_tools(session, "[{\"type\":\"function\"}]", err, sizeof(err)) == PMETAL_OK);
+    assert(pmetal_session_set_lora(session, "/tmp/adapter", err, sizeof(err)) == PMETAL_OK);
+    assert(pmetal_session_set_kv_bits(session, 4, 4, 64, err, sizeof(err)) == PMETAL_OK);
+    assert(pmetal_session_set_kv_bits(session, 7, 4, 64, err, sizeof(err)) == PMETAL_ERR_INVALID_ARG);
+    size_t trimmed = 99;
+    assert(pmetal_session_rollback(session, 4, &trimmed, err, sizeof(err)) == PMETAL_OK);
+    assert(trimmed == 0);
+
     pmetal_generate_options_t opts;
     pmetal_generate_options_init(&opts);
     assert(opts.struct_size == sizeof(pmetal_generate_options_t));

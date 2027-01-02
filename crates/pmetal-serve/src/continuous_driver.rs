@@ -634,6 +634,66 @@ impl ContinuousEngineState {
         self.caches.replace(idx, cache)
     }
 
+    /// Atomically materialize and GPU-blit-clone `src`'s live KV cache (and
+    /// hybrid recurrent GDN/Mamba state, if present) WITHOUT mutating `src`.
+    ///
+    /// Enforces atomic-before-mutate discipline so any failure leaves both
+    /// source and destination untouched.
+    pub fn clone_slot_state(
+        &mut self,
+        src: SlotId,
+    ) -> Result<(KVCache, Option<MambaCache>), Exception> {
+        let idx = self.map.get(src).ok_or_else(|| {
+            Exception::custom(format!("clone_slot_state: slot {src:?} not admitted"))
+        })?;
+        let kv = self.caches.get_mut(idx).ok_or_else(|| {
+            Exception::custom(format!("clone_slot_state: missing KV cache for {src:?}"))
+        })?;
+        kv.eval();
+        let cloned_kv = kv.fork();
+        let cloned_mamba = match self.recurrent.as_ref() {
+            Some(rows) => {
+                let mc = rows.get(idx).ok_or_else(|| {
+                    Exception::custom(format!(
+                        "clone_slot_state: missing recurrent state for {src:?}"
+                    ))
+                })?;
+                mc.eval();
+                Some(mc.clone())
+            }
+            None => None,
+        };
+        Ok((cloned_kv, cloned_mamba))
+    }
+
+    /// Blit-clone `src`'s live warm KV/GDN state directly into an already
+    /// admitted destination slot `dst`, returning the cloned token prefix length.
+    pub fn blit_clone_slot_into(&mut self, src: SlotId, dst: SlotId) -> Result<usize, Exception> {
+        let (cloned_kv, cloned_mamba) = self.clone_slot_state(src)?;
+        let prefix_len = cloned_kv.seq_len();
+        self.replace_cache(dst, cloned_kv)?;
+        if let Some(mc) = cloned_mamba {
+            self.replace_recurrent(dst, mc)?;
+        }
+        Ok(prefix_len)
+    }
+
+    /// Feed a previously generated token into `slot`'s sampler history during
+    /// schedule-exact `decode_replay` so penalties and grammar processors match
+    /// an uninterrupted run.
+    pub fn commit_replay_token(&mut self, slot: SlotId, token: u32) -> Result<(), Exception> {
+        let sampler = self
+            .map
+            .get(slot)
+            .and_then(|idx| self.samplers.get_mut(idx))
+            .and_then(Option::as_mut)
+            .ok_or_else(|| {
+                Exception::custom(format!("commit_replay_token: slot {slot:?} has no sampler"))
+            })?;
+        sampler.commit(&[token]);
+        Ok(())
+    }
+
     /// Roll back `trim_tokens` rejected speculative tokens on `slot`'s KV cache
     /// without affecting sibling lanes. Returns the actual token count trimmed.
     pub fn rollback_slot(&mut self, slot: SlotId, trim_tokens: usize) -> Result<usize, Exception> {
@@ -1094,6 +1154,39 @@ pub(crate) fn extract_last_logits(logits: &Array) -> Result<Array, Exception> {
         .squeeze_axes(&[seq_axis as i32]))
 }
 
+/// Schedule-exact preemption resume (`decode_replay`):
+/// feed each previously generated token as a strict single-token `[1, 1]`
+/// decode forward, discarding the output logits while advancing the slot's KV
+/// cache, recurrent GDN/Mamba state, and sampler penalty/grammar state.
+///
+/// Because every replayed token executes under the exact 1-token decode kernel
+/// shape that originally produced it (never merged into a multi-token prefill
+/// slice), continuation logits remain bit- and schedule-exact.
+pub fn drive_decode_replay_step<F: SlotForward>(
+    forward: &mut F,
+    state: &mut ContinuousEngineState,
+    replays: &[(SlotId, u32)],
+) -> Result<Vec<(SlotId, u32)>, Exception> {
+    if replays.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut completed = Vec::with_capacity(replays.len());
+    for &(slot, token) in replays {
+        let batch = batch_for_adapter_id(state.slot_adapter_id(slot));
+        let (cache, recurrent) = state.slot_caches(slot).ok_or_else(|| {
+            Exception::custom(format!("decode_replay: slot {slot:?} not admitted"))
+        })?;
+        let logits = with_lora_batch(&batch, || forward.forward(&[token], cache, recurrent))?;
+        // Materialize the single-token KV/recurrent update; discard the logits.
+        logits
+            .try_eval()
+            .map_err(|e| Exception::custom(e.to_string()))?;
+        state.commit_replay_token(slot, token)?;
+        completed.push((slot, token));
+    }
+    Ok(completed)
+}
+
 /// Multi-row speculative verification proposal for one batch lane.
 #[derive(Debug, Clone)]
 pub struct SlotDraftProposal {
@@ -1103,35 +1196,114 @@ pub struct SlotDraftProposal {
     pub anchor_token: u32,
     /// Candidate draft tokens (`[draft_0, ..., draft_{k-1}]`).
     pub draft_tokens: Vec<u32>,
+    /// Remaining request output headroom (`max_new_tokens - emitted`), clamping
+    /// verified emissions so a speculative round never leaks past `max_new_tokens`.
+    pub remaining_budget: Option<usize>,
+    /// Nominal decode token grant for this tick (`None` = unconstrained).
+    pub tick_grant: Option<usize>,
+    /// Tokens a speculative round MAY commit past `tick_grant` (bounded by
+    /// `remaining_budget`), preventing truncated/draft-less final rounds at
+    /// batch tick boundaries (`overshoot`).
+    pub overshoot: usize,
+    /// Stop token IDs that terminate this lane immediately during verification.
+    pub stop_tokens: Vec<u32>,
 }
 
-/// Per-lane outcome of [`drive_batched_spec_verify_step`].
+impl SlotDraftProposal {
+    /// Construct a proposal with default unconstrained budget and zero overshoot.
+    #[must_use]
+    pub fn new(slot: SlotId, anchor_token: u32, draft_tokens: Vec<u32>) -> Self {
+        Self {
+            slot,
+            anchor_token,
+            draft_tokens,
+            remaining_budget: None,
+            tick_grant: None,
+            overshoot: 0,
+            stop_tokens: Vec::new(),
+        }
+    }
+
+    /// Attach request headroom, tick grant, and speculative overshoot allowance.
+    #[must_use]
+    pub fn with_budget_and_overshoot(
+        mut self,
+        remaining_budget: usize,
+        tick_grant: Option<usize>,
+        overshoot: usize,
+    ) -> Self {
+        self.remaining_budget = Some(remaining_budget);
+        self.tick_grant = tick_grant;
+        self.overshoot = overshoot;
+        self
+    }
+
+    /// Attach stop tokens so verification stops cleanly at stop boundaries.
+    #[must_use]
+    pub fn with_stop_tokens(mut self, stop_tokens: Vec<u32>) -> Self {
+        self.stop_tokens = stop_tokens;
+        self
+    }
+
+    /// Maximum number of verified tokens this round may emit.
+    #[inline]
+    #[must_use]
+    pub fn effective_emit_limit(&self) -> usize {
+        let grant_cap = self
+            .tick_grant
+            .map(|g| g.saturating_add(self.overshoot))
+            .unwrap_or(usize::MAX);
+        let budget_cap = self.remaining_budget.unwrap_or(usize::MAX);
+        grant_cap.min(budget_cap)
+    }
+}
+
+/// Per-lane outcome of [`drive_batched_spec_verify_step`] /
+/// [`drive_batched_spec_verify_step_streaming`].
 #[derive(Debug, Clone)]
 pub struct SlotSpecVerifyOutcome {
     /// Target slot verified.
     pub slot: SlotId,
-    /// Accepted draft tokens followed by the verified target bonus/correction token.
+    /// Accepted draft tokens followed by the verified target bonus/correction token,
+    /// strictly clamped to stop-token and `effective_emit_limit()` boundaries.
     pub emitted_tokens: Vec<u32>,
     /// Number of draft tokens proposed for this lane.
     pub drafted: usize,
     /// Number of draft tokens accepted by the target model.
     pub accepted: usize,
-    /// Number of rejected draft tail tokens rolled back on this lane.
+    /// Number of KV entries rolled back on this lane (rejected tail + overshoot trim).
     pub replayed: usize,
+    /// Number of tokens delivered mid-tick via `on_partial_emit`.
+    pub partial_emits: usize,
+    /// Number of accepted/bonus tokens trimmed because the speculative round
+    /// crossed a stop-token, tick-grant+overshoot, or `max_new_tokens` boundary.
+    pub overshoot_trimmed: usize,
+    /// Whether verification hit one of `proposal.stop_tokens` (stop token is
+    /// NOT emitted in `emitted_tokens`).
+    pub stopped_by_token: bool,
 }
 
 /// Verify speculative draft blocks across multiple batch lanes simultaneously,
 /// rolling back only each lane's rejected KV tail independently.
-///
-/// For each lane `i`, feeds `[anchor_token, draft_0, ..., draft_{k-1}]` through
-/// [`SlotForward::forward_verify_batch`], checks row `j` against `draft_j` via
-/// greedy argmax verification, accepts the matching prefix plus the target's
-/// correction/bonus token at position `accepted`, and trims `(k - accepted)`
-/// orphaned KV entries on that lane alone.
 pub fn drive_batched_spec_verify_step<F: SlotForward>(
     forward: &mut F,
     state: &mut ContinuousEngineState,
     proposals: &[SlotDraftProposal],
+) -> Result<Vec<SlotSpecVerifyOutcome>, Exception> {
+    drive_batched_spec_verify_step_streaming(forward, state, proposals, |_, _| true)
+}
+
+/// Mid-tick partial-emission variant of [`drive_batched_spec_verify_step`].
+///
+/// Invokes `on_partial_emit(slot, token)` immediately for EACH verified token
+/// as soon as that token is accepted inside the tick — before subsequent lanes
+/// or KV rollback finish — while enforcing stop-token and speculative
+/// `overshoot` boundary clamping and exact per-lane KV rollback.
+pub fn drive_batched_spec_verify_step_streaming<F: SlotForward>(
+    forward: &mut F,
+    state: &mut ContinuousEngineState,
+    proposals: &[SlotDraftProposal],
+    mut on_partial_emit: impl FnMut(SlotId, u32) -> bool,
 ) -> Result<Vec<SlotSpecVerifyOutcome>, Exception> {
     if proposals.is_empty() {
         return Ok(Vec::new());
@@ -1180,27 +1352,59 @@ pub fn drive_batched_spec_verify_step<F: SlotForward>(
                 target_ids.len()
             )));
         }
+
+        let emit_limit = prop.effective_emit_limit();
         let mut accepted = 0usize;
-        let mut emitted = Vec::with_capacity(k + 1);
+        let mut raw_verified = Vec::with_capacity(k + 1);
         for (j, &draft_tok) in prop.draft_tokens.iter().enumerate() {
             let target_tok = target_ids[j];
             if target_tok == draft_tok {
-                emitted.push(draft_tok);
+                raw_verified.push(draft_tok);
                 accepted += 1;
             } else {
                 // First mismatch emits target's correction token; reject remainder.
-                emitted.push(target_tok);
+                raw_verified.push(target_tok);
                 break;
             }
         }
         if accepted == k {
             // All drafts accepted: append bonus token predicted after draft_{k-1}.
-            emitted.push(target_ids[k]);
+            raw_verified.push(target_ids[k]);
         }
-        // Roll back rejected tail entries only on this lane.
+
+        // Mid-tick partial emission + stop-token & overshoot boundary clamping.
+        let mut emitted = Vec::with_capacity(raw_verified.len());
+        let mut partial_emits = 0usize;
+        let mut stopped_by_token = false;
+        let mut overshoot_trimmed = 0usize;
+        for (idx, &tok) in raw_verified.iter().enumerate() {
+            if prop.stop_tokens.contains(&tok) {
+                stopped_by_token = true;
+                // Remaining verified tokens past stop are trimmed overshoot.
+                overshoot_trimmed = raw_verified.len().saturating_sub(idx + 1);
+                break;
+            }
+            if emitted.len() >= emit_limit {
+                overshoot_trimmed = raw_verified.len().saturating_sub(idx);
+                break;
+            }
+            emitted.push(tok);
+            partial_emits += 1;
+            if !on_partial_emit(prop.slot, tok) {
+                // Caller signalled stop sequence or client cancellation mid-tick.
+                overshoot_trimmed = raw_verified.len().saturating_sub(idx + 1);
+                break;
+            }
+        }
+
+        // Roll back rejected tail entries AND any overshoot positions past the
+        // stop/budget boundary on this lane alone so KV state stays exact.
         let rejected = k - accepted;
-        let replayed = if rejected > 0 {
-            state.rollback_slot(prop.slot, rejected)?
+        let accepted_kept = accepted.min(emitted.len());
+        let extra_trim = accepted.saturating_sub(accepted_kept);
+        let total_trim = rejected.saturating_add(extra_trim);
+        let replayed = if total_trim > 0 {
+            state.rollback_slot(prop.slot, total_trim)?
         } else {
             0
         };
@@ -1208,8 +1412,11 @@ pub fn drive_batched_spec_verify_step<F: SlotForward>(
             slot: prop.slot,
             emitted_tokens: emitted,
             drafted: k,
-            accepted,
+            accepted: accepted_kept,
             replayed,
+            partial_emits,
+            overshoot_trimmed,
+            stopped_by_token,
         });
     }
     Ok(outcomes)
@@ -1274,16 +1481,8 @@ mod tests {
             &mut stub,
             &mut state,
             &[
-                SlotDraftProposal {
-                    slot: s0,
-                    anchor_token: 1,
-                    draft_tokens: vec![5, 6, 7],
-                },
-                SlotDraftProposal {
-                    slot: s1,
-                    anchor_token: 2,
-                    draft_tokens: vec![9, 10, 11],
-                },
+                SlotDraftProposal::new(s0, 1, vec![5, 6, 7]),
+                SlotDraftProposal::new(s1, 2, vec![9, 10, 11]),
             ],
         )
         .unwrap();
