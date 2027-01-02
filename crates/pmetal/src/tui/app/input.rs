@@ -904,7 +904,8 @@ impl App {
         if !self.modal_stack.is_empty() {
             match target {
                 HitTarget::ModalBackdrop | HitTarget::ModalButton(ModalBtn::Close) => {
-                    let is_progress = matches!(self.modal_stack.last(), Some(Modal::Progress { .. }));
+                    let is_progress =
+                        matches!(self.modal_stack.last(), Some(Modal::Progress { .. }));
                     self.modal_stack.pop();
                     if is_progress {
                         self.cancel_hf_search();

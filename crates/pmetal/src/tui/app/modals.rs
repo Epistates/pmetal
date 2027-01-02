@@ -492,7 +492,10 @@ impl App {
         }
     }
 
-    pub(crate) fn resolve_profile_for_value(&self, value: &str) -> Option<pmetal_core::ModelProfile> {
+    pub(crate) fn resolve_profile_for_value(
+        &self,
+        value: &str,
+    ) -> Option<pmetal_core::ModelProfile> {
         let trimmed = value.trim();
         if trimmed.is_empty() {
             return None;

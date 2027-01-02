@@ -336,12 +336,11 @@ impl Modal {
 
     /// Scroll the active modal's list/body via mouse wheel.
     pub fn handle_mouse_scroll(&mut self, down: bool) {
-        let step_key = if down {
-            KeyCode::Down
-        } else {
-            KeyCode::Up
-        };
-        let _ = self.handle_key(KeyEvent::new(step_key, crossterm::event::KeyModifiers::NONE));
+        let step_key = if down { KeyCode::Down } else { KeyCode::Up };
+        let _ = self.handle_key(KeyEvent::new(
+            step_key,
+            crossterm::event::KeyModifiers::NONE,
+        ));
     }
 
     pub fn error(title: impl Into<String>, message: impl Into<String>) -> Self {
@@ -713,13 +712,19 @@ impl Modal {
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
                     *selected = selected.next();
-                    let idx = ThemeId::ALL.iter().position(|&t| t == *selected).unwrap_or(0);
+                    let idx = ThemeId::ALL
+                        .iter()
+                        .position(|&t| t == *selected)
+                        .unwrap_or(0);
                     list_state.select(Some(idx));
                     None
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
                     *selected = selected.prev();
-                    let idx = ThemeId::ALL.iter().position(|&t| t == *selected).unwrap_or(0);
+                    let idx = ThemeId::ALL
+                        .iter()
+                        .position(|&t| t == *selected)
+                        .unwrap_or(0);
                     list_state.select(Some(idx));
                     None
                 }
@@ -749,13 +754,12 @@ impl Modal {
                     }
                     None
                 }
-                KeyCode::Enter => list_state
-                    .selected()
-                    .and_then(|i| recipes.get(i))
-                    .map(|r| ModalAction::ApplyRecipe {
+                KeyCode::Enter => list_state.selected().and_then(|i| recipes.get(i)).map(|r| {
+                    ModalAction::ApplyRecipe {
                         tab: *tab,
                         recipe_id: r.id.clone(),
-                    }),
+                    }
+                }),
                 _ => None,
             },
 
@@ -841,7 +845,10 @@ impl Modal {
         let popup_area = centered_rect(area, self.width_pct(), self.height_pct());
 
         Clear.render(popup_area, buf);
-        publish(popup_area, HitTarget::Pane(crate::tui::mouse::PaneId::ModalBody));
+        publish(
+            popup_area,
+            HitTarget::Pane(crate::tui::mouse::PaneId::ModalBody),
+        );
 
         match self {
             Modal::Confirm {
@@ -908,7 +915,9 @@ impl Modal {
             | Modal::Info { .. }
             | Modal::Progress { .. } => 50,
             Modal::TextInput { .. } => 60,
-            Modal::ModelPicker { .. } | Modal::DatasetPicker { .. } | Modal::RecipePicker { .. } => 70,
+            Modal::ModelPicker { .. }
+            | Modal::DatasetPicker { .. }
+            | Modal::RecipePicker { .. } => 70,
             Modal::CommandPalette { .. } => 76,
             Modal::ThemePicker { .. } => 62,
             Modal::HfSearch { .. } => 85,
@@ -921,7 +930,9 @@ impl Modal {
             Modal::Confirm { .. } => 30,
             Modal::TextInput { .. } => 20,
             Modal::Error { .. } | Modal::Info { .. } | Modal::Progress { .. } => 25,
-            Modal::ModelPicker { .. } | Modal::DatasetPicker { .. } | Modal::RecipePicker { .. } => 60,
+            Modal::ModelPicker { .. }
+            | Modal::DatasetPicker { .. }
+            | Modal::RecipePicker { .. } => 60,
             Modal::CommandPalette { .. } => 72,
             Modal::ThemePicker { .. } => 72,
             Modal::HfSearch { .. } => 70,

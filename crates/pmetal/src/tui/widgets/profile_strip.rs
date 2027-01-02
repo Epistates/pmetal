@@ -118,7 +118,10 @@ mod tests {
             },
             ..ModelProfile::default()
         };
-        let labels: Vec<_> = capability_chips(&profile).into_iter().map(|(k, _)| k).collect();
+        let labels: Vec<_> = capability_chips(&profile)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
         for expected in [
             "thinking",
             "direct_metal",
@@ -129,7 +132,10 @@ mod tests {
             "audio",
             "quantized",
         ] {
-            assert!(labels.contains(&expected), "missing {expected} in {labels:?}");
+            assert!(
+                labels.contains(&expected),
+                "missing {expected} in {labels:?}"
+            );
         }
     }
 }

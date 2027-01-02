@@ -347,7 +347,10 @@ impl Setting {
 
     /// Text-entry settings edited via a modal when selected with Enter.
     pub fn is_text_modal(self) -> bool {
-        matches!(self, Setting::StopTokens | Setting::IsqImatrix | Setting::LoopLayers)
+        matches!(
+            self,
+            Setting::StopTokens | Setting::IsqImatrix | Setting::LoopLayers
+        )
     }
 }
 
@@ -837,9 +840,7 @@ impl InferenceTab {
             | Setting::ExpertCachePolicy
             | Setting::CacheRoute
             | Setting::ExpertPrefetch
-            | Setting::ResidencyBias => {
-                known_caps.is_some_and(|p| p.capabilities.moe)
-            }
+            | Setting::ResidencyBias => known_caps.is_some_and(|p| p.capabilities.moe),
             Setting::MoeNormRescale => {
                 known_caps.is_some_and(|p| p.capabilities.moe) && self.spec.moe_top_k.is_some()
             }
@@ -992,13 +993,7 @@ impl InferenceTab {
                 }
             }
             Setting::PldDraftTokens => {
-                let next = step_number(
-                    Some(s.pld_draft_tokens as f64),
-                    6.0,
-                    1.0,
-                    direction,
-                    field,
-                );
+                let next = step_number(Some(s.pld_draft_tokens as f64), 6.0, 1.0, direction, field);
                 s.pld_draft_tokens = next.max(1.0) as usize;
             }
             Setting::AdaptiveVerify => s.adaptive_verify = !s.adaptive_verify,
@@ -1056,10 +1051,8 @@ impl InferenceTab {
                 step_f32(&mut s.residency_bias, 0.5, 0.1, direction, field);
             }
             Setting::PleOffload => {
-                s.ple_offload = cycle_slice(PLE_OFFLOAD_MODES, direction, |m| {
-                    *m == s.ple_offload
-                })
-                .to_string();
+                s.ple_offload =
+                    cycle_slice(PLE_OFFLOAD_MODES, direction, |m| *m == s.ple_offload).to_string();
             }
             Setting::PleCacheMb => {
                 let cur = s.ple_cache_mb.map(f64::from);
@@ -1265,7 +1258,10 @@ impl InferenceTab {
             Setting::KvQjl => on_off(s.kv_qjl),
             Setting::Fp8 => on_off(s.fp8),
             Setting::Isq => s.isq.clone().unwrap_or_else(|| "off".to_string()),
-            Setting::IsqImatrix => s.isq_imatrix.clone().unwrap_or_else(|| "(none)".to_string()),
+            Setting::IsqImatrix => s
+                .isq_imatrix
+                .clone()
+                .unwrap_or_else(|| "(none)".to_string()),
             Setting::AutoLayers => on_off(s.auto_layers),
             Setting::ResidentLayers => s
                 .resident_layers
@@ -1326,7 +1322,10 @@ impl InferenceTab {
             Setting::PleCacheMb => s
                 .ple_cache_mb
                 .map_or_else(|| "auto".to_string(), |v| format!("{v} MB")),
-            Setting::LoopLayers => s.loop_layers.clone().unwrap_or_else(|| "(none)".to_string()),
+            Setting::LoopLayers => s
+                .loop_layers
+                .clone()
+                .unwrap_or_else(|| "(none)".to_string()),
         }
     }
 }
@@ -1386,7 +1385,8 @@ impl InferenceTab {
                     )));
                     for line in think_text.lines() {
                         for w in wrap_text(line, text_width) {
-                            lines.push(Line::from(Span::styled(format!("  {w}"), theme().text_dim)));
+                            lines
+                                .push(Line::from(Span::styled(format!("  {w}"), theme().text_dim)));
                         }
                     }
                     lines.push(Line::from(Span::styled(

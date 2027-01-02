@@ -31,14 +31,17 @@
   let toolValRatio = $state(0.1);
   let toolTestRatio = $state<number | null>(null);
   let toolStratify = $state('');
-  let toolShuffle = $state(false);
   let toolBusy = $state(false);
   let toolError = $state<string | null>(null);
   let toolOutputText = $state<string | null>(null);
 
   const needsPath = $derived(toolAction !== 'formats');
   const needsOutput = $derived(
-    toolAction === 'convert' || toolAction === 'filter' || toolAction === 'split' || toolAction === 'sample',
+    toolAction === 'convert' ||
+      toolAction === 'filter' ||
+      toolAction === 'split' ||
+      toolAction === 'sample' ||
+      toolAction === 'template',
   );
 
   const parsedRows = $derived.by(() => {
@@ -123,7 +126,6 @@
         val_ratio: toolAction === 'split' ? toolValRatio : null,
         test_ratio: toolAction === 'split' ? toolTestRatio : null,
         stratify: toolAction === 'split' && toolStratify.trim() ? toolStratify.trim() : null,
-        shuffle: toolAction === 'split' ? toolShuffle : null,
       };
       toolOutputText = await runDatasetTool(req);
     } catch (err) {
@@ -183,7 +185,8 @@
             <label class="label" for="ds-tool-model">Tokenizer / Model (optional)</label>
             <input id="ds-tool-model" type="text" class="input text-sm font-mono" placeholder="Qwen/Qwen3-0.6B" bind:value={toolModel} />
           </div>
-        {:else if needsOutput}
+        {/if}
+        {#if needsOutput}
           <div>
             <label class="label" for="ds-tool-out">Output Path / Directory</label>
             <input id="ds-tool-out" type="text" class="input text-sm font-mono" placeholder="/path/to/output.jsonl" bind:value={toolOutput} />
@@ -256,10 +259,6 @@
           <input id="ds-tool-stratify" type="text" class="input text-sm font-mono" placeholder="e.g. category" bind:value={toolStratify} />
         </div>
       </div>
-      <label class="flex items-center gap-2 text-sm cursor-pointer">
-        <input type="checkbox" class="rounded" bind:checked={toolShuffle} />
-        <span>Shuffle before split</span>
-      </label>
     {/if}
 
     {#if toolError}

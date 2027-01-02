@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Sparkline, Widget, Wrap
 use crate::tui::mouse::{DividerId, HitTarget, publish};
 use crate::tui::tabs::dashboard::{Telemetry, render_timing};
 use crate::tui::tabs::panel::{JobPanel, RunState};
-use crate::tui::theme::{theme, chart};
+use crate::tui::theme::{chart, theme};
 use crate::tui::widgets::{StatusTone, format_duration, status_line};
 
 /// The tone and word for a run state.
@@ -108,9 +108,11 @@ pub fn render_standard_split(
     split_pct: u16,
 ) {
     let pct = split_pct.clamp(25, 75);
-    let [config_area, right_area] =
-        Layout::horizontal([Constraint::Percentage(pct), Constraint::Percentage(100 - pct)])
-            .areas(area);
+    let [config_area, right_area] = Layout::horizontal([
+        Constraint::Percentage(pct),
+        Constraint::Percentage(100 - pct),
+    ])
+    .areas(area);
     panel
         .form
         .render_list(config_area, buf, &format!("{} Configuration", panel.title));
@@ -121,7 +123,12 @@ pub fn render_standard_split(
     render_status_box(lines, status_area, buf);
     panel.log.render(log_area, buf, log_title);
     publish(
-        Rect::new(config_area.right().saturating_sub(1), area.y, 2, area.height),
+        Rect::new(
+            config_area.right().saturating_sub(1),
+            area.y,
+            2,
+            area.height,
+        ),
         HitTarget::Divider {
             id: DividerId::FormSplit,
             vertical: true,

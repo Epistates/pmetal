@@ -8,9 +8,9 @@
 
 use pmetal_core::jobs::{
     BenchCorpusSpec, BenchGdnSpec, BenchGenSpec, BenchWorkloadSpec, ClusterUpSpec, ComposeSpec,
-    DecideSpec, DflashSpec, EvalSpec, FuseSpec, ImageSpec, ImatrixSpec, MergeSpec,
-    PackExpertsSpec, QuantizeSpec, SpeakSpec, TokenizeSpec, TranscribeSpec, UploadSpec,
-    UpscaleSpec, VerifySpec, VideoSpec, VocodeSpec,
+    DecideSpec, DflashSpec, EvalSpec, FuseSpec, ImageSpec, ImatrixSpec, MergeSpec, PackExpertsSpec,
+    QuantizeSpec, SpeakSpec, TokenizeSpec, TranscribeSpec, UploadSpec, UpscaleSpec, VerifySpec,
+    VideoSpec, VocodeSpec,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -256,10 +256,7 @@ impl ToolTab {
                 if matches!(self.panel.run, RunState::Completed { .. }) {
                     // The commands print their result as the last lines.
                     for line in self.panel.log.tail_text(6) {
-                        lines.push(Line::from(Span::styled(
-                            format!("  {line}"),
-                            t.text_dim,
-                        )));
+                        lines.push(Line::from(Span::styled(format!("  {line}"), t.text_dim)));
                     }
                 }
             }

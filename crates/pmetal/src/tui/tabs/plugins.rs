@@ -41,18 +41,66 @@ pub struct McpClientConfig {
 /// Return compiled-in feature modules in display order.
 pub fn native_plugins() -> Vec<NativePlugin> {
     vec![
-        NativePlugin { name: "metal", enabled: cfg!(feature = "metal"), role: "Metal GPU kernels & runtime" },
-        NativePlugin { name: "ane", enabled: cfg!(feature = "ane"), role: "Apple Neural Engine execution" },
-        NativePlugin { name: "trainer", enabled: cfg!(feature = "trainer"), role: "LoRA, GRPO, preference, distill" },
-        NativePlugin { name: "serve", enabled: cfg!(feature = "serve"), role: "OpenAI/Anthropic HTTP server" },
-        NativePlugin { name: "mcp", enabled: cfg!(feature = "mcp"), role: "Model Context Protocol stdio server" },
-        NativePlugin { name: "distributed", enabled: cfg!(feature = "distributed"), role: "Multi-Mac ring & RDMA clustering" },
-        NativePlugin { name: "speech", enabled: cfg!(feature = "speech"), role: "TTS / ASR synthesis & recognition" },
-        NativePlugin { name: "image", enabled: cfg!(feature = "image"), role: "Image generation & super-resolution" },
-        NativePlugin { name: "music", enabled: cfg!(feature = "music"), role: "Text-to-song music synthesis" },
-        NativePlugin { name: "video", enabled: cfg!(feature = "video"), role: "Video diffusion generation" },
-        NativePlugin { name: "vocoder", enabled: cfg!(feature = "vocoder"), role: "Neural audio vocoding" },
-        NativePlugin { name: "experimental-plugins", enabled: cfg!(feature = "experimental-plugins"), role: "Dynamic native plugin loader" },
+        NativePlugin {
+            name: "metal",
+            enabled: cfg!(feature = "metal"),
+            role: "Metal GPU kernels & runtime",
+        },
+        NativePlugin {
+            name: "ane",
+            enabled: cfg!(feature = "ane"),
+            role: "Apple Neural Engine execution",
+        },
+        NativePlugin {
+            name: "trainer",
+            enabled: cfg!(feature = "trainer"),
+            role: "LoRA, GRPO, preference, distill",
+        },
+        NativePlugin {
+            name: "serve",
+            enabled: cfg!(feature = "serve"),
+            role: "OpenAI/Anthropic HTTP server",
+        },
+        NativePlugin {
+            name: "mcp",
+            enabled: cfg!(feature = "mcp"),
+            role: "Model Context Protocol stdio server",
+        },
+        NativePlugin {
+            name: "distributed",
+            enabled: cfg!(feature = "distributed"),
+            role: "Multi-Mac ring & RDMA clustering",
+        },
+        NativePlugin {
+            name: "speech",
+            enabled: cfg!(feature = "speech"),
+            role: "TTS / ASR synthesis & recognition",
+        },
+        NativePlugin {
+            name: "image",
+            enabled: cfg!(feature = "image"),
+            role: "Image generation & super-resolution",
+        },
+        NativePlugin {
+            name: "music",
+            enabled: cfg!(feature = "music"),
+            role: "Text-to-song music synthesis",
+        },
+        NativePlugin {
+            name: "video",
+            enabled: cfg!(feature = "video"),
+            role: "Video diffusion generation",
+        },
+        NativePlugin {
+            name: "vocoder",
+            enabled: cfg!(feature = "vocoder"),
+            role: "Neural audio vocoding",
+        },
+        NativePlugin {
+            name: "experimental-plugins",
+            enabled: cfg!(feature = "experimental-plugins"),
+            role: "Dynamic native plugin loader",
+        },
     ]
 }
 
@@ -162,13 +210,16 @@ impl Widget for &PluginsTab {
         // Right: MCP configs + snippet on top, doctor output on bottom
         publish(right, HitTarget::Pane(PaneId::PluginsDetail));
         let [mcp_area, doctor_area] =
-            Layout::vertical([Constraint::Percentage(52), Constraint::Percentage(48)])
-                .areas(right);
+            Layout::vertical([Constraint::Percentage(52), Constraint::Percentage(48)]).areas(right);
         let m_inner = render_panel(" MCP Client Configs & Snippet ", mcp_area, buf);
         let mut m_lines: Vec<Line<'_>> = Vec::new();
         for cfg in &self.mcp_configs {
             let status = if cfg.exists { "found" } else { "missing" };
-            let st_style = if cfg.exists { t.text_success } else { t.text_muted };
+            let st_style = if cfg.exists {
+                t.text_success
+            } else {
+                t.text_muted
+            };
             m_lines.push(kv_line(
                 cfg.client,
                 16,

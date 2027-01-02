@@ -722,13 +722,12 @@ export interface DatasetToolRequest {
   invert?: boolean | null;
   complete_only?: boolean | null;
   dedup?: boolean | null;
-  shuffle?: boolean | null;
   detailed?: boolean | null;
 }
 
 export interface ServeMetricsResponse {
   port: number;
-  status: number;
+  status: number | null;
   reachable: boolean;
   metrics: Record<string, unknown> | null;
   error: string | null;
@@ -789,7 +788,7 @@ export const planClusterShards = (args: {
 }) =>
   invoke<unknown>('plan_cluster_shards', {
     model: args.model,
-    peers: args.peers && args.peers.length > 0 ? args.peers : null,
+    peers: args.peers && args.peers.length > 0 ? args.peers.join(',') : null,
     memoryGb: args.memoryGb ?? null,
   });
 export const listJobRecipes = (kind?: string | null) =>

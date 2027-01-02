@@ -58,7 +58,7 @@ pub struct TranscribeSpec {
         group = "Input",
         argv = "--prompt",
         widget = "textarea",
-        visible_when = "model.supports_prompt",
+        visible_when = "epichord != true && model.supports_prompt",
         help = "Words or instructions the recording is likely to hold (Qwen3-ASR / FishOmni)"
     )]
     #[serde(default)]
@@ -70,7 +70,7 @@ pub struct TranscribeSpec {
         argv = "--aligner",
         kind = "model_picker",
         accepts = "aligner",
-        visible_when = "model.supports_aligner",
+        visible_when = "epichord != true && model.supports_aligner",
         help = "A Qwen3-ForcedAligner model, to time each word (Qwen/Qwen3-ForcedAligner-0.6B)"
     )]
     #[serde(default)]
@@ -94,7 +94,7 @@ pub struct TranscribeSpec {
         argv = "--no-punctuation",
         flag,
         default_bool = false,
-        visible_when = "model.supports_dictation_mode",
+        visible_when = "epichord != true && model.supports_dictation_mode",
         help = "Cohere Transcribe 2.0: emit unpunctuated lowercase text"
     )]
     #[serde(default)]

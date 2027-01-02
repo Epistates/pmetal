@@ -421,7 +421,10 @@ impl FormField {
         let (hint, hint_style) = if let Some(error) = &self.error {
             (format!("  {error}"), theme().text_error)
         } else if self.editing {
-            ("  Enter: apply  Esc: cancel".to_string(), theme().text_muted)
+            (
+                "  Enter: apply  Esc: cancel".to_string(),
+                theme().text_muted,
+            )
         } else if selected {
             let hint = match &self.kind {
                 FieldKind::ModelPicker | FieldKind::DatasetPicker => " [Enter: pick]",

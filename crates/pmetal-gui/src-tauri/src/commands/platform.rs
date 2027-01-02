@@ -18,8 +18,14 @@ fn truncate_error(raw: &str) -> String {
 }
 
 pub(super) async fn fetch_serve_metrics(port: u16, api_key: Option<String>) -> serde_json::Value {
-    match probe_local_serve_impl(port, "/v1/metrics".into(), Some("GET".into()), None, api_key)
-        .await
+    match probe_local_serve_impl(
+        port,
+        "/v1/metrics".into(),
+        Some("GET".into()),
+        None,
+        api_key,
+    )
+    .await
     {
         Ok(resp) => {
             let reachable = (200..300).contains(&resp.status);
@@ -113,8 +119,7 @@ pub async fn run_doctor(state: State<'_, AppState>) -> Result<serde_json::Value>
 }
 
 fn wrap_subcommand_json(out: String) -> serde_json::Value {
-    let data = serde_json::from_str::<serde_json::Value>(&out)
-        .unwrap_or(serde_json::Value::Null);
+    let data = serde_json::from_str::<serde_json::Value>(&out).unwrap_or(serde_json::Value::Null);
     serde_json::json!({
         "output": out,
         "data": data,
@@ -211,22 +216,19 @@ pub async fn plan_cluster_shards(
         return Err(AppError::new("Choose a valid model ID or local path."));
     }
 
-    let peer_arg = if let Some(raw_peers) = peers
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-    {
-        Some(validate_peer_specs(raw_peers)?)
-    } else if let Some(mem) = memory_gb {
-        if !mem.is_finite() || mem <= 0.0 || mem > 65_536.0 {
-            return Err(AppError::new(
-                "memory_gb must be a positive number up to 65536.",
-            ));
-        }
-        Some(format!("local:{mem}"))
-    } else {
-        None
-    };
+    let peer_arg =
+        if let Some(raw_peers) = peers.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(validate_peer_specs(raw_peers)?)
+        } else if let Some(mem) = memory_gb {
+            if !mem.is_finite() || mem <= 0.0 || mem > 65_536.0 {
+                return Err(AppError::new(
+                    "memory_gb must be a positive number up to 65536.",
+                ));
+            }
+            Some(format!("local:{mem}"))
+        } else {
+            None
+        };
 
     if let Some(peer_list) = peer_arg {
         let out = run_pmetal_subcommand(
@@ -241,8 +243,8 @@ pub async fn plan_cluster_shards(
             20,
         )
         .await?;
-        let data = serde_json::from_str::<serde_json::Value>(&out)
-            .unwrap_or(serde_json::Value::Null);
+        let data =
+            serde_json::from_str::<serde_json::Value>(&out).unwrap_or(serde_json::Value::Null);
         Ok(serde_json::json!({
             "mode": "plan",
             "output": out,
@@ -250,8 +252,8 @@ pub async fn plan_cluster_shards(
         }))
     } else {
         let out = run_cluster_preview_raw(&state, Some(clean_model), None, None, None).await?;
-        let data = serde_json::from_str::<serde_json::Value>(&out)
-            .unwrap_or(serde_json::Value::Null);
+        let data =
+            serde_json::from_str::<serde_json::Value>(&out).unwrap_or(serde_json::Value::Null);
         Ok(serde_json::json!({
             "mode": "preview",
             "output": out,
@@ -306,9 +308,7 @@ pub(super) fn build_mcp_client_snippet(binary_path: &str) -> serde_json::Value {
     }))
     .unwrap_or_default();
     let escaped_bin = serde_json::to_string(binary_path).unwrap_or_else(|_| "\"pmetal\"".into());
-    let codex_snippet = format!(
-        "[mcp_servers.pmetal]\ncommand = {escaped_bin}\nargs = [\"mcp\"]"
-    );
+    let codex_snippet = format!("[mcp_servers.pmetal]\ncommand = {escaped_bin}\nargs = [\"mcp\"]");
 
     serde_json::json!({
         "binary_path": binary_path,
@@ -463,7 +463,10 @@ mod tests {
             validate_peer_specs("studio:M4-Max:128:546:120, mini:8").unwrap(),
             "studio:M4-Max:128:546:120,mini:8"
         );
-        assert_eq!(validate_peer_specs("n1:32:400:120").unwrap(), "n1:32:400:120");
+        assert_eq!(
+            validate_peer_specs("n1:32:400:120").unwrap(),
+            "n1:32:400:120"
+        );
         for bad in [
             "",
             "--help",
@@ -475,13 +478,19 @@ mod tests {
             "a:b:c:d:e:f",
             "bad id:64",
         ] {
-            assert!(validate_peer_specs(bad).is_err(), "expected error for `{bad}`");
+            assert!(
+                validate_peer_specs(bad).is_err(),
+                "expected error for `{bad}`"
+            );
         }
     }
 
     #[test]
     fn parse_job_kind_accepts_snake_and_kebab_case() {
-        assert_eq!(parse_job_kind("train").unwrap(), pmetal::core::JobKind::Train);
+        assert_eq!(
+            parse_job_kind("train").unwrap(),
+            pmetal::core::JobKind::Train
+        );
         assert_eq!(
             parse_job_kind("embed-train").unwrap(),
             pmetal::core::JobKind::EmbedTrain

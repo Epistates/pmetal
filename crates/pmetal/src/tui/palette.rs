@@ -270,7 +270,10 @@ mod tests {
         assert!(items.iter().any(|i| i.kind_tag == "PRE"));
         assert!(items.iter().any(|i| i.title == "Switch Theme"));
         assert!(items.iter().any(|i| i.title == "Cancel Active Job"));
-        let tts = items.iter().find(|i| i.title == "Kokoro/Kokoro-82M").unwrap();
+        let tts = items
+            .iter()
+            .find(|i| i.title == "Kokoro/Kokoro-82M")
+            .unwrap();
         assert_eq!(
             tts.target,
             PaletteTarget::Model {

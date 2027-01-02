@@ -17,7 +17,7 @@ use ratatui::widgets::{
 };
 
 use crate::tui::tabs::{kv_line, panel_block, render_panel};
-use crate::tui::theme::{theme, chart};
+use crate::tui::theme::{chart, theme};
 
 /// Steps kept for the stats and the timing panel (the newest).
 const MAX_STEPS: usize = 5_000;
@@ -384,7 +384,10 @@ impl DashboardTab {
                 )));
             }
         } else if let Some(ref phase) = self.phase {
-            lines.push(Line::from(Span::styled(phase.as_str(), theme().text_warning)));
+            lines.push(Line::from(Span::styled(
+                phase.as_str(),
+                theme().text_warning,
+            )));
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "Waiting for the first step…",

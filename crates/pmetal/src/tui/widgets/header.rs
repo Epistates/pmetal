@@ -193,8 +193,10 @@ impl Widget for Header {
                     .render(Rect::new(bar_x, row1.y, 1, 1), buf);
             }
             if cat_tabs.last() != Some(&last) && to < bar_w {
-                Line::from(Span::styled("›", t.footer_key))
-                    .render(Rect::new(bar_x + bar_w.saturating_sub(1), row1.y, 1, 1), buf);
+                Line::from(Span::styled("›", t.footer_key)).render(
+                    Rect::new(bar_x + bar_w.saturating_sub(1), row1.y, 1, 1),
+                    buf,
+                );
             }
         }
     }
@@ -241,7 +243,10 @@ mod tests {
         assert!(r0.contains("Palette") && r0.contains("Theme"), "{r0:?}");
         assert!(r0.contains("2 running"), "{r0:?}");
         assert!(r1.contains("Training") && r1.contains("GRPO"), "{r1:?}");
-        assert!(!r1.contains("Models"), "Models belongs to Workspace: {r1:?}");
+        assert!(
+            !r1.contains("Models"),
+            "Models belongs to Workspace: {r1:?}"
+        );
         // Hit targets published for Theme, Palette, RunningBadge, Category, Tab.
         let theme_col = r0.find("Theme").unwrap() as u16;
         assert_eq!(hits.target_at(theme_col, 0), Some(&HitTarget::ThemeButton));
@@ -255,7 +260,10 @@ mod tests {
             Some(&HitTarget::Category(TabCategory::Train))
         );
         let grpo_col = r1.find("GRPO").unwrap() as u16;
-        assert_eq!(hits.target_at(grpo_col, 1), Some(&HitTarget::Tab(Tab::Grpo)));
+        assert_eq!(
+            hits.target_at(grpo_col, 1),
+            Some(&HitTarget::Tab(Tab::Grpo))
+        );
     }
 
     #[test]
@@ -264,7 +272,10 @@ mod tests {
             for tab in [Tab::Device, Tab::Training, Tab::Merge, Tab::Cluster] {
                 let (_, r1, _) = drawn_rows(width, tab, 1);
                 if width >= 40 {
-                    assert!(r1.contains(&tab.to_string()), "{tab} missing at {width}: {r1:?}");
+                    assert!(
+                        r1.contains(&tab.to_string()),
+                        "{tab} missing at {width}: {r1:?}"
+                    );
                 }
             }
         }

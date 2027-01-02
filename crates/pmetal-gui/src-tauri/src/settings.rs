@@ -65,10 +65,7 @@ pub fn load(path: &Path) -> (Settings, LoadReport) {
     let settings: Settings = match serde_json::from_str(&text) {
         Ok(settings) => settings,
         Err(e) => {
-            tracing::warn!(
-                "{} cannot be parsed as settings: {e}",
-                path.display()
-            );
+            tracing::warn!("{} cannot be parsed as settings: {e}", path.display());
             report.set_aside = set_aside(path);
             Settings::default()
         }

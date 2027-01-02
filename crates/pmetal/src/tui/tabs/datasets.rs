@@ -484,7 +484,12 @@ impl DatasetsTab {
         self.op_form = None;
     }
 
-    pub fn active_op_plan(&self) -> Option<(DatasetOp, Result<crate::tui::jobs::LaunchPlan, Vec<FormIssue>>)> {
+    pub fn active_op_plan(
+        &self,
+    ) -> Option<(
+        DatasetOp,
+        Result<crate::tui::jobs::LaunchPlan, Vec<FormIssue>>,
+    )> {
         let (op, form) = self.op_form.as_ref()?;
         Some((*op, build_op_plan(*op, form)))
     }
@@ -505,9 +510,11 @@ impl Widget for &mut DatasetsTab {
 impl DatasetsTab {
     pub fn render_with_split(&mut self, area: Rect, buf: &mut Buffer, split_pct: u16) {
         let pct = split_pct.clamp(25, 75);
-        let [table_area, detail_area] =
-            Layout::horizontal([Constraint::Percentage(pct), Constraint::Percentage(100 - pct)])
-                .areas(area);
+        let [table_area, detail_area] = Layout::horizontal([
+            Constraint::Percentage(pct),
+            Constraint::Percentage(100 - pct),
+        ])
+        .areas(area);
 
         self.render_table(table_area, buf);
         if let Some((op, form)) = self.op_form.as_mut() {

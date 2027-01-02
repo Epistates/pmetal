@@ -602,7 +602,7 @@ class InferSpec(_Spec):
     isq: str | None
     """In-Situ Quantization. Apply in-situ quantization after loading: off | q4 | q6 | q8 | mxfp4 | nvfp4 | dynamic-q4 | dynamic-q8 | auto (aliases: dq4, dq8, 4bit, 6bit, 8bit, none). Flag: ``--isq``. Default: ``None``."""
     isq_imatrix: str | None
-    """ISQ Calibration IMatrix. Path to a GGUF/llama.cpp importance matrix file for AWQ norm-folding and ISQ quantization. Flag: ``--isq-imatrix``. Default: ``None``."""
+    """ISQ Calibration IMatrix. Path to a GGUF importance matrix file for AWQ norm-folding and ISQ quantization. Flag: ``--isq-imatrix``. Default: ``None``."""
     auto_layers: bool
     """Automatic decoder residency. Fit the model to memory and stream dense layers or routed MoE experts as needed. Flag: ``--auto-layers``. Default: ``False``."""
     resident_layers: int | None

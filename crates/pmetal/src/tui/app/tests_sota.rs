@@ -76,7 +76,10 @@ fn clicking_header_categories_tabs_and_buttons_routes_cleanly() {
     let row0 = screen.lines().next().unwrap();
     let theme_col = row0.find("Theme").unwrap() as u16;
     mouse_click(&mut app, theme_col, 0);
-    assert!(matches!(app.modal_stack.last(), Some(Modal::ThemePicker { .. })));
+    assert!(matches!(
+        app.modal_stack.last(),
+        Some(Modal::ThemePicker { .. })
+    ));
 
     // Render modal and click backdrop (0, 0) -> dismisses modal.
     draw_frame(&mut app, 130, 32);
@@ -161,9 +164,16 @@ fn manual_model_edit_resolves_profile_and_p_opens_recipes() {
 
     let mut app = test_app(Tab::Training);
     // Resolve profile for a manually entered local checkpoint directory.
-    app.forms.training.panel_mut().form.set_value("Model", &model_path);
+    app.forms
+        .training
+        .panel_mut()
+        .form
+        .set_value("Model", &model_path);
     let resolved = app.resolve_profile_for_value(&model_path);
-    assert!(resolved.is_some(), "expected resolved profile for {model_path}");
+    assert!(
+        resolved.is_some(),
+        "expected resolved profile for {model_path}"
+    );
     app.forms
         .training
         .panel_mut()
@@ -180,8 +190,5 @@ fn manual_model_edit_resolves_profile_and_p_opens_recipes() {
     ));
     key(&mut app, KeyCode::Down); // low-vram-qlora
     key(&mut app, KeyCode::Enter);
-    assert_eq!(
-        app.forms.training.panel().form.value("Quantization"),
-        "nf4"
-    );
+    assert_eq!(app.forms.training.panel().form.value("Quantization"), "nf4");
 }

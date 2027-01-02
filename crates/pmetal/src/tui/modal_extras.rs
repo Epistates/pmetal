@@ -4,7 +4,9 @@ use pmetal_core::recipes::JobRecipe;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, StatefulWidget, Widget};
+use ratatui::widgets::{
+    Block, Borders, List, ListItem, ListState, Paragraph, StatefulWidget, Widget,
+};
 
 use crate::tui::mouse::{HitTarget, is_hovered, publish};
 use crate::tui::palette::{PaletteItem, filter_palette_items};

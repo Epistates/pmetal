@@ -98,14 +98,20 @@ pub enum HitTarget {
     ThemeButton,
     RunningBadge,
     Pane(PaneId),
-    Divider { id: DividerId, vertical: bool },
+    Divider {
+        id: DividerId,
+        vertical: bool,
+    },
     Scrollbar {
         target: ScrollTarget,
         area: Rect,
         max_scroll: usize,
     },
     FormRow(usize),
-    TableRow { table: TableTarget, row: usize },
+    TableRow {
+        table: TableTarget,
+        row: usize,
+    },
     ModalRow(usize),
     ModalButton(ModalBtn),
     ModalBackdrop,
@@ -197,17 +203,22 @@ impl HitRegistry {
     }
 
     /// Register a left click at `(col, row)` and return `(target, is_double_click)`.
-    pub fn register_click(&mut self, col: u16, row: u16, now: Instant) -> Option<(HitTarget, bool)> {
+    pub fn register_click(
+        &mut self,
+        col: u16,
+        row: u16,
+        now: Instant,
+    ) -> Option<(HitTarget, bool)> {
         let target = self.target_at(col, row)?.clone();
-        let is_double = self
-            .last_click
-            .as_ref()
-            .is_some_and(|(prev_t, prev_c, prev_r, prev_target)| {
-                now.duration_since(*prev_t) <= DOUBLE_CLICK_WINDOW
-                    && *prev_c == col
-                    && *prev_r == row
-                    && *prev_target == target
-            });
+        let is_double =
+            self.last_click
+                .as_ref()
+                .is_some_and(|(prev_t, prev_c, prev_r, prev_target)| {
+                    now.duration_since(*prev_t) <= DOUBLE_CLICK_WINDOW
+                        && *prev_c == col
+                        && *prev_r == row
+                        && *prev_target == target
+                });
         self.last_click = if is_double {
             None
         } else {
@@ -309,14 +320,18 @@ impl Default for SplitRatios {
 impl SplitRatios {
     pub fn apply_drag(&mut self, id: DividerId, bounds: Rect, col: u16, row: u16, vertical: bool) {
         match id {
-            DividerId::FormSplit => self.form = split_percent_from_pointer(bounds, col, row, vertical),
+            DividerId::FormSplit => {
+                self.form = split_percent_from_pointer(bounds, col, row, vertical)
+            }
             DividerId::ModelsSplit => {
                 self.models = split_percent_from_pointer(bounds, col, row, vertical);
             }
             DividerId::DatasetsSplit => {
                 self.datasets = split_percent_from_pointer(bounds, col, row, vertical);
             }
-            DividerId::JobsSplit => self.jobs = split_percent_from_pointer(bounds, col, row, vertical),
+            DividerId::JobsSplit => {
+                self.jobs = split_percent_from_pointer(bounds, col, row, vertical)
+            }
             DividerId::ChatSidebar => {
                 let width = bounds.right().saturating_sub(col);
                 self.chat_sidebar = width.clamp(22, bounds.width.saturating_sub(24).max(22));
@@ -401,8 +416,16 @@ fn encode_base64(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
-        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
         let triple = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
         out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
@@ -480,9 +503,18 @@ mod tests {
         assert_eq!(split_percent_from_pointer(area, 55, 10, true), 55);
         assert_eq!(split_percent_from_pointer(area, 2, 10, true), 25);
         assert_eq!(split_percent_from_pointer(area, 99, 10, true), 75);
-        assert_eq!(scroll_offset_from_pointer(Rect::new(0, 5, 1, 11), 5, 100), 0);
-        assert_eq!(scroll_offset_from_pointer(Rect::new(0, 5, 1, 11), 10, 100), 50);
-        assert_eq!(scroll_offset_from_pointer(Rect::new(0, 5, 1, 11), 15, 100), 100);
+        assert_eq!(
+            scroll_offset_from_pointer(Rect::new(0, 5, 1, 11), 5, 100),
+            0
+        );
+        assert_eq!(
+            scroll_offset_from_pointer(Rect::new(0, 5, 1, 11), 10, 100),
+            50
+        );
+        assert_eq!(
+            scroll_offset_from_pointer(Rect::new(0, 5, 1, 11), 15, 100),
+            100
+        );
 
         let mut reg = HitRegistry::new();
         reg.publish(

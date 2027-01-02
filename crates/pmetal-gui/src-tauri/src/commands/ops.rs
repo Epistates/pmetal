@@ -33,7 +33,12 @@ pub(super) async fn run_pmetal_subcommand_raw(
         .map_err(|e| AppError::new(format!("Could not run `pmetal`: {e}")))?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    Ok((output.status.code(), output.status.success(), stdout, stderr))
+    Ok((
+        output.status.code(),
+        output.status.success(),
+        stdout,
+        stderr,
+    ))
 }
 
 pub(super) async fn run_pmetal_subcommand(
@@ -287,10 +292,7 @@ pub(super) fn build_dataset_tool_args(
                 .map(str::trim)
                 .filter(|c| !c.is_empty())
             {
-                args.push(format!(
-                    "--columns={}",
-                    validate_safe_option(c, "columns")?
-                ));
+                args.push(format!("--columns={}", validate_safe_option(c, "columns")?));
             }
             if request.shuffle.unwrap_or(false) {
                 args.push("--shuffle".into());
@@ -333,7 +335,9 @@ pub(super) fn build_dataset_tool_args(
                 .filter(|p| !p.is_empty())
             {
                 if pat.contains('\0') {
-                    return Err(AppError::new("Filter pattern contains an invalid NUL byte."));
+                    return Err(AppError::new(
+                        "Filter pattern contains an invalid NUL byte.",
+                    ));
                 }
                 args.push(format!("--pattern={pat}"));
             }
@@ -463,7 +467,9 @@ pub(super) fn build_dataset_tool_args(
                 .filter(|s| !s.is_empty())
             {
                 if system.contains('\0') {
-                    return Err(AppError::new("System message contains an invalid NUL byte."));
+                    return Err(AppError::new(
+                        "System message contains an invalid NUL byte.",
+                    ));
                 }
                 args.push(format!("--system={system}"));
             }

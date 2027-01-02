@@ -70,7 +70,7 @@ pub struct SpeakSpec {
         group = "Voice",
         argv = "--instructions",
         widget = "textarea",
-        visible_when = "model.takes_instructions",
+        visible_when = "epichord != true && model.takes_instructions",
         help = "How to say it, in plain words (\"quietly, almost a whisper\"); for VoiceDesign, the voice description itself"
     )]
     #[serde(default)]
@@ -82,7 +82,7 @@ pub struct SpeakSpec {
         argv = "--reference",
         kind = "path",
         widget = "audio_file",
-        visible_when = "model.takes_reference",
+        visible_when = "epichord != true && model.takes_reference",
         help = "For a Base model: a few seconds of the voice to clone (WAV, FLAC, MP3, M4A, ...)"
     )]
     #[serde(default)]
@@ -93,7 +93,7 @@ pub struct SpeakSpec {
         group = "Voice",
         argv = "--reference-text",
         widget = "textarea",
-        visible_when = "model.takes_reference",
+        visible_when = "epichord != true && model.takes_reference",
         help = "What the recording says; with it the model reads the recording too, and continues the voice more closely"
     )]
     #[serde(default)]
@@ -104,7 +104,7 @@ pub struct SpeakSpec {
         group = "Voice",
         argv = "--language",
         default = "auto",
-        visible_when = "model.takes_tts_language",
+        visible_when = "epichord != true && model.takes_tts_language",
         help = "A language name (english, chinese, japanese, ...), or auto to let the model tell"
     )]
     #[serde(default = "default_language")]
@@ -126,7 +126,7 @@ pub struct SpeakSpec {
         group = "Sampling",
         argv = "--seed",
         default_int = 1,
-        visible_when = "model.takes_tts_sampling",
+        visible_when = "epichord != true && model.takes_tts_sampling",
         help = "The take: the same seed reads the line the same way, another reads it anew"
     )]
     #[serde(default = "default_seed")]
@@ -138,7 +138,7 @@ pub struct SpeakSpec {
         argv = "--temperature",
         min = 0.0,
         max = 2.0,
-        visible_when = "model.takes_tts_sampling",
+        visible_when = "epichord != true && model.takes_tts_sampling",
         help = "Default: the model's (0.9); 0 draws greedily"
     )]
     #[serde(default)]
@@ -150,7 +150,7 @@ pub struct SpeakSpec {
         argv = "--top-k",
         min = 0,
         max = 1_000_000,
-        visible_when = "model.takes_tts_sampling",
+        visible_when = "epichord != true && model.takes_tts_sampling",
         help = "Default: the model's (50)"
     )]
     #[serde(default)]
@@ -162,7 +162,7 @@ pub struct SpeakSpec {
         argv = "--top-p",
         min = 0.0,
         max = 1.0,
-        visible_when = "model.takes_tts_sampling",
+        visible_when = "epichord != true && model.takes_tts_sampling",
         help = "Default: the model's (1)"
     )]
     #[serde(default)]
@@ -174,7 +174,7 @@ pub struct SpeakSpec {
         argv = "--repetition-penalty",
         min = 0.0,
         max = 10.0,
-        visible_when = "model.takes_tts_sampling",
+        visible_when = "epichord != true && model.takes_tts_sampling",
         help = "Default: the model's (1.05)"
     )]
     #[serde(default)]
@@ -186,7 +186,7 @@ pub struct SpeakSpec {
         argv = "--max-frames",
         min = 1,
         max = 65536,
-        visible_when = "model.takes_tts_sampling",
+        visible_when = "epichord != true && model.takes_tts_sampling",
         help = "Maximum 12.5 Hz speech frames to synthesize (default: 8192)"
     )]
     #[serde(default)]
@@ -198,7 +198,7 @@ pub struct SpeakSpec {
         argv = "--text-input",
         kind = "enum",
         enum_options = ["prompt", "interleaved"],
-        visible_when = "model.takes_tts_sampling",
+        visible_when = "epichord != true && model.takes_tts_sampling",
         help = "How text tokens are fed to the talker: whole text in the prompt (prompt) or one token per frame (interleaved); default depends on the model kind"
     )]
     #[serde(default)]

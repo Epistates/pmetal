@@ -16,8 +16,8 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, Paragraph, Row, ScrollbarState, TableState, Widget, Wrap};
 
-use crate::tui::tabs::custom_dirs::CustomDirs;
 use crate::tui::mouse::{DividerId, HitTarget, PaneId, ScrollTarget, TableTarget, publish};
+use crate::tui::tabs::custom_dirs::CustomDirs;
 use crate::tui::tabs::{
     kv_line, panel_block, render_panel, render_table_interactive, table_next, table_prev,
     table_row_style, table_select,
@@ -380,9 +380,11 @@ impl Widget for &mut ModelsTab {
 impl ModelsTab {
     pub fn render_with_split(&mut self, area: Rect, buf: &mut Buffer, split_pct: u16) {
         let pct = split_pct.clamp(25, 75);
-        let [table_area, detail_area] =
-            Layout::horizontal([Constraint::Percentage(pct), Constraint::Percentage(100 - pct)])
-                .areas(area);
+        let [table_area, detail_area] = Layout::horizontal([
+            Constraint::Percentage(pct),
+            Constraint::Percentage(100 - pct),
+        ])
+        .areas(area);
 
         self.render_table(table_area, buf);
         self.render_detail(detail_area, buf);
@@ -536,7 +538,12 @@ impl ModelsTab {
             kv_line("ID:", 9, model.id.clone(), theme().kv_value),
             kv_line("Size:", 9, model.size_display(), theme().kv_value),
             kv_line("Source:", 9, source_label, theme().text_dim),
-            kv_line("Path:", 9, model.path.display().to_string(), theme().text_dim),
+            kv_line(
+                "Path:",
+                9,
+                model.path.display().to_string(),
+                theme().text_dim,
+            ),
         ];
         if let Some(arch) = &model.architecture {
             lines.push(kv_line("Arch:", 9, arch.clone(), theme().kv_value));
@@ -599,7 +606,10 @@ impl ModelsTab {
         // Fit estimation section
         if let Some(fit) = &model.fit_estimate {
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled("--- Memory Fit ---", theme().kv_key)));
+            lines.push(Line::from(Span::styled(
+                "--- Memory Fit ---",
+                theme().kv_key,
+            )));
             lines.push(Line::from(vec![
                 Span::styled(format!("{:<9}", "Status:"), theme().kv_key),
                 Span::styled(fit.fit_level.label(), fit_style(fit.fit_level)),

@@ -312,9 +312,11 @@ impl Widget for &mut JobsTab {
 impl JobsTab {
     pub fn render_with_split(&mut self, area: Rect, buf: &mut Buffer, split_pct: u16) {
         let pct = split_pct.clamp(25, 75);
-        let [table_area, detail_area] =
-            Layout::vertical([Constraint::Percentage(pct), Constraint::Percentage(100 - pct)])
-                .areas(area);
+        let [table_area, detail_area] = Layout::vertical([
+            Constraint::Percentage(pct),
+            Constraint::Percentage(100 - pct),
+        ])
+        .areas(area);
 
         self.render_table(table_area, buf);
         self.render_detail(detail_area, buf);
@@ -422,7 +424,8 @@ impl JobsTab {
                     Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)])
                         .areas(area);
                 render_live_info(job, info_area, buf);
-                job.log.render_in_pane(log_area, buf, "Log", PaneId::JobsDetail);
+                job.log
+                    .render_in_pane(log_area, buf, "Log", PaneId::JobsDetail);
                 return;
             }
         }
@@ -497,7 +500,12 @@ fn render_live_info(job: &LiveJob, area: Rect, buf: &mut Buffer) {
         lines.push(kv_line("Eval:", 9, format!("{eval:.4}"), theme().kv_value));
     }
     if let Some(tps) = m.tokens_per_second {
-        lines.push(kv_line("Tok/sec:", 9, format!("{tps:.0}"), theme().kv_value));
+        lines.push(kv_line(
+            "Tok/sec:",
+            9,
+            format!("{tps:.0}"),
+            theme().kv_value,
+        ));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(

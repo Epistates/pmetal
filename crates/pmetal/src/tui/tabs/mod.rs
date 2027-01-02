@@ -27,7 +27,9 @@ pub use datasets::{DatasetEntry, DatasetPeek, DatasetsTab};
 pub use datasets::{DatasetSource, Readiness as DatasetReadiness};
 pub use datasets_ops::DatasetOp;
 pub use device::{DeviceInfo, DeviceTab, read_memory_in_use};
-pub use inference::{ChatMessage, ChatRole, InferenceFocus, InferenceTab, Setting as InferenceSetting};
+pub use inference::{
+    ChatMessage, ChatRole, InferenceFocus, InferenceTab, Setting as InferenceSetting,
+};
 pub use jobs::{JobEntry, JobsTab, Selection as JobSelection, history_roots, scan_history};
 pub use models::{
     ModelEntry, ModelSource, ModelsTab, fit_style, is_lora_adapter, query_device_spec,
@@ -188,7 +190,13 @@ pub(super) fn render_table_interactive<'a>(
             if selected != Some(row_idx) && is_hovered(row_rect) {
                 buf.set_style(row_rect, t.hover);
             }
-            publish(row_rect, HitTarget::TableRow { table: table_id, row: row_idx });
+            publish(
+                row_rect,
+                HitTarget::TableRow {
+                    table: table_id,
+                    row: row_idx,
+                },
+            );
         }
         if area.width > 1 && row_count > body_h as usize {
             let sb_rect = Rect::new(area.right().saturating_sub(1), inner.y, 1, inner.height);

@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 use ratatui::style::{Color, Modifier, Style};
 use serde::{Deserialize, Serialize};
 
+use crate::tui::color::best_text_on;
 pub use crate::tui::color::{ColorDepth, adapt, enforce_palette_contrast, lerp_color};
 #[cfg(test)]
 pub use crate::tui::color::{MIN_TEXT_CONTRAST, MIN_UI_CONTRAST, contrast_ratio};
-use crate::tui::color::best_text_on;
 pub use crate::tui::palettes::{ThemeId, palette_of};
 
 /// Application-wide semantic styles built from a [`ThemeId`] and [`ColorDepth`].
@@ -389,10 +389,16 @@ mod tests {
             let t = Theme::for_id(id, ColorDepth::TrueColor);
             let hdr_ratio =
                 contrast_ratio(t.table_header.fg.unwrap(), t.table_header.bg.unwrap()).unwrap();
-            assert!(hdr_ratio >= MIN_TEXT_CONTRAST, "{id:?} header {hdr_ratio:.2}");
+            assert!(
+                hdr_ratio >= MIN_TEXT_CONTRAST,
+                "{id:?} header {hdr_ratio:.2}"
+            );
             let sel_ratio =
                 contrast_ratio(t.table_selected.fg.unwrap(), t.table_selected.bg.unwrap()).unwrap();
-            assert!(sel_ratio >= MIN_TEXT_CONTRAST, "{id:?} selected {sel_ratio:.2}");
+            assert!(
+                sel_ratio >= MIN_TEXT_CONTRAST,
+                "{id:?} selected {sel_ratio:.2}"
+            );
             for (name, col) in [("border", p.border), ("border_focus", p.border_focus)] {
                 for bg in [p.surface_0, p.surface_1] {
                     let ratio = contrast_ratio(col, bg).unwrap();
@@ -414,7 +420,10 @@ mod tests {
             }
             let raw = palette_of(id);
             let enforced = enforce_palette_contrast(raw);
-            assert!(contrast_ratio(raw.text, raw.surface_0).unwrap() >= 4.5, "{id:?}");
+            assert!(
+                contrast_ratio(raw.text, raw.surface_0).unwrap() >= 4.5,
+                "{id:?}"
+            );
             assert_eq!(enforced.text, raw.text, "{id:?} text needed adjustment");
         }
     }
@@ -423,7 +432,10 @@ mod tests {
     fn color_depth_and_quantization_behave_cleanly() {
         let depth = |pairs: &[(&str, &str)]| {
             ColorDepth::from_env(|name| {
-                pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
             })
         };
         assert_eq!(depth(&[("COLORTERM", "truecolor")]), ColorDepth::TrueColor);
@@ -432,17 +444,27 @@ mod tests {
         assert_eq!(depth(&[("NO_COLOR", "1")]), ColorDepth::Mono);
         let teal = palette_of(ThemeId::Obsidian).primary_bright;
         assert_eq!(adapt(teal, ColorDepth::TrueColor), teal);
-        assert!(matches!(adapt(teal, ColorDepth::Ansi256), Color::Indexed(_)));
+        assert!(matches!(
+            adapt(teal, ColorDepth::Ansi256),
+            Color::Indexed(_)
+        ));
         assert!(!matches!(adapt(teal, ColorDepth::Ansi16), Color::Rgb(..)));
         assert_eq!(adapt(teal, ColorDepth::Mono), Color::Reset);
-        assert_eq!(adapt(Color::Rgb(128, 128, 128), ColorDepth::Ansi256), Color::Indexed(244));
+        assert_eq!(
+            adapt(Color::Rgb(128, 128, 128), ColorDepth::Ansi256),
+            Color::Indexed(244)
+        );
     }
 
     #[test]
     fn monochrome_terminal_persistence_and_scoping() {
         let mono = Theme::for_id(ThemeId::Obsidian, ColorDepth::Mono);
         assert_eq!(mono.id, ThemeId::Monochrome);
-        assert!(mono.table_selected.add_modifier.contains(Modifier::REVERSED));
+        assert!(
+            mono.table_selected
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
         assert!(mono.text_error.add_modifier.contains(Modifier::UNDERLINED));
         let term = Theme::for_id(ThemeId::Terminal, ColorDepth::TrueColor);
         assert!(!matches!(term.charts[0], Color::Rgb(..)));

@@ -379,12 +379,8 @@ fn s(items: &[&str]) -> Vec<String> {
 
 fn json_advertises_thinking(value: &Value) -> bool {
     let text_has_marker = |s: &str| s.contains("<think>") || s.contains("enable_thinking");
-    if value
-        .get("enable_thinking")
-        .is_some_and(Value::is_boolean)
-        || value
-            .get("reasoning_effort")
-            .is_some_and(|v| !v.is_null())
+    if value.get("enable_thinking").is_some_and(Value::is_boolean)
+        || value.get("reasoning_effort").is_some_and(|v| !v.is_null())
     {
         return true;
     }
@@ -429,7 +425,16 @@ fn family_supports_thinking(
     if spec_reasoning_effort
         || matches!(
             spec_id,
-            "Qwen3" | "Qwen3MoE" | "Qwen3Next" | "Qwen4Exp" | "DeepSeekV4" | "Gemma4" | "KimiLinear" | "GptOss" | "MiniMaxM3" | "NemotronH"
+            "Qwen3"
+                | "Qwen3MoE"
+                | "Qwen3Next"
+                | "Qwen4Exp"
+                | "DeepSeekV4"
+                | "Gemma4"
+                | "KimiLinear"
+                | "GptOss"
+                | "MiniMaxM3"
+                | "NemotronH"
         )
         || (spec_id == "DeepSeek" && canon_type != "deepseek_v2")
         || canon_type.contains("qwq")
@@ -492,7 +497,9 @@ fn is_native_engine_spec(spec_id: &str, qwen_vl: bool, canon_type: &str, config:
     match spec_id {
         "Qwen3" | "Qwen3MoE" => !qwen_vl && !canon_type.contains("_vl"),
         "Qwen3Next" | "Llama4" | "GptOss" | "Gemma4" => true,
-        "DeepSeek" => canon_type == "deepseek_v3" && crate::model_type::index_topk(config).is_none(),
+        "DeepSeek" => {
+            canon_type == "deepseek_v3" && crate::model_type::index_topk(config).is_none()
+        }
         _ => false,
     }
 }
@@ -775,7 +782,8 @@ fn build_llm_profile(
             }
             _ => spec.profile_family,
         };
-        caps.native_engine = !is_gguf && is_native_engine_spec(spec.id, qwen_vl, canon_type, config);
+        caps.native_engine =
+            !is_gguf && is_native_engine_spec(spec.id, qwen_vl, canon_type, config);
         (family, true)
     } else {
         caps.thinking = family_supports_thinking("", canon_type, config, false);
@@ -1418,8 +1426,8 @@ pub fn inspect_model_dir(
         if !canon.is_empty() && canon.contains("moe") {
             caps.moe = true;
         }
-        caps.direct_metal = matches!(canon.as_str(), "llama" | "qwen2" | "qwen3" | "mistral")
-            && !caps.moe;
+        caps.direct_metal =
+            matches!(canon.as_str(), "llama" | "qwen2" | "qwen3" | "mistral") && !caps.moe;
         caps.thinking = (!canon.is_empty()
             && (canon.starts_with("qwen3")
                 || canon.starts_with("qwen4")
@@ -1978,12 +1986,15 @@ pub(crate) fn parse_visible_when_keys(expr: &str) -> Result<Vec<String>, String>
             return Err(format!("unclosed quote in `{}`", parser.input));
         }
         let atom = parser.input[start..parser.pos].trim();
-        let (key, _op) =
-            parse_atom(atom).ok_or_else(|| format!("invalid atom `{atom}` in `{}`", parser.input))?;
+        let (key, _op) = parse_atom(atom)
+            .ok_or_else(|| format!("invalid atom `{atom}` in `{}`", parser.input))?;
         if let Some(prop) = key.strip_prefix("model.")
             && !is_known_model_prop(prop)
         {
-            return Err(format!("unknown model capability `{key}` in `{}`", parser.input));
+            return Err(format!(
+                "unknown model capability `{key}` in `{}`",
+                parser.input
+            ));
         }
         keys.push(key.to_string());
         Ok(())
@@ -2905,7 +2916,10 @@ mod tests {
             ModelCategory::Refused,
             ModelCategory::Unknown,
         ] {
-            assert_eq!(serde_json::to_value(v).unwrap(), serde_json::json!(v.as_str()));
+            assert_eq!(
+                serde_json::to_value(v).unwrap(),
+                serde_json::json!(v.as_str())
+            );
         }
         for v in [
             TtsVariant::Kokoro,
@@ -2913,7 +2927,10 @@ mod tests {
             TtsVariant::Qwen3VoiceDesign,
             TtsVariant::Qwen3Base,
         ] {
-            assert_eq!(serde_json::to_value(v).unwrap(), serde_json::json!(v.as_str()));
+            assert_eq!(
+                serde_json::to_value(v).unwrap(),
+                serde_json::json!(v.as_str())
+            );
         }
         for v in [
             AsrVariant::Qwen3Asr,
@@ -2921,10 +2938,16 @@ mod tests {
             AsrVariant::FishOmni,
             AsrVariant::Whisper,
         ] {
-            assert_eq!(serde_json::to_value(v).unwrap(), serde_json::json!(v.as_str()));
+            assert_eq!(
+                serde_json::to_value(v).unwrap(),
+                serde_json::json!(v.as_str())
+            );
         }
         for v in [ImageGenVariant::FluxSchnell, ImageGenVariant::FluxDev] {
-            assert_eq!(serde_json::to_value(v).unwrap(), serde_json::json!(v.as_str()));
+            assert_eq!(
+                serde_json::to_value(v).unwrap(),
+                serde_json::json!(v.as_str())
+            );
         }
         for v in [
             VideoVariant::Wan22Ti2v5b,
@@ -2934,7 +2957,10 @@ mod tests {
             VideoVariant::Wan21I2v,
             VideoVariant::LtxVideo,
         ] {
-            assert_eq!(serde_json::to_value(v).unwrap(), serde_json::json!(v.as_str()));
+            assert_eq!(
+                serde_json::to_value(v).unwrap(),
+                serde_json::json!(v.as_str())
+            );
         }
     }
 
@@ -2964,13 +2990,50 @@ mod tests {
         assert!(q3.capabilities.thinking);
 
         // direct_metal excludes MoE, VL, rope_scaling, attention_bias, partial_rotary_factor.
-        assert!(!inspect(serde_json::json!({ "model_type": "qwen3_moe" }), None).capabilities.direct_metal);
-        assert!(inspect(serde_json::json!({ "model_type": "qwen3_moe" }), None).capabilities.native_engine);
-        assert!(!inspect(serde_json::json!({ "model_type": "qwen3_vl" }), None).capabilities.direct_metal);
-        assert!(!inspect(serde_json::json!({ "model_type": "qwen3_vl" }), None).capabilities.native_engine);
-        assert!(!inspect(serde_json::json!({ "model_type": "llama", "rope_scaling": { "type": "linear" } }), None).capabilities.direct_metal);
-        assert!(!inspect(serde_json::json!({ "model_type": "qwen2", "attention_bias": true }), None).capabilities.direct_metal);
-        assert!(!inspect(serde_json::json!({ "model_type": "llama", "partial_rotary_factor": 0.5 }), None).capabilities.direct_metal);
+        assert!(
+            !inspect(serde_json::json!({ "model_type": "qwen3_moe" }), None)
+                .capabilities
+                .direct_metal
+        );
+        assert!(
+            inspect(serde_json::json!({ "model_type": "qwen3_moe" }), None)
+                .capabilities
+                .native_engine
+        );
+        assert!(
+            !inspect(serde_json::json!({ "model_type": "qwen3_vl" }), None)
+                .capabilities
+                .direct_metal
+        );
+        assert!(
+            !inspect(serde_json::json!({ "model_type": "qwen3_vl" }), None)
+                .capabilities
+                .native_engine
+        );
+        assert!(
+            !inspect(
+                serde_json::json!({ "model_type": "llama", "rope_scaling": { "type": "linear" } }),
+                None
+            )
+            .capabilities
+            .direct_metal
+        );
+        assert!(
+            !inspect(
+                serde_json::json!({ "model_type": "qwen2", "attention_bias": true }),
+                None
+            )
+            .capabilities
+            .direct_metal
+        );
+        assert!(
+            !inspect(
+                serde_json::json!({ "model_type": "llama", "partial_rotary_factor": 0.5 }),
+                None
+            )
+            .capabilities
+            .direct_metal
+        );
 
         // Native engine family coverage.
         for mt in ["qwen3_5", "llama4", "deepseek_v3", "gpt_oss", "gemma4"] {
@@ -2978,26 +3041,67 @@ mod tests {
             assert!(p.capabilities.native_engine, "{mt}");
             assert!(p.capabilities.thinking || mt == "llama4", "{mt}");
         }
-        assert!(!inspect(serde_json::json!({ "model_type": "deepseek_v3", "index_topk": 2048 }), None).capabilities.native_engine);
-        assert!(!inspect(serde_json::json!({ "model_type": "deepseek_v2" }), None).capabilities.native_engine);
-        assert!(!inspect(serde_json::json!({ "model_type": "deepseek_v2" }), None).capabilities.thinking);
+        assert!(
+            !inspect(
+                serde_json::json!({ "model_type": "deepseek_v3", "index_topk": 2048 }),
+                None
+            )
+            .capabilities
+            .native_engine
+        );
+        assert!(
+            !inspect(serde_json::json!({ "model_type": "deepseek_v2" }), None)
+                .capabilities
+                .native_engine
+        );
+        assert!(
+            !inspect(serde_json::json!({ "model_type": "deepseek_v2" }), None)
+                .capabilities
+                .thinking
+        );
 
         // Thinking families + metadata/template detection.
-        for mt in ["qwen4_exp", "deepseek_v4", "kimi_linear", "minimax_m3", "nemotron_h"] {
-            assert!(inspect(serde_json::json!({ "model_type": mt }), None).capabilities.thinking, "{mt}");
+        for mt in [
+            "qwen4_exp",
+            "deepseek_v4",
+            "kimi_linear",
+            "minimax_m3",
+            "nemotron_h",
+        ] {
+            assert!(
+                inspect(serde_json::json!({ "model_type": mt }), None)
+                    .capabilities
+                    .thinking,
+                "{mt}"
+            );
         }
-        assert!(inspect(
-            serde_json::json!({ "model_type": "qwen2", "_name_or_path": "Qwen/QwQ-32B" }),
-            None
-        ).capabilities.thinking);
-        assert!(inspect(
-            serde_json::json!({ "model_type": "llama" }),
-            Some(("tokenizer_config.json", r#"{"chat_template": "{% if enable_thinking %}<think>{% endif %}"}"#))
-        ).capabilities.thinking);
-        assert!(inspect(
-            serde_json::json!({ "model_type": "llama" }),
-            Some(("generation_config.json", r#"{"enable_thinking": true}"#))
-        ).capabilities.thinking);
+        assert!(
+            inspect(
+                serde_json::json!({ "model_type": "qwen2", "_name_or_path": "Qwen/QwQ-32B" }),
+                None
+            )
+            .capabilities
+            .thinking
+        );
+        assert!(
+            inspect(
+                serde_json::json!({ "model_type": "llama" }),
+                Some((
+                    "tokenizer_config.json",
+                    r#"{"chat_template": "{% if enable_thinking %}<think>{% endif %}"}"#
+                ))
+            )
+            .capabilities
+            .thinking
+        );
+        assert!(
+            inspect(
+                serde_json::json!({ "model_type": "llama" }),
+                Some(("generation_config.json", r#"{"enable_thinking": true}"#))
+            )
+            .capabilities
+            .thinking
+        );
     }
 
     #[test]
@@ -3047,7 +3151,11 @@ mod tests {
         assert!(!eval("model.unknown_key != true"));
         assert!(!eval("model.quantized == maybe"));
         // Unknown key fails closed even when no model profile is loaded.
-        assert!(!evaluate_visible_when(Some("model.does_not_exist"), &vals, None));
+        assert!(!evaluate_visible_when(
+            Some("model.does_not_exist"),
+            &vals,
+            None
+        ));
         assert!(evaluate_visible_when(Some("model.thinking"), &vals, None));
     }
 }

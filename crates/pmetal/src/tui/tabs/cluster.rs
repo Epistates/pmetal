@@ -160,13 +160,7 @@ impl Default for ClusterTab {
 }
 
 impl ClusterTab {
-    pub fn render_with_host(
-        &self,
-        area: Rect,
-        buf: &mut Buffer,
-        memory_bytes: u64,
-        has_gpu: bool,
-    ) {
+    pub fn render_with_host(&self, area: Rect, buf: &mut Buffer, memory_bytes: u64, has_gpu: bool) {
         let t = theme();
         let [left, right] =
             Layout::horizontal([Constraint::Percentage(46), Constraint::Percentage(54)])
@@ -185,10 +179,10 @@ impl ClusterTab {
         } else {
             "Single Node / Ring"
         };
-        let secret_exists = dirs::home_dir()
-            .is_some_and(|h| h.join(".pmetal").join("cluster_secret").exists());
-        let token_exists = dirs::home_dir()
-            .is_some_and(|h| h.join(".pmetal").join("cluster_join_token").exists());
+        let secret_exists =
+            dirs::home_dir().is_some_and(|h| h.join(".pmetal").join("cluster_secret").exists());
+        let token_exists =
+            dirs::home_dir().is_some_and(|h| h.join(".pmetal").join("cluster_join_token").exists());
         let mut lines = vec![
             kv_line("Fabric:", 12, status_word, status_style),
             kv_line("Detail:", 12, self.rdma.detail.clone(), t.text_dim),

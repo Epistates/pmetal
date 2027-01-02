@@ -11,7 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Gauge, Paragraph, Widget, Wrap};
 
 use crate::tui::tabs::render_panel;
-use crate::tui::theme::{theme, gauge_color};
+use crate::tui::theme::{gauge_color, theme};
 use crate::tui::widgets::KeyValueList;
 use crate::tui::widgets::key_value::KvPair;
 

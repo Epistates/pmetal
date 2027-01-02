@@ -124,7 +124,10 @@ impl FormTabState {
     /// Apply a canonical [`JobRecipe`]'s overrides to matching spec fields.
     pub fn apply_recipe(&mut self, recipe: &JobRecipe) {
         for (field_name, raw_val) in &recipe.overrides {
-            if let Some(field) = self.fields.iter_mut().find(|f| f.name == Some(field_name.as_str()))
+            if let Some(field) = self
+                .fields
+                .iter_mut()
+                .find(|f| f.name == Some(field_name.as_str()))
             {
                 let next = if matches!(field.kind, FieldKind::Toggle) {
                     match raw_val.as_str() {
@@ -596,7 +599,12 @@ impl FormTabState {
         let vh = list_area.height as usize;
         let needs_scrollbar = total_rows > vh && list_area.width > 1;
         let body_area = if needs_scrollbar {
-            Rect::new(list_area.x, list_area.y, list_area.width - 1, list_area.height)
+            Rect::new(
+                list_area.x,
+                list_area.y,
+                list_area.width - 1,
+                list_area.height,
+            )
         } else {
             list_area
         };
@@ -704,7 +712,10 @@ mod tests {
         let spec = q.to_spec::<QuantizeSpec>().unwrap();
         assert_eq!(spec.format, "mlx");
         assert!(!spec.kl_calibrate, "stale hidden kl_calibrate leaked");
-        assert!((spec.kl_threshold - 0.01).abs() < 1e-6, "stale hidden kl_threshold leaked");
+        assert!(
+            (spec.kl_threshold - 0.01).abs() < 1e-6,
+            "stale hidden kl_threshold leaked"
+        );
 
         // Infer: set KV quant bits, then disable KV quant (hiding kv_quant).
         let mut inf = FormTabState::for_spec::<InferSpec>();
@@ -714,7 +725,10 @@ mod tests {
         inf.set_value("Disable KV Quant", super::super::input_field::ENABLED);
         let spec = inf.to_spec::<InferSpec>().unwrap();
         assert!(spec.no_kv_quant);
-        assert_eq!(spec.kv_quant, None, "stale hidden kv_quant leaked into InferSpec");
+        assert_eq!(
+            spec.kv_quant, None,
+            "stale hidden kv_quant leaked into InferSpec"
+        );
     }
 
     #[test]

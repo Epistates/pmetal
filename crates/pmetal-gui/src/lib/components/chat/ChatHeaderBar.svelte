@@ -121,12 +121,12 @@
     {/if}
   </div>
 
-  <div class="w-28">
-    <label class="label text-xs" for="inf-maxtok">Max Tokens</label>
+  <div class="flex items-center gap-1.5">
+    <label class="text-xs font-medium text-surface-500 whitespace-nowrap" for="inf-maxtok">Max tokens</label>
     <input
       id="inf-maxtok"
       type="number"
-      class="input text-sm"
+      class="input text-sm w-24 tabular-nums"
       min="1"
       step="1"
       bind:value={maxTokens}

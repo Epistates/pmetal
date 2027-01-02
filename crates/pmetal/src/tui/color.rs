@@ -216,6 +216,12 @@ pub fn lerp_color(a: Color, b: Color, t: f64) -> Color {
             let b = (b1 as f32 + (b2 as f32 - b1 as f32) * t) as u8;
             Color::Rgb(r, g, b)
         }
-        _ => if t < 0.5 { a } else { b },
+        _ => {
+            if t < 0.5 {
+                a
+            } else {
+                b
+            }
+        }
     }
 }

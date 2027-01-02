@@ -201,15 +201,20 @@ pub fn build_op_plan(op: DatasetOp, form: &FormTabState) -> Result<LaunchPlan, V
             let model = val("Model");
             let min_tok = val("Min Tokens");
             let max_tok = val("Max Tokens");
-            if (!min_tok.trim().is_empty() || !max_tok.trim().is_empty())
-                && model.trim().is_empty()
+            if (!min_tok.trim().is_empty() || !max_tok.trim().is_empty()) && model.trim().is_empty()
             {
                 issues.push(FormIssue {
                     field: "Model".to_string(),
                     message: "required when Min/Max Tokens is set".to_string(),
                 });
             }
-            let mut a = vec!["filter".into(), "--input".into(), input, "--output".into(), output];
+            let mut a = vec![
+                "filter".into(),
+                "--input".into(),
+                input,
+                "--output".into(),
+                output,
+            ];
             push_opt(&mut a, "--model", &model);
             push_opt(&mut a, "--min-tokens", &min_tok);
             push_opt(&mut a, "--max-tokens", &max_tok);

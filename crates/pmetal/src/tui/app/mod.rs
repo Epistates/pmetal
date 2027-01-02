@@ -25,8 +25,8 @@ use crate::tui::jobs::JobHub;
 use crate::tui::modal::Modal;
 use crate::tui::mouse::{HitRegistry, SplitRatios, with_hits};
 use crate::tui::tabs::{
-    ClusterTab, DashboardTab, DatasetsTab, DeviceTab, InferenceTab, JobsTab, ModelsTab,
-    PluginsTab, Tab,
+    ClusterTab, DashboardTab, DatasetsTab, DeviceTab, InferenceTab, JobsTab, ModelsTab, PluginsTab,
+    Tab,
 };
 use crate::tui::terminal::{TerminalSession, guard_jobs};
 use crate::tui::theme::{ColorDepth, Theme, ThemeId, load_saved_theme_id, theme, with_theme};
